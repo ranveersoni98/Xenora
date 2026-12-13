@@ -122,7 +122,10 @@ fn device_get_resource_allocation_info(
         );
     }
 
-    if num_descs == 0 || num_descs > 64 || p_descs == 0 {
+    // The documented query takes any descriptor count; the old 64 cap
+    // trapped batched allocation queries instead of answering them.
+    // 4096 bounds the loop while staying far above init-time batches.
+    if num_descs == 0 || num_descs > 4096 || p_descs == 0 {
         return Err(FAULT);
     }
 
@@ -167,7 +170,14 @@ fn device_get_resource_allocation_info(
             || mips > 32
             || (dim >= 2 && (height == 0 || depth == 0))
         {
-            return Err(FAULT);
+            // A struct-return query has no HRESULT to fail through and
+            // a real driver never traps the caller for a bad desc:
+            // answer with the same u64::MAX size sentinel the slot-108
+            // extended query already uses, instead of faulting init.
+            let mut fail = [0u8; 16];
+            fail[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+            m.write_bytes(out, &fail).map_err(ExitReason::MemoryFault)?;
+            return Ok(out);
         }
 
         if num_descs == 1 && super::xg_linear_computer::experimental_xg_enabled() {
@@ -189,7 +199,16 @@ fn device_get_resource_allocation_info(
         }
 
         let (size, align) = if read32(&raw, 36) > 1 {
-            phoenix_v11_shape(&raw).ok_or(FAULT)?
+            // Same MAX-size sentinel as the validation reject above
+            // (and as slot 108), not a guest trap, for a shape this
+            // sizing model does not cover.
+            let Some(shape) = phoenix_v11_shape(&raw) else {
+                let mut fail = [0u8; 16];
+                fail[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+                m.write_bytes(out, &fail).map_err(ExitReason::MemoryFault)?;
+                return Ok(out);
+            };
+            shape
         } else {
             (resource_desc_size(&raw).max(65536), 65536)
         };
@@ -638,7 +657,8 @@ fn phoenix_v11_allocation_info2(
             _ => return Err(FAULT),
         }
     };
-    if out == 0 || !matches!(a.r8, 0 | 1) || !(1..=64).contains(&a.r9) {
+    // Same raised descriptor-count bound as the slot-25 query above.
+    if out == 0 || !matches!(a.r8, 0 | 1) || !(1..=4096).contains(&a.r9) {
         return Err(FAULT);
     }
     let descs = a.get(4, m).map_err(ExitReason::MemoryFault)?;
@@ -922,4 +942,3 @@ fn device_get_copyable_footprints(
     }
     Ok(0)
 }
-

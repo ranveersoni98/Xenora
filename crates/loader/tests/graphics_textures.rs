@@ -1524,6 +1524,7 @@ fn software_reference_rejects_oversized_viewports() {
                 width: 4,
                 height: 4,
                 bytes: &texels,
+                content_hash: None,
             },
             sampler: SamplerDesc::point_clamp(),
         };

@@ -1736,6 +1736,177 @@ mod phoenix_iv_tests {
     }
 
     #[test]
+    fn phoenix_unknown2_device_init_answers() {
+        // Unknown #2 dispatch (+0xD0 = slot 26) is the device's
+        // GetCustomHeapProperties; the init chain around it probes
+        // CheckFeatureSupport and then feeds the returned CUSTOM
+        // heap properties into CreateCommittedResource. Pin the
+        // documented answers for that chain.
+        let (r, mut m) = setup();
+        m.map_region(0x8000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        assert_eq!(
+            call(
+                &r,
+                DLL,
+                "D3D12CreateDevice",
+                &mut m,
+                [0, 0xb000, 0x10000, 0x10100]
+            ),
+            0
+        );
+        let d = m.read_u64(0x10100).unwrap();
+        let out = 0x10200u64;
+        // OPTIONS is a 60-byte struct: size 60 answers S_OK and the
+        // word past the struct is not written; legacy size 64 stays
+        // accepted for older synthetic fixtures.
+        m.write_bytes(out, &[0xa5; 80]).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "DeviceCheckFeatureSupport",
+                &mut m,
+                [d, 0, out, 60]
+            ),
+            0
+        );
+        assert_eq!(m.read_u32(out + 36).unwrap(), 40); // MaxGPUVirtualAddressBitsPerResource
+        assert_eq!(m.read_u32(out + 56).unwrap(), 1); // ResourceHeapTier
+        assert_eq!(m.read_u32(out + 60).unwrap(), 0xa5a5a5a5);
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "DeviceCheckFeatureSupport",
+                &mut m,
+                [d, 0, out, 64]
+            ),
+            0
+        );
+        // FORMAT_INFO (5): plane count 1 for an admitted format.
+        m.write_u32(out, 28).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "DeviceCheckFeatureSupport",
+                &mut m,
+                [d, 5, out, 8]
+            ),
+            0
+        );
+        assert_eq!(m.read_u8(out + 4).unwrap(), 1);
+        // GPU_VIRTUAL_ADDRESS_SUPPORT (6): 40/40, matching OPTIONS.
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "DeviceCheckFeatureSupport",
+                &mut m,
+                [d, 6, out, 8]
+            ),
+            0
+        );
+        assert_eq!(m.read_u32(out).unwrap(), 40);
+        assert_eq!(m.read_u32(out + 4).unwrap(), 40);
+        // ROOT_SIGNATURE (12): in/out version clamped to supported 1.
+        m.write_u32(out, 3).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "DeviceCheckFeatureSupport",
+                &mut m,
+                [d, 12, out, 4]
+            ),
+            0
+        );
+        assert_eq!(m.read_u32(out).unwrap(), 1);
+        // OPTIONS2 (18): depth bounds supported, sample positions tier 0.
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "DeviceCheckFeatureSupport",
+                &mut m,
+                [d, 18, out, 8]
+            ),
+            0
+        );
+        assert_eq!(m.read_u32(out).unwrap(), 1);
+        assert_eq!(m.read_u32(out + 4).unwrap(), 0);
+        // OPTIONS3 (21): copy-queue timestamps supported, rest zero.
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "DeviceCheckFeatureSupport",
+                &mut m,
+                [d, 21, out, 20]
+            ),
+            0
+        );
+        assert_eq!(m.read_u32(out).unwrap(), 1);
+        assert_eq!(m.read_u32(out + 4).unwrap(), 0);
+        // EXISTING_HEAPS (22): S_OK with Supported = FALSE.
+        m.write_u32(out, 1).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "DeviceCheckFeatureSupport",
+                &mut m,
+                [d, 22, out, 4]
+            ),
+            0
+        );
+        assert_eq!(m.read_u32(out).unwrap(), 0);
+
+        // The CUSTOM record slot 26 returns for an upload heap
+        // (CUSTOM/WRITE_BACK/L0/masks 1,1) feeds CreateCommittedResource
+        // directly and maps back to the upload abstract type.
+        m.write_bytes(0x10080, &RESOURCE).unwrap();
+        let mut desc = [0u8; 56];
+        desc[0..4].copy_from_slice(&1u32.to_le_bytes()); // BUFFER
+        desc[16..24].copy_from_slice(&16u64.to_le_bytes());
+        desc[24..28].copy_from_slice(&1u32.to_le_bytes());
+        desc[28..30].copy_from_slice(&1u16.to_le_bytes());
+        desc[30..32].copy_from_slice(&1u16.to_le_bytes());
+        desc[36..40].copy_from_slice(&1u32.to_le_bytes());
+        desc[44..48].copy_from_slice(&1u32.to_le_bytes());
+        m.write_bytes(0x10300, &desc).unwrap();
+        for (word0, word1, init) in [
+            (4u32, 3u32, u64::from(GENERIC_READ)), // CUSTOM+WRITE_BACK -> upload
+            (4, 1, 0x400),                         // CUSTOM+NOT_AVAILABLE -> default
+        ] {
+            let mut heap = [0u8; 20];
+            for (i, w) in [word0, word1, 1u32, 1, 1].iter().enumerate() {
+                heap[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            m.write_bytes(0x10400, &heap).unwrap();
+            m.write_u64(0x8028, init).unwrap();
+            m.write_u64(0x8030, 0).unwrap();
+            m.write_u64(0x8038, 0x10080).unwrap();
+            m.write_u64(0x8040, 0x10120).unwrap();
+            assert_eq!(
+                call(
+                    &r,
+                    PRIVATE,
+                    "CreateCommittedResource",
+                    &mut m,
+                    [d, 0x10400, 0, 0x10300]
+                ),
+                0,
+                "CUSTOM heap word0={word0} cpu_page={word1} must be admitted"
+            );
+            assert_ne!(m.read_u64(0x10120).unwrap(), 0);
+        }
+        // Two created resources still hold device references.
+        assert_eq!(call(&r, PRIVATE, "Release", &mut m, [d, 0, 0, 0]), 2);
+    }
+
+    #[test]
     fn phoenix_device_com_lifetime() {
         let (r, mut m) = setup();
 
@@ -4224,7 +4395,10 @@ mod phoenix_iv_tests {
         // and drains once q1 signals 2; then f1==3 wakes ev_pending.
         assert_eq!(call(&r, PRIVATE, "QueueWait", &mut m, [q2, f1, 2, 0]), 0);
         assert_eq!(call(&r, PRIVATE, "QueueSignal", &mut m, [q2, f2, 5, 0]), 0);
-        assert_eq!(call(&r, PRIVATE, "FenceCompleted", &mut m, [f2, 0, 0, 0]), 0);
+        assert_eq!(
+            call(&r, PRIVATE, "FenceCompleted", &mut m, [f2, 0, 0, 0]),
+            0
+        );
         assert_eq!(call(&r, PRIVATE, "QueueSignal", &mut m, [q1, f1, 2, 0]), 0);
         assert_eq!(
             call(&r, PRIVATE, "FenceCompleted", &mut m, [f2, 0, 0, 0]),
@@ -5975,4 +6149,3 @@ mod phoenix_iv_tests {
         assert!(objects.lock().unwrap().0.is_empty());
     }
 }
-

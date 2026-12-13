@@ -42,6 +42,20 @@ pub const XAUDIO2_LOOP_INFINITE: u32 = 255;
 /// The loop region value that asks for no loop region at all.
 pub const XAUDIO2_NO_LOOP_REGION: u32 = 0;
 
+/// Source voice creation flag that disables pitch control.
+pub const XAUDIO2_VOICE_NOPITCH: u32 = 0x2;
+
+/// Source voice creation flag that disables sample-rate conversion. It also
+/// implies [`XAUDIO2_VOICE_NOPITCH`].
+pub const XAUDIO2_VOICE_NOSRC: u32 = 0x4;
+
+/// Source voice creation flag that enables the built-in filter on the voice.
+pub const XAUDIO2_VOICE_USEFILTER: u32 = 0x8;
+
+/// Source voice creation flag for music voices. The public documentation
+/// states this flag is not supported on Windows.
+pub const XAUDIO2_VOICE_MUSIC: u32 = 0x10;
+
 /// Buffer flag that ends the stream when the buffer finishes.
 pub const XAUDIO2_END_OF_STREAM: u32 = 0x40;
 

@@ -244,7 +244,8 @@ struct InputState {
     /// `xinput_ensure_fallback_publication`).
     fallback_standin: bool,
     /// Connected-set snapshot from the last transition poll:
-    /// key (real slot 0..4, fallback stand-in = key 4) -> device address.
+    /// key (slot 0..4; the fallback stand-in shares slot 0's key — one
+    /// merged slot-0 device, see `FALLBACK_KEY`) -> device address.
     /// Updated only when a transition is materialized on a guest thread
     /// (device allocation needs guest memory).
     known_connected: BTreeMap<usize, u64>,
@@ -317,6 +318,15 @@ impl InputState {
         m.write_u64(p, 0).map_err(fault)
     }
 
+    /// The device object for a publication's connection. Reuse is
+    /// slot-scoped for slot 0 only: the merged slot-0 device (fallback
+    /// stand-in and real pad are the *same* device — same address, same
+    /// DeviceInfo id — across source swaps and generation changes), so
+    /// a pad merging into an adopted stand-in never swaps the device a
+    /// title latched onto, and reuse there refreshes the stored
+    /// connection to the latest generation. Every other slot is
+    /// generation-exact: a reconnected pad is a new device object, and
+    /// the old slot's device stays a disconnected identity.
     fn retain_reading_device(
         &mut self,
         m: &mut GuestMemory,
@@ -324,8 +334,12 @@ impl InputState {
         entries: &[u64; DEVICE_NAMES.len()],
     ) -> Result<Option<u64>, ExitReason> {
         if let Some((&address, device)) = self.devices.iter_mut().find(|(_, device)| {
-            matches!(device.kind, DeviceKind::Gamepad(c) if c.slot() == connection.slot())
+            matches!(device.kind, DeviceKind::Gamepad(c) if c.slot() == connection.slot()
+                && (c.slot() == 0 || c == connection))
         }) {
+            if connection.slot() == 0 {
+                device.kind = DeviceKind::Gamepad(connection);
+            }
             device.refs = device.refs.checked_add(1).ok_or(LIMIT)?;
             return Ok(Some(address));
         }
@@ -898,17 +912,15 @@ enum DeviceTarget {
     Keyboard,
 }
 
-/// Refresh a gamepad device's stored connection from its slot's current
-/// publication. Device identity is slot-stable (see
-/// `xinput_publication_slot`), but the stored `XInputConnection` carries
-/// the generation from when the device object was created; after the
-/// fallback stand-in is withdrawn and re-adopted (or a pad disconnects
-/// and reconnects) that generation goes stale, and the
-/// generation-exact temporal/adjacent lookups then miss every
-/// current-history entry (adjacent reports DISCONNECTED). The
-/// reference emulator's devices are index-stable with no generation,
-/// so its temporal/adjacent walks keep working across reconnects;
-/// refreshing at those entries gives the same behaviour.
+/// Refresh a slot-0 device's stored connection from its slot's current
+/// publication. Slot-0-scoped: only the merged slot-0 device crosses
+/// generations (stand-in withdrawn and re-adopted around a real pad),
+/// so only its stored connection is walked forward to the current
+/// generation here. Other slots are per-connection devices — a
+/// reconnect is a new device (see `retain_reading_device`) — and
+/// refreshing a stale slot-N device onto the new pad's history would
+/// wrongly hide its disconnect, so their stored connections stay
+/// generation-exact and stale walks report DISCONNECTED.
 /// GetCurrentReading is slot-based and needs no refresh.
 fn refresh_device_connection(s: &mut InputState, host: &ServicesState, address: u64) {
     let Some(device) = s.devices.get_mut(&address) else {
@@ -917,6 +929,9 @@ fn refresh_device_connection(s: &mut InputState, host: &ServicesState, address: 
     let DeviceKind::Gamepad(connection) = device.kind else {
         return;
     };
+    if connection.slot() != 0 {
+        return;
+    }
     if let Some(publication) = host.xinput_publication_slot(connection.slot()) {
         device.kind = DeviceKind::Gamepad(publication.connection);
     }
@@ -1116,10 +1131,18 @@ struct DeviceDelivery {
 }
 
 const STATUS_CONNECTED_BOTH: u64 = 0x3;
-/// Snapshot key for the fallback stand-in pad, ordered after the real
-/// host pad slots 0..4 (the reference emulator's fallback device sits
-/// after its four host pads).
-const FALLBACK_KEY: usize = 4;
+/// Snapshot key for the fallback stand-in pad: slot 0 itself. The
+/// stand-in and a real slot-0 pad are one merged, always-present slot-0
+/// device (the device object is retained by slot above), so they share
+/// a transition key. A source swap between them — stand-in adopted
+/// first, then a host pad merges in, or the pad leaves and the stand-in
+/// returns — therefore produces no connect/disconnect diff for the
+/// device the guest latched onto, instead of a disconnect delivered
+/// for the very device just connected. A real pad in a *different*
+/// slot still supersedes the stand-in (slot 0's key diffs out
+/// normally, a different device), and a pad-first run never adopts
+/// the stand-in while that pad is present.
+const FALLBACK_KEY: usize = 0;
 
 /// How a slot-9 registration's enumeration mode is delivered, matching
 /// the reference emulator: 0 = none, 1 = async (queued for the
@@ -1198,7 +1221,12 @@ fn collect_transitions(s: &mut InputState, host: &ServicesState) -> usize {
     if s.fallback_standin {
         if publications.iter().any(|p| !p.fallback) {
             // A real pad supersedes the stand-in: withdraw it so the
-            // diff below reports its disconnect after the real connect.
+            // diff below reports its disconnect. When the real pad is
+            // in slot 0 it has already replaced the stand-in's slot-0
+            // publication (same key, no diff — the merged device just
+            // changes source); only a pad in another slot leaves a
+            // fallback entry here to withdraw, and that disconnect is
+            // for the distinct slot-0 device.
             if publications.iter().any(|p| p.fallback) {
                 host.xinput_clear_fallback_publication();
                 publications.retain(|p| !p.fallback);
@@ -1206,7 +1234,10 @@ fn collect_transitions(s: &mut InputState, host: &ServicesState) -> usize {
         } else if publications.is_empty() {
             // The last real pad disconnected (or the stand-in was
             // host-cleared): bring the stand-in back if slot 0 is not
-            // host-driven, mirroring "fallback iff no pad".
+            // host-driven, mirroring "fallback iff no pad". Slot 0's
+            // key is unchanged, so when the departing pad was slot 0's
+            // own merged device this is a silent source swap back to
+            // the stand-in, not a disconnect+connect pair.
             if host.xinput_ensure_fallback_publication().is_some() {
                 publications = host.xinput_publications();
             }
@@ -1371,9 +1402,14 @@ fn ensure_fallback_standin(
     let publications = host.xinput_publications();
     if publications.iter().any(|p| !p.fallback) {
         if publications.iter().any(|p| p.fallback) {
+            // Withdraw the stand-in publication, but leave its
+            // known/observed keys in place: the next transition poll's
+            // diff is what reports the slot-0 disconnect (this branch
+            // is only reachable with the real pad in another slot; a
+            // slot-0 pad shares the key and must not diff at all).
+            // Erasing the keys here would swallow that disconnect and
+            // leave a latched slot-0 device silently dead.
             host.xinput_clear_fallback_publication();
-            s.known_connected.remove(&FALLBACK_KEY);
-            s.observed_connected.remove(&FALLBACK_KEY);
         }
         return;
     }
@@ -1526,8 +1562,7 @@ fn ensure_poll_thread(shared: &Arc<Mutex<InputState>>, host: &Arc<ServicesState>
         .spawn(move || {
             loop {
                 std::thread::sleep(POLL_INTERVAL);
-                let (Some(state), Some(host)) = (weak_state.upgrade(), weak_host.upgrade())
-                else {
+                let (Some(state), Some(host)) = (weak_state.upgrade(), weak_host.upgrade()) else {
                     break;
                 };
                 poll_tick(&state, &host);
@@ -2044,7 +2079,8 @@ fn register_callback_inner(
             for publication in host.xinput_publications() {
                 let slot_matches = specified == 0
                     || s.devices.get(&specified).is_some_and(|d| {
-                        matches!(d.kind, DeviceKind::Gamepad(c) if c.slot() == publication.connection.slot())
+                        matches!(d.kind, DeviceKind::Gamepad(c) if c.slot() == publication.connection.slot()
+                            && (c.slot() == 0 || c == publication.connection))
                     });
                 if !slot_matches {
                     continue;
@@ -2052,6 +2088,17 @@ fn register_callback_inner(
                 if let Some(device) =
                     s.retain_reading_device(m, publication.connection, &vtables.device)?
                 {
+                    // Enumerated devices are already known/observed, so
+                    // the next transition poll does not re-report them
+                    // as fresh connects (mirrors the stand-in adoption
+                    // bookkeeping in `ensure_fallback_standin`).
+                    let key = if publication.fallback {
+                        FALLBACK_KEY
+                    } else {
+                        publication.connection.slot()
+                    };
+                    s.known_connected.insert(key, device);
+                    s.observed_connected.insert(key, publication.connection);
                     // Delivery transfers one guest reference (the guest
                     // releases it via DeviceRelease).
                     if let Some(dev) = s.devices.get_mut(&device) {
@@ -2177,7 +2224,9 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
                 7 => {
                     // InputGetTemporalReading(timestamp=rdx, device=r8,
                     // out=r9): the device's reading at or before the
-                    // given GameInput timestamp (100ns units).
+                    // given timestamp. Timestamps here are the values
+                    // slot 3 returns (performance_count()/10), in the
+                    // same units as publication timestamps.
                     let p = a.r9;
                     if p == 0 {
                         return Ok(POINTER);
@@ -2198,8 +2247,8 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
                     let Ok(target) = device_filter(&s, a.r8) else {
                         return Ok(DISCONNECTED);
                     };
-                    // Guest timestamps are the µs values slot 3 returns;
-                    // publication timestamps are µs too — no conversion.
+                    // Same units as publication timestamps (the µs-scaled
+                    // slot-3 values): compared directly, no conversion.
                     let time_us = a.rdx;
                     if target == DeviceTarget::Keyboard {
                         // Newest keyboard snapshot at or before the time
@@ -2243,13 +2292,19 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
                     }
                 }
                 8..=11 => {
-                    // Direct-probe path: the phoenix entry owns delivery
-                    // (inline/queued per enumeration mode); a plain
-                    // handler call only records the registration.
-                    let (hr, _, _) = register_callback_inner(&mut s, &host, m, slot, a, &vtables)?;
+                    // Direct-probe path (no phoenix entry attached): the
+                    // plain handler records the registration and captures
+                    // any enumeration deliveries into the pending queue
+                    // instead of dropping them; the host poll thread and
+                    // delivery worker (started after the lock drops, as
+                    // both need it free) deliver them asynchronously.
+                    let (hr, deliveries, _) =
+                        register_callback_inner(&mut s, &host, m, slot, a, &vtables)?;
                     if slot == 9 {
+                        s.pending.extend(deliveries);
                         drop(s);
                         ensure_poll_thread(&shared, &host);
+                        spawn_delivery_worker(&shared, &host, m);
                     }
                     Ok(hr)
                 }
@@ -2489,11 +2544,14 @@ mod tests {
 
     #[test]
     fn transition_diff_orders_by_key_and_reports_direction() {
-        let known: BTreeSet<usize> = [0, FALLBACK_KEY].into_iter().collect();
+        // Keys are slots here; the slot-0 stand-in shares key 0 with a
+        // real slot-0 pad (see FALLBACK_KEY), so it is not a fourth key.
+        assert_eq!(FALLBACK_KEY, 0);
+        let known: BTreeSet<usize> = [0, 3].into_iter().collect();
         let current: BTreeSet<usize> = [2].into_iter().collect();
         assert_eq!(
             transition_diff(&known, &current),
-            vec![(0, false), (2, true), (FALLBACK_KEY, false)]
+            vec![(0, false), (2, true), (3, false)]
         );
         assert!(transition_diff(&current, &current).is_empty());
         assert_eq!(transition_diff(&BTreeSet::new(), &current), vec![(2, true)]);
@@ -2561,12 +2619,16 @@ mod tests {
             .xinput_ensure_fallback_publication()
             .expect("re-adopted fallback publication");
         assert_ne!(second.connection, first.connection);
-        // With the stale stored connection, the adjacent lookup the
-        // temporal/adjacent paths perform reports DISCONNECTED.
-        assert!(matches!(
-            host.xinput_adjacent_publication(first, Some(first.connection), true),
-            Err(XInputHistoryError::Disconnected)
-        ));
+        // Slot-0 matching is generation-scoped to the slot (F3): even
+        // with the stale stored connection, the adjacent lookup crosses
+        // the re-adoption instead of reporting DISCONNECTED. Refresh
+        // still walks the device's stored connection to the current
+        // generation for the exact-match callers.
+        let crossed = host
+            .xinput_adjacent_publication(first, Some(first.connection), true)
+            .expect("slot-0 adjacent lookup crosses the swap")
+            .expect("next reading exists across the swap");
+        assert_eq!(crossed.ordinal, second.ordinal);
         refresh_device_connection(&mut s, &host, 0x2000);
         let DeviceKind::Gamepad(stored) = s.devices[&0x2000].kind else {
             panic!("gamepad device stays a gamepad device");
@@ -2689,7 +2751,11 @@ mod tests {
         // A second tick must not duplicate the queued transition.
         assert!(poll_tick(&shared, &host), "work is still waiting");
         assert_eq!(
-            shared.lock().expect("GameInput state").pending_transitions.len(),
+            shared
+                .lock()
+                .expect("GameInput state")
+                .pending_transitions
+                .len(),
             1
         );
 
@@ -2704,10 +2770,7 @@ mod tests {
             assert_eq!(queued.token, 1);
             assert_eq!((queued.current, queued.previous), (0x3, 0));
             assert_ne!(queued.device, 0);
-            assert_eq!(
-                s.known_connected.get(&FALLBACK_KEY),
-                Some(&queued.device)
-            );
+            assert_eq!(s.known_connected.get(&FALLBACK_KEY), Some(&queued.device));
             queued.device
         };
 
@@ -2728,5 +2791,380 @@ mod tests {
             assert_eq!(queued.device, device);
             assert!(!s.known_connected.contains_key(&FALLBACK_KEY));
         }
+    }
+
+    #[test]
+    fn keyboard_snapshot_sequence_increases_on_each_state_change() {
+        use crate::services::MockClock;
+        let host = ServicesState::new(Arc::new(MockClock::new(0)));
+        let mut s = InputState::default();
+        assert!(host.set_xinput_controller(
+            0,
+            Some(XInputControllerState {
+                buttons: 0x1000,
+                ..XInputControllerState::default()
+            })
+        ));
+        let first = s.keyboard_snapshot(&host);
+        // Unchanged key set: same snapshot/sequence, no new entry.
+        let again = s.keyboard_snapshot(&host);
+        assert_eq!(again.seq, first.seq);
+        assert!(host.set_xinput_controller(
+            0,
+            Some(XInputControllerState {
+                buttons: 0x2000,
+                ..XInputControllerState::default()
+            })
+        ));
+        let second = s.keyboard_snapshot(&host);
+        assert!(
+            second.seq > first.seq,
+            "keyboard sequence strictly increases"
+        );
+    }
+
+    #[test]
+    fn enumeration_registration_marks_devices_known_and_observed() {
+        use crate::services::MockClock;
+        let host = ServicesState::new(Arc::new(MockClock::new(0)));
+        assert!(host.set_xinput_controller(
+            2,
+            Some(XInputControllerState {
+                buttons: 0x1000,
+                ..XInputControllerState::default()
+            })
+        ));
+        let publication = host.xinput_publication_slot(2).expect("slot-2 publication");
+        let vtables = zero_vtables();
+        let mut memory = GuestMemory::new();
+        // The callback must be fetchable instruction bytes: heap
+        // allocations are non-executable, so map an RWX region for it.
+        let callback = 0x10_0000u64;
+        memory
+            .map_region(
+                callback,
+                0x1000,
+                crate::memory::MemoryPermissions {
+                    read: true,
+                    write: true,
+                    execute: true,
+                },
+            )
+            .expect("callback region");
+        memory
+            .write_bytes(callback, &[0xc3])
+            .expect("callback byte");
+        let token = memory
+            .map_heap_allocation(PROCESS_HEAP, 8)
+            .expect("token allocation");
+        let stack = memory
+            .map_heap_allocation(PROCESS_HEAP, 0x80)
+            .expect("stack allocation");
+        // Slot-9 (method-shifted) layout: rdx = any device, r8 = kind
+        // mask, r9 = status mask; stack arg4 = enumeration mode,
+        // arg5 = context, arg6 = callback, arg7 = token output.
+        memory.write_u64(stack + 40, 1).unwrap();
+        memory.write_u64(stack + 48, 0x1234).unwrap();
+        memory.write_u64(stack + 56, callback).unwrap();
+        memory.write_u64(stack + 64, token).unwrap();
+        let args = Win64Args {
+            rcx: 0,
+            rdx: 0,
+            r8: u64::from(GAMEPAD),
+            r9: 0x3,
+            rsp: stack,
+        };
+        let mut s = InputState::default();
+        let (hr, deliveries, enumeration) =
+            register_callback_inner(&mut s, &host, &mut memory, 9, &args, &vtables)
+                .expect("registration succeeds");
+        assert_eq!(hr, 0);
+        assert_eq!(enumeration, 1);
+        assert_eq!(deliveries.len(), 1, "one enumerated slot-2 device");
+        let device = deliveries[0].device;
+        assert_eq!(s.known_connected.get(&2), Some(&device));
+        assert_eq!(s.observed_connected.get(&2), Some(&publication.connection));
+        // The next transition poll must not re-report the enumerated
+        // device as a fresh connect.
+        poll_transitions(&mut s, &host, &mut memory, &vtables);
+        assert!(s.pending.is_empty() && s.pending_transitions.is_empty());
+    }
+
+    fn zero_vtables() -> Vtables {
+        Vtables {
+            reading: [0; READING_NAMES.len()],
+            device: [0; DEVICE_NAMES.len()],
+        }
+    }
+
+    fn drain_pending(s: &mut InputState) -> Vec<DeviceDelivery> {
+        s.pending.drain(..).collect()
+    }
+
+    #[test]
+    fn standin_first_then_slot0_pad_merges_into_same_device_without_disconnect() {
+        use crate::services::MockClock;
+        let host = ServicesState::new(Arc::new(MockClock::new(0)));
+        let vtables = zero_vtables();
+        let mut memory = GuestMemory::new();
+        let mut s = InputState::default();
+        s.fallback_standin = true;
+        live_device_registration(&mut s, 1);
+        let standin = host
+            .xinput_ensure_fallback_publication()
+            .expect("fallback publication");
+        assert!(standin.fallback);
+        poll_transitions(&mut s, &host, &mut memory, &vtables);
+        let deliveries = drain_pending(&mut s);
+        assert_eq!(deliveries.len(), 1, "stand-in connect only");
+        assert_eq!(
+            (deliveries[0].current, deliveries[0].previous),
+            (STATUS_CONNECTED_BOTH, 0)
+        );
+        let device = deliveries[0].device;
+        let id = s.devices[&device].id;
+        assert_eq!(s.known_connected.get(&FALLBACK_KEY), Some(&device));
+
+        // A host pad merges into slot 0: its changed state replaces the
+        // stand-in publication in the same slot, without the slot ever
+        // disconnecting (so the connection generation is unchanged).
+        assert!(host.set_xinput_controller(
+            0,
+            Some(XInputControllerState {
+                buttons: 0x1000, // A
+                ..XInputControllerState::default()
+            })
+        ));
+        let pad = host.xinput_publication_slot(0).expect("pad publication");
+        assert!(!pad.fallback);
+        assert_eq!(pad.connection, standin.connection);
+        poll_transitions(&mut s, &host, &mut memory, &vtables);
+        assert!(
+            s.pending.is_empty() && s.pending_transitions.is_empty(),
+            "merging a pad into the stand-in must not deliver connect/disconnect"
+        );
+        assert_eq!(s.known_connected.get(&FALLBACK_KEY), Some(&device));
+        assert_eq!(s.devices[&device].id, id, "device identity is stable");
+        assert_eq!(s.devices.len(), 1, "no second slot-0 device was created");
+        let DeviceKind::Gamepad(stored) = s.devices[&device].kind else {
+            panic!("merged device stays a gamepad device");
+        };
+        assert_eq!(stored, pad.connection);
+        // Temporal/adjacent walks from the stand-in reading reach the
+        // pad reading on the same device (no DISCONNECTED).
+        let next = host
+            .xinput_adjacent_publication(standin, Some(stored), true)
+            .expect("adjacent lookup succeeds")
+            .expect("next reading exists");
+        assert_eq!(next.ordinal, pad.ordinal);
+        let temporal = host
+            .xinput_temporal_publication(Some(stored), u64::MAX)
+            .expect("temporal reading exists");
+        assert_eq!(temporal.ordinal, pad.ordinal);
+    }
+
+    #[test]
+    fn pad_first_adopts_the_pad_device_and_never_publishes_a_standin() {
+        use crate::services::MockClock;
+        let host = ServicesState::new(Arc::new(MockClock::new(0)));
+        assert!(host.set_xinput_controller(
+            0,
+            Some(XInputControllerState {
+                buttons: 0x2000, // B
+                ..XInputControllerState::default()
+            })
+        ));
+        assert!(
+            host.xinput_ensure_fallback_publication().is_none(),
+            "a pad is already present: no stand-in adoption"
+        );
+        let vtables = zero_vtables();
+        let mut memory = GuestMemory::new();
+        let mut s = InputState::default();
+        s.fallback_standin = true;
+        live_device_registration(&mut s, 1);
+        // The slot-9 adoption entry point itself must not publish a
+        // stand-in beside (or instead of) the pad.
+        ensure_fallback_standin(&mut s, &host, &mut memory, &vtables);
+        let publications = host.xinput_publications();
+        assert_eq!(publications.len(), 1);
+        assert!(!publications[0].fallback, "only the pad publication exists");
+        poll_transitions(&mut s, &host, &mut memory, &vtables);
+        let deliveries = drain_pending(&mut s);
+        assert_eq!(deliveries.len(), 1, "pad connect only");
+        let device = deliveries[0].device;
+        assert_eq!(
+            (deliveries[0].current, deliveries[0].previous),
+            (STATUS_CONNECTED_BOTH, 0)
+        );
+        assert_eq!(s.known_connected.get(&FALLBACK_KEY), Some(&device));
+        assert_eq!(s.devices.len(), 1, "the pad's device is the only device");
+        // Adoption stays a no-op for the rest of the pad's presence: no
+        // stand-in publication or second device ever appears.
+        ensure_fallback_standin(&mut s, &host, &mut memory, &vtables);
+        poll_transitions(&mut s, &host, &mut memory, &vtables);
+        assert!(s.pending.is_empty() && s.pending_transitions.is_empty());
+        assert!(host.xinput_publications().iter().all(|p| !p.fallback));
+        assert_eq!(s.devices.len(), 1);
+    }
+
+    #[test]
+    fn merged_slot0_survives_pad_disconnect_and_reconnect_on_one_device() {
+        use crate::services::MockClock;
+        let host = ServicesState::new(Arc::new(MockClock::new(0)));
+        let vtables = zero_vtables();
+        let mut memory = GuestMemory::new();
+        let mut s = InputState::default();
+        s.fallback_standin = true;
+        live_device_registration(&mut s, 1);
+        let standin = host
+            .xinput_ensure_fallback_publication()
+            .expect("fallback publication");
+        poll_transitions(&mut s, &host, &mut memory, &vtables);
+        let deliveries = drain_pending(&mut s);
+        assert_eq!(deliveries.len(), 1);
+        let device = deliveries[0].device;
+        let id = s.devices[&device].id;
+
+        // Pad merges in, then leaves. The stand-in returns under the
+        // same key: no disconnect/connect deliveries either way, and
+        // the slot's generation advances monotonically (the slot was
+        // disconnected in between) while the device id stays put.
+        assert!(host.set_xinput_controller(
+            0,
+            Some(XInputControllerState {
+                buttons: 0x1000,
+                ..XInputControllerState::default()
+            })
+        ));
+        let pad = host.xinput_publication_slot(0).expect("pad publication");
+        poll_transitions(&mut s, &host, &mut memory, &vtables);
+        assert!(s.pending.is_empty());
+        assert!(host.set_xinput_controller(0, None));
+        poll_transitions(&mut s, &host, &mut memory, &vtables);
+        assert!(
+            s.pending.is_empty() && s.pending_transitions.is_empty(),
+            "pad leaving and the stand-in returning is a silent source swap"
+        );
+        assert_eq!(s.known_connected.get(&FALLBACK_KEY), Some(&device));
+        assert_eq!(s.devices[&device].id, id);
+        assert_eq!(s.devices.len(), 1);
+        let restored = host
+            .xinput_publication_slot(0)
+            .expect("stand-in re-adopted on slot 0");
+        assert!(restored.fallback);
+        assert_ne!(restored.connection, standin.connection);
+        // Refreshing the device to the new generation (the
+        // temporal/adjacent entry behaviour) keeps those walks working
+        // from pre-disconnect readings: next is the re-adopted stand-in.
+        refresh_device_connection(&mut s, &host, device);
+        let DeviceKind::Gamepad(stored) = s.devices[&device].kind else {
+            panic!("merged device stays a gamepad device");
+        };
+        assert_eq!(stored, restored.connection);
+        let next = host
+            .xinput_adjacent_publication(pad, Some(stored), true)
+            .expect("adjacent lookup succeeds")
+            .expect("next reading exists");
+        assert_eq!(next.ordinal, restored.ordinal);
+        let temporal = host
+            .xinput_temporal_publication(Some(stored), u64::MAX)
+            .expect("temporal reading exists");
+        assert_eq!(temporal.ordinal, restored.ordinal);
+
+        // A different pad reconnects: still the same device, silently.
+        assert!(host.set_xinput_controller(
+            0,
+            Some(XInputControllerState {
+                buttons: 0x4000, // X
+                ..XInputControllerState::default()
+            })
+        ));
+        let pad2 = host.xinput_publication_slot(0).expect("pad publication");
+        assert!(!pad2.fallback);
+        assert_eq!(pad2.connection, restored.connection);
+        // Reading sequence numbers strictly increase across every swap.
+        assert!(
+            standin.ordinal < pad.ordinal
+                && pad.ordinal < restored.ordinal
+                && restored.ordinal < pad2.ordinal,
+            "ordinals monotonic across stand-in/pad swaps"
+        );
+        poll_transitions(&mut s, &host, &mut memory, &vtables);
+        assert!(s.pending.is_empty() && s.pending_transitions.is_empty());
+        assert_eq!(s.known_connected.get(&FALLBACK_KEY), Some(&device));
+        assert_eq!(s.devices[&device].id, id);
+        assert_eq!(s.devices.len(), 1);
+    }
+
+    #[test]
+    fn pad_in_another_slot_supersedes_standin_but_slot0_identity_survives() {
+        use crate::services::MockClock;
+        let host = ServicesState::new(Arc::new(MockClock::new(0)));
+        let vtables = zero_vtables();
+        let mut memory = GuestMemory::new();
+        let mut s = InputState::default();
+        s.fallback_standin = true;
+        live_device_registration(&mut s, 1);
+        host.xinput_ensure_fallback_publication()
+            .expect("fallback publication");
+        poll_transitions(&mut s, &host, &mut memory, &vtables);
+        let deliveries = drain_pending(&mut s);
+        assert_eq!(deliveries.len(), 1);
+        let slot0_device = deliveries[0].device;
+        let slot0_id = s.devices[&slot0_device].id;
+
+        // A pad in slot 2 supersedes the stand-in: slot 0's device gets
+        // a real disconnect and slot 2's device a connect — distinct
+        // devices, so no same-device connect/disconnect clash.
+        assert!(host.set_xinput_controller(
+            2,
+            Some(XInputControllerState {
+                buttons: 0x1000,
+                ..XInputControllerState::default()
+            })
+        ));
+        poll_transitions(&mut s, &host, &mut memory, &vtables);
+        let deliveries = drain_pending(&mut s);
+        assert_eq!(deliveries.len(), 2);
+        assert_eq!(
+            (
+                deliveries[0].device,
+                deliveries[0].current,
+                deliveries[0].previous
+            ),
+            (slot0_device, 0, STATUS_CONNECTED_BOTH),
+            "slot-0 stand-in disconnects first"
+        );
+        assert_eq!(
+            (deliveries[1].current, deliveries[1].previous),
+            (STATUS_CONNECTED_BOTH, 0)
+        );
+        let slot2_device = deliveries[1].device;
+        assert_ne!(slot2_device, slot0_device);
+        assert!(!s.known_connected.contains_key(&FALLBACK_KEY));
+        assert_eq!(s.known_connected.get(&2), Some(&slot2_device));
+
+        // When slot 2 leaves, the stand-in returns as the very same
+        // slot-0 device object and id it had before.
+        assert!(host.set_xinput_controller(2, None));
+        poll_transitions(&mut s, &host, &mut memory, &vtables);
+        let deliveries = drain_pending(&mut s);
+        assert_eq!(deliveries.len(), 2);
+        assert_eq!(deliveries[0].device, slot0_device);
+        assert_eq!(
+            (deliveries[0].current, deliveries[0].previous),
+            (STATUS_CONNECTED_BOTH, 0)
+        );
+        assert_eq!(
+            (
+                deliveries[1].device,
+                deliveries[1].current,
+                deliveries[1].previous
+            ),
+            (slot2_device, 0, STATUS_CONNECTED_BOTH)
+        );
+        assert_eq!(s.devices[&slot0_device].id, slot0_id);
+        assert_eq!(s.known_connected.get(&FALLBACK_KEY), Some(&slot0_device));
     }
 }

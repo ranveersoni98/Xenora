@@ -1,7 +1,10 @@
 #[cfg(test)]
 mod tests {
     use super::super::ObjectState;
-    use super::{EPOCH_FILETIME3, get_file_attributes_typed, read_guest_path, read_guest_path_a};
+    use super::{
+        EPOCH_FILETIME3, create_file_typed, find_first_file_typed, get_file_attributes_typed,
+        read_guest_path, read_guest_path_a, read_write_file_typed,
+    };
     use crate::memory::GuestMemory;
     use crate::services::{Clock, MockClock, ServicesState};
     use std::sync::Arc;
@@ -13,17 +16,34 @@ mod tests {
         let b = vec![0xa5; 7 * 1024 * 1024];
         assert!(state.provision_asset_snapshot("small.rpf", &a).is_ok());
         assert!(state.provision_asset_snapshot("large.rpf", &b).is_ok());
-        assert_eq!(state.file_contents("small.rpf").as_deref(), Some(a.as_slice()));
-        assert_eq!(state.file_contents("large.rpf").as_deref(), Some(b.as_slice()));
+        assert_eq!(
+            state.file_contents("small.rpf").as_deref(),
+            Some(a.as_slice())
+        );
+        assert_eq!(
+            state.file_contents("large.rpf").as_deref(),
+            Some(b.as_slice())
+        );
         assert!(state.provision_fixture_data("oversize.txt", &b).is_err());
-        assert!(state.provision_asset_snapshot("LARGE.RPF", b"replacement").is_err());
-        assert!(state.provision_asset_snapshot("../outside.rpf", &a).is_err());
+        assert!(
+            state
+                .provision_asset_snapshot("LARGE.RPF", b"replacement")
+                .is_err()
+        );
+        assert!(
+            state
+                .provision_asset_snapshot("../outside.rpf", &a)
+                .is_err()
+        );
         // Nonzero bytes consume actual sparse page storage. The two extra
         // 7 MiB admissions would exceed the unchanged 16 MiB drive limit.
         assert!(state.provision_asset_snapshot("extra.rpf", &b).is_ok());
         assert!(state.provision_asset_snapshot("excess.rpf", &b).is_err());
         assert!(state.file_contents("excess.rpf").is_none());
-        assert_eq!(state.file_contents("large.rpf").as_deref(), Some(b.as_slice()));
+        assert_eq!(
+            state.file_contents("large.rpf").as_deref(),
+            Some(b.as_slice())
+        );
     }
 
     #[test]
@@ -33,18 +53,48 @@ mod tests {
         let bytes = b"\x00\x01\xffauthored-binary-test";
         assert!(state.provision_fixture_data("sample.rpf", bytes).is_err());
         assert!(state.provision_asset_snapshot("Sample.rpf", bytes).is_ok());
-        assert_eq!(state.file_contents("sample.rpf").as_deref(), Some(bytes.as_slice()));
-        assert!(state.provision_asset_snapshot("SAMPLE.RPF", b"replacement").is_err());
-        assert_eq!(state.file_contents("sample.rpf").as_deref(), Some(bytes.as_slice()));
-        for bad in ["", "../outside.rpf", "C:\\outside.rpf", "nested/file.rpf", "file.exe", ".hidden.rpf"] {
+        assert_eq!(
+            state.file_contents("sample.rpf").as_deref(),
+            Some(bytes.as_slice())
+        );
+        assert!(
+            state
+                .provision_asset_snapshot("SAMPLE.RPF", b"replacement")
+                .is_err()
+        );
+        assert_eq!(
+            state.file_contents("sample.rpf").as_deref(),
+            Some(bytes.as_slice())
+        );
+        for bad in [
+            "",
+            "../outside.rpf",
+            "C:\\outside.rpf",
+            "nested/file.rpf",
+            "file.exe",
+            ".hidden.rpf",
+        ] {
             assert!(state.provision_asset_snapshot(bad, bytes).is_err());
         }
-        assert!(state.provision_asset_snapshot("oversize.rpf", &vec![0; 8 * 1024 * 1024 + 1]).is_err());
+        assert!(
+            state
+                .provision_asset_snapshot("oversize.rpf", &vec![0; 8 * 1024 * 1024 + 1])
+                .is_err()
+        );
         narrow_at(&mut memory, 0x1000, "C:\\Sample.rpf");
-        assert_eq!(get_file_attributes_typed(&state, &mut memory, 0, 0x1000, true), Ok(0x80));
-        let wide: Vec<u8> = "sample.rpf\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(
+            get_file_attributes_typed(&state, &mut memory, 0, 0x1000, true),
+            Ok(0x80)
+        );
+        let wide: Vec<u8> = "sample.rpf\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
         memory.write_bytes(0x1100, &wide).unwrap();
-        assert_eq!(get_file_attributes_typed(&state, &mut memory, 0, 0x1100, false), Ok(0x80));
+        assert_eq!(
+            get_file_attributes_typed(&state, &mut memory, 0, 0x1100, false),
+            Ok(0x80)
+        );
     }
 
     #[test]
@@ -53,18 +103,48 @@ mod tests {
         let mut memory = mapped_memory();
         let bytes = b"<Fixture><Value>42</Value></Fixture>";
         assert!(state.provision_fixture_data("Authored.xml", bytes).is_ok());
-        assert_eq!(state.file_contents("C:\\AUTHORED.XML").as_deref(), Some(bytes.as_slice()));
-        assert!(state.provision_fixture_data("authored.XML", b"overwrite").is_err());
-        for bad in ["", "..\\outside.xml", "C:\\outside.xml", "a/b.xml", "a.dll", "a.exe"] {
+        assert_eq!(
+            state.file_contents("C:\\AUTHORED.XML").as_deref(),
+            Some(bytes.as_slice())
+        );
+        assert!(
+            state
+                .provision_fixture_data("authored.XML", b"overwrite")
+                .is_err()
+        );
+        for bad in [
+            "",
+            "..\\outside.xml",
+            "C:\\outside.xml",
+            "a/b.xml",
+            "a.dll",
+            "a.exe",
+        ] {
             assert!(state.provision_fixture_data(bad, b"x").is_err());
         }
-        assert!(state.provision_fixture_data("big.txt", &vec![0u8; 1024 * 1024 + 1]).is_err());
+        assert!(
+            state
+                .provision_fixture_data("big.txt", &vec![0u8; 1024 * 1024 + 1])
+                .is_err()
+        );
         narrow_at(&mut memory, 0x1000, "C:\\Authored.xml");
-        assert_eq!(get_file_attributes_typed(&state, &mut memory, 0, 0x1000, true), Ok(0x80));
-        let wide: Vec<u8> = "C:\\Authored.xml\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(
+            get_file_attributes_typed(&state, &mut memory, 0, 0x1000, true),
+            Ok(0x80)
+        );
+        let wide: Vec<u8> = "C:\\Authored.xml\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
         memory.write_bytes(0x1100, &wide).unwrap();
-        assert_eq!(get_file_attributes_typed(&state, &mut memory, 0, 0x1100, false), Ok(0x80));
-        assert_eq!(state.file_contents("authored.xml").as_deref(), Some(bytes.as_slice()));
+        assert_eq!(
+            get_file_attributes_typed(&state, &mut memory, 0, 0x1100, false),
+            Ok(0x80)
+        );
+        assert_eq!(
+            state.file_contents("authored.xml").as_deref(),
+            Some(bytes.as_slice())
+        );
         let other = ServicesState::new(Arc::new(MockClock::new(0)));
         assert!(other.file_contents("authored.xml").is_none());
     }
@@ -435,5 +515,190 @@ mod tests {
         let mut drive = ObjectState::default();
         drive.drive_mkdir("u").expect("first mkdir");
         assert_eq!(drive.drive_mkdir("u"), Err(super::super::crt_files::EEXIST));
+    }
+
+    /// The guest's `platform:/shaders/v2/...` lookup against a synthetic
+    /// asset tree admitted beside the executable's drive: the scheme
+    /// resolves to the root-relative admitted key through the CRT name
+    /// reader, `CreateFile` and `GetFileAttributes` of both widths, in
+    /// any case and with a trailing slash on the directory form; a
+    /// wildcard search under the scheme enumerates the admitted file;
+    /// and a missing file or directory faults with the ordinary
+    /// not-found sentinel instead of the invalid-name refusal the colon
+    /// used to earn.
+    #[test]
+    fn platform_scheme_opens_enumerates_and_reports_missing_asset_files() {
+        use std::io::Write;
+        let payload = b"synthetic-shader";
+        let host_path = std::env::temp_dir().join(format!(
+            "xenora-platform-assets-{}-{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(host_path.clone());
+        std::fs::File::create(&host_path)
+            .unwrap()
+            .write_all(payload)
+            .unwrap();
+
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        state
+            .provision_asset_stream(
+                "Shaders\\V2\\Tex.PSO",
+                std::fs::File::open(&host_path).unwrap(),
+            )
+            .unwrap();
+
+        // The CRT entrance (fopen) resolves the scheme to the admitted
+        // root-relative key, case folded like every drive name.
+        assert_eq!(
+            ObjectState::drive_path(b"platform:/shaders/v2/tex.pso").as_deref(),
+            Some("shaders\\v2\\tex.pso")
+        );
+        {
+            let objects = state.objects.lock().unwrap();
+            assert_eq!(
+                objects.drive_file_len("shaders\\v2\\tex.pso"),
+                Some(payload.len() as u64)
+            );
+            assert_eq!(
+                objects.drive_entry("shaders\\v2"),
+                crate::services::files::DriveEntry::Directory
+            );
+        }
+
+        let mut memory = mapped_memory();
+        narrow_at(&mut memory, 0x1000, "platform:/shaders/v2/tex.pso");
+        assert_eq!(
+            get_file_attributes_typed(&state, &mut memory, 0, 0x1000, true),
+            Ok(0x80)
+        );
+        let wide: Vec<u16> = "PLATFORM:\\SHADERS\\V2\\TEX.PSO".encode_utf16().collect();
+        for (index, unit) in wide.iter().enumerate() {
+            memory
+                .write_u16(0x1100 + index as u64 * 2, *unit)
+                .expect("write");
+        }
+        memory
+            .write_u16(0x1100 + wide.len() as u64 * 2, 0)
+            .expect("term");
+        assert_eq!(
+            get_file_attributes_typed(&state, &mut memory, 0, 0x1100, false),
+            Ok(0x80)
+        );
+        // The directory form with its trailing slash is the directory.
+        narrow_at(&mut memory, 0x1040, "platform:/shaders/v2/");
+        assert_eq!(
+            get_file_attributes_typed(&state, &mut memory, 0, 0x1040, true),
+            Ok(0x10)
+        );
+
+        // CreateFile (OPEN_EXISTING, read-only) opens the admitted file
+        // through the scheme and reads its bytes back.
+        let handle = create_file_typed(
+            &state,
+            0,
+            &mut memory,
+            0x1000,
+            0x8000_0000,
+            3,
+            0,
+            3,
+            0,
+            0,
+            true,
+        )
+        .expect("open");
+        assert_ne!(handle, u64::MAX);
+        assert_eq!(
+            read_write_file_typed(
+                &state,
+                0,
+                &mut memory,
+                handle,
+                0x1500,
+                payload.len() as u32,
+                0x1520,
+                0,
+                false
+            ),
+            Ok(1)
+        );
+        let mut read_back = vec![0u8; payload.len()];
+        memory
+            .read_bytes(0x1500, &mut read_back)
+            .expect("read back");
+        assert_eq!(read_back.as_slice(), payload.as_slice());
+
+        // Enumeration under the scheme lists the admitted file.
+        narrow_at(&mut memory, 0x1180, "platform:/shaders/v2/*.pso");
+        let search = find_first_file_typed(&state, 0, &mut memory, 0x1180, 0x1200, true)
+            .expect("find first");
+        assert_ne!(search, u64::MAX);
+        let mut bytes = Vec::new();
+        for index in 0..260u64 {
+            let byte = memory.read_u8(0x1200 + 44 + index).expect("name");
+            if byte == 0 {
+                break;
+            }
+            bytes.push(byte);
+        }
+        assert_eq!(String::from_utf8(bytes).unwrap(), "tex.pso");
+
+        // Missing names fail as not-found, not invalid-name: the file
+        // sentinel answers for a missing file, a missing directory and
+        // an empty enumeration alike.
+        narrow_at(&mut memory, 0x1000, "platform:/shaders/v2/missing.pso");
+        assert_eq!(
+            get_file_attributes_typed(&state, &mut memory, 0, 0x1000, true),
+            Ok(u32::MAX as u64)
+        );
+        assert_eq!(
+            create_file_typed(
+                &state,
+                0,
+                &mut memory,
+                0x1000,
+                0x8000_0000,
+                3,
+                0,
+                3,
+                0,
+                0,
+                true,
+            ),
+            Ok(u64::MAX)
+        );
+        narrow_at(&mut memory, 0x1000, "platform:/shaders/v9/tex.pso");
+        assert_eq!(
+            create_file_typed(
+                &state,
+                0,
+                &mut memory,
+                0x1000,
+                0x8000_0000,
+                3,
+                0,
+                3,
+                0,
+                0,
+                true,
+            ),
+            Ok(u64::MAX)
+        );
+        narrow_at(&mut memory, 0x1180, "platform:/shaders/v9/*");
+        assert_eq!(
+            find_first_file_typed(&state, 0, &mut memory, 0x1180, 0x1200, true),
+            Ok(u64::MAX)
+        );
     }
 }

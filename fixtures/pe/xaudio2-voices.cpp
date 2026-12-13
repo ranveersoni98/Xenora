@@ -203,8 +203,10 @@ static void round_trip(bool first) {
     expect(x->v->QueryInterface(x, &IID_Other, (void **)&same) == E_NOINTERFACE && same == nullptr);
     expect(x->v->QueryInterface(x, &IID_IXAudio2, nullptr) == E_POINTER);
 
-    // Explicitly unsupported pieces fail instead of pretending.
-    expect(x->v->RegisterForCallbacks(x, (Any)0x1000) == E_NOTIMPL);
+    // Engine callbacks are recorded on a live engine (null is refused);
+    // genuinely unsupported pieces still fail instead of pretending.
+    expect(x->v->RegisterForCallbacks(x, nullptr) == E_INVALIDARG);
+    expect(x->v->RegisterForCallbacks(x, (Any)0x1000) == S_OK);
     Any submix = nullptr;
     expect(x->v->CreateSubmixVoice(x, &submix, 2, 48000, 0, 0, nullptr, nullptr) == INVALID_CALL && !submix);
 
@@ -216,7 +218,8 @@ static void round_trip(bool first) {
     expect(x->v->CreateMasteringVoice(x, &m, 2, 48000, 0, nullptr, nullptr, 6) == S_OK && m);
     IXAudio2MasteringVoice *m2 = nullptr;
     expect(x->v->CreateMasteringVoice(x, &m2, 2, 48000, 0, nullptr, nullptr, 6) == INVALID_CALL);
-    expect(m->v->SetEffectChain(m, (Any)0x1000) == E_NOTIMPL);
+    expect(m->v->SetEffectChain(m, (Any)0x1000) == E_POINTER);
+    expect(m->v->SetEffectChain(m, nullptr) == E_NOTIMPL);
     expect(x->v->CreateSubmixVoice(x, &submix, 2, 48000, 0, 1, nullptr, nullptr) == S_OK && submix);
     IXAudio2Voice *mix = (IXAudio2Voice *)submix;
     float levels[2] = {0.5f, 1.0f}, result_levels[2] = {};

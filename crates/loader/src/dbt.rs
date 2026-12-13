@@ -596,6 +596,29 @@ impl DbtEngine {
     ) -> ExecutionResult {
         let mut instructions_count = 0;
         let phoenix_xciii = phoenix_xciii_range();
+        // Env-gated diagnostics latched once, like the gates in
+        // `dbt_parts/diagnostics.rs`: an `env::var_os` read per `execute`
+        // call allocated an `OsString` and locked the environment.
+        static VALIDATOR_WATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let watch_validator =
+            *VALIDATOR_WATCH.get_or_init(|| std::env::var_os("XENORA_VALIDATOR_WATCH").is_some());
+        // Targeted RIP counters, resolved once per run (see the per-entry
+        // use below): one predictable empty check per block entry when unset.
+        static WATCH_RIPS: std::sync::OnceLock<Vec<(u64, std::sync::atomic::AtomicU64)>> =
+            std::sync::OnceLock::new();
+        let watched_rips = WATCH_RIPS.get_or_init(|| {
+            std::env::var("XENORA_WATCH_RIPS")
+                .map(|v| {
+                    v.split(',')
+                        .filter_map(|p| {
+                            u64::from_str_radix(p.trim().trim_start_matches("0x"), 16)
+                                .ok()
+                                .map(|rip| (rip, std::sync::atomic::AtomicU64::new(0)))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
         // The host may have changed guest memory since the last run, or
         // passed another address space.
         self.advance_epoch();
@@ -608,7 +631,6 @@ impl DbtEngine {
         // Env-gated guest watchpoints for the wave-38 descriptor-gate
         // investigation: dump the 14-byte RAGE descriptor at the guest
         // constructor (0x15501f4a0) and validator (0x151d78140) entries.
-        let watch_validator = std::env::var_os("XENORA_VALIDATOR_WATCH").is_some();
         while instructions_count < max_instructions {
             if watch_validator && matches!(cpu.rip, 0x151d_78140 | 0x1550_1f4a0) {
                 let tag = if cpu.rip == 0x151d_78140 {
@@ -654,7 +676,9 @@ impl DbtEngine {
             }
 
             // Check if current RIP is a registered host service
-            if let Some(service) = self.services.get(&cpu.rip) {
+            if !self.services.is_empty()
+                && let Some(service) = self.services.get(&cpu.rip)
+            {
                 self.metrics.service_calls += 1;
                 let served = service(cpu, memory);
                 self.advance_epoch();
@@ -673,34 +697,16 @@ impl DbtEngine {
             // Predicate witness (env-gated inside; cheap OnceLock check).
             phoenix_predicate_witness(cpu, memory);
 
-            // Targeted RIP execution counters (diagnostic): env
-            // XENORA_WATCH_RIPS=0x...,0x... lists guest RIPs whose block
-            // entries are counted; first hit and every 1000th are logged.
+            // Targeted RIP execution counters (diagnostic), hoisted to
+            // `execute` entry above: first hit and every 1000th are logged.
             // Empty by default; one predictable branch when unset.
-            {
-                static WATCH_RIPS: std::sync::OnceLock<Vec<(u64, std::sync::atomic::AtomicU64)>> =
-                    std::sync::OnceLock::new();
-                let watched = WATCH_RIPS.get_or_init(|| {
-                    std::env::var("XENORA_WATCH_RIPS")
-                        .map(|v| {
-                            v.split(',')
-                                .filter_map(|p| {
-                                    u64::from_str_radix(p.trim().trim_start_matches("0x"), 16)
-                                        .ok()
-                                        .map(|rip| (rip, std::sync::atomic::AtomicU64::new(0)))
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                });
-                if !watched.is_empty() {
-                    use std::sync::atomic::Ordering::Relaxed;
-                    for (rip, counter) in watched {
-                        if cpu.rip == *rip {
-                            let n = counter.fetch_add(1, Relaxed);
-                            if n == 0 || n % 1000 == 999 {
-                                eprintln!("[watch-rip] rip={rip:#x} hits={}", n + 1);
-                            }
+            if !watched_rips.is_empty() {
+                use std::sync::atomic::Ordering::Relaxed;
+                for (rip, counter) in watched_rips {
+                    if cpu.rip == *rip {
+                        let n = counter.fetch_add(1, Relaxed);
+                        if n == 0 || n % 1000 == 999 {
+                            eprintln!("[watch-rip] rip={rip:#x} hits={}", n + 1);
                         }
                     }
                 }
@@ -831,7 +837,13 @@ impl DbtEngine {
 
             self.metrics.dbt_dispatches += 1;
             let cpu_raw_ptr = cpu as *mut CpuState as *mut u64;
-            let dispatch_started = self.profiling.then(Instant::now);
+            // Lazy: `bool::then` would evaluate `Instant::now()` eagerly
+            // on every block dispatch even with profiling off.
+            let dispatch_started = if self.profiling {
+                Some(Instant::now())
+            } else {
+                None
+            };
             let insns_in_block = unsafe { block_fn(cpu_raw_ptr, &mut ctx) };
             if let Some(started) = dispatch_started {
                 self.profile.dispatch_ns += started.elapsed().as_nanos();

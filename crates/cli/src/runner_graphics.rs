@@ -2,7 +2,7 @@
 
 //! Shared graphics adapters for hosted PE workers.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -210,11 +210,13 @@ pub type WindowFrameObserver = Arc<dyn Fn(&[u8], usize, usize, u64) + Send + Syn
 pub type WindowTextureFrameObserver =
     Arc<dyn Fn(&xenora_metal::presentation::TextureFrameSource, usize, usize, u64) + Send + Sync>;
 
-/// One retained GPU texture produced by a completed in-place draw and
-/// awaiting the next loader present. The `TextureFrameSource` clone
-/// retains the texture until the slot is taken and the observer's
-/// packet is dropped; the producing renderer has already waited for
-/// GPU completion, and the producer (loader retained-token registry)
+/// One retained GPU texture produced by an in-place draw and awaiting
+/// the next loader present. The `TextureFrameSource` clone retains the
+/// texture until the slot is taken and the observer's packet is dropped.
+/// On the default queued path the producing renderer has submitted the
+/// draw without waiting for GPU completion (same-queue ordering runs
+/// the presenting command buffer after it); on the synchronous path it
+/// has waited. Either way the producer (loader retained-token registry)
 /// must not rewrite the texture until the presenting command buffer
 /// completes, per `encode_present_texture`'s ordering contract.
 struct PendingTextureFrame {
@@ -246,6 +248,76 @@ enum PresentRoute {
     HeadlessVerify,
 }
 
+/// Parse `XENORA_RENDER_SCALE`: only a finite value in `[0.5, 1.0)` enables
+/// scaling. Unset, unparsable, non-finite, `< 0.5`, or `>= 1.0` is off, and
+/// off is byte-identical to the historical full-resolution behavior.
+fn parse_render_scale_value(raw: Option<&str>) -> Option<f32> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    raw.parse::<f32>()
+        .ok()
+        .filter(|value| value.is_finite() && (0.5..1.0).contains(value))
+}
+
+/// The opt-in render scale from the environment, read once at install.
+fn render_scale_from_env() -> Option<f32> {
+    parse_render_scale_value(std::env::var("XENORA_RENDER_SCALE").ok().as_deref())
+}
+
+/// Decision for one retained-target draw under opt-in render scaling.
+/// `Some(scaled_extent)` only when every gate passes; any refusal falls back
+/// to the unscaled draw, unchanged.
+///
+/// Gates, and the proxy limits that remain:
+///
+/// - Present-bound classification is a proxy: the runner cannot prove at
+///   draw time that a handle's only consumer is presentation, so a handle
+///   counts as present-bound only once the presenter closure has seen it as
+///   the presented handle (`present_bound`). First frames before any present
+///   therefore stay unscaled, and multi-plane presents (which pass no single
+///   handle to the presenter) never mark their planes. A handle that is
+///   later sampled, copied/resolved, or read back synchronously for a
+///   non-present purpose cannot be distinguished at draw time from the
+///   loader's own present-time resolve of the same token; such a consumer
+///   would observe the guest token, which a scaled draw does not update.
+///   That residual risk is why scaling additionally requires the
+///   texture-observer route below.
+/// - A pixel observer disables scaling entirely: it consumes full-resolution
+///   bytes. Headless verification (no texture observer) likewise refuses,
+///   because that route synchronously readback-verifies full frames.
+/// - Depth refuses: the scaled token has no scaled depth counterpart, so a
+///   depth-bearing draw renders unscaled into the guest token.
+/// - Multi-target draws, non-RGBA8 targets (the texture-observer publish
+///   path is RGBA8-only), and multi-sample tokens (MSAA resolve candidates)
+///   refuse.
+#[allow(clippy::too_many_arguments)]
+fn scaled_retained_extent(
+    scale: Option<f32>,
+    extent: (usize, usize),
+    present_bound: bool,
+    has_depth: bool,
+    single_target: bool,
+    color_is_rgba8: bool,
+    single_sample: bool,
+    has_pixel_observer: bool,
+    has_texture_observer: bool,
+) -> Option<(usize, usize)> {
+    if !present_bound
+        || has_depth
+        || !single_target
+        || !color_is_rgba8
+        || !single_sample
+        || has_pixel_observer
+        || !has_texture_observer
+    {
+        return None;
+    }
+    NativeCompute::scaled_render_extent([extent.0, extent.1], scale?)
+        .map(|[width, height]| (width, height))
+}
+
 fn present_route(
     has_pixel_observer: bool,
     has_texture_observer: bool,
@@ -259,6 +331,93 @@ fn present_route(
         return PresentRoute::Pixels;
     }
     PresentRoute::HeadlessVerify
+}
+
+/// Mutex-serialized retained-draw queue slot. The queue's pending
+/// draws hold `Retained<dyn MTLCommandBuffer>` etc., which are not
+/// auto Send/Sync in objc2; every access here is serialized by this
+/// mutex, and `NativeCompute` is already shared across threads by the
+/// PSO prewarm pool, so sharing the slot itself is sound.
+struct RetainedQueueSlot(Mutex<Option<xenora_metal::RetainedDrawQueue<'static>>>);
+
+// SAFETY: all access to the inner queue goes through the mutex above;
+// the queue is never touched unlocked, and dropping it (which finishes
+// pending draws) happens under the same lock or at slot destruction.
+unsafe impl Send for RetainedQueueSlot {}
+unsafe impl Sync for RetainedQueueSlot {}
+
+impl RetainedQueueSlot {
+    fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<xenora_metal::RetainedDrawQueue<'static>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Submit one checked retained-target draw through the shared
+/// [`xenora_metal::RetainedDrawQueue`] (depth 2) instead of waiting for
+/// GPU completion inline.
+///
+/// Retirement policy (frame boundaries): completed draws are polled
+/// non-blocking before and after each submit (`retire_completed`); when
+/// the queue is full or the target is still in flight, the oldest draw
+/// is waited on, surfacing its deferred error in FIFO order before the
+/// new submit proceeds. A present encoded later on the same command
+/// queue is ordered after this draw by the queue itself, so publishing
+/// the pending texture frame right after submit stays correct; the
+/// target is never host-read or rewritten while in flight (the wait
+/// above enforces that for same-target draws).
+#[allow(clippy::too_many_arguments)]
+fn submit_retained_queued(
+    slot: &RetainedQueueSlot,
+    gpu: &Arc<NativeCompute>,
+    prepared: &PreparedRenderPipeline,
+    root_packet: &[u8],
+    indices: Option<(&[u32], u32)>,
+    vertex_count: u32,
+    extent: [usize; 2],
+    blend: [f32; 4],
+    depth: Option<(
+        &xenora_metal::resources::PhoenixV16Msaa,
+        xenora_metal::DepthState,
+    )>,
+    stencil: Option<([u32; 7], u32)>,
+    target: &xenora_metal::resources::PhoenixV16Msaa,
+) -> Result<(), GraphicsError> {
+    let mut guard = slot.lock();
+    let queue = match guard.as_mut() {
+        Some(queue) => queue,
+        None => {
+            let created =
+                NativeCompute::retained_draw_queue_from_arc(gpu, 2).map_err(backend_error)?;
+            guard.insert(created);
+            guard.as_mut().expect("queue just inserted")
+        }
+    };
+    queue.retire_completed().map_err(backend_error)?;
+    while queue.is_full() || queue.target_in_flight(target).map_err(backend_error)? {
+        queue.wait_oldest().map_err(backend_error)?;
+    }
+    queue
+        .submit_with_depth_and_stencil(
+            prepared,
+            MetalBufferStream {
+                slot: 0,
+                bytes: root_packet,
+            },
+            indices,
+            vertex_count,
+            extent,
+            xenora_shader::phoenix_v36_graphics::FAULT_SLOT,
+            blend,
+            depth,
+            stencil,
+            target,
+        )
+        .map_err(backend_error)?;
+    queue.retire_completed().map_err(backend_error)?;
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -990,29 +1149,21 @@ fn install_metal_backend(
                 .ok_or(GraphicsError::NativeMetalRequired)?;
             {
                 let uploaded = if let (Some(tex), Some(samp)) = (draw.texture, draw.sampler) {
-                    let expanded;
-                    let upload_bytes = match tex.format {
-                        TextureFormat::Rgba8Unorm => tex.bytes,
-                        TextureFormat::Rgba16Float => {
+                    // Validate lengths and key the cache on the source bytes
+                    // BEFORE any expansion: R8 uploads natively as R8Unorm
+                    // (Metal samples it as (r,0,0,1), identical to the old
+                    // [r,0,0,255] CPU expansion), and Rgba16Float decodes
+                    // only inside the cache-miss closure below, so a cache
+                    // hit allocates and expands nothing.
+                    match tex.format {
+                        TextureFormat::Rgba8Unorm => {}
+                        TextureFormat::Rgba16Float | TextureFormat::R8Unorm => {
                             if tex.bytes.len() != tex.format.level_size(tex.width, tex.height) {
                                 return Err(GraphicsError::InvalidDescriptor);
                             }
-                            expanded = xenora_loader::graphics::decode_rgba16f_rgba8(tex.bytes);
-                            expanded.as_slice()
-                        }
-                        TextureFormat::R8Unorm => {
-                            if tex.bytes.len() != tex.format.level_size(tex.width, tex.height) {
-                                return Err(GraphicsError::InvalidDescriptor);
-                            }
-                            expanded = tex
-                                .bytes
-                                .iter()
-                                .flat_map(|&r| [r, 0, 0, 255])
-                                .collect::<Vec<u8>>();
-                            expanded.as_slice()
                         }
                         _ => return Err(GraphicsError::Unsupported("explicit-ABI texture format")),
-                    };
+                    }
                     let address = |mode| match mode {
                         D3D12_TEXTURE_ADDRESS_MODE_CLAMP => Ok(AddressMode::ClampToEdge),
                         D3D12_TEXTURE_ADDRESS_MODE_WRAP => Ok(AddressMode::Wrap),
@@ -1026,11 +1177,28 @@ fn install_metal_backend(
                     sampler_desc.address_u = address(samp.address_u)?;
                     sampler_desc.address_v = address(samp.address_v)?;
                     sampler_desc.border_color = border_color(&samp)?;
-                    let sampler =
-                        MetalSampler::new(abi_gpu.device(), sampler_desc).map_err(backend_error)?;
-                    let key = sampled_texture_key(tex.format, tex.width, tex.height, tex.bytes)
+                    let sampler = abi_gpu.cached_sampler(sampler_desc).map_err(backend_error)?;
+                    let key = sampled_texture_key_with_hash(tex.format, tex.width, tex.height, tex.bytes, tex.sampled_content_hash())
                         .ok_or(GraphicsError::InvalidDescriptor)?;
                     let texture = cached_sampled_rgba8_texture(&abi_texture_cache, key, || {
+                        // Cache miss only: this closure is never run on a hit.
+                        let expanded;
+                        let upload_bytes = match tex.format {
+                            TextureFormat::R8Unorm => {
+                                return MetalRgba8Texture::upload_r8_sampled(
+                                    abi_gpu.device(),
+                                    tex.width as usize,
+                                    tex.height as usize,
+                                    tex.bytes,
+                                )
+                                .map_err(backend_error);
+                            }
+                            TextureFormat::Rgba16Float => {
+                                expanded = xenora_loader::graphics::decode_rgba16f_rgba8(tex.bytes);
+                                expanded.as_slice()
+                            }
+                            _ => tex.bytes,
+                        };
                         let desc =
                             Rgba8TextureDesc::new(tex.width as usize, tex.height as usize, 1)
                                 .map_err(backend_error)?;
@@ -1137,16 +1305,22 @@ fn install_metal_backend(
         let mut uploaded=Vec::new();
         for tex in draw.textures {
             if tex.visibility!=5{return Err(GraphicsError::InvalidDescriptor);}
-            let expanded;
-            let bytes=match tex.format {
-                TextureFormat::Rgba8Unorm=>tex.bytes,
-                TextureFormat::R8Unorm=>{expanded=tex.bytes.iter().flat_map(|&r|[r,0,0,255]).collect::<Vec<_>>();expanded.as_slice()},
-                // PHOENIX_V70_FMT10: unpack R10G10B10A2 to the RGBA8 upload format.
-                TextureFormat::Rgba16Float=>{expanded=xenora_loader::graphics::decode_rgba16f_rgba8(tex.bytes);expanded.as_slice()},
-                _=>return Err(GraphicsError::Unsupported("V46 sampled format")),
-            };
-            let key=sampled_texture_key(tex.format,tex.width,tex.height,tex.bytes).ok_or(GraphicsError::InvalidDescriptor)?;
+            // Key the cache on the source bytes BEFORE any expansion: R8
+            // uploads natively as R8Unorm (samples as (r,0,0,1), identical
+            // to the old [r,0,0,255] CPU expansion), and Rgba16Float decodes
+            // only inside the cache-miss closure, so a hit expands nothing.
+            if !matches!(tex.format,TextureFormat::Rgba8Unorm|TextureFormat::R8Unorm|TextureFormat::Rgba16Float){return Err(GraphicsError::Unsupported("V46 sampled format"));}
+            let key=sampled_texture_key_with_hash(tex.format,tex.width,tex.height,tex.bytes,tex.sampled_content_hash()).ok_or(GraphicsError::InvalidDescriptor)?;
             let texture=cached_sampled_rgba8_texture(&v44_texture_cache,key,||{
+                if tex.format==TextureFormat::R8Unorm{
+                    return MetalRgba8Texture::upload_r8_sampled(v44_render_gpu.device(),tex.width as usize,tex.height as usize,tex.bytes).map_err(backend_error);
+                }
+                let expanded;
+                let bytes=match tex.format{
+                    // PHOENIX_V70_FMT10: unpack R10G10B10A2 to the RGBA8 upload format.
+                    TextureFormat::Rgba16Float=>{expanded=xenora_loader::graphics::decode_rgba16f_rgba8(tex.bytes);expanded.as_slice()},
+                    _=>tex.bytes,
+                };
                 let desc=Rgba8TextureDesc::new(tex.width as usize,tex.height as usize,1).map_err(backend_error)?;
                 let level=Rgba8MipLevel::new_packed(0,tex.width as usize,tex.height as usize,bytes);
                 MetalRgba8Texture::upload(v44_render_gpu.device(),desc,&[level]).map_err(backend_error)
@@ -1164,7 +1338,7 @@ fn install_metal_backend(
             desc.min_filter=f(0x10);desc.mag_filter=f(4);desc.mip_filter=f(1);desc.min_lod=s.min_lod;desc.max_lod=s.max_lod;
             let address=|mode|match mode{D3D12_TEXTURE_ADDRESS_MODE_CLAMP=>Ok(AddressMode::ClampToEdge),D3D12_TEXTURE_ADDRESS_MODE_WRAP=>Ok(AddressMode::Wrap),D3D12_TEXTURE_ADDRESS_MODE_MIRROR=>Ok(AddressMode::Mirror),D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE=>Ok(AddressMode::MirrorOnce),D3D12_TEXTURE_ADDRESS_MODE_BORDER=>Ok(AddressMode::ClampToBorder),_=>Err(GraphicsError::InvalidDescriptor)};
             desc.address_u=address(s.address_u)?;desc.address_v=address(s.address_v)?;desc.border_color=border_color(s)?;
-            native_samplers.push((item.slot,MetalSampler::new(v44_render_gpu.device(),desc).map_err(backend_error)?));
+            native_samplers.push((item.slot,v44_render_gpu.cached_sampler(desc).map_err(backend_error)?));
         }
         let textures:Vec<_>=uploaded.iter().map(|(slot,texture)|xenora_metal::MetalTextureBinding{stage:xenora_metal::MetalResourceStage::Fragment,slot:*slot,texture:&**texture}).collect();
         let samplers:Vec<_>=native_samplers.iter().map(|(slot,sampler)|xenora_metal::MetalSamplerBinding{stage:xenora_metal::MetalResourceStage::Fragment,slot:*slot,sampler}).collect();
@@ -1181,11 +1355,43 @@ fn install_metal_backend(
     let v36_render_gpu = Arc::clone(&gpu);
     // Pending retained texture for the presenter closure: the
     // retained-target branch of the V36 renderer below publishes here
-    // after a completed in-place draw; the presenter takes it at the
-    // next loader present (see `PendingTextureSlot`).
+    // after submitting (queued path) or completing (synchronous path)
+    // the in-place draw; the presenter takes it at the next loader
+    // present (see `PendingTextureSlot`).
     let pending_texture: PendingTextureSlot = Arc::new(Mutex::new(None));
     let observe_texture = frame_texture_observer.is_some();
     let v36_pending_texture = Arc::clone(&pending_texture);
+    // Retained-target draws default to the async RetainedDrawQueue
+    // (submit without a per-draw host wait; see `submit_retained_queued`).
+    // `XENORA_RETAINED_QUEUE=0` restores the synchronous waits, which
+    // remain the path for readback callers and tests.
+    let v36_retained_queue: Arc<RetainedQueueSlot> = Arc::new(RetainedQueueSlot::new());
+    let v36_retained_queue_enabled = std::env::var("XENORA_RETAINED_QUEUE").as_deref() != Ok("0");
+    // Opt-in render scaling (default off): parsed once here. Active only
+    // for present-bound retained draws on the texture-observer route (see
+    // `scaled_retained_extent`); a pixel observer disables it entirely.
+    let render_scale = render_scale_from_env();
+    if let Some(scale) = render_scale {
+        eprintln!(
+            "[render-scale] XENORA_RENDER_SCALE={scale} enabled for present-bound retained draws (texture observer required)"
+        );
+    }
+    let has_pixel_observer = frame_observer.is_some();
+    // Handles the presenter has ever seen as the presented handle; the
+    // conservative present-bound proxy for `scaled_retained_extent`.
+    // Tracked only while scaling is enabled.
+    let presented_handles: Arc<Mutex<HashSet<GraphicsHandle>>> =
+        Arc::new(Mutex::new(HashSet::new()));
+    let v36_presented_handles = Arc::clone(&presented_handles);
+    // Separate scaled allocations per presented handle, keyed by handle and
+    // reallocated when the scaled extent changes. Host-only placements: the
+    // guest token, its byte budget, and the loader shadow are untouched.
+    let scaled_tokens: Arc<
+        Mutex<HashMap<GraphicsHandle, ([usize; 2], Arc<xenora_metal::resources::PhoenixV16Msaa>)>>,
+    > = Arc::new(Mutex::new(HashMap::new()));
+    let v36_scaled_tokens = Arc::clone(&scaled_tokens);
+    let v36_render_scale = render_scale;
+    let scaled_alloc_warned = Arc::new(AtomicBool::new(false));
     graphics.set_phoenix_v36_attachment_backend(
         move |vs, ps, attachments, depth_format| {
             use xenora_shader::phoenix_v36_graphics as v36;
@@ -1274,6 +1480,140 @@ fn install_metal_backend(
                 let native = target_token
                     .downcast_ref::<xenora_metal::resources::PhoenixV16Msaa>()
                     .ok_or(GraphicsError::InvalidDescriptor)?;
+                // Opt-in render scaling: present-bound retained draws only.
+                // Any refusal (or a failed scaled allocation) falls through
+                // to the unscaled in-place draw below, byte-identical.
+                // Mip bias: this V36 retained path binds no textures or
+                // samplers (the renderer passes none), so there is no
+                // translated sampler bias to adjust by
+                // `log2(render_w / target_w)` here; sampled draws on other
+                // paths are never scaled. Residual shimmer risk is limited
+                // to derivative-based effects inside the guest shader
+                // itself at the reduced rasterization density.
+                {
+                    use objc2_metal::{MTLPixelFormat, MTLTexture as _};
+                    let present_bound = v36_render_scale.is_some()
+                        && v36_presented_handles
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .contains(&draw.target_handle);
+                    let scaled = scaled_retained_extent(
+                        v36_render_scale,
+                        draw.viewport,
+                        present_bound,
+                        draw.depth.is_some(),
+                        draw.additional.is_empty(),
+                        draw.color_format == 28
+                            && native.texture().pixelFormat() == MTLPixelFormat::RGBA8Unorm,
+                        native.texture().sampleCount() == 1,
+                        has_pixel_observer,
+                        observe_texture,
+                    );
+                    if let Some((scaled_w, scaled_h)) = scaled {
+                        let cached = {
+                            let cache = v36_scaled_tokens
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            cache
+                                .get(&draw.target_handle)
+                                .filter(|(extent, _)| *extent == [scaled_w, scaled_h])
+                                .map(|(_, token)| Arc::clone(token))
+                        };
+                        let scaled_token = match cached {
+                            Some(token) => Some(token),
+                            None => {
+                                let allocated = scaled_w
+                                    .checked_mul(scaled_h)
+                                    .and_then(|pixels| pixels.checked_mul(4))
+                                    .and_then(|bytes| {
+                                        v36_render_gpu
+                                            .phoenix_v370_place_typed(
+                                                scaled_w,
+                                                scaled_h,
+                                                1,
+                                                false,
+                                                bytes,
+                                                None,
+                                                28,
+                                                1,
+                                            )
+                                            .ok()
+                                    })
+                                    .map(Arc::new);
+                                if let Some(token) = &allocated {
+                                    v36_scaled_tokens
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .insert(
+                                            draw.target_handle,
+                                            ([scaled_w, scaled_h], Arc::clone(token)),
+                                        );
+                                }
+                                allocated
+                            }
+                        };
+                        match scaled_token {
+                            Some(token) => {
+                                if v36_retained_queue_enabled {
+                                    submit_retained_queued(
+                                        &v36_retained_queue,
+                                        &v36_render_gpu,
+                                        prepared,
+                                        draw.root_packet,
+                                        draw.indices.map(|i| (i, draw.vertex_count)),
+                                        draw.vertex_count,
+                                        [scaled_w, scaled_h],
+                                        draw.blend_factor,
+                                        None,
+                                        None,
+                                        &token,
+                                    )?;
+                                } else {
+                                    v36_render_gpu
+                                        .render_retained_with_stencil_checked(
+                                            prepared,
+                                            MetalBufferStream {
+                                                slot: 0,
+                                                bytes: draw.root_packet,
+                                            },
+                                            draw.indices.map(|i| (i, draw.vertex_count)),
+                                            draw.vertex_count,
+                                            [scaled_w, scaled_h],
+                                            xenora_shader::phoenix_v36_graphics::FAULT_SLOT,
+                                            draw.blend_factor,
+                                            None,
+                                            None,
+                                            token.checked_color_target().map_err(backend_error)?,
+                                        )
+                                        .map_err(backend_error)?;
+                                }
+                                // Publish the scaled extent for the texture
+                                // observer; the present stage upscales the
+                                // scaled source to the drawable (spatial when
+                                // enabled, otherwise the bilinear quad).
+                                *v36_pending_texture
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner) =
+                                    Some(PendingTextureFrame {
+                                        handle: draw.target_handle,
+                                        source: xenora_metal::presentation::TextureFrameSource(
+                                            token.texture().clone(),
+                                        ),
+                                        width: scaled_w,
+                                        height: scaled_h,
+                                    });
+                                return Ok(vec![Vec::new()]);
+                            }
+                            None => {
+                                if !scaled_alloc_warned.swap(true, Ordering::Relaxed) {
+                                    eprintln!(
+                                        "[render-scale] scaled token allocation failed; falling back to unscaled retained draws"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
                 let depth_arg = if let Some(token) = draw.depth {
                     use xenora_metal::{DepthCompare as C, DepthState};
                     let compare = match draw.depth_state[0] {
@@ -1299,24 +1639,41 @@ fn install_metal_backend(
                 } else {
                     None
                 };
-                v36_render_gpu
-                    .render_retained_with_stencil_checked(
+                if v36_retained_queue_enabled {
+                    submit_retained_queued(
+                        &v36_retained_queue,
+                        &v36_render_gpu,
                         prepared,
-                        MetalBufferStream {
-                            slot: 0,
-                            bytes: draw.root_packet,
-                        },
+                        draw.root_packet,
                         draw.indices.map(|i| (i, draw.vertex_count)),
                         draw.vertex_count,
                         [draw.viewport.0, draw.viewport.1],
-                        xenora_shader::phoenix_v36_graphics::FAULT_SLOT,
                         draw.blend_factor,
                         depth_arg,
                         draw.depth
                             .map(|_| (draw.stencil_state, draw.stencil_reference)),
-                        native.checked_color_target().map_err(backend_error)?,
-                    )
-                    .map_err(backend_error)?;
+                        native,
+                    )?;
+                } else {
+                    v36_render_gpu
+                        .render_retained_with_stencil_checked(
+                            prepared,
+                            MetalBufferStream {
+                                slot: 0,
+                                bytes: draw.root_packet,
+                            },
+                            draw.indices.map(|i| (i, draw.vertex_count)),
+                            draw.vertex_count,
+                            [draw.viewport.0, draw.viewport.1],
+                            xenora_shader::phoenix_v36_graphics::FAULT_SLOT,
+                            draw.blend_factor,
+                            depth_arg,
+                            draw.depth
+                                .map(|_| (draw.stencil_state, draw.stencil_reference)),
+                            native.checked_color_target().map_err(backend_error)?,
+                        )
+                        .map_err(backend_error)?;
+                }
                 // Only RGBA textures are eligible for the window observer.
                 if draw.color_format == 28 && observe_texture {
                     *v36_pending_texture
@@ -1444,6 +1801,8 @@ fn install_metal_backend(
 
     let present_gpu = Arc::clone(&gpu);
     let presenter_pending_texture = Arc::clone(&pending_texture);
+    let presenter_presented_handles = Arc::clone(&presented_handles);
+    let presenter_render_scale = render_scale;
     let presenter_texture_cache = Arc::clone(&sampled_texture_cache);
     // Last reported `(sequence, uploads, hits, upload_bytes)` snapshot
     // for the periodic uploads-per-frame report below.
@@ -1452,6 +1811,17 @@ fn install_metal_backend(
     let presenter_slot: Mutex<Option<HeadlessPresenter>> = Mutex::new(None);
     let scaled_headless = config.explicit_output_resolution && frame_observer.is_none();
     graphics.set_resource_presenter(move |pixels, width, height, sequence, handle| {
+        // Present-bound proxy bookkeeping for render scaling: remember
+        // every handle ever presented on the single-handle present route.
+        // Multi-plane presents pass no single handle and mark nothing.
+        if presenter_render_scale.is_some()
+            && let Some(handle) = handle
+        {
+            presenter_presented_handles
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(handle);
+        }
         // A loader present ends the guest frame: textures sampled up
         // to this present stop being current-frame protected, and
         // draws after it start a fresh protected frame (see
@@ -1491,18 +1861,37 @@ fn install_metal_backend(
             .take()
             .filter(|frame| Some(frame.handle) == handle);
         let pending_extent = pending.as_ref().map(|p| (p.width, p.height));
+        // A scaled pending texture legitimately differs from the loader
+        // frame extent; route it as a match so the texture observer (and
+        // its present-stage upscale) consumes it instead of the full-res
+        // shadow bytes. Unscaled pending extents are unchanged.
+        let scaled_pending_match = match (presenter_render_scale, pending_extent) {
+            (Some(scale), Some(pending)) => {
+                NativeCompute::scaled_render_extent([width, height], scale)
+                    == Some([pending.0, pending.1])
+            }
+            _ => false,
+        };
+        let routed_frame_extent = if scaled_pending_match {
+            pending_extent.unwrap_or((width, height))
+        } else {
+            (width, height)
+        };
         match present_route(
             frame_observer.is_some(),
             frame_texture_observer.is_some(),
             pending_extent,
-            (width, height),
+            routed_frame_extent,
         ) {
             PresentRoute::Texture => {
                 // `present_route` only returns `Texture` when a
                 // texture observer is installed and a pending texture
                 // matched; the `if let` keeps this panic-free regardless.
+                // Publish the pending texture's own extent (the scaled
+                // extent on the render-scale route, the frame extent
+                // otherwise).
                 if let (Some(observer), Some(pending)) = (&frame_texture_observer, pending) {
-                    observer(&pending.source, width, height, sequence);
+                    observer(&pending.source, pending.width, pending.height, sequence);
                 }
                 return Ok(());
             }
@@ -1904,13 +2293,24 @@ fn sampled_texture_key(
     height: u32,
     source_bytes: &[u8],
 ) -> Option<SampledTextureKey> {
+    sampled_texture_key_with_hash(format, width, height, source_bytes, None)
+}
+
+fn sampled_texture_key_with_hash(
+    format: TextureFormat,
+    width: u32,
+    height: u32,
+    source_bytes: &[u8],
+    known_hash: Option<(u64, u64)>,
+) -> Option<SampledTextureKey> {
     let format_code = match format {
         TextureFormat::Rgba8Unorm => 0,
         TextureFormat::R8Unorm => 1,
         TextureFormat::Rgba16Float => 2,
         _ => return None,
     };
-    let (hash_lo, hash_hi) = sampled_texture_content_hash(source_bytes);
+    let (hash_lo, hash_hi) =
+        known_hash.unwrap_or_else(|| sampled_texture_content_hash(source_bytes));
     Some(SampledTextureKey {
         hash_lo,
         hash_hi,
@@ -2182,52 +2582,53 @@ fn render_sampled(
     sampler_desc.address_u = address(draw.sampler.address_u)?;
     sampler_desc.address_v = address(draw.sampler.address_v)?;
     sampler_desc.border_color = border_color(&draw.sampler)?;
-    let sampler = MetalSampler::new(gpu.device(), sampler_desc).map_err(backend_error)?;
+    let sampler = gpu.cached_sampler(sampler_desc).map_err(backend_error)?;
     let entries = [VERTEX_ENTRY_POINT, PIXEL_ENTRY_POINT];
     let extent = [draw.viewport.0, draw.viewport.1];
     let width = draw.texture.width as usize;
     let height = draw.texture.height as usize;
     match draw.texture.format {
         TextureFormat::Rgba8Unorm | TextureFormat::R8Unorm | TextureFormat::Rgba16Float => {
-            let expanded;
-            let bytes = if draw.texture.format == TextureFormat::R8Unorm {
-                if draw.texture.bytes.len()
+            // Validate lengths and key the cache on the source bytes BEFORE
+            // any expansion: R8 uploads natively as R8Unorm (Metal samples
+            // it as (r,0,0,1), identical to the old [r,0,0,255] CPU
+            // expansion), and Rgba16Float decodes only inside the
+            // cache-miss closure, so a cache hit allocates nothing.
+            if draw.texture.format != TextureFormat::Rgba8Unorm
+                && draw.texture.bytes.len()
                     != draw
                         .texture
                         .format
                         .level_size(draw.texture.width, draw.texture.height)
-                {
-                    return Err(GraphicsError::InvalidDescriptor);
-                }
-                expanded = draw
-                    .texture
-                    .bytes
-                    .iter()
-                    .flat_map(|&r| [r, 0, 0, 255])
-                    .collect::<Vec<u8>>();
-                expanded.as_slice()
-            } else if draw.texture.format == TextureFormat::Rgba16Float {
-                if draw.texture.bytes.len()
-                    != draw
-                        .texture
-                        .format
-                        .level_size(draw.texture.width, draw.texture.height)
-                {
-                    return Err(GraphicsError::InvalidDescriptor);
-                }
-                expanded = xenora_loader::graphics::decode_rgba16f_rgba8(draw.texture.bytes);
-                expanded.as_slice()
-            } else {
-                draw.texture.bytes
-            };
-            let key = sampled_texture_key(
+            {
+                return Err(GraphicsError::InvalidDescriptor);
+            }
+            let key = sampled_texture_key_with_hash(
                 draw.texture.format,
                 draw.texture.width,
                 draw.texture.height,
                 draw.texture.bytes,
+                draw.texture.sampled_content_hash(),
             )
             .ok_or(GraphicsError::InvalidDescriptor)?;
             let texture = cached_sampled_rgba8_texture(texture_cache, key, || {
+                // Cache miss only: never run on a hit.
+                if draw.texture.format == TextureFormat::R8Unorm {
+                    return MetalRgba8Texture::upload_r8_sampled(
+                        gpu.device(),
+                        width,
+                        height,
+                        draw.texture.bytes,
+                    )
+                    .map_err(backend_error);
+                }
+                let expanded;
+                let bytes = if draw.texture.format == TextureFormat::Rgba16Float {
+                    expanded = xenora_loader::graphics::decode_rgba16f_rgba8(draw.texture.bytes);
+                    expanded.as_slice()
+                } else {
+                    draw.texture.bytes
+                };
                 let desc = Rgba8TextureDesc::new(width, height, 1).map_err(backend_error)?;
                 let level = Rgba8MipLevel::new_packed(0, width, height, bytes);
                 MetalRgba8Texture::upload(gpu.device(), desc, &[level]).map_err(backend_error)
@@ -2503,6 +2904,69 @@ fn present_route_prefers_texture_only_for_matching_pending_frame() {
     assert_eq!(
         present_route(false, false, None, frame),
         PresentRoute::HeadlessVerify
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn render_scale_env_parsing_defaults_off_outside_range() {
+    // Unset/empty/invalid and out-of-range values are all off.
+    assert_eq!(parse_render_scale_value(None), None);
+    assert_eq!(parse_render_scale_value(Some("")), None);
+    assert_eq!(parse_render_scale_value(Some("   ")), None);
+    assert_eq!(parse_render_scale_value(Some("abc")), None);
+    assert_eq!(parse_render_scale_value(Some("0.49")), None);
+    assert_eq!(parse_render_scale_value(Some("0")), None);
+    assert_eq!(parse_render_scale_value(Some("1.0")), None);
+    assert_eq!(parse_render_scale_value(Some("1.5")), None);
+    assert_eq!(parse_render_scale_value(Some("NaN")), None);
+    assert_eq!(parse_render_scale_value(Some("inf")), None);
+    // In-range values parse (with surrounding whitespace tolerated).
+    assert_eq!(parse_render_scale_value(Some("0.5")), Some(0.5));
+    assert_eq!(parse_render_scale_value(Some(" 0.75 ")), Some(0.75));
+}
+
+#[cfg(test)]
+#[test]
+fn scaled_retained_extent_gates_and_refusals() {
+    let scale = Some(0.75);
+    let frame = (1920, 1080);
+    // Happy path: present-bound, no depth, single RGBA8 target, single
+    // sample, texture observer only.
+    let eligible =
+        |present_bound, has_depth, single_target, rgba, single_sample, pixel, texture| {
+            scaled_retained_extent(
+                scale,
+                frame,
+                present_bound,
+                has_depth,
+                single_target,
+                rgba,
+                single_sample,
+                pixel,
+                texture,
+            )
+        };
+    assert_eq!(
+        eligible(true, false, true, true, true, false, true),
+        Some((1440, 810))
+    );
+    // Depth present: refuse scaled, fall back unscaled.
+    assert_eq!(eligible(true, true, true, true, true, false, true), None);
+    // Pixel observer active (full-res byte consumer): scaling disabled.
+    assert_eq!(eligible(true, false, true, true, true, true, true), None);
+    // No texture observer (headless synchronous-readback route): refuse.
+    assert_eq!(eligible(true, false, true, true, true, false, false), None);
+    // Never presented: present-bound proxy does not hold yet.
+    assert_eq!(eligible(false, false, true, true, true, false, true), None);
+    // Multi-target, non-RGBA8, and MSAA (multi-sample resolve candidate).
+    assert_eq!(eligible(true, false, false, true, true, false, true), None);
+    assert_eq!(eligible(true, false, true, false, true, false, true), None);
+    assert_eq!(eligible(true, false, true, true, false, false, true), None);
+    // Scale off entirely.
+    assert_eq!(
+        scaled_retained_extent(None, frame, true, false, true, true, true, false, true),
+        None
     );
 }
 
@@ -3060,6 +3524,7 @@ mod sampler_tests {
                         width: if vertical { 1 } else { 4 },
                         height: if vertical { 4 } else { 1 },
                         bytes: &rgba,
+                        content_hash: None,
                     },
                     sampler: guest_sampler,
                 };
@@ -3114,6 +3579,7 @@ mod sampler_tests {
                             width: if vertical { 1 } else { 4 },
                             height: if vertical { 4 } else { 1 },
                             bytes: &rgba,
+                            content_hash: None,
                         },
                         sampler: guest_sampler,
                     };

@@ -49,6 +49,15 @@ pub use render::{
 const MAX_THREADS_PER_GROUP: usize = 64;
 const MAX_GROUPS: usize = 64;
 const MAX_GRID_WORDS: usize = MAX_GROUPS * MAX_THREADS_PER_GROUP;
+/// Largest texel count for a BC texture bound for fragment sampling.
+///
+/// Sampling binds the texture to a fragment stage; it is not a compute
+/// dispatch, so the per-texel compute-word grid cap ([`MAX_GRID_WORDS`],
+/// 4096 texels = 64x64) does not apply. This bound only keeps extents
+/// overflow-safe and allocation-sane for sampled-render paths; the
+/// compute-readback paths keep using [`MAX_GRID_WORDS`].
+const MAX_SAMPLED_BC_DIMENSION: usize = 16384;
+const MAX_SAMPLED_BC_TEXELS: usize = MAX_SAMPLED_BC_DIMENSION * MAX_SAMPLED_BC_DIMENSION;
 const MAX_SOURCE_BYTES: usize = 64 * 1024;
 const MAX_IN_FLIGHT: usize = 16;
 /// Upper bound on dispatches packed into one command buffer.
@@ -423,6 +432,25 @@ pub struct NativeCompute {
     compute_pipelines: Mutex<VecDeque<CachedPipeline>>,
     // Prepared native render pipelines keyed by shader + attachment + blend + sample state.
     render_pipelines: Mutex<HashMap<render::PreparedPipelineKey, Arc<PreparedRenderPipeline>>>,
+    // Prepared-pipeline cache counters (see `prepared_pipeline_cache_stats`
+    // in render_parts/prepared_prepare.rs): fast-path hits, build-path
+    // misses, and entries evicted at the bound. Cumulative for the life of
+    // this device context; clearing the cache does not reset them.
+    prepared_cache_hits: AtomicUsize,
+    prepared_cache_misses: AtomicUsize,
+    prepared_cache_evictions: AtomicUsize,
+    // Bounded depth-stencil state cache keyed by (depth state, stencil
+    // words); the plain no-stencil path keys on `[0; 7]`. See
+    // `cached_depth_state` in render_parts/depth.rs.
+    depth_stencil_states: Mutex<
+        HashMap<
+            (render::DepthState, [u32; 7]),
+            Retained<ProtocolObject<dyn objc2_metal::MTLDepthStencilState>>,
+        >,
+    >,
+    // Bounded sampler cache (FIFO, 64 entries, mirroring frame.rs); see
+    // `cached_sampler` in render_parts/depth.rs.
+    cached_samplers: Mutex<Vec<crate::sampler::MetalSampler>>,
     // Compiled libraries keyed by full MSL + compile-option state, so identical
     // MSL under different pipeline-state permutations is compiled once per
     // device. Bounded by MAX_CACHED_LIBRARIES; insertion stops there.
@@ -771,6 +799,11 @@ impl NativeCompute {
                 buffer_pool: Mutex::default(),
                 compute_pipelines: Mutex::default(),
                 render_pipelines: Mutex::default(),
+                prepared_cache_hits: AtomicUsize::new(0),
+                prepared_cache_misses: AtomicUsize::new(0),
+                prepared_cache_evictions: AtomicUsize::new(0),
+                depth_stencil_states: Mutex::default(),
+                cached_samplers: Mutex::default(),
                 libraries: Mutex::default(),
                 library_in_flight: Mutex::default(),
                 compute_pipeline_in_flight: Mutex::default(),

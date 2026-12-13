@@ -121,6 +121,12 @@ impl CallbackTask for Pending {
 }
 pub(super) fn register(registry: &mut ImportRegistry) -> Shared {
     let shared = Shared::default();
+    // Fallback-only under `Bink2Scarlett.dll` (see bink_workers): an
+    // explicit image provider for this module registers no allocator
+    // names. The returned handle stays usable as an inert default.
+    if registry.is_image_provider(DLL) {
+        return shared;
+    }
     let s = shared.clone();
     registry.register_with_status(
         DLL,
@@ -239,6 +245,17 @@ mod tests {
         // Exactly adjacent on both sides is not an overlap.
         s.record(0x1008, 0xff8).unwrap();
         assert_eq!(s.total, 8 + 8 + 0xff8);
+    }
+    #[test]
+    fn image_provider_selection_skips_allocator_registrations() {
+        let mut registry = ImportRegistry::with_image_providers(&[DLL]).unwrap();
+        let _shared = register(&mut registry);
+        for name in ["BinkSetMemory", "BinkUtilMalloc", "BinkUtilFree"] {
+            assert!(
+                !registry.has_binding(DLL, name),
+                "{name} must not be claimed by the fixture under an image provider"
+            );
+        }
     }
     #[test]
     fn wave36_allocator_bounds() {

@@ -139,7 +139,9 @@ pub enum GraphicsError {
     /// The monotonic graphics handle id pool reached its ceiling. Ids are
     /// never recycled, so the next id must fail closed instead of wrapping
     /// to `NULL` (0) or onto a live object.
-    HandleIdPoolExhausted { last_id: u32 },
+    HandleIdPoolExhausted {
+        last_id: u32,
+    },
     InvalidViewport,
     /// A scissor rectangle with `right < left` or `bottom < top`.
     InvalidScissorRect,
@@ -288,7 +290,12 @@ pub struct GraphicsResource {
     /// logic can key on `(handle, guest_write_epoch)` instead of
     /// rehashing the full level whenever the epoch is unchanged.
     /// CPU stores are counted inside `with_guest_write_epochs` and
-    /// published at scope exit. Keep content hashing for unobserved writes.
+    /// published at scope exit. The span is the *effective* backing:
+    /// a bound `guest_backing_addr`, or a proven whole-resource
+    /// GPU-address mapping (see `proven_mapped_guest_backing`) for a
+    /// CPU-written plane that was never explicitly bound. Keep content
+    /// hashing for unobserved writes (e.g. DBT stores, which bypass
+    /// `GuestMemory`'s counted write entries).
     pub guest_write_epoch: u64,
     pub phoenix_v36_4_clear_epoch: u64,
     /// Last render generation presented explicitly via a swapchain.
@@ -338,6 +345,12 @@ pub(crate) struct SampledHashCheckState {
     /// Hash of the level bytes at the last completed check (`None`
     /// before the first completed check).
     pub last_hash: Option<(u64, u64)>,
+    /// `guest_write_epoch` at the last completed (budget-admitted)
+    /// check. A later guest write bumps the epoch, so a same-frame
+    /// repeat use after a CPU-written plane rewrite (Bink writeback)
+    /// re-checks instead of trusting the stored hash for the rest of
+    /// the frame. `None` until a check completes.
+    pub last_epoch: Option<u64>,
     /// Present-sequence frame of the last check attempt for this
     /// resource (recorded even when the byte budget skipped the stored
     /// hash, so a same-frame repeat use does not recompute it).
@@ -361,11 +374,11 @@ struct TexHashRegistry {
 }
 
 impl TexHashRegistry {
-    fn wants_check(&self, key: (usize, u64), frame: u64) -> bool {
+    fn wants_check(&self, key: (usize, u64), frame: u64, epoch: u64) -> bool {
         !self
             .states
             .get(&key)
-            .is_some_and(|state| state.last_check_frame == frame)
+            .is_some_and(|state| state.last_check_frame == frame && state.last_epoch == Some(epoch))
     }
 
     fn record(
@@ -374,6 +387,7 @@ impl TexHashRegistry {
         frame: u64,
         len: u64,
         hash: (u64, u64),
+        epoch: u64,
     ) -> TexHashOutcome {
         if self.budget_frame != frame {
             self.budget_frame = frame;
@@ -384,6 +398,7 @@ impl TexHashRegistry {
         }
         let state = self.states.entry(key).or_insert(SampledHashCheckState {
             last_hash: None,
+            last_epoch: None,
             last_check_frame: frame,
             doubt_until_frame: 0,
         });
@@ -394,6 +409,10 @@ impl TexHashRegistry {
         }
         self.budget_spent = self.budget_spent.saturating_add(len);
         TEX_HASH_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // The stored hash now stands for (hash, epoch): publish the
+        // epoch only together with an admitted hash, so a budget skip
+        // above leaves `last_epoch` stale and the next use re-checks.
+        state.last_epoch = Some(epoch);
         match state.last_hash {
             None => {
                 state.last_hash = Some(hash);
@@ -460,12 +479,23 @@ impl GraphicsResource {
     /// Unbacked and empty resources, zero-length writes, and ranges that
     /// overflow `u64` never bump.
     pub fn note_guest_write(&mut self, address: u64, len: u64) -> bool {
-        if len == 0 || self.data.is_empty() {
-            return false;
-        }
         let Some(base) = self.guest_backing_addr else {
             return false;
         };
+        self.note_write_to_backing(base, address, len)
+    }
+
+    /// As `note_guest_write`, but against a caller-supplied effective
+    /// backing base: the bound address, or a proven whole-resource
+    /// mapping resolved by the context (see
+    /// `GraphicsContext::effective_guest_backing_addr`). Used for
+    /// CPU-written planes whose proof is a GPU-address mapping rather
+    /// than an explicit bind, so their epoch bumps on guest stores
+    /// exactly like bound planes.
+    pub fn note_write_to_backing(&mut self, base: u64, address: u64, len: u64) -> bool {
+        if len == 0 || self.data.is_empty() {
+            return false;
+        }
         let (Some(span_end), Some(write_end)) = (
             base.checked_add(self.data.len() as u64),
             address.checked_add(len),
@@ -485,6 +515,7 @@ impl GraphicsResource {
 // identity inside that borrow, never as a dereferenceable pointer. Collect
 // counts rather than one record per decoder store. Holding the graphics
 // mutex during guest execution would deadlock reentrant graphics imports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CpuWriteRange {
     base: u64,
     end: u64,
@@ -496,6 +527,11 @@ struct CpuWriteRange {
     /// keyed on `(heap, epoch)` can see plain guest stores to heap
     /// records, which no device call reports.
     heap: Option<u32>,
+    /// `true` when the base came from a proven whole-resource mapping
+    /// (`proven_mapped_guest_backing`) rather than a bound
+    /// `guest_backing_addr`; publication re-proves the mapping instead
+    /// of re-checking the bound address.
+    mapped: bool,
     stores: u64,
 }
 
@@ -525,7 +561,9 @@ pub(crate) fn note_cpu_store(memory: &GuestMemory, address: u64, len: usize) {
         if address >= last.prefix_end {
             return;
         }
-        let Some(end) = address.checked_add(len as u64) else { return };
+        let Some(end) = address.checked_add(len as u64) else {
+            return;
+        };
         if end <= ranges[0].base {
             return;
         }
@@ -551,7 +589,9 @@ struct PublishCpuWrites<'a> {
 
 impl Drop for PublishCpuWrites<'_> {
     fn drop(&mut self) {
-        let Some(scope) = CPU_WRITES.replace(self.previous.take()) else { return };
+        let Some(scope) = CPU_WRITES.replace(self.previous.take()) else {
+            return;
+        };
         if !scope.dirty {
             return;
         }
@@ -570,13 +610,24 @@ impl Drop for PublishCpuWrites<'_> {
                     && heap.slots.len() as u64 * u64::from(DESCRIPTOR_HANDLE_INCREMENT)
                         == range.end - range.base
                 {
-                    heap.guest_write_epoch =
-                        heap.guest_write_epoch.saturating_add(range.stores);
+                    heap.guest_write_epoch = heap.guest_write_epoch.saturating_add(range.stores);
                 }
                 continue;
             }
-            if let Some(r) = graphics.resources.get_mut(&range.handle)
-                && r.guest_backing_addr == Some(range.base)
+            // Bound ranges re-check the bound address; mapped ranges
+            // re-prove the whole-resource mapping at publish, so a
+            // resource that became render-produced (and therefore no
+            // longer live-reads) during the slice does not publish.
+            let publishes = if range.mapped {
+                graphics.proven_mapped_guest_backing(range.handle) == Some(range.base)
+            } else {
+                graphics
+                    .resources
+                    .get(&range.handle)
+                    .is_some_and(|r| r.guest_backing_addr == Some(range.base))
+            };
+            if publishes
+                && let Some(r) = graphics.resources.get_mut(&range.handle)
                 && r.data.len() as u64 == range.end - range.base
             {
                 r.guest_write_epoch = r.guest_write_epoch.saturating_add(range.stores);
@@ -585,49 +636,128 @@ impl Drop for PublishCpuWrites<'_> {
     }
 }
 
+/// Cache key identifying one guest-backed sampled texture's current
+/// contents generation; see
+/// [`GraphicsContext::sampled_texture_freshness_key`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SampledTextureFreshnessKey {
+    pub handle: GraphicsHandle,
+    pub guest_write_epoch: u64,
+    pub guest_backing_addr: u64,
+}
+
 impl GraphicsContext {
     /// Count successful writes to guest virtual spans bound at entry. Run on
     /// the same thread as the stores, outside the graphics lock. Changes are
     /// published on return (including unwind) only for still-live bindings.
     /// Bindings created during the closure participate from the next scope.
+    /// Invalidate the cached guest-write range table (see
+    /// `range_table_version`). Called at every site that can add,
+    /// remove, or re-base a tracked span.
+    pub(crate) fn bump_range_table_version(&mut self) {
+        self.range_table_version = self.range_table_version.wrapping_add(1);
+    }
+
+    /// Current range-table version (diagnostics/tests).
+    #[allow(dead_code)] // reporting/test API
+    pub(crate) fn range_table_version(&self) -> u64 {
+        self.range_table_version
+    }
+
     pub fn with_guest_write_epochs<T>(
         graphics: &Mutex<Self>,
         memory: &mut GuestMemory,
         run: impl FnOnce(&mut GuestMemory) -> T,
     ) -> T {
-        let mut ranges: Vec<_> = graphics.lock().unwrap_or_else(|e| e.into_inner())
-            .resources.iter().filter_map(|(&handle, r)| {
-                let base = r.guest_backing_addr?;
-                let end = base.checked_add(r.data.len() as u64)?;
-                (base < end).then_some(CpuWriteRange {
-                    base, end, prefix_end: 0, handle, heap: None, stores: 0,
-                })
-            }).collect();
-        // Descriptor heaps addressed at an explicit guest CPU base are
-        // guest-writable spans too (console guests write descriptor
-        // records directly into heap memory), so their ranges join the
-        // same store-count scope and publish into the heap's own epoch.
-        // Synthetic pooled ranges are not covered here: the graphics
-        // layer cannot know they are mapped (the service maps them), and
-        // the draw-time re-mirror in submit_sync re-reads them live when
-        // they are, which is the freshness signal that path consumes.
-        ranges.extend(graphics.lock().unwrap_or_else(|e| e.into_inner())
-            .descriptor_heaps.values().filter_map(|heap| {
-                let base = heap.cpu_base?;
-                let span = heap.slots.len() as u64 * u64::from(DESCRIPTOR_HANDLE_INCREMENT);
-                let end = base.checked_add(span)?;
-                (base < end).then_some(CpuWriteRange {
-                    base, end, prefix_end: 0,
-                    handle: GraphicsHandle::NULL,
-                    heap: Some(heap.handle.id), stores: 0,
-                })
-            }));
-        ranges.sort_unstable_by_key(|r| r.base);
-        let mut max_end = 0;
-        for range in &mut ranges {
-            max_end = max_end.max(range.end);
-            range.prefix_end = max_end;
-        }
+        // The sorted table is rebuilt only when its version (or the
+        // resource/heap counts) changed since the cached build;
+        // otherwise the cached table is cloned (entries carry
+        // `stores == 0`) and counted into per slice. The rebuild —
+        // snapshot, proven-mapping resolution per resource, heap
+        // scan and sort — ran under the graphics lock on every
+        // 1024-instruction scheduler slice.
+        let mut ranges: Vec<CpuWriteRange> = {
+            let mut graphics = graphics.lock().unwrap_or_else(|e| e.into_inner());
+            let key = (
+                graphics.range_table_version,
+                graphics.resources.len(),
+                graphics.descriptor_heaps.len(),
+            );
+            let key_matches = graphics.range_table_cache.as_ref().is_some_and(
+                |(version, resources, heaps, _)| (*version, *resources, *heaps) == key,
+            );
+            if key_matches {
+                graphics
+                    .range_table_cache
+                    .as_ref()
+                    .expect("key matched")
+                    .3
+                    .clone()
+            } else {
+                // Snapshot (handle, bound backing, shadow length) first so
+                // the proven-mapping lookup (a `&self` call) does not run
+                // under an iterator borrow of the resource map.
+                let snapshot: Vec<_> = graphics
+                    .resources
+                    .iter()
+                    .map(|(&handle, r)| (handle, r.guest_backing_addr, r.data.len() as u64))
+                    .collect();
+                let mut ranges: Vec<CpuWriteRange> = snapshot
+                    .into_iter()
+                    .filter_map(|(handle, bound, len)| {
+                        // Effective backing: bound address, or a proven
+                        // whole-resource mapping. The mapping clause is
+                        // what covers CPU-written planes (Bink writeback
+                        // stores) whose proof is a GPU-address mapping
+                        // rather than an explicit bind.
+                        let (base, mapped) = match bound {
+                            Some(base) => (base, false),
+                            None => (graphics.effective_guest_backing_addr(handle)?, true),
+                        };
+                        let end = base.checked_add(len)?;
+                        (base < end).then_some(CpuWriteRange {
+                            base,
+                            end,
+                            prefix_end: 0,
+                            handle,
+                            heap: None,
+                            mapped,
+                            stores: 0,
+                        })
+                    })
+                    .collect();
+                // Descriptor heaps addressed at an explicit guest CPU base are
+                // guest-writable spans too (console guests write descriptor
+                // records directly into heap memory), so their ranges join the
+                // same store-count scope and publish into the heap's own epoch.
+                // Synthetic pooled ranges are not covered here: the graphics
+                // layer cannot know they are mapped (the service maps them), and
+                // the draw-time re-mirror in submit_sync re-reads them live when
+                // they are, which is the freshness signal that path consumes.
+                ranges.extend(graphics.descriptor_heaps.values().filter_map(|heap| {
+                    let base = heap.cpu_base?;
+                    let span = heap.slots.len() as u64 * u64::from(DESCRIPTOR_HANDLE_INCREMENT);
+                    let end = base.checked_add(span)?;
+                    (base < end).then_some(CpuWriteRange {
+                        base,
+                        end,
+                        prefix_end: 0,
+                        handle: GraphicsHandle::NULL,
+                        heap: Some(heap.handle.id),
+                        mapped: false,
+                        stores: 0,
+                    })
+                }));
+                ranges.sort_unstable_by_key(|r| r.base);
+                let mut max_end = 0;
+                for range in &mut ranges {
+                    max_end = max_end.max(range.end);
+                    range.prefix_end = max_end;
+                }
+                graphics.range_table_cache = Some((key.0, key.1, key.2, ranges.clone()));
+                ranges
+            }
+        };
         let scope = CpuWriteScope {
             memory: std::ptr::from_ref(memory) as usize,
             ranges,
@@ -641,11 +771,34 @@ impl GraphicsContext {
     }
 
     /// Bump all overlapping live guest-backed resources immediately for
-    /// explicit graphics and DirectStorage publications.
+    /// explicit graphics and DirectStorage publications. Overlap is
+    /// tested against each resource's effective backing (bound
+    /// address, or proven whole-resource mapping), so a Bink-style
+    /// plane writeback span bumps mapped planes too, not only bound
+    /// ones.
     pub fn note_guest_write(&mut self, address: u64, len: u64) -> Vec<GraphicsHandle> {
+        // Resolve proven mappings before the mutable resource loop.
+        let mut mapped: Vec<(GraphicsHandle, u64)> = self
+            .resources
+            .iter()
+            .filter(|(_, r)| r.guest_backing_addr.is_none())
+            .filter_map(|(&handle, _)| {
+                self.proven_mapped_guest_backing(handle)
+                    .map(|b| (handle, b))
+            })
+            .collect();
+        mapped.sort_unstable_by_key(|&(handle, _)| handle.to_u64());
         let mut bumped = Vec::new();
         for (&handle, resource) in &mut self.resources {
-            if resource.note_guest_write(address, len) {
+            let effective = resource.guest_backing_addr.or_else(|| {
+                mapped
+                    .binary_search_by_key(&handle.to_u64(), |&(h, _)| h.to_u64())
+                    .ok()
+                    .map(|index| mapped[index].1)
+            });
+            if let Some(base) = effective
+                && resource.note_write_to_backing(base, address, len)
+            {
                 bumped.push(handle);
             }
         }
@@ -659,8 +812,7 @@ impl GraphicsContext {
         {
             for heap in self.descriptor_heaps.values_mut() {
                 let Some(base) = heap.cpu_base else { continue };
-                let span =
-                    heap.slots.len() as u64 * u64::from(DESCRIPTOR_HANDLE_INCREMENT);
+                let span = heap.slots.len() as u64 * u64::from(DESCRIPTOR_HANDLE_INCREMENT);
                 let Some(span_end) = base.checked_add(span) else {
                     continue;
                 };
@@ -676,6 +828,27 @@ impl GraphicsContext {
     /// cache keying; `None` for an unknown or stale handle.
     pub fn guest_write_epoch(&self, handle: GraphicsHandle) -> Option<u64> {
         self.resources.get(&handle).map(|r| r.guest_write_epoch)
+    }
+
+    /// Freshness key for a CPU-written (guest-backed) sampled texture:
+    /// `(handle, guest_write_epoch, effective_backing)`. A guest-wave
+    /// rewrite of the plane (Bink writeback stores counted by
+    /// `with_guest_write_epochs`, or an explicit `note_guest_write`
+    /// span) bumps the epoch, so a cache entry keyed on this value is
+    /// invalidated and the next sampled read re-uploads instead of
+    /// serving the previous frame's texture. `None` when the resource
+    /// is unknown or has no effective backing (bound or proven
+    /// mapped); unbacked resources keep content-hash keying.
+    pub fn sampled_texture_freshness_key(
+        &self,
+        handle: GraphicsHandle,
+    ) -> Option<SampledTextureFreshnessKey> {
+        let resource = self.resources.get(&handle)?;
+        Some(SampledTextureFreshnessKey {
+            handle,
+            guest_write_epoch: resource.guest_write_epoch,
+            guest_backing_addr: self.effective_guest_backing_addr(handle)?,
+        })
     }
 
     /// Current guest-write epoch of a live descriptor heap: advances when
@@ -695,14 +868,17 @@ fn guest_write_epoch_cpu_stores_publish_once_per_overlap() {
     use crate::memory::MemoryPermissions;
     let mut memory = GuestMemory::new();
     for base in [0x10000, 0x11000] {
-        memory.map_region(base, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        memory
+            .map_region(base, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
     }
     let mut other = memory.clone();
     let mut g = GraphicsContext::new();
     let device = g.create_device().unwrap();
-    let mut texture = |base| g.create_committed_texture2d(
-        device, 2, 2, 28, ResourceStates::COMMON, Some(base),
-    ).unwrap();
+    let mut texture = |base| {
+        g.create_committed_texture2d(device, 2, 2, 28, ResourceStates::COMMON, Some(base))
+            .unwrap()
+    };
     let a = texture(0x10ff8);
     let b = texture(0x11000);
     let c = texture(0x11ff8);
@@ -725,6 +901,59 @@ fn guest_write_epoch_cpu_stores_publish_once_per_overlap() {
     assert_eq!(g.guest_write_epoch(a), Some(4));
     assert_eq!(g.guest_write_epoch(b), Some(4));
     assert_eq!(g.guest_write_epoch(c), Some(0));
+}
+
+#[test]
+fn mapped_plane_epoch_bumps_on_cpu_stores_and_writeback_spans() {
+    use crate::memory::MemoryPermissions;
+    let mut memory = GuestMemory::new();
+    memory
+        .map_region(0x11000, 4096, MemoryPermissions::READ_WRITE)
+        .unwrap();
+    let mut g = GraphicsContext::new();
+    let device = g.create_device().unwrap();
+    // CPU-written plane shape: no explicit guest bind, proof is a
+    // whole-resource GPU-address mapping only.
+    let plane = g
+        .create_committed_texture2d(device, 2, 2, 28, ResourceStates::COMMON, None)
+        .unwrap();
+    let unbacked = g
+        .create_committed_texture2d(device, 2, 2, 28, ResourceStates::COMMON, None)
+        .unwrap();
+    g.reserve_gpu_address(device, 0x11000, 16).unwrap();
+    g.map_gpu_address(device, 0x11000, 16, plane, 0).unwrap();
+    assert_eq!(g.effective_guest_backing_addr(plane), Some(0x11000));
+    let key_before = g.sampled_texture_freshness_key(plane).unwrap();
+    assert_eq!(key_before.guest_write_epoch, 0);
+    assert_eq!(g.sampled_texture_freshness_key(unbacked), None);
+    let graphics = Mutex::new(g);
+    // Guest CPU stores (the Bink writeback shape) inside a scheduler
+    // slice bump the mapped plane's epoch on publish.
+    GraphicsContext::with_guest_write_epochs(&graphics, &mut memory, |m| {
+        m.write_bytes(0x11000, &[0x5A; 16]).unwrap();
+        // Outside the 16-byte plane span: mapped, but must not bump.
+        m.write_bytes(0x11010, &[1]).unwrap();
+    });
+    {
+        let g = graphics.lock().unwrap();
+        assert_eq!(g.guest_write_epoch(plane), Some(1));
+        assert_ne!(g.sampled_texture_freshness_key(plane), Some(key_before));
+        assert_eq!(
+            g.sampled_texture_freshness_key(plane)
+                .unwrap()
+                .guest_write_epoch,
+            1
+        );
+    }
+    // An explicit 1-byte writeback span at the plane buffer (the
+    // `apply_bink_writeback_spans` shape) bumps the mapped plane too;
+    // a disjoint span does not.
+    let mut g = graphics.lock().unwrap();
+    assert_eq!(g.note_guest_write(0x11000, 1), vec![plane]);
+    assert_eq!(g.guest_write_epoch(plane), Some(2));
+    assert!(g.note_guest_write(0x13000, 4).is_empty());
+    assert_eq!(g.guest_write_epoch(plane), Some(2));
+    assert_eq!(g.guest_write_epoch(unbacked), Some(0));
 }
 
 #[test]
@@ -760,13 +989,179 @@ fn descriptor_heap_guest_epoch_covers_plain_stores() {
 }
 
 #[test]
+fn range_table_cache_reuses_when_unchanged_and_rebuilds_on_create_and_destroy() {
+    use crate::memory::MemoryPermissions;
+    let mut memory = GuestMemory::new();
+    for base in [0x11000u64, 0x12000] {
+        memory
+            .map_region(base, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+    }
+    let mut g = GraphicsContext::new();
+    let device = g.create_device().unwrap();
+    let plane = g
+        .create_committed_texture2d(device, 2, 2, 28, ResourceStates::COMMON, Some(0x11000))
+        .unwrap();
+    let graphics = Mutex::new(g);
+    let cache_snapshot = |graphics: &Mutex<GraphicsContext>| {
+        let g = graphics.lock().unwrap();
+        (
+            g.range_table_version(),
+            g.range_table_cache
+                .as_ref()
+                .map(|(_, _, _, ranges)| ranges.clone()),
+        )
+    };
+    // First slice builds the cache.
+    GraphicsContext::with_guest_write_epochs(&graphics, &mut memory, |m| {
+        m.write_bytes(0x11000, &[1; 4]).unwrap();
+    });
+    let (version1, cache1) = cache_snapshot(&graphics);
+    assert!(cache1.as_ref().is_some_and(|ranges| !ranges.is_empty()));
+    assert_eq!(graphics.lock().unwrap().guest_write_epoch(plane), Some(1));
+    // Second slice with no version-changing mutation reuses the table:
+    // same version, same cached ranges, and stores still publish.
+    GraphicsContext::with_guest_write_epochs(&graphics, &mut memory, |m| {
+        m.write_bytes(0x11000, &[2; 4]).unwrap();
+    });
+    let (version2, cache2) = cache_snapshot(&graphics);
+    assert_eq!(version2, version1);
+    assert_eq!(cache2, cache1);
+    assert_eq!(graphics.lock().unwrap().guest_write_epoch(plane), Some(2));
+    // Creating a second bound plane bumps the version; the next slice
+    // rebuilds and counts stores to the new plane (a stale cache
+    // would miss it entirely).
+    let plane2 = {
+        let mut g = graphics.lock().unwrap();
+        let created = g
+            .create_committed_texture2d(device, 2, 2, 28, ResourceStates::COMMON, Some(0x12000))
+            .unwrap();
+        assert!(g.range_table_version() > version2);
+        created
+    };
+    GraphicsContext::with_guest_write_epochs(&graphics, &mut memory, |m| {
+        m.write_bytes(0x12000, &[3; 4]).unwrap();
+    });
+    assert_eq!(graphics.lock().unwrap().guest_write_epoch(plane2), Some(1));
+    // Destroying it bumps again and drops its range from the rebuild.
+    {
+        let mut g = graphics.lock().unwrap();
+        let before = g.range_table_version();
+        g.destroy_resource(plane2).unwrap();
+        assert!(g.range_table_version() > before);
+    }
+    GraphicsContext::with_guest_write_epochs(&graphics, &mut memory, |m| {
+        m.write_bytes(0x12000, &[4; 4]).unwrap();
+    });
+    let (_, cache3) = cache_snapshot(&graphics);
+    assert!(
+        cache3
+            .as_ref()
+            .is_some_and(|ranges| ranges.iter().all(|r| r.handle != plane2))
+    );
+}
+
+#[test]
+fn range_table_rebuilds_on_proven_mapping_changes() {
+    use crate::memory::MemoryPermissions;
+    let mut memory = GuestMemory::new();
+    memory
+        .map_region(0x11000, 4096, MemoryPermissions::READ_WRITE)
+        .unwrap();
+    let mut g = GraphicsContext::new();
+    let device = g.create_device().unwrap();
+    // Unbound plane: only a whole-resource GPU-address mapping proves
+    // its backing, so the range table tracks map/unmap transitions.
+    let plane = g
+        .create_committed_texture2d(device, 2, 2, 28, ResourceStates::COMMON, None)
+        .unwrap();
+    g.reserve_gpu_address(device, 0x11000, 16).unwrap();
+    g.map_gpu_address(device, 0x11000, 16, plane, 0).unwrap();
+    let graphics = Mutex::new(g);
+    GraphicsContext::with_guest_write_epochs(&graphics, &mut memory, |m| {
+        m.write_bytes(0x11000, &[1; 4]).unwrap();
+    });
+    assert_eq!(graphics.lock().unwrap().guest_write_epoch(plane), Some(1));
+    // Unmap bumps the version: the rebuild drops the mapped range, so
+    // further stores no longer publish (a stale cache would bump).
+    {
+        let mut g = graphics.lock().unwrap();
+        let before = g.range_table_version();
+        g.unmap_gpu_address(device, 0x11000).unwrap();
+        assert!(g.range_table_version() > before);
+    }
+    GraphicsContext::with_guest_write_epochs(&graphics, &mut memory, |m| {
+        m.write_bytes(0x11000, &[2; 4]).unwrap();
+    });
+    assert_eq!(graphics.lock().unwrap().guest_write_epoch(plane), Some(1));
+    // Remapping re-adds the range on the next rebuild.
+    {
+        let mut g = graphics.lock().unwrap();
+        g.map_gpu_address(device, 0x11000, 16, plane, 0).unwrap();
+    }
+    GraphicsContext::with_guest_write_epochs(&graphics, &mut memory, |m| {
+        m.write_bytes(0x11000, &[3; 4]).unwrap();
+    });
+    assert_eq!(graphics.lock().unwrap().guest_write_epoch(plane), Some(2));
+}
+
+#[test]
+fn range_table_rebuilds_on_heap_create_and_destroy() {
+    use crate::memory::MemoryPermissions;
+    let mut memory = GuestMemory::new();
+    memory
+        .map_region(0x20000, 4096, MemoryPermissions::READ_WRITE)
+        .unwrap();
+    let mut g = GraphicsContext::new();
+    let device = g.create_device().unwrap();
+    let graphics = Mutex::new(g);
+    // Build an (empty) cache first, then create the heap: the create
+    // bump must make the next slice see the heap range.
+    GraphicsContext::with_guest_write_epochs(&graphics, &mut memory, |_| {});
+    let heap = {
+        let mut g = graphics.lock().unwrap();
+        let before = g.range_table_version();
+        let heap = g
+            .create_com_descriptor_heap_at(device, 0, 4, true, Some(0x20000))
+            .unwrap();
+        assert!(g.range_table_version() > before);
+        heap
+    };
+    GraphicsContext::with_guest_write_epochs(&graphics, &mut memory, |m| {
+        m.write_bytes(0x20000, &[1; 4]).unwrap();
+    });
+    assert_eq!(
+        graphics.lock().unwrap().descriptor_heap_guest_epoch(heap),
+        Some(1)
+    );
+    // Destroy bumps again; the rebuilt table no longer carries the heap.
+    {
+        let mut g = graphics.lock().unwrap();
+        let before = g.range_table_version();
+        g.destroy_descriptor_heap(heap).unwrap();
+        assert!(g.range_table_version() > before);
+    }
+    GraphicsContext::with_guest_write_epochs(&graphics, &mut memory, |m| {
+        m.write_bytes(0x20000, &[2; 4]).unwrap();
+    });
+    let g = graphics.lock().unwrap();
+    assert!(
+        g.range_table_cache
+            .as_ref()
+            .is_some_and(|(_, _, _, ranges)| ranges.iter().all(|r| r.heap.is_none()))
+    );
+}
+
+#[test]
 fn note_guest_write_cpu_misses_do_not_publish() {
     let mut m = GuestMemory::new();
-    m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+    m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+        .unwrap();
     let mut g = GraphicsContext::new();
     let device = g.create_device().unwrap();
     for base in [0x10100, 0x10e00] {
-        g.create_committed_texture2d(device, 2, 2, 28, ResourceStates::COMMON, Some(base)).unwrap();
+        g.create_committed_texture2d(device, 2, 2, 28, ResourceStates::COMMON, Some(base))
+            .unwrap();
     }
     let graphics = Mutex::new(g);
     GraphicsContext::with_guest_write_epochs(&graphics, &mut m, |m| {
@@ -2044,8 +2439,7 @@ fn handles_com_root_table_admits_title_scale_but_public_does_not() {
     };
     // The observed title heap scale is admitted as COM signature metadata.
     let admitted =
-        RootSignature::from_com_model(device, model(OBSERVED_TITLE_DESCRIPTOR_HEAP_SLOTS))
-            .unwrap();
+        RootSignature::from_com_model(device, model(OBSERVED_TITLE_DESCRIPTOR_HEAP_SLOTS)).unwrap();
     assert!(admitted.srv.is_none() && admitted.sampler.is_none());
     // The same range on the public, textured-pair path keeps the 64 bound
     // and now says so with its numbers.
@@ -2078,7 +2472,10 @@ fn handles_sparse_descriptor_slots_cover_the_title_heap() {
     assert!(matches!(slots.get(last), Some(Descriptor::NullCbv)));
     // Past the logical end is an error, not a wrap onto slot 0.
     assert!(matches!(
-        slots.set(OBSERVED_TITLE_DESCRIPTOR_HEAP_SLOTS as usize, Some(Descriptor::NullCbv)),
+        slots.set(
+            OBSERVED_TITLE_DESCRIPTOR_HEAP_SLOTS as usize,
+            Some(Descriptor::NullCbv)
+        ),
         Err(GraphicsError::InvalidDescriptor)
     ));
     assert!(matches!(
@@ -2102,14 +2499,8 @@ fn handles_handle_id_pool_fails_closed_at_its_ceiling() {
     // wrapped NULL id 0 and never a recycled live id.
     for stuck in [MAX_GRAPHICS_HANDLE_ID, MAX_GRAPHICS_HANDLE_ID + 1, u32::MAX] {
         let err = GraphicsHandle::checked_successor_id(stuck).unwrap_err();
-        assert_eq!(
-            err,
-            GraphicsError::HandleIdPoolExhausted { last_id: stuck }
-        );
-        assert!(
-            format!("{err}").contains("[handle-pool]"),
-            "{err}"
-        );
+        assert_eq!(err, GraphicsError::HandleIdPoolExhausted { last_id: stuck });
+        assert!(format!("{err}").contains("[handle-pool]"), "{err}");
     }
 }
 
@@ -2265,6 +2656,27 @@ pub struct TextureView<'a> {
     pub height: u32,
     /// The single level: tightly packed rows of texels or BC1 blocks.
     pub bytes: &'a [u8],
+    /// Content hash `(hash_lo, hash_hi)` of `bytes` as computed by the
+    /// loader's sampled-read staging (`GraphicsContext`'s
+    /// `sampled_texture_content_hash`, byte-identical to the runner's
+    /// copy — see the vector-pinning test in `textured_execute.rs`), so
+    /// a backend cache key can use it instead of rehashing the whole
+    /// level per frame. `Some` exactly when the bytes came through a
+    /// hashed sampled read (film-classified textures always; other
+    /// textures on their first read per present frame at the current
+    /// guest-write epoch). `None` when the bytes were constructed
+    /// outside that read (null SRV, PhoenixV17 MSAA sample arms,
+    /// caller-built views): such callers hash locally or key without
+    /// a hash.
+    pub content_hash: Option<(u64, u64)>,
+}
+
+impl<'a> TextureView<'a> {
+    /// The loader-computed content hash of `bytes`, when the sampled
+    /// read that produced them computed one (see [`TextureView::content_hash`]).
+    pub fn sampled_content_hash(&self) -> Option<(u64, u64)> {
+        self.content_hash
+    }
 }
 
 // Positions and texture coordinates returned together for one triangle.
@@ -2393,8 +2805,14 @@ fn phoenix_v36_2_root_identity() {
 fn guest_write_epoch_bumps_only_on_backing_overlap() {
     fn resource(backing: Option<u64>, len: usize) -> GraphicsResource {
         GraphicsResource {
-            handle: GraphicsHandle { id: 7, generation: 1 },
-            device: GraphicsHandle { id: 1, generation: 1 },
+            handle: GraphicsHandle {
+                id: 7,
+                generation: 1,
+            },
+            device: GraphicsHandle {
+                id: 1,
+                generation: 1,
+            },
             desc: ResourceDesc {
                 dimension: ResourceDimension::Texture2D,
                 width: 4,
@@ -2442,17 +2860,41 @@ fn guest_write_epoch_bumps_only_on_backing_overlap() {
     // The context hook bumps only overlapping live resources.
     let mut g = GraphicsContext::new();
     g.resources.insert(
-        GraphicsHandle { id: 11, generation: 1 },
+        GraphicsHandle {
+            id: 11,
+            generation: 1,
+        },
         resource(Some(0x1000), 16),
     );
     g.resources.insert(
-        GraphicsHandle { id: 12, generation: 1 },
+        GraphicsHandle {
+            id: 12,
+            generation: 1,
+        },
         resource(Some(0x2000), 16),
     );
     let bumped = g.note_guest_write(0x1008, 4);
-    assert_eq!(bumped, vec![GraphicsHandle { id: 11, generation: 1 }]);
-    assert_eq!(g.guest_write_epoch(GraphicsHandle { id: 11, generation: 1 }), Some(1));
-    assert_eq!(g.guest_write_epoch(GraphicsHandle { id: 12, generation: 1 }), Some(0));
+    assert_eq!(
+        bumped,
+        vec![GraphicsHandle {
+            id: 11,
+            generation: 1
+        }]
+    );
+    assert_eq!(
+        g.guest_write_epoch(GraphicsHandle {
+            id: 11,
+            generation: 1
+        }),
+        Some(1)
+    );
+    assert_eq!(
+        g.guest_write_epoch(GraphicsHandle {
+            id: 12,
+            generation: 1
+        }),
+        Some(0)
+    );
     assert_eq!(g.guest_write_epoch(GraphicsHandle::NULL), None);
 }
 
@@ -3000,7 +3442,8 @@ pub type NativePresenter =
 
 type ResourcePresenter = Box<
     dyn Fn(&[u8], usize, usize, u64, Option<GraphicsHandle>) -> Result<(), GraphicsError>
-        + Send + Sync,
+        + Send
+        + Sync,
 >;
 
 /// Parameters of a DXGI swapchain managed by [`GraphicsContext`].
@@ -3286,8 +3729,7 @@ pub struct GraphicsContext {
     /// ~17k entries with MSL strings — cloning it per pump step was the
     /// dominant host cost in the PE frame loop).
     rdna2_pipelines_version: u64,
-    rdna2_snapshot_cache:
-        Option<(u64, Arc<HashMap<GraphicsHandle, Rdna2PipelineEntry>>)>,
+    rdna2_snapshot_cache: Option<(u64, Arc<HashMap<GraphicsHandle, Rdna2PipelineEntry>>)>,
     swizzle_modes: HashMap<GraphicsHandle, xenora_texture::SwizzleMode>,
     address_r8_resources: Vec<GraphicsHandle>,
     released_back_buffers: Vec<GraphicsHandle>,
@@ -3311,8 +3753,40 @@ pub struct GraphicsContext {
     allocators: HashMap<GraphicsHandle, GraphicsCommandAllocator>,
     command_lists: HashMap<GraphicsHandle, GraphicsCommandList>,
     resources: HashMap<GraphicsHandle, GraphicsResource>,
+    /// Version counter for the sorted guest-write range table cached
+    /// below. Bumped on every mutation that can change the table's
+    /// contents: resource create/destroy, proven guest-backing bind,
+    /// GPU-address map/unmap (the proven whole-resource mapping
+    /// source), and descriptor-heap create/destroy. Reserve/release
+    /// of a GPU-address range cannot change proven mappings (reserve
+    /// creates an unmapped range; release refuses a mapped one), so
+    /// they do not bump. A mapped resource that later becomes
+    /// render-produced drops out of `proven_mapped_guest_backing`
+    /// without a bump, which is safe: the stale mapped range only
+    /// over-counts stores and publication re-proves the mapping
+    /// before bumping the epoch, exactly as a fresh table omission
+    /// would behave. The map lengths are part of the cache key as
+    /// well, so direct inserts/removals bypassing the bump sites
+    /// (test helpers) still rebuild.
+    range_table_version: u64,
+    /// Cached sorted range table for `with_guest_write_epochs`,
+    /// keyed by `(range_table_version, resources.len(),
+    /// descriptor_heaps.len())`. Entries carry `stores == 0`; each
+    /// slice clones the table and counts into its own copy.
+    range_table_cache: Option<(u64, usize, usize, Vec<CpuWriteRange>)>,
     /// Descriptor heaps by handle ID, which descriptor handles encode.
     descriptor_heaps: HashMap<u32, DescriptorHeap>,
+    /// Reverse index over every heap's `mirror_records`: guest record
+    /// bytes -> the `(heap id, slot)` candidates holding those bytes.
+    /// Maintained at every mirror insert/remove site (draw-time re-mirror
+    /// in submit_sync, device writes/copies/destroy in recording) so a
+    /// changed slot resolves its verbatim-copy source with one hash
+    /// lookup instead of scanning every heap's mirrored slots. Duplicate
+    /// records keep every candidate; resolution re-verifies the mirror
+    /// entry and live guest bytes before adopting, so a stale candidate
+    /// can never lend a descriptor. Total entries stay bounded by the
+    /// per-heap mirror caps (`MAX_MIRRORED_SLOTS` in the re-mirror).
+    descriptor_mirror_index: HashMap<[u8; 32], Vec<(u32, usize)>>,
     /// Non-overlapping, explicitly addressed CPU heaps only.
     cpu_heap_bases: std::collections::BTreeMap<u64, u32>,
     root_signatures: HashMap<GraphicsHandle, RootSignature>,

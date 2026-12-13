@@ -238,6 +238,11 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
     }
 
     /// [`Self::validate_bc_words`] for formats read back as one word per texel.
+    ///
+    /// This is the compute-readback limit: the readback kernel writes one
+    /// word per texel through the compute-word runner, so the texel count
+    /// is capped by [`MAX_GRID_WORDS`]. Sampled-render binds must use
+    /// [`Self::validate_bc_sampled_extent`] instead.
     fn validate_bc_extent(
         &self,
         width: usize,
@@ -245,6 +250,56 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
         name: &str,
     ) -> Result<usize, MetalError> {
         self.validate_bc_words(width, height, 1, name)
+    }
+
+    /// Pure extent arithmetic for sampled-render BC binds: the number of
+    /// output words a `width`x`height` level occupies, bounded by
+    /// [`MAX_SAMPLED_BC_TEXELS`] per axis count instead of the compute
+    /// grid. Kept device-free so the lifted bound is unit-testable.
+    fn sampled_bc_word_count(
+        width: usize,
+        height: usize,
+        words_per_texel: usize,
+        name: &str,
+    ) -> Result<usize, MetalError> {
+        let _ = name;
+        let pixels = width
+            .checked_mul(height)
+            .filter(|pixels| {
+                (1..=MAX_SAMPLED_BC_TEXELS).contains(pixels)
+                    && width <= MAX_SAMPLED_BC_DIMENSION
+                    && height <= MAX_SAMPLED_BC_DIMENSION
+            })
+            .ok_or_else(|| {
+                MetalError::new(
+                    "texture bounds",
+                    format!(
+                        "expected sampled extent within {MAX_SAMPLED_BC_DIMENSION}x{MAX_SAMPLED_BC_DIMENSION}"
+                    ),
+                )
+            })?;
+        pixels
+            .checked_mul(words_per_texel)
+            .ok_or_else(|| MetalError::new("texture bounds", "sampled word count overflow"))
+    }
+
+    /// [`Self::validate_bc_extent`] for BC textures bound for fragment
+    /// sampling (sampled-render paths only): no compute-grid texel cap,
+    /// only overflow-safe sampled extents and BC device support.
+    fn validate_bc_sampled_extent(
+        &self,
+        width: usize,
+        height: usize,
+        name: &str,
+    ) -> Result<usize, MetalError> {
+        let words = Self::sampled_bc_word_count(width, height, 1, name)?;
+        if !self.device.supportsBCTextureCompression() {
+            return Err(MetalError::new(
+                MetalError::BC_UNAVAILABLE,
+                format!("{name} is unavailable"),
+            ));
+        }
+        Ok(words)
     }
 
     /// Checks the level's size against the dispatch limit and the device's
@@ -333,5 +388,36 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
                 .map(|profile| profile.output)
         })
     }
+}
 
+#[cfg(test)]
+mod sampled_bc_extent_tests {
+    use super::*;
+
+    #[test]
+    fn sampled_bc_extent_lifts_the_compute_grid_cap() {
+        // The compute-readback cap stays at 4096 texels (64x64) ...
+        assert_eq!(MAX_GRID_WORDS, 4096);
+        // ... while a 1080p sampled BC extent is accepted for fragment
+        // sampling, where no per-texel compute dispatch happens.
+        assert_eq!(
+            NativeCompute::sampled_bc_word_count(1920, 1080, 1, "BC1").unwrap(),
+            1920 * 1080
+        );
+        assert!(1920usize * 1080 > MAX_GRID_WORDS);
+    }
+
+    #[test]
+    fn sampled_bc_extent_rejects_degenerate_and_oversized_dimensions() {
+        assert!(NativeCompute::sampled_bc_word_count(0, 8, 1, "BC1").is_err());
+        assert!(NativeCompute::sampled_bc_word_count(8, 0, 1, "BC1").is_err());
+        assert!(
+            NativeCompute::sampled_bc_word_count(MAX_SAMPLED_BC_DIMENSION + 1, 1, 1, "BC1")
+                .is_err()
+        );
+        assert!(
+            NativeCompute::sampled_bc_word_count(1, MAX_SAMPLED_BC_DIMENSION + 1, 1, "BC1")
+                .is_err()
+        );
+    }
 }

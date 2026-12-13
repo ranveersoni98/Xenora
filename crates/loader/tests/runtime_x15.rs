@@ -497,10 +497,11 @@ fn test_fixture_b_xmem_guest_allocator() {
 }
 
 #[test]
-fn test_xmem_free_rejects_foreign_address() {
+fn test_xmem_free_ignores_foreign_address() {
     // A foreign exact address is not owned by XMemAlloc. Since the public
-    // signature has no error return, the implementation must stop explicitly
-    // rather than silently accepting ownership corruption.
+    // signature has no error return, the free is a tolerated void no-op and
+    // execution continues to the trailing halt instead of trapping the
+    // guest thread.
     let pref_base = 0x140000000u64;
     // mov rcx, 0xdead0000; xor edx, edx; call XMemFree; hlt
     let mut code = vec![0u8; 0x100];
@@ -538,7 +539,7 @@ fn test_xmem_free_rejects_foreign_address() {
     dbt.set_import_registry(import_registry);
     let mut cpu = CpuState::new(pref_base + 0x1000, 0x500000000);
     let result = dbt.run(&mut cpu, &mut memory, 1000);
-    assert_eq!(result.exit_reason, ExitReason::IllegalInstruction(0xFE));
+    assert_eq!(result.exit_reason, ExitReason::Halt);
 }
 
 fn run_fixture_c(handler: xenora_loader::imports::ServiceHandler) {

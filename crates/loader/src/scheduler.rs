@@ -152,6 +152,20 @@ pub struct Scheduler {
     // end. The top spinner is surfaced by the stall dump so a freeze
     // names the spinning thread and RIP instead of only flat counters.
     spin_tracks: Mutex<std::collections::BTreeMap<u32, SpinTrack>>,
+    // Holder/releaser boost (see `BLOCKED_BOOST_TURNS` below):
+    // `blocked_since_turn` records the `report.turns` value at which each
+    // thread parked (`RunState::Blocked`); entries are dropped when the
+    // thread leaves Blocked. `releaser_boost` is the most recent thread
+    // whose slice signaled (wake generation moved during its slice)
+    // while another thread was blocked — the releaser/signalers most
+    // likely to release the next lock or complete the work waiters need.
+    // It is a one-turn credit consumed by the next `next_ready` pick.
+    releaser_boost: Mutex<Option<u32>>,
+    blocked_since_turn: Mutex<std::collections::BTreeMap<u32, usize>>,
+    // Latch-stall alarm state (see `LatchStallState`): episodes tracked
+    // across `cix_snapshot` samples, one-shot per episode. Only fed from
+    // snapshots, which run only under `cix_trace`.
+    latch_stall: Mutex<LatchStallState>,
     // Title-watchdog feeder (see `WatchdogFeedState` below): enabled unless
     // `XENORA_WATCHDOG_FEED=0`. The heartbeat VA itself is resolved per run
     // in `run_with_engine`, gated on the same trap bytes `cix_snapshot`
@@ -175,6 +189,15 @@ pub struct Scheduler {
 /// so it never extends any existing lock ordering.
 #[derive(Default)]
 struct PumpScratch {
+    /// Fence-cell snapshot fetched at the top of `pump_graphics`
+    /// (before the graphics lock, preserving that lock ordering).
+    /// The fetch API in `fences.rs` returns an owned `Vec`, so its
+    /// internal clone still allocates per turn — eliminating that
+    /// needs a fill-buffer API there — but the scheduler-side buffer
+    /// and its capacity are retained across turns here instead of a
+    /// fresh `Vec` per turn: `clear` + `extend_from_slice` reuses the
+    /// grown capacity in steady state. Zero semantic change.
+    snapshot: Vec<(GraphicsHandle, u64)>,
     cells: Vec<(GraphicsHandle, u64)>,
     before: Vec<u64>,
     changed_cells: Vec<u64>,
@@ -328,9 +351,26 @@ impl BootStateSample {
     }
 
     fn flow_hint(&self) -> Option<&'static str> {
-        self.manager_words
+        // Oracle sub-state hashes first (see `boot_flow_hint`). The
+        // fallbacks below are indicative only: no verified layout maps
+        // the splash/manager pointers to a boot-flow stage, so
+        // "movie" (splash still open) and "picker" (splash cleared but
+        // the app manager exists) are correlations to check against
+        // the oracle, never established stage identifications.
+        if let Some(hint) = self
+            .manager_words
             .as_ref()
             .and_then(|words| boot_flow_hint(words))
+        {
+            return Some(hint);
+        }
+        if self.splash_open() == Some(true) {
+            return Some("movie");
+        }
+        if self.manager_ptr.is_some_and(|ptr| ptr != 0) {
+            return Some("picker");
+        }
+        None
     }
 }
 
@@ -465,6 +505,118 @@ impl StallState {
             jobs_flag,
             spin,
         })
+    }
+}
+
+/// Latch-stall alarm (one-shot `[xenora-latch-stall]` marker, sibling of
+/// `[xenora-stall]`): two guest latch patterns sampled by `cix_snapshot`
+/// mean a graph/latch wait is armed but nothing is outstanding to ever
+/// complete it — the guest thread parked on it will never be woken by
+/// guest progress.
+///
+/// - Condition A (`Global`): `latch_global` (the +0x608 completion
+///   counter) reads exactly [`LATCH_STALL_GLOBAL_VALUE`] — armed (the
+///   wait site xadds `0x8000_0000`) with one submission still counted —
+///   for [`LATCH_STALL_SNAPSHOTS`] consecutive snapshots. A transient
+///   armed value between submit and barrier callback is normal; ten
+///   consecutive snapshots (the periodic cadence is >= 1s) is not.
+/// - Condition B (`GraphZero`): `graph_outstanding` (+0xB0) reads
+///   `Some(0)` while the graph lifecycle latch (+0x48) is armed, where
+///   armed means its sign/arm bit [`LATCH_ARMED_BIT`] is set — the same
+///   `xadd 0x8000_0000` arming idiom as the +0x608 counter. Zero
+///   outstanding nodes at the submit gate means nothing was enqueued,
+///   so nothing can decrement the armed latch. This fires on the first
+///   snapshot the conjunction holds (already >= 1s at the periodic
+///   cadence); no persistence count is required for B.
+///
+/// An episode is a run of consecutive snapshots satisfying one
+/// condition; each condition dumps at most once per episode and re-arms
+/// only after a snapshot where its condition does not hold. Unreadable
+/// fields (`None`) never satisfy a condition. Purely diagnostic: no
+/// scheduling decision reads this state.
+const LATCH_STALL_GLOBAL_VALUE: u32 = 0x8000_0001;
+const LATCH_STALL_SNAPSHOTS: usize = 10;
+const LATCH_ARMED_BIT: u32 = 0x8000_0000;
+
+fn graph_latch_armed(graph_latch48: Option<u32>) -> bool {
+    graph_latch48.is_some_and(|value| value & LATCH_ARMED_BIT != 0)
+}
+
+#[derive(Default)]
+struct LatchStallState {
+    global_run: usize,
+    global_dumped: bool,
+    graph_run: usize,
+    graph_dumped: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LatchStallKind {
+    /// `latch_global == LATCH_STALL_GLOBAL_VALUE` persisted.
+    Global,
+    /// `graph_outstanding == 0` while the +0x48 latch is armed.
+    GraphZero,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LatchStallSummary {
+    kind: LatchStallKind,
+    /// Consecutive snapshots satisfying the firing condition (`>=
+    /// LATCH_STALL_SNAPSHOTS` for `Global`, 1 for `GraphZero`).
+    snapshots: usize,
+    latch_global: Option<u32>,
+    graph_outstanding: Option<u32>,
+    graph_latch48: Option<u32>,
+}
+
+impl LatchStallState {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Record one snapshot's latch fields. Returns a summary exactly
+    /// once per episode per condition (see the type-level comment).
+    fn observe(
+        &mut self,
+        latch_global: Option<u32>,
+        graph_outstanding: Option<u32>,
+        graph_latch48: Option<u32>,
+    ) -> Option<LatchStallSummary> {
+        let global_holds = latch_global == Some(LATCH_STALL_GLOBAL_VALUE);
+        if global_holds {
+            self.global_run = self.global_run.saturating_add(1);
+        } else {
+            self.global_run = 0;
+            self.global_dumped = false;
+        }
+        let graph_holds = graph_outstanding == Some(0) && graph_latch_armed(graph_latch48);
+        if graph_holds {
+            self.graph_run = self.graph_run.saturating_add(1);
+        } else {
+            self.graph_run = 0;
+            self.graph_dumped = false;
+        }
+        if global_holds && !self.global_dumped && self.global_run >= LATCH_STALL_SNAPSHOTS {
+            self.global_dumped = true;
+            return Some(LatchStallSummary {
+                kind: LatchStallKind::Global,
+                snapshots: self.global_run,
+                latch_global,
+                graph_outstanding,
+                graph_latch48,
+            });
+        }
+        if graph_holds && !self.graph_dumped {
+            self.graph_dumped = true;
+            return Some(LatchStallSummary {
+                kind: LatchStallKind::GraphZero,
+                snapshots: self.graph_run,
+                latch_global,
+                graph_outstanding,
+                graph_latch48,
+            });
+        }
+        None
     }
 }
 
@@ -950,6 +1102,9 @@ impl Scheduler {
             wake_last_dispatch_turn: Mutex::new(std::collections::BTreeMap::new()),
             front_yield_streak: Mutex::new(std::collections::BTreeMap::new()),
             spin_tracks: Mutex::new(std::collections::BTreeMap::new()),
+            releaser_boost: Mutex::new(None),
+            blocked_since_turn: Mutex::new(std::collections::BTreeMap::new()),
+            latch_stall: Mutex::new(LatchStallState::default()),
             watchdog_feeding: std::env::var("XENORA_WATCHDOG_FEED").ok().as_deref() != Some("0"),
             watchdog_feed: Mutex::new(WatchdogFeedState::default()),
             pump_scratch: Mutex::new(PumpScratch::default()),
@@ -1028,6 +1183,12 @@ impl Scheduler {
             .expect("front yield streaks")
             .clear();
         self.spin_tracks.lock().expect("spin sampler").clear();
+        self.blocked_since_turn
+            .lock()
+            .expect("blocked-since turns")
+            .clear();
+        *self.releaser_boost.lock().expect("releaser boost") = None;
+        self.latch_stall.lock().expect("latch stall").reset();
         self.bump_wake_generation();
         let mut cix_last = std::time::Instant::now();
         let mut cix_sample = 0usize;
@@ -1048,7 +1209,17 @@ impl Scheduler {
             );
         }
         while report.instructions < budget {
-            self.feed_watchdog(memory, watchdog_va, last_turn_duration);
+            // Watchdog sampling is gated twice over: the per-turn
+            // `Instant` below is only taken when a heartbeat VA was
+            // verified for this run (with no VA, `feed_watchdog` is a
+            // no-op and the duration is never consumed), and the feed
+            // itself is sampled every 64 turns instead of every turn —
+            // the feeder's internal 500 ms cadence and the title
+            // watchdog's 30 s tolerance are both far coarser than the
+            // sampling period, so behavior is unchanged.
+            if watchdog_va.is_some() && report.turns & 63 == 0 {
+                self.feed_watchdog(memory, watchdog_va, last_turn_duration);
+            }
             if self.cix_trace {
                 cix_sample = cix_sample.wrapping_add(1);
                 if cix_sample % 256 == 0 && cix_last.elapsed().as_secs() >= 1 {
@@ -1056,7 +1227,7 @@ impl Scheduler {
                     cix_last = std::time::Instant::now();
                 }
             }
-            let turn_started = std::time::Instant::now();
+            let turn_started = watchdog_va.is_some().then(std::time::Instant::now);
             match self.turn(engine, memory, main_id, budget, &mut report) {
                 Turn::Continue => {}
                 Turn::Stop(outcome) => {
@@ -1064,7 +1235,9 @@ impl Scheduler {
                     break;
                 }
             }
-            last_turn_duration = turn_started.elapsed();
+            if let Some(turn_started) = turn_started {
+                last_turn_duration = turn_started.elapsed();
+            }
         }
         if report.outcome == Outcome::BudgetExhausted && self.all_ended() {
             report.outcome = Outcome::AllThreadsExited;
@@ -1151,7 +1324,7 @@ impl Scheduler {
         {
             return Turn::Stop(outcome);
         }
-        let Some(id) = self.next_ready() else {
+        let Some(id) = self.next_ready(report.turns) else {
             // When not notifying, the graphics pump above and the wake
             // retries have already run this turn without freeing a waiter.
             // A spent budget may have left waiters untried, and must not sleep.
@@ -1178,15 +1351,21 @@ impl Scheduler {
         // Slice-entry RIP for the spin sampler's backedge check; read
         // once here (the sampler itself updates only at turn end).
         let start_rip = self.thread_rip(id, main_id, report);
+        // Wake generation before the slice: a move during the slice
+        // means this thread signaled/released something (see the
+        // Preempted arm's releaser boost).
+        let generation_before = self.state.hooks.wake_generation();
         let stop = self.run_thread(engine, memory, id, main_id, limit, report);
         match stop {
             Stop::Outcome(outcome) => {
                 self.clear_spin(id);
+                self.clear_blocked_since(id);
                 Turn::Stop(outcome)
             }
             Stop::Ended => {
                 self.clear_front_yield_streak(id);
                 self.clear_spin(id);
+                self.clear_blocked_since(id);
                 // Waiters on this thread's object can now complete.
                 self.bump_wake_generation();
                 Turn::Continue
@@ -1194,6 +1373,7 @@ impl Scheduler {
             Stop::Notification => {
                 self.clear_front_yield_streak(id);
                 self.clear_spin(id);
+                self.clear_blocked_since(id);
                 // Even when this quantum is exhausted the callback sequence
                 // retains the next turn. The total run budget still applies.
                 self.requeue(id);
@@ -1202,6 +1382,7 @@ impl Scheduler {
             Stop::Blocked => {
                 self.clear_front_yield_streak(id);
                 self.clear_spin(id);
+                self.note_blocked_since(id, report.turns);
                 self.note_wake_dispatched(id, report.turns);
                 {
                     let mut table = self.state.threads.lock().expect("guest thread table");
@@ -1228,6 +1409,17 @@ impl Scheduler {
                         self.note_spin(id, start, end);
                     }
                     _ => self.clear_spin(id),
+                }
+                self.clear_blocked_since(id);
+                // Releaser boost: if this slice moved the wake
+                // generation (it signaled/released/woke something)
+                // while a waiter is parked, record this thread as the
+                // most recent releaser. `next_ready` honors the credit
+                // for exactly one pick, and only while some waiter has
+                // been blocked > BLOCKED_BOOST_TURNS turns (see
+                // `next_ready` and the limits comment there).
+                if self.state.hooks.wake_generation() != generation_before {
+                    self.note_releaser_if_waiters(id);
                 }
                 // Bound the signaling-keeps-the-turn rule: a slice that
                 // stops at a service call requeues at the front, so a
@@ -1302,10 +1494,14 @@ impl Scheduler {
     /// guest memory.
     fn pump_graphics(&self, memory: &mut GuestMemory) -> Result<(), ExitReason> {
         let _signpost = SchedulerSignpost::begin(self.cix_trace, c"pump_graphics");
-        let snapshot = self.state.scheduler_fence_cell_snapshot();
+        // Fetched before the graphics lock (its cache lock is a leaf,
+        // never held across the graphics lock — see the doc comment
+        // above); the owned buffer is then copied into the reused
+        // `PumpScratch::snapshot` below once that lock is taken.
+        let fetched = self.state.scheduler_fence_cell_snapshot();
         let mut graphics = self.state.graphics.lock().expect("guest graphics state");
         let frame_pending = graphics.frame_pending_submissions();
-        if snapshot.is_empty() {
+        if fetched.is_empty() {
             // No fence cells to publish: the pumps still drain suspended
             // jobs, and a frame-pending change is the only progress
             // signal available (there are no completed values to
@@ -1332,8 +1528,12 @@ impl Scheduler {
         }
         // Reused across turns (see `PumpScratch`): capacities survive,
         // so a steady-state turn allocates nothing here beyond the
-        // snapshot clone above.
+        // snapshot clone above. The fetched snapshot is copied into
+        // the retained buffer (`clear` + extend reuses its capacity);
+        // the fetched `Vec` itself is freed at the end of this call.
         let mut scratch = self.pump_scratch.lock().expect("graphics pump scratch");
+        scratch.snapshot.clear();
+        scratch.snapshot.extend_from_slice(&fetched);
         scratch.cells.clear();
         scratch.before.clear();
         scratch.changed_cells.clear();
@@ -1344,7 +1544,10 @@ impl Scheduler {
         // previous three lookups per cell per turn (validate, collect
         // `before`, collect `after`) and the two `Vec<Option<u64>>`
         // snapshots with this single fused pass.
-        for &(fence, cell) in &snapshot {
+        // Index loop (copied pair) so pushes into `cells`/`before`
+        // never borrow-conflict with the snapshot being scanned.
+        for index in 0..scratch.snapshot.len() {
+            let (fence, cell) = scratch.snapshot[index];
             if let Ok(value) = graphics.fence_completed_value(fence)
                 && memory.read_u64(cell).is_ok()
             {
@@ -1473,6 +1676,10 @@ impl Scheduler {
             .state
             .storage_failed
             .load(std::sync::atomic::Ordering::Relaxed);
+        let bink_open_calls = self
+            .state
+            .bink_open_calls
+            .load(std::sync::atomic::Ordering::Relaxed);
         let steps = self.cix_steps.lock().expect("CIX counters");
         let table = self.state.threads.lock().expect("guest thread table");
         // Title watchdog heartbeat (reference-measured offsets, gated on
@@ -1560,6 +1767,42 @@ impl Scheduler {
                         memory.read_u32(owner + 0x48).ok(),
                     ))
                 });
+                // Optional ring-buffer watch (diagnostic):
+                // XENORA_RING_WATCH holds the runtime address of the
+                // ring lock struct (hex). Count at +0x1E8, head
+                // predecessor at +0x1E4; the head slot is
+                // (pred + 1) % 24 in the +0x20 pointer array, and the
+                // vtable is the first qword of the head object.
+                // Every read failure-tolerant, like the other samples:
+                // unset env, unreadable struct, null head pointer, or
+                // unreadable head all degrade to `None`.
+                static RING_WATCH: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+                let ring_watch = *RING_WATCH.get_or_init(|| {
+                    std::env::var("XENORA_RING_WATCH")
+                        .ok()
+                        .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+                });
+                let (ring_count, ring_head_vtable) = match ring_watch {
+                    Some(base) => {
+                        let count = memory.read_u32(base.saturating_add(0x1E8)).ok();
+                        let vtable =
+                            memory
+                                .read_u32(base.saturating_add(0x1E4))
+                                .ok()
+                                .and_then(|pred| {
+                                    let cell = base
+                                        .saturating_add(0x20)
+                                        .saturating_add(8 * ring_head_index(pred));
+                                    let head = memory.read_u64(cell).ok()?;
+                                    if head == 0 {
+                                        return None;
+                                    }
+                                    memory.read_u64(head).ok()
+                                });
+                        (count, vtable)
+                    }
+                    None => (None, None),
+                };
                 sample = Some((
                     value,
                     quit,
@@ -1571,6 +1814,8 @@ impl Scheduler {
                     latch_watch,
                     latch_global_watch,
                     graph_fields_watch,
+                    ring_count,
+                    ring_head_vtable,
                 ));
             }
         }
@@ -1585,6 +1830,8 @@ impl Scheduler {
             latch_watch,
             latch_global_watch,
             graph_fields_watch,
+            ring_count,
+            ring_head_vtable,
         )) = sample
         {
             let splash_open = boot
@@ -1622,7 +1869,7 @@ impl Scheduler {
             let graph_outstanding = graph_fields_watch.and_then(|(out, _)| out);
             let graph_latch48 = graph_fields_watch.and_then(|(_, latch)| latch);
             eprintln!(
-                "[phoenix-cix] heartbeat={value} quit_byte={quit} jobs_outstanding={jobs} jobs_word={jobs_word} jobs_flag={jobs_flag} splash_open={splash_open} splash_ptr={splash_ptr} boot_mgr_ptr={boot_mgr_ptr} boot_flow={boot_flow} boot_mgr_words=[{boot_mgr_words}] streaming_starved={streaming_starved} stream_used={stream_used} stream_budget={stream_budget} stream_peak={stream_peak} latch_watch={latch_watch:x?} latch_global={latch_global_watch:x?} graph_outstanding={graph_outstanding:x?} graph_latch48={graph_latch48:x?}"
+                "[phoenix-cix] heartbeat={value} quit_byte={quit} jobs_outstanding={jobs} jobs_word={jobs_word} jobs_flag={jobs_flag} splash_open={splash_open} splash_ptr={splash_ptr} boot_mgr_ptr={boot_mgr_ptr} boot_flow={boot_flow} boot_mgr_words=[{boot_mgr_words}] streaming_starved={streaming_starved} stream_used={stream_used} stream_budget={stream_budget} stream_peak={stream_peak} latch_watch={latch_watch:x?} latch_global={latch_global_watch:x?} graph_outstanding={graph_outstanding:x?} graph_latch48={graph_latch48:x?} ring_count={ring_count:x?} ring_head_vtable={ring_head_vtable:x?}"
             );
             // Stall dump: main loop alive (heartbeat advancing) but the
             // job counters flat at zero for the whole threshold window.
@@ -1668,21 +1915,46 @@ impl Scheduler {
                     );
                 }
             }
-        } else if self.cix_trace && self.stall_s > 0 {
-            // No readable heartbeat this snapshot: advancing cannot be
-            // claimed, so any open episode (and its one-shot credit) ends.
-            self.stall.lock().expect("stall state").reset();
+            // Latch-stall alarm: one-shot `[xenora-latch-stall]` marker
+            // per episode (see `LatchStallState`). Fed only from this
+            // snapshot, so unreadable latch fields (watch disarmed or
+            // owner pointer null) simply never satisfy a condition.
+            if let Some(summary) = self.latch_stall.lock().expect("latch stall").observe(
+                latch_global_watch,
+                graph_outstanding,
+                graph_latch48,
+            ) {
+                let condition = match summary.kind {
+                    LatchStallKind::Global => "latch_global_persisted",
+                    LatchStallKind::GraphZero => "graph_outstanding_zero_latched",
+                };
+                eprintln!(
+                    "[xenora-latch-stall] phase={phase} condition={condition} snapshots={} latch_global={:x?} graph_outstanding={:x?} graph_latch48={:x?} qpc={now}",
+                    summary.snapshots,
+                    summary.latch_global,
+                    summary.graph_outstanding,
+                    summary.graph_latch48,
+                );
+            }
+        } else if self.cix_trace {
+            if self.stall_s > 0 {
+                // No readable heartbeat this snapshot: advancing cannot be
+                // claimed, so any open episode (and its one-shot credit) ends.
+                self.stall.lock().expect("stall state").reset();
+            }
+            // Same for the latch alarm: no sample, no claimed episode.
+            self.latch_stall.lock().expect("latch stall").reset();
         }
         // One-line milestone summary: reading presents/draws/storage
         // against jobs_outstanding shows how far startup got (offline
         // boot, intro graphics, setup/menus, world loading) without
         // correlating the scattered per-subsystem lines.
         let jobs_outstanding = match sample {
-            Some((_, _, jobs, _, _, _, _, _, _, _)) => jobs.to_string(),
+            Some((_, _, jobs, _, _, _, _, _, _, _, _, _)) => jobs.to_string(),
             None => "unavailable".to_owned(),
         };
         eprintln!(
-            "[phoenix-cix] milestone phase={phase} presents={presents} pipelines_created={pipelines_created} pipelines_after_first_present={pipelines_after_first_present} draws={draws} storage_completed={storage_completed} storage_failed={storage_failed} jobs_outstanding={jobs_outstanding}"
+            "[phoenix-cix] milestone phase={phase} presents={presents} pipelines_created={pipelines_created} pipelines_after_first_present={pipelines_after_first_present} draws={draws} storage_completed={storage_completed} storage_failed={storage_failed} jobs_outstanding={jobs_outstanding} bink_open_calls={bink_open_calls}"
         );
         eprintln!(
             "[phoenix-cix] phase={phase} qpc={now} main_id={main_id} main_rip={:#x} total_steps={} turns={} live_threads={} ready_queue={:?} next_deadline={:?} outcome={:?}",
@@ -1813,16 +2085,17 @@ impl Scheduler {
             .insert(id, turns);
     }
 
-    /// Whether a generation-triggered retry of `id` is rate-limited at
-    /// `turns` (dispatched within `WAKE_RETRY_MIN_TURNS` turns).
-    fn wake_dispatch_rate_limited(&self, id: u32, turns: usize) -> bool {
-        let last = self
-            .wake_last_dispatch_turn
-            .lock()
-            .expect("wake dispatch turns")
+    /// Whether `id` is currently suspended (re-checked at dispatch
+    /// time in `wake`: a suspension can land earlier in the same pass,
+    /// after `blocked` collected the candidates). A thread that has
+    /// ended reads as not suspended; its retry ends immediately in
+    /// `run_thread`, as before.
+    fn thread_suspended(&self, id: u32) -> bool {
+        let table = self.state.threads.lock().expect("guest thread table");
+        table
+            .threads
             .get(&id)
-            .copied();
-        wake_retry_rate_limited(last, turns)
+            .is_some_and(|thread| thread.suspend != 0)
     }
 
     /// Advance `id`'s front-turn streak (see `turn`'s Preempted arm)
@@ -1886,13 +2159,84 @@ impl Scheduler {
         top_spin_sample(&tracks)
     }
 
-    /// Remove and return the first thread that can run.
-    fn next_ready(&self) -> Option<u32> {
+    /// Record the turn at which `id` parked, if not already recorded:
+    /// wake retries re-park the same waiter, and insert-if-absent keeps
+    /// the original park turn so the long-blocked measure spans the
+    /// whole park.
+    fn note_blocked_since(&self, id: u32, turns: usize) {
+        self.blocked_since_turn
+            .lock()
+            .expect("blocked-since turns")
+            .entry(id)
+            .or_insert(turns);
+    }
+
+    /// Forget `id`'s park turn (it left Blocked: preempted, notified,
+    /// ended, or faulted).
+    fn clear_blocked_since(&self, id: u32) {
+        self.blocked_since_turn
+            .lock()
+            .expect("blocked-since turns")
+            .remove(&id);
+    }
+
+    /// Whether any parked thread has now been blocked for more than
+    /// [`BLOCKED_BOOST_TURNS`] turns.
+    fn any_long_blocked(&self, turns: usize) -> bool {
+        let parked = self.blocked_since_turn.lock().expect("blocked-since turns");
+        any_long_blocked_in(&parked, turns)
+    }
+
+    /// Record `id` as the most recent releaser/signalers, but only while
+    /// some other thread is actually parked waiting — a signal nobody
+    /// waits on earns no priority. Overwrites any earlier credit: only
+    /// the most recent signaler is boosted, for one turn.
+    fn note_releaser_if_waiters(&self, id: u32) {
+        if self.any_blocked() {
+            *self.releaser_boost.lock().expect("releaser boost") = Some(id);
+        }
+    }
+
+    /// Remove and return the first thread that can run, with one
+    /// exception: the most recent releaser/signalers recorded since the
+    /// last pick is taken first — for exactly one pick, and only if
+    /// some waiter has been blocked > [`BLOCKED_BOOST_TURNS`] turns at
+    /// pick time. The credit is consumed by this pick either way
+    /// (honored or expired), so a boost can never accumulate or repeat
+    /// behind a spinner.
+    ///
+    /// Scope and limits, precisely: this scheduler cannot see lock
+    /// ownership for guest-internal locks (guest-memory spinlocks,
+    /// bitmap-serialized graph nodes and the like) — the owner lives in
+    /// guest memory and no verified layout is decoded here, so no
+    /// owner-specific boost exists for those. Service-implemented
+    /// waits do record ownership (critical sections in `synch`,
+    /// mutexes and `PendingWait` objects in `threads`), but those
+    /// records are `pub(super)`/private to the services modules and
+    /// not reachable from this file; an owner-precise boost would need
+    /// a new scheduler-facing accessor there (out of scope here). What
+    /// is reachable is the wake generation: any slice that signals
+    /// while a waiter is parked marks its thread as releaser. For the
+    /// same visibility reason INFINITE waits cannot be distinguished
+    /// from timed ones here — blocked->256 turns is the proxy, and a
+    /// long timed wait qualifying costs at most one boosted pick for
+    /// the most recent signaler. A holder that has not signaled yet
+    /// gets no boost from this mechanism; its bound is the FIFO queue
+    /// plus the 8-turn front-yield rotation in `turn` (a front
+    /// monopolizer rotates to the back, so every Ready holder runs
+    /// within bounded turns — see `holder_boost_tests`).
+    fn next_ready(&self, turns: usize) -> Option<u32> {
+        let boosted = self.releaser_boost.lock().expect("releaser boost").take();
+        let effective = if boosted.is_some() && self.any_long_blocked(turns) {
+            boosted
+        } else {
+            None
+        };
         let mut table = self.state.threads.lock().expect("guest thread table");
-        let position = table
-            .queue
-            .iter()
-            .position(|id| table.threads.get(id).is_some_and(|t| t.suspend == 0))?;
+        let id = pick_ready(&table.queue, effective, |id| {
+            table.threads.get(&id).is_some_and(|t| t.suspend == 0)
+        })?;
+        let position = table.queue.iter().position(|&queued| queued == id)?;
         table.queue.remove(position)
     }
 
@@ -1904,12 +2248,17 @@ impl Scheduler {
     /// would only re-evaluate unchanged host state. Timeouts still fire the
     /// turn their deadline passes, and signals bump the generation before
     /// the next retry.
-    /// Cheap readiness probe for a blocked thread whose wake generation has
-    /// not moved: host-side publications (controller input, pump results,
-    /// plain guest-memory writes) can satisfy a wait without any service
-    /// signal bumping the generation. Probing here is the cooperative
-    /// equivalent of the reference model's poll-before-block: the retry
-    /// itself (1 instruction) re-evaluates the full resume predicate.
+    /// Cheap readiness probe for a blocked thread, used two ways in
+    /// `wake`: (a) when its wake generation has not moved, host-side
+    /// publications (controller input, pump results, plain guest-memory
+    /// writes) can satisfy a wait without any service signal bumping
+    /// the generation; (b) when generation-due but rate-limited, to
+    /// confirm the wait actually became ready before bypassing the
+    /// 32-turn throttle (see `wake_may_dispatch`). Probing here is the
+    /// cooperative equivalent of the reference model's
+    /// poll-before-block: the retry itself (1 instruction) re-evaluates
+    /// the full resume predicate, so a probe false-positive costs one
+    /// counted instruction, never a wrong completion.
     fn probe_wait_ready(&self, memory: &GuestMemory, id: u32) -> bool {
         let now = self.state.clock.performance_count();
         let snapshot = {
@@ -1963,22 +2312,46 @@ impl Scheduler {
             const INLINE_TRIED: usize = 32;
             let mut inline_tried = [None; INLINE_TRIED];
             let mut spilled_tried: Vec<Option<u64>> = Vec::new();
-            {
-                let mut tried = self.wake_last_tried.lock().expect("wake generations");
-                tried.retain(|id, _| candidates.iter().any(|&(_, candidate)| candidate == *id));
-                for (index, &(_, id)) in candidates.iter().enumerate() {
-                    let last_tried = tried.get(&id).copied();
-                    if index < INLINE_TRIED {
-                        inline_tried[index] = last_tried;
-                    } else {
-                        spilled_tried.push(last_tried);
+            let mut inline_dispatch = [None; INLINE_TRIED];
+            let mut spilled_dispatch: Vec<Option<usize>> = Vec::new();
+            // With no blocked candidates both retain locks are skipped
+            // outright (the common case while everything runs): stale
+            // entries simply survive until the next non-empty pass
+            // retains them away. The dispatch-turn snapshot rides the
+            // same pass as the last-tried snapshot, so the per-candidate
+            // loop below never re-locks the dispatch map; a candidate's
+            // entry can only change when that candidate itself is
+            // dispatched, after its decision (same reasoning as above).
+            if !candidates.is_empty() {
+                {
+                    let mut tried = self.wake_last_tried.lock().expect("wake generations");
+                    tried.retain(|id, _| candidates.iter().any(|&(_, candidate)| candidate == *id));
+                    for (index, &(_, id)) in candidates.iter().enumerate() {
+                        let last_tried = tried.get(&id).copied();
+                        if index < INLINE_TRIED {
+                            inline_tried[index] = last_tried;
+                        } else {
+                            spilled_tried.push(last_tried);
+                        }
+                    }
+                }
+                {
+                    let mut dispatch = self
+                        .wake_last_dispatch_turn
+                        .lock()
+                        .expect("wake dispatch turns");
+                    dispatch
+                        .retain(|id, _| candidates.iter().any(|&(_, candidate)| candidate == *id));
+                    for (index, &(_, id)) in candidates.iter().enumerate() {
+                        let last_dispatch = dispatch.get(&id).copied();
+                        if index < INLINE_TRIED {
+                            inline_dispatch[index] = last_dispatch;
+                        } else {
+                            spilled_dispatch.push(last_dispatch);
+                        }
                     }
                 }
             }
-            self.wake_last_dispatch_turn
-                .lock()
-                .expect("wake dispatch turns")
-                .retain(|id, _| candidates.iter().any(|&(_, candidate)| candidate == *id));
             let mut ended = false;
             for (index, &(_, id)) in candidates.iter().enumerate() {
                 if report.instructions >= budget {
@@ -1995,6 +2368,11 @@ impl Scheduler {
                 } else {
                     spilled_tried[index - INLINE_TRIED]
                 };
+                let last_dispatch = if index < INLINE_TRIED {
+                    inline_dispatch[index]
+                } else {
+                    spilled_dispatch[index - INLINE_TRIED]
+                };
                 // Eligibility, in order: a forced pass (no ready thread,
                 // so this precedes `idle`/deadlock) retries unconditionally;
                 // a generation change or a due deadline (any waiter's —
@@ -2010,19 +2388,50 @@ impl Scheduler {
                 // while other threads run. A due deadline is therefore
                 // honored within that bounded window rather than
                 // immediately, and immediately on the next forced pass.
+                //
+                // One gap in that throttle is closed here
+                // (readiness-confirmed bypass, see `wake_may_dispatch`):
+                // a signal landing just after a refused retry makes the
+                // retry generation-due at once, yet the throttle would
+                // still suppress it for up to 32 turns — long enough
+                // for a runnable spinner to starve the waiter the signal
+                // was meant to wake. So when (and only when) a candidate
+                // is generation-due but rate-limited, its actual pending
+                // readiness is probe-confirmed first; a ready wait
+                // bypasses the throttle and takes the usual 1-instruction
+                // retry, whose resume predicate stays authoritative.
+                // The probe is not staggered here (promptness is the
+                // point) and runs only for that narrow case, never for
+                // every candidate every turn. Oldest-waiter order,
+                // forced passes, suspended handling, budgets and the
+                // notification exclusion below are all unchanged.
                 let generation_due = wake_retry_due(last_tried, generation, forced);
                 let probe_ready = !forced
                     && !generation_due
                     && !deadline_due
                     && probe_turn
                     && self.probe_wait_ready(memory, id);
-                if !forced && !generation_due && !deadline_due && !probe_ready {
+                if !wake_candidate_eligible(forced, generation_due, deadline_due, probe_ready) {
                     continue;
                 }
-                if !forced && !probe_ready && self.wake_dispatch_rate_limited(id, report.turns) {
+                let rate_limited = wake_retry_rate_limited(last_dispatch, report.turns);
+                let confirmed_ready = !forced
+                    && !probe_ready
+                    && generation_due
+                    && rate_limited
+                    && self.probe_wait_ready(memory, id);
+                if !wake_may_dispatch(
+                    self.thread_suspended(id),
+                    forced,
+                    probe_ready,
+                    generation_due,
+                    confirmed_ready,
+                    rate_limited,
+                ) {
                     continue;
                 }
                 self.note_wake_dispatched(id, report.turns);
+                let generation_before = self.state.hooks.wake_generation();
                 let stop = self.run_thread(engine, memory, id, main_id, 1, report);
                 match stop {
                     Stop::Outcome(outcome) => return Some(outcome),
@@ -2032,14 +2441,27 @@ impl Scheduler {
                         // are synthetic 1-instruction slices and never
                         // feed the sampler.)
                         self.clear_spin(id);
+                        // Insert-if-absent keeps the original park
+                        // turn across retries, so the long-blocked
+                        // measure counts the whole park, not the
+                        // latest retry.
+                        self.note_blocked_since(id, report.turns);
                         self.note_wake_tried(id);
                     }
                     Stop::Ended => {
                         self.clear_spin(id);
+                        self.clear_blocked_since(id);
                         ended = true;
                         self.bump_wake_generation();
                     }
                     Stop::Notification | Stop::Preempted { .. } => {
+                        self.clear_blocked_since(id);
+                        // A wake retry that signals while others wait
+                        // earns the same one-turn releaser credit as a
+                        // full turn slice (see `turn`'s Preempted arm).
+                        if self.state.hooks.wake_generation() != generation_before {
+                            self.note_releaser_if_waiters(id);
+                        }
                         let mut table = self.state.threads.lock().expect("guest thread table");
                         if let Some(thread) = table.threads.get_mut(&id) {
                             thread.run = RunState::Ready;
@@ -2462,6 +2884,60 @@ fn wake_retry_rate_limited(last_dispatch_turn: Option<usize>, turns: usize) -> b
     last_dispatch_turn.is_some_and(|t| turns.wrapping_sub(t) < WAKE_RETRY_MIN_TURNS)
 }
 
+/// Whether a blocked candidate is eligible for a retry at all this pass
+/// (before the rate limit): a forced pass, a generation move or due
+/// deadline since its last refused retry, or a probe-ready wait.
+fn wake_candidate_eligible(
+    forced: bool,
+    generation_due: bool,
+    deadline_due: bool,
+    probe_ready: bool,
+) -> bool {
+    forced || generation_due || deadline_due || probe_ready
+}
+
+/// Whether an eligible candidate may dispatch its 1-instruction retry
+/// now, applying the rate limit with the readiness-confirmed bypass:
+///
+/// - suspended waiters are never dispatched (the candidate list from
+///   `blocked` already excludes them; this guards a suspension landed
+///   earlier in the same pass);
+/// - forced passes, probe-ready waits, and non-rate-limited retries
+///   always dispatch;
+/// - a rate-limited retry dispatches only when the wake generation
+///   moved (`generation_due`) AND the waiter's actual pending wait
+///   probes ready (`confirmed_ready`, from `probe_wait_ready` — the
+///   caller computes it only in exactly that case). This closes the
+///   gap where a signal lands just after a refused retry: the
+///   generation move makes the retry due, but the 32-turn throttle
+///   would still suppress it while a spinner runs. The retry itself
+///   remains authoritative (`resume_wait` re-evaluates the full
+///   predicate), so a probe false-positive costs one counted
+///   instruction, never a wrong completion. Oldest-waiter order,
+///   budgets, and notification handling in `wake` are untouched.
+fn wake_may_dispatch(
+    suspended: bool,
+    forced: bool,
+    probe_ready: bool,
+    generation_due: bool,
+    confirmed_ready: bool,
+    rate_limited: bool,
+) -> bool {
+    if suspended {
+        return false;
+    }
+    if forced || probe_ready || !rate_limited {
+        return true;
+    }
+    generation_due && confirmed_ready
+}
+
+/// Head slot index of the diagnostic ring watch (see `cix_snapshot`):
+/// the slot after the head predecessor, modulo the 24-entry array.
+fn ring_head_index(head_pred: u32) -> u64 {
+    u64::from(head_pred.wrapping_add(1) % 24)
+}
+
 /// Consecutive front turns (any slice size) after which the thread
 /// rotates to the back of the queue instead of requeuing at the front
 /// (leftover credit preserved; see `turn`'s Preempted arm).
@@ -2487,11 +2963,53 @@ fn front_yield_rotates(streak: u32) -> bool {
     streak >= MAX_CONSECUTIVE_FRONT_YIELDS
 }
 
+/// Turns a thread must have been continuously blocked before the
+/// most-recent releaser's one-turn boost is honored (see `next_ready`).
+/// Well past the 32-turn wake-retry rate limit, so generation noise
+/// alone never qualifies a waiter as long-blocked.
+const BLOCKED_BOOST_TURNS: usize = 256;
+
+/// How many turns elapsed between `parked_turn` and `turns`
+/// (saturating: a reused/reset turn counter reads as zero, never a
+/// huge bogus duration).
+fn blocked_turns(parked_turn: usize, turns: usize) -> usize {
+    turns.saturating_sub(parked_turn)
+}
+
+fn blocked_exceeds_boost(parked_turn: usize, turns: usize) -> bool {
+    blocked_turns(parked_turn, turns) > BLOCKED_BOOST_TURNS
+}
+
+fn any_long_blocked_in(parked: &std::collections::BTreeMap<u32, usize>, turns: usize) -> bool {
+    parked
+        .values()
+        .any(|&parked_turn| blocked_exceeds_boost(parked_turn, turns))
+}
+
+/// Ready-queue pick: the boosted thread first when it is queued and
+/// runnable, otherwise the first runnable thread in queue order (the
+/// pre-existing FIFO discipline, suspended entries skipped in both
+/// cases). Pure over the queue snapshot so the boost policy is
+/// testable without a scheduler.
+fn pick_ready(
+    queue: &std::collections::VecDeque<u32>,
+    boosted: Option<u32>,
+    runnable: impl Fn(u32) -> bool,
+) -> Option<u32> {
+    if let Some(id) = boosted
+        && queue.contains(&id)
+        && runnable(id)
+    {
+        return Some(id);
+    }
+    queue.iter().copied().find(|&id| runnable(id))
+}
+
 #[cfg(test)]
 mod wake_gate_tests {
     use super::{
-        fence_values_changed, front_yield_rotates, front_yield_streak_next, wake_retry_due,
-        wake_retry_rate_limited,
+        fence_values_changed, front_yield_rotates, front_yield_streak_next, ring_head_index,
+        wake_candidate_eligible, wake_may_dispatch, wake_retry_due, wake_retry_rate_limited,
     };
 
     #[test]
@@ -2560,6 +3078,115 @@ mod wake_gate_tests {
         assert!(fence_values_changed(&[Some(3)], &[Some(4)]));
         assert!(fence_values_changed(&[None], &[Some(0)]));
         assert!(fence_values_changed(&[Some(1), Some(2)], &[Some(1)]));
+    }
+
+    // Codex §5C cases at the scheduler-decision level: the full `wake`
+    // pass needs a service-state harness, so these drive the same pure
+    // predicates `wake` composes (`wake_retry_due`,
+    // `wake_retry_rate_limited`, `wake_candidate_eligible`,
+    // `wake_may_dispatch`) in cycle order. `confirmed_ready` stands in
+    // for `probe_wait_ready`, which `wake` only consults in the
+    // generation-due-but-rate-limited case.
+
+    #[test]
+    fn codex1_signal_just_after_refused_retry_wakes_promptly_despite_spinner() {
+        // Turn 100: retry dispatched and refused (LastTried := gen 7).
+        // The signal lands immediately after, bumping generation to 8.
+        // A spinner thread is Ready, so wake passes keep happening
+        // while the 32-turn throttle window (until turn 132) runs.
+        let last_tried = Some(7);
+        let last_dispatch = Some(100);
+        // Turn 101: generation-due, eligible — and without readiness
+        // confirmation the throttle would still suppress the retry
+        // until turn 132 (the starvation the bypass closes).
+        assert!(wake_retry_due(last_tried, 8, false));
+        assert!(wake_candidate_eligible(false, true, false, false));
+        assert!(wake_retry_rate_limited(last_dispatch, 101));
+        assert!(!wake_may_dispatch(false, false, false, true, false, true));
+        // Probe confirms the wait actually became ready: dispatch now,
+        // one turn after the signal, not up to 31 turns later.
+        assert!(wake_may_dispatch(false, false, false, true, true, true));
+    }
+
+    #[test]
+    fn codex3_unrelated_generation_bumps_neither_starve_nor_rewake_waiter() {
+        // Unrelated signals keep bumping the generation every turn,
+        // but this waiter's own wait never becomes ready: every pass
+        // stays throttled (no trampoline burn), and the waiter is not
+        // starved either — when its window expires the normal retry
+        // proceeds, and a readiness-confirmed signal bypasses at once.
+        let last_dispatch = Some(100);
+        for turns in 101..132 {
+            assert!(wake_retry_rate_limited(last_dispatch, turns));
+            assert!(wake_candidate_eligible(false, true, false, false));
+            assert!(
+                !wake_may_dispatch(false, false, false, true, false, true),
+                "turns={turns}"
+            );
+        }
+        // Window expiry: ordinary dispatch resumes without any probe.
+        assert!(!wake_retry_rate_limited(last_dispatch, 132));
+        assert!(wake_may_dispatch(false, false, false, true, false, false));
+        // Its own signal arriving mid-window: confirmed-ready bypass.
+        assert!(wake_may_dispatch(false, false, false, true, true, true));
+    }
+
+    #[test]
+    fn codex6_suspended_waiter_is_never_dispatched() {
+        // Even a forced pass, a probe-ready wait, an expired throttle,
+        // or a confirmed-ready generation move must not dispatch a
+        // suspended waiter (`wake` re-checks suspension at dispatch
+        // time; `blocked` already excludes suspended threads from the
+        // candidate list in the first place).
+        for forced in [false, true] {
+            for probe_ready in [false, true] {
+                for rate_limited in [false, true] {
+                    assert!(!wake_may_dispatch(
+                        true,
+                        forced,
+                        probe_ready,
+                        true,
+                        true,
+                        rate_limited
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn codex7_no_signal_negative_control() {
+        // No generation move, no due deadline, probe not ready: not
+        // even eligible, whatever the throttle state — the retry is
+        // never dispatched and the trampoline never burns an
+        // instruction. (`confirmed_ready` is irrelevant here because
+        // `wake` only probes it for generation-due candidates.)
+        assert!(!wake_retry_due(Some(7), 7, false));
+        assert!(!wake_candidate_eligible(false, false, false, false));
+        // Eligibility is the caller's gate (wake_candidate_eligible);
+        // may_dispatch with nothing due and the throttle active must
+        // still refuse (rate_limited=true is the operative case).
+        assert!(!wake_may_dispatch(false, false, false, false, false, true));
+        assert!(!wake_may_dispatch(false, false, false, false, true, true));
+        // Negative control counterpart: a host-side publication with
+        // no signal at all (probe-ready, same generation) is eligible
+        // and dispatches even inside the throttle window — the
+        // pre-existing probe path, unchanged.
+        assert!(wake_candidate_eligible(false, false, false, true));
+        assert!(wake_may_dispatch(false, false, true, false, false, true));
+        // Forced pass (no ready thread) remains unconditional for
+        // every non-suspended candidate.
+        assert!(wake_may_dispatch(false, true, false, false, false, true));
+    }
+
+    #[test]
+    fn ring_head_index_wraps_into_the_24_entry_array() {
+        assert_eq!(ring_head_index(0), 1);
+        assert_eq!(ring_head_index(22), 23);
+        assert_eq!(ring_head_index(23), 0);
+        assert_eq!(ring_head_index(24), 1);
+        // Wrapping predecessor: MAX + 1 wraps to slot 0.
+        assert_eq!(ring_head_index(u32::MAX), 0);
     }
 }
 
@@ -2894,20 +3521,24 @@ mod watchdog_feed_tests {
 mod boot_state_tests {
     use super::{BootStateSample, boot_flow_hint};
 
-    fn sample(splash_ptr: Option<u64>, words: Option<[u32; 32]>) -> BootStateSample {
+    fn sample(
+        splash_ptr: Option<u64>,
+        manager_ptr: Option<u64>,
+        words: Option<[u32; 32]>,
+    ) -> BootStateSample {
         BootStateSample {
             splash_ptr,
-            manager_ptr: None,
+            manager_ptr,
             manager_words: words,
         }
     }
 
     #[test]
     fn splash_open_tracks_pointer_presence() {
-        assert_eq!(sample(Some(0x40), None).splash_open(), Some(true));
-        assert_eq!(sample(Some(0), None).splash_open(), Some(false));
+        assert_eq!(sample(Some(0x40), None, None).splash_open(), Some(true));
+        assert_eq!(sample(Some(0), None, None).splash_open(), Some(false));
         // Unreadable global stays unknown, never a guessed boolean.
-        assert_eq!(sample(None, None).splash_open(), None);
+        assert_eq!(sample(None, None, None).splash_open(), None);
     }
 
     #[test]
@@ -2915,11 +3546,239 @@ mod boot_state_tests {
         let mut words = [0u32; 32];
         assert_eq!(boot_flow_hint(&words), None);
         words[3] = 0xbaab_6434;
-        assert_eq!(sample(None, Some(words)).flow_hint(), Some("root"));
+        assert_eq!(sample(None, None, Some(words)).flow_hint(), Some("root"));
         words[3] = 0x4511_6851;
-        assert_eq!(sample(None, Some(words)).flow_hint(), Some("iis"));
+        assert_eq!(sample(None, None, Some(words)).flow_hint(), Some("iis"));
         words[3] = 0x20e5_8783;
-        assert_eq!(sample(None, Some(words)).flow_hint(), Some("calibration~"));
-        assert_eq!(sample(None, None).flow_hint(), None);
+        assert_eq!(
+            sample(None, None, Some(words)).flow_hint(),
+            Some("calibration~")
+        );
+        assert_eq!(sample(None, None, None).flow_hint(), None);
+    }
+
+    #[test]
+    fn flow_hint_falls_back_to_movie_then_picker() {
+        // No hash words: splash open wins over a live manager pointer.
+        assert_eq!(
+            sample(Some(0x40), Some(0x50), None).flow_hint(),
+            Some("movie")
+        );
+        // Splash cleared (or unreadable) with a live manager: picker.
+        assert_eq!(
+            sample(Some(0), Some(0x50), None).flow_hint(),
+            Some("picker")
+        );
+        assert_eq!(sample(None, Some(0x50), None).flow_hint(), Some("picker"));
+        // A recognized hash wins over both fallbacks.
+        let mut words = [0u32; 32];
+        words[3] = 0x4511_6851;
+        assert_eq!(
+            sample(Some(0x40), Some(0x50), Some(words)).flow_hint(),
+            Some("iis")
+        );
+        // Null manager and no splash: no hint, never a guessed stage.
+        assert_eq!(sample(Some(0), Some(0), None).flow_hint(), None);
+        assert_eq!(sample(None, None, None).flow_hint(), None);
+    }
+}
+
+#[cfg(test)]
+mod holder_boost_tests {
+    use super::{
+        BLOCKED_BOOST_TURNS, any_long_blocked_in, blocked_exceeds_boost, blocked_turns,
+        front_yield_rotates, front_yield_streak_next, pick_ready,
+    };
+    use std::collections::{BTreeMap, VecDeque};
+
+    fn queue(ids: &[u32]) -> VecDeque<u32> {
+        ids.iter().copied().collect()
+    }
+
+    #[test]
+    fn boosted_runnable_thread_is_picked_first_for_one_pick() {
+        let ready = queue(&[2, 3, 1]);
+        // Releaser 1 sits at the back (its signaling slice ended on a
+        // full quantum, so it requeued back): the boost takes it now.
+        assert_eq!(pick_ready(&ready, Some(1), |_| true), Some(1));
+        // No boost: plain FIFO, unchanged.
+        assert_eq!(pick_ready(&ready, None, |_| true), Some(2));
+        // Boosted thread not queued (ended/blocked since signaling):
+        // FIFO, never an invented pick.
+        assert_eq!(pick_ready(&ready, Some(9), |_| true), Some(2));
+        // Suspended everywhere runnable-filter applies to the boost too.
+        assert_eq!(pick_ready(&ready, Some(1), |id| id != 1), Some(2));
+        // Empty queue stays empty.
+        assert_eq!(pick_ready(&queue(&[]), Some(1), |_| true), None);
+    }
+
+    #[test]
+    fn long_blocked_threshold_is_strictly_over_256_turns() {
+        assert_eq!(BLOCKED_BOOST_TURNS, 256);
+        assert_eq!(blocked_turns(100, 100), 0);
+        assert_eq!(blocked_turns(100, 356), 256);
+        assert!(!blocked_exceeds_boost(100, 356));
+        assert!(blocked_exceeds_boost(100, 357));
+        // Turn-counter reset/reuse saturates to zero, not a huge age.
+        assert_eq!(blocked_turns(500, 10), 0);
+        assert!(!blocked_exceeds_boost(500, 10));
+
+        let mut parked = BTreeMap::new();
+        assert!(!any_long_blocked_in(&parked, 10_000));
+        parked.insert(7, 400);
+        parked.insert(9, 650);
+        // At turn 656 thread 7 has waited exactly 256 turns: not yet.
+        assert!(!any_long_blocked_in(&parked, 656));
+        assert!(any_long_blocked_in(&parked, 657));
+    }
+
+    #[test]
+    fn ready_holder_runs_within_bounded_turns_behind_a_front_spinner() {
+        // Mirror of `turn`'s Preempted arm for a spinner that
+        // front-requeues every turn (signaling-keeps-the-turn) while a
+        // lock holder waits Ready behind it: the streak rotates the
+        // spinner to the back after MAX_CONSECUTIVE_FRONT_YIELDS (8)
+        // front turns, so the holder is picked on turn 9 at the
+        // latest — the bound the boost's limits comment relies on.
+        let spinner = 1;
+        let holder = 2;
+        let mut ready = queue(&[spinner, holder]);
+        let mut streak = 0u32;
+        let mut turns_until_holder = None;
+        for turn in 1..=100 {
+            let id = pick_ready(&ready, None, |_| true).expect("a ready thread");
+            ready.retain(|&queued| queued != id);
+            if id == holder {
+                turns_until_holder = Some(turn);
+                break;
+            }
+            assert_eq!(id, spinner);
+            streak = front_yield_streak_next(streak, true, true);
+            if front_yield_rotates(streak) {
+                ready.push_back(id);
+            } else {
+                ready.push_front(id);
+            }
+        }
+        assert_eq!(turns_until_holder, Some(9));
+        assert!(turns_until_holder.is_some_and(|turns| turns <= 9));
+    }
+
+    #[test]
+    fn releaser_boost_preempts_the_bound_only_for_the_signaling_turn() {
+        // Same queue shape as above, but the holder signaled on its
+        // last slice while a waiter was long-blocked: the boost picks
+        // it immediately, ahead of the front spinner — once. The next
+        // pick (credit consumed) is FIFO again.
+        let spinner = 1;
+        let holder = 2;
+        let mut ready = queue(&[spinner, holder]);
+        assert_eq!(pick_ready(&ready, Some(holder), |_| true), Some(holder));
+        ready.retain(|&queued| queued != holder);
+        assert_eq!(pick_ready(&ready, None, |_| true), Some(spinner));
+    }
+}
+
+#[cfg(test)]
+mod latch_stall_tests {
+    use super::{
+        LATCH_STALL_GLOBAL_VALUE, LATCH_STALL_SNAPSHOTS, LatchStallKind, LatchStallState,
+        graph_latch_armed,
+    };
+
+    const ARMED: u32 = 0x8000_0000;
+
+    #[test]
+    fn armed_means_the_sign_bit_not_any_nonzero_latch() {
+        assert!(graph_latch_armed(Some(ARMED)));
+        assert!(graph_latch_armed(Some(0x8000_0001)));
+        assert!(!graph_latch_armed(Some(0)));
+        assert!(!graph_latch_armed(Some(1)));
+        assert!(!graph_latch_armed(None));
+    }
+
+    #[test]
+    fn persisted_armed_global_dumps_once_at_ten_snapshots() {
+        let mut state = LatchStallState::default();
+        for _ in 0..LATCH_STALL_SNAPSHOTS - 1 {
+            assert_eq!(
+                state.observe(Some(LATCH_STALL_GLOBAL_VALUE), Some(3), Some(0)),
+                None
+            );
+        }
+        let summary = state
+            .observe(Some(LATCH_STALL_GLOBAL_VALUE), Some(3), Some(0))
+            .expect("armed global persisted for 10 snapshots");
+        assert_eq!(summary.kind, LatchStallKind::Global);
+        assert_eq!(summary.snapshots, LATCH_STALL_SNAPSHOTS);
+        assert_eq!(summary.latch_global, Some(LATCH_STALL_GLOBAL_VALUE));
+        assert_eq!(summary.graph_outstanding, Some(3));
+        assert_eq!(summary.graph_latch48, Some(0));
+        // One-shot per episode: still persisted, no second marker.
+        assert_eq!(
+            state.observe(Some(LATCH_STALL_GLOBAL_VALUE), Some(3), Some(0)),
+            None
+        );
+        // A different counter value ends the episode; a fresh
+        // persistence run dumps again.
+        assert_eq!(state.observe(Some(0x8000_0000), Some(3), Some(0)), None);
+        for _ in 0..LATCH_STALL_SNAPSHOTS - 1 {
+            assert_eq!(
+                state.observe(Some(LATCH_STALL_GLOBAL_VALUE), Some(3), Some(0)),
+                None
+            );
+        }
+        assert!(
+            state
+                .observe(Some(LATCH_STALL_GLOBAL_VALUE), Some(3), Some(0))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn zero_graph_outstanding_while_armed_dumps_immediately_once() {
+        let mut state = LatchStallState::default();
+        // Unarmed latch / nonzero outstanding / unreadable: no episode.
+        assert_eq!(state.observe(None, Some(0), Some(0)), None);
+        assert_eq!(state.observe(None, Some(0), Some(1)), None);
+        assert_eq!(state.observe(None, Some(1), Some(ARMED)), None);
+        assert_eq!(state.observe(None, None, Some(ARMED)), None);
+        assert_eq!(state.observe(None, Some(0), None), None);
+        let summary = state
+            .observe(None, Some(0), Some(ARMED))
+            .expect("zero outstanding while the graph latch is armed");
+        assert_eq!(summary.kind, LatchStallKind::GraphZero);
+        assert_eq!(summary.snapshots, 1);
+        assert_eq!(summary.graph_outstanding, Some(0));
+        assert_eq!(summary.graph_latch48, Some(ARMED));
+        // Still holding: no second marker this episode.
+        assert_eq!(state.observe(None, Some(0), Some(ARMED)), None);
+        // Work enqueued ends the episode; zero-while-armed again dumps.
+        assert_eq!(state.observe(None, Some(2), Some(ARMED)), None);
+        assert!(state.observe(None, Some(0), Some(ARMED)).is_some());
+    }
+
+    #[test]
+    fn reset_clears_both_episodes() {
+        let mut state = LatchStallState::default();
+        for _ in 0..LATCH_STALL_SNAPSHOTS - 1 {
+            assert_eq!(
+                state.observe(Some(LATCH_STALL_GLOBAL_VALUE), Some(0), Some(0)),
+                None
+            );
+        }
+        state.reset();
+        // Counter restarted: the interrupted run no longer counts.
+        for _ in 0..LATCH_STALL_SNAPSHOTS - 1 {
+            assert_eq!(
+                state.observe(Some(LATCH_STALL_GLOBAL_VALUE), Some(0), Some(0)),
+                None
+            );
+        }
+        assert!(
+            state
+                .observe(Some(LATCH_STALL_GLOBAL_VALUE), Some(0), Some(0))
+                .is_some()
+        );
     }
 }

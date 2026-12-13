@@ -20,7 +20,10 @@ impl GraphicsContext {
                 .values()
                 .any(|list| list.device == device)
             || self.resources.values().any(|res| res.device == device)
-            || self.phoenix_v16_msaa.values().any(|res| res.device == device)
+            || self
+                .phoenix_v16_msaa
+                .values()
+                .any(|res| res.device == device)
             || self
                 .descriptor_heaps
                 .values()
@@ -172,9 +175,15 @@ impl GraphicsContext {
     /// The last COM owner can disappear before a closed list releases its
     /// recorded references. Keep the storage live for replay until reset or
     /// list destruction. Never defer an in-flight, mapped or viewed resource.
-    pub(crate) fn release_swapchain_buffer(&mut self, handle: GraphicsHandle) -> Result<(), GraphicsError> {
+    pub(crate) fn release_swapchain_buffer(
+        &mut self,
+        handle: GraphicsHandle,
+    ) -> Result<(), GraphicsError> {
         let refs = self.resource_references(handle);
-        if refs.recorded > 0 && refs.recorded == refs.total() && self.resources.contains_key(&handle) {
+        if refs.recorded > 0
+            && refs.recorded == refs.total()
+            && self.resources.contains_key(&handle)
+        {
             self.released_back_buffers.push(handle);
             return Ok(());
         }
@@ -197,7 +206,13 @@ impl GraphicsContext {
     /// closed list that has not run yet therefore still holds its resources,
     /// exactly as it does on a real device.
     pub fn destroy_resource(&mut self, resource: GraphicsHandle) -> Result<(), GraphicsError> {
-        if self.phoenix_v16_msaa.contains_key(&resource){if self.resource_reference_count(resource)!=0{return Err(GraphicsError::ResourceLifetimeViolation);}self.phoenix_v16_msaa.remove(&resource);return Ok(());}
+        if self.phoenix_v16_msaa.contains_key(&resource) {
+            if self.resource_reference_count(resource) != 0 {
+                return Err(GraphicsError::ResourceLifetimeViolation);
+            }
+            self.phoenix_v16_msaa.remove(&resource);
+            return Ok(());
+        }
         if !self.resources.contains_key(&resource) {
             return Err(GraphicsError::InvalidResourceHandle);
         }
@@ -205,6 +220,7 @@ impl GraphicsContext {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
         self.resources.remove(&resource);
+        self.bump_range_table_version();
         self.swizzle_modes.remove(&resource);
         self.address_r8_resources.retain(|&h| h != resource);
         Ok(())
@@ -277,7 +293,9 @@ impl GraphicsContext {
         &self,
         resource: GraphicsHandle,
     ) -> Result<GraphicsHandle, GraphicsError> {
-        if let Some(r)=self.phoenix_v16_msaa.get(&resource){return Ok(r.device);}
+        if let Some(r) = self.phoenix_v16_msaa.get(&resource) {
+            return Ok(r.device);
+        }
         self.resources
             .get(&resource)
             .map(|res| res.device)
@@ -297,7 +315,9 @@ impl GraphicsContext {
         &self,
         resource: GraphicsHandle,
     ) -> Result<ResourceStates, GraphicsError> {
-        if let Some(r)=self.phoenix_v16_msaa.get(&resource){return Ok(r.state);}
+        if let Some(r) = self.phoenix_v16_msaa.get(&resource) {
+            return Ok(r.state);
+        }
         self.resources
             .get(&resource)
             .map(|res| res.state)
@@ -311,5 +331,4 @@ impl GraphicsContext {
             .map(|res| res.desc.clone())
             .ok_or(GraphicsError::InvalidResourceHandle)
     }
-
 }

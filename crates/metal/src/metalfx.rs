@@ -88,11 +88,27 @@
 //!   steady-30 lever is the documented shape: render at a lower internal
 //!   resolution and let the scaler upscale to the present size (e.g.
 //!   render 1080p, present at the 1440p preset).
-//! - Equal input/output extents are admitted: the common configured case
-//!   (spatial requested, default 1080p preset, 1080p source) previously
-//!   bypassed forever as `not-an-upscale`. On the probe machine the SDK
-//!   creates an equal-size scaler and encodes it with pixel-sane output;
-//!   where creation returns nil the existing one-time fallback applies.
+//! - Equal input/output extents are refused (`not-an-upscale`), matching
+//!   the Swift stage: an equal-size pass buys nothing over the
+//!   conventional quad, so spatial requested with a same-size source
+//!   (the default 1080p preset with a 1080p source) falls back to the
+//!   quad instead of paying for a scaler encode. One axis enlarged
+//!   still engages.
+//! ## Lanczos downscale fallback
+//!
+//! True downscaling needs a different filter: when `spatial` is
+//! requested and the destination is smaller than the source on either
+//! axis, or the spatial scaler is unavailable (unsupported OS/device or
+//! creation failure) for an upscale, [`MetalFxLanczosStage`] encodes one
+//! `MPSImageLanczosScale` pass into a private RGBA8 intermediate the quad
+//! then samples, exactly beside the spatial encode. The MPS kernel is
+//! extent-independent (created once per device); only the intermediate
+//! is recreated per output extent, and a same-extent private spatial
+//! intermediate is reused where its usage allows. `off` never engages
+//! it, `temporal`/`interpolation` stay refused, equal extents stay
+//! conventional, and every failure logs once per reason and falls back
+//! to the quad. Routing is the pure [`metalfx_route`] function.
+//!
 //! - The descriptor input format from `presentation.rs` is an initial
 //!   guess (RGBA8Unorm). At encode time the stage adapts the scaler to the
 //!   source texture's actual format when it is one of the supported 8-bit
@@ -105,6 +121,8 @@
 
 use std::collections::HashSet;
 
+use objc2::AnyThread;
+use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSOperatingSystemVersion, NSProcessInfo};
@@ -116,6 +134,7 @@ use objc2_metal_fx::{
     MTLFXSpatialScaler, MTLFXSpatialScalerBase, MTLFXSpatialScalerColorProcessingMode,
     MTLFXSpatialScalerDescriptor,
 };
+use objc2_metal_performance_shaders::MPSImageLanczosScale;
 
 use crate::compute::MetalError;
 use crate::presentation::{
@@ -325,14 +344,17 @@ pub fn metalfx_spatial_config_rejection(config: &MetalFxSpatialConfig) -> Option
         }
     }
     // The SDK header documents the spatial scaler as upscaling to a
-    // *larger* output texture, so a destination smaller than the source
-    // on either axis stays refused (this mirrors the Swift stage's
-    // enlargement-only validation for the downscale case). Equal extents
-    // are admitted: they are the configured default-preset case (spatial
-    // requested with a same-size source), the SDK accepts an equal-size
-    // descriptor on the locally probed machine, and scaler creation
-    // returning nil still falls back one-time in `ensure`.
-    if config.output_width < config.input_width || config.output_height < config.input_height {
+    // *larger* output texture, and the Swift stage refuses anything
+    // that is not a strict enlargement (`output != input` with both
+    // axes at least the input). Equal extents refuse too: a same-size
+    // scaler pass is pure overhead next to the conventional quad, so
+    // the default-preset same-size case takes the quad. Downscales
+    // route to the Lanczos stage instead (see `metalfx_route`).
+    if config.output_width < config.input_width
+        || config.output_height < config.input_height
+        || (config.output_width == config.input_width
+            && config.output_height == config.input_height)
+    {
         return Some("not-an-upscale");
     }
     None
@@ -411,6 +433,11 @@ pub struct MetalFxSpatialStage {
     scaler: Option<Retained<ProtocolObject<dyn MTLFXSpatialScaler>>>,
     output_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     failed_config: Option<MetalFxSpatialConfig>,
+    /// Scalers created by `ensure` over the stage's lifetime (the Swift
+    /// stage's `scalerCreations`): reuse and live-resize suppression are
+    /// observable through it. Encode-time format adaptation is not
+    /// counted; it replaces the scaler for the same configuration.
+    scaler_creations: u64,
     logged_reasons: HashSet<&'static str>,
     /// Input format whose encode-time adaptation already returned nil;
     /// remembered so an unsupported format does not retry scaler creation
@@ -433,6 +460,7 @@ impl MetalFxSpatialStage {
             scaler: None,
             output_texture: None,
             failed_config: None,
+            scaler_creations: 0,
             logged_reasons: HashSet::new(),
             unsupported_adapted_format: None,
             adaptation_logged: false,
@@ -443,6 +471,36 @@ impl MetalFxSpatialStage {
     #[must_use]
     pub const fn config(&self) -> Option<MetalFxSpatialConfig> {
         self.config
+    }
+
+    /// Scalers created by `ensure` over the stage's lifetime.
+    #[must_use]
+    pub const fn scaler_creations(&self) -> u64 {
+        self.scaler_creations
+    }
+
+    /// The live private intermediate when it already matches an output
+    /// extent/format the Lanczos stage could reuse (see
+    /// [`lanczos_intermediate_reusable`]); `None` otherwise.
+    #[must_use]
+    pub fn intermediate_for(
+        &self,
+        output_width: usize,
+        output_height: usize,
+        output_format: MTLPixelFormat,
+    ) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
+        let texture = self.output_texture.as_ref()?;
+        lanczos_intermediate_reusable(
+            texture.width(),
+            texture.height(),
+            texture.pixelFormat(),
+            texture.storageMode(),
+            texture.usage(),
+            output_width,
+            output_height,
+            output_format,
+        )
+        .then(|| texture.clone())
     }
 
     fn log_fallback_once(&mut self, reason: &'static str, detail: String) {
@@ -474,7 +532,7 @@ impl MetalFxSpatialStage {
     ) -> Option<MetalFxSpatialPrepared> {
         if let Some(rejection) = metalfx_spatial_config_rejection(&config) {
             let detail = format!(
-                "spatial scaling needs a destination at least the source size, \
+                "spatial scaling needs a strictly larger destination, \
                  got {}x{} -> {}x{}",
                 config.input_width, config.input_height, config.output_width, config.output_height,
             );
@@ -572,6 +630,7 @@ impl MetalFxSpatialStage {
             config.output_height,
             config.output_format,
         );
+        self.scaler_creations += 1;
         self.config = Some(config);
         self.scaler = Some(scaler);
         self.output_texture = Some(output_texture.clone());
@@ -697,6 +756,465 @@ impl MetalFxSpatialStage {
             scaler.setOutputTexture(Some(output_texture));
             scaler.encodeToCommandBuffer(command_buffer);
         }
+        true
+    }
+}
+
+/// Which encode stage a present frame routes to. Pure decision —
+/// see [`metalfx_route`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetalFxRoute {
+    /// Conventional quad scaling (also: `off`, temporal/interpolation
+    /// refusals, equal extents, invalid extents, live resize).
+    Conventional,
+    /// `MTLFXSpatialScaler` upscale into the private intermediate.
+    Spatial,
+    /// `MPSImageLanczosScale` pass into the private intermediate:
+    /// downscales spatial cannot do, and upscales when spatial is
+    /// unavailable.
+    Lanczos,
+}
+
+/// Route decision for one present frame, mirroring the Swift plan:
+/// only `Spatial` engages a MetalFX stage (`Off` never does;
+/// `Temporal`/`Interpolation` stay refused), extents must be valid
+/// and not equal, a live window resize always takes the conventional
+/// quad (the caller keeps the old scaler/intermediate untouched until
+/// the size settles), a destination smaller than the source on either
+/// axis takes Lanczos, and a strict upscale takes spatial when it is
+/// supported and Lanczos when it is not.
+#[must_use]
+pub fn metalfx_route(
+    mode: MetalFxMode,
+    input: (usize, usize),
+    output: (usize, usize),
+    spatial_supported: bool,
+    live_resize: bool,
+) -> MetalFxRoute {
+    if mode != MetalFxMode::Spatial || live_resize {
+        return MetalFxRoute::Conventional;
+    }
+    for (width, height) in [input, output] {
+        if width == 0
+            || height == 0
+            || width > MAX_PRESENT_DIMENSION
+            || height > MAX_PRESENT_DIMENSION
+        {
+            return MetalFxRoute::Conventional;
+        }
+    }
+    if input == output {
+        return MetalFxRoute::Conventional;
+    }
+    if output.0 < input.0 || output.1 < input.1 {
+        return MetalFxRoute::Lanczos;
+    }
+    if spatial_supported {
+        MetalFxRoute::Spatial
+    } else {
+        MetalFxRoute::Lanczos
+    }
+}
+
+/// Configuration key for one Lanczos pass: source/destination extents
+/// plus formats (RGBA8 output, as the spatial stage). Unlike the
+/// spatial configuration every non-equal extent pair is usable —
+/// Lanczos enlarges or reduces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MetalFxLanczosConfig {
+    pub input_width: usize,
+    pub input_height: usize,
+    pub output_width: usize,
+    pub output_height: usize,
+    pub input_format: MTLPixelFormat,
+    pub output_format: MTLPixelFormat,
+}
+
+impl MetalFxLanczosConfig {
+    /// RGBA8-in/RGBA8-out configuration for one present (source, destination).
+    #[must_use]
+    pub const fn new(input: (usize, usize), output: (usize, usize)) -> Self {
+        Self {
+            input_width: input.0,
+            input_height: input.1,
+            output_width: output.0,
+            output_height: output.1,
+            input_format: MTLPixelFormat::RGBA8Unorm,
+            output_format: MTLPixelFormat::RGBA8Unorm,
+        }
+    }
+
+    /// The matching spatial-configuration key for the same extents.
+    #[must_use]
+    pub const fn spatial_shape(self) -> MetalFxSpatialConfig {
+        MetalFxSpatialConfig {
+            input_width: self.input_width,
+            input_height: self.input_height,
+            output_width: self.output_width,
+            output_height: self.output_height,
+            input_format: self.input_format,
+            output_format: self.output_format,
+        }
+    }
+}
+
+/// Why a Lanczos configuration cannot be used, as a stable short
+/// reason string for one-time fallback logging. `None` means usable.
+/// Downscales and upscales both pass; equal extents refuse as
+/// `equal-extent` (a 1:1 resample is the conventional quad's job).
+#[must_use]
+pub fn metalfx_lanczos_config_rejection(config: &MetalFxLanczosConfig) -> Option<&'static str> {
+    for (width, height) in [
+        (config.input_width, config.input_height),
+        (config.output_width, config.output_height),
+    ] {
+        if width == 0
+            || height == 0
+            || width > MAX_PRESENT_DIMENSION
+            || height > MAX_PRESENT_DIMENSION
+        {
+            return Some("invalid-extent");
+        }
+    }
+    if config.input_width == config.output_width && config.input_height == config.output_height {
+        return Some("equal-extent");
+    }
+    None
+}
+
+/// Whether a texture with these facts may serve as the Lanczos
+/// stage's private intermediate for the requested output: exact
+/// extent/format match, private storage, and both shader-read (the
+/// quad samples it) and shader-write (MPS writes it) usage. This is
+/// what makes reusing the spatial stage's intermediate slot safe.
+#[must_use]
+pub fn lanczos_intermediate_reusable(
+    width: usize,
+    height: usize,
+    format: MTLPixelFormat,
+    storage_mode: MTLStorageMode,
+    usage: MTLTextureUsage,
+    output_width: usize,
+    output_height: usize,
+    output_format: MTLPixelFormat,
+) -> bool {
+    width == output_width
+        && height == output_height
+        && format == output_format
+        && storage_mode == MTLStorageMode::Private
+        && usage.contains(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite)
+}
+
+/// A prepared Lanczos pass ready to encode: the private intermediate
+/// the quad pass should sample, and the minimum usage the source
+/// texture must carry (MPS reads it through the shader path).
+#[derive(Clone)]
+pub struct MetalFxLanczosPrepared {
+    pub required_usage: MTLTextureUsage,
+    pub output_texture: Retained<ProtocolObject<dyn MTLTexture>>,
+}
+
+/// Reusable Lanczos downscale stage beside the spatial stage: one
+/// `MPSImageLanczosScale` per device (the kernel is
+/// extent-independent; with a null scale transform it rescales the
+/// source to fit the destination exactly) plus one private RGBA8
+/// intermediate, recreated only when the output configuration
+/// changes. A same-shape spatial intermediate may be reused instead
+/// of allocating (see [`lanczos_intermediate_reusable`]).
+///
+/// Not thread-safe; the presenter uses it from its single encode
+/// thread. Every failure logs once per reason and falls back to the
+/// conventional quad. Counters: `fallback_frames` advances once per
+/// routed frame that fails to encode (`ensure` returning `None` or
+/// `encode` returning `false` — the presenter calls at most one
+/// failing path per frame), `encoded_frames` per encoded pass, and
+/// `kernel_creations` per `MPSImageLanczosScale` created.
+pub struct MetalFxLanczosStage {
+    config: Option<MetalFxLanczosConfig>,
+    kernel: Option<Retained<MPSImageLanczosScale>>,
+    kernel_device: Option<Retained<ProtocolObject<dyn MTLDevice>>>,
+    intermediate: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    failed_config: Option<MetalFxLanczosConfig>,
+    logged_reasons: HashSet<&'static str>,
+    kernel_creations: u64,
+    encoded_frames: u64,
+    fallback_frames: u64,
+}
+
+impl Default for MetalFxLanczosStage {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MetalFxLanczosStage {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            config: None,
+            kernel: None,
+            kernel_device: None,
+            intermediate: None,
+            failed_config: None,
+            logged_reasons: HashSet::new(),
+            kernel_creations: 0,
+            encoded_frames: 0,
+            fallback_frames: 0,
+        }
+    }
+
+    /// The configuration of the live intermediate, if one is active.
+    #[must_use]
+    pub const fn config(&self) -> Option<MetalFxLanczosConfig> {
+        self.config
+    }
+
+    /// `MPSImageLanczosScale` kernels created (one per device).
+    #[must_use]
+    pub const fn kernel_creations(&self) -> u64 {
+        self.kernel_creations
+    }
+
+    /// Frames whose Lanczos pass encoded successfully.
+    #[must_use]
+    pub const fn encoded_frames(&self) -> u64 {
+        self.encoded_frames
+    }
+
+    /// Routed frames that fell back to conventional scaling.
+    #[must_use]
+    pub const fn fallback_frames(&self) -> u64 {
+        self.fallback_frames
+    }
+
+    fn log_fallback_once(&mut self, reason: &'static str, detail: String) {
+        if self.logged_reasons.insert(reason) {
+            eprintln!(
+                "[metalfx] lanczos scaling falling back to conventional scaling ({reason}): {detail}"
+            );
+        }
+    }
+
+    /// Record a failed configuration. The device kernel (extent
+    /// independent) is kept; the stale intermediate is dropped.
+    fn fail(&mut self, config: MetalFxLanczosConfig, reason: &'static str, detail: String) {
+        self.fallback_frames += 1;
+        self.config = None;
+        self.intermediate = None;
+        self.failed_config = Some(config);
+        self.log_fallback_once(reason, detail);
+    }
+
+    /// Create or reuse the kernel and private intermediate for
+    /// `config`. Returns `None` (with a one-time log) when the
+    /// configuration is unusable or allocation fails; the caller then
+    /// uses the conventional path for this frame.
+    pub fn ensure(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        config: MetalFxLanczosConfig,
+        reusable_intermediate: Option<&Retained<ProtocolObject<dyn MTLTexture>>>,
+    ) -> Option<MetalFxLanczosPrepared> {
+        if let Some(rejection) = metalfx_lanczos_config_rejection(&config) {
+            let detail = format!(
+                "lanczos scaling refused for {}x{} -> {}x{}",
+                config.input_width, config.input_height, config.output_width, config.output_height,
+            );
+            self.fail(config, rejection, detail);
+            return None;
+        }
+        if !spatial_supported_input_format(config.input_format) {
+            let detail = format!(
+                "lanczos input format {:?} is not a supported 8-bit present format",
+                config.input_format
+            );
+            self.fail(config, "input-format", detail);
+            return None;
+        }
+        let same_config = self.config == Some(config);
+        if same_config
+            && let (Some(_kernel), Some(intermediate)) = (&self.kernel, &self.intermediate)
+        {
+            return Some(MetalFxLanczosPrepared {
+                required_usage: MTLTextureUsage::ShaderRead,
+                output_texture: intermediate.clone(),
+            });
+        }
+        if self.failed_config == Some(config) {
+            self.fallback_frames += 1;
+            return None;
+        }
+        // Configuration changed (or first use): the intermediate is
+        // extent-bound, so drop it before recreating. The kernel is
+        // reused across configurations on the same device.
+        self.config = None;
+        self.intermediate = None;
+
+        let kernel = match &self.kernel {
+            Some(kernel)
+                if self
+                    .kernel_device
+                    .as_ref()
+                    .is_some_and(|d| std::ptr::eq(&**d, device)) =>
+            {
+                kernel.clone()
+            }
+            _ => {
+                // SAFETY: `device` is the presenter's live Metal
+                // device; the kernel retains what it needs of it.
+                let kernel = unsafe {
+                    MPSImageLanczosScale::initWithDevice(MPSImageLanczosScale::alloc(), device)
+                };
+                self.kernel_creations += 1;
+                self.kernel = Some(kernel.clone());
+                self.kernel_device = Some(Message::retain(device));
+                kernel
+            }
+        };
+        let _ = &kernel;
+
+        let intermediate = match reusable_intermediate {
+            Some(texture)
+                if lanczos_intermediate_reusable(
+                    texture.width(),
+                    texture.height(),
+                    texture.pixelFormat(),
+                    texture.storageMode(),
+                    texture.usage(),
+                    config.output_width,
+                    config.output_height,
+                    config.output_format,
+                ) =>
+            {
+                texture.clone()
+            }
+            _ => {
+                // SAFETY: extents were validated above and RGBA8Unorm
+                // is valid on all Apple GPUs; the descriptor is fully
+                // initialized before allocation.
+                let descriptor = unsafe {
+                    MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                        config.output_format,
+                        config.output_width,
+                        config.output_height,
+                        false,
+                    )
+                };
+                descriptor.setStorageMode(MTLStorageMode::Private);
+                descriptor.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
+                let Some(texture) = device.newTextureWithDescriptor(&descriptor) else {
+                    self.fail(
+                        config,
+                        "output-allocation-failed",
+                        format!(
+                            "private RGBA8 intermediate allocation failed for {}x{}",
+                            config.output_width, config.output_height
+                        ),
+                    );
+                    return None;
+                };
+                eprintln!(
+                    "[metalfx] lanczos scaling active ({}x{} {:?} -> {}x{} {:?}, private intermediate)",
+                    config.input_width,
+                    config.input_height,
+                    config.input_format,
+                    config.output_width,
+                    config.output_height,
+                    config.output_format,
+                );
+                texture
+            }
+        };
+        self.config = Some(config);
+        self.intermediate = Some(intermediate.clone());
+        self.failed_config = None;
+        Some(MetalFxLanczosPrepared {
+            required_usage: MTLTextureUsage::ShaderRead,
+            output_texture: intermediate,
+        })
+    }
+
+    /// Encode one Lanczos resample of `color_texture` into
+    /// `command_buffer`. The caller must invoke this after the source
+    /// upload and with no encoder open on the buffer. Returns `false`
+    /// (logging once per reason, counting a fallback frame) when the
+    /// stage is inactive or the source does not match the
+    /// configuration, so the caller samples the source directly.
+    pub fn encode(
+        &mut self,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        color_texture: &ProtocolObject<dyn MTLTexture>,
+    ) -> bool {
+        let Some(config) = self.config else {
+            self.fallback_frames += 1;
+            return false;
+        };
+        if self.kernel.is_none() || self.intermediate.is_none() {
+            self.fallback_frames += 1;
+            return false;
+        }
+        if color_texture.width() != config.input_width
+            || color_texture.height() != config.input_height
+        {
+            let detail = format!(
+                "source texture is {}x{} format {:?}, expected {}x{} {:?}",
+                color_texture.width(),
+                color_texture.height(),
+                color_texture.pixelFormat(),
+                config.input_width,
+                config.input_height,
+                config.input_format,
+            );
+            self.fallback_frames += 1;
+            self.log_fallback_once("input-mismatch", detail);
+            return false;
+        }
+        // The configuration's input format is the presenter's initial
+        // guess; the texture in hand is authoritative. Only the same
+        // supported 8-bit formats the spatial stage admits encode
+        // here; everything else keeps the conventional fallback.
+        if color_texture.pixelFormat() != config.input_format
+            && !spatial_supported_input_format(color_texture.pixelFormat())
+        {
+            let detail = format!(
+                "source texture format {:?} is not a supported lanczos input format ({}x{} {:?} kernel)",
+                color_texture.pixelFormat(),
+                config.input_width,
+                config.input_height,
+                config.input_format,
+            );
+            self.fallback_frames += 1;
+            self.log_fallback_once("input-format", detail);
+            return false;
+        }
+        if !color_texture.usage().contains(MTLTextureUsage::ShaderRead) {
+            let detail = format!(
+                "source texture usage {:?} lacks required {:?}",
+                color_texture.usage(),
+                MTLTextureUsage::ShaderRead
+            );
+            self.fallback_frames += 1;
+            self.log_fallback_once("input-usage", detail);
+            return false;
+        }
+        let (Some(kernel), Some(intermediate)) = (&self.kernel, &self.intermediate) else {
+            self.fallback_frames += 1;
+            return false;
+        };
+        // SAFETY: the caller uploaded `color_texture` into this command
+        // buffer's timeline and no encoder is open; both textures
+        // outlive the encode (the presenter retains them).
+        // `intermediate` is this stage's private RGBA8 texture at the
+        // destination extent; the kernel's null scale transform
+        // rescales the source to fit it exactly.
+        unsafe {
+            kernel.encodeToCommandBuffer_sourceTexture_destinationTexture(
+                command_buffer,
+                color_texture,
+                intermediate,
+            );
+        }
+        self.encoded_frames += 1;
         true
     }
 }
@@ -880,12 +1398,14 @@ mod tests {
     fn metalfx_spatial_config_rejects_downscales_and_bad_extents() {
         let upscale = MetalFxSpatialConfig::new((1280, 720), (1920, 1080));
         assert_eq!(metalfx_spatial_config_rejection(&upscale), None);
-        // Equal extents engage: this is the configured default-preset case
-        // (spatial requested, same-size source). The SDK documents
-        // upscaling, but accepts an equal-size descriptor (locally probed
-        // on an Apple M5); creation returning nil still falls back.
+        // Equal extents refuse (`not-an-upscale`), matching the Swift
+        // stage: a same-size scaler pass is wasted work next to the
+        // conventional quad.
         let same = MetalFxSpatialConfig::new((1280, 720), (1280, 720));
-        assert_eq!(metalfx_spatial_config_rejection(&same), None);
+        assert_eq!(
+            metalfx_spatial_config_rejection(&same),
+            Some("not-an-upscale")
+        );
         // One axis equal, the other enlarged also engages.
         let mixed = MetalFxSpatialConfig::new((1280, 720), (1280, 1080));
         assert_eq!(metalfx_spatial_config_rejection(&mixed), None);
@@ -984,6 +1504,204 @@ mod tests {
                 .is_err()
         );
         assert_eq!(processor.frames_seen(), 2);
+    }
+
+    #[test]
+    fn metalfx_route_matrix_off_temporal_equal_downscale_and_live_resize() {
+        let down = ((1920, 1080), (1280, 720));
+        let up = ((1280, 720), (1920, 1080));
+        let same = ((1280, 720), (1280, 720));
+        // `off` never engages any stage, even for a downscale.
+        assert_eq!(
+            metalfx_route(MetalFxMode::Off, down.0, down.1, true, false),
+            MetalFxRoute::Conventional
+        );
+        assert_eq!(
+            metalfx_route(MetalFxMode::Off, up.0, up.1, false, false),
+            MetalFxRoute::Conventional
+        );
+        // Temporal/interpolation stay refused (conventional), never Lanczos.
+        assert_eq!(
+            metalfx_route(MetalFxMode::Temporal, down.0, down.1, true, false),
+            MetalFxRoute::Conventional
+        );
+        assert_eq!(
+            metalfx_route(MetalFxMode::Interpolation, down.0, down.1, false, false),
+            MetalFxRoute::Conventional
+        );
+        // Spatial: downscale on either axis routes to Lanczos.
+        assert_eq!(
+            metalfx_route(MetalFxMode::Spatial, down.0, down.1, true, false),
+            MetalFxRoute::Lanczos
+        );
+        assert_eq!(
+            metalfx_route(MetalFxMode::Spatial, (1920, 720), (1280, 1080), true, false),
+            MetalFxRoute::Lanczos
+        );
+        assert_eq!(
+            metalfx_route(MetalFxMode::Spatial, (1280, 1080), (1920, 720), true, false),
+            MetalFxRoute::Lanczos
+        );
+        // Spatial: strict upscale uses spatial when supported, Lanczos
+        // when spatial is unavailable; equal extents stay conventional.
+        assert_eq!(
+            metalfx_route(MetalFxMode::Spatial, up.0, up.1, true, false),
+            MetalFxRoute::Spatial
+        );
+        assert_eq!(
+            metalfx_route(MetalFxMode::Spatial, up.0, up.1, false, false),
+            MetalFxRoute::Lanczos
+        );
+        assert_eq!(
+            metalfx_route(MetalFxMode::Spatial, same.0, same.1, true, false),
+            MetalFxRoute::Conventional
+        );
+        assert_eq!(
+            metalfx_route(MetalFxMode::Spatial, same.0, same.1, false, false),
+            MetalFxRoute::Conventional
+        );
+        // One axis enlarged, the other equal is still a strict upscale.
+        assert_eq!(
+            metalfx_route(MetalFxMode::Spatial, (1280, 720), (1280, 1080), true, false),
+            MetalFxRoute::Spatial
+        );
+        // Live resize suppresses every MetalFX stage.
+        assert_eq!(
+            metalfx_route(MetalFxMode::Spatial, up.0, up.1, true, true),
+            MetalFxRoute::Conventional
+        );
+        assert_eq!(
+            metalfx_route(MetalFxMode::Spatial, down.0, down.1, true, true),
+            MetalFxRoute::Conventional
+        );
+        // Invalid extents stay conventional on every path.
+        assert_eq!(
+            metalfx_route(MetalFxMode::Spatial, (0, 720), (1920, 1080), true, false),
+            MetalFxRoute::Conventional
+        );
+        assert_eq!(
+            metalfx_route(
+                MetalFxMode::Spatial,
+                (1280, 720),
+                (MAX_PRESENT_DIMENSION + 1, 1080),
+                false,
+                false
+            ),
+            MetalFxRoute::Conventional
+        );
+    }
+
+    #[test]
+    fn metalfx_lanczos_config_rejects_equal_and_invalid_but_not_downscale() {
+        let downscale = MetalFxLanczosConfig::new((1920, 1080), (1280, 720));
+        assert_eq!(metalfx_lanczos_config_rejection(&downscale), None);
+        // Upscale passes too: Lanczos is the fallback when spatial is
+        // unavailable.
+        let upscale = MetalFxLanczosConfig::new((1280, 720), (1920, 1080));
+        assert_eq!(metalfx_lanczos_config_rejection(&upscale), None);
+        let same = MetalFxLanczosConfig::new((1280, 720), (1280, 720));
+        assert_eq!(
+            metalfx_lanczos_config_rejection(&same),
+            Some("equal-extent")
+        );
+        let zero = MetalFxLanczosConfig::new((1920, 0), (1280, 720));
+        assert_eq!(
+            metalfx_lanczos_config_rejection(&zero),
+            Some("invalid-extent")
+        );
+        let huge = MetalFxLanczosConfig::new((1920, 1080), (1280, MAX_PRESENT_DIMENSION + 1));
+        assert_eq!(
+            metalfx_lanczos_config_rejection(&huge),
+            Some("invalid-extent")
+        );
+        // The Lanczos input-format gate is the spatial stage's 8-bit set.
+        assert!(spatial_supported_input_format(downscale.input_format));
+        assert!(spatial_supported_input_format(MTLPixelFormat::BGRA8Unorm));
+        assert!(!spatial_supported_input_format(
+            MTLPixelFormat::RGBA8Unorm_sRGB
+        ));
+        assert!(!spatial_supported_input_format(MTLPixelFormat::RGBA16Float));
+    }
+
+    #[test]
+    fn lanczos_intermediate_reuse_requires_exact_private_shader_shape() {
+        let usage = MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite;
+        assert!(lanczos_intermediate_reusable(
+            1280,
+            720,
+            MTLPixelFormat::RGBA8Unorm,
+            MTLStorageMode::Private,
+            usage,
+            1280,
+            720,
+            MTLPixelFormat::RGBA8Unorm,
+        ));
+        // Wrong extent, format, storage or missing write/read usage refuse.
+        assert!(!lanczos_intermediate_reusable(
+            1920,
+            720,
+            MTLPixelFormat::RGBA8Unorm,
+            MTLStorageMode::Private,
+            usage,
+            1280,
+            720,
+            MTLPixelFormat::RGBA8Unorm,
+        ));
+        assert!(!lanczos_intermediate_reusable(
+            1280,
+            720,
+            MTLPixelFormat::BGRA8Unorm,
+            MTLStorageMode::Private,
+            usage,
+            1280,
+            720,
+            MTLPixelFormat::RGBA8Unorm,
+        ));
+        assert!(!lanczos_intermediate_reusable(
+            1280,
+            720,
+            MTLPixelFormat::RGBA8Unorm,
+            MTLStorageMode::Shared,
+            usage,
+            1280,
+            720,
+            MTLPixelFormat::RGBA8Unorm,
+        ));
+        assert!(!lanczos_intermediate_reusable(
+            1280,
+            720,
+            MTLPixelFormat::RGBA8Unorm,
+            MTLStorageMode::Private,
+            MTLTextureUsage::ShaderRead,
+            1280,
+            720,
+            MTLPixelFormat::RGBA8Unorm,
+        ));
+    }
+
+    #[test]
+    fn metalfx_lanczos_stage_counters_count_fallbacks_without_encoding() {
+        let mut stage = MetalFxLanczosStage::new();
+        assert_eq!(stage.kernel_creations(), 0);
+        assert_eq!(stage.encoded_frames(), 0);
+        assert_eq!(stage.fallback_frames(), 0);
+        // A failed configuration counts one fallback frame and drops
+        // any live intermediate, without creating a kernel.
+        stage.config = Some(MetalFxLanczosConfig::new((1920, 1080), (1280, 720)));
+        stage.fail(
+            MetalFxLanczosConfig::new((0, 1080), (1280, 720)),
+            "invalid-extent",
+            "test failure".into(),
+        );
+        assert_eq!(stage.config(), None);
+        assert_eq!(stage.fallback_frames(), 1);
+        assert_eq!(stage.encoded_frames(), 0);
+        assert_eq!(stage.kernel_creations(), 0);
+        // The spatial stage's creation counter starts at zero and only
+        // `ensure` advances it (no GPU needed to observe the baseline).
+        let spatial = MetalFxSpatialStage::new();
+        assert_eq!(spatial.scaler_creations(), 0);
+        assert_eq!(spatial.config(), None);
     }
 
     #[test]

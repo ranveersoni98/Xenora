@@ -118,7 +118,9 @@ fn request(
         return Err(CIV_INVALIDARG);
     }
     let source = if mem {
-        let base = source_ptr.checked_add(effective_offset).ok_or(CIV_INVALIDARG)?;
+        let base = source_ptr
+            .checked_add(effective_offset)
+            .ok_or(CIV_INVALIDARG)?;
         memory
             .validate_access(base, input, "read")
             .map_err(|_| CIV_INVALIDARG)?;
@@ -706,18 +708,31 @@ pub(super) fn register(
                     }
                     _ => return Ok(NOT_IMPL),
                 };
-                {
+                let lane_was_empty = {
                     let lane = f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?;
                     if let Command::Copy(request) = &command {
                         lane.bytes += request.cost();
                     }
+                    let was_empty = lane.commands.is_empty();
                     lane.commands.push_back(command);
-                }
+                    was_empty
+                };
                 if queued_held_page {
                     f.storage_batch.note_held_page(p, Instant::now());
                 }
                 if let Some((status, index)) = queued_poll_to_clear {
                     f.storage_batch.clear_status_poll(status, index);
+                }
+                // Register-side `[ds-segments]` peek, only on the
+                // empty-to-non-empty transition (a state change, not
+                // per-enqueue): held now counts this command, totals
+                // and generation are unchanged until a drain records
+                // the pass. Young polls never reach this path.
+                if lane_was_empty {
+                    note_ds_segments_peek(
+                        p,
+                        ds_segment_counts(&f, p, &DsSegmentInputs::default()),
+                    );
                 }
                 Ok(0)
             });
@@ -769,6 +784,9 @@ fn spawn_held_watchdog(shared: &Arc<Mutex<Factory>>, state: &Arc<super::super::S
         let service = Arc::clone(state);
         let reported = REPORTED.get_or_init(|| Mutex::new(Default::default()));
         std::thread::spawn(move || {
+            // UTILITY QoS (as the file workers): a 1 s sleeping
+            // watchdog must not run at DEFAULT priority.
+            apply_host_qos(QOS_CLASS_UTILITY);
             let reported = reported;
             loop {
                 std::thread::sleep(Duration::from_secs(1));
@@ -940,7 +958,10 @@ fn ds_status_poll_truncates_index_without_executing() {
         ds_poll_invoke(&reg, &mut m, "StatusIsComplete", 2, 0),
         Ok(1)
     );
-    assert_eq!(ds_poll_invoke(&reg, &mut m, "StatusGetHResult", 2, 0), Ok(0));
+    assert_eq!(
+        ds_poll_invoke(&reg, &mut m, "StatusGetHResult", 2, 0),
+        Ok(0)
+    );
 }
 
 /// An entry nobody queued stays pending on poll, and the poll executes
@@ -973,7 +994,14 @@ fn ds_status_poll_without_a_queued_marker_stays_pending() {
 #[test]
 fn ds_full_queue_gate_autodrains_and_preserves_incoming_command() {
     let (reg, shared, _service, mut m) = ds_poll_fixture();
-    shared.lock().unwrap().storage_batch.queues.get_mut(&3).unwrap().capacity = 2;
+    shared
+        .lock()
+        .unwrap()
+        .storage_batch
+        .queues
+        .get_mut(&3)
+        .unwrap()
+        .capacity = 2;
     let b = reg.binding(PRIVATE, "QueueEnqueueStatus").unwrap();
     let invoke = |m: &mut GuestMemory| {
         (b.handler)(
@@ -1090,7 +1118,10 @@ fn ds_page_requests_enqueue_held_and_bcpack_requests_enqueue() {
     chained[52..56].copy_from_slice(&123u32.to_le_bytes());
     let (chained, held) = request(&mut f, &memory, &service, 9, &chained).expect("chained request");
     assert!(!held);
-    assert_eq!((chained.zlib, chained.bcpack, chained.intermediate), (true, 4, 123));
+    assert_eq!(
+        (chained.zlib, chained.bcpack, chained.intermediate),
+        (true, 4, 123)
+    );
     let (_, held) = request(&mut f, &memory, &service, 9, &req(1 << 22)).expect("plain request");
     assert!(!held);
 }
@@ -1104,7 +1135,8 @@ fn ds_held_page_fixture() -> (ImportRegistry, Arc<Mutex<Factory>>, GuestMemory, 
     let heap = m.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
     m.write_bytes(heap + 0x200, b"abcd").unwrap();
     // Destination is the page list at heap+0x180, listing heap+0x300.
-    m.write_bytes(heap + 0x180, &(heap + 0x300).to_le_bytes()).unwrap();
+    m.write_bytes(heap + 0x180, &(heap + 0x300).to_le_bytes())
+        .unwrap();
     let transfer = Transfer {
         source: Source::Memory(heap + 0x200),
         destination: heap + 0x180,
@@ -1154,8 +1186,14 @@ fn ds_held_page_poll_releases_after_two_seconds_continuous_pending() {
         assert_eq!(f.storage_batch.held_page_count(3), 1);
     }
     // Age the open poll episode past the 2 s release threshold.
-    shared.lock().unwrap().storage_batch.status_polls.get_mut(&(2, 0)).unwrap().since =
-        Instant::now() - Duration::from_secs(3);
+    shared
+        .lock()
+        .unwrap()
+        .storage_batch
+        .status_polls
+        .get_mut(&(2, 0))
+        .unwrap()
+        .since = Instant::now() - Duration::from_secs(3);
     assert_eq!(
         ds_poll_invoke(&reg, &mut m, "StatusIsComplete", 2, 0),
         Ok(1)
@@ -1176,9 +1214,18 @@ fn ds_held_page_poll_releases_after_two_seconds_continuous_pending() {
 #[test]
 fn ds_held_page_timed_release_fires_on_poll() {
     let (reg, shared, mut m, heap) = ds_held_page_fixture();
-    shared.lock().unwrap().storage_batch.held_pages.get_mut(&3).unwrap().since =
-        Instant::now() - Duration::from_secs(3);
-    assert_eq!(ds_poll_invoke(&reg, &mut m, "StatusGetHResult", 2, 0), Ok(0));
+    shared
+        .lock()
+        .unwrap()
+        .storage_batch
+        .held_pages
+        .get_mut(&3)
+        .unwrap()
+        .since = Instant::now() - Duration::from_secs(3);
+    assert_eq!(
+        ds_poll_invoke(&reg, &mut m, "StatusGetHResult", 2, 0),
+        Ok(0)
+    );
     assert_eq!(ds_held_destination(&m, heap), *b"abcd");
     let f = shared.lock().unwrap();
     assert_eq!(f.storage_batch.statuses[&2].values, [0, PENDING]);
@@ -1241,8 +1288,14 @@ fn ds_plain_batch_poll_releases_after_hold_without_held_keys() {
         Ok(0)
     );
     assert_eq!(ds_held_destination(&m, heap), [0, 0, 0, 0]);
-    shared.lock().unwrap().storage_batch.status_polls.get_mut(&(2, 0)).unwrap().since =
-        Instant::now() - Duration::from_secs(3);
+    shared
+        .lock()
+        .unwrap()
+        .storage_batch
+        .status_polls
+        .get_mut(&(2, 0))
+        .unwrap()
+        .since = Instant::now() - Duration::from_secs(3);
     assert_eq!(
         ds_poll_invoke(&reg, &mut m, "StatusIsComplete", 2, 0),
         Ok(1)
@@ -1263,7 +1316,8 @@ fn ds_deferred_poll_drain_retains_held_keys_and_later_poll_completes() {
     let (reg, shared, service, mut m) = ds_poll_fixture();
     let heap = m.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
     m.write_bytes(heap + 0x200, b"abcd").unwrap();
-    m.write_bytes(heap + 0x180, &(heap + 0x300).to_le_bytes()).unwrap();
+    m.write_bytes(heap + 0x180, &(heap + 0x300).to_le_bytes())
+        .unwrap();
     let transfer = Transfer {
         source: Source::Memory(heap + 0x200),
         destination: heap + 0x180,
@@ -1289,8 +1343,14 @@ fn ds_deferred_poll_drain_retains_held_keys_and_later_poll_completes() {
         ds_poll_invoke(&reg, &mut m, "StatusIsComplete", 2, 0),
         Ok(0)
     );
-    shared.lock().unwrap().storage_batch.status_polls.get_mut(&(2, 0)).unwrap().since =
-        Instant::now() - Duration::from_secs(3);
+    shared
+        .lock()
+        .unwrap()
+        .storage_batch
+        .status_polls
+        .get_mut(&(2, 0))
+        .unwrap()
+        .since = Instant::now() - Duration::from_secs(3);
     let held_graphics = service.graphics.lock().unwrap();
     assert_eq!(
         ds_poll_invoke(&reg, &mut m, "StatusIsComplete", 2, 0),
@@ -1326,10 +1386,20 @@ fn ds_deferred_poll_drain_retains_held_keys_and_later_poll_completes() {
 #[test]
 fn ds_full_queue_submits_held_page_read_as_is() {
     let (reg, shared, mut m, heap) = ds_held_page_fixture();
-    shared.lock().unwrap().storage_batch.queues.get_mut(&3).unwrap().capacity = 2;
+    shared
+        .lock()
+        .unwrap()
+        .storage_batch
+        .queues
+        .get_mut(&3)
+        .unwrap()
+        .capacity = 2;
     // Depth 2 (held copy + marker) at capacity 2: this enqueue is
     // the one that would overflow usable capacity.
-    assert_eq!(ds_poll_invoke(&reg, &mut m, "QueueEnqueueStatus", 3, 2), Ok(0));
+    assert_eq!(
+        ds_poll_invoke(&reg, &mut m, "QueueEnqueueStatus", 3, 2),
+        Ok(0)
+    );
     assert_eq!(ds_held_destination(&m, heap), *b"abcd");
     {
         let f = shared.lock().unwrap();
@@ -1367,7 +1437,8 @@ fn ds_half_full_autosubmit_executes_plain_prefix_in_order() {
         page_destination: false,
         page_offset: 0,
     };
-    m.write_bytes(heap + 0x180, &(heap + 0x310).to_le_bytes()).unwrap();
+    m.write_bytes(heap + 0x180, &(heap + 0x310).to_le_bytes())
+        .unwrap();
     let held = Transfer {
         page_destination: true,
         destination: heap + 0x180,

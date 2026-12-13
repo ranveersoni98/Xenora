@@ -369,15 +369,29 @@ fn collect_asset_streams(root: &Path) -> Result<Vec<(String, PathBuf)>, Box<dyn 
                 continue;
             };
             let lower = name.to_ascii_lowercase();
-            if !lower.ends_with(".rpf") && !lower.ends_with(".bik") && !lower.ends_with(".bk2") {
+            let Ok(relative) = path.strip_prefix(root) else {
+                continue;
+            };
+            // Archives by extension; shader payloads (post-latch init
+            // opens `platform:/shaders/v2/...`) by location: any file
+            // under a top-level `shaders` directory, plus .pso/.hlsl
+            // anywhere. Bounded by MAX_ASSET_STREAMS below.
+            let under_shaders = relative
+                .components()
+                .next()
+                .is_some_and(|c| c.as_os_str().eq_ignore_ascii_case("shaders"));
+            if !lower.ends_with(".rpf")
+                && !lower.ends_with(".bik")
+                && !lower.ends_with(".bk2")
+                && !lower.ends_with(".pso")
+                && !lower.ends_with(".hlsl")
+                && !under_shaders
+            {
                 continue;
             }
             if archives.len() >= MAX_ASSET_STREAMS {
                 return Err("too many recursive RPF/BIK/BK2 archives".into());
             }
-            let Ok(relative) = path.strip_prefix(root) else {
-                continue;
-            };
             let Some(key) = asset_stream_guest_key(relative) else {
                 continue;
             };
@@ -1764,7 +1778,15 @@ fn auto_package_paths(
     // before package admission), so a module it fully serves needs no
     // title file. There is no module-level serves query; resolving each
     // observed symbol is the per-symbol equivalent.
-    let is_served = |_module: &str, entries: &[ImportRef]| {
+    let is_served = |module: &str, entries: &[ImportRef]| {
+        // Package-preferred modules (mirrors loader
+        // `PACKAGE_PREFERRED_MODULES` in module_store.rs): Xenora
+        // registers only a fallback fixture for the title's real DLL,
+        // so a fully-served registry must not suppress admitting the
+        // real file beside the executable.
+        if module.eq_ignore_ascii_case("bink2scarlett.dll") {
+            return false;
+        }
         !entries.is_empty()
             && entries
                 .iter()

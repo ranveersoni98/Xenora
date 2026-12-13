@@ -318,6 +318,263 @@ fn lane_counts(f: &Factory, queue: u64, running: usize) -> LaneCounts {
     }
 }
 
+/// Sampled `[ds-segments]` diagnostics: distinguish the three
+/// freeze shapes a stalled batch can sit in — (a) held, never
+/// submitted (still in the lane queue), (b) submitted to a drain
+/// but its read never handed to a file worker (extracted but not
+/// worker-submitted, e.g. behind a staging refusal), and (c) landed
+/// but publication deferred/requeued (`landed_unpublished` replay
+/// copies). Counts are aggregated from state this drain/register
+/// path already holds (`Lane::commands`, `PipeItem` flags,
+/// `FilePipeline`, `LandingSegment` replay log, `DrainStats`); no
+/// new state is consulted on the poll path. A young poll that does
+/// not drain records nothing; the sampler is touched once at drain
+/// end (already under the Factory lock) and, from the register
+/// enqueue path, only on an empty-to-non-empty lane transition.
+const DS_SEGMENTS_FIRST_PER_STATE: u64 = 4;
+const DS_SEGMENTS_PERIODIC_EVERY: u64 = 1024;
+const MAX_TRACKED_DS_SEGMENT_QUEUES: usize = 256;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct DsSegmentCounts {
+    /// Commands still queued on this lane (not yet submitted to a
+    /// drain; publish/staging requeues count here again).
+    held: usize,
+    /// Copies extracted into this drain whose read was not handed
+    /// to a file worker (fresh `PipeItem`s at the break snapshot).
+    submitted_not_handed: usize,
+    /// Copies handed to file workers during this drain.
+    handed_to_workers: usize,
+    /// Landed copies whose publication was deferred (replay copies
+    /// requeued in this drain); zero once published/discarded.
+    landed_unpublished: usize,
+    /// Landed copies published in this drain (`DrainStats`).
+    published: usize,
+    /// Completed copies in this drain/generation.
+    completed: usize,
+    /// Failed copies in this drain/generation.
+    failed: usize,
+    /// Per-queue cumulative completed copies, this drain included.
+    completed_total: u64,
+    /// Per-queue cumulative failed copies, this drain included.
+    failed_total: u64,
+    /// Drain passes observed for this queue (0 before the first).
+    generation: u64,
+    publish_deferred: bool,
+    staging_deferred: bool,
+}
+
+/// Per-pass inputs aggregated from already-held drain state; the
+/// sampler fills in `held`, generation and per-queue totals.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct DsSegmentInputs {
+    submitted_not_handed: usize,
+    handed_to_workers: usize,
+    landed_unpublished: usize,
+    published: usize,
+    completed: usize,
+    failed: usize,
+    publish_deferred: bool,
+    staging_deferred: bool,
+}
+
+impl DsSegmentCounts {
+    /// Coarse state-category signature for sampled emission: which
+    /// segment is populated, not the magnitudes (totals change on
+    /// every drain and would defeat sampling).
+    fn signature(&self) -> u64 {
+        let mut sig = 0u64;
+        if self.held > 0 {
+            sig |= 1 << 0;
+        }
+        if self.submitted_not_handed > 0 {
+            sig |= 1 << 1;
+        }
+        if self.handed_to_workers > 0 {
+            sig |= 1 << 2;
+        }
+        if self.landed_unpublished > 0 {
+            sig |= 1 << 3;
+        }
+        if self.published > 0 {
+            sig |= 1 << 4;
+        }
+        if self.publish_deferred {
+            sig |= 1 << 5;
+        }
+        if self.staging_deferred {
+            sig |= 1 << 6;
+        }
+        if self.completed > 0 {
+            sig |= 1 << 7;
+        }
+        if self.failed > 0 {
+            sig |= 1 << 8;
+        }
+        sig
+    }
+}
+
+fn ds_segment_counts(f: &Factory, queue: u64, inputs: &DsSegmentInputs) -> DsSegmentCounts {
+    DsSegmentCounts {
+        held: f
+            .storage_batch
+            .queues
+            .get(&queue)
+            .map_or(0, |lane| lane.commands.len()),
+        submitted_not_handed: inputs.submitted_not_handed,
+        handed_to_workers: inputs.handed_to_workers,
+        landed_unpublished: inputs.landed_unpublished,
+        published: inputs.published,
+        completed: inputs.completed,
+        failed: inputs.failed,
+        completed_total: 0,
+        failed_total: 0,
+        generation: 0,
+        publish_deferred: inputs.publish_deferred,
+        staging_deferred: inputs.staging_deferred,
+    }
+}
+
+/// Extracted copies not yet handed to a file worker: fresh
+/// `PipeItem`s (never submitted, submission not failed) remaining
+/// in the drain pipeline at the snapshot point.
+fn ds_submitted_not_handed(items: &VecDeque<PipeItem>) -> usize {
+    items
+        .iter()
+        .filter(|item| {
+            matches!(
+                item,
+                PipeItem::Copy {
+                    submitted: false,
+                    submit_failed: false,
+                    ..
+                }
+            )
+        })
+        .count()
+}
+
+#[cfg(test)]
+fn ds_handed_to_workers_in_items(items: &VecDeque<PipeItem>) -> usize {
+    items
+        .iter()
+        .filter(|item| {
+            matches!(
+                item,
+                PipeItem::Copy {
+                    submitted: true,
+                    ..
+                }
+            )
+        })
+        .count()
+}
+
+#[derive(Debug, Default)]
+struct DsSegmentQueueState {
+    generation: u64,
+    completed_total: u64,
+    failed_total: u64,
+    last_signature: Option<u64>,
+    episode_emitted: u64,
+    last: Option<DsSegmentCounts>,
+}
+
+fn ds_segment_states() -> &'static Mutex<BTreeMap<u64, DsSegmentQueueState>> {
+    static STATES: std::sync::OnceLock<Mutex<BTreeMap<u64, DsSegmentQueueState>>> =
+        std::sync::OnceLock::new();
+    STATES.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Drain-pass sequence for the periodic sample (lock-free).
+static DS_SEGMENTS_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Record one drain pass for `queue`: bumps its generation and
+/// per-queue completed/failed totals by this pass's counts, stores
+/// the snapshot, and emits the sampled `[ds-segments]` line per the
+/// sampler in `record_ds_segment`.
+fn note_ds_segments(queue: u64, counts: DsSegmentCounts) -> DsSegmentCounts {
+    record_ds_segment(queue, counts, true)
+}
+
+/// Record a register-path snapshot without bumping the generation
+/// or totals (enqueue-side held state only).
+fn note_ds_segments_peek(queue: u64, counts: DsSegmentCounts) -> DsSegmentCounts {
+    record_ds_segment(queue, counts, false)
+}
+
+fn record_ds_segment(
+    queue: u64,
+    mut counts: DsSegmentCounts,
+    bump_generation: bool,
+) -> DsSegmentCounts {
+    let seq = if bump_generation {
+        DS_SEGMENTS_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    } else {
+        DS_SEGMENTS_SEQ.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let emit = {
+        let mut states = ds_segment_states().lock().expect("DS segment diagnostics");
+        if !states.contains_key(&queue) && states.len() >= MAX_TRACKED_DS_SEGMENT_QUEUES {
+            return counts;
+        }
+        let state = states.entry(queue).or_default();
+        if bump_generation {
+            state.generation = state.generation.saturating_add(1);
+            state.completed_total = state
+                .completed_total
+                .saturating_add(counts.completed as u64);
+            state.failed_total = state.failed_total.saturating_add(counts.failed as u64);
+        }
+        counts.generation = state.generation;
+        counts.completed_total = state.completed_total;
+        counts.failed_total = state.failed_total;
+        let signature = counts.signature();
+        if state.last_signature != Some(signature) {
+            state.last_signature = Some(signature);
+            state.episode_emitted = 0;
+        }
+        let periodic = seq > 0 && seq % DS_SEGMENTS_PERIODIC_EVERY == 0;
+        let emit = periodic || state.episode_emitted < DS_SEGMENTS_FIRST_PER_STATE;
+        if emit {
+            state.episode_emitted = state.episode_emitted.saturating_add(1);
+        }
+        state.last = Some(counts);
+        emit
+    };
+    if emit {
+        eprintln!(
+            "[ds-segments] queue={queue:#x} generation={} state={} held={} submitted_not_handed={} \
+             handed_to_workers={} landed_unpublished={} published={} completed={} failed={} \
+             completed_total={} failed_total={} publish_deferred={} staging_deferred={}",
+            counts.generation,
+            counts.signature(),
+            counts.held,
+            counts.submitted_not_handed,
+            counts.handed_to_workers,
+            counts.landed_unpublished,
+            counts.published,
+            counts.completed,
+            counts.failed,
+            counts.completed_total,
+            counts.failed_total,
+            counts.publish_deferred,
+            counts.staging_deferred,
+        );
+    }
+    counts
+}
+
+#[cfg(test)]
+fn ds_segment_last(queue: u64) -> Option<DsSegmentCounts> {
+    ds_segment_states()
+        .lock()
+        .expect("DS segment diagnostics")
+        .get(&queue)
+        .and_then(|state| state.last)
+}
+
 /// A guest still polling `PENDING` while commands sit held should be
 /// visible without flooding the log: held polls are counted per queue
 /// and reported at most once per `HELD_POLL_REPORT_INTERVAL` window.
@@ -496,6 +753,9 @@ struct FilePipeline {
     inputs: [Vec<u8>; MAX_FILE_WORKERS],
     busy: [bool; MAX_FILE_WORKERS],
     in_flight: usize,
+    /// Copies handed to a worker in this drain (cumulative, unlike
+    /// `in_flight`); reported by the `[ds-segments]` snapshot.
+    handed_total: usize,
 }
 
 impl FilePipeline {
@@ -505,6 +765,7 @@ impl FilePipeline {
             inputs: std::array::from_fn(|_| Vec::new()),
             busy: [false; MAX_FILE_WORKERS],
             in_flight: 0,
+            handed_total: 0,
         }
     }
 
@@ -525,6 +786,7 @@ impl FilePipeline {
             Ok(()) => {
                 self.busy[slot] = true;
                 self.in_flight += 1;
+                self.handed_total += 1;
                 Ok(())
             }
             Err(returned) => {
@@ -560,6 +822,7 @@ impl FilePipeline {
             inputs,
             busy,
             in_flight,
+            handed_total,
         } = self;
         loop {
             let Some(slot) = (0..workers.len()).find(|&slot| !busy[slot]) else {
@@ -610,6 +873,7 @@ impl FilePipeline {
                     *submitted = true;
                     busy[slot] = true;
                     *in_flight += 1;
+                    *handed_total += 1;
                 }
                 Err(returned) => {
                     inputs[slot] = returned;
@@ -705,6 +969,146 @@ fn execute_staging_bypass(
     true
 }
 
+// `os_signpost` (Instruments) interval for one drain pass, following
+// the generated-id pattern in `crates/metal/src/archive.rs`
+// (`SignpostInterval`) and the no-argument emit form in
+// `scheduler.rs`: the process-lifetime log handle (category
+// `DynamicTracing`, so `os_signpost_enabled` is true only while a
+// performance tool records) is created once via a `OnceLock`, `begin`
+// is the single enablement check per interval (one
+// `os_signpost_enabled` call, then id generation only when enabled),
+// and `Drop` emits END with the stored id so every exit path (`?`,
+// early return, unwind) closes the interval. When Instruments is off
+// the cost is the `OnceLock` load plus that one check — no id
+// generation and no emit. Ids are generated (not exclusive) because
+// drains run on more than one thread (guest thread and the held-page
+// watchdog). The interval is plain: the no-argument emit form both
+// existing patterns use carries no format arguments, so a queue-id
+// argument would need packed `os_log` format-buffer encoding; queue
+// correlation is already on the `[DS-DRAIN]`/`[ds-segments]` lines.
+// Targets without the macOS signpost ABI get a no-op of the same shape.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[used]
+static DS_DRAIN_SIGNPOST_DSO: u8 = 0;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+unsafe extern "C" {
+    fn _os_log_create(
+        dso: *mut std::ffi::c_void,
+        subsystem: *const std::ffi::c_char,
+        category: *const std::ffi::c_char,
+    ) -> *mut std::ffi::c_void;
+    fn os_signpost_enabled(log: *mut std::ffi::c_void) -> bool;
+    fn os_signpost_id_generate(log: *mut std::ffi::c_void) -> u64;
+    fn _os_signpost_emit_with_name_impl(
+        dso: *mut std::ffi::c_void,
+        log: *mut std::ffi::c_void,
+        signpost_type: u8,
+        signpost_id: u64,
+        name: *const std::ffi::c_char,
+        format: *const std::ffi::c_char,
+        buf: *mut u8,
+        size: u32,
+    );
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const DS_DRAIN_SIGNPOST_INTERVAL_BEGIN: u8 = 1;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const DS_DRAIN_SIGNPOST_INTERVAL_END: u8 = 2;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn ds_drain_signpost_log() -> *mut std::ffi::c_void {
+    // Stored as an address: raw pointers are neither `Send` nor `Sync`
+    // for the `OnceLock`, while `os_log_t` handles are thread-safe and
+    // this one is process-lifetime.
+    static LOG: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LOG.get_or_init(|| unsafe {
+        _os_log_create(
+            &raw const DS_DRAIN_SIGNPOST_DSO as *mut std::ffi::c_void,
+            c"org.xenora.app".as_ptr(),
+            c"DynamicTracing".as_ptr(),
+        ) as usize
+    }) as *mut std::ffi::c_void
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn ds_drain_signpost_emit(signpost_type: u8, signpost_id: u64, name: &std::ffi::CStr) {
+    // SAFETY: the log handle is process-lifetime and never null in
+    // practice (checked by the begin path that generates ids), `name`
+    // is a `&'static CStr`, and the empty format carries no arguments.
+    // The buffer replicates the SDK macro's no-argument form exactly:
+    // `__builtin_os_log_format_buffer_size("")` is 2 and the packed
+    // bytes for an empty format are `00 00`, so a zeroed buffer passed
+    // with size 2 matches `OS_LOG_CALL_WITH_FORMAT_NAME`. (A null
+    // buffer with size 0 traps inside libsystem even while signposts
+    // are enabled; the zeroed 2-byte form survives in both states.)
+    let mut buf = [0u64; 1];
+    unsafe {
+        _os_signpost_emit_with_name_impl(
+            &raw const DS_DRAIN_SIGNPOST_DSO as *mut std::ffi::c_void,
+            ds_drain_signpost_log(),
+            signpost_type,
+            signpost_id,
+            name.as_ptr(),
+            c"".as_ptr(),
+            buf.as_mut_ptr().cast::<u8>(),
+            2,
+        );
+    }
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+fn ds_drain_signpost_emit(_signpost_type: u8, _signpost_id: u64, _name: &std::ffi::CStr) {}
+
+/// Begin one `ds_drain` interval; returns the generated signpost id,
+/// or 0 (`OS_SIGNPOST_ID_NULL`, also what id generation returns while
+/// disabled) for an inactive interval.
+fn ds_drain_signpost_begin() -> u64 {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let log = ds_drain_signpost_log();
+        // SAFETY: `log` is the process-lifetime handle from the cache above.
+        let id = unsafe {
+            if log.is_null() || !os_signpost_enabled(log) {
+                0
+            } else {
+                os_signpost_id_generate(log)
+            }
+        };
+        if id != 0 {
+            ds_drain_signpost_emit(DS_DRAIN_SIGNPOST_INTERVAL_BEGIN, id, c"ds_drain");
+        }
+        id
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        0
+    }
+}
+
+/// RAII `ds_drain` signpost interval over one `drain_lane_scoped`
+/// pass; inactive (`id == 0`) unless signposts were enabled at begin.
+struct DsDrainSignpost {
+    id: u64,
+}
+
+impl DsDrainSignpost {
+    fn begin() -> Self {
+        Self {
+            id: ds_drain_signpost_begin(),
+        }
+    }
+}
+
+impl Drop for DsDrainSignpost {
+    fn drop(&mut self) {
+        if self.id != 0 {
+            ds_drain_signpost_emit(DS_DRAIN_SIGNPOST_INTERVAL_END, self.id, c"ds_drain");
+        }
+    }
+}
+
 fn drain_lane(
     f: &mut Factory,
     m: &mut GuestMemory,
@@ -741,6 +1145,9 @@ fn drain_lane_scoped(
     service: &ServicesState,
     scope: DrainScope,
 ) -> Result<usize, ExitReason> {
+    // One Instruments interval per drain pass; RAII drops it on
+    // every return path below. No-op when signposts are disabled.
+    let _ds_drain_signpost = DsDrainSignpost::begin();
     let (file_lane, priority, cmds) = {
         let lane = f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?;
         let file_lane = !lane.memory_source;
@@ -1141,6 +1548,12 @@ fn drain_lane_scoped(
             }
         }
     }
+    // `[ds-segments]` break snapshot, taken before the publish-
+    // deferral cleanup below resets outstanding copies to fresh:
+    // copies still in the pipeline that were never handed to a
+    // worker, and every copy handed to one during this drain.
+    let segment_submitted_not_handed = ds_submitted_not_handed(&items);
+    let segment_handed_to_workers = pipeline.as_ref().map_or(0, |pipe| pipe.handed_total);
     // Publish deferral may stop the drain with read-ahead jobs still
     // outstanding on copies queued behind the publication (`prime`
     // submits across barriers). Collect each such result here and
@@ -1323,6 +1736,28 @@ fn drain_lane_scoped(
     service
         .storage_failed
         .fetch_add(stats.failed as u64, std::sync::atomic::Ordering::Relaxed);
+    // Sampled segment snapshot for this drain generation: held is
+    // read from the lane as the requeues above left it, landed-
+    // unpublished is this drain's publish-deferred replay count
+    // (zero when nothing was deferred for publication), and the
+    // completed/failed totals are net of the deferral rollback.
+    note_ds_segments(
+        p,
+        ds_segment_counts(
+            f,
+            p,
+            &DsSegmentInputs {
+                submitted_not_handed: segment_submitted_not_handed,
+                handed_to_workers: segment_handed_to_workers,
+                landed_unpublished: replay_copies,
+                published: stats.landings_published,
+                completed: stats.completed,
+                failed: stats.failed,
+                publish_deferred,
+                staging_deferred,
+            },
+        ),
+    );
     // Preserve failures across submits until a status marker consumes them.
     if !abort {
         f.storage_batch
@@ -2288,4 +2723,122 @@ fn abort_during_publish_deferral_drops_segment_and_marks_abort() {
             .load(std::sync::atomic::Ordering::Relaxed),
         0
     );
+}
+
+/// `[ds-segments]` transitions for one copy+status batch under a
+/// forced publish deferral: held (queued, generation 0) ->
+/// submitted-not-handed (extracted to drain items, none handed to
+/// a worker) -> landed-unpublished (bytes landed, marker still
+/// PENDING, replay copy counted, completion rolled back) ->
+/// published (marker completes, per-queue totals count the copy
+/// exactly once). Unique queue/status ids keep the process-local
+/// sampler state isolated from the other drain tests.
+#[test]
+fn ds_segments_transition_held_submitted_landed_published() {
+    const QUEUE: u64 = 0xd510;
+    const STATUS: u64 = 0xd520;
+    let service = ServicesState::new(Arc::new(super::super::MockClock::new(0)));
+    let (mut memory, heap) = drain_test_memory();
+    let mut f = Factory::default();
+    f.storage_batch.statuses.insert(
+        STATUS,
+        Status {
+            refs: 8,
+            identity: UNKNOWN,
+            values: vec![PENDING],
+        },
+    );
+    f.storage_batch.queues.insert(
+        QUEUE,
+        drain_test_lane(
+            VecDeque::from([
+                Command::Copy(drain_test_copy(heap, heap + 0x300)),
+                Command::Marker(STATUS, 0),
+            ]),
+            0,
+        ),
+    );
+    // Held: both commands queued, nothing submitted or landed; the
+    // register-style peek records the snapshot without bumping the
+    // generation or totals.
+    let held_counts = ds_segment_counts(&f, QUEUE, &DsSegmentInputs::default());
+    assert_eq!(held_counts.held, 2);
+    assert_eq!(held_counts.submitted_not_handed, 0);
+    assert_eq!(held_counts.handed_to_workers, 0);
+    assert_eq!(held_counts.landed_unpublished, 0);
+    let peeked = note_ds_segments_peek(QUEUE, held_counts);
+    assert_eq!(peeked.generation, 0);
+    assert_eq!(peeked.completed_total, 0);
+    assert_eq!(peeked.failed_total, 0);
+    // Submitted: extracted into drain items exactly as the drain
+    // extracts them; the copy is submitted-not-handed (memory lane,
+    // so no file worker is involved) and nothing has landed.
+    let items: VecDeque<PipeItem> = VecDeque::from([
+        Command::Copy(drain_test_copy(heap, heap + 0x300)),
+        Command::Marker(STATUS, 0),
+    ])
+    .into_iter()
+    .map(PipeItem::from_command)
+    .collect();
+    assert_eq!(ds_submitted_not_handed(&items), 1);
+    assert_eq!(ds_handed_to_workers_in_items(&items), 0);
+    let submitted_counts = ds_segment_counts(
+        &f,
+        QUEUE,
+        &DsSegmentInputs {
+            submitted_not_handed: ds_submitted_not_handed(&items),
+            ..DsSegmentInputs::default()
+        },
+    );
+    assert_eq!(submitted_counts.submitted_not_handed, 1);
+    assert_eq!(submitted_counts.handed_to_workers, 0);
+    assert_eq!(submitted_counts.landed_unpublished, 0);
+    // Landed-unpublished: holding the graphics lock forces the
+    // marker publication to defer; the copy lands, is rolled back
+    // out of completion accounting and requeued behind its marker.
+    let held_graphics = service.graphics.lock().unwrap();
+    assert_eq!(
+        drain_lane(&mut f, &mut memory, QUEUE, false, &service, None),
+        Ok(0)
+    );
+    assert_eq!(f.storage_batch.statuses[&STATUS].values, [PENDING]);
+    let mut written = [0u8; 4];
+    memory.read_bytes(heap + 0x300, &mut written).unwrap();
+    assert_eq!(&written, b"abcd");
+    let landed = ds_segment_last(QUEUE).expect("segment snapshot recorded at drain end");
+    assert_eq!(landed.landed_unpublished, 1);
+    assert!(landed.publish_deferred);
+    assert_eq!(landed.held, 2);
+    assert_eq!(landed.submitted_not_handed, 0);
+    assert_eq!(landed.handed_to_workers, 0);
+    assert_eq!(landed.completed, 0);
+    assert_eq!(landed.completed_total, 0);
+    assert_eq!(landed.failed_total, 0);
+    assert_eq!(landed.generation, 1);
+    drop(held_graphics);
+    // Published: release replays the copy, publishes it once and
+    // completes the marker; per-queue totals count it exactly once.
+    // Retried briefly so a parallel test holding the graphics lock
+    // cannot strand the assertion (extra deferred passes only bump
+    // the generation, never the totals).
+    for _ in 0..20 {
+        assert!(drain_lane(&mut f, &mut memory, QUEUE, false, &service, None).is_ok());
+        if f.storage_batch.statuses[&STATUS].values[0] != PENDING {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(f.storage_batch.statuses[&STATUS].values, [0]);
+    assert!(f.storage_batch.queues[&QUEUE].commands.is_empty());
+    let published = ds_segment_last(QUEUE).expect("segment snapshot recorded at drain end");
+    assert_eq!(published.held, 0);
+    assert_eq!(published.submitted_not_handed, 0);
+    assert_eq!(published.landed_unpublished, 0);
+    assert!(!published.publish_deferred);
+    assert_eq!(published.published, 1);
+    assert_eq!(published.completed, 1);
+    assert_eq!(published.failed, 0);
+    assert_eq!(published.completed_total, 1);
+    assert_eq!(published.failed_total, 0);
+    assert!(published.generation >= 2);
 }

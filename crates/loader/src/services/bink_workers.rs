@@ -226,6 +226,14 @@ fn lock_pool(pool: &Mutex<Pool>) -> MutexGuard<'_, Pool> {
 }
 
 pub(super) fn register(registry: &mut ImportRegistry) {
+    // Fallback-only under `Bink2Scarlett.dll`, like the playback fixture:
+    // when a registry selects a real image as this module's provider the
+    // fixture registers nothing (neither worker names nor, through the
+    // allocator sub-registration, memory names), so it cannot claim the
+    // selected image's exports or panic against the provider check.
+    if registry.is_image_provider(DLL) {
+        return;
+    }
     let allocator = super::bink_allocator::register(registry);
     let pool = Arc::new(Mutex::new(Pool::default()));
     let p = Arc::clone(&pool);
@@ -349,6 +357,27 @@ mod tests {
         assert!(p.wait(3));
         assert_eq!(p.leaked_on_close_total, 2);
         assert_eq!(p.join_failures_total, 0);
+    }
+    #[test]
+    fn image_provider_selection_skips_worker_and_allocator_registrations() {
+        let mut registry = ImportRegistry::with_image_providers(&[DLL]).unwrap();
+        register(&mut registry);
+        for name in [
+            "BinkStartAsyncThread",
+            "BinkRequestStopAsyncThread",
+            "BinkWaitStopAsyncThread",
+            "BinkRequestStopAsyncThreadsMulti",
+            "BinkWaitStopAsyncThreadsMulti",
+            "BinkFreeGlobals",
+            "BinkSetMemory",
+            "BinkUtilMalloc",
+            "BinkUtilFree",
+        ] {
+            assert!(
+                !registry.has_binding(DLL, name),
+                "{name} must not be claimed by the fixture under an image provider"
+            );
+        }
     }
     #[test]
     fn wave35_reset() {

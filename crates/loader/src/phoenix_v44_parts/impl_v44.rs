@@ -28,8 +28,17 @@ impl GraphicsContext {
 
     pub fn set_phoenix_v44_attachment_backend<C, R>(&mut self, compiler: C, renderer: R)
     where
-        C: Fn(&[u8], &[u8], &GraphicsAbi, &GraphicsAbi, &[(u32, [u8; 8])], u32)
-            -> Result<CompiledRdna2Pipeline, GraphicsError> + Send + Sync + 'static,
+        C: Fn(
+                &[u8],
+                &[u8],
+                &GraphicsAbi,
+                &GraphicsAbi,
+                &[(u32, [u8; 8])],
+                u32,
+            ) -> Result<CompiledRdna2Pipeline, GraphicsError>
+            + Send
+            + Sync
+            + 'static,
         R: Fn(&PhoenixV44Draw<'_>) -> Result<Vec<Vec<u8>>, GraphicsError> + Send + Sync + 'static,
     {
         self.phoenix_v44_compiler = Some(Arc::new(compiler));
@@ -927,28 +936,28 @@ impl GraphicsContext {
         // sampled resources: remove exactly those used entries (with their
         // origin indices remapped) from the record handed to the texture
         // plan, whose sampled-SRV consumption check covers 8-dword SRVs.
-        let without_bound_buffer_srvs = |record: &crate::cci::NativeRecordCensus,
-                                         abi: &GraphicsAbi,
-                                         origins: &[Option<u8>]|
-         -> (crate::cci::NativeRecordCensus, Vec<Option<u8>>) {
-            let mut used = Vec::with_capacity(record.used.len());
-            let mut filtered_origins = Vec::with_capacity(record.used.len());
-            for (index, entry) in record.used.iter().enumerate() {
-                let bound_buffer_srv = entry.kind == 0
-                    && entry.root_kind == 3
-                    && entry.descriptor_words == 4
-                    && abi.scalar_buffers.iter().any(|b| b.sgpr == entry.user_data);
-                if !bound_buffer_srv {
-                    used.push(entry.clone());
-                    filtered_origins.push(origins.get(index).copied().flatten());
+        let without_bound_buffer_srvs =
+            |record: &crate::cci::NativeRecordCensus,
+             abi: &GraphicsAbi,
+             origins: &[Option<u8>]|
+             -> (crate::cci::NativeRecordCensus, Vec<Option<u8>>) {
+                let mut used = Vec::with_capacity(record.used.len());
+                let mut filtered_origins = Vec::with_capacity(record.used.len());
+                for (index, entry) in record.used.iter().enumerate() {
+                    let bound_buffer_srv = entry.kind == 0
+                        && entry.root_kind == 3
+                        && entry.descriptor_words == 4
+                        && abi.scalar_buffers.iter().any(|b| b.sgpr == entry.user_data);
+                    if !bound_buffer_srv {
+                        used.push(entry.clone());
+                        filtered_origins.push(origins.get(index).copied().flatten());
+                    }
                 }
-            }
-            let mut filtered = record.clone();
-            filtered.used = used;
-            (filtered, filtered_origins)
-        };
-        let (vs_texture_record, vs_texture_origins) =
-            without_bound_buffer_srvs(vs, &v, &vorigins);
+                let mut filtered = record.clone();
+                filtered.used = used;
+                (filtered, filtered_origins)
+            };
+        let (vs_texture_record, vs_texture_origins) = without_bound_buffer_srvs(vs, &v, &vorigins);
         phoenix_v46_texture_plan(
             &vs_texture_record,
             layout,
@@ -959,8 +968,7 @@ impl GraphicsContext {
             &vs_texture_origins,
         )
         .map_err(|e| phoenix_v61_context("VS texture plan", vs, layout, e))?;
-        let (ps_texture_record, ps_texture_origins) =
-            without_bound_buffer_srvs(ps, &p, &porigins);
+        let (ps_texture_record, ps_texture_origins) = without_bound_buffer_srvs(ps, &p, &porigins);
         let (texture_abi, textures, texture_origin_slots) = phoenix_v46_texture_plan(
             &ps_texture_record,
             layout,
@@ -1090,9 +1098,14 @@ impl GraphicsContext {
         }
         let formats = spec.render_targets.active();
         if !(1..=8).contains(&formats.len()) {
-            return Err(GraphicsError::Unsupported("V44 explicit render target count"));
+            return Err(GraphicsError::Unsupported(
+                "V44 explicit render target count",
+            ));
         }
-        if formats.iter().any(|&fmt| !matches!(fmt, 28 | 87 | 10 | 24 | 29 | 61 | 65 | 91)) {
+        if formats
+            .iter()
+            .any(|&fmt| !matches!(fmt, 28 | 87 | 10 | 24 | 29 | 61 | 65 | 91))
+        {
             if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
                 eprintln!(
                     "[PHOENIX-V44-RT-REJECT] active={:?} count={} raw={:?}",
@@ -1193,10 +1206,15 @@ impl GraphicsContext {
         for b in &bindings {
             phoenix_v44_check_binding(layout, b)?;
         }
-        let attachments = formats.iter().enumerate().map(|(i, &format)| {
-            crate::graphics_pipeline::attachment_blend(&spec.blend, i)
-                .map(|blend| (format, blend)).ok_or_else(phoenix_v61_invalid)
-        }).collect::<Result<Vec<_>, _>>()?;
+        let attachments = formats
+            .iter()
+            .enumerate()
+            .map(|(i, &format)| {
+                crate::graphics_pipeline::attachment_blend(&spec.blend, i)
+                    .map(|blend| (format, blend))
+                    .ok_or_else(phoenix_v61_invalid)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let color = spec.render_targets.active()[0];
         let compiler = self
             .phoenix_v44_compiler
@@ -1241,8 +1259,7 @@ impl GraphicsContext {
             },
         );
         self.bump_rdna2_pipelines_version();
-        self.milestone_pipelines_created =
-            self.milestone_pipelines_created.saturating_add(1);
+        self.milestone_pipelines_created = self.milestone_pipelines_created.saturating_add(1);
         eprintln!(
             "[PHOENIX-V44-PSO] prepared native explicit pipeline handle={} color={color}",
             handle.to_u64()
@@ -1693,7 +1710,12 @@ impl GraphicsContext {
                 ResourceStates::VERTEX_AND_CONSTANT_BUFFER.0,
                 65536,
             )?;
-            if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+            // Cached per process (submit_sync.rs census pattern): this
+            // runs per draw, and a per-draw `var_os` locks the environment.
+            static SLOT86_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let slot86_trace =
+                *SLOT86_TRACE.get_or_init(|| std::env::var_os("XENORA_SLOT86_TRACE").is_some());
+            if slot86_trace {
                 static COUNT: std::sync::atomic::AtomicUsize =
                     std::sync::atomic::AtomicUsize::new(0);
                 if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
@@ -2084,9 +2106,14 @@ impl GraphicsContext {
             draw_count = count
                 .checked_mul(2)
                 .ok_or(GraphicsError::InvalidDescriptor)?;
-            eprintln!(
-                "[PHOENIX-RECT] expanded {count} rectangle vertices into {draw_count} triangle-list vertices"
-            );
+            static RECT_SEQ: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            let seq = RECT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if seq <= 3 || seq % 120 == 0 {
+                eprintln!(
+                    "[PHOENIX-RECT] seq={seq} expanded {count} rectangle vertices into {draw_count} triangle-list vertices"
+                );
+            }
             expanded
         } else {
             vertices
@@ -2103,7 +2130,7 @@ impl GraphicsContext {
             .map_err(|e| phoenix_v64_draw_error("live sampled views", e))?;
         let mut textures = Vec::with_capacity(sampled.len());
         let mut samplers = Vec::with_capacity(sampled.len());
-        for (t, s, format, w, h, bytes, desc) in &sampled {
+        for (t, s, format, w, h, bytes, hash, desc) in &sampled {
             textures.push(PhoenixV44ResolvedTexture {
                 visibility: 5,
                 slot: *t,
@@ -2111,6 +2138,7 @@ impl GraphicsContext {
                 width: *w,
                 height: *h,
                 bytes,
+                content_hash: *hash,
             });
             samplers.push(PhoenixV44ResolvedSampler {
                 visibility: 5,
@@ -2189,14 +2217,32 @@ impl GraphicsContext {
             // SAFETY: see phoenix_v44_draw_explicit_impl doc; all reads
             // through `memory` above completed before this commit.
             let memory_mut_ref = (!memory_mut.is_null()).then(|| unsafe { &mut *memory_mut });
-            return self.render_color_set_with_guest_memory(st, device, target, plan.color, &plan.additional_formats, memory_mut_ref, |seeds| {
-                renderer(&PhoenixV44Draw {
-                    prepared, vertex_buffers: &vertices, constant_buffers: &constants,
-                    textures: &textures, samplers: &samplers, vertex_count: draw_count, viewport,
-                    initial: Some(seeds[0]), additional: &seeds[1..], clear, depth: depth.as_ref(),
-                    depth_state: plan.depth_state, stencil: plan.stencil, stencil_reference,
-                })
-            });
+            return self.render_color_set_with_guest_memory(
+                st,
+                device,
+                target,
+                plan.color,
+                &plan.additional_formats,
+                memory_mut_ref,
+                |seeds| {
+                    renderer(&PhoenixV44Draw {
+                        prepared,
+                        vertex_buffers: &vertices,
+                        constant_buffers: &constants,
+                        textures: &textures,
+                        samplers: &samplers,
+                        vertex_count: draw_count,
+                        viewport,
+                        initial: Some(seeds[0]),
+                        additional: &seeds[1..],
+                        clear,
+                        depth: depth.as_ref(),
+                        depth_state: plan.depth_state,
+                        stencil: plan.stencil,
+                        stencil_reference,
+                    })
+                },
+            );
         } else if plan.color == 87 {
             let r = self.phoenix_v370_color_entry(target, 87)?;
             if r.device != device
@@ -2231,10 +2277,15 @@ impl GraphicsContext {
             st.rendered_output = None;
             st.pending_clear = false;
             st.phoenix_v18_attachment_work = true;
-            eprintln!(
-                "[PHOENIX-V44-BGRA] completed vertices={count} changed={}",
-                pixels != initial
-            );
+            static V44_BGRA_SEQ: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            let seq = V44_BGRA_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if seq <= 3 || seq % 120 == 0 {
+                eprintln!(
+                    "[PHOENIX-V44-BGRA] seq={seq} completed vertices={count} changed={}",
+                    pixels != initial
+                );
+            }
         } else if plan.color != 28 {
             // Raw-format targets (10/24/29/61/91): byte-exact writeback
             // without the RGBA8 presentable commit. The target must
@@ -2308,13 +2359,17 @@ impl GraphicsContext {
             )?;
         }
         st.draw_count += 1;
-        eprintln!(
-            "[PHOENIX-V44-DRAW] completed native draw vertices={count} indexed={} color={} textures={}",
-            indexed.is_some(),
-            plan.color,
-            textures.len()
-        );
+        static V44_DRAW_SEQ: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let seq = V44_DRAW_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if seq <= 3 || seq % 120 == 0 {
+            eprintln!(
+                "[PHOENIX-V44-DRAW] seq={seq} completed native draw vertices={count} indexed={} color={} textures={}",
+                indexed.is_some(),
+                plan.color,
+                textures.len()
+            );
+        }
         Ok(())
     }
 }
-

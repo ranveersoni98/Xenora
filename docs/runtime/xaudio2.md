@@ -84,6 +84,14 @@ Sources can send to submixes or the mastering voice. Submix sends must point
 to a later processing stage or the mastering voice. All destinations of a
 voice must belong to its engine and have the same input sample rate. Active
 sends keep their destination alive. Effects and send filters are unsupported.
+Source voices accept the documented `XAUDIO2_VOICE_NOPITCH` and
+`XAUDIO2_VOICE_NOSRC` creation flags, record them, and report them through
+`GetVoiceDetails`; the mixer still sample-rate-converts a `NOSRC` voice, so
+the flag changes no audible routing here. `XAUDIO2_VOICE_USEFILTER` and
+`XAUDIO2_VOICE_MUSIC` creation remain explicit refusals. A voice callback
+object is checked for a readable object and vtable at creation; event slots
+the guest leaves unfilled are skipped at dispatch instead of refusing the
+voice, so a refill-only streaming callback (the movie-sound shape) plays.
 
 Xenora validates the finite global gain, channel gain and destination-major
 matrix coefficients against the documented amplitude bounds. Each matrix
@@ -140,7 +148,10 @@ The model stores guest addresses and lengths. Malformed or stale bytes
 produce explicit faults and source callback errors. A failed source does
 not commit its failed render segment.
 
-A completed play region releases the buffer. Finite and infinite loops
+A completed play region releases the buffer. `Discontinuity` applies the
+end-of-stream flag retroactively to the last queued buffer, as Microsoft
+documents, so its completion reports a stream end and resets the sample
+counter; on an empty queue it is an accepted no-op. Finite and infinite loops
 retain exact frame cursors and issue loop events at the boundary. `ExitLoop`
 ends the current loop pass. A stopped voice resumes from its retained cursor;
 a stopped flush removes all queued buffers. A started flush preserves its

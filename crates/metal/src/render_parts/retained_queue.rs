@@ -44,10 +44,30 @@ impl PendingDraw {
 /// FIFO of independent retained draws on one native command queue. Only use
 /// when later work does not depend on an earlier draw succeeding. A submitted
 /// target must remain reserved until its completion is consumed. In particular,
-/// do not present, alias, read or rewrite a pending target.
+/// do not alias, read or rewrite a pending target on the host. Encoding a
+/// later same-queue command buffer (for example a present that samples the
+/// target) is ordered after the draw by the queue itself, so it may be
+/// encoded immediately after submit without a host wait.
+/// How a [`RetainedDrawQueue`] reaches its `NativeCompute`: borrowed for
+/// the lifetime-bound constructor, or owned through an `Arc` for queues
+/// stored inside `'static` backend closures.
+enum DeferredGpu<'a> {
+    Borrowed(&'a NativeCompute),
+    Owned(std::sync::Arc<NativeCompute>),
+}
+
+impl DeferredGpu<'_> {
+    fn get(&self) -> &NativeCompute {
+        match self {
+            DeferredGpu::Borrowed(gpu) => gpu,
+            DeferredGpu::Owned(gpu) => gpu,
+        }
+    }
+}
+
 #[must_use = "retire submitted draws to observe GPU errors and shader faults"]
 pub struct RetainedDrawQueue<'a> {
-    gpu: &'a NativeCompute,
+    gpu: DeferredGpu<'a>,
     pending: std::collections::VecDeque<PendingDraw>,
     limit: usize,
 }
@@ -62,7 +82,29 @@ impl NativeCompute {
             ));
         }
         Ok(RetainedDrawQueue {
-            gpu: self,
+            gpu: DeferredGpu::Borrowed(self),
+            pending: std::collections::VecDeque::with_capacity(limit),
+            limit,
+        })
+    }
+
+    /// Make a bounded queue that owns an `Arc<NativeCompute>` clone, so it
+    /// can be stored in a `'static` closure (the runner installs its device
+    /// as an `Arc`). The queue keeps the device allocation alive for
+    /// exactly as long as the queue exists; pending draws are finished on
+    /// drop as usual.
+    pub fn retained_draw_queue_from_arc(
+        gpu: &std::sync::Arc<NativeCompute>,
+        limit: usize,
+    ) -> Result<RetainedDrawQueue<'static>, MetalError> {
+        if !(1..=3).contains(&limit) {
+            return Err(MetalError::new(
+                "retained queue",
+                "expected one to three slots",
+            ));
+        }
+        Ok(RetainedDrawQueue {
+            gpu: DeferredGpu::Owned(std::sync::Arc::clone(gpu)),
             pending: std::collections::VecDeque::with_capacity(limit),
             limit,
         })
@@ -90,15 +132,7 @@ impl RetainedDrawQueue<'_> {
                 "retire a draw before submitting",
             ));
         }
-        let texture = target.checked_color_target()?;
-        if self.pending.iter().any(|draw| {
-            draw.target
-                .as_ref()
-                .is_some_and(|held| std::ptr::eq(Retained::as_ptr(held), Retained::as_ptr(texture)))
-        }) {
-            return Err(MetalError::new("retained queue", "target still in flight"));
-        }
-        self.gpu.encode_retained_checked(
+        self.submit_inner(
             prepared,
             root,
             indices,
@@ -108,9 +142,117 @@ impl RetainedDrawQueue<'_> {
             blend,
             None,
             None,
+            target,
+        )
+    }
+
+    /// Commit one checked draw with an optional depth/stencil attachment,
+    /// without waiting. Same full-queue and in-flight-target refusal as
+    /// [`Self::submit`]; the caller retires the oldest draw and retries.
+    /// The depth texture needs no in-flight guard of its own: same-queue
+    /// command-buffer ordering serializes its reuse, and no host path
+    /// rewrites it outside a waited command buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_with_depth_and_stencil(
+        &mut self,
+        prepared: &PreparedRenderPipeline,
+        root: MetalBufferStream<'_>,
+        indices: Option<(&[u32], u32)>,
+        vertex_count: u32,
+        extent: [usize; 2],
+        fault_slot: u8,
+        blend: [f32; 4],
+        depth: Option<(&crate::resources::PhoenixV16Msaa, DepthState)>,
+        stencil: Option<([u32; 7], u32)>,
+        target: &crate::resources::PhoenixV16Msaa,
+    ) -> Result<(), MetalError> {
+        self.submit_inner(
+            prepared,
+            root,
+            indices,
+            vertex_count,
+            extent,
+            fault_slot,
+            blend,
+            depth,
+            stencil,
+            target,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_inner(
+        &mut self,
+        prepared: &PreparedRenderPipeline,
+        root: MetalBufferStream<'_>,
+        indices: Option<(&[u32], u32)>,
+        vertex_count: u32,
+        extent: [usize; 2],
+        fault_slot: u8,
+        blend: [f32; 4],
+        depth: Option<(&crate::resources::PhoenixV16Msaa, DepthState)>,
+        stencil: Option<([u32; 7], u32)>,
+        target: &crate::resources::PhoenixV16Msaa,
+    ) -> Result<(), MetalError> {
+        if self.pending.len() >= self.limit {
+            return Err(MetalError::new(
+                "retained queue",
+                "retire a draw before submitting",
+            ));
+        }
+        let texture = target.checked_color_target()?;
+        if self.pending.iter().any(|draw| {
+            draw.target
+                .as_ref()
+                .is_some_and(|held| std::ptr::eq(Retained::as_ptr(held), Retained::as_ptr(texture)))
+        }) {
+            return Err(MetalError::new("retained queue", "target still in flight"));
+        }
+        self.gpu.get().encode_retained_checked(
+            prepared,
+            root,
+            indices,
+            vertex_count,
+            extent,
+            fault_slot,
+            blend,
+            depth,
+            stencil,
             texture,
             Some(&mut self.pending),
         )
+    }
+
+    /// Whether the queue has no free slot for another submit.
+    pub fn is_full(&self) -> bool {
+        self.pending.len() >= self.limit
+    }
+
+    /// Whether `target`'s texture is still held by an unretired draw, so a
+    /// new submit into it would be refused. Lets callers retire the oldest
+    /// draw first instead of probing with a doomed submit.
+    pub fn target_in_flight(
+        &self,
+        target: &crate::resources::PhoenixV16Msaa,
+    ) -> Result<bool, MetalError> {
+        let texture = target.checked_color_target()?;
+        Ok(self.pending.iter().any(|draw| {
+            draw.target
+                .as_ref()
+                .is_some_and(|held| std::ptr::eq(Retained::as_ptr(held), Retained::as_ptr(texture)))
+        }))
+    }
+
+    /// Retire every already-completed draw without blocking, in FIFO
+    /// order, returning how many were retired. Stops at the first draw
+    /// still in progress; a faulting draw surfaces its error here and is
+    /// consumed (later results cannot bypass it).
+    pub fn retire_completed(&mut self) -> Result<usize, MetalError> {
+        let mut retired = 0;
+        while self.poll_oldest()? {
+            retired += 1;
+        }
+        Ok(retired)
     }
 
     /// Consume one result in submission order. An error consumes only the

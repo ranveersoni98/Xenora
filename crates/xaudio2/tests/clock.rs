@@ -214,6 +214,49 @@ fn an_hour_of_looping_audio_advances_in_one_fast_call() {
     assert!(elapsed < Duration::from_millis(250), "took {elapsed:?}");
 }
 
+#[test]
+fn discontinuity_tags_the_last_queued_buffer_as_end_of_stream() {
+    let (mut rt, _engine, voice) = engine_with_empty_source(48_000);
+    // An empty queue accepts the call as a no-op.
+    rt.discontinuity(voice).unwrap();
+    rt.submit_source_buffer(voice, &desc(100, (0, 0), (0, 0, 0), 0, 11), 0)
+        .unwrap();
+    rt.submit_source_buffer(voice, &desc(50, (0, 0), (0, 0, 0), 0, 12), 0)
+        .unwrap();
+    rt.start(voice, 0, 0).unwrap();
+    // Tagging after submission makes the LAST buffer the stream end: the
+    // first completes with a plain buffer end, the second with stream end
+    // and a sample-count reset, exactly like a submitted END_OF_STREAM.
+    rt.discontinuity(voice).unwrap();
+    rt.discontinuity(voice).unwrap();
+    let events = rt.consume(voice, 150).unwrap();
+    assert_eq!(
+        events,
+        [
+            Event::BufferStart { context: 11 },
+            Event::BufferEnd { context: 11 },
+            Event::BufferStart { context: 12 },
+            Event::BufferEnd { context: 12 },
+            Event::StreamEnd,
+        ]
+    );
+    let state = rt.state(voice, 0).unwrap();
+    assert_eq!((state.buffers_queued, state.samples_played), (0, 0));
+    // A stale handle is an invalid call, not a silent success.
+    let mut rt2 = Runtime::new();
+    let engine = rt2.create_engine(0, 1).unwrap();
+    rt2.create_mastering_voice(engine, 0, 0, 0, 0, 0, 6)
+        .unwrap();
+    let gone = rt2
+        .create_source_voice(engine, &mono_pcm16(), 0, 2.0, 0, 0, 0)
+        .unwrap();
+    rt2.destroy_voice(gone).unwrap();
+    assert!(matches!(
+        rt2.discontinuity(gone),
+        Err(xenora_xaudio2::Error::InvalidCall(_))
+    ));
+}
+
 fn engine_with_empty_source(rate: u32) -> (Runtime, EngineId, VoiceId) {
     let mut rt = Runtime::new();
     let engine = rt.create_engine(0, 1).unwrap();

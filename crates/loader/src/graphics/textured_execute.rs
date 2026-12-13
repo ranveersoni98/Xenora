@@ -9,7 +9,14 @@ impl GraphicsContext {
         swizzle: xenora_texture::SwizzleMode,
         tiled_bytes: &[u8],
     ) -> Result<GraphicsHandle, GraphicsError> {
-        self.create_committed_standard_texture2d_format(device, width, height, TextureFormat::Rgba8Unorm, swizzle, tiled_bytes)
+        self.create_committed_standard_texture2d_format(
+            device,
+            width,
+            height,
+            TextureFormat::Rgba8Unorm,
+            swizzle,
+            tiled_bytes,
+        )
     }
 
     pub(crate) fn create_committed_standard_texture2d_format(
@@ -27,24 +34,31 @@ impl GraphicsContext {
             TextureFormat::Rgba8Unorm => 4,
             _ => return Err(GraphicsError::Unsupported("standard texture format")),
         };
-        if !matches!(swizzle, SwizzleMode::Micro256BS | SwizzleMode::Block4KBS | SwizzleMode::Block64KBS)
-            || !(1..=MAX_STANDARD_TILED_DIMENSION).contains(&width)
+        if !matches!(
+            swizzle,
+            SwizzleMode::Micro256BS | SwizzleMode::Block4KBS | SwizzleMode::Block64KBS
+        ) || !(1..=MAX_STANDARD_TILED_DIMENSION).contains(&width)
             || !(1..=MAX_STANDARD_TILED_DIMENSION).contains(&height)
         {
-            return Err(GraphicsError::Unsupported("standard texture layout or extent"));
+            return Err(GraphicsError::Unsupported(
+                "standard texture layout or extent",
+            ));
         }
         let layout = TiledSurfaceLayout::new(TiledSurfaceDesc {
             width: width as usize,
             height: height as usize,
-            element: ElementLayout::from_bytes(elem).map_err(|_| GraphicsError::InvalidDescriptor)?,
+            element: ElementLayout::from_bytes(elem)
+                .map_err(|_| GraphicsError::InvalidDescriptor)?,
             swizzle,
             pipe_bank_xor: 0,
-        }).map_err(|_| GraphicsError::Unsupported("standard texture layout"))?;
+        })
+        .map_err(|_| GraphicsError::Unsupported("standard texture layout"))?;
         if tiled_bytes.len() != layout.tiled_byte_len() {
             return Err(GraphicsError::InvalidDescriptor);
         }
         let mut backing = Vec::new();
-        backing.try_reserve_exact(tiled_bytes.len())
+        backing
+            .try_reserve_exact(tiled_bytes.len())
             .map_err(|_| GraphicsError::Unsupported("standard texture backing allocation"))?;
         backing.extend_from_slice(tiled_bytes);
         let resource = self.create_committed_resource_with_texture_format(
@@ -61,8 +75,10 @@ impl GraphicsContext {
             ResourceStates::COMMON,
             None,
         )?;
-        self.resources.get_mut(&resource)
-            .expect("newly created resource").data = backing;
+        self.resources
+            .get_mut(&resource)
+            .expect("newly created resource")
+            .data = backing;
         self.swizzle_modes.insert(resource, swizzle);
         Ok(resource)
     }
@@ -95,29 +111,27 @@ impl GraphicsContext {
         }
         self.reap_address_r8_resources();
 
-        let existing = self.address_r8_resources.iter()
-            .copied()
-            .find(|h| {
-                self.resources.get(h).is_some_and(|r| {
-                    r.device == device
-                        && r.guest_backing_addr == Some(base)
-                        && r.desc.width == u64::from(width)
-                        && r.desc.height == height
-                        && r.texture_format == Some(format)
-                })
-            });
+        let existing = self.address_r8_resources.iter().copied().find(|h| {
+            self.resources.get(h).is_some_and(|r| {
+                r.device == device
+                    && r.guest_backing_addr == Some(base)
+                    && r.desc.width == u64::from(width)
+                    && r.desc.height == height
+                    && r.texture_format == Some(format)
+            })
+        });
 
         let (handle, created) = match existing {
             Some(h) => (h, false),
             None => {
                 if self.address_r8_resources.len() >= 256 {
                     return Err(GraphicsError::Unsupported(
-                        "address-backed texture capacity"
+                        "address-backed texture capacity",
                     ));
                 }
 
                 let h = self.create_borrowed_standard_texture(
-                    device, memory, base, width, height, format
+                    device, memory, base, width, height, format,
                 )?;
 
                 self.address_r8_resources.push(h);
@@ -144,10 +158,21 @@ impl GraphicsContext {
     }
 
     pub fn create_borrowed_standard_r8(
-        &mut self, device: GraphicsHandle, memory: &GuestMemory,
-        base: u64, width: u32, height: u32,
+        &mut self,
+        device: GraphicsHandle,
+        memory: &GuestMemory,
+        base: u64,
+        width: u32,
+        height: u32,
     ) -> Result<GraphicsHandle, GraphicsError> {
-        self.create_borrowed_standard_texture(device, memory, base, width, height, TextureFormat::R8Unorm)
+        self.create_borrowed_standard_texture(
+            device,
+            memory,
+            base,
+            width,
+            height,
+            TextureFormat::R8Unorm,
+        )
     }
 
     pub(crate) fn create_borrowed_standard_texture(
@@ -164,12 +189,10 @@ impl GraphicsContext {
             TextureFormat::Rgba8Unorm => 4,
             _ => return Err(GraphicsError::InvalidDescriptor),
         };
-        use xenora_texture::{
-            ElementLayout, SwizzleMode,
-            TiledSurfaceDesc, TiledSurfaceLayout,
-        };
+        use xenora_texture::{ElementLayout, SwizzleMode, TiledSurfaceDesc, TiledSurfaceLayout};
 
-        if base == 0 || base % 4096 != 0
+        if base == 0
+            || base % 4096 != 0
             || !(1..=MAX_STANDARD_TILED_DIMENSION).contains(&width)
             || !(1..=MAX_STANDARD_TILED_DIMENSION).contains(&height)
         {
@@ -184,17 +207,20 @@ impl GraphicsContext {
                 .map_err(|_| GraphicsError::InvalidDescriptor)?,
             swizzle,
             pipe_bank_xor: 0,
-        }).map_err(|_| GraphicsError::InvalidDescriptor)?;
+        })
+        .map_err(|_| GraphicsError::InvalidDescriptor)?;
 
         let size = layout.tiled_byte_len();
-        let end = base.checked_add(size as u64)
+        let end = base
+            .checked_add(size as u64)
             .ok_or(GraphicsError::InvalidDescriptor)?;
 
         memory.validate_access(base, size, "read")?;
 
         for resource in self.resources.values() {
             if let Some(other) = resource.guest_backing_addr {
-                let limit = other.checked_add(resource.data.len() as u64)
+                let limit = other
+                    .checked_add(resource.data.len() as u64)
                     .ok_or(GraphicsError::InvalidDescriptor)?;
                 if base < limit && other < end {
                     return Err(GraphicsError::InvalidDescriptor);
@@ -203,13 +229,13 @@ impl GraphicsContext {
         }
 
         let mut shadow = Vec::new();
-        shadow.try_reserve_exact(size)
+        shadow
+            .try_reserve_exact(size)
             .map_err(|_| GraphicsError::InvalidDescriptor)?;
         shadow.resize(size, 0);
 
         let handle = self.create_committed_standard_texture2d_format(
-            device, width, height, format,
-            swizzle, &shadow,
+            device, width, height, format, swizzle, &shadow,
         )?;
 
         // The validated borrowed span above (4096-aligned base, readable
@@ -258,13 +284,195 @@ impl GraphicsContext {
         // overwritten before `set_len` publishes them.
         let spare = bytes.spare_capacity_mut();
         debug_assert!(spare.len() >= size);
-        let buf = unsafe {
-            std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), size)
-        };
+        let buf = unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), size) };
         fill(buf)?;
         // SAFETY: `fill` returned `Ok`, so all `size` bytes are initialized.
         unsafe { bytes.set_len(size) };
         Ok(bytes)
+    }
+
+    /// Read a whole tiled level into a retained thread-local scratch
+    /// buffer and detile it into a fresh linear buffer, returning the
+    /// linear bytes. The tiled buffer is pure intermediate scratch (the
+    /// caller keeps only the linear output), so retaining and reusing
+    /// its allocation across reads avoids one multi-megabyte allocation
+    /// per sampled read of a tiled (e.g. 1080p Bink-plane) texture.
+    /// Retention is capped; a scratch larger than the cap is dropped.
+    /// Reentrancy is safe: the scratch is taken out of the thread-local
+    /// for the duration of the read/detile, so a nested read on the same
+    /// thread allocates its own.
+    fn read_and_detile_tiled_scratch(
+        tiled_len: usize,
+        linear_len: usize,
+        read_error: GraphicsError,
+        linear_error: GraphicsError,
+        read: impl FnOnce(&mut [u8]) -> Result<(), GraphicsError>,
+        detile: impl FnOnce(&[u8], &mut [u8]) -> Result<(), GraphicsError>,
+    ) -> Result<Vec<u8>, GraphicsError> {
+        /// Largest scratch capacity retained between reads.
+        const MAX_RETAINED_TILED_SCRATCH: usize = 32 * 1024 * 1024;
+        thread_local! {
+            static TILED_SCRATCH: std::cell::RefCell<Vec<u8>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let mut scratch = TILED_SCRATCH.with_borrow_mut(std::mem::take);
+        scratch.clear();
+        let result = (|| {
+            scratch
+                .try_reserve_exact(tiled_len)
+                .map_err(|_| read_error)?;
+            // SAFETY: `try_reserve_exact` guarantees at least `tiled_len`
+            // writable spare slots after the cleared length-0 vector; the
+            // buffer is exclusively owned here and not read until `read`
+            // has filled every byte and the length is published, matching
+            // the `fill_uninit_buffer` contract above.
+            let spare = scratch.spare_capacity_mut();
+            debug_assert!(spare.len() >= tiled_len);
+            let buf = unsafe {
+                std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), tiled_len)
+            };
+            read(buf)?;
+            // SAFETY: `read` returned `Ok`, so all `tiled_len` bytes are
+            // initialized (the one-fill contract of the caller).
+            unsafe { scratch.set_len(tiled_len) };
+            Self::fill_uninit_buffer(linear_len, linear_error, |out| detile(&scratch, out))
+        })();
+        // Return the scratch for reuse unless a nested read already
+        // retained one or this allocation exceeds the retention cap.
+        TILED_SCRATCH.with_borrow_mut(|slot| {
+            if slot.is_empty()
+                && slot.capacity() == 0
+                && scratch.capacity() <= MAX_RETAINED_TILED_SCRATCH
+            {
+                *slot = scratch;
+            }
+        });
+        result
+    }
+
+    /// Log a GPU-detile fallback, sampled to the first eight failures
+    /// process-wide so a permanently GPU-less host does not spam per read.
+    fn note_bc_detile_fallback(detail: &str) {
+        static BC_DETILE_FALLBACKS: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let count = BC_DETILE_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if count < 8 {
+            eprintln!(
+                "[BC-DETILE] GPU detile path failed ({detail}); falling back to CPU detile (fallback #{})",
+                count + 1
+            );
+        }
+    }
+
+    /// Try the GPU detile+upload path for one tiled BC1 level: detile on
+    /// the GPU via `NativeCompute::upload_tiled_bc` and read the linear
+    /// compressed bytes back. Returns `None` on ANY failure (no Metal
+    /// device, BC support unavailable, upload/readback error); the caller
+    /// then falls back to CPU detiling, so this path is purely an
+    /// optimization and never changes the returned bytes' meaning.
+    ///
+    /// The `NativeCompute` context is created once per thread and reused
+    /// (its pipeline cache and the metal crate's pooled detile ring make
+    /// repeat detiles cheap); a creation failure is remembered for the
+    /// thread so GPU-less hosts do not retry device creation per read.
+    fn try_gpu_detile_bc1(
+        layout: &xenora_texture::TiledBcTextureLayout,
+        tiled: &[u8],
+    ) -> Option<Vec<u8>> {
+        thread_local! {
+            static BC_DETILE_CONTEXT: std::cell::RefCell<
+                Option<Option<std::sync::Arc<xenora_metal::NativeCompute>>>,
+            > = const { std::cell::RefCell::new(None) };
+        }
+        let context = BC_DETILE_CONTEXT.with_borrow_mut(|slot| {
+            if slot.is_none() {
+                *slot = Some(match xenora_metal::NativeCompute::new() {
+                    Ok(context) => Some(std::sync::Arc::new(context)),
+                    Err(error) => {
+                        Self::note_bc_detile_fallback(&format!(
+                            "native Metal unavailable: {error}"
+                        ));
+                        None
+                    }
+                });
+            }
+            match slot.as_ref() {
+                Some(Some(context)) => Some(std::sync::Arc::clone(context)),
+                _ => None,
+            }
+        })?;
+        let upload = xenora_texture::TiledBcUpload::new(layout, tiled).ok()?;
+        match context.upload_tiled_bc(&upload) {
+            Ok((texture, _report)) => match texture.read_linear_bytes() {
+                Ok(bytes) => Some(bytes),
+                Err(error) => {
+                    Self::note_bc_detile_fallback(&format!("linear readback failed: {error}"));
+                    None
+                }
+            },
+            Err(error) => {
+                Self::note_bc_detile_fallback(&format!("GPU detile upload failed: {error}"));
+                None
+            }
+        }
+    }
+
+    /// Read a single-level, single-layer tiled BC1 texture (the layout
+    /// recorded in `swizzle_modes`) as tightly packed linear BC1 blocks.
+    /// The tiled bytes are read live (guest backing when present, else
+    /// the host shadow) and detiled — via the GPU upload path when it
+    /// succeeds, otherwise via CPU `linearize_cpu_into` — into the same
+    /// linear layout the uncompressed tiled branch returns for `Rgba8`.
+    fn read_tiled_bc1_sampled(
+        &self,
+        texture: &GraphicsResource,
+        memory: &GuestMemory,
+        backing: Option<u64>,
+        swizzle: xenora_texture::SwizzleMode,
+        width: u32,
+        height: u32,
+        compute_hash: bool,
+    ) -> Result<((TextureFormat, u32, u32, Vec<u8>), Option<(u64, u64)>), GraphicsError> {
+        let layout =
+            xenora_texture::TiledBcTextureLayout::new(xenora_texture::TiledBcTextureDesc {
+                width: width as usize,
+                height: height as usize,
+                mips: 1,
+                layers: 1,
+                format: xenora_texture::BcFormat::Bc1,
+                swizzle,
+                pipe_bank_xor: 0,
+            })
+            .map_err(|_| GraphicsError::Unsupported("tiled BC surface layout"))?;
+        if texture.data.len() != layout.byte_len() {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let linear = Self::read_and_detile_tiled_scratch(
+            layout.byte_len(),
+            layout.linear_layout().byte_len(),
+            GraphicsError::Unsupported("tiled sample allocation"),
+            GraphicsError::Unsupported("sample allocation"),
+            |buf| Self::read_resource_with_backing(texture, memory, 0, buf, backing),
+            |tiled, out| {
+                if let Some(gpu) = Self::try_gpu_detile_bc1(&layout, tiled) {
+                    if gpu.len() == out.len() {
+                        out.copy_from_slice(&gpu);
+                        return Ok(());
+                    }
+                    Self::note_bc_detile_fallback("GPU detile length mismatch");
+                }
+                let upload = xenora_texture::TiledBcUpload::new(&layout, tiled)
+                    .map_err(|_| GraphicsError::Unsupported("tiled BC upload"))?;
+                upload
+                    .linearize_cpu_into(0, 0, out)
+                    .map_err(|_| GraphicsError::Unsupported("detile BC texture"))
+            },
+        )?;
+        let content_hash = compute_hash.then(|| Self::sampled_texture_content_hash(&linear));
+        Ok((
+            (TextureFormat::Bc1Unorm, width, height, linear),
+            content_hash,
+        ))
     }
 
     fn sampled_hash_splitmix64(mut value: u64) -> u64 {
@@ -363,13 +571,10 @@ impl GraphicsContext {
         let Some(texture) = self.resources.get(&resource) else {
             return false;
         };
-        if texture.desc.dimension != ResourceDimension::Texture2D
-            || texture.desc.mip_levels != 1
-        {
+        if texture.desc.dimension != ResourceDimension::Texture2D || texture.desc.mip_levels != 1 {
             return false;
         }
-        texture.guest_backing_addr.is_some()
-            || self.proven_mapped_guest_backing(resource).is_some()
+        self.effective_guest_backing_addr(resource).is_some()
             || matches!(
                 self.swizzle_modes.get(&resource),
                 None | Some(xenora_texture::SwizzleMode::Linear)
@@ -378,13 +583,18 @@ impl GraphicsContext {
 
     /// Whether the at-use hash check wants this resource in the current
     /// present frame: at most once per frame per resource/address (larp
-    /// `fed_check` cadence; see `SampledHashCheckState` in handles.rs).
+    /// `fed_check` cadence; see `SampledHashCheckState` in handles.rs),
+    /// unless the resource's guest-write epoch advanced since the
+    /// stored check — a CPU-written plane rewrite (Bink writeback)
+    /// then re-checks in the same frame instead of serving the
+    /// previous frame's hash as current.
     fn sampled_hash_wants_check(&self, resource: GraphicsHandle) -> bool {
         let key = (self as *const Self as usize, resource.to_u64());
+        let epoch = self.guest_write_epoch(resource).unwrap_or(0);
         TEX_HASH_REGISTRY
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .wants_check(key, self.present_sequence)
+            .wants_check(key, self.present_sequence, epoch)
     }
 
     /// Record one at-use check against the stored hash. Diagnostics
@@ -400,7 +610,13 @@ impl GraphicsContext {
         let outcome = TEX_HASH_REGISTRY
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .record(key, frame, len, hash);
+            .record(
+                key,
+                frame,
+                len,
+                hash,
+                self.guest_write_epoch(resource).unwrap_or(0),
+            );
         if let TexHashOutcome::Mismatch { doubt_until_frame } = outcome
             && TEX_HASH_SAID.fetch_add(1, Relaxed) < TEX_HASH_SAID_BOUND
         {
@@ -414,11 +630,14 @@ impl GraphicsContext {
 
     /// Common sample readback for ordinary and explicit-ABI render paths.
     ///
-    /// The first read of a resource in a present frame goes through the
-    /// hashed staging read and records the at-use hash check above
+    /// The first read of a resource in a present frame — or the first
+    /// read after its guest-write epoch advanced (a CPU-written plane
+    /// rewrite, Bink writeback shape) — goes through the hashed staging
+    /// read and records the at-use hash check above
     /// (reusing that read's content hash, nothing is re-read or
-    /// rehashed); repeat reads in the same frame take the legacy path
-    /// and pay nothing for the hash. Film-classified textures (see
+    /// rehashed); repeat reads in the same frame at the same epoch
+    /// take the legacy path and pay nothing for the hash.
+    /// Film-classified textures (see
     /// `sampled_texture_is_film`) are exempt from that once-per-frame
     /// downsampling: every film read takes the hashed path and advances
     /// `sampled_film_read_count`. Either way the returned bytes are
@@ -430,6 +649,25 @@ impl GraphicsContext {
         format: TextureFormat,
         level: u32,
     ) -> Result<(TextureFormat, u32, u32, Vec<u8>), GraphicsError> {
+        let (format, width, height, bytes, _) =
+            self.read_sampled_texture_level_with_hash(resource, memory, format, level)?;
+        Ok((format, width, height, bytes))
+    }
+
+    /// As `read_sampled_texture_level`, also returning the content
+    /// hash the read already computed when it took the hashed path
+    /// (`Some` for film reads and first-read-per-frame checks; `None`
+    /// on the legacy repeat-read path, which computes no hash). The
+    /// hash is carried into `TextureView::content_hash` at the
+    /// loader's film/read sites so backends key sampled-texture
+    /// caches on it instead of rehashing the staged bytes.
+    fn read_sampled_texture_level_with_hash(
+        &self,
+        resource: GraphicsHandle,
+        memory: &GuestMemory,
+        format: TextureFormat,
+        level: u32,
+    ) -> Result<(TextureFormat, u32, u32, Vec<u8>, Option<(u64, u64)>), GraphicsError> {
         let film = self.sampled_texture_is_film(resource);
         if film || self.sampled_hash_wants_check(resource) {
             let (sampled, hash) =
@@ -438,11 +676,12 @@ impl GraphicsContext {
             if film {
                 Self::note_sampled_film_read();
             }
-            Ok(sampled)
+            Ok((sampled.0, sampled.1, sampled.2, sampled.3, Some(hash)))
         } else {
-            Ok(self
+            let sampled = self
                 .read_sampled_texture_level_inner(resource, memory, format, level, false)?
-                .0)
+                .0;
+            Ok((sampled.0, sampled.1, sampled.2, sampled.3, None))
         }
     }
 
@@ -454,18 +693,20 @@ impl GraphicsContext {
     /// Consumed at use by `read_sampled_texture_level`'s first-read-per-
     /// frame hash check (see `record_sampled_hash_check`); repeat reads
     /// in the same frame still take the legacy `compute_hash: false`
-    /// path and pay nothing for the hash. Threading the value further
-    /// to the runner as a cache key remains future coordination:
-    /// `TextureView` in `handles.rs` would gain a hash field, the three
-    /// `resolve_explicit_abi_sampled` tuple sites in `submit_sync.rs`
-    /// and the `Srv` arm in `phoenix_v44_parts/impl_v46.rs` would carry
-    /// it, and the runner's `sampled_texture_key` in
-    /// `crates/cli/src/runner_graphics.rs` would use it instead of
-    /// `sampled_texture_content_hash(tex.bytes)`. The null-SRV and
-    /// PhoenixV17 arms in the callers construct their bytes outside this
-    /// read and would hash those locally (or carry `None`). A truly
-    /// per-byte fused hash during the guest copy would additionally
-    /// need changes in `GuestMemory::read_bytes` /
+    /// path and pay nothing for the hash. The value is threaded to
+    /// backends through `TextureView::content_hash` (populated at the
+    /// film/read sites in this file, the three
+    /// `resolve_explicit_abi_sampled` tuple sites in `submit_sync.rs`,
+    /// and the `Srv` arm in `phoenix_v44_parts/impl_v46.rs` via
+    /// `PhoenixV44ResolvedTexture::content_hash`); the null-SRV and
+    /// PhoenixV17 arms construct their bytes outside this read and
+    /// carry `None`. The remaining step is the runner's:
+    /// `sampled_texture_key` in `crates/cli/src/runner_graphics.rs`
+    /// (sibling-owned) should prefer `TextureView::sampled_content_hash()`
+    /// / `PhoenixV44ResolvedTexture::content_hash` over
+    /// `sampled_texture_content_hash(tex.bytes)`, hashing locally only
+    /// on `None`. A truly per-byte fused hash during the guest copy
+    /// would additionally need changes in `GuestMemory::read_bytes` /
     /// `read_resource_with_backing`, also outside this file.
     #[allow(dead_code)]
     pub(crate) fn read_sampled_texture_level_hashed(
@@ -477,7 +718,10 @@ impl GraphicsContext {
     ) -> Result<((TextureFormat, u32, u32, Vec<u8>), (u64, u64)), GraphicsError> {
         let (sampled, content_hash) =
             self.read_sampled_texture_level_inner(resource, memory, format, level, true)?;
-        Ok((sampled, content_hash.expect("inner computes hash when requested")))
+        Ok((
+            sampled,
+            content_hash.expect("inner computes hash when requested"),
+        ))
     }
 
     fn read_sampled_texture_level_inner(
@@ -496,8 +740,10 @@ impl GraphicsContext {
                 if entry.desc.samples != 1 || level != 0 {
                     return Err(GraphicsError::InvalidDescriptor);
                 }
-                let w = u32::try_from(entry.desc.width).map_err(|_| GraphicsError::InvalidDescriptor)?;
-                let h = u32::try_from(entry.desc.height).map_err(|_| GraphicsError::InvalidDescriptor)?;
+                let w = u32::try_from(entry.desc.width)
+                    .map_err(|_| GraphicsError::InvalidDescriptor)?;
+                let h = u32::try_from(entry.desc.height)
+                    .map_err(|_| GraphicsError::InvalidDescriptor)?;
                 let size = format.level_size(w, h);
                 if size > entry.desc.bytes as usize {
                     return Err(GraphicsError::IndexOutOfRange);
@@ -511,8 +757,8 @@ impl GraphicsContext {
                 // target. Read the token back when it is the producer and
                 // its bytes match the requested level size; CPU-written
                 // placements (neither stamp set) keep the guest-VA read.
-                let token_produced = entry.phoenix_v36_8_draw_seq > 0
-                    || entry.phoenix_v368_clear_mask & 4 != 0;
+                let token_produced =
+                    entry.phoenix_v36_8_draw_seq > 0 || entry.phoenix_v368_clear_mask & 4 != 0;
                 if token_produced {
                     if let Some(read) = self.phoenix_v369_alpha_read.as_ref() {
                         let bytes = read(&entry.token)?;
@@ -537,7 +783,9 @@ impl GraphicsContext {
                 return Ok(((format, w, h, bytes), content_hash));
             }
         }
-        let texture = self.resources.get(&resource)
+        let texture = self
+            .resources
+            .get(&resource)
             .ok_or(GraphicsError::InvalidResourceHandle)?;
         if texture.desc.dimension != ResourceDimension::Texture2D
             || texture.desc.depth_or_array_size != 1
@@ -547,8 +795,8 @@ impl GraphicsContext {
         {
             return Err(GraphicsError::InvalidDescriptor);
         }
-        let full_width = u32::try_from(texture.desc.width)
-            .map_err(|_| GraphicsError::InvalidDescriptor)?;
+        let full_width =
+            u32::try_from(texture.desc.width).map_err(|_| GraphicsError::InvalidDescriptor)?;
         let full_height = texture.desc.height;
         let (width, height) = TextureFormat::level_extent(full_width, full_height, level);
         // CPU-written textures (the Bink movie planes are the canonical
@@ -560,37 +808,72 @@ impl GraphicsContext {
         // GPU-address mapping: `proven_mapped_guest_backing` resolves only
         // for an unbound, never-render-produced texture, so contents a
         // render target produced stay on the host shadow.
-        let backing = texture
-            .guest_backing_addr
-            .or_else(|| self.proven_mapped_guest_backing(resource));
+        let backing = self.effective_guest_backing_addr(resource);
         if let Some(&swizzle) = self.swizzle_modes.get(&resource) {
-            if level != 0 || texture.desc.mip_levels != 1 || !matches!(format, TextureFormat::Rgba8Unorm | TextureFormat::R8Unorm) {
-                return Err(GraphicsError::Unsupported("unverified tiled subresource layout"));
+            if level != 0 || texture.desc.mip_levels != 1 {
+                return Err(GraphicsError::Unsupported(
+                    "unverified tiled subresource layout",
+                ));
             }
-            let layout = xenora_texture::TiledSurfaceLayout::new(xenora_texture::TiledSurfaceDesc {
-                width: width as usize,
-                height: height as usize,
-                element: xenora_texture::ElementLayout::from_bytes(if format == TextureFormat::R8Unorm { 1 } else { 4 }).map_err(|_| GraphicsError::InvalidDescriptor)?,
-                swizzle,
-                pipe_bank_xor: 0,
-            }).map_err(|_| GraphicsError::Unsupported("tiled surface layout"))?;
+            if format == TextureFormat::Bc1Unorm {
+                return self.read_tiled_bc1_sampled(
+                    texture,
+                    memory,
+                    backing,
+                    swizzle,
+                    width,
+                    height,
+                    compute_hash,
+                );
+            }
+            if !matches!(format, TextureFormat::Rgba8Unorm | TextureFormat::R8Unorm) {
+                return Err(GraphicsError::Unsupported(
+                    "unverified tiled subresource layout",
+                ));
+            }
+            let layout =
+                xenora_texture::TiledSurfaceLayout::new(xenora_texture::TiledSurfaceDesc {
+                    width: width as usize,
+                    height: height as usize,
+                    element: xenora_texture::ElementLayout::from_bytes(
+                        if format == TextureFormat::R8Unorm {
+                            1
+                        } else {
+                            4
+                        },
+                    )
+                    .map_err(|_| GraphicsError::InvalidDescriptor)?,
+                    swizzle,
+                    pipe_bank_xor: 0,
+                })
+                .map_err(|_| GraphicsError::Unsupported("tiled surface layout"))?;
             if texture.data.len() != layout.tiled_byte_len() {
                 return Err(GraphicsError::InvalidDescriptor);
             }
-            let tiled = Self::fill_uninit_buffer(
-                layout.tiled_byte_len(),
-                GraphicsError::Unsupported("tiled sample allocation"),
-                |buf| Self::read_resource_with_backing(texture, memory, 0, buf, backing),
-            )?;
             // Detile straight into the reserved linear buffer instead of
             // `detile_to_linear` allocating a second vector: both buffers
             // are uninitialized until the read/detile overwrites every byte.
-            let linear = Self::fill_uninit_buffer(
+            // The tiled read goes through the retained scratch above, so
+            // only the returned linear buffer allocates per read.
+            //
+            // Freshness note: this read deliberately does NOT skip the
+            // live guest read/detile when `guest_write_epoch` is unchanged.
+            // The epoch only counts writes Xenora observes (guest-CPU
+            // stores inside `with_guest_write_epochs` scopes for resources
+            // bound at scope entry, plus the `note_guest_write` call sites);
+            // a host write straight into guest memory (the shape pinned by
+            // `guest_backed_tiled_plane_is_film_and_rehashes_every_read`)
+            // leaves it unchanged, so the content hash/live read remains
+            // the freshness authority for film planes.
+            let linear = Self::read_and_detile_tiled_scratch(
+                layout.tiled_byte_len(),
                 layout.linear_byte_len(),
+                GraphicsError::Unsupported("tiled sample allocation"),
                 GraphicsError::Unsupported("sample allocation"),
-                |buf| {
+                |buf| Self::read_resource_with_backing(texture, memory, 0, buf, backing),
+                |tiled, buf| {
                     layout
-                        .detile_into(&tiled, buf)
+                        .detile_into(tiled, buf)
                         .map_err(|_| GraphicsError::Unsupported("detile texture"))
                 },
             )?;
@@ -599,7 +882,10 @@ impl GraphicsContext {
         }
         let size = format.level_size(width, height);
         let offset = format.level_offset(full_width, full_height, level);
-        if offset.checked_add(size).is_none_or(|end| end > texture.data.len()) {
+        if offset
+            .checked_add(size)
+            .is_none_or(|end| end > texture.data.len())
+        {
             return Err(GraphicsError::IndexOutOfRange);
         }
         let bytes = Self::fill_uninit_buffer(
@@ -625,7 +911,17 @@ impl GraphicsContext {
         memory: &GuestMemory,
         bindings: &TableBindings,
         abi: &GraphicsAbi,
-    ) -> Result<Option<(TextureFormat, u32, u32, Vec<u8>, SamplerDesc)>, GraphicsError> {
+    ) -> Result<
+        Option<(
+            TextureFormat,
+            u32,
+            u32,
+            Vec<u8>,
+            Option<(u64, u64)>,
+            SamplerDesc,
+        )>,
+        GraphicsError,
+    > {
         if abi.texture_bindings.is_empty() {
             return Ok(None);
         }
@@ -633,7 +929,9 @@ impl GraphicsContext {
             || abi.texture_bindings[0].texture != 0
             || abi.texture_bindings[0].sampler_index != 0
         {
-            return Err(GraphicsError::Unsupported("explicit ABI texture/sampler slot subset"));
+            return Err(GraphicsError::Unsupported(
+                "explicit ABI texture/sampler slot subset",
+            ));
         }
         let (_, root_signature) = bindings
             .root_signature
@@ -648,25 +946,38 @@ impl GraphicsContext {
         let Descriptor::Sampler(mut sampler) = sampler else {
             return Err(GraphicsError::InvalidDescriptor);
         };
-        let (format, width, height, bytes) = match srv {
+        let (format, width, height, bytes, content_hash) = match srv {
             Descriptor::NullSrv { dimension, format } => {
-                if !dimension.supports_texture2d_sample()
-                    || !float_sample_compatible_format(format)
+                if !dimension.supports_texture2d_sample() || !float_sample_compatible_format(format)
                 {
                     return Err(GraphicsError::Unsupported(
                         "null SRV is incompatible with the 2D float sample pipeline",
                     ));
                 }
                 sampler.border_color = [0.0; 4];
-                (TextureFormat::Rgba8Unorm, 1, 1, vec![0; 4])
+                (TextureFormat::Rgba8Unorm, 1, 1, vec![0; 4], None)
             }
-            Descriptor::PhoenixV17MsaaSrv {resource,format:87} => {
-                if self.backend_id!=GraphicsBackendId::MetalNative{return Err(GraphicsError::NativeMetalRequired);}
-                self.phoenix_v370_sample_bgra(resource,root_signature.device,memory)?
+            Descriptor::PhoenixV17MsaaSrv {
+                resource,
+                format: 87,
+            } => {
+                if self.backend_id != GraphicsBackendId::MetalNative {
+                    return Err(GraphicsError::NativeMetalRequired);
+                }
+                let (f, w, h, b) =
+                    self.phoenix_v370_sample_bgra(resource, root_signature.device, memory)?;
+                (f, w, h, b, None)
             }
-            Descriptor::PhoenixV17MsaaSrv {resource,format:65} => {
-                if self.backend_id!=GraphicsBackendId::MetalNative{return Err(GraphicsError::NativeMetalRequired);}
-                self.phoenix_v369_sample_alpha(resource,root_signature.device,memory)?
+            Descriptor::PhoenixV17MsaaSrv {
+                resource,
+                format: 65,
+            } => {
+                if self.backend_id != GraphicsBackendId::MetalNative {
+                    return Err(GraphicsError::NativeMetalRequired);
+                }
+                let (f, w, h, b) =
+                    self.phoenix_v369_sample_alpha(resource, root_signature.device, memory)?;
+                (f, w, h, b, None)
             }
             Descriptor::Srv {
                 resource,
@@ -692,11 +1003,11 @@ impl GraphicsContext {
                 {
                     return Err(GraphicsError::ResourceLifetimeViolation);
                 }
-                self.read_sampled_texture_level(resource, memory, format, level)?
+                self.read_sampled_texture_level_with_hash(resource, memory, format, level)?
             }
             _ => return Err(GraphicsError::InvalidDescriptor),
         };
-        Ok(Some((format, width, height, bytes, sampler)))
+        Ok(Some((format, width, height, bytes, content_hash, sampler)))
     }
 
     /// Resolve constant-buffer streams declared by an explicit-ABI pipeline
@@ -788,7 +1099,9 @@ impl GraphicsContext {
                             .resources
                             .get(&resource)
                             .ok_or(GraphicsError::InvalidResourceHandle)?;
-                        if (cbv_size as usize)<need || res.device!=device {return Err(GraphicsError::InvalidDescriptor);}
+                        if (cbv_size as usize) < need || res.device != device {
+                            return Err(GraphicsError::InvalidDescriptor);
+                        }
                         let mut bytes = vec![0u8; need];
                         Self::read_resource(res, memory, offset as usize, &mut bytes)?;
                         resolved = Some(bytes);
@@ -902,12 +1215,27 @@ impl GraphicsContext {
             }
             return Ok(());
         }
-        if let Descriptor::PhoenixV17MsaaSrv{resource,format:87}=srv {
-            if target==Some(resource)||self.phoenix_v370_color_entry(resource,87)?.device!=device{return Err(GraphicsError::InvalidDescriptor);}
+        if let Descriptor::PhoenixV17MsaaSrv {
+            resource,
+            format: 87,
+        } = srv
+        {
+            if target == Some(resource)
+                || self.phoenix_v370_color_entry(resource, 87)?.device != device
+            {
+                return Err(GraphicsError::InvalidDescriptor);
+            }
             return Ok(());
         }
-        if let Descriptor::PhoenixV17MsaaSrv{resource,format:65}=srv {
-            if target==Some(resource)||self.phoenix_v369_alpha_entry(resource)?.device!=device{return Err(GraphicsError::InvalidDescriptor);}
+        if let Descriptor::PhoenixV17MsaaSrv {
+            resource,
+            format: 65,
+        } = srv
+        {
+            if target == Some(resource) || self.phoenix_v369_alpha_entry(resource)?.device != device
+            {
+                return Err(GraphicsError::InvalidDescriptor);
+            }
             return Ok(());
         }
         let Descriptor::Srv { resource, .. } = srv else {
@@ -1009,28 +1337,41 @@ impl GraphicsContext {
         let Descriptor::Sampler(mut sampler) = sampler else {
             return Err(GraphicsError::InvalidDescriptor);
         };
-        let (format, width, height, bytes) = match srv {
+        let (format, width, height, bytes, content_hash) = match srv {
             Descriptor::NullSrv { dimension, format } => {
                 // A null view reads zero, but only under a compatible access
                 // contract. Revalidate here so a direct call path cannot feed a
                 // mismatched view into the 2D float sampler.
-                if !dimension.supports_texture2d_sample()
-                    || !float_sample_compatible_format(format)
+                if !dimension.supports_texture2d_sample() || !float_sample_compatible_format(format)
                 {
                     return Err(GraphicsError::Unsupported(
                         "null SRV is incompatible with the 2D float sample pipeline",
                     ));
                 }
                 sampler.border_color = [0.0; 4];
-                (TextureFormat::Rgba8Unorm, 1, 1, vec![0; 4])
+                (TextureFormat::Rgba8Unorm, 1, 1, vec![0; 4], None)
             }
-            Descriptor::PhoenixV17MsaaSrv {resource,format:87} => {
-                if self.backend_id!=GraphicsBackendId::MetalNative{return Err(GraphicsError::NativeMetalRequired);}
-                self.phoenix_v370_sample_bgra(resource,root_signature.device,memory)?
+            Descriptor::PhoenixV17MsaaSrv {
+                resource,
+                format: 87,
+            } => {
+                if self.backend_id != GraphicsBackendId::MetalNative {
+                    return Err(GraphicsError::NativeMetalRequired);
+                }
+                let (f, w, h, b) =
+                    self.phoenix_v370_sample_bgra(resource, root_signature.device, memory)?;
+                (f, w, h, b, None)
             }
-            Descriptor::PhoenixV17MsaaSrv {resource,format:65} => {
-                if self.backend_id!=GraphicsBackendId::MetalNative{return Err(GraphicsError::NativeMetalRequired);}
-                self.phoenix_v369_sample_alpha(resource,root_signature.device,memory)?
+            Descriptor::PhoenixV17MsaaSrv {
+                resource,
+                format: 65,
+            } => {
+                if self.backend_id != GraphicsBackendId::MetalNative {
+                    return Err(GraphicsError::NativeMetalRequired);
+                }
+                let (f, w, h, b) =
+                    self.phoenix_v369_sample_alpha(resource, root_signature.device, memory)?;
+                (f, w, h, b, None)
             }
             Descriptor::Srv {
                 resource,
@@ -1056,7 +1397,7 @@ impl GraphicsContext {
                 {
                     return Err(GraphicsError::ResourceLifetimeViolation);
                 }
-                self.read_sampled_texture_level(resource, memory, format, level)?
+                self.read_sampled_texture_level_with_hash(resource, memory, format, level)?
             }
             _ => return Err(GraphicsError::InvalidDescriptor),
         };
@@ -1072,6 +1413,7 @@ impl GraphicsContext {
             width,
             height,
             bytes: &bytes,
+            content_hash,
         };
         let draw = TexturedDraw {
             positions,
@@ -1093,6 +1435,7 @@ impl GraphicsContext {
                     width,
                     height,
                     bytes: &bytes,
+                    content_hash,
                 }),
                 sampler: Some(sampler),
             })
@@ -1175,9 +1518,16 @@ impl GraphicsContext {
         if heap.revision != recorded_revision {
             debug_assert!(heap.revision > recorded_revision);
         }
-        let d=heap.slots.get(index).ok_or(GraphicsError::InvalidDescriptor)?;
-        if self.backend_id==GraphicsBackendId::MetalNative&&std::env::var_os("XENORA_PHOENIX_V36_8_SAMPLERS").is_some_and(|v|v=="1") {
-            if let Descriptor::ConsoleSampler{_words,..}=&d{return Ok(Descriptor::Sampler(phoenix_v368_sampler(_words)?));}
+        let d = heap
+            .slots
+            .get(index)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        if self.backend_id == GraphicsBackendId::MetalNative
+            && std::env::var_os("XENORA_PHOENIX_V36_8_SAMPLERS").is_some_and(|v| v == "1")
+        {
+            if let Descriptor::ConsoleSampler { _words, .. } = &d {
+                return Ok(Descriptor::Sampler(phoenix_v368_sampler(_words)?));
+            }
         }
         Ok(d)
     }
@@ -1497,7 +1847,10 @@ mod proven_guest_backing_tests {
 
         let (_d2, rendered) = rgba8_texture(&mut g);
         g.resources.get_mut(&rendered).unwrap().rendered_epoch = 1;
-        assert!(g.bind_proven_guest_backing(rendered, 0x40000, 4096).is_err());
+        assert!(
+            g.bind_proven_guest_backing(rendered, 0x40000, 4096)
+                .is_err()
+        );
         assert_eq!(g.resources[&rendered].guest_backing_addr, None);
     }
 
@@ -1544,7 +1897,11 @@ mod proven_guest_backing_tests {
 
         // Once GPU work has produced the contents, the shadow wins again:
         // the resource is render-produced and must not live-read.
-        g.resources.get_mut(&h).unwrap().data.copy_from_slice(&[9u8; 16]);
+        g.resources
+            .get_mut(&h)
+            .unwrap()
+            .data
+            .copy_from_slice(&[9u8; 16]);
         g.resources.get_mut(&h).unwrap().rendered_epoch = 1;
         assert_eq!(g.proven_mapped_guest_backing(h), None);
         assert_eq!(
@@ -1615,6 +1972,53 @@ mod proven_guest_backing_tests {
                 .3,
             frame1
         );
+    }
+
+    #[test]
+    fn with_hash_populates_film_hash_and_legacy_repeat_has_none() {
+        let mut g = GraphicsContext::new();
+        let (device, h) = rgba8_texture(&mut g);
+        let len = g.resources[&h].data.len() as u64;
+        g.reserve_gpu_address(device, 0x80000, len).unwrap();
+        g.map_gpu_address(device, 0x80000, len, h, 0).unwrap();
+        let mut m = GuestMemory::new();
+        m.map_region(0x80000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let frame1 = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        m.write_bytes(0x80000, &frame1).unwrap();
+
+        // Film-classified (single mip, proven backing): every read is
+        // hashed, and the hash threaded out is the content hash of
+        // the returned bytes — the value `TextureView::content_hash`
+        // carries to backends.
+        assert!(g.sampled_texture_is_film(h));
+        let (_, _, _, bytes, hash) = g
+            .read_sampled_texture_level_with_hash(h, &m, TextureFormat::Rgba8Unorm, 0)
+            .unwrap();
+        assert_eq!(bytes.as_slice(), &frame1);
+        assert_eq!(
+            hash,
+            Some(GraphicsContext::sampled_texture_content_hash(&frame1))
+        );
+        // A second film read in the same frame still hashes.
+        let (_, _, _, _, hash2) = g
+            .read_sampled_texture_level_with_hash(h, &m, TextureFormat::Rgba8Unorm, 0)
+            .unwrap();
+        assert_eq!(hash2, hash);
+
+        // Non-film (two mips): the first read per frame hashes, a
+        // same-frame repeat takes the legacy path and reports `None`.
+        g.resources.get_mut(&h).unwrap().desc.mip_levels = 2;
+        g.present_sequence = 1;
+        let (_, _, _, _, first) = g
+            .read_sampled_texture_level_with_hash(h, &m, TextureFormat::Rgba8Unorm, 0)
+            .unwrap();
+        assert_eq!(first, hash);
+        let (_, _, _, bytes3, repeat) = g
+            .read_sampled_texture_level_with_hash(h, &m, TextureFormat::Rgba8Unorm, 0)
+            .unwrap();
+        assert_eq!(bytes3.as_slice(), &frame1);
+        assert_eq!(repeat, None);
     }
 
     #[test]
@@ -1701,6 +2105,61 @@ mod proven_guest_backing_tests {
     }
 
     #[test]
+    fn epoch_bump_forces_same_frame_hash_recheck_on_mapped_plane() {
+        // Non-film (two mips) mapped plane: a plain same-frame rewrite
+        // does not rehash (pinned by
+        // `sampled_hash_check_at_use_records_doubt_and_preserves_live_read`),
+        // but a guest-write epoch bump — the Bink writeback signal —
+        // invalidates the stored hash entry in the same frame.
+        let mut g = GraphicsContext::new();
+        let (device, h) = rgba8_texture(&mut g);
+        g.resources.get_mut(&h).unwrap().desc.mip_levels = 2;
+        let len = g.resources[&h].data.len() as u64;
+        g.reserve_gpu_address(device, 0x80000, len).unwrap();
+        g.map_gpu_address(device, 0x80000, len, h, 0).unwrap();
+        let mut m = GuestMemory::new();
+        m.map_region(0x80000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let frame1 = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let frame2 = [16u8, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
+        m.write_bytes(0x80000, &frame1).unwrap();
+
+        let key = (&g as *const GraphicsContext as usize, h.to_u64());
+        let stored = |g: &GraphicsContext| {
+            let registry = TEX_HASH_REGISTRY
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let state = &registry.states[&key];
+            (state.last_hash, state.last_epoch)
+        };
+        let hash1 = GraphicsContext::sampled_texture_content_hash(&frame1);
+        let hash2 = GraphicsContext::sampled_texture_content_hash(&frame2);
+
+        assert_eq!(
+            g.read_sampled_texture_level(h, &m, TextureFormat::Rgba8Unorm, 0)
+                .unwrap()
+                .3,
+            frame1
+        );
+        assert_eq!(stored(&g), (Some(hash1), Some(0)));
+        let freshness_before = g.sampled_texture_freshness_key(h).unwrap();
+
+        // Guest rewrites the plane and the writeback lands as an epoch
+        // bump: the freshness key changes and the very next read in
+        // the same present frame rehashes (stored entry invalidated).
+        m.write_bytes(0x80000, &frame2).unwrap();
+        assert_eq!(g.note_guest_write(0x80000, 1), vec![h]);
+        assert_ne!(g.sampled_texture_freshness_key(h), Some(freshness_before));
+        assert_eq!(
+            g.read_sampled_texture_level(h, &m, TextureFormat::Rgba8Unorm, 0)
+                .unwrap()
+                .3,
+            frame2
+        );
+        assert_eq!(stored(&g), (Some(hash2), Some(1)));
+    }
+
+    #[test]
     fn film_classification_and_every_read_hash() {
         // Classification: linear (no swizzle entry, or SwizzleMode::Linear)
         // single-mip Texture2D is film; a tiled mode or a second mip is not.
@@ -1772,19 +2231,9 @@ mod proven_guest_backing_tests {
         m.map_region(0x40000, 8192, MemoryPermissions::READ_WRITE)
             .unwrap();
         let h = g
-            .create_borrowed_standard_texture(
-                device,
-                &m,
-                0x40000,
-                2,
-                2,
-                TextureFormat::Rgba8Unorm,
-            )
+            .create_borrowed_standard_texture(device, &m, 0x40000, 2, 2, TextureFormat::Rgba8Unorm)
             .unwrap();
-        assert_eq!(
-            g.swizzle_modes[&h],
-            xenora_texture::SwizzleMode::Block4KBS
-        );
+        assert_eq!(g.swizzle_modes[&h], xenora_texture::SwizzleMode::Block4KBS);
         assert!(g.resources[&h].guest_backing_addr.is_some());
         assert!(g.sampled_texture_is_film(h));
 
@@ -1822,5 +2271,65 @@ mod proven_guest_backing_tests {
             Some(GraphicsContext::sampled_texture_content_hash(&second))
         );
         assert!(GraphicsContext::sampled_film_read_count() >= film_before + 2);
+    }
+
+    #[test]
+    fn tiled_bc1_sampled_read_returns_linear_blocks() {
+        // A single-level BC1 texture recorded with a tiled swizzle reads
+        // back as tightly packed linear BC1 blocks. The tiled fixture is
+        // authored with xenora-texture's own tile-from-linear placement
+        // (independent of both detile implementations), and the sampled
+        // read must reproduce the authored linear bytes whether the GPU
+        // detile+upload path or the CPU fallback produced them.
+        use xenora_texture::{BcFormat, SwizzleMode, TiledBcTextureDesc, TiledBcTextureLayout};
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let h = g
+            .create_committed_resource_with_texture_format(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Texture2D,
+                    width: 8,
+                    height: 8,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: false,
+                },
+                Some(TextureFormat::Bc1Unorm),
+                ResourceStates::COMMON,
+                None,
+            )
+            .unwrap();
+
+        let layout = TiledBcTextureLayout::new(TiledBcTextureDesc {
+            width: 8,
+            height: 8,
+            mips: 1,
+            layers: 1,
+            format: BcFormat::Bc1,
+            swizzle: SwizzleMode::Block4KBS,
+            pipe_bank_xor: 0,
+        })
+        .unwrap();
+        let linear: Vec<u8> = (0..layout.linear_layout().byte_len())
+            .map(|i| (i as u8).wrapping_mul(7).wrapping_add(3))
+            .collect();
+        let footprint = layout.footprint(0, 0).unwrap();
+        let tiled = footprint.surface.tile_from_linear(&linear).unwrap();
+        assert_eq!(tiled.len(), layout.byte_len());
+        g.resources.get_mut(&h).unwrap().data = tiled;
+        g.swizzle_modes.insert(h, SwizzleMode::Block4KBS);
+
+        let m = GuestMemory::new();
+        let (format, width, height, bytes) = g
+            .read_sampled_texture_level(h, &m, TextureFormat::Bc1Unorm, 0)
+            .unwrap();
+        assert_eq!((format, width, height), (TextureFormat::Bc1Unorm, 8, 8));
+        assert_eq!(bytes, linear);
+        // Multi-level / multi-mip tiled BC layouts stay unsupported.
+        assert!(
+            g.read_sampled_texture_level(h, &m, TextureFormat::Bc1Unorm, 1)
+                .is_err()
+        );
     }
 }

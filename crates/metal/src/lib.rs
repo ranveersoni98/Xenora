@@ -63,7 +63,7 @@ pub use texture_detile::{
 };
 
 pub use texture_pipeline::{
-    BindingSlot, BoundSampledTexture, MetalRgba8Texture, Rgba8MipLevel,
+    BindingSlot, BoundSampledTexture, MetalRgba8Texture, Rgba8MipLevel, Rgba8Region,
     Rgba8TextureDesc as MetalRgba8TextureDesc,
 };
 

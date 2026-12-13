@@ -35,6 +35,10 @@ const BC_ROUND_BYTES: usize = 8;
 /// bounded by one chunk (16384 blocks * 32 records bytes = 512 KiB for
 /// the paired formats) instead of the whole stream.
 const BC_CHUNK_BLOCKS: usize = 16384;
+/// Output size at or above which multi-chunk decode is pipelined (see
+/// `bc_decode_pipelined`): below it the synchronous path runs and no
+/// thread is spawned.
+const BC_PIPELINE_MIN_BYTES: usize = 256 * 1024;
 
 const BC_TABLE_SIZE: usize = BC_MODELS * BC_BUCKETS * 2
     + 256
@@ -265,6 +269,47 @@ fn bc_decode_with(bc: u8, src: &[u8], dst: &mut [u8], t: &BcTables) -> Result<()
     bc_decode_with_chunk(bc, src, dst, t, BC_CHUNK_BLOCKS)
 }
 
+struct BcChunkSetup {
+    block_size: usize,
+    widths: &'static [u8],
+    per: usize,
+    blocks: usize,
+    stride: usize,
+}
+
+fn bc_chunk_setup(bc: u8, dst_len: usize, chunk_blocks: usize) -> Result<BcChunkSetup, ()> {
+    let block_size = match bc {
+        1 | 4 => 8,
+        3 | 5 | 6 | 7 => 16,
+        _ => return Err(()),
+    };
+    if dst_len == 0 || !dst_len.is_multiple_of(block_size) || chunk_blocks == 0 {
+        return Err(());
+    }
+    let (widths, per): (&'static [u8], usize) = match bc {
+        1 => (&[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
+        3 => (&[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
+        4 => (&[7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 1),
+        5 => (&[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2),
+        6 => (&[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2),
+        _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
+    };
+    Ok(BcChunkSetup {
+        block_size,
+        widths,
+        per,
+        blocks: dst_len / block_size,
+        stride: widths.len() * per,
+    })
+}
+
+fn bc_try_records(n: usize) -> Result<Vec<u8>, ()> {
+    let mut records = Vec::new();
+    records.try_reserve_exact(n).map_err(|_| ())?;
+    records.resize(n, 0);
+    Ok(records)
+}
+
 /// Chunked decode: lanes fill at most `chunk_blocks` blocks of records,
 /// the chunk is validated and rebuilt into `dst`, then the lanes resume
 /// for the next chunk with their state (rANS state, latches, input
@@ -273,6 +318,9 @@ fn bc_decode_with(bc: u8, src: &[u8], dst: &mut [u8], t: &BcTables) -> Result<()
 /// instead of an aborting infallible allocation, and the buffer never
 /// grows to the whole stream. Rebuild history persists across chunks
 /// because back references reach up to 256 blocks back.
+///
+/// Large multi-chunk outputs are dispatched to `bc_decode_pipelined`;
+/// everything else runs this synchronous loop on the caller's thread.
 ///
 /// Error visibility in `dst`: a chunk that fails its lane pass or its
 /// BC6/BC7 pre-validation writes nothing of that chunk (validation
@@ -287,28 +335,21 @@ fn bc_decode_with_chunk(
     t: &BcTables,
     chunk_blocks: usize,
 ) -> Result<(), ()> {
-    let block_size = match bc {
-        1 | 4 => 8,
-        3 | 5 | 6 | 7 => 16,
-        _ => return Err(()),
-    };
-    if dst.is_empty() || !dst.len().is_multiple_of(block_size) || chunk_blocks == 0 {
-        return Err(());
+    let BcChunkSetup {
+        block_size,
+        widths,
+        per,
+        blocks,
+        stride,
+    } = bc_chunk_setup(bc, dst.len(), chunk_blocks)?;
+    if blocks > chunk_blocks
+        && dst.len() >= BC_PIPELINE_MIN_BYTES
+        && std::thread::available_parallelism().map_or(false, |n| n.get() > 1)
+    {
+        return bc_decode_pipelined(bc, src, dst, t, chunk_blocks);
     }
-    let (widths, per): (&[u8], usize) = match bc {
-        1 => (&[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
-        3 => (&[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
-        4 => (&[7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 1),
-        5 => (&[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2),
-        6 => (&[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2),
-        _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
-    };
-    let blocks = dst.len() / block_size;
-    let stride = widths.len() * per;
     let chunk_records = blocks.min(chunk_blocks).checked_mul(stride).ok_or(())?;
-    let mut records = Vec::new();
-    records.try_reserve_exact(chunk_records).map_err(|_| ())?;
-    records.resize(chunk_records, 0);
+    let mut records = bc_try_records(chunk_records)?;
     let mut history = match bc {
         1 | 3 | 4 | 5 => BcHistory::Plain(bc_try_history()?),
         6 => BcHistory::Bc6(bc_try_history()?),
@@ -338,6 +379,115 @@ fn bc_decode_with_chunk(
             t,
         )?;
         first_block += chunk;
+    }
+    Ok(())
+}
+
+/// Pipelined chunked decode with at most two chunks in flight: while
+/// the caller rebuilds (validates-then-packs) the current chunk, a
+/// scoped worker lane-decodes and pre-validates the next chunk into
+/// the second records buffer. The lane schedule is strictly
+/// sequential across chunks, so the worker starts from a copy of the
+/// lane state at the current chunk boundary (`BcLaneRun` is `Copy`)
+/// and returns its advanced state, which the caller adopts before
+/// spawning the following chunk; the rebuild history stays on the
+/// caller thread because back references make rebuilds sequential
+/// anyway. The decoded bytes and the `dst` error visibility are
+/// exactly the synchronous loop's: a chunk whose lane pass or
+/// pre-validation fails is reported only after the previous chunk
+/// has been rebuilt, and is itself never written. A worker panic is
+/// reported as `Err` rather than propagated across the join.
+fn bc_decode_pipelined(
+    bc: u8,
+    src: &[u8],
+    dst: &mut [u8],
+    t: &BcTables,
+    chunk_blocks: usize,
+) -> Result<(), ()> {
+    let BcChunkSetup {
+        block_size,
+        widths,
+        per,
+        blocks,
+        stride,
+    } = bc_chunk_setup(bc, dst.len(), chunk_blocks)?;
+    let chunk_records = blocks.min(chunk_blocks).checked_mul(stride).ok_or(())?;
+    // The two in-flight records buffers are halves of one allocation,
+    // handed to the rebuild and the worker as disjoint `split_at_mut`
+    // slices each round (alternating by parity) — two `Vec`s swapped
+    // inside a loop cannot satisfy the scoped-thread borrow rules.
+    let mut records_pair = bc_try_records(chunk_records.checked_mul(2).ok_or(())?)?;
+    let mut history = match bc {
+        1 | 3 | 4 | 5 => BcHistory::Plain(bc_try_history()?),
+        6 => BcHistory::Bc6(bc_try_history()?),
+        _ => BcHistory::Bc7(bc_try_history()?),
+    };
+    let mut lanes = BcLaneRun::new(widths);
+    let mut first_block = 0;
+    let mut cur_blocks = blocks.min(chunk_blocks);
+    let mut cur_first = true;
+    lanes.run_chunk(
+        t,
+        per,
+        stride,
+        cur_blocks,
+        src,
+        &mut records_pair[..cur_blocks * stride],
+    )?;
+    bc_validate_chunk(bc, &records_pair[..cur_blocks * stride], stride, t)?;
+    // One scope per chunk pair: spawn the next chunk's lane decode,
+    // rebuild the current chunk on this thread, then join.
+    loop {
+        let next_first = first_block + cur_blocks;
+        let has_next = next_first < blocks;
+        let advanced = std::thread::scope(|scope| -> Result<bool, ()> {
+            let (first_half, second_half) = records_pair.split_at_mut(chunk_records);
+            let (cur_buf, next_buf) = if cur_first {
+                (first_half, second_half)
+            } else {
+                (second_half, first_half)
+            };
+            let mut next_blocks = 0;
+            let mut worker = None;
+            if has_next {
+                next_blocks = (blocks - next_first).min(chunk_blocks);
+                let next_end = next_first + next_blocks;
+                let lanes_in = lanes;
+                let (bc_in, per_in, stride_in, t_in, src_in, next_end_in) =
+                    (bc, per, stride, t, src, next_end);
+                let next_slice: &mut [u8] = &mut next_buf[..next_blocks * stride];
+                worker = Some(scope.spawn(move || {
+                    let mut worker_lanes = lanes_in;
+                    let mut buf = next_slice;
+                    let result = worker_lanes
+                        .run_chunk(t_in, per_in, stride_in, next_end_in, src_in, &mut *buf)
+                        .and_then(|()| bc_validate_chunk(bc_in, buf, stride_in, t_in));
+                    (worker_lanes, result)
+                }));
+            }
+            bc_rebuild_chunk(
+                bc,
+                &cur_buf[..cur_blocks * stride],
+                &mut dst[first_block * block_size..(first_block + cur_blocks) * block_size],
+                first_block,
+                block_size,
+                &mut history,
+                t,
+            )?;
+            let Some(worker_handle) = worker else {
+                return Ok(false);
+            };
+            let (worker_lanes, result) = worker_handle.join().map_err(|_| ())?;
+            result?;
+            lanes = worker_lanes;
+            cur_first = !cur_first;
+            first_block = next_first;
+            cur_blocks = next_blocks;
+            Ok(true)
+        })?;
+        if !advanced {
+            break;
+        }
     }
     Ok(())
 }
@@ -662,6 +812,7 @@ impl BcRow {
 /// the step-gating stall mask and the input cursor) carries into the next chunk unchanged; only `at`, the offset
 /// into the records buffer, resets because each chunk has its own
 /// records slice.
+#[derive(Clone, Copy)]
 struct BcLaneRun {
     lanes: [BcRow; 16],
     lane_count: usize,
@@ -1635,6 +1786,16 @@ mod bcpack_tests {
                 hex("8a7dd0583fd0583f8b7e1aeb071aeb07"),
                 "BC4 chunk={chunk}"
             );
+            // Pipelined worker lane-decode must land the same bytes,
+            // including the back reference in block 1 across the
+            // chunk boundary at chunk=1.
+            let mut pipelined = [0u8; 16];
+            bc_decode_pipelined(4, &src4, &mut pipelined, &t, chunk).unwrap();
+            assert_eq!(
+                pipelined.to_vec(),
+                hex("8a7dd0583fd0583f8b7e1aeb071aeb07"),
+                "BC4 pipelined chunk={chunk}"
+            );
         }
         let cases: [(u8, &str, &str); 5] = [
             (
@@ -1670,6 +1831,16 @@ mod bcpack_tests {
                 bc_decode_with_chunk(bc, &hex(src), &mut dst, bc_builtin_tables().unwrap(), chunk)
                     .unwrap();
                 assert_eq!(dst, expected, "BC{bc} chunk={chunk}");
+                let mut pipelined = vec![0u8; expected.len()];
+                bc_decode_pipelined(
+                    bc,
+                    &hex(src),
+                    &mut pipelined,
+                    bc_builtin_tables().unwrap(),
+                    chunk,
+                )
+                .unwrap();
+                assert_eq!(pipelined, expected, "BC{bc} pipelined chunk={chunk}");
             }
         }
     }
@@ -1720,6 +1891,41 @@ mod bcpack_tests {
             for bc in [1, 3, 4, 5, 6, 7] {
                 let mut dst = vec![0u8; 16 * (1 + round % 24)];
                 let _ = bc_decode_with(bc, &src, &mut dst, &t);
+            }
+        }
+    }
+
+    /// Pipelined decode must agree with the synchronous chunked
+    /// decode on stream outcome and on the exact `dst` contents —
+    /// including which earlier chunks were already written when a
+    /// later chunk fails — on deterministic noise inputs.
+    #[test]
+    fn pipelined_matches_sync_on_noise() {
+        let t = synthetic_tables();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for round in 0..40 {
+            let len = round * 11 % 400;
+            let src: Vec<u8> = (0..len)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed as u8
+                })
+                .collect();
+            for bc in [1, 3, 4, 5, 6, 7] {
+                for chunk in [1, 2, 5] {
+                    let mut sync_dst = vec![0xa5u8; 16 * (1 + round % 12)];
+                    let mut piped_dst = sync_dst.clone();
+                    let sync = bc_decode_with_chunk(bc, &src, &mut sync_dst, &t, chunk);
+                    let piped = bc_decode_pipelined(bc, &src, &mut piped_dst, &t, chunk);
+                    assert_eq!(
+                        piped.is_ok(),
+                        sync.is_ok(),
+                        "BC{bc} chunk={chunk} round {round}"
+                    );
+                    assert_eq!(piped_dst, sync_dst, "BC{bc} chunk={chunk} round {round}");
+                }
             }
         }
     }

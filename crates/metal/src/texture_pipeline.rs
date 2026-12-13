@@ -51,6 +51,46 @@ impl<'a> Rgba8MipLevel<'a> {
     }
 }
 
+/// A rectangular sub-region of one mip level, for dirty-region uploads
+/// that replace only the texels that changed (for example one plane of a
+/// video frame whose neighbours are untouched) instead of re-uploading
+/// the whole level. `bytes` holds `height` rows starting at successive
+/// `row_pitch` strides; the last row needs only `width * 4` bytes.
+#[derive(Debug, Clone, Copy)]
+pub struct Rgba8Region<'a> {
+    pub level: u32,
+    /// Texel column of the region's left edge within the mip level.
+    pub x: usize,
+    /// Texel row of the region's top edge within the mip level.
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
+    pub row_pitch: usize,
+    pub bytes: &'a [u8],
+}
+
+impl<'a> Rgba8Region<'a> {
+    /// Create a tightly packed region descriptor.
+    pub fn new_packed(
+        level: u32,
+        x: usize,
+        y: usize,
+        width: usize,
+        height: usize,
+        bytes: &'a [u8],
+    ) -> Self {
+        Self {
+            level,
+            x,
+            y,
+            width,
+            height,
+            row_pitch: width * RGBA8_TEXEL_BYTES,
+            bytes,
+        }
+    }
+}
+
 /// Description of an RGBA8 2D texture to allocate on Metal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rgba8TextureDesc {
@@ -114,11 +154,21 @@ fn compute_rw_usage() -> MTLTextureUsage {
     MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite
 }
 
-/// Safe wrapper owning a native Metal RGBA8 2D texture.
+/// Safe wrapper owning a native Metal sampled 2D texture.
+///
+/// The historical name says RGBA8: every constructor except
+/// [`Self::upload_r8_sampled`] allocates an RGBA8Unorm texture. The R8
+/// path stores a single-channel R8Unorm texture in the same wrapper so
+/// existing binding types (`MetalTextureBinding`, the sampled-pair APIs)
+/// keep working unchanged; the RGBA8-only upload/readback methods reject
+/// an R8-backed instance instead of silently applying a 4-byte pitch.
 #[derive(Debug, Clone)]
 pub struct MetalRgba8Texture {
     texture: Retained<ProtocolObject<dyn MTLTexture>>,
     desc: Rgba8TextureDesc,
+    /// Native pixel format of `texture` (RGBA8Unorm, or R8Unorm for the
+    /// sampled-only single-channel path).
+    pixel_format: MTLPixelFormat,
     /// Whether `replaceRegion` can write the texture directly.
     cpu_writable: bool,
     /// Set when [`Self::upload_sampled`] finished its contents with an
@@ -127,6 +177,14 @@ pub struct MetalRgba8Texture {
     /// re-optimizes for CPU access first, which is idempotent, so keeping
     /// the flag set is correct at the cost of one redundant blit there.
     gpu_optimized: bool,
+    /// Staging buffer retained between staged uploads on this texture so
+    /// a per-frame `update_staged` reuses it instead of allocating a new
+    /// Metal buffer every call. It only ever holds bytes being staged by
+    /// the synchronous (wait-completed) calls below, and every call
+    /// overwrites the region it reads before encoding, so a retained
+    /// buffer from an earlier, larger upload is safe to reuse at a
+    /// smaller size. `None` until the first staged upload.
+    staging_buffer: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
 }
 
 impl MetalRgba8Texture {
@@ -198,16 +256,34 @@ impl MetalRgba8Texture {
         usage: MTLTextureUsage,
         allow_gpu_optimized_contents: bool,
     ) -> Result<Self, MetalError> {
+        Self::allocate_with_storage_format(
+            device,
+            desc,
+            storage,
+            usage,
+            allow_gpu_optimized_contents,
+            MTLPixelFormat::RGBA8Unorm,
+        )
+    }
+
+    fn allocate_with_storage_format(
+        device: &ProtocolObject<dyn MTLDevice>,
+        desc: Rgba8TextureDesc,
+        storage: MTLStorageMode,
+        usage: MTLTextureUsage,
+        allow_gpu_optimized_contents: bool,
+        format: MTLPixelFormat,
+    ) -> Result<Self, MetalError> {
         let options = if storage == MTLStorageMode::Private {
             MTLResourceOptions::StorageModePrivate
         } else {
             MTLResourceOptions::StorageModeShared
         };
         autoreleasepool(|_| {
-            // SAFETY: Validated non-zero dimensions within MAX_TEXTURE_PIXELS and RGBA8Unorm format.
+            // SAFETY: Validated non-zero dimensions within MAX_TEXTURE_PIXELS; `format` is RGBA8Unorm or R8Unorm from the constructors above.
             let descriptor = unsafe {
                 MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                    MTLPixelFormat::RGBA8Unorm,
+                    format,
                     desc.width,
                     desc.height,
                     desc.mips > 1,
@@ -233,23 +309,38 @@ impl MetalRgba8Texture {
                 .ok_or_else(|| {
                     MetalError::new(
                         "newTextureWithDescriptor",
-                        "failed to allocate RGBA8 Metal texture",
+                        "failed to allocate sampled Metal texture",
                     )
                 })?;
 
             Ok(Self {
                 texture,
                 desc,
+                pixel_format: format,
                 cpu_writable: storage == MTLStorageMode::Shared,
                 gpu_optimized: false,
+                staging_buffer: None,
             })
         })
+    }
+
+    /// Reject the RGBA8-only paths on an R8Unorm-backed instance: their
+    /// pitch/length validation assumes four bytes per texel.
+    fn require_rgba8(&self) -> Result<(), MetalError> {
+        if self.pixel_format != MTLPixelFormat::RGBA8Unorm {
+            return Err(MetalError::new(
+                "texture format",
+                "RGBA8-only path on an R8Unorm sampled texture",
+            ));
+        }
+        Ok(())
     }
 
     /// Upload a single validated mip level into this texture.
     ///
     /// Only Shared-storage textures from `allocate` or `upload` accept CPU writes.
     pub fn upload_mip(&self, mip: &Rgba8MipLevel<'_>) -> Result<(), MetalError> {
+        self.require_rgba8()?;
         if !self.cpu_writable {
             return Err(MetalError::new(
                 "texture storage",
@@ -257,49 +348,110 @@ impl MetalRgba8Texture {
             ));
         }
         validate_mip(&self.desc, mip)?;
+        self.ensure_cpu_access()?;
+        self.replace_region(
+            0,
+            0,
+            mip.level,
+            mip.width,
+            mip.height,
+            mip.row_pitch,
+            mip.bytes,
+        )
+    }
 
-        // A texture finished by `upload_sampled` holds its contents in a
-        // GPU-optimized layout, which is the wrong layout for a CPU
-        // `replaceRegion`. Re-optimize for CPU access first (one completed
-        // blit on a throwaway queue; this path is the exception, not the
-        // upload hot path, which never sets the flag). The flag is left
-        // set because this method takes `&self`; re-optimizing an already
-        // CPU-optimized texture is a no-op in Metal.
-        if self.gpu_optimized {
-            let device = self.texture.device();
-            let queue = device.newCommandQueue().ok_or_else(|| {
-                MetalError::new(
-                    "newCommandQueue",
-                    "queue for CPU re-optimization unavailable",
-                )
-            })?;
-            self.encode_optimize_blit(&queue, false)?;
+    /// Upload only a rectangular sub-region of one mip level.
+    ///
+    /// This is the dirty-region shape: only the supplied texels are
+    /// written, so a caller whose plane changed in one rectangle (the
+    /// rest identical) pays for that rectangle, not the whole level.
+    /// RGBA8 `replaceRegion` accepts arbitrary texel-aligned origins, so
+    /// no format restriction applies. Only Shared-storage textures accept
+    /// CPU writes; Private textures use [`Self::update_staged_region`].
+    /// Omitted texels keep their contents.
+    pub fn upload_region(&self, region: &Rgba8Region<'_>) -> Result<(), MetalError> {
+        self.require_rgba8()?;
+        if !self.cpu_writable {
+            return Err(MetalError::new(
+                "texture storage",
+                "Private-storage textures require staged uploads",
+            ));
         }
+        validate_region(&self.desc, region)?;
+        self.ensure_cpu_access()?;
+        self.replace_region(
+            region.x,
+            region.y,
+            region.level,
+            region.width,
+            region.height,
+            region.row_pitch,
+            region.bytes,
+        )
+    }
 
+    /// Re-optimize a GPU-optimized texture for CPU `replaceRegion`.
+    ///
+    /// A texture finished by `upload_sampled` holds its contents in a
+    /// GPU-optimized layout, which is the wrong layout for a CPU
+    /// `replaceRegion`. Re-optimize for CPU access first (one completed
+    /// blit on a throwaway queue; this path is the exception, not the
+    /// upload hot path, which never sets the flag). The flag is left
+    /// set because the upload methods take `&self`; re-optimizing an
+    /// already CPU-optimized texture is a no-op in Metal.
+    fn ensure_cpu_access(&self) -> Result<(), MetalError> {
+        if !self.gpu_optimized {
+            return Ok(());
+        }
+        let device = self.texture.device();
+        let queue = device.newCommandQueue().ok_or_else(|| {
+            MetalError::new(
+                "newCommandQueue",
+                "queue for CPU re-optimization unavailable",
+            )
+        })?;
+        self.encode_optimize_blit(&queue, false)?;
+        Ok(())
+    }
+
+    /// One validated `replaceRegion` of `width`x`height` texels at
+    /// (`x`, `y`) of `level`. Callers validate bounds and byte length
+    /// against the texture description first.
+    fn replace_region(
+        &self,
+        x: usize,
+        y: usize,
+        level: u32,
+        width: usize,
+        height: usize,
+        row_pitch: usize,
+        bytes: &[u8],
+    ) -> Result<(), MetalError> {
         autoreleasepool(|_| {
             let region = MTLRegion {
-                origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                origin: MTLOrigin { x, y, z: 0 },
                 size: MTLSize {
-                    width: mip.width,
-                    height: mip.height,
+                    width,
+                    height,
                     depth: 1,
                 },
             };
 
-            let ptr = NonNull::new(mip.bytes.as_ptr() as *mut c_void).ok_or_else(|| {
+            let ptr = NonNull::new(bytes.as_ptr() as *mut c_void).ok_or_else(|| {
                 MetalError::new("pointer", "null data pointer for texture upload")
             })?;
 
-            // SAFETY: The bounds check verifies that mip.bytes has at least
-            // `mip.row_pitch * mip.height` bytes, the region size matches mip dimensions,
-            // the mip level is within the texture's allocated mip count, and the pointer is valid.
+            // SAFETY: The caller's validation verifies that `bytes` covers
+            // every row of the region at `row_pitch`, the rectangle lies
+            // inside the level, and the level is within the texture's
+            // allocated mip count.
             unsafe {
                 self.texture
                     .replaceRegion_mipmapLevel_withBytes_bytesPerRow(
                         region,
-                        mip.level as usize,
+                        level as usize,
                         ptr,
-                        mip.row_pitch,
+                        row_pitch,
                     );
             }
 
@@ -352,6 +504,50 @@ impl MetalRgba8Texture {
         })?;
         // `&mut` is available here, so the flag is exact: it is set only
         // when the optimize blit actually encoded and completed.
+        texture.gpu_optimized = texture.encode_optimize_blit(&queue, true)?;
+        Ok(texture)
+    }
+
+    /// Allocate a sampled-only single-channel R8Unorm texture from tightly
+    /// packed one-byte-per-texel data (`width * height` bytes).
+    ///
+    /// Sampling an `r8Unorm` texture in Metal yields `(r, 0, 0, 1)`, which
+    /// is bit-identical to the CPU expansion `[r, 0, 0, 255]` the runner
+    /// previously built per draw (alpha 255 == 1.0 in unorm), with no
+    /// expanded intermediate allocation. Usage is sampled-only
+    /// (`ShaderRead`) with the same one-shot GPU-optimized contents blit
+    /// as [`Self::upload_sampled`]. The returned wrapper keeps the
+    /// `MetalRgba8Texture` type so existing binding APIs accept it;
+    /// [`Self::pixel_format`] reports R8Unorm and the RGBA8-only methods
+    /// reject it (see `require_rgba8`).
+    pub fn upload_r8_sampled(
+        device: &ProtocolObject<dyn MTLDevice>,
+        width: usize,
+        height: usize,
+        bytes: &[u8],
+    ) -> Result<Self, MetalError> {
+        let desc = Rgba8TextureDesc::new(width, height, 1)?;
+        let expected = width
+            .checked_mul(height)
+            .ok_or_else(|| MetalError::new("R8 texture upload", "texel count overflow"))?;
+        if bytes.len() != expected {
+            return Err(MetalError::new(
+                "R8 texture upload",
+                format!("expected {expected} bytes for {width}x{height} R8 data"),
+            ));
+        }
+        let mut texture = Self::allocate_with_storage_format(
+            device,
+            desc,
+            MTLStorageMode::Shared,
+            sampled_usage(),
+            true,
+            MTLPixelFormat::R8Unorm,
+        )?;
+        texture.replace_region(0, 0, 0, width, height, width, bytes)?;
+        let queue = device.newCommandQueue().ok_or_else(|| {
+            MetalError::new("newCommandQueue", "queue for GPU optimization unavailable")
+        })?;
         texture.gpu_optimized = texture.encode_optimize_blit(&queue, true)?;
         Ok(texture)
     }
@@ -441,14 +637,14 @@ impl MetalRgba8Texture {
         // in existing callers, so they are not provably sampled-only, and
         // optimizing them here would need the same re-optimization dance
         // as `upload_mip` for no proven gain on a Private texture.
-        let texture = Self::allocate_with_storage(
+        let mut texture = Self::allocate_with_storage(
             device,
             desc,
             MTLStorageMode::Private,
             compute_rw_usage(),
             true,
         )?;
-        let report = texture.execute_staged(device, queue, mips, &plan)?;
+        let report = texture.execute_staged(mips, queue, &plan)?;
         Ok((texture, report))
     }
 
@@ -466,10 +662,38 @@ impl MetalRgba8Texture {
         mips: &[Rgba8MipLevel<'_>],
         budget: StagingBudget,
     ) -> Result<StagedUploadReport, MetalError> {
+        self.require_rgba8()?;
         let plan = plan_staged(&self.desc, mips, budget, false)?;
         let device = self.texture.device();
         Self::check_staging_device(&device, queue)?;
-        self.execute_staged(&device, queue, mips, &plan)
+        self.execute_staged(mips, queue, &plan)
+    }
+
+    /// Replace only a rectangular sub-region of one mip level through the
+    /// staging buffer, leaving every texel outside the region intact.
+    ///
+    /// This is the Private-storage counterpart of [`Self::upload_region`]:
+    /// only the region's rows are staged and blitted. The plan is built
+    /// and the region validated before any Metal object is touched.
+    pub fn update_staged_region(
+        &mut self,
+        queue: &ProtocolObject<dyn MTLCommandQueue>,
+        region: &Rgba8Region<'_>,
+        budget: StagingBudget,
+    ) -> Result<StagedUploadReport, MetalError> {
+        self.require_rgba8()?;
+        let plan = plan_staged_region(&self.desc, region, budget)?;
+        let device = self.texture.device();
+        Self::check_staging_device(&device, queue)?;
+        self.execute_staged_region(region, queue, &plan)
+    }
+
+    /// Capacity in bytes of the staging buffer retained on this texture
+    /// for staged uploads (0 before the first staged upload). Diagnostic
+    /// surface for reuse tests; contents are never observed directly.
+    #[doc(hidden)]
+    pub fn retained_staging_bytes(&self) -> usize {
+        self.staging_buffer.as_ref().map_or(0, |buf| buf.length())
     }
 
     fn check_staging_device(
@@ -486,26 +710,68 @@ impl MetalRgba8Texture {
     }
 
     fn execute_staged(
-        &self,
-        device: &ProtocolObject<dyn MTLDevice>,
-        queue: &ProtocolObject<dyn MTLCommandQueue>,
+        &mut self,
         mips: &[Rgba8MipLevel<'_>],
+        queue: &ProtocolObject<dyn MTLCommandQueue>,
         plan: &[StagedSubmission],
     ) -> Result<StagedUploadReport, MetalError> {
+        self.execute_staged_plan(queue, plan, |copy| {
+            let mip = mips
+                .iter()
+                .find(|mip| mip.level == copy.level)
+                .ok_or_else(|| MetalError::new("staged upload", "planned level missing"))?;
+            // Full-mip copies: source row is the destination row, and the
+            // source column is the copy's column within the full level.
+            Ok((mip.bytes, mip.row_pitch, copy.first_row, copy.x))
+        })
+    }
+
+    fn execute_staged_region(
+        &mut self,
+        region: &Rgba8Region<'_>,
+        queue: &ProtocolObject<dyn MTLCommandQueue>,
+        plan: &[StagedSubmission],
+    ) -> Result<StagedUploadReport, MetalError> {
+        self.execute_staged_plan(queue, plan, |copy| {
+            if copy.level != region.level {
+                return Err(MetalError::new("staged upload", "planned level missing"));
+            }
+            // Destination rows are absolute mip rows; the region's own
+            // slice starts at its top-left texel, so both the source row
+            // and the source column are region-relative (column 0),
+            // while the destination column stays `copy.x`.
+            let src_row = copy
+                .first_row
+                .checked_sub(region.y)
+                .ok_or_else(|| MetalError::new("staged upload", "planned row missing"))?;
+            Ok((region.bytes, region.row_pitch, src_row, 0))
+        })
+    }
+
+    /// Shared staged executor: fill the retained staging buffer from the
+    /// source each copy resolves to, blit, wait, repeat. The staging
+    /// buffer is allocated on first use and retained on the texture, so
+    /// repeated per-frame updates reuse it (growing only when a plan
+    /// needs more than the retained capacity) instead of allocating a
+    /// fresh Metal buffer per call. `peak_staging_bytes` reports the
+    /// plan's peak *used* staging bytes, not the retained capacity.
+    fn execute_staged_plan<'s>(
+        &mut self,
+        queue: &ProtocolObject<dyn MTLCommandQueue>,
+        plan: &[StagedSubmission],
+        mut source_for: impl FnMut(&StagedCopy) -> Result<(&'s [u8], usize, usize, usize), MetalError>,
+    ) -> Result<StagedUploadReport, MetalError> {
         let staging_len = plan.iter().map(|s| s.staging_bytes).max().unwrap_or(0);
-        let staging = device
-            .newBufferWithLength_options(staging_len, MTLResourceOptions::StorageModeShared)
-            .ok_or_else(|| MetalError::new("newBufferWithLength", "staging allocation failed"))?;
+        let staging = self.staging_buffer_for(staging_len)?;
         let mut copied = 0;
         for submission in plan {
             for copy in &submission.copies {
-                let mip = mips
-                    .iter()
-                    .find(|mip| mip.level == copy.level)
-                    .ok_or_else(|| MetalError::new("staged upload", "planned level missing"))?;
-                let tight = mip.width * RGBA8_TEXEL_BYTES;
+                let (bytes, row_pitch, src_first_row, src_x_texels) = source_for(copy)?;
+                let tight = copy.width * RGBA8_TEXEL_BYTES;
+                let src_x = src_x_texels * RGBA8_TEXEL_BYTES;
                 for row in 0..copy.rows {
-                    let src = &mip.bytes[(copy.first_row + row) * mip.row_pitch..][..tight];
+                    let src_start = (src_first_row + row) * row_pitch + src_x;
+                    let src = &bytes[src_start..][..tight];
                     let offset = copy.staging_offset + row * tight;
                     // SAFETY: The plan keeps offset + tight within staging_len, the
                     // buffer is Shared and CPU-visible, and the previous submission
@@ -526,6 +792,26 @@ impl MetalRgba8Texture {
         })
     }
 
+    /// The retained staging buffer, grown to at least `needed` bytes if
+    /// the retained capacity is smaller. A failed (re)allocation leaves
+    /// any previously retained buffer in place.
+    fn staging_buffer_for(
+        &mut self,
+        needed: usize,
+    ) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, MetalError> {
+        if let Some(buffer) = &self.staging_buffer
+            && buffer.length() >= needed
+        {
+            return Ok(Retained::clone(buffer));
+        }
+        let device = self.texture.device();
+        let buffer = device
+            .newBufferWithLength_options(needed, MTLResourceOptions::StorageModeShared)
+            .ok_or_else(|| MetalError::new("newBufferWithLength", "staging allocation failed"))?;
+        self.staging_buffer = Some(Retained::clone(&buffer));
+        Ok(buffer)
+    }
+
     fn encode_staged(
         &self,
         queue: &ProtocolObject<dyn MTLCommandQueue>,
@@ -539,8 +825,7 @@ impl MetalRgba8Texture {
             .blitCommandEncoder()
             .ok_or_else(|| MetalError::new("blitCommandEncoder", "blit encoder creation failed"))?;
         for copy in &submission.copies {
-            let (width, _) = self.desc.mip_extent(copy.level)?;
-            let pitch = width * RGBA8_TEXEL_BYTES;
+            let pitch = copy.width * RGBA8_TEXEL_BYTES;
             // SAFETY: The plan validated the level, the row range within the mip and
             // the staging range within the buffer. The command buffer retains both
             // resources, and the caller waits for completion before reusing staging.
@@ -550,11 +835,11 @@ impl MetalRgba8Texture {
                     copy.staging_offset,
                     pitch,
                     pitch * copy.rows,
-                    MTLSize { width, height: copy.rows, depth: 1 },
+                    MTLSize { width: copy.width, height: copy.rows, depth: 1 },
                     &self.texture,
                     0,
                     copy.level as usize,
-                    MTLOrigin { x: 0, y: copy.first_row, z: 0 },
+                    MTLOrigin { x: copy.x, y: copy.first_row, z: 0 },
                 );
             }
         }
@@ -574,6 +859,7 @@ impl MetalRgba8Texture {
         queue: &ProtocolObject<dyn MTLCommandQueue>,
         level: u32,
     ) -> Result<Vec<u8>, MetalError> {
+        self.require_rgba8()?;
         let (width, height) = self.desc.mip_extent(level)?;
         let pitch = width * RGBA8_TEXEL_BYTES;
         let len = pitch * height;
@@ -622,6 +908,13 @@ impl MetalRgba8Texture {
         &self.texture
     }
 
+    /// Native pixel format of the underlying texture: RGBA8Unorm for the
+    /// classic constructors, R8Unorm for [`Self::upload_r8_sampled`].
+    #[inline]
+    pub fn pixel_format(&self) -> MTLPixelFormat {
+        self.pixel_format
+    }
+
     /// Access the texture descriptor.
     #[inline]
     pub fn desc(&self) -> &Rgba8TextureDesc {
@@ -655,12 +948,18 @@ impl StagingBudget {
     }
 }
 
-/// One blit of whole rows of one mip level from the staging buffer.
+/// One blit of `rows` rows of `width` texels from the staging buffer,
+/// starting at texel (`x`, `first_row`) of `level` in the texture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StagedCopy {
     pub level: u32,
+    /// Texel column of the copy's left edge (0 for whole-row copies).
+    pub x: usize,
+    /// Texel row of the copy's first row in the destination level.
     pub first_row: usize,
     pub rows: usize,
+    /// Texels per row (the level's full width for whole-row copies).
+    pub width: usize,
     /// Byte offset of the first row in the staging buffer. Rows are packed tightly.
     pub staging_offset: usize,
 }
@@ -678,7 +977,9 @@ pub struct StagedSubmission {
 pub struct StagedUploadReport {
     /// Command buffers committed and completed.
     pub submissions: usize,
-    /// Size of the one staging buffer, the most staging memory held at once.
+    /// Most staging bytes this call used at once (the retained staging
+    /// buffer's capacity may be larger after reuse; see
+    /// [`MetalRgba8Texture::retained_staging_bytes`]).
     pub peak_staging_bytes: usize,
     /// Texel bytes copied into the texture.
     pub bytes_copied: usize,
@@ -770,13 +1071,77 @@ fn plan_staged(
             let rows = fit.min(mip.height - row);
             current.copies.push(StagedCopy {
                 level: mip.level,
+                x: 0,
                 first_row: row,
                 rows,
+                width: mip.width,
                 staging_offset: current.staging_bytes,
             });
             current.staging_bytes += rows * pitch;
             row += rows;
         }
+    }
+    if !current.copies.is_empty() {
+        plan.push(current);
+    }
+    Ok(plan)
+}
+
+/// Split one dirty-region update into budget-sized submissions of whole
+/// region rows. Like [`plan_staged_upload`], every check runs before any
+/// planning output is returned; the copies carry the region's texel
+/// column so the blit destination is the region, not the level origin.
+pub fn plan_staged_region(
+    desc: &Rgba8TextureDesc,
+    region: &Rgba8Region<'_>,
+    budget: StagingBudget,
+) -> Result<Vec<StagedSubmission>, MetalError> {
+    let desc = Rgba8TextureDesc::new(desc.width, desc.height, desc.mips)?;
+    let tight_pitch = validate_region(&desc, region)?;
+    if tight_pitch > budget.max_bytes {
+        return Err(MetalError::new(
+            "staging budget",
+            format!(
+                "budget {} is smaller than one {tight_pitch}-byte row of mip level {}",
+                budget.max_bytes, region.level
+            ),
+        ));
+    }
+    let mut plan = Vec::new();
+    let mut current = StagedSubmission {
+        copies: Vec::new(),
+        staging_bytes: 0,
+    };
+    let mut row = 0;
+    while row < region.height {
+        let fit = (budget.max_bytes - current.staging_bytes) / tight_pitch;
+        if fit == 0 {
+            if current.copies.is_empty() {
+                return Err(MetalError::new(
+                    "staging budget",
+                    "a row does not fit an empty staging buffer",
+                ));
+            }
+            plan.push(std::mem::replace(
+                &mut current,
+                StagedSubmission {
+                    copies: Vec::new(),
+                    staging_bytes: 0,
+                },
+            ));
+            continue;
+        }
+        let rows = fit.min(region.height - row);
+        current.copies.push(StagedCopy {
+            level: region.level,
+            x: region.x,
+            first_row: region.y + row,
+            rows,
+            width: region.width,
+            staging_offset: current.staging_bytes,
+        });
+        current.staging_bytes += rows * tight_pitch;
+        row += rows;
     }
     if !current.copies.is_empty() {
         plan.push(current);
@@ -833,6 +1198,66 @@ fn validate_mip(desc: &Rgba8TextureDesc, mip: &Rgba8MipLevel<'_>) -> Result<usiz
             format!(
                 "buffer length {} is less than required {}",
                 mip.bytes.len(),
+                min_bytes
+            ),
+        ));
+    }
+    Ok(tight_pitch)
+}
+
+/// Check one region against the texture description and return its tight
+/// row pitch. The byte requirement follows the region contract: every
+/// row except the last supplies a full `row_pitch`, the last row only
+/// its tight `width * 4` bytes.
+fn validate_region(desc: &Rgba8TextureDesc, region: &Rgba8Region<'_>) -> Result<usize, MetalError> {
+    let (mip_w, mip_h) = desc.mip_extent(region.level)?;
+    if region.width == 0 || region.height == 0 {
+        return Err(MetalError::new(
+            "region bounds",
+            "region width and height must be non-zero",
+        ));
+    }
+    let right = region
+        .x
+        .checked_add(region.width)
+        .ok_or_else(|| MetalError::new("region bounds", "region extent overflow"))?;
+    let bottom = region
+        .y
+        .checked_add(region.height)
+        .ok_or_else(|| MetalError::new("region bounds", "region extent overflow"))?;
+    if right > mip_w || bottom > mip_h {
+        return Err(MetalError::new(
+            "region bounds",
+            format!(
+                "region {}x{} at ({},{}) exceeds mip level {} extent {}x{}",
+                region.width, region.height, region.x, region.y, region.level, mip_w, mip_h,
+            ),
+        ));
+    }
+    let tight_pitch = region
+        .width
+        .checked_mul(RGBA8_TEXEL_BYTES)
+        .ok_or_else(|| MetalError::new("row pitch", "row pitch overflow"))?;
+    if region.row_pitch < tight_pitch {
+        return Err(MetalError::new(
+            "row pitch",
+            format!(
+                "row pitch {} smaller than tight pitch {}",
+                region.row_pitch, tight_pitch
+            ),
+        ));
+    }
+    let min_bytes = region
+        .row_pitch
+        .checked_mul(region.height - 1)
+        .and_then(|head| head.checked_add(tight_pitch))
+        .ok_or_else(|| MetalError::new("region bytes", "byte length calculation overflow"))?;
+    if region.bytes.len() < min_bytes {
+        return Err(MetalError::new(
+            "region buffer bounds",
+            format!(
+                "buffer length {} is less than required {}",
+                region.bytes.len(),
                 min_bytes
             ),
         ));
@@ -933,13 +1358,35 @@ impl BoundSampledTexture {
 mod tests {
     use super::*;
 
-    fn copy(level: u32, first_row: usize, rows: usize, staging_offset: usize) -> StagedCopy {
+    fn copy(
+        level: u32,
+        x: usize,
+        width: usize,
+        first_row: usize,
+        rows: usize,
+        staging_offset: usize,
+    ) -> StagedCopy {
         StagedCopy {
             level,
+            x,
             first_row,
             rows,
+            width,
             staging_offset,
         }
+    }
+
+    /// Whole-row copy expectation for the full-mip planner (x = 0, the
+    /// level's full width).
+    fn full_copy(
+        desc: &Rgba8TextureDesc,
+        level: u32,
+        first_row: usize,
+        rows: usize,
+        staging_offset: usize,
+    ) -> StagedCopy {
+        let (width, _) = desc.mip_extent(level).unwrap();
+        copy(level, 0, width, first_row, rows, staging_offset)
     }
 
     fn levels<'a>(desc: &Rgba8TextureDesc, bytes: &'a [u8]) -> Vec<Rgba8MipLevel<'a>> {
@@ -992,8 +1439,8 @@ mod tests {
         let desc = Rgba8TextureDesc::new(8, 4, 1).unwrap();
         let plan = plan(desc, 64);
         assert_eq!(plan.len(), 2);
-        assert_eq!(plan[0].copies, [copy(0, 0, 2, 0)]);
-        assert_eq!(plan[1].copies, [copy(0, 2, 2, 0)]);
+        assert_eq!(plan[0].copies, [full_copy(&desc, 0, 0, 2, 0)]);
+        assert_eq!(plan[1].copies, [full_copy(&desc, 0, 2, 2, 0)]);
         assert!(plan.iter().all(|s| s.staging_bytes == 64));
     }
 
@@ -1005,7 +1452,11 @@ mod tests {
         assert_eq!(plan.len(), 1);
         assert_eq!(
             plan[0].copies,
-            [copy(0, 0, 4, 0), copy(1, 0, 2, 128), copy(2, 0, 1, 160)]
+            [
+                full_copy(&desc, 0, 0, 4, 0),
+                full_copy(&desc, 1, 0, 2, 128),
+                full_copy(&desc, 2, 0, 1, 160),
+            ]
         );
         assert_eq!(plan[0].staging_bytes, 168);
     }
@@ -1018,10 +1469,13 @@ mod tests {
         let plan = plan(desc, 40);
         assert_eq!(plan.len(), 5);
         for (row, submission) in plan[..4].iter().enumerate() {
-            assert_eq!(submission.copies, [copy(0, row, 1, 0)]);
+            assert_eq!(submission.copies, [full_copy(&desc, 0, row, 1, 0)]);
             assert_eq!(submission.staging_bytes, 32);
         }
-        assert_eq!(plan[4].copies, [copy(1, 0, 2, 0), copy(2, 0, 1, 32)]);
+        assert_eq!(
+            plan[4].copies,
+            [full_copy(&desc, 1, 0, 2, 0), full_copy(&desc, 2, 0, 1, 32)]
+        );
         assert_eq!(plan[4].staging_bytes, 40);
     }
 
@@ -1042,6 +1496,8 @@ mod tests {
                     let mut offset = 0;
                     for c in &submission.copies {
                         let (mw, _) = desc.mip_extent(c.level).unwrap();
+                        assert_eq!(c.x, 0);
+                        assert_eq!(c.width, mw);
                         assert_eq!(c.first_row, next_row[c.level as usize]);
                         assert_eq!(c.staging_offset, offset);
                         assert!(c.rows > 0);
@@ -1085,5 +1541,79 @@ mod tests {
 
         let small = error(desc, &mips, 28);
         assert!(small.contains("smaller than one 32-byte row"), "{small}");
+    }
+
+    #[test]
+    fn region_validation_accepts_interior_and_edge_rectangles() {
+        let desc = Rgba8TextureDesc::new(8, 4, 2).unwrap();
+        // Interior 3x2 at (2,1): tight pitch 12, needs 12 + 12 bytes when
+        // packed, or pitch*(h-1)+tight with a padded pitch.
+        let packed = vec![0u8; 24];
+        let region = Rgba8Region::new_packed(0, 2, 1, 3, 2, &packed);
+        assert_eq!(validate_region(&desc, &region).unwrap(), 12);
+        // Right/bottom-edge flush rectangle on level 1 (4x2).
+        let edge = Rgba8Region::new_packed(1, 1, 1, 3, 1, &packed[..12]);
+        assert_eq!(validate_region(&desc, &edge).unwrap(), 12);
+        // Padded pitch: last row may end at the tight width.
+        let mut padded = Rgba8Region::new_packed(0, 0, 0, 2, 2, &packed);
+        padded.row_pitch = 16;
+        assert_eq!(validate_region(&desc, &padded).unwrap(), 8);
+    }
+
+    #[test]
+    fn region_validation_rejects_out_of_bounds_and_short_buffers() {
+        let desc = Rgba8TextureDesc::new(8, 4, 2).unwrap();
+        let bytes = vec![0u8; 256];
+        let cases: Vec<(Rgba8Region<'_>, &str)> = vec![
+            (
+                Rgba8Region::new_packed(2, 0, 0, 1, 1, &bytes[..4]),
+                "out of bounds",
+            ),
+            (Rgba8Region::new_packed(0, 0, 0, 0, 1, &bytes), "non-zero"),
+            (Rgba8Region::new_packed(0, 0, 0, 1, 0, &bytes), "non-zero"),
+            (
+                Rgba8Region::new_packed(0, 6, 0, 3, 1, &bytes),
+                "exceeds mip level 0 extent",
+            ),
+            (
+                Rgba8Region::new_packed(0, 0, 3, 1, 2, &bytes),
+                "exceeds mip level 0 extent",
+            ),
+            (
+                Rgba8Region {
+                    row_pitch: 8,
+                    ..Rgba8Region::new_packed(0, 0, 0, 3, 1, &bytes)
+                },
+                "row pitch",
+            ),
+            (
+                Rgba8Region::new_packed(0, 0, 0, 3, 2, &bytes[..23]),
+                "less than required 24",
+            ),
+        ];
+        for (region, needle) in cases {
+            let error = validate_region(&desc, &region).unwrap_err().to_string();
+            assert!(error.contains(needle), "{error} (wanted {needle})");
+        }
+    }
+
+    #[test]
+    fn region_plan_splits_rows_and_carries_texel_column() {
+        // Region 3 wide (12-byte rows) x 3 tall at (2, 1) of level 0;
+        // a 24-byte budget holds two rows per submission.
+        let desc = Rgba8TextureDesc::new(8, 4, 1).unwrap();
+        let bytes = vec![0u8; 36];
+        let region = Rgba8Region::new_packed(0, 2, 1, 3, 3, &bytes);
+        let plan = plan_staged_region(&desc, &region, StagingBudget::new(24).unwrap()).unwrap();
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].copies, [copy(0, 2, 3, 1, 2, 0)]);
+        assert_eq!(plan[0].staging_bytes, 24);
+        assert_eq!(plan[1].copies, [copy(0, 2, 3, 3, 1, 0)]);
+        assert_eq!(plan[1].staging_bytes, 12);
+        // A budget smaller than one region row is rejected up front.
+        let error = plan_staged_region(&desc, &region, StagingBudget::new(8).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("smaller than one 12-byte row"), "{error}");
     }
 }

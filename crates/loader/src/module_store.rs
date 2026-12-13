@@ -73,6 +73,23 @@ pub const MAX_PROVISIONED_MODULES: usize = crate::module_graph::MAX_PACKAGE_MODU
 /// checked before a new snapshot is inserted.
 pub const MAX_PROVISIONED_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Canonical names Xenora registers only as fallback host fixtures for a
+/// title-provided DLL of the same name. A real image carrying such a name
+/// beside the executable is package-preferred: it wins over the fixture
+/// (package-first binding, as in package startup), while the fixture serves
+/// runs where no such image is present. Membership is by canonical
+/// (ASCII-lowercase) name only; every other service-registry name remains
+/// host-owned and is never admitted over the fixture.
+pub(crate) const PACKAGE_PREFERRED_MODULES: &[&str] = &["bink2scarlett.dll"];
+
+/// Whether `canonical_name` names a package-preferred fallback-fixture
+/// module (see [`PACKAGE_PREFERRED_MODULES`]).
+pub(crate) fn is_package_preferred_module(canonical_name: &str) -> bool {
+    PACKAGE_PREFERRED_MODULES
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(canonical_name))
+}
+
 /// Caller-assigned synthetic search location. Provisioning never reads a host
 /// system directory; ordinary insertions belong to the application location.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -513,7 +530,15 @@ impl ProvisionedModuleStore {
     /// and every transitive candidate; the caller owns the live registry
     /// snapshot (built-in identities, runtime service keys and the main
     /// image name), so a host/HLE DLL is never shadowed by a title file.
-    /// Admission mutates only this (cloned) store, never a shared one.
+    /// The one exception is a package-preferred name
+    /// ([`is_package_preferred_module`], currently the real
+    /// `Bink2Scarlett.dll` over its fallback fixture): when the caller does
+    /// not report it host-provided and the contained file's export identity
+    /// matches the requested name, admission marks it as an identity-checked
+    /// runtime image, so load preparation lets its own exports own the
+    /// service-registry name within that load instead of refusing the
+    /// collision or falling back to the fixture. Admission mutates only
+    /// this (cloned) store, never a shared one.
     pub fn admit_beside_exe(
         &mut self,
         canonical_name: &str,
@@ -625,6 +650,25 @@ impl ProvisionedModuleStore {
         if !graph.modules()[0].is_dll {
             return Ok(false);
         }
+        // A package-preferred title image (the real `Bink2Scarlett.dll`
+        // beside the executable) must win over the fallback fixture
+        // registered under the same name. Admit it only under the same
+        // identity check as an explicit runtime image — its export table
+        // must name the requested module — and mark it as a runtime image
+        // so both load-preparation paths (`prepare_runtime_load` here and
+        // the runtime `LoadLibrary` preparation) let its exports own the
+        // name for this load. A file whose identity does not match is not
+        // the title DLL it claims to be and is treated as absent, leaving
+        // the fixture as the only provider.
+        let package_preferred = is_package_preferred_module(canonical_name);
+        if package_preferred
+            && !graph.modules()[0]
+                .exports
+                .as_ref()
+                .is_some_and(|exports| exports.module.eq_ignore_ascii_case(canonical_name))
+        {
+            return Ok(false);
+        }
         self.insert_at_checked(
             ProvisionedModuleLocation::Application,
             canonical_name.to_owned(),
@@ -632,6 +676,10 @@ impl ProvisionedModuleStore {
             None,
             false,
         )?;
+        if package_preferred {
+            self.runtime_images
+                .insert(canonical_name.to_ascii_lowercase());
+        }
         Ok(true)
     }
 }

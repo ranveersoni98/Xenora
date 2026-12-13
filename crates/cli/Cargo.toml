@@ -61,6 +61,7 @@ objc2-quartz-core = { version = "=0.3.2", default-features = false, features = [
 ] }
 
 [target.aarch64-apple-darwin.dependencies]
+objc2-metal = { version = "=0.3.2", default-features = false, features = ["std", "MTLPixelFormat", "MTLTexture"] }
 objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std", "AVAsset", "AVAssetReader", "AVAssetReaderOutput", "AVAssetTrack", "AVAssetTrackSegment", "AVAssetWriter", "AVAssetWriterInput", "AVMediaFormat", "AVVideoSettings", "AVTime", "objc2-core-media"] }
 objc2-core-media = { version = "0.3.2", default-features = false, features = ["std", "CMBase", "CMSampleBuffer", "CMTime", "CMFormatDescription", "objc2-core-video"] }
 objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }

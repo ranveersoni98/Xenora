@@ -2161,7 +2161,44 @@ impl Scheduler {
                             format!("+{slot_off:#x}@{ptr:#x}=[{sub_words}]")
                         };
                         let subs = format!("{} {}", sub_dump(0x30), sub_dump(0x40));
-                        Some(format!("owner={owner:#x} words=[{words}] subs={subs}"))
+                        // Ring at +0x588 (stride 0xa8 entries; head/tail/
+                        // modulo u16s at +0x598/+0x59c/+0x59e per the
+                        // cleanup helper) and the open-addressing hash
+                        // map at +0x628 (capacity), +0x62c (used keys),
+                        // +0x630 (entries, stride 0x10, u32 key first).
+                        let ring = memory.read_u64(owner + 0x588).unwrap_or(0);
+                        let ring_head = memory.read_u16(owner + 0x598).unwrap_or(0);
+                        let ring_tail = memory.read_u16(owner + 0x59c).unwrap_or(0);
+                        let ring_mod = memory.read_u16(owner + 0x59e).unwrap_or(0);
+                        let ring_entry = if ring != 0 {
+                            let at = ring + u64::from(ring_head) * 0xa8;
+                            (0..8_u64)
+                                .map(|i| match memory.read_u64(at + i * 8) {
+                                    Ok(word) => format!("{word:#x}"),
+                                    Err(_) => "?".to_owned(),
+                                })
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        } else {
+                            String::new()
+                        };
+                        let hash_cap = memory.read_u32(owner + 0x628).unwrap_or(0);
+                        let hash_used = memory.read_u32(owner + 0x62c).unwrap_or(0);
+                        let hash_base = memory.read_u64(owner + 0x630).unwrap_or(0);
+                        let hash_keys = if hash_base != 0 {
+                            (0..16_u64)
+                                .map(|i| match memory.read_u32(hash_base + i * 0x10) {
+                                    Ok(word) => format!("{word:#x}"),
+                                    Err(_) => "?".to_owned(),
+                                })
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        } else {
+                            String::new()
+                        };
+                        Some(format!(
+                            "owner={owner:#x} words=[{words}] subs={subs} ring={ring:#x} head={ring_head} tail={ring_tail} mod={ring_mod} entry=[{ring_entry}] hash_cap={hash_cap} hash_used={hash_used} hash_base={hash_base:#x} keys=[{hash_keys}]"
+                        ))
                     })
                 } else {
                     None

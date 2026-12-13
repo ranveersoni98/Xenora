@@ -63,7 +63,11 @@ fn emit_instruction(
             VectorSource::Dpp(source) => {
                 let old = format!("v[{dst}]");
                 let expression = emit_dpp_read(out, &source, &old, i)?;
-                emit_vwrite(out, dst, &expression);
+                writeln!(
+                    out,
+                    "if(active && !dpp_suppress_{i}) {{ uint value={expression}; v[{dst}]=value; vvalid[{dst}]=true; }}"
+                )
+                .unwrap();
             }
             other => emit_vwrite(out, dst, &read_source(other)?),
         },
@@ -72,7 +76,11 @@ fn emit_instruction(
                 let old = format!("v[{dst}]");
                 let expression = emit_dpp_read(out, &source, &old, i)?;
                 let lowered = crate::unary_expression(op.lowering(), &format!("({expression})"));
-                emit_vwrite(out, dst, &lowered);
+                writeln!(
+                    out,
+                    "if(active && !dpp_suppress_{i}) {{ uint value={lowered}; v[{dst}]=value; vvalid[{dst}]=true; }}"
+                )
+                .unwrap();
             }
             other => {
                 let source = read_source(other)?;
@@ -99,7 +107,11 @@ fn emit_instruction(
                 let old = format!("v[{dst}]");
                 let a = emit_dpp_read(out, &source, &old, i)?;
                 let b = vread(src1);
-                writeln!(out, "if(active) {{ uint a={a}; uint b={b};").unwrap();
+                writeln!(
+                    out,
+                    "if(active && !dpp_suppress_{i}) {{ uint a={a}; uint b={b};"
+                )
+                .unwrap();
                 let value = vector_alu_expression(op, "a", "b")?;
                 writeln!(out, "v[{dst}]={value}; vvalid[{dst}]=true; }}").unwrap();
             }
@@ -679,10 +691,16 @@ fn emit_instruction(
         DataShareWrite2 { addr, data0, data1, offset0, offset1, stride } => {
             let first = format!("(ulong({})+{}u)", vread(addr), stride.byte_offset(offset0));
             emit_lds_store_body(out, &first, 4, &vread(data0))?;
-            let second = format!("(ulong({})+{}u)", vread(addr), stride.byte_offset(offset1));
-            writeln!(out, "if({first}!={second}) {{").unwrap();
-            emit_lds_store_body(out, &second, 4, &vread(data1))?;
-            out.push_str("}\n");
+            // Equal offsets perform only the first access (guide 12.13).
+            // Both addresses share this lane's base, so address equality is
+            // decided by the compile-time offsets alone; emitting the second
+            // body unconditionally also keeps its threadgroup barriers out
+            // of a per-lane branch.
+            if stride.byte_offset(offset0) != stride.byte_offset(offset1) {
+                let second =
+                    format!("(ulong({})+{}u)", vread(addr), stride.byte_offset(offset1));
+                emit_lds_store_body(out, &second, 4, &vread(data1))?;
+            }
             emit_lds_seal(out);
         }
         DataShareRead2 { dst, addr, offset0, offset1, stride } => {
@@ -693,13 +711,17 @@ fn emit_instruction(
         }
         DataShareWrite2Wide { addr, data0, data1, offset0, offset1, stride } => {
             let first = format!("(ulong({})+{}u)", vread(addr), stride.qword_byte_offset(offset0));
-            let second = format!("(ulong({})+{}u)", vread(addr), stride.qword_byte_offset(offset1));
             emit_lds_store_body(out, &first, 4, &vread(data0))?;
             emit_lds_store_body(out, &format!("{first}+4ul"), 4, &vread(data0 + 1))?;
-            writeln!(out, "if({first}!={second}) {{").unwrap();
-            emit_lds_store_body(out, &second, 4, &vread(data1))?;
-            emit_lds_store_body(out, &format!("{second}+4ul"), 4, &vread(data1 + 1))?;
-            out.push_str("}\n");
+            // As in DataShareWrite2, the second address pair is decided by
+            // the compile-time offsets alone (equal offsets: first access
+            // only), which keeps the store barriers branch-free.
+            if stride.qword_byte_offset(offset0) != stride.qword_byte_offset(offset1) {
+                let second =
+                    format!("(ulong({})+{}u)", vread(addr), stride.qword_byte_offset(offset1));
+                emit_lds_store_body(out, &second, 4, &vread(data1))?;
+                emit_lds_store_body(out, &format!("{second}+4ul"), 4, &vread(data1 + 1))?;
+            }
             emit_lds_seal(out);
         }
         DataShareRead2Wide { dst, addr, offset0, offset1, stride } => {
@@ -724,7 +746,12 @@ fn emit_instruction(
             // Validate the pattern here so an unsupported mode is rejected at
             // compile time rather than in the shader.
             for lane in 0..64u32 {
-                phoenix_v29_swizzle_lane(pattern, lane)?;
+                phoenix_v29_swizzle_lane(pattern, lane).map_err(|_| {
+                    format!(
+                        "wave64-exactness gate: ds_swizzle_b32 pattern {pattern:#06x} at offset {:#x}: rotate/bit-reverse swizzle modes are not lowered exactly by the two-half threadgroup path; dropped-with-reason",
+                        d.offset
+                    )
+                })?;
             }
             let target = swizzle_expression(pattern)?;
             emit_cross_lane(out, dst, data, &target)?;
@@ -732,10 +759,13 @@ fn emit_instruction(
         DataSharePermute { dst, addr, data0, offset, scatter } => {
             // The selector is a 5-bit index inside one 32-lane half, matching
             // the independent reference. The payload of the highest active
-            // sender wins when two lanes select the same destination.
+            // sender wins when two lanes select the same destination. An
+            // active sender with an uninitialized data or address VGPR
+            // faults (merged at the wave exit); an inactive sender
+            // contributes zero and is never read.
             writeln!(
                 out,
-                "atomic_data[lane]=active?v[{data0}]:0u; atomic_address[lane]=(ulong(v[{addr}])+{offset}u); atomic_exec[lane]=active?1u:0u; threadgroup_barrier(mem_flags::mem_threadgroup);"
+                "if(active&&!vvalid[{data0}]) fault=true; if(active&&!vvalid[{addr}]) fault=true; atomic_data[lane]=active?v[{data0}]:0u; atomic_address[lane]=(ulong(v[{addr}])+{offset}u); atomic_exec[lane]=active?1u:0u; threadgroup_barrier(mem_flags::mem_threadgroup);"
             )
             .unwrap();
             if scatter {

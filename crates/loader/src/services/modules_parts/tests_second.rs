@@ -858,3 +858,69 @@
         assert_eq!(call_service(&registry, &mut memory, "DisableThreadLibraryCalls", 0, 0, 0), 0);
     }
 
+    #[test]
+    fn proc_lookup_without_export_table_falls_through_to_builtin_exports() {
+        // A guest module registered without an export inventory (the
+        // package-detach shape) has no authoritative table, so a lookup
+        // falls through to the built-in export map for the same handle.
+        // A module WITH a parsed table stays authoritative: an absent
+        // name resolves to null even when a same-handle built-in entry
+        // exists, matching the package binder's no-hybrid-provider rule.
+        // Tested at the Modules level: the finalized catalog cannot be
+        // mutated after registration (and dynamic registration collides
+        // with built-in handles), so seed a local catalog directly.
+        const NO_TABLE_BASE: u64 = 0x1_8006_0000;
+        const EMPTY_TABLE_BASE: u64 = 0x1_8007_0000;
+        const BUILTIN_INDEX: usize = 7;
+        let mut modules = Modules::default();
+        for base in [NO_TABLE_BASE, EMPTY_TABLE_BASE] {
+            modules.exports.insert(
+                base,
+                HashMap::from([(
+                    ImportName::Name("BinkOpen".to_owned()),
+                    BUILTIN_INDEX,
+                )]),
+            );
+        }
+        modules
+            .register_dynamic(DynamicModuleRegistration {
+                name: "bink2scarlett.dll".into(),
+                base: NO_TABLE_BASE,
+                size: 0x1000,
+                exports: None,
+                detach: None,
+                batch_members: Vec::new(),
+            })
+            .unwrap();
+        modules
+            .register_dynamic(DynamicModuleRegistration {
+                name: "authoritative.dll".into(),
+                base: EMPTY_TABLE_BASE,
+                size: 0x1000,
+                exports: Some(crate::export_table::ExportTable {
+                    time_date_stamp: 0,
+                    major_version: 0,
+                    minor_version: 0,
+                    module: "authoritative.dll".into(),
+                    ordinal_base: 1,
+                    address_table_entries: 0,
+                    name_pointers: 0,
+                    entries: Vec::new(),
+                }),
+                detach: None,
+                batch_members: Vec::new(),
+            })
+            .unwrap();
+        let memory = GuestMemory::new();
+        let trampolines = DynamicTrampolines::default();
+        let name = ImportName::Name("BinkOpen".to_owned());
+        assert_eq!(
+            modules.procedure_address(&memory, NO_TABLE_BASE, &name, &trampolines),
+            Some(trampolines.expose(BUILTIN_INDEX))
+        );
+        assert_eq!(
+            modules.procedure_address(&memory, EMPTY_TABLE_BASE, &name, &trampolines),
+            None
+        );
+    }
+

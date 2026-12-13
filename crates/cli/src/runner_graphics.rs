@@ -1428,11 +1428,63 @@ fn install_metal_backend(
     // and synchronized behind a `Mutex`.
     unsafe impl Send for HeadlessPresenter {}
 
+    // Async retirement must not lose command errors silently: frames
+    // submitted with `finish()` are normally collected by the next
+    // flight-limit retirement in `acquire_frame` (or by `flush` on sampled
+    // readback frames), but the final in-flight frames of a session would
+    // otherwise never be retired. Flush on drop and report any error,
+    // mirroring `RetainedDrawQueue`'s drop in xenora-metal. Never panics.
+    impl Drop for HeadlessPresenter {
+        fn drop(&mut self) {
+            if let Err(error) = self.0.flush() {
+                eprintln!("[presentation] unretired headless frames failed on teardown: {error}");
+            }
+        }
+    }
+
     let present_gpu = Arc::clone(&gpu);
     let presenter_pending_texture = Arc::clone(&pending_texture);
+    let presenter_texture_cache = Arc::clone(&sampled_texture_cache);
+    // Last reported `(sequence, uploads, hits, upload_bytes)` snapshot
+    // for the periodic uploads-per-frame report below.
+    let presenter_upload_report: Arc<Mutex<(u64, u64, u64, u64)>> =
+        Arc::new(Mutex::new((0, 0, 0, 0)));
     let presenter_slot: Mutex<Option<HeadlessPresenter>> = Mutex::new(None);
     let scaled_headless = config.explicit_output_resolution && frame_observer.is_none();
     graphics.set_resource_presenter(move |pixels, width, height, sequence, handle| {
+        // A loader present ends the guest frame: textures sampled up
+        // to this present stop being current-frame protected, and
+        // draws after it start a fresh protected frame (see
+        // `SampledTextureCache`). Before every present route so all
+        // routes advance the frame exactly once.
+        advance_sampled_texture_frame(&presenter_texture_cache);
+        // Periodic sampled-texture upload accounting (every 120
+        // presents, the same cadence as the readback verification
+        // below): uploads/frame rising with changed binds is the
+        // same-frame upload path working; see `SampledTextureCache`.
+        // Runs before every present route so texture/pixel-observer
+        // sessions report too, not only the headless route.
+        if sequence != 0
+            && sequence % 120 == 0
+            && let Ok(mut previous) = presenter_upload_report.lock()
+        {
+            let now = sampled_texture_cache_counters(&presenter_texture_cache);
+            if let Some(report) =
+                sampled_texture_upload_report(*previous, sequence, now)
+            {
+                eprintln!(
+                    "[sampled-texture] sequence={sequence} frames={} uploads={} ({:.3}/frame) hits={} ({:.3}/frame) upload_bytes={} ({:.1}/frame)",
+                    report.frames,
+                    report.uploads,
+                    report.uploads as f64 / report.frames as f64,
+                    report.hits,
+                    report.hits as f64 / report.frames as f64,
+                    report.upload_bytes,
+                    report.upload_bytes as f64 / report.frames as f64,
+                );
+                *previous = (sequence, now.0, now.1, now.2);
+            }
+        }
         let pending = presenter_pending_texture
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1500,11 +1552,21 @@ fn install_metal_backend(
                     config.resolution.aspect_ratio(),
                 )
                 .map_err(backend_error)?;
-            let presented = frame.finish_and_wait().map_err(backend_error)?;
+            // Async handoff: `finish` commits and returns without draining
+            // the GPU. The presenter enforces the three-frame flight limit
+            // at the next `acquire_frame`, whose retirement surfaces any
+            // command-buffer error as this closure's error (delayed, in
+            // submission order, never swallowed); `flush` on teardown (see
+            // `HeadlessPresenter`'s `Drop`) collects the final frames.
+            let presented = frame.finish().map_err(backend_error)?;
             // Verify full-frame RGBA8 readback on the first and milestone frames
             // without imposing per-frame multi-megabyte CPU readbacks on every frame.
             if verify_sampled {
-                // SAFETY: `finish_and_wait` completed the GPU render pass writing
+                // Waiting is reserved for this readback: `flush` completes
+                // every submitted frame (surfacing async errors in order)
+                // before the CPU touches the texture.
+                presenter.flush().map_err(backend_error)?;
+                // SAFETY: `flush` completed the GPU render pass writing
                 // to `presented.texture`, and the mutex prevents concurrent reuse.
                 let readback = unsafe {
                     MetalPresenter::read_texture_rgba8(
@@ -1522,6 +1584,11 @@ fn install_metal_backend(
             }
         } else {
             frame.encode_upload_rgba8(pixels).map_err(backend_error)?;
+            // Deliberately synchronous: this route (no window/texture
+            // observer, native extent) exists to verify every frame by
+            // CPU readback below, and the mismatch must surface from this
+            // present call. Waiting is reserved for readback; the async
+            // `finish` handoff above covers the production scaled path.
             let presented = frame.finish_and_wait().map_err(backend_error)?;
             // SAFETY: `finish_and_wait` completed the Metal command buffer writing to
             // `presented.texture`, and the lock prevents any concurrent reuse.
@@ -1593,8 +1660,80 @@ fn profile_draw(
 /// single texture larger than the byte budget is never cached.
 /// `XENORA_TEXTURE_CACHE=0` disables the cache (every draw uploads,
 /// byte for byte the pre-cache behaviour).
+///
+/// Eviction uses hysteresis so a cache sitting at its cap does not shed
+/// one texture per insert (only for the title to re-request it on the
+/// next frame): inserts below the high-water marks above evict nothing,
+/// and an insert that crosses a high-water mark evicts least-recently
+/// used entries in one batch down to the low-water marks
+/// (`SAMPLED_TEXTURE_CACHE_LOW_ENTRIES` / `..._LOW_BYTES`, three quarters
+/// of the high marks), so following inserts pay no eviction scan until
+/// the high marks are crossed again.
+///
+/// Two classes are never evicted:
+/// - textures sampled in the current frame (their `sampled_frame`
+///   equals the cache's current frame, advanced by
+///   `advance_sampled_texture_frame` at each loader present): evicting
+///   one mid-frame would force a re-upload when a later draw in the
+///   same frame binds it again;
+/// - pinned UI-atlas-sized textures (at most 256x256, see
+///   `sampled_texture_is_pinned`): small, hot, and cheap to keep.
+///
+/// If every retained entry is protected or pinned and the incoming
+/// texture still would not fit under the high-water marks, the incoming
+/// texture is used uncached (the pre-cache upload path) instead of
+/// evicting a protected entry or exceeding the bounds, and no entry is
+/// evicted for an insert that cannot be retained anyway. Eviction only
+/// ever drops the cache's own reference; guest data is unaffected and a
+/// caller still holding the texture keeps it alive.
+///
+/// Scheduling: there is deliberately no per-frame time slice or
+/// per-frame byte budget for uploads in this module, and no deferral
+/// queue. The Victory-xmem evidence
+/// (`artifacts/oracle/VIctory-xmem/docs/DESIGN-TEXTURE-PASS.md`)
+/// measured a 5 ms per 33 ms time-sliced texture pass on the recording
+/// thread: 88% of passes cut for time, mean write-to-screen 1.48 s
+/// and p90 over 8 s, against 25 ms with no bound. Xenora's equivalent
+/// path must not reproduce that: changed bytes hash to a new key,
+/// miss, and the `upload()` closure runs synchronously inside the
+/// same draw call that binds the texture, before that draw renders.
+/// Nothing waits for a later frame. The cache caps above are
+/// retention bounds only — eviction and the oversize bypass change
+/// what is kept, never when an upload happens; an oversize texture
+/// still uploads in the draw that binds it. The uncaching BC1 path in
+/// `render_sampled` likewise uploads on every draw that binds it.
+///
+/// Counters: `uploads`, `hits` and `upload_bytes` on
+/// `SampledTextureCache` count completed uploads (a miss whose
+/// upload succeeded; a duplicate peer upload that loses the insert
+/// race was still performed and still counts), cache hits, and the
+/// RGBA8 bytes uploaded. The presenter reports their per-frame rates
+/// every 120 present sequences (see `sampled_texture_upload_report`)
+/// so a future deferral would show up as uploads lagging changed
+/// binds instead of landing in the frame that binds them.
+///
+/// No turn gate: between a draw building its key and the pick below
+/// there is no frame counter, modulo, sampling or backoff — every
+/// submit of these single-level, tightly packed textures hashes the
+/// live bytes its slice points at right now, so a guest rewriting a
+/// movie plane between submits always hashes to a different key and
+/// can never be handed the previous frame's texture, however many
+/// unchanged submits came before it. (The longroad failure this
+/// guards against hashed guarded textures only every eighth frame,
+/// cycling stale frames from a three-buffer ring.) The `% 120`
+/// cadences elsewhere in this file sample only the periodic report
+/// above and presenter readback verification, never uploads; the
+/// uncached BC1 path uploads on every draw and reuses nothing.
+/// `stale_frame_uploads_prevented` counts the submits where this
+/// mattered: content changed since the last submit of the same
+/// shape, resolved from the current bytes (a fresh upload, or a
+/// retained texture for identical content, e.g. a ring turn back).
 const SAMPLED_TEXTURE_CACHE_MAX_ENTRIES: usize = 512;
 const SAMPLED_TEXTURE_CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
+const SAMPLED_TEXTURE_CACHE_LOW_ENTRIES: usize = 384;
+const SAMPLED_TEXTURE_CACHE_LOW_BYTES: usize = 384 * 1024 * 1024;
+/// Largest width/height (inclusive) of a texture pinned from eviction.
+const SAMPLED_TEXTURE_PIN_MAX_DIMENSION: u32 = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct SampledTextureKey {
@@ -1606,13 +1745,101 @@ struct SampledTextureKey {
     format_code: u8,
 }
 
+/// The part of a key that stays fixed when a guest rewrites the same
+/// plane in place between submits: extent and source format. The
+/// runner receives no resource identity (`TextureView` is only
+/// format, extent and the current bytes), so this shape is the
+/// finest "same texture, new frame" identity a submit can be
+/// compared against; the exact-content key above still makes the
+/// pick itself, so conflating two same-shape textures here can only
+/// move the diagnostic counter, never reuse wrong bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct SampledTextureShape {
+    width: u32,
+    height: u32,
+    format_code: u8,
+}
+
+impl SampledTextureShape {
+    fn of(key: SampledTextureKey) -> Self {
+        Self {
+            width: key.width,
+            height: key.height,
+            format_code: key.format_code,
+        }
+    }
+}
+
+struct SampledTextureEntry {
+    texture: Arc<MetalRgba8Texture>,
+    /// Cache frame in which this texture was last sampled (hit or
+    /// inserted). Entries whose frame equals the cache's current frame
+    /// are protected from eviction for the rest of that frame.
+    sampled_frame: u64,
+}
+
 #[derive(Default)]
 struct SampledTextureCache {
-    textures: HashMap<SampledTextureKey, Arc<MetalRgba8Texture>>,
+    textures: HashMap<SampledTextureKey, SampledTextureEntry>,
     /// Insertion order, refreshed on hit; the front is evicted first.
     order: VecDeque<SampledTextureKey>,
     /// Retained RGBA8 texel bytes (`width * height * 4` per entry).
     bytes: usize,
+    /// Frame epoch, advanced at each loader present
+    /// (`advance_sampled_texture_frame`); starts at 0, so entries
+    /// sampled before the first present are protected until then.
+    current_frame: u64,
+    /// Completed sampled-texture uploads (cache misses and the
+    /// uncached BC1 path), whether or not the result was retained.
+    uploads: u64,
+    /// Draws served by a cache hit (no upload performed).
+    hits: u64,
+    /// RGBA8-equivalent texel bytes uploaded by the uploads above.
+    upload_bytes: u64,
+    /// Content key of the most recent successful submit per shape
+    /// (see `SampledTextureShape`); diagnostic only — the pick never
+    /// reads this. Bounded at `SAMPLED_TEXTURE_CACHE_MAX_ENTRIES`
+    /// shapes, beyond which new shapes are simply not tracked.
+    last_submitted: HashMap<SampledTextureShape, SampledTextureKey>,
+    /// Successful submits whose content differed from the previous
+    /// successful submit of the same shape, and which therefore
+    /// resolved to a texture built from the current bytes rather
+    /// than the previous frame's texture for that shape. First
+    /// submits of a shape and unchanged resubmits do not count.
+    /// Under concurrent same-shape submits this reflects lock
+    /// acquisition order; it is a diagnostic, not a gate.
+    stale_frame_uploads_prevented: u64,
+}
+
+impl SampledTextureCache {
+    /// Record one successful submit (a hit, or a completed upload)
+    /// of `key` and report whether its content changed since the
+    /// previous submit of the same shape. Every changed submit
+    /// increments `stale_frame_uploads_prevented`: by construction
+    /// of the exact-key pick such a submit is never served the
+    /// previous frame's texture, so the stale use it would have
+    /// been under any turn-skipping scheme is prevented. Called
+    /// under the cache lock on every resolution path of
+    /// `cached_sampled_rgba8_texture` (hit, disabled, oversize and
+    /// duplicate-peer included), never before or instead of the
+    /// upload itself.
+    fn record_submit(&mut self, key: SampledTextureKey) -> bool {
+        let shape = SampledTextureShape::of(key);
+        let changed = self
+            .last_submitted
+            .get(&shape)
+            .is_some_and(|&last| last != key);
+        if changed {
+            self.stale_frame_uploads_prevented =
+                self.stale_frame_uploads_prevented.saturating_add(1);
+        }
+        if self.last_submitted.contains_key(&shape)
+            || self.last_submitted.len() < SAMPLED_TEXTURE_CACHE_MAX_ENTRIES
+        {
+            self.last_submitted.insert(shape, key);
+        }
+        changed
+    }
 }
 
 // SAFETY: every access to the cache is serialized by its `Mutex`. A
@@ -1699,6 +1926,78 @@ fn sampled_texture_bytes(width: u32, height: u32) -> Option<usize> {
         .and_then(|pixels| pixels.checked_mul(4))
 }
 
+/// UI-atlas-sized textures are pinned: never evicted, however old.
+/// Bounded by the cache caps themselves (at most
+/// `SAMPLED_TEXTURE_CACHE_MAX_ENTRIES` entries of at most 256x256x4
+/// bytes each), so pinning cannot grow retention past the bounds.
+fn sampled_texture_is_pinned(width: u32, height: u32) -> bool {
+    (1..=SAMPLED_TEXTURE_PIN_MAX_DIMENSION).contains(&width)
+        && (1..=SAMPLED_TEXTURE_PIN_MAX_DIMENSION).contains(&height)
+}
+
+/// One cache entry as the eviction planner sees it, in LRU order.
+/// `evictable` is false for pinned textures and for textures sampled
+/// in the current frame.
+struct SampledTextureCandidate {
+    key: SampledTextureKey,
+    bytes: usize,
+    evictable: bool,
+}
+
+/// Plan one insert against the high/low-water marks. Pure (no cache
+/// state beyond the candidates and totals passed in) so the hysteresis
+/// is unit-testable without a Metal texture.
+///
+/// Returns the LRU victim keys to drop, and whether the incoming
+/// texture fits under the high-water marks after dropping them. Below
+/// the high-water marks there are no victims and the insert fits.
+/// Above them, victims are taken oldest-first, skipping
+/// non-evictable entries, until the totals *including the incoming
+/// texture* are at or below the low-water marks; if the evictable
+/// entries run out first, the insert still fits when it lands at or
+/// below the high-water marks, and does not fit otherwise (the caller
+/// then drops nothing and uses the incoming texture uncached).
+fn plan_sampled_texture_eviction(
+    candidates: &[SampledTextureCandidate],
+    current_entries: usize,
+    current_bytes: usize,
+    incoming_bytes: usize,
+) -> (Vec<SampledTextureKey>, bool) {
+    let over_high_water = current_entries >= SAMPLED_TEXTURE_CACHE_MAX_ENTRIES
+        || current_bytes.saturating_add(incoming_bytes) > SAMPLED_TEXTURE_CACHE_MAX_BYTES;
+    if !over_high_water {
+        return (Vec::new(), true);
+    }
+    let mut victims = Vec::new();
+    let mut entries = current_entries;
+    let mut bytes = current_bytes;
+    for candidate in candidates {
+        if entries + 1 <= SAMPLED_TEXTURE_CACHE_LOW_ENTRIES
+            && bytes.saturating_add(incoming_bytes) <= SAMPLED_TEXTURE_CACHE_LOW_BYTES
+        {
+            break;
+        }
+        if !candidate.evictable {
+            continue;
+        }
+        victims.push(candidate.key);
+        entries = entries.saturating_sub(1);
+        bytes = bytes.saturating_sub(candidate.bytes);
+    }
+    let fits = entries + 1 <= SAMPLED_TEXTURE_CACHE_MAX_ENTRIES
+        && bytes.saturating_add(incoming_bytes) <= SAMPLED_TEXTURE_CACHE_MAX_BYTES;
+    (victims, fits)
+}
+
+/// End the current frame for `cache`: entries sampled up to now become
+/// evictable, and entries sampled afterwards are protected. Called by
+/// the presenter closure at each loader present, before any present
+/// route runs, so every route advances the frame exactly once.
+fn advance_sampled_texture_frame(cache: &SampledTextureCacheHandle) {
+    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.current_frame = guard.current_frame.saturating_add(1);
+}
+
 /// Return the texture for `key`, uploading via `upload` on a miss (or
 /// unconditionally when the cache is disabled). The upload runs
 /// outside the cache lock so concurrent draws are not serialised on
@@ -1712,8 +2011,16 @@ fn cached_sampled_rgba8_texture(
     let enabled = sampled_texture_cache_enabled();
     if enabled {
         let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
-        let hit = guard.textures.get(&key).map(Arc::clone);
+        let current_frame = guard.current_frame;
+        let hit = guard.textures.get_mut(&key).map(|entry| {
+            // Sampled by this draw: protect it from eviction for
+            // the rest of the current frame.
+            entry.sampled_frame = current_frame;
+            Arc::clone(&entry.texture)
+        });
         if let Some(texture) = hit {
+            guard.hits = guard.hits.saturating_add(1);
+            guard.record_submit(key);
             if let Some(position) = guard.order.iter().position(|&queued| queued == key)
                 && let Some(queued) = guard.order.remove(position)
             {
@@ -1723,6 +2030,17 @@ fn cached_sampled_rgba8_texture(
         }
     }
     let texture = Arc::new(upload()?);
+    // The upload has happened, in this draw, whatever the retention
+    // decisions below: count it before any return so disabled,
+    // oversize and duplicate-peer uploads are all counted.
+    record_sampled_texture_upload(
+        cache,
+        sampled_texture_bytes(key.width, key.height).unwrap_or(0) as u64,
+    );
+    // The completed upload above is this submit's resolution on every
+    // path below (disabled, oversize, duplicate-peer, retained), so
+    // record it here, once, after the upload succeeded.
+    record_sampled_texture_submit(cache, key);
     if !enabled {
         return Ok(texture);
     }
@@ -1733,25 +2051,115 @@ fn cached_sampled_rgba8_texture(
         return Ok(texture);
     }
     let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(existing) = guard.textures.get(&key) {
-        return Ok(Arc::clone(existing));
+    let current_frame = guard.current_frame;
+    if let Some(existing) = guard.textures.get_mut(&key) {
+        // A peer inserted this content while we uploaded; this draw
+        // samples it now, so it joins the current frame's protected set.
+        existing.sampled_frame = current_frame;
+        return Ok(Arc::clone(&existing.texture));
     }
-    while guard.bytes + bytes > SAMPLED_TEXTURE_CACHE_MAX_BYTES
-        || guard.textures.len() >= SAMPLED_TEXTURE_CACHE_MAX_ENTRIES
-    {
-        let Some(evict) = guard.order.pop_front() else {
-            break;
-        };
-        if guard.textures.remove(&evict).is_some()
-            && let Some(evicted_bytes) = sampled_texture_bytes(evict.width, evict.height)
-        {
-            guard.bytes = guard.bytes.saturating_sub(evicted_bytes);
+    // Hysteresis: below the high-water marks this plans no victims; at
+    // or above them it plans one LRU batch down to the low-water
+    // marks, skipping pinned and current-frame entries. The scan is
+    // the retained order, bounded by the entry cap.
+    let candidates: Vec<SampledTextureCandidate> = guard
+        .order
+        .iter()
+        .filter_map(|queued| {
+            let entry = guard.textures.get(queued)?;
+            Some(SampledTextureCandidate {
+                key: *queued,
+                bytes: sampled_texture_bytes(queued.width, queued.height).unwrap_or(0),
+                evictable: !sampled_texture_is_pinned(queued.width, queued.height)
+                    && entry.sampled_frame != current_frame,
+            })
+        })
+        .collect();
+    let (victims, fits) =
+        plan_sampled_texture_eviction(&candidates, guard.textures.len(), guard.bytes, bytes);
+    if !fits {
+        // Everything retainable is pinned or protected this frame:
+        // drop nothing, and let this draw use its fresh upload
+        // uncached rather than breaking either protection.
+        return Ok(texture);
+    }
+    if !victims.is_empty() {
+        let victim_set: std::collections::HashSet<&SampledTextureKey> = victims.iter().collect();
+        guard.order.retain(|queued| !victim_set.contains(queued));
+        for victim in victims {
+            if guard.textures.remove(&victim).is_some()
+                && let Some(evicted_bytes) = sampled_texture_bytes(victim.width, victim.height)
+            {
+                guard.bytes = guard.bytes.saturating_sub(evicted_bytes);
+            }
         }
     }
-    guard.textures.insert(key, Arc::clone(&texture));
+    guard.textures.insert(
+        key,
+        SampledTextureEntry {
+            texture: Arc::clone(&texture),
+            sampled_frame: current_frame,
+        },
+    );
     guard.order.push_back(key);
     guard.bytes += bytes;
     Ok(texture)
+}
+
+/// Count one completed sampled-texture upload of `bytes` RGBA8-equivalent
+/// texel bytes. Called on the uploading draw thread, in the same draw
+/// that binds the texture; never deferred.
+fn record_sampled_texture_upload(cache: &SampledTextureCacheHandle, bytes: u64) {
+    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.uploads = guard.uploads.saturating_add(1);
+    guard.upload_bytes = guard.upload_bytes.saturating_add(bytes);
+}
+
+/// `(uploads, hits, upload_bytes)` cumulative counters for `cache`.
+fn sampled_texture_cache_counters(cache: &SampledTextureCacheHandle) -> (u64, u64, u64) {
+    let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    (guard.uploads, guard.hits, guard.upload_bytes)
+}
+
+/// Record a successful upload-resolved submit of `key` (see
+/// `SampledTextureCache::record_submit`); the hit path records under
+/// the lock it already holds instead of calling this.
+fn record_sampled_texture_submit(
+    cache: &SampledTextureCacheHandle,
+    key: SampledTextureKey,
+) -> bool {
+    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.record_submit(key)
+}
+
+/// Per-interval upload rates between two counter snapshots.
+/// `previous` and the return carry `(sequence, uploads, hits,
+/// upload_bytes)`; `None` when no present sequence advanced, so a
+/// repeated report at the same sequence never divides by zero or
+/// double-counts. Deltas saturate at zero if a counter ever went
+/// backwards (it cannot today: counters only increase).
+struct SampledTextureUploadReport {
+    frames: u64,
+    uploads: u64,
+    hits: u64,
+    upload_bytes: u64,
+}
+
+fn sampled_texture_upload_report(
+    previous: (u64, u64, u64, u64),
+    sequence: u64,
+    now: (u64, u64, u64),
+) -> Option<SampledTextureUploadReport> {
+    let frames = sequence.checked_sub(previous.0)?;
+    if frames == 0 {
+        return None;
+    }
+    Some(SampledTextureUploadReport {
+        frames,
+        uploads: now.0.saturating_sub(previous.1),
+        hits: now.1.saturating_sub(previous.2),
+        upload_bytes: now.2.saturating_sub(previous.3),
+    })
 }
 
 /// Submit one guest textured draw through the production Metal device.
@@ -1966,6 +2374,9 @@ fn render_sampled(
             };
             let upload = Bc1Upload::new(draw.texture.bytes, desc)
                 .map_err(|error| GraphicsError::BackendError(format!("BC1 upload: {error:?}")))?;
+            // Uncached path: this draw uploads its BC1 bytes now, like
+            // every cache miss above — count it with the same counters.
+            record_sampled_texture_upload(texture_cache, draw.texture.bytes.len() as u64);
             gpu.render_rgba8_sampled_bc1(
                 msl,
                 entries,
@@ -2136,6 +2547,153 @@ fn sampled_texture_key_matches_only_identical_content() {
     );
     assert_eq!(sampled_texture_bytes(0, 4), Some(0));
     assert_eq!(sampled_texture_bytes(u32::MAX, u32::MAX), None);
+}
+
+#[cfg(test)]
+#[test]
+fn sampled_texture_eviction_hysteresis_pins_and_protects() {
+    let key = |ordinal: u64, width: u32, height: u32| SampledTextureKey {
+        hash_lo: ordinal,
+        hash_hi: 0,
+        width,
+        height,
+        format_code: 0,
+    };
+    let candidate = |ordinal: u64, width: u32, height: u32, bytes: usize, evictable: bool| {
+        SampledTextureCandidate {
+            key: key(ordinal, width, height),
+            bytes,
+            evictable,
+        }
+    };
+
+    // Pinning is exactly the at-most-256x256 box, on both axes.
+    assert!(sampled_texture_is_pinned(256, 256));
+    assert!(sampled_texture_is_pinned(1, 256));
+    assert!(!sampled_texture_is_pinned(257, 256));
+    assert!(!sampled_texture_is_pinned(256, 257));
+    assert!(!sampled_texture_is_pinned(0, 256));
+
+    // Below both high-water marks: no victims, insert fits (the
+    // hysteresis dead zone — no per-insert eviction at the cap).
+    let candidates = vec![candidate(0, 512, 512, 1024, true)];
+    let (victims, fits) = plan_sampled_texture_eviction(&candidates, 511, 1000, 1000);
+    assert!(victims.is_empty() && fits);
+
+    // At the entry high-water mark: one batch down to the low-water
+    // mark (129 victims bring 512 entries + the incoming one to 384),
+    // oldest first.
+    let mib = 1024 * 1024;
+    let candidates: Vec<_> = (0..512)
+        .map(|ordinal| candidate(ordinal, 512, 512, mib, true))
+        .collect();
+    let (victims, fits) = plan_sampled_texture_eviction(
+        &candidates,
+        SAMPLED_TEXTURE_CACHE_MAX_ENTRIES,
+        SAMPLED_TEXTURE_CACHE_MAX_BYTES,
+        mib,
+    );
+    assert!(fits);
+    assert_eq!(victims.len(), 129);
+    assert_eq!(victims[0], key(0, 512, 512));
+    assert_eq!(victims[128], key(128, 512, 512));
+
+    // The byte high-water mark alone triggers the same batch logic,
+    // down to the byte low-water mark including the incoming texture.
+    let candidates: Vec<_> = (0..4)
+        .map(|ordinal| candidate(ordinal, 4096, 4096, 128 * mib, true))
+        .collect();
+    let (victims, fits) =
+        plan_sampled_texture_eviction(&candidates, 4, SAMPLED_TEXTURE_CACHE_MAX_BYTES, 128 * mib);
+    assert!(fits);
+    assert_eq!(victims, vec![key(0, 4096, 4096), key(1, 4096, 4096)]);
+
+    // Pinned and current-frame (non-evictable) entries are skipped in
+    // LRU order; when the evictable ones cannot make room under the
+    // high-water marks the insert does not fit (caller retains the
+    // incoming texture uncached and evicts nothing).
+    let candidates = vec![
+        candidate(0, 256, 256, 256 * 1024, false),
+        candidate(1, 512, 512, mib, false),
+        candidate(2, 512, 512, mib, true),
+    ];
+    let (victims, fits) = plan_sampled_texture_eviction(
+        &candidates,
+        SAMPLED_TEXTURE_CACHE_MAX_ENTRIES,
+        SAMPLED_TEXTURE_CACHE_MAX_BYTES,
+        2 * mib,
+    );
+    assert_eq!(victims, vec![key(2, 512, 512)]);
+    assert!(!fits);
+}
+
+#[cfg(test)]
+#[test]
+fn sampled_texture_upload_counters_and_per_frame_report() {
+    let cache = new_sampled_texture_cache();
+    assert_eq!(sampled_texture_cache_counters(&cache), (0, 0, 0));
+
+    // Completed uploads count with their bytes; a hit increments only
+    // the hit counter (set directly here: the hit path increments it
+    // under the cache lock it already holds).
+    record_sampled_texture_upload(&cache, 100);
+    record_sampled_texture_upload(&cache, 0);
+    cache.lock().unwrap().hits = 1;
+    assert_eq!(sampled_texture_cache_counters(&cache), (2, 1, 100));
+
+    // 240 frames later: 2 uploads and 1 hit over the interval.
+    let report = sampled_texture_upload_report((0, 0, 0, 0), 240, (2, 1, 100)).unwrap();
+    assert_eq!(report.frames, 240);
+    assert_eq!(report.uploads, 2);
+    assert_eq!(report.hits, 1);
+    assert_eq!(report.upload_bytes, 100);
+
+    // Same sequence again: no interval, no report (no double count).
+    assert!(sampled_texture_upload_report((240, 2, 1, 100), 240, (2, 1, 100)).is_none());
+    // A rewound sequence yields no report rather than a bogus rate.
+    assert!(sampled_texture_upload_report((240, 2, 1, 100), 120, (9, 9, 9)).is_none());
+    // Counters that did not advance report zero deltas, saturating.
+    let idle = sampled_texture_upload_report((240, 2, 1, 100), 360, (2, 1, 100)).unwrap();
+    assert_eq!(
+        (idle.frames, idle.uploads, idle.hits, idle.upload_bytes),
+        (120, 0, 0, 0)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn sampled_texture_submit_counts_only_changed_content_per_shape() {
+    let cache = new_sampled_texture_cache();
+    let preventive_count =
+        |cache: &SampledTextureCacheHandle| cache.lock().unwrap().stale_frame_uploads_prevented;
+    let format = TextureFormat::Rgba8Unorm;
+    let frame_a = [1u8, 2, 3, 255, 5, 6, 7, 255];
+    let mut frame_b = frame_a;
+    frame_b[4] = 9;
+    let key_a = sampled_texture_key(format, 2, 1, &frame_a).unwrap();
+    let key_b = sampled_texture_key(format, 2, 1, &frame_b).unwrap();
+
+    // First submit of a shape and unchanged resubmits: nothing stale
+    // was there to prevent.
+    assert!(!record_sampled_texture_submit(&cache, key_a));
+    assert!(!record_sampled_texture_submit(&cache, key_a));
+    assert_eq!(preventive_count(&cache), 0);
+
+    // A rewritten plane (one byte changed, as a movie frame would)
+    // counts, and a ring turn back to the earlier frame counts
+    // again: each differed from the previous frame of this shape.
+    assert!(record_sampled_texture_submit(&cache, key_b));
+    assert_eq!(preventive_count(&cache), 1);
+    assert!(record_sampled_texture_submit(&cache, key_a));
+    assert_eq!(preventive_count(&cache), 2);
+    assert!(!record_sampled_texture_submit(&cache, key_a));
+    assert_eq!(preventive_count(&cache), 2);
+
+    // A different shape is tracked independently: its first submit
+    // is not a change, whatever this shape last submitted.
+    let key_a_tall = sampled_texture_key(format, 1, 2, &frame_a).unwrap();
+    assert!(!record_sampled_texture_submit(&cache, key_a_tall));
+    assert_eq!(preventive_count(&cache), 2);
 }
 
 // PHOENIX_V40_WAVE_RUNNER

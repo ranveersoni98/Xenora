@@ -174,3 +174,51 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<Mutex<Apu>>) {
             .push(registry.dynamic_trampolines().expose(index));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::PROCESS_HEAP;
+
+    fn args(rcx: u64, rdx: u64, r8: u64) -> Win64Args {
+        Win64Args {
+            rcx,
+            rdx,
+            r8,
+            r9: 0,
+            rsp: 0,
+        }
+    }
+
+    #[test]
+    fn slots_past_the_known_table_are_e_notimpl() {
+        let mut m = GuestMemory::new();
+        let out = m.map_heap_allocation(PROCESS_HEAP, 8).unwrap();
+        let mut apu = Apu::default();
+        apu.create(&mut m, out).unwrap();
+        let h = m.read_u64(out).unwrap();
+        // Known slots still answer: MessageCount is empty before Connect.
+        assert_eq!(apu.method(4, &args(h, 0, 0), &mut m), Ok(0));
+        assert_eq!(apu.method(0, &args(h, 1, 16), &mut m), Ok(0));
+        assert_eq!(apu.method(1, &args(h, 0, 0), &mut m), Ok(0));
+        // Every spare slot in the published table, and any slot a newer
+        // title might probe past it, is an honest E_NOTIMPL.
+        for slot in 6..=13 {
+            assert_eq!(
+                apu.method(slot, &args(h, 0, 0), &mut m),
+                Err(UNSUPPORTED),
+                "slot {slot}"
+            );
+        }
+        for slot in [14usize, 100] {
+            assert_eq!(
+                apu.method(slot, &args(h, 0, 0), &mut m),
+                Err(UNSUPPORTED),
+                "slot {slot}"
+            );
+        }
+        assert_eq!(apu.method(5, &args(h, 0, 0), &mut m), Ok(0));
+        // After Release the object is gone.
+        assert_eq!(apu.method(4, &args(h, 0, 0), &mut m), Err(INVALID));
+    }
+}

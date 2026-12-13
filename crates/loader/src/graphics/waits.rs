@@ -285,12 +285,22 @@ impl GraphicsContext {
             return Ok(());
         }
         self.apply_queue_waits(queue, self.backend_id)?;
-        let timeline = self.fences.get_mut(&fence).unwrap();
-        if let Some(native) = &timeline.native {
-            native(FenceOperation::Signal(value))?;
+        {
+            let timeline = self.fences.get_mut(&fence).unwrap();
+            if let Some(native) = &timeline.native {
+                native(FenceOperation::Signal(value))?;
+            }
+            timeline.last_signal = value;
+            timeline.completed_ns = Some(monotonic_nanos());
         }
-        timeline.last_signal = value;
-        timeline.completed_ns = Some(monotonic_nanos());
+        // This signal may satisfy waits holding signals on OTHER queues;
+        // drain them all (best-effort: this signal already succeeded).
+        let queues: Vec<GraphicsHandle> = self.queues.keys().copied().collect();
+        for other in queues {
+            if other != queue {
+                let _ = self.drain_pending_signals(other);
+            }
+        }
         Ok(())
     }
 
@@ -358,6 +368,73 @@ impl GraphicsContext {
                 timeline.completed_ns = Some(monotonic_nanos());
             }
         }
+    }
+
+    /// Present-time forced drain of held ordinary queue signals, mirroring
+    /// larp's `queue::release_held_at_present` (`drain_held(false)` then
+    /// `drain_held(true)` under one guard): at a present, what a queue still
+    /// holds runs now, whatever its fence or memory value — a wait is not
+    /// kept across frames.
+    ///
+    /// Per queue, in handle order: first the normal drain attempt
+    /// ([`Self::drain_pending_signals`]), so signals whose waits are
+    /// genuinely satisfied apply through the ordinary path; then any
+    /// remaining held signals are force-applied in submission order with
+    /// their waits considered satisfied by the frame boundary. Returns how
+    /// many signals the forced pass applied (a stale value a later signal
+    /// already passed is dropped uncounted, as in the normal drain).
+    ///
+    /// Deliberately narrow: `fence_waits` are not cleared and native queue
+    /// waits are not submitted, so later executes and V33/V36 steps still
+    /// gate on the producer exactly as before; the Phoenix V33/V36 job
+    /// queues are not touched at all. Best-effort like the other present
+    /// pumps: a native signal error is logged and the drain continues, so
+    /// a held signal can never fail the present itself.
+    fn force_drain_pending_signals_at_present(&mut self) -> usize {
+        let mut queues: Vec<GraphicsHandle> = self.queues.keys().copied().collect();
+        queues.sort_by_key(|handle| handle.to_u64());
+        let mut forced = 0usize;
+        for queue in queues {
+            let _ = self.drain_pending_signals(queue);
+            loop {
+                let front = self
+                    .queues
+                    .get(&queue)
+                    .and_then(|q| q.pending_signals.front().copied());
+                let Some((fence, value)) = front else {
+                    break;
+                };
+                self.queues
+                    .get_mut(&queue)
+                    .unwrap()
+                    .pending_signals
+                    .pop_front();
+                let Some(timeline) = self.fences.get_mut(&fence) else {
+                    eprintln!(
+                        "[PresentX] forced signal drain: held signal for unknown fence {fence:?} dropped"
+                    );
+                    continue;
+                };
+                if value < timeline.last_signal {
+                    continue;
+                }
+                let native_result = timeline
+                    .native
+                    .as_ref()
+                    .map(|native| native(FenceOperation::Signal(value)));
+                match native_result {
+                    Some(Err(error)) => eprintln!(
+                        "[PresentX] forced signal drain: native signal {value} on fence {fence:?} failed: {error:?}"
+                    ),
+                    _ => {
+                        timeline.last_signal = value;
+                        timeline.completed_ns = Some(monotonic_nanos());
+                        forced += 1;
+                    }
+                }
+            }
+        }
+        forced
     }
 
     fn fence(&self, fence: GraphicsHandle) -> Result<&GraphicsFence, GraphicsError> {
@@ -511,5 +588,64 @@ mod wait_promptness_tests {
         assert_eq!(g.fence_completed_value(out).unwrap(), 5);
         g.destroy_fence(out).unwrap();
         g.destroy_fence(gate).unwrap();
+    }
+
+    /// Present-time forced drain (larp `queue::release_held_at_present`):
+    /// held ordinary signals behind an unmet wait force-apply in order at
+    /// the frame boundary, without inventing producer progress and
+    /// without consuming the wait itself — a later signal behind the same
+    /// wait is still held until the producer really signals.
+    #[test]
+    fn present_force_drains_held_signals_behind_unmet_wait() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let queue = g.create_command_queue(device, CommandListType::Direct).unwrap();
+        let gate = g.create_fence(device, 0).unwrap();
+        let out = g.create_fence(device, 0).unwrap();
+        let out2 = g.create_fence(device, 0).unwrap();
+        let out3 = g.create_fence(device, 0).unwrap();
+        g.queue_wait(queue, gate, 3).unwrap();
+        g.queue_signal(queue, out, 5).unwrap();
+        g.queue_signal(queue, out2, 7).unwrap();
+        assert_eq!(g.fence_completed_value(out).unwrap(), 0);
+        assert_eq!(g.fence_completed_value(out2).unwrap(), 0);
+
+        assert_eq!(g.force_drain_pending_signals_at_present(), 2);
+        assert_eq!(g.fence_completed_value(out).unwrap(), 5);
+        assert_eq!(g.fence_completed_value(out2).unwrap(), 7);
+        // No producer progress was invented for the wait itself.
+        assert_eq!(g.fence_completed_value(gate).unwrap(), 0);
+        g.destroy_fence(out).unwrap();
+        g.destroy_fence(out2).unwrap();
+
+        // The wait was not consumed: a new signal behind it is held again
+        // and applies only when the producer really signals.
+        g.queue_signal(queue, out3, 9).unwrap();
+        assert_eq!(g.fence_completed_value(out3).unwrap(), 0);
+        g.fence_signal(gate, 3).unwrap();
+        assert_eq!(g.fence_completed_value(out3).unwrap(), 9);
+    }
+
+    /// The present-time pass still runs the normal drain first: a held
+    /// signal whose wait was satisfied on another queue (whose signal
+    /// path does not drain this queue) applies normally, not forced.
+    #[test]
+    fn present_normal_drain_applies_satisfied_held_signal_without_forcing() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let q1 = g.create_command_queue(device, CommandListType::Direct).unwrap();
+        let q2 = g.create_command_queue(device, CommandListType::Direct).unwrap();
+        let gate = g.create_fence(device, 0).unwrap();
+        let out = g.create_fence(device, 0).unwrap();
+        g.queue_wait(q2, gate, 3).unwrap();
+        g.queue_signal(q2, out, 5).unwrap();
+        assert_eq!(g.fence_completed_value(out).unwrap(), 0);
+        // Producer signals on q1, whose path does not drain q2.
+        g.queue_signal(q1, gate, 3).unwrap();
+        assert_eq!(g.fence_completed_value(gate).unwrap(), 3);
+        assert_eq!(g.fence_completed_value(out).unwrap(), 0);
+
+        assert_eq!(g.force_drain_pending_signals_at_present(), 0);
+        assert_eq!(g.fence_completed_value(out).unwrap(), 5);
     }
 }

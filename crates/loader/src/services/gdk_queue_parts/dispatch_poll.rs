@@ -9,6 +9,11 @@ enum DispatchPoll {
 
 /// Poll one manual queue port. Termination does not skip the queue's own
 /// cancelled callbacks; those are delivered before the dispatch reports false.
+/// Termination itself no longer depends on this delivery: the scheduler pump
+/// drains the cancelled items (and the termination callback) internally, so
+/// a guest blocked in Terminate(wait=true) cannot deadlock waiting for a
+/// dispatch no thread will make. A dispatch that races the pump still
+/// delivers a terminated item exactly once, under the same lock.
 fn poll_dispatch(
     queues: &mut QueueHandles,
     handle: u64,
@@ -28,7 +33,14 @@ fn poll_dispatch(
     // the serialized pump), so dispatch reports false at once instead of
     // running one of their callbacks on the dispatching thread, matching
     // the reference XTaskQueueDispatch mode check.
-    if queue.modes[selector as usize] != MANUAL {
+    //
+    // A terminated queue is the exception: Terminate flips its Manual ports
+    // to Serialized so the pump can drain them internally, and a guest
+    // dispatch racing that drain may still take a cancelled item (exactly
+    // once, under the queue lock) instead of reporting false while the
+    // item sits queued. The serialized in-flight check below keeps a
+    // dispatch from running a second item concurrently with the pump's.
+    if queue.modes[selector as usize] != MANUAL && !queues.terminated.contains(&queue.id) {
         return Ok(DispatchPoll::Done);
     }
     let now = Instant::now();

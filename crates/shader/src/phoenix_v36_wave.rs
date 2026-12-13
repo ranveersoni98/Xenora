@@ -13,6 +13,7 @@
 //! * DPP16 and DPP8 lane selection with row/bank masks and fetch-inactive;
 //! * `v_readlane_b32`, lane swizzle/permute and byte-addressed LDS, including
 //!   the DS atomics;
+//! * synchronised cross-lane exchange (see Exactness audit below);
 //! * immutable scalar resource regions through `s_load_dword*`.
 //!
 //! What this is not:
@@ -28,6 +29,37 @@
 //! Every emitted statement is derived from a checked decoder operation. No
 //! arbitrary bytes become MSL and every branch target must be an instruction
 //! boundary.
+//!
+//! ## Cross-lane exactness audit (Wave64 on 32-lane Apple GPUs)
+//!
+//! The kernel is launched as one 64-thread Metal threadgroup per logical
+//! wave and `thread_index_in_threadgroup` is the logical lane (0..63), so no
+//! cross-lane operation uses a hardware 32-lane shuffle. Every exchange
+//! publishes all 64 lanes into threadgroup memory, synchronises with
+//! `threadgroup_barrier`, and reads the selected lane from either half of
+//! the wave. That is the synchronised two-half emulation, not a naive
+//! per-half shuffle; a lane at or above 32 is therefore never truncated.
+//!
+//! | Operation | Path | Status |
+//! | --- | --- | --- |
+//! | Ballot to VCC/EXEC (vector compares, `cmpx`) | `emit_ballot`: 64-lane publish, both mask halves assembled | exact |
+//! | `v_readlane_b32` (`NativeReadLane`, lane 0..63 immediate) | 64-lane scratch publish + barrier | exact; faults on an uninitialized source lane |
+//! | `v_readfirstlane_b32`, VGPR source | scratch publish, lane 0 read | exact |
+//! | `v_readfirstlane_b32`, SGPR/immediate source | uniform write (SGPRs are wave-uniform here) | exact |
+//! | `ds_swizzle_b32` bit/quad patterns (0x0000..0xbfff) | 64-lane scratch publish; source stays in the destination's 32-lane half per the ISA pattern algebra; inactive source reads zero, active-uninitialized faults | exact |
+//! | `ds_swizzle_b32` rotate/bit-reverse patterns (0xc000..) | refused at compile time | gated: precise dropped-with-reason diagnostic |
+//! | `ds_bpermute_b32` gather / `ds_permute_b32` scatter | lane-ordered serialisation over all 64 lanes; 5-bit in-half selector; inactive sender contributes zero; active sender with uninitialized data/address faults | exact |
+//! | DPP16/DPP8 fetch from another lane | 64-lane threadgroup publish + barrier; fetch-inactive clear reads zero from an inactive source, set reads its VGPR; masked-out and (bound_ctrl clear) out-of-range destinations suppress the write | exact |
+//! | DPP16 bound_ctrl set with an out-of-range row shift | substituted value unspecified by the ISA guide extraction (docs/shaders/rdna2-preparation.md) | gated: precise dropped-with-reason diagnostic |
+//! | 64-bit DPP source (vector compare) | refused at compile time | gated: precise dropped-with-reason diagnostic |
+//! | VCC-sourced select/add-carry/subtract-borrow | per-lane bit from the correct mask half; invalid VCC pair faults | exact |
+//! | LDS reductions (DS atomics, ballot-derived masks) | atomics serialised in lane order by lane 0 over threads 0..63; ballot above | exact |
+//! | `v_mbcnt_*`, VOP3 cndmask/carry mask forms | not lowered by this ABI | gated: unsupported-instruction diagnostic at compile time |
+//!
+//! Nothing in the table silently substitutes a value from the wrong half,
+//! drops the far half, or invents a carry/select result: a form is either
+//! lowered by the synchronised exchange above or refused at compile time
+//! with a diagnostic naming the operation and the reason.
 
 use std::fmt::Write as _;
 
@@ -689,6 +721,121 @@ mod tests {
                 .unwrap()
                 .contains("as_type<int>")
         );
+    }
+
+    #[test]
+    fn phoenix_v36_wave64_exactness_gates_and_faults() {
+        let abi = Abi::register(64, 0, 0);
+        let dpp16 = |control, bound_control| DppSource {
+            register: 8,
+            kind: DppKind::Dpp16 {
+                control,
+                fetch_inactive: false,
+                bound_control,
+                row_mask: 0xf,
+                bank_mask: 0xf,
+            },
+        };
+        let move_dpp = |source| {
+            [
+                d(
+                    0,
+                    Instruction::MoveB32 {
+                        dst: 8,
+                        src: VectorSource::Dpp(source),
+                    },
+                ),
+                d(4, Instruction::EndProgram),
+            ]
+        };
+        // Bound_ctrl set on an out-of-range-capable row shift is refused
+        // with a dropped-with-reason diagnostic, never approximated as zero.
+        let err = compile_decoded(&move_dpp(dpp16(Dpp16Control::RowShiftLeft(1), true)), &abi)
+            .unwrap_err();
+        assert!(err.contains("bound_ctrl=1"), "{err}");
+        assert!(err.contains("dropped-with-reason"), "{err}");
+        // The same shift with bound_ctrl clear suppresses out-of-range
+        // destination writes instead.
+        let msl =
+            compile_decoded(&move_dpp(dpp16(Dpp16Control::RowShiftLeft(1), false)), &abi).unwrap();
+        assert!(msl.contains("bool dpp_suppress_0=false"));
+        assert!(msl.contains("if(active && !dpp_suppress_0)"));
+        assert!(msl.contains("if(on&&dpp_valid[sel]==0u) fault=true"));
+        // A never-out-of-range control (quad permute) is admitted either way.
+        assert!(
+            compile_decoded(
+                &move_dpp(dpp16(Dpp16Control::QuadPerm([3, 2, 1, 0]), true)),
+                &abi
+            )
+            .is_ok()
+        );
+        // Rotate/bit-reverse swizzle patterns are gated with the pattern and
+        // offset in the diagnostic.
+        let swizzle = [
+            d(
+                0,
+                Instruction::DataShareSwizzle {
+                    dst: 9,
+                    data: 8,
+                    pattern: 0xc123,
+                },
+            ),
+            d(4, Instruction::EndProgram),
+        ];
+        let err = compile_decoded(&swizzle, &abi).unwrap_err();
+        assert!(err.contains("ds_swizzle_b32"), "{err}");
+        assert!(err.contains("0xc123"), "{err}");
+        assert!(err.contains("dropped-with-reason"), "{err}");
+        // Admitted swizzle reads through the synchronised exchange and
+        // gates the source lane on its EXEC half.
+        let swizzle_ok = [
+            d(
+                0,
+                Instruction::DataShareSwizzle {
+                    dst: 9,
+                    data: 8,
+                    pattern: 0x041f,
+                },
+            ),
+            d(4, Instruction::EndProgram),
+        ];
+        let msl = compile_decoded(&swizzle_ok, &abi).unwrap();
+        assert!(msl.contains("s[126u+(sel>>5u)]"));
+        assert!(msl.contains("if(on&&scratch_valid[sel]==0u) fault=true;"));
+        assert!(msl.contains("v[9]=on?scratch[sel]:0u"));
+        // ds_bpermute senders fault on uninitialized data/address VGPRs.
+        let permute = [
+            d(
+                0,
+                Instruction::DataSharePermute {
+                    dst: 9,
+                    addr: 10,
+                    data0: 8,
+                    offset: 0,
+                    scatter: false,
+                },
+            ),
+            d(4, Instruction::EndProgram),
+        ];
+        let msl = compile_decoded(&permute, &abi).unwrap();
+        assert!(msl.contains("if(active&&!vvalid[8]) fault=true;"));
+        assert!(msl.contains("if(active&&!vvalid[10]) fault=true;"));
+        // A VCC-sourced carry op faults on an invalid VCC pair instead of
+        // silently dropping the carry.
+        let carry = [
+            d(
+                0,
+                Instruction::VectorAlu {
+                    op: VectorAluOp::AddCoCiU32,
+                    dst: 9,
+                    src0: VectorSource::Register(8),
+                    src1: 8,
+                },
+            ),
+            d(4, Instruction::EndProgram),
+        ];
+        let msl = compile_decoded(&carry, &abi).unwrap();
+        assert!(msl.contains("(fault=true,(a+b))"), "{msl}");
     }
 }
 

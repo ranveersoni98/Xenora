@@ -36,10 +36,15 @@ const PIPELINE_E_POINTER: u64 = 0x8000_4003;
 /// IIDs, and `ListDxilPipeline` recognises the kind but fails loudly (no
 /// provisioned DXIL id, no compiled program) instead of binding a phantom
 /// pipeline, so draws against a deferred handle drop/fail at bind exactly
-/// as draws against a pipeline that was never compiled do today. Returns
-/// `S_OK`, `E_INVALIDARG` (device not live), or `E_OUTOFMEMORY` (device
-/// reference count exhausted / object capacity; the output is left
-/// untouched on those two, matching larp's failure paths).
+/// as draws against a pipeline that was never compiled do today. Every
+/// allocation also registers the handle as permanently refused in the
+/// retry-on-bind registry (`SLOT86_RETRY_ON_BIND` below), overwriting any
+/// stale entry from a released object whose guest address was reused; the
+/// native-failure site upgrades its entry to a retryable snapshot after a
+/// successful allocation. Returns `S_OK`, `E_INVALIDARG` (device not
+/// live), or `E_OUTOFMEMORY` (device reference count exhausted / object
+/// capacity; the output is left untouched on those two, matching larp's
+/// failure paths).
 fn allocate_deferred_pipeline(
     objects: &Mutex<Objects>,
     vt: &[u64],
@@ -61,6 +66,7 @@ fn allocate_deferred_pipeline(
     match allocated {
         Ok(Some(ptr)) => {
             m.write_u64(out, ptr).map_err(ExitReason::MemoryFault)?;
+            slot86_register_deferred_refused(objects, ptr, reason);
             if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
                 eprintln!("[SLOT86-DEFERRED] handle={ptr:#x} reason={reason}; draws fail loudly at bind");
             }
@@ -392,6 +398,797 @@ fn slot86_pipeline_cache_key(
     Some(key)
 }
 
+// SLOT86_RETRY_ON_BIND: first-use retry of a deferred pipeline, adapted
+// from larp `pipeline/make.rs` `ready()`. Larp never drops a merely-still-
+// being-made pipeline without asking again (its `ready` waits within a
+// shared 500 ms-per-frame budget, with lasting -- compute/bake -- pipelines
+// protected past that budget by a banked wait, and unbounded watchdog-fed
+// waits where the title's watchdog is fed). Xenora compiles synchronously
+// at creation and has no worker pool or title-frame counter reachable
+// here, so "being made" collapses to "deferred but retryable": a pipeline
+// that reached native compilation at creation and was refused there (no
+// backend installed yet, a transient backend refusal, an env gate off at
+// creation) keeps an owned snapshot of every input that compilation
+// selection needs, and binding it on a list retries the compilation once,
+// on the binding thread, with no Objects/graphics lock held across it
+// beyond the brief snaps `slot86_create_pipeline_state` already takes
+// (SLOT86_HOLD). Success promotes the same COM object in place to
+// `Rdna2Pipeline` (exactly-once Release/destroy keep working) and binds
+// normally; failure drops the bind exactly as today, with the reason in
+// the drop trace. Shapes that never reached a compilable (code, spec)
+// pair -- single-stage/mesh streams, containers the frontend does not
+// admit, rejected layout/state, compute descriptors (no executable
+// compute pipeline path exists to retry into) -- are permanently refused
+// and never retry, mirroring larp's made-as-`None` (refused) vs not-yet-
+// made distinction. The dedup cache above is preserved: a successful
+// retry is inserted under its creation cache key, and failures are never
+// memoized there. One ownership limit is kept from that cache's contract:
+// a retry always compiles a fresh native pipeline for its own COM object
+// instead of borrowing a cached identical pipeline's graphics handle,
+// because two COM objects over one handle would let the first final
+// Release destroy the pipeline under the second.
+use std::time::{Duration, Instant};
+
+/// Shared retry-compile budget per budget window for ordinary pipelines
+/// (larp's 500 ms per title frame). Xenora has no title-frame counter in
+/// the loader services, so a one-second window stands in for the frame:
+/// stricter than larp's at any frame rate above 1 fps, and only an
+/// admission check -- a compilation admitted runs to completion on the
+/// binding thread, as larp's `make_here` does past its budget.
+const SLOT86_RETRY_BUDGET: Duration = Duration::from_millis(500);
+const SLOT86_RETRY_WINDOW: Duration = Duration::from_secs(1);
+/// Per-pipeline timestamp guard: after a failed retry, binds within this
+/// interval drop without recompiling (larp's same-frame `SkipInFlight`
+/// for a pipeline that just missed its budgeted wait). The first bind
+/// retry is never guarded -- creation's failure does not start the guard.
+const SLOT86_RETRY_GUARD: Duration = Duration::from_millis(250);
+/// Lasting-class protection past the shared budget (larp `LASTING_FRAME`
+/// shared per frame, backed by `LASTING_BANK` refilling a quarter of
+/// elapsed time up to eight seconds): a lasting retry may spend up to
+/// four seconds per window, but never more than the bank holds, so
+/// sustained retry stalls are bounded to a quarter of elapsed time plus
+/// the initial bank. Classification follows larp `lasting()` in
+/// `pipeline/make.rs`: a compute pipeline, or a pipeline one of whose
+/// shaders is a bake pixel shader, draws on this bank; every other
+/// pipeline takes the ordinary 500 ms path above. The earlier
+/// record-everything-as-lasting shape drained the bank on ordinary
+/// pipelines and is gone; see `slot86_retry_is_lasting` for the
+/// hash-domain caveat that applies to the bake half of the test.
+const SLOT86_LASTING_WINDOW_BUDGET: Duration = Duration::from_secs(4);
+const SLOT86_LASTING_BANK_MAX: Duration = Duration::from_secs(8);
+/// Larp `BAKE_PIXEL_SHADERS` (`draw.rs`): the pixel shaders of the
+/// title's one-time decoration bake, env-BRDF/area-light/hair phase LUT
+/// integration, and decoration blends. Values are the first eight bytes
+/// of each container's BLAKE3, exactly as larp records `Shader.hash`
+/// (the first 16 hex digits of `blake3::hash(container)`; here as the
+/// big-endian `u64` those hex digits spell, matching the first eight
+/// digest bytes).
+const SLOT86_BAKE_PIXEL_SHADERS: [u64; 12] = [
+    // PS_BakeDecorations_*
+    0xc0a7_fe77_b186_2e10,
+    0x0d15_75a3_96df_e513,
+    0xb7cf_d8dd_a91e_bb6b,
+    0x2809_67ad_158c_ee0b,
+    // PS_DecorationBlend_*
+    0xfcee_6129_43c0_08e0,
+    0xd126_bcae_5d5d_8d26,
+    // One-time env BRDF / area light / hair phase LUT integration.
+    0xa467_d848_ace5_810d,
+    0x8992_ac65_c3b6_b5eb,
+    0xf9b6_e272_8e06_28b0,
+    0x1b86_ffad_d1d7_0850,
+    0x8919_e24c_5ce2_816a,
+    0x2a0d_503b_a053_2798,
+];
+
+/// Whether the first eight BLAKE3 bytes of a pixel container name one
+/// of the bake shaders above.
+fn slot86_bake_pixel_hash(first_eight: &[u8; 8]) -> bool {
+    SLOT86_BAKE_PIXEL_SHADERS.contains(&u64::from_be_bytes(*first_eight))
+}
+
+/// Larp's `lasting()` classification for a retry snapshot:
+/// `is_compute_descriptor || pixel container is a bake shader`.
+///
+/// Hash-domain caveat, load-bearing: larp's constants above are BLAKE3
+/// over the raw guest shader *container* bytes. Xenora has no bake
+/// detection of its own, and neither of its existing shader identities
+/// lives in that domain: the pipeline cache key above is exact content
+/// bytes (no hash at all), and `phoenix_v70_identity` is a
+/// `DefaultHasher` (SipHash) over the frontend-derived vertex+pixel
+/// *code* pair, kept for diagnostics only. The loader does depend on
+/// `sha2`, but SHA-256 is a different domain again and would never match
+/// these constants. Nor would hashing this snapshot's `pixel_code`
+/// under any algorithm: that is the frontend-extracted native program,
+/// not the container larp hashes. So the classification hashes the raw
+/// guest pixel container blob with the small local BLAKE3 below (no new
+/// dependency; `slot86_blake3` is pinned by known-answer tests against
+/// the reference crate's vectors, and should be replaced if a `blake3`
+/// dependency is ever admitted). The match then holds exactly when the
+/// container bytes Xenora read from the guest stream are the bytes
+/// larp hashed -- the same guest subobject payload in both loaders --
+/// and the classification is otherwise simply false (ordinary 500 ms
+/// path), never a false lasting positive.
+fn slot86_retry_is_lasting(is_compute_descriptor: bool, pixel_container: &[u8]) -> bool {
+    if is_compute_descriptor {
+        return true;
+    }
+    let hash = slot86_blake3(pixel_container);
+    let mut first_eight = [0u8; 8];
+    first_eight.copy_from_slice(&hash[..8]);
+    slot86_bake_pixel_hash(&first_eight)
+}
+
+// SLOT86_BLAKE3: the unkeyed BLAKE3 compression/tree construction from
+// the BLAKE3 specification, restricted to one-shot hashing of a byte
+// slice (the only shape the bake classification needs). Larp computes
+// the same function with the `blake3` crate; Xenora's loader has no
+// such dependency and this file must not grow one for a first-eight-
+// bytes classification, so the construction is spelled out here and
+// pinned by known-answer tests in `pso_tests` (including empty,
+// single-block, chunk-boundary, and multi-chunk tree inputs).
+const SLOT86_B3_IV: [u32; 8] = [
+    0x6A09_E667,
+    0xBB67_AE85,
+    0x3C6E_F372,
+    0xA54F_F53A,
+    0x510E_527F,
+    0x9B05_688C,
+    0x1F83_D9AB,
+    0x5BE0_CD19,
+];
+const SLOT86_B3_MSG_SCHEDULE: [[usize; 16]; 7] = [
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8],
+    [3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1],
+    [10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6],
+    [12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4],
+    [9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7],
+    [11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13],
+];
+const SLOT86_B3_CHUNK_START: u32 = 1 << 0;
+const SLOT86_B3_CHUNK_END: u32 = 1 << 1;
+const SLOT86_B3_PARENT: u32 = 1 << 2;
+const SLOT86_B3_ROOT: u32 = 1 << 3;
+
+fn slot86_b3_g(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) {
+    state[a] = state[a].wrapping_add(state[b]).wrapping_add(x);
+    state[d] = (state[d] ^ state[a]).rotate_right(16);
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] = (state[b] ^ state[c]).rotate_right(12);
+    state[a] = state[a].wrapping_add(state[b]).wrapping_add(y);
+    state[d] = (state[d] ^ state[a]).rotate_right(8);
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] = (state[b] ^ state[c]).rotate_right(7);
+}
+
+/// BLAKE3 compress; returns all sixteen output words. The chaining
+/// value is the first eight (`state[i] ^ state[i + 8]`).
+fn slot86_b3_compress(
+    cv: &[u32; 8],
+    block: &[u8; 64],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+) -> [u32; 16] {
+    let mut msg = [0u32; 16];
+    for (i, word) in msg.iter_mut().enumerate() {
+        *word = u32::from_le_bytes([
+            block[4 * i],
+            block[4 * i + 1],
+            block[4 * i + 2],
+            block[4 * i + 3],
+        ]);
+    }
+    let mut state = [
+        cv[0],
+        cv[1],
+        cv[2],
+        cv[3],
+        cv[4],
+        cv[5],
+        cv[6],
+        cv[7],
+        SLOT86_B3_IV[0],
+        SLOT86_B3_IV[1],
+        SLOT86_B3_IV[2],
+        SLOT86_B3_IV[3],
+        counter as u32,
+        (counter >> 32) as u32,
+        block_len,
+        flags,
+    ];
+    for schedule in SLOT86_B3_MSG_SCHEDULE {
+        slot86_b3_g(&mut state, 0, 4, 8, 12, msg[schedule[0]], msg[schedule[1]]);
+        slot86_b3_g(&mut state, 1, 5, 9, 13, msg[schedule[2]], msg[schedule[3]]);
+        slot86_b3_g(&mut state, 2, 6, 10, 14, msg[schedule[4]], msg[schedule[5]]);
+        slot86_b3_g(&mut state, 3, 7, 11, 15, msg[schedule[6]], msg[schedule[7]]);
+        slot86_b3_g(&mut state, 0, 5, 10, 15, msg[schedule[8]], msg[schedule[9]]);
+        slot86_b3_g(
+            &mut state,
+            1,
+            6,
+            11,
+            12,
+            msg[schedule[10]],
+            msg[schedule[11]],
+        );
+        slot86_b3_g(
+            &mut state,
+            2,
+            7,
+            8,
+            13,
+            msg[schedule[12]],
+            msg[schedule[13]],
+        );
+        slot86_b3_g(
+            &mut state,
+            3,
+            4,
+            9,
+            14,
+            msg[schedule[14]],
+            msg[schedule[15]],
+        );
+    }
+    let mut out = [0u32; 16];
+    for i in 0..8 {
+        out[i] = state[i] ^ state[i + 8];
+        out[i + 8] = state[i + 8] ^ cv[i];
+    }
+    out
+}
+
+fn slot86_b3_words_to_bytes(words: &[u32; 8]) -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    for (i, word) in words.iter().enumerate() {
+        bytes[4 * i..4 * i + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    bytes
+}
+
+/// One chunk or parent node just before the ROOT choice: a chaining
+/// value normally, or root output bytes when flagged ROOT.
+struct Slot86B3Output {
+    input_cv: [u32; 8],
+    block: [u8; 64],
+    block_len: u32,
+    counter: u64,
+    flags: u32,
+}
+
+impl Slot86B3Output {
+    fn chaining_value(&self) -> [u8; 32] {
+        let out = slot86_b3_compress(
+            &self.input_cv,
+            &self.block,
+            self.counter,
+            self.block_len,
+            self.flags,
+        );
+        slot86_b3_words_to_bytes(out[..8].try_into().expect("eight-word prefix"))
+    }
+
+    fn root_hash(&self) -> [u8; 32] {
+        // Only a zero-counter node reaches root position (a lone chunk,
+        // or a parent node), matching the reference construction.
+        debug_assert_eq!(self.counter, 0);
+        let out = slot86_b3_compress(
+            &self.input_cv,
+            &self.block,
+            self.counter,
+            self.block_len,
+            self.flags | SLOT86_B3_ROOT,
+        );
+        slot86_b3_words_to_bytes(out[..8].try_into().expect("eight-word prefix"))
+    }
+}
+
+/// Output of one chunk of at most 1024 bytes (an empty chunk is a
+/// single zero block of length zero).
+fn slot86_b3_chunk_output(chunk: &[u8], counter: u64) -> Slot86B3Output {
+    debug_assert!(chunk.len() <= 1024);
+    let mut cv = SLOT86_B3_IV;
+    let block_count = ((chunk.len() + 63) / 64).max(1);
+    for i in 0..block_count {
+        let start = i * 64;
+        let slice = &chunk[start..(start + 64).min(chunk.len())];
+        let mut block = [0u8; 64];
+        block[..slice.len()].copy_from_slice(slice);
+        let mut flags = 0;
+        if i == 0 {
+            flags |= SLOT86_B3_CHUNK_START;
+        }
+        if i + 1 == block_count {
+            flags |= SLOT86_B3_CHUNK_END;
+            return Slot86B3Output {
+                input_cv: cv,
+                block,
+                block_len: slice.len() as u32,
+                counter,
+                flags,
+            };
+        }
+        let out = slot86_b3_compress(&cv, &block, counter, 64, flags);
+        cv = out[..8].try_into().expect("eight-word prefix");
+    }
+    unreachable!("block_count is at least one")
+}
+
+/// Output of the parent node over two child chaining values.
+fn slot86_b3_parent_output(left: &[u8; 32], right: &[u8; 32]) -> Slot86B3Output {
+    let mut block = [0u8; 64];
+    block[..32].copy_from_slice(left);
+    block[32..].copy_from_slice(right);
+    Slot86B3Output {
+        input_cv: SLOT86_B3_IV,
+        block,
+        block_len: 64,
+        counter: 0,
+        flags: SLOT86_B3_PARENT,
+    }
+}
+
+/// Unkeyed BLAKE3 of `input` (32 bytes). Completed chunks are merged
+/// as a binary counter (the reference construction): a finished chunk
+/// merges with the stack top while the completed-chunk count is even,
+/// and finalisation folds the remaining stack under the last chunk's
+/// output, which becomes the root parent. `slot86_b3_chunk_output`'s
+/// empty-input case is covered by the single-chunk path.
+fn slot86_blake3(input: &[u8]) -> [u8; 32] {
+    if input.len() <= 1024 {
+        return slot86_b3_chunk_output(input, 0).root_hash();
+    }
+    let chunk_count = (input.len() + 1023) / 1024;
+    let mut stack: Vec<[u8; 32]> = Vec::new();
+    for idx in 0..chunk_count - 1 {
+        let chunk = &input[idx * 1024..(idx + 1) * 1024];
+        let mut new_cv = slot86_b3_chunk_output(chunk, idx as u64).chaining_value();
+        let mut total_chunks = idx as u64 + 1;
+        while total_chunks & 1 == 0 {
+            let left = stack
+                .pop()
+                .expect("an even completed-chunk count has a subtree to merge");
+            new_cv = slot86_b3_parent_output(&left, &new_cv).chaining_value();
+            total_chunks >>= 1;
+        }
+        stack.push(new_cv);
+    }
+    let last = &input[(chunk_count - 1) * 1024..];
+    let mut output = slot86_b3_chunk_output(last, (chunk_count - 1) as u64);
+    while let Some(left) = stack.pop() {
+        let right = output.chaining_value();
+        output = slot86_b3_parent_output(&left, &right);
+    }
+    output.root_hash()
+}
+/// Cap on recorded deferred handles awaiting a bind decision; at the cap
+/// new handles are not recorded (their binds drop as today), following
+/// the cache precedents above. Entries are overwritten by pointer on
+/// every deferred allocation, so a reused guest address never inherits a
+/// released object's classification.
+const SLOT86_DEFERRED_RETRY_MAX: usize = 4096;
+
+#[derive(Clone)]
+struct Slot86DeferredRetrySnapshot {
+    device_ptr: u64,
+    dev_handle: GraphicsHandle,
+    vertex_code: Vec<u8>,
+    pixel_code: Vec<u8>,
+    spec: crate::graphics_pipeline::PipelineSpec,
+    numeric: Vec<crate::cci::PhoenixV3Program>,
+    v36_root: Option<GraphicsHandle>,
+    depth_stencil: Option<([u32; 2], [u32; 7])>,
+    cache_key: Option<Vec<u8>>,
+    lasting: bool,
+}
+
+struct Slot86DeferredRetryEntry {
+    reason: String,
+    snapshot: Option<Slot86DeferredRetrySnapshot>,
+    last_failure: Option<Instant>,
+    in_flight: bool,
+    attempts: u32,
+}
+
+/// `(objects-table identity, guest pipeline pointer)`: the table identity
+/// keeps entries from unrelated `ServicesState`s (tests run several in one
+/// process) from colliding on the same guest address.
+type Slot86DeferredRetryKey = (usize, u64);
+
+static SLOT86_DEFERRED_RETRIES: Mutex<BTreeMap<Slot86DeferredRetryKey, Slot86DeferredRetryEntry>> =
+    Mutex::new(BTreeMap::new());
+
+fn slot86_deferred_retry_key(objects: &Mutex<Objects>, pipeline: u64) -> Slot86DeferredRetryKey {
+    (std::ptr::addr_of!(*objects) as usize, pipeline)
+}
+
+fn slot86_register_deferred_refused(objects: &Mutex<Objects>, pipeline: u64, reason: &str) {
+    if let Ok(mut retries) = SLOT86_DEFERRED_RETRIES.lock() {
+        let key = slot86_deferred_retry_key(objects, pipeline);
+        if retries.contains_key(&key) || retries.len() < SLOT86_DEFERRED_RETRY_MAX {
+            retries.insert(
+                key,
+                Slot86DeferredRetryEntry {
+                    reason: reason.to_owned(),
+                    snapshot: None,
+                    last_failure: None,
+                    in_flight: false,
+                    attempts: 0,
+                },
+            );
+        }
+    }
+}
+
+fn slot86_register_deferred_retry(
+    objects: &Mutex<Objects>,
+    pipeline: u64,
+    snapshot: Slot86DeferredRetrySnapshot,
+    reason: &str,
+) {
+    if let Ok(mut retries) = SLOT86_DEFERRED_RETRIES.lock() {
+        let key = slot86_deferred_retry_key(objects, pipeline);
+        if retries.contains_key(&key) || retries.len() < SLOT86_DEFERRED_RETRY_MAX {
+            retries.insert(
+                key,
+                Slot86DeferredRetryEntry {
+                    reason: reason.to_owned(),
+                    snapshot: Some(snapshot),
+                    last_failure: None,
+                    in_flight: false,
+                    attempts: 0,
+                },
+            );
+        }
+    }
+}
+
+fn slot86_retry_guard_allows(last_failure: Option<Instant>, now: Instant) -> bool {
+    last_failure.is_none_or(|last| now.duration_since(last) >= SLOT86_RETRY_GUARD)
+}
+
+struct Slot86RetryBudgetState {
+    window_start: Option<Instant>,
+    window_spent: Duration,
+    bank: Duration,
+    bank_at: Option<Instant>,
+}
+
+struct Slot86RetryReservation {
+    reserved: Duration,
+    lasting: bool,
+    window_start: Instant,
+}
+
+static SLOT86_RETRY_BUDGET_STATE: Mutex<Slot86RetryBudgetState> = Mutex::new(Slot86RetryBudgetState {
+    window_start: None,
+    window_spent: Duration::ZERO,
+    bank: SLOT86_LASTING_BANK_MAX,
+    bank_at: None,
+});
+
+/// Admits one retry compilation within the shared window budget and
+/// reserves the admitted remainder whole (larp `run_with_frame_budget`);
+/// `None` when the window (and, for lasting, the bank) is spent. The
+/// caller refunds the unused part with `slot86_retry_budget_refund`.
+fn slot86_retry_reserve(
+    state: &mut Slot86RetryBudgetState,
+    lasting: bool,
+    now: Instant,
+) -> Option<Slot86RetryReservation> {
+    if state
+        .window_start
+        .is_none_or(|start| now.duration_since(start) >= SLOT86_RETRY_WINDOW)
+    {
+        state.window_start = Some(now);
+        state.window_spent = Duration::ZERO;
+    }
+    let window_start = state.window_start.unwrap();
+    if let Some(at) = state.bank_at {
+        state.bank = (state.bank + now.duration_since(at) / 4).min(SLOT86_LASTING_BANK_MAX);
+    }
+    state.bank_at = Some(now);
+    let cap = if lasting {
+        SLOT86_LASTING_WINDOW_BUDGET
+    } else {
+        SLOT86_RETRY_BUDGET
+    };
+    let mut reserve = cap.saturating_sub(state.window_spent);
+    if lasting {
+        reserve = reserve.min(state.bank);
+    }
+    if reserve.is_zero() {
+        return None;
+    }
+    state.window_spent += reserve;
+    if lasting {
+        state.bank -= reserve;
+    }
+    Some(Slot86RetryReservation {
+        reserved: reserve,
+        lasting,
+        window_start,
+    })
+}
+
+/// Returns the part of `reservation` a compilation that took `elapsed`
+/// did not use, to its window and (for lasting) back to the bank, as
+/// larp's budgeted waits refund their take. A window that reset meanwhile
+/// keeps its own fresh budget; the bank refund still applies.
+fn slot86_retry_refund(
+    state: &mut Slot86RetryBudgetState,
+    reservation: &Slot86RetryReservation,
+    elapsed: Duration,
+) {
+    let unused = reservation.reserved - elapsed.min(reservation.reserved);
+    if state.window_start == Some(reservation.window_start) {
+        state.window_spent = state.window_spent.saturating_sub(unused);
+    }
+    if reservation.lasting {
+        state.bank = (state.bank + unused).min(SLOT86_LASTING_BANK_MAX);
+    }
+}
+
+/// What a bind of a deferred pipeline decided (`ListDxilPipeline`).
+enum Slot86RetryOutcome {
+    Promoted(GraphicsHandle),
+    RefusedPermanent(String),
+    RefusedRecent,
+    BudgetExhausted,
+    Failed(String),
+}
+
+/// Re-runs the creation-time native_outcome selection for a snapshot,
+/// under the graphics lock only (never the Objects lock), mirroring
+/// `slot86_create_pipeline_state` branch for branch -- including the
+/// env/root/depth gates, evaluated now, so a gate that was off (or a
+/// backend that was absent) at creation can pass at first use.
+fn slot86_compile_retry_snapshot(
+    state: &ServicesState,
+    snapshot: &Slot86DeferredRetrySnapshot,
+) -> Result<GraphicsHandle, GraphicsError> {
+    let numeric = &snapshot.numeric;
+    let mut g = state
+        .graphics
+        .lock()
+        .map_err(|_| GraphicsError::Unsupported("graphics lock poisoned"))?;
+    if numeric.len() == 2 && numeric.iter().any(|p| !p.record.wave32) {
+        if !std::env::var_os("XENORA_PHOENIX_V36_GRAPHICS").is_some_and(|v| v == "1")
+            || numeric.iter().any(|p| p.record.wave32)
+        {
+            Err(GraphicsError::Unsupported(
+                "V36 Wave64 graphics not enabled or mixed stage widths",
+            ))
+        } else if let Some(root) = snapshot.v36_root {
+            match snapshot.depth_stencil {
+                Some((depth, stencil)) => g.phoenix_v36_create_graphics_pipeline(
+                    snapshot.dev_handle,
+                    &snapshot.vertex_code,
+                    &snapshot.pixel_code,
+                    &numeric[0].record,
+                    &numeric[1].record,
+                    root,
+                    &snapshot.spec,
+                    depth,
+                    stencil,
+                ),
+                None => Err(GraphicsError::Unsupported("V46 invalid depth/stencil state")),
+            }
+        } else {
+            Err(GraphicsError::Unsupported(
+                "V36 direct root signature missing",
+            ))
+        }
+    } else if numeric.len() == 2 && numeric.iter().any(|p| !p.record.roots.is_empty()) {
+        g.phoenix_v27_create_direct_pipeline(
+            snapshot.dev_handle,
+            &snapshot.vertex_code,
+            &snapshot.pixel_code,
+            &numeric[0].record,
+            &numeric[1].record,
+            &snapshot.spec.abi,
+        )
+    } else {
+        g.create_rdna2_pipeline_from_native(
+            snapshot.dev_handle,
+            &snapshot.vertex_code,
+            &snapshot.pixel_code,
+            &snapshot.spec.abi,
+        )
+    }
+}
+
+fn slot86_clear_retry_in_flight(key: Slot86DeferredRetryKey) {
+    if let Ok(mut retries) = SLOT86_DEFERRED_RETRIES.lock() {
+        if let Some(entry) = retries.get_mut(&key) {
+            entry.in_flight = false;
+        }
+    }
+}
+
+fn slot86_note_retry_failure(key: Slot86DeferredRetryKey, at: Instant) {
+    if let Ok(mut retries) = SLOT86_DEFERRED_RETRIES.lock() {
+        if let Some(entry) = retries.get_mut(&key) {
+            entry.in_flight = false;
+            entry.last_failure = Some(at);
+        }
+    }
+}
+
+/// First-use retry for the deferred pipeline bound at `pipeline` on a list
+/// of `device_ptr` (larp `ready`): claims one compilation attempt unless
+/// the pipeline is permanently refused, a retry is already in flight on
+/// another bind, the timestamp guard still covers its last failure, or
+/// the shared budget is spent; compiles synchronously on this thread
+/// (no watchdog-fed unbounded wait exists to feed -- the compile itself
+/// is the wait, and the guard/bank bound its repetition); on success
+/// promotes the object to `Rdna2Pipeline` in place under a fresh Objects
+/// lock and memoizes it in the dedup cache. The caller must not hold the
+/// Objects lock. Every non-promotion outcome is a refusal to retry now,
+/// never a phantom bind: the caller drops the bind as it did before.
+fn slot86_retry_deferred_on_bind(
+    state: &ServicesState,
+    objects: &Mutex<Objects>,
+    pipeline: u64,
+    device_ptr: u64,
+) -> Slot86RetryOutcome {
+    let key = slot86_deferred_retry_key(objects, pipeline);
+    let snapshot = {
+        let mut retries = match SLOT86_DEFERRED_RETRIES.lock() {
+            Ok(retries) => retries,
+            Err(_) => return Slot86RetryOutcome::Failed("retry registry poisoned".into()),
+        };
+        let Some(entry) = retries.get_mut(&key) else {
+            return Slot86RetryOutcome::RefusedPermanent(
+                "no retry snapshot recorded".into(),
+            );
+        };
+        let Some(snapshot) = entry.snapshot.clone() else {
+            return Slot86RetryOutcome::RefusedPermanent(entry.reason.clone());
+        };
+        if entry.in_flight || !slot86_retry_guard_allows(entry.last_failure, Instant::now()) {
+            return Slot86RetryOutcome::RefusedRecent;
+        }
+        if snapshot.device_ptr != device_ptr {
+            return Slot86RetryOutcome::RefusedPermanent(
+                "retry snapshot belongs to another device".into(),
+            );
+        }
+        entry.in_flight = true;
+        entry.attempts += 1;
+        snapshot
+    };
+    let reservation = {
+        let mut budget = match SLOT86_RETRY_BUDGET_STATE.lock() {
+            Ok(budget) => budget,
+            Err(_) => {
+                slot86_clear_retry_in_flight(key);
+                return Slot86RetryOutcome::Failed("retry budget poisoned".into());
+            }
+        };
+        slot86_retry_reserve(&mut budget, snapshot.lasting, Instant::now())
+    };
+    let Some(reservation) = reservation else {
+        slot86_clear_retry_in_flight(key);
+        return Slot86RetryOutcome::BudgetExhausted;
+    };
+    let refund = |elapsed: Duration| {
+        if let Ok(mut budget) = SLOT86_RETRY_BUDGET_STATE.lock() {
+            slot86_retry_refund(&mut budget, &reservation, elapsed);
+        }
+    };
+    // Re-validate the device and the still-deferred object under a brief
+    // Objects lock, dropped before compilation (SLOT86_HOLD): another
+    // thread may have released or promoted either meanwhile.
+    let verified = {
+        let objects = objects.lock().unwrap_or_else(|e| e.into_inner());
+        objects.0.get(&pipeline).is_some_and(|obj| {
+            obj.kind == Kind::DxilPipeline
+                && obj.handle == GraphicsHandle::NULL
+                && obj.dxil_pipeline.is_none()
+                && obj.parent == Some(device_ptr)
+        }) && objects
+            .0
+            .get(&device_ptr)
+            .is_some_and(|obj| obj.kind == Kind::Device && obj.handle == snapshot.dev_handle)
+    };
+    if !verified {
+        refund(Duration::ZERO);
+        slot86_note_retry_failure(key, Instant::now());
+        return Slot86RetryOutcome::Failed(
+            "deferred pipeline or its device changed since creation".into(),
+        );
+    }
+    let started = Instant::now();
+    let compiled = slot86_compile_retry_snapshot(state, &snapshot);
+    refund(started.elapsed());
+    let handle = match compiled {
+        Ok(handle) => handle,
+        Err(error) => {
+            slot86_note_retry_failure(key, Instant::now());
+            if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                eprintln!(
+                    "[SLOT86-RETRY] pipeline={pipeline:#x} retry compilation refused: {error}"
+                );
+            }
+            return Slot86RetryOutcome::Failed(error.to_string());
+        }
+    };
+    enum Promote {
+        Installed,
+        AlreadyPromoted(GraphicsHandle),
+        Gone,
+    }
+    let promote = {
+        let mut objects = objects.lock().unwrap_or_else(|e| e.into_inner());
+        match objects.0.get_mut(&pipeline) {
+            Some(obj)
+                if obj.kind == Kind::DxilPipeline
+                    && obj.handle == GraphicsHandle::NULL
+                    && obj.dxil_pipeline.is_none()
+                    && obj.parent == Some(device_ptr) =>
+            {
+                obj.kind = Kind::Rdna2Pipeline;
+                obj.handle = handle;
+                Promote::Installed
+            }
+            Some(obj)
+                if obj.kind == Kind::Rdna2Pipeline
+                    && obj.handle != GraphicsHandle::NULL
+                    && obj.parent == Some(device_ptr) =>
+            {
+                Promote::AlreadyPromoted(obj.handle)
+            }
+            _ => Promote::Gone,
+        }
+    };
+    match promote {
+        Promote::Installed => {
+            if let Ok(mut retries) = SLOT86_DEFERRED_RETRIES.lock() {
+                retries.remove(&key);
+            }
+            if let Some(cache_key) = &snapshot.cache_key {
+                slot86_pipeline_cache_put(
+                    cache_key.clone(),
+                    Slot86PipelineCacheEntry {
+                        pointer: pipeline,
+                        handle,
+                    },
+                );
+            }
+            if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                eprintln!(
+                    "[SLOT86-RETRY] pipeline={pipeline:#x} promoted handle={} at first bind",
+                    handle.to_u64()
+                );
+            }
+            Slot86RetryOutcome::Promoted(handle)
+        }
+        Promote::AlreadyPromoted(existing) => {
+            let _ = state
+                .graphics
+                .lock()
+                .map(|mut g| g.destroy_rdna2_pipeline(handle));
+            if let Ok(mut retries) = SLOT86_DEFERRED_RETRIES.lock() {
+                retries.remove(&key);
+            }
+            Slot86RetryOutcome::Promoted(existing)
+        }
+        Promote::Gone => {
+            let _ = state
+                .graphics
+                .lock()
+                .map(|mut g| g.destroy_rdna2_pipeline(handle));
+            slot86_note_retry_failure(key, Instant::now());
+            Slot86RetryOutcome::Failed(
+                "pipeline object changed during retry compilation".into(),
+            )
+        }
+    }
+}
+
 fn phoenix_v8_compute_pso(
     objects: &Mutex<Objects>,
     vt: &[u64],
@@ -623,6 +1420,19 @@ fn slot86_create_pipeline_state(
     if parsed.get(crate::pipeline_stream::SubobjectKind::AmplificationShader).is_some()
         || parsed.get(crate::pipeline_stream::SubobjectKind::MeshShader).is_some()
     {
+        // Counted, never silent: unlike the env-gated SLOT86-DEFERRED line
+        // in allocate_deferred_pipeline, emit unconditionally on the first
+        // mesh/amplification deferral and every 1024th thereafter (the
+        // dxil_rect_count pattern in dxil.rs), so a run without
+        // XENORA_SLOT86_TRACE still records that mesh work was dropped.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SLOT86_MESH_DEFERRED: AtomicUsize = AtomicUsize::new(0);
+        let total = SLOT86_MESH_DEFERRED.fetch_add(1, Ordering::Relaxed) + 1;
+        if total == 1 || total % 1024 == 0 {
+            eprintln!(
+                "[SLOT86-MESH-DEFERRED] mesh/amplification stream deferred container-only: no Metal mesh translator/encoder (MTLMeshRenderPipelineDescriptor path not implemented); binds drop as permanently refused total={total}"
+            );
+        }
         return allocate_deferred_pipeline(
             objects,
             vt,
@@ -1140,25 +1950,23 @@ fn slot86_create_pipeline_state(
     // A stale entry, an exhausted reference count, or a full object
     // table falls through to the native creation below exactly as an
     // uncached attempt would.
-    let pipeline_cache_key = {
-        let depth_stencil = match (
-            crate::graphics_pipeline::phoenix_v368_depth_state(&parsed),
-            crate::graphics_pipeline::phoenix_v371_stencil_state(&parsed),
-        ) {
-            (Some(depth), Some(stencil)) => Some((depth, stencil)),
-            _ => None,
-        };
-        slot86_pipeline_cache_key(
-            std::ptr::addr_of!(*state) as usize,
-            dev_handle,
-            vertex_code,
-            pixel_code,
-            &spec,
-            &numeric,
-            v36_root_signature,
-            depth_stencil,
-        )
+    let pipeline_depth_stencil = match (
+        crate::graphics_pipeline::phoenix_v368_depth_state(&parsed),
+        crate::graphics_pipeline::phoenix_v371_stencil_state(&parsed),
+    ) {
+        (Some(depth), Some(stencil)) => Some((depth, stencil)),
+        _ => None,
     };
+    let pipeline_cache_key = slot86_pipeline_cache_key(
+        std::ptr::addr_of!(*state) as usize,
+        dev_handle,
+        vertex_code,
+        pixel_code,
+        &spec,
+        &numeric,
+        v36_root_signature,
+        pipeline_depth_stencil,
+    );
     if let Some(key) = &pipeline_cache_key {
         if let Some(entry) = slot86_pipeline_cache_get(key) {
             let reused = {
@@ -1273,7 +2081,50 @@ fn slot86_create_pipeline_state(
             }
             // The graphics lock was dropped with the compile block above,
             // so recording the deferred handle here cannot nest locks.
-            return allocate_deferred_pipeline(
+            // SLOT86_RETRY_ON_BIND: this refusal reached a compilable
+            // (code, spec) pair, so the deferred handle is retryable at
+            // first bind -- upgrade its permanently-refused registration
+            // (written by allocate_deferred_pipeline) with an owned
+            // snapshot of every input the compilation selection needs.
+            // Lasting classification (larp `lasting()`): compute, or a
+            // bake pixel container. This site is reachable only for a
+            // vertex+pixel stream (single-stage and mesh streams
+            // returned earlier as permanently refused, and compute
+            // pipelines are created through the separate compute path,
+            // which records no retry snapshot), so the compute half is
+            // structurally false here; it is still evaluated from the
+            // parsed stream, in larp's sense (a compute subobject with
+            // no vertex/pixel subobjects), so the formula stays the
+            // larp formula if a compute snapshot site ever reuses it.
+            // The bake half hashes the raw guest pixel container blob
+            // (`shaders`), not the derived `pixel_code` -- see the
+            // hash-domain caveat on `slot86_retry_is_lasting`.
+            let is_compute_descriptor =
+                parsed.get(crate::pipeline_stream::SubobjectKind::ComputeShader).is_some()
+                    && parsed
+                        .get(crate::pipeline_stream::SubobjectKind::VertexShader)
+                        .is_none()
+                    && parsed
+                        .get(crate::pipeline_stream::SubobjectKind::PixelShader)
+                        .is_none();
+            let pixel_container = shaders
+                .iter()
+                .find(|(stage, _)| matches!(stage, crate::cci::ShaderStage::Pixel))
+                .map_or(&[][..], |(_, blob)| blob.as_slice());
+            let lasting = slot86_retry_is_lasting(is_compute_descriptor, pixel_container);
+            let snapshot = Slot86DeferredRetrySnapshot {
+                device_ptr: a.rcx,
+                dev_handle,
+                vertex_code: vertex_code.to_vec(),
+                pixel_code: pixel_code.to_vec(),
+                spec: spec.clone(),
+                numeric: numeric.clone(),
+                v36_root: v36_root_signature,
+                depth_stencil: pipeline_depth_stencil,
+                cache_key: pipeline_cache_key.clone(),
+                lasting,
+            };
+            let allocated = allocate_deferred_pipeline(
                 objects,
                 vt,
                 a.rcx,
@@ -1281,6 +2132,19 @@ fn slot86_create_pipeline_state(
                 m,
                 "native pipeline preparation failed or unsupported",
             );
+            if allocated == Ok(0) {
+                if let Ok(ptr) = m.read_u64(a.r9) {
+                    if ptr != 0 {
+                        slot86_register_deferred_retry(
+                            objects,
+                            ptr,
+                            snapshot,
+                            "native pipeline preparation failed or unsupported",
+                        );
+                    }
+                }
+            }
+            return allocated;
         }
     };
     if trace {
@@ -2088,6 +2952,351 @@ mod pso_tests {
             assert_eq!(deferred_kind(&objects, ptr), Kind::DxilPipeline);
         }
         assert_eq!(object_count(&objects), before + 8);
+    }
+
+    fn create_list_for_bind(
+        registry: &ImportRegistry,
+        m: &mut GuestMemory,
+        device: u64,
+    ) -> u64 {
+        m.write_bytes(0x100a0, &LIST).unwrap();
+        m.write_bytes(0x10040, &ALLOCATOR).unwrap();
+        assert_eq!(
+            call(
+                registry,
+                PRIVATE,
+                "CreateCommandAllocator",
+                m,
+                [device, 0, 0x10040, 0x10110]
+            ),
+            0
+        );
+        let alloc = m.read_u64(0x10110).unwrap();
+        m.write_u64(0x8028, 0).unwrap();
+        m.write_u64(0x8030, 0x100a0).unwrap();
+        m.write_u64(0x8038, 0x10118).unwrap();
+        assert_eq!(
+            call(
+                registry,
+                PRIVATE,
+                "CreateCommandList",
+                m,
+                [device, 0, 0, alloc]
+            ),
+            0
+        );
+        let list = m.read_u64(0x10118).unwrap();
+        assert_ne!(list, 0);
+        list
+    }
+
+    fn write_vs_ps_stream(m: &mut GuestMemory) -> (Vec<u8>, Vec<u8>) {
+        m.write_bytes(0x20900, &DXIL_PIPELINE).unwrap();
+        m.write_bytes(0x20400, &input_elements()).unwrap();
+        let vs =
+            crate::cci::build_console_shader(crate::cci::ShaderStage::Vertex, 6, VERTEX_CODE, 0, 0);
+        let ps =
+            crate::cci::build_console_shader(crate::cci::ShaderStage::Pixel, 6, PIXEL_CODE, 0, 0);
+        let ps_at = (0x20000 + vs.len() as u64 + 3) & !3;
+        m.write_bytes(0x20000, &vs).unwrap();
+        m.write_bytes(ps_at, &ps).unwrap();
+        let stream = pipeline_stream(
+            (0x20000, vs.len() as u64),
+            (ps_at, ps.len() as u64),
+            0x20400,
+            2,
+        );
+        write_stream(m, &stream);
+        (vs, ps)
+    }
+
+    #[test]
+    fn pso_retry_on_bind_promotes_after_backend_installed() {
+        let (state, registry, objects, mut m, device) = device_setup();
+        write_vs_ps_stream(&mut m);
+        // No backend is installed: creation records a deferred handle.
+        m.write_u64(0x20920, 0xdead_beef).unwrap();
+        assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20920), 0);
+        let deferred = m.read_u64(0x20920).unwrap();
+        assert_ne!(deferred, 0);
+        assert_eq!(deferred_kind(&objects, deferred), Kind::DxilPipeline);
+
+        let list = create_list_for_bind(&registry, &mut m, device);
+        let compiles = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let compiles_probe = Arc::clone(&compiles);
+        state.graphics.lock().unwrap().set_rdna2_abi_pipeline_backend(
+            move |vs, ps, abi: &GraphicsAbi| {
+                compiles_probe.fetch_add(1, Ordering::SeqCst);
+                let compiled =
+                    xenora_shader::compile_graphics_with_abi(Architecture::Gfx1030, vs, ps, abi)
+                        .map_err(|error: CompileError| {
+                            GraphicsError::BackendError(error.to_string())
+                        })?;
+                Ok(CompiledRdna2Pipeline {
+                    uses_textures: false,
+                    msl: compiled.msl,
+                    prepared: None,
+                })
+            },
+            |_| Err(GraphicsError::Unsupported("test renderer")),
+        );
+
+        // First bind retries the native compilation once, promotes the
+        // same COM object in place, and binds normally.
+        assert_eq!(
+            call(
+                &registry,
+                PRIVATE,
+                "ListDxilPipeline",
+                &mut m,
+                [list, deferred, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(compiles.load(Ordering::SeqCst), 1);
+        {
+            let objects = objects.lock().unwrap();
+            let object = objects.0.get(&deferred).expect("the pipeline object");
+            assert_eq!(object.kind, Kind::Rdna2Pipeline);
+            assert_ne!(object.handle, GraphicsHandle::NULL);
+            assert!(!objects.0.get(&list).unwrap().dxil_suppressed);
+        }
+        // A second bind takes the compiled path and does not recompile.
+        assert_eq!(
+            call(
+                &registry,
+                PRIVATE,
+                "ListDxilPipeline",
+                &mut m,
+                [list, deferred, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(compiles.load(Ordering::SeqCst), 1);
+
+        // The promoted pipeline is in the dedup cache: an identical
+        // creation reuses the same COM object without recompiling.
+        m.write_u64(0x20928, 0xdead_beef).unwrap();
+        assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20928), 0);
+        assert_eq!(m.read_u64(0x20928).unwrap(), deferred);
+        assert_eq!(compiles.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            objects.lock().unwrap().0.get(&deferred).unwrap().references,
+            2
+        );
+    }
+
+    #[test]
+    fn pso_retry_on_bind_guard_and_permanent_refusal() {
+        let (state, registry, objects, mut m, device) = device_setup();
+        write_vs_ps_stream(&mut m);
+        let compiles = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let compiles_probe = Arc::clone(&compiles);
+        state.graphics.lock().unwrap().set_rdna2_abi_pipeline_backend(
+            move |_vs, _ps, _abi: &GraphicsAbi| {
+                compiles_probe.fetch_add(1, Ordering::SeqCst);
+                Err(GraphicsError::Unsupported("test backend refuses"))
+            },
+            |_| Err(GraphicsError::Unsupported("test renderer")),
+        );
+        m.write_u64(0x20920, 0xdead_beef).unwrap();
+        assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20920), 0);
+        let deferred = m.read_u64(0x20920).unwrap();
+        assert_eq!(deferred_kind(&objects, deferred), Kind::DxilPipeline);
+        assert_eq!(compiles.load(Ordering::SeqCst), 1, "creation compile");
+
+        let list = create_list_for_bind(&registry, &mut m, device);
+        let bind = |registry: &ImportRegistry, m: &mut GuestMemory, pipeline: u64| {
+            call(
+                registry,
+                PRIVATE,
+                "ListDxilPipeline",
+                m,
+                [list, pipeline, 0, 0],
+            )
+        };
+        // First bind retries once; failure drops the bind as today.
+        assert_eq!(bind(&registry, &mut m, deferred), 0);
+        assert_eq!(compiles.load(Ordering::SeqCst), 2);
+        assert_eq!(deferred_kind(&objects, deferred), Kind::DxilPipeline);
+        assert!(objects.lock().unwrap().0.get(&list).unwrap().dxil_suppressed);
+        // An immediate re-bind is covered by the timestamp guard.
+        assert_eq!(bind(&registry, &mut m, deferred), 0);
+        assert_eq!(compiles.load(Ordering::SeqCst), 2);
+        // Once the guard has expired, the next bind retries again.
+        {
+            let key = slot86_deferred_retry_key(&objects, deferred);
+            let mut retries = SLOT86_DEFERRED_RETRIES.lock().unwrap();
+            retries.get_mut(&key).unwrap().last_failure =
+                Some(Instant::now() - (SLOT86_RETRY_GUARD + Duration::from_secs(1)));
+        }
+        assert_eq!(bind(&registry, &mut m, deferred), 0);
+        assert_eq!(compiles.load(Ordering::SeqCst), 3);
+
+        // A permanently refused pipeline (mesh-only stream: it never
+        // reached a compilable pair) never retries, even with a working
+        // backend installed.
+        let compiles_probe = Arc::clone(&compiles);
+        state.graphics.lock().unwrap().set_rdna2_abi_pipeline_backend(
+            move |vs, ps, abi: &GraphicsAbi| {
+                compiles_probe.fetch_add(1, Ordering::SeqCst);
+                let compiled =
+                    xenora_shader::compile_graphics_with_abi(Architecture::Gfx1030, vs, ps, abi)
+                        .map_err(|error: CompileError| {
+                            GraphicsError::BackendError(error.to_string())
+                        })?;
+                Ok(CompiledRdna2Pipeline {
+                    uses_textures: false,
+                    msl: compiled.msl,
+                    prepared: None,
+                })
+            },
+            |_| Err(GraphicsError::Unsupported("test renderer")),
+        );
+        write_stream(
+            &mut m,
+            &crate::pipeline_stream::PipelineStreamBuilder::new()
+                .subobject(
+                    crate::pipeline_stream::SubobjectKind::RootSignature,
+                    &crate::pipeline_stream::root_signature_payload(0),
+                )
+                .subobject(
+                    crate::pipeline_stream::SubobjectKind::MeshShader,
+                    &crate::pipeline_stream::shader_payload(0x20000, 16),
+                )
+                .build(),
+        );
+        m.write_u64(0x20920, 0xdead_beef).unwrap();
+        assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20920), 0);
+        let permanent = m.read_u64(0x20920).unwrap();
+        assert_eq!(deferred_kind(&objects, permanent), Kind::DxilPipeline);
+        assert_eq!(bind(&registry, &mut m, permanent), 0);
+        assert_eq!(compiles.load(Ordering::SeqCst), 3, "no retry compilation");
+        assert_eq!(deferred_kind(&objects, permanent), Kind::DxilPipeline);
+    }
+
+    #[test]
+    fn pso_retry_guard_and_budget_logic() {
+        let now = Instant::now();
+        assert!(slot86_retry_guard_allows(None, now));
+        assert!(!slot86_retry_guard_allows(Some(now), now));
+        assert!(slot86_retry_guard_allows(
+            Some(now - SLOT86_RETRY_GUARD),
+            now
+        ));
+
+        let mut budget = Slot86RetryBudgetState {
+            window_start: Some(now),
+            window_spent: SLOT86_RETRY_BUDGET,
+            bank: SLOT86_LASTING_BANK_MAX,
+            bank_at: Some(now),
+        };
+        // Ordinary budget spent in this window: no admission.
+        assert!(slot86_retry_reserve(&mut budget, false, now).is_none());
+        // Lasting draws on its window budget backed by the bank.
+        let lasting = slot86_retry_reserve(&mut budget, true, now)
+            .expect("lasting retry admitted from the bank");
+        assert!(slot86_retry_reserve(&mut budget, true, now).is_none());
+        // Unused reservation is refunded.
+        slot86_retry_refund(&mut budget, &lasting, Duration::from_millis(100));
+        assert!(slot86_retry_reserve(&mut budget, true, now).is_some());
+        // A new window resets the ordinary budget.
+        let later = now + SLOT86_RETRY_WINDOW + Duration::from_millis(1);
+        assert!(slot86_retry_reserve(&mut budget, false, later).is_some());
+    }
+
+    #[test]
+    fn pso_retry_blake3_known_answers() {
+        // Reference-crate vectors for the pattern byte `i % 251` at each
+        // length (generated with blake3 1.8.9), covering the empty
+        // input, mid-block, block and chunk boundaries, and multi-chunk
+        // trees. These pin `slot86_blake3` to the function larp's
+        // `blake3::hash(container)` computes; a wrong schedule, flag,
+        // counter, or merge order changes every multi-block value.
+        let hex = |bytes: &[u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let pattern = |len: usize| (0..len).map(|i| (i % 251) as u8).collect::<Vec<u8>>();
+        let cases: [(usize, &str); 8] = [
+            (
+                0,
+                "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+            ),
+            (
+                1,
+                "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213",
+            ),
+            (
+                65,
+                "de1e5fa0be70df6d2be8fffd0e99ceaa8eb6e8c93a63f2d8d1c30ecb6b263dee",
+            ),
+            (
+                1024,
+                "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7",
+            ),
+            (
+                1025,
+                "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444",
+            ),
+            (
+                3073,
+                "7124b49501012f81cc7f11ca069ec9226cecb8a2c850cfe644e327d22d3e1cd3",
+            ),
+            (
+                10000,
+                "5f81f9e4ab67627b6b036d5d4e3bc40d9d3daa6fcc2b6dd07ab2bbf0a877da54",
+            ),
+            (
+                102400,
+                "bc3e3d41a1146b069abffad3c0d44860cf664390afce4d9661f7902e7943e085",
+            ),
+        ];
+        for (len, expected) in cases {
+            assert_eq!(hex(&slot86_blake3(&pattern(len))), expected, "len={len}");
+        }
+        assert_eq!(
+            hex(&slot86_blake3(b"abc")),
+            "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+        );
+    }
+
+    #[test]
+    fn pso_retry_lasting_classification() {
+        // Every recorded bake hash is recognised (first eight digest
+        // bytes, big-endian, as larp's 16-hex-digit strings spell);
+        // neighbouring values are not.
+        for hash in SLOT86_BAKE_PIXEL_SHADERS {
+            assert!(slot86_bake_pixel_hash(&hash.to_be_bytes()), "{hash:#x}");
+            assert!(!slot86_bake_pixel_hash(&(hash ^ 1).to_be_bytes()));
+        }
+        assert!(!slot86_bake_pixel_hash(&[0u8; 8]));
+        // Compute descriptors are lasting regardless of container; an
+        // ordinary container (empty, or any bytes whose hash is not a
+        // bake hash) is not.
+        assert!(slot86_retry_is_lasting(true, b""));
+        assert!(slot86_retry_is_lasting(true, b"abc"));
+        assert!(!slot86_retry_is_lasting(false, b""));
+        assert!(!slot86_retry_is_lasting(false, b"abc"));
+        assert!(!slot86_retry_is_lasting(false, &[0u8; 4096]));
+    }
+
+    #[test]
+    fn pso_retry_ordinary_snapshot_is_not_lasting() {
+        // An ordinary authored VS+PS pipeline refused at creation (no
+        // backend installed) records a retryable snapshot on the
+        // ordinary 500 ms path, not the lasting bank.
+        let (_state, registry, objects, mut m, device) = device_setup();
+        write_vs_ps_stream(&mut m);
+        m.write_u64(0x20920, 0xdead_beef).unwrap();
+        assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20920), 0);
+        let deferred = m.read_u64(0x20920).unwrap();
+        assert_eq!(deferred_kind(&objects, deferred), Kind::DxilPipeline);
+        let key = slot86_deferred_retry_key(&objects, deferred);
+        let retries = SLOT86_DEFERRED_RETRIES.lock().unwrap();
+        let entry = retries.get(&key).expect("retry entry recorded");
+        let snapshot = entry.snapshot.as_ref().expect("retryable snapshot");
+        assert!(
+            !snapshot.lasting,
+            "ordinary pipeline must take the 500 ms path, not the lasting bank"
+        );
     }
 }
 

@@ -18,12 +18,13 @@ use objc2::sel;
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{NSDictionary, NSString};
 use objc2_metal::{
-    MTLBlitCommandEncoder, MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus,
-    MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLDrawable, MTLLoadAction, MTLOrigin,
-    MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
-    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResource, MTLResourceOptions,
-    MTLScissorRect, MTLSharedEvent, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture,
-    MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLViewport,
+    MTLAllocation, MTLBlitCommandEncoder, MTLBuffer, MTLClearColor, MTLCommandBuffer,
+    MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLDrawable,
+    MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
+    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResidencySet,
+    MTLResidencySetDescriptor, MTLResource, MTLResourceOptions, MTLSharedEvent, MTLSize,
+    MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType,
+    MTLTextureUsage, MTLViewport,
 };
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use xenora_texture::{FilterMode, SamplerDesc};
@@ -31,7 +32,7 @@ use xenora_texture::{FilterMode, SamplerDesc};
 use crate::compute::{
     MetalError, NativeCompute, check_command_status, compile_options, find_function,
 };
-use crate::metalfx::{MetalFxMode, MetalFxSpatialConfig, MetalFxSpatialStage};
+use crate::metalfx::{MetalFxMode, MetalFxSpatialConfig, MetalFxSpatialStage, macos_version};
 use crate::sampler::MetalSampler;
 
 /// Maximum width or height accepted by the bounded presentation contract.
@@ -605,6 +606,171 @@ fn register_presented_handler(
     unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(handler)) };
 }
 
+/// Minimum macOS major version for `MTLResidencySet` and
+/// `MTLCommandQueue.addResidencySet:` (`API_AVAILABLE(macos(15.0))` in
+/// `MTLResidencySet.h` / `MTLCommandQueue.h`).
+const RESIDENCY_SET_MIN_MACOS_MAJOR: isize = 15;
+/// Minimum macOS major version for `CAMetalLayer.residencySet`
+/// (`API_AVAILABLE(macos(26.0))` in `CAMetalLayer.h`).
+const LAYER_RESIDENCY_SET_MIN_MACOS_MAJOR: isize = 26;
+
+/// Whether the OS version carries the residency-set API a presenter mode
+/// needs: an owned set needs macOS 15+, the layer-managed set needs
+/// macOS 26+. Pure so the availability gate is testable without a GPU.
+const fn queue_residency_os_supported(major_version: isize, layer_managed: bool) -> bool {
+    major_version
+        >= if layer_managed {
+            LAYER_RESIDENCY_SET_MIN_MACOS_MAJOR
+        } else {
+            RESIDENCY_SET_MIN_MACOS_MAJOR
+        }
+}
+
+/// The residency set attached to a presenter's queue for its lifetime
+/// (see the `queue_residency_set` field on [`MetalPresenter`]).
+enum QueueResidencySet {
+    /// Unavailable on this OS/device (the version or selector gate
+    /// failed, or creation failed — logged once at construction). The
+    /// presenter then runs exactly as it did before queue residency
+    /// existed: Metal makes resources resident on demand.
+    Unavailable,
+    /// Xenora-owned set holding the headless ring textures. Removed
+    /// from the queue and ended on drop.
+    Owned(Retained<ProtocolObject<dyn MTLResidencySet>>),
+    /// The `CAMetalLayer`-owned auto-tracking set (macOS 26+), which
+    /// always tracks the layer's latest drawable resources. Its
+    /// contents are never modified here (no add/remove/commit — the
+    /// header forbids applications changing it); it is only attached
+    /// to the queue and asked to request residency. Detached from the
+    /// queue on drop, but `endResidency` is never called on it: the
+    /// layer may outlive the presenter and owns the set's lifecycle.
+    LayerManaged(Retained<ProtocolObject<dyn MTLResidencySet>>),
+}
+
+impl QueueResidencySet {
+    fn retained(&self) -> Option<&ProtocolObject<dyn MTLResidencySet>> {
+        match self {
+            Self::Unavailable => None,
+            Self::Owned(set) | Self::LayerManaged(set) => Some(set),
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.retained().is_some()
+    }
+}
+
+/// A present texture viewed as the `MTLAllocation` a residency set
+/// holds. `MTLTexture` conforms through `MTLResource` (`MTLResource.h`:
+/// `@protocol MTLResource <MTLAllocation>`), the same upcast
+/// `resources.rs` uses for heap allocations.
+fn texture_allocation(
+    texture: &ProtocolObject<dyn MTLTexture>,
+) -> &ProtocolObject<dyn MTLAllocation> {
+    ProtocolObject::from_ref(texture)
+}
+
+/// Create (or, for a layer, adopt) the one long-lived residency set
+/// for this presenter, attach it to the present queue once, and
+/// request residency ahead of first use.
+///
+/// Apple's model is queue-level attachment: `addResidencySet:` on an
+/// `MTLCommandQueue` keeps the set resident during execution of every
+/// command buffer in that queue, so per-frame `useResidencySet:` on
+/// presentation command buffers would be redundant. The per-command-buffer
+/// uses elsewhere (heap sets in `resources.rs` / `render.rs`)
+/// stay as they are: those sets are scoped to guest draws, not to
+/// this queue.
+///
+/// Sets cannot nest — verified in the SDK headers: `MTLResidencySet`
+/// is a plain `NSObject` protocol while `addAllocation:` takes an
+/// `id<MTLAllocation>` (`MTLHeap` and `MTLResource` conform; a
+/// residency set does not). The heap arena's set therefore cannot be
+/// folded into this one; this set holds the present ring textures
+/// directly, and in layer mode the layer's own set (adopted
+/// read-only) covers the ephemeral drawables instead.
+///
+/// Failure is not fatal: residency is a driver hint (resources were
+/// made resident on demand before this existed), so an unavailable
+/// gate or a creation error logs once and yields
+/// [`QueueResidencySet::Unavailable`].
+fn attach_present_queue_residency_set(
+    device: &ProtocolObject<dyn MTLDevice>,
+    queue: &ProtocolObject<dyn MTLCommandQueue>,
+    target: &PresentTarget,
+) -> QueueResidencySet {
+    let layer_managed = matches!(target, PresentTarget::Layer { .. });
+    let (major_version, ..) = macos_version();
+    if !queue_residency_os_supported(major_version, layer_managed) {
+        return QueueResidencySet::Unavailable;
+    }
+    if !queue.respondsToSelector(sel!(addResidencySet:)) {
+        eprintln!(
+            "[presentation] MTLCommandQueue lacks addResidencySet:; \
+             presenting without a queue residency set"
+        );
+        return QueueResidencySet::Unavailable;
+    }
+    match target {
+        PresentTarget::Headless { ring } => {
+            if !device.respondsToSelector(sel!(newResidencySetWithDescriptor:error:)) {
+                eprintln!(
+                    "[presentation] MTLDevice lacks newResidencySetWithDescriptor:error:; \
+                     presenting without a queue residency set"
+                );
+                return QueueResidencySet::Unavailable;
+            }
+            let descriptor = MTLResidencySetDescriptor::new();
+            descriptor.setLabel(Some(&NSString::from_str("xenora.present.ring.residency")));
+            // SAFETY: `initialCapacity` only pre-sizes the set's
+            // internal arrays (MTLResidencySet.h); the value is the
+            // exact ring length, bounded by MAX_PRESENT_FRAMES_IN_FLIGHT.
+            unsafe { descriptor.setInitialCapacity(ring.len()) };
+            let set = match device.newResidencySetWithDescriptor_error(&descriptor) {
+                Ok(set) => set,
+                Err(error) => {
+                    eprintln!(
+                        "[presentation] newResidencySetWithDescriptor failed ({}); \
+                         presenting without a queue residency set",
+                        error.localizedDescription()
+                    );
+                    return QueueResidencySet::Unavailable;
+                }
+            };
+            for texture in ring {
+                set.addAllocation(texture_allocation(texture));
+            }
+            set.commit();
+            // Requested at creation, ahead of first use, per Apple's
+            // guidance; later ring replacements re-request in `resize`.
+            set.requestResidency();
+            queue.addResidencySet(&set);
+            QueueResidencySet::Owned(set)
+        }
+        PresentTarget::Layer { layer } => {
+            // The typed getter returns a non-optional retained set, so
+            // it is only called behind the macOS 26 gate above, the
+            // selector check, and a live layer device (the header
+            // states the set is unavailable when `device` is nil). The
+            // stored set stays valid because the layer's device is set
+            // once at construction and never changed by Xenora; the
+            // per-frame device check in `acquire_frame` refuses any
+            // later external change.
+            if layer.device().is_none() || !layer.respondsToSelector(sel!(residencySet)) {
+                eprintln!(
+                    "[presentation] CAMetalLayer residencySet unavailable; \
+                     presenting without a queue residency set"
+                );
+                return QueueResidencySet::Unavailable;
+            }
+            let set = layer.residencySet();
+            queue.addResidencySet(&set);
+            set.requestResidency();
+            QueueResidencySet::LayerManaged(set)
+        }
+    }
+}
+
 /// A bounded presentation surface backed either by a `CAMetalLayer` or by a
 /// deterministic headless texture ring.
 ///
@@ -616,6 +782,20 @@ pub struct MetalPresenter {
     flight_limit: usize,
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    /// The one long-lived residency set attached to `queue` at
+    /// construction (see `attach_present_queue_residency_set`):
+    /// headless mode owns a set holding the ring textures, layer mode
+    /// adopts the layer's auto-tracking set on macOS 26+. Detached on
+    /// drop because `queue` is the shared `NativeCompute` queue, not a
+    /// present-only queue: it must not keep this presenter's resources
+    /// resident after the presenter is gone. While attached, the set
+    /// is therefore also resident during other submissions on that
+    /// queue — the accepted cost of queue-level attachment, bounded
+    /// by the ring (headless) or by the layer's drawable pool (layer
+    /// mode). A dedicated present queue would avoid that sharing but
+    /// break the serial ordering presentation relies on (guest work
+    /// and present work currently share one queue), so it is not used.
+    queue_residency_set: QueueResidencySet,
     event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
     target: PresentTarget,
     width: usize,
@@ -677,6 +857,28 @@ pub struct MetalPresenter {
     spatial_stage: MetalFxSpatialStage,
 }
 
+/// Detach this presenter's residency set from the shared queue on
+/// drop, so the queue does not keep the set (and its pinned ring
+/// textures) resident after the presenter is gone. The owned headless
+/// set is also ended; the layer-managed set is only detached — the
+/// layer owns it and may outlive the presenter (its retained clones
+/// are handed out by [`MetalPresenter::layer`]), so its residency is
+/// never ended or modified here.
+impl Drop for MetalPresenter {
+    fn drop(&mut self) {
+        match &self.queue_residency_set {
+            QueueResidencySet::Unavailable => {}
+            QueueResidencySet::Owned(set) => {
+                self.queue.removeResidencySet(set);
+                set.endResidency();
+            }
+            QueueResidencySet::LayerManaged(set) => {
+                self.queue.removeResidencySet(set);
+            }
+        }
+    }
+}
+
 /// Reusable shared staging buffers for `encode_upload_rgba8`, one per
 /// frames-in-flight slot, mirroring the scaled path's `source_ring`
 /// discipline: slot `(sequence - 1) % MAX_PRESENT_FRAMES_IN_FLIGHT` is
@@ -735,6 +937,13 @@ struct PresentPipelines {
     pipeline_bgra8: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     sampler_nearest: MetalSampler,
     sampler_bilinear: MetalSampler,
+    /// Cached quad render-pass descriptor, configured once (clear to
+    /// opaque black, store) at pipeline construction so the per-frame
+    /// quad in `encode_present_quad` only swaps the attachment texture
+    /// instead of allocating a fresh descriptor (and attachments array)
+    /// every frame. The attachment texture is cleared after each encode
+    /// so the cache never pins a drawable between frames.
+    quad_render_pass: Retained<MTLRenderPassDescriptor>,
 }
 
 struct SubmittedFrame {
@@ -916,10 +1125,14 @@ impl NativeCompute {
                 timing.record(unsafe { presented.as_ref() }.presentedTime());
             })
         };
+        let queue = Message::retain(self.queue());
+        let queue_residency_set =
+            attach_present_queue_residency_set(self.device(), &queue, &target);
         Ok(MetalPresenter {
             flight_limit,
             device: Message::retain(self.device()),
-            queue: Message::retain(self.queue()),
+            queue,
+            queue_residency_set,
             event,
             target,
             width,
@@ -958,6 +1171,16 @@ impl MetalPresenter {
 
     pub fn extent(&self) -> (usize, usize) {
         (self.width, self.height)
+    }
+
+    /// Whether a residency set is attached to the present queue for
+    /// this presenter: the owned ring set in headless mode, or the
+    /// layer's auto-tracking set in layer mode on macOS 26+. `false`
+    /// means the platform gate failed at construction (logged there)
+    /// and Metal manages residency on demand, as before.
+    #[must_use]
+    pub fn queue_residency_set_active(&self) -> bool {
+        self.queue_residency_set.is_active()
     }
 
     /// Owned snapshot of the presenter metrics, refreshed with the on-glass
@@ -1136,11 +1359,30 @@ impl MetalPresenter {
                     ..SamplerDesc::nearest_clamp()
                 },
             )?;
+            // Configure the cached quad pass once: slot 0 clears to
+            // opaque black and stores, for every frame. Per frame the
+            // quad only sets (and then clears) the attachment texture.
+            let quad_render_pass = MTLRenderPassDescriptor::renderPassDescriptor();
+            // SAFETY: slot 0 is the single color attachment.
+            let quad_attachment = unsafe {
+                quad_render_pass
+                    .colorAttachments()
+                    .objectAtIndexedSubscript(0)
+            };
+            quad_attachment.setLoadAction(MTLLoadAction::Clear);
+            quad_attachment.setStoreAction(MTLStoreAction::Store);
+            quad_attachment.setClearColor(MTLClearColor {
+                red: 0.0,
+                green: 0.0,
+                blue: 0.0,
+                alpha: 1.0,
+            });
             self.pipelines = Some(PresentPipelines {
                 pipeline_rgba8,
                 pipeline_bgra8,
                 sampler_nearest,
                 sampler_bilinear,
+                quad_render_pass,
             });
         }
         Ok(self.pipelines.as_ref().expect("initialized above"))
@@ -1162,6 +1404,13 @@ impl MetalPresenter {
             height,
         )?;
         self.retire_through(self.next_sequence.saturating_sub(1))?;
+        // Retain the outgoing ring across the swap so the residency
+        // update below still names live texture objects after the ring
+        // assignment has released its own references to them.
+        let replaced_ring: Vec<Retained<ProtocolObject<dyn MTLTexture>>> = match &self.target {
+            PresentTarget::Headless { ring } => ring.clone(),
+            PresentTarget::Layer { .. } => Vec::new(),
+        };
         autoreleasepool(|_| {
             match &mut self.target {
                 PresentTarget::Headless { ring } => {
@@ -1175,7 +1424,25 @@ impl MetalPresenter {
             self.height = height;
             self.stats.resizes += 1;
             Ok(())
-        })
+        })?;
+        // Swap the ring inside the same long-lived queue set (one
+        // commit for the whole replacement, then re-request residency
+        // for the new textures ahead of their first use). Layer mode
+        // needs nothing here: its set is layer-managed and tracks the
+        // drawables itself, and its contents must not be modified.
+        if let QueueResidencySet::Owned(set) = &self.queue_residency_set {
+            for texture in &replaced_ring {
+                set.removeAllocation(texture_allocation(texture));
+            }
+            if let PresentTarget::Headless { ring } = &self.target {
+                for texture in ring {
+                    set.addAllocation(texture_allocation(texture));
+                }
+            }
+            set.commit();
+            set.requestResidency();
+        }
+        Ok(())
     }
 
     /// Acquire the next frame after enforcing the bounded frames-in-flight
@@ -1670,44 +1937,49 @@ impl PresentFrame<'_> {
         }
         autoreleasepool(|_| {
             // Acquire this sequence's staging slot (allocating only when
-            // it is empty or too small). The ring borrow ends before the
-            // blit is encoded; the retained clone below keeps the buffer
-            // alive for the command buffer. Texels are written straight
-            // into the staging buffer (swizzling RGBA->BGRA in place when
-            // the target needs it) instead of building a converted `Vec`
-            // copy first — one allocation and one full-frame copy fewer
-            // per upload on the swizzle path, identical bytes either way.
-            let staging = {
-                let slot = staging_slot_for_sequence(self.sequence);
-                let mut ring = self.presenter.staging_buffers.borrow_mut();
-                let cached_len = ring.slots[slot].as_ref().map(|buffer| buffer.length());
-                if staging_needs_allocation(cached_len, expected) {
-                    // Release the undersized buffer before allocating its
-                    // replacement, so growth never holds both.
-                    ring.slots[slot] = None;
-                    let buffer = self
-                        .presenter
-                        .device
-                        .newBufferWithLength_options(
-                            expected,
-                            MTLResourceOptions::StorageModeShared,
-                        )
-                        .ok_or_else(|| {
-                            MetalError::new("newBufferWithLength", "staging buffer creation failed")
-                        })?;
-                    ring.allocations = ring.allocations.saturating_add(1);
-                    ring.slots[slot] = Some(buffer);
-                }
-                ring.slots[slot]
-                    .clone()
-                    .expect("staging buffer present after allocation check")
-            };
+            // it is empty or too small). The ring borrow is held across
+            // the copy and the blit encode instead of cloning the
+            // retained buffer per frame: encoding is a plain ObjC call
+            // that never re-enters this presenter, `PresentFrame` holds
+            // `&mut MetalPresenter` so no second encode can race the
+            // slot, and the slot itself (plus the command buffer's own
+            // retention of encoded resources) keeps the buffer alive
+            // until the GPU is done reading it. Texels are written
+            // straight into the staging buffer (swizzling RGBA->BGRA in
+            // place when the target needs it) instead of building a
+            // converted `Vec` copy first — one allocation and one
+            // full-frame copy fewer per upload on the swizzle path,
+            // identical bytes either way.
+            let slot = staging_slot_for_sequence(self.sequence);
+            let mut ring = self.presenter.staging_buffers.borrow_mut();
+            let cached_len = ring.slots[slot].as_ref().map(|buffer| buffer.length());
+            if staging_needs_allocation(cached_len, expected) {
+                // Release the undersized buffer before allocating its
+                // replacement, so growth never holds both.
+                ring.slots[slot] = None;
+                let buffer = self
+                    .presenter
+                    .device
+                    .newBufferWithLength_options(expected, MTLResourceOptions::StorageModeShared)
+                    .ok_or_else(|| {
+                        MetalError::new("newBufferWithLength", "staging buffer creation failed")
+                    })?;
+                ring.allocations = ring.allocations.saturating_add(1);
+                ring.slots[slot] = Some(buffer);
+            }
+            let staging = ring
+                .slots
+                .get(slot)
+                .and_then(Option::as_ref)
+                .expect("staging buffer present after allocation check");
             // SAFETY: the buffer's length is at least `expected` (fresh
             // allocations are exact-length; cached buffers passed
             // `staging_needs_allocation` above), it uses shared storage,
             // and `rgba8` holds exactly `expected` initialized bytes.
             // Writes to this slot are GPU-complete by the acquisition
-            // retirement rule (see `StagingBufferRing`).
+            // retirement rule (see `StagingBufferRing`), and the held
+            // `RefMut` keeps any concurrent Rust-side overwrite of the
+            // slot from racing this write.
             let staging_bytes = unsafe {
                 std::slice::from_raw_parts_mut(staging.contents().cast::<u8>().as_ptr(), expected)
             };
@@ -1718,7 +1990,14 @@ impl PresentFrame<'_> {
                     .iter_mut()
                     .zip(rgba8.as_chunks::<4>().0)
                 {
-                    dst_px.copy_from_slice(&[src_px[2], src_px[1], src_px[0], src_px[3]]);
+                    // Direct byte stores: identical channel order to a
+                    // temporary `[b, g, r, a]` copy, with no per-pixel
+                    // temporary array (and no `memcpy` call in
+                    // unoptimized builds).
+                    dst_px[0] = src_px[2];
+                    dst_px[1] = src_px[1];
+                    dst_px[2] = src_px[0];
+                    dst_px[3] = src_px[3];
                 }
             } else {
                 staging_bytes.copy_from_slice(rgba8);
@@ -1731,13 +2010,14 @@ impl PresentFrame<'_> {
             })?;
             let row_bytes = width * 4;
             // SAFETY: Staging buffer is `row_bytes * height` tightly packed bytes matching
-            // the target texture's extent and slice 0 level 0.
+            // the target texture's extent and slice 0 level 0. `expected`
+            // is exactly `row_bytes * height` (checked above).
             unsafe {
                 blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                    &staging,
+                    staging,
                     0,
                     row_bytes,
-                    row_bytes * height,
+                    expected,
                     MTLSize {
                         width,
                         height,
@@ -1918,43 +2198,47 @@ impl PresentFrame<'_> {
         };
 
         autoreleasepool(|_| {
-            let pass = MTLRenderPassDescriptor::renderPassDescriptor();
+            // Reuse the cached pass descriptor (load/store/clear colour
+            // configured once in `ensure_pipelines`); per frame only the
+            // attachment texture changes. The texture is cleared again
+            // after encoding so the cached descriptor never pins a
+            // drawable between frames — the ended encoder/command
+            // buffer retains what the GPU still needs. This removes the
+            // per-frame descriptor + attachments-array allocations and
+            // the three repeat load/store/clear state sets, with the
+            // same attachment, clear colour and store action as before.
+            let pass = &pipelines.quad_render_pass;
             // SAFETY: slot 0 is the target attachment.
             let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
             attachment.setTexture(Some(&self.texture));
-            attachment.setLoadAction(MTLLoadAction::Clear);
-            attachment.setStoreAction(MTLStoreAction::Store);
-            attachment.setClearColor(MTLClearColor {
-                red: 0.0,
-                green: 0.0,
-                blue: 0.0,
-                alpha: 1.0,
-            });
-            let encoder = self
-                .command
-                .renderCommandEncoderWithDescriptor(&pass)
-                .ok_or_else(|| {
-                    MetalError::new(
+            let encoder = match self.command.renderCommandEncoderWithDescriptor(pass) {
+                Some(encoder) => encoder,
+                None => {
+                    attachment.setTexture(None);
+                    return Err(MetalError::new(
                         "renderCommandEncoderWithDescriptor",
                         "presentation scale pass creation failed",
-                    )
-                })?;
+                    ));
+                }
+            };
             encoder.setRenderPipelineState(pso);
             let (vx, vy, vw, vh) = viewport_rect;
-            encoder.setViewport(MTLViewport {
-                originX: vx as f64,
-                originY: vy as f64,
-                width: vw as f64,
-                height: vh as f64,
-                znear: 0.0,
-                zfar: 1.0,
-            });
-            encoder.setScissorRect(MTLScissorRect {
-                x: vx,
-                y: vy,
-                width: vw,
-                height: vh,
-            });
+            // A fresh encoder's viewport already covers the full first
+            // colour attachment, so the common full-frame case needs no
+            // viewport set at all. No scissor rect is set in either
+            // case: the scissor previously used here was exactly the
+            // viewport rectangle, and rasterization is already clipped
+            // to the viewport, so it never changed a single fragment.
+            if viewport_rect != (0, 0, target_extent.0, target_extent.1) {
+                encoder.setViewport(MTLViewport {
+                    originX: vx as f64,
+                    originY: vy as f64,
+                    width: vw as f64,
+                    height: vh as f64,
+                    znear: 0.0,
+                    zfar: 1.0,
+                });
+            }
             // SAFETY: fragment texture 0 and sampler 0 match `xenora_present_fragment`.
             unsafe {
                 encoder.setFragmentTexture_atIndex(Some(sampled_texture), 0);
@@ -1962,6 +2246,7 @@ impl PresentFrame<'_> {
                 encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
             }
             encoder.endEncoding();
+            attachment.setTexture(None);
             Ok::<_, MetalError>(())
         })?;
 
@@ -3237,5 +3522,66 @@ mod tests {
                 .contains("source is this frame's own render target"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn queue_residency_os_gate_matches_sdk_availability() {
+        // MTLResidencySet / addResidencySet:: macOS 15+; the
+        // layer-managed set (CAMetalLayer.residencySet) macOS 26+.
+        assert!(!queue_residency_os_supported(14, false));
+        assert!(queue_residency_os_supported(15, false));
+        assert!(!queue_residency_os_supported(25, true));
+        assert!(queue_residency_os_supported(26, true));
+    }
+
+    #[test]
+    #[ignore = "requires native Metal on Apple Silicon"]
+    fn headless_presenter_attaches_ring_textures_to_queue_residency_set() {
+        let gpu = NativeCompute::new().unwrap();
+        let mut presenter = gpu.new_headless_presenter(8, 4).unwrap();
+        // This host runs macOS 26+ with residency sets, so the owned
+        // set must be active and hold exactly the ring textures.
+        assert!(presenter.queue_residency_set_active());
+        let QueueResidencySet::Owned(set) = &presenter.queue_residency_set else {
+            panic!("headless presenter must own its queue residency set");
+        };
+        assert_eq!(set.allocationCount(), MAX_PRESENT_FRAMES_IN_FLIGHT);
+        assert!(set.allocatedSize() > 0);
+        // Resize swaps the ring inside the same set: the count stays
+        // at the ring depth and the set stays attached.
+        presenter.resize(16, 8).unwrap();
+        assert!(presenter.queue_residency_set_active());
+        let QueueResidencySet::Owned(set) = &presenter.queue_residency_set else {
+            panic!("resize must keep the owned queue residency set");
+        };
+        assert_eq!(set.allocationCount(), MAX_PRESENT_FRAMES_IN_FLIGHT);
+        // Drop detaches the set from the shared queue (exercised here;
+        // queue contents cannot be inspected back, so this asserts the
+        // detach path itself does not crash).
+        drop(presenter);
+    }
+
+    #[test]
+    #[ignore = "requires native Metal on Apple Silicon"]
+    fn layer_presenter_adopts_layer_managed_queue_residency_set_on_macos_26() {
+        let gpu = NativeCompute::new().unwrap();
+        let presenter = gpu.new_layer_presenter(8, 4).unwrap();
+        let (major_version, ..) = macos_version();
+        assert_eq!(
+            presenter.queue_residency_set_active(),
+            major_version >= LAYER_RESIDENCY_SET_MIN_MACOS_MAJOR,
+            "layer-managed set attaches exactly on macOS 26+"
+        );
+        if major_version >= LAYER_RESIDENCY_SET_MIN_MACOS_MAJOR {
+            assert!(
+                matches!(
+                    presenter.queue_residency_set,
+                    QueueResidencySet::LayerManaged(_)
+                ),
+                "layer presenter must adopt (never own) the layer set"
+            );
+        }
+        // Drop detaches from the queue without ending the layer's set.
+        drop(presenter);
     }
 }

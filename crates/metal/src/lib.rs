@@ -31,8 +31,7 @@ pub use compute::{
     MetalSamplerBinding, MetalTextureBinding, NativeCompute, PhoenixV366DepthDraw,
     PreparedBlendAttachment, PreparedColorAttachment, PreparedComputeBindings, PreparedDepthFormat,
     PreparedPipelineDesc, PreparedRenderPipeline, PreparedRenderTargetFormat, RetainedDrawQueue,
-    RunProfile, Submission,
-    SubmissionGate,
+    RunProfile, Submission, SubmissionGate,
 };
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]

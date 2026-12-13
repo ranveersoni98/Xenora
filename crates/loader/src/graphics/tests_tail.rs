@@ -2944,6 +2944,361 @@ fn phoenix_v37_0_bgra_view_lifetime(){
     assert!(matches!(g.descriptor_heap(heap).unwrap().slots.get(1),Some(Descriptor::PhoenixV17MsaaSrv{resource,format:87}) if resource==h));
 }
 
+// Phoenix V44 RectList end-to-end regression net.
+//
+// `expand_rect_vertices` is covered in isolation by
+// `rect_expansion_completes_fourth_corner_and_emits_both_triangles`
+// (phoenix_v44_parts/tests_v44.rs). These tests prove the *execution*
+// path: a RectList PipelineSpec (raw topology 19) becomes a V44
+// explicit pipeline whose plan carries RectList, a recorded draw flows
+// through `execute_command_list` into `phoenix_v44_draw_explicit`, and
+// the stub renderer receives the expanded six-vertex triangle list
+// (vertex_count 6, fourth corner completed) rather than the raw three
+// rectangle vertices. Both the non-indexed and indexed gathers are
+// covered. No Metal device is involved: the compiler stub returns a
+// dummy prepared token and the renderer stub captures its input and
+// returns a correctly sized opaque frame.
+#[cfg(test)]
+mod phoenix_v44_rect_e2e_tests {
+    use super::*;
+    use crate::cci::ShaderStage;
+    use crate::graphics_pipeline::{InputElement, PipelineSpec};
+    use crate::pipeline_stream::{
+        PipelineStream, PipelineStreamBuilder, PrimitiveTopology, SubobjectKind,
+        blend_disabled_payload, input_layout_payload, rasterizer_payload,
+        render_target_formats_payload, sample_desc_payload,
+    };
+
+    type CapturedDraws = Arc<Mutex<Vec<(u32, Vec<AbiBufferStream>)>>>;
+
+    const VIEWPORT: usize = 4;
+    /// One float4 vertex (position attribute, stride 16).
+    fn vert4(x: f32, y: f32, z: f32, w: f32) -> [u8; 16] {
+        let mut b = [0u8; 16];
+        b[0..4].copy_from_slice(&x.to_le_bytes());
+        b[4..8].copy_from_slice(&y.to_le_bytes());
+        b[8..12].copy_from_slice(&z.to_le_bytes());
+        b[12..16].copy_from_slice(&w.to_le_bytes());
+        b
+    }
+
+    /// Decode vertex `i` of a captured stream as a float4.
+    fn float4_at(bytes: &[u8], i: usize) -> [f32; 4] {
+        let v = &bytes[i * 16..(i + 1) * 16];
+        [
+            f32::from_le_bytes([v[0], v[1], v[2], v[3]]),
+            f32::from_le_bytes([v[4], v[5], v[6], v[7]]),
+            f32::from_le_bytes([v[8], v[9], v[10], v[11]]),
+            f32::from_le_bytes([v[12], v[13], v[14], v[15]]),
+        ]
+    }
+
+    struct RectFixture {
+        g: GraphicsContext,
+        device: GraphicsHandle,
+        queue: GraphicsHandle,
+        root: GraphicsHandle,
+        pipeline: GraphicsHandle,
+        target: GraphicsHandle,
+        captured: CapturedDraws,
+    }
+
+    /// Build a context with a stubbed V44 backend and a RectList
+    /// explicit pipeline (single float4 position attribute, slot 0).
+    fn rect_fixture() -> RectFixture {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+
+        // Stub V44 backend: the compiler returns a dummy prepared token;
+        // the renderer captures (vertex_count, vertex_buffers) and
+        // returns an opaque frame of the viewport size the draw asks for.
+        let captured: CapturedDraws = Arc::new(Mutex::new(Vec::new()));
+        let renderer_capture = Arc::clone(&captured);
+        g.set_phoenix_v44_backend(
+            |_vs, _ps, _va, _pa, _color, _depth, _blend| {
+                Ok(CompiledRdna2Pipeline {
+                    msl: String::new(),
+                    uses_textures: false,
+                    prepared: Some(Arc::new(0x44u32)),
+                })
+            },
+            move |draw| {
+                renderer_capture.lock().unwrap().push((
+                    draw.vertex_count,
+                    draw.vertex_buffers.to_vec(),
+                ));
+                Ok(vec![9u8; draw.viewport.0 * draw.viewport.1 * 4])
+            },
+        );
+
+        // Root signature the draw will bind (the plan pins this root).
+        let model = Rts0RootSignature {
+            version: 2,
+            flags: 0,
+            static_samplers: vec![],
+            parameters: vec![Rts0Parameter {
+                visibility: 1,
+                binding: Binding::Constants {
+                    register: 5,
+                    space: 0,
+                    count: 4,
+                },
+            }],
+        };
+        let root = g.create_com_root_signature_model(device, model).unwrap();
+
+        // RectList PipelineSpec via PipelineStreamBuilder, raw topology 19.
+        let stream = PipelineStreamBuilder::new()
+            .subobject(
+                SubobjectKind::Blend,
+                &blend_disabled_payload(&[0xf, 0, 0, 0, 0, 0, 0, 0]),
+            )
+            .subobject(SubobjectKind::SampleMask, &u32::MAX.to_le_bytes())
+            .subobject(
+                SubobjectKind::Rasterizer,
+                &rasterizer_payload(3, 1, true),
+            )
+            .subobject(SubobjectKind::SampleDesc, &sample_desc_payload(1, 0))
+            .subobject(SubobjectKind::InputLayout, &input_layout_payload(0, 0))
+            .subobject(
+                SubobjectKind::PrimitiveTopology,
+                &PrimitiveTopology::RectList.raw().to_le_bytes(),
+            )
+            .subobject(
+                SubobjectKind::RenderTargetFormats,
+                &render_target_formats_payload(&[28]),
+            )
+            .subobject(SubobjectKind::DepthStencilFormat, &0u32.to_le_bytes())
+            .build();
+        assert_eq!(PrimitiveTopology::RectList.raw(), 19);
+        let parsed = PipelineStream::parse(&stream).unwrap();
+        let element = InputElement {
+            semantic_index: 0,
+            format: 2, // DXGI_FORMAT_R32G32B32A32_FLOAT
+            slot: 0,
+            offset: 0,
+            classification: 0,
+            step_rate: 0,
+        };
+        let spec = PipelineSpec::derive(&parsed, ShaderStage::Vertex, 0, &[element]).unwrap();
+        assert_eq!(spec.topology, PrimitiveTopology::RectList);
+
+        // V44 explicit pipeline entry with topology RectList.
+        let pipeline = g
+            .phoenix_v44_create_explicit(
+                device,
+                &[0u8; 16],
+                &[0u8; 16],
+                root,
+                &spec,
+                &spec.abi,
+                &GraphicsAbi::default(),
+                Vec::new(),
+                [8, 0],
+                [0; 7],
+            )
+            .unwrap();
+        assert_eq!(
+            g.rdna2_pipelines[&pipeline]
+                .phoenix_v44
+                .as_ref()
+                .unwrap()
+                .topology,
+            PrimitiveTopology::RectList
+        );
+
+        // RGBA8 render target matching the viewport and plan.color (28).
+        let target = g
+            .create_committed_resource(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Texture2D,
+                    width: VIEWPORT as u64,
+                    height: VIEWPORT as u32,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: true,
+                },
+                ResourceStates::RENDER_TARGET,
+                None,
+            )
+            .unwrap();
+
+        let queue = g
+            .create_command_queue(device, CommandListType::Direct)
+            .unwrap();
+
+        RectFixture {
+            g,
+            device,
+            queue,
+            root,
+            pipeline,
+            target,
+            captured,
+        }
+    }
+
+    fn buffer(g: &mut GraphicsContext, device: GraphicsHandle, width: u64, state: ResourceStates, bytes: &[u8]) -> GraphicsHandle {
+        let h = g
+            .create_committed_resource(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Buffer,
+                    width,
+                    height: 1,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: false,
+                },
+                state,
+                None,
+            )
+            .unwrap();
+        g.resources.get_mut(&h).unwrap().data[..bytes.len()].copy_from_slice(bytes);
+        h
+    }
+
+    /// The one draw the stub renderer must have received: expanded to
+    /// six vertices, order (v0, v1, v2, v0, v2, fourth) of the *gathered*
+    /// sequence, with the fourth corner's full float4 completed.
+    fn assert_expanded(captured: &CapturedDraws, gathered: [[f32; 4]; 3]) {
+        let draws = captured.lock().unwrap();
+        assert_eq!(draws.len(), 1, "renderer must be called exactly once");
+        let (count, buffers) = &draws[0];
+        assert_eq!(*count, 6, "RectList of 3 vertices expands to 6");
+        assert_eq!(buffers.len(), 1);
+        assert_eq!(buffers[0].slot, 0);
+        let bytes = &buffers[0].bytes;
+        assert_eq!(bytes.len(), 6 * 16);
+        let [v0, v1, v2] = gathered;
+        let fourth = [
+            v0[0] + v2[0] - v1[0],
+            v0[1] + v2[1] - v1[1],
+            v0[2] + v2[2] - v1[2],
+            v0[3] + v2[3] - v1[3],
+        ];
+        let expected = [v0, v1, v2, v0, v2, fourth];
+        for (i, want) in expected.iter().enumerate() {
+            assert_eq!(&float4_at(bytes, i), want, "expanded vertex {i}");
+        }
+    }
+
+    #[test]
+    fn v44_rect_list_draw_expands_three_vertices_to_six_at_renderer() {
+        let mut fx = rect_fixture();
+        // Known rectangle (x, y) corners with distinct z so the fourth
+        // corner's z (= 10 + 30 - 20 = 20) also proves full-float4
+        // completion, not just x/y: v0 TL (0,0), v1 BL (0,1), v2 BR (1,1);
+        // the missing corner is v0 + v2 - v1 = (1, 0) (top-right).
+        let verts = [
+            [0.0f32, 0.0, 10.0, 1.0],
+            [0.0, 1.0, 20.0, 1.0],
+            [1.0, 1.0, 30.0, 1.0],
+        ];
+        let mut vb_bytes = Vec::new();
+        for v in verts {
+            vb_bytes.extend_from_slice(&vert4(v[0], v[1], v[2], v[3]));
+        }
+        let vb = buffer(
+            &mut fx.g,
+            fx.device,
+            256,
+            ResourceStates::VERTEX_AND_CONSTANT_BUFFER,
+            &vb_bytes,
+        );
+
+        let alloc = fx
+            .g
+            .create_command_allocator(fx.device, CommandListType::Direct)
+            .unwrap();
+        let list = fx
+            .g
+            .create_command_list(fx.device, alloc, CommandListType::Direct)
+            .unwrap();
+        fx.g.cmd_set_graphics_root_signature(list, fx.root).unwrap();
+        fx.g.cmd_set_pipeline_state(list, fx.pipeline).unwrap();
+        fx.g.cmd_set_viewport(list, VIEWPORT, VIEWPORT).unwrap();
+        fx.g
+            .cmd_set_render_targets(list, Some(fx.target), [0, 0, 0, 255])
+            .unwrap();
+        fx.g.cmd_set_vertex_buffer(list, vb, 0, 16).unwrap();
+        fx.g.cmd_draw_instanced(list, 3, 1, 0, 0).unwrap();
+        fx.g.close_command_list(list).unwrap();
+
+        let outcome = fx
+            .g
+            .execute_command_list(fx.queue, list, &GuestMemory::new())
+            .unwrap();
+        assert_eq!(outcome.draw_count, 1);
+        assert_expanded(&fx.captured, verts);
+    }
+
+    #[test]
+    fn v44_rect_list_indexed_draw_expands_gathered_vertices_at_renderer() {
+        let mut fx = rect_fixture();
+        // Four vertex-buffer slots; index order [2, 1, 0] gathers the
+        // rectangle in reverse, proving the indexed path feeds the
+        // expansion (the decoy slot 3 must never reach the renderer).
+        // Gathered: (1,1) z=30, (0,1) z=20, (0,0) z=10; corner is the
+        // middle vertex again, fourth = (1,0) z=30+10-20=20.
+        let slots = [
+            [0.0f32, 0.0, 10.0, 1.0],
+            [0.0, 1.0, 20.0, 1.0],
+            [1.0, 1.0, 30.0, 1.0],
+            [9.0, 9.0, 99.0, 1.0],
+        ];
+        let mut vb_bytes = Vec::new();
+        for v in slots {
+            vb_bytes.extend_from_slice(&vert4(v[0], v[1], v[2], v[3]));
+        }
+        let vb = buffer(
+            &mut fx.g,
+            fx.device,
+            256,
+            ResourceStates::VERTEX_AND_CONSTANT_BUFFER,
+            &vb_bytes,
+        );
+        let mut ib_bytes = Vec::new();
+        for idx in [2u16, 1, 0] {
+            ib_bytes.extend_from_slice(&idx.to_le_bytes());
+        }
+        let ib = buffer(
+            &mut fx.g,
+            fx.device,
+            64,
+            ResourceStates::INDEX_BUFFER,
+            &ib_bytes,
+        );
+
+        let alloc = fx
+            .g
+            .create_command_allocator(fx.device, CommandListType::Direct)
+            .unwrap();
+        let list = fx
+            .g
+            .create_command_list(fx.device, alloc, CommandListType::Direct)
+            .unwrap();
+        fx.g.cmd_set_graphics_root_signature(list, fx.root).unwrap();
+        fx.g.cmd_set_pipeline_state(list, fx.pipeline).unwrap();
+        fx.g.cmd_set_viewport(list, VIEWPORT, VIEWPORT).unwrap();
+        fx.g
+            .cmd_set_render_targets(list, Some(fx.target), [0, 0, 0, 255])
+            .unwrap();
+        fx.g.cmd_set_vertex_buffer(list, vb, 0, 16).unwrap();
+        fx.g.cmd_set_index_buffer(list, ib, 0, 57).unwrap(); // R16_UINT
+        fx.g.cmd_draw_indexed_instanced(list, 3, 1, 0, 0, 0).unwrap();
+        fx.g.close_command_list(list).unwrap();
+
+        let outcome = fx
+            .g
+            .execute_command_list(fx.queue, list, &GuestMemory::new())
+            .unwrap();
+        assert_eq!(outcome.draw_count, 1);
+        assert_expanded(&fx.captured, [slots[2], slots[1], slots[0]]);
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn phoenix_v43_stage_roots_are_independent() {

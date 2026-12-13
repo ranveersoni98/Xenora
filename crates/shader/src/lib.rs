@@ -1622,6 +1622,9 @@ pub fn phoenix_v33b_graphics_code(code: &[u8], wave32: bool) -> Result<&[u8], &'
             }
             Instruction::NativeCmpxEqU32 { .. } => true,
             Instruction::BranchExecZero { .. } => true,
+            // Symmetric skip edge (relocation already merges it); the
+            // lifter opens the same frame with an inverted predicate.
+            Instruction::BranchExecNonzero { .. } => true,
             Instruction::BranchVccZero { .. } => true,
             Instruction::BranchVccNonzero { .. } => true,
             // PHOENIX_V59_LEGACY
@@ -1648,6 +1651,23 @@ pub fn phoenix_v33b_graphics_code(code: &[u8], wave32: bool) -> Result<&[u8], &'
             Instruction::NativeMaskLogic {
                 dst: 126, op: 0, ..
             } => true,
+            // PHOENIX_V81_GENERIC_MASKLOGIC: aligned ordinary-pair logic
+            // (the measured guest PS shape is s_or_b64 s[0:1], s[0:1],
+            // s[2:3] combining two saved-mask pairs). The graphics lifter
+            // models both the per-half scalar data op and the saved-mask
+            // predicate combination, so no separate wave executor is
+            // involved. VCC/EXEC destinations stay outside this subset.
+            Instruction::NativeMaskLogic {
+                dst, src0, src1, ..
+            } if dst <= 104
+                && dst % 2 == 0
+                && src0 <= 104
+                && src0 % 2 == 0
+                && src1 <= 104
+                && src1 % 2 == 0 =>
+            {
+                true
+            }
             Instruction::NativeMaskPair { .. } | Instruction::NativeFloatTriple { .. } => true,
             Instruction::NativeFloatTripleMixed { sources, .. } => {
                 sources.into_iter().all(source_ok)
@@ -1694,6 +1714,13 @@ pub fn phoenix_v33b_graphics_code(code: &[u8], wave32: bool) -> Result<&[u8], &'
                 source_ok(src0)
                     && !op.writes_vcc()
                     && matches!(op.lowering(), VectorLowering::Binary(_))
+            }
+            // PHOENIX_V33B_VOP3: VOP3-encoded FP32 binary forms (measured
+            // v_add_f32 v5, v5, v5) share the VOP2 lifter lowering.
+            Instruction::VectorAluVop3 { op, .. } => {
+                let base = op.base();
+                !base.writes_vcc()
+                    && matches!(base.lowering(), VectorLowering::Binary(operation) if operation.is_float())
             }
             Instruction::VectorUnaryVop3 { .. } | Instruction::VectorIntegerTernaryVop3 { .. } => {
                 true
@@ -1802,6 +1829,19 @@ fn phoenix_v33b_graphics_wave_gate() {
         .flat_map(u32::to_le_bytes)
         .collect();
     assert!(phoenix_v33b_graphics_code(&nullmove, false).is_ok());
+    // PHOENIX_V81_GENERIC_MASKLOGIC: s_or_b64 s[0:1], s[0:1], s[2:3] is
+    // the exact shape behind the 204 guest pipeline rejections; VCC-slot
+    // generic logic has no lifter arm and stays rejected.
+    let or_pair: Vec<u8> = [0x8880_0200u32, 0xbf810000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    assert!(phoenix_v33b_graphics_code(&or_pair, false).is_ok());
+    let or_vcc: Vec<u8> = [0x88ea_0200u32, 0xbf810000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    assert!(phoenix_v33b_graphics_code(&or_vcc, false).is_err());
     // SOPK movk/addk/mulk into s0 admitted; SCC-dependent cmovk is not.
     let sopk: Vec<u8> = [0xb000_0005u32, 0xb780_0001, 0xb800_0002, 0xbf810000]
         .into_iter()
@@ -1813,6 +1853,13 @@ fn phoenix_v33b_graphics_wave_gate() {
         .flat_map(u32::to_le_bytes)
         .collect();
     assert!(phoenix_v33b_graphics_code(&cmovk, false).is_err());
+    // PHOENIX_V33B_VOP3: v_add_f32 v5, v5, v5 in VOP3 encoding (opcode
+    // 259 = VOP2 3 + 0x100) is the shape logged at PS offsets 952/960.
+    let vop3_add: Vec<u8> = [0xd503_0005u32, 0x0002_0b05, 0xbf810000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    assert!(phoenix_v33b_graphics_code(&vop3_add, false).is_ok());
     assert!(phoenix_v33b_graphics_code(&[], false).is_err());
     assert!(phoenix_v33b_graphics_code(&code[..8], false).is_err());
 }
@@ -2534,6 +2581,25 @@ fn phoenix_v58_relocate_impl(
         // saveexec/mask pairs, scalar moves into the mask pair) disturb
         // the predicate, and every one of those has an sgpr effect here.
         // Unknown-effect instructions stay non-benign and still reject.
+        // Scalar-pipe writers (s_mov/s_alu/s_load/readlane forms) execute
+        // regardless of EXEC and, when their written span avoids the EXEC
+        // pair (s126/s127), cannot disturb the compare result either: the
+        // measured shape is v_cmpx; s_mov_b32 s2, imm; s_cbranch_exec*.
+        let scalar_write_exec_neutral = matches!(
+            item.instruction,
+            Instruction::ScalarUnary { .. }
+                | Instruction::ScalarAlu { .. }
+                | Instruction::ScalarImmediate { .. }
+                | Instruction::ScalarPointerLoad { .. }
+                | Instruction::NativeScalarPointerLoadReg { .. }
+                | Instruction::ScalarBufferLoad { .. }
+                | Instruction::NativeReadLane { .. }
+                | Instruction::NativeReadFirstLane { .. }
+        ) && matches!(
+            phoenix_v56_sgpr_effect(item.instruction),
+            Some(Some((dst, span)))
+                if !(usize::from(dst) < 128 && usize::from(dst) + usize::from(span) > 126)
+        );
         let exec_neutral = item.branch_target().is_none()
             && !matches!(
                 item.instruction,
@@ -2541,7 +2607,8 @@ fn phoenix_v58_relocate_impl(
                     | Instruction::NativeCmpxEqU32Mixed { .. }
                     | Instruction::NativeCmpxF32 { .. }
             )
-            && matches!(phoenix_v56_sgpr_effect(item.instruction), Some(None));
+            && (matches!(phoenix_v56_sgpr_effect(item.instruction), Some(None))
+                || scalar_write_exec_neutral);
         let benign = exec_neutral
             || matches!(
                 item.instruction,
@@ -2971,13 +3038,59 @@ fn phoenix_v58_relocation_exec_neutral_interleave() {
     ]);
     let (_, mapped) = phoenix_v50_descriptor_origins(&nonzero, &origins).unwrap();
     assert_eq!(mapped, [Some(0), Some(4)]);
-    // An intervening scalar-register writer (s_mov_b32 s8, 0) can disturb
-    // the mask pair, so the compare no longer proves the branch.
-    let disturbed = words(&[
+    // A scalar-pipe writer to a non-EXEC SGPR (s_mov_b32 s8, 0) executes
+    // regardless of EXEC and cannot disturb the compare result; the
+    // provenance loss for s8 itself is handled by the ordinary SGPR
+    // effect tracking below.
+    let scalar_between = words(&[
         0xf40c0004, 0xfa000000, 0xbf8cc07f, 0x7da40f08, 0xbe880380, 0xbf880002, 0xbf800000,
         0xbf800000, 0xbf810000,
     ]);
+    let _ = phoenix_v50_descriptor_origins(&scalar_between, &origins).unwrap();
+    // A writer into the EXEC pair itself (s_mov_b32 s126, 0) destroys
+    // the compare result, so the branch no longer proves.
+    let disturbed = words(&[
+        0xf40c0004, 0xfa000000, 0xbf8cc07f, 0x7da40f08, 0xbefe0380, 0xbf880002, 0xbf800000,
+        0xbf800000, 0xbf810000,
+    ]);
     assert!(phoenix_v50_descriptor_origins(&disturbed, &origins).is_err());
+}
+
+// Logged residual shape (predicate-20261212-191209.log, six pipelines):
+// [PHOENIX-V50-CMPX-TRACE] instr=s_mov_b32 s2, 0x3f870a3d prev_cmpx=1
+// between an EXEC compare and its branch, at PS offsets 0xb4 / 0xec in
+// 576-byte pixel shaders. The scalar move writes neither EXEC nor VCC;
+// both branch senses consume the sticky predicate.
+#[cfg(test)]
+#[test]
+fn phoenix_v58_relocation_scalar_mov_between_cmpx_and_branch() {
+    let words = |ws: &[u32]| ws.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+    let origins = [
+        PhoenixV50DescriptorOrigin {
+            base: 8,
+            byte_offset: 0,
+            words: 4,
+        },
+        PhoenixV50DescriptorOrigin {
+            base: 8,
+            byte_offset: 16,
+            words: 4,
+        },
+    ];
+    // s_mov_b32 s16, 0x3f870a3d: SOP1 dst=16 (0x90), src=0xff literal
+    // follows. The logged guest shape writes s2, but in this fixture the
+    // relocated descriptors occupy s0..s8, so the literal move must target
+    // a free non-EXEC SGPR or the post-pass rightly reports a preloaded
+    // descriptor destination overwritten.
+    let mov_s16_imm = [0xbe9003ff, 0x3f870a3d];
+    for branch in [0xbf880002u32, 0xbf890002] {
+        let mut ws = vec![0xf40c0004, 0xfa000000, 0xbf8cc07f, 0x7da40f08];
+        ws.extend(mov_s16_imm);
+        ws.extend([branch, 0xbf800000, 0xbf800000, 0xbf810000]);
+        let code = words(&ws);
+        let (_, mapped) = phoenix_v50_descriptor_origins(&code, &origins).unwrap();
+        assert_eq!(mapped, [Some(0), Some(4)]);
+    }
 }
 
 #[cfg(test)]

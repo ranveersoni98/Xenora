@@ -10,10 +10,18 @@
 //! `ffx_query_fallback.cpp`) with zero providers, which is what a
 //! no-upscaler profile reports: a null-context GET_VERSIONS answers OK with
 //! count 0 — the feature-detect decline a guest can act on from frame one —
-//! and the pure upscale queries decline NO_PROVIDER with their outputs
-//! zero-filled (the loader's null-context fallback defaults), never
-//! computed provider values. A chained backend descriptor only routes a
-//! query to a provider in the SDK, so with none it changes no answer.
+//! and provider-dependent queries decline NO_PROVIDER with their outputs
+//! zero-filled (the loader's null-context fallback defaults). Three queries
+//! are exceptions, answered locally from the descriptor alone exactly as
+//! larp's layer answers them with no FSR provider
+//! (`larp-gpu/src/dlss.rs` `query`, its local branch): the jitter phase
+//! count and jitter offset are pure arithmetic the title's temporal
+//! rendering needs even when no upscaler will ever run, and the GPU-memory
+//! query reports zero usage. The upscale-ratio query (0x10002) has no
+//! local arm in larp either: it falls through to UNKNOWN_DESCTYPE with its
+//! output untouched, and so does it here. A chained backend descriptor
+//! only routes a query to a provider in the SDK, so with none it changes
+//! no answer.
 //!
 //! Larp issue #81 taxonomy, applied to Xenora: a title that stays on its
 //! FidelityFX/FSR path (its own mode 7) while creation fails here dispatches
@@ -49,6 +57,36 @@ const EFFECT_COUNT: u64 = 6;
 
 fn read64(m: &GuestMemory, p: u64, o: u64) -> Option<u64> {
     m.read_u64(p.checked_add(o)?).ok()
+}
+fn read32(m: &GuestMemory, p: u64, o: u64) -> Option<u32> {
+    m.read_u32(p.checked_add(o)?).ok()
+}
+/// FSR's Halton number (radical inverse), verbatim from
+/// `ffx_fsr3upscaler.cpp` as mirrored in larp's `dlss.rs` `halton`.
+/// Callers pass a positive index.
+fn halton(index: i32, base: i32) -> f32 {
+    let (mut f, mut result) = (1.0f32, 0.0f32);
+    let mut current = index;
+    while current > 0 {
+        f /= base as f32;
+        result += f * (current % base) as f32;
+        current = (current as f32 / base as f32).floor() as i32;
+    }
+    result
+}
+/// Jitter phase count for a render/display dimension pair, as FSR answers
+/// it (larp `dlss.rs`): 8 times the square of the dimension ratio,
+/// truncated to an integer. Callers guarantee `render != 0`.
+fn phase_count(render: u32, display: u32) -> i32 {
+    (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32
+}
+/// Jitter offset for a frame `index` of `count` phases, as FSR answers it
+/// (larp `dlss.rs`): the euclidean index within the cycle, plus one,
+/// through the Halton sequences in bases 2 and 3, centred on zero.
+/// Callers guarantee `count > 0`.
+fn jitter_offset(index: i32, count: i32) -> (f32, f32) {
+    let i = index.rem_euclid(count) + 1;
+    (halton(i, 2) - 0.5, halton(i, 3) - 0.5)
 }
 fn header(m: &GuestMemory, p: u64) -> Option<(u64, u64)> {
     if p == 0 {
@@ -88,7 +126,9 @@ fn outputs32(m: &mut GuestMemory, a: u64, x: u32, b: u64, y: u32) -> Option<()> 
 // Only public scalar descriptors. Platform-specific extensions are not
 // interpreted, and a chained descriptor is not rejected: in the SDK loader
 // the chain only routes a null-context query to a provider/device, and
-// Xenora has none, so the no-provider answers below hold chained or not.
+// Xenora has none, so the answers below hold chained or not — the locally
+// computed phase-count/jitter/memory answers read only the descriptor's
+// own plain fields, as larp's local branch does.
 // Query output pointers are validated before writes.
 fn query(a: &Win64Args, m: &mut GuestMemory) -> Option<u64> {
     let d = a.rdx;
@@ -123,26 +163,60 @@ fn query(a: &Win64Args, m: &mut GuestMemory) -> Option<u64> {
             Some(OK)
         }
         RATIO => {
-            // Declined with the SDK fallback default (ratio 0.0), not a
-            // computed provider ratio: no provider exists here.
-            put32(m, read64(m, d, 24)?, 0)?;
-            Some(NO_PROVIDER)
+            // No local answer in larp either: its `query` has no arm for
+            // 0x10002, so the descriptor falls through to its unknown-type
+            // answer and the output pointer is never read or written. A
+            // ratio is a provider table value, not descriptor arithmetic,
+            // so none is invented here.
+            Some(UNKNOWN)
         }
         RESOLUTION => {
             outputs32(m, read64(m, d, 32)?, 0, read64(m, d, 40)?, 0)?;
             Some(NO_PROVIDER)
         }
         PHASE_COUNT => {
-            put32(m, read64(m, d, 24)?, 0)?;
-            Some(NO_PROVIDER)
+            // Answered locally from the descriptor (larp `dlss.rs`):
+            // render dimension at +0x10, display dimension at +0x14, the
+            // count written as an i32 through the pointer at +0x18. The
+            // title's temporal rendering needs the count even with no
+            // provider, so it is computed, not declined.
+            let render = read32(m, d, 16)?;
+            let display = read32(m, d, 20)?;
+            let out = read64(m, d, 24)?;
+            if render == 0 || out == 0 {
+                return Some(PARAM);
+            }
+            m.validate_access(out, 4, "write").ok()?;
+            m.write_u32(out, phase_count(render, display) as u32).ok()?;
+            Some(OK)
         }
         JITTER => {
-            outputs32(m, read64(m, d, 24)?, 0, read64(m, d, 32)?, 0)?;
-            Some(NO_PROVIDER)
+            // Answered locally from the descriptor (larp `dlss.rs`):
+            // phase index (i32) at +0x10, phase count (i32) at +0x14, and
+            // the X/Y f32 outputs through the pointers at +0x18/+0x20.
+            let index = read32(m, d, 16)? as i32;
+            let count = read32(m, d, 20)? as i32;
+            let x = read64(m, d, 24)?;
+            let y = read64(m, d, 32)?;
+            if count <= 0 || x == 0 || y == 0 {
+                return Some(PARAM);
+            }
+            let (jx, jy) = jitter_offset(index, count);
+            outputs32(m, x, jx.to_bits(), y, jy.to_bits())?;
+            Some(OK)
         }
         GPU_MEMORY => {
-            zero_memory_usage(m, read64(m, d, 16)?)?;
-            Some(NO_PROVIDER)
+            // Answered locally (larp `dlss.rs`): zero usage — total and
+            // aliasable — through the pointer at +0x10. There is no
+            // provider allocation to report, and the title may still
+            // create its buffers against a zero requirement.
+            let usage = read64(m, d, 16)?;
+            if usage == 0 {
+                return Some(PARAM);
+            }
+            m.validate_access(usage, 16, "write").ok()?;
+            zero_memory_usage(m, usage)?;
+            Some(OK)
         }
         GPU_MEMORY_V2 => {
             let usage = read64(m, d, 48)?;
@@ -247,6 +321,152 @@ mod tests {
         for n in [8u64, 16, 1024] {
             assert!(log_budget(n), "{n}");
         }
+    }
+    fn guest() -> GuestMemory {
+        use crate::memory::MemoryPermissions;
+        let mut m = GuestMemory::new();
+        m.map_region(0x1_0000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        m
+    }
+    fn args(rcx: u64, rdx: u64) -> Win64Args {
+        Win64Args {
+            rcx,
+            rdx,
+            r8: 0,
+            r9: 0,
+            rsp: 0,
+        }
+    }
+    const DESC: u64 = 0x1_0000;
+    const OUT: u64 = 0x1_0100;
+    #[test]
+    fn halton_matches_fsr_radical_inverse() {
+        assert_eq!(halton(1, 2), 0.5);
+        assert_eq!(halton(2, 2), 0.25);
+        assert_eq!(halton(3, 2), 0.75);
+        assert_eq!(halton(8, 2), 0.0625);
+        for (actual, expected) in [
+            (halton(1, 3), 1.0 / 3.0),
+            (halton(2, 3), 2.0 / 3.0),
+            (halton(3, 3), 1.0 / 9.0),
+            (halton(8, 3), 8.0 / 9.0),
+        ] {
+            assert!((actual - expected).abs() < 1e-6, "{actual} vs {expected}");
+        }
+    }
+    #[test]
+    fn phase_count_and_jitter_formulas_follow_fsr() {
+        // 8 * (display/render)^2, truncated: 8*4, 8*1, 8*0.25, 8*(2/3)^2.
+        assert_eq!(phase_count(960, 1920), 32);
+        assert_eq!(phase_count(1920, 1920), 8);
+        assert_eq!(phase_count(1920, 960), 2);
+        assert_eq!(phase_count(3, 2), 3);
+        // Index within the cycle plus one, Halton minus a half.
+        let (x, y) = jitter_offset(0, 8);
+        assert_eq!(x, 0.0);
+        assert!((y - (-1.0 / 6.0)).abs() < 1e-6, "{y}");
+        let (x, y) = jitter_offset(1, 8);
+        assert_eq!(x, -0.25);
+        assert!((y - (1.0 / 6.0)).abs() < 1e-6, "{y}");
+        // A negative index wraps euclideanly: -1 of 8 is phase 7, i = 8.
+        let (x, y) = jitter_offset(-1, 8);
+        assert_eq!(x, -0.4375);
+        assert!((y - (8.0 / 9.0 - 0.5)).abs() < 1e-6, "{y}");
+    }
+    #[test]
+    fn phase_count_query_answers_locally_without_a_provider() {
+        let mut m = guest();
+        m.write_u64(DESC, PHASE_COUNT).unwrap();
+        m.write_u32(DESC + 16, 960).unwrap();
+        m.write_u32(DESC + 20, 1920).unwrap();
+        m.write_u64(DESC + 24, OUT).unwrap();
+        m.write_u32(OUT, 77).unwrap();
+        assert_eq!(query(&args(0, DESC), &mut m), Some(OK));
+        assert_eq!(m.read_u32(OUT).unwrap() as i32, 32);
+        // Zero render dimension is PARAM and writes nothing.
+        m.write_u32(DESC + 16, 0).unwrap();
+        m.write_u32(OUT, 77).unwrap();
+        assert_eq!(query(&args(0, DESC), &mut m), Some(PARAM));
+        assert_eq!(m.read_u32(OUT).unwrap(), 77);
+        // A null output pointer is PARAM.
+        m.write_u32(DESC + 16, 960).unwrap();
+        m.write_u64(DESC + 24, 0).unwrap();
+        assert_eq!(query(&args(0, DESC), &mut m), Some(PARAM));
+    }
+    #[test]
+    fn jitter_query_answers_locally_without_a_provider() {
+        let mut m = guest();
+        m.write_u64(DESC, JITTER).unwrap();
+        m.write_u32(DESC + 16, 0).unwrap();
+        m.write_u32(DESC + 20, 8).unwrap();
+        m.write_u64(DESC + 24, OUT).unwrap();
+        m.write_u64(DESC + 32, OUT + 8).unwrap();
+        m.write_u32(OUT, 77).unwrap();
+        m.write_u32(OUT + 8, 77).unwrap();
+        assert_eq!(query(&args(0, DESC), &mut m), Some(OK));
+        assert_eq!(f32::from_bits(m.read_u32(OUT).unwrap()), 0.0);
+        let y = f32::from_bits(m.read_u32(OUT + 8).unwrap());
+        assert!((y - (-1.0 / 6.0)).abs() < 1e-6, "{y}");
+        // A non-positive phase count is PARAM and writes nothing.
+        m.write_u32(DESC + 20, 0).unwrap();
+        m.write_u32(OUT, 77).unwrap();
+        assert_eq!(query(&args(0, DESC), &mut m), Some(PARAM));
+        assert_eq!(m.read_u32(OUT).unwrap(), 77);
+        // A null Y output is PARAM and writes nothing to X either.
+        m.write_u32(DESC + 20, 8).unwrap();
+        m.write_u64(DESC + 32, 0).unwrap();
+        m.write_u32(OUT, 77).unwrap();
+        assert_eq!(query(&args(0, DESC), &mut m), Some(PARAM));
+        assert_eq!(m.read_u32(OUT).unwrap(), 77);
+    }
+    #[test]
+    fn gpu_memory_query_reports_zero_usage_locally() {
+        let mut m = guest();
+        m.write_u64(DESC, GPU_MEMORY).unwrap();
+        m.write_u64(DESC + 16, OUT).unwrap();
+        m.write_u64(OUT, 9).unwrap();
+        m.write_u64(OUT + 8, 9).unwrap();
+        assert_eq!(query(&args(0, DESC), &mut m), Some(OK));
+        assert_eq!(m.read_u64(OUT).unwrap(), 0);
+        assert_eq!(m.read_u64(OUT + 8).unwrap(), 0);
+        // A null usage pointer is PARAM, as in larp's local branch.
+        m.write_u64(DESC + 16, 0).unwrap();
+        assert_eq!(query(&args(0, DESC), &mut m), Some(PARAM));
+    }
+    #[test]
+    fn ratio_query_has_no_local_answer() {
+        // Larp's local branch has no 0x10002 arm: UNKNOWN, output untouched.
+        let mut m = guest();
+        m.write_u64(DESC, RATIO).unwrap();
+        m.write_u32(DESC + 16, 1).unwrap();
+        m.write_u64(DESC + 24, OUT).unwrap();
+        m.write_u32(OUT, 77).unwrap();
+        assert_eq!(query(&args(0, DESC), &mut m), Some(UNKNOWN));
+        assert_eq!(m.read_u32(OUT).unwrap(), 77);
+    }
+    #[test]
+    fn with_context_handling_and_versions_are_preserved() {
+        let mut m = guest();
+        let ctx = OUT + 64;
+        // GET_VERSIONS still answers OK with count 0 and no provider.
+        m.write_u64(DESC, VERSIONS).unwrap();
+        m.write_u64(DESC + 16, 0x1_0000).unwrap();
+        m.write_u64(DESC + 32, OUT).unwrap();
+        m.write_u64(OUT, 12).unwrap();
+        assert_eq!(query(&args(0, DESC), &mut m), Some(OK));
+        assert_eq!(m.read_u64(OUT).unwrap(), 0);
+        // The locally answered queries do not bypass the context contract:
+        // a null context slot is PARAM, a non-null slot has no provider,
+        // and outputs stay untouched in both cases.
+        m.write_u64(DESC, PHASE_COUNT).unwrap();
+        m.write_u64(OUT, 77).unwrap();
+        m.write_u64(ctx, 0).unwrap();
+        assert_eq!(query(&args(ctx, DESC), &mut m), Some(PARAM));
+        assert_eq!(m.read_u64(OUT).unwrap(), 77);
+        m.write_u64(ctx, 0xdead_0000).unwrap();
+        assert_eq!(query(&args(ctx, DESC), &mut m), Some(NO_PROVIDER));
+        assert_eq!(m.read_u64(OUT).unwrap(), 77);
     }
     #[test]
     fn versions_effect_ids_follow_the_sdk_loader() {

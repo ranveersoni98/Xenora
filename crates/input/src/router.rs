@@ -2,6 +2,8 @@
 
 //! Routing of host input sources into per-slot gamepad snapshots.
 
+use std::collections::BTreeSet;
+
 use crate::error::ConfigError;
 use crate::keyboard::{KeyboardConfig, KeyboardTranslator};
 use crate::mouse::{MouseConfig, MouseTranslator};
@@ -88,6 +90,14 @@ pub struct Router {
     assignments: Vec<(SourceId, u8)>,
     active: SourceId,
     focused: bool,
+    held: bool,
+    /// Keyboard keys pressed while held. They stay swallowed after the
+    /// hold releases until their key-up arrives, so a key still down at
+    /// release (hardware repeats arrive as fresh key-down events) cannot
+    /// leak into the guest as a late press.
+    swallowed_keys: BTreeSet<u16>,
+    /// Mouse buttons pressed while held; same rule as `swallowed_keys`.
+    swallowed_buttons: BTreeSet<u8>,
 }
 
 impl Router {
@@ -109,6 +119,9 @@ impl Router {
             assignments: Vec::new(),
             active: SourceId::KeyboardMouse,
             focused: true,
+            held: false,
+            swallowed_keys: BTreeSet::new(),
+            swallowed_buttons: BTreeSet::new(),
         })
     }
 
@@ -159,6 +172,48 @@ impl Router {
         }
         self.keyboard.release_all();
         self.mouse.release_all();
+        self.swallowed_keys.clear();
+        self.swallowed_buttons.clear();
+        for device in self.devices.iter_mut().flatten() {
+            device.state = PadState::default();
+        }
+    }
+
+    /// True while the warmup input hold is engaged.
+    ///
+    /// The hold is independent of focus: engaging it does not change the
+    /// focus state, and releasing it does not grant focus a router that
+    /// does not have it. Input is accepted only while focused and not
+    /// held.
+    pub fn is_input_held(&self) -> bool {
+        self.held
+    }
+
+    /// Engages or releases the warmup input hold.
+    ///
+    /// While engaged, [`output`](Self::output) reports every connected
+    /// slot as neutral ([`PadState::default`]) without disconnecting it,
+    /// so an early press cannot reach the guest during pipeline warmup.
+    /// Engaging releases every key and button and neutralizes every
+    /// tracked device, exactly like losing focus, so input held from
+    /// before the hold cannot leak through at release. Events that
+    /// arrive while held are refused; keyboard keys and mouse buttons
+    /// pressed while held stay swallowed until their release event, even
+    /// if the hold ends first. Device snapshots are levels, not edges:
+    /// a device that keeps reporting after release is live again once it
+    /// next reports. Slots, assignments and the active source survive.
+    pub fn set_input_hold(&mut self, held: bool) {
+        if self.held == held {
+            return;
+        }
+        self.held = held;
+        if !held {
+            return;
+        }
+        self.keyboard.release_all();
+        self.mouse.release_all();
+        self.swallowed_keys.clear();
+        self.swallowed_buttons.clear();
         for device in self.devices.iter_mut().flatten() {
             device.state = PadState::default();
         }
@@ -169,6 +224,10 @@ impl Router {
     /// Returns false when the router is unfocused or when the key has no
     /// binding, and then nothing changes.
     pub fn key_down(&mut self, key: u16, now_ms: u64) -> bool {
+        if self.held || self.swallowed_keys.contains(&key) {
+            self.swallowed_keys.insert(key);
+            return false;
+        }
         if !self.focused {
             return false;
         }
@@ -187,7 +246,10 @@ impl Router {
     /// Returns false when the router is unfocused or when the key has no
     /// binding, and then nothing changes.
     pub fn key_up(&mut self, key: u16, now_ms: u64) -> bool {
-        if !self.focused {
+        // A swallowed key's release only ends the swallow; there is no
+        // press to undo in the translator.
+        let swallowed = self.swallowed_keys.remove(&key);
+        if self.held || swallowed || !self.focused {
             return false;
         }
         self.keyboard.key_up(key, now_ms)
@@ -197,7 +259,7 @@ impl Router {
     ///
     /// A motion that arrives while the router is unfocused is ignored.
     pub fn mouse_motion(&mut self, dx: f64, dy: f64, now_ms: u64) {
-        if !self.focused {
+        if self.held || !self.focused {
             return;
         }
         if !dx.is_finite() || !dy.is_finite() {
@@ -215,6 +277,14 @@ impl Router {
     /// binding, and then nothing changes.
     pub fn mouse_button(&mut self, button: u8, down: bool, _now_ms: u64) -> bool {
         // Button events carry no time: only motion decays.
+        if self.held || self.swallowed_buttons.contains(&button) {
+            if down {
+                self.swallowed_buttons.insert(button);
+            } else {
+                self.swallowed_buttons.remove(&button);
+            }
+            return false;
+        }
         if !self.focused {
             return false;
         }
@@ -267,7 +337,7 @@ impl Router {
     /// tracked, and then nothing changes.
     pub fn device_state(&mut self, id: u64, state: PadState, _now_ms: u64) -> bool {
         // A device snapshot is what the device holds now; its time is unused.
-        if !self.focused {
+        if self.held || !self.focused {
             return false;
         }
         let Some(slot) = self.device_slot(id) else {
@@ -346,7 +416,7 @@ impl Router {
         // `output` runs once per guest poll, so it builds no heap value:
         // sources are merged from fixed-size stack arrays, and a source
         // the mode does not read is never sampled.
-        match self.config.mode {
+        let out = match self.config.mode {
             RoutingMode::KeyboardMouseOnly => [Some(self.keyboard_mouse(now_ms)), None, None, None],
             RoutingMode::PhysicalOnly => {
                 let mut out = [None; SLOTS];
@@ -414,6 +484,14 @@ impl Router {
                 }
                 out
             }
+        };
+        if self.held {
+            // Neutral, never disconnected: a still-connected slot stays
+            // `Some` so the guest sees a connected neutral pad (the
+            // menu-hold shape), and an unconnected slot stays `None`.
+            out.map(|slot| slot.map(|_| PadState::default()))
+        } else {
+            out
         }
     }
 
@@ -429,5 +507,81 @@ impl Router {
             .flatten()
             .find(|device| device.id == id)
             .map(|device| device.state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::buttons;
+    use crate::keyboard::keycode;
+
+    fn pad(buttons: u16) -> PadState {
+        PadState {
+            buttons,
+            ..PadState::default()
+        }
+    }
+
+    #[test]
+    fn hold_neutralizes_connected_slots_without_disconnecting_them() {
+        let mut input = Router::new(InputConfig::default());
+        input.connect_device(7);
+        input.device_state(7, pad(buttons::B), 0);
+        input.key_down(keycode::SPACE, 0);
+        input.set_input_hold(true);
+        assert!(input.is_input_held());
+        assert_eq!(
+            input.output(1),
+            [Some(PadState::default()), None, None, None]
+        );
+        assert!(!input.key_down(keycode::RETURN, 2));
+        assert!(!input.device_state(7, pad(buttons::Y), 2));
+        input.mouse_motion(40.0, 0.0, 2);
+        assert_eq!(input.output(3)[0], Some(PadState::default()));
+        // Devices are levels: a fresh snapshot after release is live.
+        input.set_input_hold(false);
+        assert!(!input.is_input_held());
+        assert!(input.device_state(7, pad(buttons::Y), 4));
+        assert_eq!(input.output(4)[0], Some(pad(buttons::Y)));
+    }
+
+    #[test]
+    fn press_during_hold_never_reaches_the_guest_after_release() {
+        let mut input = Router::new(InputConfig::default());
+        input.set_input_hold(true);
+        // Pressed and released entirely inside the hold.
+        assert!(!input.key_down(keycode::RETURN, 0));
+        assert!(!input.key_up(keycode::RETURN, 1));
+        assert!(!input.mouse_button(0, true, 1));
+        assert!(!input.mouse_button(0, false, 2));
+        input.set_input_hold(false);
+        assert_eq!(input.output(3)[0], Some(PadState::default()));
+        // Held across the release: repeats stay swallowed until key-up,
+        // then a fresh press works again.
+        input.set_input_hold(true);
+        assert!(!input.key_down(keycode::SPACE, 4));
+        input.set_input_hold(false);
+        assert!(!input.key_down(keycode::SPACE, 5), "repeat is swallowed");
+        assert_eq!(input.output(5)[0], Some(PadState::default()));
+        assert!(!input.key_up(keycode::SPACE, 6));
+        assert!(input.key_down(keycode::SPACE, 7));
+        assert_eq!(input.output(7)[0], Some(pad(buttons::A)));
+    }
+
+    #[test]
+    fn hold_is_independent_of_focus() {
+        let mut input = Router::new(InputConfig::default());
+        input.set_input_hold(true);
+        input.set_focus(true);
+        assert!(input.is_input_held());
+        assert_eq!(input.output(0)[0], Some(PadState::default()));
+        input.set_focus(false);
+        input.set_input_hold(false);
+        assert!(!input.is_focused());
+        assert!(!input.key_down(keycode::SPACE, 1));
+        input.set_focus(true);
+        assert!(input.key_down(keycode::SPACE, 2));
+        assert_eq!(input.output(2)[0], Some(pad(buttons::A)));
     }
 }

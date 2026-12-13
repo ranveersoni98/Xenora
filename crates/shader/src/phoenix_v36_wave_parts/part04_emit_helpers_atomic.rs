@@ -36,7 +36,10 @@ fn read_pair_source(source: VectorSource) -> Result<(String, String), String> {
             format!("0x{x:08x}u"),
             format!("0x{:08x}u", if (x as i32) < 0 { u32::MAX } else { 0 }),
         )),
-        VectorSource::Dpp(_) => Err("64-bit DPP source is not supported".into()),
+        VectorSource::Dpp(_) => Err(
+            "wave64-exactness gate: 64-bit DPP source is not supported in the Wave64 threadgroup ABI; dropped-with-reason"
+                .into(),
+        ),
     }
 }
 
@@ -62,7 +65,10 @@ fn swizzle_expression(pattern: u16) -> Result<String, String> {
             "((lane&60u)|(({}u>>(2u*(lane&3u)))&3u))",
             pattern & 255
         )),
-        _ => Err("unsupported DS swizzle mode".into()),
+        _ => Err(
+            "wave64-exactness gate: unsupported DS swizzle mode (rotate/bit-reverse patterns are not lowered exactly); dropped-with-reason"
+                .into(),
+        ),
     }
 }
 

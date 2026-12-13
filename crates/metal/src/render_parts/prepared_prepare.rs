@@ -85,6 +85,116 @@ fn evict_one_prepared_pipeline(
     }
 }
 
+/// ABI-derived binding slots for a prepared pipeline, per stage and kind.
+///
+/// Xenora authors the MSL it compiles, so a caller that knows the generated
+/// entry points' used `[[buffer(n)]]` / `[[texture(n)]]` /
+/// `[[sampler(n)]]` attributes (derived from its graphics ABI before
+/// compilation) can supply them here and
+/// [`NativeCompute::prepare_render_pipeline_with_abi`] skips Metal
+/// reflection entirely. Each list must name the slots the named entry point
+/// actually *uses* -- the same set `collect_binding_slots` recovers from
+/// reflection (`isUsed` bindings only), not every declared-but-possibly-
+/// dead-stripped attribute. Lists are normalized (sorted, deduplicated) by
+/// the prepare path, mirroring reflection collection.
+///
+/// When present the lists are trusted: an under-inclusive list makes
+/// draw-time binding validation reject a binding the shader needs, and an
+/// over-inclusive one admits a binding reflection would not have listed.
+/// The cross-check described on `prepare_render_pipeline_with_abi` exists
+/// to catch exactly that drift while a caller is being brought up.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PreparedPipelineAbiSlots {
+    pub vertex_buffer_slots: Vec<u8>,
+    pub fragment_buffer_slots: Vec<u8>,
+    pub vertex_texture_slots: Vec<u8>,
+    pub vertex_sampler_slots: Vec<u8>,
+    pub fragment_texture_slots: Vec<u8>,
+    pub fragment_sampler_slots: Vec<u8>,
+}
+
+impl PreparedPipelineAbiSlots {
+    /// Sort and deduplicate every list, matching reflection collection.
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        fn normalize(slots: &mut Vec<u8>) {
+            slots.sort_unstable();
+            slots.dedup();
+        }
+        normalize(&mut self.vertex_buffer_slots);
+        normalize(&mut self.fragment_buffer_slots);
+        normalize(&mut self.vertex_texture_slots);
+        normalize(&mut self.vertex_sampler_slots);
+        normalize(&mut self.fragment_texture_slots);
+        normalize(&mut self.fragment_sampler_slots);
+        self
+    }
+}
+
+/// Collect every used binding slot from a reflection object.
+///
+/// `vertexBindings()` / `fragmentBindings()` are each materialized once
+/// and reused for all three kinds; calling them per kind (the previous
+/// shape) rebuilt the same Objective-C array three times per stage.
+fn slots_from_reflection(
+    reflection: &MTLAutoreleasedRenderPipelineReflection,
+) -> PreparedPipelineAbiSlots {
+    let vertex_bindings = reflection.vertexBindings();
+    let fragment_bindings = reflection.fragmentBindings();
+    PreparedPipelineAbiSlots {
+        vertex_buffer_slots: collect_binding_slots(&vertex_bindings, MTLBindingType::Buffer),
+        fragment_buffer_slots: collect_binding_slots(&fragment_bindings, MTLBindingType::Buffer),
+        vertex_texture_slots: collect_binding_slots(&vertex_bindings, MTLBindingType::Texture),
+        vertex_sampler_slots: collect_binding_slots(&vertex_bindings, MTLBindingType::Sampler),
+        fragment_texture_slots: collect_binding_slots(&fragment_bindings, MTLBindingType::Texture),
+        fragment_sampler_slots: collect_binding_slots(&fragment_bindings, MTLBindingType::Sampler),
+    }
+}
+
+/// Whether the `XENORA_PREPARED_PIPELINE_REFLECTION_CROSSCHECK` opt-in is set.
+fn reflection_crosscheck_env_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("XENORA_PREPARED_PIPELINE_REFLECTION_CROSSCHECK").as_deref() == Ok("1")
+    })
+}
+
+/// Pick the slot lists for a freshly built pipeline and sanity-check them.
+///
+/// * No ABI slots: reflection is required and authoritative (the original
+///   behaviour, including its "reflection was unavailable" error);
+/// * ABI slots, no reflection requested: the ABI lists win untouched;
+/// * Both present (cross-check): they must agree exactly -- a mismatch is
+///   an error naming both lists, never a silent substitution. The caller
+///   additionally `debug_assert`s equality, so in debug/test builds a
+///   drifted ABI list fails as an assertion at the build site.
+fn resolve_binding_slots(
+    abi_slots: Option<PreparedPipelineAbiSlots>,
+    reflected_slots: Option<PreparedPipelineAbiSlots>,
+) -> Result<PreparedPipelineAbiSlots, MetalError> {
+    match (abi_slots, reflected_slots) {
+        (Some(abi), Some(reflected)) => {
+            if abi != reflected {
+                Err(MetalError::new(
+                    "prepare_render_pipeline",
+                    format!(
+                        "ABI-derived binding slots do not match Metal reflection \
+                         (abi: {abi:?}, reflected: {reflected:?})"
+                    ),
+                ))
+            } else {
+                Ok(abi)
+            }
+        }
+        (Some(abi), None) => Ok(abi),
+        (None, Some(reflected)) => Ok(reflected),
+        (None, None) => Err(MetalError::new(
+            "newRenderPipelineStateWithDescriptor",
+            "pipeline reflection was unavailable",
+        )),
+    }
+}
+
 impl NativeCompute {
     /// Compile MSL, resolve entry points, build an `MTLRenderPipelineState` with
     /// reflection, and cache it by full pipeline state identity.
@@ -99,6 +209,35 @@ impl NativeCompute {
         &self,
         desc: &PreparedPipelineDesc,
     ) -> Result<std::sync::Arc<PreparedRenderPipeline>, MetalError> {
+        self.prepare_render_pipeline_with_abi(desc, None)
+    }
+
+    /// Like [`Self::prepare_render_pipeline`], optionally with ABI-derived
+    /// binding slots (see [`PreparedPipelineAbiSlots`]).
+    ///
+    /// With `abi_slots: Some(..)` the pipeline is created with
+    /// `MTLPipelineOption::None` (plus `FailOnBinaryArchiveMiss` when the
+    /// binary-archive strict mode below is active) and no reflection object
+    /// is requested; the normalized ABI lists become the pipeline's slot
+    /// lists. Reflection is still collected as a cross-check when either
+    /// `XENORA_PREPARED_PIPELINE_REFLECTION_CROSSCHECK=1` is set or this is
+    /// a debug build (`cfg!(debug_assertions)`), and a mismatch between the
+    /// ABI lists and reflection is an error (an assertion failure in debug
+    /// builds). With `None` this is exactly `prepare_render_pipeline`.
+    ///
+    /// The cache key is unchanged: slot lists are a function of the MSL
+    /// (identity of the key), so an identical prepare reuses the one cached
+    /// pipeline regardless of which path its slots came from. Supplying
+    /// wrong ABI slots for an MSL therefore poisons that cache entry for
+    /// later identical prepares until it is evicted or the cache is
+    /// cleared -- the cross-check is the guard while a caller is brought
+    /// up, and the lists must only be supplied once they are known exact.
+    pub fn prepare_render_pipeline_with_abi(
+        &self,
+        desc: &PreparedPipelineDesc,
+        abi_slots: Option<&PreparedPipelineAbiSlots>,
+    ) -> Result<std::sync::Arc<PreparedRenderPipeline>, MetalError> {
+        let abi_slots = abi_slots.cloned().map(PreparedPipelineAbiSlots::normalized);
         if !(1..=8).contains(&desc.color_formats.len()) {
             return Err(MetalError::new(
                 "prepare_render_pipeline",
@@ -180,8 +319,10 @@ impl NativeCompute {
                 }
                 // Instruments interval for this leader build (see
                 // `crate::archive::SignpostInterval`): spans MSL compile,
-                // descriptor setup, pipeline creation, and reflection
-                // collection, and is dropped on every exit path below.
+                // descriptor setup, pipeline creation, and slot resolution
+                // (reflection collection only when ABI slots were not
+                // supplied, or when cross-checking them), and is dropped on
+                // every exit path below.
                 // Leaders for different keys build in parallel, so the
                 // interval id is generated, not exclusive.
                 let _signpost = crate::archive::SignpostInterval::begin(c"pipeline_compile");
@@ -210,37 +351,116 @@ impl NativeCompute {
                             }
                         }
 
-                        // Binary-archive discipline (mirrors the compute
-                        // path): MTLBinaryArchive documents no thread
-                        // safety for concurrent add/serialize/lookup, so
-                        // the archive guard is held across lookup snapshot
-                        // AND pipeline creation, and harvesting happens
-                        // only after creation succeeds (a failed creation
-                        // must not poison the shard). Archive-free builds
-                        // drop the guard immediately after the empty check
-                        // and stay parallel. The snapshot array also stays
-                        // alive in `kept_archives` until creation completes;
-                        // the descriptor's `binaryArchives` property is a
-                        // `copy` property (MTLRenderPipeline.h), so it
-                        // retains its own copy too.
+                        // Binary-archive discipline: MTLBinaryArchive
+                        // documents no thread safety for concurrent
+                        // add/serialize/lookup, so each shard carries its
+                        // own lock (see `archive.rs`). The global
+                        // `binary_archives` mutex is held only below to
+                        // clone the shard handles (Arc clones sharing each
+                        // shard's lock) and is dropped before creation;
+                        // the selected shard's lock is then held across
+                        // lookup snapshot, creation, and harvest, while
+                        // builds hashing to other shards run in parallel.
+                        // Harvesting happens only after creation succeeds
+                        // (a failed creation must not poison the shard).
+                        //
+                        // Only the FNV-selected shard -- the one harvest
+                        // would go to -- is attached for the search.
+                        // Attaching every shard (16 with the sharded cache)
+                        // made each creation linearly scan all of them.
+                        // Legacy fallback: if the selected-shard creation
+                        // fails (in fail-on-miss mode, an entry persisted
+                        // into a different shard by an older layout errors
+                        // there), retry once searching every shard, locking
+                        // all of them in attach order. In normal mode a
+                        // selected-shard miss is silent and simply
+                        // re-homes the entry into the selected shard on
+                        // harvest. A single-shard attach has no distinct
+                        // fallback and returns the first error.
+                        //
+                        // No autosave on this path: serializing a whole
+                        // shard inline rewrites the entire archive file
+                        // (`serializeToURL` writes it all) under lock --
+                        // thousands of whole-shard rewrites over a long
+                        // enumeration. The finish-time
+                        // `save_binary_archives` (runner) persists each
+                        // shard once instead.
                         let archive_shard_hash = prepared_key_hash(&key);
-                        let mut pipeline_options = MTLPipelineOption::BindingInfo;
-                        let mut kept_archives = None;
-                        let mut archive_guard = {
+                        // Reflection is requested only when no ABI slots
+                        // were supplied, or when cross-checking supplied
+                        // slots against Metal (env opt-in, or any debug
+                        // build). The ABI-trusted path creates with
+                        // `MTLPipelineOption::None`; the
+                        // `FailOnBinaryArchiveMiss` bit OR-ed in below is
+                        // archive discipline, not reflection, and stays.
+                        let crosscheck = abi_slots.is_some()
+                            && (cfg!(debug_assertions) || reflection_crosscheck_env_enabled());
+                        let use_reflection = abi_slots.is_none() || crosscheck;
+                        let base_pipeline_options = if use_reflection {
+                            MTLPipelineOption::BindingInfo
+                        } else {
+                            MTLPipelineOption::None
+                        };
+                        // In strict fail-on-miss mode harvesting is
+                        // skipped entirely: adding functions before
+                        // creation would make the creation search hit
+                        // what was just added, masking a missing
+                        // persisted archive entry (the exact condition
+                        // FailOnBinaryArchiveMiss exists to detect).
+                        let fail_on_miss = self.fail_on_binary_archive_miss();
+                        let shard_handles: Vec<crate::archive::PipelineBinaryArchive> = {
                             let guard = self
                                 .binary_archives
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if guard.is_empty() {
-                                None
-                            } else {
-                                Some(guard)
-                            }
+                            guard.iter().cloned().collect()
                         };
-                        let mut harvest_shard: Option<usize> = None;
-                        if let Some(guard) = archive_guard.as_mut() {
+                        let create_pipeline = |options: MTLPipelineOption,
+                                               reflection: &mut Option<
+                            Retained<MTLAutoreleasedRenderPipelineReflection>,
+                        >| {
+                            let reflection_arg = use_reflection.then_some(reflection);
+                            self.device
+                                .newRenderPipelineStateWithDescriptor_options_reflection_error(
+                                    &descriptor,
+                                    options,
+                                    reflection_arg,
+                                )
+                                .map_err(|error| {
+                                    MetalError::new(
+                                        "newRenderPipelineStateWithDescriptor",
+                                        error.localizedDescription().to_string(),
+                                    )
+                                })
+                        };
+
+                        // Binary-archive trace (XENORA_BINARY_ARCHIVE_TRACE=1):
+                        // each attempt's interval starts just before Metal
+                        // creation and is dropped just after its harvest, so
+                        // it spans exactly that attempt's shard-lock-held
+                        // section. Nested add_render intervals on this thread
+                        // are expected; any such interval for the same shard
+                        // from another thread overlapping this one would mean
+                        // the shard lock was not held across creation.
+                        let mut reflection: Option<
+                            Retained<MTLAutoreleasedRenderPipelineReflection>,
+                        > = None;
+                        let created_pipeline = if shard_handles.is_empty() {
+                            let mut archive_trace =
+                                crate::archive::BinaryArchiveTraceGuard::begin(
+                                    "render_create",
+                                    "-",
+                                    "attached=0",
+                                );
+                            let created =
+                                create_pipeline(base_pipeline_options, &mut reflection);
+                            archive_trace
+                                .set_outcome(if created.is_ok() { "ok" } else { "err" });
+                            drop(archive_trace);
+                            created
+                        } else {
                             let shader_validation = crate::archive::current_shader_validation();
-                            if guard
+                            if shard_handles
                                 .iter()
                                 .any(|archive| archive.shader_validation() != shader_validation)
                             {
@@ -249,117 +469,130 @@ impl NativeCompute {
                                     "attached binary archive validation mode does not match MTL_SHADER_VALIDATION",
                                 ));
                             }
-                            // In strict fail-on-miss mode harvesting is
-                            // skipped entirely: adding functions before
-                            // creation would make the creation search hit
-                            // what was just added, masking a missing
-                            // persisted archive entry (the exact condition
-                            // FailOnBinaryArchiveMiss exists to detect).
-                            let fail_on_miss = self.fail_on_binary_archive_miss();
-                            if !fail_on_miss {
-                                harvest_shard =
-                                    Some(crate::archive::shard_index(archive_shard_hash, guard.len()));
-                            }
-                            for archive in guard.iter_mut() {
-                                archive.record_render_lookup();
-                            }
-                            let archives = crate::archive::PipelineBinaryArchive::archives_array(
-                                &guard[..],
+                            let selected_shard = crate::archive::shard_index(
+                                archive_shard_hash,
+                                shard_handles.len(),
                             );
-                            descriptor.setBinaryArchives(Some(&archives));
-                            kept_archives = Some(archives);
+                            let harvest_shard = if fail_on_miss {
+                                None
+                            } else {
+                                Some(selected_shard)
+                            };
+                            let mut pipeline_options = base_pipeline_options;
                             if fail_on_miss {
                                 pipeline_options |= MTLPipelineOption::FailOnBinaryArchiveMiss;
                             }
-                        }
-
-                        // Binary-archive trace (XENORA_BINARY_ARCHIVE_TRACE=1):
-                        // this interval starts just before Metal creation
-                        // and is dropped just after harvest/autosave, so
-                        // it spans exactly the archive-guard-held section.
-                        // Nested add_render/serialize_to_url intervals on
-                        // this thread are expected; any such interval from
-                        // another thread overlapping this one would mean the
-                        // guard was not held across creation.
-                        let mut archive_trace = crate::archive::BinaryArchiveTraceGuard::begin(
-                            "render_create",
-                            archive_guard
-                                .as_ref()
-                                .map(|guard| crate::archive::archive_trace_identities(&guard[..]))
-                                .unwrap_or_else(|| "-".to_string()),
-                            format!(
-                                "attached={} harvest_shard={:?}",
-                                archive_guard.as_ref().map_or(0, |guard| guard.len()),
-                                harvest_shard
-                            ),
-                        );
-                        let mut reflection: Option<
-                            Retained<MTLAutoreleasedRenderPipelineReflection>,
-                        > = None;
-                        let created_pipeline = self
-                            .device
-                            .newRenderPipelineStateWithDescriptor_options_reflection_error(
-                                &descriptor,
-                                pipeline_options,
-                                Some(&mut reflection),
-                            )
-                            .map_err(|error| {
-                                MetalError::new(
-                                    "newRenderPipelineStateWithDescriptor",
-                                    error.localizedDescription().to_string(),
-                                )
-                            });
-                        if created_pipeline.is_err() {
-                            archive_trace.set_outcome("err");
-                        }
+                            // Selected-shard attempt: attach only the shard
+                            // harvest would use, under its lock alone. The
+                            // descriptor's `binaryArchives` property is a
+                            // `copy` property (MTLRenderPipeline.h), and
+                            // `archives` additionally stays alive until
+                            // creation completes.
+                            let mut result = {
+                                let mut search_guard =
+                                    shard_handles[selected_shard].lock_for_search();
+                                search_guard.record_render_lookup();
+                                let archives =
+                                    crate::archive::PipelineBinaryArchive::archives_array(
+                                        &shard_handles[selected_shard..=selected_shard],
+                                    );
+                                descriptor.setBinaryArchives(Some(&archives));
+                                let mut archive_trace =
+                                    crate::archive::BinaryArchiveTraceGuard::begin(
+                                        "render_create",
+                                        shard_handles[selected_shard].trace_identity(),
+                                        format!(
+                                            "attached=1 harvest_shard={harvest_shard:?} \
+                                             mode=selected shards={}",
+                                            shard_handles.len()
+                                        ),
+                                    );
+                                let mut created =
+                                    create_pipeline(pipeline_options, &mut reflection);
+                                if created.is_ok() && harvest_shard.is_some() {
+                                    if let Err(error) = search_guard
+                                        .add_render_pipeline_functions(&descriptor)
+                                    {
+                                        created = Err(error);
+                                    }
+                                }
+                                archive_trace.set_outcome(
+                                    if created.is_ok() { "ok" } else { "err" },
+                                );
+                                drop(archive_trace);
+                                drop(archives);
+                                drop(search_guard);
+                                created
+                            };
+                            // Legacy fallback: full search over every shard.
+                            if result.is_err() && shard_handles.len() > 1 {
+                                let mut guards =
+                                    crate::archive::PipelineBinaryArchive::lock_all_for_search(
+                                        &shard_handles,
+                                    );
+                                for guard in guards.iter_mut() {
+                                    guard.record_render_lookup();
+                                }
+                                let archives =
+                                    crate::archive::PipelineBinaryArchive::archives_array(
+                                        &shard_handles,
+                                    );
+                                descriptor.setBinaryArchives(Some(&archives));
+                                let mut archive_trace =
+                                    crate::archive::BinaryArchiveTraceGuard::begin(
+                                        "render_create",
+                                        crate::archive::archive_trace_identities(
+                                            &shard_handles,
+                                        ),
+                                        format!(
+                                            "attached={} harvest_shard={harvest_shard:?} \
+                                             mode=fallback_full_search",
+                                            shard_handles.len()
+                                        ),
+                                    );
+                                let mut created =
+                                    create_pipeline(pipeline_options, &mut reflection);
+                                if created.is_ok() && harvest_shard.is_some() {
+                                    if let Err(error) = guards[selected_shard]
+                                        .add_render_pipeline_functions(&descriptor)
+                                    {
+                                        created = Err(error);
+                                    }
+                                }
+                                archive_trace.set_outcome(
+                                    if created.is_ok() { "ok" } else { "err" },
+                                );
+                                drop(archive_trace);
+                                drop(archives);
+                                drop(guards);
+                                result = created;
+                            }
+                            result
+                        };
                         let pipeline = created_pipeline?;
-                        // Creation succeeded: harvest this descriptor's
-                        // functions into the FNV-selected shard (still
-                        // under the archive guard, so no concurrent
-                        // serialize/add can touch the shard), then release
-                        // the snapshot and the guard.
-                        if let (Some(guard), Some(shard)) =
-                            (archive_guard.as_mut(), harvest_shard)
-                        {
-                            guard[shard].add_render_pipeline_functions(&descriptor)?;
-                            self.maybe_autosave_shard(&mut guard[..], shard);
-                        }
-                        archive_trace.set_outcome("ok");
-                        drop(archive_trace);
-                        drop(kept_archives);
-                        drop(archive_guard);
-                        let reflection = reflection.ok_or_else(|| {
-                            MetalError::new(
-                                "newRenderPipelineStateWithDescriptor",
-                                "pipeline reflection was unavailable",
-                            )
-                        })?;
                         verify_render_validation(&pipeline)?;
 
-                        let vertex_buffer_slots = collect_binding_slots(
-                            &reflection.vertexBindings(),
-                            MTLBindingType::Buffer,
-                        );
-                        let fragment_buffer_slots = collect_binding_slots(
-                            &reflection.fragmentBindings(),
-                            MTLBindingType::Buffer,
-                        );
-                        let vertex_texture_slots = collect_binding_slots(
-                            &reflection.vertexBindings(),
-                            MTLBindingType::Texture,
-                        );
-                        let vertex_sampler_slots = collect_binding_slots(
-                            &reflection.vertexBindings(),
-                            MTLBindingType::Sampler,
-                        );
-                        let fragment_texture_slots = collect_binding_slots(
-                            &reflection.fragmentBindings(),
-                            MTLBindingType::Texture,
-                        );
-                        let fragment_sampler_slots = collect_binding_slots(
-                            &reflection.fragmentBindings(),
-                            MTLBindingType::Sampler,
-                        );
+                        // Slot lists: ABI-supplied when present, reflected
+                        // otherwise; both present means cross-checking, in
+                        // which case they must agree (asserted in debug
+                        // builds, an error everywhere the check runs).
+                        let reflected_slots = reflection
+                            .as_ref()
+                            .map(|reflected| slots_from_reflection(reflected));
+                        if let (Some(abi), Some(reflected)) = (&abi_slots, &reflected_slots) {
+                            debug_assert_eq!(
+                                abi, reflected,
+                                "ABI-derived prepared binding slots drifted from Metal reflection"
+                            );
+                        }
+                        let PreparedPipelineAbiSlots {
+                            vertex_buffer_slots,
+                            fragment_buffer_slots,
+                            vertex_texture_slots,
+                            vertex_sampler_slots,
+                            fragment_texture_slots,
+                            fragment_sampler_slots,
+                        } = resolve_binding_slots(abi_slots, reflected_slots)?;
 
                         Ok(PreparedRenderPipeline {
                             pipeline,
@@ -501,5 +734,98 @@ mod prepared_blend_tests {
             );
             assert!(!descriptor.isAlphaToCoverageEnabled());
         });
+    }
+}
+
+#[cfg(test)]
+mod prepared_abi_slots_tests {
+    use super::*;
+
+    #[test]
+    fn abi_slots_normalize_like_reflection_collection() {
+        let normalized = PreparedPipelineAbiSlots {
+            vertex_buffer_slots: vec![2, 0, 2, 1],
+            fragment_texture_slots: vec![3, 3],
+            ..PreparedPipelineAbiSlots::default()
+        }
+        .normalized();
+        assert_eq!(normalized.vertex_buffer_slots, [0, 1, 2]);
+        assert_eq!(normalized.fragment_texture_slots, [3]);
+        assert!(normalized.fragment_buffer_slots.is_empty());
+    }
+
+    #[test]
+    fn resolve_prefers_abi_without_reflection_and_reflection_without_abi() {
+        let abi = PreparedPipelineAbiSlots {
+            vertex_buffer_slots: vec![0],
+            ..PreparedPipelineAbiSlots::default()
+        };
+        assert_eq!(
+            resolve_binding_slots(Some(abi.clone()), None).expect("abi only"),
+            abi
+        );
+        assert_eq!(
+            resolve_binding_slots(None, Some(abi.clone())).expect("reflected only"),
+            abi
+        );
+        assert_eq!(
+            resolve_binding_slots(Some(abi.clone()), Some(abi.clone())).expect("agreeing pair"),
+            abi
+        );
+    }
+
+    #[test]
+    fn resolve_rejects_crosscheck_mismatch_and_missing_reflection() {
+        let abi = PreparedPipelineAbiSlots {
+            vertex_buffer_slots: vec![0],
+            ..PreparedPipelineAbiSlots::default()
+        };
+        let reflected = PreparedPipelineAbiSlots {
+            vertex_buffer_slots: vec![0, 1],
+            ..PreparedPipelineAbiSlots::default()
+        };
+        assert!(resolve_binding_slots(Some(abi), Some(reflected)).is_err());
+        assert!(resolve_binding_slots(None, None).is_err());
+    }
+
+    /// With ABI slots supplied (deliberately unsorted, with a duplicate)
+    /// the built pipeline carries the normalized ABI lists; in debug/test
+    /// builds the prepare path also cross-checks them against reflection.
+    #[test]
+    fn abi_supplied_pipeline_uses_normalized_abi_slots() {
+        let Ok(gpu) = NativeCompute::new() else {
+            eprintln!("skipping ABI-slots test: no Metal device");
+            return;
+        };
+        const MSL: &str = r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            struct VsOut { float4 position [[position]]; float4 color; };
+            vertex VsOut abi_vs(
+                const device float4 *positions [[buffer(0)]],
+                const device float4 *colors [[buffer(1)]],
+                uint vid [[vertex_id]]
+            ) {
+                VsOut out;
+                out.position = positions[vid];
+                out.color = colors[vid];
+                return out;
+            }
+            fragment float4 abi_ps(VsOut in [[stage_in]]) { return in.color; }
+        "#;
+        let desc = PreparedPipelineDesc::single_rgba8(MSL.to_string(), "abi_vs", "abi_ps");
+        let abi = PreparedPipelineAbiSlots {
+            vertex_buffer_slots: vec![1, 0, 1],
+            ..PreparedPipelineAbiSlots::default()
+        };
+        let pipeline = gpu
+            .prepare_render_pipeline_with_abi(&desc, Some(&abi))
+            .expect("prepare with ABI slots");
+        assert_eq!(pipeline.vertex_buffer_slots, [0, 1]);
+        assert!(pipeline.fragment_buffer_slots.is_empty());
+        assert!(pipeline.vertex_texture_slots.is_empty());
+        assert!(pipeline.vertex_sampler_slots.is_empty());
+        assert!(pipeline.fragment_texture_slots.is_empty());
+        assert!(pipeline.fragment_sampler_slots.is_empty());
     }
 }

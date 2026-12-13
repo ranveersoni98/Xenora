@@ -21,9 +21,14 @@ const PRESENT_PLANE_RECORD_BYTES: u64 = 72;
 /// plus the colour space from its guest plane record. Only the plane's
 /// first resource is presented, mirroring larp's present, which shows each
 /// plane's first resource. Source and placement are not interpreted: every
-/// plane covers the whole output, as larp composes them.
+/// plane covers the whole output, as larp composes them. `token` is the
+/// guest plane record's frame token (+0), carried so a successful present
+/// can mark that token flipped (the present admission path records it;
+/// the token is a value, not a guest pointer, so nothing writes back to
+/// guest memory for it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PresentPlane {
+    pub token: u64,
     pub resource: GraphicsHandle,
     pub count: u32,
     pub resources_null: bool,
@@ -178,13 +183,61 @@ pub(crate) fn compose_present_planes(
                         + (u32::from(out[dst_index + channel]) * inverse + 127) / 255;
                     out[dst_index + channel] = blended.min(255) as u8;
                 }
-                let blended_alpha =
-                    alpha + (u32::from(out[dst_index + 3]) * inverse + 127) / 255;
+                let blended_alpha = alpha + (u32::from(out[dst_index + 3]) * inverse + 127) / 255;
                 out[dst_index + 3] = blended_alpha.min(255) as u8;
             }
         }
     }
     Ok(out)
+}
+
+/// FNV-1a hash of RGBA8 pixels plus whether any pixel differs from the
+/// first. Shared by the sampled FRAME-CONTENT whole-frame line and the
+/// per-plane lines so both hash identically.
+fn present_plane_content_hash(pixels: &[u8]) -> (u64, bool) {
+    let mut hash = 0xcbf29ce484222325u64;
+    let mut varied = false;
+    if let Some(first) = pixels.get(..4) {
+        for p in pixels.chunks_exact(4) {
+            varied |= p != first;
+            for &b in p {
+                hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
+            }
+        }
+    }
+    (hash, varied)
+}
+
+/// Epoch state of a plane snapshot taken at present time, relative to the
+/// epoch that plane had already presented when the snapshot was taken.
+/// `stale-repeat` is the bound-from-a-different-frame shape: this handle's
+/// rendered epoch has not advanced since it was last presented, so the
+/// snapshot re-presents an earlier frame's pixels (the correct picture
+/// sitting at an intermediate while the named present resource is black).
+/// A present-resolved snapshot carries its source draw's bytes, not this
+/// handle's epoch, so it is never stale by this measure.
+fn present_epoch_state(
+    rendered_epoch: u64,
+    presented_epoch: u64,
+    present_resolved: bool,
+) -> &'static str {
+    if present_resolved {
+        "resolved"
+    } else if rendered_epoch > presented_epoch {
+        "fresh"
+    } else if presented_epoch > 0 {
+        "stale-repeat"
+    } else {
+        "never-drawn"
+    }
+}
+
+fn present_snapshot_is_stale(
+    rendered_epoch: u64,
+    presented_epoch: u64,
+    present_resolved: bool,
+) -> bool {
+    present_epoch_state(rendered_epoch, presented_epoch, present_resolved) == "stale-repeat"
 }
 
 impl GraphicsContext {
@@ -316,6 +369,20 @@ impl GraphicsContext {
             .get(&swapchain_id)
             .map(|sc| sc.present_count)
             .ok_or(GraphicsError::InvalidResourceHandle)
+    }
+
+    /// Startup-milestone counters for the scheduler's periodic snapshot:
+    /// explicit presents issued (`present_sequence`, counting swapchain
+    /// and multi-plane presents), pipelines admitted into this context's
+    /// registries, and draws finalized by `phoenix_v36_finish_list`
+    /// (the synchronous and V36-pump executors; frame-API draws are not
+    /// included). Diagnostics only.
+    pub fn milestone_counters(&self) -> (u64, u64, u64) {
+        (
+            self.present_sequence,
+            self.milestone_pipelines_created,
+            self.milestone_draws_total,
+        )
     }
 
     /// Replace swapchain back buffers once no back buffer has live GPU/recorded/external refs.
@@ -454,6 +521,7 @@ impl GraphicsContext {
         self.present_display_planes(
             queue,
             &[PresentPlane {
+                token: 0,
                 count: 1,
                 resources_null: false,
                 resource: target,
@@ -490,6 +558,21 @@ impl GraphicsContext {
     /// draw count is recorded, and a genuine draw on any plane (including
     /// a HUD plane over a clear-only transparent base) sets the sticky
     /// presented-draw evidence. A clear-only frame never sets that bit.
+    ///
+    /// Snapshot identity is captured when the snapshot is taken, at
+    /// present time, from the handle the guest's `PresentX` plane names:
+    /// backing address, rendered and already-presented epochs and draw
+    /// count all come from that resource in the same read. Before
+    /// presenting, each snapshot is re-verified against its handle; an
+    /// epoch/backing drift re-takes the snapshot and logs it. A snapshot
+    /// whose rendered epoch has not advanced past its presented epoch
+    /// (`stale-repeat`: bound from a different frame, no draw into this
+    /// handle since its last present) is still presented as-is — epoch
+    /// state is an evidence field, not an admission gate above — but is
+    /// logged as stale instead of silently, and the presented epoch
+    /// never regresses to a snapshot's older rendered epoch. Under
+    /// `XENORA_PHOENIX_V36_8_FRAME_CONTENT` sampled frames also log a
+    /// per-plane content hash with its epoch state.
     pub(crate) fn present_display_planes(
         &mut self,
         queue: GraphicsHandle,
@@ -498,19 +581,43 @@ impl GraphicsContext {
         if planes.len() > MAX_PRESENT_PLANES {
             return Err(GraphicsError::InvalidDescriptor);
         }
-        let q = self.queues.get(&queue).ok_or(GraphicsError::InvalidQueueHandle)?;
+        let q = self
+            .queues
+            .get(&queue)
+            .ok_or(GraphicsError::InvalidQueueHandle)?;
         if q.list_type != CommandListType::Direct {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
         let device = q.device;
-        let busy = q.phoenix_v36_failed || q.phoenix_v33_failed
-            || self.phoenix_v36_pending(queue) || self.phoenix_v33_pending(queue)
+        let busy = q.phoenix_v36_failed
+            || q.phoenix_v33_failed
+            || self.phoenix_v36_pending(queue)
+            || self.phoenix_v33_pending(queue)
             || self.frame.pending_on(queue)
-            || self.queues.values().any(|q| q.in_flight.iter().any(|submission|
-                planes.iter().any(|plane| submission.resources.contains(&plane.resource))));
+            || self.queues.values().any(|q| {
+                q.in_flight.iter().any(|submission| {
+                    planes
+                        .iter()
+                        .any(|plane| submission.resources.contains(&plane.resource))
+                })
+            });
+        // Frame boundary (larp `queue::release_held_at_present`): after the
+        // normal drain attempt inside the helper, held ordinary signals
+        // force-apply in order even if their waits are unmet, before
+        // anything is shown and regardless of plane validity — a wait is
+        // not kept across frames. Only ordinary pending signals are
+        // forced; V33/V36 job semantics are unchanged (see waits.rs).
+        let forced = self.force_drain_pending_signals_at_present();
+        if forced > 0 {
+            eprintln!(
+                "[PresentX] forced {forced} held ordinary fence signal(s) at present; unmet waits bypassed at frame boundary"
+            );
+        }
         if busy {
             static WARN: std::sync::Once = std::sync::Once::new();
-            WARN.call_once(|| eprintln!("[PresentX] using available snapshots with suspended or in-flight work"));
+            WARN.call_once(|| {
+                eprintln!("[PresentX] using available snapshots with suspended or in-flight work")
+            });
         }
         struct PlaneSnapshot {
             handle: GraphicsHandle,
@@ -519,8 +626,20 @@ impl GraphicsContext {
             pixels: Vec<u8>,
             draws: usize,
             rendered_epoch: u64,
+            presented_epoch: u64,
+            clear_epoch: u64,
+            backing: u64,
+            present_resolved: bool,
+            content_hash: u64,
+            content_varied: bool,
             genuine_draw: bool,
         }
+        // Sampled like the FRAME-CONTENT block below: hashing at snapshot
+        // time (before a single-plane snapshot's pixels are taken for the
+        // presenter) only pays on the frames that will log it.
+        let frame_content_sampled = std::env::var_os("XENORA_PHOENIX_V36_8_FRAME_CONTENT")
+            .is_some_and(|v| v == "1")
+            && matches!(self.present_sequence.checked_add(1), Some(seq) if seq == 1 || seq % 120 == 0);
         let now = monotonic_nanos();
         // larp selects the base on every guest plane, then shows nothing
         // when that plane's resource is not host-known (`queue::present`).
@@ -561,6 +680,11 @@ impl GraphicsContext {
                 continue;
             }
             admitted.push(*plane);
+            let (content_hash, content_varied) = if frame_content_sampled {
+                present_plane_content_hash(&r.data)
+            } else {
+                (0, false)
+            };
             snapshots.push(PlaneSnapshot {
                 handle: plane.resource,
                 width: w,
@@ -568,6 +692,12 @@ impl GraphicsContext {
                 pixels: r.data.clone(),
                 draws: r.draw_count_since_present,
                 rendered_epoch: r.rendered_epoch,
+                presented_epoch: r.presented_epoch,
+                clear_epoch: r.phoenix_v36_4_clear_epoch,
+                backing: r.guest_backing_addr.unwrap_or(0),
+                present_resolved: false,
+                content_hash,
+                content_varied,
                 genuine_draw: r.draw_count_since_present > 0
                     && r.rendered_epoch > r.presented_epoch
                     && r.last_submitted_ns <= r.last_gpu_completed_ns
@@ -595,10 +725,37 @@ impl GraphicsContext {
         // successful in-place draw's pixels for that clear-only plane,
         // consuming the association exactly once. Any validation failure
         // falls back to presenting the plane as-is.
-        if std::env::var_os("XENORA_PHOENIX_V36_8_PRESENT_RESOLVE").is_some_and(|v| v == "1")
-            && !busy && planes.len() == 1
-        {
-            if let Some((src_handle, seq)) = self.phoenix_v36_8_present_source.take() {
+        //
+        // Identity audit: the association is a single (handle, draw_seq)
+        // slot stamped by the last successful in-place draw. Taking it at
+        // the first present that reaches this point — including a busy or
+        // multi-plane present, which cannot apply it — stops a draw from
+        // being bound to a plane presented frames later. Applying it still
+        // requires the entry found by handle to carry that exact draw_seq
+        // (and still be the context's latest stamped draw), on this device,
+        // non-depth, format 28, same geometry, with a unique backing base
+        // and token, not overlapping the plane's guest backing. Handles are
+        // never reused (monotonic ids; destroy removes the entry), so a
+        // destroyed source fails the lookup. Residual: writes that do not
+        // stamp (other retained draw paths, clears, copies into the token)
+        // are not epoch-tracked — `phoenix_v368_clear_mask` is cumulative
+        // "ever cleared", so it cannot prove clear-after-draw either.
+        let resolve_candidate = std::env::var_os("XENORA_PHOENIX_V36_8_PRESENT_RESOLVE")
+            .is_some_and(|v| v == "1")
+            .then(|| self.phoenix_v36_8_present_source.take())
+            .flatten();
+        if let Some((src_handle, seq)) = resolve_candidate {
+            if busy || planes.len() != 1 {
+                eprintln!(
+                    "[PHOENIX-V36.8-PRESENT-RESOLVE-REJECT] dst={:?} src={src_handle:?} draw_seq={seq} reason={}; presenting planes as-is (association consumed)",
+                    snapshots[base_index].handle,
+                    if busy {
+                        "queue busy or work in flight"
+                    } else {
+                        "multi-plane present"
+                    }
+                );
+            } else {
                 let snapshot = &snapshots[base_index];
                 let dst = snapshot.handle;
                 let clear_only = snapshot.draws == 0
@@ -608,30 +765,61 @@ impl GraphicsContext {
                         .is_some_and(|r| r.phoenix_v36_4_clear_epoch > 0);
                 let mut reject: Option<String> = None;
                 let mut raw: Option<Vec<u8>> = None;
+                let mut src_base = 0u64;
+                let mut src_samples = 0usize;
                 if !clear_only {
                     reject = Some("plane not clear-only".to_string());
                 } else if src_handle == dst {
                     reject = Some("source is the presented plane".to_string());
                 } else {
+                    let dst_backing = self
+                        .resources
+                        .get(&dst)
+                        .and_then(|resource| resource.guest_backing_addr);
                     let checked = self.phoenix_v16_msaa.get(&src_handle).and_then(|entry| {
-                        let fmt =
-                            u32::from_le_bytes(entry.desc.clear[..4].try_into().ok()?);
-                        (entry.phoenix_v36_8_draw_seq == seq
+                        let fmt = u32::from_le_bytes(entry.desc.clear[..4].try_into().ok()?);
+                        let dst_overlap =
+                            dst_backing.is_some_and(|dst_base| {
+                                entry.desc.base.checked_add(entry.desc.bytes).is_some_and(
+                                    |src_end| {
+                                        u64::try_from(snapshot.pixels.len())
+                                            .ok()
+                                            .and_then(|len| dst_base.checked_add(len))
+                                            .is_some_and(|dst_end| {
+                                                entry.desc.base < dst_end && dst_base < src_end
+                                            })
+                                    },
+                                )
+                            });
+                        (seq != 0
+                            && seq == entry.phoenix_v36_8_draw_seq
+                            && seq == self.phoenix_v36_8_draw_seq
                             && entry.device == device
                             && !entry.desc.depth
+                            && entry.desc.base != 0
+                            && entry.desc.bytes != 0
+                            && !dst_overlap
                             && fmt == 28
                             && entry.desc.width == snapshot.width
                             && entry.desc.height == snapshot.height
                             && !self.phoenix_v16_msaa.iter().any(|(h, x)| {
                                 *h != src_handle
                                     && x.device == device
-                                    && x.desc.base == entry.desc.base
+                                    && (x.desc.base == entry.desc.base
+                                        || Arc::ptr_eq(&x.token, &entry.token))
                             }))
-                        .then(|| (entry.token.clone(), entry.desc.samples))
+                        .then(|| (entry.token.clone(), entry.desc.samples, entry.desc.base))
                     });
                     match checked {
-                        None => reject = Some("source stale, foreign, or geometry/format mismatch".to_string()),
-                        Some((token, samples)) => {
+                        None => {
+                            reject = Some(
+                                "source stale, foreign, identity, or geometry/format mismatch"
+                                    .to_string(),
+                            )
+                        }
+                        Some((token, samples, base)) => {
+                            src_base = base;
+                            src_samples = samples;
                             let callback = if samples > 1 {
                                 self.phoenix_v368_resolve.as_ref()
                             } else {
@@ -643,11 +831,13 @@ impl GraphicsContext {
                                     Ok(bytes) if bytes.len() == snapshot.pixels.len() => {
                                         raw = Some(bytes);
                                     }
-                                    Ok(bytes) => reject = Some(format!(
-                                        "readback {} bytes != plane {} bytes",
-                                        bytes.len(),
-                                        snapshot.pixels.len()
-                                    )),
+                                    Ok(bytes) => {
+                                        reject = Some(format!(
+                                            "readback {} bytes != plane {} bytes",
+                                            bytes.len(),
+                                            snapshot.pixels.len()
+                                        ))
+                                    }
                                     Err(e) => reject = Some(format!("readback failed: {e:?}")),
                                 },
                             }
@@ -660,18 +850,81 @@ impl GraphicsContext {
                             r.data.copy_from_slice(&bytes);
                         }
                         let snapshot = &mut snapshots[base_index];
+                        let (dst_pre_hash, dst_pre_varied) =
+                            (snapshot.content_hash, snapshot.content_varied);
                         snapshot.pixels = bytes.clone();
                         snapshot.draws += 1;
                         snapshot.genuine_draw = true;
+                        snapshot.present_resolved = true;
+                        if frame_content_sampled {
+                            (snapshot.content_hash, snapshot.content_varied) =
+                                present_plane_content_hash(&bytes);
+                        }
+                        let (src_hash, src_varied) = if frame_content_sampled {
+                            (snapshot.content_hash, snapshot.content_varied)
+                        } else {
+                            (0, false)
+                        };
                         eprintln!(
-                            "[PHOENIX-V36.8-PRESENT-RESOLVE] dst={dst:?} src={src_handle:?} bytes={} genuine_draw=true; experimental present-time association, no guest copy/resolve call",
+                            "[PHOENIX-V36.8-PRESENT-RESOLVE] dst={dst:?} src={src_handle:?} src_base={src_base:#x} draw_seq={seq} samples={src_samples} bytes={} src_hash={src_hash:016x} src_varied={src_varied} dst_pre_hash={dst_pre_hash:016x} dst_pre_varied={dst_pre_varied} genuine_draw=true; experimental present-time association, no guest copy/resolve call",
                             bytes.len()
                         );
                     }
-                    (None, reject) => eprintln!(
-                        "[PHOENIX-V36.8-PRESENT-RESOLVE-REJECT] dst={dst:?} src={src_handle:?} reason={}; presenting plane as-is",
-                        reject.unwrap_or_else(|| "unknown".to_string())
-                    ),
+                    (None, reject) => {
+                        let entry_evidence = self
+                            .phoenix_v16_msaa
+                            .get(&src_handle)
+                            .map(|entry| {
+                                format!(
+                                    "entry_base={:#x} entry_draw_seq={} entry_samples={}",
+                                    entry.desc.base,
+                                    entry.phoenix_v36_8_draw_seq,
+                                    entry.desc.samples
+                                )
+                            })
+                            .unwrap_or_else(|| "entry=absent".to_string());
+                        eprintln!(
+                            "[PHOENIX-V36.8-PRESENT-RESOLVE-REJECT] dst={dst:?} src={src_handle:?} draw_seq={seq} reason={} {}; presenting plane as-is",
+                            reject.unwrap_or_else(|| "unknown".to_string()),
+                            entry_evidence
+                        )
+                    }
+                }
+            }
+        }
+        // Re-verify every snapshot's identity at present time: the handle
+        // the guest plane names must still carry the epoch and backing
+        // captured above. A drift means the snapshot was bound from a
+        // different frame than the last draw into that handle; log it and
+        // re-take the snapshot rather than presenting the stale bound
+        // pixels. The opt-in resolve above changes only the destination
+        // bytes, never its rendered epoch or backing, so it cannot drift.
+        for snapshot in &mut snapshots {
+            let drifted = self.resources.get(&snapshot.handle).is_none_or(|r| {
+                r.rendered_epoch != snapshot.rendered_epoch
+                    || r.guest_backing_addr.unwrap_or(0) != snapshot.backing
+            });
+            if drifted {
+                eprintln!(
+                    "[PHOENIX-PRESENT-SNAPSHOT-DRIFT] handle={:?} snapshot_rendered_epoch={} snapshot_backing={:#x}; re-taking at present time",
+                    snapshot.handle, snapshot.rendered_epoch, snapshot.backing
+                );
+                if let Some(r) = self.resources.get(&snapshot.handle) {
+                    snapshot.pixels = r.data.clone();
+                    snapshot.draws = r.draw_count_since_present;
+                    snapshot.rendered_epoch = r.rendered_epoch;
+                    snapshot.presented_epoch = r.presented_epoch;
+                    snapshot.clear_epoch = r.phoenix_v36_4_clear_epoch;
+                    snapshot.backing = r.guest_backing_addr.unwrap_or(0);
+                    snapshot.present_resolved = false;
+                    snapshot.genuine_draw = r.draw_count_since_present > 0
+                        && r.rendered_epoch > r.presented_epoch
+                        && r.last_submitted_ns <= r.last_gpu_completed_ns
+                        && r.last_gpu_completed_ns <= now;
+                    if frame_content_sampled {
+                        (snapshot.content_hash, snapshot.content_varied) =
+                            present_plane_content_hash(&snapshot.pixels);
+                    }
                 }
             }
         }
@@ -690,17 +943,24 @@ impl GraphicsContext {
                 .filter(|(index, _)| *index != base_index)
                 .map(|(_, snapshot)| (snapshot.width, snapshot.height, snapshot.pixels.as_slice()))
                 .collect();
-            compose_present_planes(
-                width,
-                height,
-                &snapshots[base_index].pixels,
-                &overlays,
-            )?
+            compose_present_planes(width, height, &snapshots[base_index].pixels, &overlays)?
         };
         let total_draws = snapshots
             .iter()
             .fold(0usize, |acc, snapshot| acc.saturating_add(snapshot.draws));
         let genuine_draw = snapshots.iter().any(|snapshot| snapshot.genuine_draw);
+        let stale_planes: Vec<usize> = snapshots
+            .iter()
+            .enumerate()
+            .filter(|(_, snapshot)| {
+                present_snapshot_is_stale(
+                    snapshot.rendered_epoch,
+                    snapshot.presented_epoch,
+                    snapshot.present_resolved,
+                )
+            })
+            .map(|(index, _)| index)
+            .collect();
         let seq = self
             .present_sequence
             .checked_add(1)
@@ -708,28 +968,56 @@ impl GraphicsContext {
         self.native_presenter
             .as_ref()
             .ok_or(GraphicsError::NativeMetalRequired)?(
-                &pixels, width, height, seq,
-                (snapshots.len() == 1).then_some(snapshots[base_index].handle),
-            )?;
+            &pixels,
+            width,
+            height,
+            seq,
+            (snapshots.len() == 1).then_some(snapshots[base_index].handle),
+        )?;
         self.phoenix_v36_5_presented_draw |= genuine_draw;
         if std::env::var_os("XENORA_PHOENIX_V36_8_FRAME_CONTENT").is_some_and(|v| v == "1") {
             // Sampled: the serial FNV walk over a 4K frame costs tens of ms
             // on the guest thread (measured in the traced maintainer run).
             // Hash seq 1 and every 120th frame; skipped frames say so.
             if seq == 1 || seq % 120 == 0 {
-                let mut hash = 0xcbf29ce484222325u64;
-                let mut varied = false;
-                if let Some(first) = pixels.get(..4) {
-                    for p in pixels.chunks_exact(4) {
-                        varied |= p != first;
-                        for &b in p {
-                            hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
-                        }
-                    }
-                }
+                let (hash, varied) = present_plane_content_hash(&pixels);
                 eprintln!(
                     "[PHOENIX-V36.8-FRAME-CONTENT] hash={hash:016x} varied_pixels={varied} draws={total_draws}"
                 );
+                // Per-plane identity for the sampled frame: which handle
+                // actually supplied each plane, the epoch it was bound at
+                // versus the epoch it had already presented, and its
+                // content hash — so a correct intermediate beside a black
+                // named present resource shows up as a stale-repeat plane
+                // here instead of only as a black composed frame above.
+                for (index, snapshot) in snapshots.iter().enumerate() {
+                    let epoch_state = present_epoch_state(
+                        snapshot.rendered_epoch,
+                        snapshot.presented_epoch,
+                        snapshot.present_resolved,
+                    );
+                    eprintln!(
+                        "[PHOENIX-V36.8-FRAME-CONTENT-PLANE] seq={seq} plane={index} handle={:?} backing={:#x} rendered_epoch={} presented_epoch={} draws={} clear_epoch={} epoch_state={epoch_state} hash={:016x} varied_pixels={}",
+                        snapshot.handle,
+                        snapshot.backing,
+                        snapshot.rendered_epoch,
+                        snapshot.presented_epoch,
+                        snapshot.draws,
+                        snapshot.clear_epoch,
+                        snapshot.content_hash,
+                        snapshot.content_varied,
+                    );
+                    if epoch_state == "stale-repeat" {
+                        eprintln!(
+                            "[PHOENIX-PRESENT-STALE-EPOCH] seq={seq} plane={index} handle={:?} rendered_epoch={} presented_epoch_at_snapshot={} draws={} clear_epoch={}; no draw into this handle since its last present, presenting the already-presented epoch",
+                            snapshot.handle,
+                            snapshot.rendered_epoch,
+                            snapshot.presented_epoch,
+                            snapshot.draws,
+                            snapshot.clear_epoch,
+                        );
+                    }
+                }
             } else {
                 eprintln!(
                     "[PHOENIX-V36.8-FRAME-CONTENT] hash=sampled-skip varied_pixels=unknown draws={total_draws}"
@@ -740,7 +1028,7 @@ impl GraphicsContext {
         // untraced steady-state presenting pays no formatting/IO cost.
         if seq == 1 || seq % 120 == 0 {
             eprintln!(
-                "[PHOENIX-V36.5-FRAME-EVIDENCE] sequence={seq} genuine_draw={genuine_draw} draws={total_draws}"
+                "[PHOENIX-V36.5-FRAME-EVIDENCE] sequence={seq} genuine_draw={genuine_draw} draws={total_draws} stale_epoch_planes={stale_planes:?}"
             );
         }
         for snapshot in &snapshots {
@@ -748,7 +1036,11 @@ impl GraphicsContext {
                 .resources
                 .get_mut(&snapshot.handle)
                 .ok_or(GraphicsError::InvalidResourceHandle)?;
-            r.presented_epoch = snapshot.rendered_epoch;
+            // Monotonic: a stale-repeat snapshot must not regress the
+            // presented epoch below the last epoch actually presented.
+            if snapshot.rendered_epoch > r.presented_epoch {
+                r.presented_epoch = snapshot.rendered_epoch;
+            }
             r.draw_count_since_present = 0;
         }
         self.present_sequence = seq;
@@ -802,6 +1094,16 @@ impl GraphicsContext {
             // DXGI_PRESENT_TEST: verify swapchain + queue state without advancing frames.
             return Ok(None);
         }
+        // Frame boundary, as in present_display_planes (larp
+        // `queue::release_held_at_present`): a real present (not the
+        // TEST probe above) force-applies held ordinary signals after
+        // the normal drain attempt, bypassing unmet waits.
+        let forced = self.force_drain_pending_signals_at_present();
+        if forced > 0 {
+            eprintln!(
+                "[PresentX] forced {forced} held ordinary fence signal(s) at present; unmet waits bypassed at frame boundary"
+            );
+        }
         let (width, height, pixels, draw_count, submitted_ns, gpu_completed_ns) = {
             let res = self
                 .resources
@@ -812,8 +1114,8 @@ impl GraphicsContext {
             {
                 return Err(GraphicsError::ResourceLifetimeViolation);
             }
-            let fresh_draw = res.rendered_epoch > res.presented_epoch
-                && res.draw_count_since_present > 0;
+            let fresh_draw =
+                res.rendered_epoch > res.presented_epoch && res.draw_count_since_present > 0;
             if !fresh_draw && !res.explicit_clear_since_present {
                 return Err(GraphicsError::ResourceLifetimeViolation);
             }
@@ -1037,6 +1339,7 @@ mod multiplane_present_tests {
     #[test]
     fn base_plane_is_the_first_hdr10_plane() {
         let plane = |colour_space| PresentPlane {
+            token: 0,
             count: 1,
             resources_null: false,
             resource: GraphicsHandle::NULL,
@@ -1052,12 +1355,14 @@ mod multiplane_present_tests {
         // The HDR10 pick requires a nonempty resource list, mirroring
         // larp's base-plane predicate; otherwise fall back to plane 0.
         let hdr10_no_resources = PresentPlane {
+            token: 0,
             count: 0,
             resources_null: false,
             resource: GraphicsHandle::NULL,
             colour_space: HDR10_COLOUR_SPACE,
         };
         let hdr10_null_resources = PresentPlane {
+            token: 0,
             count: 1,
             resources_null: true,
             resource: GraphicsHandle::NULL,
@@ -1134,7 +1439,7 @@ mod multiplane_present_tests {
             assert_eq!(resource, [Some(a), Some(b), None][seq as usize - 1]);
             Ok(())
         });
-        let plane = |resource| PresentPlane { resource, count: 1, resources_null: false, colour_space: 0 };
+        let plane = |resource| PresentPlane { token: 0, resource, count: 1, resources_null: false, colour_space: 0 };
         g.present_display_planes(queue, &[plane(a)]).unwrap();
         g.present_display_planes(queue, &[plane(b)]).unwrap();
         g.present_display_planes(queue, &[plane(a), plane(b)]).unwrap();
@@ -1158,12 +1463,14 @@ mod multiplane_present_tests {
             queue,
             &[
                 PresentPlane {
+                    token: 0,
                     count: 1,
                     resources_null: false,
                     resource: base,
                     colour_space: 0,
                 },
                 PresentPlane {
+                    token: 0,
                     count: 1,
                     resources_null: false,
                     resource: hud,
@@ -1204,12 +1511,14 @@ mod multiplane_present_tests {
             queue,
             &[
                 PresentPlane {
+                    token: 0,
                     count: 1,
                     resources_null: false,
                     resource: ui,
                     colour_space: 0,
                 },
                 PresentPlane {
+                    token: 0,
                     count: 1,
                     resources_null: false,
                     resource: scene,
@@ -1247,12 +1556,14 @@ mod multiplane_present_tests {
             queue,
             &[
                 PresentPlane {
+                    token: 0,
                     count: 1,
                     resources_null: false,
                     resource: ui,
                     colour_space: 0,
                 },
                 PresentPlane {
+                    token: 0,
                     count: 1,
                     resources_null: false,
                     resource: GraphicsHandle::NULL,
@@ -1282,6 +1593,7 @@ mod multiplane_present_tests {
         g.backend_id = GraphicsBackendId::MetalNative;
         let seen = capturing_presenter(&mut g);
         let plane = |resource| PresentPlane {
+            token: 0,
             count: 1,
             resources_null: false,
             resource,
@@ -1312,6 +1624,7 @@ mod multiplane_present_tests {
         g.backend_id = GraphicsBackendId::MetalNative;
         let seen = capturing_presenter(&mut g);
         let plane = |resource| PresentPlane {
+            token: 0,
             count: 1,
             resources_null: false,
             resource,
@@ -1335,6 +1648,7 @@ mod multiplane_present_tests {
         g.backend_id = GraphicsBackendId::MetalNative;
         let seen = capturing_presenter(&mut g);
         let plane = |resource| PresentPlane {
+            token: 0,
             count: 1,
             resources_null: false,
             resource,
@@ -1370,17 +1684,289 @@ mod multiplane_present_tests {
         let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
         let fence = g.create_fence(d, 0).unwrap();
         let mut m = GuestMemory::new();
-        m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+        m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+            .unwrap();
         let cells = [(fence, 0x10000)];
-        g.queues.get_mut(&q).unwrap().phoenix_v33_jobs.push_back(PhoenixV33Job::Signal { fence, value: 2 });
-        g.queues.get_mut(&q).unwrap().phoenix_v36_jobs.push_back(PhoenixV36Job::Signal { fence, value: 3 });
+        g.queues
+            .get_mut(&q)
+            .unwrap()
+            .phoenix_v33_jobs
+            .push_back(PhoenixV33Job::Signal { fence, value: 2 });
+        g.queues
+            .get_mut(&q)
+            .unwrap()
+            .phoenix_v36_jobs
+            .push_back(PhoenixV36Job::Signal { fence, value: 3 });
         assert_eq!(g.pump_present_fences(&mut m, &cells), vec![0x10000]);
         assert_eq!(m.read_u64(0x10000).unwrap(), 3);
         assert!(g.pump_present_fences(&mut m, &cells).is_empty());
         m.write_u64(0x10000, 1).unwrap();
-        g.queues.get_mut(&q).unwrap().phoenix_v36_jobs.push_back(PhoenixV36Job::Wait { fence: GraphicsHandle::NULL, value: 4 });
+        g.queues
+            .get_mut(&q)
+            .unwrap()
+            .phoenix_v36_jobs
+            .push_back(PhoenixV36Job::Wait {
+                fence: GraphicsHandle::NULL,
+                value: 4,
+            });
         assert!(g.pump_present_fences(&mut m, &cells).is_empty());
         assert_eq!(m.read_u64(0x10000).unwrap(), 1);
         assert!(!g.queues[&q].phoenix_v36_failed);
+    }
+
+    #[test]
+    fn present_forces_held_ordinary_signals_behind_unmet_wait() {
+        // Frame-boundary shortcut (larp `queue::release_held_at_present`):
+        // a present force-applies ordinary signals held behind an unmet
+        // wait, so the signal does not survive across frames; the wait's
+        // producer value itself is not invented.
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let queue = g
+            .create_command_queue(device, CommandListType::Direct)
+            .unwrap();
+        let gate = g.create_fence(device, 0).unwrap();
+        let out = g.create_fence(device, 0).unwrap();
+        g.queue_wait(queue, gate, 3).unwrap();
+        g.queue_signal(queue, out, 5).unwrap();
+        assert_eq!(g.fence_completed_value(out).unwrap(), 0);
+
+        let scene_pixels: Vec<u8> = [10, 20, 30, 255].repeat(4);
+        let scene = presentable_plane(&mut g, device, 0x10000, 2, 2, &scene_pixels, 1, 0, 1);
+        g.backend_id = GraphicsBackendId::MetalNative;
+        let seen = capturing_presenter(&mut g);
+
+        g.present_display_planes(
+            queue,
+            &[PresentPlane {
+                token: 0,
+                count: 1,
+                resources_null: false,
+                resource: scene,
+                colour_space: 0,
+            }],
+        )
+        .unwrap();
+
+        assert_eq!(g.fence_completed_value(out).unwrap(), 5);
+        assert_eq!(g.fence_completed_value(gate).unwrap(), 0);
+        assert_eq!(*seen.lock().unwrap(), vec![(scene_pixels, 2, 2, 1)]);
+        assert_eq!(g.present_sequence, 1);
+        g.destroy_fence(out).unwrap();
+    }
+
+    #[test]
+    fn present_epoch_state_classifies_stale_repeat_snapshots() {
+        // Fresh draw since last present: rendered advanced past presented.
+        assert_eq!(present_epoch_state(6, 5, false), "fresh");
+        assert!(!present_snapshot_is_stale(6, 5, false));
+        // Bound from a different frame: presented epoch already reached
+        // (or passed) the rendered epoch — no draw into this handle
+        // since its last present.
+        assert_eq!(present_epoch_state(5, 5, false), "stale-repeat");
+        assert!(present_snapshot_is_stale(5, 5, false));
+        assert_eq!(present_epoch_state(2, 5, false), "stale-repeat");
+        assert!(present_snapshot_is_stale(2, 5, false));
+        // Never drawn on this path: distinct from a repeat, and not stale.
+        assert_eq!(present_epoch_state(0, 0, false), "never-drawn");
+        assert!(!present_snapshot_is_stale(0, 0, false));
+        // Present-resolved bytes come from the stamped source draw, not
+        // this handle's epoch, so an equal epoch is not stale.
+        assert_eq!(present_epoch_state(5, 5, true), "resolved");
+        assert!(!present_snapshot_is_stale(5, 5, true));
+    }
+
+    #[test]
+    fn present_plane_hash_distinguishes_content() {
+        let black = present_plane_content_hash(&[0; 16]);
+        let other = present_plane_content_hash(&[0, 0, 0, 255].repeat(4));
+        assert_eq!(black, present_plane_content_hash(&[0; 16]));
+        assert_ne!(black.0, other.0);
+        assert!(!black.1);
+        assert!(other.1);
+        assert_eq!(present_plane_content_hash(&[]), (0xcbf29ce484222325, false));
+    }
+
+    #[test]
+    fn present_stale_epoch_snapshot_does_not_regress_presented_epoch() {
+        // A plane whose snapshot rendered epoch is behind the epoch it
+        // already presented (stale-repeat) is still presented as-is —
+        // epoch state is evidence, not an admission gate — but committing
+        // it must not regress presented_epoch to the older snapshot epoch.
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let queue = g
+            .create_command_queue(device, CommandListType::Direct)
+            .unwrap();
+        let scene = presentable_plane(&mut g, device, 0x10000, 2, 2, &[30; 16], 2, 0, 0);
+        g.resources.get_mut(&scene).unwrap().presented_epoch = 5;
+        g.backend_id = GraphicsBackendId::MetalNative;
+        let seen = capturing_presenter(&mut g);
+        let plane = |resource| PresentPlane {
+            token: 0,
+            count: 1,
+            resources_null: false,
+            resource,
+            colour_space: 0,
+        };
+
+        g.present_display_planes(queue, &[plane(scene)]).unwrap();
+        // Presented as-is (no silent drop, no plane promotion) ...
+        assert_eq!(*seen.lock().unwrap(), vec![(vec![30u8; 16], 2, 2, 1)]);
+        assert_eq!(g.present_sequence, 1);
+        // ... but the presented epoch stays at 5, never regresses to 2.
+        assert_eq!(g.resources[&scene].presented_epoch, 5);
+        assert_eq!(g.resources[&scene].draw_count_since_present, 0);
+        assert!(!g.phoenix_v36_5_native_draw_presented());
+    }
+
+    #[test]
+    fn present_repeat_of_same_epoch_keeps_presented_epoch() {
+        // First present consumes epoch 1; a second PresentX naming the
+        // same handle with no intervening draw re-presents that epoch
+        // (classified stale-repeat for the sampled logs) and the
+        // presented epoch remains 1 rather than churning.
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let queue = g
+            .create_command_queue(device, CommandListType::Direct)
+            .unwrap();
+        let scene = presentable_plane(&mut g, device, 0x10000, 2, 2, &[7; 16], 1, 0, 1);
+        g.backend_id = GraphicsBackendId::MetalNative;
+        let seen = capturing_presenter(&mut g);
+        let plane = |resource| PresentPlane {
+            token: 0,
+            count: 1,
+            resources_null: false,
+            resource,
+            colour_space: 0,
+        };
+
+        g.present_display_planes(queue, &[plane(scene)]).unwrap();
+        assert_eq!(g.resources[&scene].presented_epoch, 1);
+        g.present_display_planes(queue, &[plane(scene)]).unwrap();
+        assert_eq!(g.present_sequence, 2);
+        assert_eq!(g.resources[&scene].presented_epoch, 1);
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    static PRESENT_RESOLVE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn present_resolve_setup() -> (
+        GraphicsContext,
+        GraphicsHandle,
+        GraphicsHandle,
+        GraphicsHandle,
+    ) {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let queue = g
+            .create_command_queue(device, CommandListType::Direct)
+            .unwrap();
+        g.set_phoenix_v16_msaa_factory(|_, alias| {
+            Ok(alias.cloned().unwrap_or_else(|| Arc::new(123u32)))
+        });
+        let mut clear = [0u8; 20];
+        clear[..4].copy_from_slice(&28u32.to_le_bytes());
+        let src = g
+            .create_phoenix_v16_msaa(
+                device,
+                PhoenixV16MsaaDesc {
+                    base: 0x300000,
+                    bytes: 4096,
+                    width: 2,
+                    height: 2,
+                    samples: 1,
+                    mip_levels: 1,
+                    depth: false,
+                    clear,
+                },
+            )
+            .unwrap();
+        // Clear-only display plane: never drawn, cleared once.
+        let dst = presentable_plane(&mut g, device, 0x10000, 2, 2, &[0; 16], 0, 1, 0);
+        g.set_phoenix_v369_alpha_read(|_| Ok(vec![77u8; 16]));
+        g.backend_id = GraphicsBackendId::MetalNative;
+        (g, queue, dst, src)
+    }
+
+    #[test]
+    fn present_resolve_binds_only_the_stamped_current_source() {
+        let _guard = PRESENT_RESOLVE_ENV_LOCK.lock().unwrap();
+        let (mut g, queue, dst, src) = present_resolve_setup();
+        let seen = capturing_presenter(&mut g);
+        let plane = |resource| PresentPlane {
+            token: 0,
+            count: 1,
+            resources_null: false,
+            resource,
+            colour_space: 0,
+        };
+        g.phoenix_v36_8_draw_seq = 5;
+        g.phoenix_v16_msaa
+            .get_mut(&src)
+            .unwrap()
+            .phoenix_v36_8_draw_seq = 5;
+        g.phoenix_v36_8_present_source = Some((src, 5));
+        unsafe { std::env::set_var("XENORA_PHOENIX_V36_8_PRESENT_RESOLVE", "1") };
+
+        // Matching stamp: the source bytes replace the clear-only plane.
+        g.present_display_planes(queue, &[plane(dst)]).unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![(vec![77u8; 16], 2, 2, 1)]);
+        assert!(g.phoenix_v36_8_present_source.is_none());
+        assert!(g.phoenix_v36_5_native_draw_presented());
+
+        // Stale stamp: stored seq no longer matches the entry's draw seq,
+        // so the plane presents as-is and the association is consumed.
+        // (Reset the plane bytes the successful resolve copied in, as the
+        // guest's next clear would.)
+        g.resources
+            .get_mut(&dst)
+            .unwrap()
+            .data
+            .copy_from_slice(&[0; 16]);
+        g.phoenix_v36_8_present_source = Some((src, 999));
+        g.present_display_planes(queue, &[plane(dst)]).unwrap();
+        assert_eq!(seen.lock().unwrap()[1].0, vec![0u8; 16]);
+
+        // Superseded stamp: entry seq matches the stored seq but a later
+        // stamped draw exists, so the source is no longer the latest draw.
+        g.phoenix_v36_8_draw_seq = 9;
+        g.phoenix_v36_8_present_source = Some((src, 5));
+        g.present_display_planes(queue, &[plane(dst)]).unwrap();
+        assert_eq!(seen.lock().unwrap()[2].0, vec![0u8; 16]);
+        assert!(g.phoenix_v36_8_present_source.is_none());
+        unsafe { std::env::remove_var("XENORA_PHOENIX_V36_8_PRESENT_RESOLVE") };
+    }
+
+    #[test]
+    fn present_resolve_association_is_consumed_by_a_multiplane_present() {
+        let _guard = PRESENT_RESOLVE_ENV_LOCK.lock().unwrap();
+        let (mut g, queue, dst, src) = present_resolve_setup();
+        let device = g.resources[&dst].device;
+        let hud = presentable_plane(&mut g, device, 0x20000, 2, 2, &[200u8; 16], 1, 0, 1);
+        let seen = capturing_presenter(&mut g);
+        let plane = |resource| PresentPlane {
+            token: 0,
+            count: 1,
+            resources_null: false,
+            resource,
+            colour_space: 0,
+        };
+        g.phoenix_v36_8_draw_seq = 5;
+        g.phoenix_v16_msaa
+            .get_mut(&src)
+            .unwrap()
+            .phoenix_v36_8_draw_seq = 5;
+        g.phoenix_v36_8_present_source = Some((src, 5));
+        unsafe { std::env::set_var("XENORA_PHOENIX_V36_8_PRESENT_RESOLVE", "1") };
+
+        // A multi-plane present cannot apply the single-plane resolve; the
+        // stamp must expire here instead of binding a later present.
+        g.present_display_planes(queue, &[plane(dst), plane(hud)])
+            .unwrap();
+        unsafe { std::env::remove_var("XENORA_PHOENIX_V36_8_PRESENT_RESOLVE") };
+        assert!(g.phoenix_v36_8_present_source.is_none());
+        assert_eq!(*seen.lock().unwrap(), vec![(vec![200u8; 16], 2, 2, 1)]);
     }
 }

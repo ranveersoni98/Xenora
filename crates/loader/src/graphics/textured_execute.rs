@@ -227,7 +227,202 @@ impl GraphicsContext {
         Ok(handle)
     }
 
+    /// Reserve `size` bytes without zero-filling them, let `fill` write
+    /// into the spare capacity, and only then publish the length.
+    ///
+    /// This replaces the previous `try_reserve_exact` + `resize(size, 0)`
+    /// staging pattern (the same shape as the uninitialized readback in
+    /// `crates/metal/src/render_parts/prepared_impl.rs`): the zero-fill was
+    /// pure waste wherever the subsequent read overwrites every byte, which
+    /// is true for all three reads in `read_sampled_texture_level_inner`
+    /// (`read_bytes` writes the whole buffer, `read_resource_with_backing`
+    /// copies/reads exactly `size` bytes, and `detile_into` partitions the
+    /// whole linear buffer). Buffers whose zeros are the actual contents
+    /// (the borrowed-texture shadow in `create_borrowed_standard_texture`)
+    /// must NOT use this helper.
+    fn fill_uninit_buffer(
+        size: usize,
+        allocation_error: GraphicsError,
+        fill: impl FnOnce(&mut [u8]) -> Result<(), GraphicsError>,
+    ) -> Result<Vec<u8>, GraphicsError> {
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(size)
+            .map_err(|_| allocation_error)?;
+        // SAFETY: `try_reserve_exact(size)` guarantees at least `size`
+        // writable spare slots. The slice is exclusively owned by the
+        // still-length-0 `bytes`, which is not read, moved, or dropped
+        // while `fill` runs. If `fill` fails, the vector is dropped at
+        // length 0, so no uninitialized byte is ever observed; if it
+        // succeeds, the caller contract above guarantees every byte was
+        // overwritten before `set_len` publishes them.
+        let spare = bytes.spare_capacity_mut();
+        debug_assert!(spare.len() >= size);
+        let buf = unsafe {
+            std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), size)
+        };
+        fill(buf)?;
+        // SAFETY: `fill` returned `Ok`, so all `size` bytes are initialized.
+        unsafe { bytes.set_len(size) };
+        Ok(bytes)
+    }
+
+    fn sampled_hash_splitmix64(mut value: u64) -> u64 {
+        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11ae);
+        value ^ (value >> 31)
+    }
+
+    /// Content hash of sampled texture bytes.
+    ///
+    /// MUST stay byte-identical to `sampled_texture_content_hash` in
+    /// `crates/cli/src/runner_graphics.rs` (same seeds, word/tail walk and
+    /// final mixes) so a future runner cache key can carry this value
+    /// instead of rehashing the staged bytes. The vectors in
+    /// `sampled_content_hash_matches_runner_vectors` pin the two copies
+    /// to independently derived values.
+    fn sampled_texture_content_hash(bytes: &[u8]) -> (u64, u64) {
+        let len = bytes.len() as u64;
+        let mut lo = 0xcbf2_9ce4_8422_2325 ^ len.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut hi = 0x8422_2325_cbf2_9ce4 ^ len.rotate_left(31);
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
+            lo = (lo ^ word).wrapping_mul(0x0000_0100_0000_01b3);
+            hi = hi
+                .wrapping_add(word.rotate_left(23))
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            hi ^= hi >> 29;
+        }
+        for &byte in chunks.remainder() {
+            let word = u64::from(byte);
+            lo = (lo ^ word).wrapping_mul(0x0000_0100_0000_01b3);
+            hi = hi
+                .wrapping_add(word.rotate_left(17))
+                .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        }
+        (
+            Self::sampled_hash_splitmix64(lo),
+            Self::sampled_hash_splitmix64(hi ^ lo.rotate_left(27)),
+        )
+    }
+
+    /// Process-wide count of completed sampled reads classified as film
+    /// (see `sampled_texture_is_film`). Diagnostic surface only; the
+    /// counter advances regardless of the hash registry's byte budget.
+    #[allow(dead_code)] // reporting/test API; counter advances regardless
+    pub(crate) fn sampled_film_read_count() -> u64 {
+        Self::sampled_film_reads().load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn sampled_film_reads() -> &'static std::sync::atomic::AtomicU64 {
+        static FILM_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        &FILM_READS
+    }
+
+    fn note_sampled_film_read() {
+        Self::sampled_film_reads().fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Film classification for sampled textures, adapted from victory-bogdy
+    /// `refresh_timed` (`runtime/crates/victory-gpu/src/texture.rs`): there a
+    /// "film" texture is `desc.swizzle.0 == 0 && desc.mips == 1` (swizzle 0 =
+    /// linear layout, single level -- the CPU-drawn movie planes), and it
+    /// bypasses the 1-in-8 turn gate (`HASH_EVERY`, frame taken modulo 8 by
+    /// address) so it is hashed at every check; a change the write guard
+    /// never saw further escalates to hash-every-check for 16 frames
+    /// (120 while already unguarded, `unseen_write`).
+    ///
+    /// Xenora translation: a `Texture2D` resource with `mip_levels == 1`
+    /// whose layout is linear -- recorded [`xenora_texture::SwizzleMode::Linear`]
+    /// or no swizzle entry at all (absence is the linear path in
+    /// `read_sampled_texture_level_inner`, which only detiles resources with
+    /// a recorded tiled mode) -- **or** whose contents are guest-CPU-written
+    /// through a bound/proven guest backing (`guest_backing_addr`, or a
+    /// whole-resource proven GPU-address mapping), whatever swizzle is
+    /// recorded. The backing clause is load-bearing for the Bink shape:
+    /// borrowed-standard plane textures are created here as Block4KBS-tiled
+    /// (`create_borrowed_standard_texture`), so a swizzle-only test
+    /// classifies the actual guest-written planes as non-film while an
+    /// unbacked committed texture counts as film -- exactly inverted. The
+    /// larp oracle's `video_written` planes are fed at their write-back
+    /// event and exempt from its turn/byte-budget gates for the same
+    /// reason: they change with no Xenora-visible event. Placed/MSAA-registry
+    /// resources, which have no entry in `resources`/`swizzle_modes` here,
+    /// are never film. Audit of this read path found no turn/stride gate
+    /// to exempt (no frame-modulo or address-turn test; the runner cache
+    /// key already hashes at every draw in
+    /// `crates/cli/src/runner_graphics.rs`): the only cadence gate was the
+    /// once-per-frame `sampled_hash_wants_check`, which film reads now
+    /// bypass so the hashed staging read runs on every film read. The
+    /// shared per-frame byte budget in the handles.rs registry can still
+    /// budget-skip *storing* a hash via `record_sampled_hash_check`; the
+    /// hash itself is computed on every film read staged here. (That
+    /// budget exemption lives in handles.rs, outside this file.)
+    fn sampled_texture_is_film(&self, resource: GraphicsHandle) -> bool {
+        let Some(texture) = self.resources.get(&resource) else {
+            return false;
+        };
+        if texture.desc.dimension != ResourceDimension::Texture2D
+            || texture.desc.mip_levels != 1
+        {
+            return false;
+        }
+        texture.guest_backing_addr.is_some()
+            || self.proven_mapped_guest_backing(resource).is_some()
+            || matches!(
+                self.swizzle_modes.get(&resource),
+                None | Some(xenora_texture::SwizzleMode::Linear)
+            )
+    }
+
+    /// Whether the at-use hash check wants this resource in the current
+    /// present frame: at most once per frame per resource/address (larp
+    /// `fed_check` cadence; see `SampledHashCheckState` in handles.rs).
+    fn sampled_hash_wants_check(&self, resource: GraphicsHandle) -> bool {
+        let key = (self as *const Self as usize, resource.to_u64());
+        TEX_HASH_REGISTRY
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .wants_check(key, self.present_sequence)
+    }
+
+    /// Record one at-use check against the stored hash. Diagnostics
+    /// only: a mismatch increments the counter, opens a
+    /// [`TEX_HASH_DOUBT_FRAMES`]-frame doubt, and (for the first
+    /// [`TEX_HASH_SAID_BOUND`] mismatches) logs one bounded line. The
+    /// bytes the caller already staged are never touched, so live-read
+    /// semantics (guest-backed/Bink planes) are preserved exactly.
+    fn record_sampled_hash_check(&self, resource: GraphicsHandle, len: u64, hash: (u64, u64)) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let key = (self as *const Self as usize, resource.to_u64());
+        let frame = self.present_sequence;
+        let outcome = TEX_HASH_REGISTRY
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .record(key, frame, len, hash);
+        if let TexHashOutcome::Mismatch { doubt_until_frame } = outcome
+            && TEX_HASH_SAID.fetch_add(1, Relaxed) < TEX_HASH_SAID_BOUND
+        {
+            eprintln!(
+                "[TEX-HASH] sampled bytes changed since last check at use: handle={:#x} frame={frame} len={len} doubt_until_frame={doubt_until_frame} mismatch_total={} (diagnostics only; live-read bytes returned unchanged)",
+                resource.to_u64(),
+                sampled_hash_mismatch_count(),
+            );
+        }
+    }
+
     /// Common sample readback for ordinary and explicit-ABI render paths.
+    ///
+    /// The first read of a resource in a present frame goes through the
+    /// hashed staging read and records the at-use hash check above
+    /// (reusing that read's content hash, nothing is re-read or
+    /// rehashed); repeat reads in the same frame take the legacy path
+    /// and pay nothing for the hash. Film-classified textures (see
+    /// `sampled_texture_is_film`) are exempt from that once-per-frame
+    /// downsampling: every film read takes the hashed path and advances
+    /// `sampled_film_read_count`. Either way the returned bytes are
+    /// exactly what the inner read produced.
     fn read_sampled_texture_level(
         &self,
         resource: GraphicsHandle,
@@ -235,6 +430,64 @@ impl GraphicsContext {
         format: TextureFormat,
         level: u32,
     ) -> Result<(TextureFormat, u32, u32, Vec<u8>), GraphicsError> {
+        let film = self.sampled_texture_is_film(resource);
+        if film || self.sampled_hash_wants_check(resource) {
+            let (sampled, hash) =
+                self.read_sampled_texture_level_hashed(resource, memory, format, level)?;
+            self.record_sampled_hash_check(resource, sampled.3.len() as u64, hash);
+            if film {
+                Self::note_sampled_film_read();
+            }
+            Ok(sampled)
+        } else {
+            Ok(self
+                .read_sampled_texture_level_inner(resource, memory, format, level, false)?
+                .0)
+        }
+    }
+
+    /// As `read_sampled_texture_level`, also returning the content hash
+    /// `(hash_lo, hash_hi)` of the final linear bytes, computed in this
+    /// staging call while the freshly filled buffer is cache-hot, so a
+    /// caller needing a cache key does not rehash the whole texture.
+    ///
+    /// Consumed at use by `read_sampled_texture_level`'s first-read-per-
+    /// frame hash check (see `record_sampled_hash_check`); repeat reads
+    /// in the same frame still take the legacy `compute_hash: false`
+    /// path and pay nothing for the hash. Threading the value further
+    /// to the runner as a cache key remains future coordination:
+    /// `TextureView` in `handles.rs` would gain a hash field, the three
+    /// `resolve_explicit_abi_sampled` tuple sites in `submit_sync.rs`
+    /// and the `Srv` arm in `phoenix_v44_parts/impl_v46.rs` would carry
+    /// it, and the runner's `sampled_texture_key` in
+    /// `crates/cli/src/runner_graphics.rs` would use it instead of
+    /// `sampled_texture_content_hash(tex.bytes)`. The null-SRV and
+    /// PhoenixV17 arms in the callers construct their bytes outside this
+    /// read and would hash those locally (or carry `None`). A truly
+    /// per-byte fused hash during the guest copy would additionally
+    /// need changes in `GuestMemory::read_bytes` /
+    /// `read_resource_with_backing`, also outside this file.
+    #[allow(dead_code)]
+    pub(crate) fn read_sampled_texture_level_hashed(
+        &self,
+        resource: GraphicsHandle,
+        memory: &GuestMemory,
+        format: TextureFormat,
+        level: u32,
+    ) -> Result<((TextureFormat, u32, u32, Vec<u8>), (u64, u64)), GraphicsError> {
+        let (sampled, content_hash) =
+            self.read_sampled_texture_level_inner(resource, memory, format, level, true)?;
+        Ok((sampled, content_hash.expect("inner computes hash when requested")))
+    }
+
+    fn read_sampled_texture_level_inner(
+        &self,
+        resource: GraphicsHandle,
+        memory: &GuestMemory,
+        format: TextureFormat,
+        level: u32,
+        compute_hash: bool,
+    ) -> Result<((TextureFormat, u32, u32, Vec<u8>), Option<(u64, u64)>), GraphicsError> {
         // PHOENIX_V70_PLACED_FMT10: placed resources retained by the V16/V36.8
         // placement path live in phoenix_v16_msaa, not resources; read their
         // single level directly from the placed guest VA range.
@@ -249,9 +502,39 @@ impl GraphicsContext {
                 if size > entry.desc.bytes as usize {
                     return Err(GraphicsError::IndexOutOfRange);
                 }
-                let mut bytes = vec![0u8; size];
-                memory.read_bytes(entry.desc.base, &mut bytes).map_err(|_| GraphicsError::InvalidDescriptor)?;
-                return Ok((format, w, h, bytes));
+                // PHOENIX producer->consumer identity: a placed entry the
+                // retained-token draw/clear paths produced (in-place draw
+                // stamps draw_seq; BGRA/RGBA retained draws require the
+                // clear mask) holds its pixels only in the Metal token —
+                // the guest VA range below was never written by those
+                // draws, so reading it samples a black shadow of a drawn
+                // target. Read the token back when it is the producer and
+                // its bytes match the requested level size; CPU-written
+                // placements (neither stamp set) keep the guest-VA read.
+                let token_produced = entry.phoenix_v36_8_draw_seq > 0
+                    || entry.phoenix_v368_clear_mask & 4 != 0;
+                if token_produced {
+                    if let Some(read) = self.phoenix_v369_alpha_read.as_ref() {
+                        let bytes = read(&entry.token)?;
+                        if bytes.len() == size {
+                            let content_hash =
+                                compute_hash.then(|| Self::sampled_texture_content_hash(&bytes));
+                            return Ok(((format, w, h, bytes), content_hash));
+                        }
+                    }
+                }
+                let base = entry.desc.base;
+                let bytes = Self::fill_uninit_buffer(
+                    size,
+                    GraphicsError::Unsupported("sample allocation"),
+                    |buf| {
+                        memory
+                            .read_bytes(base, buf)
+                            .map_err(|_| GraphicsError::InvalidDescriptor)
+                    },
+                )?;
+                let content_hash = compute_hash.then(|| Self::sampled_texture_content_hash(&bytes));
+                return Ok(((format, w, h, bytes), content_hash));
             }
         }
         let texture = self.resources.get(&resource)
@@ -294,26 +577,38 @@ impl GraphicsContext {
             if texture.data.len() != layout.tiled_byte_len() {
                 return Err(GraphicsError::InvalidDescriptor);
             }
-            let mut tiled = Vec::new();
-            tiled.try_reserve_exact(layout.tiled_byte_len())
-                .map_err(|_| GraphicsError::Unsupported("tiled sample allocation"))?;
-            tiled.resize(layout.tiled_byte_len(), 0);
-            Self::read_resource_with_backing(texture, memory, 0, &mut tiled, backing)?;
-            let linear = layout.detile_to_linear(&tiled)
-                .map_err(|_| GraphicsError::Unsupported("detile texture"))?;
-            return Ok((format, width, height, linear));
+            let tiled = Self::fill_uninit_buffer(
+                layout.tiled_byte_len(),
+                GraphicsError::Unsupported("tiled sample allocation"),
+                |buf| Self::read_resource_with_backing(texture, memory, 0, buf, backing),
+            )?;
+            // Detile straight into the reserved linear buffer instead of
+            // `detile_to_linear` allocating a second vector: both buffers
+            // are uninitialized until the read/detile overwrites every byte.
+            let linear = Self::fill_uninit_buffer(
+                layout.linear_byte_len(),
+                GraphicsError::Unsupported("sample allocation"),
+                |buf| {
+                    layout
+                        .detile_into(&tiled, buf)
+                        .map_err(|_| GraphicsError::Unsupported("detile texture"))
+                },
+            )?;
+            let content_hash = compute_hash.then(|| Self::sampled_texture_content_hash(&linear));
+            return Ok(((format, width, height, linear), content_hash));
         }
         let size = format.level_size(width, height);
         let offset = format.level_offset(full_width, full_height, level);
         if offset.checked_add(size).is_none_or(|end| end > texture.data.len()) {
             return Err(GraphicsError::IndexOutOfRange);
         }
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(size)
-            .map_err(|_| GraphicsError::Unsupported("sample allocation"))?;
-        bytes.resize(size, 0);
-        Self::read_resource_with_backing(texture, memory, offset, &mut bytes, backing)?;
-        Ok((format, width, height, bytes))
+        let bytes = Self::fill_uninit_buffer(
+            size,
+            GraphicsError::Unsupported("sample allocation"),
+            |buf| Self::read_resource_with_backing(texture, memory, offset, buf, backing),
+        )?;
+        let content_hash = compute_hash.then(|| Self::sampled_texture_content_hash(&bytes));
+        Ok(((format, width, height, bytes), content_hash))
     }
 
     /// Whether a root signature declares both an SRV and a sampler table.
@@ -1258,5 +1553,265 @@ mod proven_guest_backing_tests {
         g.reserve_gpu_address(device, 0x80000, 4).unwrap();
         g.map_gpu_address(device, 0x80000, 4, h, 0).unwrap();
         assert_eq!(g.proven_mapped_guest_backing(h), None);
+    }
+
+    #[test]
+    fn sampled_content_hash_matches_runner_vectors() {
+        // Expected values derived independently of both implementations
+        // (a Python replication of the runner algorithm in
+        // crates/cli/src/runner_graphics.rs), pinning this loader copy to
+        // the runner's cache-key hash. Re-derived when the seeds changed:
+        // the previous literals matched neither current copy, while the
+        // loader and runner implementations remain seed-identical.
+        assert_eq!(
+            GraphicsContext::sampled_texture_content_hash(&[]),
+            (0xa5ac_2959_6e81_9dde, 0x7474_3a91_7052_bf81)
+        );
+        assert_eq!(
+            GraphicsContext::sampled_texture_content_hash(b"a"),
+            (0x6721_df21_51bd_e36d, 0xce84_e142_7673_cd57)
+        );
+        assert_eq!(
+            GraphicsContext::sampled_texture_content_hash(&[
+                1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
+            ]),
+            (0x2ff3_7b6e_3915_b26a, 0xc84f_10af_a005_4bf2)
+        );
+    }
+
+    #[test]
+    fn hashed_sampled_read_matches_legacy_bytes_and_hash() {
+        let mut g = GraphicsContext::new();
+        let (device, h) = rgba8_texture(&mut g);
+        let len = g.resources[&h].data.len() as u64;
+        g.reserve_gpu_address(device, 0x80000, len).unwrap();
+        g.map_gpu_address(device, 0x80000, len, h, 0).unwrap();
+
+        let mut m = GuestMemory::new();
+        m.map_region(0x80000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let frame1 = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        m.write_bytes(0x80000, &frame1).unwrap();
+
+        let ((format, w, hgt, bytes), hash) = g
+            .read_sampled_texture_level_hashed(h, &m, TextureFormat::Rgba8Unorm, 0)
+            .unwrap();
+        assert_eq!((format, w, hgt), (TextureFormat::Rgba8Unorm, 2, 2));
+        assert_eq!(bytes.as_slice(), &frame1);
+        assert_eq!(hash, (0x2ff3_7b6e_3915_b26a, 0xc84f_10af_a005_4bf2));
+        // The legacy wrapper observes the same live guest bytes.
+        assert_eq!(
+            g.read_sampled_texture_level(h, &m, TextureFormat::Rgba8Unorm, 0)
+                .unwrap()
+                .3,
+            frame1
+        );
+    }
+
+    #[test]
+    fn sampled_hash_check_at_use_records_doubt_and_preserves_live_read() {
+        let mut g = GraphicsContext::new();
+        let (device, h) = rgba8_texture(&mut g);
+        // Two levels keep this texture out of the film class (see
+        // `sampled_texture_is_film`), so the once-per-frame cadence this
+        // test pins still applies to it; film reads hash on every read.
+        g.resources.get_mut(&h).unwrap().desc.mip_levels = 2;
+        let len = g.resources[&h].data.len() as u64;
+        g.reserve_gpu_address(device, 0x80000, len).unwrap();
+        g.map_gpu_address(device, 0x80000, len, h, 0).unwrap();
+        let mut m = GuestMemory::new();
+        m.map_region(0x80000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let frame1 = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let frame2 = [16u8, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
+        m.write_bytes(0x80000, &frame1).unwrap();
+
+        // Per-key state assertions (the mismatch counter is process-wide
+        // and other parallel tests may advance it; this resource's
+        // stored hash/doubt are the precise expectations).
+        let key = (&g as *const GraphicsContext as usize, h.to_u64());
+        let hash1 = GraphicsContext::sampled_texture_content_hash(&frame1);
+        let hash2 = GraphicsContext::sampled_texture_content_hash(&frame2);
+        let state_of = || {
+            let registry = TEX_HASH_REGISTRY
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let state = &registry.states[&key];
+            (state.last_hash, state.doubt_until_frame)
+        };
+        let checks_before = sampled_hash_check_count();
+
+        // First read in frame 0: first sight stores frame1's hash, no doubt.
+        assert_eq!(
+            g.read_sampled_texture_level(h, &m, TextureFormat::Rgba8Unorm, 0)
+                .unwrap()
+                .3,
+            frame1
+        );
+        assert_eq!(state_of(), (Some(hash1), 0));
+
+        // Guest rewrites the backing (the Bink shape) in the same frame:
+        // the read still returns the live new bytes, but the at-use
+        // check runs at most once per frame per resource, so the stored
+        // hash (and the absence of a doubt) is unchanged.
+        m.write_bytes(0x80000, &frame2).unwrap();
+        assert_eq!(
+            g.read_sampled_texture_level(h, &m, TextureFormat::Rgba8Unorm, 0)
+                .unwrap()
+                .3,
+            frame2
+        );
+        assert_eq!(state_of(), (Some(hash1), 0));
+
+        // Next present frame: the change is caught at use — the stored
+        // hash now stands for the new bytes and the doubt runs 120
+        // frames past the checking frame. Bytes returned are still the
+        // live guest bytes (diagnostics never rewrite the read), and
+        // the process-wide counters advanced.
+        g.present_sequence = 1;
+        assert_eq!(
+            g.read_sampled_texture_level(h, &m, TextureFormat::Rgba8Unorm, 0)
+                .unwrap()
+                .3,
+            frame2
+        );
+        assert_eq!(state_of(), (Some(hash2), 1 + TEX_HASH_DOUBT_FRAMES),);
+        assert!(sampled_hash_mismatch_count() > 0);
+        assert!(sampled_hash_check_count() > checks_before);
+
+        // Unchanged bytes next frame match again (the stored hash now
+        // stands for the new bytes): no new doubt is opened.
+        g.present_sequence = 2;
+        assert_eq!(
+            g.read_sampled_texture_level(h, &m, TextureFormat::Rgba8Unorm, 0)
+                .unwrap()
+                .3,
+            frame2
+        );
+        assert_eq!(state_of(), (Some(hash2), 1 + TEX_HASH_DOUBT_FRAMES),);
+    }
+
+    #[test]
+    fn film_classification_and_every_read_hash() {
+        // Classification: linear (no swizzle entry, or SwizzleMode::Linear)
+        // single-mip Texture2D is film; a tiled mode or a second mip is not.
+        let mut g = GraphicsContext::new();
+        let (device, h) = rgba8_texture(&mut g);
+        assert!(g.sampled_texture_is_film(h));
+        g.swizzle_modes
+            .insert(h, xenora_texture::SwizzleMode::Linear);
+        assert!(g.sampled_texture_is_film(h));
+        g.swizzle_modes
+            .insert(h, xenora_texture::SwizzleMode::Micro256BS);
+        assert!(!g.sampled_texture_is_film(h));
+        g.swizzle_modes.remove(&h);
+        g.resources.get_mut(&h).unwrap().desc.mip_levels = 2;
+        assert!(!g.sampled_texture_is_film(h));
+        g.resources.get_mut(&h).unwrap().desc.mip_levels = 1;
+
+        // Every-read guarantee: a same-frame guest rewrite is hashed and
+        // stored at the very next film read, unlike the once-per-frame
+        // cadence pinned by the non-film test above, and each completed
+        // film read advances the counter.
+        let len = g.resources[&h].data.len() as u64;
+        g.reserve_gpu_address(device, 0x80000, len).unwrap();
+        g.map_gpu_address(device, 0x80000, len, h, 0).unwrap();
+        let mut m = GuestMemory::new();
+        m.map_region(0x80000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let frame1 = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let frame2 = [16u8, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
+        m.write_bytes(0x80000, &frame1).unwrap();
+        let key = (&g as *const GraphicsContext as usize, h.to_u64());
+        let hash2 = GraphicsContext::sampled_texture_content_hash(&frame2);
+        let film_before = GraphicsContext::sampled_film_read_count();
+
+        assert_eq!(
+            g.read_sampled_texture_level(h, &m, TextureFormat::Rgba8Unorm, 0)
+                .unwrap()
+                .3,
+            frame1
+        );
+        m.write_bytes(0x80000, &frame2).unwrap();
+        assert_eq!(
+            g.read_sampled_texture_level(h, &m, TextureFormat::Rgba8Unorm, 0)
+                .unwrap()
+                .3,
+            frame2
+        );
+        // Same present frame, already rehashed and stored (doubt opened).
+        let stored = TEX_HASH_REGISTRY
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .states[&key]
+            .last_hash;
+        assert_eq!(stored, Some(hash2));
+        // Counter is process-wide and parallel tests may add; it can only
+        // have advanced by at least this test's two film reads.
+        assert!(GraphicsContext::sampled_film_read_count() >= film_before + 2);
+    }
+
+    #[test]
+    fn guest_backed_tiled_plane_is_film_and_rehashes_every_read() {
+        // The Bink shape in Xenora: a borrowed-standard texture is
+        // Block4KBS-tiled and guest-backed, so the swizzle-only test used
+        // to miss it. A guest rewrite must be rehashed and stored at the
+        // very next read, in the same present frame.
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let mut m = GuestMemory::new();
+        m.map_region(0x40000, 8192, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let h = g
+            .create_borrowed_standard_texture(
+                device,
+                &m,
+                0x40000,
+                2,
+                2,
+                TextureFormat::Rgba8Unorm,
+            )
+            .unwrap();
+        assert_eq!(
+            g.swizzle_modes[&h],
+            xenora_texture::SwizzleMode::Block4KBS
+        );
+        assert!(g.resources[&h].guest_backing_addr.is_some());
+        assert!(g.sampled_texture_is_film(h));
+
+        let key = (&g as *const GraphicsContext as usize, h.to_u64());
+        let stored = || {
+            TEX_HASH_REGISTRY
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .states[&key]
+                .last_hash
+        };
+        let film_before = GraphicsContext::sampled_film_read_count();
+
+        let first = g
+            .read_sampled_texture_level(h, &m, TextureFormat::Rgba8Unorm, 0)
+            .unwrap()
+            .3;
+        assert_eq!(first, vec![0u8; 16]);
+        assert_eq!(
+            stored(),
+            Some(GraphicsContext::sampled_texture_content_hash(&first))
+        );
+
+        // Guest rewrites the whole tiled plane in the same frame; the
+        // next film read detiles the live bytes and stores their hash
+        // immediately (uniform tiled bytes detile to uniform linear).
+        m.write_bytes(0x40000, &[0xAAu8; 4096]).unwrap();
+        let second = g
+            .read_sampled_texture_level(h, &m, TextureFormat::Rgba8Unorm, 0)
+            .unwrap()
+            .3;
+        assert_eq!(second, vec![0xAAu8; 16]);
+        assert_eq!(
+            stored(),
+            Some(GraphicsContext::sampled_texture_content_hash(&second))
+        );
+        assert!(GraphicsContext::sampled_film_read_count() >= film_before + 2);
     }
 }

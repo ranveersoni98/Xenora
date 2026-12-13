@@ -1001,6 +1001,42 @@ fn phoenix_v53_raster_mask_and(){
 
 #[cfg(test)]
 #[test]
+fn phoenix_v81_generic_masklogic_or_combines_saved_masks(){
+    // The measured guest PS shape: two EXEC saves, then
+    // s_or_b64 s[0:1], s[0:1], s[2:3], then EXEC restored from s[0:1].
+    let n=|offset,instruction|DecodedInstruction{offset,byte_len:4,instruction};
+    let mut nodes=[n(0,Instruction::NativeMaskPair{dst:0,src:126,wqm:false}),
+        n(4,Instruction::NativeMaskPair{dst:2,src:126,wqm:false}),
+        n(8,Instruction::NativeMaskLogic{dst:0,src0:0,src1:2,op:1}),
+        n(12,Instruction::NativeMaskLogic{dst:126,src0:126,src1:0,op:0}),
+        n(16,Instruction::MoveB32{dst:2,src:VectorSource::Immediate(0x3f800000)}),
+        n(20,Instruction::Export{target:ExportTarget::RenderTarget{index:0,done:true},sources:[2;4]}),n(24,Instruction::EndProgram)];
+    let ir=lift(Stage::Pixel,&nodes,28,&GraphicsAbi::default(),false).unwrap();
+    assert!(ir.values.iter().any(|(_,o)|matches!(o,Op::Binary(Binary::Vector(VectorBinary::MaxF32),_,_))));
+    // Restoring from a pair that was never saved stays rejected.
+    nodes[3].instruction=Instruction::NativeMaskLogic{dst:126,src0:126,src1:4,op:0};
+    assert!(lift(Stage::Pixel,&nodes,28,&GraphicsAbi::default(),false).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v81_generic_masklogic_or_bound_data(){
+    // Same opcode on bound scalar halves lowers as data, not masks.
+    let n=|offset,instruction|DecodedInstruction{offset,byte_len:4,instruction};
+    let mov=|dst:u8,bits:u32|Instruction::ScalarUnary{op:xenora_decoder::ScalarUnaryOp::MovB32,dst,src:xenora_decoder::ScalarSource::Immediate(bits)};
+    let nodes=[n(0,mov(0,0x3f800000)),n(4,mov(1,0)),n(8,mov(2,0x40000000)),n(12,mov(3,0)),
+        n(16,Instruction::NativeMaskLogic{dst:0,src0:0,src1:2,op:1}),
+        n(20,Instruction::MoveB32{dst:2,src:VectorSource::Scalar(0)}),
+        n(24,Instruction::Export{target:ExportTarget::RenderTarget{index:0,done:true},sources:[2;4]}),n(28,Instruction::EndProgram)];
+    let ir=lift(Stage::Pixel,&nodes,32,&GraphicsAbi::default(),false).unwrap();
+    assert!(ir.values.iter().any(|(_,o)|matches!(o,Op::ScalarAlu(xenora_decoder::ScalarAluOp::OrB32,_,_))));
+    let mut bad=nodes;
+    bad[4].instruction=Instruction::NativeMaskLogic{dst:0,src0:0,src1:2,op:9};
+    assert!(lift(Stage::Pixel,&bad,32,&GraphicsAbi::default(),false).is_err());
+}
+
+#[cfg(test)]
+#[test]
 fn phoenix_v55_implicit_sample_emission(){
     // Isolate emission from the separate descriptor-binding proof.
     let mut stage=StageIr::default();
@@ -1055,6 +1091,19 @@ fn phoenix_v59_legacy_lift(){
     let nodes=xenora_decoder::decode(Architecture::Gfx1030,&code).unwrap();
     let ir=lift(Stage::Pixel,&nodes,code.len(),&GraphicsAbi::default(),false).unwrap();
     assert!(ir.values.iter().any(|(_,o)|matches!(o,Op::IntegerBinary(VectorBinary::MulLegacyF32,_,_))));
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v33b_vop3_addf32_lifts(){
+    // PHOENIX_V33B_VOP3: v_add_f32 v5, v5, v5 in VOP3 encoding, the shape
+    // logged at PS offsets 952/960 behind the V33B wave-gate rejections.
+    let n=|offset,instruction|DecodedInstruction{offset,byte_len:8,instruction};
+    let nodes=[n(0,Instruction::MoveB32{dst:5,src:VectorSource::Immediate(0x40000000)}),
+        n(8,Instruction::VectorAluVop3{op:xenora_decoder::VectorAluVop3Op::AddF32,dst:5,src0:5,src1:5}),
+        n(16,Instruction::Export{target:ExportTarget::RenderTarget{index:0,done:true},sources:[5;4]}),n(24,Instruction::EndProgram)];
+    let ir=lift(Stage::Pixel,&nodes,32,&GraphicsAbi::default(),false).unwrap();
+    assert!(ir.values.iter().any(|(_,o)|matches!(o,Op::Binary(Binary::Vector(VectorBinary::AddF32),_,_))));
 }
 
 #[cfg(test)]

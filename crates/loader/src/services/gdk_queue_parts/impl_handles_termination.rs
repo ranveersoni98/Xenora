@@ -51,6 +51,26 @@ impl QueueHandles {
         now: Instant,
         now_ticks: Option<u64>,
     ) -> bool {
+        // The termination callback itself is counted in completion_remaining
+        // when it is queued (below), so a drained-to-zero count with
+        // callback_queued set means that callback has returned on whichever
+        // executor ran it: a pump worker (refresh_pool_workers) or, via the
+        // early return in callback_returned, a guest dispatch. Marking
+        // completion here is what lets a pump-run termination callback
+        // finish a synchronous Terminate without any guest dispatch.
+        let drained = self.terminations.get(&owner).is_some_and(|termination| {
+            termination.work_remaining == 0
+                && termination.completion_remaining == 0
+                && !termination.complete
+                && termination.callback_queued
+                && termination.callback.is_some()
+        });
+        if drained {
+            if let Some(termination) = self.terminations.get_mut(&owner) {
+                termination.complete = true;
+            }
+            return true;
+        }
         let ready = self.terminations.get(&owner).is_some_and(|termination| {
             termination.work_remaining == 0
                 && termination.completion_remaining == 0
@@ -99,6 +119,12 @@ impl QueueHandles {
             pending.insert(index, item);
             if let Some(termination) = self.terminations.get_mut(&owner) {
                 termination.callback_queued = true;
+                // Count the termination callback as outstanding completion
+                // work: the drained check above can then only fire after
+                // this callback itself has returned, never while it is
+                // merely queued.
+                termination.completion_remaining =
+                    termination.completion_remaining.saturating_add(1);
             }
         } else if let Some(termination) = self.terminations.get_mut(&owner) {
             termination.complete = true;
@@ -123,6 +149,18 @@ impl QueueHandles {
         if self.terminated.contains(&queue.id) {
             return Ok((false, Vec::new()));
         }
+        // Materialize this queue's signaled waiters before the queue is
+        // marked terminated (poll_waiters skips terminated owners) and
+        // before the registrations are dropped below. A waiter whose
+        // waitable is already signaled becomes an ordinary pending
+        // callback, which the counting loop immediately below cancels and
+        // the internal drain runs; without this step its signal would be
+        // consumed by a poll into a queue nobody may dispatch again, or
+        // the registration would vanish without the callback ever seeing
+        // the cancellation. Unsignaled waiters stay unmaterialized: their
+        // waitables are not consumed and simply outlive the registration.
+        let _ = self.poll_waiters(Some((queue.id, 0)), 0, now, now_ticks);
+        let _ = self.poll_waiters(Some((queue.id, 1)), 0, now, now_ticks);
         let mut work_remaining = 0;
         let mut completion_remaining = 0;
         for (port_index, port) in queue.ports.into_iter().enumerate() {
@@ -191,6 +229,30 @@ impl QueueHandles {
                 complete: false,
             },
         );
+        // Internal drain, mirroring the reference Terminate: pending tasks
+        // are removed from the ports and run cancelled by the runtime
+        // itself instead of waiting for a guest dispatch that a
+        // single-threaded guest blocked in Terminate(wait=true) can never
+        // make. The scheduler pump is the runtime executor available
+        // here, and it only picks up Serialized/ThreadPool/Immediate
+        // ports, so a terminated queue's Manual ports become Serialized:
+        // the pump then runs each cancelled item (and finally the
+        // termination callback queued on the completion port) on a
+        // worker thread, one at a time per port. Non-terminating queues
+        // keep their Manual mode and dispatch semantics untouched, and a
+        // guest dispatch racing the pump can still deliver a terminated
+        // item exactly once (poll_dispatch falls through for terminated
+        // ports). Every duplicate handle names this same queue id, so
+        // flip the mode on every entry for it.
+        for live in self.queues.values_mut() {
+            if live.id == queue.id {
+                for mode in live.modes.iter_mut() {
+                    if *mode == MANUAL {
+                        *mode = SERIALIZED_THREAD_POOL;
+                    }
+                }
+            }
+        }
         self.maybe_queue_termination_callback(queue.id, now, now_ticks);
         Ok((true, pool_worker_ids))
     }
@@ -212,6 +274,11 @@ impl QueueHandles {
         }
         if ready.termination {
             if let Some(termination) = self.terminations.get_mut(&ready.owner) {
+                // The termination callback was counted against
+                // completion_remaining when queued; drop that count as it
+                // returns through a guest dispatch.
+                termination.completion_remaining =
+                    termination.completion_remaining.saturating_sub(1);
                 termination.complete = true;
             }
             return true;

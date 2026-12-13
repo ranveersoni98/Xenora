@@ -132,6 +132,62 @@ impl QueueHandles {
         self.submit(handle, 1, callback)
     }
 
+    /// Queue one `XUserRegisterForDeviceAssociationChanged` invocation
+    /// `(context, change)` on the completion port of the queue the title
+    /// registered it with, mirroring `schedule_completion`'s submission
+    /// shape: manual ports deliver on guest dispatch, thread-pool and
+    /// serialized ports through the pump.
+    pub(super) fn schedule_association(
+        &mut self,
+        handle: u64,
+        entry: u64,
+        context: u64,
+        change: u64,
+    ) -> Result<(), u32> {
+        if !self.queues.contains_key(&handle) {
+            return Err(ERROR_INVALID_HANDLE);
+        }
+        let callback = ScheduledCallback {
+            owner: 0,
+            termination: false,
+            kind: CallbackKind::Standard,
+            ready_at: Instant::now(),
+            ready_ticks: None,
+            invoke_args: Some([context, change, 0, 0]),
+            callback: GuestCallback {
+                entry,
+                context,
+                cancelled: false,
+            },
+        };
+        self.submit(handle, 1, callback)
+    }
+
+    /// Drop every still-pending association invocation for one
+    /// registration (exact entry, context, and change-record pointer).
+    /// Unregistering releases the registration's change buffer, so a
+    /// queued delivery left behind would hand the guest callback a
+    /// freed (and possibly reused) allocation. Returns how many queued
+    /// callbacks were removed; deliveries already taken by a dispatch
+    /// or the pump are running and are unaffected.
+    pub(super) fn cancel_association(
+        &mut self,
+        entry: u64,
+        context: u64,
+        change: u64,
+    ) -> usize {
+        let mut removed = 0;
+        for pending in self.pending.values_mut() {
+            let before = pending.len();
+            pending.retain(|item| {
+                item.invoke_args != Some([context, change, 0, 0])
+                    || item.callback.entry != entry
+            });
+            removed += before - pending.len();
+        }
+        removed
+    }
+
     fn submit(
         &mut self,
         handle: u64,

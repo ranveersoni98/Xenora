@@ -788,6 +788,135 @@ mod phoenix_iv_tests {
     }
 
     #[test]
+    fn phoenix_copy_descriptors_rtv_preserves_slot_identity() {
+        let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
+            0,
+        ))));
+        let mut registry = ImportRegistry::new();
+        let objects = register_objects(&mut registry, &state);
+        let mut memory = GuestMemory::new();
+        for base in [0x8000, 0x10000, 0x20000] {
+            memory
+                .map_region(base, 4096, MemoryPermissions::READ_WRITE)
+                .unwrap();
+        }
+        create_xbox_device_object(&state, &objects, &mut memory, &DEVICE, 0x10100).unwrap();
+        let device = memory.read_u64(0x10100).unwrap();
+        memory.write_bytes(0x10040, &RTV_HEAP).unwrap();
+        // Two 4-slot RTV heaps via the standard 16-byte descriptor.
+        let mut heap_desc = [0u8; 16];
+        heap_desc[0..4].copy_from_slice(&2u32.to_le_bytes());
+        heap_desc[4..8].copy_from_slice(&4u32.to_le_bytes());
+        heap_desc[12..16].copy_from_slice(&1u32.to_le_bytes());
+        memory.write_bytes(0x10200, &heap_desc).unwrap();
+        let heap_args = Win64Args {
+            rcx: device,
+            rdx: 0x10200,
+            r8: 0x10040,
+            r9: 0x10108,
+            rsp: 0x8000,
+        };
+        new_rtv_heap_inner(
+            &state,
+            &objects,
+            &[0; 11],
+            &heap_args,
+            &mut memory,
+            HeapLayout::Standard16,
+        )
+        .unwrap();
+        let src_heap = memory.read_u64(0x10108).unwrap();
+        new_rtv_heap_inner(
+            &state,
+            &objects,
+            &[0; 11],
+            &heap_args,
+            &mut memory,
+            HeapLayout::Standard16,
+        )
+        .unwrap();
+        let dst_heap = memory.read_u64(0x10108).unwrap();
+        assert_ne!(src_heap, dst_heap);
+        let (src_base, dst_base) = {
+            let o = objects.lock().unwrap();
+            (
+                o.0.get(&src_heap).unwrap().rtv.as_ref().unwrap().base,
+                o.0.get(&dst_heap).unwrap().rtv.as_ref().unwrap().base,
+            )
+        };
+        // Distinct identities, plus DSV metadata on the second slot.
+        let first = GraphicsHandle::from_u64(0x2_0000_0001);
+        let second = GraphicsHandle::from_u64(0x2_0000_0002);
+        {
+            let mut o = objects.lock().unwrap();
+            let r = o.0.get_mut(&src_heap).unwrap().rtv.as_mut().unwrap();
+            r.slots[0] = Some((0xAAAA, first));
+            r.slots[1] = Some((0xBBBB, second));
+            r.dsv_views[1] = Some(DsvViewMeta {
+                format: 40,
+                flags: 2,
+                mip_slice: 3,
+            });
+        }
+        // One dst range of 2 at dst slot 1, one src range of 2 at src slot 0.
+        memory.write_u64(0x10400, dst_base + 32).unwrap();
+        memory.write_u32(0x10420, 2).unwrap();
+        memory.write_u64(0x10440, src_base).unwrap();
+        memory.write_u32(0x10460, 2).unwrap();
+        memory.write_u64(0x8000 + 40, 1).unwrap();
+        memory.write_u64(0x8000 + 48, 0x10440).unwrap();
+        memory.write_u64(0x8000 + 56, 0x10460).unwrap();
+        memory.write_u64(0x8000 + 64, 2).unwrap();
+        let args = Win64Args {
+            rcx: device,
+            rdx: 1,
+            r8: 0x10400,
+            r9: 0x10420,
+            rsp: 0x8000,
+        };
+        assert_eq!(
+            rtv_method("CopyDescriptors", &state, &objects, &args, &mut memory).unwrap(),
+            0
+        );
+        {
+            let o = objects.lock().unwrap();
+            let src = o.0.get(&src_heap).unwrap().rtv.as_ref().unwrap();
+            let dst = o.0.get(&dst_heap).unwrap().rtv.as_ref().unwrap();
+            assert_eq!(dst.slots[1], Some((0xAAAA, first)));
+            assert_eq!(dst.slots[2], Some((0xBBBB, second)));
+            assert_eq!(dst.dsv_views[2], src.dsv_views[1]);
+            assert_eq!(dst.slots[0], None);
+            assert_eq!(dst.slots[3], None);
+        }
+        // Kind separation: ty=3 (DSV) against RTV heaps faults, writes nothing.
+        memory.write_u64(0x8000 + 64, 3).unwrap();
+        assert!(rtv_method("CopyDescriptors", &state, &objects, &args, &mut memory).is_err());
+        {
+            let o = objects.lock().unwrap();
+            let dst = o.0.get(&dst_heap).unwrap().rtv.as_ref().unwrap();
+            assert_eq!(dst.slots[1], Some((0xAAAA, first)));
+            assert_eq!(dst.slots[2], Some((0xBBBB, second)));
+        }
+        // Overlapping same-heap copy observes the pre-copy snapshot:
+        // src[0..2] -> dst[1..3] yields [A, A, B, None], not a smeared [A, A, A, None].
+        memory.write_u64(0x8000 + 64, 2).unwrap();
+        memory.write_u64(0x10400, src_base + 32).unwrap();
+        memory.write_u64(0x10440, src_base).unwrap();
+        assert_eq!(
+            rtv_method("CopyDescriptors", &state, &objects, &args, &mut memory).unwrap(),
+            0
+        );
+        {
+            let o = objects.lock().unwrap();
+            let src = o.0.get(&src_heap).unwrap().rtv.as_ref().unwrap();
+            assert_eq!(src.slots[0], Some((0xAAAA, first)));
+            assert_eq!(src.slots[1], Some((0xAAAA, first)));
+            assert_eq!(src.slots[2], Some((0xBBBB, second)));
+            assert_eq!(src.slots[3], None);
+        }
+    }
+
+    #[test]
     fn phoenix_cxxxvi_zero_mip_null_policy() {
         let zero = [0u32; 5];
 

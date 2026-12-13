@@ -10,7 +10,7 @@
 #![deny(missing_docs)]
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// 100-nanosecond units in one second, the time unit used by this host model.
@@ -68,6 +68,31 @@ impl std::error::Error for MediaError {}
 
 /// Result type used by this crate.
 pub type Result<T> = std::result::Result<T, MediaError>;
+
+/// Diagnostic report returned by [`AvSynchronizer::close_with_report`].
+///
+/// `leaked_allocations` counts frames still owned by the synchronizer at
+/// close time — queued frames never presented/dropped plus a presented
+/// frame still being held — without ever receiving a `Present`/`Drop`
+/// decision. Their ids reference decoder-owned storage in the caller
+/// (e.g. movie plane buffers), so a nonzero count is the caller's signal
+/// that those buffers were retained across the movie boundary and must
+/// be released by the caller. This crate itself stores only fixed
+/// `[TimestampedFrame; MAX_QUEUE_DEPTH]` slots, so it holds no heap or
+/// GPU buffers to free; scrubbing the slots is the teardown it can do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CloseReport {
+    /// Queued frames discarded without a presentation decision.
+    pub discarded_queued_frames: u64,
+    /// Presented frames discarded while still held at close (0 or 1).
+    pub discarded_presented_frames: u64,
+    /// Total frames discarded without a decision by this close:
+    /// queued plus presented. Zero on a repeated close.
+    pub leaked_allocations: u64,
+    /// True when the synchronizer was already closed; this call
+    /// discarded and counted nothing.
+    pub already_closed: bool,
+}
 
 /// Looping policy after the first playback pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -262,6 +287,13 @@ struct State {
 struct Inner {
     state: Mutex<State>,
     closed: AtomicBool,
+    /// Cumulative frames discarded without a decision by `close`
+    /// (`CloseReport::leaked_allocations` summed over closes; a
+    /// synchronizer closes effectively once, so this equals that
+    /// report except for the zero reported by repeated closes).
+    leaked_allocations_total: AtomicU64,
+    /// Number of effective (first) closes performed.
+    close_count: AtomicU64,
 }
 
 impl Inner {
@@ -269,7 +301,26 @@ impl Inner {
         if self.closed.load(Ordering::SeqCst) {
             return Err(MediaError::Closed);
         }
-        self.state.lock().map_err(|_| MediaError::PoisonedLock)
+        let guard = self.state.lock().map_err(|_| MediaError::PoisonedLock)?;
+        // Re-check after acquiring: a caller that passed the pre-check
+        // and queued on the mutex while `close` ran must not mutate
+        // state after teardown. Dropping `guard` here releases the
+        // lock (RAII) before returning the error, on every path.
+        if self.closed.load(Ordering::SeqCst) {
+            drop(guard);
+            return Err(MediaError::Closed);
+        }
+        Ok(guard)
+    }
+
+    /// Lock for the teardown path only: recovers a poisoned mutex so a
+    /// prior holder that panicked cannot leak the lock/state forever.
+    /// The returned guard is dropped at the end of `close_with_report`,
+    /// releasing the lock on all paths including poison recovery.
+    fn lock_recovering(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -312,6 +363,8 @@ impl AvSynchronizer {
                     last_presented: None,
                 }),
                 closed: AtomicBool::new(false),
+                leaked_allocations_total: AtomicU64::new(0),
+                close_count: AtomicU64::new(0),
             }),
         })
     }
@@ -322,8 +375,83 @@ impl AvSynchronizer {
     }
 
     /// Closes the synchronizer. Further operations fail.
+    ///
+    /// Equivalent to [`Self::close_with_report`] with the report
+    /// discarded; see there for the teardown guarantees.
     pub fn close(&self) {
-        self.inner.closed.store(true, Ordering::SeqCst);
+        let _ = self.close_with_report();
+    }
+
+    /// Closes the synchronizer, scrubs all retained frame state, and
+    /// reports the frames discarded without a presentation decision.
+    ///
+    /// Teardown takes the state lock first (RAII guard, dropped on
+    /// every return path, poison recovered) and only then flips the
+    /// closed flag, so an in-flight operation finishes — and releases
+    /// the lock — before any slot is scrubbed, and callers queued on
+    /// the lock afterwards observe `MediaError::Closed` in
+    /// [`Inner::lock`] instead of mutating torn-down state. The scrub
+    /// zeroes every queue slot and clears the presented/ended/input
+    /// markers, so no frame id (and thus no caller plane buffer it
+    /// references) is retained across a movie boundary by this
+    /// synchronizer; [`CloseReport::leaked_allocations`] counts the
+    /// discarded frames for the caller, which owns the real buffers.
+    /// Idempotent: a repeated close reports `already_closed` and
+    /// counts nothing. Note `Drop` deliberately does not close:
+    /// clones share one synchronizer, so only the last `Arc` drop
+    /// frees the state, and explicit `close` is the early scrub.
+    pub fn close_with_report(&self) -> CloseReport {
+        let mut state = self.inner.lock_recovering();
+        let already_closed = self.inner.closed.swap(true, Ordering::SeqCst);
+        let discarded_queued_frames = u64::try_from(state.queue_len).unwrap_or(u64::MAX);
+        let discarded_presented_frames = u64::from(state.last_presented.is_some());
+        let leaked_allocations = discarded_queued_frames + discarded_presented_frames;
+        let report = if already_closed {
+            CloseReport {
+                discarded_queued_frames: 0,
+                discarded_presented_frames: 0,
+                leaked_allocations: 0,
+                already_closed: true,
+            }
+        } else {
+            state.queue_slots = [TimestampedFrame::default(); MAX_QUEUE_DEPTH];
+            state.queue_head = 0;
+            state.queue_len = 0;
+            state.last_frame_end = None;
+            state.last_presented = None;
+            state.input_finished = true;
+            self.inner
+                .leaked_allocations_total
+                .fetch_add(leaked_allocations, Ordering::SeqCst);
+            self.inner.close_count.fetch_add(1, Ordering::SeqCst);
+            CloseReport {
+                discarded_queued_frames,
+                discarded_presented_frames,
+                leaked_allocations,
+                already_closed: false,
+            }
+        };
+        // RAII: `state` (the lock guard) drops here, releasing the
+        // audio/state lock before any caller observes the result.
+        drop(state);
+        report
+    }
+
+    /// Whether [`Self::close`] / [`Self::close_with_report`] has run.
+    pub fn is_closed(&self) -> bool {
+        self.inner.closed.load(Ordering::SeqCst)
+    }
+
+    /// Cumulative frames discarded without a presentation decision by
+    /// every effective close of this synchronizer. See [`CloseReport`].
+    pub fn leaked_allocations_total(&self) -> u64 {
+        self.inner.leaked_allocations_total.load(Ordering::SeqCst)
+    }
+
+    /// Number of effective (first) closes performed; 0 or 1 per
+    /// synchronizer, kept as a counter for diagnostic symmetry.
+    pub fn close_count(&self) -> u64 {
+        self.inner.close_count.load(Ordering::SeqCst)
     }
 
     /// Returns the exact integer-truncated master-clock media position in
@@ -434,6 +562,9 @@ impl AvSynchronizer {
         }
         let duration = state.duration_units;
         state.clock.reset(position_units, duration);
+        // Zero the slots, not just the length: discarded frame ids must
+        // not linger in the ring referencing the pre-seek pass's buffers.
+        state.queue_slots = [TimestampedFrame::default(); MAX_QUEUE_DEPTH];
         state.queue_head = 0;
         state.queue_len = 0;
         state.last_frame_end = None;
@@ -508,11 +639,100 @@ impl AvSynchronizer {
                 late_by_units: late_by,
             }
         };
+        // Clear the consumed slot so its (caller-owned) frame id is not
+        // retained in the ring after the Present/Drop decision.
+        let head = state.queue_head;
+        state.queue_slots[head] = TimestampedFrame::default();
         state.queue_head = (state.queue_head + 1) & (MAX_QUEUE_DEPTH - 1);
         state.queue_len -= 1;
         if presenting {
             state.last_presented = Some((frame.id, end));
         }
         Ok(action)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(id: u64, pts: u64, duration: u64) -> TimestampedFrame {
+        TimestampedFrame {
+            id,
+            pts_units: pts,
+            duration_units: duration,
+        }
+    }
+
+    #[test]
+    fn close_discards_queued_and_presented_and_counts_leaked() {
+        let sync = AvSynchronizer::once(48_000, 10 * MEDIA_UNITS_PER_SECOND).unwrap();
+        sync.push_frame(frame(1, 0, 100_000)).unwrap();
+        sync.push_frame(frame(2, 100_000, 100_000)).unwrap();
+        assert!(matches!(
+            sync.evaluate().unwrap(),
+            SyncAction::Present { frame_id: 1, .. }
+        ));
+        // One presented-held frame (id 1) + one queued frame (id 2)
+        // are retained at close with no further decision.
+        let report = sync.close_with_report();
+        assert_eq!(
+            report,
+            CloseReport {
+                discarded_queued_frames: 1,
+                discarded_presented_frames: 1,
+                leaked_allocations: 2,
+                already_closed: false,
+            }
+        );
+        assert!(sync.is_closed());
+        assert_eq!(sync.leaked_allocations_total(), 2);
+        assert_eq!(sync.close_count(), 1);
+        // Idempotent: a second close counts and reports nothing.
+        let again = sync.close_with_report();
+        assert_eq!(
+            again,
+            CloseReport {
+                discarded_queued_frames: 0,
+                discarded_presented_frames: 0,
+                leaked_allocations: 0,
+                already_closed: true,
+            }
+        );
+        assert_eq!(sync.leaked_allocations_total(), 2);
+        assert_eq!(sync.close_count(), 1);
+        assert_eq!(sync.evaluate(), Err(MediaError::Closed));
+    }
+
+    #[test]
+    fn close_releases_lock_and_scrubs_even_after_poisoning() {
+        let sync = AvSynchronizer::once(48_000, 10 * MEDIA_UNITS_PER_SECOND).unwrap();
+        sync.push_frame(frame(1, 0, 100_000)).unwrap();
+        let poisoner = {
+            let sync = sync.clone();
+            std::thread::spawn(move || {
+                let _guard = sync.inner.state.lock().unwrap();
+                panic!("poison the state lock on purpose");
+            })
+        };
+        assert!(poisoner.join().is_err());
+        // Ordinary operations report the poison, but close recovers
+        // the guard, scrubs, and releases the lock rather than
+        // leaking the poisoned state forever.
+        let report = sync.close_with_report();
+        assert_eq!(report.leaked_allocations, 1);
+        assert_eq!(report.discarded_queued_frames, 1);
+        assert!(sync.is_closed());
+        assert_eq!(sync.evaluate(), Err(MediaError::Closed));
+        assert_eq!(sync.leaked_allocations_total(), 1);
+    }
+
+    #[test]
+    fn plain_close_still_expires_operations() {
+        let sync = AvSynchronizer::once(48_000, 100_000).unwrap();
+        sync.close();
+        assert!(sync.is_closed());
+        assert_eq!(sync.master_time_units(), Err(MediaError::Closed));
+        assert_eq!(sync.close_count(), 1);
     }
 }

@@ -10,9 +10,9 @@
 use super::ServicesState;
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus};
-use crate::memory::{GuestMemory, MemoryError};
+use crate::memory::{GuestMemory, MemoryError, PROCESS_HEAP};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use xenora_profile::{GamertagComponent, GuestProfileStore, LocalUserDirectory, UserHandle};
 
@@ -23,6 +23,15 @@ const E_INSUFFICIENT_BUFFER: u64 = 0x8007_007A;
 const E_OUTOFMEMORY: u64 = 0x8007_000E;
 /// The documented "no such user" failure for the find-by-id calls.
 const E_USER_NOT_FOUND: u64 = 0x8924_5104;
+/// The token failure the reference offline user service (larp-hle) answers:
+/// the token async calls complete their block with this instead of handing
+/// out a placeholder token, which titles retry against forever; the failure
+/// sends them to their offline sign-in path.
+const E_TOKEN_FAILURE: u64 = 0x8924_5111;
+/// Size of the guest `XUserDeviceAssociationChange` record handed to an
+/// association callback: the 32-byte device id, then the old and new user
+/// local ids (0 is the null user).
+const ASSOCIATION_CHANGE_BYTES: usize = 48;
 const FIRST_USER_HANDLE: u64 = 0x5553_5200_0000_0001;
 const MAX_USER_HANDLES: usize = 256;
 pub(super) const LEGACY_FIXTURE_KEY: &str = "local-fixture-user";
@@ -59,6 +68,38 @@ fn synthetic_id(user: &UserHandle) -> Result<u64, u64> {
     Ok(u64::from_be_bytes(bytes))
 }
 
+/// One `XUserRegisterForDeviceAssociationChanged` registration. Unlike a
+/// change-event registration the callback is stored and invoked: titles
+/// mark a controller connected only from this notification, so a GameInput
+/// device arriving (or a user signing in) must reach it on its queue.
+struct AssociationRegistration {
+    queue: u64,
+    context: u64,
+    callback: u64,
+    /// Guest allocation holding the 48-byte change record, rewritten
+    /// before each delivery and owned for the registration's lifetime.
+    change_buffer: u64,
+    /// Device ids this registration has already been told about, so each
+    /// trigger point announces a device to a registration at most once.
+    announced: BTreeSet<[u8; 32]>,
+}
+
+/// A queued device-association notification: where to deliver it and the
+/// change record to write into the registration's guest buffer first.
+pub(crate) struct AssociationDelivery {
+    queue: u64,
+    callback: u64,
+    context: u64,
+    change_buffer: u64,
+    device_id: [u8; 32],
+    old_user: u64,
+    new_user: u64,
+    /// Registration token, so a failed submission can clear the device
+    /// from that registration's announced set and a later trigger point
+    /// can announce it again instead of losing the notification.
+    token: u64,
+}
+
 pub(crate) struct XUsers {
     directory: Option<LocalUserDirectory>,
     handles: BTreeMap<u64, UserHandle>,
@@ -69,6 +110,13 @@ pub(crate) struct XUsers {
     // Registration tokens for change events. The callback itself is never
     // stored: the offline user set never changes, so it is never invoked.
     next_change_token: u64,
+    // Device-association registrations, keyed by their own tokens.
+    association_callbacks: BTreeMap<u64, AssociationRegistration>,
+    next_association_token: u64,
+    // Local id of the user handed out through XUserAddResult, once any.
+    signed_in_local_id: Option<u64>,
+    // The GameInput gamepad device id last noted by the input layer.
+    gamepad_device_id: Option<[u8; 32]>,
 }
 
 impl Default for XUsers {
@@ -79,6 +127,10 @@ impl Default for XUsers {
             next_handle: FIRST_USER_HANDLE,
             add_results: BTreeMap::new(),
             next_change_token: 1,
+            association_callbacks: BTreeMap::new(),
+            next_association_token: 1,
+            signed_in_local_id: None,
+            gamepad_device_id: None,
         }
     }
 }
@@ -159,6 +211,135 @@ impl XUsers {
     fn remove_handle(&mut self, handle: u64) -> Result<UserHandle, u64> {
         self.handles.remove(&handle).ok_or(E_HANDLE)
     }
+
+    /// Deliveries announcing `device_id` (unassociated -> the signed-in
+    /// user) to every live association registration, or only to `only`
+    /// when that registration is the trigger. Empty until a user has been
+    /// handed out; per-registration `announced` sets keep each device to
+    /// one announcement per registration across trigger points.
+    fn association_deliveries(
+        &mut self,
+        device_id: [u8; 32],
+        only: Option<u64>,
+    ) -> Vec<AssociationDelivery> {
+        let Some(new_user) = self.signed_in_local_id else {
+            return Vec::new();
+        };
+        let mut deliveries = Vec::new();
+        for (&token, registration) in &mut self.association_callbacks {
+            if only.is_some_and(|only| only != token) {
+                continue;
+            }
+            if !registration.announced.insert(device_id) {
+                continue;
+            }
+            deliveries.push(AssociationDelivery {
+                queue: registration.queue,
+                callback: registration.callback,
+                context: registration.context,
+                change_buffer: registration.change_buffer,
+                device_id,
+                old_user: 0,
+                new_user,
+                token,
+            });
+        }
+        deliveries
+    }
+
+    /// The GameInput layer notes a gamepad device: record its id and, when
+    /// a user is already signed in, announce it to live registrations.
+    pub(crate) fn note_gamepad_device(&mut self, device_id: [u8; 32]) -> Vec<AssociationDelivery> {
+        self.gamepad_device_id = Some(device_id);
+        self.association_deliveries(device_id, None)
+    }
+
+    /// A user reached the title through XUserAddResult: from now on the
+    /// known gamepad device belongs to that user.
+    fn note_signed_in(&mut self, local_id: u64) -> Vec<AssociationDelivery> {
+        self.signed_in_local_id = Some(local_id);
+        match self.gamepad_device_id {
+            Some(device_id) => self.association_deliveries(device_id, None),
+            None => Vec::new(),
+        }
+    }
+
+    /// Undo one delivery's announced mark after its submission failed
+    /// (unwritable change buffer, unknown queue, or a full port), so the
+    /// next trigger point can announce the device to this registration
+    /// again.
+    fn unannounce(&mut self, token: u64, device_id: [u8; 32]) {
+        if let Some(registration) = self.association_callbacks.get_mut(&token) {
+            registration.announced.remove(&device_id);
+        }
+    }
+}
+
+/// Write each delivery's change record into its registration buffer and
+/// queue the callback on the registration's completion port (the process
+/// queue when the title registered with none), mirroring the XAsync
+/// completion path's wakeup so a dispatcher blocked on the queue change
+/// or a scheduler idle sleep observes the queued callback at once. A
+/// delivery that cannot be written or queued clears its announced mark
+/// (see `XUsers::unannounce`) instead of silently consuming the one
+/// announcement for that device and registration.
+pub(super) fn submit_association_deliveries(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    deliveries: Vec<AssociationDelivery>,
+) {
+    let mut scheduled_any = false;
+    for delivery in deliveries {
+        let mut failed = false;
+        if delivery.change_buffer != 0 {
+            let mut bytes = [0u8; ASSOCIATION_CHANGE_BYTES];
+            bytes[..32].copy_from_slice(&delivery.device_id);
+            bytes[32..40].copy_from_slice(&delivery.old_user.to_le_bytes());
+            bytes[40..48].copy_from_slice(&delivery.new_user.to_le_bytes());
+            if memory.write_bytes(delivery.change_buffer, &bytes).is_err() {
+                failed = true;
+            }
+        }
+        let queue = if failed {
+            None
+        } else {
+            let mut queues = state.gdk_queues.lock().expect("GDK queue handle table");
+            if delivery.queue != 0 {
+                queues.contains(delivery.queue).then_some(delivery.queue)
+            } else {
+                let process = queues.ensure_process_queue();
+                (process != 0).then_some(process)
+            }
+        };
+        let queued = !failed
+            && match queue {
+                Some(queue) => {
+                    let mut queues = state.gdk_queues.lock().expect("GDK queue handle table");
+                    queues
+                        .schedule_association(
+                            queue,
+                            delivery.callback,
+                            delivery.context,
+                            delivery.change_buffer,
+                        )
+                        .is_ok()
+                }
+                None => false,
+            };
+        if queued {
+            scheduled_any = true;
+        } else {
+            state
+                .xusers
+                .lock()
+                .expect("XUser state")
+                .unannounce(delivery.token, delivery.device_id);
+        }
+    }
+    if scheduled_any {
+        state.gdk_queue_changed.notify_all();
+        state.hooks.signal();
+    }
 }
 
 fn write_u64(memory: &mut GuestMemory, address: u64, value: u64) -> Result<(), MemoryError> {
@@ -228,6 +409,16 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
             };
             write_u64(memory, output, handle).map_err(ExitReason::MemoryFault)?;
             users.add_results.remove(&block);
+            // The user reached the title: a known gamepad device now
+            // belongs to it, and live association registrations hear of
+            // that here (titles mark the controller connected from it).
+            let local_id = users
+                .user(handle)
+                .and_then(|user| user.local_id().map_err(|_| E_HANDLE))
+                .ok();
+            let deliveries = local_id.map_or_else(Vec::new, |local| users.note_signed_in(local));
+            drop(users);
+            submit_association_deliveries(&add_result, memory, deliveries);
             Ok(0)
         },
     );
@@ -368,8 +559,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
     // Permissive probe chain for the one offline local user: signed in,
     // never a guest, every privilege granted. These answer for any handle
     // value so a title's sign-in probing never stalls on identity checks
-    // the synthetic fixture cannot fail meaningfully; token calls are not
-    // registered here and stay fail-fast.
+    // the synthetic fixture cannot fail meaningfully. Token calls are the
+    // exception: they fail offline (below) rather than lending the title a
+    // placeholder token it would retry forever.
     registry.register_with_status(
         MODULE,
         "XUserGetState",
@@ -551,6 +743,139 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
         "XUserUnregisterForChangeEvent",
         ServiceStatus::Partial,
         move |_args, _cpu, _memory| Ok(1),
+    );
+
+    // Offline token answers, UTF-8 and UTF-16 alike: the async call begins
+    // and completes its block with E_TOKEN_FAILURE, and the result calls
+    // replay that recorded failure. No token or signature is fabricated:
+    // a placeholder success sends titles into an endless sign-in retry,
+    // while this failure takes them to their offline path. The user
+    // handle is validated like the other strict user calls; the method,
+    // url, headers and body pointers are never dereferenced.
+    for name in [
+        "XUserGetTokenAndSignatureAsync",
+        "XUserGetTokenAndSignatureUtf16Async",
+    ] {
+        let token_state = std::sync::Arc::clone(state);
+        registry.register_with_status(
+            MODULE,
+            name,
+            ServiceStatus::Partial,
+            move |args, _cpu, memory| {
+                {
+                    let users = token_state.xusers.lock().expect("XUser state");
+                    if let Err(error) = users.user(args.rcx) {
+                        return Ok(error);
+                    }
+                }
+                // The block is the ninth argument.
+                let block = args.get(8, memory).map_err(ExitReason::MemoryFault)?;
+                if block == 0 {
+                    return Ok(E_INVALIDARG);
+                }
+                super::xasync::complete_native_offline(&token_state, memory, block, E_TOKEN_FAILURE)
+            },
+        );
+    }
+    for name in [
+        "XUserGetTokenAndSignatureResultSize",
+        "XUserGetTokenAndSignatureUtf16ResultSize",
+        "XUserGetTokenAndSignatureResult",
+        "XUserGetTokenAndSignatureUtf16Result",
+    ] {
+        let token_state = std::sync::Arc::clone(state);
+        registry.register_with_status(
+            MODULE,
+            name,
+            ServiceStatus::Partial,
+            move |args, _cpu, _memory| {
+                Ok(super::xasync::native_offline_status(&token_state, args.rcx))
+            },
+        );
+    }
+
+    // Device association: titles register `(queue, context, callback,
+    // &token)` here and mark a controller connected only when the callback
+    // announces the GameInput device as the signed-in user's. Registration
+    // after sign-in announces an already-known device at once; the
+    // sign-in and device-attach triggers live in XUserAddResult and the
+    // GameInput layer. The change record buffer is allocated per
+    // registration and rewritten before each delivery.
+    let register_association = std::sync::Arc::clone(state);
+    registry.register_with_status(
+        MODULE,
+        "XUserRegisterForDeviceAssociationChanged",
+        ServiceStatus::Partial,
+        move |args, _cpu, memory| {
+            if args.r9 == 0 || args.r8 == 0 {
+                return Ok(E_INVALIDARG);
+            }
+            let change_buffer =
+                match memory.map_heap_allocation(PROCESS_HEAP, ASSOCIATION_CHANGE_BYTES) {
+                    Ok(buffer) => buffer,
+                    Err(_) => return Ok(E_OUTOFMEMORY),
+                };
+            let token = {
+                let mut users = register_association.xusers.lock().expect("XUser state");
+                let token = users.next_association_token;
+                users.next_association_token = token.wrapping_add(1).max(1);
+                token
+            };
+            if let Err(error) = write_u64(memory, args.r9, token) {
+                memory.release_heap_allocation(PROCESS_HEAP, change_buffer);
+                return Err(ExitReason::MemoryFault(error));
+            }
+            let deliveries = {
+                let mut users = register_association.xusers.lock().expect("XUser state");
+                users.association_callbacks.insert(
+                    token,
+                    AssociationRegistration {
+                        queue: args.rcx,
+                        context: args.rdx,
+                        callback: args.r8,
+                        change_buffer,
+                        announced: BTreeSet::new(),
+                    },
+                );
+                match users.gamepad_device_id {
+                    Some(device_id) => users.association_deliveries(device_id, Some(token)),
+                    None => Vec::new(),
+                }
+            };
+            submit_association_deliveries(&register_association, memory, deliveries);
+            Ok(0)
+        },
+    );
+
+    let unregister_association = std::sync::Arc::clone(state);
+    registry.register_with_status(
+        MODULE,
+        "XUserUnregisterForDeviceAssociationChanged",
+        ServiceStatus::Partial,
+        move |args, _cpu, memory| {
+            let removed = {
+                let mut users = unregister_association.xusers.lock().expect("XUser state");
+                users.association_callbacks.remove(&args.rcx)
+            };
+            if let Some(registration) = removed {
+                // Cancel queued deliveries before releasing the change
+                // buffer they point into; a delivery left pending would
+                // hand the callback a freed allocation.
+                if registration.change_buffer != 0 {
+                    unregister_association
+                        .gdk_queues
+                        .lock()
+                        .expect("GDK queue handle table")
+                        .cancel_association(
+                            registration.callback,
+                            registration.context,
+                            registration.change_buffer,
+                        );
+                    memory.release_heap_allocation(PROCESS_HEAP, registration.change_buffer);
+                }
+            }
+            Ok(1)
+        },
     );
 
     // The block is the fourth argument (r9): rcx user, rdx options,
@@ -925,5 +1250,301 @@ mod tests {
         assert_eq!(memory.read_u64(output).unwrap(), next);
         assert_eq!(call("XUserCloseHandle", user, 0, &mut memory), Ok(0));
         assert_eq!(open(), 0);
+    }
+
+    #[test]
+    fn device_association_announces_on_sign_in_and_token_fails_offline() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        state.xusers.lock().unwrap().directory = Some(LocalUserDirectory::with_default_fixture());
+        let mut registry = ImportRegistry::new();
+        register(&mut registry, &state);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x3000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region_with_data(0x5000, 0x1000, MemoryPermissions::READ_EXECUTE, &[0xc3])
+            .unwrap();
+        let call = |name, rcx, rdx, r8, r9, rsp, memory: &mut GuestMemory| {
+            let handler = &registry.binding(MODULE, name).unwrap().handler;
+            handler(
+                &Win64Args {
+                    rcx,
+                    rdx,
+                    r8,
+                    r9,
+                    rsp,
+                },
+                &mut CpuState::new(0, 0),
+                memory,
+            )
+        };
+        let queue = state.gdk_queues.lock().unwrap().ensure_process_queue();
+        assert_ne!(queue, 0);
+        let port_empty = |state: &ServicesState| {
+            state
+                .gdk_queues
+                .lock()
+                .unwrap()
+                .port_is_empty(queue, 1)
+                .unwrap()
+        };
+        let read_change = |memory: &GuestMemory, buffer: u64| {
+            let mut bytes = [0u8; ASSOCIATION_CHANGE_BYTES];
+            memory.read_bytes(buffer, &mut bytes).unwrap();
+            let mut device_id = [0u8; 32];
+            device_id.copy_from_slice(&bytes[..32]);
+            (
+                device_id,
+                u64::from_le_bytes(bytes[32..40].try_into().unwrap()),
+                u64::from_le_bytes(bytes[40..48].try_into().unwrap()),
+            )
+        };
+
+        // Association registration: distinct nonzero tokens, strict args.
+        let token_out = 0x1200;
+        let callback = 0x5000;
+        assert_eq!(
+            call(
+                "XUserRegisterForDeviceAssociationChanged",
+                0,
+                0xabc,
+                callback,
+                0,
+                0,
+                &mut memory
+            ),
+            Ok(E_INVALIDARG)
+        );
+        assert_eq!(
+            call(
+                "XUserRegisterForDeviceAssociationChanged",
+                0,
+                0xabc,
+                0,
+                token_out,
+                0,
+                &mut memory
+            ),
+            Ok(E_INVALIDARG)
+        );
+        assert_eq!(
+            call(
+                "XUserRegisterForDeviceAssociationChanged",
+                0,
+                0xabc,
+                callback,
+                token_out,
+                0,
+                &mut memory
+            ),
+            Ok(0)
+        );
+        let first_token = memory.read_u64(token_out).unwrap();
+        assert_ne!(first_token, 0);
+        // Nothing is announced before a user is signed in.
+        {
+            let deliveries = state.xusers.lock().unwrap().note_gamepad_device([7u8; 32]);
+            assert!(deliveries.is_empty());
+        }
+        assert!(port_empty(&state));
+
+        // Sign-in hands out the fixture user and announces the known
+        // device (no user -> local id 1) into the registration buffer.
+        let block = 0x1400;
+        let output = 0x1500;
+        memory.write_u64(block, 0).unwrap();
+        assert_eq!(call("XUserAddAsync", 0, block, 0, 0, 0, &mut memory), Ok(0));
+        assert_eq!(
+            call("XUserAddResult", block, output, 0, 0, 0, &mut memory),
+            Ok(0)
+        );
+        let user = memory.read_u64(output).unwrap();
+        let buffer = state.xusers.lock().unwrap().association_callbacks[&first_token].change_buffer;
+        assert_ne!(buffer, 0);
+        assert_eq!(read_change(&memory, buffer), ([7u8; 32], 0, 1));
+        assert!(!port_empty(&state));
+
+        // A second registration after sign-in is announced at once with
+        // the same ids; re-noting the device does not re-announce.
+        let second_out = 0x1600;
+        assert_eq!(
+            call(
+                "XUserRegisterForDeviceAssociationChanged",
+                0,
+                0xdef,
+                callback,
+                second_out,
+                0,
+                &mut memory
+            ),
+            Ok(0)
+        );
+        let second_token = memory.read_u64(second_out).unwrap();
+        assert_ne!(second_token, first_token);
+        let second_buffer =
+            state.xusers.lock().unwrap().association_callbacks[&second_token].change_buffer;
+        assert_eq!(read_change(&memory, second_buffer), ([7u8; 32], 0, 1));
+        assert!(!port_empty(&state));
+        {
+            let deliveries = state.xusers.lock().unwrap().note_gamepad_device([7u8; 32]);
+            assert!(deliveries.is_empty());
+        }
+
+        // Unregister removes the registration for good (always true).
+        assert_eq!(
+            call(
+                "XUserUnregisterForDeviceAssociationChanged",
+                first_token,
+                0,
+                0,
+                0,
+                0,
+                &mut memory
+            ),
+            Ok(1)
+        );
+        assert_eq!(
+            call(
+                "XUserUnregisterForDeviceAssociationChanged",
+                first_token,
+                0,
+                0,
+                0,
+                0,
+                &mut memory
+            ),
+            Ok(1)
+        );
+        {
+            let mut users = state.xusers.lock().unwrap();
+            assert!(!users.association_callbacks.contains_key(&first_token));
+            // Only the surviving registration is announced for the new device.
+            let deliveries = users.note_gamepad_device([9u8; 32]);
+            assert_eq!(deliveries.len(), 1);
+            assert_eq!(deliveries[0].device_id, [9u8; 32]);
+            assert_eq!(deliveries[0].new_user, 1);
+        }
+
+        // Token calls complete their block with the token failure;
+        // result calls replay it, and no placeholder is produced.
+        assert_eq!(E_TOKEN_FAILURE, 0x8924_5111);
+        let token_block = 0x1700;
+        let rsp = 0x1800;
+        memory.write_u64(token_block, 0).unwrap();
+        // Ninth argument (the block) at rsp + 40 + (8 - 4) * 8.
+        memory.write_u64(rsp + 72, token_block).unwrap();
+        for (index, name) in [
+            "XUserGetTokenAndSignatureAsync",
+            "XUserGetTokenAndSignatureUtf16Async",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let block2 = token_block + 0x100 + (index as u64) * 0x80;
+            memory.write_u64(block2, 0).unwrap();
+            memory.write_u64(rsp + 72, block2).unwrap();
+            assert_eq!(call(name, user, 0, 0x1900, 0x1a00, rsp, &mut memory), Ok(0));
+            assert_eq!(
+                super::super::xasync::native_offline_status(&state, block2),
+                E_TOKEN_FAILURE
+            );
+            for result in [
+                "XUserGetTokenAndSignatureResultSize",
+                "XUserGetTokenAndSignatureResult",
+                "XUserGetTokenAndSignatureUtf16ResultSize",
+                "XUserGetTokenAndSignatureUtf16Result",
+            ] {
+                assert_eq!(
+                    call(result, block2, 0, 0, 0, 0, &mut memory),
+                    Ok(E_TOKEN_FAILURE),
+                    "{result}"
+                );
+            }
+        }
+        // An unknown user handle is rejected before anything completes.
+        let bad_block = 0x1b00;
+        memory.write_u64(bad_block, 0).unwrap();
+        memory.write_u64(rsp + 72, bad_block).unwrap();
+        assert_eq!(
+            call(
+                "XUserGetTokenAndSignatureAsync",
+                0,
+                0,
+                0x1900,
+                0x1a00,
+                rsp,
+                &mut memory
+            ),
+            Ok(E_INVALIDARG)
+        );
+        assert_eq!(
+            super::super::xasync::native_offline_status(&state, bad_block),
+            E_INVALIDARG
+        );
+    }
+
+    #[test]
+    fn failed_association_submission_unannounces_for_retry() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        state.xusers.lock().unwrap().directory = Some(LocalUserDirectory::with_default_fixture());
+        let mut registry = ImportRegistry::new();
+        register(&mut registry, &state);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x3000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let handler = &registry
+            .binding(MODULE, "XUserRegisterForDeviceAssociationChanged")
+            .unwrap()
+            .handler;
+        let token_out = 0x1200;
+        assert_eq!(
+            handler(
+                &Win64Args {
+                    rcx: 0xdead_0000,
+                    rdx: 0xabc,
+                    r8: 0x5000,
+                    r9: token_out,
+                    rsp: 0,
+                },
+                &mut CpuState::new(0, 0),
+                &mut memory,
+            ),
+            Ok(0)
+        );
+        let token = memory.read_u64(token_out).unwrap();
+        assert_ne!(token, 0);
+
+        // Sign-in state plus a known device: the delivery is built (and
+        // marked announced), but its queue handle is unknown, so the
+        // submission fails and must clear the mark for a later retry.
+        let change_buffer =
+            state.xusers.lock().unwrap().association_callbacks[&token].change_buffer;
+        assert_ne!(change_buffer, 0);
+        let deliveries = {
+            let mut users = state.xusers.lock().unwrap();
+            users.signed_in_local_id = Some(1);
+            users.note_gamepad_device([7u8; 32])
+        };
+        assert_eq!(deliveries.len(), 1);
+        assert!(
+            state.xusers.lock().unwrap().association_callbacks[&token]
+                .announced
+                .contains(&[7u8; 32])
+        );
+        submit_association_deliveries(&state, &mut memory, deliveries);
+        assert!(
+            !state.xusers.lock().unwrap().association_callbacks[&token]
+                .announced
+                .contains(&[7u8; 32])
+        );
+        // The next trigger announces the same device again.
+        let retry = state.xusers.lock().unwrap().note_gamepad_device([7u8; 32]);
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].change_buffer, change_buffer);
+        assert_eq!(retry[0].token, token);
+        let _ = change_buffer;
+        let _ = change_buffer;
     }
 }

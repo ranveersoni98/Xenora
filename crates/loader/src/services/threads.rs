@@ -661,6 +661,37 @@ impl ThreadTable {
         force_semaphore_token(state, &object)
     }
 
+    /// Whether thread `id`'s saved stack references the guest Bink ring
+    /// ticket word (preferred VA `0x149dd6e88`, or its relocated runtime
+    /// VA under the `0x150000000` image base). The ring consumer thread
+    /// parks through its ticket futex helper with the ticket address in
+    /// its stack frame (observed live: stack slot +0x28), and unlike
+    /// futex-lock waiters it does NOT recheck any condition after a
+    /// semaphore wake — it copies the next ring slot unconditionally.
+    /// A forced token there therefore fabricates an empty-slot pop
+    /// (wr26: ring count `-1`, slot selector 0, NULL `this` AV), so the
+    /// stall-breaker must never inject tokens into such waiters.
+    pub(crate) fn wait_stack_references_ring_ticket(
+        &self,
+        memory: &GuestMemory,
+        id: u32,
+    ) -> bool {
+        let Some(thread) = self.threads.get(&id) else {
+            return false;
+        };
+        let Some(cpu) = thread.cpu.as_ref() else {
+            return false;
+        };
+        let rsp = cpu.get(Register::Rsp);
+        const TICKET_VAS: [u64; 2] = [0x149d_d6e88, 0x159d_d6e88];
+        (0..9_u64).any(|i| {
+            memory
+                .read_u64(rsp + i * 8)
+                .map(|word| TICKET_VAS.contains(&word))
+                .unwrap_or(false)
+        })
+    }
+
     pub(crate) fn wait_probe_snapshot(&self, id: u32, now: u64) -> WaitProbe {
         let Some(thread) = self.threads.get(&id) else {
             return WaitProbe::NotReady;

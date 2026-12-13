@@ -2540,7 +2540,7 @@ impl Scheduler {
     /// posted, so default runs never inject one (see
     /// `stall_breaker_enabled_from`); `XENORA_STALL_BREAKER=1` re-enables
     /// this lost-post recovery for diagnosis.
-    fn force_longparked_semaphore_tokens(&self, turns: usize) {
+    fn force_longparked_semaphore_tokens(&self, turns: usize, memory: &GuestMemory) {
         const MIN_AGE_TURNS: usize = 50_000;
         const MIN_INTERVAL_TURNS: usize = 4_096;
         if !self.stall_breaker_enabled {
@@ -2593,6 +2593,24 @@ impl Scheduler {
         }
         let table = self.state.threads.lock().expect("guest thread table");
         for id in due {
+            // Ring-consumer exclusion (wr26 proof): a waiter whose stack
+            // references the Bink ring ticket pops the next slot
+            // unconditionally on wake, so a fabricated token manufactures
+            // an empty-slot pop (ring count went to -1, NULL `this` AV).
+            // Futex-lock waiters re-CAS their lock word and arbitrate
+            // safely; ticket waiters must only wake on a real producer
+            // post, which increments the ticket they park on.
+            if table.wait_stack_references_ring_ticket(memory, id) {
+                static SKIPPED: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let n = SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n == 1 || n % 1024 == 0 {
+                    eprintln!(
+                        "[stall-breaker] skipped forced token for ring-ticket waiter thread={id} occurrence={n} (ticket/count recheck unverified for ring consumers; wr26 empty-slot AV)"
+                    );
+                }
+                continue;
+            }
             table.force_semaphore_token_for_id(&self.state, id);
         }
     }
@@ -2974,7 +2992,7 @@ impl Scheduler {
         // always on the forced pass, before candidates are collected
         // so a recovered waiter joins this pass.
         if forced || report.turns % 256 == 0 {
-            self.force_longparked_semaphore_tokens(report.turns);
+            self.force_longparked_semaphore_tokens(report.turns, memory);
         }
         loop {
             let (candidates, deadline_due) = self.blocked(report);

@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Extended the env-gated graph-owner dump to the two live dependency sub-objects at owner `+0x30`/`+0x40` (wr40 plateau ptrs `0x1c07c25060`/`0x1c07c22d40`, slots consumed in slot order), dumping their head fields with the same offset set so the frozen 123-node chain's remaining dependencies can be named. Diagnostics only, off by default.
+
 - Added an env-gated graph-owner diagnostic dump (`XENORA_GRAPH_OWNER_DUMP=1`): heartbeat samples now also print the graph owner pointer (dereferenced through the latch-watch cell each sample, since the owner allocation varies per run) and qwords at offsets `0x00..0x60`, `0xA0/0xA8/0xB0/0xB8/0xC0`, and `0x600/0x608`, to name the fields behind the deterministic 123-outstanding graph freeze. Off by default; diagnostics only. Scoped scheduler test passes; no behavior change claimed.
 
 - Excluded object (handle) waits from stall-breaker forced tokens: a live run proved the second unsafe class — the breaker fabricated a token on a guest lock-free queue worker's semaphore (token gen 9736559, resume gen 9736561) and the worker popped a null list head (`[reg+0x158]` AV at `0x1541ea314`), because handle-wait returns are themselves the acquisition signal with no lock-word recheck to arbitrate, exactly like the wr26 ring ticket. The breaker now skips every `Pending::Objects` waiter (sampled log) and is inert by design pending a lost-post root fix; the direct `force_semaphore_token` unit contract is unchanged. Scoped breaker tests pass. No boot claim is made.

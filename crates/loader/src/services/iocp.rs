@@ -650,4 +650,38 @@ mod tests {
         assert_eq!(get_ex(&state, &mut memory, port, 4, 0, 1), Ok(1));
         assert_eq!(memory.read_u32(OUT), Ok(1));
     }
+
+    #[test]
+    fn posts_bump_wake_generation_so_parked_retrieval_retries_next_turn() {
+        let (state, _clock, mut memory, port) = attached();
+        assert!(matches!(
+            get(&state, &mut memory, port, u32::MAX),
+            Err(ExitReason::GuestBlocked)
+        ));
+        let generation = state.hooks.wake_generation();
+        assert_eq!(post_packet(&state, TEB, port, 7, 0x33, 0x44), Ok(1));
+        assert!(
+            state.hooks.wake_generation() > generation,
+            "PostQueuedCompletionStatus must signal (loss-free) so the parked retrieval retries"
+        );
+        assert_eq!(get(&state, &mut memory, port, u32::MAX), Ok(1));
+        assert_eq!(memory.read_u32(OUT), Ok(7));
+
+        // The file-completion path queues through the same signal.
+        assert!(matches!(
+            get(&state, &mut memory, port, u32::MAX),
+            Err(ExitReason::GuestBlocked)
+        ));
+        let generation = state.hooks.wake_generation();
+        let port_arc = port_for(&state, port).expect("completion port");
+        queue_file_completion(&state, &port_arc, 9, 0x55, 0x66);
+        assert!(
+            state.hooks.wake_generation() > generation,
+            "queue_file_completion must signal (loss-free) so the parked retrieval retries"
+        );
+        assert_eq!(get(&state, &mut memory, port, u32::MAX), Ok(1));
+        assert_eq!(memory.read_u32(OUT), Ok(9));
+        assert_eq!(memory.read_u64(OUT + 8), Ok(0x55));
+        assert_eq!(memory.read_u64(OUT + 16), Ok(0x66));
+    }
 }

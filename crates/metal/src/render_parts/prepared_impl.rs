@@ -12,9 +12,7 @@ fn retained_target_format_allowed(
     format: PreparedRenderTargetFormat,
     target_texture_present: bool,
 ) -> bool {
-    raw_format
-        || target_texture_present
-        || format == PreparedRenderTargetFormat::Rgba8Unorm
+    raw_format || target_texture_present || format == PreparedRenderTargetFormat::Rgba8Unorm
 }
 
 /// Exact-match predicate for an in-place retained render target: the
@@ -30,9 +28,7 @@ fn retained_target_matches(
     texture_sample_count: usize,
     extent: [usize; 2],
 ) -> bool {
-    format.metal() == texture_format
-        && texture_extent == extent
-        && texture_sample_count == 1
+    format.metal() == texture_format && texture_extent == extent && texture_sample_count == 1
 }
 
 /// A freshly created Shared render target kept for reuse by a later
@@ -63,6 +59,25 @@ thread_local! {
 }
 
 impl NativeCompute {
+    /// Scaled draw extent for opt-in render scaling (`XENORA_RENDER_SCALE`,
+    /// parsed and gated in the CLI runner): `floor(extent * scale)` per axis,
+    /// clamped to at least 1. Returns `None` when scaling is off — scale
+    /// outside `[0.5, 1.0)`, non-finite, a zero axis, or a result identical to
+    /// the full extent — so callers fall back to the unscaled extent
+    /// byte-identically. Pure/no-GPU so the scaled case is unit-testable.
+    /// The prepared draw below sets its viewport from the passed extent and
+    /// requires a retained target of exactly that extent, so a caller that
+    /// passes this extent and a matching scaled allocation gets viewport
+    /// following the scaled extent with no scissor change.
+    pub fn scaled_render_extent(extent: [usize; 2], scale: f32) -> Option<[usize; 2]> {
+        if !scale.is_finite() || !(0.5..1.0).contains(&scale) || extent.contains(&0) {
+            return None;
+        }
+        let scaled = |v: usize| ((v as f32 * scale).floor() as usize).max(1);
+        let out = [scaled(extent[0]), scaled(extent[1])];
+        (out != extent).then_some(out)
+    }
+
     fn new_fresh_render_target(
         &self,
         format: MTLPixelFormat,
@@ -80,7 +95,10 @@ impl NativeCompute {
         self.device
             .newTextureWithDescriptor(&texture_descriptor)
             .ok_or_else(|| {
-                MetalError::new("newTextureWithDescriptor", "render target allocation failed")
+                MetalError::new(
+                    "newTextureWithDescriptor",
+                    "render target allocation failed",
+                )
             })
     }
 
@@ -363,6 +381,27 @@ impl NativeCompute {
                 "stencil requires depth/stencil attachment",
             ));
         }
+        // Error-path validation hoisted before any command buffer or
+        // encoder exists (A3 #6): a rejected draw must not leave an
+        // encoded-but-uncommitted command buffer behind. Buffer
+        // allocation failures mid-encode remain possible; they drop the
+        // uncommitted command buffer without executing it.
+        if let Some((indices, index_count)) = index_buffer
+            && (index_count == 0
+                || !index_count.is_multiple_of(3)
+                || indices.len() < index_count as usize)
+        {
+            return Err(MetalError::new(
+                "render_with_prepared_pipeline",
+                "invalid index buffer count",
+            ));
+        }
+        if let Some((token, _)) = depth {
+            let tex = token.phoenix_v368_depth_texture()?;
+            if tex.width() != width || tex.height() != height {
+                return Err(MetalError::new("V36.8 DSV", "extent mismatch"));
+            }
+        }
         // Validation passed: this draw will encode with `prepared`, so
         // record its key hash in the drawn manifest when one is enabled.
         // No-op when no manifest is enabled.
@@ -404,7 +443,8 @@ impl NativeCompute {
 
             let pass = MTLRenderPassDescriptor::renderPassDescriptor();
             for (index, (slot, attachment)) in colors.iter().zip(attachments).enumerate() {
-                let [red, green, blue, alpha] = attachment.clear.map(|value| f64::from(value) / 255.0);
+                let [red, green, blue, alpha] =
+                    attachment.clear.map(|value| f64::from(value) / 255.0);
                 // SAFETY: index is below the prepared color-format count (1..=8)
                 // and MTLRenderPassDescriptor always has eight color attachments.
                 let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(index) };
@@ -424,12 +464,14 @@ impl NativeCompute {
                     };
                     // SAFETY: existing has length width * height * bpp (checked above) and the fresh texture is this format, Shared.
                     unsafe {
-                        slot.texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
-                            region,
-                            0,
-                            NonNull::new(existing.as_ptr().cast_mut().cast()).expect("non-null pixels"),
-                            width * slot.bpp,
-                        );
+                        slot.texture
+                            .replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                                region,
+                                0,
+                                NonNull::new(existing.as_ptr().cast_mut().cast())
+                                    .expect("non-null pixels"),
+                                width * slot.bpp,
+                            );
                     }
                     color.setLoadAction(MTLLoadAction::Load);
                 } else {
@@ -589,15 +631,7 @@ impl NativeCompute {
             }
 
             if let Some((indices, index_count)) = index_buffer {
-                if index_count == 0
-                    || !index_count.is_multiple_of(3)
-                    || indices.len() < index_count as usize
-                {
-                    return Err(MetalError::new(
-                        "render_with_prepared_pipeline",
-                        "invalid index buffer count",
-                    ));
-                }
+                // Count/length were validated before command-buffer creation.
                 let ib = self.new_buffer(&indices[..index_count as usize])?;
                 // SAFETY: index buffer is validated to hold at least index_count u32 indices.
                 unsafe {
@@ -842,5 +876,42 @@ mod retained_target_tests {
             4,
             extent,
         ));
+    }
+
+    #[test]
+    fn scaled_render_extent_scales_and_refuses_off_or_noop_cases() {
+        // In-range scales floor per axis (1920x1080 at 0.75 / 0.5).
+        assert_eq!(
+            NativeCompute::scaled_render_extent([1920, 1080], 0.75),
+            Some([1440, 810])
+        );
+        assert_eq!(
+            NativeCompute::scaled_render_extent([1920, 1080], 0.5),
+            Some([960, 540])
+        );
+        // Odd extents floor, never round up past the full extent.
+        assert_eq!(
+            NativeCompute::scaled_render_extent([1279, 719], 0.5),
+            Some([639, 359])
+        );
+        // Off: below range, at/above 1.0, and non-finite scales.
+        assert_eq!(
+            NativeCompute::scaled_render_extent([1920, 1080], 0.49),
+            None
+        );
+        assert_eq!(NativeCompute::scaled_render_extent([1920, 1080], 1.0), None);
+        assert_eq!(NativeCompute::scaled_render_extent([1920, 1080], 1.5), None);
+        assert_eq!(
+            NativeCompute::scaled_render_extent([1920, 1080], f32::NAN),
+            None
+        );
+        assert_eq!(
+            NativeCompute::scaled_render_extent([1920, 1080], f32::INFINITY),
+            None
+        );
+        // Zero axes and no-op results (1x1 cannot shrink) refuse scaling.
+        assert_eq!(NativeCompute::scaled_render_extent([0, 1080], 0.5), None);
+        assert_eq!(NativeCompute::scaled_render_extent([1920, 0], 0.5), None);
+        assert_eq!(NativeCompute::scaled_render_extent([1, 1], 0.5), None);
     }
 }

@@ -593,8 +593,12 @@ fn dispatch(name: &str, s: &mut State, a: &Win64Args, m: &mut GuestMemory, now: 
         }
         "Wait" | "ShouldSkip" => {
             let p = s.get(a.rcx)?;
+            // BINKNOSKIP on the open: never advise skipping, whatever the
+            // presentation lateness.
             let value = if name == "Wait" {
                 p.cursor.due(&p.movie, now).map(|v| !v)
+            } else if p.open_flags & W48_NO_SKIP != 0 {
+                Ok(false)
             } else {
                 p.cursor.should_skip(&p.movie, now)
             }
@@ -814,6 +818,8 @@ fn wave37_control(
         "BinkWait" => Ok(u64::from(
             !p.cursor.due(&p.movie, now).map_err(|_| INVALID)?,
         )),
+        // BINKNOSKIP on the open: never advise skipping (see dispatch).
+        "BinkShouldSkip" if p.open_flags & W48_NO_SKIP != 0 => Ok(0),
         "BinkShouldSkip" => Ok(u64::from(
             p.cursor.should_skip(&p.movie, now).map_err(|_| INVALID)?,
         )),
@@ -1546,6 +1552,15 @@ fn wave47_register(
 // guest sound-open is not invoked (see Wave48SoundRegistration). The
 // movie bytes come from a bounded guest memory span or the synthetic drive.
 const W48_WILL_LOOP: u32 = 0x80;
+/// `BINKNOSKIP` (public Bink header): do not skip frames when falling
+/// behind, so `BinkShouldSkip` always reports false for such a movie.
+const W48_NO_SKIP: u32 = 0x0008_0000;
+/// Open modes this fixture cannot service at all: `BINKSIMULATE`
+/// (0x0040_0000), `BINKFILEHANDLE` (0x0080_0000, the source argument is a
+/// file handle, not a name or memory pointer) and `BINKIOPROCESSOR`
+/// (0x0200_0000, custom guest I/O callbacks). Opens naming any of them
+/// fail closed (null handle) instead of silently reading the wrong source.
+const UNSUPPORTED_OPEN_IO: u32 = 0x0040_0000 | 0x0080_0000 | 0x0200_0000;
 const W48_HBINK_BYTES: usize = 64;
 const W48_HBINK_PREFIX: usize = 36;
 const W48_LIMIT: crate::cpu::ExitReason = crate::cpu::ExitReason::IllegalInstruction(0xfe);
@@ -1657,7 +1672,7 @@ struct OpenOptions {
 // Buffer sizing has no effect on the resident copy. Simulated I/O, OS
 // handles and custom I/O processors cannot be serviced by this path.
 fn open_options(m: &GuestMemory, ptr: u64, flags: u32) -> R<OpenOptions> {
-    if flags & (0x0040_0000 | 0x0080_0000 | 0x0200_0000) != 0 {
+    if flags & UNSUPPORTED_OPEN_IO != 0 {
         return Err(NOT_IMPL);
     }
     let mut opt = OpenOptions::default();
@@ -1719,7 +1734,24 @@ fn native_open(
         let len = wave46_options(m, ptr)?;
         return s.open(&read(m, a.rcx, len)?, now);
     }
-    let opt = open_options(m, ptr, flags)?;
+    let opt = if with_options {
+        open_options(m, ptr, flags)?
+    } else {
+        // Plain BinkOpen has no options struct. Its BINKFILEOFFSET
+        // (0x20), BINKFRAMERATE (0x1000) and BINKSNDTRACK (0x4000) bits
+        // name values previously set through BinkSetFileOffset /
+        // BinkSetFrameRate / BinkSetSoundTrack, none of which this
+        // fixture registers; their unset defaults (file offset 0,
+        // container frame rate, every track) therefore apply instead of
+        // failing the open for want of a struct that was never passed.
+        // The unsupported-IO-mode rejection is shared with the options
+        // path, and BinkOpenWithOptions with a null struct plus those
+        // bits still fails in `open_options` above.
+        if flags & UNSUPPORTED_OPEN_IO != 0 {
+            return Err(NOT_IMPL);
+        }
+        OpenOptions::default()
+    };
     let bytes = if flags & FROM_MEMORY != 0 {
         if a.rcx == 0 {
             return Err(INVALID);
@@ -1731,6 +1763,19 @@ fn native_open(
         read(m, src, len)?
     } else {
         let name = wave48_read_name(m, a.rcx).ok_or(INVALID)?;
+        if s.os_file_callbacks.is_some() {
+            // The fixture accepted `BinkSetOSFileCallbacks` without
+            // invoking it (see wave47_register): the registered guest
+            // callbacks are never called on this path, and the name is
+            // read from the synthetic drive instead. Log the divergence
+            // once per open so a synthetic run whose only copy of the
+            // movie is reachable through the title's callbacks is
+            // diagnosable; on the real-DLL path the guest callbacks run
+            // as guest code and this fixture code never executes.
+            eprintln!(
+                "[bink] BinkOpen name={name:?}: title-registered OS file callbacks are not invoked by the fallback fixture; reading the synthetic drive directly"
+            );
+        }
         let bytes = file(&name).ok_or(INVALID)?;
         if opt.offset == 0 {
             bytes
@@ -1779,6 +1824,9 @@ fn wave48_register(
         let shared = Arc::clone(shared);
         let runtime = Arc::clone(runtime);
         registry.register_with_status(WAVE37_DLL, name, ServiceStatus::Partial, move |a, _, m| {
+            runtime
+                .bink_open_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut s = shared.lock().map_err(|_| W48_LIMIT)?;
             Ok(native_open(
                 &mut s,
@@ -1803,13 +1851,30 @@ fn wave48_register(
 /// as a runtime image), its exports — `BinkOpenWithOptions` included —
 /// win and this fixture never shadows them; the fixture serves only runs
 /// where no such image is present.
+///
+/// Remaining eager-registration interaction, outside these files: CLI
+/// auto-package discovery treats a module as host-served when this
+/// registry resolves every observed symbol for it, so a beside-executable
+/// real `Bink2Scarlett.dll` whose observed imports are all within this
+/// fixture's name surface is not auto-admitted at startup (the late
+/// `LoadLibrary` beside-executable path now exempts this name as
+/// package-preferred in `module_store`, and explicit `--package` /
+/// runtime-image admission is unaffected). When a registry is instead
+/// constructed with this module as an explicit image provider
+/// (`ImportRegistry::with_image_providers`), the native-name
+/// registrations are skipped entirely below: the fixture must neither
+/// claim the selected image's exports nor panic against the provider
+/// check. The synthetic `xenora_bink_fixture.dll` surface registers
+/// under a different module name and is unaffected either way.
 pub(super) fn register(registry: &mut ImportRegistry, runtime: &Arc<ServicesState>) {
     let shared = Arc::new(Mutex::new(State::default()));
-    wave37_register(registry, runtime, &shared);
-    wave38_register(registry, runtime, &shared);
-    wave46_register(registry, runtime, &shared);
-    wave47_register(registry, runtime, &shared);
-    wave48_register(registry, runtime, &shared);
+    if !registry.is_image_provider(WAVE37_DLL) {
+        wave37_register(registry, runtime, &shared);
+        wave38_register(registry, runtime, &shared);
+        wave46_register(registry, runtime, &shared);
+        wave47_register(registry, runtime, &shared);
+        wave48_register(registry, runtime, &shared);
+    }
     for &name in OPS {
         let s = Arc::clone(&shared);
         let clock = Arc::clone(runtime);
@@ -2625,6 +2690,135 @@ mod tests {
         assert_eq!(
             wave46_dispatch("BinkDoFrameAsync", &mut s, &bad, &mut m, 0),
             Err(INVALID)
+        );
+    }
+
+    #[test]
+    fn plain_open_setter_flags_use_fixture_defaults() {
+        use crate::memory::MemoryPermissions;
+        let mut m = GuestMemory::new();
+        m.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        m.write_bytes(0x10000, &fixture()).unwrap();
+        let mut s = State::default();
+        // Plain BinkOpen (no options struct) carrying the setter-backed
+        // bits BINKFILEOFFSET | BINKFRAMERATE | BINKSNDTRACK plus
+        // BINKWILLLOOP and BINKFROMMEMORY: no setter was ever called, so
+        // the unset defaults apply (offset 0, container rate) and the
+        // open succeeds; WILL_LOOP still lands in the prefix flags.
+        let mut a = native_args();
+        a.rdx = (FROM_MEMORY | 0x20 | 0x1000 | 0x4000 | W48_WILL_LOOP) as u64;
+        let h = native_open(&mut s, &mut m, &a, false, 0, |_| panic!()).unwrap();
+        assert_eq!(
+            m.read_u32(h + 32).unwrap(),
+            FROM_MEMORY | 0x20 | 0x1000 | 0x4000 | W48_WILL_LOOP
+        );
+        // Container rate untouched (25/1 in the fixture header).
+        assert_eq!(m.read_u32(h + 20).unwrap(), 25);
+        assert_eq!(m.read_u32(h + 24).unwrap(), 1);
+        let p = s.get(h).unwrap();
+        assert_eq!(
+            p.open_flags,
+            FROM_MEMORY | 0x20 | 0x1000 | 0x4000 | W48_WILL_LOOP
+        );
+        assert_eq!(p.movie.fps_num, 25);
+        // Loop behaviour was taken from the same flag word.
+        p.seek(2, 0).unwrap();
+        p.inspect().unwrap();
+        assert!(p.advance(0).unwrap());
+        assert_eq!(s.get(h).unwrap().cursor.position(), 0);
+        // BinkOpenWithOptions with a null struct plus a setter-backed
+        // bit still fails closed rather than inventing an options read.
+        let mut b = native_args();
+        b.rdx = 0;
+        b.r8 = 0x20;
+        assert_eq!(
+            native_open(&mut s, &mut m, &b, true, 0, |_| panic!()),
+            Err(INVALID)
+        );
+        // And a name-based plain open with the setter bits reads the
+        // fixture bytes at offset 0 through the file callback.
+        let mut s2 = State::default();
+        let mut c = native_args();
+        m.write_bytes(0x10100, b"movie.bik\0").unwrap();
+        c.rcx = 0x10100;
+        c.rdx = 0x20 | 0x1000 | W48_WILL_LOOP as u64;
+        let h2 = native_open(&mut s2, &mut m, &c, false, 0, |name| {
+            assert_eq!(name, "movie.bik");
+            Some(fixture())
+        })
+        .unwrap();
+        assert_eq!(s2.get(h2).unwrap().movie.frame_count(), 3);
+    }
+
+    #[test]
+    fn noskip_open_flag_suppresses_should_skip() {
+        use crate::memory::MemoryPermissions;
+        let mut s = State::default();
+        let h = s
+            .open_at(&fixture(), 0, 0x10000, W48_NO_SKIP, true)
+            .unwrap();
+        // Late enough that an ordinary movie reports skip (see
+        // wave37_controls); BINKNOSKIP suppresses it on both the
+        // native-name and synthetic dispatch paths.
+        assert_eq!(
+            wave37_control(&mut s, "BinkShouldSkip", h, 0, 0, 900_000),
+            Ok(0)
+        );
+        let mut m = GuestMemory::new();
+        m.map_region(0x20000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let a = Win64Args {
+            rcx: h,
+            rdx: 0x20000,
+            r8: 0,
+            r9: 0,
+            rsp: 0,
+        };
+        assert_eq!(dispatch("ShouldSkip", &mut s, &a, &mut m, 900_000), Ok(()));
+        assert_eq!(m.read_u64(0x20000).unwrap(), 0);
+        // Control: the same movie without the flag still skips.
+        let h2 = s.open_at(&fixture(), 0, 0x11000, 0, true).unwrap();
+        assert_eq!(
+            wave37_control(&mut s, "BinkShouldSkip", h2, 0, 0, 900_000),
+            Ok(1)
+        );
+        // Clearing nothing else: BinkWait is unaffected by NOSKIP.
+        assert_eq!(wave37_control(&mut s, "BinkWait", h, 0, 0, 900_000), Ok(0));
+    }
+
+    #[test]
+    fn image_provider_selection_skips_native_bink_registrations() {
+        use crate::import_table::ImportName;
+        let mut registry = ImportRegistry::with_image_providers(&[WAVE37_DLL]).unwrap();
+        let runtime = Arc::new(ServicesState::new(Arc::new(
+            crate::services::MockClock::new(0),
+        )));
+        register(&mut registry, &runtime);
+        for name in [
+            "BinkOpen",
+            "BinkOpenWithOptions",
+            "BinkClose",
+            "BinkSetOSFileCallbacks",
+            "BinkSetSoundSystem",
+            "BinkGetFrameBuffersInfo",
+            "BinkDoFrame",
+            "BinkGoto",
+            "BinkSetVolume",
+            "BinkPause",
+        ] {
+            assert!(
+                registry
+                    .resolve(WAVE37_DLL, &ImportName::Name(name.to_owned()))
+                    .is_none(),
+                "{name} must not be claimed by the fixture under an image provider"
+            );
+        }
+        // The synthetic fixture module is a different name and stays.
+        assert!(
+            registry
+                .resolve(DLL, &ImportName::Name("OpenMemory".to_owned()))
+                .is_some()
         );
     }
 }

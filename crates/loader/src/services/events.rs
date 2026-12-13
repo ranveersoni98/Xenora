@@ -195,6 +195,63 @@ const EVENT_TRACE_RELEASE_SEMAPHORE: u8 = 2;
 const EVENT_TRACE_SET_OR_RESET: u8 = 3;
 const EVENT_TRACE_SIGNAL_HANDLE: u8 = 4;
 const EVENT_TRACE_PULSE_EVENT: u8 = 5;
+const EVENT_TRACE_RESUME: u8 = 6;
+
+/// Filtered-trace target from `XENORA_EVENT_TRACE_ID=<inner-ptr-hex>`,
+/// parsed once: when set, only transitions naming that inner waitable
+/// `Arc` log (all of them, bypassing the global sampling below, bounded
+/// to the first 10,000), regardless of `XENORA_EVENT_TRACE`.
+fn event_trace_id_filter() -> Option<u64> {
+    static FILTER: OnceLock<Option<u64>> = OnceLock::new();
+    *FILTER.get_or_init(|| {
+        std::env::var("XENORA_EVENT_TRACE_ID")
+            .ok()
+            .and_then(|raw| parse_event_trace_id(&raw))
+    })
+}
+
+/// Parse a `<inner-ptr-hex>` filter value, with or without `0x`.
+fn parse_event_trace_id(raw: &str) -> Option<u64> {
+    let raw = raw.trim();
+    let hex = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix("0X"))
+        .unwrap_or(raw);
+    if hex.is_empty() {
+        return None;
+    }
+    u64::from_str_radix(hex, 16).ok()
+}
+
+/// Whether any of `pointers` is the filtered waitable.
+fn event_trace_id_matches(filter: Option<u64>, pointers: &[u64]) -> bool {
+    filter.is_some_and(|target| pointers.contains(&target))
+}
+
+/// Filtered-mode budget predicate: the first 10,000 matching transitions.
+fn event_trace_filtered_due(count: u64) -> bool {
+    count <= 10_000
+}
+
+fn event_trace_filtered_budget() -> bool {
+    static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let count = LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    event_trace_filtered_due(count)
+}
+
+/// Unified `[event-trace]` gate for one transition. In filtered mode
+/// (`XENORA_EVENT_TRACE_ID` set) only transitions naming the target
+/// waitable log, all of them up to the budget; `pointers` is built only
+/// then, so the ordinary path allocates nothing. Otherwise the global
+/// `XENORA_EVENT_TRACE=1` sampling decides.
+fn event_trace_wanted(kind: u8, key: u64, pointers: impl FnOnce() -> Vec<u64>) -> bool {
+    match event_trace_id_filter() {
+        Some(target) => {
+            event_trace_id_matches(Some(target), &pointers()) && event_trace_filtered_budget()
+        }
+        None => event_trace_sampled(kind, key),
+    }
+}
 
 /// Sampled `[event-trace]` decision: first 200 events per `(kind, key)`
 /// pair, then every 10,000th. Counters are only touched when tracing is
@@ -244,7 +301,7 @@ fn insert_waitable_handle(
             access,
         },
     );
-    if event_trace_enabled() {
+    if event_trace_enabled() || event_trace_id_filter().is_some() {
         // Sampled insert trace: first 200 inserts per waitable kind, then
         // every 10,000th; the kind string is only formatted when sampled.
         let variant = match &*object.lock().expect("guest waitable state") {
@@ -253,7 +310,8 @@ fn insert_waitable_handle(
             Waitable::Mutex { .. } => 2,
             Waitable::Thread { .. } => 3,
         };
-        if event_trace_sampled(EVENT_TRACE_INSERT, variant) {
+        let object_ptr = Arc::as_ptr(&object) as u64;
+        if event_trace_wanted(EVENT_TRACE_INSERT, variant, move || vec![object_ptr]) {
             let kind = match &*object.lock().expect("guest waitable state") {
                 Waitable::Event {
                     manual_reset,
@@ -267,7 +325,8 @@ fn insert_waitable_handle(
                 Waitable::Thread { id, .. } => format!("Thread(id={id})"),
             };
             eprintln!(
-                "[event-trace] insert_waitable handle={handle:#x} ptr={object:p} kind={kind} teb={teb:#x}"
+                "[event-trace] insert_waitable handle={handle:#x} ptr={object:p} kind={kind} teb={teb:#x} gen={}",
+                state.hooks.wake_generation()
             );
         }
     }
@@ -703,6 +762,14 @@ fn wait_for_resolved_objects(
     // parked yet is at or below every snapshot, so it never latches for
     // this wait; a pulse after this point advances past the snapshot.
     let pulse_epochs = pulse_snapshot(waitables);
+    // Check-and-park atomicity: the handle-based caller (`wait_for_objects`)
+    // holds the object-table lock across this call, and every release path
+    // (ReleaseMutex, SignalObjectAndWait, abandonment) takes that lock
+    // before mutating its waitable, so a release cannot land between the
+    // `try_satisfy` check below and the Pending insert. The table-free
+    // caller (`signal_and_wait`) is covered by the loss-free wake
+    // generation: a racing release bumps it, and the scheduler retries a
+    // newly blocked thread on the next pass regardless.
     if let Some(result) = try_satisfy(waitables, all, teb) {
         return result;
     }
@@ -722,12 +789,17 @@ fn wait_for_resolved_objects(
     });
     // Sampled park trace: first 200 parks per TEB, then every 10,000th;
     // the pointer list is only formatted when sampled.
-    if event_trace_sampled(EVENT_TRACE_PARK, teb) {
+    if event_trace_wanted(EVENT_TRACE_PARK, teb, || {
+        waitables.iter().map(|w| Arc::as_ptr(w) as u64).collect()
+    }) {
         let ptrs: Vec<String> = waitables
             .iter()
             .map(|w| format!("{:p}", Arc::as_ptr(w)))
             .collect();
-        eprintln!("[event-trace] park teb={teb:#x} ptrs={ptrs:?} all={all} timeout={timeout}");
+        eprintln!(
+            "[event-trace] park teb={teb:#x} ptrs={ptrs:?} all={all} timeout={timeout} gen={}",
+            state.hooks.wake_generation()
+        );
     }
     state
         .threads
@@ -761,8 +833,33 @@ pub(super) fn resume_wait(state: &ServicesState, teb: u64) -> Option<Result<u64,
     let objects: Vec<&Arc<Mutex<Waitable>>> = pending.objects.iter().collect();
     let satisfied = try_satisfy_pulsed(&objects, Some(&pending.pulse_epochs), pending.all, teb);
     let result = satisfied.or_else(|| expired.then_some(Ok(WAIT_TIMEOUT)));
+    // Correlated resume trace (sampled like park, or filtered to one
+    // waitable): log completed waits with waiter TEB, inner identities
+    // and the wake generation at resume.
+    let resume_value = match &result {
+        Some(Ok(value)) => Some(*value),
+        _ => None,
+    };
+    let resume_ptrs: Vec<u64> = if event_trace_enabled() || event_trace_id_filter().is_some() {
+        pending
+            .objects
+            .iter()
+            .map(|object| Arc::as_ptr(object) as u64)
+            .collect()
+    } else {
+        Vec::new()
+    };
     if result.is_some() {
         table.waits.remove(&teb);
+    }
+    drop(table);
+    if let Some(value) = resume_value
+        && event_trace_wanted(EVENT_TRACE_RESUME, teb, || resume_ptrs.clone())
+    {
+        eprintln!(
+            "[event-trace] resume_wait teb={teb:#x} result={value:#x} ptrs={resume_ptrs:?} gen={}",
+            state.hooks.wake_generation()
+        );
     }
     Some(result.unwrap_or(Err(ExitReason::GuestBlocked)))
 }
@@ -881,6 +978,7 @@ impl ServicesState {
             Pending::Objects(wait) => wait.objects.as_slice(),
             _ => &[],
         });
+        let mut freed_any = false;
         for object in handles.chain(waiting) {
             if let Waitable::Mutex {
                 owner,
@@ -891,7 +989,15 @@ impl ServicesState {
                 && *owner == Some(teb)
             {
                 (*owner, *recursion, *abandoned) = (None, 0, true);
+                freed_any = true;
             }
+        }
+        // Abandoning is a release: wake parked waiters promptly (signal
+        // plus generation bump) instead of relying on the caller's later
+        // signal. The woken waiter re-checks under the object lock and
+        // consumes as WAIT_ABANDONED, so exactly one waiter proceeds.
+        if freed_any {
+            wake_object_waiters(self);
         }
     }
 }
@@ -1108,6 +1214,7 @@ pub(super) fn release_semaphore_typed(
     else {
         return state.fail(teb, ERROR_INVALID_HANDLE, 0);
     };
+    let waitable_ptr = Arc::as_ptr(waitable) as u64;
     let mut waitable = waitable.lock().expect("guest waitable state");
     let Waitable::Semaphore { count, maximum, .. } = &mut *waitable else {
         return state.fail(teb, ERROR_INVALID_HANDLE, 0);
@@ -1123,9 +1230,10 @@ pub(super) fn release_semaphore_typed(
     }
     *count += amount;
     // Sampled release trace: first 200 per kind, then every 10,000th.
-    if event_trace_sampled(EVENT_TRACE_RELEASE_SEMAPHORE, 0) {
+    if event_trace_wanted(EVENT_TRACE_RELEASE_SEMAPHORE, 0, move || vec![waitable_ptr]) {
         eprintln!(
-            "[event-trace] ReleaseSemaphore handle={handle:#x} teb={teb:#x} amount={amount} count_now={count}"
+            "[event-trace] ReleaseSemaphore handle={handle:#x} ptr={waitable_ptr:#x} teb={teb:#x} amount={amount} count_now={count} gen={}",
+            state.hooks.wake_generation()
         );
     }
     wake_object_waiters(state);
@@ -1157,6 +1265,65 @@ pub(super) fn create_event_typed(
             pulse_epoch: 0,
         },
         EVENT_ALL_ACCESS,
+    )
+}
+
+/// Memory-carrying legacy `CreateEvent` entry: a null name takes the
+/// plain path above; a named one unifies onto the shared named-event
+/// creation (wide or narrow per the entry point) instead of the
+/// memory-less entry's not-supported refusal.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn create_event_typed_mem(
+    state: &ServicesState,
+    memory: &GuestMemory,
+    teb: u64,
+    attributes: u64,
+    manual_reset: u64,
+    signaled: u64,
+    name: u64,
+    wide: bool,
+) -> Result<u64, ExitReason> {
+    if name == 0 {
+        return create_event_typed(state, teb, attributes, manual_reset, signaled, name);
+    }
+    let flags = u32::from(manual_reset as u32 != 0) | 2 * u32::from(signaled as u32 != 0);
+    create_named_event_inner(
+        state,
+        memory,
+        teb,
+        attributes,
+        name,
+        flags,
+        EVENT_ALL_ACCESS,
+        wide,
+    )
+}
+
+/// Memory-carrying legacy `CreateEventEx` entry, unified onto the named
+/// path the same way.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn create_event_ex_typed_mem(
+    state: &ServicesState,
+    memory: &GuestMemory,
+    teb: u64,
+    attributes: u64,
+    name: u64,
+    flags: u64,
+    access: u64,
+    wide: bool,
+) -> Result<u64, ExitReason> {
+    if name == 0 {
+        return create_event_ex_inner(state, Some(memory), teb, attributes, name, flags, access);
+    }
+    create_named_event_inner(
+        state,
+        memory,
+        teb,
+        attributes,
+        name,
+        flags as u32,
+        access as u32,
+        wide,
     )
 }
 
@@ -1235,9 +1402,12 @@ pub(super) fn set_or_reset_event_typed(
     *current = signaled;
     // Sampled set/reset trace: first 200 per kind (set vs reset), then
     // every 10,000th.
-    if event_trace_sampled(EVENT_TRACE_SET_OR_RESET, u64::from(signaled)) {
+    if event_trace_wanted(EVENT_TRACE_SET_OR_RESET, u64::from(signaled), || {
+        vec![event_ptr as u64]
+    }) {
         eprintln!(
-            "[event-trace] set_or_reset handle={handle:#x} ptr={event_ptr:p} signaled={signaled} teb={teb:#x}"
+            "[event-trace] set_or_reset handle={handle:#x} ptr={event_ptr:p} signaled={signaled} teb={teb:#x} gen={}",
+            state.hooks.wake_generation()
         );
     }
     if signaled {
@@ -1272,9 +1442,10 @@ pub(super) fn pulse_event_typed(
         return state.fail(teb, ERROR_ACCESS_DENIED, 0);
     }
     *pulse_epoch = pulse_epoch.wrapping_add(1);
-    if event_trace_sampled(EVENT_TRACE_PULSE_EVENT, 0) {
+    if event_trace_wanted(EVENT_TRACE_PULSE_EVENT, 0, || vec![event_ptr as u64]) {
         eprintln!(
-            "[event-trace] pulse_event handle={handle:#x} ptr={event_ptr:p} epoch={pulse_epoch} teb={teb:#x}"
+            "[event-trace] pulse_event handle={handle:#x} ptr={event_ptr:p} epoch={pulse_epoch} teb={teb:#x} gen={}",
+            state.hooks.wake_generation()
         );
     }
     wake_object_waiters(state);
@@ -1321,8 +1492,12 @@ pub(super) fn signal_event_handle(state: &ServicesState, handle: u64) -> bool {
     };
     *current = true;
     // Sampled signal trace: first 200 per kind, then every 10,000th.
-    if event_trace_sampled(EVENT_TRACE_SIGNAL_HANDLE, 0) {
-        eprintln!("[event-trace] signal_handle handle={handle:#x} ptr={event_ptr:p}");
+    // Host-side landing (graphics fence poll): no guest signaler TEB.
+    if event_trace_wanted(EVENT_TRACE_SIGNAL_HANDLE, 0, || vec![event_ptr as u64]) {
+        eprintln!(
+            "[event-trace] signal_handle handle={handle:#x} ptr={event_ptr:p} signaler=host gen={}",
+            state.hooks.wake_generation()
+        );
     }
     wake_object_waiters(state);
     true
@@ -2136,6 +2311,290 @@ mod tests {
         ));
         assert_eq!(pulse_event_typed(&state, TEST_TEB, event).unwrap(), 1);
     }
+
+    fn attach_main(state: &Arc<ServicesState>, memory: &GuestMemory) {
+        let main = crate::cpu::CpuState {
+            gs_base: TEST_TEB,
+            ..crate::cpu::CpuState::default()
+        };
+        state.attach_scheduler(&main, memory).unwrap();
+    }
+
+    fn mutex_owner_recursion(waitable: &Arc<Mutex<Waitable>>) -> (Option<u64>, u32, bool) {
+        match &*waitable.lock().unwrap() {
+            Waitable::Mutex {
+                owner,
+                recursion,
+                abandoned,
+                ..
+            } => (*owner, *recursion, *abandoned),
+            _ => panic!("expected mutex"),
+        }
+    }
+
+    #[test]
+    fn mutex_recursive_acquire_partial_release_then_wakes_one_waiter() {
+        let (state, mut memory) = test_state();
+        attach_main(&state, &memory);
+        let other_teb = TEST_TEB + 0x1000;
+        // Created with TEST_TEB as initial owner (recursion 1).
+        let mutex = create_mutex_typed(&state, &memory, TEST_TEB, 0, 1, 0, true).unwrap();
+        let waitable = waitable_arc(&state, mutex);
+        // Recursive acquire by the owner never parks: recursion rises to 2.
+        assert_eq!(poll(&state, &mut memory, mutex), WAIT_OBJECT_0);
+        assert_eq!(mutex_owner_recursion(&waitable), (Some(TEST_TEB), 2, false));
+        assert_eq!(poll(&state, &mut memory, mutex), WAIT_OBJECT_0);
+        assert_eq!(mutex_owner_recursion(&waitable), (Some(TEST_TEB), 3, false));
+        // Another thread cannot take it while any recursion entry is held.
+        assert_eq!(
+            wait_for_single(&state, &mut memory, other_teb, mutex, 0, 0, false).unwrap(),
+            WAIT_TIMEOUT as u32
+        );
+        // Partial releases preserve ownership/recursion and fire no wake.
+        let generation = state.hooks.wake_generation();
+        assert_eq!(release_mutex_typed(&state, TEST_TEB, mutex).unwrap(), 1);
+        assert_eq!(release_mutex_typed(&state, TEST_TEB, mutex).unwrap(), 1);
+        assert_eq!(state.hooks.wake_generation(), generation);
+        assert_eq!(mutex_owner_recursion(&waitable), (Some(TEST_TEB), 1, false));
+        // The final release frees the mutex and bumps the wake generation
+        // (central signal() bumps it; wake_object_waiters pairs both).
+        assert_eq!(release_mutex_typed(&state, TEST_TEB, mutex).unwrap(), 1);
+        assert!(state.hooks.wake_generation() > generation);
+        assert_eq!(mutex_owner_recursion(&waitable), (None, 0, false));
+        // Exactly one waiter proceeds: the other thread takes it...
+        assert_eq!(
+            wait_for_single(&state, &mut memory, other_teb, mutex, 0, 0, false).unwrap(),
+            WAIT_OBJECT_0 as u32
+        );
+        assert_eq!(
+            mutex_owner_recursion(&waitable),
+            (Some(other_teb), 1, false)
+        );
+        // ...and the former owner is now refused.
+        assert_eq!(poll(&state, &mut memory, mutex), WAIT_TIMEOUT);
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn mutex_release_by_non_owner_fails_without_waking_waiter() {
+        let (state, mut memory) = test_state();
+        attach_main(&state, &memory);
+        let owner_teb = TEST_TEB;
+        let waiter_teb = TEST_TEB + 0x1000;
+        let intruder_teb = TEST_TEB + 0x2000;
+        let mutex = create_mutex_typed(&state, &memory, owner_teb, 0, 1, 0, true).unwrap();
+        let waitable = waitable_arc(&state, mutex);
+        // Park the waiter exactly as an INFINITE wait does.
+        park_wait(&state, waiter_teb, vec![Arc::clone(&waitable)], false);
+        assert!(matches!(
+            resume_wait(&state, waiter_teb),
+            Some(Err(ExitReason::GuestBlocked))
+        ));
+        // Non-owner releases (parked waiter and a third thread) fail with
+        // ERROR_NOT_OWNER, change nothing, and fire no wake.
+        for teb in [waiter_teb, intruder_teb] {
+            let generation = state.hooks.wake_generation();
+            assert_eq!(release_mutex_typed(&state, teb, mutex).unwrap(), 0);
+            assert_eq!(state.last_error(teb), ERROR_NOT_OWNER);
+            assert_eq!(state.hooks.wake_generation(), generation);
+            assert_eq!(
+                mutex_owner_recursion(&waitable),
+                (Some(owner_teb), 1, false)
+            );
+            assert!(matches!(
+                resume_wait(&state, waiter_teb),
+                Some(Err(ExitReason::GuestBlocked))
+            ));
+        }
+        // The owner's release wakes the waiter, which re-checks under the
+        // lock and takes ownership exactly once.
+        let generation = state.hooks.wake_generation();
+        assert_eq!(release_mutex_typed(&state, owner_teb, mutex).unwrap(), 1);
+        assert!(state.hooks.wake_generation() > generation);
+        assert_eq!(resume_wait(&state, waiter_teb), Some(Ok(WAIT_OBJECT_0)));
+        assert_eq!(
+            mutex_owner_recursion(&waitable),
+            (Some(waiter_teb), 1, false)
+        );
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn abandoned_mutex_wakes_waiter_with_abandoned_result() {
+        let (state, mut memory) = test_state();
+        attach_main(&state, &memory);
+        let waiter_teb = TEST_TEB + 0x1000;
+        let mutex = create_mutex_typed(&state, &memory, TEST_TEB, 0, 1, 0, true).unwrap();
+        let waitable = waitable_arc(&state, mutex);
+        park_wait(&state, waiter_teb, vec![Arc::clone(&waitable)], false);
+        // Owner ends without releasing: abandonment itself wakes waiters.
+        let generation = state.hooks.wake_generation();
+        state.abandon_mutexes(TEST_TEB);
+        assert!(state.hooks.wake_generation() > generation);
+        assert_eq!(mutex_owner_recursion(&waitable), (None, 0, true));
+        // The woken waiter consumes as abandoned and becomes the owner
+        // with recursion 1; the abandoned flag is taken.
+        assert_eq!(resume_wait(&state, waiter_teb), Some(Ok(WAIT_ABANDONED_0)));
+        assert_eq!(
+            mutex_owner_recursion(&waitable),
+            (Some(waiter_teb), 1, false)
+        );
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn legacy_create_event_a_unifies_onto_named_path() {
+        let (state, mut memory) = test_state();
+        // Narrow (ANSI) name, as CreateEventA passes it.
+        memory.write_bytes(TEST_NAME, b"LegacyEvt\0").unwrap();
+        let first =
+            create_event_typed_mem(&state, &memory, TEST_TEB, 0, 1, 1, TEST_NAME, false).unwrap();
+        assert_ne!(first, 0);
+        assert_eq!(state.last_error(TEST_TEB), 0);
+        // A second create of the same name opens the same object.
+        let second =
+            create_event_typed_mem(&state, &memory, TEST_TEB, 0, 0, 0, TEST_NAME, false).unwrap();
+        assert_ne!(second, 0);
+        assert_ne!(second, first);
+        assert_eq!(state.last_error(TEST_TEB), ERROR_ALREADY_EXISTS);
+        assert!(Arc::ptr_eq(
+            &waitable_arc(&state, first),
+            &waitable_arc(&state, second)
+        ));
+        // Manual-reset + initially signaled from the first create: both
+        // handles observe the latched signal, and it is not consumed.
+        assert_eq!(poll(&state, &mut memory, first), WAIT_OBJECT_0);
+        assert_eq!(poll(&state, &mut memory, first), WAIT_OBJECT_0);
+        // The Ex form joins the same named object.
+        let third = create_event_ex_typed_mem(
+            &state,
+            &memory,
+            TEST_TEB,
+            0,
+            TEST_NAME,
+            0,
+            EVENT_ALL_ACCESS as u64,
+            false,
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(
+            &waitable_arc(&state, first),
+            &waitable_arc(&state, third)
+        ));
+        // An unreadable name is refused, not created.
+        assert_eq!(
+            create_event_typed_mem(&state, &memory, TEST_TEB, 0, 0, 0, TEST_UNMAPPED, false,)
+                .unwrap(),
+            0
+        );
+        assert_eq!(state.last_error(TEST_TEB), ERROR_NOT_SUPPORTED);
+    }
+
+    #[test]
+    fn parent_parked_on_event_resumes_when_child_signals() {
+        // Codex case 2: the parent parks INFINITE on an event; the child
+        // (another TEB) signals it; the parent's resume consumes exactly
+        // that signal.
+        let (state, mut memory) = test_state();
+        let event = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
+        let parent_teb = TEST_TEB;
+        let child_teb = TEST_TEB + 0x1000;
+        park_wait(&state, parent_teb, vec![waitable_arc(&state, event)], false);
+        assert!(matches!(
+            resume_wait(&state, parent_teb),
+            Some(Err(ExitReason::GuestBlocked))
+        ));
+        assert_eq!(
+            set_or_reset_event_typed(&state, child_teb, event, true).unwrap(),
+            1
+        );
+        assert_eq!(resume_wait(&state, parent_teb), Some(Ok(WAIT_OBJECT_0)));
+        // Auto-reset: the consumption took the signal with it.
+        assert_eq!(poll(&state, &mut memory, event), WAIT_TIMEOUT);
+        assert!(resume_wait(&state, parent_teb).is_none());
+    }
+
+    #[test]
+    fn two_parked_waiters_one_auto_reset_signal_exactly_one_resumes() {
+        // Codex case 4 at the parked-wait level: one SetEvent releases
+        // exactly one of two parked waiters; the loser stays parked
+        // until a second signal.
+        let (state, _memory) = test_state();
+        let event = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
+        let waitable = waitable_arc(&state, event);
+        for teb in [TEST_TEB + 0x1000, TEST_TEB + 0x2000] {
+            park_wait(&state, teb, vec![Arc::clone(&waitable)], false);
+        }
+        assert_eq!(
+            set_or_reset_event_typed(&state, TEST_TEB, event, true).unwrap(),
+            1
+        );
+        let first = resume_wait(&state, TEST_TEB + 0x1000);
+        let second = resume_wait(&state, TEST_TEB + 0x2000);
+        let consumed = [first, second]
+            .iter()
+            .filter(|result| matches!(result, Some(Ok(WAIT_OBJECT_0))))
+            .count();
+        assert_eq!(consumed, 1, "{first:?} {second:?}");
+        // Whichever lost is still parked (GuestBlocked), not timed out.
+        let loser = if matches!(first, Some(Ok(WAIT_OBJECT_0))) {
+            TEST_TEB + 0x2000
+        } else {
+            TEST_TEB + 0x1000
+        };
+        assert!(matches!(
+            resume_wait(&state, loser),
+            Some(Err(ExitReason::GuestBlocked))
+        ));
+        assert_eq!(
+            set_or_reset_event_typed(&state, TEST_TEB, event, true).unwrap(),
+            1
+        );
+        assert_eq!(resume_wait(&state, loser), Some(Ok(WAIT_OBJECT_0)));
+    }
+
+    #[test]
+    fn signal_before_park_satisfies_first_wait_without_parking() {
+        // Codex case 5: signal lands before the wait begins; the first
+        // (INFINITE) wait takes it immediately and never registers a
+        // park, and the signal is gone for the next waiter.
+        let (state, mut memory) = test_state();
+        let event = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
+        assert_eq!(
+            set_or_reset_event_typed(&state, TEST_TEB, event, true).unwrap(),
+            1
+        );
+        let waiter = TEST_TEB + 0x1000;
+        assert_eq!(
+            wait_for_single(&state, &mut memory, waiter, event, INFINITE, 0, false).unwrap(),
+            WAIT_OBJECT_0 as u32
+        );
+        assert!(!state.threads.lock().unwrap().waits.contains_key(&waiter));
+        assert_eq!(
+            wait_for_single(&state, &mut memory, waiter, event, 0, 0, false).unwrap(),
+            WAIT_TIMEOUT as u32
+        );
+    }
+
+    #[test]
+    fn event_trace_id_filter_parse_match_and_budget() {
+        // §5B filtered mode: hex with or without 0x, garbage rejected.
+        assert_eq!(parse_event_trace_id("0x1a2B"), Some(0x1a2b));
+        assert_eq!(parse_event_trace_id("0X1A2B"), Some(0x1a2b));
+        assert_eq!(parse_event_trace_id("1a2b"), Some(0x1a2b));
+        assert_eq!(parse_event_trace_id("zz"), None);
+        assert_eq!(parse_event_trace_id(""), None);
+        assert_eq!(parse_event_trace_id("0x"), None);
+        // Matching is by inner Arc identity among the transition's ptrs.
+        assert!(event_trace_id_matches(Some(0x20), &[0x10, 0x20, 0x30]));
+        assert!(!event_trace_id_matches(Some(0x99), &[0x10, 0x20]));
+        assert!(!event_trace_id_matches(None, &[0x10]));
+        assert!(!event_trace_id_matches(Some(0x20), &[]));
+        // Filtered mode is bounded to the first 10,000 transitions.
+        assert!(event_trace_filtered_due(1));
+        assert!(event_trace_filtered_due(10_000));
+        assert!(!event_trace_filtered_due(10_001));
+    }
 }
 
 pub(super) fn open_mutex_batch198(
@@ -2188,6 +2647,23 @@ pub(super) fn create_named_event200(
     flags: u32,
     access: u32,
 ) -> Result<u64, ExitReason> {
+    create_named_event_inner(s, m, teb, attrs, name, flags, access, true)
+}
+
+/// Shared named-event creation for the wide (Ex200) and legacy narrow
+/// (`CreateEventA`/`CreateEventExA`) entries: one namespace map, one
+/// collision/duplicate policy, only the name encoding differs.
+#[allow(clippy::too_many_arguments)]
+fn create_named_event_inner(
+    s: &ServicesState,
+    m: &GuestMemory,
+    teb: u64,
+    attrs: u64,
+    name: u64,
+    flags: u32,
+    access: u32,
+    wide: bool,
+) -> Result<u64, ExitReason> {
     if name == 0 {
         return create_event_ex_inner(s, Some(m), teb, attrs, name, flags as u64, access as u64);
     }
@@ -2198,10 +2674,10 @@ pub(super) fn create_named_event200(
     if flags & !3 != 0 {
         return s.fail(teb, ERROR_INVALID_PARAMETER, 0);
     }
-    if !m.can_read(name, 2) {
+    if !m.can_read(name, if wide { 2 } else { 1 }) {
         return s.fail(teb, ERROR_NOT_SUPPORTED, 0);
     }
-    let name = match read_waitable_name(m, name, true, true) {
+    let name = match read_waitable_name(m, name, wide, true) {
         Ok(v) => v,
         Err(e) => return s.fail(teb, e, 0),
     };

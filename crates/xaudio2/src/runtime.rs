@@ -9,8 +9,8 @@
 
 use crate::buffer::{BufferDesc, Event, VoiceState};
 use crate::consts::{
-    XAUDIO2_MAX_QUEUED_BUFFERS, XAUDIO2_MAX_SAMPLE_RATE, XAUDIO2_MIN_SAMPLE_RATE,
-    XAUDIO2_PLAY_TAILS, XAUDIO2_VOICE_NOSAMPLESPLAYED,
+    XAUDIO2_END_OF_STREAM, XAUDIO2_MAX_QUEUED_BUFFERS, XAUDIO2_MAX_SAMPLE_RATE,
+    XAUDIO2_MIN_SAMPLE_RATE, XAUDIO2_PLAY_TAILS, XAUDIO2_VOICE_NOSAMPLESPLAYED,
 };
 use crate::engine::Engine;
 use crate::hresult::Error;
@@ -268,6 +268,27 @@ impl Runtime {
             .collect())
     }
 
+    /// Marks the last queued buffer as the end of its stream.
+    ///
+    /// The public contract is that calling this is equivalent to applying
+    /// `XAUDIO2_END_OF_STREAM` retroactively to the last submitted buffer:
+    /// when that buffer completes, a stream end is reported and the sample
+    /// count resets. With an empty queue there is no buffer to tag and the
+    /// call is a no-op. Repeated calls are idempotent.
+    pub fn discontinuity(&mut self, voice: VoiceId) -> Result<(), Error> {
+        let state = self
+            .voices
+            .get_mut(voice.slot(), voice.generation())
+            .ok_or(Error::InvalidCall("the voice handle is no longer valid"))?;
+        let VoiceKind::Source(source) = &mut state.kind else {
+            return Err(Error::InvalidCall("the voice is not a source voice"));
+        };
+        if let Some(buffer) = source.queue.back_mut() {
+            buffer.desc.flags |= XAUDIO2_END_OF_STREAM;
+        }
+        Ok(())
+    }
+
     /// The state of a source voice.
     pub fn state(&self, voice: VoiceId, flags: u32) -> Result<VoiceState, Error> {
         let state = self
@@ -359,9 +380,11 @@ impl Runtime {
     ///
     /// The public contract accepts every rate from `XAUDIO2_MIN_SAMPLE_RATE`
     /// through `XAUDIO2_MAX_SAMPLE_RATE` and requires the queue to be empty.
-    /// Creation flags that would forbid pitch or sample-rate conversion are
-    /// not a separate gate here because this bounded runtime currently refuses
-    /// every source-voice creation flag. The model records the new input rate
+    /// Creation flags that would forbid pitch or sample-rate conversion
+    /// (`XAUDIO2_VOICE_NOPITCH` / `XAUDIO2_VOICE_NOSRC`) are recorded on the
+    /// voice but are not a separate gate here: accepting the reconfiguration
+    /// keeps a streaming voice that reconfigures its rate instead of
+    /// recreating the voice playing. The model records the new input rate
     /// and uses it in the fixed clock; it still does not resample audio.
     pub fn set_source_sample_rate(
         &mut self,

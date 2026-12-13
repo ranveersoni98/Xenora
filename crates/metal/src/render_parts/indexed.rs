@@ -107,7 +107,7 @@ impl NativeCompute {
                 let level = upload.subresource(0, 0).map_err(|error| {
                     MetalError::new("texture subresource", format!("{error:?}"))
                 })?;
-                self.validate_bc_extent(level.width, level.height, "BC1")?;
+                self.validate_bc_sampled_extent(level.width, level.height, "BC1")?;
                 self.new_bc1_texture(&level)
             })
             .transpose()?;
@@ -126,13 +126,19 @@ impl NativeCompute {
                 &*find_function(&library, "depth_textured")?,
                 MTLPixelFormat::Invalid,
             )?;
-            let color = self.new_target(
-                PIXEL_FORMAT,
-                width,
-                height,
-                MTLStorageMode::Shared,
-                MTLTextureUsage::RenderTarget,
-            )?;
+            // Reuse a pooled Shared target when one of this extent is idle:
+            // the pass clears it on load and the readback below runs only
+            // after completion, so a recycled texture is invisible here.
+            let color = match self.acquire_pooled_render_target(PIXEL_FORMAT, width, height) {
+                Some(texture) => texture,
+                None => self.new_target(
+                    PIXEL_FORMAT,
+                    width,
+                    height,
+                    MTLStorageMode::Shared,
+                    MTLTextureUsage::RenderTarget,
+                )?,
+            };
             let pass_descriptor = MTLRenderPassDescriptor::renderPassDescriptor();
             // SAFETY: Slot zero is the only color attachment for this pass.
             let attachment = unsafe {
@@ -227,17 +233,24 @@ impl NativeCompute {
             encoder.endEncoding();
             complete_command(&command)?;
 
-            let mut output = vec![0; pixels * 4];
-            // SAFETY: GPU writes have completed, and the initialized output
-            // allocation fits the entire shared texture with tightly packed rows.
+            // Read into uninitialized capacity: `getBytes` writes every
+            // byte of the tightly packed region, so no zero-fill pass.
+            let byte_len = pixels * 4;
+            let mut output = Vec::with_capacity(byte_len);
+            let spare = &mut output.spare_capacity_mut()[..byte_len];
+            // SAFETY: GPU writes have completed, and the spare capacity
+            // fits the entire shared texture with tightly packed rows.
             unsafe {
                 color.getBytes_bytesPerRow_fromRegion_mipmapLevel(
-                    NonNull::from(output.as_mut_slice()).cast(),
+                    NonNull::new(spare.as_mut_ptr().cast()).expect("non-null readback buffer"),
                     width * 4,
                     whole(width, height),
                     0,
                 );
             }
+            // SAFETY: `getBytes` initialized all byte_len bytes above.
+            unsafe { output.set_len(byte_len) };
+            self.release_pooled_render_target(PIXEL_FORMAT, width, height, byte_len, color);
             Ok(output)
         })
     }

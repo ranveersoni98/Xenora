@@ -134,6 +134,18 @@ pub struct PhoenixV44ResolvedTexture<'a> {
     pub width: u32,
     pub height: u32,
     pub bytes: &'a [u8],
+    /// Loader content hash of `bytes` from the sampled read, when it
+    /// computed one (see `TextureView::content_hash`); `None` for
+    /// bytes constructed outside that read. Backends should key
+    /// sampled-texture caches on it instead of rehashing `bytes`.
+    pub content_hash: Option<(u64, u64)>,
+}
+
+impl<'a> PhoenixV44ResolvedTexture<'a> {
+    /// The loader-computed content hash of `bytes`, when available.
+    pub fn sampled_content_hash(&self) -> Option<(u64, u64)> {
+        self.content_hash
+    }
 }
 /// A sampler resolved at draw time.
 pub struct PhoenixV44ResolvedSampler<'a> {
@@ -179,4 +191,3 @@ fn phoenix_v44_parameter(b: &PhoenixV44Binding) -> usize {
 fn phoenix_v44_unsupported(detail: &str) -> GraphicsError {
     GraphicsError::BackendError(format!("V44 native resource contract unresolved: {detail}"))
 }
-

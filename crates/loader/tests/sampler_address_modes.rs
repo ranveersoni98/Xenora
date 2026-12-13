@@ -79,6 +79,7 @@ fn draw(vertical: bool, mode: u32) -> Result<Vec<u8>, GraphicsError> {
             width: size.0,
             height: size.1,
             bytes: &bytes,
+            content_hash: None,
         },
         sampler,
     })

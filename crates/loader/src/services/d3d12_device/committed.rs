@@ -267,13 +267,32 @@ fn new_resource(
         .map_err(ExitReason::MemoryFault)?;
     m.read_bytes(a.r9, &mut raw)
         .map_err(ExitReason::MemoryFault)?;
-    let heap_type = read32(&heap, 0);
-    if !matches!(heap_type, 1 | 2 | 3)
-        || read32(&heap, 4) != 0
-        || read32(&heap, 8) != 0
-        || read32(&heap, 12) > 1
-        || read32(&heap, 16) > 1
-    {
+    let heap_properties_type = read32(&heap, 0);
+    let cpu_page_property = read32(&heap, 4);
+    let memory_pool = read32(&heap, 8);
+    // Abstract heap types (DEFAULT/UPLOAD/READBACK = 1/2/3 on the
+    // console enum) require UNKNOWN cpu-page/pool words. CUSTOM (4)
+    // is what DeviceGetCustomHeapProperties (device slot 26) returns
+    // for every abstract type on this UMA, cache-coherent device, and
+    // callers feed that record straight back into creation: accept
+    // it with pool L0 (1; L1 does not exist on UMA) and map the
+    // cpu-page property back to the abstract type it came from —
+    // NOT_AVAILABLE is DEFAULT, WRITE_COMBINE is UPLOAD, and
+    // WRITE_BACK is UPLOAD unless the caller asked for the
+    // COPY_DEST initial state only READBACK buffers take (on a
+    // cache-coherent UMA both abstract types convert to WRITE_BACK).
+    let heap_type = match heap_properties_type {
+        1 | 2 | 3 if cpu_page_property == 0 && memory_pool == 0 => heap_properties_type,
+        4 if memory_pool == 1 => match cpu_page_property {
+            1 => 1,
+            2 => 2,
+            3 if initial == 0x400 => 3,
+            3 => 2,
+            _ => return Ok(UNSUPPORTED),
+        },
+        _ => return Ok(UNSUPPORTED),
+    };
+    if read32(&heap, 12) > 1 || read32(&heap, 16) > 1 {
         return Ok(UNSUPPORTED);
     }
     let width = read64(&raw, 16);
@@ -655,4 +674,3 @@ fn list_copy_buffer(
         .map_err(|_| FAULT)?;
     Ok(0)
 }
-

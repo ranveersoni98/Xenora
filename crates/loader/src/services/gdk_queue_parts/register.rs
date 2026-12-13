@@ -277,3 +277,68 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         move |args, teb, memory, _| dispatch_start(&dispatch, args, teb, memory),
     );
 }
+
+#[cfg(test)]
+mod lost_wakeup_register_tests {
+    use super::*;
+    use crate::cpu::CpuState;
+    use crate::imports::Win64Args;
+    use crate::memory::MemoryPermissions;
+    use crate::services::{MockClock, register_standard_services};
+
+    #[test]
+    fn register_waiter_bumps_wake_generation() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x2000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region_with_data(0x3000, 0x1000, MemoryPermissions::READ_EXECUTE, &[0xc3])
+            .unwrap();
+        let main = CpuState::default();
+        state.attach_scheduler(&main, &memory).unwrap();
+        let mut cpu = CpuState::default();
+
+        let handle = {
+            let mut queues = state.gdk_queues.lock().expect("GDK queue handle table");
+            queues
+                .open(None, None, [MANUAL, MANUAL], 0x1000, &mut memory)
+                .unwrap();
+            memory.read_u64(0x1000).unwrap()
+        };
+        let event = crate::services::events::create_event_typed(&state, 0, 0, 0, 0, 0).unwrap();
+        assert_ne!(event, 0);
+        // Stack args: arg4 = callback entry (executable), arg5 = token output.
+        memory.write_u64(0x1800 + 0x28, 0x3000).unwrap();
+        memory.write_u64(0x1800 + 0x30, 0x1010).unwrap();
+
+        let reg_waiter = registry
+            .binding(MODULE, "XTaskQueueRegisterWaiter")
+            .unwrap()
+            .handler
+            .clone();
+        let generation = state.hooks.wake_generation();
+        let result = reg_waiter(
+            &Win64Args {
+                rcx: handle,
+                rdx: 0,
+                r8: event,
+                r9: 0x99,
+                rsp: 0x1800,
+            },
+            &mut cpu,
+            &mut memory,
+        )
+        .unwrap();
+        assert_eq!(result, 0);
+        assert_ne!(memory.read_u64(0x1010).unwrap(), 0);
+        assert!(
+            state.hooks.wake_generation() > generation,
+            "XTaskQueueRegisterWaiter must signal (loss-free) so a parked dispatcher retries and materializes an already-signaled waiter"
+        );
+        state.detach_scheduler(&mut memory, None);
+    }
+}

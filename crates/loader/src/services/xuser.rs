@@ -350,6 +350,40 @@ fn write_u64(memory: &mut GuestMemory, address: u64, value: u64) -> Result<(), M
     memory.write_u64(address, value)
 }
 
+/// Complete an offline async block terminally and inline-safely.
+///
+/// `complete_native_offline` publishes the operation and the block's
+/// status word before it schedules any completion routine, so a routine
+/// (inline or dispatched) calling the result/GetStatus path at once
+/// already observes the terminal result. When scheduling that routine
+/// is refused (e.g. a full completion port) the published operation is
+/// retained but the queue error is returned; normalizing that case to
+/// `S_OK` here keeps a title from retry-looping on the begin call: the
+/// operation exists and is terminal, so polling and result retrieval
+/// report `result`. A block that already held an operation, or where
+/// nothing was published, keeps the underlying outcome unchanged.
+fn complete_offline_terminal(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    block: u64,
+    result: u64,
+) -> Result<u64, ExitReason> {
+    let had_recorded_op = super::xasync::native_offline_status(state, block) != E_INVALIDARG;
+    let outcome = super::xasync::complete_native_offline(state, memory, block, result);
+    match outcome {
+        Ok(0) => Ok(0),
+        Ok(error)
+            if !had_recorded_op
+                && result != E_INVALIDARG
+                && error != E_INVALIDARG
+                && super::xasync::native_offline_status(state, block) == result =>
+        {
+            Ok(0)
+        }
+        other => other,
+    }
+}
+
 fn add_async(
     state: &ServicesState,
     memory: &mut GuestMemory,
@@ -377,8 +411,10 @@ fn add_async(
         handle
     };
     // XAsync takes its own operation and queue locks. Keep those outside
-    // the XUser lock, including when completion scheduling fails.
-    let result = super::xasync::complete_native_offline(state, memory, block, 0);
+    // the XUser lock, including when completion scheduling fails. The
+    // terminal helper keeps the published result queryable through
+    // AddResult even when the completion routine could not be queued.
+    let result = complete_offline_terminal(state, memory, block, 0);
     if !matches!(result, Ok(0)) {
         let mut users = state.xusers.lock().expect("XUser state");
         users.add_results.remove(&block);
@@ -802,7 +838,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
                 if block == 0 {
                     return Ok(E_INVALIDARG);
                 }
-                super::xasync::complete_native_offline(&token_state, memory, block, E_TOKEN_FAILURE)
+                complete_offline_terminal(&token_state, memory, block, E_TOKEN_FAILURE)
             },
         );
     }
@@ -911,9 +947,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
         MODULE,
         "XUserResolvePrivilegeAsync",
         ServiceStatus::Partial,
-        move |args, _cpu, memory| {
-            super::xasync::complete_native_offline(&resolve, memory, args.r9, 0)
-        },
+        move |args, _cpu, memory| complete_offline_terminal(&resolve, memory, args.r9, 0),
     );
 
     let resolve_ui = std::sync::Arc::clone(state);
@@ -921,9 +955,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
         MODULE,
         "XUserResolvePrivilegeWithUiAsync",
         ServiceStatus::Partial,
-        move |args, _cpu, memory| {
-            super::xasync::complete_native_offline(&resolve_ui, memory, args.r9, 0)
-        },
+        move |args, _cpu, memory| complete_offline_terminal(&resolve_ui, memory, args.r9, 0),
     );
 
     let resolve_result = std::sync::Arc::clone(state);
@@ -951,6 +983,43 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
             ))
         },
     );
+
+    // Resolve-issue-with-UI: the documented signature is
+    // `(user, url, block)` — the block is the *third* argument (r8), not
+    // the fourth (r9) the privilege-resolve pair above uses, because
+    // there is no options/privilege pair before it. The url (rdx, null
+    // allowed) is never dereferenced: the offline user has no issue to
+    // resolve, so the block completes at once with S_OK, mirroring the
+    // privilege handlers. In the thunk slot shape
+    // `(this, handle, url, block)` the block likewise lands in r8 once
+    // `this` is dropped (arity 3), so one handler serves both. The
+    // result calls take only the block (rcx) and replay its status.
+    for name in [
+        "XUserResolveIssueWithUiAsync",
+        "XUserResolveIssueWithUiUtf16Async",
+    ] {
+        let issue_state = std::sync::Arc::clone(state);
+        registry.register_with_status(
+            MODULE,
+            name,
+            ServiceStatus::Partial,
+            move |args, _cpu, memory| complete_offline_terminal(&issue_state, memory, args.r8, 0),
+        );
+    }
+    for name in [
+        "XUserResolveIssueWithUiResult",
+        "XUserResolveIssueWithUiUtf16Result",
+    ] {
+        let issue_state = std::sync::Arc::clone(state);
+        registry.register_with_status(
+            MODULE,
+            name,
+            ServiceStatus::Partial,
+            move |args, _cpu, _memory| {
+                Ok(super::xasync::native_offline_status(&issue_state, args.rcx))
+            },
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1571,6 +1640,336 @@ mod tests {
             super::super::xasync::native_offline_status(&state, bad_block),
             E_INVALIDARG
         );
+    }
+
+    #[test]
+    fn picker_chain_add_state_find_privilege_token_and_issue_resolve_terminate() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        state.xusers.lock().unwrap().directory = Some(LocalUserDirectory::with_default_fixture());
+        let mut registry = ImportRegistry::new();
+        register(&mut registry, &state);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x5000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region_with_data(0x8000, 0x1000, MemoryPermissions::READ_EXECUTE, &[0xc3])
+            .unwrap();
+        let call = |name, rcx, rdx, r8, r9, rsp, memory: &mut GuestMemory| {
+            let handler = &registry.binding(MODULE, name).unwrap().handler;
+            handler(
+                &Win64Args {
+                    rcx,
+                    rdx,
+                    r8,
+                    r9,
+                    rsp,
+                },
+                &mut CpuState::new(0, 0),
+                memory,
+            )
+        };
+        let output = 0x1100;
+        let scratch = 0x1200;
+        let rsp = 0x1800;
+        let status_word = |memory: &GuestMemory, block: u64| memory.read_u32(block + 32).unwrap();
+
+        // Sign-in: AddAsync completes terminally (status published into
+        // the block before any completion routine could run), and
+        // AddResult hands out the user exactly once.
+        let add_block = 0x1300;
+        memory.write_u64(add_block, 0).unwrap();
+        memory.write_u32(add_block + 32, 0xdead_beef).unwrap();
+        assert_eq!(
+            call("XUserAddAsync", 0, add_block, 0, 0, 0, &mut memory),
+            Ok(0)
+        );
+        assert_eq!(
+            super::super::xasync::native_offline_status(&state, add_block),
+            0
+        );
+        assert_eq!(status_word(&memory, add_block), 0);
+        assert_eq!(
+            call("XUserAddResult", add_block, output, 0, 0, 0, &mut memory),
+            Ok(0)
+        );
+        let user = memory.read_u64(output).unwrap();
+        assert_ne!(user, 0);
+        assert_eq!(
+            call("XUserAddResult", add_block, output, 0, 0, 0, &mut memory),
+            Ok(E_INVALIDARG)
+        );
+
+        // The picker probes see a signed-in, non-guest adult user, and
+        // find paths resolve to that same singleton handle.
+        assert_eq!(
+            call("XUserGetState", user, scratch, 0, 0, 0, &mut memory),
+            Ok(0)
+        );
+        assert_eq!(memory.read_u32(scratch).unwrap(), 0);
+        assert_eq!(
+            call("XUserGetIsGuest", user, scratch + 8, 0, 0, 0, &mut memory),
+            Ok(0)
+        );
+        let mut byte = [0u8; 1];
+        memory.read_bytes(scratch + 8, &mut byte).unwrap();
+        assert_eq!(byte, [0]);
+        assert_eq!(
+            call("XUserGetAgeGroup", user, scratch + 16, 0, 0, 0, &mut memory),
+            Ok(0)
+        );
+        assert_eq!(memory.read_u32(scratch + 16).unwrap(), 3);
+        assert_eq!(
+            call(
+                "XUserFindUserForDevice",
+                0xdead_0000,
+                output,
+                0,
+                0,
+                0,
+                &mut memory
+            ),
+            Ok(0)
+        );
+        assert_eq!(memory.read_u64(output).unwrap(), user);
+        assert_eq!(
+            call("XUserFindUserByLocalId", 1, output, 0, 0, 0, &mut memory),
+            Ok(0)
+        );
+        assert_eq!(memory.read_u64(output).unwrap(), user);
+        assert_eq!(
+            call("XUserGetLocalId", user, output, 0, 0, 0, &mut memory),
+            Ok(0)
+        );
+        assert_eq!(memory.read_u64(output).unwrap(), 1);
+
+        // Privileges are granted (Multiplayer 254 and MultiplayerParties
+        // 203), deny reason none, and both resolve forms complete at
+        // once with the block in r9.
+        let has_out = scratch + 24;
+        let reason_out = scratch + 32;
+        memory.write_u64(rsp + 40, reason_out).unwrap();
+        for privilege in [254u64, 203] {
+            memory.write_bytes(has_out, &[9]).unwrap();
+            memory.write_u32(reason_out, u32::MAX).unwrap();
+            assert_eq!(
+                call(
+                    "XUserCheckPrivilege",
+                    user,
+                    0,
+                    privilege,
+                    has_out,
+                    rsp,
+                    &mut memory
+                ),
+                Ok(0)
+            );
+            memory.read_bytes(has_out, &mut byte).unwrap();
+            assert_eq!(byte, [1], "privilege {privilege}");
+            assert_eq!(memory.read_u32(reason_out).unwrap(), 0);
+        }
+        for (index, name) in [
+            "XUserResolvePrivilegeAsync",
+            "XUserResolvePrivilegeWithUiAsync",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let block = 0x1380 + (index as u64) * 0x80;
+            memory.write_u64(block, 0).unwrap();
+            memory.write_u32(block + 32, 0xdead_beef).unwrap();
+            assert_eq!(
+                call(name, user, 0, 254, block, 0, &mut memory),
+                Ok(0),
+                "{name}"
+            );
+            assert_eq!(status_word(&memory, block), 0, "{name}");
+            let result_name = match *name {
+                "XUserResolvePrivilegeAsync" => "XUserResolvePrivilegeResult",
+                _ => "XUserResolvePrivilegeWithUiResult",
+            };
+            assert_eq!(
+                call(result_name, block, 0, 0, 0, 0, &mut memory),
+                Ok(0),
+                "{result_name}"
+            );
+        }
+
+        // Resolve-issue-with-UI completes at once too, but its block is
+        // the third argument (r8): r9 carries a garbage value here, so
+        // reading the privilege shape's r9 would fault instead of
+        // completing the real block.
+        for (index, name) in [
+            "XUserResolveIssueWithUiAsync",
+            "XUserResolveIssueWithUiUtf16Async",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let block = 0x1480 + (index as u64) * 0x80;
+            memory.write_u64(block, 0).unwrap();
+            memory.write_u32(block + 32, 0xdead_beef).unwrap();
+            assert_eq!(
+                call(name, user, 0, block, 0xdead_0000, 0, &mut memory),
+                Ok(0),
+                "{name}"
+            );
+            assert_eq!(status_word(&memory, block), 0, "{name}");
+            let result_name = match *name {
+                "XUserResolveIssueWithUiAsync" => "XUserResolveIssueWithUiResult",
+                _ => "XUserResolveIssueWithUiUtf16Result",
+            };
+            assert_eq!(
+                call(result_name, block, 0, 0, 0, 0, &mut memory),
+                Ok(0),
+                "{result_name}"
+            );
+        }
+        // A never-started issue block replays a terminal refusal, not
+        // a pending status a poller could wait on forever.
+        assert_eq!(
+            call(
+                "XUserResolveIssueWithUiResult",
+                0x2400,
+                0,
+                0,
+                0,
+                0,
+                &mut memory
+            ),
+            Ok(E_INVALIDARG)
+        );
+
+        // Token: the begin call returns S_OK, the block is published
+        // terminally with the offline token failure, and every result
+        // call replays it — no placeholder token, no pending hang.
+        for (index, name) in [
+            "XUserGetTokenAndSignatureAsync",
+            "XUserGetTokenAndSignatureUtf16Async",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let block = 0x1580 + (index as u64) * 0x80;
+            memory.write_u64(block, 0).unwrap();
+            memory.write_u32(block + 32, 0xdead_beef).unwrap();
+            memory.write_u64(rsp + 72, block).unwrap();
+            assert_eq!(
+                call(name, user, 0, 0x1900, 0x1a00, rsp, &mut memory),
+                Ok(0),
+                "{name}"
+            );
+            assert_eq!(
+                super::super::xasync::native_offline_status(&state, block),
+                E_TOKEN_FAILURE,
+                "{name}"
+            );
+            assert_eq!(
+                status_word(&memory, block),
+                E_TOKEN_FAILURE as u32,
+                "{name}"
+            );
+            let size_name = match *name {
+                "XUserGetTokenAndSignatureAsync" => "XUserGetTokenAndSignatureResultSize",
+                _ => "XUserGetTokenAndSignatureUtf16ResultSize",
+            };
+            let result_name = match *name {
+                "XUserGetTokenAndSignatureAsync" => "XUserGetTokenAndSignatureResult",
+                _ => "XUserGetTokenAndSignatureUtf16Result",
+            };
+            assert_eq!(
+                call(size_name, block, scratch, 0, 0, 0, &mut memory),
+                Ok(E_TOKEN_FAILURE),
+                "{size_name}"
+            );
+            assert_eq!(
+                call(result_name, block, 0, 0, 0, 0, &mut memory),
+                Ok(E_TOKEN_FAILURE),
+                "{result_name}"
+            );
+        }
+
+        // Completion-port refusal stays terminal: fill the process
+        // queue's completion port (32 pending routines, never
+        // dispatched here), then a token begin and a sign-in whose
+        // routines cannot be queued still publish their results, so
+        // polling/AddResult terminate instead of retry-looping on a
+        // begin error.
+        let queue = state.gdk_queues.lock().unwrap().ensure_process_queue();
+        assert_ne!(queue, 0);
+        for index in 0..32u64 {
+            let block = 0x2000 + index * 0x80;
+            memory.write_u64(block, 0).unwrap();
+            memory.write_u64(block + 16, 0x8000).unwrap();
+            assert_eq!(
+                call(
+                    "XUserResolvePrivilegeAsync",
+                    user,
+                    0,
+                    254,
+                    block,
+                    0,
+                    &mut memory
+                ),
+                Ok(0),
+                "fill {index}"
+            );
+        }
+        let full_token_block = 0x1680;
+        memory.write_u64(full_token_block, 0).unwrap();
+        memory.write_u64(full_token_block + 16, 0x8000).unwrap();
+        memory
+            .write_u32(full_token_block + 32, 0xdead_beef)
+            .unwrap();
+        memory.write_u64(rsp + 72, full_token_block).unwrap();
+        assert_eq!(
+            call(
+                "XUserGetTokenAndSignatureAsync",
+                user,
+                0,
+                0x1900,
+                0x1a00,
+                rsp,
+                &mut memory
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            status_word(&memory, full_token_block),
+            E_TOKEN_FAILURE as u32
+        );
+        assert_eq!(
+            call(
+                "XUserGetTokenAndSignatureResult",
+                full_token_block,
+                0,
+                0,
+                0,
+                0,
+                &mut memory
+            ),
+            Ok(E_TOKEN_FAILURE)
+        );
+        let full_add_block = 0x1700;
+        memory.write_u64(full_add_block, 0).unwrap();
+        memory.write_u64(full_add_block + 16, 0x8000).unwrap();
+        assert_eq!(
+            call("XUserAddAsync", 0, full_add_block, 0, 0, 0, &mut memory),
+            Ok(0)
+        );
+        assert_eq!(
+            call(
+                "XUserAddResult",
+                full_add_block,
+                output,
+                0,
+                0,
+                0,
+                &mut memory
+            ),
+            Ok(0)
+        );
+        assert_ne!(memory.read_u64(output).unwrap(), 0);
     }
 
     #[test]

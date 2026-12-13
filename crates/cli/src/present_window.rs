@@ -90,7 +90,7 @@ fn apply_guest_worker_qos() {
 /// lock, then a `replaceRegion` upload in the presenter) or a GPU
 /// texture packet (the producer's retained texture, zero CPU copies;
 /// the presenter samples/blits it in place). Both variants share the
-/// single latest-wins slot below, so the superseded-accounting is
+/// depth-2 queue below, so the superseded-accounting is
 /// identical either way. Module-level (not function-local) so the
 /// `CAMetalDisplayLink` delegate below can drain the same mailbox.
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -140,14 +140,25 @@ impl FramePacket {
     }
 }
 
-/// Latest-wins mailbox state: at most one queued packet. A guest-side
-/// replacement of a still-queued packet increments `superseded`; the
-/// presenter (window loop, or the display-link delegate callback when
-/// `XENORA_DISPLAY_LINK=1`) folds that count into its dropped total
-/// when it next takes the packet, so presented + dropped == frames sent.
+/// Depth-2 mailbox state: a small FIFO queue holding at most two
+/// queued packets (one being presented plus one frame of slack for
+/// producer jitter). The presenter (window loop, or the
+/// display-link delegate callback when `XENORA_DISPLAY_LINK=1`)
+/// drains the NEWEST queued packet per tick/iteration via
+/// [`drain_newest_packet`], folds any `superseded` count into its
+/// dropped total at that moment, and retains the older slack packet
+/// for the next drain. A supersession is counted only when a guest
+/// push finds the queue full: the oldest packet is then dropped and
+/// counted here (`superseded`), so presented + dropped == frames
+/// sent still holds at the summary. Trade-off of newest-first
+/// drains: if a later tick finds only the retained slack packet, it
+/// presents that slightly older frame rather than presenting
+/// nothing; adjacent frames can therefore swap order under burst
+/// production, which is preferable to a dropped-frame hitch at a
+/// steady tick rate.
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 struct MailboxState {
-    packet: Option<FramePacket>,
+    queue: std::collections::VecDeque<FramePacket>,
     superseded: u64,
     /// Recycled pixel-buffer capacity handed between the presenter
     /// (which returns the drained packet's buffer) and the pixel
@@ -170,6 +181,324 @@ type Mailbox = Arc<(Mutex<MailboxState>, Condvar)>;
 fn stash_spare_pixel_buffer(state: &mut MailboxState, buffer: Vec<u8>) {
     if state.spare_pixel_buffer.capacity() == 0 {
         state.spare_pixel_buffer = buffer;
+    }
+}
+
+/// Maximum queued packets in the mailbox: the frame being drained
+/// plus one frame of producer slack. A push beyond this drops the
+/// oldest queued packet (see [`queue_packet`]).
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+const MAILBOX_QUEUE_CAPACITY: usize = 2;
+
+/// Queue one guest packet (brief mailbox-lock hold by the caller).
+/// When the queue is already full, the oldest packet is dropped,
+/// counted in `superseded`, and returned so the caller can recycle
+/// its pixel buffer outside the lock; otherwise nothing is dropped
+/// and `None` is returned. This is the ONLY supersession site.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn queue_packet(state: &mut MailboxState, packet: FramePacket) -> Option<FramePacket> {
+    state.queue.push_back(packet);
+    if state.queue.len() > MAILBOX_QUEUE_CAPACITY {
+        state.superseded += 1;
+        state.queue.pop_front()
+    } else {
+        None
+    }
+}
+
+/// Drain the newest queued packet for this tick/iteration, folding
+/// the accumulated `superseded` count out for the caller to add to
+/// its dropped total. The older slack packet (if any) stays queued
+/// for the next drain. The single drain helper shared by the legacy
+/// window loop and the display-link delegate.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn drain_newest_packet(state: &mut MailboxState) -> (Option<FramePacket>, u64) {
+    let superseded = std::mem::take(&mut state.superseded);
+    (state.queue.pop_back(), superseded)
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn mailbox_has_packet(state: &MailboxState) -> bool {
+    !state.queue.is_empty()
+}
+
+/// One closed one-second presentation-telemetry bucket: how many
+/// frames were presented (plain `presentDrawable:` issued on the
+/// success path) inside the window, and the largest gap between
+/// consecutive presents attributed to it. A bucket with
+/// `presented == 0` is emitted too, so a stall shows up as an empty
+/// bucket instead of silence in a long run's log.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+struct FpsBucket {
+    index: u64,
+    presented: u64,
+    /// Frames dropped (superseded at a full mailbox, encode/acquire
+    /// refusals, occluded discards) during this bucket, as delta of
+    /// the presenter's own dropped total -- never estimated here.
+    dropped: u64,
+    /// Display-link empty ticks during this bucket; `None` on the
+    /// legacy path, which has no such counter (printed as `na`,
+    /// never as a fabricated zero).
+    empty_ticks: Option<u64>,
+    /// Display-link budget-missed ticks during this bucket; `None`
+    /// on the legacy path for the same reason as `empty_ticks`.
+    budget_missed: Option<u64>,
+    max_gap: std::time::Duration,
+}
+
+/// Snapshot of presenter counter TOTALS folded into `[fps]` buckets
+/// as per-bucket deltas by [`FpsSampler::note_counters`]. Callers
+/// pass the counters they actually maintain (delegate: dropped,
+/// empty-tick and budget-missed totals; legacy loop: dropped only,
+/// with the delegate-only counters as `None`).
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[derive(Clone, Copy)]
+struct FpsCounters {
+    dropped: u64,
+    empty_ticks: Option<u64>,
+    budget_missed: Option<u64>,
+}
+
+/// Sampled `[fps]` telemetry for proving sustained present rates over
+/// a long run (e.g. 30 fps for ten uninterrupted minutes): fixed
+/// one-second buckets anchored at sampler start, each reporting its
+/// presented count and maximum inter-present gap.
+///
+/// Gating (see [`fps_telemetry_enabled`]): when disabled,
+/// `record_presented`/`poll` return `None` without touching state and
+/// callers do not even sample the clock, so lean runs pay nothing and
+/// emit no per-second lines. When enabled the cost is one clock read
+/// per present plus one line per second.
+///
+/// Boundary semantics: a present that lands past a bucket boundary
+/// closes the elapsed bucket(s) first (the closed bucket is returned
+/// for logging) and is then counted in the fresh bucket, so its
+/// incoming gap is attributed to the bucket it lands in. Callers
+/// drain catch-up buckets with a `while let Some(..) = poll(..)` loop
+/// after clock jumps (suspend, breakpoint), emitting one empty bucket
+/// per elapsed second instead of skipping them silently.
+///
+/// `Copy` so the display-link delegate can hold it in a `Cell` and
+/// read-modify-write it from the callback the same way it holds the
+/// other counters.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[derive(Clone, Copy)]
+struct FpsSampler {
+    enabled: bool,
+    bucket_start: std::time::Instant,
+    bucket_index: u64,
+    presented: u64,
+    dropped: u64,
+    last_dropped_total: u64,
+    empty_ticks: Option<u64>,
+    last_empty_total: Option<u64>,
+    budget_missed: Option<u64>,
+    last_budget_total: Option<u64>,
+    max_gap: std::time::Duration,
+    last_presented_at: Option<std::time::Instant>,
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+impl FpsSampler {
+    const BUCKET: std::time::Duration = std::time::Duration::from_secs(1);
+
+    fn new(start: std::time::Instant, enabled: bool) -> Self {
+        Self {
+            enabled,
+            bucket_start: start,
+            bucket_index: 0,
+            presented: 0,
+            dropped: 0,
+            last_dropped_total: 0,
+            empty_ticks: None,
+            last_empty_total: None,
+            budget_missed: None,
+            last_budget_total: None,
+            max_gap: std::time::Duration::ZERO,
+            last_presented_at: None,
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Fold a snapshot of presenter counter totals into the current
+    /// bucket as deltas since the previous snapshot. Deltas that
+    /// belong to a bucket already closed by a later `poll` in the
+    /// same call sequence land in the then-current bucket; callers
+    /// note counters before recording/polling so attribution stays
+    /// with the second in which the drops were counted. A counter
+    /// the caller does not maintain (`None`) stays unknown (`na`).
+    fn note_counters(&mut self, counters: FpsCounters) {
+        if !self.enabled {
+            return;
+        }
+        self.dropped += counters.dropped.saturating_sub(self.last_dropped_total);
+        self.last_dropped_total = counters.dropped;
+        if let Some(total) = counters.empty_ticks {
+            let previous = self.last_empty_total.unwrap_or(0);
+            let bucket = self.empty_ticks.unwrap_or(0);
+            self.empty_ticks = Some(bucket + total.saturating_sub(previous));
+            self.last_empty_total = Some(total);
+        }
+        if let Some(total) = counters.budget_missed {
+            let previous = self.last_budget_total.unwrap_or(0);
+            let bucket = self.budget_missed.unwrap_or(0);
+            self.budget_missed = Some(bucket + total.saturating_sub(previous));
+            self.last_budget_total = Some(total);
+        }
+    }
+
+    fn take_bucket(&mut self) -> FpsBucket {
+        let bucket = FpsBucket {
+            index: self.bucket_index,
+            presented: self.presented,
+            dropped: self.dropped,
+            empty_ticks: self.empty_ticks,
+            budget_missed: self.budget_missed,
+            max_gap: self.max_gap,
+        };
+        self.bucket_index += 1;
+        self.presented = 0;
+        self.dropped = 0;
+        self.empty_ticks = None;
+        self.budget_missed = None;
+        self.max_gap = std::time::Duration::ZERO;
+        bucket
+    }
+
+    /// Record one successful present at `now`; returns the bucket this
+    /// present closed (logged by the caller), if a boundary elapsed.
+    fn record_presented(&mut self, now: std::time::Instant) -> Option<FpsBucket> {
+        if !self.enabled {
+            return None;
+        }
+        let closed = self.poll(now);
+        if let Some(previous) = self.last_presented_at {
+            let gap = now.duration_since(previous);
+            if gap > self.max_gap {
+                self.max_gap = gap;
+            }
+        }
+        self.last_presented_at = Some(now);
+        self.presented += 1;
+        closed
+    }
+
+    /// Close and return the current bucket when its full second has
+    /// elapsed, advancing the grid anchor by exactly one bucket (so
+    /// repeated polls after a clock jump drain one empty bucket per
+    /// elapsed second). At most one bucket per call.
+    fn poll(&mut self, now: std::time::Instant) -> Option<FpsBucket> {
+        if !self.enabled || now.duration_since(self.bucket_start) < Self::BUCKET {
+            return None;
+        }
+        let bucket = self.take_bucket();
+        self.bucket_start += Self::BUCKET;
+        Some(bucket)
+    }
+
+    /// Close the current (possibly partial) bucket at teardown so a
+    /// run shorter than the remaining second still logs its tail.
+    fn flush(&mut self) -> FpsBucket {
+        self.take_bucket()
+    }
+}
+
+/// Whether the sampled `[fps]` log line is enabled. Reuses existing
+/// gates only, so lean runs stay lean: display-link runs (already
+/// verbose: startup range line plus per-600-tick summaries), the
+/// controller event trace (`XENORA_EVENT_TRACE=1`), and runs that
+/// asked for the Metal HUD (`MTL_HUD_ENABLED` or `XENORA_METAL_HUD`
+/// set to anything but `"0"` -- the same values the launcher exports
+/// for HUD proof runs; the log line is the host-side counterpart of
+/// the on-screen HUD counter). No new environment variable.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn fps_telemetry_enabled(display_link_enabled: bool) -> bool {
+    display_link_enabled
+        || std::env::var_os("XENORA_EVENT_TRACE").is_some_and(|value| value == "1")
+        || metal_hud_env_requested()
+}
+
+/// Whether either HUD switch was requested in the environment (the
+/// gate only decides whether the `[fps]` config/bucket lines print;
+/// the HUD itself is armed by Metal's env read and, for
+/// `XENORA_METAL_HUD`, by the layer property set at presenter
+/// creation in `xenora-metal`).
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn metal_hud_env_requested() -> bool {
+    std::env::var_os("MTL_HUD_ENABLED").is_some_and(|value| value != "0")
+        || std::env::var_os("XENORA_METAL_HUD").is_some_and(|value| value != "0")
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn log_fps_bucket(bucket: &FpsBucket, mode: &str, is_final: bool) {
+    let optional = |value: Option<u64>| match value {
+        Some(value) => value.to_string(),
+        None => "na".to_string(),
+    };
+    eprintln!(
+        "[fps] {}bucket={} presented={} dropped={} empty_ticks={} budget_missed={} max_gap_ms={:.3} mode={}",
+        if is_final { "final " } else { "" },
+        bucket.index,
+        bucket.presented,
+        bucket.dropped,
+        optional(bucket.empty_ticks),
+        optional(bucket.budget_missed),
+        bucket.max_gap.as_secs_f64() * 1000.0,
+        mode,
+    );
+}
+
+/// Record a successful present on a `Cell`-held sampler (the
+/// display-link delegate's), logging any bucket this present closed
+/// plus catch-up buckets from clock jumps. No-ops entirely -- no
+/// clock read, no state copy -- when telemetry is disabled.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn fps_note_presented(cell: &Cell<FpsSampler>, mode: &str, counters: FpsCounters) {
+    if !cell.get().enabled() {
+        return;
+    }
+    let mut sampler = cell.get();
+    sampler.note_counters(counters);
+    let now = std::time::Instant::now();
+    if let Some(bucket) = sampler.record_presented(now) {
+        log_fps_bucket(&bucket, mode, false);
+    }
+    while let Some(bucket) = sampler.poll(now) {
+        log_fps_bucket(&bucket, mode, false);
+    }
+    // No re-entrancy between get and set: this runs synchronously in
+    // the single-threaded callback with no run-loop pump in between.
+    cell.set(sampler);
+}
+
+/// Poll a `Cell`-held sampler (the display-link delegate's) so empty
+/// buckets are emitted during present stalls, not only on the next
+/// successful present. No-ops entirely when telemetry is disabled.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn fps_poll(cell: &Cell<FpsSampler>, mode: &str, counters: FpsCounters) {
+    if !cell.get().enabled() {
+        return;
+    }
+    let mut sampler = cell.get();
+    sampler.note_counters(counters);
+    let now = std::time::Instant::now();
+    while let Some(bucket) = sampler.poll(now) {
+        log_fps_bucket(&bucket, mode, false);
+    }
+    cell.set(sampler);
+}
+
+/// Counter-total snapshot for the delegate's `[fps]` buckets, read
+/// from the same `Cell` counters the teardown summary reports.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn delegate_fps_counters(ivars: &DisplayLinkIvars) -> FpsCounters {
+    FpsCounters {
+        dropped: ivars.dropped_count.get(),
+        empty_ticks: Some(ivars.empty_ticks.get()),
+        budget_missed: Some(ivars.budget_missed_ticks.get()),
     }
 }
 
@@ -216,6 +545,7 @@ struct DisplayLinkIvars {
     budget_missed_ticks: Cell<u64>,
     acquire_refused_logged: Cell<bool>,
     encode_refused_logged: Cell<bool>,
+    fps_sampler: Cell<FpsSampler>,
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -278,24 +608,25 @@ objc2::define_class!(
                 if !link.isPaused() {
                     link.setPaused(true);
                 }
-                // Fold any queued packet into the dropped accounting
+                // Fold every queued packet into the dropped accounting
                 // exactly as the legacy occluded path does (the loop
                 // normally pauses the link first, so ticks while
-                // occluded should be rare).
-                let drained = {
+                // occluded should be rare). The depth-2 queue is
+                // drained whole here: occluded frames are never
+                // presented later, slack included.
+                let drained: Vec<FramePacket> = {
                     let mut state = ivars
                         .mailbox
                         .0
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let superseded = state.superseded;
-                    state.superseded = 0;
+                    let superseded = std::mem::take(&mut state.superseded);
                     ivars
                         .dropped_count
                         .set(ivars.dropped_count.get() + superseded);
-                    state.packet.take()
+                    state.queue.drain(..).collect()
                 };
-                if let Some(packet) = drained {
+                for packet in drained {
                     ivars.dropped_count.set(ivars.dropped_count.get() + 1);
                     ivars
                         .occluded_dropped_count
@@ -315,25 +646,34 @@ objc2::define_class!(
                 link.setPaused(false);
             }
 
-            // Drain the latest-wins mailbox (folding guest-side
-            // supersessions into dropped, as the legacy loop does).
-            // With no frame queued this tick presents nothing: the
-            // tick's drawable is released unused when we return.
+            // Drain the newest packet from the depth-2 mailbox
+            // (folding guest-side supersessions into dropped, as the
+            // legacy loop does; the older slack packet stays queued
+            // for the next tick). With no frame queued this tick
+            // presents nothing: the tick's drawable is released
+            // unused when we return.
             let packet = {
                 let mut state = ivars
                     .mailbox
                     .0
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let superseded = state.superseded;
-                state.superseded = 0;
+                let (packet, superseded) = drain_newest_packet(&mut state);
                 ivars
                     .dropped_count
                     .set(ivars.dropped_count.get() + superseded);
-                state.packet.take()
+                packet
             };
             let Some(packet) = packet else {
                 ivars.empty_ticks.set(ivars.empty_ticks.get() + 1);
+                // Emit elapsed `[fps]` buckets even with no frame to
+                // present, so a guest stall reads as empty buckets in
+                // the log instead of a silent gap in the proof run.
+                fps_poll(
+                    &ivars.fps_sampler,
+                    "display-link",
+                    delegate_fps_counters(ivars),
+                );
                 return;
             };
 
@@ -414,6 +754,11 @@ objc2::define_class!(
             match result {
                 Ok(_) => {
                     ivars.presented_count.set(ivars.presented_count.get() + 1);
+                    fps_note_presented(
+                        &ivars.fps_sampler,
+                        "display-link",
+                        delegate_fps_counters(ivars),
+                    );
                     if is_texture {
                         ivars
                             .texture_presented_count
@@ -491,6 +836,7 @@ impl DisplayLinkDelegate {
         presenter: Rc<RefCell<MetalPresenter>>,
         mailbox: Mailbox,
         aspect_fit: Option<(usize, usize)>,
+        fps_sampler: FpsSampler,
     ) -> Retained<Self> {
         let allocated: Allocated<Self> = mtm.alloc();
         let this = allocated.set_ivars(DisplayLinkIvars {
@@ -513,6 +859,7 @@ impl DisplayLinkDelegate {
             budget_missed_ticks: Cell::new(0),
             acquire_refused_logged: Cell::new(false),
             encode_refused_logged: Cell::new(false),
+            fps_sampler: Cell::new(fps_sampler),
         });
         // SAFETY: `this` was just allocated with its ivars set; sending
         // `NSObject`'s `init` returns the retained, initialized object.
@@ -538,6 +885,14 @@ impl DisplayLinkDelegate {
             empty_ticks: ivars.empty_ticks.get(),
             budget_missed_ticks: ivars.budget_missed_ticks.get(),
         }
+    }
+
+    /// Final partial `[fps]` bucket, read after invalidation at
+    /// teardown like [`Self::counters`].
+    fn fps_flush(&self, counters: FpsCounters) -> FpsBucket {
+        let mut sampler = self.ivars().fps_sampler.get();
+        sampler.note_counters(counters);
+        sampler.flush()
     }
 }
 
@@ -973,15 +1328,15 @@ where
             None => eprintln!("[present-window] App Nap activity unavailable"),
         }
 
-        // Non-blocking guest -> window mailbox: the guest side replaces
-        // any queued packet under a briefly held lock and never waits for
+        // Non-blocking guest -> window mailbox: the guest side queues
+        // packets (depth 2, see MailboxState) under a briefly held lock and never waits for
         // the window loop (the previous bounded sync_channel send could
         // stall the guest when the window fell behind). The window side
         // waits on the condvar with a timeout tied to the frame deadline
         // (see the loop below).
         let mailbox = Arc::new((
             Mutex::new(MailboxState {
-                packet: None,
+                queue: std::collections::VecDeque::new(),
                 superseded: 0,
                 spare_pixel_buffer: Vec::new(),
             }),
@@ -1035,21 +1390,17 @@ where
                 height,
                 sequence,
             };
-            // Brief mailbox-lock hold: move the packet into the slot
-            // (no clone) and fold a superseded queued packet into the
-            // dropped accounting here, under the lock, as before. The
-            // replaced packet is handled after the lock is released,
+            // Brief mailbox-lock hold: queue the packet (no clone).
+            // Only a full queue supersedes: `queue_packet` drops the
+            // oldest packet and counts it under the lock; that
+            // dropped packet is handled after the lock is released,
             // so recycling its buffer cannot stall the window thread.
             let replaced = {
                 let mut state = guest_mailbox
                     .0
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let replaced = state.packet.replace(packet);
-                if replaced.is_some() {
-                    state.superseded += 1;
-                }
-                replaced
+                queue_packet(&mut state, packet)
             };
             // Recycle a superseded pixel packet's buffer capacity into
             // the spare slot instead of freeing it (texture packets
@@ -1065,7 +1416,7 @@ where
         });
 
         // Texture twin of the pixel observer above: same closed check,
-        // same submit serialization, same latest-wins slot, same
+        // same submit serialization, same depth-2 mailbox, same
         // supersession accounting, and the same notify. The only
         // difference is the payload -- a retained texture clone (a
         // refcount bump, no texel copy) instead of a full-frame
@@ -1081,10 +1432,10 @@ where
                     return;
                 }
                 // Shared with the pixel observer so a pixel and a
-                // texture packet racing for the single slot still queue
-                // in call order; the retained-texture clone and the
-                // replaced packet's release happen outside the mailbox
-                // lock (see the pixel observer).
+                // texture packet racing for the depth-2 queue still
+                // queue in call order; the retained-texture clone and
+                // the replaced packet's release happen outside the
+                // mailbox lock (see the pixel observer).
                 let _submit_guard = texture_submit_lock
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1099,11 +1450,7 @@ where
                         .0
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let replaced = state.packet.replace(packet);
-                    if replaced.is_some() {
-                        state.superseded += 1;
-                    }
-                    replaced
+                    queue_packet(&mut state, packet)
                 };
                 // Recycle a superseded pixel packet's buffer capacity into
                 // the spare slot instead of freeing it (texture packets
@@ -1339,6 +1686,19 @@ where
         // invariant above.
         let display_link_enabled =
             std::env::var("XENORA_DISPLAY_LINK").is_ok_and(|value| value == "1");
+        // Sampled `[fps]` telemetry (see `FpsSampler`): on only under
+        // the existing verbose gates, so lean runs emit no bucket
+        // lines and sample no per-present clock. The legacy loop and
+        // the display-link delegate each own a sampler; exactly one
+        // of them is enabled (the presenting path), the other is
+        // inert.
+        let fps_enabled = fps_telemetry_enabled(display_link_enabled);
+        let fps_mode: &'static str = if display_link_enabled {
+            "display-link"
+        } else {
+            "legacy"
+        };
+        let mut fps_sampler = FpsSampler::new(Instant::now(), fps_enabled && !display_link_enabled);
         let display_link = if display_link_enabled {
             let delegate = DisplayLinkDelegate::new(
                 mtm,
@@ -1347,6 +1707,7 @@ where
                 Rc::clone(&presenter),
                 Arc::clone(&mailbox),
                 aspect_fit,
+                FpsSampler::new(Instant::now(), fps_enabled),
             );
             let link = CAMetalDisplayLink::initWithMetalLayer(mtm.alloc(), &layer);
             link.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
@@ -1404,6 +1765,34 @@ where
             None
         };
 
+        // One-time HUD/pacing readback when `[fps]` telemetry is on,
+        // so a proof run's log shows the configuration the HUD number
+        // was measured under instead of assuming it: whether the
+        // programmatic HUD property is actually set on the layer
+        // (`mode=main`, set by `xenora-metal` when `XENORA_METAL_HUD`
+        // is requested; the `MTL_HUD_ENABLED` path sets no property,
+        // so `hud_properties=none` with the env requested still means
+        // the system HUD is armed), the drawable pool depth, and the
+        // vsync/timeout switches that pace presents. Values are read
+        // back from the live layer, not re-derived from the env.
+        if fps_enabled {
+            eprintln!(
+                "[fps] telemetry on mode={} hud_properties={} mtl_hud_env={} xenora_hud_env={} maximum_drawable_count={} display_sync={} presents_with_transaction={} next_drawable_timeout={}",
+                fps_mode,
+                if layer.developerHUDProperties().is_some() {
+                    "present"
+                } else {
+                    "none"
+                },
+                std::env::var_os("MTL_HUD_ENABLED").is_some_and(|value| value != "0"),
+                std::env::var_os("XENORA_METAL_HUD").is_some_and(|value| value != "0"),
+                layer.maximumDrawableCount(),
+                layer.displaySyncEnabled(),
+                layer.presentsWithTransaction(),
+                layer.allowsNextDrawableTimeout(),
+            );
+        }
+
         loop {
             if pending_fullscreen {
                 pending_fullscreen = false;
@@ -1422,7 +1811,7 @@ where
             // idle wakeups stay bounded, and queued AppKit events are
             // delayed by at most that bounded period. A queued packet or
             // a finished worker makes the AppKit call non-blocking.
-            let mailbox_pending = lock_mailbox().packet.is_some();
+            let mailbox_pending = mailbox_has_packet(&lock_mailbox());
             let first_event = if !display_link_enabled && (mailbox_pending || worker_finished) {
                 app.nextEventMatchingMask_untilDate_inMode_dequeue(
                     NSEventMask::Any,
@@ -1458,7 +1847,7 @@ where
                         .checked_add(FRAME_PERIOD)
                         .unwrap_or(frame_deadline);
                     let mut state = lock_mailbox();
-                    while state.packet.is_none() {
+                    while !mailbox_has_packet(&state) {
                         let wait_now = Instant::now();
                         if wait_now >= condvar_deadline {
                             break;
@@ -1589,6 +1978,25 @@ where
                 }
             }
 
+            // Legacy-path `[fps]` buckets: poll every loop turn so
+            // elapsed seconds with no present still emit (empty
+            // buckets), not only on the next successful present. In
+            // display-link mode this sampler is disabled -- the
+            // delegate owns the buckets -- so this is a no-op there.
+            if fps_sampler.enabled() {
+                // Legacy path maintains only the dropped total; the
+                // delegate-only empty/budget counters stay `na`.
+                fps_sampler.note_counters(FpsCounters {
+                    dropped: dropped_count,
+                    empty_ticks: None,
+                    budget_missed: None,
+                });
+                let now = Instant::now();
+                while let Some(bucket) = fps_sampler.poll(now) {
+                    log_fps_bucket(&bucket, fps_mode, false);
+                }
+            }
+
             let minimized = window.isMiniaturized();
             // NSWindowOcclusionStateVisible (1 << 1) is clear when the
             // window is fully occluded; such frames skip encode below
@@ -1628,9 +2036,11 @@ where
                 last_observed_backing = observed_backing;
             }
 
-            // Latest-wins mailbox: take the sole queued packet (if any),
-            // folding guest-side supersessions into dropped. Counting
-            // them keeps presented + dropped == frames sent by the guest.
+            // Depth-2 mailbox: drain the newest queued packet (if
+            // any) via the shared helper, folding guest-side
+            // supersessions into dropped. Counting them keeps
+            // presented + dropped == frames sent by the guest. The
+            // older slack packet stays queued for the next iteration.
             let mut drained_any = false;
             // Legacy mode (gate off): take the packet here and present
             // below. Link mode (gate on): the delegate callback already
@@ -1643,7 +2053,7 @@ where
                 // teardown), and folding it into the legacy local too
                 // would lose it when that local is overwritten.
                 let state = lock_mailbox();
-                if state.packet.is_some() {
+                if mailbox_has_packet(&state) {
                     drained_any = true;
                     let now = Instant::now();
                     last_drained_at = Some(now);
@@ -1652,9 +2062,8 @@ where
                 None
             } else {
                 let mut state = lock_mailbox();
-                dropped_count += state.superseded;
-                state.superseded = 0;
-                let latest = state.packet.take();
+                let (latest, superseded) = drain_newest_packet(&mut state);
+                dropped_count += superseded;
                 if latest.is_some() {
                     drained_any = true;
                     let now = Instant::now();
@@ -1716,6 +2125,17 @@ where
                                 Ok(_) => {
                                     frame.finish().map_err(|e| e.to_string())?;
                                     presented_count += 1;
+                                    if fps_sampler.enabled() {
+                                        fps_sampler.note_counters(FpsCounters {
+                                            dropped: dropped_count,
+                                            empty_ticks: None,
+                                            budget_missed: None,
+                                        });
+                                        let now = Instant::now();
+                                        if let Some(bucket) = fps_sampler.record_presented(now) {
+                                            log_fps_bucket(&bucket, fps_mode, false);
+                                        }
+                                    }
                                     if matches!(packet, FramePacket::Texture { .. }) {
                                         texture_presented_count += 1;
                                     }
@@ -1767,7 +2187,7 @@ where
             if warmup_hold.is_active() {
                 let now = Instant::now();
                 if warmup_hold.time_due(now) {
-                    let mailbox_empty = lock_mailbox().packet.is_none();
+                    let mailbox_empty = !mailbox_has_packet(&lock_mailbox());
                     if warmup_hold.should_release(now, mailbox_empty) {
                         let elapsed = warmup_hold.elapsed(now);
                         warmup_hold.release();
@@ -1827,6 +2247,24 @@ where
                 counters.budget_missed_ticks,
                 counters.presented
             );
+            if fps_enabled {
+                let bucket = delegate.fps_flush(FpsCounters {
+                    dropped: counters.dropped,
+                    empty_ticks: Some(counters.empty_ticks),
+                    budget_missed: Some(counters.budget_missed_ticks),
+                });
+                log_fps_bucket(&bucket, fps_mode, true);
+            }
+        }
+
+        if fps_sampler.enabled() {
+            fps_sampler.note_counters(FpsCounters {
+                dropped: dropped_count,
+                empty_ticks: None,
+                budget_missed: None,
+            });
+            let bucket = fps_sampler.flush();
+            log_fps_bucket(&bucket, fps_mode, true);
         }
 
         presenter.borrow().flush().map_err(|e| e.to_string())?;
@@ -1852,9 +2290,10 @@ where
         {
             let mut state = lock_mailbox();
             dropped_count += state.superseded;
-            if state.packet.take().is_some() {
-                dropped_count += 1;
-            }
+            // Every packet still queued at exit (0, 1, or the depth-2
+            // slack pair) was sent but never presented.
+            dropped_count += state.queue.len() as u64;
+            state.queue.clear();
         }
 
         eprintln!(
@@ -1968,4 +2407,157 @@ fn warmup_hold_releases_at_the_ninety_second_cap_without_a_drain() {
     let disabled = WarmupInputHold::new(start, false);
     assert!(!disabled.is_active());
     assert!(!disabled.should_release(start + WARMUP_HOLD_CAP, true));
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn fps_sampler_counts_presents_and_max_gap_per_bucket() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let mut sampler = FpsSampler::new(start, true);
+    let frame = Duration::from_millis(33);
+    // First present has no predecessor, so it contributes no gap.
+    assert!(sampler.record_presented(start).is_none());
+    assert!(sampler.record_presented(start + frame).is_none());
+    // A 100 ms hitch inside the same bucket becomes its max gap.
+    assert!(
+        sampler
+            .record_presented(start + frame + Duration::from_millis(100))
+            .is_none()
+    );
+    let bucket = sampler
+        .poll(start + Duration::from_secs(1))
+        .expect("first bucket closes at 1s");
+    assert_eq!(bucket.index, 0);
+    assert_eq!(bucket.presented, 3);
+    assert_eq!(bucket.max_gap, Duration::from_millis(100));
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn fps_sampler_disabled_never_emits() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let mut sampler = FpsSampler::new(start, false);
+    assert!(!sampler.enabled());
+    assert!(
+        sampler
+            .record_presented(start + Duration::from_secs(5))
+            .is_none()
+    );
+    assert!(sampler.poll(start + Duration::from_secs(5)).is_none());
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn fps_sampler_drains_empty_buckets_after_a_clock_jump() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let mut sampler = FpsSampler::new(start, true);
+    assert!(sampler.record_presented(start).is_none());
+    // Polling 3.5 s later drains one bucket per elapsed second: the
+    // bucket holding the single present, then two empty ones.
+    let now = start + Duration::from_millis(3500);
+    let first = sampler.poll(now).expect("bucket 0 closes");
+    assert_eq!((first.index, first.presented), (0, 1));
+    let second = sampler.poll(now).expect("bucket 1 closes");
+    assert_eq!((second.index, second.presented), (1, 0));
+    let third = sampler.poll(now).expect("bucket 2 closes");
+    assert_eq!((third.index, third.presented), (2, 0));
+    // The remaining half second is not yet a full bucket.
+    assert!(sampler.poll(now).is_none());
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn fps_sampler_attributes_boundary_present_to_the_new_bucket() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let mut sampler = FpsSampler::new(start, true);
+    assert!(sampler.record_presented(start).is_none());
+    // Present just past the boundary: the closed bucket keeps only
+    // the first present, and the boundary present's 1 s gap lands in
+    // the next bucket.
+    let closed = sampler
+        .record_presented(start + Duration::from_millis(1001))
+        .expect("boundary present closes bucket 0");
+    assert_eq!((closed.index, closed.presented), (0, 1));
+    let flushed = sampler.flush();
+    assert_eq!((flushed.index, flushed.presented), (1, 1));
+    assert_eq!(flushed.max_gap, Duration::from_millis(1001));
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn fps_sampler_folds_counter_totals_as_per_bucket_deltas() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let mut sampler = FpsSampler::new(start, true);
+    let counters = |dropped, empty_ticks, budget_missed| FpsCounters {
+        dropped,
+        empty_ticks,
+        budget_missed,
+    };
+    // Bucket 0: totals grow to dropped=2, empty=3, budget=1.
+    sampler.note_counters(counters(2, Some(3), Some(1)));
+    let bucket0 = sampler
+        .poll(start + Duration::from_secs(1))
+        .expect("bucket 0 closes");
+    assert_eq!(bucket0.dropped, 2);
+    assert_eq!(bucket0.empty_ticks, Some(3));
+    assert_eq!(bucket0.budget_missed, Some(1));
+    // Bucket 1: only the increments since the last snapshot count;
+    // a `None` snapshot (legacy-style) leaves that counter unknown
+    // for the bucket instead of fabricating a zero.
+    sampler.note_counters(counters(5, None, Some(4)));
+    let flushed = sampler.flush();
+    assert_eq!(flushed.dropped, 3);
+    assert_eq!(flushed.empty_ticks, None);
+    assert_eq!(flushed.budget_missed, Some(3));
+    // A disabled sampler folds nothing.
+    let mut disabled = FpsSampler::new(start, false);
+    disabled.note_counters(counters(9, Some(9), Some(9)));
+    assert_eq!(disabled.flush().dropped, 0);
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+fn test_packet(sequence: u64) -> FramePacket {
+    FramePacket::Pixels {
+        pixels: Vec::new(),
+        width: 1,
+        height: 1,
+        sequence,
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn mailbox_queue_retains_one_slack_frame_and_supersedes_only_when_full() {
+    let mut state = MailboxState {
+        queue: std::collections::VecDeque::new(),
+        superseded: 0,
+        spare_pixel_buffer: Vec::new(),
+    };
+    // Depth 2: two pushes drop nothing.
+    assert!(queue_packet(&mut state, test_packet(1)).is_none());
+    assert!(queue_packet(&mut state, test_packet(2)).is_none());
+    assert!(mailbox_has_packet(&state));
+    assert_eq!(state.superseded, 0);
+    // Third push on a full queue drops the OLDEST (seq 1) and counts it.
+    let dropped =
+        queue_packet(&mut state, test_packet(3)).expect("full queue supersedes the oldest packet");
+    assert_eq!(dropped.sequence(), 1);
+    assert_eq!(state.superseded, 1);
+    // Drain is newest-first (seq 3), folds the superseded count out
+    // exactly once, and retains seq 2 as the slack frame.
+    let (first, superseded) = drain_newest_packet(&mut state);
+    assert_eq!(first.expect("newest packet").sequence(), 3);
+    assert_eq!(superseded, 1);
+    assert_eq!(state.superseded, 0);
+    let (second, superseded) = drain_newest_packet(&mut state);
+    assert_eq!(second.expect("slack packet").sequence(), 2);
+    assert_eq!(superseded, 0);
+    let (third, _) = drain_newest_packet(&mut state);
+    assert!(third.is_none());
+    assert!(!mailbox_has_packet(&state));
 }

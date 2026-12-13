@@ -106,6 +106,10 @@ fn public_constants_match_the_documentation() {
     assert_eq!(XAUDIO2_MAX_LOOP_COUNT, 254);
     assert_eq!(XAUDIO2_LOOP_INFINITE, 255);
     assert_eq!(XAUDIO2_NO_LOOP_REGION, 0);
+    assert_eq!(XAUDIO2_VOICE_NOPITCH, 0x2);
+    assert_eq!(XAUDIO2_VOICE_NOSRC, 0x4);
+    assert_eq!(XAUDIO2_VOICE_USEFILTER, 0x8);
+    assert_eq!(XAUDIO2_VOICE_MUSIC, 0x10);
     assert_eq!(XAUDIO2_END_OF_STREAM, 0x40);
     assert_eq!(XAUDIO2_PLAY_TAILS, 0x20);
     assert_eq!(XAUDIO2_VOICE_NOSAMPLESPLAYED, 0x100);
@@ -672,12 +676,39 @@ fn source_voice_creation_validates_every_argument() {
     let engine = rt.create_engine(0, XAUDIO2_DEFAULT_PROCESSOR).unwrap();
     rt.create_mastering_voice(engine, 0, 0, 0, 0, 0, 6).unwrap();
     let f = WaveFormat::parse(&float32(1, 44_100)).unwrap();
+    // NOPITCH and NOSRC are documented creation flags a streaming voice may
+    // ask for; they are accepted and recorded.
+    for flags in [
+        XAUDIO2_VOICE_NOPITCH,
+        XAUDIO2_VOICE_NOSRC,
+        XAUDIO2_VOICE_NOPITCH | XAUDIO2_VOICE_NOSRC,
+    ] {
+        let voice = rt
+            .create_source_voice(engine, &f, flags, 2.0, 0, 0, 0)
+            .unwrap();
+        assert_eq!(rt.voice_creation_flags(voice).unwrap(), flags);
+        rt.destroy_voice(voice).unwrap();
+    }
     assert!(
         matches!(
-            rt.create_source_voice(engine, &f, 0x2, 2.0, 0, 0, 0),
+            rt.create_source_voice(engine, &f, XAUDIO2_VOICE_USEFILTER, 2.0, 0, 0, 0),
             Err(Error::NotImplemented(_))
         ),
-        "flags"
+        "filter flag stays an honest refusal"
+    );
+    assert!(
+        matches!(
+            rt.create_source_voice(engine, &f, XAUDIO2_VOICE_MUSIC, 2.0, 0, 0, 0),
+            Err(Error::NotImplemented(_))
+        ),
+        "music flag"
+    );
+    assert!(
+        matches!(
+            rt.create_source_voice(engine, &f, 0x8000, 2.0, 0, 0, 0),
+            Err(Error::InvalidArg(_))
+        ),
+        "unknown flag bit"
     );
     assert!(
         matches!(

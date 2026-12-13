@@ -187,3 +187,67 @@ fn guest_hresult(result: Result<(), u32>) -> u64 {
         Err(error) => HResult::from_win32(error).guest_return(),
     }
 }
+
+#[cfg(test)]
+mod lost_wakeup_dispatch_task_tests {
+    use super::*;
+    use crate::cpu::CpuState;
+    use crate::memory::MemoryPermissions;
+    use crate::services::MockClock;
+
+    #[test]
+    fn terminated_callback_return_bumps_wake_generation() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let main = CpuState::default();
+        state.attach_scheduler(&main, &memory).unwrap();
+
+        let handle = {
+            let mut queues = state.gdk_queues.lock().expect("GDK queue handle table");
+            queues
+                .open(None, None, [MANUAL, MANUAL], 0x1000, &mut memory)
+                .unwrap();
+            memory.read_u64(0x1000).unwrap()
+        };
+        let owner = queues_owner_id(&state, handle);
+        {
+            let mut queues = state.gdk_queues.lock().expect("GDK queue handle table");
+            let (started, _) = queues
+                .terminate(handle, 0xAA, 0x1800, Instant::now(), Some(0), None)
+                .unwrap();
+            assert!(started);
+        }
+
+        let generation = state.hooks.wake_generation();
+        let mut task = DispatchTask {
+            state: Arc::clone(&state),
+            owner,
+            port: 1,
+            termination: true,
+            kind: CallbackKind::Standard,
+            follow_up: VecDeque::new(),
+            in_follow_up: false,
+        };
+        assert!(matches!(
+            task.resume(0, 0, &mut memory).unwrap(),
+            CallbackStep::Return(1)
+        ));
+        assert!(
+            state.hooks.wake_generation() > generation,
+            "a termination callback return that completes the drain must signal (loss-free) so a parked Terminate waiter retries"
+        );
+        {
+            let mut queues = state.gdk_queues.lock().expect("GDK queue handle table");
+            assert!(queues.termination_complete(handle, Instant::now(), Some(0)));
+        }
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    fn queues_owner_id(state: &Arc<ServicesState>, handle: u64) -> u64 {
+        let queues = state.gdk_queues.lock().expect("GDK queue handle table");
+        queues.queues[&handle].id
+    }
+}

@@ -497,6 +497,99 @@ static DXIL_MRT_SUPPRESSES: std::sync::atomic::AtomicUsize = std::sync::atomic::
 static DXIL_MRT_BIND_ERRORS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 static DXIL_DRAW_DROPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Screen-class draw accounting (`[PHOENIX-SCREEN-DRAW]`): a
+/// fullscreen/screen-class pipeline (see `slot86_retry_is_screen` in
+/// `pso.rs`) whose first bind finds its compile still pending must
+/// not lose a one-time screen pass silently -- that pass may never
+/// be drawn again this session. `WAITS` counts binds that kept
+/// waiting inside the screen long wait instead of dropping at the
+/// first pending outcome; `PENDING_DROPS` counts binds still
+/// unpromoted when that long wait expired (the pipeline is then
+/// re-queued for its next bind by
+/// `slot86_requeue_screen_after_pending_drop` in `pso.rs`, loudly,
+/// never silently); `DRAWS_DROPPED` counts draws arriving on a list
+/// whose suppressed state came from such a pending screen bind
+/// (recognized through `DXIL_PENDING_SCREEN_BY_LIST` below).
+/// Counters always advance; log lines are sampled (first occurrence
+/// and every 1024th per counter) and unconditional, unlike the
+/// trace-gated drop lines above, so a screen pending-drop is
+/// visible in an ordinary run log.
+static DXIL_SCREEN_DRAW_WAITS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static DXIL_SCREEN_DRAW_PENDING_DROPS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static DXIL_SCREEN_DRAWS_DROPPED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Advance one screen-draw counter and emit its sampled
+/// `[PHOENIX-SCREEN-DRAW]` line (first occurrence, then every
+/// 1024th) with all three counters for context.
+fn dxil_screen_draw_count(
+    counter: &std::sync::atomic::AtomicUsize,
+    event: &str,
+    list: u64,
+    pipeline: u64,
+    detail: &str,
+) {
+    use std::sync::atomic::Ordering;
+    let total = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if total == 1 || total % 1024 == 0 {
+        eprintln!(
+            "[PHOENIX-SCREEN-DRAW] event={event} list={list:#x} pipeline={pipeline:#x} detail={detail} waits={} pending_drops={} draws_dropped={} total={total}",
+            DXIL_SCREEN_DRAW_WAITS.load(Ordering::Relaxed),
+            DXIL_SCREEN_DRAW_PENDING_DROPS.load(Ordering::Relaxed),
+            DXIL_SCREEN_DRAWS_DROPPED.load(Ordering::Relaxed),
+        );
+    }
+}
+
+/// Diagnostic-only record of a list whose current suppressed state
+/// came from a screen-class bind that exhausted its long wait still
+/// pending-compile: list guest pointer -> pipeline guest pointer.
+/// Lets the suppressed-draw branch in `ListDxilDraw` attribute that
+/// draw drop to the screen class instead of the generic suppressed
+/// count. Bounded like the rectangle-topology map (cleared at 512
+/// lists) and cleared whenever the list binds any pipeline
+/// successfully, so it never routes a draw.
+static DXIL_PENDING_SCREEN_BY_LIST: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+
+fn dxil_note_pending_screen(list: u64, pipeline: u64) {
+    let mut map = DXIL_PENDING_SCREEN_BY_LIST.lock().unwrap();
+    if map.len() >= 512 && !map.contains_key(&list) {
+        map.clear();
+    }
+    map.insert(list, pipeline);
+}
+
+fn dxil_clear_pending_screen(list: u64) {
+    DXIL_PENDING_SCREEN_BY_LIST.lock().unwrap().remove(&list);
+}
+
+fn dxil_pending_screen(list: u64) -> Option<u64> {
+    DXIL_PENDING_SCREEN_BY_LIST
+        .lock()
+        .unwrap()
+        .get(&list)
+        .copied()
+}
+
+/// Whether a deferred pipeline's retry snapshot classes it screen.
+/// Snapshot-less entries (permanently refused shapes) are not
+/// screen, matching the classification lookup in
+/// `dxil_retry_deferred_waiting`.
+fn dxil_pipeline_is_screen(objects: &Mutex<Objects>, pipeline: u64) -> bool {
+    let key = slot86_deferred_retry_key(objects, pipeline);
+    SLOT86_DEFERRED_RETRIES
+        .lock()
+        .map(|retries| {
+            retries
+                .get(&key)
+                .and_then(|entry| entry.snapshot.as_ref())
+                .is_some_and(|snapshot| snapshot.screen)
+        })
+        .unwrap_or(false)
+}
 /// Restricting `OMSetDepthBounds` calls recorded by
 /// `dxil_depth_bounds_method` below. The bounds are recorded on the list
 /// and carried to every draw, but no current renderer applies them (Metal
@@ -683,7 +776,20 @@ fn dxil_depth_bounds_method(
 ///   thread waits to a present deadline for them rather than
 ///   dropping the frame's screen pass after a 10/25 ms burst
 ///   budget; their prewarm also runs ahead of the priority lane on
-///   a dedicated normal-QoS worker in `pso.rs`.
+///   a dedicated normal-QoS worker in `pso.rs`. Within that long
+///   wait a screen bind also waits out the two pending outcomes an
+///   ordinary bind drops on sight -- the timestamp guard after a
+///   failed prewarm with nothing in flight, and a failed inline
+///   compile (each retry is spaced by that same guard in `pso.rs`,
+///   so attempts stay bounded) -- because a one-time screen pass
+///   drawn while its pipeline is pending would otherwise be
+///   dropped and stay missing for the session. See
+///   `dxil_retry_should_wait`. If the long wait still expires, the
+///   bind drops for that recording but the pipeline is re-queued
+///   for its next bind and the drop is counted loudly
+///   (`[PHOENIX-SCREEN-DRAW]`); it is never silently dropped. A
+///   permanently refused screen-shaped pipeline has no retry
+///   snapshot and is not in this class: it drops as before.
 /// - Startup grace: the long wait also applies while the bind-wait
 ///   ordinal is within the first 300 waits entered this process AND
 ///   the graphics present counter (`milestone_counters`, a process-wide
@@ -744,6 +850,62 @@ fn dxil_bind_wait_budget(
 /// ordinal and the concurrent-waiter count (including itself) used by
 /// `dxil_bind_wait_budget`; dropping (on every return path) releases
 /// the waiter slot so later snapshots stay accurate.
+/// The pending-compile outcomes `dxil_retry_deferred_waiting` can
+/// poll on (everything except a promotion or a permanent refusal,
+/// both terminal for the wait).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DxilPendingRetry {
+    /// Nothing is compiling right now: either a compile is in flight
+    /// (the registry says so) or the timestamp guard after a failed
+    /// compilation still covers this entry.
+    RefusedRecent,
+    /// The shared retry window/bank is spent; admission refills
+    /// with time.
+    BudgetExhausted,
+    /// An inline compile on a binding thread was refused (its
+    /// failure timestamp is recorded, spacing any retry).
+    Failed,
+}
+
+/// Whether a pending-compile outcome keeps `dxil_retry_deferred_waiting`
+/// polling until its deadline instead of dropping this bind. Pure
+/// (deadline passage is passed in) so the screen/ordinary table is
+/// unit-tested without real compiles or sleeps.
+///
+/// - `BudgetExhausted` waits for every class (pre-existing): the
+///   window refills with time, so admission can land on this bind.
+/// - `RefusedRecent` waits while a compile is in flight for every
+///   class (pre-existing). The screen class additionally waits out
+///   the timestamp guard with nothing in flight: the guard expiry
+///   turns the next poll into an inline compile (or a promotion of
+///   a landed prewarm), so dropping at the guard would skip a
+///   screen pass whose pipeline is merely between attempts.
+/// - `Failed` drops immediately for ordinary pipelines
+///   (pre-existing). The screen class waits it out too: a failed
+///   inline compile records the guard timestamp, so the following
+///   polls space retries by that guard (at most ~40 attempts over
+///   the 10 s screen wait, and gate failures return at once)
+///   instead of losing a one-time screen pass to a transient
+///   refusal (e.g. no backend installed yet at the first attempt).
+///
+/// Every branch stops once the deadline has passed. Permanent
+/// refusals never reach this predicate.
+fn dxil_retry_should_wait(
+    screen: bool,
+    pending: DxilPendingRetry,
+    in_flight: bool,
+    deadline_passed: bool,
+) -> bool {
+    if deadline_passed {
+        return false;
+    }
+    match pending {
+        DxilPendingRetry::BudgetExhausted => true,
+        DxilPendingRetry::RefusedRecent => in_flight || screen,
+        DxilPendingRetry::Failed => screen,
+    }
+}
+
 struct DxilBindWaiterGuard;
 
 impl DxilBindWaiterGuard {
@@ -782,17 +944,21 @@ impl Drop for DxilBindWaiterGuard {
 /// pathological hang (a compiling thread that never finishes) and,
 /// after grace, keeps one slow compile from parking the binding guest
 /// thread while the frame continues without this draw; permanent
-/// refusals and
-/// failed compilations return immediately as before, exactly as larp
-/// drops only pipelines that cannot be made. The one refusal not
-/// waited out is the timestamp guard after a failed compilation with
-/// nothing in flight (a failed prewarm records the same guard
-/// timestamp as a failed inline retry): that bind drops exactly as
-/// before (the next bind after the guard retries), preserving the
-/// guard contract the pso retry tests assert.
+/// refusals return immediately as before, exactly as larp drops
+/// only pipelines that cannot be made. For ordinary/lasting
+/// pipelines a failed compilation and the timestamp guard after one
+/// (nothing in flight) also return immediately: that bind drops
+/// exactly as before (the next bind after the guard retries),
+/// preserving the guard contract the pso retry tests assert. The
+/// screen class is the one exception (see `dxil_retry_should_wait`):
+/// guard and failed-compile outcomes keep polling inside the
+/// screen long wait, and a screen wait that still expires re-queues
+/// the pipeline for its next bind and counts the drop loudly
+/// (`[PHOENIX-SCREEN-DRAW]`) instead of dropping it silently.
 fn dxil_retry_deferred_waiting(
     state: &ServicesState,
     objects: &Mutex<Objects>,
+    list: u64,
     pipeline: u64,
     device: u64,
 ) -> Slot86RetryOutcome {
@@ -847,6 +1013,17 @@ fn dxil_retry_deferred_waiting(
         .unwrap_or(0);
     let deadline = std::time::Instant::now()
         + dxil_bind_wait_budget(bind_ordinal, presents, concurrent_waiters, lasting, screen);
+    // The screen wait/drop lines are counted once per bind: the
+    // first poll that decides to keep waiting increments the wait
+    // counter; a screen stop after the deadline increments the
+    // pending-drop counter at the stop (see the arms below).
+    let mut screen_wait_counted = false;
+    let mut note_screen_wait = |detail: &str| {
+        if screen && !screen_wait_counted {
+            screen_wait_counted = true;
+            dxil_screen_draw_count(&DXIL_SCREEN_DRAW_WAITS, "wait", list, pipeline, detail);
+        }
+    };
     loop {
         if let Some(outcome) = promoted_or_failed(objects) {
             return outcome;
@@ -857,14 +1034,35 @@ fn dxil_retry_deferred_waiting(
                 // binding thread is compiling: wait for its result) from
                 // the timestamp guard after a failed compilation
                 // (nothing in flight: drop this bind as before; a later
-                // bind retries).
+                // bind retries). The screen class waits out the guard
+                // too (`dxil_retry_should_wait`): its next poll after
+                // expiry compiles inline or promotes a landed prewarm.
                 let in_flight = SLOT86_DEFERRED_RETRIES
                     .lock()
                     .map(|retries| retries.get(&retry_key).is_some_and(|entry| entry.in_flight))
                     .unwrap_or(false);
-                if !in_flight || std::time::Instant::now() >= deadline {
+                if !dxil_retry_should_wait(
+                    screen,
+                    DxilPendingRetry::RefusedRecent,
+                    in_flight,
+                    std::time::Instant::now() >= deadline,
+                ) {
+                    if screen {
+                        // Long wait expired still pending-compile:
+                        // keep the pipeline queued for its next bind
+                        // and count the drop loudly, never silently.
+                        slot86_requeue_screen_after_pending_drop(state, objects, pipeline);
+                        dxil_screen_draw_count(
+                            &DXIL_SCREEN_DRAW_PENDING_DROPS,
+                            "pending-drop",
+                            list,
+                            pipeline,
+                            "long wait expired; pipeline re-queued for next bind",
+                        );
+                    }
                     return Slot86RetryOutcome::RefusedRecent;
                 }
+                note_screen_wait("pending-compile");
                 std::thread::sleep(
                     deadline
                         .saturating_duration_since(std::time::Instant::now())
@@ -875,9 +1073,58 @@ fn dxil_retry_deferred_waiting(
                 // The shared window/bank refills with time (and the
                 // holder refunds/promotes when its compile finishes):
                 // wait for admission instead of dropping the bind.
-                if std::time::Instant::now() >= deadline {
+                if !dxil_retry_should_wait(
+                    screen,
+                    DxilPendingRetry::BudgetExhausted,
+                    false,
+                    std::time::Instant::now() >= deadline,
+                ) {
+                    if screen {
+                        slot86_requeue_screen_after_pending_drop(state, objects, pipeline);
+                        dxil_screen_draw_count(
+                            &DXIL_SCREEN_DRAW_PENDING_DROPS,
+                            "pending-drop",
+                            list,
+                            pipeline,
+                            "retry budget exhausted at long-wait deadline; pipeline re-queued for next bind",
+                        );
+                    }
                     return Slot86RetryOutcome::BudgetExhausted;
                 }
+                note_screen_wait("retry-budget");
+                std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .min(std::time::Duration::from_millis(2)),
+                );
+            }
+            Slot86RetryOutcome::Failed(reason) => {
+                // Ordinary pipelines drop on a failed inline compile
+                // exactly as before. The screen class keeps polling
+                // inside its long wait (`dxil_retry_should_wait`):
+                // the failure recorded the guard timestamp, so the
+                // next polls space the retry by that guard and a
+                // transient refusal (no backend yet at the first
+                // attempt) can still land on this bind.
+                if !dxil_retry_should_wait(
+                    screen,
+                    DxilPendingRetry::Failed,
+                    false,
+                    std::time::Instant::now() >= deadline,
+                ) {
+                    if screen {
+                        slot86_requeue_screen_after_pending_drop(state, objects, pipeline);
+                        dxil_screen_draw_count(
+                            &DXIL_SCREEN_DRAW_PENDING_DROPS,
+                            "pending-drop",
+                            list,
+                            pipeline,
+                            "compile repeatedly refused within long wait; pipeline re-queued for next bind",
+                        );
+                    }
+                    return Slot86RetryOutcome::Failed(reason);
+                }
+                note_screen_wait("compile-failed-retry");
                 std::thread::sleep(
                     deadline
                         .saturating_duration_since(std::time::Instant::now())
@@ -930,6 +1177,7 @@ fn dxil_method(
                 (p.kind, p.handle, p.dxil_pipeline)
             };
             if kind == Kind::Rdna2Pipeline {
+                dxil_clear_pending_screen(a.rcx);
                 let list = o.0.get_mut(&a.rcx).unwrap();
                 list.dxil_mode = false;
                 list.dxil_suppressed = false;
@@ -962,7 +1210,7 @@ fn dxil_method(
                 // Wait out a merely-being-made pipeline (another thread
                 // compiling, or the shared retry window spent) instead
                 // of dropping this bind: see dxil_retry_deferred_waiting.
-                let outcome = dxil_retry_deferred_waiting(state, objects, a.rdx, device);
+                let outcome = dxil_retry_deferred_waiting(state, objects, a.rcx, a.rdx, device);
                 let (promoted, reason) = match outcome {
                     Slot86RetryOutcome::Promoted(handle) => {
                         (Some(handle), "retry succeeded".to_owned())
@@ -981,6 +1229,10 @@ fn dxil_method(
                         (None, format!("retry compilation refused: {reason}"))
                     }
                 };
+                // Screen lookup before re-taking the Objects lock:
+                // the registry lock is taken briefly with no Objects
+                // lock held (the waiting loop's lock order).
+                let screen_pending = promoted.is_none() && dxil_pipeline_is_screen(objects, a.rdx);
                 let mut o = objects.lock().unwrap();
                 if let Some(handle) = promoted {
                     let promoted_live = o.0.get(&a.rdx).is_some_and(|p| {
@@ -989,6 +1241,7 @@ fn dxil_method(
                             && p.parent == Some(device)
                     });
                     if promoted_live {
+                        dxil_clear_pending_screen(a.rcx);
                         let list = o.0.get_mut(&a.rcx).unwrap();
                         list.dxil_mode = false;
                         list.dxil_suppressed = false;
@@ -1024,11 +1277,21 @@ fn dxil_method(
                 // would strand the guest's fence waiters. (The residual
                 // cannot-encode poison path lives in the graphics
                 // pump/queue-signal code, outside this file.)
+                // A screen-class pipeline still pending-compile after
+                // its long wait (counted loudly in
+                // `dxil_retry_deferred_waiting` and re-queued there
+                // for its next bind) is remembered against this list
+                // so its suppressed draws below are attributed to
+                // the screen class.
+                if screen_pending {
+                    dxil_note_pending_screen(a.rcx, a.rdx);
+                }
                 let list = o.0.get_mut(&a.rcx).unwrap();
                 list.dxil_mode = false;
                 list.dxil_suppressed = true;
                 return Ok(0);
             };
+            dxil_clear_pending_screen(a.rcx);
             let list = o.0.get_mut(&a.rcx).unwrap();
             list.dxil_mode = true;
             list.dxil_suppressed = false;
@@ -1252,6 +1515,33 @@ fn dxil_method(
                 // Uncompiled pipeline or multi-target output bound earlier on
                 // this list: drop the draw rather than record it against
                 // whatever state was bound before.
+                if dxil_suppressed && !multi_target {
+                    // Attribute the drop to a screen-class pending
+                    // bind when this list's suppression came from one
+                    // (and that pipeline is still deferred on this
+                    // device): a one-time screen pass lost here is
+                    // the loud `[PHOENIX-SCREEN-DRAW]` case, counted
+                    // in addition to the generic suppressed-draw
+                    // trace below. The pipeline stays queued for its
+                    // next bind (see the bind drop above); this draw
+                    // itself cannot be recorded against a phantom
+                    // pipeline.
+                    let pending_screen = dxil_pending_screen(a.rcx).filter(|&pipeline| {
+                        o.0.get(&pipeline).is_some_and(|p| {
+                            p.kind == Kind::DxilPipeline && p.parent == Some(device)
+                        })
+                    });
+                    match pending_screen {
+                        Some(pipeline) => dxil_screen_draw_count(
+                            &DXIL_SCREEN_DRAWS_DROPPED,
+                            "draw-pending-drop",
+                            a.rcx,
+                            pipeline,
+                            "screen pipeline pending-compile; pipeline queued for next bind",
+                        ),
+                        None => dxil_clear_pending_screen(a.rcx),
+                    }
+                }
                 dxil_drop_trace(&DXIL_DRAW_DROPS, |total| {
                     format!(
                         "[PHOENIX-LIST-DRAW-DROP] list={:#x} pipeline_suppressed={dxil_suppressed} target_suppressed={multi_target} total={total}",
@@ -1388,5 +1678,60 @@ mod bind_wait_budget_tests {
             dxil_bind_wait_budget(10_000, 10_000, 8, false, false),
             Duration::from_millis(25)
         );
+    }
+
+    #[test]
+    fn screen_binds_wait_out_guard_and_failed_compile_instead_of_dropping() {
+        use DxilPendingRetry::*;
+        // Screen class, before the long-wait deadline: neither the
+        // timestamp guard after a failed prewarm (nothing in flight)
+        // nor a failed inline compile drops the bind sight unseen --
+        // the poll keeps waiting inside the screen long wait, where
+        // the guard expiry turns the next attempt into a compile or
+        // a promotion.
+        assert!(dxil_retry_should_wait(true, RefusedRecent, false, false));
+        assert!(dxil_retry_should_wait(true, Failed, false, false));
+        assert!(dxil_retry_should_wait(true, RefusedRecent, true, false));
+        assert!(dxil_retry_should_wait(true, BudgetExhausted, false, false));
+        // At/past the deadline every screen pending outcome stops:
+        // that bind drops loudly and re-queues for its next bind
+        // (see `dxil_retry_deferred_waiting`), it does not wait on.
+        assert!(!dxil_retry_should_wait(true, RefusedRecent, false, true));
+        assert!(!dxil_retry_should_wait(true, Failed, false, true));
+        assert!(!dxil_retry_should_wait(true, BudgetExhausted, false, true));
+        assert!(!dxil_retry_should_wait(true, RefusedRecent, true, true));
+    }
+
+    #[test]
+    fn ordinary_binds_keep_the_preexisting_drop_behavior() {
+        use DxilPendingRetry::*;
+        // Ordinary class is unchanged by the screen policy: the
+        // timestamp guard with nothing in flight and a failed
+        // inline compile still drop this bind immediately (the next
+        // bind after the guard retries); only a genuinely in-flight
+        // compile and a refilling budget wait.
+        assert!(!dxil_retry_should_wait(false, RefusedRecent, false, false));
+        assert!(!dxil_retry_should_wait(false, Failed, false, false));
+        assert!(!dxil_retry_should_wait(false, Failed, true, false));
+        assert!(dxil_retry_should_wait(false, RefusedRecent, true, false));
+        assert!(dxil_retry_should_wait(false, BudgetExhausted, false, false));
+        assert!(!dxil_retry_should_wait(false, RefusedRecent, true, true));
+        assert!(!dxil_retry_should_wait(false, BudgetExhausted, false, true));
+    }
+
+    #[test]
+    fn pending_screen_map_tracks_and_clears_per_list() {
+        const LIST: u64 = 0xf000_0011;
+        const PIPELINE: u64 = 0xf000_0012;
+        dxil_clear_pending_screen(LIST);
+        assert_eq!(dxil_pending_screen(LIST), None);
+        dxil_note_pending_screen(LIST, PIPELINE);
+        assert_eq!(dxil_pending_screen(LIST), Some(PIPELINE));
+        // A later pending screen bind on the same list replaces the
+        // record; a successful bind clears it.
+        dxil_note_pending_screen(LIST, PIPELINE + 1);
+        assert_eq!(dxil_pending_screen(LIST), Some(PIPELINE + 1));
+        dxil_clear_pending_screen(LIST);
+        assert_eq!(dxil_pending_screen(LIST), None);
     }
 }

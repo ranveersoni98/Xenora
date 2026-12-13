@@ -465,7 +465,7 @@ const USER_ALIASES: [(&str, u8); 7] = [
 /// User slots that alias a same-named export only when a session registration
 /// provides one (their state belongs to the user services); absent the
 /// export they are error-complete stubs.
-const USER_OPTIONAL_ALIASES: [(&str, u8); 15] = [
+const USER_OPTIONAL_ALIASES: [(&str, u8); 19] = [
     ("XUserGetMaxUsers", 1),
     ("XUserFindUserByLocalId", 2),
     ("XUserFindUserById", 2),
@@ -487,6 +487,13 @@ const USER_OPTIONAL_ALIASES: [(&str, u8); 15] = [
     ("XUserGetTokenAndSignatureUtf16Async", 9),
     ("XUserGetTokenAndSignatureUtf16ResultSize", 2),
     ("XUserGetTokenAndSignatureUtf16Result", 5),
+    // Resolve-issue-with-UI slots: named exports complete at once;
+    // block is the third argument (r8) once `this` is dropped
+    // ((user, url, block) per MS Learn — U3a verification).
+    ("XUserResolveIssueWithUiAsync", 3),
+    ("XUserResolveIssueWithUiResult", 1),
+    ("XUserResolveIssueWithUiUtf16Async", 3),
+    ("XUserResolveIssueWithUiUtf16Result", 1),
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2226,6 +2233,77 @@ fn gameui_text_result(
     Ok(S_OK)
 }
 
+/// The signed-in offline user singleton, resolved through the same
+/// `XUsers` state `user_find_for_device` serves, so the picker and
+/// find-for-device hand out the same value.
+fn offline_user_handle(state_ref: &std::sync::Weak<ServicesState>) -> Result<u64, u64> {
+    let Some(state) = state_ref.upgrade() else {
+        return Err(E_HANDLE);
+    };
+    let mut users = state.xusers.lock().expect("XUser state");
+    users.find_for_device_handle()
+}
+
+/// Game-UI player-picker result count `(this, block, &u32 count)`:
+/// exactly one picked player, Xenora's signed-in offline user. A session
+/// with no local user answers the find failure instead of inventing one.
+fn gameui_picker_count(
+    inner: &Arc<Mutex<Inner>>,
+    state_ref: &std::sync::Weak<ServicesState>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    let status = async_status(inner, state_ref, args, args.rdx);
+    if status != 0 {
+        return Ok(status);
+    }
+    if args.r8 == 0 {
+        return Ok(E_POINTER);
+    }
+    if let Err(error) = offline_user_handle(state_ref) {
+        return Ok(error);
+    }
+    memory.check_write(args.r8, 4).map_err(fault)?;
+    memory.write_u32(args.r8, 1).map_err(fault)?;
+    Ok(S_OK)
+}
+
+/// Game-UI player-picker result
+/// `(this, block, buffer_count, buffer, &u32 used)`: the picked player
+/// list holds the one offline user (the value `user_find_for_device`
+/// returns), written when the caller's buffer has room for it; `used`
+/// (optional) reports how many entries were written.
+fn gameui_picker_result(
+    inner: &Arc<Mutex<Inner>>,
+    state_ref: &std::sync::Weak<ServicesState>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    let status = async_status(inner, state_ref, args, args.rdx);
+    if status != 0 {
+        return Ok(status);
+    }
+    let handle = match offline_user_handle(state_ref) {
+        Ok(handle) => handle,
+        Err(error) => return Ok(error),
+    };
+    let mut written: u32 = 0;
+    if args.r8 > 0 {
+        if args.r9 == 0 {
+            return Ok(E_POINTER);
+        }
+        memory.check_write(args.r9, 8).map_err(fault)?;
+        memory.write_u64(args.r9, handle).map_err(fault)?;
+        written = 1;
+    }
+    let used = args.get(4, memory).map_err(fault)?;
+    if used != 0 {
+        memory.check_write(used, 4).map_err(fault)?;
+        memory.write_u32(used, written).map_err(fault)?;
+    }
+    Ok(S_OK)
+}
+
 /// Game-save initialize result `(this, block, &provider)`: the opaque
 /// provider sentinel. Xenora models no save storage; the provider handle
 /// only round-trips through the accepted-and-ignored slots below.
@@ -2768,6 +2846,12 @@ impl PrivateRuntimeApi {
         }
 
         let guard = object_guard(&self.inner);
+        let state_ref = || {
+            self.inner
+                .lock()
+                .map_err(|_| "private runtime state poisoned")
+                .map(|inner| inner.state.clone())
+        };
         for name in USER_SLOTS_NAMES {
             let index = match name {
                 "XUserCompare" => {
@@ -2813,6 +2897,43 @@ impl PrivateRuntimeApi {
                         name,
                         ServiceStatus::Partial,
                         move |args, _, memory| user_get_state(&shared, args, memory),
+                    );
+                    registry
+                        .service_index(USER_SLOTS, name)
+                        .ok_or("interface slot registration missing")?
+                }
+                // R4 hardening (U3a spec): when the named ResolveIssue
+                // exports are absent, error-complete the block instead
+                // of the synchronous E_NOTIMPL stub (which would leave
+                // pollers pending forever). Deferral-safe: complete with
+                // E_NOTIMPL through the offline async machinery.
+                "XUserResolveIssueWithUiAsync" | "XUserResolveIssueWithUiUtf16Async"
+                    if registry.service_index(DLL, name).is_none() =>
+                {
+                    let shared = Arc::clone(&self.inner);
+                    let state_ref = state_ref()?;
+                    registry.register_with_status(
+                        USER_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, memory| {
+                            async_complete_with(&shared, &state_ref, args, memory, args.r9, E_NOTIMPL)
+                        },
+                    );
+                    registry
+                        .service_index(USER_SLOTS, name)
+                        .ok_or("interface slot registration missing")?
+                }
+                "XUserResolveIssueWithUiResult" | "XUserResolveIssueWithUiUtf16Result"
+                    if registry.service_index(DLL, name).is_none() =>
+                {
+                    let shared = Arc::clone(&self.inner);
+                    let state_ref = state_ref()?;
+                    registry.register_with_status(
+                        USER_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, _| Ok(async_status(&shared, &state_ref, args, args.rdx)),
                     );
                     registry
                         .service_index(USER_SLOTS, name)
@@ -3593,10 +3714,14 @@ impl PrivateRuntimeApi {
 
     fn bind_gameui_slots(&self, registry: &mut ImportRegistry) -> Result<(), &'static str> {
         // Slots 7/8 (0x38/0x40): profile card completes at once (nothing to
-        // show) and its result is the block status. Slots 17-19
-        // (0x88/0x90/0x98): text entry — Xenora shows no host dialog, so
-        // entry completes `E_ABORT` (cancelled), as a dismissed dialog
-        // does in the reference model. All other dialog slots stay stubs.
+        // show) and its result is the block status. Slots 11-13
+        // (0x58/0x60/0x68): player picker — no host dialog, so the picker
+        // completes at once with Xenora's one signed-in offline user as
+        // the sole picked player (the thunk table's Async/ResultCount/
+        // Result order at these offsets). Slots 17-19 (0x88/0x90/0x98):
+        // text entry — Xenora shows no host dialog, so entry completes
+        // `E_ABORT` (cancelled), as a dismissed dialog does in the
+        // reference model. All other dialog slots stay stubs.
         let state_ref = self
             .inner
             .lock()
@@ -3629,6 +3754,42 @@ impl PrivateRuntimeApi {
                         name,
                         ServiceStatus::Partial,
                         move |args, _, _| Ok(async_status(&shared, &state_ref, args, args.rdx)),
+                    );
+                    Ok(())
+                }
+                11 => {
+                    let state_ref = state_ref.clone();
+                    registry.register_with_status(
+                        GAMEUI_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, memory| {
+                            async_complete(&shared, &state_ref, args, memory, args.rdx)
+                        },
+                    );
+                    Ok(())
+                }
+                12 => {
+                    let state_ref = state_ref.clone();
+                    registry.register_with_status(
+                        GAMEUI_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, memory| {
+                            gameui_picker_count(&shared, &state_ref, args, memory)
+                        },
+                    );
+                    Ok(())
+                }
+                13 => {
+                    let state_ref = state_ref.clone();
+                    registry.register_with_status(
+                        GAMEUI_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, memory| {
+                            gameui_picker_result(&shared, &state_ref, args, memory)
+                        },
                     );
                     Ok(())
                 }
@@ -5244,6 +5405,66 @@ mod tests {
             dispatch_slot(&registry, &mut memory, object, 18, 0x10188, 0x10110, 0, 0),
             E_ABORT
         );
+    }
+
+    #[test]
+    fn gameui_player_picker_completes_with_the_offline_user() {
+        let (state, registry, _private, mut memory) = setup();
+        let object = acquire_pair(&registry, &mut memory, &GAMEUI_CLASS, &GAMEUI_IID);
+        assert_vtable_complete(&memory, object, GAMEUI_VTABLE_SLOTS);
+        let expected = state
+            .xusers
+            .lock()
+            .unwrap()
+            .find_for_device_handle()
+            .unwrap();
+        assert_ne!(expected, 0);
+        // Slot 11 (0x58) picker async completes at once; the prompt and
+        // player-list arguments are not dereferenced offline.
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, object, 11, 0x10180, 0, 0, 0),
+            S_OK
+        );
+        // Slot 12 (0x60) result count: the one picked player.
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, object, 12, 0x10180, 0x10190, 0, 0),
+            S_OK
+        );
+        assert_eq!(memory.read_u32(0x10190).unwrap(), 1);
+        // Slot 13 (0x68) result: buffer holds the offline user (the same
+        // value find-for-device returns) and used reports one entry.
+        assert_eq!(
+            dispatch_slot(
+                &registry,
+                &mut memory,
+                object,
+                13,
+                0x10180,
+                1,
+                0x10198,
+                0x101a0
+            ),
+            S_OK
+        );
+        assert_eq!(memory.read_u64(0x10198).unwrap(), expected);
+        assert_eq!(memory.read_u32(0x101a0).unwrap(), 1);
+        // A zero-entry buffer writes nothing and reports zero used.
+        memory.write_u64(0x10198, 0xdead_beef).unwrap();
+        assert_eq!(
+            dispatch_slot(
+                &registry,
+                &mut memory,
+                object,
+                13,
+                0x10180,
+                0,
+                0x10198,
+                0x101a0
+            ),
+            S_OK
+        );
+        assert_eq!(memory.read_u64(0x10198).unwrap(), 0xdead_beef);
+        assert_eq!(memory.read_u32(0x101a0).unwrap(), 0);
     }
 
     #[test]

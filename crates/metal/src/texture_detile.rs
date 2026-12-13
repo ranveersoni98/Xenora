@@ -8,25 +8,70 @@ use std::ptr::NonNull;
 
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder,
-    MTLComputePipelineState, MTLDevice, MTLLibrary, MTLOrigin, MTLPixelFormat, MTLRegion,
-    MTLResourceOptions, MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureType,
-    MTLTextureUsage,
+    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
+    MTLComputeCommandEncoder, MTLComputePipelineState, MTLDevice, MTLOrigin, MTLPixelFormat,
+    MTLRegion, MTLResourceOptions, MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor,
+    MTLTextureType, MTLTextureUsage,
 };
-use xenora_texture::{BcFormat, TiledBcTextureDesc, TiledBcUpload};
+use xenora_texture::{BcFormat, TiledBcTextureDesc, TiledBcTextureLayout, TiledBcUpload};
 
-use crate::compute::{MetalError, NativeCompute, check_command_status, compile_options};
+use crate::compute::{MetalError, NativeCompute, check_command_status};
 
 /// Maximum texels on either base-level axis in this bounded pipeline.
 pub const MAX_DETILE_DIMENSION: usize = 4096;
 /// Maximum compressed blocks summed over every mip and layer.
-pub const MAX_DETILE_BLOCKS: usize = 16384;
+///
+/// Derived from the byte bound rather than an independent small cap: the
+/// smallest BC block is 8 bytes (BC1), so a payload within
+/// [`MAX_DETILE_BYTES`] holds at most `64 MiB / 8 = 8_388_608` logical
+/// blocks. The previous 16384 cap rejected ordinary 1080p textures
+/// (1920x1080 BC1/BC7 is 480x270 = 129600 blocks) even though the
+/// blocks-threaded kernel dispatch is u32-safe; the dimension and byte
+/// caps above remain the binding limits.
+pub const MAX_DETILE_BLOCKS: usize = 8_388_608;
 /// Maximum tiled or linear payload size accepted by this focused pipeline.
 pub const MAX_DETILE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum subresources encoded in one detile command buffer.
 pub const MAX_DETILE_SUBRESOURCES: usize = 64;
+
+/// Depth of the pooled detile staging ring (input/output buffer pairs).
+const DETILE_RING_SIZE: usize = 3;
+
+type SharedBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
+
+/// One checked-out ring slot: pooled input/output buffers in flight.
+///
+/// The buffers are taken out of the thread-local ring for the whole
+/// encode/commit/wait cycle and returned only after completion, so a
+/// nested or later detile on the same thread rotates to the next slot
+/// instead of racing an in-flight command.
+struct DetileCheckout {
+    slot: usize,
+    device_name: String,
+    input: SharedBuffer,
+    output: SharedBuffer,
+}
+
+struct DetileRingSlot {
+    device_name: String,
+    input: Option<SharedBuffer>,
+    output: Option<SharedBuffer>,
+}
+
+struct DetileRing {
+    slots: Vec<DetileRingSlot>,
+    next: usize,
+}
+
+thread_local! {
+    static DETILE_RING: std::cell::RefCell<DetileRing> = const {
+        std::cell::RefCell::new(DetileRing {
+            slots: Vec::new(),
+            next: 0,
+        })
+    };
+}
 
 const DETILE_SOURCE: &str = r"
 #include <metal_stdlib>
@@ -165,10 +210,57 @@ impl MetalBcTexture {
     pub fn desc(&self) -> TiledBcTextureDesc {
         self.desc
     }
+
+    /// Read back every subresource as tightly packed linear compressed
+    /// bytes in the layout's linear order (layer-major, mips contiguous
+    /// inside each layer). This is the byte form a CPU-side consumer
+    /// (for example the loader's sampled-texture read) needs after a
+    /// GPU detile+upload.
+    pub fn read_linear_bytes(&self) -> Result<Vec<u8>, MetalError> {
+        let layout = TiledBcTextureLayout::new(self.desc)
+            .map_err(|error| MetalError::new("linear layout", format!("{error:?}")))?;
+        let mut bytes = vec![0u8; layout.linear_layout().byte_len()];
+        for layer in 0..self.desc.layers {
+            for mip in 0..self.desc.mips {
+                let fp = layout
+                    .linear_layout()
+                    .footprint(layer, mip)
+                    .map_err(|error| MetalError::new("linear footprint", format!("{error:?}")))?;
+                let region = MTLRegion {
+                    origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                    size: MTLSize {
+                        width: fp.width,
+                        height: fp.height,
+                        depth: 1,
+                    },
+                };
+                // Apple accepts zero for a single compressed block row.
+                let bytes_per_row = if fp.block_rows <= 1 { 0 } else { fp.row_pitch };
+                // SAFETY: the destination slice is exactly fp.byte_len
+                // bytes at fp.offset in a buffer of the linear layout's
+                // total byte length, and the texture holds this level.
+                unsafe {
+                    let base = bytes.as_mut_ptr().add(fp.offset).cast::<c_void>();
+                    let ptr = NonNull::new(base)
+                        .ok_or_else(|| MetalError::new("texture readback", "null destination"))?;
+                    self.texture
+                        .getBytes_bytesPerRow_bytesPerImage_fromRegion_mipmapLevel_slice(
+                            ptr,
+                            bytes_per_row,
+                            0,
+                            region,
+                            mip as usize,
+                            layer,
+                        );
+                }
+            }
+        }
+        Ok(bytes)
+    }
 }
 
 struct GpuDetile {
-    output: Retained<ProtocolObject<dyn MTLBuffer>>,
+    checkout: DetileCheckout,
     report: MetalBcDetileReport,
 }
 
@@ -180,27 +272,39 @@ impl NativeCompute {
         upload: &TiledBcUpload<'_>,
     ) -> Result<(Vec<u8>, MetalBcDetileReport), MetalError> {
         let detiled = self.detile_tiled_bc_buffer(upload)?;
-        let len = detiled.output.length();
+        let len = upload.layout().linear_layout().byte_len();
         let mut bytes = vec![0u8; len];
         // SAFETY: the command buffer completed before this point, the output is
-        // shared, and the vector has exactly the buffer's byte length.
+        // shared, and the vector has exactly the linear layout's byte length.
         unsafe {
             detiled
+                .checkout
                 .output
                 .contents()
                 .cast::<u8>()
                 .as_ptr()
                 .copy_to_nonoverlapping(bytes.as_mut_ptr(), len);
         }
-        Ok((bytes, detiled.report))
+        let report = detiled.report;
+        self.release_detile_buffers(detiled.checkout);
+        Ok((bytes, report))
     }
 
     /// GPU-detile a complete tiled BC texture and upload every mip and array
     /// layer to a native compressed Metal texture with the same logical shape.
     ///
-    /// The detiling transform is performed by Metal compute. The final upload
-    /// uses Metal's validated compressed-texture `replaceRegion` path from the
-    /// shared output buffer; no CPU detiling is involved.
+    /// The detiling transform is performed by Metal compute and the upload
+    /// by a blit copy from the linear output buffer, both encoded in ONE
+    /// command buffer (compute encoder, then blit encoder; Metal orders
+    /// them), so no CPU detiling and no separate synchronous
+    /// `replaceRegion` pass is involved. Input/output staging buffers come
+    /// from a pooled 3-ring (see `checkout_detile_buffers`).
+    ///
+    /// Limit: this API returns synchronously, so it still waits for
+    /// command completion before returning. Returning through a Metal
+    /// completion handler/event instead would require an async ticket
+    /// return type; until then the pooled ring bounds staging reuse to
+    /// three in-flight slots per thread.
     pub fn upload_tiled_bc(
         &self,
         upload: &TiledBcUpload<'_>,
@@ -212,7 +316,7 @@ impl NativeCompute {
                 "block-compressed textures are unavailable",
             ));
         }
-        let detiled = self.detile_tiled_bc_buffer(upload)?;
+        validate_detile_desc(upload)?;
         autoreleasepool(|_| {
             let pixel_format = metal_bc_format(desc.format)?;
             // SAFETY: dimensions are validated nonzero and bounded before encoding.
@@ -241,191 +345,306 @@ impl NativeCompute {
                 .ok_or_else(|| {
                     MetalError::new("newTextureWithDescriptor", "BC texture allocation failed")
                 })?;
-            let base = detiled.output.contents().cast::<u8>().as_ptr();
-            for layer in 0..desc.layers {
-                for mip in 0..desc.mips {
-                    let fp = upload
-                        .layout()
-                        .linear_layout()
-                        .footprint(layer, mip)
-                        .map_err(|error| {
-                            MetalError::new("linear footprint", format!("{error:?}"))
-                        })?;
-                    let region = MTLRegion {
-                        origin: MTLOrigin { x: 0, y: 0, z: 0 },
-                        size: MTLSize {
-                            width: fp.width,
-                            height: fp.height,
-                            depth: 1,
-                        },
-                    };
-                    // Apple accepts zero for a single compressed block row.
-                    let bytes_per_row = if fp.block_rows <= 1 { 0 } else { fp.row_pitch };
-                    // SAFETY: fp was validated inside the output buffer, whose
-                    // GPU writes completed. The tightly pitched rows contain
-                    // complete compressed blocks for this exact level and slice.
-                    unsafe {
-                        let ptr = NonNull::new(base.add(fp.offset).cast::<c_void>())
-                            .ok_or_else(|| MetalError::new("texture upload", "null output"))?;
-                        texture
-                            .replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
-                                region,
-                                mip as usize,
+
+            let input_len = upload.layout().byte_len();
+            let output_len = upload.layout().linear_layout().byte_len();
+            let checkout = self.checkout_detile_buffers(input_len, output_len)?;
+            // SAFETY: the pooled input buffer is at least input_len bytes
+            // (shared storage) and upload.bytes() is exactly input_len.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    upload.bytes().as_ptr(),
+                    checkout.input.contents().cast::<u8>().as_ptr(),
+                    input_len,
+                );
+            }
+            let outcome = (|| {
+                let (pipeline, _, _) = self.prepare_compute_pipeline(DETILE_SOURCE, "detile_bc")?;
+                let command = self.queue().commandBuffer().ok_or_else(|| {
+                    MetalError::new("commandBuffer", "detile command buffer creation failed")
+                })?;
+                let encoder = command.computeCommandEncoder().ok_or_else(|| {
+                    MetalError::new("computeCommandEncoder", "detile encoder creation failed")
+                })?;
+                let report = self.encode_detile_dispatches(
+                    &encoder,
+                    &pipeline,
+                    &checkout.input,
+                    &checkout.output,
+                    upload,
+                )?;
+                encoder.endEncoding();
+                // Blit every linear subresource into the texture in the
+                // same command buffer; encoder order makes the blit read
+                // the compute-written output only after detiling ends.
+                let blit = command.blitCommandEncoder().ok_or_else(|| {
+                    MetalError::new("blitCommandEncoder", "detile blit encoder creation failed")
+                })?;
+                for layer in 0..desc.layers {
+                    for mip in 0..desc.mips {
+                        let fp = upload
+                            .layout()
+                            .linear_layout()
+                            .footprint(layer, mip)
+                            .map_err(|error| {
+                                MetalError::new("linear footprint", format!("{error:?}"))
+                            })?;
+                        // SAFETY: fp was validated inside the pooled output
+                        // buffer; its tightly pitched rows are complete
+                        // compressed blocks for this exact level/slice, and
+                        // the command buffer retains both resources.
+                        unsafe {
+                            blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                                &checkout.output,
+                                fp.offset,
+                                fp.row_pitch,
+                                fp.byte_len,
+                                MTLSize {
+                                    width: fp.width,
+                                    height: fp.height,
+                                    depth: 1,
+                                },
+                                &texture,
                                 layer,
-                                ptr,
-                                bytes_per_row,
-                                0,
+                                mip as usize,
+                                MTLOrigin { x: 0, y: 0, z: 0 },
                             );
+                        }
                     }
                 }
+                blit.endEncoding();
+                command.commit();
+                command.waitUntilCompleted();
+                check_command_status(&command, command.status())?;
+                Ok(report)
+            })();
+            self.release_detile_buffers(checkout);
+            let report = outcome?;
+            Ok((MetalBcTexture { texture, desc }, report))
+        })
+    }
+
+    /// Check one pooled (input, output) pair out of the thread-local
+    /// 3-ring, growing a slot's buffers to at least the requested lengths.
+    /// The returned checkout owns the buffers until
+    /// [`Self::release_detile_buffers`]; callers must release only after
+    /// the consuming command buffer has completed (the synchronous paths
+    /// here wait first).
+    fn checkout_detile_buffers(
+        &self,
+        input_len: usize,
+        output_len: usize,
+    ) -> Result<DetileCheckout, MetalError> {
+        let device_name = self.device().name().to_string();
+        DETILE_RING.with_borrow_mut(|ring| {
+            let slot_index = ring.next % DETILE_RING_SIZE;
+            ring.next = (ring.next + 1) % DETILE_RING_SIZE;
+            while ring.slots.len() <= slot_index {
+                ring.slots.push(DetileRingSlot {
+                    device_name: String::new(),
+                    input: None,
+                    output: None,
+                });
             }
-            Ok((MetalBcTexture { texture, desc }, detiled.report))
+            let slot = &mut ring.slots[slot_index];
+            if slot.device_name != device_name {
+                // Buffers belong to another device; never bind them here.
+                slot.input = None;
+                slot.output = None;
+                slot.device_name.clone_from(&device_name);
+            }
+            let input = match slot.input.take() {
+                Some(buffer) if buffer.length() as usize >= input_len => buffer,
+                _ => self
+                    .device()
+                    .newBufferWithLength_options(input_len, MTLResourceOptions::StorageModeShared)
+                    .ok_or_else(|| {
+                        MetalError::new("newBufferWithLength", "tiled input allocation failed")
+                    })?,
+            };
+            let output = match slot.output.take() {
+                Some(buffer) if buffer.length() as usize >= output_len => buffer,
+                _ => self
+                    .device()
+                    .newBufferWithLength_options(output_len, MTLResourceOptions::StorageModeShared)
+                    .ok_or_else(|| {
+                        MetalError::new("newBufferWithLength", "linear output allocation failed")
+                    })?,
+            };
+            Ok(DetileCheckout {
+                slot: slot_index,
+                device_name,
+                input,
+                output,
+            })
+        })
+    }
+
+    /// Return a completed checkout's buffers to its ring slot for reuse.
+    /// A checkout whose device no longer matches the slot (device changed
+    /// while in flight) is dropped instead of pooled.
+    fn release_detile_buffers(&self, checkout: DetileCheckout) {
+        let DetileCheckout {
+            slot,
+            device_name,
+            input,
+            output,
+        } = checkout;
+        DETILE_RING.with_borrow_mut(|ring| {
+            let Some(entry) = ring.slots.get_mut(slot) else {
+                return;
+            };
+            if entry.device_name != device_name {
+                return;
+            }
+            if entry.input.is_none() {
+                entry.input = Some(input);
+            }
+            if entry.output.is_none() {
+                entry.output = Some(output);
+            }
+        });
+    }
+
+    /// Encode the per-subresource detile dispatches for `upload` into an
+    /// already-created compute encoder bound to pooled `input`/`output`.
+    fn encode_detile_dispatches(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        pipeline: &ProtocolObject<dyn MTLComputePipelineState>,
+        input: &SharedBuffer,
+        output: &SharedBuffer,
+        upload: &TiledBcUpload<'_>,
+    ) -> Result<MetalBcDetileReport, MetalError> {
+        let desc = upload.layout().desc();
+        encoder.setComputePipelineState(pipeline);
+        // SAFETY: input and output are live shared buffers large enough for
+        // every checked footprint. Buffer indices 0/1 match the trusted kernel.
+        unsafe {
+            encoder.setBuffer_offset_atIndex(Some(input), 0, 0);
+            encoder.setBuffer_offset_atIndex(Some(output), 0, 1);
+        }
+        let mut total_blocks = 0usize;
+        let mut subresources = 0usize;
+        for layer in 0..desc.layers {
+            for mip in 0..desc.mips {
+                let tiled_fp = upload
+                    .layout()
+                    .footprint(layer, mip)
+                    .map_err(|error| MetalError::new("tiled footprint", format!("{error:?}")))?;
+                let linear_fp = upload
+                    .layout()
+                    .linear_layout()
+                    .footprint(layer, mip)
+                    .map_err(|error| MetalError::new("linear footprint", format!("{error:?}")))?;
+                let (tile_width, _) = tiled_fp.surface.tile_extent_elements();
+                let mode = match desc.swizzle {
+                    xenora_texture::SwizzleMode::Linear => 0,
+                    xenora_texture::SwizzleMode::Block64KBZ => 2,
+                    _ => 1,
+                };
+                let (x_masks, y_masks) = standard_bc_masks(desc.swizzle, desc.format.block_bytes());
+                let params = DetileParams {
+                    width: tiled_fp.blocks_x as u32,
+                    height: tiled_fp.block_rows as u32,
+                    tiles_x: tiled_fp.blocks_x.div_ceil(tile_width) as u32,
+                    x_bits: tile_width.trailing_zeros(),
+                    y_bits: (tiled_fp.surface.tile_extent_elements().1).trailing_zeros(),
+                    mode,
+                    element_shift: desc.format.block_bytes().trailing_zeros(),
+                    tile_bytes: desc
+                        .swizzle
+                        .tile_bytes()
+                        .unwrap_or(desc.format.block_bytes())
+                        as u32,
+                    input_base: tiled_fp.offset as u32,
+                    output_base: linear_fp.offset as u32,
+                    x_masks,
+                    y_masks,
+                };
+                let blocks = tiled_fp.blocks_x * tiled_fp.block_rows;
+                total_blocks += blocks;
+                subresources += 1;
+                // SAFETY: params points to a complete repr(C) copy and is
+                // copied by Metal at encode time. The dispatch is bounded.
+                unsafe {
+                    encoder.setBytes_length_atIndex(
+                        NonNull::from(&params).cast(),
+                        size_of::<DetileParams>(),
+                        2,
+                    );
+                    let width = pipeline.maxTotalThreadsPerThreadgroup().min(256);
+                    encoder.dispatchThreads_threadsPerThreadgroup(
+                        MTLSize {
+                            width: blocks,
+                            height: 1,
+                            depth: 1,
+                        },
+                        MTLSize {
+                            width,
+                            height: 1,
+                            depth: 1,
+                        },
+                    );
+                }
+            }
+        }
+        Ok(MetalBcDetileReport {
+            subresources,
+            blocks: total_blocks,
+            tiled_bytes: upload.layout().byte_len(),
+            linear_bytes: upload.layout().linear_layout().byte_len(),
         })
     }
 
     fn detile_tiled_bc_buffer(&self, upload: &TiledBcUpload<'_>) -> Result<GpuDetile, MetalError> {
-        let desc = upload.layout().desc();
         validate_detile_desc(upload)?;
         autoreleasepool(|_| {
-            let options = compile_options()?;
-            let library = self
-                .device()
-                .newLibraryWithSource_options_error(
-                    &NSString::from_str(DETILE_SOURCE),
-                    Some(&options),
-                )
-                .map_err(|error| {
-                    MetalError::new(
-                        "newLibraryWithSource",
-                        error.localizedDescription().to_string(),
-                    )
-                })?;
-            let function = library
-                .newFunctionWithName(&NSString::from_str("detile_bc"))
-                .ok_or_else(|| MetalError::new("newFunctionWithName", "missing detile_bc"))?;
-            let pipeline = self
-                .device()
-                .newComputePipelineStateWithFunction_error(&function)
-                .map_err(|error| {
-                    MetalError::new(
-                        "newComputePipelineStateWithFunction",
-                        error.localizedDescription().to_string(),
-                    )
-                })?;
+            // Cached per (source, entry, shader-validation) on this
+            // `NativeCompute` (singleflighted, binary-archive aware):
+            // recompiling the library and pipeline on every detile made
+            // a per-frame plane pay full MSL compilation each frame.
+            let (pipeline, _, _) = self.prepare_compute_pipeline(DETILE_SOURCE, "detile_bc")?;
 
             let input_len = upload.layout().byte_len();
             let output_len = upload.layout().linear_layout().byte_len();
-            let input_ptr = NonNull::from(upload.bytes()).cast::<c_void>();
-            // SAFETY: Metal copies the complete validated input slice during allocation.
-            let input = unsafe {
-                self.device().newBufferWithBytes_length_options(
-                    input_ptr,
+            let checkout = self.checkout_detile_buffers(input_len, output_len)?;
+            // SAFETY: the pooled input buffer is at least input_len bytes
+            // (shared storage) and upload.bytes() is exactly input_len.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    upload.bytes().as_ptr(),
+                    checkout.input.contents().cast::<u8>().as_ptr(),
                     input_len,
-                    MTLResourceOptions::StorageModeShared,
-                )
+                );
             }
-            .ok_or_else(|| {
-                MetalError::new("newBufferWithBytes", "tiled input allocation failed")
-            })?;
-            let output = self
-                .device()
-                .newBufferWithLength_options(output_len, MTLResourceOptions::StorageModeShared)
-                .ok_or_else(|| {
-                    MetalError::new("newBufferWithLength", "linear output allocation failed")
-                })?;
             let command = self.queue().commandBuffer().ok_or_else(|| {
                 MetalError::new("commandBuffer", "detile command buffer creation failed")
             })?;
             let encoder = command.computeCommandEncoder().ok_or_else(|| {
                 MetalError::new("computeCommandEncoder", "detile encoder creation failed")
             })?;
-            encoder.setComputePipelineState(&pipeline);
-            // SAFETY: input and output are live shared buffers large enough for
-            // every checked footprint. Buffer indices 0/1 match the trusted kernel.
-            unsafe {
-                encoder.setBuffer_offset_atIndex(Some(&input), 0, 0);
-                encoder.setBuffer_offset_atIndex(Some(&output), 0, 1);
-            }
-            let mut total_blocks = 0usize;
-            let mut subresources = 0usize;
-            for layer in 0..desc.layers {
-                for mip in 0..desc.mips {
-                    let tiled_fp = upload.layout().footprint(layer, mip).map_err(|error| {
-                        MetalError::new("tiled footprint", format!("{error:?}"))
-                    })?;
-                    let linear_fp = upload
-                        .layout()
-                        .linear_layout()
-                        .footprint(layer, mip)
-                        .map_err(|error| {
-                            MetalError::new("linear footprint", format!("{error:?}"))
-                        })?;
-                    let (tile_width, _) = tiled_fp.surface.tile_extent_elements();
-                    let mode = match desc.swizzle {
-                        xenora_texture::SwizzleMode::Linear => 0,
-                        xenora_texture::SwizzleMode::Block64KBZ => 2,
-                        _ => 1,
-                    };
-                    let (x_masks, y_masks) =
-                        standard_bc_masks(desc.swizzle, desc.format.block_bytes());
-                    let params = DetileParams {
-                        width: tiled_fp.blocks_x as u32,
-                        height: tiled_fp.block_rows as u32,
-                        tiles_x: tiled_fp.blocks_x.div_ceil(tile_width) as u32,
-                        x_bits: tile_width.trailing_zeros(),
-                        y_bits: (tiled_fp.surface.tile_extent_elements().1).trailing_zeros(),
-                        mode,
-                        element_shift: desc.format.block_bytes().trailing_zeros(),
-                        tile_bytes: desc
-                            .swizzle
-                            .tile_bytes()
-                            .unwrap_or(desc.format.block_bytes())
-                            as u32,
-                        input_base: tiled_fp.offset as u32,
-                        output_base: linear_fp.offset as u32,
-                        x_masks,
-                        y_masks,
-                    };
-                    let blocks = tiled_fp.blocks_x * tiled_fp.block_rows;
-                    total_blocks += blocks;
-                    subresources += 1;
-                    // SAFETY: params points to a complete repr(C) copy and is
-                    // copied by Metal at encode time. The dispatch is bounded.
-                    unsafe {
-                        encoder.setBytes_length_atIndex(
-                            NonNull::from(&params).cast(),
-                            size_of::<DetileParams>(),
-                            2,
-                        );
-                        let width = pipeline.maxTotalThreadsPerThreadgroup().min(256);
-                        encoder.dispatchThreads_threadsPerThreadgroup(
-                            MTLSize {
-                                width: blocks,
-                                height: 1,
-                                depth: 1,
-                            },
-                            MTLSize {
-                                width,
-                                height: 1,
-                                depth: 1,
-                            },
-                        );
-                    }
+            let report = match self.encode_detile_dispatches(
+                &encoder,
+                &pipeline,
+                &checkout.input,
+                &checkout.output,
+                upload,
+            ) {
+                Ok(report) => report,
+                Err(error) => {
+                    self.release_detile_buffers(checkout);
+                    return Err(error);
                 }
-            }
+            };
             encoder.endEncoding();
             command.commit();
             command.waitUntilCompleted();
-            check_command_status(&command, command.status())?;
-            Ok(GpuDetile {
-                output,
-                report: MetalBcDetileReport {
-                    subresources,
-                    blocks: total_blocks,
-                    tiled_bytes: input_len,
-                    linear_bytes: output_len,
-                },
-            })
+            if let Err(error) = check_command_status(&command, command.status()) {
+                self.release_detile_buffers(checkout);
+                return Err(error);
+            }
+            Ok(GpuDetile { checkout, report })
         })
     }
 }
@@ -532,5 +751,49 @@ mod tests {
         let (layout, bytes) = linear_upload(1, MAX_DETILE_SUBRESOURCES + 1);
         let upload = TiledBcUpload::new(&layout, &bytes).expect("exact payload");
         assert!(validate_detile_desc(&upload).is_err());
+    }
+
+    #[test]
+    fn detile_bounds_accept_1080p_bc1_and_bc7() {
+        // 1920x1080 is 480x270 = 129600 blocks, far above the former
+        // 16384 cap; both formats must validate for GPU dispatch.
+        assert!(MAX_DETILE_BLOCKS >= 480 * 270);
+        for format in [BcFormat::Bc1, BcFormat::Bc7] {
+            let layout = TiledBcTextureLayout::new(TiledBcTextureDesc {
+                width: 1920,
+                height: 1080,
+                mips: 1,
+                layers: 1,
+                format,
+                swizzle: SwizzleMode::Block4KBS,
+                pipe_bank_xor: 0,
+            })
+            .expect("valid 1080p layout");
+            let bytes = vec![0; layout.byte_len()];
+            let upload = TiledBcUpload::new(&layout, &bytes).expect("exact payload");
+            assert!(
+                validate_detile_desc(&upload).is_ok(),
+                "1080p {format:?} detile must be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn detile_bounds_accept_4096_bc1() {
+        // 4096x4096 BC1 is 1024x1024 = 1048576 blocks (16x8 MiB linear).
+        assert!(MAX_DETILE_BLOCKS >= 1024 * 1024);
+        let layout = TiledBcTextureLayout::new(TiledBcTextureDesc {
+            width: 4096,
+            height: 4096,
+            mips: 1,
+            layers: 1,
+            format: BcFormat::Bc1,
+            swizzle: SwizzleMode::Linear,
+            pipe_bank_xor: 0,
+        })
+        .expect("valid 4096 layout");
+        let bytes = vec![0; layout.byte_len()];
+        let upload = TiledBcUpload::new(&layout, &bytes).expect("exact payload");
+        assert!(validate_detile_desc(&upload).is_ok());
     }
 }

@@ -263,7 +263,7 @@ impl NativeCompute {
         let level = texture
             .subresource(0, 0)
             .map_err(|error| MetalError::new("texture subresource", format!("{error:?}")))?;
-        self.validate_bc_extent(level.width, level.height, "BC1")?;
+        self.validate_bc_sampled_extent(level.width, level.height, "BC1")?;
         let bc1 = self.new_bc1_texture(&level)?;
         self.render_rgba8_internal(
             source,

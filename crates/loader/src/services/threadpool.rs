@@ -28,6 +28,16 @@
 //! wait handle signaled or the timeout expired; they are not asynchronously
 //! registered with the object manager. This is enough for bounded import
 //! resolution and callback sequencing, but it is not a Windows thread-pool.
+//!
+//! Registration from inside a callback is the canonical re-arm shape for
+//! waits (re-register before the next signal) and timers, so finishing a
+//! callback preserves a registration the callback itself made: a wait (or
+//! timer) re-set while its callback ran stays pending with its new
+//! handle/due, and a periodic timer is only auto-rescheduled when the
+//! callback did not re-set it. Callback instances form a per-thread stack,
+//! so an inline wait nested inside a pool (or outer inline) callback does
+//! not evict the outer instance token that `CallbackMayRunLong` and
+//! `DisassociateCurrentThreadFromCallback` key on.
 
 use super::events::{TICKS_PER_MILLI, WAIT_TIMEOUT, Waitable};
 use super::threads::ThreadRequest;
@@ -153,29 +163,81 @@ pub(crate) struct ThreadpoolState {
     legacy_timers: BTreeMap<u64, LegacyTimer>,
     legacy_workers: Vec<LegacyWorker>,
     sync_deletes: BTreeMap<u64, u64>,
-    callback_instances: BTreeMap<u64, CallbackInstance>,
+    /// Per-TEB stack of live callback instances, innermost last. A pool
+    /// or inline callback that itself waits inline on another object
+    /// pushes a second instance on the same thread; the outer token must
+    /// survive until its own callback returns.
+    callback_instances: BTreeMap<u64, Vec<CallbackInstance>>,
 }
 
 impl ThreadpoolState {
     fn begin_instance(&mut self, teb: u64, object: CallbackObject) -> Option<u64> {
         let token = self.next_id.checked_add(1)?;
         self.next_id = token;
-        self.callback_instances.insert(
-            teb,
-            CallbackInstance {
+        self.callback_instances
+            .entry(teb)
+            .or_default()
+            .push(CallbackInstance {
                 token,
                 object,
                 associated: true,
                 long: false,
-            },
-        );
+            });
         Some(token)
     }
 
+    /// Pop this thread's innermost callback instance and finish its
+    /// object. Inline-drain resumes are LIFO, so the instance being ended
+    /// is the stack top; any outer instance stays live beneath it.
     fn end_instance(&mut self, teb: u64, now: u64) {
-        let Some(instance) = self.callback_instances.remove(&teb) else {
+        let instance = {
+            let Some(stack) = self.callback_instances.get_mut(&teb) else {
+                return;
+            };
+            let instance = stack.pop();
+            if stack.is_empty() {
+                self.callback_instances.remove(&teb);
+            }
+            instance
+        };
+        let Some(instance) = instance else {
             return;
         };
+        self.finish_instance(instance, now);
+    }
+
+    /// End the specific instance a finished pool worker owns, wherever
+    /// it sits in its thread's stack. The token+object match keeps a
+    /// TEB slot reused before this refresh from ending a newer thread's
+    /// instance (or double-releasing this worker's counts).
+    fn end_instance_for_token(
+        &mut self,
+        teb: u64,
+        token: u64,
+        object: CallbackObject,
+        now: u64,
+    ) -> bool {
+        let instance = {
+            let Some(stack) = self.callback_instances.get_mut(&teb) else {
+                return false;
+            };
+            let Some(position) = stack
+                .iter()
+                .rposition(|instance| instance.token == token && instance.object == object)
+            else {
+                return false;
+            };
+            let instance = stack.remove(position);
+            if stack.is_empty() {
+                self.callback_instances.remove(&teb);
+            }
+            instance
+        };
+        self.finish_instance(instance, now);
+        true
+    }
+
+    fn finish_instance(&mut self, instance: CallbackInstance, now: u64) {
         if instance.associated {
             self.release_association(instance.object);
         }
@@ -184,6 +246,17 @@ impl ThreadpoolState {
             CallbackObject::Timer(id) => self.finish_timer(id, now),
             CallbackObject::Wait(id) => self.finish_wait(id),
         }
+    }
+
+    /// The live instance carrying `token` on this thread, innermost
+    /// first, so a nested inline callback can still address its outer
+    /// instance (and vice versa) by token.
+    fn instance_mut_for_token(&mut self, teb: u64, token: u64) -> Option<&mut CallbackInstance> {
+        self.callback_instances
+            .get_mut(&teb)?
+            .iter_mut()
+            .rev()
+            .find(|instance| instance.token == token)
     }
 
     fn release_association(&mut self, object: CallbackObject) {
@@ -249,13 +322,7 @@ impl ThreadpoolState {
             !ended
         });
         for (teb, token, kind) in finished {
-            let current = self
-                .callback_instances
-                .get(&teb)
-                .is_some_and(|instance| instance.token == token && instance.object == kind);
-            if current {
-                self.end_instance(teb, now);
-            }
+            self.end_instance_for_token(teb, token, kind, now);
         }
     }
 
@@ -543,6 +610,13 @@ impl ThreadpoolState {
             return;
         };
         timer.running = timer.running.saturating_sub(1);
+        if timer.pending > 0 {
+            // The callback re-set this timer (`SetThreadpoolTimer` from
+            // callback context): `set_timer` already recorded the new
+            // due/period and queued the entry. Auto-rescheduling here
+            // would overwrite that due and queue a duplicate.
+            return;
+        }
         if !timer.closed && timer.period_ms > 0 && timer.due.is_some() {
             let period_ticks = u64::from(timer.period_ms).saturating_mul(TICKS_PER_MILLI);
             let next_due = now.saturating_add(period_ticks.max(1));
@@ -730,6 +804,15 @@ impl ThreadpoolState {
             return;
         };
         wait.running = wait.running.saturating_sub(1);
+        if wait.pending > 0 {
+            // The callback re-registered this wait (`SetThreadpoolWait`
+            // from callback context, the canonical re-arm before the
+            // next signal): `set_wait` already recorded the new
+            // handle/timeout, armed it, and queued the entry. Clearing
+            // the registration here would strand that entry pending
+            // with no handle, so it could never fire again.
+            return;
+        }
         wait.wait_handle = None;
         wait.timeout_ms = None;
         wait.armed_at = None;
@@ -1535,11 +1618,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         ServiceStatus::Partial,
         move |args, cpu, _memory| {
             let mut tp = s.threadpool().lock().expect("threadpool state");
-            let Some(instance) = tp
-                .callback_instances
-                .get_mut(&cpu.gs_base)
-                .filter(|instance| instance.token == args.rcx)
-            else {
+            let Some(instance) = tp.instance_mut_for_token(cpu.gs_base, args.rcx) else {
                 return s.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
             };
             if instance.long {
@@ -1561,9 +1640,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         move |args, cpu, _memory| {
             let mut tp = s.threadpool().lock().expect("threadpool state");
             let Some(instance) = tp
-                .callback_instances
-                .get_mut(&cpu.gs_base)
-                .filter(|instance| instance.token == args.rcx && instance.associated)
+                .instance_mut_for_token(cpu.gs_base, args.rcx)
+                .filter(|instance| instance.associated)
             else {
                 return s.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
             };
@@ -2046,7 +2124,11 @@ mod tests {
             assert_eq!(worker.kind, CallbackObject::Work(work));
             assert_ne!(worker.token, 0);
             assert_ne!(worker.teb, MAIN_TEB);
-            let instance = tp.callback_instances.get(&worker.teb).unwrap();
+            let instance = tp
+                .callback_instances
+                .get(&worker.teb)
+                .and_then(|stack| stack.first())
+                .unwrap();
             assert_eq!(instance.token, worker.token);
             assert_eq!(instance.object, CallbackObject::Work(work));
             let worker_id = match *worker.thread_object.lock().unwrap() {
@@ -2325,6 +2407,241 @@ mod tests {
         let tp = state.threadpool().lock().unwrap();
         let object = tp.works.get(&work).unwrap();
         assert_eq!((object.pending, object.running), (0, 10));
+        drop(tp);
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    /// Re-registering a wait from inside its own callback (the canonical
+    /// one-shot re-arm before the next signal) must survive the callback
+    /// finishing: the inline drain fires the callback a second time, and
+    /// a later disarm still clears the registration.
+    #[test]
+    fn wait_reregistered_from_its_callback_fires_again_inline() {
+        let (state, mut memory, _main_id) = attached_state();
+        let event = super::super::events::create_event_typed(&state, MAIN_TEB, 0, 1, 1, 0).unwrap();
+        let wait = {
+            let mut tp = state.threadpool().lock().unwrap();
+            let wait = tp.create_wait(CALLBACK, CONTEXT).unwrap();
+            assert!(tp.set_wait(wait, event, None, 0));
+            wait
+        };
+
+        let CallbackStart::Call {
+            mut task, entry, ..
+        } = start_wait_wait(&state, &work_args(wait, false), MAIN_TEB).unwrap()
+        else {
+            panic!("signaled wait should begin its callback inline");
+        };
+        assert_eq!(entry, CALLBACK);
+
+        // The callback re-registers the wait before returning.
+        {
+            let mut tp = state.threadpool().lock().unwrap();
+            assert!(tp.set_wait(wait, event, None, 0));
+        }
+        match task.resume(0, MAIN_TEB, &mut memory).unwrap() {
+            CallbackStep::Call { entry, args } => {
+                assert_eq!(entry, CALLBACK);
+                assert_eq!((args[1], args[2]), (CONTEXT, wait));
+            }
+            CallbackStep::Return(_) => {
+                panic!("re-registered wait should fire again inline")
+            }
+        }
+        assert!(matches!(
+            task.resume(0, MAIN_TEB, &mut memory).unwrap(),
+            CallbackStep::Return(0)
+        ));
+        {
+            let tp = state.threadpool().lock().unwrap();
+            let object = tp.waits.get(&wait).unwrap();
+            assert_eq!((object.pending, object.running), (0, 0));
+            assert_eq!(object.wait_handle, None);
+        }
+
+        // Disarming from the callback (`SetThreadpoolWait(wait, NULL, NULL)`)
+        // still wins over the finishing clear. Re-arm first: the previous
+        // fire consumed the earlier registration.
+        {
+            let mut tp = state.threadpool().lock().unwrap();
+            assert!(tp.set_wait(wait, event, None, 0));
+        }
+        let CallbackStart::Call { mut task, .. } =
+            start_wait_wait(&state, &work_args(wait, false), MAIN_TEB).unwrap()
+        else {
+            panic!("re-armed wait should begin inline");
+        };
+        {
+            let mut tp = state.threadpool().lock().unwrap();
+            assert!(tp.set_wait(wait, 0, None, 0));
+        }
+        assert!(matches!(
+            task.resume(0, MAIN_TEB, &mut memory).unwrap(),
+            CallbackStep::Return(0)
+        ));
+        let tp = state.threadpool().lock().unwrap();
+        let object = tp.waits.get(&wait).unwrap();
+        assert_eq!((object.pending, object.running), (0, 0));
+        assert_eq!(object.wait_handle, None);
+        drop(tp);
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    /// The same re-arm through the pump path: a pool worker whose
+    /// callback re-registers its wait must leave that registration
+    /// pending when the worker exits, so the next pump turn spawns a
+    /// fresh worker for the still-signaled handle.
+    #[test]
+    fn pool_wait_reregistered_during_callback_survives_worker_exit() {
+        let (state, mut memory, _main_id) = attached_state();
+        let event = super::super::events::create_event_typed(&state, MAIN_TEB, 0, 1, 1, 0).unwrap();
+        let wait = {
+            let mut tp = state.threadpool().lock().unwrap();
+            let wait = tp.create_wait(CALLBACK, CONTEXT).unwrap();
+            assert!(tp.set_wait(wait, event, None, 0));
+            wait
+        };
+        pump_legacy(&state, MAIN_TEB, &mut memory).unwrap();
+        let first_token = {
+            let tp = state.threadpool().lock().unwrap();
+            assert_eq!(tp.pool_workers.len(), 1);
+            tp.pool_workers[0].token
+        };
+
+        // The callback re-registers before its worker thread exits.
+        {
+            let mut tp = state.threadpool().lock().unwrap();
+            assert!(tp.set_wait(wait, event, None, 0));
+        }
+        // Worker exit + pump: the finished instance must not clear the
+        // re-registration, and the same pump turn spawns the next worker.
+        finish_pool_worker(&state, &mut memory, 0);
+        {
+            let tp = state.threadpool().lock().unwrap();
+            let object = tp.waits.get(&wait).unwrap();
+            assert_eq!((object.pending, object.running), (0, 1));
+            assert_eq!(object.wait_handle, Some(event));
+            assert_eq!(tp.pool_workers.len(), 1);
+            assert_eq!(tp.pool_workers[0].kind, CallbackObject::Wait(wait));
+            assert_ne!(tp.pool_workers[0].token, first_token);
+        }
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    /// A timer re-set from its own callback keeps the callback's due and
+    /// period; the periodic auto-reschedule in `finish_timer` must not
+    /// overwrite them (or queue a duplicate entry).
+    #[test]
+    fn timer_reregistered_from_callback_keeps_new_due() {
+        let (state, mut memory, _main_id) = attached_state();
+        let timer = {
+            let mut tp = state.threadpool().lock().unwrap();
+            let timer = tp.create_timer(CALLBACK, CONTEXT).unwrap();
+            assert!(tp.set_timer(timer, Some(0), 100));
+            timer
+        };
+        let CallbackStart::Call {
+            mut task, entry, ..
+        } = start_timer_wait(&state, &work_args(timer, false), MAIN_TEB).unwrap()
+        else {
+            panic!("due timer should begin its callback inline");
+        };
+        assert_eq!(entry, CALLBACK);
+
+        const REARM_DUE: u64 = 10_000 * TICKS_PER_MILLI;
+        {
+            let mut tp = state.threadpool().lock().unwrap();
+            assert!(tp.set_timer(timer, Some(REARM_DUE), 500));
+        }
+        assert!(matches!(
+            task.resume(0, MAIN_TEB, &mut memory).unwrap(),
+            CallbackStep::Return(0)
+        ));
+        {
+            let tp = state.threadpool().lock().unwrap();
+            let object = tp.timers.get(&timer).unwrap();
+            assert_eq!(object.due, Some(REARM_DUE));
+            assert_eq!(object.period_ms, 500);
+            assert_eq!((object.pending, object.running), (1, 0));
+            assert_eq!(tp.timer_queue.iter().filter(|id| **id == timer).count(), 1);
+        }
+        // Not due yet at the mock clock: the pump must not spawn it.
+        pump_legacy(&state, MAIN_TEB, &mut memory).unwrap();
+        assert!(state.threadpool().lock().unwrap().pool_workers.is_empty());
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    /// An inline wait nested inside another callback pushes a second
+    /// instance on the same thread instead of evicting the outer one:
+    /// both tokens stay addressable, and each resume finishes only its
+    /// own object.
+    #[test]
+    fn nested_inline_wait_preserves_outer_callback_instance() {
+        let (state, mut memory, _main_id) = attached_state();
+        let (outer_work, inner_work) = {
+            let mut tp = state.threadpool().lock().unwrap();
+            let outer = tp.create_work(CALLBACK, CONTEXT).unwrap();
+            assert!(tp.submit_work(outer));
+            let inner = tp.create_work(CALLBACK, CONTEXT).unwrap();
+            assert!(tp.submit_work(inner));
+            (outer, inner)
+        };
+
+        let CallbackStart::Call {
+            task: mut outer_task,
+            args: outer_args,
+            ..
+        } = start_work_wait(&state, &work_args(outer_work, false), MAIN_TEB).unwrap()
+        else {
+            panic!("outer work should begin inline");
+        };
+        let outer_token = outer_args[0];
+        // The outer callback waits inline on the inner work object.
+        let CallbackStart::Call {
+            task: mut inner_task,
+            args: inner_args,
+            ..
+        } = start_work_wait(&state, &work_args(inner_work, false), MAIN_TEB).unwrap()
+        else {
+            panic!("inner work should begin inline");
+        };
+        let inner_token = inner_args[0];
+        assert_ne!(outer_token, inner_token);
+        {
+            let mut tp = state.threadpool().lock().unwrap();
+            let stack = tp.callback_instances.get(&MAIN_TEB).unwrap();
+            assert_eq!(stack.len(), 2);
+            assert_eq!(stack[0].token, outer_token);
+            assert_eq!(stack[0].object, CallbackObject::Work(outer_work));
+            assert_eq!(stack[1].token, inner_token);
+            assert_eq!(stack[1].object, CallbackObject::Work(inner_work));
+            // Token lookup finds the outer instance beneath the inner.
+            assert!(tp.instance_mut_for_token(MAIN_TEB, outer_token).is_some());
+        }
+
+        assert!(matches!(
+            inner_task.resume(0, MAIN_TEB, &mut memory).unwrap(),
+            CallbackStep::Return(0)
+        ));
+        {
+            let tp = state.threadpool().lock().unwrap();
+            let stack = tp.callback_instances.get(&MAIN_TEB).unwrap();
+            assert_eq!(stack.len(), 1);
+            assert_eq!(stack[0].token, outer_token);
+            let inner = tp.works.get(&inner_work).unwrap();
+            assert_eq!((inner.running, inner.associated), (0, 0));
+            let outer = tp.works.get(&outer_work).unwrap();
+            assert_eq!((outer.running, outer.associated), (1, 1));
+        }
+
+        assert!(matches!(
+            outer_task.resume(0, MAIN_TEB, &mut memory).unwrap(),
+            CallbackStep::Return(0)
+        ));
+        let tp = state.threadpool().lock().unwrap();
+        assert!(!tp.callback_instances.contains_key(&MAIN_TEB));
+        let outer = tp.works.get(&outer_work).unwrap();
+        assert_eq!((outer.running, outer.associated), (0, 0));
         drop(tp);
         state.detach_scheduler(&mut memory, None);
     }

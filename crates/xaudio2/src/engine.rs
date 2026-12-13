@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 use crate::consts::{
     XAUDIO2_MAX_AUDIO_CHANNELS, XAUDIO2_MAX_FREQ_RATIO, XAUDIO2_MAX_SAMPLE_RATE,
     XAUDIO2_MIN_FREQ_RATIO, XAUDIO2_MIN_SAMPLE_RATE, XAUDIO2_QUANTUM_DENOMINATOR,
+    XAUDIO2_VOICE_MUSIC, XAUDIO2_VOICE_NOPITCH, XAUDIO2_VOICE_NOSRC, XAUDIO2_VOICE_USEFILTER,
 };
 use crate::format::WaveFormat;
 use crate::hresult::Error;
@@ -215,10 +216,21 @@ impl Runtime {
         {
             return Err(Error::InvalidCall("the engine has no mastering voice"));
         }
-        if flags != 0 {
+        // `XAUDIO2_VOICE_NOPITCH` and `XAUDIO2_VOICE_NOSRC` are accepted and
+        // recorded (a streaming voice that never pitches or resamples is a
+        // documented shape, and movie-sound voices commonly ask for them);
+        // the mixer still converts rates, so NOSRC is honoured by recording
+        // the flag rather than by refusing mismatched destinations. The
+        // filter flag stays an honest refusal because no filter is modelled,
+        // MUSIC is documented as unsupported on Windows, and any other bit
+        // is not a defined flag at all.
+        if flags & (XAUDIO2_VOICE_USEFILTER | XAUDIO2_VOICE_MUSIC) != 0 {
             return Err(Error::NotImplemented(
-                "source voice flags are not implemented",
+                "source voice filters and music voices are not implemented",
             ));
+        }
+        if flags & !(XAUDIO2_VOICE_NOPITCH | XAUDIO2_VOICE_NOSRC) != 0 {
+            return Err(Error::InvalidArg("unknown source voice flags"));
         }
         if callback != 0 || send_list != 0 || effect_chain != 0 {
             return Err(Error::NotImplemented(
@@ -241,6 +253,7 @@ impl Runtime {
             max_frequency_ratio,
             frequency_ratio: 1.0f32.min(max_frequency_ratio),
             requested_frequency_ratio: 1.0f32.min(max_frequency_ratio),
+            creation_flags: flags,
             started: false,
             samples_played: 0,
             frame_remainder: 0,
@@ -366,6 +379,16 @@ impl Runtime {
             VoiceKind::Mastering(mastering) => Ok((mastering.channels, mastering.sample_rate)),
             _ => Err(Error::InvalidCall("the voice is not a mastering voice")),
         }
+    }
+
+    /// The creation flags of a voice, for `XAUDIO2_VOICE_DETAILS`. Source
+    /// voices report the flags they were created with; mastering and submix
+    /// voices have none modelled here and report zero.
+    pub fn voice_creation_flags(&self, voice: VoiceId) -> Result<u32, Error> {
+        Ok(match &self.voice(voice)?.kind {
+            VoiceKind::Source(source) => source.creation_flags,
+            VoiceKind::Mastering(_) | VoiceKind::Submix(_) => 0,
+        })
     }
 
     /// The channel count and sample rate of a voice.

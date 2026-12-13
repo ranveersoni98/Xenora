@@ -703,7 +703,7 @@ impl NativeCompute {
         Ok(library)
     }
 
-    fn prepare_compute_pipeline(
+    pub(crate) fn prepare_compute_pipeline(
         &self,
         source: &str,
         entry: &str,

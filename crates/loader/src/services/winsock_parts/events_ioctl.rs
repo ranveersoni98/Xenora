@@ -482,3 +482,76 @@ fn register_ioctl_and_reverse(registry: &mut ImportRegistry, state: &Arc<Service
         },
     );
 }
+
+#[cfg(test)]
+mod lost_wakeup_events_ioctl_tests {
+    use super::*;
+    use crate::cpu::{CpuState, Register};
+    use crate::import_table::ImportName;
+    use crate::imports::Win64Args;
+    use crate::memory::{GuestMemory, MemoryPermissions};
+    use crate::services::MockClock;
+
+    #[test]
+    fn parked_wait_wakes_on_wsa_set_event() {
+        let mut registry = ImportRegistry::new();
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        crate::runtime_table::register(&mut registry, &state);
+        register(&mut registry, &state);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 8192, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let main = CpuState::default();
+        state.attach_scheduler(&main, &memory).unwrap();
+
+        let call =
+            |memory: &mut GuestMemory, symbol: &str, args: &[u64]| -> Result<u64, ExitReason> {
+                let descriptor = registry
+                    .resolve(MODULE, &ImportName::Name(symbol.to_owned()))
+                    .unwrap();
+                let mut cpu = CpuState::default();
+                for (reg, &value) in [Register::Rcx, Register::Rdx, Register::R8, Register::R9]
+                    .into_iter()
+                    .zip(args)
+                {
+                    cpu.set(reg, value);
+                }
+                cpu.set(Register::Rsp, 0x2000);
+                for (index, &value) in args.iter().enumerate().skip(4) {
+                    memory
+                        .write_u64(0x2000 + 0x28 + (index as u64 - 4) * 8, value)
+                        .unwrap();
+                }
+                (descriptor.handler)(&Win64Args::new(&cpu), &mut cpu, memory)
+            };
+
+        assert_eq!(
+            call(&mut memory, "WSAStartup", &[0x0202, 0x1000]).unwrap(),
+            0
+        );
+        let event = call(&mut memory, "WSACreateEvent", &[]).unwrap();
+        assert_ne!(event, 0);
+        memory.write_u64(0x1600, event).unwrap();
+
+        // Park: infinite wait on the unsignaled manual-reset event.
+        let wait_args = [1, 0x1600, 0, u64::from(u32::MAX), 0];
+        assert!(matches!(
+            call(&mut memory, "WSAWaitForMultipleEvents", &wait_args),
+            Err(ExitReason::GuestBlocked)
+        ));
+
+        let generation = state.hooks.wake_generation();
+        assert_eq!(call(&mut memory, "WSASetEvent", &[event]).unwrap(), 1);
+        assert!(
+            state.hooks.wake_generation() > generation,
+            "WSASetEvent writes signaled=true directly, so its signal() must bump the loss-free wake generation"
+        );
+        assert_eq!(
+            call(&mut memory, "WSAWaitForMultipleEvents", &wait_args).unwrap(),
+            0,
+            "parked waiter wakes on the next turn after WSASetEvent"
+        );
+        state.detach_scheduler(&mut memory, None);
+    }
+}

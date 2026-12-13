@@ -307,8 +307,11 @@ const TAP_MAX_DOWN_MS: u64 = 150;
 const TAP_HOLD_MS: u64 = 1_000;
 /// Length of the forced-up window published before a re-press that
 /// arrives while a tap is still being retained, so the guest samples
-/// an up before the new down edge.
-const LIFT_BEFORE_PRESS_MS: u64 = 16;
+/// an up before the new down edge. 48 ms spans roughly three frames
+/// at 60 Hz, so a polling guest reliably samples the up edge; a
+/// release that lands inside the window stays published up until the
+/// window completes (see [`ButtonTap::pending_retained_after_lift`]).
+const LIFT_BEFORE_PRESS_MS: u64 = 48;
 
 /// Per-button tap-retention state for one published slot.
 #[derive(Clone, Copy, Debug, Default)]
@@ -323,6 +326,11 @@ struct ButtonTap {
     published_down: bool,
     /// Start of an in-progress lift-before-press window, if any.
     lift_started_ms: Option<u64>,
+    /// A tap-eligible release landed during the lift window. The
+    /// button keeps publishing up until the lift completes, then the
+    /// pending tap retention publishes down instead of dropping the
+    /// press the guest never got to sample.
+    pending_retained_after_lift: bool,
 }
 
 /// Host-side tap retention over one slot's XInput button word.
@@ -334,6 +342,9 @@ struct ButtonTap {
 /// still holding the guest-facing state down, one lift window of
 /// [`LIFT_BEFORE_PRESS_MS`] is published up first, so a guest polling
 /// for a fresh rising edge sees up-then-down instead of a held button.
+/// A release inside that lift window does not cancel it: the button
+/// stays published up until the window completes, and only then does
+/// the interrupted tap's retention publish down again.
 #[derive(Clone, Copy, Debug, Default)]
 struct TapRetention {
     buttons: [ButtonTap; 16],
@@ -348,7 +359,11 @@ impl TapRetention {
                     state.published_down = false;
                     return false;
                 }
+                // The lift completed with the button still down: this
+                // press publishes normally now, superseding any tap
+                // released during the lift.
                 state.lift_started_ms = None;
+                state.pending_retained_after_lift = false;
                 state.published_down = true;
                 return true;
             }
@@ -360,6 +375,7 @@ impl TapRetention {
                 state.retention_eligible = false;
                 if state.published_down {
                     state.lift_started_ms = Some(now_ms);
+                    state.pending_retained_after_lift = false;
                     state.published_down = false;
                     return false;
                 }
@@ -367,7 +383,32 @@ impl TapRetention {
             state.published_down = true;
             true
         } else {
-            state.lift_started_ms = None;
+            if let Some(lift_start) = state.lift_started_ms {
+                if now_ms.saturating_sub(lift_start) < LIFT_BEFORE_PRESS_MS {
+                    // Released during the lift: keep publishing up
+                    // until the lift completes. Remember a
+                    // tap-eligible release so its retention publishes
+                    // down at completion instead of being lost.
+                    if let Some(since) = state.down_since_ms.take() {
+                        let duration = now_ms.saturating_sub(since);
+                        if duration < TAP_MAX_DOWN_MS && state.last_down_ms.is_some() {
+                            state.pending_retained_after_lift = true;
+                        }
+                    }
+                    state.published_down = false;
+                    return false;
+                }
+                // The lift window elapsed with the button up.
+                state.lift_started_ms = None;
+                if state.pending_retained_after_lift {
+                    state.pending_retained_after_lift = false;
+                    state.retention_eligible = true;
+                    state.published_down = true;
+                    return true;
+                }
+                // Otherwise fall through: a press held through the
+                // lift ends here as a normal release below.
+            }
             if let Some(since) = state.down_since_ms.take() {
                 // The press just ended. Observed duration is measured
                 // from its rising-edge sample to this release sample.
@@ -389,6 +430,7 @@ impl TapRetention {
                 state.published_down = true;
             } else {
                 state.retention_eligible = false;
+                state.pending_retained_after_lift = false;
                 state.published_down = false;
             }
             retained
@@ -430,6 +472,16 @@ fn retained_snapshot(
 /// is present its snapshot passes through unchanged — real pads only,
 /// no synthetic slot-0 pad alongside them. Slots 1..3 keep `None` when
 /// no pad is present.
+///
+/// Slot 0 is therefore one continuous publication for the whole run:
+/// stand-in (no pad) and pad snapshots simply succeed each other in
+/// the same connected slot, never through a `None` gap. That is the
+/// CLI half of the loader's merged slot-0 device (one guest device,
+/// keyed by slot): a pad hot-plugging into an already-published
+/// stand-in merges into the device the guest latched onto instead of
+/// disconnecting it, and a pad leaving falls back to the neutral
+/// stand-in the same way. Publishing `None` for slot 0 on either edge
+/// would reintroduce a guest-visible disconnect for that device.
 fn auto_slot_snapshot(
     slot: usize,
     physical: Option<XInputControllerState>,
@@ -764,6 +816,11 @@ struct SharedInner {
     pads: Vec<RawPad>,
     key_edges: VecDeque<KeyEdge>,
     pressed_keys: BTreeSet<u16>,
+    /// Keys seen down since the last latched snapshot was consumed.
+    /// A tap that ends between two polls never appears in
+    /// `pressed_keys` at poll time; latching it on key-down lets the
+    /// next poll publish it once (see `pressed_keys_latched`).
+    latched_keys: BTreeSet<u16>,
 }
 
 impl SharedState {
@@ -773,6 +830,7 @@ impl SharedState {
                 pads: Vec::new(),
                 key_edges: VecDeque::new(),
                 pressed_keys: BTreeSet::new(),
+                latched_keys: BTreeSet::new(),
             }),
         }
     }
@@ -800,11 +858,16 @@ impl SharedState {
 
     /// Records one physical key transition fed by the present-window
     /// loop (`KeyDown`/`KeyUp`, repeats included: recording a held key
-    /// again is a no-op). Unbound keys are stored too; the mapping in
-    /// [`pressed_keys_to_xinput`] ignores them.
+    /// again is a no-op for the held set). Every key-down also latches
+    /// the key for the next [`Self::pressed_keys_latched`] snapshot, so
+    /// a tap released before the next poll is still published once;
+    /// a key-up removes the held entry but never the latch. Unbound
+    /// keys are stored too; the mapping in [`pressed_keys_to_xinput`]
+    /// ignores them.
     pub fn record_key(&self, keycode: u16, down: bool) {
         let mut inner = self.lock();
         let changed = if down {
+            inner.latched_keys.insert(keycode);
             inner.pressed_keys.insert(keycode)
         } else {
             inner.pressed_keys.remove(&keycode)
@@ -822,11 +885,30 @@ impl SharedState {
         self.lock().pressed_keys.iter().copied().collect()
     }
 
+    /// Held keys plus every key latched by a key-down since the last
+    /// call (sorted), clearing the latch set. The keyboard poll tick
+    /// consumes this once per tick: a key tapped entirely between two
+    /// polls appears in exactly one snapshot, and a key still held
+    /// keeps appearing through the held set on every tick.
+    pub fn pressed_keys_latched(&self) -> Vec<u16> {
+        let mut inner = self.lock();
+        let latched = std::mem::take(&mut inner.latched_keys);
+        inner.pressed_keys.union(&latched).copied().collect()
+    }
+
     /// The guest XInput snapshot for the held physical keys; see
     /// [`pressed_keys_to_xinput`].
     #[must_use]
     pub fn keyboard_xinput_state(&self) -> XInputControllerState {
         pressed_keys_to_xinput(&self.pressed_keys())
+    }
+
+    /// The guest XInput snapshot for one keyboard poll tick: held keys
+    /// plus taps latched since the previous tick (consuming the
+    /// latch). See [`Self::pressed_keys_latched`].
+    #[must_use]
+    pub fn keyboard_xinput_state_latched(&self) -> XInputControllerState {
+        pressed_keys_to_xinput(&self.pressed_keys_latched())
     }
 
     /// Number of pads in the latest snapshot.
@@ -952,37 +1034,45 @@ fn poll_loop(
                     break;
                 };
                 for slot in 0..MAX_PADS {
-                    let snapshot = pads.get(slot).map(|raw| {
-                        retained_snapshot(&mut auto_tap_retention[slot], raw_to_xinput(raw), now_ms)
-                    });
-                    let mut publication = auto_slot_snapshot(slot, snapshot);
-                    if slot == 0 {
-                        // Scheduled presses OR into slot 0 alongside live
-                        // input — including the no-pad fallback stand-in,
-                        // which is the publication a waiting title reads.
-                        if let Some(published) = publication.as_mut() {
-                            published.buttons |= scheduled_buttons;
+                    // Scheduled (and, with no pad, synthetic) presses are
+                    // physical-level input for slot 0: OR them into the
+                    // snapshot *before* tap retention, so a scheduled
+                    // press landing during a lift-before-press window
+                    // stays published up like any other re-press instead
+                    // of bypassing the lift. Slot 0's physical snapshot
+                    // is the pad's when present and the neutral stand-in
+                    // when not, so scheduled presses also reach a waiting
+                    // title through the fallback pad.
+                    let snapshot = if slot == 0 {
+                        let mut physical = pads
+                            .get(0)
+                            .map_or_else(XInputControllerState::default, raw_to_xinput);
+                        physical.buttons |= scheduled_buttons;
+                        if synth_press && pads.is_empty() {
+                            synth_tick = synth_tick.wrapping_add(1);
+                            physical.buttons |= synth_pulse_buttons(synth_tick);
+                            if let Some(label) = synth_pulse_started(synth_tick) {
+                                eprintln!(
+                                    "[controller] synthetic {label} pulse (XENORA_SYNTH_START_PRESS=1)"
+                                );
+                            }
                         }
-                    }
+                        Some(retained_snapshot(
+                            &mut auto_tap_retention[0],
+                            physical,
+                            now_ms,
+                        ))
+                    } else {
+                        pads.get(slot).map(|raw| {
+                            retained_snapshot(
+                                &mut auto_tap_retention[slot],
+                                raw_to_xinput(raw),
+                                now_ms,
+                            )
+                        })
+                    };
+                    let publication = auto_slot_snapshot(slot, snapshot);
                     state.set_xinput_controller(slot as u32, publication);
-                }
-                if synth_press && pads.is_empty() {
-                    synth_tick = synth_tick.wrapping_add(1);
-                    // Same fallback slot-0 publication as the synth
-                    // supercycle always used, extended with any
-                    // scheduled press held on this tick.
-                    state.set_xinput_controller(
-                        0,
-                        Some(XInputControllerState {
-                            buttons: synth_pulse_buttons(synth_tick) | scheduled_buttons,
-                            ..XInputControllerState::default()
-                        }),
-                    );
-                    if let Some(label) = synth_pulse_started(synth_tick) {
-                        eprintln!(
-                            "[controller] synthetic {label} pulse (XENORA_SYNTH_START_PRESS=1)"
-                        );
-                    }
                 }
             }
             ControllerMode::Keyboard => {
@@ -1001,22 +1091,23 @@ fn poll_loop(
                 // an unchanged snapshot does not advance the guest packet
                 // number, so this costs nothing while idle.
                 if let Some(state) = guest.upgrade() {
-                    let snapshot = retained_snapshot(
-                        &mut keyboard_tap_retention,
-                        shared.keyboard_xinput_state(),
-                        now_ms,
-                    );
-                    let mut snapshot = snapshot;
-                    snapshot.buttons |= scheduled_buttons;
+                    // Latched snapshot (held keys plus taps released
+                    // since the last tick), with scheduled/synthetic
+                    // presses OR-ed in as physical-level input *before*
+                    // tap retention, so they obey the same lift windows
+                    // as a physical re-press instead of bypassing them.
+                    let mut physical = shared.keyboard_xinput_state_latched();
+                    physical.buttons |= scheduled_buttons;
                     if synth_press {
                         synth_tick = synth_tick.wrapping_add(1);
-                        snapshot.buttons |= synth_pulse_buttons(synth_tick);
+                        physical.buttons |= synth_pulse_buttons(synth_tick);
                         if let Some(label) = synth_pulse_started(synth_tick) {
                             eprintln!(
                                 "[controller] synthetic {label} pulse (XENORA_SYNTH_START_PRESS=1)"
                             );
                         }
                     }
+                    let snapshot = retained_snapshot(&mut keyboard_tap_retention, physical, now_ms);
                     state.set_xinput_controller(0, Some(snapshot));
                 }
             }
@@ -1495,6 +1586,42 @@ mod tests {
     }
 
     #[test]
+    fn latched_keys_publish_a_tap_released_before_any_poll_once() {
+        use xenora_input::buttons;
+        use xenora_input::keyboard::keycode;
+
+        let shared = SharedState::new();
+        // Down+up entirely between polls: the held snapshot sees
+        // nothing, but the latched snapshot publishes A exactly once.
+        shared.record_key(keycode::RETURN, true);
+        shared.record_key(keycode::RETURN, false);
+        assert_eq!(shared.pressed_keys(), Vec::<u16>::new());
+        assert_eq!(shared.keyboard_xinput_state_latched().buttons, buttons::A);
+        assert_eq!(shared.keyboard_xinput_state_latched().buttons, 0);
+
+        // Latched keys union with still-held keys, sorted, and the
+        // latch clears after consumption (the held key persists).
+        shared.record_key(keycode::SPACE, true);
+        shared.record_key(keycode::RETURN, true);
+        shared.record_key(keycode::RETURN, false);
+        assert_eq!(
+            shared.pressed_keys_latched(),
+            vec![keycode::RETURN, keycode::SPACE]
+        );
+        assert_eq!(shared.pressed_keys_latched(), vec![keycode::SPACE]);
+    }
+
+    #[test]
+    fn keypad_enter_presses_a_in_the_guest_snapshot() {
+        use xenora_input::buttons;
+        use xenora_input::keyboard::keycode;
+        assert_eq!(
+            pressed_keys_to_xinput(&[keycode::KP_ENTER]).buttons,
+            buttons::A
+        );
+    }
+
+    #[test]
     fn tap_retention_keeps_a_short_tap_published_down_for_the_hold_window() {
         use xenora_input::buttons;
         let mut retention = TapRetention::default();
@@ -1537,13 +1664,55 @@ mod tests {
         assert_eq!(retention.apply(buttons::A, 0), buttons::A);
         // Tap release: guest-facing A stays down.
         assert_eq!(retention.apply(0, 100), buttons::A);
-        // Re-press inside the window: one 16 ms lift (up) first.
+        // Re-press inside the window: one 48 ms lift (up) first.
         assert_eq!(retention.apply(buttons::A, 200), 0);
         assert_eq!(retention.apply(buttons::A, 208), 0);
-        assert_eq!(retention.apply(buttons::A, 216), buttons::A);
-        assert_eq!(retention.apply(buttons::A, 224), buttons::A);
+        assert_eq!(retention.apply(buttons::A, 240), 0);
+        assert_eq!(retention.apply(buttons::A, 248), buttons::A);
+        assert_eq!(retention.apply(buttons::A, 256), buttons::A);
         // The re-press itself lasted 200 ms, so its release is not held.
         assert_eq!(retention.apply(0, 400), 0);
+    }
+
+    #[test]
+    fn tap_retention_release_during_lift_stays_up_until_lift_completes() {
+        use xenora_input::buttons;
+        let mut retention = TapRetention::default();
+        // First tap, retained after release.
+        assert_eq!(retention.apply(buttons::A, 0), buttons::A);
+        assert_eq!(retention.apply(0, 100), buttons::A);
+        // Re-press inside the hold window starts the 48 ms lift.
+        assert_eq!(retention.apply(buttons::A, 200), 0);
+        // Released again during the lift: stays published up (the old
+        // behaviour republished the retained down immediately here).
+        assert_eq!(retention.apply(0, 208), 0);
+        assert_eq!(retention.apply(0, 240), 0);
+        // At lift completion the pending tap retention publishes down:
+        // the guest sampled up for >= 48 ms, then this down edge.
+        assert_eq!(retention.apply(0, 248), buttons::A);
+        // Retained until 1 s after the last physical down sample (200 ms).
+        assert_eq!(retention.apply(0, 1_199), buttons::A);
+        assert_eq!(retention.apply(0, 1_200), 0);
+        // A fresh press after expiry publishes down with no new lift.
+        assert_eq!(retention.apply(buttons::A, 1_300), buttons::A);
+    }
+
+    #[test]
+    fn scheduled_input_orred_before_retention_also_stays_up_during_lift() {
+        use xenora_input::buttons;
+        // The poll loop ORs scheduled/synthetic buttons into the
+        // physical snapshot before `retained_snapshot` (auto pad branch
+        // and keyboard mode), so a scheduled-only A during a lift is
+        // just a physical down sample to the retention state machine.
+        let mut retention = TapRetention::default();
+        assert_eq!(retention.apply(buttons::A, 0), buttons::A);
+        assert_eq!(retention.apply(0, 100), buttons::A);
+        assert_eq!(retention.apply(buttons::A, 200), 0, "re-press lifts");
+        // Physical word 0, scheduled A OR-ed in before retention:
+        let scheduled_only = 0u16 | buttons::A;
+        assert_eq!(retention.apply(scheduled_only, 208), 0);
+        assert_eq!(retention.apply(scheduled_only, 240), 0);
+        assert_eq!(retention.apply(scheduled_only, 248), buttons::A);
     }
 
     #[test]
@@ -1576,6 +1745,32 @@ mod tests {
         assert_eq!(auto_slot_snapshot(1, Some(pad)), Some(pad));
         assert_eq!(auto_slot_snapshot(1, None), None);
         assert_eq!(auto_slot_snapshot(3, None), None);
+    }
+
+    #[test]
+    fn auto_slot0_publication_never_gaps_across_standin_pad_transitions() {
+        // Adoption-order contract for the merged slot-0 device: every
+        // tick publishes `Some` for slot 0, so stand-in -> pad ->
+        // stand-in -> pad is a continuous connected publication. The
+        // loader keys the guest device by slot, so the source swap is
+        // invisible as a disconnect; a single `None` here would make
+        // the guest's latched slot-0 device report disconnected.
+        let pad = XInputControllerState {
+            buttons: 0x1000,
+            ..XInputControllerState::default()
+        };
+        let neutral = XInputControllerState::default();
+        let ticks = [
+            auto_slot_snapshot(0, None),      // stand-in first
+            auto_slot_snapshot(0, Some(pad)), // pad merges in
+            auto_slot_snapshot(0, None),      // pad leaves: stand-in again
+            auto_slot_snapshot(0, Some(pad)), // pad reconnects
+        ];
+        assert_eq!(
+            ticks,
+            [Some(neutral), Some(pad), Some(neutral), Some(pad)],
+            "slot 0 stays continuously published across every source swap"
+        );
     }
 
     #[test]

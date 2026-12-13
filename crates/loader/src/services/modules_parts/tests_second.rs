@@ -1211,3 +1211,165 @@ fn load_library_beside_exe_never_shadows_host_provided() {
     assert_eq!(state.last_error(0), MODULE_NOT_FOUND);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Beside-executable registry+state standing in for the runner: argv[0]
+/// points inside `dir`, standard services (including the fallback Bink
+/// fixture) are registered, and the shared provisioned store is empty.
+fn beside_bink_setup(dir: &std::path::Path) -> (Arc<ServicesState>, ImportRegistry) {
+    let mut registry = ImportRegistry::new();
+    let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+    state
+        .set_program_arguments(&[dir.join("game.exe").to_str().unwrap()])
+        .unwrap();
+    register_standard_services(&mut registry, Arc::clone(&state));
+    state.set_provisioned_modules(crate::module_store::ProvisionedModuleStore::new());
+    (state, registry)
+}
+
+fn beside_bink_memory() -> GuestMemory {
+    let mut memory = GuestMemory::new();
+    memory
+        .map_region(0, 0x1000, MemoryPermissions::READ_WRITE)
+        .unwrap();
+    memory
+        .map_region(0x10000, 0x3000, MemoryPermissions::READ_WRITE)
+        .unwrap();
+    memory
+        .write_u64(crate::startup::TEB_TLS_POINTER, 0x12000)
+        .unwrap();
+    memory
+}
+
+fn load_library_a(registry: &ImportRegistry, memory: &mut GuestMemory, name: u64) -> u64 {
+    let mut cpu = CpuState::default();
+    cpu.set(Register::Rcx, name);
+    match registry
+        .start_callback_task(
+            LOADER_API,
+            &ImportName::Name("LoadLibraryA".to_owned()),
+            &Win64Args::new(&cpu),
+            cpu.gs_base,
+            memory,
+            0x10f00,
+        )
+        .unwrap()
+    {
+        CallbackStart::Return(value) => value,
+        CallbackStart::Call { .. } => {
+            panic!("entry-point-free fixture must not start an initializer")
+        }
+    }
+}
+
+#[test]
+fn load_library_beside_exe_bink_wins_over_fallback_fixture() {
+    // The real `Bink2Scarlett.dll` beside the executable must load by name
+    // and win over the fallback HLE fixture registered under the same
+    // module name: standard services hold the fixture keys, yet the load
+    // maps the title image and its `BinkOpenWithOptions` export resolves
+    // inside that image, never to a fixture trampoline.
+    let dir = beside_exe_fixture_dir("bink");
+    let bink = build_exports_image(&ExportSpec {
+        module_name: "Bink2Scarlett.dll",
+        slots: &[slot(Target::Export, &["BinkOpen", "BinkOpenWithOptions"])],
+    });
+    std::fs::write(dir.join("Bink2Scarlett.dll"), &bink).unwrap();
+    let (state, registry) = beside_bink_setup(&dir);
+    let mut memory = beside_bink_memory();
+    memory.write_bytes(0x10000, b"Bink2Scarlett.dll\0").unwrap();
+
+    let handle = load_library_a(&registry, &mut memory, 0x10000);
+    assert_ne!(
+        handle,
+        0,
+        "beside-exe Bink must load: {}",
+        state.last_error(0)
+    );
+    let modules = registry.module_catalog.get().unwrap();
+    assert_eq!(
+        modules.handle_for_normalized("bink2scarlett.dll"),
+        Some(handle)
+    );
+    assert_eq!(
+        modules.procedure_address(
+            &memory,
+            handle,
+            &ImportName::Name("BinkOpenWithOptions".to_owned()),
+            &DynamicTrampolines::default(),
+        ),
+        Some(handle + u64::from(CODE_RVA)),
+        "BinkOpenWithOptions must resolve from the real image, not the fixture",
+    );
+    // Admission happened on a cloned store: the shared store stays empty.
+    assert!(
+        state
+            .provisioned_modules()
+            .unwrap()
+            .get("bink2scarlett.dll")
+            .is_none()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn load_library_beside_exe_transitive_bink_dep_wins_over_fixture() {
+    // A beside-executable consumer importing the real Bink by name must
+    // bind its `BinkOpenWithOptions` slot to the admitted title image
+    // (transitive beside admission), not to the fallback fixture that
+    // the service registry could otherwise supply for the same key.
+    let dir = beside_exe_fixture_dir("binkdep");
+    let bink = build_exports_image(&ExportSpec {
+        module_name: "Bink2Scarlett.dll",
+        slots: &[slot(Target::Export, &["BinkOpenWithOptions"])],
+    });
+    std::fs::write(dir.join("Bink2Scarlett.dll"), &bink).unwrap();
+    let mut consumer = build_exports_image(&ExportSpec {
+        module_name: "latebink.dll",
+        slots: &[slot(Target::Export, &["LateExport"])],
+    });
+    const DESC: u32 = 0x3200;
+    const DLL: u32 = 0x3240;
+    const LOOKUP: u32 = 0x3280;
+    const IAT: u32 = 0x32a0;
+    const NAME: u32 = 0x32c0;
+    put32(&mut consumer, OPTIONAL + 120, DESC);
+    put32(&mut consumer, OPTIONAL + 124, 40);
+    put32_rva(&mut consumer, DESC, LOOKUP);
+    put32_rva(&mut consumer, DESC + 12, DLL);
+    put32_rva(&mut consumer, DESC + 16, IAT);
+    put(&mut consumer, data_offset(DLL), b"Bink2Scarlett.dll");
+    put(&mut consumer, data_offset(NAME) + 2, b"BinkOpenWithOptions");
+    put(
+        &mut consumer,
+        data_offset(LOOKUP),
+        &u64::from(NAME).to_le_bytes(),
+    );
+    put(
+        &mut consumer,
+        data_offset(IAT),
+        &u64::from(NAME).to_le_bytes(),
+    );
+    std::fs::write(dir.join("latebink.dll"), &consumer).unwrap();
+
+    let (state, registry) = beside_bink_setup(&dir);
+    let mut memory = beside_bink_memory();
+    memory.write_bytes(0x10000, b"latebink.dll\0").unwrap();
+
+    let consumer_handle = load_library_a(&registry, &mut memory, 0x10000);
+    assert_ne!(
+        consumer_handle,
+        0,
+        "beside-exe consumer must load: {}",
+        state.last_error(0)
+    );
+    let modules = registry.module_catalog.get().unwrap();
+    let bink_base = modules
+        .handle_for_normalized("bink2scarlett.dll")
+        .expect("transitive Bink dependency must be admitted and registered");
+    assert_eq!(
+        memory.read_u64(consumer_handle + u64::from(IAT)),
+        Ok(bink_base + u64::from(CODE_RVA)),
+        "consumer BinkOpenWithOptions slot must bind the real image export",
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

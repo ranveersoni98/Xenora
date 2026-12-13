@@ -33,6 +33,93 @@ use objc2_core_video::{
 };
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSObject, NSString, NSURL};
 
+// vImage channel permute (Accelerate), declared locally following the
+// metal crate's framework FFI pattern. The SDK documents
+// `result[i] = srcPixel[permuteMap[i]]`, so the map [2, 1, 0, 3] swaps
+// the first and third channels: BGRA -> RGBA on decode and the same
+// map RGBA -> BGRA on encode (the permutation is its own inverse).
+// `vImage_Buffer` field order is height before width, `vImagePixelCount`
+// is `unsigned long`, `vImage_Error` is `ssize_t`, flags are `u32`.
+#[repr(C)]
+struct VImageBuffer {
+    data: *mut c_void,
+    height: usize,
+    width: usize,
+    row_bytes: usize,
+}
+
+#[link(name = "Accelerate", kind = "framework")]
+unsafe extern "C" {
+    fn vImagePermuteChannels_ARGB8888(
+        src: *const VImageBuffer,
+        dest: *const VImageBuffer,
+        permute_map: *const u8,
+        flags: u32,
+    ) -> isize;
+}
+
+const PERMUTE_SWAP_FIRST_THIRD: [u8; 4] = [2, 1, 0, 3];
+
+/// Strided 4-channel permute with map [2, 1, 0, 3] via vImage.
+/// Returns `true` on `kvImageNoError`; the caller falls back to the
+/// scalar loop on `false` (including zero-sized frames).
+///
+/// # Safety
+/// Both pointers must be valid for `height` rows of `row_bytes` bytes,
+/// each row holding at least `width * 4` bytes, and must not overlap.
+unsafe fn permute_channels_2103_vimage(
+    src: *const u8,
+    src_row_bytes: usize,
+    dst: *mut u8,
+    dst_row_bytes: usize,
+    width: usize,
+    height: usize,
+) -> bool {
+    if width == 0 || height == 0 || src.is_null() || dst.is_null() {
+        return false;
+    }
+    let src_buffer = VImageBuffer {
+        data: src as *mut c_void,
+        height,
+        width,
+        row_bytes: src_row_bytes,
+    };
+    let dst_buffer = VImageBuffer {
+        data: dst as *mut c_void,
+        height,
+        width,
+        row_bytes: dst_row_bytes,
+    };
+    // SAFETY: buffer structs and the permute map outlive the call;
+    // pointer/stride validity is the caller's contract above.
+    let status = unsafe {
+        vImagePermuteChannels_ARGB8888(
+            &raw const src_buffer,
+            &raw const dst_buffer,
+            PERMUTE_SWAP_FIRST_THIRD.as_ptr(),
+            0, // kvImageNoFlags
+        )
+    };
+    status == 0
+}
+
+/// Scalar fallback for [`permute_channels_2103_vimage`] on one packed
+/// row pair: swaps channels 0 and 2 of every pixel.
+fn permute_channels_2103_scalar(src: &[u8], dst: &mut [u8]) {
+    debug_assert_eq!(src.len(), dst.len());
+    for (s, d) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+    {
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+        d[3] = s[3];
+    }
+}
+
 /// One decoded movie frame: tightly packed RGBA8 bytes plus its
 /// presentation timestamp in 100 ns units (the media sync core's unit).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -170,15 +257,28 @@ fn pixel_buffer_to_frame(
         let height = CVPixelBufferGetHeight(image_buffer);
         let row_bytes = CVPixelBufferGetBytesPerRowOfPlane(image_buffer, 0);
         let base = CVPixelBufferGetBaseAddressOfPlane(image_buffer, 0);
-        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-        for y in 0..height as usize {
-            let row = std::slice::from_raw_parts(
-                (base as *const u8).add(y * row_bytes as usize),
-                width as usize * 4,
-            );
-            // Reader output is BGRA; swap R/B into RGBA order.
-            for px in row.as_chunks::<4>().0 {
-                rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        // Reader output is BGRA; swap R/B into RGBA order. vImage takes
+        // the CVPixelBuffer row stride directly; scalar rows are the
+        // fallback when vImage reports an error.
+        // SAFETY: `base` is the locked plane-0 address and `rgba` is a
+        // fresh packed buffer of exactly width*height*4 bytes.
+        let permuted = permute_channels_2103_vimage(
+            base as *const u8,
+            row_bytes as usize,
+            rgba.as_mut_ptr(),
+            width as usize * 4,
+            width as usize,
+            height as usize,
+        );
+        if !permuted {
+            for y in 0..height as usize {
+                let row = std::slice::from_raw_parts(
+                    (base as *const u8).add(y * row_bytes as usize),
+                    width as usize * 4,
+                );
+                let dst = &mut rgba[y * width as usize * 4..(y + 1) * width as usize * 4];
+                permute_channels_2103_scalar(row, dst);
             }
         }
         CVPixelBufferUnlockBaseAddress(image_buffer, CVPixelBufferLockFlags(0));
@@ -338,20 +438,27 @@ fn make_bgra_pixel_buffer(
         }
         let row_bytes = CVPixelBufferGetBytesPerRowOfPlane(&buffer, 0);
         let base = CVPixelBufferGetBaseAddressOfPlane(&buffer, 0);
-        for y in 0..height as usize {
-            let src = &rgba[y * width as usize * 4..(y + 1) * width as usize * 4];
-            // SAFETY: row_bytes/width come from the locked buffer itself.
-            let dst = unsafe {
-                std::slice::from_raw_parts_mut(
+        // RGBA -> BGRA with the same [2, 1, 0, 3] map; vImage takes
+        // the packed source stride and the CVPixelBuffer row stride.
+        // SAFETY: `base` is the locked plane-0 address; `rgba` was
+        // length-checked by the caller to width*height*4 bytes.
+        let permuted = permute_channels_2103_vimage(
+            rgba.as_ptr(),
+            width as usize * 4,
+            base as *mut u8,
+            row_bytes as usize,
+            width as usize,
+            height as usize,
+        );
+        if !permuted {
+            for y in 0..height as usize {
+                let src = &rgba[y * width as usize * 4..(y + 1) * width as usize * 4];
+                // SAFETY: row_bytes/width come from the locked buffer itself.
+                let dst = std::slice::from_raw_parts_mut(
                     (base as *mut u8).add(y * row_bytes as usize),
                     width as usize * 4,
-                )
-            };
-            for (i, px) in src.as_chunks::<4>().0.iter().enumerate() {
-                dst[i * 4] = px[2];
-                dst[i * 4 + 1] = px[1];
-                dst[i * 4 + 2] = px[0];
-                dst[i * 4 + 3] = px[3];
+                );
+                permute_channels_2103_scalar(src, dst);
             }
         }
         CVPixelBufferUnlockBaseAddress(&buffer, CVPixelBufferLockFlags(0));
@@ -420,6 +527,53 @@ mod tests {
             v.extend_from_slice(&rgba);
         }
         v
+    }
+
+    #[test]
+    fn permute_2103_vimage_matches_scalar_packed_and_strided() {
+        // Packed: 4x4 distinct bytes through vImage vs the scalar loop.
+        let src: Vec<u8> = (0u8..64).collect();
+        let mut expected = vec![0u8; src.len()];
+        permute_channels_2103_scalar(&src, &mut expected);
+        let mut got = vec![0u8; src.len()];
+        // SAFETY: both buffers are 64 packed bytes, stride = 4 px * 4.
+        let ok =
+            unsafe { permute_channels_2103_vimage(src.as_ptr(), 16, got.as_mut_ptr(), 16, 4, 4) };
+        assert!(ok, "vImagePermuteChannels_ARGB8888 reported an error");
+        assert_eq!(got, expected);
+        // The map swaps channels 0/2, so it is its own inverse.
+        let mut back = vec![0u8; src.len()];
+        permute_channels_2103_scalar(&got, &mut back);
+        assert_eq!(back, src);
+
+        // Strided: 3x2 pixels in 16-byte rows (4 pad bytes of 0xEE per
+        // row) into a packed destination; padding must not leak across.
+        let mut strided_src = vec![0xEEu8; 16 * 2];
+        for i in 0..24usize {
+            strided_src[(i / 12) * 16 + (i % 12)] = (i * 7 + 1) as u8;
+        }
+        let mut packed_expected = vec![0u8; 24];
+        for y in 0..2 {
+            permute_channels_2103_scalar(
+                &strided_src[y * 16..y * 16 + 12],
+                &mut packed_expected[y * 12..(y + 1) * 12],
+            );
+        }
+        let mut packed_got = vec![0u8; 24];
+        // SAFETY: source rows are 16 bytes with 12 used; destination is
+        // packed 12-byte rows of exactly 24 bytes, non-overlapping.
+        let ok = unsafe {
+            permute_channels_2103_vimage(
+                strided_src.as_ptr(),
+                16,
+                packed_got.as_mut_ptr(),
+                12,
+                3,
+                2,
+            )
+        };
+        assert!(ok, "strided vImage permute reported an error");
+        assert_eq!(packed_got, packed_expected);
     }
 
     #[test]

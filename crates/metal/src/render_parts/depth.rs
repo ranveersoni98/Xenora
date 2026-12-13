@@ -1,5 +1,12 @@
 const DEPTH_FORMAT: MTLPixelFormat = MTLPixelFormat::Depth32Float;
 const MAX_DEPTH_DRAWS: usize = 16;
+/// Bound on the per-device depth-stencil state cache (see
+/// `cached_depth_state`); the same 64-entry bound as the frame backend's
+/// sampler cache.
+const MAX_CACHED_DEPTH_STATES: usize = 64;
+/// Bound on the per-device sampler cache (see `cached_sampler`); mirrors
+/// `frame.rs`'s `MAX_CACHED_SAMPLERS`.
+const MAX_CACHED_SAMPLERS: usize = 64;
 
 const DEPTH_SOURCE: &str = r"
 #include <metal_stdlib>
@@ -35,7 +42,7 @@ kernel void read_depth(depth2d<float, access::read> depth [[texture(0)]],
 
 /// Comparison of a fragment's depth against the stored depth; it passes when
 /// `fragment <compare> stored` holds.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum DepthCompare {
     Never,
     Less,
@@ -63,7 +70,7 @@ impl DepthCompare {
 }
 
 /// Depth test and write enable of one draw.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct DepthState {
     pub compare: DepthCompare,
     pub write: bool,
@@ -148,7 +155,7 @@ impl NativeCompute {
                 let level = upload.subresource(0, 0).map_err(|error| {
                     MetalError::new("texture subresource", format!("{error:?}"))
                 })?;
-                self.validate_bc_extent(level.width, level.height, "BC1")?;
+                self.validate_bc_sampled_extent(level.width, level.height, "BC1")?;
                 self.new_bc1_texture(&level)
             })
             .transpose()?;
@@ -172,13 +179,20 @@ impl NativeCompute {
                 &*find_function(&library, "depth_textured")?,
                 depth_format,
             )?;
-            let color = self.new_target(
-                PIXEL_FORMAT,
-                width,
-                height,
-                MTLStorageMode::Shared,
-                MTLTextureUsage::RenderTarget,
-            )?;
+            // Reuse a pooled Shared colour target when one of this extent
+            // is idle: the pass clears it on load and the readback below
+            // runs only after completion, so a recycled texture is
+            // invisible here. The Private depth attachment is not pooled.
+            let color = match self.acquire_pooled_render_target(PIXEL_FORMAT, width, height) {
+                Some(texture) => texture,
+                None => self.new_target(
+                    PIXEL_FORMAT,
+                    width,
+                    height,
+                    MTLStorageMode::Shared,
+                    MTLTextureUsage::RenderTarget,
+                )?,
+            };
             let pass_descriptor = MTLRenderPassDescriptor::renderPassDescriptor();
             // SAFETY: Slot zero is the only color attachment for this pass.
             let attachment = unsafe {
@@ -297,17 +311,24 @@ impl NativeCompute {
             encoder.endEncoding();
             complete_command(&command)?;
 
-            let mut output = vec![0; pixels * 4];
-            // SAFETY: GPU writes have completed, and the initialized output
-            // allocation fits the entire shared texture with tightly packed rows.
+            // Read into uninitialized capacity: `getBytes` writes every
+            // byte of the tightly packed region, so no zero-fill pass.
+            let byte_len = pixels * 4;
+            let mut output = Vec::with_capacity(byte_len);
+            let spare = &mut output.spare_capacity_mut()[..byte_len];
+            // SAFETY: GPU writes have completed, and the spare capacity
+            // fits the entire shared texture with tightly packed rows.
             unsafe {
                 color.getBytes_bytesPerRow_fromRegion_mipmapLevel(
-                    NonNull::from(output.as_mut_slice()).cast(),
+                    NonNull::new(spare.as_mut_ptr().cast()).expect("non-null readback buffer"),
                     width * 4,
                     whole(width, height),
                     0,
                 );
             }
+            // SAFETY: `getBytes` initialized all byte_len bytes above.
+            unsafe { output.set_len(byte_len) };
+            self.release_pooled_render_target(PIXEL_FORMAT, width, height, byte_len, color);
             let depth = depth
                 .map(|texture| {
                     self.run(
@@ -355,17 +376,125 @@ impl NativeCompute {
         &self,
         state: DepthState,
     ) -> Result<Retained<ProtocolObject<dyn MTLDepthStencilState>>, MetalError> {
-        let descriptor = MTLDepthStencilDescriptor::new();
-        descriptor.setDepthCompareFunction(state.compare.metal());
-        descriptor.setDepthWriteEnabled(state.write);
-        self.device
-            .newDepthStencilStateWithDescriptor(&descriptor)
-            .ok_or_else(|| {
-                MetalError::new(
-                    "newDepthStencilStateWithDescriptor",
-                    "depth state creation failed",
-                )
-            })
+        self.cached_depth_state(state, [0; 7])
+    }
+
+    /// Depth-stencil state for `(state, stencil)`, memoized in the bounded
+    /// (64-entry) `depth_stencil_states` cache on this device context
+    /// instead of creating a fresh `MTLDepthStencilState` per draw.
+    /// `stencil[0] == 0` is the plain depth-only state (the
+    /// [`Self::depth_state`] path); any other value must be the validated
+    /// seven-word stencil state the V37.1 wrapper previously built inline.
+    /// Invalid stencil words are rejected with the same errors as before
+    /// and are never cached; eviction at the bound drops an arbitrary
+    /// entry (callers hold their own retain, so this is
+    /// correctness-neutral).
+    fn cached_depth_state(
+        &self,
+        state: DepthState,
+        stencil: [u32; 7],
+    ) -> Result<Retained<ProtocolObject<dyn MTLDepthStencilState>>, MetalError> {
+        // Validate (and resolve the stencil operations) before the lock:
+        // invalid words error identically on every call and never enter
+        // the cache.
+        let stencil_ops = if stencil[0] == 0 {
+            None
+        } else {
+            Some(parse_stencil_state(stencil)?)
+        };
+        {
+            let cache = self
+                .depth_stencil_states
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(hit) = cache.get(&(state, stencil)) {
+                return Ok(hit.clone());
+            }
+        }
+        let built = match &stencil_ops {
+            None => {
+                let descriptor = MTLDepthStencilDescriptor::new();
+                descriptor.setDepthCompareFunction(state.compare.metal());
+                descriptor.setDepthWriteEnabled(state.write);
+                self.device
+                    .newDepthStencilStateWithDescriptor(&descriptor)
+                    .ok_or_else(|| {
+                        MetalError::new(
+                            "newDepthStencilStateWithDescriptor",
+                            "depth state creation failed",
+                        )
+                    })?
+            }
+            Some(ops) => {
+                use objc2_metal::MTLStencilDescriptor;
+                let face = MTLStencilDescriptor::new();
+                face.setStencilCompareFunction(ops.compare.metal());
+                face.setStencilFailureOperation(ops.failure);
+                face.setDepthFailureOperation(ops.depth_failure);
+                face.setDepthStencilPassOperation(ops.pass);
+                face.setReadMask(ops.read_mask);
+                face.setWriteMask(ops.write_mask);
+                let descriptor = MTLDepthStencilDescriptor::new();
+                descriptor.setDepthCompareFunction(state.compare.metal());
+                descriptor.setDepthWriteEnabled(state.write);
+                descriptor.setFrontFaceStencil(Some(&face));
+                descriptor.setBackFaceStencil(Some(&face));
+                self.device
+                    .newDepthStencilStateWithDescriptor(&descriptor)
+                    .ok_or_else(|| {
+                        MetalError::new("V37.1 stencil", "native state creation failed")
+                    })?
+            }
+        };
+        let mut cache = self
+            .depth_stencil_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hit) = cache.get(&(state, stencil)) {
+            return Ok(hit.clone());
+        }
+        if cache.len() >= MAX_CACHED_DEPTH_STATES
+            && let Some(victim) = cache.keys().next().cloned()
+        {
+            cache.remove(&victim);
+        }
+        cache.insert((state, stencil), built.clone());
+        Ok(built)
+    }
+
+    /// Sampler for `desc`, memoized in the bounded (64-entry, FIFO)
+    /// `cached_samplers` cache on this device context instead of creating
+    /// a fresh `MTLSamplerState` per draw -- the same policy as the frame
+    /// backend's sampler cache (`frame.rs`). Callers that currently call
+    /// `MetalSampler::new` per draw (e.g. the CLI runner's sampler sites)
+    /// can switch to this one method; the returned sampler is owned, so
+    /// encoded commands retain it exactly as a fresh one.
+    pub fn cached_sampler(
+        &self,
+        desc: xenora_texture::SamplerDesc,
+    ) -> Result<crate::sampler::MetalSampler, MetalError> {
+        {
+            let cache = self
+                .cached_samplers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(hit) = cache.iter().find(|held| *held.desc() == desc) {
+                return Ok(hit.clone());
+            }
+        }
+        let sampler = crate::sampler::MetalSampler::new(&self.device, desc)?;
+        let mut cache = self
+            .cached_samplers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hit) = cache.iter().find(|held| held.desc() == sampler.desc()) {
+            return Ok(hit.clone());
+        }
+        if cache.len() >= MAX_CACHED_SAMPLERS {
+            cache.remove(0);
+        }
+        cache.push(sampler.clone());
+        Ok(sampler)
     }
 
     fn new_target(
@@ -426,4 +555,64 @@ impl NativeCompute {
         }
         Ok(texture)
     }
+}
+
+/// Resolved stencil operations for one cached depth-stencil state; see
+/// [`parse_stencil_state`]. Field values are the exact Metal enums the
+/// V37.1 wrapper previously built its descriptor from inline.
+struct StencilStateOps {
+    compare: DepthCompare,
+    failure: objc2_metal::MTLStencilOperation,
+    depth_failure: objc2_metal::MTLStencilOperation,
+    pass: objc2_metal::MTLStencilOperation,
+    read_mask: u32,
+    write_mask: u32,
+}
+
+/// Validate the seven stencil words and resolve their operations.
+///
+/// This is the validation the V37.1 depth-state wrapper performed inline
+/// per draw (same errors, same accepted shapes: word 0 must be 1 here --
+/// the caller routes word 0 == 0 to the plain path -- masks must fit in a
+/// byte, operations and compare must be in their documented ranges).
+/// Factored out so `cached_depth_state` can reject invalid words before
+/// touching the cache.
+fn parse_stencil_state(stencil: [u32; 7]) -> Result<StencilStateOps, MetalError> {
+    use objc2_metal::MTLStencilOperation as O;
+    let err = || MetalError::new("V37.1 stencil", "invalid stencil state");
+    if stencil[0] != 1 || stencil[1] > 255 || stencil[2] > 255 {
+        return Err(err());
+    }
+    let op = |n| {
+        Ok(match n {
+            1 => O::Keep,
+            2 => O::Zero,
+            3 => O::Replace,
+            4 => O::IncrementClamp,
+            5 => O::DecrementClamp,
+            6 => O::Invert,
+            7 => O::IncrementWrap,
+            8 => O::DecrementWrap,
+            _ => return Err(err()),
+        })
+    };
+    let compare = match stencil[6] {
+        1 => DepthCompare::Never,
+        2 => DepthCompare::Less,
+        3 => DepthCompare::Equal,
+        4 => DepthCompare::LessEqual,
+        5 => DepthCompare::Greater,
+        6 => DepthCompare::NotEqual,
+        7 => DepthCompare::GreaterEqual,
+        8 => DepthCompare::Always,
+        _ => return Err(err()),
+    };
+    Ok(StencilStateOps {
+        compare,
+        failure: op(stencil[3])?,
+        depth_failure: op(stencil[4])?,
+        pass: op(stencil[5])?,
+        read_mask: stencil[1],
+        write_mask: stencil[2],
+    })
 }

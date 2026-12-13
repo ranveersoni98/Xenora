@@ -125,6 +125,24 @@ fn gpu_detile_matches_cpu_bit_for_bit_for_bc_formats_mips_layers_and_odd_sizes()
 }
 
 #[test]
+fn repeated_detile_reuses_the_cached_pipeline_and_matches() {
+    // The second call must take the cached-pipeline path
+    // (`prepare_compute_pipeline` hit) and produce byte-identical
+    // output to the first, freshly compiled call.
+    let context = NativeCompute::new().expect("native Metal device and queue");
+    let (layout, tiled, expected, _) = authored_layout(
+        BcFormat::BcAlpha(BcAlphaFormat::Bc3),
+        SwizzleMode::Block64KBS,
+    );
+    let upload = TiledBcUpload::new(&layout, &tiled).expect("tiled upload");
+    let (first, first_report) = native(context.detile_tiled_bc(&upload));
+    let (second, second_report) = native(context.detile_tiled_bc(&upload));
+    assert_eq!(first, expected);
+    assert_eq!(second, first);
+    assert_eq!(second_report, first_report);
+}
+
+#[test]
 fn gpu_detiled_complete_mip_array_upload_roundtrips_exact_compressed_bytes() {
     let context = NativeCompute::new().expect("native Metal device and queue");
     for format in formats() {

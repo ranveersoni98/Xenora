@@ -159,19 +159,34 @@ impl Modules {
     /// main image's own normalized name. A beside-executable title file is
     /// never admitted over such a name, so host-provided/HLE modules keep
     /// resolving to their host implementations.
+    ///
+    /// Package-preferred names are the one exception: Xenora registers
+    /// `bink2scarlett.dll` only as a fallback playback fixture, so the
+    /// captured runtime keys holding that name do not make it host-owned.
+    /// A real title image of that name beside the executable (admitted by
+    /// `ProvisionedModuleStore::admit_beside_exe` for a direct
+    /// `LoadLibrary` or as a transitive dependency) wins over the fixture,
+    /// exactly as a package image wins at startup; the fixture serves only
+    /// runs with no such image present. An already-resident real image
+    /// needs no admission: the `LoadLibrary` resident path returns its
+    /// handle first, and load preparation reuses its base rather than
+    /// mapping the admitted snapshot again.
     fn host_owned_module(&self, canonical_name: &str, state: &ServicesState) -> bool {
-        if self.handle_for_normalized(canonical_name).is_some() {
-            return true;
-        }
-        if self
-            .runtime_keys
-            .as_ref()
-            .is_some_and(|keys| keys.owns_module(canonical_name))
+        let main = state.spawn_image_name();
+        if !main.is_empty()
+            && normalize_module_reference(&main).eq_ignore_ascii_case(canonical_name)
         {
             return true;
         }
-        let main = state.spawn_image_name();
-        !main.is_empty() && normalize_module_reference(&main).eq_ignore_ascii_case(canonical_name)
+        if crate::module_store::is_package_preferred_module(canonical_name) {
+            return false;
+        }
+        if self.handle_for_normalized(canonical_name).is_some() {
+            return true;
+        }
+        self.runtime_keys
+            .as_ref()
+            .is_some_and(|keys| keys.owns_module(canonical_name))
     }
 }
 

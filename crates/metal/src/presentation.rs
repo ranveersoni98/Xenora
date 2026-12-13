@@ -32,7 +32,11 @@ use xenora_texture::{FilterMode, SamplerDesc};
 use crate::compute::{
     MetalError, NativeCompute, check_command_status, compile_options, find_function,
 };
-use crate::metalfx::{MetalFxMode, MetalFxSpatialConfig, MetalFxSpatialStage, macos_version};
+use crate::metalfx::{
+    MetalFxLanczosConfig, MetalFxLanczosPrepared, MetalFxLanczosStage, MetalFxMode, MetalFxRoute,
+    MetalFxSpatialConfig, MetalFxSpatialPrepared, MetalFxSpatialStage, macos_version,
+    metalfx_route,
+};
 use crate::sampler::MetalSampler;
 
 /// Maximum width or height accepted by the bounded presentation contract.
@@ -47,6 +51,15 @@ pub const HIGH_QUALITY_PRESENT_WIDTH: usize = 2560;
 pub const HIGH_QUALITY_PRESENT_HEIGHT: usize = 1440;
 /// Maximum number of submitted frames that may be incomplete at once.
 pub const MAX_PRESENT_FRAMES_IN_FLIGHT: usize = 3;
+/// Default frames-in-flight limit when
+/// `XENORA_PRESENT_FRAMES_IN_FLIGHT` is unset: 2, one below the
+/// drawable pool depth. The pool stays at
+/// [`MAX_PRESENT_FRAMES_IN_FLIGHT`] (3) regardless, decoupling GPU
+/// retirement (bounded by this limit) from display recycling
+/// (bounded by the pool), so a drawable is always available outside
+/// the GPU-in-flight set without surrendering a frame of latency to
+/// a deeper pipeline. The env override still accepts exactly 2 or 3.
+pub const DEFAULT_PRESENT_FLIGHT_LIMIT: usize = 2;
 /// The pixel format used by the headless texture ring.
 ///
 /// # Color contract (canonical statement for the present chain)
@@ -92,6 +105,26 @@ const PRESENT_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
 /// acquiring the next frame (see `hold_previous_frame_on_cpu`). Mirrors
 /// the timeline scheduler's 10 ms dependency poll.
 const PREVIOUS_FRAME_POLL_MS: u64 = 10;
+/// Total budget for one CPU hold of the previous frame's shared event.
+/// The hold is bounded by the same 1 s budget as `wait_for_frame` and
+/// the `nextDrawable` timeout: every wait on the acquire path then
+/// fails with an explicit, retryable error instead of blocking the
+/// acquiring (window / display-link / submit) thread indefinitely.
+/// Expiring the budget is safe here because no command buffer or GPU
+/// event wait exists yet when the hold runs: the acquire has consumed
+/// no sequence number, so a later retry observes the signal whenever
+/// the producer lands, however long it ultimately takes.
+const PREVIOUS_FRAME_HOLD_TIMEOUT: Duration = PRESENT_WAIT_TIMEOUT;
+/// Number of `PREVIOUS_FRAME_POLL_MS` slices in
+/// [`PREVIOUS_FRAME_HOLD_TIMEOUT`] (100 at the current constants).
+const PREVIOUS_FRAME_MAX_SLICES: u64 =
+    (PREVIOUS_FRAME_HOLD_TIMEOUT.as_millis() / PREVIOUS_FRAME_POLL_MS as u128) as u64;
+/// Minimum on-glass duration requested by the opt-in 30 Hz timed
+/// present (`XENORA_PRESENT_30HZ_PACING`): `presentDrawable:
+/// afterMinimumDuration:` holds each drawable for at least this long,
+/// i.e. 33⅓ ms — the guest's 33,333 µs frame constant, not Xenora's
+/// 16,667 µs (60 Hz) default frame interval, which lives loader-side.
+const TIMED_PACING_30HZ_MIN_PRESENT_DURATION_SECS: f64 = 1.0 / 30.0;
 
 const PRESENT_SHADER_SOURCE: &str = r"
 #include <metal_stdlib>
@@ -319,6 +352,13 @@ pub struct PresentationStats {
     pub spatial_encoded_frames: u64,
     /// Submitted spatial requests handled by conventional scaling.
     pub spatial_bypassed_frames: u64,
+    /// Submitted frames that actually encoded an MPS Lanczos pass
+    /// (downscale routing, or spatial-unavailable upscale fallback).
+    pub lanczos_encoded_frames: u64,
+    /// Submitted frames routed to Lanczos (downscale, or spatial
+    /// unavailable) that fell back to conventional scaling. A subset
+    /// of `spatial_bypassed_frames`.
+    pub lanczos_bypassed_frames: u64,
     /// Frames encoded from a caller-supplied GPU texture via
     /// `PresentFrame::encode_present_texture` (zero CPU frame copies:
     /// no readback, no mailbox clone, no `replaceRegion` upload).
@@ -859,6 +899,25 @@ pub struct MetalPresenter {
     /// `Temporal`/`Interpolation` stay refused-logged in `metalfx.rs`.
     metalfx_mode: MetalFxMode,
     spatial_stage: MetalFxSpatialStage,
+    lanczos_stage: MetalFxLanczosStage,
+    /// Live window-resize suppression (mirrors the Swift plan's
+    /// `liveResize`): while set, both encode paths take the
+    /// conventional quad and never call `ensure` on either stage, so
+    /// the existing scaler/intermediate survive the resize burst
+    /// untouched and are recreated once, for the settled size, when
+    /// the caller clears the flag. Set by the window integration via
+    /// [`Self::set_live_resize`].
+    live_resize: bool,
+    /// Whether the live-resize conventional fallback has been logged
+    /// for the current resize episode; reset when the flag clears.
+    live_resize_fallback_logged: bool,
+    /// The sRGB `CGColorSpace` installed on the layer at construction,
+    /// retained by the presenter (`None` headless). Every acquire
+    /// re-verifies the layer still carries exactly this colorspace
+    /// (beside the device/format checks); divergence logs once per
+    /// episode and refuses the acquire.
+    installed_layer_colorspace: Option<Retained<CGColorSpace>>,
+    layer_colorspace_divergence_logged: bool,
 }
 
 /// Detach this presenter's residency set from the shared queue on
@@ -929,6 +988,96 @@ fn staging_needs_allocation(cached_len: Option<usize>, needed: usize) -> bool {
     cached_len.is_none_or(|len| len < needed)
 }
 
+/// Copy tightly packed RGBA8 texels into `dst` as BGRA8: the exact
+/// per-pixel permutation `[r, g, b, a] -> [b, g, r, a]`. Both slices
+/// must have equal length, a multiple of 4 (the call site passes one
+/// full frame). On macOS the permutation runs through vImage
+/// (`vImagePermuteChannels_ARGB8888`, map `[2, 1, 0, 3]`:
+/// `result[i] = src[map[i]]`) writing directly into `dst`; any
+/// non-macOS target, any shape mismatch, or a vImage error falls back
+/// to the scalar loop, which produces byte-identical output.
+fn swizzle_rgba8_to_bgra(src: &[u8], dst: &mut [u8]) {
+    debug_assert_eq!(src.len(), dst.len());
+    debug_assert_eq!(src.len() % 4, 0);
+    #[cfg(target_os = "macos")]
+    {
+        if vimage_permute_rgba_to_bgra(src, dst) {
+            return;
+        }
+    }
+    for (dst_px, src_px) in dst
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<4>().0)
+    {
+        // Direct byte stores: identical channel order to a temporary
+        // `[b, g, r, a]` copy, with no per-pixel temporary array (and
+        // no `memcpy` call in unoptimized builds).
+        dst_px[0] = src_px[2];
+        dst_px[1] = src_px[1];
+        dst_px[2] = src_px[0];
+        dst_px[3] = src_px[3];
+    }
+}
+
+/// `vImage_Buffer` (vImage_Types.h): `vImagePixelCount` is
+/// `unsigned long`, i.e. `usize` on LP64 macOS targets.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct VImageBuffer {
+    data: *mut c_void,
+    height: usize,
+    width: usize,
+    row_bytes: usize,
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "Accelerate", kind = "framework")]
+unsafe extern "C" {
+    fn vImagePermuteChannels_ARGB8888(
+        src: *const VImageBuffer,
+        dest: *const VImageBuffer,
+        permute_map: *const u8,
+        flags: u32,
+    ) -> i32;
+}
+
+/// vImage RGBA->BGRA permutation of one tightly packed row; `true` on
+/// `kvImageNoError` (0), `false` for any shape vImage must not see or
+/// any error, leaving the caller to run the scalar fallback.
+#[cfg(target_os = "macos")]
+fn vimage_permute_rgba_to_bgra(src: &[u8], dst: &mut [u8]) -> bool {
+    if src.len() != dst.len() || src.len() % 4 != 0 || src.is_empty() {
+        return false;
+    }
+    // Untiled single-row view: width is the pixel count, so the
+    // permutation is exact per pixel with no row padding involved.
+    let src_buffer = VImageBuffer {
+        data: src.as_ptr().cast_mut().cast::<c_void>(),
+        height: 1,
+        width: src.len() / 4,
+        row_bytes: src.len(),
+    };
+    let dst_buffer = VImageBuffer {
+        data: dst.as_mut_ptr().cast::<c_void>(),
+        height: 1,
+        width: dst.len() / 4,
+        row_bytes: dst.len(),
+    };
+    let permute_map: [u8; 4] = [2, 1, 0, 3];
+    // SAFETY: both buffers are valid for their full byte lengths for
+    // the call's duration, neither overlaps the other (the call site
+    // swizzles guest bytes into a distinct staging buffer), the map
+    // values are all <= 3, and flags 0 (`kvImageNoFlags`) needs no
+    // temp buffer. On a non-zero `vImage_Error` the caller rewrites
+    // `dst` with the scalar loop before anything reads it.
+    let error = unsafe {
+        vImagePermuteChannels_ARGB8888(&src_buffer, &dst_buffer, permute_map.as_ptr(), 0)
+    };
+    error == 0
+}
+
 struct CachedSourceTexture {
     width: usize,
     height: usize,
@@ -972,6 +1121,8 @@ pub struct PresentFrame<'a> {
     presenter: &'a mut MetalPresenter,
     spatial_requested: bool,
     spatial_encoded: bool,
+    lanczos_requested: bool,
+    lanczos_encoded: bool,
     sequence: u64,
     texture: Retained<ProtocolObject<dyn MTLTexture>>,
     drawable: Option<Retained<ProtocolObject<dyn CAMetalDrawable>>>,
@@ -1024,7 +1175,8 @@ impl NativeCompute {
                 PresentTarget::Headless { ring },
                 width,
                 height,
-                MAX_PRESENT_FRAMES_IN_FLIGHT,
+                DEFAULT_PRESENT_FLIGHT_LIMIT,
+                None,
             )
         })
     }
@@ -1040,17 +1192,7 @@ impl NativeCompute {
         width: usize,
         height: usize,
     ) -> Result<MetalPresenter, MetalError> {
-        let limit = match std::env::var_os("XENORA_PRESENT_FRAMES_IN_FLIGHT") {
-            None => MAX_PRESENT_FRAMES_IN_FLIGHT,
-            Some(value) if value == "2" => 2,
-            Some(value) if value == "3" => 3,
-            Some(_) => {
-                return Err(MetalError::new(
-                    "XENORA_PRESENT_FRAMES_IN_FLIGHT",
-                    "expected 2 or 3",
-                ));
-            }
-        };
+        let limit = parse_flight_limit_env(std::env::var_os("XENORA_PRESENT_FRAMES_IN_FLIGHT"))?;
         validate_present_extent(width, height)?;
         autoreleasepool(|_| {
             let layer = CAMetalLayer::new();
@@ -1061,7 +1203,7 @@ impl NativeCompute {
             // byte-exactly through non-sRGB formats. Declare them sRGB
             // explicitly; a nil colorspace would mean "no color
             // matching" and leave the interpretation to WindowServer.
-            set_layer_colorspace_srgb(&layer)?;
+            let installed_colorspace = set_layer_colorspace_srgb(&layer)?;
             // Framebuffer-only drawables: in layer mode the drawable texture
             // is only ever a render attachment (clear / scaled pass). Nothing
             // samples or reads back a layer texture — `read_texture_rgba8`
@@ -1105,7 +1247,13 @@ impl NativeCompute {
                 // `AnyObject` generics the binding expects; the property copies on set.
                 unsafe { layer.setDeveloperHUDProperties(Some(hud_properties.cast_unchecked())) };
             }
-            self.new_presenter(PresentTarget::Layer { layer }, width, height, limit)
+            self.new_presenter(
+                PresentTarget::Layer { layer },
+                width,
+                height,
+                limit,
+                Some(installed_colorspace),
+            )
         })
     }
 
@@ -1115,6 +1263,7 @@ impl NativeCompute {
         width: usize,
         height: usize,
         flight_limit: usize,
+        installed_layer_colorspace: Option<Retained<CGColorSpace>>,
     ) -> Result<MetalPresenter, MetalError> {
         let event = self
             .device()
@@ -1159,8 +1308,20 @@ impl NativeCompute {
             display_link_timed_pacing_refused: false,
             metalfx_mode: metalfx_mode_from_env(),
             spatial_stage: MetalFxSpatialStage::new(),
+            lanczos_stage: MetalFxLanczosStage::new(),
+            live_resize: false,
+            live_resize_fallback_logged: false,
+            installed_layer_colorspace,
+            layer_colorspace_divergence_logged: false,
         })
     }
+}
+
+/// Prepared MetalFX stage for one frame (see `prepare_metalfx_stage`).
+enum PreparedMetalFxStage {
+    Conventional { lanczos_requested: bool },
+    Spatial(MetalFxSpatialPrepared),
+    Lanczos(MetalFxLanczosPrepared),
 }
 
 impl MetalPresenter {
@@ -1258,6 +1419,142 @@ impl MetalPresenter {
     #[must_use]
     pub const fn display_link_active(&self) -> bool {
         self.display_link_active
+    }
+
+    /// Mark whether the window hosting this presenter is in a live
+    /// resize (default `false`). While set, both MetalFX encode paths
+    /// bypass their stages entirely and present conventionally —
+    /// mirroring the Swift plan's `liveResize` rule — so no scaler or
+    /// intermediate is recreated for intermediate sizes. The existing
+    /// stage state is kept untouched and reused once the caller clears
+    /// the flag at the settled size. The caller (window integration)
+    /// owns driving this from the view's live-resize state.
+    pub fn set_live_resize(&mut self, active: bool) {
+        self.live_resize = active;
+        if !active {
+            self.live_resize_fallback_logged = false;
+        }
+    }
+
+    /// Whether a live window resize is currently suppressing the
+    /// MetalFX stages.
+    #[must_use]
+    pub const fn live_resize(&self) -> bool {
+        self.live_resize
+    }
+
+    /// Re-verify the layer still carries the sRGB colorspace installed
+    /// at construction. Headless presenters have none and pass. On
+    /// divergence this logs once per episode and refuses the acquire,
+    /// beside the device/format/pacing checks (the layer is handed
+    /// out by [`Self::layer`], so an external mutation would otherwise
+    /// silently change how presented bytes are color-matched).
+    fn verify_installed_layer_colorspace(&mut self) -> Result<(), MetalError> {
+        let installed = self
+            .installed_layer_colorspace
+            .as_ref()
+            .map(|space| Retained::as_ptr(space) as usize);
+        let Some(installed) = installed else {
+            return Ok(());
+        };
+        let current = match &self.target {
+            PresentTarget::Layer { layer } => layer_colorspace(layer) as usize,
+            PresentTarget::Headless { .. } => return Ok(()),
+        };
+        if layer_colorspace_matches(Some(installed), current) {
+            self.layer_colorspace_divergence_logged = false;
+            return Ok(());
+        }
+        if !self.layer_colorspace_divergence_logged {
+            self.layer_colorspace_divergence_logged = true;
+            eprintln!(
+                "[presentation] CAMetalLayer colorspace no longer matches the sRGB \
+                 colorspace installed at construction (installed {installed:#x}, \
+                 current {current:#x}); refusing to present until it is restored"
+            );
+        }
+        Err(MetalError::new(
+            "colorspace",
+            "layer colorspace diverged from the sRGB colorspace installed at construction",
+        ))
+    }
+
+    /// Route and prepare the MetalFX stage for one frame: spatial for
+    /// strict upscales, Lanczos for downscales and for upscales the
+    /// spatial scaler cannot serve, conventional otherwise (including
+    /// the whole live-resize episode, during which neither stage's
+    /// `ensure` is called). Shared by the bytes and texture encode
+    /// paths; encoding itself still happens at each path's existing
+    /// encode point.
+    fn prepare_metalfx_stage(
+        &mut self,
+        input: (usize, usize),
+        output: (usize, usize),
+    ) -> PreparedMetalFxStage {
+        if self.metalfx_mode != MetalFxMode::Spatial {
+            return PreparedMetalFxStage::Conventional {
+                lanczos_requested: false,
+            };
+        }
+        if self.live_resize {
+            if !self.live_resize_fallback_logged {
+                self.live_resize_fallback_logged = true;
+                eprintln!(
+                    "[metalfx] live window resize: presenting conventionally until \
+                     resizing settles (existing scaler/intermediate kept)"
+                );
+            }
+            return PreparedMetalFxStage::Conventional {
+                lanczos_requested: false,
+            };
+        }
+        match metalfx_route(self.metalfx_mode, input, output, true, false) {
+            MetalFxRoute::Conventional => {
+                if input == output {
+                    // Equal extents: let the spatial stage's
+                    // `not-an-upscale` refusal log once (it creates no
+                    // scaler); the frame takes the conventional quad.
+                    let _ = self
+                        .spatial_stage
+                        .ensure(&self.device, MetalFxSpatialConfig::new(input, output));
+                }
+                PreparedMetalFxStage::Conventional {
+                    lanczos_requested: false,
+                }
+            }
+            MetalFxRoute::Lanczos => self.prepare_lanczos_stage(input, output),
+            MetalFxRoute::Spatial => match self
+                .spatial_stage
+                .ensure(&self.device, MetalFxSpatialConfig::new(input, output))
+            {
+                Some(prepared) => PreparedMetalFxStage::Spatial(prepared),
+                // Spatial unavailable (OS/device) or creation failed:
+                // Lanczos carries the upscale instead.
+                None => self.prepare_lanczos_stage(input, output),
+            },
+        }
+    }
+
+    /// Prepare the Lanczos stage, reusing the spatial stage's
+    /// intermediate when it already matches the output shape safely.
+    fn prepare_lanczos_stage(
+        &mut self,
+        input: (usize, usize),
+        output: (usize, usize),
+    ) -> PreparedMetalFxStage {
+        let config = MetalFxLanczosConfig::new(input, output);
+        let reusable =
+            self.spatial_stage
+                .intermediate_for(output.0, output.1, config.output_format);
+        match self
+            .lanczos_stage
+            .ensure(&self.device, config, reusable.as_ref())
+        {
+            Some(prepared) => PreparedMetalFxStage::Lanczos(prepared),
+            None => PreparedMetalFxStage::Conventional {
+                lanczos_requested: true,
+            },
+        }
     }
 
     /// Ensure the reusable cached source texture in slot `(sequence - 1) % 3`
@@ -1459,6 +1756,13 @@ impl MetalPresenter {
     /// (`allowsNextDrawableTimeout`, up to ~1 s on a starved pool) while it
     /// waits for a recycled drawable. Display-link callers avoid the call
     /// entirely via [`Self::acquire_frame_with_drawable`].
+    ///
+    /// Every wait on this path is bounded — retirement
+    /// ([`PRESENT_WAIT_TIMEOUT`]), the previous-frame CPU hold
+    /// ([`PREVIOUS_FRAME_HOLD_TIMEOUT`]) and `nextDrawable` (~1 s) — and
+    /// each failure leaves the sequence unconsumed, so a caller may
+    /// retry the acquire on a later tick instead of losing the thread
+    /// to an unbounded block.
     pub fn acquire_frame(&mut self) -> Result<PresentFrame<'_>, MetalError> {
         autoreleasepool(|_| {
             let sequence = self.next_sequence;
@@ -1482,20 +1786,14 @@ impl MetalPresenter {
                 self.hold_previous_frame_on_cpu(sequence - 1)?;
             }
 
-            let command = self.queue.commandBuffer().ok_or_else(|| {
-                MetalError::new(
-                    "commandBuffer",
-                    "presentation command buffer creation failed",
-                )
-            })?;
-            // Commands on a queue may overlap: each presentation depends on
-            // the prior event signal so a later sequence cannot bypass it.
-            // The CPU hold above has already observed that signal, and
-            // signaled values are monotonic, so this encoded wait is
-            // satisfied and cannot age into the event-wait timeout.
-            if sequence > 1 {
-                command.encodeWaitForEvent_value((*self.event).as_ref(), sequence - 1);
-            }
+            // Acquire and validate the drawable (or ring texture) BEFORE
+            // allocating a command buffer: every failure below this point
+            // — pacing-contract mutation, `nextDrawable` timeout, extent
+            // mismatch — then returns without discarding an encoded
+            // command buffer, and the sequence stays unconsumed for a
+            // later retry. On the success path the command buffer is
+            // still created and its event wait encoded before the frame
+            // is vended, exactly as before.
             let (texture, drawable) = match &mut self.target {
                 PresentTarget::Headless { ring } => {
                     let index = (usize::try_from(sequence - 1).map_err(|_| {
@@ -1504,7 +1802,19 @@ impl MetalPresenter {
                     (ring[index].clone(), None)
                 }
                 PresentTarget::Layer { layer } => {
+                    // Re-validate the whole pacing contract, not just the
+                    // acquisition timeout: `displaySyncEnabled` is the sole
+                    // vsync control and `maximumDrawableCount` is the pool
+                    // depth the flight limit is paired with (see layer
+                    // construction). The layer is handed out by
+                    // [`Self::layer`], so an external mutation that
+                    // disabled sync or shrank the pool would otherwise
+                    // silently turn paced presents into uncapped ones, or
+                    // starve the pool into full-timeout `nextDrawable`
+                    // stalls, with no error anywhere.
                     if !layer.allowsNextDrawableTimeout()
+                        || !layer.displaySyncEnabled()
+                        || layer.maximumDrawableCount() != MAX_PRESENT_FRAMES_IN_FLIGHT
                         || layer.device().is_none_or(|device| {
                             !std::ptr::eq(Retained::as_ptr(&device), &*self.device)
                         })
@@ -1512,7 +1822,8 @@ impl MetalPresenter {
                     {
                         return Err(MetalError::new(
                             "nextDrawable",
-                            "layer no longer has the configured device, format or timeout",
+                            "layer no longer has the configured device, format, \
+                             display sync, drawable count or timeout",
                         ));
                     }
                     let drawable = layer.nextDrawable().ok_or_else(|| {
@@ -1536,9 +1847,26 @@ impl MetalPresenter {
                 }
             };
 
+            let command = self.queue.commandBuffer().ok_or_else(|| {
+                MetalError::new(
+                    "commandBuffer",
+                    "presentation command buffer creation failed",
+                )
+            })?;
+            // Commands on a queue may overlap: each presentation depends on
+            // the prior event signal so a later sequence cannot bypass it.
+            // The CPU hold above has already observed that signal, and
+            // signaled values are monotonic, so this encoded wait is
+            // satisfied and cannot age into the event-wait timeout.
+            if sequence > 1 {
+                command.encodeWaitForEvent_value((*self.event).as_ref(), sequence - 1);
+            }
+
             Ok(PresentFrame {
                 spatial_requested: false,
                 spatial_encoded: false,
+                lanczos_requested: false,
+                lanczos_encoded: false,
                 presenter: self,
                 sequence,
                 texture,
@@ -1556,10 +1884,13 @@ impl MetalPresenter {
     /// call `nextDrawable` there (the link already vends the drawable for
     /// that tick). The bounded frames-in-flight retirement, command-buffer
     /// creation and sequence-event wait mirror `acquire_frame` exactly; the
-    /// layer/device validation is mirrored too, except
-    /// `allowsNextDrawableTimeout`, which only governs the `nextDrawable`
-    /// call this method skips. The supplied drawable must belong to this
-    /// presenter's layer and its texture must match the configured device,
+    /// layer/device validation is mirrored too — including the
+    /// `displaySyncEnabled` / `maximumDrawableCount` pacing contract,
+    /// which still governs the finish-path present and the pool the
+    /// display link vends from — except `allowsNextDrawableTimeout`,
+    /// which only governs the `nextDrawable` call this method skips. The
+    /// supplied drawable must belong to this presenter's layer and its
+    /// texture must match the configured device,
     /// `LAYER_PIXEL_FORMAT` and extent, or acquisition fails without
     /// consuming the sequence number. Headless presenters have no layer to
     /// supply a drawable, so they refuse it rather than silently falling
@@ -1622,13 +1953,17 @@ impl MetalPresenter {
                     ));
                 }
                 PresentTarget::Layer { layer } => {
-                    if layer.device().is_none_or(|device| {
-                        !std::ptr::eq(Retained::as_ptr(&device), &*self.device)
-                    }) || layer.pixelFormat() != LAYER_PIXEL_FORMAT
+                    if !layer.displaySyncEnabled()
+                        || layer.maximumDrawableCount() != MAX_PRESENT_FRAMES_IN_FLIGHT
+                        || layer.device().is_none_or(|device| {
+                            !std::ptr::eq(Retained::as_ptr(&device), &*self.device)
+                        })
+                        || layer.pixelFormat() != LAYER_PIXEL_FORMAT
                     {
                         return Err(MetalError::new(
                             "acquire_frame_with_drawable",
-                            "layer no longer has the configured device or format",
+                            "layer no longer has the configured device, format, \
+                             display sync or drawable count",
                         ));
                     }
                     let drawable_layer = drawable.layer();
@@ -1656,6 +1991,8 @@ impl MetalPresenter {
             Ok(PresentFrame {
                 spatial_requested: false,
                 spatial_encoded: false,
+                lanczos_requested: false,
+                lanczos_encoded: false,
                 presenter: self,
                 sequence,
                 texture,
@@ -1824,26 +2161,53 @@ impl MetalPresenter {
                 ));
             }
             let remaining = PRESENT_WAIT_TIMEOUT.saturating_sub(elapsed);
-            // Poll actual command status even before the event is signaled;
-            // this does not require a newer runtime's event-wait selector.
-            sleep(remaining.min(Duration::from_millis(1)));
+            // Block on the shared event itself for the remaining budget
+            // (the same timed wait `hold_previous_frame_on_cpu` uses)
+            // instead of waking every millisecond to re-poll command
+            // statuses: the wait returns early the moment the frame
+            // signals. Statuses are still re-checked at the top of every
+            // iteration, so a terminal `Error` surfaces immediately and
+            // completion still requires signaled + `Completed`. Only the
+            // signaled-but-not-yet-`Completed` tail keeps the short
+            // sleep: the event has already fired there, so a timed wait
+            // on it would return instantly and busy-spin. The total
+            // budget is unchanged — `elapsed` is measured from entry and
+            // expiry returns the same error as before.
+            if signaled >= sequence {
+                sleep(remaining.min(Duration::from_millis(1)));
+            } else {
+                let remaining_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+                if remaining_ms == 0 {
+                    sleep(remaining);
+                } else {
+                    self.event
+                        .waitUntilSignaledValue_timeoutMS(sequence, remaining_ms);
+                }
+            }
         }
     }
 
     /// Hold frame `target`'s shared-event signal on the CPU until it is
-    /// signaled, in short slices. No command buffer exists yet when this
-    /// runs, so no GPU event wait ages during a long producer delay: a
-    /// previous frame that legitimately takes longer than Metal's ~5 s
-    /// event-wait window releases this hold instead of failing the next
-    /// frame's buffer. There is deliberately no total deadline (a hung
-    /// producer is reported by `check_previous_frame_blocker` only once
-    /// it has terminally failed); already-signaled frames return
-    /// immediately. The previous frame's command buffer is already
-    /// committed by `PresentFrame::finish`, so its GPU progress needs
-    /// nothing from this presenter while the caller waits.
+    /// signaled, in short slices, for at most
+    /// [`PREVIOUS_FRAME_HOLD_TIMEOUT`]. No command buffer exists yet when
+    /// this runs, so no GPU event wait ages during a long producer
+    /// delay, and expiring the budget fails only this (retryable)
+    /// acquire — it consumes no sequence number and encodes no event
+    /// wait, so a previous frame that legitimately takes longer than
+    /// Metal's ~5 s event-wait window no longer fails the next frame's
+    /// buffer, it merely defers acquisition to a later retry. The
+    /// bound is what keeps a hung producer from freezing the acquiring
+    /// thread (window / display-link / submit) forever:
+    /// `check_previous_frame_blocker` only fires once a producer has
+    /// terminally failed, which a merely hung GPU command never does.
+    /// Already-signaled frames return immediately. The previous
+    /// frame's command buffer is already committed by
+    /// `PresentFrame::finish`, so its GPU progress needs nothing from
+    /// this presenter while the caller waits.
     fn hold_previous_frame_on_cpu(&self, target: u64) -> Result<(), MetalError> {
         hold_event_value_on_cpu(
             target,
+            PREVIOUS_FRAME_MAX_SLICES,
             || self.event.signaledValue(),
             || {
                 self.event
@@ -1925,7 +2289,15 @@ impl MetalPresenter {
                 "expected a shared, single-sample RGBA8 2D texture of the exact extent",
             ));
         }
-        let mut output = vec![0; width * height * 4];
+        // Read into uninitialized capacity: `getBytes` below writes every
+        // byte of the `width*height` region at `bytesPerRow == width*4`,
+        // so the buffer never needs the zero-fill `vec![0u8; ..]` would
+        // pay for first (8.3 MiB of memset per 1080p readback). The
+        // extent is bounded by `validate_present_extent` above
+        // (<= 4096 x 4096), so the byte count cannot overflow.
+        let byte_len = width * height * 4;
+        let mut output = Vec::with_capacity(byte_len);
+        let spare = &mut output.spare_capacity_mut()[..byte_len];
         let region = objc2_metal::MTLRegion {
             origin: objc2_metal::MTLOrigin { x: 0, y: 0, z: 0 },
             size: objc2_metal::MTLSize {
@@ -1936,15 +2308,18 @@ impl MetalPresenter {
         };
         // SAFETY: Shared-texture GPU writes must already be complete because the
         // frame was retired through the presentation event. The output allocation
-        // is exactly width*height*4 bytes and rows are tightly packed.
+        // is exactly width*height*4 bytes and rows are tightly packed, so
+        // `getBytes` initializes every byte of the spare capacity.
         unsafe {
             texture.getBytes_bytesPerRow_fromRegion_mipmapLevel(
-                NonNull::from(output.as_mut_slice()).cast(),
+                NonNull::new(spare.as_mut_ptr().cast()).expect("non-null readback buffer"),
                 width * 4,
                 region,
                 0,
             );
         }
+        // SAFETY: `getBytes` initialized all byte_len bytes above.
+        unsafe { output.set_len(byte_len) };
         Ok(output)
     }
 }
@@ -2077,21 +2452,7 @@ impl PresentFrame<'_> {
                 std::slice::from_raw_parts_mut(staging.contents().cast::<u8>().as_ptr(), expected)
             };
             if self.texture.pixelFormat() == LAYER_PIXEL_FORMAT {
-                for (dst_px, src_px) in staging_bytes
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(rgba8.as_chunks::<4>().0)
-                {
-                    // Direct byte stores: identical channel order to a
-                    // temporary `[b, g, r, a]` copy, with no per-pixel
-                    // temporary array (and no `memcpy` call in
-                    // unoptimized builds).
-                    dst_px[0] = src_px[2];
-                    dst_px[1] = src_px[1];
-                    dst_px[2] = src_px[0];
-                    dst_px[3] = src_px[3];
-                }
+                swizzle_rgba8_to_bgra(rgba8, staging_bytes);
             } else {
                 staging_bytes.copy_from_slice(rgba8);
             }
@@ -2598,8 +2959,10 @@ impl PresentFrame<'_> {
                     self.presenter.present_30hz_pacing,
                     self.presenter.display_link_active,
                 ) {
-                    self.command
-                        .presentDrawable_afterMinimumDuration(drawable.as_ref(), 1.0 / 30.0);
+                    self.command.presentDrawable_afterMinimumDuration(
+                        drawable.as_ref(),
+                        TIMED_PACING_30HZ_MIN_PRESENT_DURATION_SECS,
+                    );
                 } else {
                     self.command.presentDrawable(drawable.as_ref());
                 }
@@ -2634,15 +2997,20 @@ impl PresentFrame<'_> {
     }
 }
 
-/// Hold one shared-event value on the CPU until it is signaled. Each
-/// round checks the blocker for the still-unsatisfied value, then waits
-/// one slice on the event (which returns early when it signals). There
-/// is deliberately no total deadline: a producer that legitimately
-/// takes longer than Metal's GPU event-wait window must still release
-/// the hold, while a producer that can never signal fails via
-/// `check_blocker`. Already-signaled values return without waiting.
+/// Hold one shared-event value on the CPU until it is signaled, for at
+/// most `max_slices` wait slices. Each round checks the blocker for the
+/// still-unsatisfied value, then waits one slice on the event (which
+/// returns early when it signals). A producer that can never signal
+/// fails via `check_blocker`; a producer that merely has not signaled
+/// within the slice budget fails with a `presentation previous frame`
+/// timeout instead of holding the acquiring thread without bound —
+/// callers retry the acquire, which is safe precisely because this
+/// hold runs before any command buffer or GPU event wait exists.
+/// Already-signaled values return without waiting, even with a zero
+/// budget.
 fn hold_event_value_on_cpu<F, W, B>(
     wait_value: u64,
+    max_slices: u64,
     signaled_of: F,
     wait_slice: W,
     check_blocker: B,
@@ -2652,9 +3020,21 @@ where
     W: Fn(),
     B: Fn() -> Result<(), MetalError>,
 {
+    let mut slices_taken: u64 = 0;
     while signaled_of() < wait_value {
+        if slices_taken >= max_slices {
+            return Err(MetalError::new(
+                "presentation previous frame",
+                format!(
+                    "frame {wait_value} did not signal within the previous-frame \
+                     hold budget ({max_slices} slices); acquisition did not \
+                     consume a sequence number and may be retried"
+                ),
+            ));
+        }
         check_blocker()?;
         wait_slice();
+        slices_taken = slices_taken.saturating_add(1);
     }
     Ok(())
 }
@@ -2802,6 +3182,25 @@ fn present_texture_route(
     }
 }
 
+/// Frames-in-flight limit from `XENORA_PRESENT_FRAMES_IN_FLIGHT`:
+/// unset defaults to [`DEFAULT_PRESENT_FLIGHT_LIMIT`] (2); an explicit
+/// `"2"` or `"3"` is honored; anything else is an error. The drawable
+/// pool is unaffected and always holds
+/// [`MAX_PRESENT_FRAMES_IN_FLIGHT`] (3) drawables. Pure (the env read
+/// stays at the single call site) so the default and the accepted set
+/// are testable without mutating process env.
+fn parse_flight_limit_env(value: Option<std::ffi::OsString>) -> Result<usize, MetalError> {
+    match value {
+        None => Ok(DEFAULT_PRESENT_FLIGHT_LIMIT),
+        Some(value) if value == "2" => Ok(2),
+        Some(value) if value == "3" => Ok(3),
+        Some(_) => Err(MetalError::new(
+            "XENORA_PRESENT_FRAMES_IN_FLIGHT",
+            "expected 2 or 3",
+        )),
+    }
+}
+
 /// Presenter MetalFX mode from `XENORA_METALFX`, read once at construction
 /// (mirroring `XENORA_PRESENT_30HZ_PACING`). Unset/empty means `Off`; an
 /// invalid value logs once here and means `Off` (the CLI rejects it at
@@ -2872,7 +3271,11 @@ unsafe extern "C" {
 /// Create the sRGB `CGColorSpace`, install it as `layer`'s colorspace,
 /// and verify by reading it back. The layer retains the colorspace, so
 /// the creation reference is released after the set.
-fn set_layer_colorspace_srgb(layer: &CAMetalLayer) -> Result<(), MetalError> {
+fn layer_colorspace_matches(installed: Option<usize>, current: usize) -> bool {
+    installed == Some(current)
+}
+
+fn set_layer_colorspace_srgb(layer: &CAMetalLayer) -> Result<Retained<CGColorSpace>, MetalError> {
     if !layer.respondsToSelector(sel!(setColorspace:)) {
         return Err(MetalError::new(
             "setColorspace",
@@ -2889,18 +3292,19 @@ fn set_layer_colorspace_srgb(layer: &CAMetalLayer) -> Result<(), MetalError> {
         ));
     }
     // SAFETY: `colorspace` is a valid retained CGColorSpace and the
-    // selector was verified above. The layer retains it on set.
+    // selector was verified above. The layer retains it on set; our
+    // +1 creation reference transfers to the returned Retained.
     let _: () = unsafe { msg_send![layer, setColorspace: colorspace] };
-    // SAFETY: balanced with the +1 creation reference above; the layer
-    // holds its own retain.
-    unsafe { CFRelease(colorspace.cast_const()) };
     if layer_colorspace(layer).is_null() {
+        // SAFETY: balanced with the +1 creation reference above.
+        unsafe { CFRelease(colorspace.cast_const()) };
         return Err(MetalError::new(
             "colorspace",
             "CAMetalLayer did not retain the sRGB color space",
         ));
     }
-    Ok(())
+    // SAFETY: non-null checked above; +1 creation reference transfers.
+    Ok(unsafe { Retained::from_raw(colorspace) }.expect("non-null colorspace checked above"))
 }
 
 /// The layer's installed `CGColorSpace` as a borrowed pointer (null when
@@ -3177,6 +3581,39 @@ mod tests {
     }
 
     #[test]
+    fn flight_limit_defaults_to_two_and_env_accepts_only_two_or_three() {
+        // Default is 2 (pool stays 3); env still honors exactly {2, 3}
+        // and refuses everything else, as before.
+        assert_eq!(DEFAULT_PRESENT_FLIGHT_LIMIT, 2);
+        assert_eq!(MAX_PRESENT_FRAMES_IN_FLIGHT, 3);
+        assert_eq!(parse_flight_limit_env(None).unwrap(), 2);
+        assert_eq!(parse_flight_limit_env(Some("2".into())).unwrap(), 2);
+        assert_eq!(parse_flight_limit_env(Some("3".into())).unwrap(), 3);
+        let error = parse_flight_limit_env(Some("4".into())).unwrap_err();
+        assert_eq!(error.operation, "XENORA_PRESENT_FRAMES_IN_FLIGHT");
+
+        // A headless presenter carries the default flight limit.
+        let Ok(gpu) = NativeCompute::new() else {
+            return;
+        };
+        let presenter = gpu.new_headless_presenter(4, 4).unwrap();
+        assert_eq!(presenter.flight_limit, DEFAULT_PRESENT_FLIGHT_LIMIT);
+    }
+
+    #[test]
+    fn rgba_to_bgra_swizzle_is_exact_per_pixel() {
+        // On macOS this exercises the vImage path; elsewhere (or on
+        // any vImage error) the scalar fallback. Either way the bytes
+        // must be the exact [r,g,b,a] -> [b,g,r,a] permutation.
+        let src = [10u8, 20, 30, 40, 200, 150, 100, 50, 0, 0, 0, 255];
+        let mut dst = [0u8; 12];
+        swizzle_rgba8_to_bgra(&src, &mut dst);
+        assert_eq!(dst, [30, 20, 10, 40, 100, 150, 200, 50, 0, 0, 0, 255]);
+        // Empty inputs are a no-op on both paths.
+        swizzle_rgba8_to_bgra(&[], &mut []);
+    }
+
+    #[test]
     fn encode_upload_rgba8_reuses_staging_buffers_across_frames() {
         let Ok(gpu) = NativeCompute::new() else {
             return;
@@ -3362,6 +3799,67 @@ mod tests {
                 .to_string()
                 .contains("drawable does not match configured device, format or extent")
         );
+    }
+
+    #[test]
+    fn layer_pacing_contract_is_revalidated_on_acquire() {
+        // `layer()` hands out a retained clone, so external code can
+        // mutate the layer behind the presenter's back. Disabling
+        // vsync (`displaySyncEnabled`) or shrinking the drawable pool
+        // under the flight limit must fail acquisition loudly rather
+        // than silently uncapping presents or starving the pool into
+        // full-timeout `nextDrawable` stalls. Validation runs before
+        // `nextDrawable`, so these refusals are deterministic even on
+        // a detached layer.
+        let Ok(gpu) = NativeCompute::new() else {
+            return;
+        };
+        let mut presenter = gpu.new_layer_presenter(4, 4).unwrap();
+        let layer = presenter.layer().expect("layer-backed presenter");
+
+        layer.setDisplaySyncEnabled(false);
+        let Err(error) = presenter.acquire_frame() else {
+            panic!("acquire_frame accepted a layer with display sync disabled");
+        };
+        assert_eq!(error.operation, "nextDrawable");
+        assert!(
+            error.to_string().contains("display sync"),
+            "expected display-sync refusal, got {error}"
+        );
+        layer.setDisplaySyncEnabled(true);
+
+        layer.setMaximumDrawableCount(2);
+        let Err(error) = presenter.acquire_frame() else {
+            panic!("acquire_frame accepted a shrunken drawable pool");
+        };
+        assert_eq!(error.operation, "nextDrawable");
+        assert!(
+            error.to_string().contains("drawable count"),
+            "expected drawable-count refusal, got {error}"
+        );
+        layer.setMaximumDrawableCount(MAX_PRESENT_FRAMES_IN_FLIGHT);
+
+        // The display-link path mirrors the same contract (its skipped
+        // call is only `nextDrawable`, not the pacing properties).
+        // A detached layer may vend no drawable to test with.
+        let Some(drawable) = layer.nextDrawable() else {
+            return;
+        };
+        layer.setDisplaySyncEnabled(false);
+        let Err(error) = presenter.acquire_frame_with_drawable(drawable.as_ref()) else {
+            panic!("acquire_frame_with_drawable accepted display sync disabled");
+        };
+        assert_eq!(error.operation, "acquire_frame_with_drawable");
+        layer.setDisplaySyncEnabled(true);
+
+        // Both refusals left the sequence unconsumed: the restored
+        // contract acquires sequence 1.
+        let frame = presenter
+            .acquire_frame_with_drawable(drawable.as_ref())
+            .unwrap();
+        assert_eq!(frame.sequence(), 1);
+        frame.encode_clear([0, 0, 0, 255]).unwrap();
+        frame.finish_and_wait().unwrap();
     }
 
     fn valid_texture_source_facts() -> TextureSourceFacts {
@@ -3710,6 +4208,7 @@ mod tests {
         let waits_taken = std::cell::Cell::new(0_u64);
         hold_event_value_on_cpu(
             4,
+            PREVIOUS_FRAME_MAX_SLICES,
             || 4,
             || waits_taken.set(waits_taken.get() + 1),
             || Err(MetalError::new("previous frame", "must not be consulted")),
@@ -3719,32 +4218,72 @@ mod tests {
     }
 
     #[test]
-    fn previous_frame_hold_releases_after_delay_beyond_gpu_event_window() {
-        // Simulation only: each slice stands for one real 10 ms poll, and
-        // the producer signals after 501 slices (~5.01 s of polling) --
-        // past the window in which an encoded GPU event wait would have
-        // timed out the next frame's buffer. The CPU hold has no total
-        // deadline, so acquisition is reached with the value signaled.
+    fn previous_frame_hold_releases_when_producer_signals_within_budget() {
+        // Simulation only: each slice stands for one real 10 ms poll,
+        // and the producer signals after 42 slices (~420 ms), well
+        // inside the hold budget, so acquisition proceeds.
         let signaled = std::cell::Cell::new(0_u64);
         let slices = std::cell::Cell::new(0_u64);
         hold_event_value_on_cpu(
             4,
+            PREVIOUS_FRAME_MAX_SLICES,
             || signaled.get(),
             || {
                 let elapsed = slices.get() + 1;
                 slices.set(elapsed);
-                if elapsed * PREVIOUS_FRAME_POLL_MS > 5_000 {
+                if elapsed == 42 {
                     signaled.set(4);
                 }
             },
             || Ok(()),
         )
-        .expect("long-delayed previous frame releases the CPU hold");
-        assert!(
-            slices.get() * PREVIOUS_FRAME_POLL_MS > 5_000,
-            "hold released before the simulated long delay elapsed"
-        );
+        .expect("previous frame signaling within budget releases the CPU hold");
+        assert_eq!(slices.get(), 42);
         assert_eq!(signaled.get(), 4);
+    }
+
+    #[test]
+    fn previous_frame_hold_times_out_at_budget_instead_of_blocking_forever() {
+        // A hung producer (never signals, never terminally fails, so
+        // `check_blocker` stays silent) must exhaust exactly the slice
+        // budget and fail the acquire — the acquiring thread is never
+        // held without bound. Failing is safe: no command buffer or
+        // GPU event wait exists yet, so the sequence is unconsumed and
+        // the caller may retry once the producer lands, however long
+        // that takes (past Metal's ~5 s GPU event-wait window alike).
+        assert_eq!(PREVIOUS_FRAME_MAX_SLICES, 100);
+        assert_eq!(PREVIOUS_FRAME_HOLD_TIMEOUT, PRESENT_WAIT_TIMEOUT);
+        let slices = std::cell::Cell::new(0_u64);
+        let checks = std::cell::Cell::new(0_u64);
+        let error = hold_event_value_on_cpu(
+            4,
+            PREVIOUS_FRAME_MAX_SLICES,
+            || 0,
+            || slices.set(slices.get() + 1),
+            || {
+                checks.set(checks.get() + 1);
+                Ok(())
+            },
+        )
+        .expect_err("unsignaled previous frame must exhaust the hold budget");
+        assert_eq!(error.operation, "presentation previous frame");
+        assert!(
+            error.to_string().contains("did not signal"),
+            "expected budget timeout, got {error}"
+        );
+        assert_eq!(slices.get(), PREVIOUS_FRAME_MAX_SLICES);
+        assert_eq!(checks.get(), PREVIOUS_FRAME_MAX_SLICES);
+    }
+
+    #[test]
+    fn timed_pacing_duration_is_the_guest_33ms_constant_not_the_60hz_default() {
+        // The opt-in 30 Hz timed present holds each drawable for the
+        // guest's 33,333 µs, not Xenora's loader-side 16,667 µs default
+        // frame interval.
+        assert_eq!(
+            (TIMED_PACING_30HZ_MIN_PRESENT_DURATION_SECS * 1_000_000_000.0).round() as u64,
+            33_333_333
+        );
     }
 
     #[test]
@@ -3753,6 +4292,7 @@ mod tests {
         let checks = std::cell::Cell::new(0_u64);
         let error = hold_event_value_on_cpu(
             2,
+            PREVIOUS_FRAME_MAX_SLICES,
             || 0,
             || slices.set(slices.get() + 1),
             || {

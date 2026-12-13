@@ -553,25 +553,25 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     registry.set_status("xmem.dll", "XMemAlloc", ServiceStatus::Partial);
 
     // 9. XMemFree(pAddress, dwAllocAttributes) -> VOID (Xbox Scarlett in xmem.dll)
-    // The public contract has no error return. Xenora therefore releases only
-    // the exact base of an allocation its XMemAlloc service created; any other
-    // ownership claim is a runtime-limit violation rather than a silent no-op
-    // that could hide use-after-free corruption. Release is by exact base,
-    // so the attribute word is not needed to find the owning allocation.
-    // A null pointer is the exception: freeing null is a no-op in the
-    // reference model (`XMemFreeDefault` returns immediately on null), so
-    // it must not trap the guest thread.
+    // The public contract has no error return, so failures cannot be
+    // reported to the guest: post-latch init frees through a TLS-cached
+    // allocator dispatch that can hand back blocks from another allocator
+    // (or free the same base twice on teardown), and the guest has no null
+    // check to fall back on for a void call. Xenora therefore releases only
+    // the exact base of an allocation its XMemAlloc service created and
+    // tolerates everything else -- null (a no-op in the reference model,
+    // `XMemFreeDefault` returns immediately), foreign, interior and repeat
+    // frees -- as a void no-op instead of trapping the guest thread.
+    // Release is by exact base, so the attribute word is not needed to find
+    // the owning allocation.
     let handler = move |args: &crate::imports::Win64Args,
                         _cpu: &mut crate::cpu::CpuState,
                         mem: &mut GuestMemory|
           -> Result<u64, ExitReason> {
         let addr = args.get(0, mem).map_err(ExitReason::MemoryFault)?;
         let _attr = args.get(1, mem).map_err(ExitReason::MemoryFault)?;
-        if addr == 0 {
-            return Ok(0);
-        }
-        if !mem.release_xmem_allocation(addr) {
-            return Err(ExitReason::IllegalInstruction(0xFE));
+        if addr != 0 && !mem.release_xmem_allocation(addr) {
+            eprintln!("[CLXIV] XMemFree untracked ptr={addr:#x} ignored");
         }
         Ok(0)
     };
@@ -638,12 +638,12 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
         move |args, _cpu, mem| {
             let addr = args.get(0, mem).map_err(ExitReason::MemoryFault)?;
             let _attr = args.get(1, mem).map_err(ExitReason::MemoryFault)?;
-            // Freeing null is a no-op, as in the reference model.
-            if addr == 0 {
-                return Ok(0);
-            }
-            if !mem.release_xmem_allocation(addr) {
-                return Err(ExitReason::IllegalInstruction(0xFE));
+            // Freeing null is a no-op, as in the reference model, and so is
+            // any pointer this service did not allocate (foreign, interior
+            // or already released): the void result has no failure channel
+            // and the guest allocator dispatch must not be trapped.
+            if addr != 0 && !mem.release_xmem_allocation(addr) {
+                eprintln!("[CLXIV] XMemFreeDefault untracked ptr={addr:#x} ignored");
             }
             let _ = &xmem_s;
             Ok(0)
@@ -880,7 +880,19 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
         "XMemVirtualAlloc",
         ServiceStatus::Partial,
         |a, _, m| {
-            let fifth = a.get(4, m).map_err(ExitReason::MemoryFault)? as u32;
+            // The fifth argument (protection) rides on the guest stack. If
+            // it cannot be read, this allocation has failed: answer null,
+            // which the guest checks and falls back on, instead of faulting
+            // the allocating thread.
+            let fifth = match a.get(4, m) {
+                Ok(value) => value as u32,
+                Err(error) => {
+                    eprintln!(
+                        "[xmem-alloc] unreadable fifth argument error={error:?}; returning null"
+                    );
+                    return Ok(0);
+                }
+            };
             eprintln!(
                 "[xmem-alloc] addr={:#x} size={:#x} type={:#x} attr={:#x} protect={:#x}",
                 a.rcx, a.rdx, a.r8, a.r9, fifth
@@ -1047,10 +1059,10 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
             bytes[36..40].copy_from_slice(&region.protect.to_le_bytes());
             bytes[40..44].copy_from_slice(&region.kind.to_le_bytes());
             // flags @0x30: GRAPHICS (3) iff MEM_COMMIT, else 0; tag fields zero.
-            bytes[0x30..0x38].copy_from_slice(
-                &(if region.state == 0x1000 { 3u64 } else { 0u64 }).to_le_bytes(),
-            );
-            m.write_bytes(out, &bytes).map_err(ExitReason::MemoryFault)?;
+            bytes[0x30..0x38]
+                .copy_from_slice(&(if region.state == 0x1000 { 3u64 } else { 0u64 }).to_le_bytes());
+            m.write_bytes(out, &bytes)
+                .map_err(ExitReason::MemoryFault)?;
             Ok(1)
         },
     );
@@ -1752,6 +1764,81 @@ mod xmem_tests {
     }
 
     #[test]
+    fn xmem_alloc_failure_shapes_return_null_not_a_trap() {
+        let registry = xmem_registry();
+        let mut mem = GuestMemory::new();
+        // Size zero, overflowing and plainly unaffordable sizes, and the
+        // maximum attribute alignment all answer null: the guest allocator
+        // dispatch checks for null and falls back, so none of these may
+        // fault the allocating thread.
+        for symbol in ["XMemAlloc", "XMemAllocDefault"] {
+            for [size, attr] in [
+                [0, 0],
+                [u64::MAX, 0],
+                [u64::MAX - 100, 0],
+                [1 << 62, 0],
+                [0x1000, 31 << 24],
+                [0x1000, (31 << 24) | (1 << 33)],
+            ] {
+                let result = call_xmem(&registry, &mut mem, symbol, [size, attr, 0, 0])
+                    .unwrap_or_else(|e| {
+                        panic!("{symbol} size={size:#x} attr={attr:#x} trapped: {e:?}")
+                    });
+                assert!(
+                    result == 0 || result % (1u64 << ((attr >> 24) & 0x1f).max(4)) == 0,
+                    "{symbol} size={size:#x} attr={attr:#x} returned unaligned {result:#x}"
+                );
+                if size == 0 || size >= (1 << 62) {
+                    assert_eq!(
+                        result, 0,
+                        "{symbol} size={size:#x} must fail closed as null"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn xmem_free_foreign_interior_and_repeat_are_void_noops_not_traps() {
+        let registry = xmem_registry();
+        let mut mem = GuestMemory::new();
+        let base = call_xmem(&registry, &mut mem, "XMemAlloc", [0x1000, 0, 0, 0]).unwrap();
+        assert_ne!(base, 0);
+        // Exact-base release still works.
+        assert_eq!(
+            call_xmem(&registry, &mut mem, "XMemFree", [base, 0, 0, 0]).unwrap(),
+            0
+        );
+        // A repeat free, a foreign pointer and an interior pointer are
+        // tolerated void no-ops for both entry points: the guest default
+        // allocator dispatch can present all three during init/teardown
+        // and has no error channel to fall back on.
+        for symbol in ["XMemFree", "XMemFreeDefault"] {
+            for addr in [base, 0xdead_0000, base + 0x100] {
+                assert_eq!(
+                    call_xmem(&registry, &mut mem, symbol, [addr, 0, 0, 0]).unwrap(),
+                    0,
+                    "{symbol} free of {addr:#x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn xmem_virtual_alloc_unreadable_fifth_argument_returns_null() {
+        let registry = xmem_registry();
+        let mut mem = GuestMemory::new();
+        // call_xmem leaves rsp at 0, so the stack-borne fifth argument
+        // (protection) is unreadable: the allocation fails as null rather
+        // than faulting the allocating thread. A zero size answers null
+        // through the same path once the argument is readable.
+        assert_eq!(
+            call_xmem(&registry, &mut mem, "XMemVirtualAlloc", [0, 0x1000, 0, 0]).unwrap(),
+            0
+        );
+    }
+
+    #[test]
     fn xmem_scatter_zero_count_succeeds_and_null_addresses_fail_false() {
         let registry = xmem_registry();
         let mut mem = GuestMemory::new();
@@ -1798,8 +1885,13 @@ mod xmem_tests {
         assert_ne!(out, 0);
         // A null output pointer reports FALSE (0), matching the reference.
         assert_eq!(
-            call_xmem(&registry, &mut mem, "XMemGetWorkingSetStatistics", [0, 0, 0, 0])
-                .unwrap(),
+            call_xmem(
+                &registry,
+                &mut mem,
+                "XMemGetWorkingSetStatistics",
+                [0, 0, 0, 0]
+            )
+            .unwrap(),
             0
         );
         assert_eq!(
@@ -1818,12 +1910,23 @@ mod xmem_tests {
         // Sizes round up to 2 MiB pages; the title limit shrinks by the
         // rounded transfer, and the other transfer kinds report FALSE.
         assert_eq!(
-            call_xmem(&registry, &mut mem, "XMemTransferMemory", [0, (2 << 20) - 1, 0, 0])
-                .unwrap(),
+            call_xmem(
+                &registry,
+                &mut mem,
+                "XMemTransferMemory",
+                [0, (2 << 20) - 1, 0, 0]
+            )
+            .unwrap(),
             1
         );
         assert_eq!(
-            call_xmem(&registry, &mut mem, "XMemTransferMemory", [2, 1 << 20, 0, 0]).unwrap(),
+            call_xmem(
+                &registry,
+                &mut mem,
+                "XMemTransferMemory",
+                [2, 1 << 20, 0, 0]
+            )
+            .unwrap(),
             0
         );
         assert_eq!(
@@ -1869,12 +1972,7 @@ mod guest_keyboard_tests {
         state
     }
 
-    fn call(
-        registry: &ImportRegistry,
-        memory: &mut GuestMemory,
-        symbol: &str,
-        arg: u64,
-    ) -> u64 {
+    fn call(registry: &ImportRegistry, memory: &mut GuestMemory, symbol: &str, arg: u64) -> u64 {
         let mut cpu = CpuState::default();
         cpu.set(Register::Rcx, arg);
         let descriptor = registry
@@ -1885,7 +1983,11 @@ mod guest_keyboard_tests {
 
     #[test]
     fn stand_in_keyboard_is_up_without_a_pad_or_while_input_is_disabled() {
-        assert!(guest_keyboard_down(&state_with_pad(None)).iter().all(|down| !down));
+        assert!(
+            guest_keyboard_down(&state_with_pad(None))
+                .iter()
+                .all(|down| !down)
+        );
         let state = state_with_pad(Some(XInputControllerState {
             buttons: 0x1000 | 0x0010,
             ..XInputControllerState::default()
@@ -1919,7 +2021,12 @@ mod guest_keyboard_tests {
         ] {
             assert!(down[vk], "virtual key {vk:#04x} reads down");
         }
-        for vk in [0x08usize, usize::from(b'X'), usize::from(b'C'), usize::from(b'A')] {
+        for vk in [
+            0x08usize,
+            usize::from(b'X'),
+            usize::from(b'C'),
+            usize::from(b'A'),
+        ] {
             assert!(!down[vk], "virtual key {vk:#04x} reads up");
         }
     }
@@ -1947,9 +2054,18 @@ mod guest_keyboard_tests {
                 ..XInputControllerState::default()
             })
         ));
-        assert_eq!(call(&registry, &mut memory, "GetAsyncKeyState", 0x0D), 0x8001);
-        assert_eq!(call(&registry, &mut memory, "GetAsyncKeyState", 0x0D), 0x8000);
-        assert_eq!(call(&registry, &mut memory, "GetAsyncKeyState", 0x1B), 0x8001);
+        assert_eq!(
+            call(&registry, &mut memory, "GetAsyncKeyState", 0x0D),
+            0x8001
+        );
+        assert_eq!(
+            call(&registry, &mut memory, "GetAsyncKeyState", 0x0D),
+            0x8000
+        );
+        assert_eq!(
+            call(&registry, &mut memory, "GetAsyncKeyState", 0x1B),
+            0x8001
+        );
         assert_eq!(call(&registry, &mut memory, "GetKeyState", 0x1B), 0x8000);
         assert_eq!(call(&registry, &mut memory, "GetAsyncKeyState", 0x58), 0);
 

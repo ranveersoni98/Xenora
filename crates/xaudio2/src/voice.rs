@@ -118,6 +118,9 @@ pub(crate) struct SourceState {
     /// The current frequency ratio.
     pub frequency_ratio: f32,
     pub requested_frequency_ratio: f32,
+    /// The creation flags the guest asked for (`XAUDIO2_VOICE_NOPITCH` and
+    /// `XAUDIO2_VOICE_NOSRC` are the ones this model accepts and records).
+    pub creation_flags: u32,
     /// Whether the voice is playing.
     pub started: bool,
     /// The number of samples the voice has played since the last stream end.

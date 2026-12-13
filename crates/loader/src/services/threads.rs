@@ -23,6 +23,29 @@ use std::sync::{Arc, Mutex};
 
 /// Most guest threads alive at once, the main thread included.
 pub const MAX_THREADS: usize = 64;
+
+/// Record a `CreateThread` refusal at the live-thread cap and log it,
+/// sampled like the other `[phoenix-cix-*]`/`[event-trace]` sites: the
+/// first 200 refusals, then every 1,000th. The counter is also the
+/// refusal count itself. This distinguishes cap starvation (live count
+/// pinned at `MAX_THREADS`) from ordinary guest allocation failure in
+/// title-run logs; the success path pays nothing for it.
+fn note_thread_cap_refusal(live: usize, teb: u64) -> u64 {
+    static REFUSALS: AtomicU64 = AtomicU64::new(0);
+    let refusals = REFUSALS.fetch_add(1, Ordering::Relaxed) + 1;
+    if thread_cap_log_due(refusals) {
+        eprintln!(
+            "[thread-cap] create refused live={live} cap={MAX_THREADS} teb_ctx={teb:#x} refusals={refusals}"
+        );
+    }
+    refusals
+}
+
+/// Whether refusal number `refusals` (1-based) earns a log line: the
+/// first 200, then every 1,000th.
+fn thread_cap_log_due(refusals: u64) -> bool {
+    refusals <= 200 || refusals % 1_000 == 0
+}
 /// Stack of a thread created with a zero size.
 pub const DEFAULT_STACK: u64 = 256 * 1024;
 const MAX_STACK: u64 = 8 * 1024 * 1024;
@@ -360,6 +383,28 @@ pub(super) enum Pending {
     },
 }
 
+/// Event-specific readiness snapshot for one parked thread (Codex §5A):
+/// the scheduler consumes this to bypass its probe stagger when readiness
+/// is confirmed. Only a pending, non-expired, single-object INFINITE
+/// object wait qualifies; everything else is `NotApplicable` and keeps
+/// the ordinary probe path. The snapshot never consumes: it reads
+/// readiness under a `try_lock` only, and a failed `try_lock` reports
+/// `TemporarilyUnavailable` — never a conclusive not-ready, since the
+/// holder may be about to signal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EventWaitProbe {
+    /// Not a single-object INFINITE object wait (or no such wait/thread).
+    NotApplicable,
+    /// The waited object is not ready for this thread right now.
+    NotReady,
+    /// The waited object is ready for this thread right now (its pulse
+    /// epoch advanced past the park snapshot counts as ready).
+    Ready,
+    /// The object lock could not be taken without blocking; readiness
+    /// is unknown this pass.
+    TemporarilyUnavailable,
+}
+
 /// Cheap readiness snapshot for the scheduler's wake probe: everything the
 /// scheduler needs to decide a retry without holding the thread table.
 pub(crate) enum WaitProbe {
@@ -446,6 +491,41 @@ impl ThreadTable {
     /// TEB addresses of all live threads (TLS mirror clearing).
     pub(super) fn thread_tebs(&self) -> Vec<u64> {
         self.threads.values().map(|thread| thread.teb).collect()
+    }
+
+    /// Event-specific snapshot (Codex §5A) for a pending single-object
+    /// INFINITE object wait: see [`EventWaitProbe`]. `now` only gates the
+    /// non-expired rule — an INFINITE wait (no deadline) never expires,
+    /// and any finite deadline is out of scope for this snapshot. The
+    /// probe consumes nothing: readiness is read, never taken.
+    pub(crate) fn event_wait_probe_snapshot(&self, id: u32, now: u64) -> EventWaitProbe {
+        let _ = now;
+        let Some(thread) = self.threads.get(&id) else {
+            return EventWaitProbe::NotApplicable;
+        };
+        let teb = thread.teb;
+        let Some(Pending::Objects(wait)) = self.waits.get(&teb) else {
+            return EventWaitProbe::NotApplicable;
+        };
+        // Single-object, wait-any, INFINITE (deadline-less) only. A finite
+        // deadline — expired or not — keeps the ordinary probe path, as
+        // does any multi-object or wait-all shape.
+        if wait.all || wait.objects.len() != 1 || wait.deadline.is_some() {
+            return EventWaitProbe::NotApplicable;
+        }
+        let object = &wait.objects[0];
+        let snapshot = wait.pulse_epochs.first().copied();
+        match object.try_lock() {
+            Ok(guard) => {
+                if guard.is_ready_with_pulse(teb, snapshot) {
+                    EventWaitProbe::Ready
+                } else {
+                    EventWaitProbe::NotReady
+                }
+            }
+            // Contended lock: readiness is unknown, never conclusive.
+            Err(_) => EventWaitProbe::TemporarilyUnavailable,
+        }
     }
 
     pub(crate) fn wait_probe_snapshot(&self, id: u32, now: u64) -> WaitProbe {
@@ -1002,7 +1082,15 @@ impl ServicesState {
     /// A lock or one-time initialization other threads may wait for changed.
     pub(super) fn wake_blocked(&self) {
         let table = self.threads.lock().expect("guest thread table");
-        if table.threads.values().any(|t| t.run != RunState::Ready) {
+        // A registered wait counts, not only a Blocked run state: between a
+        // service parking a thread (Pending::Section insert) and the
+        // scheduler marking it Blocked, and for a wait restored by
+        // attach_scheduler under a Ready run state, the waiter is already
+        // in `waits` while still Ready. Checking run state alone would
+        // skip the generation bump for a racing release and strand that
+        // waiter on the scheduler's probe stagger instead of the next
+        // generation-triggered retry.
+        if !table.waits.is_empty() || table.threads.values().any(|t| t.run != RunState::Ready) {
             self.hooks.signal();
             self.hooks.bump_wake_generation();
         }
@@ -1166,7 +1254,13 @@ impl ServicesState {
         let mut table = self.threads.lock().expect("guest thread table");
         let handle = objects.next_handle();
         let id = table.last_id.checked_add(4);
-        let (Some(handle), Some(id), true) = (handle, id, table.threads.len() < MAX_THREADS) else {
+        // The cap refusal is logged (sampled) so cap starvation is
+        // distinguishable from the handle/ID exhaustion below.
+        if table.threads.len() >= MAX_THREADS {
+            note_thread_cap_refusal(table.threads.len(), teb);
+            return self.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
+        }
+        let (Some(handle), Some(id)) = (handle, id) else {
             return self.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
         };
         // A slot the guest has mapped something into is skipped.
@@ -1670,6 +1764,162 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn thread_cap_refusal_is_counted_and_sampled() {
+        // Sampling predicate: first 200 refusals log, then every 1,000th.
+        assert!(thread_cap_log_due(1));
+        assert!(thread_cap_log_due(200));
+        assert!(!thread_cap_log_due(201));
+        assert!(!thread_cap_log_due(999));
+        assert!(thread_cap_log_due(1_000));
+        assert!(!thread_cap_log_due(1_001));
+        assert!(thread_cap_log_due(2_000));
+
+        // At the cap, CreateThread refuses with ERROR_NOT_ENOUGH_MEMORY
+        // (and records the refusal) instead of silently failing.
+        let state = ServicesState::new(Arc::new(super::super::MockClock::new(0)));
+        let mut memory = GuestMemory::new();
+        let mut main = CpuState::new(0x1000, 0x2000);
+        main.gs_base = 0x3000;
+        state.attach_scheduler(&main, &memory).unwrap();
+        {
+            // Pad the table to the cap with inert entries (no slots or
+            // allocations: the refusal happens before any mapping).
+            let mut table = state.threads.lock().unwrap();
+            for index in 0..(MAX_THREADS - 1) {
+                let id = 1_000 + index as u32;
+                table.threads.insert(
+                    id,
+                    GuestThread {
+                        teb: 0xF000 + index as u64 * 0x1000,
+                        static_tls_array: None,
+                        cpu: None,
+                        run: RunState::Ready,
+                        suspend: 0,
+                        credit: None,
+                        object: Arc::new(Mutex::new(Waitable::Thread {
+                            id,
+                            exit_code: None,
+                        })),
+                        slot: None,
+                        allocations: Vec::new(),
+                        exit: None,
+                        clean_exit: false,
+                        attach_cutoff: None,
+                        notification: None,
+                        fls_cleanup_started: false,
+                    },
+                );
+            }
+            assert_eq!(table.threads.len(), MAX_THREADS);
+        }
+        let request = ThreadRequest {
+            stack: 0,
+            start: 0x1000,
+            parameter: 0,
+            suspended: false,
+            reservation: false,
+            id_output: 0,
+        };
+        assert_eq!(
+            state
+                .create_thread(main.gs_base, &mut memory, &request)
+                .unwrap(),
+            0
+        );
+        assert_eq!(state.last_error(main.gs_base), ERROR_NOT_ENOUGH_MEMORY);
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn event_wait_probe_snapshot_distinguishes_shapes() {
+        // Codex §5A: single-object INFINITE waits get a conclusive
+        // Ready/NotReady; contended locks are TemporarilyUnavailable;
+        // every other shape is NotApplicable. Nothing is consumed.
+        let state = ServicesState::new(Arc::new(super::super::MockClock::new(0)));
+        let mut memory = GuestMemory::new();
+        let mut main = CpuState::new(0x1000, 0x2000);
+        main.gs_base = 0x3000;
+        let id = state.attach_scheduler(&main, &memory).unwrap();
+        let teb = main.gs_base;
+        let event = Arc::new(Mutex::new(Waitable::Event {
+            manual_reset: false,
+            signaled: false,
+            pulse_epoch: 0,
+        }));
+        let park =
+            |state: &ServicesState, objects: Vec<Arc<Mutex<Waitable>>>, deadline: Option<u64>| {
+                let epochs = vec![0; objects.len()];
+                state.threads.lock().unwrap().waits.insert(
+                    teb,
+                    Pending::Objects(PendingWait {
+                        objects,
+                        pulse_epochs: epochs,
+                        all: false,
+                        deadline,
+                    }),
+                );
+            };
+        let probe = |state: &ServicesState| {
+            state
+                .threads
+                .lock()
+                .unwrap()
+                .event_wait_probe_snapshot(id, 0)
+        };
+        // No wait registered yet.
+        assert_eq!(probe(&state), EventWaitProbe::NotApplicable);
+        // INFINITE single-object park, not signaled.
+        park(&state, vec![Arc::clone(&event)], None);
+        assert_eq!(probe(&state), EventWaitProbe::NotReady);
+        // Signaled: Ready, and the probe consumed nothing.
+        if let Waitable::Event { signaled, .. } = &mut *event.lock().unwrap() {
+            *signaled = true;
+        }
+        assert_eq!(probe(&state), EventWaitProbe::Ready);
+        assert!(event.lock().unwrap().is_ready(teb));
+        // A pulse past the park snapshot also reads Ready.
+        if let Waitable::Event {
+            signaled,
+            pulse_epoch,
+            ..
+        } = &mut *event.lock().unwrap()
+        {
+            *signaled = false;
+            *pulse_epoch = 1;
+        }
+        assert_eq!(probe(&state), EventWaitProbe::Ready);
+        // Contended object lock: unknown, never conclusive not-ready.
+        let _guard = event.lock().unwrap();
+        assert_eq!(probe(&state), EventWaitProbe::TemporarilyUnavailable);
+        drop(_guard);
+        // Finite deadlines (live or expired) are out of scope.
+        park(&state, vec![Arc::clone(&event)], Some(1_000));
+        assert_eq!(probe(&state), EventWaitProbe::NotApplicable);
+        park(&state, vec![Arc::clone(&event)], Some(1));
+        assert_eq!(
+            state
+                .threads
+                .lock()
+                .unwrap()
+                .event_wait_probe_snapshot(id, 2),
+            EventWaitProbe::NotApplicable
+        );
+        // Multi-object waits are out of scope.
+        park(&state, vec![Arc::clone(&event), Arc::clone(&event)], None);
+        assert_eq!(probe(&state), EventWaitProbe::NotApplicable);
+        // Unknown thread.
+        assert_eq!(
+            state
+                .threads
+                .lock()
+                .unwrap()
+                .event_wait_probe_snapshot(999_999, 0),
+            EventWaitProbe::NotApplicable
+        );
+        state.detach_scheduler(&mut memory, None);
     }
 }
 

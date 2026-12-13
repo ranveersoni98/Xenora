@@ -1,44 +1,131 @@
 // Reads from an admitted descriptor or the ordinary synthetic drive. The
-// object-state mutex serializes host seeks/reads. Short host reads and I/O
-// errors are failures, not zero-filled successes. Guest offsets are 64-bit.
+// stream branch is a position-independent pread, so it needs neither the
+// shared descriptor's file position nor any lock; callers keep the storage
+// lock only for the sparse branch, whose pages it guards. Short host reads
+// and I/O errors are failures, not zero-filled successes. Guest offsets
+// are 64-bit.
 fn cxiii_read_exact(
-    stream: Option<&std::fs::File>, storage: &SparsePageStorage,
-    position: u64, output: &mut [u8],
+    stream: Option<&std::fs::File>,
+    storage: &SparsePageStorage,
+    position: u64,
+    output: &mut [u8],
+) -> std::io::Result<()> {
+    cxiii_read_exact_inner(stream, Some(storage), position, output)
+}
+
+/// `cxiii_read_exact` with the storage optional: the stream branch never
+/// touches sparse pages (a streamed entry holds length only), so stream
+/// callers can drop the storage lock — and the reference — entirely.
+fn cxiii_read_exact_inner(
+    stream: Option<&std::fs::File>,
+    storage: Option<&SparsePageStorage>,
+    position: u64,
+    output: &mut [u8],
 ) -> std::io::Result<()> {
     if let Some(file) = stream {
-        let mut file = file;
-        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(position))?;
-        std::io::Read::read_exact(&mut file, output)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            file.read_exact_at(output, position)?;
+        }
+        #[cfg(not(unix))]
+        {
+            let mut file = file;
+            std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(position))?;
+            std::io::Read::read_exact(&mut file, output)?;
+        }
         if std::env::var_os("XENORA_CXIII_STREAM_TRACE").is_some() {
             static LINES: AtomicU64 = AtomicU64::new(0);
             let n = LINES.fetch_add(1, Ordering::Relaxed);
             if n < 512 || n % 1024 == 0 {
-                eprintln!("[phoenix-cxiii] host-read offset={position:#x} bytes={} sequence={n}", output.len());
+                eprintln!(
+                    "[phoenix-cxiii] host-read offset={position:#x} bytes={} sequence={n}",
+                    output.len()
+                );
             }
         }
-    } else if storage.read_at(position, output) != output.len() {
+    } else if let Some(storage) = storage {
+        if storage.read_at(position, output) != output.len() {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+        }
+    } else {
         return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
     }
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CxiiiGuestRead {
+    /// Bytes landed directly in the guest span.
+    Landed,
+    /// Span is not one writable dense region; caller uses its Vec path
+    /// (which preserves the old buffer-check ordering exactly).
+    NotDense,
+}
+
+/// Read `len` bytes at file `position` straight into the guest span at
+/// `buffer` when that span is one writable dense region — the guest
+/// backing is host memory, so the staging Vec, its zero-fill and the
+/// Vec-to-guest copy all disappear. Any other span shape answers
+/// `NotDense` without touching guest memory. A read error propagates
+/// (a direct landing may already hold the prefix the exact read filled
+/// before failing, where the Vec path left the span untouched).
+fn cxiii_read_into_guest(
+    memory: &GuestMemory,
+    buffer: u64,
+    len: usize,
+    stream: Option<&std::fs::File>,
+    storage: Option<&SparsePageStorage>,
+    position: u64,
+) -> std::io::Result<CxiiiGuestRead> {
+    if len == 0 || buffer == 0 || memory.check_write(buffer, len).is_err() {
+        return Ok(CxiiiGuestRead::NotDense);
+    }
+    let Some((host_base, guest_base, _)) = memory.dense_read_span(buffer, len as u64) else {
+        return Ok(CxiiiGuestRead::NotDense);
+    };
+    // SAFETY: check_write proved `[buffer, +len)` mapped, writable and
+    // non-guard, and dense_read_span proved it lies wholly inside one
+    // dense region's allocation. No GuestMemory call runs while `dst`
+    // is live, so the region cannot move or resize under it.
+    let dst = unsafe {
+        std::slice::from_raw_parts_mut(
+            host_base.cast_mut().add((buffer - guest_base) as usize),
+            len,
+        )
+    };
+    cxiii_read_exact_inner(stream, storage, position, dst)?;
+    Ok(CxiiiGuestRead::Landed)
+}
 
 // PHOENIX_STREAM_BATCH_V1: pin an already admitted file's backing independently
 // of the guest handle, and read without disturbing its current file position.
 pub(super) struct PhoenixReadSource {
     storage: Arc<Mutex<SparsePageStorage>>,
     stream: Option<std::fs::File>,
+    // Admitted length captured at pin time, `Some` exactly when `stream`
+    // is. The pread branch bounds-checks against it so that branch takes
+    // no storage lock at all; the sparse branch ignores it and keeps
+    // checking the live length under the lock.
+    stream_len: Option<u64>,
 }
 
 impl PhoenixReadSource {
     pub(super) fn read_at(&self, offset: u64, output: &mut [u8]) -> std::io::Result<()> {
-        let storage = self.storage.lock().expect("synthetic file");
-        let end = offset.checked_add(output.len() as u64)
+        let end = offset
+            .checked_add(output.len() as u64)
             .ok_or(std::io::ErrorKind::InvalidInput)?;
-        if end > storage.len() {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
-        }
         if let Some(file) = &self.stream {
+            // Position-independent pread on the shared descriptor is
+            // thread-safe and needs no lock; holding the storage mutex
+            // across it serialized every worker sharing this source.
+            // A host file truncated after provisioning still fails the
+            // exact read, as it did under the lock.
+            if let Some(stream_len) = self.stream_len
+                && end > stream_len
+            {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::FileExt;
@@ -50,6 +137,12 @@ impl PhoenixReadSource {
                 return Err(std::io::ErrorKind::Unsupported.into());
             }
         }
+        // Sparse branch: the lock stays, and with it the live-length
+        // bounds check and page reads, exactly as before.
+        let storage = self.storage.lock().expect("synthetic file");
+        if end > storage.len() {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
         if storage.read_at(offset, output) != output.len() {
             return Err(std::io::ErrorKind::UnexpectedEof.into());
         }
@@ -57,9 +150,10 @@ impl PhoenixReadSource {
     }
 }
 
-pub(super) fn phoenix_pin_read_source(state: &ServicesState, handle: u64)
-    -> std::io::Result<PhoenixReadSource>
-{
+pub(super) fn phoenix_pin_read_source(
+    state: &ServicesState,
+    handle: u64,
+) -> std::io::Result<PhoenixReadSource> {
     let objects = state.objects.lock().expect("guest object state");
     let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
         return Err(std::io::ErrorKind::NotFound.into());
@@ -67,11 +161,29 @@ pub(super) fn phoenix_pin_read_source(state: &ServicesState, handle: u64)
     if file.directory || file.reparse || file.access & READ == 0 {
         return Err(std::io::ErrorKind::PermissionDenied.into());
     }
-    let storage = objects.files.get(&file.path).cloned()
+    let storage = objects
+        .files
+        .get(&file.path)
+        .cloned()
         .ok_or(std::io::ErrorKind::NotFound)?;
-    let stream = objects.cxiii_streams.get(&file.path)
-        .map(std::fs::File::try_clone).transpose()?;
-    Ok(PhoenixReadSource { storage, stream })
+    let stream = objects
+        .cxiii_streams
+        .get(&file.path)
+        .map(std::fs::File::try_clone)
+        .transpose()?;
+    // Brief lock at pin time only (not per read): the snapshot lets the
+    // pread branch bounds-check without the storage mutex. A stream's
+    // admitted length is fixed at provisioning, so the snapshot matches
+    // the live length for every read that does not race a later
+    // synthetic-length change on the same storage.
+    let stream_len = stream
+        .as_ref()
+        .map(|_| storage.lock().expect("synthetic file").len());
+    Ok(PhoenixReadSource {
+        storage,
+        stream,
+        stream_len,
+    })
 }
 
 fn storage_used_bytes(storage: &SparsePageStorage) -> usize {
@@ -151,4 +263,277 @@ pub(super) fn get_disk_free_space_typed(
             .map_err(ExitReason::MemoryFault)?;
     }
     Ok(1)
+}
+
+#[cfg(test)]
+mod phoenix_read_source_tests {
+    use super::*;
+    use crate::memory::{GuestMemory, MemoryPermissions, SparsePageStorage};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const CHUNKS: usize = 8;
+    const CHUNK: usize = 64;
+
+    fn chunk_bytes(index: usize) -> [u8; CHUNK] {
+        [(index + 11) as u8; CHUNK]
+    }
+
+    /// Parallel reads at distinct offsets of one shared source each
+    /// return their own bytes: the pread branch must neither serialize
+    /// on the storage mutex nor disturb a sibling read's position.
+    #[cfg(unix)]
+    #[test]
+    fn parallel_pread_reads_return_distinct_offsets() {
+        let path = std::env::temp_dir().join(format!(
+            "xenora-read-source-{}-{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(path.clone());
+        let mut content = Vec::new();
+        for index in 0..CHUNKS {
+            content.extend_from_slice(&chunk_bytes(index));
+        }
+        // The host range past the admitted length exists on disk; the
+        // pin-time bound must still refuse reads that reach into it.
+        content.extend_from_slice(&[0xee; CHUNK]);
+        let admitted = (CHUNKS * CHUNK) as u64;
+        std::fs::write(&path, &content).unwrap();
+        let mut storage = SparsePageStorage::default();
+        storage.set_len(admitted);
+        let source = Arc::new(PhoenixReadSource {
+            storage: Arc::new(Mutex::new(storage)),
+            stream: Some(std::fs::File::open(&path).unwrap()),
+            stream_len: Some(admitted),
+        });
+
+        std::thread::scope(|scope| {
+            for index in 0..CHUNKS {
+                let source = &source;
+                scope.spawn(move || {
+                    let expected = chunk_bytes(index);
+                    for _ in 0..100 {
+                        let mut buf = [0u8; CHUNK];
+                        source
+                            .read_at(index as u64 * CHUNK as u64, &mut buf)
+                            .unwrap();
+                        assert_eq!(buf, expected);
+                    }
+                });
+            }
+        });
+
+        // The pread branch completes while the storage mutex is held by
+        // another thread: it takes no lock, unlike the sparse branch.
+        let guard = source.storage.lock().unwrap();
+        let (send, recv) = mpsc::channel();
+        let worker = {
+            let source = Arc::clone(&source);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; CHUNK];
+                let result = source.read_at(0, &mut buf).map(|()| buf);
+                let _ = send.send(result);
+            })
+        };
+        let got = recv
+            .recv_timeout(Duration::from_secs(10))
+            .expect("pread branch blocked on the storage mutex");
+        assert_eq!(got.unwrap(), chunk_bytes(0));
+        drop(guard);
+        worker.join().unwrap();
+
+        // Admitted-length bound and offset overflow keep their errors.
+        let mut buf = [0u8; CHUNK];
+        let past = source
+            .read_at(admitted - CHUNK as u64 / 2, &mut buf)
+            .unwrap_err();
+        assert_eq!(past.kind(), std::io::ErrorKind::UnexpectedEof);
+        let overflow = source.read_at(u64::MAX - 10, &mut buf).unwrap_err();
+        assert_eq!(overflow.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    /// The sparse branch keeps its locked semantics under parallel
+    /// reads: distinct offsets still return their own bytes, and the
+    /// live-length bound still refuses reads past the end.
+    #[test]
+    fn parallel_sparse_reads_return_distinct_offsets() {
+        let mut storage = SparsePageStorage::default();
+        for index in 0..CHUNKS {
+            storage
+                .write_at(index as u64 * CHUNK as u64, &chunk_bytes(index))
+                .unwrap();
+        }
+        let source = Arc::new(PhoenixReadSource {
+            storage: Arc::new(Mutex::new(storage)),
+            stream: None,
+            stream_len: None,
+        });
+
+        std::thread::scope(|scope| {
+            for index in 0..CHUNKS {
+                let source = &source;
+                scope.spawn(move || {
+                    let expected = chunk_bytes(index);
+                    for _ in 0..100 {
+                        let mut buf = [0u8; CHUNK];
+                        source
+                            .read_at(index as u64 * CHUNK as u64, &mut buf)
+                            .unwrap();
+                        assert_eq!(buf, expected);
+                    }
+                });
+            }
+        });
+
+        let mut buf = [0u8; CHUNK];
+        let end = (CHUNKS * CHUNK) as u64;
+        source.read_at(end - CHUNK as u64, &mut buf).unwrap();
+        assert_eq!(buf, chunk_bytes(CHUNKS - 1));
+        let past = source.read_at(end, &mut buf).unwrap_err();
+        assert_eq!(past.kind(), std::io::ErrorKind::UnexpectedEof);
+        let overflow = source.read_at(u64::MAX - 10, &mut buf).unwrap_err();
+        assert_eq!(overflow.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "xenora-{tag}-{}-{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    fn chunks_content() -> Vec<u8> {
+        let mut content = Vec::new();
+        for index in 0..CHUNKS {
+            content.extend_from_slice(&chunk_bytes(index));
+        }
+        content
+    }
+
+    /// Two descriptors of one admitted stream read at interleaved
+    /// offsets: the pread branch moves neither descriptor's position,
+    /// so each read returns its own range, and a short host read is a
+    /// failure rather than a partial success.
+    #[cfg(unix)]
+    #[test]
+    fn cxiii_interleaved_handles_read_independent_positions() {
+        use std::io::Seek;
+        let path = temp_path("cxiii-interleaved");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(path.clone());
+        std::fs::write(&path, chunks_content()).unwrap();
+        // The sparse entry is ignored on the stream branch.
+        let storage = SparsePageStorage::default();
+        let first = std::fs::File::open(&path).unwrap();
+        let second = first.try_clone().unwrap();
+        for (file, index) in [
+            (&first, 0usize),
+            (&second, CHUNKS - 1),
+            (&first, 3),
+            (&second, 0),
+            (&first, CHUNKS - 1),
+            (&second, 5),
+        ] {
+            let mut buf = [0u8; CHUNK];
+            cxiii_read_exact(Some(file), &storage, index as u64 * CHUNK as u64, &mut buf).unwrap();
+            assert_eq!(buf, chunk_bytes(index));
+        }
+        let mut first = first;
+        assert_eq!(first.stream_position().unwrap(), 0);
+        let mut second = second;
+        assert_eq!(second.stream_position().unwrap(), 0);
+
+        let mut buf = [0u8; CHUNK];
+        let end = (CHUNKS * CHUNK) as u64;
+        let err =
+            cxiii_read_exact(Some(&first), &storage, end - CHUNK as u64 / 2, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    /// Dense guest spans are filled in place (sparse and stream alike,
+    /// content-equal to the source bytes); a span straddling two
+    /// regions reports `NotDense` untouched, and a short stream read
+    /// keeps failing with `UnexpectedEof`.
+    #[test]
+    fn dense_guest_read_lands_and_straddle_reports_not_dense() {
+        let path = temp_path("cxiii-dense");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(path.clone());
+        std::fs::write(&path, chunks_content()).unwrap();
+        let stream = std::fs::File::open(&path).unwrap();
+
+        let mut memory = GuestMemory::new();
+        let rw = MemoryPermissions::READ_WRITE;
+        memory.map_region(0x10_000, 0x1000, rw).unwrap();
+        memory.map_region(0x11_000, 0x1000, rw).unwrap();
+        memory.write_bytes(0x10_000, &[0xaa; CHUNK * 2]).unwrap();
+
+        let mut storage = SparsePageStorage::default();
+        storage.write_at(0, &chunk_bytes(0)).unwrap();
+        storage.write_at(CHUNK as u64, &chunk_bytes(1)).unwrap();
+        let landed =
+            cxiii_read_into_guest(&memory, 0x10_000, CHUNK, None, Some(&storage), 0).unwrap();
+        assert_eq!(landed, CxiiiGuestRead::Landed);
+        let mut back = [0u8; CHUNK];
+        memory.read_bytes(0x10_000, &mut back).unwrap();
+        assert_eq!(back, chunk_bytes(0));
+
+        let landed = cxiii_read_into_guest(
+            &memory,
+            0x10_000 + CHUNK as u64,
+            CHUNK,
+            Some(&stream),
+            None,
+            CHUNK as u64,
+        )
+        .unwrap();
+        assert_eq!(landed, CxiiiGuestRead::Landed);
+        memory
+            .read_bytes(0x10_000 + CHUNK as u64, &mut back)
+            .unwrap();
+        assert_eq!(back, chunk_bytes(1));
+
+        memory.write_bytes(0x10_ff0, &[0xbb; 32]).unwrap();
+        let landed = cxiii_read_into_guest(&memory, 0x10_ff0, 32, None, Some(&storage), 0).unwrap();
+        assert_eq!(landed, CxiiiGuestRead::NotDense);
+        let mut straddle = [0u8; 32];
+        memory.read_bytes(0x10_ff0, &mut straddle).unwrap();
+        assert_eq!(straddle, [0xbb; 32]);
+
+        let end = (CHUNKS * CHUNK) as u64;
+        let err = cxiii_read_into_guest(
+            &memory,
+            0x10_000,
+            CHUNK,
+            Some(&stream),
+            None,
+            end - CHUNK as u64 / 2,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
 }

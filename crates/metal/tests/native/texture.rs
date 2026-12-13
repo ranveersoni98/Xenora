@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use xenora_metal::texture_pipeline::{Rgba8TextureDesc, StagingBudget, plan_staged_upload};
+use xenora_metal::texture_pipeline::{
+    Rgba8Region, Rgba8TextureDesc, StagingBudget, plan_staged_upload,
+};
 use xenora_metal::{MetalRgba8Texture, Rgba8MipLevel};
 use xenora_texture::{Bc1Upload, Bc1UploadDesc, TiledBc1};
 
@@ -521,4 +523,56 @@ fn benchmark_whole_and_coalesced_selected_mip_updates() {
             us(SAMPLES - 1)
         );
     }
+}
+
+#[test]
+fn region_uploads_replace_only_the_dirty_rectangle() {
+    let gpu = context();
+    // Shared texture: direct sub-rect upload.
+    let desc = Rgba8TextureDesc::new(8, 6, 1).unwrap();
+    let base = tight_pattern(0, 8, 6);
+    let mip = Rgba8MipLevel::new_packed(0, 8, 6, &base);
+    let texture = MetalRgba8Texture::upload(gpu.device(), desc, &[mip]).unwrap();
+    // 3x2 rectangle at (2, 1) filled with a distinct texel value.
+    let patch = [200u8, 100, 50, 255].repeat(3 * 2);
+    let region = Rgba8Region::new_packed(0, 2, 1, 3, 2, &patch);
+    texture.upload_region(&region).unwrap();
+    let mut expected = base.clone();
+    for y in 1..3 {
+        for x in 2..5 {
+            let at = (y * 8 + x) * 4;
+            expected[at..at + 4].copy_from_slice(&patch[(y - 1) * 12 + (x - 2) * 4..][..4]);
+        }
+    }
+    assert_eq!(
+        texture.read_back(gpu.device(), gpu.queue(), 0).unwrap(),
+        expected
+    );
+    // Out-of-bounds regions are rejected before touching the texture.
+    let rejected = texture.upload_region(&Rgba8Region::new_packed(0, 6, 5, 3, 2, &patch));
+    assert!(rejected.is_err(), "{rejected:?}");
+
+    // Private texture: staged region update, with staging reuse across
+    // calls (the retained buffer keeps its capacity at a smaller budget).
+    let budget = StagingBudget::new(8 * 6 * 4).unwrap();
+    let (mut staged, _) =
+        MetalRgba8Texture::upload_staged(gpu.device(), gpu.queue(), desc, &[mip], budget).unwrap();
+    let retained_after_upload = staged.retained_staging_bytes();
+    assert!(
+        retained_after_upload >= 8 * 6 * 4,
+        "{retained_after_upload}"
+    );
+    let small_budget = StagingBudget::new(3 * 4).unwrap();
+    let report = staged
+        .update_staged_region(gpu.queue(), &region, small_budget)
+        .unwrap();
+    assert_eq!(report.bytes_copied, 3 * 2 * 4);
+    assert_eq!(report.submissions, 2);
+    assert_eq!(report.peak_staging_bytes, 12);
+    // Reuse: capacity is retained, not shrunk to the smaller plan.
+    assert_eq!(staged.retained_staging_bytes(), retained_after_upload);
+    assert_eq!(
+        staged.read_back(gpu.device(), gpu.queue(), 0).unwrap(),
+        expected
+    );
 }

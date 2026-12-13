@@ -637,6 +637,20 @@ fn apply_completed_periodic_save(inner: &ArchiveInner, state: &mut ArchiveState)
                 MetalError::new(operation, detail)
             );
             state.autosave_failed = true;
+            // Release the dead shard's memory: the last successful save
+            // on disk is intact (failed saves discard their temp file),
+            // so install a fresh empty object instead of retaining the
+            // full serialized archive in RAM with no persistence path.
+            // Periodic saves stay disabled via the latch above; the
+            // fresh object simply stops admitting harvests the same way.
+            if let Ok(fresh) = PipelineBinaryArchive::create_empty(&inner.device) {
+                let obj = clone_archive_object_from(&fresh.inner);
+                state.serialized = false;
+                *inner
+                    .archive
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = obj;
+            }
         }
     }
     true

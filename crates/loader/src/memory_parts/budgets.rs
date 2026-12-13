@@ -336,7 +336,17 @@ impl GuestMemory {
     ) -> Result<u64, MemoryError> {
         let dense_used = self.dynamic_bytes(AllocationKind::Xmem) as u64;
         let dense_budget = clxviii_dynamic_budget(AllocationKind::Xmem) as u64;
-        if size == 0 || (size as u64) <= dense_budget.saturating_sub(dense_used) {
+        // Swap audit: dense regions are zero-touched at commit
+        // (`resize(size, 0)`), so filling the whole dense budget first
+        // materializes every page even where the guest writes sparsely.
+        // Route anything above a small threshold straight to the proven
+        // demand-backed sparse path; dense stays for small blocks where
+        // the fast contiguous paths matter most.
+        const DENSE_DIRECT_MAX: u64 = 4 << 20;
+        if size == 0
+            || ((size as u64) <= dense_budget.saturating_sub(dense_used)
+                && (size as u64) <= DENSE_DIRECT_MAX)
+        {
             return self.map_dynamic_allocation_aligned(
                 requested_base,
                 size,

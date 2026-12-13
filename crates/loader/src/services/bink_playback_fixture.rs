@@ -1427,7 +1427,28 @@ fn wave47_register(
             // Only the synthetic OpenCallbackMemory test uses tagged RGBA.
             // Native two-argument calls leave R8 unspecified, even if it
             // happens to contain the old tag.
-            let result = if p.hbink.is_some() {
+            let result = if p.hbink.is_some() && !info {
+                // `BinkRegisterFrameBuffers` returns `void` in the public
+                // Bink header (as does `BinkGetFrameBuffersInfo`); larp
+                // leaves frame buffers to the real DLL, which evidenced no
+                // failure-code contract. A pitch/dimension/descriptor
+                // mismatch is a fixture-side validation rejection
+                // (`vendor_frames` keeps the previous registration
+                // untouched), so report it in the log and return normally
+                // (rax=0, ignored by a void caller) instead of trapping
+                // 0xFE on what is most likely this fixture's inferred
+                // Scarlett plane layout disagreeing with the title. The
+                // synthetic tagged-RGBA path below keeps its trap.
+                match vendor_frames(p, m, a.rdx, info) {
+                    Ok(v) => Ok(v),
+                    Err(e) => {
+                        eprintln!(
+                            "[bink] BinkRegisterFrameBuffers rejected descriptor (pitch/dimension/buffer validation, fixture code {e:#x}); returning normally, no planes registered"
+                        );
+                        Ok(0)
+                    }
+                }
+            } else if p.hbink.is_some() {
                 vendor_frames(p, m, a.rdx, info)
             } else if a.r8 != W47_FRAME {
                 Err(INVALID)
@@ -2567,6 +2588,25 @@ mod tests {
             assert_eq!(m.read_u32(0x10200).unwrap(), 3);
             assert_eq!(m.read_u32(0x10204).unwrap(), 16);
         }
+        // Native register is void-returning: the info-written descriptor
+        // has pitch 0 < width, so it is rejected but must return normally
+        // (0) rather than trap 0xFE, and registers no planes.
+        let registered = call(
+            "BinkRegisterFrameBuffers",
+            Win64Args {
+                rcx: h,
+                rdx: 0x10200,
+                r8: 0,
+                ..native_args()
+            },
+            &mut m,
+        );
+        assert_eq!(registered, 0);
+        assert!(
+            shared.lock().unwrap().movies[&h]
+                .registered_planes
+                .is_empty()
+        );
         call(
             "BinkSetOSFileCallbacks",
             Win64Args {

@@ -217,6 +217,7 @@ impl GuestMemory {
         }
         self.regions
             .retain(|region| !(base <= region.base && region.base < end));
+        self.phoenix_physical_compact_stores();
         self.function_tables
             .retain(|table| table.image_base() != base);
         true
@@ -417,6 +418,61 @@ impl GuestMemory {
         views
     }
 
+    /// Conservative reclaim of canonical physical bindings and stores.
+    ///
+    /// A binding is dropped only when its token is gone on every authority:
+    /// not in `cxxvii_mapped_tokens`, no longer allocated as a CXIV page
+    /// (i.e. `cxiv_free_pages` actually freed it), and its slice is not
+    /// reachable from any live region view. Mapped tokens are therefore
+    /// never dropped: `cxiv_free_pages` skips them and both map paths
+    /// require their canonical binding to alias a second window onto the
+    /// identical backing (dropping it would split the views). Stores are
+    /// then retained only while a surviving binding or a live region view
+    /// references them, tracked by `(store ptr, offset)` identity within
+    /// this address space rather than `Arc::strong_count`, which other
+    /// holders (cloned/rolled-back copies) could skew either way.
+    ///
+    /// Today there is no unmap: mapped tokens are never cleared from
+    /// `cxxvii_mapped_tokens` and `cxiv_free_pages` skips them, so this is
+    /// a no-op for live mappings and only reclaims bindings whose regions
+    /// were torn down by a path that also released the token. It runs at
+    /// the contiguous/scatter commit points and after module-image
+    /// teardown — deliberately not inside `phoenix_physical_views`, which
+    /// scatter calls once per run.
+    fn phoenix_physical_compact_stores(&mut self) {
+        let mut region_slices: std::collections::BTreeSet<(usize, u64)> =
+            std::collections::BTreeSet::new();
+        for region in &self.regions {
+            if let RegionData::PhoenixPhysical { views } = &region.data {
+                for view in views {
+                    region_slices
+                        .insert((Arc::as_ptr(&view.store) as usize, view.offset));
+                }
+            }
+        }
+        let dead: Vec<u64> = self
+            .phoenix_physical_bindings
+            .iter()
+            .filter(|(token, slice)| {
+                !self.cxxvii_mapped_tokens.contains(token)
+                    && !self.cxiv_physical_pages.contains_key(token)
+                    && !region_slices
+                        .contains(&(Arc::as_ptr(&slice.store) as usize, slice.offset))
+            })
+            .map(|(&token, _)| token)
+            .collect();
+        for token in dead {
+            self.phoenix_physical_bindings.remove(&token);
+        }
+        let mut live_stores: std::collections::BTreeSet<usize> =
+            region_slices.iter().map(|&(store, _)| store).collect();
+        for slice in self.phoenix_physical_bindings.values() {
+            live_stores.insert(Arc::as_ptr(&slice.store) as usize);
+        }
+        self.phoenix_physical_stores
+            .retain(|store| live_stores.contains(&(Arc::as_ptr(store) as usize)));
+    }
+
     /// Map one complete attributed reservation using logical 64 KiB page
     /// tokens. Prior CXIV pages have no accessible backing until mapped.
     /// The destination reservation is installed exactly once, but its
@@ -492,7 +548,22 @@ impl GuestMemory {
             }
             ordered.push(token);
         }
-        self.wave101_check_sparse_commit(size).map_err(|_| 8u32)?;
+        // Charge the shared logical pool once per fresh unique token,
+        // mirroring `wave50_xmem_usage`: an alias window over already
+        // bound tokens adds no logical bytes. The Wave49 region-count
+        // cap inside `wave101_check_sparse_commit` must not refuse the
+        // streaming pager's later windows. Refusal stays Err(8) and
+        // precedes any state change (placeholder survives for retry).
+        let fresh = tokens
+            .iter()
+            .filter(|token| !self.phoenix_physical_bindings.contains_key(*token))
+            .count() as u64;
+        let fresh_bytes = fresh.checked_mul(PAGE).ok_or(8u32)?;
+        let (logical_used, _) = self.wave50_xmem_usage();
+        let logical_cap = self.wave50_budget().logical;
+        if fresh_bytes > logical_cap.saturating_sub(logical_used) {
+            return Err(8);
+        }
         let len = usize::try_from(size).map_err(|_| 8u32)?;
         self.wave48_sparse.remove(index);
         if self
@@ -508,6 +579,7 @@ impl GuestMemory {
             self.wave48_sparse.insert(index, (base, end));
             return Err(8);
         }
+        self.phoenix_physical_compact_stores();
         let views = self.phoenix_physical_views(&ordered);
         let region = self.regions.iter_mut()
             .find(|r| r.base == base && r.allocation == AllocationKind::Wave49Committed)
@@ -662,10 +734,19 @@ impl GuestMemory {
             return Err(8);
         }
 
+        // Charge once per fresh unique token, mirroring
+        // `wave50_xmem_usage`: duplicate tokens in the batch and tokens
+        // already bound by an earlier window add no logical bytes, so
+        // an alias remap must not be refused as if it were fresh pool.
+        let fresh = tokens
+            .iter()
+            .filter(|token| !self.phoenix_physical_bindings.contains_key(*token))
+            .count() as u64;
+        let fresh_bytes = fresh.checked_mul(PAGE).ok_or(8u32)?;
         let (logical, _) = self.wave50_xmem_usage();
         let cap = self.wave50_budget().logical;
 
-        if count * PAGE > cap.saturating_sub(logical) {
+        if fresh_bytes > cap.saturating_sub(logical) {
             eprintln!("[XMEM-SCATTER-REJECT] logical memory budget");
             return Err(8);
         }
@@ -726,6 +807,7 @@ impl GuestMemory {
         // Commit only after all validation has passed.
         self.wave48_sparse = holes;
         self.cxxvi_placeholders = placeholders;
+        self.phoenix_physical_compact_stores();
 
         for run in runs {
             let views = self.phoenix_physical_views(&run.tokens);
@@ -930,5 +1012,38 @@ mod pager_window_alias_tests {
             Ok(window_c)
         );
         assert_eq!(m.read_u64(window_c).unwrap(), 0xdead_beef_cafe_f00d);
+    }
+
+    /// Logical budget charges each unique physical token once, however
+    /// many alias windows view it (here: scatter CPU window + contiguous
+    /// GPU window over the same 3 tokens), and compaction keeps the
+    /// canonical bindings/stores behind live aliases.
+    #[test]
+    fn alias_windows_charge_logical_once_per_unique_token() {
+        let (mut m, tokens) = pager_memory(3);
+
+        let cpu_va = m.wave48_reserve_gpu_va(0, 3 * PAGE).unwrap();
+        let addrs: Vec<u64> = (0..3).map(|i| cpu_va + i * PAGE).collect();
+        write_list(&mut m, ADDRS, &addrs);
+        write_list(&mut m, PAGE_LIST, &tokens);
+        assert_eq!(m.phoenix_scatter_map(ADDRS, 3, PAGE_LIST), Ok(()));
+        assert_eq!(m.wave50_xmem_usage().0, 3 * PAGE);
+
+        let gpu_va = placeholder(&mut m, 3, 0x2004);
+        assert_eq!(
+            m.cxxvii_map_physical_pages(gpu_va, 3, PAGE_LIST),
+            Ok(gpu_va)
+        );
+        // Second window over the same tokens: no additional logical bytes.
+        assert_eq!(m.wave50_xmem_usage().0, 3 * PAGE);
+        assert_eq!(m.phoenix_physical_bindings.len(), 3);
+
+        m.write_u64(cpu_va, 0x1122_3344_5566_7788).unwrap();
+        let stores_before = m.phoenix_physical_stores.len();
+        m.phoenix_physical_compact_stores();
+        assert_eq!(m.phoenix_physical_bindings.len(), 3);
+        assert_eq!(m.phoenix_physical_stores.len(), stores_before);
+        assert_eq!(m.wave50_xmem_usage().0, 3 * PAGE);
+        assert_eq!(m.read_u64(gpu_va).unwrap(), 0x1122_3344_5566_7788);
     }
 }

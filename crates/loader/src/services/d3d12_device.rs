@@ -308,10 +308,9 @@ pub(super) fn allocate(
         return Ok(None);
     };
     let table = at + 8 + HEADER as u64;
+    // Publish the vptr last: a concurrent guest reader that observes a
+    // nonzero first qword must never see a half-filled (zero-entry) table.
     let write = (|| {
-        memory
-            .write_u64(at, table)
-            .map_err(ExitReason::MemoryFault)?;
         memory
             .write_bytes(at + 8, &[0u8; HEADER])
             .map_err(ExitReason::MemoryFault)?;
@@ -320,11 +319,35 @@ pub(super) fn allocate(
                 .write_u64(table + i as u64 * 8, *entry)
                 .map_err(ExitReason::MemoryFault)?;
         }
+        memory
+            .write_u64(at, table)
+            .map_err(ExitReason::MemoryFault)?;
         Ok::<_, ExitReason>(())
     })();
     if let Err(error) = write {
         memory.release_heap_allocation(PROCESS_HEAP, at);
         return Err(error);
+    }
+    // A reused heap base must never clobber a live registered object;
+    // refuse the allocation instead of silently replacing it in the map.
+    if objects.0.contains_key(&at) {
+        memory.release_heap_allocation(PROCESS_HEAP, at);
+        return Ok(None);
+    }
+    // Take the parent reference before publishing the child: on failure
+    // the half-built object is freed, not left registered unreachable.
+    // checked_add keeps a saturated parent at the cap (refused here)
+    // instead of wrapping to zero and freeing it under its holders.
+    if let Some(parent) = parent {
+        let Some(parent_obj) = objects.0.get_mut(&parent) else {
+            memory.release_heap_allocation(PROCESS_HEAP, at);
+            return Err(FAULT);
+        };
+        let Some(next) = parent_obj.references.checked_add(1) else {
+            memory.release_heap_allocation(PROCESS_HEAP, at);
+            return Ok(None);
+        };
+        parent_obj.references = next;
     }
     if std::env::var_os("XENORA_PHOENIX_V27_OBJECTS").is_some() {
         eprintln!(
@@ -360,9 +383,6 @@ pub(super) fn allocate(
             dxgi: None,
         },
     );
-    if let Some(parent) = parent {
-        objects.0.get_mut(&parent).ok_or(FAULT)?.references += 1;
-    }
     Ok(Some(at))
 }
 fn query(
@@ -430,7 +450,11 @@ pub(super) fn release(
                     first_remaining = 0;
                     break;
                 }
-                return Err(FAULT);
+                // Already released through another path (e.g. a
+                // swapchain buffer the guest released before the
+                // swapchain): skip it rather than aborting the cascade,
+                // which would strand every queued parent reference.
+                continue;
             };
             if object.references > 1 {
                 object.references -= 1;

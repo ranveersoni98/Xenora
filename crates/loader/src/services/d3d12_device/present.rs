@@ -233,7 +233,7 @@ fn present_x(
     let presented = if let Some(handle) = queue_handle
         && !planes.is_empty()
     {
-        match graphics.present_display_planes(handle, &planes) {
+        match graphics.present_display_planes_with_memory(handle, &planes, Some(&*memory)) {
             Ok(()) => true,
             Err(error) => {
                 static WARN: std::sync::Once = std::sync::Once::new();

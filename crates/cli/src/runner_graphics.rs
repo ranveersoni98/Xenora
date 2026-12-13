@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 
 use crate::frame_profile::MetalRenderProfile;
 
-use xenora_loader::ServicesState;
 use xenora_loader::graphics::{
     AbiGeometryDraw, CompiledRdna2Pipeline, D3D12_TEXTURE_ADDRESS_MODE_BORDER,
     D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
@@ -20,6 +19,7 @@ use xenora_loader::graphics::{
     SamplerDesc as GuestSamplerDesc, TextureFormat, TexturedDraw,
 };
 use xenora_loader::memory_ledger::{self, MetalMemoryReading};
+use xenora_loader::{ServicesState, log_phase_footprint};
 use xenora_metal::frame::MetalFrameBackend;
 use xenora_metal::sampler::MetalSampler;
 use xenora_metal::texture_pipeline::{MetalRgba8Texture, Rgba8MipLevel, Rgba8TextureDesc};
@@ -274,30 +274,50 @@ fn render_scale_from_env() -> Option<f32> {
 ///
 /// - Present-bound classification is a proxy: the runner cannot prove at
 ///   draw time that a handle's only consumer is presentation, so a handle
-///   counts as present-bound only once the presenter closure has seen it as
-///   the presented handle (`present_bound`). First frames before any present
-///   therefore stay unscaled, and multi-plane presents (which pass no single
-///   handle to the presenter) never mark their planes. A handle that is
-///   later sampled, copied/resolved, or read back synchronously for a
-///   non-present purpose cannot be distinguished at draw time from the
-///   loader's own present-time resolve of the same token; such a consumer
-///   would observe the guest token, which a scaled draw does not update.
-///   That residual risk is why scaling additionally requires the
+///   counts as present-bound only once the presenter closure has recorded
+///   it (`present_bound`): either as the presented handle on the
+///   single-handle present route, or — for multi-plane presents, which
+///   pass no single handle — via the consume-once pending frame produced
+///   since the previous present whose extent matches the presented frame
+///   (see `pending_frame_matches_present_extent`). First frames before any
+///   present therefore stay unscaled. The pending-frame leg is weaker
+///   evidence (last retained draw of the presented frame, extent-matched)
+///   than an explicit presented handle; both remain proxies. A handle
+///   that is later sampled, copied/resolved, or read back synchronously
+///   for a non-present purpose cannot be distinguished at draw time from
+///   the loader's own present-time resolve of the same token; such a
+///   consumer would observe the guest token, which a scaled draw does not
+///   update. That residual risk is why scaling additionally requires the
 ///   texture-observer route below.
 /// - A pixel observer disables scaling entirely: it consumes full-resolution
 ///   bytes. Headless verification (no texture observer) likewise refuses,
 ///   because that route synchronously readback-verifies full frames.
-/// - Depth refuses: the scaled token has no scaled depth counterpart, so a
-///   depth-bearing draw renders unscaled into the guest token.
+/// - Depth is admitted only when representable at the scaled extent:
+///   `depth_compatible` is computed by the caller from the actual depth
+///   attachment (single-sample Depth32Float_Stencil8 whose extent equals
+///   the color viewport; the loader's guest-DSV and synthesized-depth
+///   paths already only hand over tokens of exactly the viewport extent).
+///   A compatible draw renders into a cached scaled depth token (see
+///   `ScaledDepthEntry`) with the draw's depth/stencil state, and guest
+///   depth clears are mirrored onto that token. Depth of any other
+///   format/sample count, or not matching the color extent, refuses:
+///   there is no scaled counterpart for it. Residual: only clears that
+///   execute through the runner's PhoenixV18 clear closure are mirrored;
+///   a depth token written by any other means is not observed.
 /// - Multi-target draws, non-RGBA8 targets (the texture-observer publish
-///   path is RGBA8-only), and multi-sample tokens (MSAA resolve candidates)
-///   refuse.
+///   path is RGBA8-only), and multi-sample tokens refuse. Multi-target
+///   retained draws do not exist on this path (the non-empty
+///   `additional` branch returns earlier through the bytes-in/out
+///   renderer), so `single_target` is defense in depth. An MSAA token
+///   would need a same-sample scaled allocation plus a resolve to the
+///   single-sample texture the observer publishes; no such texture is
+///   representable with the single-sample scaled proxy allocation.
 #[allow(clippy::too_many_arguments)]
 fn scaled_retained_extent(
     scale: Option<f32>,
     extent: (usize, usize),
     present_bound: bool,
-    has_depth: bool,
+    depth_compatible: bool,
     single_target: bool,
     color_is_rgba8: bool,
     single_sample: bool,
@@ -305,7 +325,7 @@ fn scaled_retained_extent(
     has_texture_observer: bool,
 ) -> Option<(usize, usize)> {
     if !present_bound
-        || has_depth
+        || !depth_compatible
         || !single_target
         || !color_is_rgba8
         || !single_sample
@@ -316,6 +336,197 @@ fn scaled_retained_extent(
     }
     NativeCompute::scaled_render_extent([extent.0, extent.1], scale?)
         .map(|[width, height]| (width, height))
+}
+
+/// One cached scaled counterpart of a guest depth token, plus the last
+/// guest clear mirrored onto the source. Keyed by the source texture's
+/// identity (`scaled_depth_key`); `source` is held weakly so a freed
+/// source token (and a later texture reusing its address) can never
+/// inherit a stale scaled entry. `scaled` is allocated lazily on the
+/// first scaled draw against the source; until then the entry only
+/// records clears so that first allocation starts from the guest's
+/// cleared depth/stencil values instead of a default.
+struct ScaledDepthEntry {
+    source: std::sync::Weak<dyn std::any::Any + Send + Sync>,
+    scaled_extent: [usize; 2],
+    scaled: Option<Arc<xenora_metal::resources::PhoenixV16Msaa>>,
+    clear_depth: Option<f32>,
+    clear_stencil: Option<u8>,
+}
+
+type ScaledDepthTokens = Arc<Mutex<HashMap<usize, ScaledDepthEntry>>>;
+
+/// Identity of a depth token for the scaled-depth cache: the retained
+/// `MTLTexture` object pointer (thin, unlike the fat `Arc<dyn Any>`
+/// token pointer). Only meaningful together with the weak-source
+/// liveness check in `scaled_depth_entry_matches`.
+fn scaled_depth_key(token: &xenora_metal::resources::PhoenixV16Msaa) -> usize {
+    objc2::rc::Retained::as_ptr(token.texture()) as usize
+}
+
+fn scaled_depth_entry_matches(
+    entry: &ScaledDepthEntry,
+    source: &xenora_loader::graphics::PhoenixV16MsaaToken,
+) -> bool {
+    entry
+        .source
+        .upgrade()
+        .is_some_and(|live| Arc::ptr_eq(source, &live))
+}
+
+/// Record a guest depth/stencil clear on the source token and mirror it
+/// onto the cached scaled token when one exists. Best effort for the
+/// mirror: a failed scaled clear evicts the entry so the next scaled
+/// draw reallocates (and clears to the recorded values) instead of
+/// trusting a token whose contents are unknown.
+fn mirror_scaled_depth_clear(
+    tokens: &ScaledDepthTokens,
+    gpu: &NativeCompute,
+    source_token: &xenora_loader::graphics::PhoenixV16MsaaToken,
+    source: &xenora_metal::resources::PhoenixV16Msaa,
+    depth: Option<f32>,
+    stencil: Option<u8>,
+    scale: f32,
+) {
+    use objc2_metal::MTLTexture as _;
+    if depth.is_none() && stencil.is_none() {
+        return;
+    }
+    let key = scaled_depth_key(source);
+    let texture = source.texture();
+    let scaled_extent =
+        NativeCompute::scaled_render_extent([texture.width(), texture.height()], scale)
+            .unwrap_or([0, 0]);
+    let scaled = {
+        let mut map = tokens.lock().unwrap_or_else(PoisonError::into_inner);
+        if !map.contains_key(&key) {
+            map.retain(|_, entry| entry.source.upgrade().is_some());
+            map.insert(
+                key,
+                ScaledDepthEntry {
+                    source: Arc::downgrade(source_token),
+                    scaled_extent,
+                    scaled: None,
+                    clear_depth: None,
+                    clear_stencil: None,
+                },
+            );
+        }
+        let entry = map.get_mut(&key).expect("scaled depth entry just inserted");
+        if !scaled_depth_entry_matches(entry, source_token) || entry.scaled_extent != scaled_extent
+        {
+            *entry = ScaledDepthEntry {
+                source: Arc::downgrade(source_token),
+                scaled_extent,
+                scaled: None,
+                clear_depth: None,
+                clear_stencil: None,
+            };
+        }
+        if let Some(value) = depth {
+            entry.clear_depth = Some(value);
+        }
+        if let Some(value) = stencil {
+            entry.clear_stencil = Some(value);
+        }
+        entry.scaled.clone()
+    };
+    if let Some(scaled) = scaled
+        && gpu
+            .phoenix_v18_clear_msaa(&scaled, None, depth, stencil)
+            .is_err()
+    {
+        tokens
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key);
+    }
+}
+
+/// The cached scaled depth token for `source` at the scaled extent,
+/// allocating (single-sample Depth32Float_Stencil8) and clearing it to
+/// the last mirrored guest clear values (default depth 1.0 / stencil 0,
+/// matching the loader's synthesized-depth creation clear) on first
+/// use. `None` on allocation/clear failure: the caller falls back to
+/// the unscaled draw.
+fn scaled_depth_token_for(
+    tokens: &ScaledDepthTokens,
+    gpu: &NativeCompute,
+    source_token: &xenora_loader::graphics::PhoenixV16MsaaToken,
+    source: &xenora_metal::resources::PhoenixV16Msaa,
+    scaled_w: usize,
+    scaled_h: usize,
+) -> Option<Arc<xenora_metal::resources::PhoenixV16Msaa>> {
+    let key = scaled_depth_key(source);
+    {
+        let map = tokens.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = map.get(&key)
+            && scaled_depth_entry_matches(entry, source_token)
+            && entry.scaled_extent == [scaled_w, scaled_h]
+            && let Some(scaled) = &entry.scaled
+        {
+            return Some(Arc::clone(scaled));
+        }
+    }
+    let bytes = scaled_w.checked_mul(scaled_h)?.checked_mul(8)?;
+    let allocated = Arc::new(
+        gpu.phoenix_v370_place_typed(scaled_w, scaled_h, 1, true, bytes, None, 20, 1)
+            .ok()?,
+    );
+    let (clear_depth, clear_stencil) = {
+        let mut map = tokens.lock().unwrap_or_else(PoisonError::into_inner);
+        if !map.contains_key(&key) {
+            map.retain(|_, entry| entry.source.upgrade().is_some());
+        }
+        let entry = map.entry(key).or_insert_with(|| ScaledDepthEntry {
+            source: Arc::downgrade(source_token),
+            scaled_extent: [scaled_w, scaled_h],
+            scaled: None,
+            clear_depth: None,
+            clear_stencil: None,
+        });
+        if !scaled_depth_entry_matches(entry, source_token)
+            || entry.scaled_extent != [scaled_w, scaled_h]
+        {
+            *entry = ScaledDepthEntry {
+                source: Arc::downgrade(source_token),
+                scaled_extent: [scaled_w, scaled_h],
+                scaled: None,
+                clear_depth: None,
+                clear_stencil: None,
+            };
+        }
+        (
+            entry.clear_depth.unwrap_or(1.0),
+            entry.clear_stencil.unwrap_or(0),
+        )
+    };
+    gpu.phoenix_v18_clear_msaa(&allocated, None, Some(clear_depth), Some(clear_stencil))
+        .ok()?;
+    {
+        let mut map = tokens.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = map.get_mut(&key)
+            && scaled_depth_entry_matches(entry, source_token)
+            && entry.scaled_extent == [scaled_w, scaled_h]
+        {
+            entry.scaled = Some(Arc::clone(&allocated));
+        }
+    }
+    Some(allocated)
+}
+
+/// Whether a pending frame produced since the previous present can be
+/// the frame just presented: its extent is the presented extent, or the
+/// scaled extent of it. Used only to learn present-bound handles on
+/// multi-plane presents, which pass no single handle to the presenter.
+fn pending_frame_matches_present_extent(
+    pending_extent: (usize, usize),
+    frame_extent: (usize, usize),
+    scale: f32,
+) -> bool {
+    pending_extent == frame_extent
+        || NativeCompute::scaled_render_extent([frame_extent.0, frame_extent.1], scale)
+            == Some([pending_extent.0, pending_extent.1])
 }
 
 fn present_route(
@@ -659,6 +870,7 @@ impl BinaryArchiveSession {
             eprintln!("[binary-archive] disabled: {error}");
             return None;
         }
+        log_phase_footprint("binary-archive-attach");
         gpu.enable_drawn_pipeline_manifest(dir.join("drawn-pipelines.txt"));
         let summary_path = dir.join("drawn-summary.txt");
         Self::log_previous_drawn_summary(&summary_path);
@@ -1028,7 +1240,14 @@ fn install_metal_backend(
             .map_err(backend_error)?;
         Ok(Arc::new(result) as xenora_loader::graphics::PhoenixV16MsaaToken)
     });
+    // Opt-in render scaling (default off): parsed once here because the
+    // PhoenixV18 clear closure below mirrors guest depth clears onto
+    // scaled depth tokens (see `mirror_scaled_depth_clear`).
+    let render_scale = render_scale_from_env();
+    let scaled_depth_tokens: ScaledDepthTokens = Arc::new(Mutex::new(HashMap::new()));
     let clear_gpu = Arc::clone(&gpu);
+    let clear_scaled_depth_tokens = Arc::clone(&scaled_depth_tokens);
+    let clear_render_scale = render_scale;
     graphics.set_phoenix_v18_clear(move |token, clear| {
         use xenora_loader::graphics::PhoenixV18Clear;
         let resource = token
@@ -1048,7 +1267,21 @@ fn install_metal_backend(
         };
         clear_gpu
             .phoenix_v18_clear_msaa(resource, c, d, s)
-            .map_err(backend_error)
+            .map_err(backend_error)?;
+        // Render-scale depth mirroring: record the guest clear and apply
+        // it to the cached scaled depth token, when scaling is on.
+        if let Some(scale) = clear_render_scale {
+            mirror_scaled_depth_clear(
+                &clear_scaled_depth_tokens,
+                &clear_gpu,
+                token,
+                resource,
+                d,
+                s,
+                scale,
+            );
+        }
+        Ok(())
     });
     let v368_resolve_gpu = Arc::clone(&gpu);
     graphics.set_phoenix_v368_resolve(move |token| {
@@ -1171,8 +1404,9 @@ fn install_metal_backend(
                 .map_err(|err| GraphicsError::BackendError(format!("RDNA2 compile: {err}")))?;
             Ok(CompiledRdna2Pipeline {
                 uses_textures: compiled.msl.contains("texture2d<float>"),
-                msl: compiled.msl,
+                msl: compiled.msl.into(),
                 prepared: None,
+                prepared_desc: None,
             })
         },
         move |draw: &Rdna2Draw<'_>| {
@@ -1246,8 +1480,13 @@ fn install_metal_backend(
                 .map_err(backend_error)?;
             Ok(CompiledRdna2Pipeline {
                 uses_textures: compiled.msl.contains("texture2d<float>"),
-                msl: compiled.msl,
+                msl: compiled.msl.into(),
                 prepared: Some(Arc::clone(&prepared) as Arc<dyn std::any::Any + Send + Sync>),
+                // No stored descriptor: this backend reconstructs its
+                // fixed single-RGBA8 descriptor from `msl` at draw time
+                // (see the ABI draw fallback), so the loader releases
+                // it via the ABI entry instead.
+                prepared_desc: None,
             })
         },
         move |draw: &AbiGeometryDraw<'_>| {
@@ -1408,8 +1647,11 @@ fn install_metal_backend(
             .map_err(backend_error)?;
         Ok(CompiledRdna2Pipeline {
             uses_textures: compiled.msl.contains("texture2d<float>"),
-            msl: compiled.msl,
+            msl: compiled.msl.into(),
             prepared: Some(prepared as Arc<dyn std::any::Any + Send + Sync>),
+            // Same ABI-entry reconstruction as above (V43 draws go
+            // through the ABI geometry renderer).
+            prepared_desc: None,
         })
     });
 
@@ -1446,9 +1688,21 @@ fn install_metal_backend(
         if prepared.fragment_texture_slots!=expected_t||prepared.fragment_sampler_slots!=expected_s||!prepared.vertex_texture_slots.is_empty()||!prepared.vertex_sampler_slots.is_empty(){
             return Err(GraphicsError::BackendError(format!("V46 texture/sampler Metal reflection mismatch: fragment textures reflected={:?} expected={expected_t:?}; fragment samplers reflected={:?} expected={expected_s:?}; vertex textures={:?} vertex samplers={:?}",prepared.fragment_texture_slots,prepared.fragment_sampler_slots,prepared.vertex_texture_slots,prepared.vertex_sampler_slots)));
         }
-        Ok(CompiledRdna2Pipeline{uses_textures:!expected_t.is_empty(),msl:compiled.msl.clone(),prepared:Some(prepared as Arc<dyn std::any::Any+Send+Sync>)})
+        Ok(CompiledRdna2Pipeline{uses_textures:!expected_t.is_empty(),msl:compiled.msl.clone().into(),prepared:Some(prepared as Arc<dyn std::any::Any+Send+Sync>),prepared_desc:Some(desc.clone())})
     },move |draw| {
-        let prepared=draw.prepared.downcast_ref::<PreparedRenderPipeline>().ok_or(GraphicsError::NativeMetalRequired)?;
+        // Loader releases prepared refs at the present boundary when a
+        // descriptor is stored (see `prepared_desc` above); re-prepare
+        // from it here — cache hit while the Metal cache retains the
+        // state, correct recompile otherwise, never a silent no-op.
+        let reprepared;
+        let prepared=match draw.prepared.and_then(|any|any.downcast_ref::<PreparedRenderPipeline>()){
+            Some(prepared)=>prepared,
+            None=>{
+                let desc=draw.prepared_desc.ok_or(GraphicsError::NativeMetalRequired)?;
+                reprepared=v44_render_gpu.prepare_render_pipeline(desc).map_err(backend_error)?;
+                &reprepared
+            }
+        };
         let vertex:Vec<_>=draw.vertex_buffers.iter().map(|b|MetalBufferStream{slot:b.slot,bytes:&b.bytes}).collect();
         let constants:Vec<_>=draw.constant_buffers.iter().map(|b|MetalBufferStream{slot:b.slot,bytes:&b.bytes}).collect();
         let depth=if let Some(token)=draw.depth {
@@ -1526,18 +1780,19 @@ fn install_metal_backend(
     // remain the path for readback callers and tests.
     let v36_retained_queue: Arc<RetainedQueueSlot> = Arc::new(RetainedQueueSlot::new());
     let v36_retained_queue_enabled = std::env::var("XENORA_RETAINED_QUEUE").as_deref() != Ok("0");
-    // Opt-in render scaling (default off): parsed once here. Active only
-    // for present-bound retained draws on the texture-observer route (see
-    // `scaled_retained_extent`); a pixel observer disables it entirely.
-    let render_scale = render_scale_from_env();
+    // Opt-in render scaling (default off): parsed once at the clear
+    // closure above. Active only for present-bound retained draws on the
+    // texture-observer route (see `scaled_retained_extent`); a pixel
+    // observer disables it entirely.
     if let Some(scale) = render_scale {
         eprintln!(
             "[render-scale] XENORA_RENDER_SCALE={scale} enabled for present-bound retained draws (texture observer required)"
         );
     }
     let has_pixel_observer = frame_observer.is_some();
-    // Handles the presenter has ever seen as the presented handle; the
-    // conservative present-bound proxy for `scaled_retained_extent`.
+    // Handles the presenter has recorded as present-bound (presented
+    // handle, or extent-matched pending frame at a multi-plane present);
+    // the conservative present-bound proxy for `scaled_retained_extent`.
     // Tracked only while scaling is enabled.
     let presented_handles: Arc<Mutex<HashSet<GraphicsHandle>>> =
         Arc::new(Mutex::new(HashSet::new()));
@@ -1549,6 +1804,7 @@ fn install_metal_backend(
         Mutex<HashMap<GraphicsHandle, ([usize; 2], Arc<xenora_metal::resources::PhoenixV16Msaa>)>>,
     > = Arc::new(Mutex::new(HashMap::new()));
     let v36_scaled_tokens = Arc::clone(&scaled_tokens);
+    let v36_scaled_depth_tokens = Arc::clone(&scaled_depth_tokens);
     let v36_render_scale = render_scale;
     let scaled_alloc_warned = Arc::new(AtomicBool::new(false));
     graphics.set_phoenix_v36_attachment_backend(
@@ -1586,15 +1842,37 @@ fn install_metal_backend(
             }
             Ok(CompiledRdna2Pipeline {
                 uses_textures: false,
-                msl: compiled.msl,
+                msl: compiled.msl.into(),
                 prepared: Some(prepared as Arc<dyn std::any::Any + Send + Sync>),
+                // Store the exact descriptor so the loader can release
+                // `prepared` at the present boundary and the draw
+                // closure below re-prepares from it (attachments/blend/
+                // depth formats are compile-time PSO state that the
+                // draw path cannot reconstruct on its own).
+                prepared_desc: Some(desc.clone()),
             })
         },
         move |draw| {
-            let prepared = draw
+            // Loader releases prepared refs at the present boundary when
+            // a descriptor is stored (see `prepared_desc` at compile);
+            // re-prepare from it here — cache hit while the Metal cache
+            // retains the state, correct recompile otherwise, never a
+            // silent no-op draw.
+            let reprepared;
+            let prepared = match draw
                 .prepared
-                .downcast_ref::<PreparedRenderPipeline>()
-                .ok_or(GraphicsError::NativeMetalRequired)?;
+                .and_then(|any| any.downcast_ref::<PreparedRenderPipeline>())
+            {
+                Some(prepared) => prepared,
+                None => {
+                    let desc =
+                        draw.prepared_desc.ok_or(GraphicsError::NativeMetalRequired)?;
+                    reprepared = v36_render_gpu
+                        .prepare_render_pipeline(desc)
+                        .map_err(backend_error)?;
+                    &reprepared
+                }
+            };
             if observe_texture {
                 // Even a rejected draw invalidates the previous candidate.
                 v36_pending_texture
@@ -1656,11 +1934,34 @@ fn install_metal_backend(
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .contains(&draw.target_handle);
+                    // Depth is representable at the scaled extent only
+                    // when the actual attachment is a single-sample
+                    // Depth32Float_Stencil8 token matching the color
+                    // viewport (the loader's guest-DSV and synthesized
+                    // paths already hand over only viewport-sized
+                    // tokens); its scaled counterpart is cached and its
+                    // guest clears mirrored (see `mirror_scaled_depth_clear`).
+                    let depth_native = draw.depth.and_then(|token| {
+                        token
+                            .downcast_ref::<xenora_metal::resources::PhoenixV16Msaa>()
+                    });
+                    let depth_compatible = match (draw.depth, depth_native) {
+                        (None, None) => true,
+                        (Some(_), Some(depth_token)) => {
+                            let texture = depth_token.texture();
+                            texture.pixelFormat()
+                                == MTLPixelFormat::Depth32Float_Stencil8
+                                && texture.sampleCount() == 1
+                                && texture.width() == draw.viewport.0
+                                && texture.height() == draw.viewport.1
+                        }
+                        _ => false,
+                    };
                     let scaled = scaled_retained_extent(
                         v36_render_scale,
                         draw.viewport,
                         present_bound,
-                        draw.depth.is_some(),
+                        depth_compatible,
                         draw.additional.is_empty(),
                         draw.color_format == 28
                             && native.texture().pixelFormat() == MTLPixelFormat::RGBA8Unorm,
@@ -1711,8 +2012,62 @@ fn install_metal_backend(
                                 allocated
                             }
                         };
+                        // Cached scaled depth counterpart, when this draw
+                        // carries a (compatible) depth attachment. Failure
+                        // forces the unscaled fallback below: a scaled
+                        // color draw without its depth counterpart would
+                        // silently drop the depth/stencil test.
+                        let scaled_depth_token = match (draw.depth, depth_native) {
+                            (Some(source_token), Some(source_depth)) => {
+                                scaled_depth_token_for(
+                                    &v36_scaled_depth_tokens,
+                                    &v36_render_gpu,
+                                    source_token,
+                                    source_depth,
+                                    scaled_w,
+                                    scaled_h,
+                                )
+                            }
+                            _ => None,
+                        };
+                        let scaled_token = if draw.depth.is_some()
+                            && scaled_depth_token.is_none()
+                        {
+                            None
+                        } else {
+                            scaled_token
+                        };
                         match scaled_token {
                             Some(token) => {
+                                let scaled_depth_arg = match (&scaled_depth_token, draw.depth) {
+                                    (Some(scaled_depth), Some(_)) => {
+                                        use xenora_metal::{DepthCompare as C, DepthState};
+                                        let compare = match draw.depth_state[0] {
+                                            1 => C::Never,
+                                            2 => C::Less,
+                                            3 => C::Equal,
+                                            4 => C::LessEqual,
+                                            5 => C::Greater,
+                                            6 => C::NotEqual,
+                                            7 => C::GreaterEqual,
+                                            8 => C::Always,
+                                            _ => {
+                                                return Err(GraphicsError::InvalidDescriptor);
+                                            }
+                                        };
+                                        Some((
+                                            &**scaled_depth,
+                                            DepthState {
+                                                compare,
+                                                write: draw.depth_state[1] != 0,
+                                            },
+                                        ))
+                                    }
+                                    _ => None,
+                                };
+                                let scaled_stencil = draw
+                                    .depth
+                                    .map(|_| (draw.stencil_state, draw.stencil_reference));
                                 if v36_retained_queue_enabled {
                                     submit_retained_queued(
                                         &v36_retained_queue,
@@ -1723,8 +2078,8 @@ fn install_metal_backend(
                                         draw.vertex_count,
                                         [scaled_w, scaled_h],
                                         draw.blend_factor,
-                                        None,
-                                        None,
+                                        scaled_depth_arg,
+                                        scaled_stencil,
                                         &token,
                                     )?;
                                 } else {
@@ -1740,8 +2095,8 @@ fn install_metal_backend(
                                             [scaled_w, scaled_h],
                                             xenora_shader::phoenix_v36_graphics::FAULT_SLOT,
                                             draw.blend_factor,
-                                            None,
-                                            None,
+                                            scaled_depth_arg,
+                                            scaled_stencil,
                                             token.checked_color_target().map_err(backend_error)?,
                                         )
                                         .map_err(backend_error)?;
@@ -1977,7 +2332,8 @@ fn install_metal_backend(
     graphics.set_resource_presenter(move |pixels, width, height, sequence, handle| {
         // Present-bound proxy bookkeeping for render scaling: remember
         // every handle ever presented on the single-handle present route.
-        // Multi-plane presents pass no single handle and mark nothing.
+        // Multi-plane presents pass no single handle; their present-bound
+        // handles are learned from the pending frame below instead.
         if presenter_render_scale.is_some()
             && let Some(handle) = handle
         {
@@ -2007,7 +2363,7 @@ fn install_metal_backend(
                 sampled_texture_upload_report(*previous, sequence, now)
             {
                 eprintln!(
-                    "[sampled-texture] sequence={sequence} frames={} uploads={} ({:.3}/frame) hits={} ({:.3}/frame) upload_bytes={} ({:.1}/frame)",
+                    "[sampled-texture] sequence={sequence} frames={} uploads={} ({:.3}/frame) hits={} ({:.3}/frame) upload_bytes={} ({:.1}/frame) retained_bytes={}",
                     report.frames,
                     report.uploads,
                     report.uploads as f64 / report.frames as f64,
@@ -2015,6 +2371,7 @@ fn install_metal_backend(
                     report.hits as f64 / report.frames as f64,
                     report.upload_bytes,
                     report.upload_bytes as f64 / report.frames as f64,
+                    report.retained_bytes,
                 );
                 *previous = (sequence, now.0, now.1, now.2);
             }
@@ -2022,8 +2379,25 @@ fn install_metal_backend(
         let pending = presenter_pending_texture
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take()
-            .filter(|frame| Some(frame.handle) == handle);
+            .take();
+        // Present-bound learning for multi-plane presents: they pass no
+        // single handle above, so also record the pending frame's handle
+        // when the frame produced since the previous present matches this
+        // presented extent (consume-once slot: see `PendingTextureSlot`).
+        if presenter_render_scale.is_some()
+            && let Some(pending_frame) = &pending
+            && pending_frame_matches_present_extent(
+                (pending_frame.width, pending_frame.height),
+                (width, height),
+                presenter_render_scale.unwrap_or(1.0),
+            )
+        {
+            presenter_presented_handles
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(pending_frame.handle);
+        }
+        let pending = pending.filter(|frame| Some(frame.handle) == handle);
         let pending_extent = pending.as_ref().map(|p| (p.width, p.height));
         // A scaled pending texture legitimately differs from the loader
         // frame extent; route it as a match so the texture observer (and
@@ -2260,7 +2634,14 @@ fn profile_draw(
 /// `SampledTextureCache::memory_probe` reports allocated bytes at or
 /// above the recommended working set, a freshly uploaded texture is
 /// used for its draw uncached instead of being retained, and one LRU
-/// batch is evicted down to the low-water byte mark. The draw itself
+/// batch is evicted down to the low-water byte mark. The same probe
+/// also runs at frame advance (see `advance_sampled_texture_frame`):
+/// at most every 120 presents, over-target pressure sheds one LRU
+/// batch down to the much lower pressure low-water mark
+/// (`SAMPLED_TEXTURE_PRESSURE_LOW_BYTES`), so an idle cache under
+/// pressure shrinks at present boundaries instead of only on the
+/// next miss-insert; below the target it never shrinks there. The
+/// draw itself
 /// is never refused or deferred; only retention changes. Apple
 /// describes the recommended working set as an approximation for good
 /// performance, not a quota (see `MetalDeviceMemory` in xenora-metal),
@@ -2287,7 +2668,9 @@ fn profile_draw(
 /// `SampledTextureCache` count completed uploads (a miss whose
 /// upload succeeded; a duplicate peer upload that loses the insert
 /// race was still performed and still counts), cache hits, and the
-/// RGBA8 bytes uploaded. The presenter reports their per-frame rates
+/// RGBA8 bytes uploaded; `bytes` is the retained-bytes gauge,
+/// reported as `retained_bytes` alongside those rates. The presenter
+/// reports their per-frame rates
 /// every 120 present sequences (see `sampled_texture_upload_report`)
 /// so a future deferral would show up as uploads lagging changed
 /// binds instead of landing in the frame that binds them.
@@ -2301,8 +2684,9 @@ fn profile_draw(
 /// unchanged submits came before it. (The longroad failure this
 /// guards against hashed guarded textures only every eighth frame,
 /// cycling stale frames from a three-buffer ring.) The `% 120`
-/// cadences elsewhere in this file sample only the periodic report
-/// above and presenter readback verification, never uploads; the
+/// cadences in this file sample only the periodic report above,
+/// presenter readback verification, and the frame-advance pressure
+/// probe, never uploads; the
 /// uncached BC1 path uploads on every draw and reuses nothing.
 /// `stale_frame_uploads_prevented` counts the submits where this
 /// mattered: content changed since the last submit of the same
@@ -2312,6 +2696,14 @@ const SAMPLED_TEXTURE_CACHE_MAX_ENTRIES: usize = 512;
 const SAMPLED_TEXTURE_CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
 const SAMPLED_TEXTURE_CACHE_LOW_ENTRIES: usize = 384;
 const SAMPLED_TEXTURE_CACHE_LOW_BYTES: usize = 384 * 1024 * 1024;
+/// Retained-byte low-water mark for device-pressure eviction at frame
+/// advance (see `advance_sampled_texture_frame`): far below the
+/// miss-insert low-water mark above, because pressure — not the cache
+/// caps — is what is being shed.
+const SAMPLED_TEXTURE_PRESSURE_LOW_BYTES: usize = 64 * 1024 * 1024;
+/// Presents between device-memory probes at frame advance, matching
+/// the periodic upload-report cadence (every 120 present sequences).
+const SAMPLED_TEXTURE_PRESSURE_PROBE_INTERVAL_PRESENTS: u64 = 120;
 /// Largest width/height (inclusive) of a texture pinned from eviction.
 const SAMPLED_TEXTURE_PIN_MAX_DIMENSION: u32 = 256;
 
@@ -2570,19 +2962,22 @@ fn sampled_texture_retention_refused(
     allocated_bytes >= target
 }
 
-/// LRU victims shedding the cache to the byte low-water mark after a
-/// wired-memory refusal, skipping non-evictable (pinned /
-/// current-frame) entries; empty when already at or below the mark,
-/// in which case the refusal alone stops further growth. Pure, like
-/// [`plan_sampled_texture_eviction`].
+/// LRU victims shedding the cache to `low_bytes` after a wired-memory
+/// refusal (miss-insert, down to `SAMPLED_TEXTURE_CACHE_LOW_BYTES`) or
+/// under device pressure at frame advance (down to
+/// `SAMPLED_TEXTURE_PRESSURE_LOW_BYTES`), skipping non-evictable
+/// (pinned / current-frame) entries; empty when already at or below
+/// the mark, in which case the refusal alone stops further growth.
+/// Pure, like [`plan_sampled_texture_eviction`].
 fn sampled_texture_over_budget_victims(
     candidates: &[SampledTextureCandidate],
     current_bytes: usize,
+    low_bytes: usize,
 ) -> Vec<SampledTextureKey> {
     let mut victims = Vec::new();
     let mut bytes = current_bytes;
     for candidate in candidates {
-        if bytes <= SAMPLED_TEXTURE_CACHE_LOW_BYTES {
+        if bytes <= low_bytes {
             break;
         }
         if candidate.evictable {
@@ -2651,9 +3046,62 @@ fn plan_sampled_texture_eviction(
 /// evictable, and entries sampled afterwards are protected. Called by
 /// the presenter closure at each loader present, before any present
 /// route runs, so every route advances the frame exactly once.
+///
+/// Device pressure is also probed here, at most once every
+/// `SAMPLED_TEXTURE_PRESSURE_PROBE_INTERVAL_PRESENTS` presents (the
+/// upload-report cadence; the frame counter advanced above is the
+/// gate, so non-probe presents pay only the increment): when the
+/// device probe reports allocated bytes at or above the governor
+/// target (`sampled_texture_retention_refused`), one LRU batch is
+/// evicted down to `SAMPLED_TEXTURE_PRESSURE_LOW_BYTES`, skipping
+/// pinned and current-frame entries exactly as on the miss-insert
+/// path. Below the target — and when there is no probe — the cache
+/// never shrinks at frame advance: idle retention is untouched.
 fn advance_sampled_texture_frame(cache: &SampledTextureCacheHandle) {
     let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
     guard.current_frame = guard.current_frame.saturating_add(1);
+    if guard.current_frame % SAMPLED_TEXTURE_PRESSURE_PROBE_INTERVAL_PRESENTS != 0 {
+        return;
+    }
+    let Some(probe) = guard.memory_probe.as_ref() else {
+        return;
+    };
+    // The probe only queries the device; it never re-enters this cache.
+    let (allocated, recommended) = probe();
+    if !sampled_texture_retention_refused(allocated, recommended) {
+        return;
+    }
+    let current_frame = guard.current_frame;
+    let candidates: Vec<SampledTextureCandidate> = guard
+        .order
+        .iter()
+        .filter_map(|queued| {
+            let entry = guard.textures.get(queued)?;
+            Some(SampledTextureCandidate {
+                key: *queued,
+                bytes: sampled_texture_bytes(queued.width, queued.height).unwrap_or(0),
+                evictable: !sampled_texture_is_pinned(queued.width, queued.height)
+                    && entry.sampled_frame != current_frame,
+            })
+        })
+        .collect();
+    let victims = sampled_texture_over_budget_victims(
+        &candidates,
+        guard.bytes,
+        SAMPLED_TEXTURE_PRESSURE_LOW_BYTES,
+    );
+    if victims.is_empty() {
+        return;
+    }
+    let victim_set: std::collections::HashSet<&SampledTextureKey> = victims.iter().collect();
+    guard.order.retain(|queued| !victim_set.contains(queued));
+    for victim in victims {
+        if guard.textures.remove(&victim).is_some()
+            && let Some(evicted_bytes) = sampled_texture_bytes(victim.width, victim.height)
+        {
+            guard.bytes = guard.bytes.saturating_sub(evicted_bytes);
+        }
+    }
 }
 
 /// Return the texture for `key`, uploading via `upload` on a miss (or
@@ -2744,7 +3192,11 @@ fn cached_sampled_rgba8_texture(
     if over_working_set {
         guard.retention_refused_over_working_set =
             guard.retention_refused_over_working_set.saturating_add(1);
-        let victims = sampled_texture_over_budget_victims(&candidates, guard.bytes);
+        let victims = sampled_texture_over_budget_victims(
+            &candidates,
+            guard.bytes,
+            SAMPLED_TEXTURE_CACHE_LOW_BYTES,
+        );
         if !victims.is_empty() {
             let victim_set: std::collections::HashSet<&SampledTextureKey> =
                 victims.iter().collect();
@@ -2799,10 +3251,18 @@ fn record_sampled_texture_upload(cache: &SampledTextureCacheHandle, bytes: u64) 
     guard.upload_bytes = guard.upload_bytes.saturating_add(bytes);
 }
 
-/// `(uploads, hits, upload_bytes)` cumulative counters for `cache`.
-fn sampled_texture_cache_counters(cache: &SampledTextureCacheHandle) -> (u64, u64, u64) {
+/// `(uploads, hits, upload_bytes, retained_bytes)` counters for
+/// `cache`. The first three are cumulative; `retained_bytes` is a
+/// gauge — the RGBA8 texel bytes retained right now (`guard.bytes`),
+/// not a delta.
+fn sampled_texture_cache_counters(cache: &SampledTextureCacheHandle) -> (u64, u64, u64, u64) {
     let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    (guard.uploads, guard.hits, guard.upload_bytes)
+    (
+        guard.uploads,
+        guard.hits,
+        guard.upload_bytes,
+        guard.bytes as u64,
+    )
 }
 
 /// Record a successful upload-resolved submit of `key` (see
@@ -2827,12 +3287,14 @@ struct SampledTextureUploadReport {
     uploads: u64,
     hits: u64,
     upload_bytes: u64,
+    /// Retained texel bytes at `now` (gauge snapshot, not a delta).
+    retained_bytes: u64,
 }
 
 fn sampled_texture_upload_report(
     previous: (u64, u64, u64, u64),
     sequence: u64,
-    now: (u64, u64, u64),
+    now: (u64, u64, u64, u64),
 ) -> Option<SampledTextureUploadReport> {
     let frames = sequence.checked_sub(previous.0)?;
     if frames == 0 {
@@ -2843,6 +3305,7 @@ fn sampled_texture_upload_report(
         uploads: now.0.saturating_sub(previous.1),
         hits: now.1.saturating_sub(previous.2),
         upload_bytes: now.2.saturating_sub(previous.3),
+        retained_bytes: now.3,
     })
 }
 
@@ -3278,12 +3741,12 @@ fn scaled_retained_extent_gates_and_refusals() {
     // Happy path: present-bound, no depth, single RGBA8 target, single
     // sample, texture observer only.
     let eligible =
-        |present_bound, has_depth, single_target, rgba, single_sample, pixel, texture| {
+        |present_bound, depth_compatible, single_target, rgba, single_sample, pixel, texture| {
             scaled_retained_extent(
                 scale,
                 frame,
                 present_bound,
-                has_depth,
+                depth_compatible,
                 single_target,
                 rgba,
                 single_sample,
@@ -3292,26 +3755,79 @@ fn scaled_retained_extent_gates_and_refusals() {
             )
         };
     assert_eq!(
-        eligible(true, false, true, true, true, false, true),
+        eligible(true, true, true, true, true, false, true),
         Some((1440, 810))
     );
-    // Depth present: refuse scaled, fall back unscaled.
-    assert_eq!(eligible(true, true, true, true, true, false, true), None);
+    // Depth present and representable (caller verified single-sample
+    // D32_S8 at the color extent; scaled depth token is cached and guest
+    // clears mirrored): scale with the depth state intact.
+    assert_eq!(
+        eligible(true, true, true, true, true, false, true),
+        Some((1440, 810))
+    );
     // Pixel observer active (full-res byte consumer): scaling disabled.
-    assert_eq!(eligible(true, false, true, true, true, true, true), None);
+    assert_eq!(eligible(true, true, true, true, true, true, true), None);
     // No texture observer (headless synchronous-readback route): refuse.
-    assert_eq!(eligible(true, false, true, true, true, false, false), None);
+    assert_eq!(eligible(true, true, true, true, true, false, false), None);
     // Never presented: present-bound proxy does not hold yet.
-    assert_eq!(eligible(false, false, true, true, true, false, true), None);
+    assert_eq!(eligible(false, true, true, true, true, false, true), None);
     // Multi-target, non-RGBA8, and MSAA (multi-sample resolve candidate).
-    assert_eq!(eligible(true, false, false, true, true, false, true), None);
-    assert_eq!(eligible(true, false, true, false, true, false, true), None);
-    assert_eq!(eligible(true, false, true, true, false, false, true), None);
+    assert_eq!(eligible(true, true, false, true, true, false, true), None);
+    assert_eq!(eligible(true, true, true, false, true, false, true), None);
+    assert_eq!(eligible(true, true, true, true, false, false, true), None);
     // Scale off entirely.
     assert_eq!(
-        scaled_retained_extent(None, frame, true, false, true, true, true, false, true),
+        scaled_retained_extent(None, frame, true, true, true, true, true, false, true),
         None
     );
+}
+
+#[cfg(test)]
+#[test]
+fn pending_frame_matches_present_extent_covers_unscaled_and_scaled() {
+    let frame = (1920, 1080);
+    // Produced by an unscaled retained draw into the presented plane.
+    assert!(pending_frame_matches_present_extent(frame, frame, 0.75));
+    // Produced by a scaled retained draw into the presented plane.
+    assert!(pending_frame_matches_present_extent(
+        (1440, 810),
+        frame,
+        0.75
+    ));
+    // An intermediate target of any other extent does not mark its
+    // handle present-bound at a multi-plane present.
+    assert!(!pending_frame_matches_present_extent(
+        (1024, 1024),
+        frame,
+        0.75
+    ));
+    assert!(!pending_frame_matches_present_extent(
+        (1440, 811),
+        frame,
+        0.75
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn scaled_depth_entry_matches_only_the_live_source_token() {
+    type Token = xenora_loader::graphics::PhoenixV16MsaaToken;
+    let source: Token = Arc::new(7u32);
+    let other: Token = Arc::new(7u32);
+    let entry = ScaledDepthEntry {
+        source: Arc::downgrade(&source),
+        scaled_extent: [1440, 810],
+        scaled: None,
+        clear_depth: Some(1.0),
+        clear_stencil: Some(0),
+    };
+    assert!(scaled_depth_entry_matches(&entry, &source));
+    // A different allocation at the same cache key never matches.
+    assert!(!scaled_depth_entry_matches(&entry, &other));
+    // Once the source drops, the weak entry no longer matches anyone:
+    // a recycled texture address cannot inherit the stale entry.
+    drop(source);
+    assert!(!scaled_depth_entry_matches(&entry, &other));
 }
 
 #[cfg(test)]
@@ -3473,13 +3989,31 @@ fn sampled_texture_wired_memory_guard_refuses_retention_over_recommendation() {
     // 512 MiB retained: shed LRU evictable entries (skipping the
     // protected head) until the 384 MiB low-water mark is reached.
     assert_eq!(
-        sampled_texture_over_budget_victims(&candidates, SAMPLED_TEXTURE_CACHE_MAX_BYTES),
+        sampled_texture_over_budget_victims(
+            &candidates,
+            SAMPLED_TEXTURE_CACHE_MAX_BYTES,
+            SAMPLED_TEXTURE_CACHE_LOW_BYTES,
+        ),
         vec![key(1)]
     );
     // Already at the low-water mark: refusal alone stops growth.
     assert!(
-        sampled_texture_over_budget_victims(&candidates, SAMPLED_TEXTURE_CACHE_LOW_BYTES)
-            .is_empty()
+        sampled_texture_over_budget_victims(
+            &candidates,
+            SAMPLED_TEXTURE_CACHE_LOW_BYTES,
+            SAMPLED_TEXTURE_CACHE_LOW_BYTES,
+        )
+        .is_empty()
+    );
+    // Pressure at frame advance sheds to the 64 MiB pressure mark,
+    // still skipping the protected head (128 MiB retained there).
+    assert_eq!(
+        sampled_texture_over_budget_victims(
+            &candidates,
+            SAMPLED_TEXTURE_CACHE_MAX_BYTES,
+            SAMPLED_TEXTURE_PRESSURE_LOW_BYTES,
+        ),
+        vec![key(1), key(2), key(3)]
     );
 
     // The probe-less cache used by the other tests has the guard
@@ -3499,29 +4033,33 @@ fn sampled_texture_wired_memory_guard_refuses_retention_over_recommendation() {
 #[test]
 fn sampled_texture_upload_counters_and_per_frame_report() {
     let cache = new_sampled_texture_cache();
-    assert_eq!(sampled_texture_cache_counters(&cache), (0, 0, 0));
+    assert_eq!(sampled_texture_cache_counters(&cache), (0, 0, 0, 0));
 
     // Completed uploads count with their bytes; a hit increments only
     // the hit counter (set directly here: the hit path increments it
-    // under the cache lock it already holds).
+    // under the cache lock it already holds). Retained bytes is the
+    // `bytes` gauge, set directly here for the same reason.
     record_sampled_texture_upload(&cache, 100);
     record_sampled_texture_upload(&cache, 0);
     cache.lock().unwrap().hits = 1;
-    assert_eq!(sampled_texture_cache_counters(&cache), (2, 1, 100));
+    cache.lock().unwrap().bytes = 77;
+    assert_eq!(sampled_texture_cache_counters(&cache), (2, 1, 100, 77));
 
     // 240 frames later: 2 uploads and 1 hit over the interval.
-    let report = sampled_texture_upload_report((0, 0, 0, 0), 240, (2, 1, 100)).unwrap();
+    let report = sampled_texture_upload_report((0, 0, 0, 0), 240, (2, 1, 100, 77)).unwrap();
     assert_eq!(report.frames, 240);
     assert_eq!(report.uploads, 2);
     assert_eq!(report.hits, 1);
     assert_eq!(report.upload_bytes, 100);
+    // Retained bytes passes through as a gauge snapshot, not a delta.
+    assert_eq!(report.retained_bytes, 77);
 
     // Same sequence again: no interval, no report (no double count).
-    assert!(sampled_texture_upload_report((240, 2, 1, 100), 240, (2, 1, 100)).is_none());
+    assert!(sampled_texture_upload_report((240, 2, 1, 100), 240, (2, 1, 100, 77)).is_none());
     // A rewound sequence yields no report rather than a bogus rate.
-    assert!(sampled_texture_upload_report((240, 2, 1, 100), 120, (9, 9, 9)).is_none());
+    assert!(sampled_texture_upload_report((240, 2, 1, 100), 120, (9, 9, 9, 9)).is_none());
     // Counters that did not advance report zero deltas, saturating.
-    let idle = sampled_texture_upload_report((240, 2, 1, 100), 360, (2, 1, 100)).unwrap();
+    let idle = sampled_texture_upload_report((240, 2, 1, 100), 360, (2, 1, 100, 77)).unwrap();
     assert_eq!(
         (idle.frames, idle.uploads, idle.hits, idle.upload_bytes),
         (120, 0, 0, 0)

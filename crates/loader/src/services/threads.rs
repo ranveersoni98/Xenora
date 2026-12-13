@@ -671,11 +671,7 @@ impl ThreadTable {
     /// A forced token there therefore fabricates an empty-slot pop
     /// (wr26: ring count `-1`, slot selector 0, NULL `this` AV), so the
     /// stall-breaker must never inject tokens into such waiters.
-    pub(crate) fn wait_stack_references_ring_ticket(
-        &self,
-        memory: &GuestMemory,
-        id: u32,
-    ) -> bool {
+    pub(crate) fn wait_stack_references_ring_ticket(&self, memory: &GuestMemory, id: u32) -> bool {
         let Some(thread) = self.threads.get(&id) else {
             return false;
         };

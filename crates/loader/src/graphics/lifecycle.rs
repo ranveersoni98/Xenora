@@ -280,6 +280,11 @@ impl GraphicsContext {
     }
 
     /// The bytes a resource stores, for a guest that reads back its contents.
+    /// Note: a guest-backed resource bound through
+    /// `bind_proven_guest_backing` has its shadow dropped (`data` empty,
+    /// `shadow_len` retained), so this returns an empty slice for it
+    /// until a draw re-materializes the shadow; its contents live in
+    /// guest memory and are not readable through this borrow.
     pub fn resource_bytes(&self, resource: GraphicsHandle) -> Result<&[u8], GraphicsError> {
         let res = self
             .resources

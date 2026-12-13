@@ -22,8 +22,8 @@ use objc2_foundation::NSString;
 use objc2_metal::{
     MTLAllocation, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder,
     MTLCommandQueue, MTLDevice, MTLHeap, MTLHeapDescriptor, MTLHeapType, MTLOrigin, MTLPixelFormat,
-    MTLRegion, MTLResidencySet, MTLResidencySetDescriptor, MTLResourceOptions, MTLSize,
-    MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
+    MTLPurgeableState, MTLRegion, MTLResidencySet, MTLResidencySetDescriptor, MTLResource,
+    MTLResourceOptions, MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
 use xenora_texture::{
     AddressMode, BorderColor, FilterMode, SamplerDesc as TextureSamplerDesc, SamplerError,
@@ -32,7 +32,7 @@ use xenora_texture::{
 
 use crate::sampler::MetalSampler;
 use crate::texture_pipeline::Rgba8TextureDesc;
-use crate::{MetalError, NativeCompute, Rgba8MipLevel};
+use crate::{MetalDeviceMemory, MetalError, NativeCompute, Rgba8MipLevel};
 
 /// Upper bound on one placement heap arena in bytes (64 MiB).
 pub const MAX_HEAP_BYTES: usize = 64 * 1024 * 1024;
@@ -75,6 +75,109 @@ pub struct HeapResourceId {
 
 // A dropped heap's identity must not be recycled even if its address is reused.
 static NEXT_ARENA: AtomicU64 = AtomicU64::new(1);
+
+/// Process-global cumulative live capacity of every placement heap this
+/// module creates, in bytes: [`HeapArena`] capacities (reserved in
+/// `HeapArena::new`, released in `ArenaState::drop`) plus
+/// [`PhoenixV16Msaa`] heap sizes (reserved at placement, released by
+/// [`LiveHeapBytesGuard`]). This is the counter the per-heap clamp in
+/// `HeapArena::new` lacked: many individually-small heaps used to be
+/// unbounded in sum. Admission compares this total against the creating
+/// device's [`MetalDeviceMemory::target_bytes`] (see
+/// [`heap_cumulative_admits`]); the counter itself is process-global, so
+/// with several devices the cumulative leg is device-agnostic while the
+/// snapshot leg uses the creating device. Loader-side placement caps
+/// remain separate and additional.
+static LIVE_PLACEMENT_HEAP_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot of the process-global cumulative live placement-heap bytes.
+#[must_use]
+pub fn live_placement_heap_bytes() -> u64 {
+    LIVE_PLACEMENT_HEAP_BYTES.load(Ordering::Relaxed)
+}
+
+/// Whether admitting `incoming` bytes on top of `cumulative_before` live
+/// placement-heap bytes stays within the governor target derived from
+/// `snapshot`. Pure, for unit tests.
+///
+/// Two legs, both required: the cumulative total itself must not exceed
+/// [`MetalDeviceMemory::target_bytes`], and
+/// [`MetalDeviceMemory::bytes_over_target`] with the cumulative total as
+/// growth must be zero. The second leg is conservative by construction:
+/// the snapshot's allocated bytes already include the live heaps counted
+/// in `cumulative_before`, so those bytes are counted twice and creation
+/// is refused earlier than the target alone would require. A zero target
+/// (unknown recommendation, or a budget at/below the least margin)
+/// admits everything, matching the `Unknown` semantics of
+/// [`MetalDeviceMemory`]: no clamp is derivable and nothing is refused
+/// wholesale on tiny-budget devices.
+fn heap_cumulative_admits(
+    snapshot: &MetalDeviceMemory,
+    cumulative_before: u64,
+    incoming: u64,
+) -> bool {
+    let target = snapshot.target_bytes(0);
+    if target == 0 {
+        return true;
+    }
+    let cumulative_after = cumulative_before.saturating_add(incoming);
+    cumulative_after <= target && snapshot.bytes_over_target(0, cumulative_after) == 0
+}
+
+/// Atomically reserve `bytes` against the cumulative registry when
+/// [`heap_cumulative_admits`] allows it for `snapshot`. The compare-
+/// exchange loop rechecks admission against the freshly loaded total,
+/// so concurrent creators cannot both slip past the target. On refusal
+/// the counter is unchanged.
+fn try_reserve_live_heap_bytes(snapshot: &MetalDeviceMemory, bytes: u64) -> bool {
+    if bytes == 0 {
+        return true;
+    }
+    let mut current = LIVE_PLACEMENT_HEAP_BYTES.load(Ordering::Relaxed);
+    loop {
+        if !heap_cumulative_admits(snapshot, current, bytes) {
+            return false;
+        }
+        let Some(next) = current.checked_add(bytes) else {
+            return false;
+        };
+        match LIVE_PLACEMENT_HEAP_BYTES.compare_exchange_weak(
+            current,
+            next,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+/// Release a previous reservation. Saturating, so a bookkeeping bug can
+/// under-count towards zero but never wrap the counter up to `u64::MAX`.
+fn release_live_heap_bytes(bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    let _ = LIVE_PLACEMENT_HEAP_BYTES.try_update(Ordering::AcqRel, Ordering::Relaxed, |current| {
+        Some(current.saturating_sub(bytes))
+    });
+}
+
+/// Reservation of one [`PhoenixV16Msaa`] heap's actual size against
+/// [`LIVE_PLACEMENT_HEAP_BYTES`]. Held behind an `Arc` shared by every
+/// exact-overlap alias of the heap, so the bytes are counted exactly
+/// once per heap object and released only when the last alias drops:
+/// cloning the `Arc` never reserves again.
+struct LiveHeapBytesGuard {
+    bytes: u64,
+}
+
+impl Drop for LiveHeapBytesGuard {
+    fn drop(&mut self) {
+        release_live_heap_bytes(self.bytes);
+    }
+}
 
 /// Heap placement mode selector. Only [`HeapKind::Placement`] is supported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -451,6 +554,10 @@ impl Drop for ArenaState {
         self.residency_set.0.endResidency();
         self.residency_set.0.removeAllAllocations();
         self.residency_set.0.commit();
+        // Release this heap's cumulative reservation exactly once: this
+        // Drop runs once per ArenaState, however many Arc clones of the
+        // surrounding HeapArena or placed-resource handles exist.
+        release_live_heap_bytes(pooled_bytes_u64(self.capacity));
     }
 }
 
@@ -470,15 +577,34 @@ impl HeapArena {
         // clamp. With the current 64 MiB per-heap bound this never fires
         // on Apple Silicon (recommendations are far larger); it closes
         // the gap if the bound ever rises or a device reports a tiny
-        // recommendation. Cumulative pressure across arenas is not
-        // clamped here; see `MetalDeviceMemory::target_bytes`.
-        let recommended = compute.device_memory_snapshot().budget_bytes(0);
+        // recommendation. Cumulative pressure across arenas is clamped
+        // by the process-global registry below against
+        // `MetalDeviceMemory::target_bytes`.
+        let snapshot = compute.device_memory_snapshot();
+        let recommended = snapshot.budget_bytes(0);
         if !heap_size_within_budget(config.size_bytes, recommended) {
             return Err(MetalError::new(
                 "heap size",
                 format!(
                     "heap size {} exceeds the device recommended working set of {recommended} bytes",
                     config.size_bytes
+                ),
+            ));
+        }
+        // Cumulative gate: refuse before allocating when the live
+        // placement-heap total already counted plus this heap would
+        // exceed the governor target. Under budget this changes
+        // nothing; the reservation of the actual capacity below is
+        // the race backstop.
+        let cumulative = live_placement_heap_bytes();
+        if !heap_cumulative_admits(&snapshot, cumulative, pooled_bytes_u64(config.size_bytes)) {
+            return Err(MetalError::new(
+                "heap budget",
+                format!(
+                    "cumulative live placement heap bytes {cumulative} + {} would exceed the device memory target of {} bytes (allocated {} bytes)",
+                    config.size_bytes,
+                    snapshot.target_bytes(0),
+                    snapshot.allocated_bytes
                 ),
             ));
         }
@@ -490,6 +616,9 @@ impl HeapArena {
             heap_desc.setType(MTLHeapType::Placement);
             heap_desc.setStorageMode(storage);
             heap_desc.setResourceOptions(resource_options);
+            // Hazard tracking left at the heap default (untracked per
+            // MTLHeapDescriptor.h); callers synchronize manually via
+            // completion waits, as the header recommends for performance.
             heap_desc.setSize(config.size_bytes);
 
             let heap = device.newHeapWithDescriptor(&heap_desc).ok_or_else(|| {
@@ -530,6 +659,24 @@ impl HeapArena {
             residency_set.addAllocation(heap_alloc);
             residency_set.commit();
             residency_set.requestResidency();
+
+            // Reserve the heap's actual capacity (Metal may round the
+            // requested size up) against the cumulative registry,
+            // after every other fallible step: on failure nothing was
+            // reserved and the half-built residency set drops with
+            // the pool, as on the other error paths here. The
+            // reservation is released in `ArenaState::drop`.
+            let counted_bytes = pooled_bytes_u64(actual_capacity);
+            if !try_reserve_live_heap_bytes(&snapshot, counted_bytes) {
+                return Err(MetalError::new(
+                    "heap budget",
+                    format!(
+                        "cumulative live placement heap bytes {} + {counted_bytes} would exceed the device memory target of {} bytes",
+                        live_placement_heap_bytes(),
+                        snapshot.target_bytes(0)
+                    ),
+                ));
+            }
 
             let state = ArenaState {
                 device: SendSync(Retained::from(device)),
@@ -1244,6 +1391,11 @@ fn verify_heap_and_residency_capabilities(
 // SendSync is the existing retained Metal-object wrapper in this module.
 pub struct PhoenixV16Msaa {
     heap: Arc<SendSync<Retained<ProtocolObject<dyn MTLHeap>>>>,
+    /// Cumulative-budget reservation for `heap`'s actual size, counted
+    /// once per heap object: exact-overlap aliases clone this Arc, so
+    /// the reservation releases only when the last alias sharing the
+    /// heap drops.
+    heap_budget: Arc<LiveHeapBytesGuard>,
     _texture: SendSync<Retained<ProtocolObject<dyn MTLTexture>>>,
     bytes: usize,
     // Idle standalone staging resources for the synchronous readback, upload
@@ -1279,6 +1431,71 @@ fn pooled_staging_texture_is_pinned(width: usize, height: usize) -> bool {
         && (1..=POOLED_STAGING_TEXTURE_PIN_MAX_DIMENSION).contains(&height)
 }
 
+/// Process-global budget for idle pooled staging objects across *every*
+/// [`PhoenixStagingPool`] (256 MiB total). The per-pool bounds above
+/// (128 MiB of buffers plus up to two 64 MiB resolve textures per pool)
+/// do not bound the sum when many `PhoenixV16Msaa` placements are live,
+/// so admission to any pool additionally reserves against this counter.
+pub const MAX_GLOBAL_POOLED_STAGING_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Live idle pooled staging bytes: added only when an object is actually
+/// pushed into a pool, subtracted when it leaves (checkout, eviction,
+/// purge, or pool drop). Objects checked out for use are not counted.
+static GLOBAL_POOLED_STAGING_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot of the process-global live pooled staging bytes.
+#[must_use]
+pub fn global_pooled_staging_bytes() -> u64 {
+    GLOBAL_POOLED_STAGING_BYTES.load(Ordering::Relaxed)
+}
+
+/// Whether `incoming` bytes fit under the global budget given the
+/// currently counted bytes. Pure, for unit tests.
+fn global_pooled_admits(current: u64, incoming: u64) -> bool {
+    current
+        .checked_add(incoming)
+        .is_some_and(|total| total <= MAX_GLOBAL_POOLED_STAGING_BYTES)
+}
+
+/// Atomically reserve `bytes` against the global budget. On failure the
+/// counter is unchanged.
+fn try_reserve_global_pooled(bytes: u64) -> bool {
+    if bytes == 0 {
+        return true;
+    }
+    let mut current = GLOBAL_POOLED_STAGING_BYTES.load(Ordering::Relaxed);
+    loop {
+        if !global_pooled_admits(current, bytes) {
+            return false;
+        }
+        match GLOBAL_POOLED_STAGING_BYTES.compare_exchange_weak(
+            current,
+            current + bytes,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+/// Release a previous reservation. Saturating, so a bookkeeping bug can
+/// under-count towards zero but never wrap the counter up to `u64::MAX`.
+fn release_global_pooled(bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    let _ =
+        GLOBAL_POOLED_STAGING_BYTES.try_update(Ordering::AcqRel, Ordering::Relaxed, |current| {
+            Some(current.saturating_sub(bytes))
+        });
+}
+
+fn pooled_bytes_u64(bytes: usize) -> u64 {
+    u64::try_from(bytes).unwrap_or(u64::MAX)
+}
+
 /// How many oldest-first pooled buffers (sizes in insertion order) a
 /// return of `incoming_bytes` must evict: zero below the high-water
 /// marks, otherwise enough that the pool including the incoming buffer
@@ -1294,7 +1511,7 @@ fn staging_buffer_eviction_count(sizes_oldest_first: &[usize], incoming_bytes: u
     let mut entries = sizes_oldest_first.len();
     let mut bytes = current_bytes;
     for &size in sizes_oldest_first {
-        if entries + 1 <= LOW_POOLED_STAGING_BUFFERS
+        if entries < LOW_POOLED_STAGING_BUFFERS
             && bytes.saturating_add(incoming_bytes) <= LOW_POOLED_STAGING_BYTES
         {
             break;
@@ -1332,8 +1549,34 @@ fn staging_texture_eviction_indices(extents_oldest_first: &[(usize, usize)]) -> 
     indices
 }
 
+/// Set a pooled staging buffer's purgeable state, guarded on the selector
+/// (present on every device that vends `MTLBuffer`; the guard keeps a
+/// hypothetical runtime without it from aborting on `msg_send`).
+/// `MTLBuffer: MTLResource`, so the generated `setPurgeableState:` binding
+/// is reached through the `MTLResource` trait in scope above.
+fn set_pooled_buffer_purgeable(buffer: &ProtocolObject<dyn MTLBuffer>, state: MTLPurgeableState) {
+    if buffer.respondsToSelector(sel!(setPurgeableState:)) {
+        let _ = buffer.setPurgeableState(state);
+    }
+}
+
+/// Texture counterpart of [`set_pooled_buffer_purgeable`]
+/// (`MTLTexture: MTLResource` likewise).
+fn set_pooled_texture_purgeable(
+    texture: &ProtocolObject<dyn MTLTexture>,
+    state: MTLPurgeableState,
+) {
+    if texture.respondsToSelector(sel!(setPurgeableState:)) {
+        let _ = texture.setPurgeableState(state);
+    }
+}
+
 struct PooledStagingBuffer {
     device_id: u64,
+    /// Counted size (`MTLBuffer::length` at return); the exact amount
+    /// added to the global counter for this entry, subtracted once on
+    /// exit, so global accounting never re-derives it after removal.
+    bytes: usize,
     buffer: SendSync<Retained<ProtocolObject<dyn MTLBuffer>>>,
 }
 
@@ -1341,6 +1584,9 @@ struct PooledStagingTexture {
     device_id: u64,
     width: usize,
     height: usize,
+    /// `width * height * 4` (the pooled resolve textures are single-mip
+    /// RGBA8), checked at return and likewise added/subtracted exactly once.
+    bytes: usize,
     texture: SendSync<Retained<ProtocolObject<dyn MTLTexture>>>,
 }
 
@@ -1354,14 +1600,129 @@ struct PooledStagingTexture {
 /// always misses. Contents are fully overwritten before reuse is read back:
 /// uploads rewrite every tight row byte, readbacks read only blit-written
 /// rows, and resolves overwrite every texel before `getBytes`.
+///
+/// Purgeable state mirrors idleness: an admitted idle buffer is marked
+/// `Empty` on return (its contents are provably rewrite-before-read above,
+/// and returns happen only after completion and CPU copy-out) and an idle
+/// texture `Volatile`; checkout marks the object `NonVolatile` before the
+/// caller touches it, so the system may reclaim idle pooled memory under
+/// pressure without ever discarding bytes a live operation will read.
+///
+/// Accounting invariant: `buffer_bytes`/`texture_bytes` are the sums of
+/// the `bytes` fields of the entries actually in `buffers`/`textures`,
+/// and every entry in those vectors has exactly one outstanding
+/// reservation in `GLOBAL_POOLED_STAGING_BYTES`. Each exit path
+/// (checkout, hysteresis/global eviction, purge, pool drop) removes the
+/// entry, updates the local sums, and releases that one reservation;
+/// returns that are refused reserve nothing.
 #[derive(Default)]
 struct PhoenixStagingPool {
     buffers: Vec<PooledStagingBuffer>,
     buffer_bytes: usize,
     textures: Vec<PooledStagingTexture>,
+    texture_bytes: usize,
 }
 
 impl PhoenixStagingPool {
+    /// Bytes currently held idle by this pool.
+    fn pooled_bytes(&self) -> u64 {
+        pooled_bytes_u64(self.buffer_bytes).saturating_add(pooled_bytes_u64(self.texture_bytes))
+    }
+
+    /// Drop every idle pooled buffer and texture, releasing their global
+    /// reservations after the objects are dropped. Checked-out objects
+    /// are not in the pool and are unaffected. Callable under memory
+    /// pressure via `PhoenixV16Msaa::purge_staging_pool`.
+    fn purge(&mut self) {
+        let buffers = std::mem::take(&mut self.buffers);
+        let textures = std::mem::take(&mut self.textures);
+        let freed_buffers: u64 = buffers
+            .iter()
+            .map(|entry| pooled_bytes_u64(entry.bytes))
+            .fold(0_u64, u64::saturating_add);
+        let freed_textures: u64 = textures
+            .iter()
+            .map(|entry| pooled_bytes_u64(entry.bytes))
+            .fold(0_u64, u64::saturating_add);
+        self.buffer_bytes = 0;
+        self.texture_bytes = 0;
+        drop(buffers);
+        drop(textures);
+        release_global_pooled(freed_buffers.saturating_add(freed_textures));
+    }
+
+    /// Remove the oldest pooled buffer, if any, releasing its reservation
+    /// after the object drops. Returns the freed byte count.
+    fn evict_oldest_buffer(&mut self) -> Option<u64> {
+        if self.buffers.is_empty() {
+            return None;
+        }
+        let evicted = self.buffers.remove(0);
+        self.buffer_bytes = self.buffer_bytes.saturating_sub(evicted.bytes);
+        let bytes = pooled_bytes_u64(evicted.bytes);
+        drop(evicted);
+        release_global_pooled(bytes);
+        Some(bytes)
+    }
+
+    /// Remove the oldest non-pinned pooled texture, if any, releasing its
+    /// reservation after the object drops. Returns the freed byte count.
+    fn evict_oldest_unpinned_texture(&mut self) -> Option<u64> {
+        let index = self
+            .textures
+            .iter()
+            .position(|entry| !pooled_staging_texture_is_pinned(entry.width, entry.height))?;
+        let evicted = self.textures.remove(index);
+        self.texture_bytes = self.texture_bytes.saturating_sub(evicted.bytes);
+        let bytes = pooled_bytes_u64(evicted.bytes);
+        drop(evicted);
+        release_global_pooled(bytes);
+        Some(bytes)
+    }
+
+    /// Reserve `incoming` against the global budget, evicting this pool's
+    /// own idle entries (oldest buffers first, then oldest non-pinned
+    /// textures) only when that alone makes the return fit. When this
+    /// pool cannot free enough, nothing is evicted and the caller drops
+    /// the incoming object unpooled; idle entries of *other* pools are
+    /// never touched from here (the pools share no registry).
+    fn reserve_global_or_evict_own(&mut self, incoming: u64) -> bool {
+        if try_reserve_global_pooled(incoming) {
+            return true;
+        }
+        if incoming > MAX_GLOBAL_POOLED_STAGING_BYTES {
+            return false;
+        }
+        let deficit = global_pooled_staging_bytes()
+            .saturating_add(incoming)
+            .saturating_sub(MAX_GLOBAL_POOLED_STAGING_BYTES);
+        if deficit == 0 {
+            return try_reserve_global_pooled(incoming);
+        }
+        let evictable_textures: u64 = self
+            .textures
+            .iter()
+            .filter(|entry| !pooled_staging_texture_is_pinned(entry.width, entry.height))
+            .map(|entry| pooled_bytes_u64(entry.bytes))
+            .fold(0_u64, u64::saturating_add);
+        let evictable = pooled_bytes_u64(self.buffer_bytes).saturating_add(evictable_textures);
+        if evictable < deficit {
+            return false;
+        }
+        let mut freed = 0_u64;
+        while freed < deficit {
+            let step = match self.evict_oldest_buffer() {
+                Some(bytes) => Some(bytes),
+                None => self.evict_oldest_unpinned_texture(),
+            };
+            match step {
+                Some(bytes) => freed = freed.saturating_add(bytes),
+                None => break,
+            }
+        }
+        freed >= deficit && try_reserve_global_pooled(incoming)
+    }
+
     fn take_buffer(
         &mut self,
         device_id: u64,
@@ -1371,7 +1732,12 @@ impl PhoenixStagingPool {
             entry.device_id == device_id && entry.buffer.0.length() == byte_len
         })?;
         let entry = self.buffers.swap_remove(index);
-        self.buffer_bytes -= byte_len;
+        self.buffer_bytes = self.buffer_bytes.saturating_sub(entry.bytes);
+        release_global_pooled(pooled_bytes_u64(entry.bytes));
+        // Checkout: re-materialize before the caller writes (upload) or
+        // blit-writes (readback) the buffer; `Empty` contents discarded at
+        // return are never read (see the pool doc).
+        set_pooled_buffer_purgeable(&entry.buffer.0, MTLPurgeableState::NonVolatile);
         Some(entry.buffer.0)
     }
 
@@ -1386,23 +1752,32 @@ impl PhoenixStagingPool {
         // this and the next returns are accepted without flapping.
         // Pooled buffers are idle by construction, so an evicted
         // buffer was never in flight or sampled.
-        let sizes: Vec<usize> = self
-            .buffers
-            .iter()
-            .map(|entry| entry.buffer.0.length())
-            .collect();
+        let sizes: Vec<usize> = self.buffers.iter().map(|entry| entry.bytes).collect();
         for _ in 0..staging_buffer_eviction_count(&sizes, byte_len) {
-            let evicted = self.buffers.remove(0);
-            self.buffer_bytes -= evicted.buffer.0.length();
+            self.evict_oldest_buffer();
         }
         if self.buffers.len() >= MAX_POOLED_STAGING_BUFFERS
             || byte_len > MAX_POOLED_STAGING_BYTES.saturating_sub(self.buffer_bytes)
         {
             return;
         }
+        // Global budget: reserve last, immediately before the push that
+        // makes the entry pooled. A refusal drops `buffer` unpooled and
+        // reserves nothing.
+        if !self.reserve_global_or_evict_own(pooled_bytes_u64(byte_len)) {
+            return;
+        }
+        // Return path, admitted only: mark `Empty` (discard contents now,
+        // the strongest reclaim) rather than merely `Volatile`. Safe
+        // because every caller returns the buffer only after its command
+        // buffer completed and any CPU copy-out finished, and every reuse
+        // rewrites the bytes it reads before reading them (uploads rewrite
+        // every tight row byte; readbacks read only blit-written rows).
+        set_pooled_buffer_purgeable(&buffer, MTLPurgeableState::Empty);
         self.buffer_bytes += byte_len;
         self.buffers.push(PooledStagingBuffer {
             device_id,
+            bytes: byte_len,
             buffer: SendSync(buffer),
         });
     }
@@ -1416,7 +1791,14 @@ impl PhoenixStagingPool {
         let index = self.textures.iter().position(|entry| {
             entry.device_id == device_id && entry.width == width && entry.height == height
         })?;
-        Some(self.textures.swap_remove(index).texture.0)
+        let entry = self.textures.swap_remove(index);
+        self.texture_bytes = self.texture_bytes.saturating_sub(entry.bytes);
+        release_global_pooled(pooled_bytes_u64(entry.bytes));
+        // Checkout: protect before the resolve pass renders into the
+        // texture; its previous contents were already read out by the
+        // returning call and are overwritten texel-for-texel on reuse.
+        set_pooled_texture_purgeable(&entry.texture.0, MTLPurgeableState::NonVolatile);
+        Some(entry.texture.0)
     }
 
     fn put_texture(
@@ -1426,6 +1808,16 @@ impl PhoenixStagingPool {
         height: usize,
         texture: Retained<ProtocolObject<dyn MTLTexture>>,
     ) {
+        // Checked before any eviction: an uncountable return evicts nothing.
+        let Some(byte_len) = width
+            .checked_mul(height)
+            .and_then(|pixels| pixels.checked_mul(4))
+        else {
+            return;
+        };
+        if pooled_bytes_u64(byte_len) > MAX_GLOBAL_POOLED_STAGING_BYTES {
+            return;
+        }
         if self.textures.len() >= MAX_POOLED_STAGING_TEXTURES {
             // At the cap: evict oldest-first down to the low-water
             // mark (skipping pinned at-most-256x256 textures), or drop
@@ -1443,18 +1835,59 @@ impl PhoenixStagingPool {
                 return;
             }
             for index in indices.iter().rev() {
-                self.textures.remove(*index);
+                let evicted = self.textures.remove(*index);
+                self.texture_bytes = self.texture_bytes.saturating_sub(evicted.bytes);
+                let bytes = pooled_bytes_u64(evicted.bytes);
+                drop(evicted);
+                release_global_pooled(bytes);
             }
             if self.textures.len() >= MAX_POOLED_STAGING_TEXTURES {
                 return;
             }
         }
+        if !self.reserve_global_or_evict_own(pooled_bytes_u64(byte_len)) {
+            return;
+        }
+        // Return path, admitted only: `Volatile` (discardable under
+        // pressure), not `Empty` — the conservative choice for a GPU-
+        // written result. Safe because the resolve's pixels were copied
+        // out via `getBytes` before return and the next resolve overwrites
+        // every texel (`StoreAndMultisampleResolve`) before reading.
+        set_pooled_texture_purgeable(&texture, MTLPurgeableState::Volatile);
+        self.texture_bytes += byte_len;
         self.textures.push(PooledStagingTexture {
             device_id,
             width,
             height,
+            bytes: byte_len,
             texture: SendSync(texture),
         });
+    }
+}
+
+impl Drop for PhoenixStagingPool {
+    fn drop(&mut self) {
+        // Release exactly the reservations of the entries still pooled at
+        // drop (entries already checked out, evicted, or purged released
+        // theirs on exit and are no longer in these vectors), after those
+        // objects have dropped. Without this, dropping a
+        // `PhoenixV16Msaa` would leak its pooled bytes against the global
+        // budget for the life of the process.
+        let buffers = std::mem::take(&mut self.buffers);
+        let textures = std::mem::take(&mut self.textures);
+        let freed_buffers: u64 = buffers
+            .iter()
+            .map(|entry| pooled_bytes_u64(entry.bytes))
+            .fold(0_u64, u64::saturating_add);
+        let freed_textures: u64 = textures
+            .iter()
+            .map(|entry| pooled_bytes_u64(entry.bytes))
+            .fold(0_u64, u64::saturating_add);
+        self.buffer_bytes = 0;
+        self.texture_bytes = 0;
+        drop(buffers);
+        drop(textures);
+        release_global_pooled(freed_buffers.saturating_add(freed_textures));
     }
 }
 
@@ -1535,6 +1968,28 @@ impl PhoenixV16Msaa {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .put_texture(device_id, width, height, texture);
+    }
+
+    /// Drop every idle pooled staging buffer and texture held by this
+    /// placement, releasing their bytes against the process-global
+    /// pooled-staging budget. Intended as the memory-pressure hook for
+    /// this pool: objects checked out by an in-flight staging operation
+    /// are not in the pool and are unaffected. Contents are rewritten
+    /// before any reuse, so purging is semantics-preserving.
+    pub fn purge_staging_pool(&self) {
+        self.staging_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .purge();
+    }
+
+    /// Idle pooled staging bytes held by this placement alone.
+    #[must_use]
+    pub fn staging_pool_bytes(&self) -> u64 {
+        self.staging_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pooled_bytes()
     }
 
     pub(crate) fn phoenix_v368_depth_texture(
@@ -1781,22 +2236,72 @@ impl NativeCompute {
         {
             return Err(MetalError::new("MSAA placement", "host footprint or alias"));
         }
-        let heap = if let Some(a) = alias {
+        // Cumulative gate: this placement's heap capacity counts
+        // against the same process-global registry as HeapArena, in
+        // addition to any loader-side count/byte caps. Refuse before
+        // allocating when the counted live total plus this heap would
+        // exceed the device target (see `heap_cumulative_admits`);
+        // under budget this changes nothing. Aliases reserve nothing
+        // new: they share the original heap's reservation.
+        let snapshot = self.device_memory_snapshot();
+        let predicted_bytes = pooled_bytes_u64(bytes.max(req.size));
+        let cumulative = live_placement_heap_bytes();
+        if alias.is_none() && !heap_cumulative_admits(&snapshot, cumulative, predicted_bytes) {
+            return Err(MetalError::new(
+                "MSAA placement",
+                format!(
+                    "cumulative live placement heap bytes {cumulative} + {predicted_bytes} would exceed the device memory target of {} bytes (allocated {} bytes)",
+                    snapshot.target_bytes(0),
+                    snapshot.allocated_bytes
+                ),
+            ));
+        }
+        let (heap, heap_budget) = if let Some(a) = alias {
             if a.bytes != bytes {
                 return Err(MetalError::new("MSAA placement", "alias extent mismatch"));
             }
-            Arc::clone(&a.heap)
+            (Arc::clone(&a.heap), Arc::clone(&a.heap_budget))
         } else {
             let hd = MTLHeapDescriptor::new();
             hd.setType(MTLHeapType::Placement);
             hd.setStorageMode(MTLStorageMode::Private);
             hd.setResourceOptions(MTLResourceOptions::StorageModePrivate);
+            // Hazard tracking left at the heap default (untracked per
+            // MTLHeapDescriptor.h): every use below waits for completion
+            // and aliased placements are never submitted concurrently.
             hd.setSize(bytes.max(req.size));
-            Arc::new(SendSync(device.newHeapWithDescriptor(&hd).ok_or_else(
+            let heap = Arc::new(SendSync(device.newHeapWithDescriptor(&hd).ok_or_else(
                 || MetalError::new("MSAA placement", "heap allocation failed"),
-            )?))
+            )?));
+            // The heap must cover the texture footprint, not just the
+            // guest extent: placement at offset 0 is undefined when
+            // `req.size > heap.size` (MTLHeap.h).
+            if heap.0.size() < bytes.max(req.size) {
+                return Err(MetalError::new("MSAA placement", "heap capacity"));
+            }
+            // Reserve the heap's actual size (Metal may round the
+            // requested extent up), not the requested bytes. On
+            // failure the heap drops unused and nothing was reserved;
+            // on later placement failure the guard drops likewise.
+            let counted_bytes = pooled_bytes_u64(heap.0.size());
+            if !try_reserve_live_heap_bytes(&snapshot, counted_bytes) {
+                return Err(MetalError::new(
+                    "MSAA placement",
+                    format!(
+                        "cumulative live placement heap bytes {} + {counted_bytes} would exceed the device memory target of {} bytes",
+                        live_placement_heap_bytes(),
+                        snapshot.target_bytes(0)
+                    ),
+                ));
+            }
+            (
+                heap,
+                Arc::new(LiveHeapBytesGuard {
+                    bytes: counted_bytes,
+                }),
+            )
         };
-        if heap.0.size() < bytes {
+        if heap.0.size() < bytes.max(req.size) {
             return Err(MetalError::new("MSAA placement", "heap capacity"));
         }
         // SAFETY: offset 0 is aligned and the queried footprint fits. Aliased
@@ -1812,6 +2317,7 @@ impl NativeCompute {
         }
         Ok(PhoenixV16Msaa {
             heap,
+            heap_budget,
             _texture: SendSync(texture),
             bytes,
             staging_pool: Mutex::new(PhoenixStagingPool::default()),
@@ -3017,6 +3523,22 @@ mod sampler_tests {
     }
 
     #[test]
+    fn staging_global_budget_admission_bounds_the_total() {
+        // 256 MiB total across all pools: at the budget nothing more is
+        // admitted, exactly at it fits, and an over-budget single return
+        // or an overflowing sum never fits.
+        assert!(global_pooled_admits(0, MAX_GLOBAL_POOLED_STAGING_BYTES));
+        assert!(global_pooled_admits(MAX_GLOBAL_POOLED_STAGING_BYTES - 1, 1));
+        assert!(!global_pooled_admits(MAX_GLOBAL_POOLED_STAGING_BYTES, 1));
+        assert!(!global_pooled_admits(
+            0,
+            MAX_GLOBAL_POOLED_STAGING_BYTES + 1
+        ));
+        assert!(!global_pooled_admits(u64::MAX, 1));
+        assert!(global_pooled_admits(12345, 0));
+    }
+
+    #[test]
     fn sampler_find_static_sampler_is_unique_or_an_error() {
         let mut pixel_words = static_words(0);
         pixel_words[10] = 2;
@@ -3050,5 +3572,54 @@ mod sampler_tests {
         assert!(heap_size_within_budget(64 << 20, 64 << 20));
         assert!(heap_size_within_budget(1, 64 << 20));
         assert!(!heap_size_within_budget((64 << 20) + 1, 64 << 20));
+    }
+
+    fn memory_snapshot(
+        allocated_bytes: u64,
+        recommended_working_set_bytes: u64,
+    ) -> MetalDeviceMemory {
+        MetalDeviceMemory {
+            allocated_bytes,
+            recommended_working_set_bytes,
+            max_buffer_length_bytes: 0,
+            unified_memory: true,
+            highest_known_apple_family: None,
+            metal4_family_supported: false,
+            argument_buffer_tier: None,
+            bc_texture_compression_supported: false,
+            max_threads_per_threadgroup: [0; 3],
+            max_threadgroup_memory_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn cumulative_heap_admits_unknown_and_tiny_targets() {
+        // Unknown recommendation: target is zero, nothing is clamped.
+        let unknown = memory_snapshot(u64::MAX, 0);
+        assert!(heap_cumulative_admits(&unknown, u64::MAX, u64::MAX));
+        // Tiny budget at/below the 256 MiB least margin also yields a
+        // zero target; admission must not refuse everything there.
+        let tiny = memory_snapshot(0, 128 << 20);
+        assert_eq!(tiny.target_bytes(0), 0);
+        assert!(heap_cumulative_admits(&tiny, 0, 64 << 20));
+    }
+
+    #[test]
+    fn cumulative_heap_admission_uses_target_and_snapshot_allocated() {
+        let gib = 1u64 << 30;
+        // 16 GiB recommendation gives a 15 GiB target.
+        let reading = memory_snapshot(0, 16 * gib);
+        assert_eq!(reading.target_bytes(0), 15 * gib);
+        // Cumulative total at the target fits; past it does not.
+        assert!(heap_cumulative_admits(&reading, 14 * gib, gib));
+        assert!(!heap_cumulative_admits(&reading, 14 * gib, gib + 1));
+        assert!(!heap_cumulative_admits(&reading, u64::MAX, 1));
+        // The snapshot leg: allocated bytes plus the cumulative total
+        // (conservatively double-counting live heaps already inside
+        // allocated) must also stay at or under the target.
+        let busy = memory_snapshot(14 * gib, 16 * gib);
+        assert!(heap_cumulative_admits(&busy, 0, gib));
+        assert!(!heap_cumulative_admits(&busy, 0, 2 * gib));
+        assert!(heap_cumulative_admits(&busy, 0, 0));
     }
 }

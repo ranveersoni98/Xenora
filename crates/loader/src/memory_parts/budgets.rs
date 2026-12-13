@@ -18,12 +18,16 @@ impl GuestMemory {
                     logical += *len as u64;
                     resident += pages.len() as u64 * W49_PAGE as u64;
                 }
-                RegionData::PhoenixPhysical { views } => {
-                    logical += views.len() as u64 * PHOENIX_PHYSICAL_PAGE as u64;
-                }
                 _ => {}
             }
         }
+        // PhoenixPhysical: charge logical once per unique canonical token,
+        // not per alias view (CPU/GPU windows, duplicate scatter slots all
+        // clone the one binding slice for a token). Mirrors the resident
+        // loop below, which counts each store once. Compaction in
+        // regions.rs drops a binding (and then its store) only when the
+        // token is gone, so this charge is released with it.
+        logical += self.phoenix_physical_bindings.len() as u64 * PHOENIX_PHYSICAL_PAGE as u64;
         for store in &self.phoenix_physical_stores {
             resident += store.lock().expect("physical backing").allocated_bytes() as u64;
         }
@@ -368,47 +372,64 @@ impl GuestMemory {
         permissions: MemoryPermissions,
         alignment: u64,
     ) -> Result<u64, MemoryError> {
-        // Logical pool is shared with the Wave49 GPU-VA and PhoenixPhysical
-        // regions: `wave50_xmem_usage` already counts every `Wave49`-data
-        // region by length, whatever its allocation kind, so the sparse
-        // XMem region inserted below draws on the same pool exactly once.
+        let base = if requested_base == 0 {
+            self.find_dynamic_base_aligned(size, alignment)?
+        } else {
+            requested_base
+        };
+        self.insert_wave49_sparse_retagged(base, size, permissions, AllocationKind::Xmem)?;
+        Ok(base)
+    }
+
+    /// Insert one demand-backed (Wave49) region at `base` and retag its
+    /// ownership to `allocation`. Shared by the XMem overflow path above
+    /// and the large descriptor-heap mappings in `heaps.rs`.
+    ///
+    /// The logical pool is shared with the Wave49 GPU-VA,
+    /// PhoenixPhysical, sparse Virtual and sparse XMem regions:
+    /// `wave50_xmem_usage` counts every `Wave49`-data region by length,
+    /// whatever its allocation kind, so a region inserted here draws on
+    /// the same pool exactly once, and releasing it (where a release
+    /// path exists for `allocation`) frees the charge. One region per
+    /// allocation, mirroring the heap/HostCom region-count bound in
+    /// `map_dynamic_allocation_aligned`: the logical cap bounds total
+    /// bytes, this bounds table growth from many tiny requests.
+    ///
+    /// `insert_region` builds demand-backed pages only for
+    /// `Wave49Committed`; insert under that kind to reuse its exact
+    /// overlap/reservation checks, then retag ownership. `insert_region`
+    /// already sets `allocation_base == base`, so the retagged region's
+    /// ownership identity is unchanged: exact-base release paths (XMem,
+    /// HostCom-via-heap) find it exactly as a dense region, and no
+    /// guest-visible state is observable between the two steps (one
+    /// `&mut self`, no callouts). Retagged regions are deliberately
+    /// invisible to the `Wave49Committed`-only surfaces (`wave49_release_gpu_va`,
+    /// `clxxvii_sparse_backing`, sparse decommit), exactly as for sparse
+    /// XMem/Virtual regions.
+    fn insert_wave49_sparse_retagged(
+        &mut self,
+        base: u64,
+        size: usize,
+        permissions: MemoryPermissions,
+        allocation: AllocationKind,
+    ) -> Result<(), MemoryError> {
         let (logical_used, _) = self.wave50_xmem_usage();
         let logical_cap = self.wave50_budget().logical;
         if (size as u64) > logical_cap.saturating_sub(logical_used) {
             return Err(MemoryError::AllocationFailed);
         }
-        // One region per allocation, mirroring the heap/HostCom region-count
-        // bound in `map_dynamic_allocation_aligned`: the logical cap bounds
-        // total bytes, this bounds table growth from many tiny requests.
         let sparse_regions = self
             .regions
             .iter()
             .filter(|region| {
-                region.allocation == AllocationKind::Xmem
+                region.allocation == allocation
                     && matches!(region.data, RegionData::Wave49 { .. })
             })
             .count();
         if sparse_regions >= 262_144 {
             return Err(MemoryError::AllocationFailed);
         }
-        let base = if requested_base == 0 {
-            self.find_dynamic_base_aligned(size, alignment)?
-        } else {
-            requested_base
-        };
-        // `insert_region` builds demand-backed pages only for
-        // `Wave49Committed`; insert under that kind to reuse its exact
-        // overlap/reservation checks, then retag ownership as XMem. No
-        // guest-visible state is observable between the two steps (one
-        // `&mut self`, no callouts), and the retagged region is
-        // indistinguishable from a dense XMem region to ownership queries.
-        self.insert_region(
-            base,
-            size,
-            permissions,
-            &[],
-            AllocationKind::Wave49Committed,
-        )?;
+        self.insert_region(base, size, permissions, &[], AllocationKind::Wave49Committed)?;
         let region = self
             .regions
             .iter_mut()
@@ -417,9 +438,9 @@ impl GuestMemory {
                     && region.allocation == AllocationKind::Wave49Committed
                     && region.data.len() == size
             })
-            .expect("sparse XMem region just inserted");
-        region.allocation = AllocationKind::Xmem;
-        Ok(base)
+            .expect("sparse region just inserted");
+        region.allocation = allocation;
+        Ok(())
     }
 
     /// Committed private bytes outside XMem allocations, and bytes held by
@@ -626,6 +647,85 @@ impl GuestMemory {
         Ok(base)
     }
 
+    /// Guest backing for an extended-form descriptor heap
+    /// (`CreateDescriptorHeap` with a zero requested address and a byte
+    /// span; see `heaps.rs`). Small spans keep the dense
+    /// [`Self::map_com_object_allocation`] path exactly. Spans above
+    /// 4 MiB commit no host bytes up front: one demand-backed Wave49
+    /// region retagged to `HostCom` (see
+    /// [`Self::insert_wave49_sparse_retagged`]), bounded by the Wave50
+    /// logical pool at allocation and the resident pool at first
+    /// nonzero write. A 1,245,184-slot heap is ~38 MiB; mapping it
+    /// dense charged that much host memory before any descriptor was
+    /// written.
+    ///
+    /// Ownership is unchanged from the dense path: the region sits at
+    /// its exact base under `HostCom` with the exact requested size in
+    /// `heap_exact_bytes` under `PROCESS_HEAP`, so
+    /// `release_heap_allocation(PROCESS_HEAP, base)` (the heap release
+    /// path's HostCom special case) and `heap_allocation_size` behave
+    /// exactly as for a dense backing. If the sparse pools are
+    /// exhausted, fall back to the dense mapping rather than failing
+    /// heap creation the dense path would have admitted.
+    pub(crate) fn map_descriptor_backing_allocation(
+        &mut self,
+        size: usize,
+    ) -> Result<u64, MemoryError> {
+        const DENSE_DIRECT_MAX: u64 = 4 << 20;
+        let commit = heap_commit(size);
+        if (commit as u64) <= DENSE_DIRECT_MAX {
+            return self.map_com_object_allocation(size);
+        }
+        let base = self.find_dynamic_base_aligned(commit, ALLOCATION_GRANULARITY)?;
+        match self.insert_wave49_sparse_retagged(
+            base,
+            commit,
+            MemoryPermissions::READ_WRITE,
+            AllocationKind::HostCom,
+        ) {
+            Ok(()) => {
+                self.heap_exact_bytes.insert((PROCESS_HEAP, base), size);
+                Ok(base)
+            }
+            Err(_) => self.map_com_object_allocation(size),
+        }
+    }
+
+    /// Map the CPU-handle range of a synthetic/token descriptor heap at
+    /// a fixed `base` (see `heaps.rs`), preserving `map_region`'s
+    /// ownership kind (`ImageOrStatic`, `allocation_base == base`).
+    /// Small ranges stay dense, where the `dense_read_span` fast paths
+    /// (DBT probe, guest/host copies) apply. Ranges above 4 MiB become
+    /// one demand-backed Wave49 region retagged to `ImageOrStatic`:
+    /// those fast paths return `None` for Wave49 data and every caller
+    /// already falls through to the checked read/write paths, and
+    /// writes materialize pages one at a time under the Wave50 resident
+    /// cap. There is no release path for these ranges today (dense or
+    /// sparse): they live for the process lifetime, so a sparse range
+    /// holds its Wave50 logical charge for that lifetime too. On sparse
+    /// failure, fall back to dense `map_region` so the caller's
+    /// best-effort semantics are unchanged.
+    pub(crate) fn map_descriptor_heap_range(
+        &mut self,
+        base: u64,
+        size: usize,
+        permissions: MemoryPermissions,
+    ) -> Result<(), MemoryError> {
+        const DENSE_DIRECT_MAX: u64 = 4 << 20;
+        if (size as u64) <= DENSE_DIRECT_MAX {
+            return self.map_region(base, size, permissions);
+        }
+        match self.insert_wave49_sparse_retagged(
+            base,
+            size,
+            permissions,
+            AllocationKind::ImageOrStatic,
+        ) {
+            Ok(()) => Ok(()),
+            Err(_) => self.map_region(base, size, permissions),
+        }
+    }
+
     fn map_dynamic_allocation(
         &mut self,
         requested_base: u64,
@@ -687,9 +787,12 @@ impl GuestMemory {
     /// on it: demand-backed XMem overflow regions (`map_xmem_sparse_allocation`)
     /// commit nothing at allocation time and are bounded instead by the
     /// Wave50 logical pool at allocation and the resident pool at first
-    /// write. Virtual regions are always dense (the virtual-commit paths
-    /// assert it), so Virtual accounting is unchanged; heap and other kinds
-    /// are dense by construction and keep counting every region.
+    /// write. The same dense-only rule now covers HostCom: large
+    /// descriptor-heap backing (`map_descriptor_backing_allocation`)
+    /// inserts demand-backed HostCom regions that must not charge the
+    /// dense HostCom budget, or later small COM vtable allocations would
+    /// be refused against bytes that hold no host storage. Heap and other
+    /// kinds are dense by construction and keep counting every region.
     fn dynamic_bytes(&self, allocation: AllocationKind) -> usize {
         self.regions
             .iter()
@@ -700,6 +803,10 @@ impl GuestMemory {
                         region.allocation,
                         AllocationKind::Virtual | AllocationKind::Xmem
                     ) && matches!(region.data, RegionData::Dense(_))
+                }
+                AllocationKind::HostCom => {
+                    region.allocation == AllocationKind::HostCom
+                        && matches!(region.data, RegionData::Dense(_))
                 }
                 _ => region.allocation == allocation,
             })
@@ -974,5 +1081,82 @@ mod xmem_budget_tests {
         assert!(memory.read_u8(sparse1).is_err());
         assert_eq!(memory.wave50_xmem_usage(), (0x1000, 0));
         assert!(memory.release_xmem_allocation(dense_fill));
+    }
+
+    #[test]
+    fn descriptor_backing_small_stays_dense_and_large_is_sparse_hostcom() {
+        let mut memory = GuestMemory::new();
+        memory.wave50_limits = Some(Wave50Budget {
+            logical: 64 * 1024 * 1024,
+            resident: 16 * 1024 * 1024,
+        });
+
+        // Small backing keeps the exact dense COM-object path.
+        let small = memory.map_descriptor_backing_allocation(0x1000).unwrap();
+        assert!(matches!(region_data(&memory, small), RegionData::Dense(_)));
+        assert_eq!(memory.heap_allocation_size(PROCESS_HEAP, small), Some(0x1000));
+        assert!(memory.release_heap_allocation(PROCESS_HEAP, small));
+        assert!(!memory.release_heap_allocation(PROCESS_HEAP, small));
+
+        // Large backing (>4 MiB commit) is one demand-backed HostCom
+        // region: no host bytes up front, exact size recorded under
+        // PROCESS_HEAP, far bytes read zero, and the heap release path
+        // frees it by exact base exactly once (dropping the logical
+        // charge).
+        let size = 0x500123usize;
+        let commit = heap_commit(size);
+        let large = memory.map_descriptor_backing_allocation(size).unwrap();
+        assert!(matches!(
+            region_data(&memory, large),
+            RegionData::Wave49 { .. }
+        ));
+        assert_eq!(memory.dynamic_bytes(AllocationKind::HostCom), 0);
+        assert_eq!(memory.heap_allocation_size(PROCESS_HEAP, large), Some(size));
+        assert_eq!(memory.wave50_xmem_usage().0, commit as u64);
+        assert_eq!(memory.read_u8(large + commit as u64 - 1), Ok(0));
+        memory.write_u8(large + commit as u64 - 1, 0xa5).unwrap();
+        assert_eq!(memory.read_u8(large + commit as u64 - 1), Ok(0xa5));
+        // Sparse regions have no dense fast path.
+        assert!(memory.dense_read_span(large, 8).is_none());
+        assert!(memory.release_heap_allocation(PROCESS_HEAP, large));
+        assert!(!memory.release_heap_allocation(PROCESS_HEAP, large));
+        assert_eq!(memory.heap_allocation_size(PROCESS_HEAP, large), None);
+        assert_eq!(memory.wave50_xmem_usage(), (0, 0));
+    }
+
+    #[test]
+    fn descriptor_heap_range_small_stays_dense_and_large_is_sparse() {
+        let mut memory = GuestMemory::new();
+        memory.wave50_limits = Some(Wave50Budget {
+            logical: 64 * 1024 * 1024,
+            resident: 16 * 1024 * 1024,
+        });
+
+        // Small synthetic/token range: dense, dense fast path applies.
+        memory
+            .map_descriptor_heap_range(0x5000_0000_0000, 0x2000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        assert!(matches!(
+            region_data(&memory, 0x5000_0000_0000),
+            RegionData::Dense(_)
+        ));
+        assert!(memory.dense_read_span(0x5000_0000_0000, 8).is_some());
+
+        // Large range: demand-backed, far slot writable/readable, no
+        // dense fast path, allocation identity stays at the exact base.
+        let base = 0x6000_0000_0000u64;
+        let size = 0x500000usize;
+        memory
+            .map_descriptor_heap_range(base, size, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        assert!(matches!(region_data(&memory, base), RegionData::Wave49 { .. }));
+        assert!(memory.dense_read_span(base, 8).is_none());
+        assert_eq!(memory.read_u8(base + size as u64 - 1), Ok(0));
+        memory.write_u8(base + size as u64 - 1, 0x5a).unwrap();
+        assert_eq!(memory.read_u8(base + size as u64 - 1), Ok(0x5a));
+        let info = memory.committed_region_info(base).unwrap();
+        assert_eq!(info.base, base);
+        assert_eq!(info.allocation_base, base);
+        assert_eq!(info.end, base + size as u64);
     }
 }

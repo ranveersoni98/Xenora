@@ -13,9 +13,9 @@ use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::sel;
 use objc2_metal::{
     MTLAllocation, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus,
-    MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLOrigin, MTLPixelFormat, MTLRegion,
-    MTLResidencySet, MTLResidencySetDescriptor, MTLResource, MTLResourceOptions, MTLSize,
-    MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
+    MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLOrigin, MTLPixelFormat, MTLPurgeableState,
+    MTLRegion, MTLResidencySet, MTLResidencySetDescriptor, MTLResource, MTLResourceOptions,
+    MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
 use xenora_texture::{SamplerError, TextureMetadata};
 
@@ -165,6 +165,17 @@ const fn staging_residency_os_supported(major_version: isize) -> bool {
     major_version >= 15
 }
 
+/// Set the retained staging buffer's purgeable state, guarded on the
+/// selector (`MTLBuffer: MTLResource`, so the generated
+/// `setPurgeableState:` binding applies; see the pool helpers in
+/// `resources.rs`). Only the staging buffer is ever marked this way —
+/// never the sampled texture, whose contents are live data.
+fn set_staging_buffer_purgeable(buffer: &ProtocolObject<dyn MTLBuffer>, state: MTLPurgeableState) {
+    if buffer.respondsToSelector(sel!(setPurgeableState:)) {
+        let _ = buffer.setPurgeableState(state);
+    }
+}
+
 /// Safe wrapper owning a native Metal sampled 2D texture.
 ///
 /// The historical name says RGBA8: every constructor except
@@ -194,7 +205,10 @@ pub struct MetalRgba8Texture {
     /// the synchronous (wait-completed) calls below, and every call
     /// overwrites the region it reads before encoding, so a retained
     /// buffer from an earlier, larger upload is safe to reuse at a
-    /// smaller size. `None` until the first staged upload.
+    /// smaller size. `None` until the first staged upload. Between calls
+    /// it is marked `MTLPurgeableState::Empty` (rewrite-before-read, see
+    /// `execute_staged_plan`) and marked `NonVolatile` again on checkout
+    /// in `staging_buffer_for`.
     staging_buffer: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
     /// Lazily built residency set pairing this texture with the retained
     /// staging buffer, attached per command buffer (`useResidencySet:`)
@@ -818,6 +832,19 @@ impl MetalRgba8Texture {
                 self.encode_staged(queue, &staging, residency_set.as_deref(), submission)
             })?;
         }
+        // Idle again: every submission waited for completion, so no GPU
+        // work references the staging buffer, and the next call rewrites
+        // every byte its blits read before encoding (see the field doc).
+        // `Empty` therefore discards only dead bytes. End and drop the
+        // retained residency set first: its outstanding
+        // `requestResidency` would pin the emptied buffer (marking it
+        // `Empty` while the claim stands cannot purge it), and
+        // `staging_residency_set_for` rebuilds the pairing on the next
+        // call (the same drop a buffer replacement already performs).
+        // Error returns above skip this and leave the buffer
+        // `NonVolatile` with the set retained.
+        self.drop_staging_residency_set();
+        set_staging_buffer_purgeable(&staging, MTLPurgeableState::Empty);
         Ok(StagedUploadReport {
             submissions: plan.len(),
             peak_staging_bytes: staging_len,
@@ -835,24 +862,49 @@ impl MetalRgba8Texture {
         if let Some(buffer) = &self.staging_buffer
             && buffer.length() >= needed
         {
+            // Checkout of the retained buffer: undo the `Empty` marking
+            // from the last completed call, synchronously, before the
+            // caller writes into `contents()`.
+            set_staging_buffer_purgeable(buffer, MTLPurgeableState::NonVolatile);
             return Ok(Retained::clone(buffer));
         }
         let device = self.texture.device();
         let buffer = device
             .newBufferWithLength_options(needed, MTLResourceOptions::StorageModeShared)
             .ok_or_else(|| MetalError::new("newBufferWithLength", "staging allocation failed"))?;
+        // Fresh buffers are `NonVolatile` by default; set it anyway so
+        // every buffer handed out here carries the same invariant.
+        set_staging_buffer_purgeable(&buffer, MTLPurgeableState::NonVolatile);
         self.staging_buffer = Some(Retained::clone(&buffer));
         // The retained residency set pairs the texture with the *old*
         // staging buffer; drop it so the next staged call rebuilds the
         // pairing against this buffer instead of attaching a stale set.
         // No in-flight command buffer can still use it: this executor
         // waits for every submission before returning.
-        self.staging_residency_set = None;
+        self.drop_staging_residency_set();
         Ok(buffer)
     }
 
+    /// End residency on the retained staging set, if any, and drop it.
+    /// `endResidency` is explicit rather than relying on the drop to
+    /// deallocate the set: a clone can still be live in the caller's
+    /// `execute_staged_plan` frame when the field is taken, and the
+    /// claim must end before the staging buffer is marked `Empty` or
+    /// replaced. Mirrors the `endResidency` in `resources.rs`'
+    /// `ArenaState` drop. Safe at both call sites because this
+    /// executor waits for every submission before returning, so no
+    /// command buffer still references the set.
+    fn drop_staging_residency_set(&mut self) {
+        if let Some(set) = self.staging_residency_set.take() {
+            set.endResidency();
+        }
+    }
+
     /// The residency set pairing this texture with `staging`, built on
-    /// first use and retained on the texture. Returns `None` (the upload
+    /// first use and retained while the staging buffer is checked out;
+    /// a completed staged call drops it together with the buffer's
+    /// `Empty` marking, so this rebuilds it on the next call. Returns
+    /// `None` (the upload
     /// then proceeds exactly as before) when the OS is older than
     /// macOS 15 or the device lacks `newResidencySetWithDescriptor:error:`.
     /// A set created here is committed and residency requested before any

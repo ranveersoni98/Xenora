@@ -1434,7 +1434,9 @@ mod phoenix_shared_physical_tests {
             m.write_u64(0x100300 + i as u64 * 8, token).unwrap();
         }
         assert_eq!(m.phoenix_scatter_map(0x100200, 3, 0x100300), Ok(()));
-        assert_eq!(m.wave50_xmem_usage(), (before.0 + 3 * PAGE, before.1));
+        // Alias windows over already-bound tokens charge no new logical
+        // bytes (unique-token accounting, RAM audit R5).
+        assert_eq!(m.wave50_xmem_usage(), before);
         assert_eq!(m.read_u64(alias + PAGE - 4).unwrap(), 0x12345678abcdef01);
         m.write_u64(alias + 2 * PAGE, 0xdeadbeef).unwrap();
         assert_eq!(m.read_u64(base).unwrap(), 0xdeadbeef);
@@ -1446,7 +1448,10 @@ mod phoenix_shared_physical_tests {
         assert_eq!(m.read_u64(alias + 2 * PAGE + 8).unwrap(), 0);
         assert_eq!(m.read_u32(base + PAGE).unwrap(), 0x12345678);
         assert!(m.read_u64(alias + 3 * PAGE).is_err());
-        assert!(m.cxiv_free_pages(1, 0x100100).is_err());
+        // Freeing still-mapped tokens is a no-op success (reference
+        // model frees what it can); alias backing stays alive.
+        assert_eq!(m.cxiv_free_pages(1, 0x100100), Ok(()));
+        assert_eq!(m.read_u32(base + PAGE).unwrap(), 0x12345678);
         assert!(!m.wave49_release_gpu_va(alias));
 
         // PHOENIX_STREAM_BATCH_V1: unaligned bulk writes crossing a 64 KiB

@@ -197,8 +197,9 @@ impl GraphicsContext {
     /// When the version changed but the cached snapshot Arc is uniquely
     /// owned (the previous execution context was dropped, the usual
     /// pump/submit shape), the cached map is updated in place instead
-    /// of deep-cloning every entry (compiled MSL strings, plan code,
-    /// ABIs) again: destroyed handles are retained out, inserted and
+    /// of deep-cloning every entry (plan code, ABIs; compiled MSL is an
+    /// `Arc<str>`, so cloning an entry shares the MSL allocation):
+    /// destroyed handles are retained out, inserted and
     /// shape-changed entries are cloned in, and unchanged entries keep
     /// their existing allocation. Creation bumps the version per
     /// pipeline, so a full re-clone at the first step after a creation
@@ -269,6 +270,7 @@ impl GraphicsContext {
             (None, None) => false,
             (Some(old), Some(new)) => {
                 old.msl != new.msl
+                    || old.prepared_desc != new.prepared_desc
                     || old.uses_textures != new.uses_textures
                     || match (&old.prepared, &new.prepared) {
                         (None, None) => false,
@@ -361,7 +363,7 @@ impl GraphicsContext {
                 && res.guest_backing_addr.is_some_and(|base| {
                     base < end
                         && base
-                            .checked_add(res.data.len() as u64)
+                            .checked_add(res.shadow_len)
                             .is_none_or(|stop| desc.base < stop)
                 })
             {
@@ -584,14 +586,14 @@ impl GraphicsContext {
             .phoenix_v368_resolve
             .as_ref()
             .ok_or(GraphicsError::NativeMetalRequired)?(&a.token)?;
-        if raw.len() != b.data.len() {
+        if raw.len() != (b.data.len() as u64).max(b.shadow_len) as usize {
             return Err(GraphicsError::InvalidDescriptor);
         }
-        self.resources
-            .get_mut(&dst)
-            .unwrap()
-            .data
-            .copy_from_slice(&raw);
+        let dst_res = self.resources.get_mut(&dst).unwrap();
+        if dst_res.data.len() != raw.len() {
+            dst_res.materialize_shadow();
+        }
+        dst_res.data.copy_from_slice(&raw);
         // Sampled like the present-frame logs in presentation.rs: first
         // three resolves, then every 120th, instead of one line per resolve.
         static MSAA_RESOLVE_SEQ: std::sync::atomic::AtomicUsize =
@@ -1004,7 +1006,7 @@ impl GraphicsContext {
                     || r.desc.mip_levels != 1
                     || r.desc.width != w as u64
                     || r.desc.height as usize != h
-                    || r.data.len() != size
+                    || (r.data.len() as u64).max(r.shadow_len) as usize != size
                     || self.swizzle_modes.contains_key(&handle)
                 {
                     return Err(GraphicsError::InvalidDescriptor);
@@ -1014,7 +1016,16 @@ impl GraphicsContext {
                     (Some(base), Some(mem)) => {
                         Self::read_resource_with_backing(r, mem, 0, &mut seed, Some(base))?;
                     }
-                    _ => seed.copy_from_slice(&r.data),
+                    _ => {
+                        if r.data.len() == seed.len() {
+                            seed.copy_from_slice(&r.data);
+                        } else {
+                            // Bind-dropped shadow with no live backing
+                            // path: capacity is shadow_len, contents are
+                            // unrecoverable zeros (never pooled stale bytes).
+                            seed.fill(0);
+                        }
+                    }
                 }
                 backings[i] = r.guest_backing_addr;
                 seeds[i] = seed;
@@ -1810,6 +1821,7 @@ impl GraphicsContext {
             .try_reserve_exact(size.saturating_sub(r.data.len()))
             .map_err(|_| GraphicsError::InvalidDescriptor)?;
         r.data.resize(size, 0);
+        r.shadow_len = size as u64;
         r.dxgi_format = format;
         r.desc.format_rgba8 = false;
         // R8 remains a typed sampled resource. All other new color formats
@@ -2132,7 +2144,7 @@ impl GraphicsContext {
         let compiled = with_serial_pso_compile(|| {
             compiler(vertex, pixel, &attachments, spec.depth_format, topology)
         })?;
-        if compiled.prepared.is_none() || compiled.msl != translated.msl {
+        if compiled.prepared.is_none() || &*compiled.msl != translated.msl.as_str() {
             return Err(GraphicsError::Unsupported(
                 "V36 backend did not prepare the exact translation",
             ));
@@ -2372,11 +2384,10 @@ impl GraphicsContext {
                     "V36 multi-target depth attachment",
                 ));
             }
-            let prepared = entry
-                .compiled
-                .as_ref()
-                .and_then(|c| c.prepared.as_ref())
-                .ok_or(GraphicsError::NativeMetalRequired)?;
+            let (prepared, prepared_desc) = match entry.compiled.as_ref() {
+                Some(c) => (c.prepared.as_ref(), c.prepared_desc.as_ref()),
+                None => (None, None),
+            };
             let renderer = self
                 .phoenix_v36_graphics_renderer
                 .clone()
@@ -2399,6 +2410,7 @@ impl GraphicsContext {
                     renderer(&PhoenixV36GraphicsDraw {
                         target_handle,
                         prepared,
+                        prepared_desc,
                         root_packet: &packet,
                         indices,
                         vertex_count: issued_count,
@@ -2508,11 +2520,10 @@ impl GraphicsContext {
                 .checked_mul(height)
                 .and_then(|p| p.checked_mul(4))
                 .ok_or(GraphicsError::InvalidViewport)?;
-            let prepared = entry
-                .compiled
-                .as_ref()
-                .and_then(|c| c.prepared.as_ref())
-                .ok_or(GraphicsError::NativeMetalRequired)?;
+            let (prepared, prepared_desc) = match entry.compiled.as_ref() {
+                Some(c) => (c.prepared.as_ref(), c.prepared_desc.as_ref()),
+                None => (None, None),
+            };
             let renderer = self
                 .phoenix_v36_graphics_renderer
                 .clone()
@@ -2524,6 +2535,7 @@ impl GraphicsContext {
                 additional: &[],
                 target_handle,
                 prepared,
+                prepared_desc,
                 root_packet: &packet,
                 indices,
                 vertex_count: issued_count,
@@ -2652,11 +2664,10 @@ impl GraphicsContext {
                 .checked_mul(height)
                 .and_then(|p| p.checked_mul(4))
                 .ok_or(GraphicsError::InvalidViewport)?;
-            let prepared = entry
-                .compiled
-                .as_ref()
-                .and_then(|c| c.prepared.as_ref())
-                .ok_or(GraphicsError::NativeMetalRequired)?;
+            let (prepared, prepared_desc) = match entry.compiled.as_ref() {
+                Some(c) => (c.prepared.as_ref(), c.prepared_desc.as_ref()),
+                None => (None, None),
+            };
             let renderer = self
                 .phoenix_v36_graphics_renderer
                 .clone()
@@ -2665,6 +2676,7 @@ impl GraphicsContext {
                 additional: &[],
                 target_handle,
                 prepared,
+                prepared_desc,
                 root_packet: &packet,
                 indices,
                 vertex_count: issued_count,
@@ -2745,11 +2757,10 @@ impl GraphicsContext {
             }
             // OM binding itself does not clear a raw attachment. The ordered
             // explicit clear command writes the actual format before drawing.
-            let prepared = entry
-                .compiled
-                .as_ref()
-                .and_then(|c| c.prepared.as_ref())
-                .ok_or(GraphicsError::NativeMetalRequired)?;
+            let (prepared, prepared_desc) = match entry.compiled.as_ref() {
+                Some(c) => (c.prepared.as_ref(), c.prepared_desc.as_ref()),
+                None => (None, None),
+            };
             let renderer = self
                 .phoenix_v36_graphics_renderer
                 .clone()
@@ -2758,6 +2769,7 @@ impl GraphicsContext {
                 additional: &[],
                 target_handle,
                 prepared,
+                prepared_desc,
                 root_packet: &packet,
                 indices,
                 vertex_count: issued_count,
@@ -2818,7 +2830,7 @@ impl GraphicsContext {
             .checked_mul(target.desc.height as usize)
             .and_then(|n| n.checked_mul(4))
             .ok_or(GraphicsError::InvalidViewport)?;
-        if target.data.len() < target_bytes {
+        if ((target.data.len() as u64).max(target.shadow_len) as usize) < target_bytes {
             return Err(GraphicsError::InvalidDescriptor);
         }
         // Preserve the actual previous attachment contents for untouched pixels.
@@ -2827,16 +2839,20 @@ impl GraphicsContext {
             initial.resize(total, 0);
             let tw = target.desc.width as usize;
             for y in 0..height {
-                initial[y * width * 4..(y + 1) * width * 4]
-                    .copy_from_slice(&target.data[y * tw * 4..y * tw * 4 + width * 4]);
+                // A bind-dropped shadow reads as zeros here rather than
+                // panicking on an empty `data` (capacity is shadow_len).
+                if let Some(row) =
+                    target.data.get(y * tw * 4..y * tw * 4 + width * 4)
+                {
+                    initial[y * width * 4..(y + 1) * width * 4].copy_from_slice(row);
+                }
             }
         }
         let initial_pixels = (!st.pending_clear).then_some(initial.as_slice());
-        let prepared = entry
-            .compiled
-            .as_ref()
-            .and_then(|c| c.prepared.as_ref())
-            .ok_or(GraphicsError::NativeMetalRequired)?;
+        let (prepared, prepared_desc) = match entry.compiled.as_ref() {
+            Some(c) => (c.prepared.as_ref(), c.prepared_desc.as_ref()),
+            None => (None, None),
+        };
         let renderer = self
             .phoenix_v36_graphics_renderer
             .clone()
@@ -2845,6 +2861,7 @@ impl GraphicsContext {
             additional: &[],
             target_handle,
             prepared,
+            prepared_desc,
             root_packet: &packet,
             indices,
             vertex_count: issued_count,
@@ -3401,9 +3418,10 @@ mod pipeline_snapshot_tests {
             phoenix_v27_roots: None,
             device,
             compiled: Some(CompiledRdna2Pipeline {
-                msl: msl.to_owned(),
+                msl: Arc::from(msl),
                 uses_textures: false,
                 prepared: None,
+                prepared_desc: None,
             }),
             abi: None,
         }
@@ -3464,7 +3482,7 @@ mod pipeline_snapshot_tests {
             second[&a].compiled.as_ref().unwrap().msl.as_ptr(),
             first_msl
         );
-        assert_eq!(second[&b].compiled.as_ref().unwrap().msl.as_str(), "msl-b");
+        assert_eq!(&*second[&b].compiled.as_ref().unwrap().msl, "msl-b");
 
         // Unchanged version: the fast path returns the same Arc.
         let third = ctx.rdna2_pipelines_snapshot_arc();
@@ -3643,7 +3661,10 @@ mod mrt_guest_backing_tests {
         let mut probe = [0u8; 16];
         m.read_bytes(backings[1], &mut probe).unwrap();
         assert_eq!(probe, [0xB0; 16]);
-        assert_eq!(g.resources[&colors[1]].data.as_slice(), &[1u8; 16][..]);
+        // Bind dropped the shadow (R4): nothing committed means the
+        // shadow stays dropped at full capacity, guest bytes untouched.
+        assert!(g.resources[&colors[1]].data.is_empty());
+        assert_eq!(g.resources[&colors[1]].shadow_len, 16);
 
         g.render_color_set_with_guest_memory(
             &mut st,

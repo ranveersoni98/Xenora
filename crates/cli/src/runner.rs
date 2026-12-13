@@ -25,7 +25,8 @@ use xenora_loader::startup::{
 };
 use xenora_loader::{
     ExitReason, ImportRegistry, InitializationOutcome, PackageStartupError, ParsedPe,
-    ProvisionedModuleStore, Register, ServicesState, SystemClock, register_standard_services,
+    ProvisionedModuleStore, Register, ServicesState, SystemClock, log_phase_footprint,
+    register_standard_services,
 };
 use xenora_metal::{MetalFxMode, NativeCompute};
 use xenora_shader::{PIXEL_ENTRY_POINT, VERTEX_ENTRY_POINT};
@@ -2057,6 +2058,7 @@ fn run_program_inner(
         .inspect_err(|error| reporter.failed(FailurePhase::Admission, error))?;
     install_asset_streams(&state)
         .inspect_err(|error| reporter.failed(FailurePhase::Admission, error))?;
+    log_phase_footprint("rpf-admission");
     if let Some(config) = &options.microsoft_game_config {
         let mut file = open_regular(config, None, "MicrosoftGame.config must be a regular file")?;
         let bytes = read_program_snapshot(&mut file, microsoft_game_config::MAX_BYTES as u64)?;
@@ -2322,6 +2324,11 @@ fn run_program_inner(
             options.mapped_image_budget,
             |event| {
                 entered |= matches!(event, StartupEvent::Entering { .. });
+                match &event {
+                    StartupEvent::Mapped { .. } => log_phase_footprint("module-layout"),
+                    StartupEvent::TlsCompleted { .. } => log_phase_footprint("tls-completed"),
+                    _ => {}
+                }
                 reporter.observed(&event);
                 if options.trace {
                     let mut stderr = std::io::stderr().lock();
@@ -2663,10 +2670,14 @@ fn run_worker(options: &Options, steps: usize, reporter: &Reporter) -> Result<()
 fn report_package_startup_stages(reporter: &Reporter, tls_completed: bool) {
     reporter.stage(Stage::Parsed);
     reporter.stage(Stage::Mapped);
+    // The packaged loader performs layout/TLS as whole-package phases
+    // before this report point, so both lines observe post-completion state.
+    log_phase_footprint("module-layout");
     reporter.stage(Stage::Relocated);
     reporter.stage(Stage::ImportsBound);
     if tls_completed {
         reporter.stage(Stage::TlsCompleted);
+        log_phase_footprint("tls-completed");
     }
 }
 

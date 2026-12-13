@@ -45,15 +45,15 @@
     fn civ_staging_clamps_nonzero_sizes() {
         let mut f = Factory::default();
         assert_eq!(civ_staging(&mut f, CIV_DEFAULT as u32),0);
-        assert_eq!(f.staging.len(),CIV_DEFAULT);
+        assert_eq!(f.staging_size,CIV_DEFAULT);
         assert_eq!(civ_staging(&mut f, 1), 0);
-        assert_eq!(f.staging.len(),16*CIV_MIB);
+        assert_eq!(f.staging_size,16*CIV_MIB);
         assert_eq!(civ_staging(&mut f, (17*CIV_MIB+3) as u32),0);
-        assert_eq!(f.staging.len(),17*CIV_MIB+3);
+        assert_eq!(f.staging_size,17*CIV_MIB+3);
         assert_eq!(civ_staging(&mut f, (16*CIV_MIB) as u32),0);
-        assert_eq!(f.staging.len(),16*CIV_MIB);
+        assert_eq!(f.staging_size,16*CIV_MIB);
         assert_eq!(civ_staging(&mut f,0),0);
-        assert!(f.staging.is_empty());
+        assert_eq!(f.staging_size,0);
     }
     #[test]
     fn civ_factory_identity_and_vtable() {

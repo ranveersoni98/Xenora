@@ -109,7 +109,12 @@ struct PhoenixV44Plan {
     stencil: [u32; 7],
 }
 pub struct PhoenixV44Draw<'a> {
-    pub prepared: &'a Arc<dyn std::any::Any + Send + Sync>,
+    /// Live prepared pipeline state, or `None` when the loader released
+    /// it at a present boundary because `prepared_desc` can rebuild it.
+    pub prepared: Option<&'a Arc<dyn std::any::Any + Send + Sync>>,
+    /// Descriptor the prepared state was built from; the backend
+    /// re-prepares from it when `prepared` is `None`.
+    pub prepared_desc: Option<&'a xenora_metal::PreparedPipelineDesc>,
     pub vertex_buffers: &'a [AbiBufferStream],
     pub constant_buffers: &'a [AbiBufferStream],
     /// Resolved texture bytes in the translated stage namespace.

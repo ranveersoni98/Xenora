@@ -277,6 +277,22 @@ impl Ledger {
             ("process_compressed_attributed_bytes", host.compressed_bytes),
             ("process_anonymous_attributed_bytes", host.anonymous_bytes),
             (
+                "process_purgeable_volatile_resident_bytes",
+                host.purgeable_volatile_resident_bytes,
+            ),
+            (
+                "process_ledger_phys_footprint_peak_bytes",
+                host.ledger_phys_footprint_peak_bytes,
+            ),
+            (
+                "process_ledger_purgeable_nonvolatile_bytes",
+                host.ledger_purgeable_nonvolatile_bytes,
+            ),
+            (
+                "process_ledger_purgeable_volatile_bytes",
+                host.ledger_purgeable_volatile_bytes,
+            ),
+            (
                 "system_compressor_storage_bytes",
                 host.system_compressor_bytes,
             ),
@@ -619,10 +635,11 @@ mod tests {
             4096 + 3 * PAGE
         );
         assert_eq!(observed("guest_mapping_length_sum_bytes"), 4096 + 2 * PAGE);
-        assert_eq!(
-            observed("guest_xmem_sparse_mapping_length_sum_bytes"),
-            2 * PAGE
-        );
+        // R5: the Wave50 logical charge counts each unique physical
+        // token once, however many alias windows map it (both scatter
+        // slots name the same token), so the sparse logical total is
+        // one PAGE while the mapping-length sum above keeps both.
+        assert_eq!(observed("guest_xmem_sparse_mapping_length_sum_bytes"), PAGE);
         assert_eq!(observed("guest_xmem_sparse_unique_payload_bytes"), 4096);
     }
 }

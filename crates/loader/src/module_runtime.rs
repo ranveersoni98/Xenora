@@ -37,7 +37,7 @@ use crate::module_layout::{
 };
 use crate::module_memory::{
     ExplicitModuleImage, ModuleMemoryError, ModuleRelocationError, ModuleReservation,
-    map_module_batch, relocate_module_batch,
+    map_module_batch_without_snapshot, relocate_module_batch_without_snapshot,
 };
 use crate::module_store::ProvisionedModuleStore;
 use crate::module_tls::{ModuleTlsError, prepare_module_tls_across_threads};

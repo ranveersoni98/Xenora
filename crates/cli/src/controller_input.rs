@@ -22,6 +22,30 @@
 //! XInput/GameInput sees keyboard input with no guest keyboard
 //! service. `off` (the default) starts no thread.
 //!
+//! Scheduled key presses (`XENORA_KEYS` / `XENORA_KEYS_FILE`) are an
+//! opt-in "press A to continue" originator for titles whose first
+//! screen waits for a button press: entries
+//! `<seconds>:<Key>[:<hold-seconds>]` (comma/semicolon/newline
+//! separated) are timed from the first poll (the controller start),
+//! and during each entry's hold window its buttons are OR-ed into the
+//! published slot-0 XInput state alongside live input, in both
+//! `auto` (the fallback pad slot 0) and `keyboard` modes. Injection is
+//! straight into the published XInput state, so it is
+//! focus-independent — no window key events are synthesized. It is
+//! default OFF: with neither variable set no schedule exists. Keys
+//! are named as on the keyboard (Enter/Space = A, Esc = Start,
+//! Tab = Back, Backspace/Delete = B, arrows = D-pad — the
+//! `pressed_keys_to_xinput` bindings) or as pad buttons (`A`/`B`/`X`/
+//! `Y`/`Start`/`Back`); see [`parse_key_schedule`]. `XENORA_KEYS_FILE`
+//! names a file in the same format: the poll thread stats it at most
+//! every 100 ms and, when its stamp changes, tolerantly re-parses it
+//! (bad entries skipped, the previous schedule kept if the file
+//! cannot be read) and restarts that file's timeline from the reload
+//! instant — publish the file atomically (write-temp-then-rename) so
+//! a reload never observes a partial write. The pre-existing
+//! `XENORA_SYNTH_START_PRESS` supercycle is unchanged and composes
+//! with scheduled presses on the same publication path.
+//!
 //! macOS access follows the `doctor_devices` idiom: `AnyClass::get` plus
 //! `msg_send`, guarded by `respondsToSelector`, so no
 //! `objc2-game-controller` crate is needed (none is vendored). Mapping
@@ -30,9 +54,10 @@
 //! `ControllerInput.swift` extended-gamepad mapping.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use xenora_input::controller::element;
 use xenora_input::keyboard::{KeyboardConfig, KeyboardTranslator};
@@ -450,6 +475,286 @@ fn synth_pulse_started(tick: u64) -> Option<&'static str> {
     }
 }
 
+/// Environment variable holding the scheduled-key list
+/// (`<seconds>:<Key>[:<hold-seconds>],...`); see [`parse_key_schedule`].
+pub const KEYS_ENV_VAR: &str = "XENORA_KEYS";
+/// Environment variable naming a file with the same schedule format,
+/// reloaded (and its timeline restarted) when its stamp changes.
+pub const KEYS_FILE_ENV_VAR: &str = "XENORA_KEYS_FILE";
+/// Default hold when an entry omits it: long enough for a guest
+/// polling at display rate to sample the press several times.
+const SCHEDULED_KEY_DEFAULT_HOLD_MS: u64 = 250;
+/// How often the poll thread may stat `XENORA_KEYS_FILE` (100 ms; the
+/// poll itself runs every 8 ms and must not touch the disk that often).
+const SCHEDULED_KEYS_STAT_INTERVAL_MS: u64 = 100;
+
+/// One parsed schedule entry, relative to its anchor (the controller
+/// start for `XENORA_KEYS`, the last file reload for the file).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyScheduleEntry {
+    pub at_ms: u64,
+    pub hold_ms: u64,
+    pub buttons: u16,
+}
+
+impl KeyScheduleEntry {
+    fn absolute(self, anchor_ms: u64) -> ScheduledKeyPress {
+        let start_ms = anchor_ms.saturating_add(self.at_ms);
+        ScheduledKeyPress {
+            start_ms,
+            end_ms: start_ms.saturating_add(self.hold_ms),
+            buttons: self.buttons,
+        }
+    }
+}
+
+/// One schedule entry pinned to the poll loop's monotonic clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScheduledKeyPress {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub buttons: u16,
+}
+
+/// Maps a schedule key name to its XInput buttons. Keyboard names
+/// follow the [`pressed_keys_to_xinput`] bindings (Enter/Space = A,
+/// Esc = Start, Tab = Back, Backspace/Delete = B, arrows = D-pad);
+/// single letters and pad names name the buttons directly, so `A`
+/// means the A button, not the WASD `A` key. Matching ignores case
+/// and `-`/`_`/space separators (`UpArrow`, `up-arrow`, `DPAD_UP`
+/// are one name).
+fn key_name_to_buttons(name: &str) -> Option<u16> {
+    use xenora_input::buttons;
+    let normalized: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    Some(match normalized.as_str() {
+        "enter" | "return" | "a" | "south" | "buttona" | "accept" => buttons::A,
+        "space" => buttons::A,
+        "esc" | "escape" | "start" | "menu" => buttons::START,
+        "tab" | "back" | "view" => buttons::BACK,
+        "backspace" | "delete" | "del" | "b" | "east" | "buttonb" | "cancel" => buttons::B,
+        "x" | "west" | "buttonx" => buttons::X,
+        "y" | "north" | "buttony" => buttons::Y,
+        "up" | "uparrow" | "arrowup" | "dpadup" => buttons::DPAD_UP,
+        "down" | "downarrow" | "arrowdown" | "dpaddown" => buttons::DPAD_DOWN,
+        "left" | "leftarrow" | "arrowleft" | "dpadleft" => buttons::DPAD_LEFT,
+        "right" | "rightarrow" | "arrowright" | "dpadright" => buttons::DPAD_RIGHT,
+        _ => return None,
+    })
+}
+
+/// Parses one schedule time field to milliseconds: a bare number is
+/// seconds, a trailing `s` is seconds too, a trailing `ms` is
+/// milliseconds. Negative and non-finite values are rejected (the
+/// caller skips the entry).
+fn parse_schedule_ms(field: &str) -> Option<u64> {
+    let field = field.trim().to_ascii_lowercase();
+    let (digits, scale) = if let Some(digits) = field.strip_suffix("ms") {
+        (digits, 1.0)
+    } else if let Some(digits) = field.strip_suffix('s') {
+        (digits, 1_000.0)
+    } else {
+        (field.as_str(), 1_000.0)
+    };
+    let value: f64 = digits.trim().parse().ok()?;
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    Some((value * scale).round() as u64)
+}
+
+/// Parses a schedule text (the `XENORA_KEYS` value or the
+/// `XENORA_KEYS_FILE` contents): entries `<seconds>:<Key>`
+/// or `<seconds>:<Key>:<hold-seconds>` separated by commas,
+/// semicolons or newlines. Parsing is tolerant — blank fields,
+/// unknown keys and unparseable/negative times skip only their own
+/// entry, so one malformed entry never drops the rest of a
+/// (possibly half-written, despite the atomic-publish guidance)
+/// schedule. A missing hold defaults to
+/// [`SCHEDULED_KEY_DEFAULT_HOLD_MS`]; a zero hold is kept literally
+/// (an empty window that never publishes).
+#[must_use]
+pub fn parse_key_schedule(text: &str) -> Vec<KeyScheduleEntry> {
+    let mut entries = Vec::new();
+    for raw in text.split([',', ';', '\n', '\r']) {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = raw.split(':').map(str::trim).collect();
+        if !(2..=3).contains(&fields.len()) {
+            continue;
+        }
+        let Some(at_ms) = parse_schedule_ms(fields[0]) else {
+            continue;
+        };
+        let Some(buttons) = key_name_to_buttons(fields[1]) else {
+            continue;
+        };
+        let hold_ms = if fields.len() == 3 {
+            match parse_schedule_ms(fields[2]) {
+                Some(hold_ms) => hold_ms,
+                None => continue,
+            }
+        } else {
+            SCHEDULED_KEY_DEFAULT_HOLD_MS
+        };
+        entries.push(KeyScheduleEntry {
+            at_ms,
+            hold_ms,
+            buttons,
+        });
+    }
+    entries
+}
+
+/// The scheduled buttons held at `now_ms` (poll-loop monotonic clock):
+/// the OR of every press whose `[start, end)` window contains it.
+fn scheduled_buttons_at(presses: &[ScheduledKeyPress], now_ms: u64) -> u16 {
+    let mut buttons = 0;
+    for press in presses {
+        if press.start_ms <= now_ms && now_ms < press.end_ms {
+            buttons |= press.buttons;
+        }
+    }
+    buttons
+}
+
+/// The active scheduled-key presses, from `XENORA_KEYS` (anchored at
+/// construction — the first poll) plus `XENORA_KEYS_FILE` (anchored
+/// at each reload). Default OFF: constructed with neither source it
+/// never publishes a button and never touches the filesystem.
+#[derive(Debug, Default)]
+pub struct ScheduledKeys {
+    env_presses: Vec<ScheduledKeyPress>,
+    file_presses: Vec<ScheduledKeyPress>,
+    file_path: Option<PathBuf>,
+    /// `(mtime, len)` of the file contents currently published.
+    file_stamp: Option<(SystemTime, u64)>,
+    last_stat_ms: u64,
+}
+
+impl ScheduledKeys {
+    /// Builds a schedule from an optional env text and file path,
+    /// anchored at `now_ms`. A readable file is published at once;
+    /// a missing/unreadable one simply starts empty and may appear
+    /// on a later [`Self::refresh`].
+    #[must_use]
+    pub fn new(env_text: Option<&str>, file_path: Option<PathBuf>, now_ms: u64) -> Self {
+        let env_presses = env_text.map_or_else(Vec::new, |text| {
+            parse_key_schedule(text)
+                .into_iter()
+                .map(|entry| entry.absolute(now_ms))
+                .collect()
+        });
+        let mut keys = Self {
+            env_presses,
+            file_presses: Vec::new(),
+            file_path,
+            file_stamp: None,
+            last_stat_ms: now_ms,
+        };
+        keys.load_file(now_ms);
+        keys
+    }
+
+    /// Builds the schedule from `XENORA_KEYS` / `XENORA_KEYS_FILE`,
+    /// anchored at `now_ms` (the poll loop passes its first-poll
+    /// clock reading, so `0` is the controller start).
+    #[must_use]
+    pub fn from_env(now_ms: u64) -> Self {
+        let file_path = std::env::var_os(KEYS_FILE_ENV_VAR)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        Self::new(
+            std::env::var(KEYS_ENV_VAR).ok().as_deref(),
+            file_path,
+            now_ms,
+        )
+    }
+
+    /// Whether any schedule source is configured (env entries present
+    /// or a file path set, even before the file exists).
+    #[must_use]
+    pub fn is_configured(&self) -> bool {
+        !self.env_presses.is_empty() || self.file_path.is_some()
+    }
+
+    /// Total published presses (env + file), for diagnostics.
+    #[must_use]
+    pub fn press_count(&self) -> usize {
+        self.env_presses.len() + self.file_presses.len()
+    }
+
+    /// The file whose changes [`Self::refresh`] watches, if any.
+    #[must_use]
+    pub fn file_path(&self) -> Option<&std::path::Path> {
+        self.file_path.as_deref()
+    }
+
+    /// Stats the watched file at most once per
+    /// [`SCHEDULED_KEYS_STAT_INTERVAL_MS`]; on a stamp change,
+    /// tolerantly re-parses it and restarts the file timeline at
+    /// `now_ms`. A file that cannot be read keeps the previous
+    /// schedule (and its stamp stays stale, so the next stat
+    /// retries); a deleted file clears the file presses. Returns
+    /// whether the published file schedule changed.
+    pub fn refresh(&mut self, now_ms: u64) -> bool {
+        if self.file_path.is_none()
+            || now_ms.saturating_sub(self.last_stat_ms) < SCHEDULED_KEYS_STAT_INTERVAL_MS
+        {
+            return false;
+        }
+        self.last_stat_ms = now_ms;
+        self.load_file(now_ms)
+    }
+
+    fn load_file(&mut self, now_ms: u64) -> bool {
+        let Some(path) = self.file_path.clone() else {
+            return false;
+        };
+        let metadata = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                if self.file_stamp.take().is_some() {
+                    self.file_presses.clear();
+                    return true;
+                }
+                return false;
+            }
+        };
+        let stamp = metadata
+            .modified()
+            .ok()
+            .map(|mtime| (mtime, metadata.len()));
+        if stamp.is_some() && stamp == self.file_stamp {
+            return false;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return false;
+        };
+        // Atomic publish from the reader's side: the whole parsed
+        // file schedule replaces the old one in a single assignment,
+        // restarted from this reload instant.
+        self.file_presses = parse_key_schedule(&text)
+            .into_iter()
+            .map(|entry| entry.absolute(now_ms))
+            .collect();
+        self.file_stamp = stamp;
+        true
+    }
+
+    /// Buttons to OR into the published slot-0 state at `now_ms`.
+    #[must_use]
+    pub fn buttons_at(&self, now_ms: u64) -> u16 {
+        scheduled_buttons_at(&self.env_presses, now_ms)
+            | scheduled_buttons_at(&self.file_presses, now_ms)
+    }
+}
+
 /// State shared between the poll thread and the present-window loop.
 pub struct SharedState {
     inner: Mutex<SharedInner>,
@@ -604,9 +909,33 @@ fn poll_loop(
     // idle screen waits for Start/A forever with no pad connected).
     let synth_press = std::env::var_os("XENORA_SYNTH_START_PRESS").is_some_and(|v| v == "1");
     let mut synth_tick: u64 = 0;
+    // Opt-in scheduled presses (default OFF: no schedule unless
+    // XENORA_KEYS / XENORA_KEYS_FILE is set), anchored at this first
+    // poll — `started` was taken just above, so its clock reads ~0.
+    // Focus-independent: the buttons merge into the published XInput
+    // state below, never into window key events.
+    let mut scheduled_keys = ScheduledKeys::from_env(0);
+    if scheduled_keys.is_configured() {
+        eprintln!(
+            "[controller] scheduled key presses active ({} press(es){}); anchored at controller start",
+            scheduled_keys.press_count(),
+            scheduled_keys
+                .file_path()
+                .map_or_else(String::new, |path| format!(", watching {}", path.display()))
+        );
+    }
     while !stop.load(Ordering::Acquire) {
         let pads = poll_native();
         let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if scheduled_keys.refresh(now_ms) {
+            eprintln!(
+                "[controller] reloaded scheduled key presses from {}; schedule restarted",
+                scheduled_keys
+                    .file_path()
+                    .map_or_else(|| "?".to_string(), |path| path.display().to_string())
+            );
+        }
+        let scheduled_buttons = scheduled_keys.buttons_at(now_ms);
         if pads.is_empty() && !logged_empty {
             logged_empty = true;
             eprintln!("[controller] no controller found (polling continues for hotplug)");
@@ -626,14 +955,26 @@ fn poll_loop(
                     let snapshot = pads.get(slot).map(|raw| {
                         retained_snapshot(&mut auto_tap_retention[slot], raw_to_xinput(raw), now_ms)
                     });
-                    state.set_xinput_controller(slot as u32, auto_slot_snapshot(slot, snapshot));
+                    let mut publication = auto_slot_snapshot(slot, snapshot);
+                    if slot == 0 {
+                        // Scheduled presses OR into slot 0 alongside live
+                        // input — including the no-pad fallback stand-in,
+                        // which is the publication a waiting title reads.
+                        if let Some(published) = publication.as_mut() {
+                            published.buttons |= scheduled_buttons;
+                        }
+                    }
+                    state.set_xinput_controller(slot as u32, publication);
                 }
                 if synth_press && pads.is_empty() {
                     synth_tick = synth_tick.wrapping_add(1);
+                    // Same fallback slot-0 publication as the synth
+                    // supercycle always used, extended with any
+                    // scheduled press held on this tick.
                     state.set_xinput_controller(
                         0,
                         Some(XInputControllerState {
-                            buttons: synth_pulse_buttons(synth_tick),
+                            buttons: synth_pulse_buttons(synth_tick) | scheduled_buttons,
                             ..XInputControllerState::default()
                         }),
                     );
@@ -666,6 +1007,7 @@ fn poll_loop(
                         now_ms,
                     );
                     let mut snapshot = snapshot;
+                    snapshot.buttons |= scheduled_buttons;
                     if synth_press {
                         synth_tick = synth_tick.wrapping_add(1);
                         snapshot.buttons |= synth_pulse_buttons(synth_tick);
@@ -888,9 +1230,9 @@ fn poll_native() -> Vec<RawPad> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ControllerMode, KeyEdge, RawPad, SharedState, TapRetention, auto_slot_snapshot, key_edges,
-        mode_from_env_value, pressed_keys_to_xinput, raw_to_xinput, synth_pulse_buttons,
-        synth_pulse_started,
+        ControllerMode, KeyEdge, KeyScheduleEntry, RawPad, ScheduledKeys, SharedState,
+        TapRetention, auto_slot_snapshot, key_edges, mode_from_env_value, parse_key_schedule,
+        pressed_keys_to_xinput, raw_to_xinput, synth_pulse_buttons, synth_pulse_started,
     };
     use xenora_input::controller::element;
     use xenora_loader::services::XInputControllerState;
@@ -1256,5 +1598,147 @@ mod tests {
         assert_eq!(synth_pulse_started(300), Some("Start"));
         assert_eq!(synth_pulse_started(600), Some("A"));
         assert_eq!(synth_pulse_started(1), None);
+    }
+
+    #[test]
+    fn key_schedule_parses_tolerantly_and_defaults_the_hold() {
+        use xenora_input::buttons;
+        // Bad entries (no colon, unknown key, bad/negative times) skip
+        // only themselves; separators may be commas, semicolons or
+        // newlines; a missing hold defaults to 250 ms.
+        let entries = parse_key_schedule(
+            "2:Enter, 5:Space:0.5; bogus, 3:UpArrow\n4:Nope, x:Enter, -1:Enter, \
+             6:Escape:1, 7:Tab, 8:Backspace, 9:A, 10:Left, 11:Down:0",
+        );
+        assert_eq!(
+            entries,
+            vec![
+                KeyScheduleEntry {
+                    at_ms: 2_000,
+                    hold_ms: 250,
+                    buttons: buttons::A
+                },
+                KeyScheduleEntry {
+                    at_ms: 5_000,
+                    hold_ms: 500,
+                    buttons: buttons::A
+                },
+                KeyScheduleEntry {
+                    at_ms: 3_000,
+                    hold_ms: 250,
+                    buttons: buttons::DPAD_UP
+                },
+                KeyScheduleEntry {
+                    at_ms: 6_000,
+                    hold_ms: 1_000,
+                    buttons: buttons::START
+                },
+                KeyScheduleEntry {
+                    at_ms: 7_000,
+                    hold_ms: 250,
+                    buttons: buttons::BACK
+                },
+                KeyScheduleEntry {
+                    at_ms: 8_000,
+                    hold_ms: 250,
+                    buttons: buttons::B
+                },
+                KeyScheduleEntry {
+                    at_ms: 9_000,
+                    hold_ms: 250,
+                    buttons: buttons::A
+                },
+                KeyScheduleEntry {
+                    at_ms: 10_000,
+                    hold_ms: 250,
+                    buttons: buttons::DPAD_LEFT
+                },
+                // A zero hold parses literally (an empty window).
+                KeyScheduleEntry {
+                    at_ms: 11_000,
+                    hold_ms: 0,
+                    buttons: buttons::DPAD_DOWN
+                },
+            ]
+        );
+        // Fractional seconds and ms/s suffixes.
+        assert_eq!(
+            parse_key_schedule("0.5:enter:250ms, 2s:Right"),
+            vec![
+                KeyScheduleEntry {
+                    at_ms: 500,
+                    hold_ms: 250,
+                    buttons: buttons::A
+                },
+                KeyScheduleEntry {
+                    at_ms: 2_000,
+                    hold_ms: 250,
+                    buttons: buttons::DPAD_RIGHT
+                },
+            ]
+        );
+        assert!(parse_key_schedule("").is_empty());
+        assert!(parse_key_schedule(",,,\n").is_empty());
+    }
+
+    #[test]
+    fn scheduled_keys_publish_only_inside_their_hold_window() {
+        use xenora_input::buttons;
+        // Anchored at 1_000 ms (a simulated controller start/reload).
+        let keys = ScheduledKeys::new(Some("1:Enter:0.5, 2:Up"), None, 1_000);
+        assert!(keys.is_configured());
+        assert_eq!(keys.press_count(), 2);
+        assert_eq!(keys.buttons_at(1_999), 0);
+        assert_eq!(keys.buttons_at(2_000), buttons::A);
+        assert_eq!(keys.buttons_at(2_499), buttons::A);
+        // `[start, end)`: the release tick is already up.
+        assert_eq!(keys.buttons_at(2_500), 0);
+        assert_eq!(keys.buttons_at(3_000), buttons::DPAD_UP);
+        assert_eq!(keys.buttons_at(3_249), buttons::DPAD_UP);
+        assert_eq!(keys.buttons_at(3_250), 0);
+
+        // Overlapping windows OR together.
+        let keys = ScheduledKeys::new(Some("0:Enter:1, 0:UpArrow:1"), None, 0);
+        assert_eq!(keys.buttons_at(0), buttons::A | buttons::DPAD_UP);
+        assert_eq!(keys.buttons_at(999), buttons::A | buttons::DPAD_UP);
+        assert_eq!(keys.buttons_at(1_000), 0);
+
+        // Default OFF: no env, no file — never configured, never held.
+        let keys = ScheduledKeys::new(None, None, 0);
+        assert!(!keys.is_configured());
+        assert_eq!(keys.buttons_at(0), 0);
+    }
+
+    #[test]
+    fn scheduled_keys_file_reload_restarts_the_timeline_after_the_stat_interval() {
+        use xenora_input::buttons;
+        let path = std::env::temp_dir().join(format!(
+            "xenora-keys-schedule-test-{}-{}.txt",
+            std::process::id(),
+            "reload"
+        ));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, "0:Enter:10\n").unwrap();
+        let mut keys = ScheduledKeys::new(None, Some(path.clone()), 0);
+        assert!(keys.is_configured());
+        assert_eq!(keys.buttons_at(0), buttons::A);
+
+        // Atomic-style publish: new contents (different length, so the
+        // stamp differs even within one mtime tick). A refresh inside
+        // the 100 ms stat interval must not pick it up yet.
+        std::fs::write(&path, "0:UpArrow:10\n# v2\n").unwrap();
+        assert!(!keys.refresh(50));
+        assert_eq!(keys.buttons_at(50), buttons::A);
+
+        // The first stat at/after 100 ms reloads it and restarts the
+        // file timeline from the reload instant (100 ms).
+        assert!(keys.refresh(100));
+        assert_eq!(keys.buttons_at(100), buttons::DPAD_UP);
+        assert_eq!(keys.buttons_at(200), buttons::DPAD_UP);
+        // No further change: later stats keep the same schedule.
+        assert!(!keys.refresh(500));
+        assert_eq!(keys.buttons_at(500), buttons::DPAD_UP);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

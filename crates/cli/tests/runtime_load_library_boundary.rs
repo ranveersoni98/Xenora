@@ -31,6 +31,9 @@ const PACKAGED_OUTPUT: &[u8] =
 
 fn run(executable: &Path, options: &[OsString]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_xenora"))
+        // The missing-provider witness below requires the provider beside
+        // the exe to stay undiscovered; auto-discovery would admit it.
+        .env("XENORA_NO_AUTO_PACKAGE", "1")
         .args([
             "run",
             "--experimental",

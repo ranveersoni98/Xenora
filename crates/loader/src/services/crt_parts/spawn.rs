@@ -307,7 +307,8 @@ pub(crate) fn run_pending_child(
         }
         3
     });
-    spec.process.complete(status);
+    spec.process
+        .complete_with_hooks(status, Arc::clone(&state.hooks));
     true
 }
 

@@ -16,6 +16,11 @@ fn command_method(
     }
     let mut ready_events = Vec::new();
     let mut wake_cells: Vec<u64> = Vec::new();
+    // BMV #532: a pump failure must not skip the cell sync / event poll /
+    // waiter wake below (queued signals are drained on the CPU by the
+    // pumps even when a list fails). Record it, finish the wake path,
+    // then return FAULT exactly as the early pump `?` did.
+    let mut deferred_fault = false;
     let result = {
         let mut o = objects.lock().unwrap();
         let Some(obj) = o.0.get(&a.rcx) else {
@@ -141,14 +146,14 @@ fn command_method(
                 match g.queue_signal(obj.handle, fence_handle, a.r8) {
                     Ok(()) => {
                         let cells = fence_cell_snapshot(&o);
-                        g.phoenix_v33_pump_with_cells(m, &cells).map_err(|e| {
+                        if let Err(e) = g.phoenix_v33_pump_with_cells(m, &cells) {
                             eprintln!("[PHOENIX-V33-PUMP] {e:?}");
-                            FAULT
-                        })?;
-                        g.phoenix_v36_pump_with_cells(m, &cells).map_err(|e| {
+                            deferred_fault = true;
+                        }
+                        if let Err(e) = g.phoenix_v36_pump_with_cells(m, &cells) {
                             eprintln!("[PHOENIX-V36-PUMP] {e:?}");
-                            FAULT
-                        })?;
+                            deferred_fault = true;
+                        }
                         let value = g.fence_completed_value(fence_handle).map_err(|_| FAULT)?;
                         sync_fence_completed_cell(fence_cell, m, value)?;
                         if let Some(cell) = fence_cell {
@@ -172,19 +177,52 @@ fn command_method(
                         }
                         Ok(0)
                     }
-                    Err(GraphicsError::Unsupported(_)) | Err(_) => Ok(INVALID),
+                    Err(_) => {
+                        // BMV #532: the signal may have landed on the CPU
+                        // even though the submission failed (failed queue).
+                        // Pump best-effort so drained signals publish
+                        // their cells, then sync this fence's cell, poll
+                        // ready events and wake waiters — and only then
+                        // return the existing INVALID for the submission.
+                        let cells = fence_cell_snapshot(&o);
+                        let _ = g.phoenix_v33_pump_with_cells(m, &cells);
+                        let _ = g.phoenix_v36_pump_with_cells(m, &cells);
+                        if let Ok(value) = g.fence_completed_value(fence_handle)
+                            && sync_fence_completed_cell(fence_cell, m, value).is_ok()
+                            && let Some(cell) = fence_cell
+                        {
+                            wake_cells.push(cell);
+                        }
+                        let poll_key = format!(
+                            "QueueSignal queue={:#x} fence={:#x} value={:#x}",
+                            obj.handle.to_u64(),
+                            fence_handle.to_u64(),
+                            a.r8
+                        );
+                        match g.poll_ready_fence_events() {
+                            Ok(mut ready) => {
+                                super::events::note_fence_poll_outcome(
+                                    &poll_key,
+                                    !ready.is_empty(),
+                                );
+                                ready_events.append(&mut ready);
+                            }
+                            Err(error) => super::events::note_fence_poll_error(&poll_key, &error),
+                        }
+                        Ok(INVALID)
+                    }
                 }
             }
             ("FenceCompleted", Kind::Fence) => {
                 let cells = fence_cell_snapshot(&o);
-                g.phoenix_v33_pump_with_cells(m, &cells).map_err(|e| {
+                if let Err(e) = g.phoenix_v33_pump_with_cells(m, &cells) {
                     eprintln!("[PHOENIX-V33-PUMP] {e:?}");
-                    FAULT
-                })?;
-                g.phoenix_v36_pump_with_cells(m, &cells).map_err(|e| {
+                    deferred_fault = true;
+                }
+                if let Err(e) = g.phoenix_v36_pump_with_cells(m, &cells) {
                     eprintln!("[PHOENIX-V36-PUMP] {e:?}");
-                    FAULT
-                })?;
+                    deferred_fault = true;
+                }
                 let value = g.fence_completed_value(obj.handle).map_err(|_| FAULT)?;
                 sync_fence_completed_cell(obj.fence_completed_cell, m, value)?;
                 if let Some(cell) = obj.fence_completed_cell {
@@ -203,14 +241,14 @@ fn command_method(
             ("FenceSignal", Kind::Fence) => match g.fence_signal(obj.handle, a.rdx) {
                 Ok(()) => {
                     let cells = fence_cell_snapshot(&o);
-                    g.phoenix_v33_pump_with_cells(m, &cells).map_err(|e| {
+                    if let Err(e) = g.phoenix_v33_pump_with_cells(m, &cells) {
                         eprintln!("[PHOENIX-V33-PUMP] {e:?}");
-                        FAULT
-                    })?;
-                    g.phoenix_v36_pump_with_cells(m, &cells).map_err(|e| {
+                        deferred_fault = true;
+                    }
+                    if let Err(e) = g.phoenix_v36_pump_with_cells(m, &cells) {
                         eprintln!("[PHOENIX-V36-PUMP] {e:?}");
-                        FAULT
-                    })?;
+                        deferred_fault = true;
+                    }
                     let value = g.fence_completed_value(obj.handle).map_err(|_| FAULT)?;
                     sync_fence_completed_cell(obj.fence_completed_cell, m, value)?;
                     if let Some(cell) = obj.fence_completed_cell {
@@ -240,6 +278,9 @@ fn command_method(
     }
     for cell in wake_cells {
         state.wake_address(cell, true);
+    }
+    if deferred_fault {
+        return Err(FAULT);
     }
     Ok(result)
 }

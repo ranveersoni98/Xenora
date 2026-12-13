@@ -78,8 +78,6 @@ const E_UNEXPECTED: u64 = 0x8000_FFFF;
 const E_INVALIDARG: u64 = 0x8007_0057;
 const E_ABORT: u64 = 0x8000_4004;
 const E_ILLEGAL_METHOD_CALL: u64 = 0x8000_000e;
-/// The documented "no such user" error (`XUserFindUserForDevice`).
-const USER_NOT_FOUND: u64 = 0x8924_5104;
 /// `HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)`, the measured answer for a class
 /// the compatible implementation does not provide.
 const ERROR_NOT_SUPPORTED: u64 = 0x8007_0032;
@@ -2304,14 +2302,42 @@ fn game_feature_available(inner: &Arc<Mutex<Inner>>, args: &Win64Args) -> u64 {
     u64::from(FEATURE_AVAILABLE.contains(&(args.rdx as u32)))
 }
 
-/// `XUserFindUserForDevice(device, &user)`: no input device belongs to a
-/// user in this model, so the documented not-found error, out untouched.
-fn user_find_for_device(inner: &Arc<Mutex<Inner>>, args: &Win64Args) -> u64 {
-    if owned(inner, args.rcx) {
-        USER_NOT_FOUND
-    } else {
-        E_INVALIDARG
+/// `XUserFindUserForDevice(device, &user)` (device-class slot 3):
+/// returns the offline signed-in user for *any* device. In the reference
+/// offline model (macbox/xcl) the "press A" screen pairs any device to
+/// the sole signed-in user, so the former documented not-found answer
+/// (`0x89245104`, out untouched) stranded titles polling association
+/// before their first press; the device argument is never dereferenced.
+/// The handle comes from the same `XUsers` state the named
+/// `XUserFindUserForDevice` export serves, so both paths return the
+/// same singleton handle. A null out-pointer is `E_POINTER`, as in the
+/// sibling private getters.
+fn user_find_for_device(
+    inner: &Arc<Mutex<Inner>>,
+    state_ref: &std::sync::Weak<ServicesState>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    if !owned(inner, args.rcx) {
+        return Ok(E_INVALIDARG);
     }
+    let output = args.r8;
+    if output == 0 {
+        return Ok(E_POINTER);
+    }
+    memory.check_write(output, 8).map_err(fault)?;
+    let Some(state) = state_ref.upgrade() else {
+        return Ok(E_HANDLE);
+    };
+    let handle = {
+        let mut users = state.xusers.lock().expect("XUser state");
+        match users.find_for_device_handle() {
+            Ok(handle) => handle,
+            Err(error) => return Ok(error),
+        }
+    };
+    memory.write_u64(output, handle).map_err(fault)?;
+    Ok(S_OK)
 }
 
 /// Register an `E_NOTIMPL` stub slot (error-complete: the caller fails
@@ -4126,12 +4152,19 @@ impl PrivateRuntimeApi {
 
     fn bind_user_device_slots(&self, registry: &mut ImportRegistry) -> Result<(), &'static str> {
         // Slots 3-5 (0x18/0x20/0x28) of the reference device vtable:
-        // find-user-for-device (no associated device, so the documented
-        // not-found error), and association-changed register/unregister
-        // (token only; no device is ever associated, so the callback
-        // never runs). The reference vtable has no duplicate/close/compare
-        // slots — those are the main user vtable's slots 3-5, already
-        // served by the user class above.
+        // find-user-for-device (any device pairs with the offline
+        // signed-in user, as on the reference "press A" screen), and
+        // association-changed register/unregister (token only; the
+        // callback never runs because the association never changes
+        // after that pairing). The reference vtable has no
+        // duplicate/close/compare slots — those are the main user
+        // vtable's slots 3-5, already served by the user class above.
+        let state_ref = self
+            .inner
+            .lock()
+            .map_err(|_| "private runtime state poisoned")?
+            .state
+            .clone();
         self.bind_new_class_slots(
             registry,
             USER_DEVICE_SLOTS,
@@ -4140,11 +4173,14 @@ impl PrivateRuntimeApi {
             InterfaceClass::UserDevice,
             |registry, slot, name, shared| match slot {
                 3 => {
+                    let state_ref = state_ref.clone();
                     registry.register_with_status(
                         USER_DEVICE_SLOTS,
                         name,
                         ServiceStatus::Partial,
-                        move |args, _, _| Ok(user_find_for_device(&shared, args)),
+                        move |args, _, memory| {
+                            user_find_for_device(&shared, &state_ref, args, memory)
+                        },
                     );
                     Ok(())
                 }
@@ -5392,14 +5428,39 @@ mod tests {
     }
 
     #[test]
-    fn user_device_class_is_served_and_finds_no_user_for_a_device() {
+    fn user_device_class_is_served_and_pairs_any_device_with_the_offline_user() {
         let (_state, registry, _private, mut memory) = setup();
         let object = acquire_pair(&registry, &mut memory, &USER_DEVICE_CLASS, &USER_DEVICE_IID);
         assert_vtable_complete(&memory, object, USER_DEVICE_VTABLE_SLOTS);
-        // Slot 3 (0x18) find-user-for-device: documented not-found error.
+        // Slot 3 (0x18) find-user-for-device: any device — here an
+        // arbitrary unmapped pointer value, never dereferenced — pairs
+        // with the offline user (the reference "press A" model), so the
+        // out handle is written and `S_OK` returned instead of the
+        // former not-found error. A repeat find returns the same
+        // singleton handle, and a null out-pointer is `E_POINTER`.
         assert_eq!(
-            dispatch_slot(&registry, &mut memory, object, 3, 0, 0x10110, 0, 0),
-            USER_NOT_FOUND
+            dispatch_slot(
+                &registry,
+                &mut memory,
+                object,
+                3,
+                0xdead_0000,
+                0x10110,
+                0,
+                0
+            ),
+            S_OK
+        );
+        let paired = memory.read_u64(0x10110).unwrap();
+        assert_ne!(paired, 0);
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, object, 3, 0, 0x10118, 0, 0),
+            S_OK
+        );
+        assert_eq!(memory.read_u64(0x10118).unwrap(), paired);
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, object, 3, 0, 0, 0, 0),
+            E_POINTER
         );
         // Slot 4 (0x20) register association-changed: token only.
         assert_eq!(

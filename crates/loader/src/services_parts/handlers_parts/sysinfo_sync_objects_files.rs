@@ -449,6 +449,18 @@ pub fn reset_event(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64
     result
 }
 
+pub fn pulse_event(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+    let teb = context.teb;
+    let result = super::events::pulse_event_typed(context.state, teb, handle);
+    if std::env::var_os("XENORA_EVENT_TRACE").is_some_and(|v| v == "1") {
+        eprintln!(
+            "[event-trace] PulseEvent handle={handle:#x} teb={teb:#x} ok={}",
+            result.is_ok()
+        );
+    }
+    result
+}
+
 pub fn release_mutex(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
     let teb = context.teb;
     super::events::release_mutex_typed(context.state, teb, handle)

@@ -126,7 +126,84 @@ fn fire_event(state: &Arc<ServicesState>, net: &mut Winsock, socket: u64, bit: u
         *signaled = true;
     }
     drop(objects);
+    // Pair signal with a wake-generation bump, as events::wake_object_waiters
+    // does: `signal` alone sets the cooperative switch flag another call may
+    // consume via `take_switch`, leaving a parked waiter to the scheduler's
+    // rate-limited probe pass. The bump is never consumed, so the retry
+    // survives. (`wake_object_waiters` is private to the events module.)
     state.hooks.signal();
+    state.hooks.bump_wake_generation();
+}
+
+#[cfg(test)]
+#[test]
+fn fire_event_bumps_wake_generation_so_parked_waiter_retries_promptly() {
+    use super::events::Waitable;
+    use super::{GuestObject, MockClock};
+    use crate::cpu::CpuState;
+    use crate::memory::MemoryPermissions;
+
+    let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+    let mut memory = GuestMemory::new();
+    memory
+        .map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+        .unwrap();
+    let main = CpuState {
+        gs_base: 1,
+        ..CpuState::default()
+    };
+    state.attach_scheduler(&main, &memory).unwrap();
+
+    // One manual-reset event handle and one socket associated with it.
+    let event_state = Arc::new(std::sync::Mutex::new(Waitable::Event {
+        manual_reset: true,
+        signaled: false,
+        pulse_epoch: 0,
+    }));
+    {
+        let mut objects = state.objects.lock().expect("guest object state");
+        objects.handles.insert(
+            0x1600,
+            GuestObject::Waitable {
+                state: Arc::clone(&event_state),
+                access: 0x001F_0003,
+            },
+        );
+    }
+    let socket = 0x5300_0000_0000_0001;
+    {
+        let mut net = state.winsock.lock().expect("guest Winsock state");
+        net.sockets.insert(
+            socket,
+            Socket {
+                event_select: Some((0x1600, FD_READ)),
+                ..Socket::default()
+            },
+        );
+    }
+
+    let generation = state.hooks.wake_generation();
+    {
+        let mut net = state.winsock.lock().expect("guest Winsock state");
+        fire_event(&state, &mut net, socket, FD_READ);
+    }
+    // The event is signaled and the scheduler-visible wake generation moved:
+    // a waiter parked on this event is retried on the generation sample,
+    // not only on the rate-limited probe pass.
+    assert!(matches!(
+        &*event_state.lock().expect("event state"),
+        Waitable::Event { signaled: true, .. }
+    ));
+    assert!(
+        state.hooks.wake_generation() > generation,
+        "fire_event must bump the wake generation alongside signal()"
+    );
+    assert!(state.hooks.switch_requested(), "fire_event must signal()");
+    // Consuming the switch flag must not lose the generation bump.
+    let bumped = state.hooks.wake_generation();
+    state.hooks.take_switch();
+    assert_eq!(state.hooks.wake_generation(), bumped);
+    state.detach_scheduler(&mut memory, None);
 }
 
 impl Winsock {

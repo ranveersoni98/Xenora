@@ -29,9 +29,7 @@ fn note_v36_fence_stall(
         fence.to_u64()
     );
     let fresh = match PHOENIX_V36_FENCE_STALL_SEEN.try_lock() {
-        Ok(mut seen)
-            if seen.len() < PHOENIX_V36_FENCE_STALL_CAP && !seen.contains(&line) =>
-        {
+        Ok(mut seen) if seen.len() < PHOENIX_V36_FENCE_STALL_CAP && !seen.contains(&line) => {
             seen.push(line.clone());
             true
         }
@@ -48,41 +46,140 @@ impl GraphicsContext {
     // its persistent cursor with every binding preserved; completed commands
     // are never replayed and an unmet wait never retires a fence.
     pub(crate) fn phoenix_v36_pending(&self, queue: GraphicsHandle) -> bool {
-        self.queues.get(&queue).is_some_and(|q| !q.phoenix_v36_jobs.is_empty())
+        self.queues
+            .get(&queue)
+            .is_some_and(|q| !q.phoenix_v36_jobs.is_empty())
     }
 
     /// A list that a suspended cooperative job still owns. Such a list cannot
     /// be reset or destroyed until the job retires it.
     fn phoenix_v36_references_list(&self, list: GraphicsHandle) -> bool {
         self.queues.values().any(|q| {
-            q.phoenix_v36_jobs.iter().any(|job| {
-                matches!(job, PhoenixV36Job::List { list: queued, .. } if *queued == list)
-            })
+            q.phoenix_v36_jobs.iter().any(
+                |job| matches!(job, PhoenixV36Job::List { list: queued, .. } if *queued == list),
+            )
         })
     }
 
-    fn phoenix_v36_enqueue(&mut self, queue: GraphicsHandle, lists: &[GraphicsHandle]) -> Result<(),GraphicsError> {
-        if lists.len()>64 || self.frame.pending_on(queue) { return Err(GraphicsError::ResourceLifetimeViolation); }
-        let q=self.queues.get(&queue).ok_or(GraphicsError::InvalidQueueHandle)?;
-        if q.phoenix_v33_failed||q.phoenix_v36_failed { return Err(GraphicsError::SubmissionFailed); }
-        if self.phoenix_v33_pending(queue) { return Err(GraphicsError::Unsupported("V36 list cannot queue behind a suspended V33 memory queue")); }
-        if q.phoenix_v36_jobs.len().saturating_add(lists.len())>4096 { return Err(GraphicsError::FenceLimitExceeded); }
-        for (i,&list) in lists.iter().enumerate() {
-            self.preflight_command_submission(queue,list)?;
-            if lists[..i].contains(&list) { return Err(GraphicsError::Unsupported("duplicate command list")); }
+    fn phoenix_v36_enqueue(
+        &mut self,
+        queue: GraphicsHandle,
+        lists: &[GraphicsHandle],
+    ) -> Result<(), GraphicsError> {
+        if lists.len() > 64 || self.frame.pending_on(queue) {
+            return Err(GraphicsError::ResourceLifetimeViolation);
         }
-        let q=self.queues.get_mut(&queue).unwrap();
+        let q = self
+            .queues
+            .get(&queue)
+            .ok_or(GraphicsError::InvalidQueueHandle)?;
+        if q.phoenix_v33_failed || q.phoenix_v36_failed {
+            return Err(GraphicsError::SubmissionFailed);
+        }
+        if self.phoenix_v33_pending(queue) {
+            return Err(GraphicsError::Unsupported(
+                "V36 list cannot queue behind a suspended V33 memory queue",
+            ));
+        }
+        if q.phoenix_v36_jobs.len().saturating_add(lists.len()) > 4096 {
+            return Err(GraphicsError::FenceLimitExceeded);
+        }
+        for (i, &list) in lists.iter().enumerate() {
+            self.preflight_command_submission(queue, list)?;
+            if lists[..i].contains(&list) {
+                return Err(GraphicsError::Unsupported("duplicate command list"));
+            }
+        }
+        let q = self.queues.get_mut(&queue).unwrap();
         for &list in lists {
-            let mut resources=Vec::new();
-            for cmd in &self.command_lists[&list].commands { Self::collect_command_resources(cmd,&mut resources); }
+            let mut resources = Vec::new();
+            for cmd in &self.command_lists[&list].commands {
+                Self::collect_command_resources(cmd, &mut resources);
+            }
             resources.sort_by_key(|h| h.id);
             resources.dedup();
             q.submitted_lists.push(list);
-            q.in_flight.push(InFlightSubmission{list,resources});
-            q.submitted_submissions=q.submitted_submissions.saturating_add(1);
-            q.phoenix_v36_jobs.push_back(PhoenixV36Job::List{list,next:0,state:Some(PhoenixV36ExecState::new())});
+            q.in_flight.push(InFlightSubmission { list, resources });
+            q.submitted_submissions = q.submitted_submissions.saturating_add(1);
+            q.phoenix_v36_jobs.push_back(PhoenixV36Job::List {
+                list,
+                next: 0,
+                state: Some(PhoenixV36ExecState::new()),
+            });
         }
         Ok(())
+    }
+
+    // BMV #532 failure drain: a failed list must not strand Signal jobs
+    // queued behind it (waiters would hang forever on a value that never
+    // lands). Pop jobs in queue order, drop List/Wait jobs (cleaning the
+    // in-flight entry), pay each Signal on the CPU via `fence_signal`,
+    // and publish its cell. Best-effort per signal: a stale or otherwise
+    // unpayable signal is logged and later signals still pay.
+    fn phoenix_v36_drain_signals_cpu(
+        &mut self,
+        queue: GraphicsHandle,
+        memory: &mut GuestMemory,
+        fence_cells: &[(GraphicsHandle, u64)],
+    ) {
+        loop {
+            let Some(job) = self
+                .queues
+                .get_mut(&queue)
+                .and_then(|q| q.phoenix_v36_jobs.pop_front())
+            else {
+                return;
+            };
+            match job {
+                PhoenixV36Job::List { list, .. } => {
+                    if let Some(q) = self.queues.get_mut(&queue) {
+                        q.in_flight.retain(|s| s.list != list);
+                    }
+                }
+                PhoenixV36Job::Wait { .. } => {}
+                PhoenixV36Job::Signal { fence, value } => {
+                    if self.check_queue_fence(queue, fence).is_err() {
+                        eprintln!(
+                            "[PHOENIX-V36-FAIL-DRAIN] skipped signal queue={:#x} fence={:#x} value={value}: queue/fence check failed",
+                            queue.to_u64(),
+                            fence.to_u64()
+                        );
+                        continue;
+                    }
+                    if let Err(e) = self.fence_signal(fence, value) {
+                        eprintln!(
+                            "[PHOENIX-V36-FAIL-DRAIN] skipped signal queue={:#x} fence={:#x} value={value}: {e:?}",
+                            queue.to_u64(),
+                            fence.to_u64()
+                        );
+                        continue;
+                    }
+                    let _ = self.phoenix_sync_fence_cell(memory, fence_cells, fence);
+                }
+            }
+        }
+    }
+
+    // Step wrapper (BMV #532): any step error poisons the queue for list
+    // submissions (existing contract) but first drains queued Signal jobs
+    // on the CPU so their fences land and waiters can wake, instead of
+    // leaving them behind the failed job forever.
+    fn phoenix_v36_step(
+        &mut self,
+        queue: GraphicsHandle,
+        memory: &mut GuestMemory,
+        fence_cells: &[(GraphicsHandle, u64)],
+    ) -> Result<bool, GraphicsError> {
+        match self.phoenix_v36_step_inner(queue, memory, fence_cells) {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                if let Some(q) = self.queues.get_mut(&queue) {
+                    q.phoenix_v36_failed = true;
+                }
+                self.phoenix_v36_drain_signals_cpu(queue, memory, fence_cells);
+                Err(e)
+            }
+        }
     }
 
     // One cooperative step per queue per pass. A list job runs to a boundary
@@ -90,35 +187,72 @@ impl GraphicsContext {
     // completion, or an error) under one borrowed execution context; the
     // cursor only advances after a command fully applied, so a blocked wait
     // never replays its prefix.
-    fn phoenix_v36_step(&mut self, queue:GraphicsHandle, memory:&mut GuestMemory, fence_cells:&[(GraphicsHandle,u64)]) -> Result<bool,GraphicsError> {
-        let q=self.queues.get(&queue).ok_or(GraphicsError::InvalidQueueHandle)?;
-        if q.phoenix_v36_failed { return Err(GraphicsError::SubmissionFailed); }
-        let Some(job)=q.phoenix_v36_jobs.front().cloned() else {return Ok(false);};
-        match self.apply_queue_waits(queue,self.backend_id) {
-            Ok(())=>{},
-            Err(GraphicsError::FenceTimeout{fence,queue:waited_queue,requested,completed})=>{
-                note_v36_fence_stall(waited_queue,fence,requested,completed);
+    fn phoenix_v36_step_inner(
+        &mut self,
+        queue: GraphicsHandle,
+        memory: &mut GuestMemory,
+        fence_cells: &[(GraphicsHandle, u64)],
+    ) -> Result<bool, GraphicsError> {
+        let q = self
+            .queues
+            .get(&queue)
+            .ok_or(GraphicsError::InvalidQueueHandle)?;
+        if q.phoenix_v36_failed {
+            return Err(GraphicsError::SubmissionFailed);
+        }
+        let Some(job) = q.phoenix_v36_jobs.front().cloned() else {
+            return Ok(false);
+        };
+        match self.apply_queue_waits(queue, self.backend_id) {
+            Ok(()) => {}
+            Err(GraphicsError::FenceTimeout {
+                fence,
+                queue: waited_queue,
+                requested,
+                completed,
+            }) => {
+                note_v36_fence_stall(waited_queue, fence, requested, completed);
                 return Ok(false);
-            },
-            Err(e)=>return Err(e),
+            }
+            Err(e) => return Err(e),
         }
         match job {
-            PhoenixV36Job::List{list,next,state} => {
-                let len=self.command_lists.get(&list).ok_or(GraphicsError::InvalidCommandListHandle)?.commands.len();
-                if next>=len && len==0 {
+            PhoenixV36Job::List { list, next, state } => {
+                let len = self
+                    .command_lists
+                    .get(&list)
+                    .ok_or(GraphicsError::InvalidCommandListHandle)?
+                    .commands
+                    .len();
+                if next >= len && len == 0 {
                     // Closed empty list: retire immediately with no draws
                     // instead of poisoning the queue (see preflight).
-                    let mut st=state.unwrap_or_else(PhoenixV36ExecState::new);
-                    let backend_id=self.backend_id;
-                    self.phoenix_v36_finish_list(queue,list,&mut st,backend_id,true,monotonic_nanos())?;
-                    let q=self.queues.get_mut(&queue).unwrap();
+                    let mut st = state.unwrap_or_else(PhoenixV36ExecState::new);
+                    let backend_id = self.backend_id;
+                    self.phoenix_v36_finish_list(
+                        queue,
+                        list,
+                        &mut st,
+                        backend_id,
+                        true,
+                        monotonic_nanos(),
+                    )?;
+                    let q = self.queues.get_mut(&queue).unwrap();
                     q.phoenix_v36_jobs.pop_front();
-                    q.in_flight.retain(|s|s.list!=list);
-                    eprintln!("[PHOENIX-V36-RETIRE] queue={:#x} list={:#x} draws={} empty=true",queue.to_u64(),list.to_u64(),st.draw_count);
+                    q.in_flight.retain(|s| s.list != list);
+                    eprintln!(
+                        "[PHOENIX-V36-RETIRE] queue={:#x} list={:#x} draws={} empty=true",
+                        queue.to_u64(),
+                        list.to_u64(),
+                        st.draw_count
+                    );
                     return Ok(true);
                 }
-                if next>=len { self.queues.get_mut(&queue).unwrap().phoenix_v36_failed=true; return Err(GraphicsError::SubmissionFailed); }
-                let mut st=state.unwrap_or_else(PhoenixV36ExecState::new);
+                if next >= len {
+                    self.queues.get_mut(&queue).unwrap().phoenix_v36_failed = true;
+                    return Err(GraphicsError::SubmissionFailed);
+                }
+                let mut st = state.unwrap_or_else(PhoenixV36ExecState::new);
                 // Run-to-boundary: build the borrowed execution context once
                 // for this step (nothing between steps holds a borrow of guest
                 // memory) and apply commands until a boundary below.
@@ -129,57 +263,91 @@ impl GraphicsContext {
                 // the remaining variants keep the clone that the
                 // `&mut self` apply entry requires (the synchronous
                 // executor takes the same entry).
-                let textured_backend=self.textured_backend.clone();
-                let closure=self.backend.clone();
-                let backend_renderer: Option<&BackendRenderer<'_>>=match &closure {
-                    Some(r)=>{let renderer:&BackendRenderer<'_>=r.as_ref();Some(renderer)},
-                    None=>None,
+                let textured_backend = self.textured_backend.clone();
+                let closure = self.backend.clone();
+                let backend_renderer: Option<&BackendRenderer<'_>> = match &closure {
+                    Some(r) => {
+                        let renderer: &BackendRenderer<'_> = r.as_ref();
+                        Some(renderer)
+                    }
+                    None => None,
                 };
-                let (device,list_type)={let cl=self.command_lists.get(&list).unwrap();(cl.device,cl.list_type)};
-                let mut ctx=PhoenixV36ExecCtx{
-                    queue,list,
-                    device,list_type,
-                    memory_access:PhoenixV27Memory::Live(memory),
+                let (device, list_type) = {
+                    let cl = self.command_lists.get(&list).unwrap();
+                    (cl.device, cl.list_type)
+                };
+                let mut ctx = PhoenixV36ExecCtx {
+                    queue,
+                    list,
+                    device,
+                    list_type,
+                    memory_access: PhoenixV27Memory::Live(memory),
                     backend_renderer,
-                    textured_renderer: match &textured_backend { Some(arc)=>Some(arc.as_ref()), None=>None },
-                    backend_id:self.backend_id,
-                    rdna2_backend:self.rdna2_renderer.clone(),
-                    rdna2_geometry_backend:self.rdna2_geometry_renderer.clone(),
-                    rdna2_pipelines_snapshot:self.rdna2_pipelines_snapshot_arc(),
+                    textured_renderer: match &textured_backend {
+                        Some(arc) => Some(arc.as_ref()),
+                        None => None,
+                    },
+                    backend_id: self.backend_id,
+                    rdna2_backend: self.rdna2_renderer.clone(),
+                    rdna2_geometry_backend: self.rdna2_geometry_renderer.clone(),
+                    rdna2_pipelines_snapshot: self.rdna2_pipelines_snapshot_arc(),
                 };
-                let mut cursor=next;
-                let mut applied_count=0usize;
+                let mut cursor = next;
+                let mut applied_count = 0usize;
                 loop {
-                    debug_assert!(cursor<len);
-                    match self.phoenix_v36_apply_command_at(&mut ctx,&mut st,list,cursor) {
-                        Ok(true)=>{
-                            cursor+=1;
-                            applied_count+=1;
-                            if cursor==len {
+                    debug_assert!(cursor < len);
+                    match self.phoenix_v36_apply_command_at(&mut ctx, &mut st, list, cursor) {
+                        Ok(true) => {
+                            cursor += 1;
+                            applied_count += 1;
+                            if cursor == len {
                                 drop(ctx);
-                                let backend_id=self.backend_id;
-                                self.phoenix_v36_finish_list(queue,list,&mut st,backend_id,true,monotonic_nanos())?;
-                                let q=self.queues.get_mut(&queue).unwrap();
+                                let backend_id = self.backend_id;
+                                self.phoenix_v36_finish_list(
+                                    queue,
+                                    list,
+                                    &mut st,
+                                    backend_id,
+                                    true,
+                                    monotonic_nanos(),
+                                )?;
+                                let q = self.queues.get_mut(&queue).unwrap();
                                 q.phoenix_v36_jobs.pop_front();
-                                q.in_flight.retain(|s|s.list!=list);
-                                eprintln!("[PHOENIX-V36-RETIRE] queue={:#x} list={:#x} draws={}",queue.to_u64(),list.to_u64(),st.draw_count);
+                                q.in_flight.retain(|s| s.list != list);
+                                eprintln!(
+                                    "[PHOENIX-V36-RETIRE] queue={:#x} list={:#x} draws={}",
+                                    queue.to_u64(),
+                                    list.to_u64(),
+                                    st.draw_count
+                                );
                                 return Ok(true);
                             }
-                            if applied_count>=PHOENIX_V36_COMMANDS_PER_STEP {
+                            if applied_count >= PHOENIX_V36_COMMANDS_PER_STEP {
                                 // Budget boundary: store cursor and bound
                                 // state back and report progress, exactly as
                                 // one applied command reported it before.
                                 drop(ctx);
-                                if let Some(front)=self.queues.get_mut(&queue).unwrap().phoenix_v36_jobs.front_mut() {
-                                    if let PhoenixV36Job::List{next:kept_cursor,state:kept,..}=front {
-                                        *kept_cursor=cursor;
-                                        *kept=Some(st);
+                                if let Some(front) = self
+                                    .queues
+                                    .get_mut(&queue)
+                                    .unwrap()
+                                    .phoenix_v36_jobs
+                                    .front_mut()
+                                {
+                                    if let PhoenixV36Job::List {
+                                        next: kept_cursor,
+                                        state: kept,
+                                        ..
+                                    } = front
+                                    {
+                                        *kept_cursor = cursor;
+                                        *kept = Some(st);
                                     }
                                 }
                                 return Ok(true);
                             }
                         }
-                        Ok(false)=>{
+                        Ok(false) => {
                             // Blocked on an unmet wait. Keep the job at the
                             // front with its cursor (at the wait) and bound
                             // state; nothing retired. Report no progress for
@@ -188,40 +356,72 @@ impl GraphicsContext {
                             // progresses, and otherwise exits and syncs fence
                             // cells exactly as before.
                             drop(ctx);
-                            if let Some(front)=self.queues.get_mut(&queue).unwrap().phoenix_v36_jobs.front_mut() {
-                                if let PhoenixV36Job::List{next:kept_cursor,state:kept,..}=front {
-                                    *kept_cursor=cursor;
-                                    *kept=Some(st);
+                            if let Some(front) = self
+                                .queues
+                                .get_mut(&queue)
+                                .unwrap()
+                                .phoenix_v36_jobs
+                                .front_mut()
+                            {
+                                if let PhoenixV36Job::List {
+                                    next: kept_cursor,
+                                    state: kept,
+                                    ..
+                                } = front
+                                {
+                                    *kept_cursor = cursor;
+                                    *kept = Some(st);
                                 }
                             }
                             return Ok(false);
                         }
-                        Err(e)=>{
+                        Err(e) => {
                             drop(ctx);
-                            let detail=format!("{:?}",self.command_lists.get(&list).unwrap().commands[cursor]);
-                            let brief:String=detail.chars().take(320).collect();
-                            eprintln!("[PHOENIX-V36.4-COMMAND-FAULT] queue={queue:?} list={list:?} cursor={cursor}/{len} command={brief} error={e:?}");
-                            self.queues.get_mut(&queue).unwrap().phoenix_v36_failed=true;
+                            let detail = format!(
+                                "{:?}",
+                                self.command_lists.get(&list).unwrap().commands[cursor]
+                            );
+                            let brief: String = detail.chars().take(320).collect();
+                            eprintln!(
+                                "[PHOENIX-V36.4-COMMAND-FAULT] queue={queue:?} list={list:?} cursor={cursor}/{len} command={brief} error={e:?}"
+                            );
+                            self.queues.get_mut(&queue).unwrap().phoenix_v36_failed = true;
                             return Err(e);
                         }
                     }
                 }
             }
-            PhoenixV36Job::Wait{fence,value}=>{
-                self.check_queue_fence(queue,fence)?;
-                if self.fence(fence)?.native.is_some() != (self.backend_id==GraphicsBackendId::MetalNative) {return Err(GraphicsError::Unsupported("V36 fence backend mismatch"));}
-                if self.fence_completed_value(fence)?<value {return Ok(false);}
-                self.queues.get_mut(&queue).unwrap().phoenix_v36_jobs.pop_front();
+            PhoenixV36Job::Wait { fence, value } => {
+                self.check_queue_fence(queue, fence)?;
+                if self.fence(fence)?.native.is_some()
+                    != (self.backend_id == GraphicsBackendId::MetalNative)
+                {
+                    return Err(GraphicsError::Unsupported("V36 fence backend mismatch"));
+                }
+                if self.fence_completed_value(fence)? < value {
+                    return Ok(false);
+                }
+                self.queues
+                    .get_mut(&queue)
+                    .unwrap()
+                    .phoenix_v36_jobs
+                    .pop_front();
                 Ok(true)
             }
-            PhoenixV36Job::Signal{fence,value}=>{
-                self.check_queue_fence(queue,fence)?;
-                if self.frame.pending_on(queue) {return Err(GraphicsError::ResourceLifetimeViolation);}
-                self.fence_signal(fence,value)?;
-                self.queues.get_mut(&queue).unwrap().phoenix_v36_jobs.pop_front();
+            PhoenixV36Job::Signal { fence, value } => {
+                self.check_queue_fence(queue, fence)?;
+                if self.frame.pending_on(queue) {
+                    return Err(GraphicsError::ResourceLifetimeViolation);
+                }
+                self.fence_signal(fence, value)?;
+                self.queues
+                    .get_mut(&queue)
+                    .unwrap()
+                    .phoenix_v36_jobs
+                    .pop_front();
                 // Publish mid-pass: a later step in this same pass may wait
                 // (WaitValue/Wait job) on this fence's cell or value.
-                self.phoenix_sync_fence_cell(memory,fence_cells,fence)?;
+                self.phoenix_sync_fence_cell(memory, fence_cells, fence)?;
                 Ok(true)
             }
         }
@@ -229,8 +429,11 @@ impl GraphicsContext {
 
     /// Poll at service boundaries; no spin, worker thread, or fake completion.
     /// A bounded budget prevents a large queue monopolizing the guest thread.
-    pub(crate) fn phoenix_v36_pump(&mut self, memory:&mut GuestMemory) -> Result<(),GraphicsError> {
-        self.phoenix_v36_pump_with_cells(memory,&[])
+    pub(crate) fn phoenix_v36_pump(
+        &mut self,
+        memory: &mut GuestMemory,
+    ) -> Result<(), GraphicsError> {
+        self.phoenix_v36_pump_with_cells(memory, &[])
     }
 
     /// As `phoenix_v36_pump`, plus slot-12 cell sync: on every exit (no
@@ -241,49 +444,99 @@ impl GraphicsContext {
     /// a further fence service call. Values written are exactly
     /// `fence_completed_value`, so the cell never disagrees with
     /// FenceCompleted; it only becomes current sooner. An empty snapshot
-    /// is a no-op. On a step error the sync is best-effort and the step
-    /// error is returned unchanged.
-    pub(crate) fn phoenix_v36_pump_with_cells(&mut self, memory:&mut GuestMemory, fence_cells:&[(GraphicsHandle,u64)]) -> Result<(),GraphicsError> {
-        let mut queues:Vec<_>=self.queues.iter().filter(|(_,q)|!q.phoenix_v36_jobs.is_empty()).map(|(&h,_)|h).collect();
-        queues.sort_by_key(|h|h.to_u64());
-        if queues.is_empty(){return self.phoenix_sync_fence_cells(memory,fence_cells);}
+    /// is a no-op. On a step error queued Signal jobs are drained on the
+    /// CPU first (BMV #532), the sync is best-effort and the step error
+    /// is returned unchanged.
+    pub(crate) fn phoenix_v36_pump_with_cells(
+        &mut self,
+        memory: &mut GuestMemory,
+        fence_cells: &[(GraphicsHandle, u64)],
+    ) -> Result<(), GraphicsError> {
+        let mut queues: Vec<_> = self
+            .queues
+            .iter()
+            .filter(|(_, q)| !q.phoenix_v36_jobs.is_empty())
+            .map(|(&h, _)| h)
+            .collect();
+        queues.sort_by_key(|h| h.to_u64());
+        if queues.is_empty() {
+            return self.phoenix_sync_fence_cells(memory, fence_cells);
+        }
         for _ in 0..4096 {
-            let mut progress=false;
+            let mut progress = false;
             for &queue in &queues {
-                match self.phoenix_v36_step(queue,memory,fence_cells) {
-                    Ok(v)=>progress|=v,
-                    Err(e)=>{self.queues.get_mut(&queue).unwrap().phoenix_v36_failed=true;let _=self.phoenix_sync_fence_cells(memory,fence_cells);return Err(e);}
+                match self.phoenix_v36_step(queue, memory, fence_cells) {
+                    Ok(v) => progress |= v,
+                    Err(e) => {
+                        self.queues.get_mut(&queue).unwrap().phoenix_v36_failed = true;
+                        self.phoenix_v36_drain_signals_cpu(queue, memory, fence_cells);
+                        let _ = self.phoenix_sync_fence_cells(memory, fence_cells);
+                        return Err(e);
+                    }
                 }
             }
-            if !progress {return self.phoenix_sync_fence_cells(memory,fence_cells);}
+            if !progress {
+                return self.phoenix_sync_fence_cells(memory, fence_cells);
+            }
         }
-        self.phoenix_sync_fence_cells(memory,fence_cells)
+        self.phoenix_sync_fence_cells(memory, fence_cells)
     }
 
-    fn phoenix_v33_store(resources:&mut HashMap<GraphicsHandle,GraphicsResource>, m:&mut GuestMemory, address:u64,width:u8,value:u64)->Result<(),GraphicsError>{
-        if !matches!(width,4|8)||address==0||address%u64::from(width)!=0||(width==4&&value>u64::from(u32::MAX)){return Err(GraphicsError::InvalidDescriptor);}
-        let bytes=value.to_le_bytes();let bytes=&bytes[..usize::from(width)];
-        let end=address.checked_add(bytes.len() as u64).ok_or(GraphicsError::CopyOutOfRange)?;
-        for res in resources.values() {
-            let Some(base)=res.guest_backing_addr else {continue;};
-            let limit=base.checked_add(res.data.len() as u64).ok_or(GraphicsError::CopyOutOfRange)?;
-            if address<limit && end>base && (res.desc.dimension!=ResourceDimension::Buffer||address<base||end>limit){return Err(GraphicsError::Unsupported("V33 immediate write crosses resource or texture boundary"));}
+    fn phoenix_v33_store(
+        resources: &mut HashMap<GraphicsHandle, GraphicsResource>,
+        m: &mut GuestMemory,
+        address: u64,
+        width: u8,
+        value: u64,
+    ) -> Result<(), GraphicsError> {
+        if !matches!(width, 4 | 8)
+            || address == 0
+            || address % u64::from(width) != 0
+            || (width == 4 && value > u64::from(u32::MAX))
+        {
+            return Err(GraphicsError::InvalidDescriptor);
         }
-        m.check_write(address,bytes.len())?;
-        m.write_bytes(address,bytes)?;
-        for res in resources.values_mut(){
-            let Some(base)=res.guest_backing_addr else {continue;};
-            if res.desc.dimension==ResourceDimension::Buffer && address>=base {
-                if let Ok(offset)=usize::try_from(address-base){
-                    if let Some(limit)=offset.checked_add(bytes.len()){
-                        if let Some(dst)=res.data.get_mut(offset..limit){dst.copy_from_slice(bytes);}
+        let bytes = value.to_le_bytes();
+        let bytes = &bytes[..usize::from(width)];
+        let end = address
+            .checked_add(bytes.len() as u64)
+            .ok_or(GraphicsError::CopyOutOfRange)?;
+        for res in resources.values() {
+            let Some(base) = res.guest_backing_addr else {
+                continue;
+            };
+            let limit = base
+                .checked_add(res.data.len() as u64)
+                .ok_or(GraphicsError::CopyOutOfRange)?;
+            if address < limit
+                && end > base
+                && (res.desc.dimension != ResourceDimension::Buffer
+                    || address < base
+                    || end > limit)
+            {
+                return Err(GraphicsError::Unsupported(
+                    "V33 immediate write crosses resource or texture boundary",
+                ));
+            }
+        }
+        m.check_write(address, bytes.len())?;
+        m.write_bytes(address, bytes)?;
+        for res in resources.values_mut() {
+            let Some(base) = res.guest_backing_addr else {
+                continue;
+            };
+            if res.desc.dimension == ResourceDimension::Buffer && address >= base {
+                if let Ok(offset) = usize::try_from(address - base) {
+                    if let Some(limit) = offset.checked_add(bytes.len()) {
+                        if let Some(dst) = res.data.get_mut(offset..limit) {
+                            dst.copy_from_slice(bytes);
+                        }
                     }
                 }
             }
         }
         Ok(())
     }
-
 }
 
 #[cfg(test)]
@@ -306,22 +559,40 @@ mod phoenix_v36_run_to_boundary_tests {
             format_rgba8: false,
         };
         let vb = g
-            .create_committed_resource(d, desc, ResourceStates::VERTEX_AND_CONSTANT_BUFFER, Some(0x11000))
+            .create_committed_resource(
+                d,
+                desc,
+                ResourceStates::VERTEX_AND_CONSTANT_BUFFER,
+                Some(0x11000),
+            )
             .unwrap();
-        let tri: Vec<u8> = [[-1.0f32, 1.0, 0.5, 1.0], [3.0, 1.0, 0.5, 1.0], [-1.0, -3.0, 0.5, 1.0]]
-            .iter()
-            .flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes()))
-            .collect();
+        let tri: Vec<u8> = [
+            [-1.0f32, 1.0, 0.5, 1.0],
+            [3.0, 1.0, 0.5, 1.0],
+            [-1.0, -3.0, 0.5, 1.0],
+        ]
+        .iter()
+        .flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes()))
+        .collect();
         m.write_bytes(0x11000, &tri).unwrap();
         vb
     }
 
     fn fresh(
         g: &mut GraphicsContext,
-    ) -> (GraphicsHandle, GraphicsHandle, GraphicsHandle, GraphicsHandle) {
+    ) -> (
+        GraphicsHandle,
+        GraphicsHandle,
+        GraphicsHandle,
+        GraphicsHandle,
+    ) {
         let d = g.create_device().unwrap();
-        let a = g.create_command_allocator(d, CommandListType::Direct).unwrap();
-        let l = g.create_command_list(d, a, CommandListType::Direct).unwrap();
+        let a = g
+            .create_command_allocator(d, CommandListType::Direct)
+            .unwrap();
+        let l = g
+            .create_command_list(d, a, CommandListType::Direct)
+            .unwrap();
         let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
         (d, a, l, q)
     }
@@ -378,6 +649,37 @@ mod phoenix_v36_run_to_boundary_tests {
         assert!(!g.phoenix_v36_pending(q));
         assert_eq!(m.read_u32(0x10000 + 69 * 4).unwrap(), 1069);
         assert_eq!(g.queue_retired_submissions(q).unwrap(), 1);
+    }
+
+    // BMV #532: a list whose apply fails must not strand the Signal job
+    // queued behind it. The pump returns the list error, but the queued
+    // signal is drained on the CPU: the fence lands, its cell is synced
+    // and a registered waiter event becomes ready.
+    #[test]
+    fn phoenix_v36_failed_list_drains_queued_signal_and_wakes_waiter() {
+        let mut g = GraphicsContext::new();
+        let (d, _a, l, q) = fresh(&mut g);
+        let mut m = GuestMemory::new();
+        m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let f = g.create_fence(d, 0).unwrap();
+        g.phoenix_v30_record_write(l, &m, 0x10008, 4, 17).unwrap();
+        g.close_command_list(l).unwrap();
+        g.phoenix_v36_enqueue(q, &[l]).unwrap();
+        g.queue_signal(q, f, 5).unwrap();
+        assert!(!g.set_fence_event_on_completion(f, 5, 0xabc).unwrap());
+        // Retarget the write at unmapped memory so apply fails in the pump.
+        match &mut g.command_lists.get_mut(&l).unwrap().commands[0] {
+            GraphicsCommand::PhoenixV30WriteValue { address, .. } => *address = 0x20000,
+            other => panic!("expected write command, got {other:?}"),
+        }
+        let cells = [(f, 0x10080)];
+        assert!(g.phoenix_v36_pump_with_cells(&mut m, &cells).is_err());
+        assert_eq!(g.fence_completed_value(f).unwrap(), 5);
+        assert_eq!(m.read_u64(0x10080).unwrap(), 5);
+        assert_eq!(g.poll_ready_fence_events().unwrap(), vec![0xabc]);
+        assert!(!g.phoenix_v36_pending(q));
+        assert!(g.queues[&q].phoenix_v36_failed);
     }
 
     // Wait boundary: one step applies the prefix (viewport and vertex buffer

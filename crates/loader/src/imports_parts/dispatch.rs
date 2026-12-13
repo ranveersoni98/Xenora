@@ -343,6 +343,21 @@ impl ImportRegistry {
     ) -> Result<(), ExitReason> {
         let descriptor = &self.handlers[service_idx];
         if descriptor.status == ServiceStatus::Stub && descriptor.status_explicit {
+            // Sampled name log: a stub dispatch otherwise faults the run
+            // anonymously (wr16 thread 16648 IllegalInstruction(0xFE) at
+            // trampoline index 1860 with no fault trace enabled).
+            static STUB_LOGGED: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let n = STUB_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 64 || n % 1024 == 0 {
+                eprintln!(
+                    "[stub-dispatch] module={} symbol={:?} rip={:#x} teb={:#x} occurrence={n}",
+                    descriptor.module,
+                    descriptor.symbol,
+                    cpu.rip,
+                    cpu.gs_base
+                );
+            }
             // Record the invocation without changing the call: the registered
             // handler still decides whether to refuse, and no return value is
             // synthesized for a contract we do not implement.

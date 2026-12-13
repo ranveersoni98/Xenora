@@ -1351,16 +1351,19 @@ fn register_wave13_trace(registry: &mut ImportRegistry) {
             Ok(0)
         },
     );
+    let etw_enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let etw_current = Arc::clone(&etw_enabled);
     registry.register_with_status(
         DLL,
         "HCTraceSetEtwEnabled",
         ServiceStatus::Partial,
-        |args, _, _| {
-            // Disabling an unavailable ETW backend is valid; enabling it is
-            // not silently acknowledged as a supported tracing operation.
-            if args.rcx as u8 != 0 {
-                return Err(ExitReason::IllegalInstruction(0xFE));
-            }
+        move |args, _, _| {
+            // ETW emission has no host consumer (the modelled trace sink
+            // is the trace-level path above), but the toggle itself is
+            // ordinary logging initialisation real titles perform at
+            // startup: record the requested state and answer success
+            // for both values instead of trapping the enabling call.
+            etw_current.store(args.rcx as u8 != 0, Ordering::Relaxed);
             Ok(0)
         },
     );

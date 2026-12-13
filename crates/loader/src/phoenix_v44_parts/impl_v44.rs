@@ -1924,7 +1924,50 @@ impl GraphicsContext {
         &mut self,
         st: &mut PhoenixV36ExecState,
         entry: &Rdna2PipelineEntry,
+        memory: &mut GuestMemory,
+        device: GraphicsHandle,
+        count: u32,
+        first: u32,
+        indexed: Option<(u32, i32)>,
+    ) -> Result<(), GraphicsError> {
+        let ptr: *mut GuestMemory = memory;
+        self.phoenix_v44_draw_explicit_impl(st, entry, &*memory, ptr, device, count, first, indexed)
+    }
+
+    fn phoenix_v44_draw_explicit_ro(
+        &mut self,
+        st: &mut PhoenixV36ExecState,
+        entry: &Rdna2PipelineEntry,
         memory: &GuestMemory,
+        device: GraphicsHandle,
+        count: u32,
+        first: u32,
+        indexed: Option<(u32, i32)>,
+    ) -> Result<(), GraphicsError> {
+        self.phoenix_v44_draw_explicit_impl(
+            st,
+            entry,
+            memory,
+            std::ptr::null_mut(),
+            device,
+            count,
+            first,
+            indexed,
+        )
+    }
+
+    /// `memory_mut` is non-null only on the Live submit path. SAFETY for
+    /// callers: the pointer is derived from the caller's exclusive
+    /// `&mut GuestMemory`; all reads through `memory` complete before
+    /// the commit writes through this pointer, and no shared reference
+    /// derived from either is held across a write.
+    #[allow(clippy::too_many_arguments)]
+    fn phoenix_v44_draw_explicit_impl(
+        &mut self,
+        st: &mut PhoenixV36ExecState,
+        entry: &Rdna2PipelineEntry,
+        memory: &GuestMemory,
+        memory_mut: *mut GuestMemory,
         device: GraphicsHandle,
         count: u32,
         first: u32,
@@ -2143,7 +2186,10 @@ impl GraphicsContext {
             let viewport = st.viewport;
             let clear = st.clear_color;
             let stencil_reference = st.stencil_reference;
-            return self.render_color_set(st, device, target, plan.color, &plan.additional_formats, |seeds| {
+            // SAFETY: see phoenix_v44_draw_explicit_impl doc; all reads
+            // through `memory` above completed before this commit.
+            let memory_mut_ref = (!memory_mut.is_null()).then(|| unsafe { &mut *memory_mut });
+            return self.render_color_set_with_guest_memory(st, device, target, plan.color, &plan.additional_formats, memory_mut_ref, |seeds| {
                 renderer(&PhoenixV44Draw {
                     prepared, vertex_buffers: &vertices, constant_buffers: &constants,
                     textures: &textures, samplers: &samplers, vertex_count: draw_count, viewport,

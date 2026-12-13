@@ -249,6 +249,28 @@ fn event_trace_filtered_budget() -> bool {
     event_trace_filtered_due(count)
 }
 
+/// Handle-targeted trace filter from `XENORA_EVENT_TRACE_HANDLE=<hex>`:
+/// guest handle ids are allocation-order deterministic in the title's
+/// boot sequence (the graph latch event is `0xa78` in wr47/wr48), while
+/// inner Arc pointers vary per run, so handle matching survives runs
+/// where the pointer filter cannot be preset.
+fn event_trace_handle_filter() -> Option<u64> {
+    static FILTER: OnceLock<Option<u64>> = OnceLock::new();
+    *FILTER.get_or_init(|| {
+        std::env::var("XENORA_EVENT_TRACE_HANDLE")
+            .ok()
+            .and_then(|raw| parse_event_trace_id(&raw))
+    })
+}
+
+/// Log one transition of the handle-filtered waitable (bounded by the
+/// shared filtered budget). No-op unless the filter names `handle`.
+fn trace_handle_transition(tag: &str, handle: u64, teb: u64, detail: &str) {
+    if event_trace_handle_filter() == Some(handle) && event_trace_filtered_budget() {
+        eprintln!("[event-trace-handle] {tag} handle={handle:#x} teb={teb:#x} {detail}");
+    }
+}
+
 /// Unified `[event-trace]` gate for one transition. In filtered mode
 /// (`XENORA_EVENT_TRACE_ID` set) only transitions naming the target
 /// waitable log, all of them up to the budget; `pointers` is built only
@@ -574,6 +596,12 @@ pub(super) fn wait_for_single(
     alertable: u32,
     extended: bool,
 ) -> Result<u32, ExitReason> {
+    trace_handle_transition(
+        "wait_single_entry",
+        handle,
+        teb,
+        &format!("timeout={timeout}"),
+    );
     if let Some(result) = resume_wait(state, teb) {
         return result.map(|value| value as u32);
     }
@@ -1718,7 +1746,7 @@ fn create_event_ex_inner(
     if flags & !(CREATE_EVENT_MANUAL_RESET | CREATE_EVENT_INITIAL_SET) != 0 {
         return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
     }
-    insert_waitable(
+    let handle = insert_waitable(
         state,
         teb,
         Waitable::Event {
@@ -1727,7 +1755,18 @@ fn create_event_ex_inner(
             pulse_epoch: 0,
         },
         access,
-    )
+    )?;
+    trace_handle_transition(
+        "create_event",
+        handle,
+        teb,
+        &format!(
+            "manual_reset={} initial={}",
+            flags & CREATE_EVENT_MANUAL_RESET != 0,
+            flags & CREATE_EVENT_INITIAL_SET != 0
+        ),
+    );
+    Ok(handle)
 }
 
 pub(super) fn set_or_reset_event_typed(
@@ -1756,6 +1795,7 @@ pub(super) fn set_or_reset_event_typed(
         return state.fail(teb, ERROR_ACCESS_DENIED, 0);
     }
     *current = signaled;
+    trace_handle_transition("set_or_reset", handle, teb, &format!("signaled={signaled}"));
     // Sampled set/reset trace: first 200 per kind (set vs reset), then
     // every 10,000th.
     if event_trace_wanted(EVENT_TRACE_SET_OR_RESET, u64::from(signaled), || {
@@ -1798,6 +1838,7 @@ pub(super) fn pulse_event_typed(
         return state.fail(teb, ERROR_ACCESS_DENIED, 0);
     }
     *pulse_epoch = pulse_epoch.wrapping_add(1);
+    trace_handle_transition("pulse_event", handle, teb, &format!("epoch={pulse_epoch}"));
     if event_trace_wanted(EVENT_TRACE_PULSE_EVENT, 0, || vec![event_ptr as u64]) {
         eprintln!(
             "[event-trace] pulse_event handle={handle:#x} ptr={event_ptr:p} epoch={pulse_epoch} teb={teb:#x} gen={}",

@@ -849,6 +849,7 @@ impl GraphicsContext {
                 data: vec![0; format.level_offset(width, height, mip_levels)],
                 texture_format: Some(format),
                 rendered_epoch: 0,
+                guest_write_epoch: 0,
                 phoenix_v36_4_clear_epoch: 0,
                 presented_epoch: 0,
                 draw_count_since_present: 0,

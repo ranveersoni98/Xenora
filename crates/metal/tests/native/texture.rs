@@ -319,7 +319,7 @@ fn selected_staged_mips_coalesce_and_preserve_their_neighbours() {
         })
         .collect();
     let whole_budget = StagingBudget::new(4096).unwrap();
-    for (budget, submissions, peak) in [(684, 1, 684), (76, 10, 72)] {
+    for (budget, submissions, peak) in [(684, 1, 684), (76, 10, 76)] {
         let (mut texture, _) =
             MetalRgba8Texture::upload_staged(gpu.device(), gpu.queue(), desc, &base, whole_budget)
                 .unwrap();

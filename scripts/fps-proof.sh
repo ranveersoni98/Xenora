@@ -20,6 +20,21 @@
 # reported separately, never counted toward the criteria. Use
 # --exclude-first-bucket to drop the first (warmup) bucket.
 #
+# Threshold rationale (evidence, not loosened): in the wr9 log
+# (buckets 262-343) every max_gap_ms is either <=35.303 or >=66.2
+# (clusters 66.2-68.737 and 99.561-100.323; none between 40 and 60),
+# presented+empty_ticks+dropped=30 in 77/82 buckets, no bucket ever
+# presented=31, and all 19 presented<29 buckets have empty_ticks>0
+# or dropped>0 (e.g. bucket=265 presented=28 empty_ticks=2
+# max_gap_ms=99.569; bucket=271 presented=29 empty_ticks=0
+# max_gap_ms=67.174 between 30-presented neighbours). At the pinned
+# 30 Hz link, 66/100 ms spans 2/3 frame intervals and an empty tick
+# is a tick with no frame presented, so these are real missed
+# presents, not 1-second bucket-boundary quantization (which would
+# conserve the count via a compensating neighbouring 31). The
+# defaults therefore stay 29/40; the report's miss_evidence line
+# distinguishes corroborated misses from uncorroborated shortfalls.
+#
 # Exit codes: 0 = PASS, 1 = FAIL (proof criteria not met),
 # 2 = usage or infrastructure error (no verdict possible).
 
@@ -207,6 +222,9 @@ BEGIN {
     total_empty = 0; total_budget = 0; na_buckets = 0
     bad_presented_count = 0; bad_presented_example = ""
     bad_gap_count = 0; bad_gap_example = ""
+    short_evidence = 0; short_clean = 0
+    gap_evidence = 0; gap_clean = 0
+    gap_2tick = 0; gap_3tick = 0; gap_over_3tick = 0
     final_seen = 0; final_bucket = -1; final_presented = -1
     final_gap = -1; final_dropped = 0
     excl_count = 0; excl_first_bucket = -1; excl_first_presented = -1; excl_first_gap = -1
@@ -266,18 +284,24 @@ BEGIN {
                 per_min_buckets[minute]++
                 per_min_presented[minute] += (pnum > 0 ? pnum : 0)
                 if (minute > max_minute) max_minute = minute
+                miss_evidence = ((is_uint(eraw) && eraw + 0 > 0) || dnum > 0) ? 1 : 0
                 if (pnum < min_presented) {
                     bad_presented_count++
+                    if (miss_evidence) short_evidence++; else short_clean++
                     if (bad_presented_example == "") \
                         bad_presented_example = \
-                            sprintf("bucket=%d presented=%s", bidx, praw)
+                            sprintf("bucket=%d presented=%s empty_ticks=%s dropped=%s", bidx, praw, eraw, draw)
                 }
                 if (gnum > max_gap_allowed) {
                     bad_gap_count++
+                    if (miss_evidence) gap_evidence++; else gap_clean++
                     if (bad_gap_example == "") \
                         bad_gap_example = \
-                            sprintf("bucket=%d max_gap_ms=%s", bidx, graw)
+                            sprintf("bucket=%d max_gap_ms=%s empty_ticks=%s dropped=%s", bidx, graw, eraw, draw)
                 }
+                if (gnum >= 60 && gnum < 85) gap_2tick++
+                else if (gnum >= 85 && gnum < 115) gap_3tick++
+                else if (gnum >= 115) gap_over_3tick++
             }
         }
     }
@@ -363,6 +387,10 @@ END {
     printf "dropped (superseded, eligible): total=%d empty_ticks_total=%d budget_missed_total=%d na_buckets=%d\n", \
         total_dropped, total_empty, total_budget, na_buckets
 
+    printf "miss_evidence: presented_below_%d with_empty_or_dropped=%d without=%d; gap_above_%s with_empty_or_dropped=%d without=%d; gap_bands_ms 60_to_85=%d 85_to_115=%d over_115=%d (at locked 30Hz: ~2, ~3, >3 frame intervals)\n", \
+        min_presented, short_evidence, short_clean, max_gap_allowed, gap_evidence, gap_clean, \
+        gap_2tick, gap_3tick, gap_over_3tick
+
     bink_evidence = (binkopen_lines > 0 || bink_calls_max > 0) ? "yes" : "no"
     printf "milestone: seen=%d presents_last=%d presents_max=%d bink_open_calls_max=%d bink_open_lines=%d\n", \
         milestone_seen, milestone_last, milestone_max, bink_calls_max, binkopen_lines
@@ -417,6 +445,9 @@ END {
         printf "  ok: bink/boot: bink_open=%s boot_flow_movie_root=%d\n", \
             bink_evidence, boot_movie_root
     }
+
+    if (bad_presented_count > 0 || bad_gap_count > 0) \
+        print "note: empty_ticks>0 means a display-link tick fired with no frame to present; a >=60ms gap at locked 30Hz spans >=2 frame intervals. Bucket-boundary quantization would conserve presented counts via a compensating neighbour, so corroborated buckets above are missed presents, not quantization (see header rationale)."
 
     if (fails == 0) {
         print "RESULT: PASS - sustained 30fps proof criteria met on log evidence"

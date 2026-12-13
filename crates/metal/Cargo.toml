@@ -27,6 +27,11 @@ path = "tests/frame.rs"
 required-features = ["gpu-tests"]
 
 [[test]]
+name = "composite_alpha_consistency"
+path = "tests/composite_alpha_consistency.rs"
+required-features = ["gpu-tests"]
+
+[[test]]
 name = "heap_resources"
 path = "tests/heap_resources.rs"
 required-features = ["gpu-tests"]

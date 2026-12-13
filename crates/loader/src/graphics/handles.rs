@@ -2915,6 +2915,7 @@ struct PhoenixV36GraphicsPlan {
     depth_format: u32,
     depth_state: [u32; 2],
     stencil_state: [u32; 7],
+    topology: xenora_shader::phoenix_v36_graphics::Topology,
 }
 
 /// Draw contract for the opt-in V36 vertex-pulling renderer.
@@ -2949,7 +2950,13 @@ pub struct PhoenixV36GraphicsDraw<'a> {
     pub initial_pixels: Option<&'a [u8]>,
 }
 type PhoenixV366Compiler = Arc<
-    dyn Fn(&[u8], &[u8], &[(u32, [u8; 8])], u32) -> Result<CompiledRdna2Pipeline, GraphicsError>
+    dyn Fn(
+            &[u8],
+            &[u8],
+            &[(u32, [u8; 8])],
+            u32,
+            xenora_shader::phoenix_v36_graphics::Topology,
+        ) -> Result<CompiledRdna2Pipeline, GraphicsError>
         + Send
         + Sync,
 >;

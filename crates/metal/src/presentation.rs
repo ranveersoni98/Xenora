@@ -428,6 +428,19 @@ pub struct PresentationStats {
     /// (`> 33_000_000` ns; exactly 33 ms does not count) — the frames that
     /// could not have held a 30 Hz cadence on GPU time alone.
     pub gpu_ns_over_33ms: u64,
+    /// Replaced headless-ring textures whose residency-set removal was
+    /// deferred at `resize` instead of removed in the resize commit
+    /// (cumulative). Counted in the plain stats field.
+    pub residency_removals_deferred: u64,
+    /// Deferred removals actually applied (`removeAllocation` plus a
+    /// commit): the per-acquire slices plus any forced full drain at a
+    /// resize that would have exceeded the pending bound (cumulative).
+    pub residency_removals_drained: u64,
+    /// Replaced textures still awaiting sliced removal at snapshot time.
+    /// Folded in by [`MetalPresenter::stats`] from the pending queue
+    /// length; the plain field stays zero, like `staging_buffer_allocations`.
+    /// For an owned-set presenter: `deferred == drained + pending`.
+    pub pending_residency_removals: u64,
 }
 
 impl PresentationStats {
@@ -670,6 +683,35 @@ const fn queue_residency_os_supported(major_version: isize, layer_managed: bool)
         }
 }
 
+/// Residency-set removals drained per acquired frame: at most this many
+/// deferred replaced-ring textures are removed (and committed) on one
+/// acquire, so a resize never pays for every old ring texture's removal
+/// in the resize commit. Mirrors the sliced residency removals of
+/// macbox-gdk-neonframes §8.6 (`MACBOX_RES_REMOVE_LAZY`), scaled to this
+/// file's three-texture ring. Pure bound logic is tested below.
+pub const RESIDENCY_REMOVALS_PER_ACQUIRE: usize = 1;
+/// Hard bound on deferred residency removals: two headless rings. A
+/// resize that would queue past this bound first drains every previously
+/// deferred removal in its own commit, so a resize burst retains at
+/// most this many replaced textures (plus the live ring).
+pub const MAX_PENDING_RESIDENCY_REMOVALS: usize = MAX_PRESENT_FRAMES_IN_FLIGHT * 2;
+
+/// Size of one removal slice: at most `budget`, never more than pending.
+const fn residency_removal_slice(pending_len: usize, budget: usize) -> usize {
+    if pending_len < budget {
+        pending_len
+    } else {
+        budget
+    }
+}
+
+/// Whether queueing `incoming_len` further deferred removals would exceed
+/// [`MAX_PENDING_RESIDENCY_REMOVALS`], forcing a full drain of the
+/// previously deferred removals at the next resize.
+const fn residency_removals_must_force_drain(pending_len: usize, incoming_len: usize) -> bool {
+    pending_len.saturating_add(incoming_len) > MAX_PENDING_RESIDENCY_REMOVALS
+}
+
 /// The residency set attached to a presenter's queue for its lifetime
 /// (see the `queue_residency_set` field on [`MetalPresenter`]).
 enum QueueResidencySet {
@@ -853,6 +895,16 @@ pub struct MetalPresenter {
     /// for the same target sequence.
     gpu_sampled_sequence: u64,
     submitted: VecDeque<SubmittedFrame>,
+    /// Replaced headless-ring textures whose removal from the owned
+    /// queue residency set was deferred at `resize`. Retaining them here
+    /// keeps them (and their residency) alive until
+    /// `drain_pending_residency_removals` removes them, at most
+    /// [`RESIDENCY_REMOVALS_PER_ACQUIRE`] per acquire; a resize that would
+    /// exceed [`MAX_PENDING_RESIDENCY_REMOVALS`] forced-drains them first,
+    /// and dropping the presenter releases whatever is still queued.
+    /// Only ever populated when `queue_residency_set` is the owned
+    /// headless set; layer mode and unavailable sets never queue.
+    pending_residency_removals: VecDeque<Retained<ProtocolObject<dyn MTLTexture>>>,
     source_ring: [Option<CachedSourceTexture>; MAX_PRESENT_FRAMES_IN_FLIGHT],
     /// Reusable staging buffers for `encode_upload_rgba8`, one per
     /// frames-in-flight slot. Interior mutability because that encode
@@ -1294,6 +1346,7 @@ impl NativeCompute {
             retired_sequence: 0,
             gpu_sampled_sequence: 0,
             submitted: VecDeque::with_capacity(flight_limit),
+            pending_residency_removals: VecDeque::new(),
             source_ring: [None, None, None],
             staging_buffers: RefCell::new(StagingBufferRing::new()),
             pipelines: None,
@@ -1362,6 +1415,9 @@ impl MetalPresenter {
         snapshot.staging_buffer_allocations = snapshot
             .staging_buffer_allocations
             .saturating_add(self.staging_buffers.borrow().allocations);
+        // Likewise folded in: deferred residency removals still queued.
+        snapshot.pending_residency_removals =
+            u64::try_from(self.pending_residency_removals.len()).unwrap_or(u64::MAX);
         // The `gpu_*` fields need no folding here: they live in the plain
         // stats (retirement is `&mut self`), so the clone above already
         // carries the accumulated samples.
@@ -1727,23 +1783,88 @@ impl MetalPresenter {
             Ok(())
         })?;
         // Swap the ring inside the same long-lived queue set (one
-        // commit for the whole replacement, then re-request residency
-        // for the new textures ahead of their first use). Layer mode
-        // needs nothing here: its set is layer-managed and tracks the
-        // drawables itself, and its contents must not be modified.
-        if let QueueResidencySet::Owned(set) = &self.queue_residency_set {
-            for texture in &replaced_ring {
-                set.removeAllocation(texture_allocation(texture));
-            }
-            if let PresentTarget::Headless { ring } = &self.target {
-                for texture in ring {
-                    set.addAllocation(texture_allocation(texture));
+        // commit for the new textures, then re-request residency ahead
+        // of their first use). The replaced ring's removals are deferred
+        // (see `pending_residency_removals`): this resize commit adds the
+        // new ring only, and the old textures leave the set one per
+        // subsequent acquire. Only when queueing the replaced ring would
+        // exceed the pending bound (a resize burst) are the previously
+        // deferred removals forced into this same commit, so pending
+        // retention stays bounded by two rings. Layer mode needs nothing
+        // here: its set is layer-managed and tracks the drawables itself,
+        // and its contents must not be modified; an unavailable set has
+        // nothing to remove from, so the replaced ring drops here.
+        if matches!(self.queue_residency_set, QueueResidencySet::Owned(_)) {
+            let forced: Vec<Retained<ProtocolObject<dyn MTLTexture>>> =
+                if residency_removals_must_force_drain(
+                    self.pending_residency_removals.len(),
+                    replaced_ring.len(),
+                ) {
+                    self.pending_residency_removals.drain(..).collect()
+                } else {
+                    Vec::new()
+                };
+            let forced_len = forced.len();
+            self.stats.residency_removals_deferred = self
+                .stats
+                .residency_removals_deferred
+                .saturating_add(u64::try_from(replaced_ring.len()).unwrap_or(u64::MAX));
+            self.pending_residency_removals.extend(replaced_ring);
+            if let QueueResidencySet::Owned(set) = &self.queue_residency_set {
+                for texture in &forced {
+                    set.removeAllocation(texture_allocation(texture));
                 }
+                if let PresentTarget::Headless { ring } = &self.target {
+                    for texture in ring {
+                        set.addAllocation(texture_allocation(texture));
+                    }
+                }
+                set.commit();
+                set.requestResidency();
             }
-            set.commit();
-            set.requestResidency();
+            self.stats.residency_removals_drained = self
+                .stats
+                .residency_removals_drained
+                .saturating_add(u64::try_from(forced_len).unwrap_or(u64::MAX));
         }
         Ok(())
+    }
+
+    /// Remove up to `budget` deferred replaced-ring textures from the
+    /// owned queue residency set, committing that one slice. Returns how
+    /// many were removed. A removal-only slice does not re-request
+    /// residency: `commit` already makes the removed allocations
+    /// non-resident (MTLResidencySet.h) and leaves the remaining set's
+    /// residency untouched. Empty queues (always, in layer mode) and
+    /// budgets of zero touch no Metal object.
+    fn drain_pending_residency_removals(&mut self, budget: usize) -> usize {
+        let slice = residency_removal_slice(self.pending_residency_removals.len(), budget);
+        if slice == 0 {
+            return 0;
+        }
+        let mut drained_textures = Vec::with_capacity(slice);
+        for _ in 0..slice {
+            match self.pending_residency_removals.pop_front() {
+                Some(texture) => drained_textures.push(texture),
+                None => break,
+            }
+        }
+        // Only the owned headless set ever queues removals (see `resize`),
+        // and the set variant never changes after construction; the
+        // popped textures are simply released if it somehow is not owned.
+        let QueueResidencySet::Owned(set) = &self.queue_residency_set else {
+            return 0;
+        };
+        for texture in &drained_textures {
+            set.removeAllocation(texture_allocation(texture));
+        }
+        set.commit();
+        let drained = drained_textures.len();
+        self.stats.residency_removals_drained = self
+            .stats
+            .residency_removals_drained
+            .saturating_add(u64::try_from(drained).unwrap_or(u64::MAX));
+        drained
     }
 
     /// Acquire the next frame after enforcing the bounded frames-in-flight
@@ -1765,6 +1886,13 @@ impl MetalPresenter {
     /// to an unbounded block.
     pub fn acquire_frame(&mut self) -> Result<PresentFrame<'_>, MetalError> {
         autoreleasepool(|_| {
+            // Drain one deferred residency removal before this frame is
+            // submitted, spreading a resize's replaced-ring removals over
+            // the following acquires instead of one resize commit. A
+            // failed acquire may already have drained its slice; that is
+            // harmless (residency is only a driver hint) and lets a
+            // caller retrying acquisition still make progress.
+            self.drain_pending_residency_removals(RESIDENCY_REMOVALS_PER_ACQUIRE);
             let sequence = self.next_sequence;
             if sequence > self.flight_limit as u64 {
                 let required = sequence - self.flight_limit as u64;
@@ -1909,6 +2037,10 @@ impl MetalPresenter {
         drawable: &ProtocolObject<dyn CAMetalDrawable>,
     ) -> Result<PresentFrame<'_>, MetalError> {
         autoreleasepool(|_| {
+            // Same one-slice drain as `acquire_frame`; always empty here
+            // (only the owned headless set queues removals, and this
+            // path refuses headless presenters below), kept for symmetry.
+            self.drain_pending_residency_removals(RESIDENCY_REMOVALS_PER_ACQUIRE);
             let sequence = self.next_sequence;
             if sequence > self.flight_limit as u64 {
                 let required = sequence - self.flight_limit as u64;
@@ -4151,6 +4283,54 @@ mod tests {
     }
 
     #[test]
+    fn residency_removal_slice_caps_each_acquire_drain() {
+        // One removal per acquire: a replaced three-texture ring takes
+        // three acquires to leave the set, never one resize commit.
+        assert_eq!(RESIDENCY_REMOVALS_PER_ACQUIRE, 1);
+        assert_eq!(
+            residency_removal_slice(0, RESIDENCY_REMOVALS_PER_ACQUIRE),
+            0
+        );
+        assert_eq!(
+            residency_removal_slice(MAX_PRESENT_FRAMES_IN_FLIGHT, RESIDENCY_REMOVALS_PER_ACQUIRE),
+            1
+        );
+        // A zero budget drains nothing; a large (forced-drain) budget is
+        // still capped by what is actually pending.
+        assert_eq!(residency_removal_slice(3, 0), 0);
+        assert_eq!(residency_removal_slice(2, usize::MAX), 2);
+    }
+
+    #[test]
+    fn residency_removal_force_drain_only_past_pending_bound() {
+        // The bound is two rings: queueing a second replaced ring into a
+        // queue holding one ring lands exactly on it (no force), and any
+        // further resize burst forces a drain instead of growing past it.
+        assert_eq!(
+            MAX_PENDING_RESIDENCY_REMOVALS,
+            MAX_PRESENT_FRAMES_IN_FLIGHT * 2
+        );
+        assert!(!residency_removals_must_force_drain(
+            0,
+            MAX_PRESENT_FRAMES_IN_FLIGHT
+        ));
+        assert!(!residency_removals_must_force_drain(
+            MAX_PRESENT_FRAMES_IN_FLIGHT,
+            MAX_PRESENT_FRAMES_IN_FLIGHT
+        ));
+        assert!(residency_removals_must_force_drain(
+            MAX_PRESENT_FRAMES_IN_FLIGHT + 1,
+            MAX_PRESENT_FRAMES_IN_FLIGHT
+        ));
+        assert!(residency_removals_must_force_drain(
+            MAX_PENDING_RESIDENCY_REMOVALS,
+            MAX_PRESENT_FRAMES_IN_FLIGHT
+        ));
+        // Saturating: a degenerate pending count cannot wrap the bound.
+        assert!(residency_removals_must_force_drain(usize::MAX, 3));
+    }
+
+    #[test]
     #[ignore = "requires native Metal on Apple Silicon"]
     fn headless_presenter_attaches_ring_textures_to_queue_residency_set() {
         let gpu = NativeCompute::new().unwrap();
@@ -4163,12 +4343,40 @@ mod tests {
         };
         assert_eq!(set.allocationCount(), MAX_PRESENT_FRAMES_IN_FLIGHT);
         assert!(set.allocatedSize() > 0);
-        // Resize swaps the ring inside the same set: the count stays
-        // at the ring depth and the set stays attached.
+        // Resize swaps the ring inside the same set: the new ring is
+        // added in the resize commit, while the replaced ring's removals
+        // are deferred and drained one per acquire (the count is two
+        // rings until the acquires below drain the old one).
         presenter.resize(16, 8).unwrap();
         assert!(presenter.queue_residency_set_active());
+        assert_eq!(
+            presenter.stats().pending_residency_removals,
+            MAX_PRESENT_FRAMES_IN_FLIGHT as u64
+        );
+        assert_eq!(
+            presenter.stats().residency_removals_deferred,
+            MAX_PRESENT_FRAMES_IN_FLIGHT as u64
+        );
+        assert_eq!(presenter.stats().residency_removals_drained, 0);
         let QueueResidencySet::Owned(set) = &presenter.queue_residency_set else {
             panic!("resize must keep the owned queue residency set");
+        };
+        assert_eq!(set.allocationCount(), MAX_PRESENT_FRAMES_IN_FLIGHT * 2);
+        for _ in 0..MAX_PRESENT_FRAMES_IN_FLIGHT {
+            presenter.acquire_frame().unwrap().finish().unwrap();
+        }
+        let stats = presenter.stats();
+        assert_eq!(stats.pending_residency_removals, 0);
+        assert_eq!(
+            stats.residency_removals_drained,
+            MAX_PRESENT_FRAMES_IN_FLIGHT as u64
+        );
+        assert_eq!(
+            stats.residency_removals_deferred,
+            stats.residency_removals_drained
+        );
+        let QueueResidencySet::Owned(set) = &presenter.queue_residency_set else {
+            panic!("draining must keep the owned queue residency set");
         };
         assert_eq!(set.allocationCount(), MAX_PRESENT_FRAMES_IN_FLIGHT);
         // Drop detaches the set from the shared queue (exercised here;

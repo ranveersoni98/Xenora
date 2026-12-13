@@ -701,4 +701,165 @@ mod tests {
             Ok(u64::MAX)
         );
     }
+
+    /// The post-latch shader-init sequence at the typed-handler level
+    /// (the same functions the `CreateFileA`/`ReadFile`/`FindFirstFileA`/
+    /// `FindNextFileA`/`GetFileAttributesA` registrations call): stat the
+    /// `platform:/shaders/v2/` directory, enumerate `*.pso` under the
+    /// scheme, then open and read each enumerated file back through the
+    /// scheme. A synthetic-startup guest would need a compiled PE fixture
+    /// outside this file, so the sequence runs through the typed calls.
+    #[test]
+    fn platform_scheme_post_latch_init_enumerates_opens_and_reads_pso_files() {
+        let alpha: &[u8] = b"alpha-pso-bytes";
+        let beta: &[u8] = b"beta!";
+        let mut host_paths = Vec::new();
+        struct Cleanup(Vec<std::path::PathBuf>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for path in &self.0 {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        for (index, (key, payload)) in [
+            ("Shaders\\V2\\Alpha.PSO", alpha),
+            ("shaders/v2/beta.pso", beta),
+            // Admitted beside the .pso files, as a top-level `shaders`
+            // payload is, but the `*.pso` enumeration must skip it.
+            ("shaders\\v2\\readme.hlsl", b"hlsl-not-a-pso".as_slice()),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let host_path = std::env::temp_dir().join(format!(
+                "xenora-platform-pso-{}-{}-{index}.bin",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::write(&host_path, payload).unwrap();
+            host_paths.push(host_path.clone());
+            state
+                .provision_asset_stream(key, std::fs::File::open(&host_path).unwrap())
+                .unwrap();
+        }
+        let _cleanup = Cleanup(host_paths);
+
+        let mut memory = mapped_memory();
+        // The directory, with and without its trailing slash.
+        narrow_at(&mut memory, 0x1000, "platform:/shaders/v2/");
+        assert_eq!(
+            get_file_attributes_typed(&state, &mut memory, 0, 0x1000, true),
+            Ok(0x10) // FILE_ATTRIBUTE_DIRECTORY
+        );
+        narrow_at(&mut memory, 0x1020, "platform:/shaders/v2");
+        assert_eq!(
+            get_file_attributes_typed(&state, &mut memory, 0, 0x1020, true),
+            Ok(0x10)
+        );
+
+        // Enumerate `*.pso`: sorted by name, the .hlsl beside them excluded,
+        // and the search ends with the no-more-files failure return.
+        let find_name = |memory: &GuestMemory| -> String {
+            let mut bytes = Vec::new();
+            for index in 0..260u64 {
+                let byte = memory.read_u8(0x1100 + 44 + index).expect("name byte");
+                if byte == 0 {
+                    break;
+                }
+                bytes.push(byte);
+            }
+            String::from_utf8(bytes).unwrap()
+        };
+        narrow_at(&mut memory, 0x1040, "platform:/shaders/v2/*.pso");
+        let search = find_first_file_typed(&state, 0, &mut memory, 0x1040, 0x1100, true)
+            .expect("find first");
+        assert_ne!(search, u64::MAX);
+        let mut found = Vec::new();
+        loop {
+            assert_eq!(memory.read_u32(0x1100).expect("attributes"), 0x80);
+            found.push((
+                find_name(&memory),
+                memory.read_u32(0x1100 + 32).expect("size low"),
+            ));
+            match super::find_next_file_typed(&state, 0, &mut memory, search, 0x1100, true) {
+                Ok(1) => {}
+                Ok(0) => break, // ERROR_NO_MORE_FILES
+                other => panic!("unexpected FindNextFileA result: {other:?}"),
+            }
+        }
+        assert_eq!(
+            found,
+            [
+                ("alpha.pso".to_owned(), alpha.len() as u32),
+                ("beta.pso".to_owned(), beta.len() as u32),
+            ]
+        );
+        assert_eq!(super::find_close_typed(&state, 0, search), Ok(1));
+        assert_eq!(super::find_close_typed(&state, 0, search), Ok(0));
+
+        // Open and read each enumerated file through the scheme.
+        for (name, payload) in [("alpha.pso", alpha), ("beta.pso", beta)] {
+            narrow_at(
+                &mut memory,
+                0x1080,
+                &format!("platform:/shaders/v2/{name}"),
+            );
+            assert_eq!(
+                get_file_attributes_typed(&state, &mut memory, 0, 0x1080, true),
+                Ok(0x80) // FILE_ATTRIBUTE_NORMAL
+            );
+            let handle = create_file_typed(
+                &state,
+                0,
+                &mut memory,
+                0x1080,
+                0x8000_0000, // GENERIC_READ
+                3,            // FILE_SHARE_READ | FILE_SHARE_WRITE
+                0,
+                3, // OPEN_EXISTING
+                0,
+                0,
+                true,
+            )
+            .expect("CreateFileA");
+            assert_ne!(handle, u64::MAX);
+            assert_eq!(
+                read_write_file_typed(
+                    &state,
+                    0,
+                    &mut memory,
+                    handle,
+                    0x1300,
+                    payload.len() as u32,
+                    0x1330,
+                    0,
+                    false,
+                ),
+                Ok(1)
+            );
+            assert_eq!(
+                memory.read_u32(0x1330).expect("bytes read"),
+                payload.len() as u32
+            );
+            let mut read_back = vec![0u8; payload.len()];
+            memory.read_bytes(0x1300, &mut read_back).expect("read back");
+            assert_eq!(read_back.as_slice(), payload);
+            // CloseHandle on a plain file handle is the object removal.
+            assert!(
+                state
+                    .objects
+                    .lock()
+                    .unwrap()
+                    .handles
+                    .remove(&handle)
+                    .is_some()
+            );
+        }
+        assert_eq!(state.open_handle_count(), 0);
+    }
 }

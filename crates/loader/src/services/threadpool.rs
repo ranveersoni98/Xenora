@@ -16,10 +16,11 @@
 //! behaviour: the waiting guest thread runs the queued callbacks inline
 //! itself, in FIFO order for each object. While a waiter drains a work
 //! object inline the pump does not spawn workers for that same object,
-//! and while pool workers run it a waiter blocks instead of draining
-//! inline, so `WaitForThreadpoolWorkCallbacks` still returns only when
-//! queued and running counts reach zero for the object. No host worker
-//! thread is created and `PTP_CALLBACK_ENVIRON` is ignored.
+//! and while associated callbacks run it a waiter blocks instead of
+//! draining inline, so `WaitForThreadpoolWorkCallbacks` still returns
+//! only when the queued and associated counts reach zero for the
+//! object. No host worker thread is created and
+//! `PTP_CALLBACK_ENVIRON` is ignored.
 //!
 //! That exclusion has one escape hatch, for the inline-drain self-wait:
 //! a callback drained inline (`A`) submits `B` to the same object and
@@ -42,7 +43,13 @@
 //! hatch does not rescue a callback that waits on its own object's
 //! callback completion (`WaitForThreadpool*Callbacks` from inside a
 //! callback of the same object waits for itself on any pool), nor a
-//! chain needing more concurrent escape workers than the bound.
+//! chain needing more concurrent escape workers than the bound. A
+//! callback that first calls `DisassociateCurrentThreadFromCallback`
+//! is the documented exception: the pool considers it complete for
+//! `WaitForThreadpool*Callbacks` purposes while it still runs, so
+//! those waits key on each object's associated count rather than its
+//! physical running count. The running count still guards object
+//! removal, so a closed object outlives a disassociated callback.
 //!
 //! Timers use the guest clock. Absolute FILETIME due values are converted
 //! relative to `Clock::now_filetime()`; relative negative due values and periods
@@ -1132,16 +1139,18 @@ fn start_work_wait(
     if cancel {
         tp.cancel_work_pending(work);
     }
-    let (pending, running) = tp
+    let (pending, associated) = tp
         .works
         .get(&work)
-        .map_or((0, 0), |work| (work.pending, work.running));
-    if running > 0 {
-        // Pool workers spawned by the pump (or another waiter draining
-        // inline) own this object's callbacks now. Block and retry on a
-        // short deadline instead of draining inline beside them, so this
-        // wait returns only once queued and running counts reach zero.
-        // With `cancel`, the retry re-runs the (idempotent) cancellation
+        .map_or((0, 0), |work| (work.pending, work.associated));
+    if associated > 0 {
+        // Associated callbacks (pool workers spawned by the pump, or
+        // another waiter draining inline) own this object's callbacks
+        // now. Block and retry on a short deadline instead of draining
+        // inline beside them, so this wait returns only once queued and
+        // associated counts reach zero. A callback that disassociated
+        // itself no longer counts and does not block the wait. With
+        // `cancel`, the retry re-runs the (idempotent) cancellation
         // above and then observes the drained object.
         drop(tp);
         state
@@ -1237,12 +1246,13 @@ impl CallbackTask for WorkWait {
             });
         }
         // No queued item remains for this drain. Escape-parallel pool
-        // workers may still be running the object's callbacks; the wait
-        // must not return before them, so park and retry (the dispatcher
-        // restores this task's frame on `GuestBlocked`, and `ended`
-        // above keeps the finished callback from ending twice).
-        let running = tp.works.get(&self.work).map_or(0, |work| work.running);
-        if running > 0 {
+        // workers may still be associated with the object's callbacks;
+        // the wait must not return before them, so park and retry (the
+        // dispatcher restores this task's frame on `GuestBlocked`, and
+        // `ended` above keeps the finished callback from ending twice).
+        // A disassociated escape worker does not hold the wait.
+        let associated = tp.works.get(&self.work).map_or(0, |work| work.associated);
+        if associated > 0 {
             drop(tp);
             self.state
                 .threads
@@ -1300,9 +1310,14 @@ fn start_timer_wait(
             .remove(&teb);
         return Ok(CallbackStart::Return(0));
     }
-    if tp.timers.get(&timer).is_some_and(|timer| timer.running > 0) {
-        // A pool worker (or another waiter) owns the callbacks; block
-        // and retry instead of draining inline beside them.
+    if tp
+        .timers
+        .get(&timer)
+        .is_some_and(|timer| timer.associated > 0)
+    {
+        // An associated pool worker (or another waiter) owns the
+        // callbacks; block and retry instead of draining inline beside
+        // them. A disassociated callback does not hold the wait.
         let deadline = tp
             .any_timer_due(timer, now)
             .unwrap_or_else(|| now.saturating_add(TICKS_PER_MILLI));
@@ -1409,10 +1424,13 @@ impl CallbackTask for TimerWait {
                 args: [token, context, self.timer, 0],
             });
         }
-        // Escape-parallel timer workers may still be running; park and
-        // retry instead of returning before them (see WorkWait).
-        let running = tp.timers.get(&self.timer).map_or(0, |timer| timer.running);
-        if running > 0 {
+        // Escape-parallel timer workers may still be associated; park
+        // and retry instead of returning before them (see WorkWait).
+        let associated = tp
+            .timers
+            .get(&self.timer)
+            .map_or(0, |timer| timer.associated);
+        if associated > 0 {
             drop(tp);
             self.state
                 .threads
@@ -1469,7 +1487,7 @@ fn start_wait_wait(
             .remove(&teb);
         return Ok(CallbackStart::Return(0));
     }
-    if tp.waits.get(&wait).is_some_and(|wait| wait.running > 0) {
+    if tp.waits.get(&wait).is_some_and(|wait| wait.associated > 0) {
         let now = state.clock.performance_count();
         let poll_deadline = tp
             .wait_deadline(wait, now)
@@ -1578,10 +1596,10 @@ impl CallbackTask for WaitWait {
                 args: [token, context, self.wait, wait_result as u64],
             });
         }
-        // Escape-parallel wait workers may still be running; park and
-        // retry instead of returning before them (see WorkWait).
-        let running = tp.waits.get(&self.wait).map_or(0, |wait| wait.running);
-        if running > 0 {
+        // Escape-parallel wait workers may still be associated; park
+        // and retry instead of returning before them (see WorkWait).
+        let associated = tp.waits.get(&self.wait).map_or(0, |wait| wait.associated);
+        if associated > 0 {
             drop(tp);
             self.state
                 .threads
@@ -3313,6 +3331,255 @@ mod tests {
         let outer = tp.works.get(&outer_work).unwrap();
         assert_eq!((outer.running, outer.associated), (0, 0));
         drop(tp);
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    /// Run the registered `DisassociateCurrentThreadFromCallback`
+    /// handler for one callback instance, as the guest callback would.
+    fn disassociate_via_handler(
+        state: &Arc<ServicesState>,
+        memory: &mut GuestMemory,
+        teb: u64,
+        token: u64,
+    ) {
+        use crate::import_table::ImportName;
+        let mut registry = ImportRegistry::new();
+        register(&mut registry, state);
+        let mut cpu = CpuState::default();
+        cpu.gs_base = teb;
+        cpu.set(Register::Rcx, token);
+        let descriptor = registry
+            .resolve(
+                KERNEL32,
+                &ImportName::Name("DisassociateCurrentThreadFromCallback".to_owned()),
+            )
+            .unwrap();
+        assert_eq!(
+            (descriptor.handler)(&Win64Args::new(&cpu), &mut cpu, memory).unwrap(),
+            0
+        );
+    }
+
+    /// The documented disassociation escape, external shape: a pool
+    /// callback disassociates itself and then synchronously needs the
+    /// thread blocked in `WaitForThreadpoolWorkCallbacks` to proceed.
+    /// The wait returns while the callback still physically runs, but
+    /// the work object is not removed until it actually finishes.
+    #[test]
+    fn disassociated_pool_callback_releases_work_wait_but_object_outlives_it() {
+        let (state, mut memory, _main_id) = attached_state();
+        let work = create_and_submit(&state, 1);
+        pump_legacy(&state, MAIN_TEB, &mut memory).unwrap();
+        let (worker_teb, worker_token) = {
+            let tp = state.threadpool().lock().unwrap();
+            assert_eq!(tp.pool_workers.len(), 1);
+            (tp.pool_workers[0].teb, tp.pool_workers[0].token)
+        };
+        assert!(matches!(
+            start_work_wait(&state, &work_args(work, false), MAIN_TEB),
+            Err(ExitReason::GuestBlocked)
+        ));
+
+        disassociate_via_handler(&state, &mut memory, worker_teb, worker_token);
+        {
+            let tp = state.threadpool().lock().unwrap();
+            let object = tp.works.get(&work).unwrap();
+            assert_eq!((object.running, object.associated), (1, 0));
+        }
+        assert!(matches!(
+            start_work_wait(&state, &work_args(work, false), MAIN_TEB),
+            Ok(CallbackStart::Return(0))
+        ));
+        assert!(!state.threads.lock().unwrap().waits.contains_key(&MAIN_TEB));
+
+        // Closing now still keeps the object alive for the callback
+        // that is physically still running.
+        {
+            let mut tp = state.threadpool().lock().unwrap();
+            tp.close_work(work);
+            assert!(tp.works.contains_key(&work));
+        }
+        finish_pool_worker(&state, &mut memory, 0);
+        {
+            let tp = state.threadpool().lock().unwrap();
+            assert!(!tp.works.contains_key(&work));
+            assert!(tp.pool_workers.is_empty());
+            assert!(!tp.callback_instances.contains_key(&worker_teb));
+        }
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    /// The same escape from inside the callback: bare self-wait (still
+    /// associated) blocks, as on Windows; after the callback
+    /// disassociates itself, its wait on its own object drains the
+    /// queued submission inline and returns while the outer callback
+    /// still physically runs.
+    #[test]
+    fn disassociated_inline_callback_may_wait_for_own_object() {
+        let (state, mut memory, _main_id) = attached_state();
+        let work = create_and_submit(&state, 2);
+        let CallbackStart::Call {
+            mut task,
+            args: outer_args,
+            ..
+        } = start_work_wait(&state, &work_args(work, false), MAIN_TEB).unwrap()
+        else {
+            panic!("outer work should begin inline");
+        };
+        let outer_token = outer_args[0];
+        // Still associated: waiting on its own object blocks.
+        assert!(matches!(
+            start_work_wait(&state, &work_args(work, false), MAIN_TEB),
+            Err(ExitReason::GuestBlocked)
+        ));
+
+        disassociate_via_handler(&state, &mut memory, MAIN_TEB, outer_token);
+        {
+            let tp = state.threadpool().lock().unwrap();
+            let object = tp.works.get(&work).unwrap();
+            assert_eq!(
+                (object.pending, object.running, object.associated),
+                (1, 1, 0)
+            );
+        }
+
+        let CallbackStart::Call {
+            task: mut inner_task,
+            entry,
+            args,
+        } = start_work_wait(&state, &work_args(work, false), MAIN_TEB).unwrap()
+        else {
+            panic!("disassociated self-wait should drain the queued submission inline");
+        };
+        assert_eq!(entry, CALLBACK);
+        assert_ne!(args[0], outer_token);
+        assert_eq!((args[1], args[2]), (CONTEXT, work));
+        {
+            let tp = state.threadpool().lock().unwrap();
+            let object = tp.works.get(&work).unwrap();
+            assert_eq!(
+                (
+                    object.pending,
+                    object.running,
+                    object.associated,
+                    object.inline_drainers
+                ),
+                (0, 2, 1, 2)
+            );
+        }
+
+        // The inner wait returns when its callback ends even though
+        // the outer callback still physically runs (running == 1).
+        assert!(matches!(
+            inner_task.resume(0, MAIN_TEB, &mut memory).unwrap(),
+            CallbackStep::Return(0)
+        ));
+        {
+            let tp = state.threadpool().lock().unwrap();
+            let stack = tp.callback_instances.get(&MAIN_TEB).unwrap();
+            assert_eq!(stack.len(), 1);
+            assert_eq!(stack[0].token, outer_token);
+            let object = tp.works.get(&work).unwrap();
+            assert_eq!(
+                (object.running, object.associated, object.inline_drainers),
+                (1, 0, 1)
+            );
+        }
+
+        assert!(matches!(
+            task.resume(0, MAIN_TEB, &mut memory).unwrap(),
+            CallbackStep::Return(0)
+        ));
+        let tp = state.threadpool().lock().unwrap();
+        assert!(!tp.callback_instances.contains_key(&MAIN_TEB));
+        let object = tp.works.get(&work).unwrap();
+        assert_eq!(
+            (
+                object.pending,
+                object.running,
+                object.associated,
+                object.inline_drainers
+            ),
+            (0, 0, 0, 0)
+        );
+        drop(tp);
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    /// Timer and wait objects gate their waits on the associated count
+    /// the same way: a disassociated pool callback releases
+    /// `WaitForThreadpoolTimerCallbacks` / `WaitForThreadpoolWaitCallbacks`
+    /// while it still physically runs.
+    #[test]
+    fn disassociated_timer_and_wait_callbacks_release_their_waits() {
+        let (state, mut memory, _main_id) = attached_state();
+
+        let timer = {
+            let mut tp = state.threadpool().lock().unwrap();
+            let timer = tp.create_timer(CALLBACK, CONTEXT).unwrap();
+            assert!(tp.set_timer(timer, Some(0), 0));
+            timer
+        };
+        pump_legacy(&state, MAIN_TEB, &mut memory).unwrap();
+        let (worker_teb, worker_token) = {
+            let tp = state.threadpool().lock().unwrap();
+            assert_eq!(tp.pool_workers.len(), 1);
+            assert_eq!(tp.pool_workers[0].kind, CallbackObject::Timer(timer));
+            (tp.pool_workers[0].teb, tp.pool_workers[0].token)
+        };
+        assert!(matches!(
+            start_timer_wait(&state, &work_args(timer, false), MAIN_TEB),
+            Err(ExitReason::GuestBlocked)
+        ));
+        disassociate_via_handler(&state, &mut memory, worker_teb, worker_token);
+        assert!(matches!(
+            start_timer_wait(&state, &work_args(timer, false), MAIN_TEB),
+            Ok(CallbackStart::Return(0))
+        ));
+        {
+            let tp = state.threadpool().lock().unwrap();
+            let object = tp.timers.get(&timer).unwrap();
+            assert_eq!((object.running, object.associated), (1, 0));
+        }
+        finish_pool_worker(&state, &mut memory, 0);
+
+        let event = super::super::events::create_event_typed(&state, MAIN_TEB, 0, 1, 1, 0).unwrap();
+        let wait = {
+            let mut tp = state.threadpool().lock().unwrap();
+            let wait = tp.create_wait(CALLBACK, CONTEXT).unwrap();
+            assert!(tp.set_wait(wait, event, None, 0));
+            wait
+        };
+        pump_legacy(&state, MAIN_TEB, &mut memory).unwrap();
+        let (worker_teb, worker_token) = {
+            let tp = state.threadpool().lock().unwrap();
+            assert_eq!(tp.pool_workers.len(), 1);
+            assert_eq!(tp.pool_workers[0].kind, CallbackObject::Wait(wait));
+            (tp.pool_workers[0].teb, tp.pool_workers[0].token)
+        };
+        assert!(matches!(
+            start_wait_wait(&state, &work_args(wait, false), MAIN_TEB),
+            Err(ExitReason::GuestBlocked)
+        ));
+        disassociate_via_handler(&state, &mut memory, worker_teb, worker_token);
+        assert!(matches!(
+            start_wait_wait(&state, &work_args(wait, false), MAIN_TEB),
+            Ok(CallbackStart::Return(0))
+        ));
+        {
+            let tp = state.threadpool().lock().unwrap();
+            let object = tp.waits.get(&wait).unwrap();
+            assert_eq!((object.running, object.associated), (1, 0));
+        }
+        finish_pool_worker(&state, &mut memory, 0);
+        {
+            let tp = state.threadpool().lock().unwrap();
+            let timer = tp.timers.get(&timer).unwrap();
+            assert_eq!((timer.running, timer.associated), (0, 0));
+            let wait_object = tp.waits.get(&wait).unwrap();
+            assert_eq!((wait_object.running, wait_object.associated), (0, 0));
+            assert!(tp.pool_workers.is_empty());
+        }
         state.detach_scheduler(&mut memory, None);
     }
 }

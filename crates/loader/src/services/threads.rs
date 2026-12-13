@@ -22,7 +22,16 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Most guest threads alive at once, the main thread included.
-pub const MAX_THREADS: usize = 64;
+///
+/// Raised from 64 to 128: the slot scan covers `0..2 * MAX_THREADS`
+/// strides of `THREAD_STRIDE` from `THREAD_AREA`, so the highest
+/// scannable slot ends near `0x6_FF03_3000`, far below the guest user
+/// address ceiling, and the thread-area regions stay bounded by the
+/// 64 MiB `AllocationKind::Thread` dense budget regardless of the count
+/// (128 default 256 KiB stacks plus TEBs and TLS arrays fit inside it).
+/// The scan is first-fit over a `BTreeSet`, so creation still stops at
+/// the first free slot; the doubled range only adds fallback slots.
+pub const MAX_THREADS: usize = 128;
 
 /// Record a `CreateThread` refusal at the live-thread cap and log it,
 /// sampled like the other `[phoenix-cix-*]`/`[event-trace]` sites: the
@@ -74,6 +83,12 @@ const TEB_SIZE: u64 = 0x2000;
 const TEB_STACK_BASE: u64 = 0x08;
 const TEB_STACK_LIMIT: u64 = 0x10;
 const TEB_SELF: u64 = 0x30;
+/// `CLIENT_ID` offsets in the x64 TEB (winternl): the process ID at
+/// +0x40 and the thread ID at +0x48. Guest code reads its own thread ID
+/// from here (the `gs:[0x48]` fast path), so leaving them zero makes a
+/// TLS-cached copy of the ID read 0 for every thread.
+const TEB_CLIENT_PROCESS: u64 = 0x40;
+const TEB_CLIENT_THREAD: u64 = 0x48;
 
 /// Return address of a thread's start routine. It is on the reserved
 /// sentinel page, so the import dispatcher stops there before any fetch: a
@@ -143,20 +158,35 @@ impl SchedulerHooks {
     /// the recurring bug class where a signal site set the flag but
     /// never bumped the generation (winsock events, child-process
     /// completion, DirectStorage event landings).
+    ///
+    /// The generation bump is unconditional, like the reference model's
+    /// epoch bump (VIvid `host_posix/sync.rs:41-47`: `signalled()` always
+    /// fetch-adds `EPOCH`; only the wake syscall is gated on registered
+    /// waiters). Only the switch flag stays gated on an attached
+    /// scheduler — with no scheduler there is no turn to surrender, and
+    /// a stale flag would fire a yield at the next attach. A signal
+    /// landing while detached (before the first attach, or between a
+    /// budget-stop detach and the re-attach that restores the parked
+    /// wait) must still move the generation: the scheduler samples it
+    /// around a slice and re-dispatches when it changed, and gating the
+    /// bump on attachment dropped exactly those landings, stranding the
+    /// waiter until an unrelated probe pass happened to rescue it. The
+    /// retry stays authoritative, so a bump with no waiter costs one
+    /// counted instruction.
     pub(super) fn signal(&self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
         if self.is_attached() {
             self.switch.fetch_max(SWITCH_SIGNAL, Ordering::SeqCst);
-            self.generation.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     /// Record a wake directly in the generation the scheduler samples.
     /// Wake sites that complete another thread's wait call this alongside
     /// `signal` so the retry survives any `take_switch` consumption.
+    /// Unconditional for the same reason as [`Self::signal`]: the epoch
+    /// bump never waits for attachment or a registered waiter.
     pub(crate) fn bump_wake_generation(&self) {
-        if self.is_attached() {
-            self.generation.fetch_add(1, Ordering::Relaxed);
-        }
+        self.generation.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Current wake generation.
@@ -187,7 +217,7 @@ pub(crate) enum RunState {
 }
 
 pub(crate) struct GuestThread {
-    teb: u64,
+    pub(crate) teb: u64,
     static_tls_array: Option<u64>,
     /// Taken by the scheduler while the thread runs.
     pub(crate) cpu: Option<CpuState>,
@@ -305,8 +335,8 @@ pub(super) struct PendingWait {
     pub(super) deadline: Option<u64>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum SrwMode {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SrwMode {
     Exclusive,
     Shared,
 }
@@ -319,7 +349,7 @@ pub(super) enum SleepLock {
 }
 
 /// How far a condition-variable sleep has come.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SleepPhase {
     Asleep,
     Woken,
@@ -385,6 +415,15 @@ pub(super) enum Pending {
     Section {
         lock: u64,
     },
+    /// Parked in InitOnceBeginInitialize waiting for another thread's
+    /// in-progress initialization of the INIT_ONCE at `once`. Recorded
+    /// so the scheduler probe can see guard waiters (previously these
+    /// parked with no `Pending` entry at all and probed as opaque
+    /// not-ready). No deadline: readiness is the initializer
+    /// completing, which the resume path re-checks authoritatively.
+    InitOnce {
+        once: u64,
+    },
 }
 
 /// Event-specific readiness snapshot for one parked thread (Codex §5A):
@@ -392,9 +431,15 @@ pub(super) enum Pending {
 /// is confirmed. Only a pending, non-expired, single-object INFINITE
 /// object wait qualifies; everything else is `NotApplicable` and keeps
 /// the ordinary probe path. The snapshot never consumes: it reads
-/// readiness under a `try_lock` only, and a failed `try_lock` reports
-/// `TemporarilyUnavailable` — never a conclusive not-ready, since the
-/// holder may be about to signal.
+/// readiness under a `try_lock` only. A failed `try_lock` reports
+/// `Ready` (optimistic dispatch), never a conclusive not-ready: the
+/// scheduler flattens any non-`Ready` answer to a skipped candidate, so
+/// an unknown answer must dispatch the 1-instruction retry, whose
+/// resume predicate re-evaluates authoritatively under the object lock.
+/// Answering not-ready on contention deterministically strands an
+/// auto-reset waiter whose signal already landed (signaled=true behind
+/// the contended lock) once its park-time generation sample was consumed
+/// as "tried" and a spinner slice consumes or resets the signal first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EventWaitProbe {
     /// Not a single-object INFINITE object wait (or no such wait/thread).
@@ -402,20 +447,61 @@ pub(crate) enum EventWaitProbe {
     /// The waited object is not ready for this thread right now.
     NotReady,
     /// The waited object is ready for this thread right now (its pulse
-    /// epoch advanced past the park snapshot counts as ready).
+    /// epoch advanced past the park snapshot counts as ready), or its
+    /// lock is contended and readiness is unknown this pass — dispatch
+    /// the retry and let the resume predicate decide.
     Ready,
-    /// The object lock could not be taken without blocking; readiness
-    /// is unknown this pass.
-    TemporarilyUnavailable,
 }
 
 /// Cheap readiness snapshot for the scheduler's wake probe: everything the
 /// scheduler needs to decide a retry without holding the thread table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WaitProbe {
     Ready,
     Section {
         lock: u64,
         teb: u64,
+    },
+    /// Condition-variable sleep (`Pending::Condition`, still asleep and
+    /// not deadline-expired): the scheduler sees the waitable identity
+    /// (`variable`, the CV address), the associated lock address the
+    /// sleep released (`lock` — a section or SRW lock address), this
+    /// waiter's TEB, and the sleep `deadline` (`None` = waits until
+    /// signaled). The MSVC guard sleep re-dispatches on a ~100 ms
+    /// timeout, so an expired deadline never reaches this arm (it
+    /// reports `Ready` above, like a woken/timed-out phase). The
+    /// snapshot is non-consuming: it copies these fields out of the
+    /// parked `ConditionSleep` and never signals, wakes, or changes
+    /// its phase — a probe can neither consume a CV signal nor lose
+    /// one. Deadlock detection can use the waiter→lock edge the same
+    /// way it uses `Section`.
+    Condition {
+        variable: u64,
+        lock: u64,
+        teb: u64,
+        deadline: Option<u64>,
+    },
+    /// InitOnce guard wait (`Pending::InitOnce`): parked in
+    /// `InitOnceBeginInitialize` behind another thread's in-progress
+    /// initialization of `once`. Non-consuming like every arm here.
+    InitOnce {
+        once: u64,
+    },
+    /// Slim-lock wait: the scheduler asks whether this waiter could
+    /// acquire `lock` now (free for its mode and, for a shared acquire,
+    /// not behind an older writer). Without this arm every SRW park
+    /// probed as not-ready, so a release whose generation bump was
+    /// already consumed as "tried" during the park itself (see
+    /// `wake_blocked`) left an INFINITE waiter stranded behind any
+    /// always-ready spinner: the staggered probe was its only rescue
+    /// path and it always answered false. The retry itself stays
+    /// authoritative (`acquire_srw` re-evaluates), so a probe
+    /// false-positive costs one counted instruction.
+    Srw {
+        lock: u64,
+        teb: u64,
+        mode: SrwMode,
+        ticket: u64,
     },
     Address {
         address: u64,
@@ -436,7 +522,10 @@ impl Pending {
             Self::TaskQueue { deadline, .. } => *deadline,
             Self::Threadpool { deadline } => *deadline,
             Self::Srw { deadline, .. } => *deadline,
-            Self::Condition(_) | Self::Address(_) | Self::Section { .. } => None,
+            Self::Condition(_)
+            | Self::Address(_)
+            | Self::Section { .. }
+            | Self::InitOnce { .. } => None,
         }
     }
 
@@ -490,8 +579,9 @@ impl ThreadTable {
 
     /// Cheap readiness snapshot for the scheduler's wake pass: everything
     /// needed to decide a retry without holding the thread table.
-    /// Contended waitables report not-ready (retried next pass); the full
-    /// resume predicates still run on the retry slice.
+    /// Contended waitables report ready (optimistic dispatch; see the
+    /// Objects arm below); the full resume predicates still run on the
+    /// retry slice and stay authoritative.
     /// TEB addresses of all live threads (TLS mirror clearing).
     pub(super) fn thread_tebs(&self) -> Vec<u64> {
         self.threads.values().map(|thread| thread.teb).collect()
@@ -527,8 +617,15 @@ impl ThreadTable {
                     EventWaitProbe::NotReady
                 }
             }
-            // Contended lock: readiness is unknown, never conclusive.
-            Err(_) => EventWaitProbe::TemporarilyUnavailable,
+            // Contended lock: readiness is unknown, never conclusively
+            // not-ready. The scheduler treats every non-Ready answer as
+            // a skipped candidate, so reporting not-ready here strands a
+            // signaled auto-reset waiter behind any ready spinner once
+            // the generation it was signaled at has been sampled as
+            // tried. Dispatch optimistically; the retry re-evaluates
+            // under the object lock and re-parks if still unsatisfied,
+            // so a false positive costs one counted instruction.
+            Err(_) => EventWaitProbe::Ready,
         }
     }
 
@@ -539,11 +636,22 @@ impl ThreadTable {
         let teb = thread.teb;
         match self.waits.get(&teb) {
             Some(Pending::Objects(wait)) => {
+                // A contended object lock is unknown readiness, not a
+                // conclusive not-ready: `is_ok_and` would report false
+                // for a signaled auto-reset event behind the lock, and
+                // the scheduler's generation/rate-limit paths would
+                // then skip this candidate while a spinner consumes or
+                // resets the signal. Answer ready for the contended
+                // member so the retry dispatches; it re-evaluates every
+                // member authoritatively under the object locks (and a
+                // conclusively-not-ready member still vetoes wait-all
+                // here, because its own lock was taken and read).
                 let ready = |index: usize, object: &Arc<Mutex<Waitable>>| {
                     let snapshot = wait.pulse_epochs.get(index).copied();
-                    object
-                        .try_lock()
-                        .is_ok_and(|guard| guard.is_ready_with_pulse(teb, snapshot))
+                    match object.try_lock() {
+                        Ok(guard) => guard.is_ready_with_pulse(teb, snapshot),
+                        Err(_) => true,
+                    }
                 };
                 let satisfied = if wait.all {
                     !wait.objects.is_empty()
@@ -565,15 +673,46 @@ impl ThreadTable {
                 }
             }
             Some(Pending::Section { lock }) => WaitProbe::Section { lock: *lock, teb },
+            Some(Pending::Srw {
+                lock,
+                mode,
+                ticket,
+                deadline,
+            }) => {
+                if deadline.is_some_and(|deadline| now >= deadline) {
+                    WaitProbe::Ready
+                } else {
+                    WaitProbe::Srw {
+                        lock: *lock,
+                        teb,
+                        mode: *mode,
+                        ticket: *ticket,
+                    }
+                }
+            }
             Some(Pending::Condition(sleep)) => {
                 if sleep.phase != SleepPhase::Asleep
                     || sleep.deadline.is_some_and(|deadline| now >= deadline)
                 {
                     WaitProbe::Ready
                 } else {
-                    WaitProbe::NotReady
+                    // Still asleep and unexpired: report the CV identity
+                    // and its associated lock instead of an opaque
+                    // not-ready, so the scheduler's probe/deadlock paths
+                    // can see this waiter. Copy-out only — the sleep's
+                    // phase and any pending signal stay untouched.
+                    let lock = match sleep.lock {
+                        SleepLock::Section(address) | SleepLock::Srw(address, _) => address,
+                    };
+                    WaitProbe::Condition {
+                        variable: sleep.variable,
+                        lock,
+                        teb,
+                        deadline: sleep.deadline,
+                    }
                 }
             }
+            Some(Pending::InitOnce { once }) => WaitProbe::InitOnce { once: *once },
             Some(Pending::Address(wait)) => WaitProbe::Address {
                 address: wait.address,
                 compare: wait.compare,
@@ -606,6 +745,7 @@ impl ThreadTable {
                 Some(Pending::TaskQueue { .. }) => "taskqueue",
                 Some(Pending::Threadpool { .. }) => "threadpool",
                 Some(Pending::Section { .. }) => "section",
+                Some(Pending::InitOnce { .. }) => "initonce",
             };
             let deadline = wait.and_then(Pending::deadline);
             let remaining_ms = deadline.map(|d| d.saturating_sub(now) / TICKS_PER_MILLI);
@@ -613,6 +753,7 @@ impl ThreadTable {
                 Some(Pending::Section { lock }) => format!("section@{lock:#x}"),
                 Some(Pending::Srw { lock, .. }) => format!("{lock:#x}"),
                 Some(Pending::Condition(sleep)) => format!("{:#x}", sleep.variable),
+                Some(Pending::InitOnce { once }) => format!("{once:#x}"),
                 Some(Pending::Address(wait)) => format!("{:#x}", wait.address),
                 Some(Pending::Objects(pending_wait)) => {
                     // Name the waited objects by kind/state: a bare 0 here
@@ -733,6 +874,8 @@ fn map_thread(
     base: u64,
     stack: u64,
     allocations: &mut Vec<u64>,
+    process_id: u32,
+    thread_id: u32,
 ) -> Result<(), MemoryError> {
     let low = base + PAGE_SIZE;
     let top = low + stack;
@@ -750,7 +893,47 @@ fn map_thread(
     memory.write_u32_bypass(errno, 0)?;
     memory.write_u64_bypass(teb + TEB_STACK_BASE, top)?;
     memory.write_u64_bypass(teb + TEB_STACK_LIMIT, low)?;
-    memory.write_u64_bypass(teb + TEB_SELF, teb)
+    memory.write_u64_bypass(teb + TEB_SELF, teb)?;
+    // Publish the thread's CLIENT_ID. A fresh slot mapping reads zero
+    // here, so a recycled slot would otherwise hand the new thread the
+    // previous thread's (absent) identity instead of its own.
+    memory.write_u64_bypass(teb + TEB_CLIENT_PROCESS, u64::from(process_id))?;
+    memory.write_u64_bypass(teb + TEB_CLIENT_THREAD, u64::from(thread_id))
+}
+
+/// Publish `thread_id`/`process_id` in the TEB at `teb` when that TEB is
+/// mapped and does not already carry them. The main thread's TEB is
+/// written by startup mapping before the scheduler attaches (the attach
+/// path only borrows guest memory), so its CLIENT_ID is repaired here on
+/// the first `CreateThread` it makes and at a budget-stop detach; an
+/// unmapped caller TEB (synthetic contexts with no guest TEB) has
+/// nothing to repair and is left alone.
+fn repair_teb_client_id(
+    memory: &mut GuestMemory,
+    teb: u64,
+    process_id: u32,
+    thread_id: u32,
+) -> Result<(), MemoryError> {
+    let thread_at = teb
+        .checked_add(TEB_CLIENT_THREAD)
+        .ok_or(MemoryError::Overflow)?;
+    let current = match memory.read_u64_bypass(thread_at) {
+        Ok(current) => current,
+        Err(MemoryError::UnmappedAddress(_)) => return Ok(()),
+        Err(MemoryError::PermissionViolation { .. }) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let process_at = teb
+        .checked_add(TEB_CLIENT_PROCESS)
+        .ok_or(MemoryError::Overflow)?;
+    let current_process = memory.read_u64_bypass(process_at)?;
+    if current != u64::from(thread_id) {
+        memory.write_u64_bypass(thread_at, u64::from(thread_id))?;
+    }
+    if current_process != u64::from(process_id) {
+        memory.write_u64_bypass(process_at, u64::from(process_id))?;
+    }
+    Ok(())
 }
 
 /// Populate a created worker's static TLS: the array lives in the free tail
@@ -922,6 +1105,14 @@ impl ServicesState {
         {
             modules.end_thread_notification();
         }
+        if let Some(context) = continues {
+            // Publish the main thread's CLIENT_ID for the continued run:
+            // attach only borrows guest memory, so this detach (and the
+            // first CreateThread repair) are its write opportunities.
+            // Detach has no error channel; a miss here is retried by the
+            // hard-failing repair in `create_thread`.
+            let _ = repair_teb_client_id(memory, context.gs_base, self.process_id, self.thread_id);
+        }
         table.threads.clear();
         table.queue.clear();
         table.waits.clear();
@@ -1086,17 +1277,26 @@ impl ServicesState {
     /// A lock or one-time initialization other threads may wait for changed.
     pub(super) fn wake_blocked(&self) {
         let table = self.threads.lock().expect("guest thread table");
-        // A registered wait counts, not only a Blocked run state: between a
-        // service parking a thread (Pending::Section insert) and the
-        // scheduler marking it Blocked, and for a wait restored by
-        // attach_scheduler under a Ready run state, the waiter is already
-        // in `waits` while still Ready. Checking run state alone would
-        // skip the generation bump for a racing release and strand that
-        // waiter on the scheduler's probe stagger instead of the next
-        // generation-triggered retry.
-        if !table.waits.is_empty() || table.threads.values().any(|t| t.run != RunState::Ready) {
+        // Bump the generation unconditionally, like the reference model's
+        // `signalled()` (VIvid `host_posix/sync.rs:41-47`: the epoch fetch-add
+        // is unconditional, only the wake syscall is gated on waiters, and
+        // `wait_registered` samples the epoch before its first try-take at
+        // `sync.rs:58-94` so a signal landing before registration is seen).
+        // Gating the bump on a registered waiter loses exactly that case: a
+        // release landing between a waiter's failed acquire and its
+        // `Pending` insert finds `waits` empty (and every run state Ready)
+        // and used to skip the bump entirely. A registered wait still
+        // counts for the consumable switch flag, correcting the earlier
+        // run-state-only gate: between a service parking a thread
+        // (Pending insert) and the scheduler marking it Blocked, and for a
+        // wait restored by attach_scheduler under a Ready run state, the
+        // waiter is already in `waits` while still Ready.
+        let has_waiters =
+            !table.waits.is_empty() || table.threads.values().any(|t| t.run != RunState::Ready);
+        drop(table);
+        self.hooks.bump_wake_generation();
+        if has_waiters {
             self.hooks.signal();
-            self.hooks.bump_wake_generation();
         }
     }
 
@@ -1267,6 +1467,14 @@ impl ServicesState {
         let (Some(handle), Some(id)) = (handle, id) else {
             return self.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
         };
+        // The calling thread's own TEB CLIENT_ID (the main thread's was
+        // never written at attach time) is repaired before the guest
+        // runs on, so a `gs:[0x48]` identity read agrees with the ID
+        // `GetCurrentThreadId` reports for this thread.
+        if let Some(caller_id) = table.id_of(teb) {
+            repair_teb_client_id(memory, teb, self.process_id, caller_id)
+                .map_err(ExitReason::MemoryFault)?;
+        }
         // A slot the guest has mapped something into is skipped.
         let tls_templates = self.static_tls_templates();
         let mut prepared = None;
@@ -1276,7 +1484,7 @@ impl ServicesState {
             // The start routine is entered as if called: RSP is 8 modulo 16,
             // and above it are the return address and a 32-byte home area.
             let rsp = base + PAGE_SIZE + stack - 40;
-            let mapped = map_thread(memory, base, stack, &mut allocations)
+            let mapped = map_thread(memory, base, stack, &mut allocations, self.process_id, id)
                 .and_then(|()| memory.write_u64(rsp, THREAD_RETURN))
                 .and_then(|()| {
                     prepare_worker_static_tls(memory, base, &tls_templates, &mut allocations)
@@ -1925,8 +2133,10 @@ mod tests {
     #[test]
     fn event_wait_probe_snapshot_distinguishes_shapes() {
         // Codex §5A: single-object INFINITE waits get a conclusive
-        // Ready/NotReady; contended locks are TemporarilyUnavailable;
-        // every other shape is NotApplicable. Nothing is consumed.
+        // Ready/NotReady; contended locks dispatch optimistically
+        // (Ready) because the scheduler flattens every other answer to
+        // a skipped candidate; every other shape is NotApplicable.
+        // Nothing is consumed.
         let state = ServicesState::new(Arc::new(super::super::MockClock::new(0)));
         let mut memory = GuestMemory::new();
         let mut main = CpuState::new(0x1000, 0x2000);
@@ -1980,10 +2190,48 @@ mod tests {
             *pulse_epoch = 1;
         }
         assert_eq!(probe(&state), EventWaitProbe::Ready);
-        // Contended object lock: unknown, never conclusive not-ready.
-        let _guard = event.lock().unwrap();
-        assert_eq!(probe(&state), EventWaitProbe::TemporarilyUnavailable);
-        drop(_guard);
+        // Contended object lock with the auto-reset event signaled
+        // behind it: unknown readiness must dispatch (Ready), never
+        // report a conclusive not-ready the scheduler would skip on —
+        // with the park-time generation already sampled as tried, that
+        // skip is what strands this waiter while a spinner consumes or
+        // resets the signal. The ordinary probe agrees. Neither probe
+        // consumes: the signal is still latched after the guard drops.
+        assert_eq!(probe(&state), EventWaitProbe::Ready);
+        {
+            let mut guard = event.lock().unwrap();
+            if let Waitable::Event { signaled, .. } = &mut *guard {
+                *signaled = true;
+            }
+            assert_eq!(probe(&state), EventWaitProbe::Ready);
+            assert_eq!(
+                state.threads.lock().unwrap().wait_probe_snapshot(id, 0),
+                WaitProbe::Ready
+            );
+        }
+        assert_eq!(probe(&state), EventWaitProbe::Ready);
+        assert!(event.lock().unwrap().is_ready(teb));
+        // Contended and conclusively unsignaled once the lock is taken:
+        // the optimistic dispatch is a false positive the authoritative
+        // retry re-parks on, and the uncontended probe reads NotReady.
+        {
+            let mut guard = event.lock().unwrap();
+            if let Waitable::Event {
+                signaled,
+                pulse_epoch,
+                ..
+            } = &mut *guard
+            {
+                *signaled = false;
+                *pulse_epoch = 0;
+            }
+            assert_eq!(probe(&state), EventWaitProbe::Ready);
+        }
+        assert_eq!(probe(&state), EventWaitProbe::NotReady);
+        assert_eq!(
+            state.threads.lock().unwrap().wait_probe_snapshot(id, 0),
+            WaitProbe::NotReady
+        );
         // Finite deadlines (live or expired) are out of scope.
         park(&state, vec![Arc::clone(&event)], Some(1_000));
         assert_eq!(probe(&state), EventWaitProbe::NotApplicable);
@@ -2008,6 +2256,624 @@ mod tests {
                 .event_wait_probe_snapshot(999_999, 0),
             EventWaitProbe::NotApplicable
         );
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn condition_waiter_probe_reports_identity_lock_and_deadline() {
+        // A still-asleep CV waiter must surface as
+        // WaitProbe::Condition { variable, lock, teb, deadline } (not
+        // opaque NotReady), expiry/woken phases read Ready, and the
+        // probe consumes nothing: the parked sleep is byte-identical
+        // after probing, so no CV signal can be lost by probing.
+        let state = ServicesState::new(Arc::new(super::super::MockClock::new(0)));
+        let mut memory = GuestMemory::new();
+        let mut main = CpuState::new(0x1000, 0x2000);
+        main.gs_base = 0x3000;
+        let id = state.attach_scheduler(&main, &memory).unwrap();
+        let teb = main.gs_base;
+        let sleep = ConditionSleep {
+            variable: 0x4000,
+            lock: SleepLock::Section(0x5000),
+            recursion: 1,
+            deadline: Some(1_000),
+            phase: SleepPhase::Asleep,
+            ticket: 7,
+        };
+        state
+            .threads
+            .lock()
+            .unwrap()
+            .waits
+            .insert(teb, Pending::Condition(sleep));
+        let probe = |now: u64| state.threads.lock().unwrap().wait_probe_snapshot(id, now);
+        assert_eq!(
+            probe(999),
+            WaitProbe::Condition {
+                variable: 0x4000,
+                lock: 0x5000,
+                teb,
+                deadline: Some(1_000),
+            }
+        );
+        // Non-consuming: still parked asleep with the same fields, and
+        // a repeat probe gives the identical snapshot.
+        assert_eq!(probe(999), probe(998));
+        {
+            let table = state.threads.lock().unwrap();
+            let Some(Pending::Condition(parked)) = table.waits.get(&teb) else {
+                panic!("condition sleep still parked after probing");
+            };
+            assert_eq!(parked.variable, 0x4000);
+            assert_eq!(parked.deadline, Some(1_000));
+            assert_eq!(parked.phase, SleepPhase::Asleep);
+            assert_eq!(parked.ticket, 7);
+        }
+        // Deadline expiry (the MSVC ~100ms guard-timeout re-dispatch):
+        // at/after the deadline the probe reads Ready.
+        assert_eq!(probe(1_000), WaitProbe::Ready);
+        assert_eq!(probe(1_001), WaitProbe::Ready);
+        // SRW-associated lock reports its address the same way.
+        state.threads.lock().unwrap().waits.insert(
+            teb,
+            Pending::Condition(ConditionSleep {
+                lock: SleepLock::Srw(0x6000, SrwMode::Exclusive),
+                phase: SleepPhase::Asleep,
+                deadline: None,
+                ..sleep
+            }),
+        );
+        assert_eq!(
+            probe(0),
+            WaitProbe::Condition {
+                variable: 0x4000,
+                lock: 0x6000,
+                teb,
+                deadline: None,
+            }
+        );
+        // A woken (or timed-out) sleep is Ready even with no deadline.
+        for phase in [SleepPhase::Woken, SleepPhase::TimedOut] {
+            state
+                .threads
+                .lock()
+                .unwrap()
+                .waits
+                .insert(teb, Pending::Condition(ConditionSleep { phase, ..sleep }));
+            assert_eq!(probe(0), WaitProbe::Ready);
+        }
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn initonce_waiter_probe_reports_once_and_consumes_nothing() {
+        let state = ServicesState::new(Arc::new(super::super::MockClock::new(0)));
+        let mut memory = GuestMemory::new();
+        let mut main = CpuState::new(0x1000, 0x2000);
+        main.gs_base = 0x3000;
+        let id = state.attach_scheduler(&main, &memory).unwrap();
+        let teb = main.gs_base;
+        state
+            .threads
+            .lock()
+            .unwrap()
+            .waits
+            .insert(teb, Pending::InitOnce { once: 0x7000 });
+        let probe = |now: u64| state.threads.lock().unwrap().wait_probe_snapshot(id, now);
+        assert_eq!(probe(0), WaitProbe::InitOnce { once: 0x7000 });
+        assert_eq!(probe(u64::MAX), WaitProbe::InitOnce { once: 0x7000 });
+        // Non-consuming: the park is still registered afterwards.
+        assert!(matches!(
+            state.threads.lock().unwrap().waits.get(&teb),
+            Some(Pending::InitOnce { once: 0x7000 })
+        ));
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn srw_signal_during_park_survives_consumed_generation_with_spinner_ready() {
+        // Regression for the frozen graph worker: an INFINITE SRW waiter
+        // whose release landed during its own park had the generation
+        // bump recorded as "tried" (the scheduler's Blocked arm samples
+        // the generation after the slice), so generation-due retries
+        // stopped. Its only remaining rescue was the staggered wake
+        // probe, which answered NotReady for every SRW park. With any
+        // spinner Ready, forced wake passes never happen, so the waiter
+        // was stranded INFINITE. The probe must now carry the SRW wait
+        // (its ticket included) and report the lock acquirable after the
+        // release, independent of the consumed generation.
+        use crate::memory::MemoryPermissions;
+        const LOCK: u64 = 0x10000;
+        let state = ServicesState::new(Arc::new(super::super::MockClock::new(0)));
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(LOCK, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let mut main = CpuState::new(0x1000, 0x2000);
+        main.gs_base = 1;
+        let waiter_id = state.attach_scheduler(&main, &memory).unwrap();
+        // Holder (TEB 2) owns the lock; the waiter (main, TEB 1) parks
+        // INFINITE on it.
+        assert_eq!(
+            super::super::synch::acquire_srw(&state, &mut memory, LOCK, 2, SrwMode::Exclusive),
+            Ok(0)
+        );
+        assert_eq!(
+            super::super::synch::acquire_srw(&state, &mut memory, LOCK, 1, SrwMode::Exclusive),
+            Err(ExitReason::GuestBlocked)
+        );
+        let probe = |state: &ServicesState| {
+            state
+                .threads
+                .lock()
+                .unwrap()
+                .wait_probe_snapshot(waiter_id, 0)
+        };
+        assert!(
+            matches!(
+                probe(&state),
+                WaitProbe::Srw {
+                    lock: LOCK,
+                    teb: 1,
+                    mode: SrwMode::Exclusive,
+                    ..
+                }
+            ),
+            "held SRW park must probe as Srw, not the old catch-all NotReady"
+        );
+        assert!(!super::super::srw_can_acquire(
+            &state,
+            LOCK,
+            1,
+            SrwMode::Exclusive,
+            u64::MAX
+        ));
+        // Signal during the park: the holder releases. The release bumps
+        // the generation via wake_blocked, but the scheduler's Blocked
+        // arm may already have recorded that same generation as this
+        // waiter's last-tried, so generation-due alone no longer fires.
+        assert_eq!(
+            super::super::synch::release_srw(&state, &mut memory, LOCK, 2, SrwMode::Exclusive),
+            Ok(())
+        );
+        let tried_generation = state.hooks.wake_generation();
+        assert_eq!(state.hooks.wake_generation(), tried_generation);
+        // A spinner is Ready (the main entry above), so no forced wake
+        // pass will ever rescue this waiter; the staggered probe must.
+        assert!(
+            state
+                .threads
+                .lock()
+                .unwrap()
+                .threads
+                .values()
+                .any(|thread| thread.run == RunState::Ready)
+        );
+        let ticket = match probe(&state) {
+            WaitProbe::Srw { ticket, .. } => ticket,
+            _ => panic!("released SRW park must still probe as Srw"),
+        };
+        assert!(
+            super::super::srw_can_acquire(&state, LOCK, 1, SrwMode::Exclusive, ticket),
+            "probe must report the released lock acquirable after the signal"
+        );
+        // The authoritative retry acquires and clears the park.
+        assert_eq!(
+            super::super::synch::acquire_srw(&state, &mut memory, LOCK, 1, SrwMode::Exclusive),
+            Ok(0)
+        );
+        assert!(state.threads.lock().unwrap().waits.get(&1).is_none());
+        // Bump-before-registration parity (VIvid `signalled()`): with no
+        // waiter registered and every run state Ready, a release-side
+        // wake_blocked still moves the generation, so a signal landing
+        // between a failed acquire and its Pending insert is not lost.
+        let generation = state.hooks.wake_generation();
+        state.wake_blocked();
+        assert!(state.hooks.wake_generation() > generation);
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn detached_signal_still_advances_wake_epoch_without_switch_flag() {
+        // VIvid parity (`host_posix/sync.rs:41-47`): the epoch bump in
+        // `signalled()` is unconditional; only the wake syscall is gated
+        // on waiters. Xenora's analogue gate was attachment: a signal
+        // landing before the first attach, or between a budget-stop
+        // detach and the re-attach restoring a parked wait, moved
+        // neither the switch flag nor the generation, so the scheduler
+        // saw an unchanged epoch and never re-dispatched the waiter on
+        // generation grounds. The bump must now land while detached,
+        // while the consumable switch flag stays gated (no scheduler to
+        // surrender a turn to; a stale flag would yield at next attach).
+        let state = ServicesState::new(Arc::new(super::super::MockClock::new(0)));
+        assert!(!state.hooks.is_attached());
+        let generation = state.hooks.wake_generation();
+        state.hooks.signal();
+        assert_eq!(
+            state.hooks.wake_generation(),
+            generation + 1,
+            "detached signal() must still bump the wake epoch"
+        );
+        assert!(
+            !state.hooks.switch_requested(),
+            "detached signal() must not set the consumable switch flag"
+        );
+        state.hooks.bump_wake_generation();
+        assert_eq!(state.hooks.wake_generation(), generation + 2);
+        // `wake_blocked` with neither a registered wait nor a blocked
+        // thread: its generation bump is unconditional too (the
+        // waiterless case the sibling fix covered while attached).
+        state.wake_blocked();
+        assert!(
+            state.hooks.wake_generation() > generation + 2,
+            "detached wake_blocked() must still bump the wake epoch"
+        );
+        assert!(!state.hooks.switch_requested());
+        // Attached, the same signal bumps exactly once and does set the
+        // switch flag, as before.
+        let mut memory = GuestMemory::new();
+        let mut main = CpuState::new(0x1000, 0x2000);
+        main.gs_base = 0x3000;
+        state.attach_scheduler(&main, &memory).unwrap();
+        let generation = state.hooks.wake_generation();
+        state.hooks.signal();
+        assert_eq!(state.hooks.wake_generation(), generation + 1);
+        assert!(state.hooks.switch_requested());
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    // ---- Guest-memory recursive-lock emulation (H4) ----
+    //
+    // The emulated guest lock is `{owner_id u32, recursion u32}` in guest
+    // memory at `GUEST_LOCK`. Its first acquire installs the owner from
+    // the GetCurrentThreadId service path (`service_tid` here, the host
+    // `thread_id_of` answer); re-entry identity comes from the guest's
+    // own TLS cache: `gs` -> TEB+0x58 array -> slot 0 block + 0x1454,
+    // initialized by guest init from the TEB CLIENT_ID at `gs:+0x48`.
+    // When the two disagree the same-thread re-entry takes the
+    // contended arm (the park this regression guards).
+    const GUEST_LOCK: u64 = 0x10000;
+    const GUEST_TLS_VAR: u64 = 0x1454;
+
+    fn guest_tls_block(memory: &GuestMemory, teb: u64) -> u64 {
+        let array = memory
+            .read_u64(teb + crate::startup::TEB_TLS_POINTER)
+            .unwrap();
+        assert_ne!(array, 0, "guest TLS array pointer");
+        let block = memory.read_u64(array).unwrap();
+        assert_ne!(block, 0, "guest TLS slot 0 block");
+        block
+    }
+
+    fn guest_tls_identity(memory: &mut GuestMemory, teb: u64) -> u32 {
+        let block = guest_tls_block(memory, teb);
+        let cached = memory.read_u32(block + GUEST_TLS_VAR).unwrap();
+        if cached != 0 {
+            return cached;
+        }
+        let id = memory.read_u32(teb + TEB_CLIENT_THREAD).unwrap();
+        memory.write_u32(block + GUEST_TLS_VAR, id).unwrap();
+        id
+    }
+
+    fn guest_lock_acquire(memory: &mut GuestMemory, teb: u64, service_tid: u32) -> bool {
+        let owner = memory.read_u32(GUEST_LOCK).unwrap();
+        if owner == 0 {
+            assert_eq!(
+                guest_tls_identity(memory, teb),
+                service_tid,
+                "first acquire: TLS identity must agree with the service thread ID"
+            );
+            memory.write_u32(GUEST_LOCK, service_tid).unwrap();
+            memory.write_u32(GUEST_LOCK + 4, 1).unwrap();
+            return true;
+        }
+        if owner == guest_tls_identity(memory, teb) {
+            let recursion = memory.read_u32(GUEST_LOCK + 4).unwrap();
+            memory.write_u32(GUEST_LOCK + 4, recursion + 1).unwrap();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn guest_lock_release(memory: &mut GuestMemory, teb: u64, service_tid: u32) {
+        assert_eq!(guest_tls_identity(memory, teb), service_tid);
+        assert_eq!(memory.read_u32(GUEST_LOCK).unwrap(), service_tid);
+        let recursion = memory.read_u32(GUEST_LOCK + 4).unwrap();
+        assert!(recursion >= 1);
+        if recursion == 1 {
+            memory.write_u32(GUEST_LOCK, 0).unwrap();
+        }
+        memory.write_u32(GUEST_LOCK + 4, recursion - 1).unwrap();
+    }
+
+    /// Scheduler-style context switch: take the thread's saved CPU (with
+    /// its `gs_base`) out of the table, and put it back afterwards.
+    fn switch_in(state: &ServicesState, id: u32) -> CpuState {
+        state
+            .threads
+            .lock()
+            .unwrap()
+            .threads
+            .get_mut(&id)
+            .unwrap()
+            .cpu
+            .take()
+            .expect("saved cpu")
+    }
+
+    fn switch_out(state: &ServicesState, id: u32, cpu: CpuState) {
+        state
+            .threads
+            .lock()
+            .unwrap()
+            .threads
+            .get_mut(&id)
+            .unwrap()
+            .cpu = Some(cpu);
+    }
+
+    fn worker_with_slot(state: &ServicesState, slot: u64) -> (u32, u64) {
+        let table = state.threads.lock().unwrap();
+        let (&id, thread) = table
+            .threads
+            .iter()
+            .find(|(_, thread)| thread.slot == Some(slot))
+            .expect("worker in slot");
+        (id, thread.teb)
+    }
+
+    #[test]
+    fn same_thread_recursive_acquire_reads_own_identity_from_tls_across_switches() {
+        use crate::memory::MemoryPermissions;
+        const TEMPLATE_SRC: u64 = 0x20000;
+        const MAIN_TEB: u64 = 0x3000;
+        const MAIN_TLS_ARRAY: u64 = 0x4000;
+        const MAIN_TLS_BLOCK: u64 = 0x5000;
+        let state = ServicesState::new(Arc::new(super::super::MockClock::new(0)));
+        let mut memory = GuestMemory::new();
+        for (base, size) in [
+            (GUEST_LOCK, 0x1000),
+            (MAIN_TEB, 0x1000),
+            (MAIN_TLS_ARRAY, 0x1000),
+            (MAIN_TLS_BLOCK, 0x2000),
+            (TEMPLATE_SRC, 0x2000),
+        ] {
+            memory
+                .map_region(base, size, MemoryPermissions::READ_WRITE)
+                .unwrap();
+        }
+        memory
+            .write_u64(MAIN_TEB + crate::startup::TEB_TLS_POINTER, MAIN_TLS_ARRAY)
+            .unwrap();
+        memory.write_u64(MAIN_TLS_ARRAY, MAIN_TLS_BLOCK).unwrap();
+        let mut main = CpuState::new(0x1000, 0x2000);
+        main.gs_base = MAIN_TEB;
+        let main_id = state.attach_scheduler(&main, &memory).unwrap();
+        state.set_static_tls_templates(vec![crate::module_tls::StaticTlsTemplate {
+            tls_index: 0,
+            template_start: TEMPLATE_SRC,
+            template_len: 0x2000,
+            total_size: 0x2000,
+            owner_base: 0,
+        }]);
+        let request = |suspended: bool| ThreadRequest {
+            stack: 0,
+            start: 0x1000,
+            parameter: 0,
+            suspended,
+            reservation: false,
+            id_output: 0,
+        };
+
+        // Worker created suspended, then resumed: its TEB CLIENT_ID and
+        // TLS identity are its own, and the main thread's CLIENT_ID was
+        // repaired by this CreateThread.
+        let w1_handle = state
+            .create_thread(MAIN_TEB, &mut memory, &request(true))
+            .unwrap();
+        assert_ne!(w1_handle, 0);
+        assert_eq!(
+            memory.read_u64(MAIN_TEB + TEB_CLIENT_THREAD).unwrap(),
+            u64::from(main_id)
+        );
+        assert_eq!(
+            memory.read_u64(MAIN_TEB + TEB_CLIENT_PROCESS).unwrap(),
+            u64::from(state.process_id)
+        );
+        assert_eq!(state.change_suspend(MAIN_TEB, w1_handle, true).unwrap(), 1);
+        let (w1_id, w1_teb) = {
+            let table = state.threads.lock().unwrap();
+            let (&id, thread) = table
+                .threads
+                .iter()
+                .find(|(_, thread)| thread.slot.is_some())
+                .expect("worker created");
+            (id, thread.teb)
+        };
+        let w1_slot = {
+            let table = state.threads.lock().unwrap();
+            table.threads.get(&w1_id).unwrap().slot.unwrap()
+        };
+        assert_eq!(
+            memory.read_u64(w1_teb + TEB_CLIENT_THREAD).unwrap(),
+            u64::from(w1_id),
+            "worker TEB must publish its own thread ID, not zero or the main thread's"
+        );
+        assert_eq!(
+            memory.read_u64(w1_teb + TEB_CLIENT_PROCESS).unwrap(),
+            u64::from(state.process_id)
+        );
+        assert_eq!(state.thread_id_of(w1_teb), w1_id);
+
+        // First acquire as W1, through a scheduler-style switch-in.
+        let cpu = switch_in(&state, w1_id);
+        assert_eq!(cpu.gs_base, w1_teb);
+        assert!(guest_lock_acquire(
+            &mut memory,
+            cpu.gs_base,
+            state.thread_id_of(cpu.gs_base)
+        ));
+        switch_out(&state, w1_id, cpu);
+        assert_eq!(memory.read_u32(GUEST_LOCK).unwrap(), w1_id);
+        assert_eq!(
+            memory
+                .read_u32(guest_tls_block(&memory, w1_teb) + GUEST_TLS_VAR)
+                .unwrap(),
+            w1_id,
+            "W1 TLS cache must hold W1's identity"
+        );
+
+        // A second worker has its own TLS identity and finds the lock held.
+        let w2_handle = state
+            .create_thread(MAIN_TEB, &mut memory, &request(false))
+            .unwrap();
+        assert_ne!(w2_handle, 0);
+        let (w2_id, w2_teb) = {
+            let table = state.threads.lock().unwrap();
+            let (&id, thread) = table
+                .threads
+                .iter()
+                .find(|&(&id, ref thread)| thread.slot.is_some() && id != w1_id)
+                .expect("second worker");
+            (id, thread.teb)
+        };
+        let cpu = switch_in(&state, w2_id);
+        assert_eq!(cpu.gs_base, w2_teb);
+        assert!(
+            !guest_lock_acquire(&mut memory, cpu.gs_base, state.thread_id_of(cpu.gs_base)),
+            "another thread must not acquire W1's recursive lock"
+        );
+        switch_out(&state, w2_id, cpu);
+        assert_eq!(
+            memory
+                .read_u32(guest_tls_block(&memory, w2_teb) + GUEST_TLS_VAR)
+                .unwrap(),
+            w2_id,
+            "W2 TLS cache must hold W2's identity, not W1's"
+        );
+        assert_eq!(memory.read_u32(GUEST_LOCK + 4).unwrap(), 1);
+
+        // Switch back to W1: same-thread recursive acquire succeeds
+        // instead of parking on an identity mismatch.
+        let cpu = switch_in(&state, w1_id);
+        assert_eq!(cpu.gs_base, w1_teb);
+        assert!(
+            guest_lock_acquire(&mut memory, cpu.gs_base, state.thread_id_of(cpu.gs_base)),
+            "same-thread re-entry must recurse across a context switch"
+        );
+        switch_out(&state, w1_id, cpu);
+        assert_eq!(memory.read_u32(GUEST_LOCK + 4).unwrap(), 2);
+
+        // Release both W1 acquisitions; the main thread (whose CLIENT_ID
+        // was repaired) then recurses on its own acquisitions.
+        guest_lock_release(&mut memory, w1_teb, w1_id);
+        guest_lock_release(&mut memory, w1_teb, w1_id);
+        assert_eq!(memory.read_u32(GUEST_LOCK).unwrap(), 0);
+        assert!(guest_lock_acquire(&mut memory, MAIN_TEB, main_id));
+        assert!(guest_lock_acquire(&mut memory, MAIN_TEB, main_id));
+        assert_eq!(memory.read_u32(GUEST_LOCK + 4).unwrap(), 2);
+        guest_lock_release(&mut memory, MAIN_TEB, main_id);
+        guest_lock_release(&mut memory, MAIN_TEB, main_id);
+
+        // Slot reuse: a new thread in W1's slot gets a fresh identity and
+        // a fresh TLS cache, never W1's stale values.
+        state.end_thread(w1_id, 0, &mut memory);
+        let w3_handle = state
+            .create_thread(MAIN_TEB, &mut memory, &request(false))
+            .unwrap();
+        assert_ne!(w3_handle, 0);
+        let (w3_id, w3_teb) = worker_with_slot(&state, w1_slot);
+        assert_ne!(w3_id, w1_id, "thread IDs are never reused");
+        assert_eq!(w3_teb, w1_teb, "the freed slot is reused first");
+        assert_eq!(
+            memory.read_u64(w3_teb + TEB_CLIENT_THREAD).unwrap(),
+            u64::from(w3_id),
+            "recycled TEB must publish the new thread's ID, not the dead thread's"
+        );
+        assert_eq!(
+            memory
+                .read_u32(guest_tls_block(&memory, w3_teb) + GUEST_TLS_VAR)
+                .unwrap(),
+            0,
+            "recycled TLS block must not retain the previous thread's cached identity"
+        );
+        assert_eq!(guest_tls_identity(&mut memory, w3_teb), w3_id);
+        assert!(guest_lock_acquire(&mut memory, w3_teb, w3_id));
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn thread_cap_128_area_fits_and_admits_beyond_64() {
+        assert_eq!(MAX_THREADS, 128);
+        // Every scannable slot (0..2 * MAX_THREADS) plus its TEB and TLS
+        // array fits well inside the guest user address range, and the
+        // scan range itself cannot overflow.
+        let scan_end = THREAD_AREA
+            .checked_add(2 * u64::try_from(MAX_THREADS).unwrap() * THREAD_STRIDE)
+            .expect("slot scan range fits u64");
+        assert!(scan_end < 0x0000_8000_0000_0000);
+        let last_end = THREAD_AREA
+            + (2 * u64::try_from(MAX_THREADS).unwrap() - 1) * THREAD_STRIDE
+            + TEB_OFFSET
+            + TEB_SIZE
+            + 0x1000;
+        assert!(last_end < 0x0000_8000_0000_0000);
+
+        // Functional: at the old 64-thread ceiling a real CreateThread
+        // still succeeds; the refusal now happens at 128 (pinned by
+        // `thread_cap_refusal_is_counted_and_sampled`).
+        let state = ServicesState::new(Arc::new(super::super::MockClock::new(0)));
+        let mut memory = GuestMemory::new();
+        let mut main = CpuState::new(0x1000, 0x2000);
+        main.gs_base = 0x3000;
+        state.attach_scheduler(&main, &memory).unwrap();
+        {
+            let mut table = state.threads.lock().unwrap();
+            for index in 0..63u32 {
+                let id = 1_000 + index;
+                table.threads.insert(
+                    id,
+                    GuestThread {
+                        teb: 0xF000 + u64::from(index) * 0x1000,
+                        static_tls_array: None,
+                        cpu: None,
+                        run: RunState::Ready,
+                        suspend: 0,
+                        credit: None,
+                        object: Arc::new(Mutex::new(Waitable::Thread {
+                            id,
+                            exit_code: None,
+                        })),
+                        slot: None,
+                        allocations: Vec::new(),
+                        exit: None,
+                        clean_exit: false,
+                        attach_cutoff: None,
+                        notification: None,
+                        fls_cleanup_started: false,
+                    },
+                );
+            }
+            assert_eq!(table.threads.len(), 64);
+        }
+        let handle = state
+            .create_thread(
+                main.gs_base,
+                &mut memory,
+                &ThreadRequest {
+                    stack: 0,
+                    start: 0x1000,
+                    parameter: 0,
+                    suspended: false,
+                    reservation: false,
+                    id_output: 0,
+                },
+            )
+            .unwrap();
+        assert_ne!(handle, 0, "the 65th live thread must be admitted");
+        assert_eq!(state.threads.lock().unwrap().threads.len(), 65);
         state.detach_scheduler(&mut memory, None);
     }
 }

@@ -4,6 +4,8 @@ use super::*;
 use crate::imports::Win64Args;
 use crate::tasks::{QOS_CLASS_UTILITY, apply_host_qos};
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::Deref;
+use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -23,6 +25,18 @@ const MAX_LIVE_STATUS_ARRAYS: usize = 128;
 const PENDING_REQUEST_BYTES: usize = 256;
 const MAX_BYTES: usize = MAX_QUEUE * PENDING_REQUEST_BYTES;
 const MAX_COPY: usize = 16 * 1024 * 1024;
+// Bounded retention for decoded worker buffers, kept-mip style: decoded
+// outputs are large and repeatedly re-allocated per job, so a finished
+// buffer returns to a shared pool instead of being freed. Retention is
+// capped by total capacity bytes (the host cost) and by entry count, and
+// trimming is batched with hysteresis: crossing the high-water mark
+// evicts oldest-first down to the low-water mark in one pass, rather
+// than shedding exactly one buffer per insert at the cap (which would
+// thrash the buffer the next same-size chunk is about to need). A single
+// buffer larger than the high-water mark is never retained.
+const MAX_RETAINED_DECODED_BYTES: usize = 64 * 1024 * 1024;
+const RETAINED_DECODED_LOW_WATER: usize = 48 * 1024 * 1024;
+const MAX_RETAINED_DECODED_BUFFERS: usize = 64;
 
 /// Upper bound on file workers, env-configured or default. The drain's
 /// per-slot arrays are sized by this constant, so the default count
@@ -79,6 +93,144 @@ struct FileJob {
     bcpack: u8,
     intermediate: usize,
     scratch: Vec<u8>,
+    decoded_pool: Arc<DecodedPool>,
+}
+
+/// Shared retention pool for decoded worker output buffers (see the
+/// `MAX_RETAINED_DECODED_BYTES` note). One pool per `FileWorkers` set,
+/// so parallel worker threads reuse each other's finished buffers;
+/// the lock is held only to take/return a `Vec` header, never across
+/// a read or decode.
+struct DecodedPool {
+    state: Mutex<DecodedPoolState>,
+    high_water: usize,
+    low_water: usize,
+    max_buffers: usize,
+}
+
+#[derive(Default)]
+struct DecodedPoolState {
+    // Oldest retained buffer at the front; eviction pops from there.
+    retained: VecDeque<Vec<u8>>,
+    // Sum of retained capacities: capacity, not length, is what a
+    // retained buffer costs the host.
+    bytes: usize,
+}
+
+impl DecodedPool {
+    fn new() -> Self {
+        Self::with_limits(
+            MAX_RETAINED_DECODED_BYTES,
+            RETAINED_DECODED_LOW_WATER,
+            MAX_RETAINED_DECODED_BUFFERS,
+        )
+    }
+
+    fn with_limits(high_water: usize, low_water: usize, max_buffers: usize) -> Self {
+        Self {
+            state: Mutex::new(DecodedPoolState::default()),
+            high_water,
+            low_water: low_water.min(high_water),
+            max_buffers,
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, DecodedPoolState> {
+        // A poisoned pool lock must not strand decoded buffers (or
+        // panic a landing drop): the retained buffers are plain Vecs
+        // whose contents are never read while pooled, so recovering
+        // the guard is safe.
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Take the smallest retained buffer whose capacity covers
+    /// `capacity`, or a fresh empty Vec when none fits. Best-fit keeps
+    /// a large retained buffer available for a later large chunk
+    /// instead of spending it on a small one.
+    fn take(&self, capacity: usize) -> Vec<u8> {
+        let mut state = self.lock_state();
+        let mut best: Option<usize> = None;
+        for (index, buf) in state.retained.iter().enumerate() {
+            if buf.capacity() >= capacity
+                && best.is_none_or(|current| buf.capacity() < state.retained[current].capacity())
+            {
+                best = Some(index);
+            }
+        }
+        match best {
+            Some(index) => {
+                let buf = state.retained.remove(index).expect("best-fit index");
+                state.bytes -= buf.capacity();
+                buf
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Return a finished decoded buffer to the pool for reuse, subject
+    /// to the retention bounds. Oversized buffers are dropped instead
+    /// of retained. When the high-water mark is crossed, oldest
+    /// buffers are evicted in one batch down to the low-water mark.
+    fn retain(&self, mut buf: Vec<u8>) {
+        let capacity = buf.capacity();
+        if capacity == 0 || capacity > self.high_water {
+            return;
+        }
+        buf.clear();
+        let mut state = self.lock_state();
+        state.retained.push_back(buf);
+        state.bytes += capacity;
+        if state.bytes > self.high_water || state.retained.len() > self.max_buffers {
+            while !state.retained.is_empty()
+                && (state.bytes > self.low_water || state.retained.len() > self.max_buffers)
+            {
+                let evicted = state.retained.pop_front().expect("non-empty checked");
+                state.bytes -= evicted.capacity();
+                // `evicted` is a plain Vec: dropping it only frees its
+                // allocation, it cannot re-enter this pool.
+            }
+        }
+    }
+}
+
+/// A decoded worker result buffer. Ownership passes to the drain
+/// exactly as the plain `Vec<u8>` did; on drop (after the landing has
+/// consumed the bytes) the buffer returns to its pool for reuse
+/// instead of being freed, subject to the pool's retention bounds.
+/// Derefs to the underlying `Vec<u8>`, so landing code reads it
+/// identically.
+struct PooledBytes {
+    buf: Vec<u8>,
+    pool: Option<Arc<DecodedPool>>,
+}
+
+impl PooledBytes {
+    fn new(buf: Vec<u8>, pool: Arc<DecodedPool>) -> Self {
+        Self {
+            buf,
+            pool: Some(pool),
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl Deref for PooledBytes {
+    type Target = Vec<u8>;
+
+    fn deref(&self) -> &Vec<u8> {
+        &self.buf
+    }
+}
+
+impl Drop for PooledBytes {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            pool.retain(std::mem::take(&mut self.buf));
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -102,7 +254,7 @@ impl IoStats {
 
 enum FileData {
     Plain,
-    Decoded(Vec<u8>),
+    Decoded(PooledBytes),
 }
 
 struct FileResult {
@@ -134,18 +286,21 @@ impl FileJob {
                 return Ok(FileData::Plain);
             }
             let start = Instant::now();
-            let result = decode_worker_bytes(
+            let result = decode_worker_pooled(
                 &self.scratch,
                 self.output,
                 self.zlib,
                 self.bcpack,
                 self.intermediate,
+                &self.decoded_pool,
             );
             io.decode_time = start.elapsed();
             if let Ok(data) = &result {
                 io.decoded_bytes = data.len() as u64;
             }
-            result.map(FileData::Decoded)
+            result.map(|bytes| {
+                FileData::Decoded(PooledBytes::new(bytes, Arc::clone(&self.decoded_pool)))
+            })
         })();
         FileResult {
             scratch: self.scratch,
@@ -195,7 +350,12 @@ impl FileWorker {
 
     /// Send one job to this worker. On failure the scratch buffer is
     /// returned so the caller can retain its capacity for reuse.
-    fn submit(&self, transfer: &Transfer, scratch: Vec<u8>) -> Result<(), Vec<u8>> {
+    fn submit(
+        &self,
+        transfer: &Transfer,
+        scratch: Vec<u8>,
+        decoded_pool: Arc<DecodedPool>,
+    ) -> Result<(), Vec<u8>> {
         let Source::File(source, offset) = &transfer.source else {
             return Err(scratch);
         };
@@ -211,6 +371,7 @@ impl FileWorker {
             bcpack: transfer.bcpack,
             intermediate: transfer.intermediate,
             scratch,
+            decoded_pool,
         })
         .map_err(|error| error.0.scratch)
     }
@@ -225,7 +386,10 @@ impl Drop for FileWorker {
     }
 }
 
-struct FileWorkers(Vec<FileWorker>);
+struct FileWorkers {
+    workers: Vec<FileWorker>,
+    decoded_pool: Arc<DecodedPool>,
+}
 
 impl FileWorkers {
     fn new(count: usize) -> std::io::Result<Self> {
@@ -245,15 +409,18 @@ impl FileWorkers {
                 }
             }
         }
-        Ok(Self(workers))
+        Ok(Self {
+            workers,
+            decoded_pool: Arc::new(DecodedPool::new()),
+        })
     }
 
     fn len(&self) -> usize {
-        self.0.len()
+        self.workers.len()
     }
 
     fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.workers.is_empty()
     }
 
     /// Submit one transfer to worker `slot`. At most one job per slot
@@ -262,8 +429,8 @@ impl FileWorkers {
     /// the capacity-1 job/result channels in `FileWorker::start`.
     /// On failure the scratch buffer is returned for reuse.
     fn submit(&self, slot: usize, transfer: &Transfer, scratch: Vec<u8>) -> Result<(), Vec<u8>> {
-        match self.0.get(slot) {
-            Some(worker) => worker.submit(transfer, scratch),
+        match self.workers.get(slot) {
+            Some(worker) => worker.submit(transfer, scratch, Arc::clone(&self.decoded_pool)),
             None => Err(scratch),
         }
     }
@@ -274,7 +441,12 @@ impl FileWorkers {
     /// outstanding per slot, so a finished early result simply waits
     /// in its channel until the caller asks for that slot.
     fn wait(&self, slot: usize) -> Result<FileResult, ()> {
-        self.0.get(slot).ok_or(())?.results.recv().map_err(|_| ())
+        self.workers
+            .get(slot)
+            .ok_or(())?
+            .results
+            .recv()
+            .map_err(|_| ())
     }
 }
 
@@ -304,9 +476,11 @@ fn reserve_input(input: &mut Vec<u8>, size: usize) -> Result<(), ()> {
 //   allocates its inflated intermediate: `decode_bcp` consumes a whole
 //   `&[u8]` before rebuilding blocks, and the zlib decoder only hands
 //   back an owned `Vec`, so the inflated bytes must exist contiguously
-//   somewhere host-side. The decoded Vec itself cannot be reused across
-//   jobs from here: ownership passes to the drain, which only returns
-//   the input scratch to the per-worker pool.
+//   somewhere host-side. The decoded Vec passes to the drain wrapped
+//   in `PooledBytes`; once the landing has consumed it, its drop
+//   returns the allocation to the bounded `DecodedPool` for reuse by a
+//   later decoded job instead of freeing it (the drain still returns
+//   only the input scratch to the per-worker pool, as before).
 // - Inline memory/file paths (`Transfer::execute`, in
 //   storage_batch_create.rs) still stage through `reserve_input` above:
 //   guest/file -> input Vec -> guest (plain), plus a decoded Vec when
@@ -367,8 +541,50 @@ fn decode_worker_bytes(
     bcpack: u8,
     intermediate: usize,
 ) -> Result<Vec<u8>, ()> {
+    let mut decoded = Vec::new();
+    decode_worker_into(&mut decoded, input, output, zlib, bcpack, intermediate)?;
+    Ok(decoded)
+}
+
+/// Worker-path decode into a pooled buffer: the BCPack stage reuses a
+/// retained allocation from `pool` when one fits `output`; the
+/// zlib-only stage returns the shared decoder's fresh owned Vec (its
+/// decoder builds output by pushing, so there is no pooled allocation
+/// to reuse on that path — the caller still wraps the result in
+/// `PooledBytes`, so it is retained for later BCPack stages on drop).
+/// Bytes and failure behavior are identical to `decode_worker_bytes`.
+fn decode_worker_pooled(
+    input: &[u8],
+    output: usize,
+    zlib: bool,
+    bcpack: u8,
+    intermediate: usize,
+    pool: &DecodedPool,
+) -> Result<Vec<u8>, ()> {
     if bcpack == 0 {
         return crate::zlib::decompress_zlib_at_most(input, output).map_err(|_| ());
+    }
+    let mut decoded = pool.take(output);
+    decode_worker_into(&mut decoded, input, output, zlib, bcpack, intermediate)?;
+    Ok(decoded)
+}
+
+/// Decode into `decoded`, reusing its capacity. On error `decoded`
+/// may hold a cleared or partially decoded buffer; callers either
+/// drop it or retain it in the pool, where `retain` clears it before
+/// any reuse, so no stale byte is ever observed as decoded output.
+fn decode_worker_into(
+    decoded: &mut Vec<u8>,
+    input: &[u8],
+    output: usize,
+    zlib: bool,
+    bcpack: u8,
+    intermediate: usize,
+) -> Result<(), ()> {
+    decoded.clear();
+    if bcpack == 0 {
+        *decoded = crate::zlib::decompress_zlib_at_most(input, output).map_err(|_| ())?;
+        return Ok(());
     }
     let inflated;
     let stage_src: &[u8] = if zlib {
@@ -377,19 +593,18 @@ fn decode_worker_bytes(
     } else {
         input
     };
-    let mut decoded = Vec::new();
     decoded.try_reserve_exact(output).map_err(|_| ())?;
     let spare = decoded.spare_capacity_mut();
     debug_assert!(spare.len() >= output);
     // SAFETY: as in `fill_input`, `decoded` stays at length 0 while the
-    // decoder runs; a decode error drops it at length 0 unread.
+    // decoder runs; a decode error leaves it at length 0 unread.
     let buf = unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), output) };
     decode_bcp(bcpack, stage_src, buf)?;
     // SAFETY: `decode_bcp` returned `Ok`, which requires every block of
     // the destination to have been rebuilt (see above), so all `output`
     // bytes are initialized.
     unsafe { decoded.set_len(output) };
-    Ok(decoded)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -510,5 +725,109 @@ mod worker_copy_tests {
         .unwrap();
         assert_eq!(buf, b"ab");
         assert!(buf.capacity() >= capacity);
+    }
+
+    fn sized_buffer(size: usize) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(size).unwrap();
+        buf.resize(size, 0xAB);
+        buf
+    }
+
+    fn pool_accounting(pool: &DecodedPool) -> (usize, usize) {
+        let state = pool.lock_state();
+        (state.retained.len(), state.bytes)
+    }
+
+    #[test]
+    fn decoded_pool_take_is_best_fit_and_accounts_bytes() {
+        let pool = DecodedPool::with_limits(1024, 512, 8);
+        for size in [10usize, 50, 30] {
+            pool.retain(sized_buffer(size));
+        }
+        assert_eq!(pool_accounting(&pool), (3, 90));
+        // Smallest retained capacity covering 25 is the 30-byte buffer:
+        // larger buffers stay available for larger chunks.
+        let taken = pool.take(25);
+        assert_eq!(taken.capacity(), 30);
+        assert_eq!(pool_accounting(&pool), (2, 60));
+        // Nothing fits 1000: a fresh empty Vec, pool untouched.
+        let fresh = pool.take(1000);
+        assert_eq!(fresh.capacity(), 0);
+        assert_eq!(pool_accounting(&pool), (2, 60));
+    }
+
+    #[test]
+    fn decoded_pool_trims_in_batch_to_low_water_oldest_first() {
+        let pool = DecodedPool::with_limits(100, 60, 8);
+        pool.retain(sized_buffer(40));
+        pool.retain(sized_buffer(40));
+        assert_eq!(pool_accounting(&pool), (2, 80));
+        // Crossing the high-water mark (120 > 100) evicts oldest-first
+        // in one batch down to at/below the low-water mark, not by one.
+        pool.retain(sized_buffer(40));
+        assert_eq!(pool_accounting(&pool), (1, 40));
+        let kept = pool.take(40);
+        assert_eq!(kept.capacity(), 40);
+        assert_eq!(pool_accounting(&pool), (0, 0));
+    }
+
+    #[test]
+    fn decoded_pool_refuses_oversize_and_caps_count() {
+        let pool = DecodedPool::with_limits(100, 60, 2);
+        pool.retain(sized_buffer(101));
+        assert_eq!(pool_accounting(&pool), (0, 0));
+        pool.retain(sized_buffer(10));
+        pool.retain(sized_buffer(10));
+        pool.retain(sized_buffer(10));
+        assert_eq!(pool_accounting(&pool), (2, 20));
+    }
+
+    #[test]
+    fn pooled_bytes_drop_returns_buffer_to_pool() {
+        let pool = Arc::new(DecodedPool::with_limits(1024, 512, 8));
+        {
+            let pooled = PooledBytes::new(sized_buffer(48), Arc::clone(&pool));
+            assert_eq!(pooled.as_slice(), &[0xABu8; 48][..]);
+            assert_eq!(pooled.len(), 48);
+        }
+        assert_eq!(pool_accounting(&pool), (1, 48));
+        // Retained cleared: the reused buffer reads empty until the
+        // next decode fills it, and carries no stale decoded bytes.
+        let taken = pool.take(48);
+        assert_eq!(taken.capacity(), 48);
+        assert!(taken.is_empty());
+    }
+
+    #[test]
+    fn decode_into_reused_buffer_matches_fresh_decode() {
+        let packed = from_hex(PACKED);
+        let expected = from_hex(EXPECTED);
+        // Dirty oversized buffer from a previous job: reuse must clear
+        // and refill it exactly, for both the BCPack and zlib paths.
+        let mut reused = vec![0xFFu8; 64];
+        decode_worker_into(&mut reused, &packed, 16, false, 4, 0).unwrap();
+        assert_eq!(reused, expected);
+        let chained = from_hex(CHAINED);
+        decode_worker_into(&mut reused, &chained, packed.len(), true, 0, 0).unwrap();
+        assert_eq!(reused, packed);
+        // A failed decode (truncated pack) into a reused buffer
+        // publishes nothing: length stays 0, bytes stay pooled-side.
+        assert_eq!(
+            decode_worker_into(&mut reused, &packed[..4], 16, false, 4, 0),
+            Err(())
+        );
+        assert!(reused.is_empty());
+    }
+
+    #[test]
+    fn decode_pooled_reuses_retained_buffer_and_matches() {
+        let pool = DecodedPool::new();
+        pool.retain(sized_buffer(16));
+        let packed = from_hex(PACKED);
+        let got = decode_worker_pooled(&packed, 16, false, 4, 0, &pool).unwrap();
+        assert_eq!(got, from_hex(EXPECTED));
+        // The retained buffer was consumed by the decode.
+        assert_eq!(pool_accounting(&pool), (0, 0));
     }
 }

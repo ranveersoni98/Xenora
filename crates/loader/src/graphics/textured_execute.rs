@@ -1149,8 +1149,11 @@ impl GraphicsContext {
         let handle = base
             .offset(required.descriptor_offset)
             .ok_or(GraphicsError::InvalidDescriptor)?;
-        let (heap_id, index) = Self::decode_descriptor_handle(handle.0, true)
+        let (heap_handle, index) = self
+            .decode_gpu_descriptor_handle(handle.0)
             .ok_or(GraphicsError::InvalidDescriptor)?;
+        let heap_id = heap_handle.id;
+        let index = index as usize;
         if bound_heap != Some(heap_id) {
             return Err(GraphicsError::InvalidDescriptor);
         }

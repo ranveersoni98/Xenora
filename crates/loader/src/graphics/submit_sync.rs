@@ -154,6 +154,189 @@ impl GraphicsContext {
         Ok(())
     }
 
+    /// Re-mirror bound descriptor-heap guest records before a draw or
+    /// dispatch resolves them.
+    ///
+    /// Console guests copy view records into their heaps with plain
+    /// stores that no device call reports (the NVM native-host finding).
+    /// Xenora's host slot mirror (`DescriptorHeap::slots`) only advances
+    /// on `Create*View` / `CopyDescriptors`, so a plain-store update
+    /// between binds would otherwise resolve stale (or, for a slot
+    /// never device-written, empty) descriptors at the draw. The bound
+    /// heaps' guest records are therefore re-read here, at draw/dispatch
+    /// resolution, and compared with the per-slot records the mirror
+    /// last observed (`mirror_records`):
+    ///
+    /// - unchanged: host slot stands (the common case; one 32-byte read
+    ///   per checked slot);
+    /// - first observation: the live record is learned against the
+    ///   slot's current host descriptor;
+    /// - changed: the heap's `revision` and `guest_write_epoch`
+    ///   advance (invalidating revision/epoch-keyed caches and syncing
+    ///   `bindings.table_revisions`), the mirror record is replaced,
+    ///   and the slot is re-resolved by verbatim copy: when the new
+    ///   bytes exactly match a mirrored record of another slot whose
+    ///   guest bytes still read back equal, this slot adopts that
+    ///   slot's host descriptor — the memcpy semantics the title
+    ///   relies on, with no guest record format assumed. A changed
+    ///   record matching no mirrored source keeps its host descriptor
+    ///   (only the invalidation lands): decoding title-constructed
+    ///   hardware records needs a format decoder Xenora does not have
+    ///   in-tree, which stays a documented research task, not a silent
+    ///   guess.
+    ///
+    /// Cost is bounded: per bound heap, the first 16 slots plus the
+    /// first 16 slots of every bound table into that heap, deduplicated
+    /// and capped at 256 slots per heap per call, one 32-byte guest read
+    /// each. Heaps whose guest range is unmapped (synthetic ranges the
+    /// service did not map) are skipped — host slots stay authoritative
+    /// there. All-zero records are unwritten slots and are neither
+    /// learned nor adopted from.
+    fn remirror_bound_descriptor_tables(
+        &mut self,
+        bindings: &mut TableBindings,
+        memory: &GuestMemory,
+    ) {
+        /// Slots checked at a heap head and at each bound-table base.
+        const HEAD_SLOTS: usize = 16;
+        /// Hard cap on slots checked per heap per call.
+        const MAX_CHECKED_SLOTS: usize = 256;
+        /// Mirrored slots retained per heap; beyond this, new slots are
+        /// change-checked against nothing (first-observation learn is
+        /// skipped) rather than growing the map without bound.
+        const MAX_MIRRORED_SLOTS: usize = 4096;
+
+        let bound_heaps: [Option<u32>; 2] = [bindings.srv_heap, bindings.sampler_heap];
+        // Bound table bases per heap, decoded once: (parameter, heap_id, base_index).
+        let mut table_bases: Vec<(usize, u32, usize)> = Vec::new();
+        for (parameter, base) in bindings.tables.iter().enumerate() {
+            let Some(base) = base else { continue };
+            if let Some((handle, index)) = self.decode_gpu_descriptor_handle(base.0) {
+                table_bases.push((parameter, handle.id, index as usize));
+            }
+        }
+
+        for heap_id in bound_heaps.into_iter().flatten() {
+            let Some(heap) = self.descriptor_heaps.get(&heap_id) else {
+                continue;
+            };
+            let heap_len = heap.slots.len();
+            let guest_base = heap.effective_cpu_base();
+            // Slots to check (deduped below).
+            let mut checked: Vec<usize> = (0..heap_len.min(HEAD_SLOTS)).collect();
+            for &(_, table_heap, base_index) in &table_bases {
+                if table_heap == heap_id {
+                    let end = base_index.saturating_add(HEAD_SLOTS).min(heap_len);
+                    checked.extend(base_index.min(heap_len)..end);
+                }
+            }
+            checked.sort_unstable();
+            checked.dedup();
+            checked.truncate(MAX_CHECKED_SLOTS);
+
+            let mut heap_changed = false;
+            for slot in checked {
+                let Some(address) = guest_base
+                    .checked_add(slot as u64 * u64::from(DESCRIPTOR_HANDLE_INCREMENT))
+                else {
+                    continue;
+                };
+                let mut record = [0u8; 32];
+                if memory.read_bytes(address, &mut record).is_err() {
+                    // Unmapped guest range (synthetic heap the service
+                    // never mapped): host slots stay authoritative.
+                    continue;
+                }
+                if record.iter().all(|byte| *byte == 0) {
+                    continue;
+                }
+                let mirrored = self
+                    .descriptor_heaps
+                    .get(&heap_id)
+                    .and_then(|heap| heap.mirror_records.get(&slot))
+                    .copied();
+                match mirrored {
+                    None => {
+                        // First observation: learn live bytes against the
+                        // slot's current host descriptor.
+                        if let Some(heap) = self.descriptor_heaps.get_mut(&heap_id)
+                            && (heap.mirror_records.len() < MAX_MIRRORED_SLOTS
+                                || heap.mirror_records.contains_key(&slot))
+                        {
+                            heap.mirror_records.insert(slot, record);
+                        }
+                    }
+                    Some(previous) if previous == record => {}
+                    Some(_) => {
+                        // Changed by a plain store no device call reported.
+                        // Re-resolve by verbatim copy from a mirrored
+                        // source slot whose guest bytes still match.
+                        let adopted = self.descriptor_copy_source(&record, heap_id, slot, memory);
+                        let heap = self
+                            .descriptor_heaps
+                            .get_mut(&heap_id)
+                            .expect("heap checked above still lives");
+                        heap.mirror_records.insert(slot, record);
+                        heap.revision = heap.revision.saturating_add(1);
+                        heap.guest_write_epoch = heap.guest_write_epoch.saturating_add(1);
+                        if let Some(descriptor) = adopted {
+                            let _ = heap.slots.set(slot, Some(descriptor));
+                        }
+                        heap_changed = true;
+                    }
+                }
+            }
+            if heap_changed {
+                let revision = self
+                    .descriptor_heaps
+                    .get(&heap_id)
+                    .map_or(0, |heap| heap.revision);
+                for &(parameter, table_heap, _) in &table_bases {
+                    if table_heap == heap_id {
+                        bindings.table_revisions[parameter] = Some(revision);
+                    }
+                }
+                eprintln!(
+                    "[descriptor-remirror] heap={heap_id} guest records changed by plain stores; re-mirrored at draw/dispatch (revision={revision})"
+                );
+            }
+        }
+    }
+
+    /// The host descriptor of a mirrored slot in another heap whose
+    /// current guest record still exactly equals `record`, if any. The
+    /// source guest record is re-read before adopting so a stale mirror
+    /// entry cannot lend its descriptor to a different record.
+    fn descriptor_copy_source(
+        &self,
+        record: &[u8; 32],
+        exclude_heap: u32,
+        _exclude_slot: usize,
+        memory: &GuestMemory,
+    ) -> Option<Descriptor> {
+        for (heap_id, source) in &self.descriptor_heaps {
+            if *heap_id == exclude_heap {
+                continue;
+            }
+            for (slot, mirrored) in &source.mirror_records {
+                if mirrored != record {
+                    continue;
+                }
+                let Some(descriptor) = source.slots.get(*slot) else {
+                    continue;
+                };
+                let base = source.effective_cpu_base();
+                let address = base
+                    .checked_add(*slot as u64 * u64::from(DESCRIPTOR_HANDLE_INCREMENT))?;
+                let mut current = [0u8; 32];
+                if memory.read_bytes(address, &mut current).is_ok() && &current == record {
+                    return Some(descriptor);
+                }
+            }
+        }
+        None
+    }
+
     /// Decode a root-table base in either handle space a guest can hold,
     /// returning the heap id, slot index and the canonical GPU-space handle
     /// draw-time resolution (`resolve_table`) expects.
@@ -1103,6 +1286,19 @@ impl GraphicsContext {
         let list = ctx.list;
         let backend_id = ctx.backend_id;
         let memory = ctx.memory_access.read();
+        // Draw/dispatch bind resolution re-reads bound heap guest
+        // records first: plain guest stores between binds are invisible
+        // to the host slot mirror (and to its revision), so without this
+        // the draw resolves the descriptor the slot held at bind time.
+        if matches!(
+            cmd,
+            GraphicsCommand::DrawInstanced { .. }
+                | GraphicsCommand::DrawIndexedInstanced { .. }
+                | GraphicsCommand::Dispatch { .. }
+                | GraphicsCommand::DrawAbiGeometry { .. }
+        ) {
+            self.remirror_bound_descriptor_tables(&mut st.bindings, memory);
+        }
         match cmd {
             GraphicsCommand::PhoenixV30WaitValue {
                 address,
@@ -3118,6 +3314,121 @@ mod root_binding_tests {
         assert!(g.phoenix_v36_apply_command(&mut ctx, &mut st, &sig_c, 0).unwrap());
         assert_eq!(st.bindings.tables[0], None);
         assert!(st.bindings.root_constants.is_empty());
+    }
+
+    /// A title copying a view record into a bound heap with plain guest
+    /// stores (no device call) must see the copied descriptor at the
+    /// next draw resolution: the draw/dispatch re-mirror re-reads the
+    /// bound heap's guest records, notices the change against its
+    /// mirror, and re-resolves the slot from the mirrored source record
+    /// it was copied from.
+    #[test]
+    fn plain_store_descriptor_update_remirrors_at_draw_resolution() {
+        use crate::memory::MemoryPermissions;
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let mut texture = |g: &mut GraphicsContext| {
+            g.create_committed_resource(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Texture2D,
+                    width: 64,
+                    height: 64,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: true,
+                },
+                ResourceStates::COMMON,
+                None,
+            )
+            .unwrap()
+        };
+        let tex_a = texture(&mut g);
+        let tex_b = texture(&mut g);
+        let src = g
+            .create_com_descriptor_heap_at(device, 0, 4, true, Some(0x20_000))
+            .unwrap();
+        let dst = g
+            .create_com_descriptor_heap_at(device, 0, 4, true, Some(0x21_000))
+            .unwrap();
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x20_000, 0x2000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let srv = ShaderResourceViewDesc {
+            format: 28,
+            view_dimension: SrvDimension::Texture2D,
+            most_detailed_mip: 0,
+            mip_levels: 1,
+        };
+        // Source heap slot 0: device-created SRV(tex_a); its guest record
+        // holds the title's record bytes.
+        let record = [0xa5u8; 32];
+        memory.write_bytes(0x20_000, &record).unwrap();
+        g.create_shader_resource_view(tex_a, &srv, g.cpu_descriptor_handle_for_heap_start(src).unwrap())
+            .unwrap();
+        // Destination heap slot 0: device-created SRV(tex_b) (stale), with
+        // distinct stale guest bytes.
+        memory.write_bytes(0x21_000, &[0x5au8; 32]).unwrap();
+        g.create_shader_resource_view(tex_b, &srv, g.cpu_descriptor_handle_for_heap_start(dst).unwrap())
+            .unwrap();
+
+        let mut bindings_for = |g: &GraphicsContext, heap: GraphicsHandle| {
+            let mut bindings = TableBindings::default();
+            bindings.srv_heap = Some(heap.id);
+            bindings.tables[0] = Some(g.gpu_descriptor_handle_for_heap_start(heap).unwrap());
+            bindings.table_revisions[0] = Some(g.descriptor_heap_revision(heap).unwrap());
+            bindings
+        };
+        // First draw-resolution pass learns each slot's guest record
+        // against its host descriptor; nothing changes yet.
+        let mut src_bindings = bindings_for(&g, src);
+        g.remirror_bound_descriptor_tables(&mut src_bindings, &memory);
+        let mut dst_bindings = bindings_for(&g, dst);
+        g.remirror_bound_descriptor_tables(&mut dst_bindings, &memory);
+        let resolved_before = g
+            .resolve_table(
+                &dst_bindings,
+                RequiredTableBinding {
+                    parameter: 0,
+                    descriptor_offset: 0,
+                },
+                Some(dst.id),
+            )
+            .unwrap();
+        assert!(
+            matches!(resolved_before, Descriptor::Srv { resource, .. } if resource == tex_b),
+            "precondition: dst resolves its stale SRV before the plain-store copy: {resolved_before:?}"
+        );
+
+        // The title copies the source record into the bound heap with a
+        // plain store — no device call, no revision advance.
+        memory.write_bytes(0x21_000, &record).unwrap();
+
+        // Next draw resolution re-mirrors and picks the copy up.
+        g.remirror_bound_descriptor_tables(&mut dst_bindings, &memory);
+        let resolved_after = g
+            .resolve_table(
+                &dst_bindings,
+                RequiredTableBinding {
+                    parameter: 0,
+                    descriptor_offset: 0,
+                },
+                Some(dst.id),
+            )
+            .unwrap();
+        assert!(
+            matches!(resolved_after, Descriptor::Srv { resource, .. } if resource == tex_a),
+            "plain-stored record must resolve the copied SRV at draw: {resolved_after:?}"
+        );
+        // The change advanced the destination heap's epoch and revision
+        // exactly once (device create + re-mirror), and the binding's
+        // recorded table revision synced to the re-mirrored revision.
+        assert_eq!(g.descriptor_heap_guest_epoch(dst), Some(1));
+        assert_eq!(g.descriptor_heap_revision(dst).unwrap(), 2);
+        assert_eq!(dst_bindings.table_revisions[0], Some(2));
+        // The source heap was only learned from, never changed.
+        assert_eq!(g.descriptor_heap_guest_epoch(src), Some(0));
     }
 }
 

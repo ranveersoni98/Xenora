@@ -17,6 +17,18 @@
         // Buffer size between a zlib stage and a following BCPack stage.
         intermediate: usize,
         tag: u64,
+        // Structural held identity: PAGE_DESTINATION reads are held
+        // for the guest's Submit / timed / poll / full-queue
+        // release. Carried on the transfer itself so segregation,
+        // prefix accounting and expiry never depend on a side
+        // multiset keyed by a transfer tuple. For such requests
+        // `destination` is a guest pointer to the page list (array
+        // of u64 page bases, one per 4 KiB page touched, starting
+        // at `page_offset` in the first page).
+        page_destination: bool,
+        // Low-16-bit page offset stripped from the request offset
+        // for PAGE_DESTINATION requests (0 for plain requests).
+        page_offset: usize,
     }
 
     // Runs the decompression stages of a compressed transfer and returns
@@ -72,13 +84,11 @@
 
     impl Transfer {
         fn cost(&self) -> usize { PENDING_REQUEST_BYTES }
-        /// Identity used only to track, in FIFO order, which queued
-        /// copies are held `PAGE_DESTINATION` reads (see `HeldPages`):
-        /// destination/input/output/tag distinguish requests enough for
-        /// the multiset bookkeeping in the register handlers, without
-        /// adding a field every existing `Transfer` literal must carry.
-        pub(super) fn held_key(&self) -> (u64, usize, usize, u64) {
-            (self.destination, self.input, self.output, self.tag)
+        /// Structural held identity: this copy is a held
+        /// PAGE_DESTINATION read (see `HeldPages` for the batch
+        /// clock; the identity itself lives on the transfer).
+        pub(super) fn is_held_page(&self) -> bool {
+            self.page_destination
         }
         /// Staging bytes this transfer holds while it runs, charged
         /// against the staging budget (`StagingScheduler`): a file read
@@ -114,9 +124,9 @@
                 // copy into the guest below is the only landing copy.
                 let decoded = crate::zlib::decompress_zlib_at_most(input, self.output)
                     .map_err(|_| ())?;
-                return self.write_output(m, &decoded);
+                return self.land(m, &decoded);
             }
-            self.write_output(m, input)
+            self.land(m, input)
         }
 
         /// BCPack landing for `execute`: a preceding zlib stage inflates
@@ -143,9 +153,10 @@
             } else {
                 input
             };
-            if let Some((host_base, guest_base, _)) =
-                m.dense_read_span(self.destination, self.output as u64)
-            {
+            if !self.page_destination {
+                if let Some((host_base, guest_base, _)) =
+                    m.dense_read_span(self.destination, self.output as u64)
+                {
                 // dense_read_span proves one dense region wholly contains
                 // the span and is readable; confirm the whole span is
                 // writable before any decoded byte lands.
@@ -166,6 +177,7 @@
                     )
                 };
                 return decode_bcp(self.bcpack, stage_src, dst);
+                }
             }
             DS_DECODE_SCRATCH.with(|cell| {
                 let mut scratch = cell.borrow_mut();
@@ -177,8 +189,80 @@
                     scratch.resize(self.output, 0);
                 }
                 decode_bcp(self.bcpack, stage_src, &mut scratch[..self.output])?;
-                self.write_output(m, &scratch[..self.output])
+                self.land(m, &scratch[..self.output])
             })
+        }
+
+        /// Landing entry point: plain transfers write directly;
+        /// PAGE_DESTINATION transfers scatter through the guest
+        /// page list at `destination`.
+        pub(super) fn land(&self, memory: &mut GuestMemory, bytes: &[u8]) -> Result<(), ()> {
+            if bytes.len() > self.output {
+                return Err(());
+            }
+            if !self.page_destination {
+                return self.write_output(memory, bytes);
+            }
+            self.scatter_pages(memory, bytes)
+        }
+
+        /// Scatter `bytes` (at most `output`) through the page list:
+        /// `ceil((page_offset + bytes.len()) / 4096)` u64 page bases
+        /// at `destination`, the first page entered at
+        /// `page_offset`. The guest fills the list in its Submit
+        /// path, so a list that still reads all-zero at landing
+        /// time is re-read up to 8 times, 1 ms apart (the late-list
+        /// retry); a list still zero after that fails this request
+        /// with an error through its marker — never a hang.
+        fn scatter_pages(
+            &self,
+            memory: &mut GuestMemory,
+            bytes: &[u8],
+        ) -> Result<(), ()> {
+            if bytes.is_empty() || self.output == 0 {
+                return Ok(());
+            }
+            const PAGE: usize = 4096;
+            let pages_needed = (self.page_offset + bytes.len() + PAGE - 1) / PAGE;
+            let mut bases: Vec<u64> = Vec::new();
+            for attempt in 0..8 {
+                bases.clear();
+                let mut ready = true;
+                for index in 0..pages_needed {
+                    let at = self
+                        .destination
+                        .checked_add((index * 8) as u64)
+                        .ok_or(())?;
+                    let mut raw = [0u8; 8];
+                    memory.read_bytes(at, &mut raw).map_err(|_| ())?;
+                    let base = u64::from_le_bytes(raw);
+                    if base == 0 {
+                        ready = false;
+                    }
+                    bases.push(base);
+                }
+                if ready {
+                    break;
+                }
+                if attempt == 7 {
+                    return Err(());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let mut done = 0usize;
+            for (index, &base) in bases.iter().enumerate() {
+                let in_page = if index == 0 { self.page_offset } else { 0 };
+                let take = (PAGE - in_page).min(bytes.len() - done);
+                let at = base.checked_add(in_page as u64).ok_or(())?;
+                memory
+                    .write_bytes(at, &bytes[done..done + take])
+                    .map_err(|_| ())?;
+                done += take;
+                if done >= bytes.len() {
+                    break;
+                }
+            }
+            Ok(())
         }
 
         fn write_output(&self, memory: &mut GuestMemory, bytes: &[u8]) -> Result<(), ()> {
@@ -614,24 +698,17 @@
         }
     }
 
-    /// Held `PAGE_DESTINATION` reads on one lane: auto-submitted page
-    /// reads are held because the guest fills its page lists (and maps
-    /// destinations) in its own Submit path, after enqueueing. `since`
-    /// is when the first read of the current held batch was enqueued;
-    /// `keys` is a multiset of `Transfer::held_key` values for the
-    /// held copies still queued on the lane, in enqueue order of first
-    /// appearance, so a through-marker release can tell which prefix
-    /// copies it actually ran.
+    /// Held `PAGE_DESTINATION` batch clock on one lane: the guest
+    /// fills its page lists in its own Submit path, after
+    /// enqueueing, so held reads wait for Submit / timed expiry /
+    /// the poll breaker. `since` is when the first read of the
+    /// current held batch was enqueued. Which copies are held is
+    /// structural (`Transfer::page_destination` on the queued
+    /// command itself) — no side key multiset is kept; this map is
+    /// only the per-lane batch clock the timed expiry reads.
     #[derive(Debug)]
     pub(super) struct HeldPages {
         pub(super) since: Instant,
-        pub(super) keys: BTreeMap<(u64, usize, usize, u64), usize>,
-    }
-
-    impl HeldPages {
-        fn count(&self) -> usize {
-            self.keys.values().sum()
-        }
     }
 
     /// One status entry's continuous pending-poll episode: first seen
@@ -800,62 +877,47 @@
     }
 
     impl State {
-        /// Records one newly enqueued held page read on `queue`.
-        pub(super) fn note_held_page_key(
-            &mut self,
-            queue: u64,
-            key: (u64, usize, usize, u64),
-            now: Instant,
-        ) {
-            let held = self.held_pages.entry(queue).or_insert_with(|| HeldPages {
-                since: now,
-                keys: BTreeMap::new(),
-            });
-            *held.keys.entry(key).or_insert(0) += 1;
-        }
-
-        /// Number of held page reads currently queued on `queue`.
-        pub(super) fn held_page_count(&self, queue: u64) -> usize {
-            self.held_pages.get(&queue).map_or(0, HeldPages::count)
-        }
-
-        /// Clone of one lane's held-key multiset (empty if untracked),
-        /// for prefix/cancel bookkeeping in the register handlers.
-        pub(super) fn held_page_keys(
-            &self,
-            queue: u64,
-        ) -> BTreeMap<(u64, usize, usize, u64), usize> {
+        /// Records one newly enqueued held page read on `queue`:
+        /// starts the batch clock if this is the batch's first.
+        pub(super) fn note_held_page(&mut self, queue: u64, now: Instant) {
             self.held_pages
-                .get(&queue)
-                .map_or_else(BTreeMap::new, |held| held.keys.clone())
+                .entry(queue)
+                .or_insert(HeldPages { since: now });
+        }
+
+        /// Number of held page reads currently queued on `queue`,
+        /// counted structurally from the queued commands.
+        pub(super) fn held_page_count(&self, queue: u64) -> usize {
+            self.queues.get(&queue).map_or(0, |lane| {
+                lane.commands
+                    .iter()
+                    .filter(|command| {
+                        matches!(command, Command::Copy(t) if t.is_held_page())
+                    })
+                    .count()
+            })
         }
 
         /// Whether `queue` has held page reads whose hold has expired
         /// by `now` under `hold` (the timed release).
         pub(super) fn held_page_expired(&self, queue: u64, hold: Duration, now: Instant) -> bool {
-            self.held_pages.get(&queue).is_some_and(|held| {
-                held.count() > 0
-                    && now
-                        .checked_duration_since(held.since)
+            self.held_page_count(queue) > 0
+                && self.held_pages.get(&queue).is_some_and(|held| {
+                    now.checked_duration_since(held.since)
                         .unwrap_or_default()
                         >= hold
-            })
+                })
         }
 
-        /// Forgets one held page read (a copy that ran or was
-        /// cancelled); drops the lane's entry when none remain, so a
-        /// later batch starts a fresh hold window.
-        pub(super) fn forget_held_page_key(&mut self, queue: u64, key: &(u64, usize, usize, u64)) {
-            let Some(held) = self.held_pages.get_mut(&queue) else {
-                return;
-            };
-            if let Some(count) = held.keys.get_mut(key) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    held.keys.remove(key);
-                }
-            }
-            if held.keys.is_empty() {
+        /// Drops the batch clock when no held page read remains
+        /// queued on `queue` (after a published release or a
+        /// cancel), so a later batch starts a fresh hold window.
+        /// Callers must only invoke this once the reads they ran
+        /// actually left `PENDING` — a deferred drain requeues
+        /// them, the structural count stays nonzero, and the clock
+        /// (correctly) survives with them.
+        pub(super) fn forget_held_page_if_none_queued(&mut self, queue: u64) {
+            if self.held_page_count(queue) == 0 {
                 self.held_pages.remove(&queue);
             }
         }

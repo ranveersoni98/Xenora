@@ -314,10 +314,39 @@ enum SharedEpochEffect {
 /// (its store address uses the incremented `RSP`), `PUSH`/`CALL`/`PUSHFQ`
 /// (implicit stack store), the string operations (implicit `RDI` store or
 /// reads this helper does not model), `CMPXCHG8B` and `FXSAVE` (wide stores
-/// whose span is not `rm_size`), gathers (VSIB: several addresses), and all
-/// ops that fall through to the SIMD/float/AVX executors.
+/// whose span is not `rm_size`), gathers (VSIB: several addresses), the
+/// masked vector moves (per-lane accesses only; see the guard below), and
+/// all ops that fall through to the SIMD/float/AVX executors.
 fn shared_semantics_epoch_effect(cpu: &CpuState, insn: &Insn) -> SharedEpochEffect {
     use SharedEpochEffect::{Preserve, Stop};
+    // Masked vector moves are never whole-vector accesses in the DBT. A
+    // masked-off lane must neither be read nor written: a whole-vector
+    // store would resurrect values concurrent writers have replaced in
+    // masked-off lanes (the latch counters this engine protects are
+    // exactly such lanes), the shared semantics instead store per lane,
+    // and a whole-vector load would fault on lanes the architecture
+    // suppresses. Both forms therefore stop the epoch here and run only
+    // through the per-lane shared semantics; they must never join the
+    // `Store`/`reads_only` whitelist below or be lowered natively as a
+    // whole-vector RMW. `Maskmovdqu` is included although its address is
+    // the implicit RDI, so it has no explicit memory operand to classify.
+    // The guard runs before any lock/whitelist logic, so a lock-prefixed
+    // form is stopped the same way and never reaches a native RMW.
+    if matches!(
+        insn.op,
+        Op::Pmaskmov | Op::Maskmovps | Op::Maskmovpd | Op::Maskmovdqu
+    ) {
+        return Stop;
+    }
+    // Pause/Mwaitx/Monitorx are lowered natively today (Pause and Mwaitx
+    // end the block and set `wait_hint`; Monitorx is a NOP, exactly as in
+    // the shared semantics), so they do not reach this helper. Classify
+    // them Stop anyway: if one ever fell back here it must stop the chain
+    // (and `execute_helper` sets `wait_hint` for Pause/Mwaitx) rather than
+    // preserve the epoch into a tight translated spin.
+    if matches!(insn.op, Op::Pause | Op::Mwaitx | Op::Monitorx) {
+        return Stop;
+    }
     // Whether the arm's destination is the ModRM register field rather than
     // the `rm` operand (see `write_dst` in `x86_exec`).
     let dest_is_reg = matches!(
@@ -352,10 +381,18 @@ fn shared_semantics_epoch_effect(cpu: &CpuState, insn: &Insn) -> SharedEpochEffe
                 _ => false,
             };
             if writes {
-                return SharedEpochEffect::Store {
-                    address: x86_exec::address(cpu, &operand),
-                    size: u64::from(insn.rm_size.max(1)),
-                };
+                let address = x86_exec::address(cpu, &operand);
+                let size = u64::from(insn.rm_size.max(1));
+                // A LOCK-prefixed RMW straddling a 16-byte boundary is
+                // legal on x86 but must never join a native atomic path
+                // (ARM64 atomics fault across 16-byte boundaries); stop
+                // the chain so it runs only through the shared semantics'
+                // per-byte guest accesses. Locked forms are never lowered
+                // natively; this keeps the epoch stopped regardless.
+                if insn.lock && address % 16 + size > 16 {
+                    return Stop;
+                }
+                return SharedEpochEffect::Store { address, size };
             }
             let reads_only = match insn.op {
                 Op::Add | Op::Adc | Op::Sub | Op::Sbb | Op::And | Op::Or | Op::Xor => dest_is_reg,
@@ -498,7 +535,15 @@ extern "C" fn execute_helper<const PRESERVE_EPOCH: bool>(
         // Preserving an epoch never re-enables a chain stopped by an earlier
         // store. Fault and exit paths below always stop the chain.
         match x86_exec::execute(&mut *cpu, &mut *(*ctx).memory_ptr, &*insn) {
-            Ok(None) => {}
+            Ok(None) => {
+                // A Pause/Mwaitx that reached the shared semantics (they
+                // are normally lowered natively, where the emitter sets
+                // the same word) still ends the scheduled slice at the
+                // dispatcher instead of spinning inside the chain.
+                if matches!((*insn).op, Op::Pause | Op::Mwaitx) {
+                    (*ctx).wait_hint = 1;
+                }
+            }
             Ok(Some(reason)) => record_exit(ctx, reason),
             Err(reason) => fault(ctx, reason),
         }
@@ -922,6 +967,152 @@ mod fast_load_probe_tests {
                 insn.op
             );
         }
+    }
+
+    #[test]
+    fn shared_effect_stops_masked_vector_moves_and_wait_hints() {
+        let cpu = cpu_with(Register::Rax, 0x3000);
+        // Every masked form, load and store, plus the implicit-RDI
+        // Maskmovdqu in both its legacy and VEX shapes. A whole-vector
+        // lowering of any of these would read or overwrite masked-off
+        // lanes the architecture never accesses.
+        let stop: &[&[u8]] = &[
+            &[0xC4, 0xE2, 0x7D, 0x2C, 0x08], // vmaskmovps ymm1, ymm0, [rax]
+            &[0xC4, 0xE2, 0x7D, 0x2E, 0x08], // vmaskmovps [rax], ymm0, ymm1
+            &[0xC4, 0xE2, 0x7D, 0x8C, 0x08], // vpmaskmovd ymm1, ymm0, [rax]
+            &[0xC4, 0xE2, 0x7D, 0x8E, 0x08], // vpmaskmovd [rax], ymm0, ymm1
+            &[0x66, 0x0F, 0xF7, 0xDB],       // maskmovdqu xmm3, xmm3 (implicit RDI)
+            &[0xC5, 0xF9, 0xF7, 0xDB],       // vmaskmovdqu xmm3, xmm3 (implicit RDI)
+            &[0xF3, 0x90],                   // pause
+            &[0x0F, 0x01, 0xFB],             // mwaitx
+            &[0x0F, 0x01, 0xFA],             // monitorx
+        ];
+        for code in stop {
+            let insn = decode_one(code);
+            assert!(
+                matches!(
+                    shared_semantics_epoch_effect(&cpu, &insn),
+                    SharedEpochEffect::Stop
+                ),
+                "{code:02x?} ({:?}, encoding {:?}) must stop the epoch",
+                insn.op,
+                insn.encoding
+            );
+        }
+    }
+
+    #[test]
+    fn helper_masked_store_writes_only_enabled_lanes_and_stops_epoch() {
+        // vmaskmovps [rax], ymm0, ymm1: VEX.vvvv (ymm0) is the mask,
+        // ModRM.reg (ymm1) is the value. Lanes 0, 2 and 5 are enabled.
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(0x2000, 32, MemoryPermissions::READ_WRITE, &[0xAA; 32])
+            .unwrap();
+        let mut ctx = ctx_for(&mut memory);
+        let mut cpu = cpu_with(Register::Rax, 0x2000);
+        let lanes = |values: [u32; 8]| {
+            // Low half first in memory order: lane 0 is the lowest dword.
+            let low = values[..4].iter().enumerate().fold(0u128, |acc, (i, v)| {
+                acc | u128::from(*v) << (32 * i)
+            });
+            let high = values[4..].iter().enumerate().fold(0u128, |acc, (i, v)| {
+                acc | u128::from(*v) << (32 * i)
+            });
+            (low, high)
+        };
+        let (value_low, value_high) = lanes([
+            0x1111_1111,
+            0x2222_2222,
+            0x3333_3333,
+            0x4444_4444,
+            0x5555_5555,
+            0x6666_6666,
+            0x7777_7777,
+            0x8888_8888,
+        ]);
+        let (mask_low, mask_high) = lanes([
+            0x8000_0000,
+            0,
+            0x8000_0000,
+            0,
+            0,
+            0x8000_0000,
+            0,
+            0,
+        ]);
+        cpu.xmm[0] = mask_low;
+        cpu.ymm_high[0] = mask_high;
+        cpu.xmm[1] = value_low;
+        cpu.ymm_high[1] = value_high;
+        let insn = decode_one(&[0xC4, 0xE2, 0x7D, 0x2E, 0x08]);
+        assert_eq!(insn.op, Op::Maskmovps);
+        assert_eq!(insn.encoding, Encoding::RmXmm);
+        execute_helper::<false>(&mut ctx, &mut cpu, &insn);
+        assert_eq!(ctx.exit_reason, None);
+        assert_eq!(ctx.faulted, 0);
+        assert_eq!(ctx.epoch, STOPPED_EPOCH);
+        // Enabled lanes hold the stored values; masked-off lanes keep the
+        // seeded bytes a whole-vector store would have overwritten.
+        let mut stored = [0u8; 32];
+        memory.read_bytes(0x2000, &mut stored).unwrap();
+        let dword = |lane: usize| {
+            u32::from_le_bytes(stored[lane * 4..lane * 4 + 4].try_into().unwrap())
+        };
+        assert_eq!(dword(0), 0x1111_1111);
+        assert_eq!(dword(1), 0xAAAA_AAAA);
+        assert_eq!(dword(2), 0x3333_3333);
+        assert_eq!(dword(3), 0xAAAA_AAAA);
+        assert_eq!(dword(4), 0xAAAA_AAAA);
+        assert_eq!(dword(5), 0x6666_6666);
+        assert_eq!(dword(6), 0xAAAA_AAAA);
+        assert_eq!(dword(7), 0xAAAA_AAAA);
+        // The store writes memory only; both source registers survive.
+        assert_eq!(cpu.xmm[0], mask_low);
+        assert_eq!(cpu.ymm_high[0], mask_high);
+        assert_eq!(cpu.xmm[1], value_low);
+        assert_eq!(cpu.ymm_high[1], value_high);
+    }
+
+    #[test]
+    fn helper_pause_and_mwaitx_set_wait_hint_but_monitorx_does_not() {
+        // Through the shared semantics these are NOPs (as in the
+        // interpreter); Pause/Mwaitx additionally end the scheduled slice
+        // via `wait_hint`, matching their native lowering, while Monitorx
+        // stays a plain NOP with no yield of its own.
+        for (code, want_hint) in [
+            (&[0xF3, 0x90][..], 1u64),       // pause
+            (&[0x0F, 0x01, 0xFB][..], 1u64), // mwaitx
+            (&[0x0F, 0x01, 0xFA][..], 0u64), // monitorx
+        ] {
+            let mut memory = GuestMemory::new();
+            let mut ctx = ctx_for(&mut memory);
+            let mut cpu = cpu_with(Register::Rax, 0x3000);
+            let insn = decode_one(code);
+            execute_helper::<false>(&mut ctx, &mut cpu, &insn);
+            assert_eq!(ctx.exit_reason, None, "{code:02x?}");
+            assert_eq!(ctx.epoch, STOPPED_EPOCH, "{code:02x?} ({:?})", insn.op);
+            assert_eq!(ctx.wait_hint, want_hint, "{code:02x?} ({:?})", insn.op);
+        }
+    }
+
+    #[test]
+    fn shared_effect_stops_locked_rmw_crossing_16_byte_boundary() {
+        // lock add [rax], ecx: 4-byte operand at 0x300e crosses a 16-byte
+        // boundary (legal on x86, fatal to ARM64 atomics) -> Stop; the
+        // same form inside one boundary stays a plain Store.
+        let insn = decode_one(&[0xF0, 0x01, 0x08]);
+        assert!(insn.lock);
+        let crossing = cpu_with(Register::Rax, 0x300E);
+        assert!(matches!(
+            shared_semantics_epoch_effect(&crossing, &insn),
+            SharedEpochEffect::Stop
+        ));
+        let inside = cpu_with(Register::Rax, 0x3000);
+        assert!(matches!(
+            shared_semantics_epoch_effect(&inside, &insn),
+            SharedEpochEffect::Store { address: 0x3000, size: 4 }
+        ));
     }
 
     #[test]

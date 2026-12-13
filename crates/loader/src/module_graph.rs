@@ -47,10 +47,15 @@
 //! that every import resolved.
 //!
 //! Dependency edges describe references needed by observed import resolution.
-//! They include every ordinary import's existing provider module. When a
-//! resolution reaches a forwarder, they also include an edge from the module
-//! containing that forwarder to the forwarder's in-package target. An unused
-//! forwarder therefore does not create a dependency edge or a circular
+//! They include every ordinary import's existing provider module and every
+//! delay-load import's existing provider module: a delay-loaded module that
+//! is in the package must be mapped and ordered before its consumer even
+//! though its symbols are only bound at first use, when the delay-load
+//! helper resolves them against the resident provider. Delay-load imports
+//! therefore create edges but no import resolutions and no eager IAT writes.
+//! When a resolution reaches a forwarder, they also include an edge from the
+//! module containing that forwarder to the forwarder's in-package target. An
+//! unused forwarder therefore does not create a dependency edge or a circular
 //! component. This is static binding evidence, not a claimed Windows
 //! initialization order.
 
@@ -58,7 +63,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::export_table::{ExportTable, ExportTableError, ExportTarget, parse_exports};
-use crate::import_table::{ImportEntry, ImportName, ImportTableError, parse_imports};
+use crate::import_table::{
+    ImportEntry, ImportName, ImportTableError, parse_delay_imports, parse_imports,
+};
 use crate::pe::{ParsedPe, PeError};
 
 /// Most modules accepted in one explicit package. This Xenora policy bound
@@ -73,6 +80,7 @@ pub const MAX_FORWARDER_HOPS: usize = 8;
 
 const EXPORT_DIRECTORY: usize = 0;
 const IMPORT_DIRECTORY: usize = 1;
+const DELAY_IMPORT_DIRECTORY: usize = 13;
 const OPTIONAL_FIXED_LEN: usize = 112;
 const DIRECTORY_ENTRY_LEN: usize = 8;
 
@@ -138,6 +146,7 @@ impl fmt::Display for FileNameError {
 pub enum DataDirectory {
     Export,
     Import,
+    DelayImport,
 }
 
 impl fmt::Display for DataDirectory {
@@ -145,6 +154,7 @@ impl fmt::Display for DataDirectory {
         f.write_str(match self {
             Self::Export => "export",
             Self::Import => "import",
+            Self::DelayImport => "delay import",
         })
     }
 }
@@ -231,10 +241,16 @@ pub struct ModuleNode {
     pub canonical_file_name: String,
     pub is_dll: bool,
     /// Ordinary imports read before the first import-table error, or all
-    /// ordinary imports when `import_error` is absent. Delayed imports are
-    /// outside this graph's scope.
+    /// ordinary imports when `import_error` is absent.
     pub imports: Vec<ImportEntry>,
     pub import_error: Option<ImportTableError>,
+    /// Delay-load imports read before the first delay-table error, or all
+    /// delay-load imports when `delay_import_error` is absent. These create
+    /// dependency edges (see the module documentation) but are never resolved
+    /// or bound by this graph: binding happens at first use against the
+    /// resident provider.
+    pub delay_imports: Vec<ImportEntry>,
+    pub delay_import_error: Option<ImportTableError>,
     /// Export table retained for inspection. Its embedded DLL name is image
     /// metadata, not the package identity used for lookup.
     pub exports: Option<ExportTable>,
@@ -483,6 +499,19 @@ impl ModuleGraph {
                 add_resolution_forwarder_edges(&resolution, &package_modules, &mut edge_pairs);
                 import_resolutions.push(resolution);
             }
+            // Delay-load references contribute dependency edges only. The
+            // provider must be mapped and ordered before this consumer when
+            // it is in the package, but delay symbols resolve at first use,
+            // so they produce no resolution and no eager slot write here.
+            for import in &node.delay_imports {
+                let normalized = normalize_module_reference(&import.module);
+                if !has_module_path_separator(&import.module)
+                    && !is_api_set_reference(&import.module)
+                    && let Some(&provider) = package_modules.get(&normalized)
+                {
+                    edge_pairs.insert((consumer, provider));
+                }
+            }
         }
 
         let adjacency = adjacency_lists(modules.len(), &edge_pairs);
@@ -525,13 +554,16 @@ impl ModuleGraph {
         &self.import_resolutions
     }
 
-    /// Whether every ordinary import table and export directory parsed without
-    /// a structural error. This only describes inspection completeness; it does
-    /// not imply that referenced modules or exports exist.
+    /// Whether every ordinary import table, delay-load table and export
+    /// directory parsed without a structural error. This only describes
+    /// inspection completeness; it does not imply that referenced modules or
+    /// exports exist.
     pub fn inspection_is_complete(&self) -> bool {
-        self.modules
-            .iter()
-            .all(|node| node.import_error.is_none() && node.export_error.is_none())
+        self.modules.iter().all(|node| {
+            node.import_error.is_none()
+                && node.delay_import_error.is_none()
+                && node.export_error.is_none()
+        })
     }
 }
 
@@ -615,6 +647,13 @@ fn parse_module(index: usize, input: &PackageModule<'_>) -> Result<ModuleNode, M
             directory: DataDirectory::Import,
         }
     })?;
+    let delay_import_directory =
+        data_directory(input.bytes, DELAY_IMPORT_DIRECTORY).map_err(|()| {
+            ModuleGraphError::TruncatedDataDirectory {
+                module: module.clone(),
+                directory: DataDirectory::DelayImport,
+            }
+        })?;
 
     // A zero data-directory RVA means that the table is absent; the size field
     // is not interpreted as a table at the image headers.
@@ -632,6 +671,16 @@ fn parse_module(index: usize, input: &PackageModule<'_>) -> Result<ModuleNode, M
             backed_file_offset(&pe, input.bytes, rva)
         })
     };
+    let (delay_imports, delay_import_error) = if delay_import_directory.0 == 0 {
+        (Vec::new(), None)
+    } else {
+        parse_delay_imports(
+            input.bytes,
+            delay_import_directory.0,
+            delay_import_directory.1,
+            |rva| backed_file_offset(&pe, input.bytes, rva),
+        )
+    };
 
     Ok(ModuleNode {
         file_name: input.file_name.to_owned(),
@@ -639,6 +688,8 @@ fn parse_module(index: usize, input: &PackageModule<'_>) -> Result<ModuleNode, M
         is_dll: pe.is_dll(),
         imports,
         import_error,
+        delay_imports,
+        delay_import_error,
         exports,
         export_error,
     })

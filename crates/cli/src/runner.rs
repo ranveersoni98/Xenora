@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -1449,6 +1449,13 @@ struct ModuleSnapshots {
 /// beside the executable is never auto-loaded as a title package module.
 /// Title-provided DLLs with no host service (the measured shape is the
 /// title's own `Bink2Scarlett.dll` movie decoder) are auto-detected.
+///
+/// This name list is only the first host-provided test. Auto-discovery also
+/// consults the service registry: when the registry resolves every symbol
+/// observed for a module, the host serves that module and no same-named
+/// title file is admitted (see `auto_package_paths`). Package-first binding
+/// precedence is unaffected for modules that are admitted, whether
+/// explicitly or by discovery.
 fn host_provided_module(module: &str) -> bool {
     let name = module.to_ascii_lowercase();
     const EXACT: [&str; 24] = [
@@ -1486,65 +1493,300 @@ fn host_provided_module(module: &str) -> bool {
         || name.starts_with("amd_fidelityfx")
 }
 
-/// Title DLLs sitting beside the executable that the exe imports and
-/// Xenora does not provide as a host service are loaded as package
-/// modules automatically (the reference emulator's title-DLL rule), so
-/// `--package` is never needed for them. `XENORA_NO_AUTO_PACKAGE=1`
+/// One imported symbol as `(module spelling, name)`, from either the
+/// ordinary or the delay-load table of an image.
+type ImportRef = (String, xenora_loader::import_table::ImportName);
+
+/// RVA and size of the delay-load directory (data directory 13), if the
+/// image declares one. Mirrors `find_import_directory` for directory 1.
+fn find_delay_directory(bytes: &[u8]) -> Option<(u32, u32)> {
+    let field = |offset: usize, len: usize| bytes.get(offset..offset.checked_add(len)?);
+    let u32_at = |offset| Some(u32::from_le_bytes(field(offset, 4)?.try_into().ok()?));
+    let coff = (u32_at(0x3C)? as usize).checked_add(4)?;
+    let optional = coff.checked_add(20)?;
+    let optional_len = u16::from_le_bytes(field(coff + 16, 2)?.try_into().ok()?);
+    // The delay-load directory is data directory 13, at offset 216. It
+    // exists only when NumberOfRvaAndSizes covers it.
+    if optional_len < 224 || u32_at(optional.checked_add(108)?)? <= 13 {
+        return None;
+    }
+    let rva = u32_at(optional.checked_add(216)?)?;
+    let size = u32_at(optional.checked_add(220)?)?;
+    (rva != 0).then_some((rva, size))
+}
+
+/// Every import reference of one image: ordinary imports first, then
+/// delay-load imports, each in table order. Parse errors keep the entries
+/// read before them, matching the existing best-effort discovery rule.
+fn image_import_entries(pe: &ParsedPe, bytes: &[u8]) -> Vec<ImportRef> {
+    let mut entries = Vec::new();
+    if let Some((rva, size)) = xenora_loader::imports::find_import_directory(bytes) {
+        let (ordinary, _) = xenora_loader::import_table::parse_imports(bytes, rva, size, |rva| {
+            pe.rva_to_file_offset(rva)
+        });
+        entries.extend(ordinary.into_iter().map(|entry| (entry.module, entry.name)));
+    }
+    if let Some((rva, size)) = find_delay_directory(bytes) {
+        let (delayed, _) =
+            xenora_loader::import_table::parse_delay_imports(bytes, rva, size, |rva| {
+                pe.rva_to_file_offset(rva)
+            });
+        entries.extend(delayed.into_iter().map(|entry| (entry.module, entry.name)));
+    }
+    entries
+}
+
+/// Read and scan one candidate image for its own import references. Any
+/// failure (not a regular file, over budget, not a PE32+) yields `None`.
+fn scan_image_entries(path: &Path, budget: u64) -> Option<Vec<ImportRef>> {
+    let bytes = read_program(path, None, budget).ok()?;
+    let pe = ParsedPe::parse(&bytes).ok()?;
+    Some(image_import_entries(&pe, &bytes))
+}
+
+/// A module reference that may name one file beside the executable: a plain
+/// logical file name only. Path separators, drive components (`:`), `.` /
+/// `..` and leading-dot names are rejected, as are overlong, trailing-dot
+/// or non-printable names, so joining the result to the title directory
+/// can never escape it. Returns the name with its spelling preserved.
+fn sanitized_auto_module(module: &str) -> Option<String> {
+    if module.is_empty()
+        || module.len() > xenora_loader::module_graph::MAX_PACKAGE_FILE_NAME_LEN
+        || module == "."
+        || module == ".."
+        || module.starts_with('.')
+        || module.ends_with('.')
+        || module.ends_with(' ')
+        || module.contains('/')
+        || module.contains('\\')
+        || module.contains(':')
+        || !module
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() || byte == b' ')
+    {
+        return None;
+    }
+    Some(module.to_owned())
+}
+
+/// Canonical identity of a module reference, mirroring the loader graph's
+/// normalization: ASCII case folded, one trailing dot removed (suppressing
+/// the extension), otherwise `.dll` appended when the name has no dot.
+fn auto_module_key(module: &str) -> String {
+    let mut key = module.to_ascii_lowercase();
+    if key.ends_with('.') {
+        key.pop();
+    } else if !key.contains('.') {
+        key.push_str(".dll");
+    }
+    key
+}
+
+/// `candidate` for `module` beside the executable, admitted only when its
+/// canonical path stays inside the canonical title directory and is a
+/// regular file. A symlink escaping the title directory is rejected.
+fn contained_auto_candidate(dir: &Path, canonical_dir: &Path, module: &str) -> Option<PathBuf> {
+    let candidate = dir.join(module);
+    let canonical = fs::canonicalize(&candidate).ok()?;
+    (canonical.starts_with(canonical_dir) && canonical.is_file()).then_some(candidate)
+}
+
+/// Pure transitive discovery walk over in-memory import lists.
+///
+/// `root_entries` are the program's ordinary then delay-load references.
+/// `fetch(spelling)` returns one module's own references (ordinary then
+/// delay-load), or `None` when it cannot be read or parsed; it is called
+/// at most once per module. `explicit` holds normalized identities already
+/// admitted by the caller (`--package` companions and provisioned
+/// modules): they are scanned through, so their own title dependencies are
+/// still discovered, but never returned. `is_served(module, observed)`
+/// reports that the host service registry resolves every symbol observed
+/// for a module; such modules are neither returned nor traversed through.
+///
+/// Returns the first-seen spelling of each discovered module in
+/// dependencies-first (post-order) sequence: a module always follows the
+/// discovered modules it references. Cycles emit each module once.
+fn auto_package_walk<F, S>(
+    root_entries: &[ImportRef],
+    program_name: &str,
+    explicit: &BTreeSet<String>,
+    fetch: &mut F,
+    is_served: &S,
+) -> Vec<String>
+where
+    F: FnMut(&str) -> Option<Vec<ImportRef>>,
+    S: Fn(&str, &[ImportRef]) -> bool,
+{
+    let program_key = auto_module_key(program_name);
+    let mut spelling: BTreeMap<String, String> = BTreeMap::new();
+    let mut observed: BTreeMap<String, Vec<ImportRef>> = BTreeMap::new();
+    let mut fetched: BTreeSet<String> = BTreeSet::new();
+    let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    // Breadth-first scanning jobs: (consumer identity, that image's refs).
+    let mut jobs: VecDeque<(String, Vec<ImportRef>)> =
+        VecDeque::from([(program_key.clone(), root_entries.to_vec())]);
+
+    while let Some((consumer, entries)) = jobs.pop_front() {
+        for (module, name) in &entries {
+            let Some(clean) = sanitized_auto_module(module) else {
+                continue;
+            };
+            let key = auto_module_key(&clean);
+            spelling.entry(key.clone()).or_insert_with(|| clean);
+            let seen_names = observed.entry(key.clone()).or_default();
+            if !seen_names.iter().any(|(_, prior)| prior == name) {
+                seen_names.push((module.clone(), name.clone()));
+            }
+            let deps = edges.entry(consumer.clone()).or_default();
+            if !deps.contains(&key) {
+                deps.push(key.clone());
+            }
+            if key == program_key || !seen.insert(key.clone()) {
+                continue;
+            }
+            // Host-provided names are never scanned or admitted unless the
+            // caller already admitted the module explicitly. The scan
+            // budget keeps hostile import lists finite.
+            if (!explicit.contains(&key) && host_provided_module(&key))
+                || seen.len() > MAX_PACKAGE_MODULES
+            {
+                continue;
+            }
+            if let Some(scanned) = fetch(&spelling[&key]) {
+                fetched.insert(key.clone());
+                jobs.push_back((key, scanned));
+            }
+        }
+    }
+
+    let included = |key: &str| {
+        fetched.contains(key)
+            && !explicit.contains(key)
+            && key != program_key
+            && !host_provided_module(key)
+            && !is_served(&spelling[key], &observed[key])
+    };
+
+    // Iterative post-order from the program's references, traversing
+    // through admitted (explicit) modules but not through excluded ones.
+    let mut order = Vec::new();
+    let mut state: BTreeMap<String, u8> = BTreeMap::new();
+    let mut stack: Vec<(String, bool)> = Vec::new();
+    if let Some(roots) = edges.get(&program_key) {
+        for dep in roots.iter().rev() {
+            if included(dep) || explicit.contains(dep) {
+                stack.push((dep.clone(), false));
+            }
+        }
+    }
+    while let Some((key, expanded)) = stack.pop() {
+        if expanded {
+            state.insert(key.clone(), 2);
+            if included(&key) {
+                order.push(spelling[&key].clone());
+            }
+            continue;
+        }
+        if state.contains_key(&key) {
+            continue;
+        }
+        state.insert(key.clone(), 1);
+        stack.push((key.clone(), true));
+        if let Some(deps) = edges.get(&key) {
+            for dep in deps.iter().rev() {
+                if (included(dep) || explicit.contains(dep)) && !state.contains_key(dep) {
+                    stack.push((dep.clone(), false));
+                }
+            }
+        }
+    }
+    order
+}
+
+/// Title DLLs sitting beside the executable that the exe imports or
+/// delay-loads and Xenora does not provide as a host service are loaded as
+/// package modules automatically (the reference emulator's title-DLL rule),
+/// so `--package` is never needed for them. Discovery is transitive: each
+/// discovered DLL's own ordinary and delay-load imports are scanned the
+/// same way, dependencies first, and only sanitized names contained in the
+/// title directory are admitted. A module is host-served when it is on the
+/// `host_provided_module` list or when `imports` resolves every symbol
+/// observed for it; already-admitted `--package` and `--module` images are
+/// scanned through but never duplicated. `XENORA_NO_AUTO_PACKAGE=1`
 /// disables detection. Parse failures simply yield no auto modules.
 fn auto_package_paths(
     options: &Options,
     pe: &ParsedPe,
     bytes: &[u8],
     program_name: &str,
+    imports: &ImportRegistry,
 ) -> Vec<PathBuf> {
     if std::env::var_os("XENORA_NO_AUTO_PACKAGE").is_some_and(|v| v == "1") {
         return Vec::new();
     }
-    let Some((rva, size)) = xenora_loader::imports::find_import_directory(bytes) else {
-        return Vec::new();
-    };
-    let (entries, _) = xenora_loader::import_table::parse_imports(bytes, rva, size, |rva| {
-        pe.rva_to_file_offset(rva)
-    });
     let Some(dir) = options.path.parent() else {
         return Vec::new();
     };
-    let explicit: BTreeSet<String> = options
-        .package
-        .iter()
-        .filter_map(|path| path.file_name())
-        .filter_map(|name| name.to_str())
-        .map(|name| name.to_ascii_lowercase())
-        .collect();
-    let mut modules: Vec<String> = Vec::new();
-    let program_lower = program_name.to_ascii_lowercase();
-    for entry in &entries {
-        let lower = entry.module.to_ascii_lowercase();
-        if lower == program_lower
-            || explicit.contains(&lower)
-            || modules
-                .iter()
-                .any(|seen| seen.eq_ignore_ascii_case(&entry.module))
-        {
-            continue;
-        }
-        modules.push(entry.module.clone());
+    let root_entries = image_import_entries(pe, bytes);
+    if root_entries.is_empty() {
+        return Vec::new();
     }
-    let mut found = Vec::new();
-    for module in modules {
-        if host_provided_module(&module) {
-            continue;
+    // Images the caller already admitted, by normalized identity. Their
+    // paths are scanned through during discovery but they are never
+    // returned again (which would duplicate the admission and shadow a
+    // provisioned image with a same-named title file).
+    let mut admitted: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for path in &options.package {
+        if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+            admitted.insert(auto_module_key(name), path.clone());
         }
+    }
+    for module in &options.modules {
+        admitted.insert(auto_module_key(&module.name), module.path.clone());
+    }
+    let explicit: BTreeSet<String> = admitted.keys().cloned().collect();
+    let canonical_dir = fs::canonicalize(if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    })
+    .ok();
+    let budget = options.executable_budget;
+    let mut fetch = |spelling: &str| -> Option<Vec<ImportRef>> {
+        if let Some(path) = admitted.get(&auto_module_key(spelling)) {
+            return scan_image_entries(path, budget);
+        }
+        let candidate = contained_auto_candidate(dir, canonical_dir.as_ref()?, spelling)?;
+        scan_image_entries(&candidate, budget)
+    };
+    // The registry is reachable here (standard services are registered
+    // before package admission), so a module it fully serves needs no
+    // title file. There is no module-level serves query; resolving each
+    // observed symbol is the per-symbol equivalent.
+    let is_served = |_module: &str, entries: &[ImportRef]| {
+        !entries.is_empty()
+            && entries
+                .iter()
+                .all(|(module, name)| imports.resolve(module, name).is_some())
+    };
+    let names = auto_package_walk(
+        &root_entries,
+        program_name,
+        &explicit,
+        &mut fetch,
+        &is_served,
+    );
+    let mut found = Vec::with_capacity(names.len());
+    for module in names {
         let candidate = dir.join(&module);
-        if candidate.is_file() {
-            if options.trace {
-                eprintln!(
-                    "trace auto package module {module} from {}",
-                    candidate.display()
-                );
-            }
-            found.push(candidate);
+        if options.trace {
+            eprintln!(
+                "trace auto package module {module} from {}",
+                candidate.display()
+            );
         }
+        found.push(candidate);
     }
     found
 }
@@ -1875,10 +2117,11 @@ fn run_program_inner(
     }
 
     // Explicit --package modules plus title DLLs auto-detected beside the
-    // executable (see auto_package_paths).
+    // executable (see auto_package_paths). The registry already holds the
+    // standard services at this point, so discovery can consult it.
     let mut package_paths = options.package.clone();
     if let Some(pe) = &parsed_pe {
-        package_paths.extend(auto_package_paths(options, pe, &bytes, name));
+        package_paths.extend(auto_package_paths(options, pe, &bytes, name, &imports));
     }
     let ModuleSnapshots {
         companions,
@@ -3031,6 +3274,122 @@ mod tests {
             case_folded_duplicate(["FÜNF.rpf", "fünf.rpf"].into_iter()),
             Some("fünf.rpf")
         );
+    }
+
+    #[test]
+    fn auto_package_walk_discovers_delay_and_transitive_dependencies_deps_first() {
+        use super::{ImportRef, auto_package_walk, sanitized_auto_module};
+        use std::collections::{BTreeMap, BTreeSet};
+        use xenora_loader::import_table::ImportName;
+        let named =
+            |module: &str| -> ImportRef { (module.to_owned(), ImportName::Name("Sym".to_owned())) };
+        // Ordinary references first, then the delay-load reference, exactly
+        // as image_import_entries chains them for the program.
+        let root = vec![
+            named("middle.dll"),
+            named("kernel32.dll"),
+            named("Bink2Scarlett.dll"),
+        ];
+        let mut images: BTreeMap<String, Vec<ImportRef>> = BTreeMap::new();
+        images.insert(
+            "middle.dll".into(),
+            vec![named("leaf.dll"), named("kernel32.dll")],
+        );
+        images.insert("leaf.dll".into(), vec![named("leaf2.dll")]);
+        images.insert("leaf2.dll".into(), Vec::new());
+        images.insert("bink2scarlett.dll".into(), vec![named("codec.dll")]);
+        images.insert("codec.dll".into(), Vec::new());
+        // Host-listed modules are never scanned, so this dep stays unseen.
+        images.insert("kernel32.dll".into(), vec![named("evil-dep.dll")]);
+        let mut fetch = |spelling: &str| images.get(&spelling.to_ascii_lowercase()).cloned();
+        let never_served = |_: &str, _: &[ImportRef]| false;
+        let found = auto_package_walk(
+            &root,
+            "game.exe",
+            &BTreeSet::new(),
+            &mut fetch,
+            &never_served,
+        );
+        assert_eq!(
+            found,
+            [
+                "leaf2.dll",
+                "leaf.dll",
+                "middle.dll",
+                "codec.dll",
+                "Bink2Scarlett.dll"
+            ]
+        );
+        assert_eq!(
+            sanitized_auto_module("Bink2Scarlett.dll").as_deref(),
+            Some("Bink2Scarlett.dll")
+        );
+    }
+
+    #[test]
+    fn auto_package_walk_skips_served_unsanitary_and_traverses_explicit() {
+        use super::{ImportRef, auto_package_walk};
+        use std::cell::RefCell;
+        use std::collections::{BTreeMap, BTreeSet};
+        use xenora_loader::import_table::ImportName;
+        let named =
+            |module: &str| -> ImportRef { (module.to_owned(), ImportName::Name("Sym".to_owned())) };
+        let root = vec![
+            named("served.dll"),
+            named("explicit.dll"),
+            named("../evil.dll"),
+            named("C:\\evil.dll"),
+            named("sub\\dir.dll"),
+            named(".."),
+            named("ok.dll"),
+            named("cycle-a.dll"),
+        ];
+        let mut images: BTreeMap<String, Vec<ImportRef>> = BTreeMap::new();
+        images.insert("served.dll".into(), vec![named("served-dep.dll")]);
+        images.insert("served-dep.dll".into(), Vec::new());
+        images.insert("explicit.dll".into(), vec![named("ok.dll")]);
+        images.insert("ok.dll".into(), Vec::new());
+        images.insert("cycle-a.dll".into(), vec![named("cycle-b.dll")]);
+        images.insert("cycle-b.dll".into(), vec![named("cycle-a.dll")]);
+        let calls = RefCell::new(BTreeMap::<String, usize>::new());
+        let mut fetch = |spelling: &str| {
+            *calls
+                .borrow_mut()
+                .entry(spelling.to_ascii_lowercase())
+                .or_default() += 1;
+            images.get(&spelling.to_ascii_lowercase()).cloned()
+        };
+        let served = |module: &str, _: &[ImportRef]| module.eq_ignore_ascii_case("served.dll");
+        let explicit: BTreeSet<String> = ["explicit.dll".to_owned()].into_iter().collect();
+        let found = auto_package_walk(&root, "game.exe", &explicit, &mut fetch, &served);
+        assert_eq!(found, ["ok.dll", "cycle-b.dll", "cycle-a.dll"]);
+        let calls = calls.borrow();
+        assert_eq!(calls["cycle-a.dll"], 1);
+        assert_eq!(calls["cycle-b.dll"], 1);
+        assert!(!calls.contains_key("../evil.dll"));
+    }
+
+    #[test]
+    fn auto_module_names_reject_paths_drives_and_dots() {
+        use super::sanitized_auto_module;
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../evil.dll",
+            "..\\evil.dll",
+            "sub\\evil.dll",
+            "sub/evil.dll",
+            "C:evil.dll",
+            "C:\\evil.dll",
+            "\\\\share\\evil.dll",
+            ".hidden.dll",
+            "evil.dll.",
+            "evil.dll ",
+            "evil\tdll",
+        ] {
+            assert_eq!(sanitized_auto_module(bad), None, "{bad:?}");
+        }
     }
 }
 

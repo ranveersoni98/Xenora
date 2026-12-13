@@ -71,6 +71,10 @@ fn compiler_linked_delay_imports_run_through_cli() {
     ] {
         let directory = fixtures();
         let mut command = Command::new(env!("CARGO_BIN_EXE_xenora"));
+        // This matrix witnesses explicit provisioned admission. Without
+        // the opt-out, the delay-loaded provider beside the exe is
+        // auto-packaged instead (see the auto-discovery test below).
+        command.env("XENORA_NO_AUTO_PACKAGE", "1");
         command
             .args(["run", "--experimental", "--max-steps", "200000"])
             .args(["--wall-seconds", "10", "--pe"])
@@ -93,6 +97,32 @@ fn compiler_linked_delay_imports_run_through_cli() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+}
+
+#[test]
+fn delay_loaded_title_dll_beside_the_exe_is_auto_packaged() {
+    // No --module and no --package: the delay-load directory names
+    // xenora_delay.dll, a title DLL sitting beside the exe, so discovery
+    // admits it as a package module eagerly. The consumer's entry witness
+    // requires delay providers to begin unloaded, so an eagerly mapped
+    // provider is observable as guest exit 11 (GetModuleHandleA found it).
+    let output = Command::new(env!("CARGO_BIN_EXE_xenora"))
+        .args(["run", "--experimental", "--trace", "--max-steps", "200000"])
+        .args(["--wall-seconds", "10", "--pe"])
+        .arg(fixtures().join(CONSUMER))
+        .output()
+        .expect("run the original delay import fixture");
+    assert_eq!(
+        output.status.code(),
+        Some(11),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("trace auto package module xenora_delay.dll"),
+        "{stderr}"
+    );
 }
 
 fn instance(provider: Option<&str>, skip: bool) -> (Arc<ServicesState>, ImportRegistry) {

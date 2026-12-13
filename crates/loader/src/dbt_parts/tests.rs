@@ -1627,6 +1627,57 @@
     }
 
     #[test]
+    fn self_looping_block_exhausts_slice_budget_and_exits() {
+        // jmp to self: a one-instruction self-linked block.
+        let code = [0xEB, 0xFE];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        let first = engine.run_slice(&mut cpu, &mut memory, 100);
+        assert_eq!(first.exit_reason, ExitReason::StepLimitExceeded);
+        assert_eq!(first.instructions_executed, 100);
+        assert_eq!(cpu.rip, ENTRY);
+        assert!(engine.link_metrics.links_followed > 0);
+        // The exit state is resumable: the next slice spins on.
+        let second = engine.run_slice(&mut cpu, &mut memory, 37);
+        assert_eq!(second.exit_reason, ExitReason::StepLimitExceeded);
+        assert_eq!(second.instructions_executed, 37);
+        assert_eq!(cpu.rip, ENTRY);
+    }
+
+    #[test]
+    fn self_looping_block_returns_to_dispatcher_past_chained_backedge_bound() {
+        let code = [0xEB, 0xFE];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        let budget = MAX_CHAINED_BACKEDGES_PER_DISPATCH as usize * 3 + 17;
+        let result = engine.run(&mut cpu, &mut memory, budget);
+        assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded);
+        assert_eq!(result.instructions_executed, budget);
+        assert_eq!(cpu.rip, ENTRY);
+        // Not one native call consuming the whole exact budget: the
+        // backedge bound returns to the dispatcher periodically.
+        assert!(engine.metrics.dbt_dispatches > 3, "{:?}", engine.metrics);
+        assert!(engine.link_metrics.links_followed > 0);
+    }
+
+    #[test]
+    fn pause_spin_loop_ends_each_slice_at_the_pause() {
+        // L: pause; jmp L
+        let code = [0xF3, 0x90, 0xEB, 0xFC];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        for _ in 0..3 {
+            let result = engine.run_slice(&mut cpu, &mut memory, 64);
+            assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded);
+            assert!(result.instructions_executed <= 2, "{result:?}");
+            assert_eq!(cpu.rip, ENTRY + 2);
+        }
+        // Exact runs are not scheduler slices: the budget stops them.
+        cpu.rip = ENTRY;
+        let exact = engine.run(&mut cpu, &mut memory, 7);
+        assert_eq!(exact.exit_reason, ExitReason::StepLimitExceeded);
+        assert_eq!(exact.instructions_executed, 7);
+        assert_eq!(cpu.rip, ENTRY + 2);
+    }
+
+    #[test]
     fn zen_native_counters_and_sse4a() {
         use crate::services::{Clock, SystemClock};
         let code = [0x0f, 1, 0xfd, 0xf3, 0x41, 0x0f, 0xc7, 0xf9, 0xf4];
@@ -2515,6 +2566,55 @@
         })
         .unwrap();
         assert!(!is_native(&memory_insn));
+    }
+
+    #[test]
+    fn cmpxchg32_accumulator_upper_half_hit_and_miss() {
+        // cmpxchg ebx, ecx (32-bit): success leaves RAX entirely unchanged,
+        // including the upper 32 bits; failure loads only EAX (zero-extended)
+        // with the old destination.
+        let state = assert_native_bmi(&[0x0F, 0xB1, 0xCB, 0xF4], |cpu, _| {
+            cpu.set(Register::Rax, 0xDEAD_BEEF_1234_5678);
+            cpu.set(Register::Rbx, 0x1234_5678);
+            cpu.set(Register::Rcx, 0xCAFE_BABE);
+        });
+        assert_eq!(state.get(Register::Rax), 0xDEAD_BEEF_1234_5678);
+        assert_eq!(state.get(Register::Rbx), 0xCAFE_BABE);
+        assert!(state.flags.zf);
+
+        let state = assert_native_bmi(&[0x0F, 0xB1, 0xCB, 0xF4], |cpu, _| {
+            cpu.set(Register::Rax, 0xDEAD_BEEF_9999_8888);
+            cpu.set(Register::Rbx, 0x1234_5678);
+            cpu.set(Register::Rcx, 0xCAFE_BABE);
+        });
+        assert_eq!(state.get(Register::Rax), 0x1234_5678);
+        assert_eq!(state.get(Register::Rbx), 0x1234_5678);
+        assert!(!state.flags.zf);
+
+        // Memory destination (cmpxchg [rbx], ecx) runs on the shared
+        // semantics; the same accumulator rule applies there.
+        let code = [0x0F, 0xB1, 0x0B, 0xF4];
+        for hit in [true, false] {
+            let (mut engine, mut cpu, mut memory) = fixture(&code);
+            memory
+                .map_region_with_data(
+                    0x2000,
+                    8,
+                    MemoryPermissions::READ_WRITE,
+                    &0x1122_3344u32.to_le_bytes(),
+                )
+                .unwrap();
+            cpu.set(Register::Rbx, 0x2000);
+            cpu.set(Register::Rax, if hit { 0xDEAD_0000_1122_3344 } else { 0xDEAD_0000_9999_8888 });
+            cpu.set(Register::Rcx, 0xCAFE_BABE);
+            let result = engine.run(&mut cpu, &mut memory, 16);
+            assert_eq!(result.exit_reason, ExitReason::Halt);
+            let expected_mem = if hit { 0xCAFE_BABE } else { 0x1122_3344 };
+            assert_eq!(memory.read_u32(0x2000).unwrap(), expected_mem);
+            let expected_rax = if hit { 0xDEAD_0000_1122_3344 } else { 0x1122_3344 };
+            assert_eq!(cpu.get(Register::Rax), expected_rax, "hit={hit}");
+            assert_eq!(cpu.flags.zf, hit);
+        }
     }
 
     #[test]

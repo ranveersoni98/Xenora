@@ -665,6 +665,95 @@ fn dxil_depth_bounds_method(
     Ok(0)
 }
 
+/// Bounded bind-wait budget policy for `dxil_retry_deferred_waiting`
+/// below. The legacy policy waited up to 10 s for every class, which
+/// parks the binding guest thread for the whole compile whenever a
+/// background prewarm is still running. The reference budgets this
+/// replaces are far tighter (larp: a shared 500 ms-per-frame retry
+/// budget with lasting escalation; macbox live budgets of 2-6 ms after
+/// frame 300, opt-in), but Xenora deliberately keeps a conservative
+/// middle ground so a merely-slow compile still lands on this bind in
+/// the common case:
+///
+/// - Lasting pipelines (compute/bake, classified in the pso retry
+///   snapshot; see `slot86_retry_is_lasting` in `pso.rs`) keep the
+///   legacy long wait at every stage.
+/// - Startup grace: the long wait also applies while the bind-wait
+///   ordinal is within the first 300 waits entered this process AND
+///   the graphics present counter (`milestone_counters`, a process-wide
+///   present sequence readable from `ServicesState`) is below 300.
+///   Either signal ending grace tightens the budget: the 300-wait
+///   bound covers workloads that bind many deferred pipelines before
+///   their first present, and the 300-present bound covers steady
+///   presenting workloads with few deferred binds. If the present
+///   counter cannot be read without blocking (graphics lock contended
+///   by an in-flight compile), it reads as 0 and the bind-count bound
+///   alone governs -- the waiter-count tightening below still applies
+///   once that bound is passed.
+/// - After grace, ordinary graphics binds get 25 ms while quiet
+///   (at most 8 concurrent bind waiters, snapshot at entry) and 10 ms
+///   in a burst (more than 8 concurrent waiters).
+///
+/// Exhausting the budget preserves the pre-existing semantics exactly:
+/// the loop returns the same `RefusedRecent`/`BudgetExhausted` outcome
+/// it would have returned at the old deadline, and the caller records
+/// the deferred drop, suppresses this list's draws for this frame, and
+/// the next bind retries. Only the wait length changes.
+const DXIL_BIND_WAIT_LONG: std::time::Duration = std::time::Duration::from_secs(10);
+const DXIL_BIND_WAIT_QUIET: std::time::Duration = std::time::Duration::from_millis(25);
+const DXIL_BIND_WAIT_BURST: std::time::Duration = std::time::Duration::from_millis(10);
+const DXIL_BIND_WAIT_GRACE_BINDS: u64 = 300;
+const DXIL_BIND_WAIT_GRACE_PRESENTS: u64 = 300;
+const DXIL_BIND_WAIT_BURST_WAITERS: usize = 8;
+
+static DXIL_BIND_WAITS_ENTERED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static DXIL_BIND_WAITERS_ACTIVE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Pick the bind-wait deadline for one entry into
+/// `dxil_retry_deferred_waiting`; see the policy above. Pure so the
+/// table can be unit-tested without touching the process counters.
+fn dxil_bind_wait_budget(
+    bind_ordinal: u64,
+    presents: u64,
+    concurrent_waiters: usize,
+    lasting: bool,
+) -> std::time::Duration {
+    if lasting {
+        return DXIL_BIND_WAIT_LONG;
+    }
+    if bind_ordinal <= DXIL_BIND_WAIT_GRACE_BINDS && presents < DXIL_BIND_WAIT_GRACE_PRESENTS {
+        return DXIL_BIND_WAIT_LONG;
+    }
+    if concurrent_waiters > DXIL_BIND_WAIT_BURST_WAITERS {
+        DXIL_BIND_WAIT_BURST
+    } else {
+        DXIL_BIND_WAIT_QUIET
+    }
+}
+
+/// One in-flight bind waiter. Entering snapshots this wait's 1-based
+/// ordinal and the concurrent-waiter count (including itself) used by
+/// `dxil_bind_wait_budget`; dropping (on every return path) releases
+/// the waiter slot so later snapshots stay accurate.
+struct DxilBindWaiterGuard;
+
+impl DxilBindWaiterGuard {
+    fn enter() -> (Self, u64, usize) {
+        use std::sync::atomic::Ordering;
+        let ordinal = (DXIL_BIND_WAITS_ENTERED.fetch_add(1, Ordering::Relaxed) + 1) as u64;
+        let concurrent = DXIL_BIND_WAITERS_ACTIVE.fetch_add(1, Ordering::Relaxed) + 1;
+        (Self, ordinal, concurrent)
+    }
+}
+
+impl Drop for DxilBindWaiterGuard {
+    fn drop(&mut self) {
+        DXIL_BIND_WAITERS_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Bind-time wait for a deferred pipeline (larp `pipeline/make.rs`
 /// `ready`, called from `draw.rs` `host_pipeline` at draw prepare): a
 /// pipeline that is merely being made is waited for, never dropped
@@ -679,9 +768,14 @@ fn dxil_depth_bounds_method(
 /// while sleeping; the worker needs only the retry registry and the
 /// graphics lock to compile and park its result, a binding thread
 /// needs brief Objects/graphics locks to promote) until the object is
-/// promoted, a retry attempt runs to a definite outcome, or a generous
-/// deadline passes. The deadline bounds a pathological hang (a
-/// compiling thread that never finishes); permanent refusals and
+/// promoted, a retry attempt runs to a definite outcome, or the
+/// bounded deadline from `dxil_bind_wait_budget` passes (10 s during
+/// startup grace and for lasting pipelines, 25/10 ms for ordinary
+/// binds after grace; see the policy above). The deadline bounds a
+/// pathological hang (a compiling thread that never finishes) and,
+/// after grace, keeps one slow compile from parking the binding guest
+/// thread while the frame continues without this draw; permanent
+/// refusals and
 /// failed compilations return immediately as before, exactly as larp
 /// drops only pipelines that cannot be made. The one refusal not
 /// waited out is the timestamp guard after a failed compilation with
@@ -717,7 +811,32 @@ fn dxil_retry_deferred_waiting(
         }
     };
     let retry_key = slot86_deferred_retry_key(objects, pipeline);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    // Snapshot the bounded-wait signals once at entry (no locks are held
+    // across the poll loop below): this wait's ordinal and the
+    // concurrent-waiter count, the lasting classification from the
+    // retry snapshot when one is recorded (a snapshot-less entry takes
+    // the ordinary path and still returns its refusal immediately), and
+    // the graphics present count. The present count uses `try_lock`:
+    // an in-flight compile holding the graphics lock must not extend
+    // this wait before its deadline even starts, so a contended read
+    // falls back to 0 and the bind-count bound alone governs grace.
+    let (_waiter_guard, bind_ordinal, concurrent_waiters) = DxilBindWaiterGuard::enter();
+    let lasting = SLOT86_DEFERRED_RETRIES
+        .lock()
+        .map(|retries| {
+            retries
+                .get(&retry_key)
+                .and_then(|entry| entry.snapshot.as_ref())
+                .is_some_and(|snapshot| snapshot.lasting)
+        })
+        .unwrap_or(false);
+    let presents = state
+        .graphics
+        .try_lock()
+        .map(|g| g.milestone_counters().0)
+        .unwrap_or(0);
+    let deadline = std::time::Instant::now()
+        + dxil_bind_wait_budget(bind_ordinal, presents, concurrent_waiters, lasting);
     loop {
         if let Some(outcome) = promoted_or_failed(objects) {
             return outcome;
@@ -740,7 +859,11 @@ fn dxil_retry_deferred_waiting(
                 if !in_flight || std::time::Instant::now() >= deadline {
                     return Slot86RetryOutcome::RefusedRecent;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(2));
+                std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .min(std::time::Duration::from_millis(2)),
+                );
             }
             Slot86RetryOutcome::BudgetExhausted => {
                 // The shared window/bank refills with time (and the
@@ -749,7 +872,11 @@ fn dxil_retry_deferred_waiting(
                 if std::time::Instant::now() >= deadline {
                     return Slot86RetryOutcome::BudgetExhausted;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(2));
+                std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .min(std::time::Duration::from_millis(2)),
+                );
             }
             Slot86RetryOutcome::RefusedPermanent(reason) => {
                 // A concurrent promotion removes the retry entry, which
@@ -880,6 +1007,18 @@ fn dxil_method(
                         a.rcx, a.rdx
                     )
                 });
+                // Fence contract for every drop in this file (deferred
+                // bind above, suppressed draws, MRT suppression): the
+                // drop is record-time only -- nothing is recorded for
+                // this list's draws, the list still closes and submits
+                // normally, so queue-order fence signals recorded after
+                // the submission still land (the pump retires the
+                // list, then pays each queued Signal job and syncs its
+                // completed-value cell). Never turn a dxil drop into a
+                // submission abort or an execution failure here: that
+                // would strand the guest's fence waiters. (The residual
+                // cannot-encode poison path lives in the graphics
+                // pump/queue-signal code, outside this file.)
                 let list = o.0.get_mut(&a.rcx).unwrap();
                 list.dxil_mode = false;
                 list.dxil_suppressed = true;
@@ -1149,5 +1288,61 @@ mod rect_topology_diagnostic_tests {
         assert!(!dxil_list_is_rect_topology(0xf000_0003));
         dxil_rect_note_topology(RECT_LIST, 4);
         assert!(!dxil_list_is_rect_topology(RECT_LIST));
+    }
+}
+
+#[cfg(test)]
+mod bind_wait_budget_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn lasting_pipelines_always_keep_the_long_wait() {
+        // Compute/bake class: never tightened, at any ordinal, present
+        // count, or waiter burst.
+        assert_eq!(dxil_bind_wait_budget(1, 0, 1, true), DXIL_BIND_WAIT_LONG);
+        assert_eq!(
+            dxil_bind_wait_budget(100_000, 100_000, 999, true),
+            DXIL_BIND_WAIT_LONG
+        );
+    }
+
+    #[test]
+    fn startup_grace_keeps_the_long_wait_for_ordinary_binds() {
+        // First 300 waits with fewer than 300 presents: grace, even in
+        // a waiter burst (tightening is a post-grace policy).
+        assert_eq!(dxil_bind_wait_budget(1, 0, 1, false), DXIL_BIND_WAIT_LONG);
+        assert_eq!(
+            dxil_bind_wait_budget(300, 299, 99, false),
+            DXIL_BIND_WAIT_LONG
+        );
+    }
+
+    #[test]
+    fn grace_ends_on_either_signal_and_then_quiet_or_burst_applies() {
+        // Bind-count bound passed (presents still 0): tightened.
+        assert_eq!(
+            dxil_bind_wait_budget(301, 0, 8, false),
+            Duration::from_millis(25)
+        );
+        assert_eq!(
+            dxil_bind_wait_budget(301, 0, 9, false),
+            Duration::from_millis(10)
+        );
+        // Present-count bound reached first (few deferred binds):
+        // tightened the same way.
+        assert_eq!(
+            dxil_bind_wait_budget(1, 300, 8, false),
+            Duration::from_millis(25)
+        );
+        assert_eq!(
+            dxil_bind_wait_budget(1, 300, 9, false),
+            Duration::from_millis(10)
+        );
+        // Boundary: exactly 8 concurrent waiters is quiet, not burst.
+        assert_eq!(
+            dxil_bind_wait_budget(10_000, 10_000, 8, false),
+            Duration::from_millis(25)
+        );
     }
 }

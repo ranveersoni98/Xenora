@@ -61,13 +61,20 @@ fn the_original_multi_dll_package_runs_through_the_normal_runner() {
 
 #[test]
 fn a_package_missing_a_provider_is_refused_by_the_runner() {
-    let output = run(&[
-        "--experimental",
-        "--pe",
-        name(&fixture("multidll-consumer.exe")),
-        "--package",
-        name(&fixture("xenora_math.dll")),
-    ]);
+    // Auto-discovery would find the omitted companion beside the exe
+    // (xenora_chain.dll), so this missing-provider witness disables it.
+    let output = Command::new(env!("CARGO_BIN_EXE_xenora"))
+        .env("XENORA_NO_AUTO_PACKAGE", "1")
+        .arg("run")
+        .args([
+            "--experimental",
+            "--pe",
+            name(&fixture("multidll-consumer.exe")),
+            "--package",
+            name(&fixture("xenora_math.dll")),
+        ])
+        .output()
+        .expect("run xenora");
     assert_eq!(output.status.code(), Some(125));
     assert_eq!(output.stdout, b"");
     let stderr = String::from_utf8(output.stderr).expect("diagnostics");

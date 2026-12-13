@@ -1165,7 +1165,13 @@ impl GraphicsContext {
         // Execution always reads the live slot, so the descriptor the draw
         // observes is the current one. The recorded revision is checked here
         // to make that invalidation explicit: no resolved host binding from a
-        // previous revision is reused.
+        // previous revision is reused. Plain guest stores to the heap
+        // (no device call) are folded into the live slot and revision
+        // before resolution by `remirror_bound_descriptor_tables`
+        // (submit_sync), which runs at every draw/dispatch bind from
+        // `phoenix_v36_apply_command`; a revision mismatch reaching here
+        // therefore means a device-side rewrite after that re-mirror,
+        // and the live slot read below still observes it.
         if heap.revision != recorded_revision {
             debug_assert!(heap.revision > recorded_revision);
         }

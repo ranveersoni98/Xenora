@@ -223,6 +223,34 @@ impl GraphicsContext {
         Ok(())
     }
 
+    /// Release loader-held prepared pipeline states for explicit-ABI
+    /// pipelines at the present boundary. The compiled MSL stays, so
+    /// the ABI draw backend re-prepares from the same source on next
+    /// draw (a cache hit while the Metal cache retains the state).
+    /// Without this, every ABI pipeline ever compiled pins its
+    /// `MTLRenderPipelineState` through the loader map for the process
+    /// life, defeating the Metal prepared cache's entry cap (tens of
+    /// thousands of retained states at title scale). Non-ABI entries
+    /// keep their prepared refs: their draw paths cannot reconstruct
+    /// the descriptor. Returns how many were released.
+    pub fn release_abi_pipeline_prepared(&mut self) -> usize {
+        let mut released = 0usize;
+        for entry in self.rdna2_pipelines.values_mut() {
+            if entry.abi.is_none() {
+                continue;
+            }
+            if let Some(compiled) = &mut entry.compiled
+                && compiled.prepared.take().is_some()
+            {
+                released += 1;
+            }
+        }
+        if released > 0 {
+            self.bump_rdna2_pipelines_version();
+        }
+        released
+    }
+
     /// Retrieve the currently configured backend ID.
     pub fn current_backend_id(&self) -> GraphicsBackendId {
         self.backend_id

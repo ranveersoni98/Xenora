@@ -942,6 +942,18 @@ fn slot86_register_deferred_retry(
             let mut sharing = SLOT86_RETRY_SNAPSHOT_SHARING
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            // Retention bound: the sharing map lives for the process
+            // life and each entry pins multiple copies of the shader
+            // bytes (measured multi-GiB at 50k distinct pipelines).
+            // Cap distinct snapshots; eviction only drops the shared
+            // Arc reference — retry entries and in-flight prewarm jobs
+            // keep their own clones and compile unaffected.
+            const SLOT86_SHARING_MAX: usize = 8192;
+            if !sharing.contains_key(cache_key) {
+                while sharing.len() >= SLOT86_SHARING_MAX {
+                    sharing.pop_first();
+                }
+            }
             sharing
                 .entry(cache_key.clone())
                 .or_insert_with(|| Arc::new(snapshot))
@@ -2181,6 +2193,20 @@ fn slot86_retry_deferred_on_bind(
             if let Ok(mut retries) = SLOT86_DEFERRED_RETRIES.lock() {
                 retries.remove(&key);
             }
+            // Release the shared snapshot once promotion makes this
+            // handle the only reference path: if the sharing map holds
+            // the last Arc, drop the entry instead of retaining the
+            // shader bytes for the process life.
+            if let Some(cache_key) = &snapshot.cache_key {
+                if let Ok(mut sharing) = SLOT86_RETRY_SNAPSHOT_SHARING.lock() {
+                    let unshared = sharing
+                        .get(cache_key)
+                        .is_some_and(|arc| Arc::strong_count(arc) == 1);
+                    if unshared {
+                        sharing.remove(cache_key);
+                    }
+                }
+            }
             if let Some(cache_key) = &snapshot.cache_key {
                 slot86_pipeline_cache_put(
                     cache_key.clone(),
@@ -3106,7 +3132,18 @@ fn slot86_create_pipeline_state(
                 vertex_code: vertex_code.to_vec(),
                 pixel_code: pixel_code.to_vec(),
                 spec: spec.clone(),
-                numeric: numeric.clone(),
+                // Snapshot retention: retry compile and used-identity
+                // read only `record`; the extracted `code` bytes are a
+                // third live copy of the same shader bytes held for the
+                // process life in the sharing map. Strip them here.
+                numeric: numeric
+                    .iter()
+                    .cloned()
+                    .map(|mut program| {
+                        program.code = Vec::new();
+                        program
+                    })
+                    .collect(),
                 v36_root: v36_root_signature,
                 depth_stencil: pipeline_depth_stencil,
                 cache_key: pipeline_cache_key.clone(),
@@ -3270,7 +3307,18 @@ fn slot86_create_pipeline_state(
                 vertex_code: vertex_code.to_vec(),
                 pixel_code: pixel_code.to_vec(),
                 spec: spec.clone(),
-                numeric: numeric.clone(),
+                // Snapshot retention: retry compile and used-identity
+                // read only `record`; the extracted `code` bytes are a
+                // third live copy of the same shader bytes held for the
+                // process life in the sharing map. Strip them here.
+                numeric: numeric
+                    .iter()
+                    .cloned()
+                    .map(|mut program| {
+                        program.code = Vec::new();
+                        program
+                    })
+                    .collect(),
                 v36_root: v36_root_signature,
                 depth_stencil: pipeline_depth_stencil,
                 cache_key: pipeline_cache_key.clone(),

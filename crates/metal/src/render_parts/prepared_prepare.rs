@@ -694,9 +694,24 @@ impl NativeCompute {
                     return Ok(std::sync::Arc::clone(hit));
                 }
                 if cache.len() >= MAX_CACHED_PREPARED_PIPELINES {
-                    evict_one_prepared_pipeline(&mut cache);
-                    self.prepared_cache_evictions
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    // Batch-evict down to the low-water mark (3/4) in
+                    // one insert instead of one entry per insert:
+                    // evict-one at the cap churns a full entry on every
+                    // miss while the entry count sits at the bound.
+                    let low_water = MAX_CACHED_PREPARED_PIPELINES * 3 / 4;
+                    let mut evicted = 0usize;
+                    while cache.len() > low_water {
+                        let before = cache.len();
+                        evict_one_prepared_pipeline(&mut cache);
+                        if cache.len() == before {
+                            break;
+                        }
+                        evicted += 1;
+                    }
+                    if evicted > 0 {
+                        self.prepared_cache_evictions
+                            .fetch_add(evicted, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
                 Ok(std::sync::Arc::clone(cache.entry(key).or_insert(arc)))
             },

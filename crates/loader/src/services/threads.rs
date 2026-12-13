@@ -688,6 +688,24 @@ impl ThreadTable {
         })
     }
 
+    /// Whether thread `id` is parked in an Objects (handle) wait. The
+    /// stall-breaker must never inject tokens into these waiters: an
+    /// object-wait return is itself the acquisition/completion signal
+    /// (`WaitForSingleObject` returning means "you hold it / work is
+    /// ready"), so a fabricated wake manufactures work that no
+    /// producer posted. Two live AV proofs: the Bink ring consumer
+    /// (wr26, empty-slot pop) and a guest lock-free queue popper
+    /// (wr35: forced token on its semaphore at gen 9736559, resume at
+    /// gen 9736561, pop on a null head at [reg+0x158]). The CAS-safe
+    /// class the breaker was built for rechecks a guest lock word
+    /// after waking; handle waits have no such recheck to arbitrate.
+    pub(crate) fn wait_is_object_wait(&self, id: u32) -> bool {
+        let Some(thread) = self.threads.get(&id) else {
+            return false;
+        };
+        matches!(self.waits.get(&thread.teb), Some(Pending::Objects(_)))
+    }
+
     pub(crate) fn wait_probe_snapshot(&self, id: u32, now: u64) -> WaitProbe {
         let Some(thread) = self.threads.get(&id) else {
             return WaitProbe::NotReady;

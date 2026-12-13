@@ -2601,7 +2601,12 @@ impl PresentFrame<'_> {
             let slot = staging_slot_for_sequence(self.sequence);
             let mut ring = self.presenter.staging_buffers.borrow_mut();
             let cached_len = ring.slots[slot].as_ref().map(|buffer| buffer.length());
-            if staging_needs_allocation(cached_len, expected) {
+            // Shrink-on-downscale: a slot retained at 4x the current
+            // frame size (after a window/extent reduction) is released
+            // and reallocated exact, instead of pinning the peak size
+            // for the presenter's lifetime.
+            let oversized = cached_len.is_some_and(|len| len > expected.saturating_mul(4));
+            if staging_needs_allocation(cached_len, expected) || oversized {
                 // Release the undersized buffer before allocating its
                 // replacement, so growth never holds both.
                 ring.slots[slot] = None;

@@ -1276,10 +1276,28 @@ fn install_metal_backend(
                     bytes: &stream.bytes,
                 })
                 .collect();
-            let prepared = draw
+            // Loader releases ABI prepared refs at the present boundary
+            // to bound retained pipeline states; re-prepare from the
+            // retained MSL here (cache hit while the Metal cache holds
+            // the state, correct recompile otherwise — never a silent
+            // no-op draw).
+            let reprepared;
+            let prepared = match draw
                 .prepared
                 .and_then(|any| any.downcast_ref::<PreparedRenderPipeline>())
-                .ok_or(GraphicsError::NativeMetalRequired)?;
+            {
+                Some(prepared) => prepared,
+                None => {
+                    reprepared = abi_gpu
+                        .prepare_render_pipeline(&PreparedPipelineDesc::single_rgba8(
+                            draw.msl.to_string(),
+                            VERTEX_ENTRY_POINT,
+                            PIXEL_ENTRY_POINT,
+                        ))
+                        .map_err(backend_error)?;
+                    &reprepared
+                }
+            };
             {
                 let uploaded = if let (Some(tex), Some(samp)) = (draw.texture, draw.sampler) {
                     // Validate lengths and key the cache on the source bytes
@@ -2532,16 +2550,24 @@ fn sampled_texture_is_pinned(width: u32, height: u32) -> bool {
 
 /// Whether retaining a just-uploaded sampled texture is refused by
 /// the wired-memory guardrail: the device already reports allocated
-/// bytes at or above its recommended working set (the upload itself
-/// is already included in that reading, so `>=` is the no-headroom
-/// point). A zero recommendation is unknown and never refuses; see
-/// the advisory-not-a-quota note on `MetalDeviceMemory` in
-/// xenora-metal. Pure so the policy is unit-testable without a GPU.
+/// bytes at or above the governor *target* — the recommended working
+/// set minus the the Wine reference launcher headroom (`max(budget/16, 256 MiB)`, mirroring
+/// `MetalDeviceMemory::target_bytes` in xenora-metal) — so retention
+/// stops before the hard recommendation, leaving headroom for the
+/// upload itself (already included in that reading). A zero
+/// recommendation is unknown and never refuses; see the
+/// advisory-not-a-quota note on `MetalDeviceMemory`. Pure so the
+/// policy is unit-testable without a GPU.
 fn sampled_texture_retention_refused(
     allocated_bytes: u64,
     recommended_working_set_bytes: u64,
 ) -> bool {
-    recommended_working_set_bytes > 0 && allocated_bytes >= recommended_working_set_bytes
+    if recommended_working_set_bytes == 0 {
+        return false;
+    }
+    let margin = (recommended_working_set_bytes / 16).max(256 << 20);
+    let target = recommended_working_set_bytes.saturating_sub(margin);
+    allocated_bytes >= target
 }
 
 /// LRU victims shedding the cache to the byte low-water mark after a
@@ -3415,11 +3441,15 @@ fn sampled_texture_wired_memory_guard_refuses_retention_over_recommendation() {
     // Unknown (zero) recommendation never refuses, at any allocation.
     assert!(!sampled_texture_retention_refused(0, 0));
     assert!(!sampled_texture_retention_refused(u64::MAX, 0));
-    // Headroom left: retain. No headroom left: refuse retention
-    // (the draw still uses its upload uncached; see the caller).
-    assert!(!sampled_texture_retention_refused(9, 10));
-    assert!(sampled_texture_retention_refused(10, 10));
-    assert!(sampled_texture_retention_refused(11, 10));
+    // Headroom left: retain. At/over the governor target (recommended
+    // minus max(recommended/16, 256 MiB)): refuse retention (the draw
+    // still uses its upload uncached; see the caller). At a 16 GiB
+    // recommendation the target is 15 GiB.
+    let recommended: u64 = 16 << 30;
+    let target: u64 = 15 << 30;
+    assert!(!sampled_texture_retention_refused(target - 1, recommended));
+    assert!(sampled_texture_retention_refused(target, recommended));
+    assert!(sampled_texture_retention_refused(recommended, recommended));
 
     let key = |ordinal: u64| SampledTextureKey {
         hash_lo: ordinal,

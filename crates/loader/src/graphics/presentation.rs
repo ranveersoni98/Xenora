@@ -1822,6 +1822,12 @@ impl GraphicsContext {
         if planes.len() > MAX_PRESENT_PLANES {
             return Err(GraphicsError::InvalidDescriptor);
         }
+        // Frame boundary: release loader-held ABI prepared states so
+        // retained MTL pipeline states stay bounded by the Metal
+        // prepared cache cap instead of every pipeline ever compiled.
+        // This frame's draws already executed; next frame re-prepares
+        // from the retained MSL on demand.
+        self.release_abi_pipeline_prepared();
         let q = self
             .queues
             .get(&queue)
@@ -2537,6 +2543,8 @@ impl GraphicsContext {
         if sync_interval > 4 {
             return Err(GraphicsError::Unsupported("invalid DXGI sync interval"));
         }
+        // Frame boundary release (see `present_display_planes`).
+        self.release_abi_pipeline_prepared();
         let sc = self
             .swapchains
             .get(&swapchain_id)

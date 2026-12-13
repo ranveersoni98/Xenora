@@ -42,6 +42,7 @@ use crate::{MetalError, NativeCompute};
 
 /// Default-heap buffer copies kept between submissions.
 const MAX_CACHED_BUFFERS: usize = 256;
+const MAX_CACHED_PIPELINES: usize = 256;
 /// Sampler states kept between submissions.
 const MAX_CACHED_SAMPLERS: usize = 64;
 
@@ -516,6 +517,12 @@ impl MetalFrameBackend {
             .newRenderPipelineStateWithDescriptor_error(&descriptor)
             .map_err(|error| FrameError::Backend(error.localizedDescription().to_string()))?;
         self.cache.misses += 1;
+        // Bound the pipeline cache like the buffer cache above: a miss
+        // recompiles, so clearing at the bound is correctness-neutral
+        // and stops unbounded MTLRenderPipelineState retention.
+        if self.pipelines.len() >= MAX_CACHED_PIPELINES {
+            self.pipelines.clear();
+        }
         self.pipelines.insert(desc, pipeline.clone());
         Ok(pipeline)
     }

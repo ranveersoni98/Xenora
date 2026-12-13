@@ -620,6 +620,14 @@ std::thread_local! {
     /// same host thread and cannot fire for another guest thread.
     static BINK_WRITEBACK_PENDING: std::cell::RefCell<Vec<BinkPending>> =
         std::cell::RefCell::new(Vec::new());
+    /// Mirror of `!BINK_WRITEBACK_PENDING.is_empty()`, maintained on
+    /// every push/remove below, so the per-instruction return watch
+    /// can skip the thread-local borrow and pending scan entirely
+    /// while no call is in flight (the common case when the watch
+    /// is enabled). Exact: it is set from the vec length at both
+    /// mutation sites and read only on this thread.
+    static BINK_WRITEBACK_PENDING_NONEMPTY: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
     /// Present-plane spans awaiting a graphics drain (see
     /// [`apply_bink_writeback_spans`]); filled only at the return watch.
     static BINK_WRITEBACK_SPANS: std::cell::RefCell<std::collections::VecDeque<BinkPlaneSpan>> =
@@ -636,12 +644,14 @@ fn bink_writeback_watch_enabled() -> bool {
     if BINK_WATCH_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
+    // Disabled steady state: one atomic load plus the latched probe
+    // (the previous form re-loaded the atomic a second time here).
     let probed = *BINK_WATCH_PROBED
         .get_or_init(|| std::env::var_os("XENORA_BINK_WRITEBACK_WATCH").is_some());
     if probed {
         BINK_WATCH_ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    BINK_WATCH_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+    probed
 }
 
 #[cfg(test)]
@@ -865,6 +875,10 @@ impl<'a> Interpreter<'a> {
                 }
                 pending_stack.push(pending);
             });
+            BINK_WRITEBACK_PENDING_NONEMPTY.with(|flag| flag.set(true));
+            return;
+        }
+        if !BINK_WRITEBACK_PENDING_NONEMPTY.with(std::cell::Cell::get) {
             return;
         }
         let rsp = self.cpu.get(Register::Rsp);
@@ -876,7 +890,10 @@ impl<'a> Interpreter<'a> {
                     && pending.teb == teb
                     && pending.entry_rsp.checked_add(8) == Some(rsp)
             });
-            position.map(|index| pending_stack.remove(index))
+            let matched = position.map(|index| pending_stack.remove(index));
+            BINK_WRITEBACK_PENDING_NONEMPTY
+                .with(|flag| flag.set(!pending_stack.is_empty()));
+            matched
         });
         let Some(matched) = matched else {
             return;

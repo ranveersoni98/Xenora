@@ -266,6 +266,37 @@ impl State {
         }
         Ok(())
     }
+    /// Native async submissions (`BinkDoFrameAsync{,Multi}`) name thread
+    /// ids the guest started through `BinkStartAsyncThread`. That
+    /// lifecycle lives in `bink_workers::Pool` (parked host threads),
+    /// registered independently of this playback state with no shared
+    /// handle (`services_parts/registration.rs` calls the two `register`
+    /// functions separately), so this map never sees a native start --
+    /// only the synthetic `StartWorker` surface populates it, which a
+    /// real guest never calls. Without adoption every native async
+    /// decode in a fallback run failed the strict `submit` check below
+    /// and collapsed to a not-started `0`. Adopting here mirrors the
+    /// guest-visible contract: an unknown id counts as started (subject
+    /// to the same `MAX_WORKERS` cap), an id the synthetic surface
+    /// explicitly stop-requested stays refused, and `submit`'s
+    /// busy-collision rule still applies. The synthetic
+    /// `SubmitPacketJob` path keeps the strict check.
+    fn adopt_native_workers(&mut self, ids: &[u32]) -> R<()> {
+        if ids.iter().any(|id| self.workers.get(id) == Some(&false)) {
+            return Err(INVALID);
+        }
+        let fresh = ids
+            .iter()
+            .filter(|id| !self.workers.contains_key(id))
+            .count();
+        if self.workers.len() + fresh > MAX_WORKERS {
+            return Err(OOM);
+        }
+        for id in ids {
+            self.workers.entry(*id).or_insert(true);
+        }
+        Ok(())
+    }
     fn submit(&mut self, h: u64, ids: &[u32], now: u64) -> R<()> {
         if ids.iter().any(|id| self.workers.get(id) != Some(&true)) {
             return Err(INVALID);
@@ -1038,12 +1069,18 @@ fn wave46_dispatch(
         }
         "BinkDoFrameAsync" => {
             let worker = u32::try_from(a.rdx).map_err(|_| INVALID)?;
+            // The guest started this id via `BinkStartAsyncThread`
+            // (bink_workers pool), never via synthetic `StartWorker`;
+            // adopt it before the strict submit check (see
+            // `adopt_native_workers`).
+            s.adopt_native_workers(&[worker])?;
             s.submit(a.rcx, &[worker], now)?;
             wave48_sync_handle(s, a.rcx, m)?;
             Ok(1)
         }
         "BinkDoFrameAsyncMulti" => {
             let workers = ids(m, a.rdx, a.r8 as u32 as u64)?;
+            s.adopt_native_workers(&workers)?;
             s.submit(a.rcx, &workers, now)?;
             wave48_sync_handle(s, a.rcx, m)?;
             Ok(1)
@@ -1852,14 +1889,16 @@ fn wave48_register(
 /// win and this fixture never shadows them; the fixture serves only runs
 /// where no such image is present.
 ///
-/// Remaining eager-registration interaction, outside these files: CLI
-/// auto-package discovery treats a module as host-served when this
-/// registry resolves every observed symbol for it, so a beside-executable
-/// real `Bink2Scarlett.dll` whose observed imports are all within this
-/// fixture's name surface is not auto-admitted at startup (the late
-/// `LoadLibrary` beside-executable path now exempts this name as
-/// package-preferred in `module_store`, and explicit `--package` /
-/// runtime-image admission is unaffected). When a registry is instead
+/// Beside-executable admission, outside these files, is verified to
+/// match: CLI auto-package discovery exempts `bink2scarlett.dll` from
+/// its host-served test (`crates/cli/src/runner.rs`, `is_served`), the
+/// loader's `PACKAGE_PREFERRED_MODULES`/`admit_beside_exe` path admits
+/// the real file beside the executable with an export-identity check,
+/// and package-first binding (package startup and runtime-load
+/// preparation) resolves its exports from the image. The fixture
+/// therefore serves only runs where no real image was admitted (no
+/// such file beside the executable and none explicitly packaged).
+/// When a registry is instead
 /// constructed with this module as an explicit image provider
 /// (`ImportRegistry::with_image_providers`), the native-name
 /// registrations are skipped entirely below: the fixture must neither
@@ -2689,6 +2728,80 @@ mod tests {
         };
         assert_eq!(
             wave46_dispatch("BinkDoFrameAsync", &mut s, &bad, &mut m, 0),
+            Err(INVALID)
+        );
+    }
+
+    #[test]
+    fn native_async_adopts_thread_ids_started_outside_synthetic_surface() {
+        use crate::memory::MemoryPermissions;
+        let mut s = State::default();
+        let h = s.open(&fixture(), 0).unwrap();
+        let mut m = GuestMemory::new();
+        m.map_region(0x20000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        // Native sequence: the guest started ids 5 and 7 through
+        // `BinkStartAsyncThread` (the bink_workers pool) and never
+        // called the synthetic `StartWorker`, so this playback state's
+        // worker map is empty. The async submit must still start.
+        m.write_u32(0x20000, 5).unwrap();
+        m.write_u32(0x20004, 7).unwrap();
+        let a = Win64Args {
+            rcx: h,
+            rdx: 0x20000,
+            r8: 2,
+            r9: 0,
+            rsp: 0,
+        };
+        assert_eq!(
+            wave46_dispatch("BinkDoFrameAsyncMulti", &mut s, &a, &mut m, 0),
+            Ok(1)
+        );
+        assert!(s.get(h).unwrap().job.is_some());
+        assert_eq!(s.workers.get(&5), Some(&true));
+        assert_eq!(s.workers.get(&7), Some(&true));
+        s.wait_job(h).unwrap();
+        // The singular native form adopts its id the same way.
+        let b = Win64Args {
+            rcx: h,
+            rdx: 9,
+            r8: 0,
+            r9: 0,
+            rsp: 0,
+        };
+        assert_eq!(
+            wave46_dispatch("BinkDoFrameAsync", &mut s, &b, &mut m, 0),
+            Ok(1)
+        );
+        assert_eq!(s.workers.get(&9), Some(&true));
+        s.wait_job(h).unwrap();
+        // Synthetic strictness is unchanged: `SubmitPacketJob` still
+        // requires an explicit `StartWorker` for a fresh id.
+        m.write_u32(0x20008, 11).unwrap();
+        let c = Win64Args {
+            rcx: h,
+            rdx: 0x20008,
+            r8: 1,
+            r9: 0,
+            rsp: 0,
+        };
+        assert_eq!(
+            dispatch("SubmitPacketJob", &mut s, &c, &mut m, 0),
+            Err(INVALID)
+        );
+        // An id the synthetic surface stop-requested is not adopted
+        // onto the native path either.
+        s.start(3).unwrap();
+        s.stop(&[3]).unwrap();
+        let d = Win64Args {
+            rcx: h,
+            rdx: 3,
+            r8: 0,
+            r9: 0,
+            rsp: 0,
+        };
+        assert_eq!(
+            wave46_dispatch("BinkDoFrameAsync", &mut s, &d, &mut m, 0),
             Err(INVALID)
         );
     }

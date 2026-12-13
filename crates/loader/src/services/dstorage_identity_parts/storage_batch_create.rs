@@ -44,12 +44,12 @@
         zlib: bool,
         bcpack: u8,
         intermediate: usize,
-    ) -> Result<Vec<u8>, ()> {
+    ) -> Result<Vec<u8>, u64> {
         if bcpack != 0 {
             let inflated;
             let stage_src: &[u8] = if zlib {
                 inflated = crate::zlib::decompress_zlib_at_most(input, intermediate)
-                    .map_err(|_| ())?;
+                    .map_err(|_| DS_INVALID_DATA)?;
                 &inflated
             } else {
                 input
@@ -62,12 +62,12 @@
             // is only read after decode_bcp returns Ok, by which point
             // every byte has been written by the rebuild packs.
             unsafe { decoded.set_len(output) };
-            decode_bcp(bcpack, stage_src, &mut decoded)?;
+            decode_bcp(bcpack, stage_src, &mut decoded).map_err(|_| DS_INVALID_DATA)?;
             Ok(decoded)
         } else if zlib {
-            crate::zlib::decompress_zlib_at_most(input, output).map_err(|_| ())
+            crate::zlib::decompress_zlib_at_most(input, output).map_err(|_| DS_INVALID_DATA)
         } else {
-            Err(())
+            Err(CIV_INVALIDARG)
         }
     }
 
@@ -110,11 +110,13 @@
         fn clock_size(&self) -> u64 {
             (self.input.max(self.output) as u64).max(1)
         }
-        fn execute(&self, m: &mut GuestMemory, input: &mut Vec<u8>) -> Result<(), ()> {
+        fn execute(&self, m: &mut GuestMemory, input: &mut Vec<u8>) -> Result<(), u64> {
             reserve_input(input, self.input)?;
             match &self.source {
-                Source::Memory(ptr) => m.read_bytes(*ptr, input).map_err(|_| ())?,
-                Source::File(file, offset) => file.read_at(*offset, input).map_err(|_| ())?,
+                Source::Memory(ptr) => m.read_bytes(*ptr, input).map_err(|_| CIV_INVALIDARG)?,
+                Source::File(file, offset) => {
+                    file.read_at(*offset, input).map_err(|e| ds_read_hr(&e))?
+                }
             }
             if self.bcpack != 0 {
                 return self.execute_bcpack(m, input);
@@ -123,7 +125,7 @@
                 // zlib-only: the inflate API owns its output buffer; the
                 // copy into the guest below is the only landing copy.
                 let decoded = crate::zlib::decompress_zlib_at_most(input, self.output)
-                    .map_err(|_| ())?;
+                    .map_err(|_| DS_INVALID_DATA)?;
                 return self.land(m, &decoded);
             }
             self.land(m, input)
@@ -140,15 +142,15 @@
         /// buffer), never guest memory, so in-place decode cannot alias
         /// it. Sparse/mapped/split destinations fall back to the reused
         /// scratch above plus the normal copy.
-        fn execute_bcpack(&self, m: &mut GuestMemory, input: &[u8]) -> Result<(), ()> {
+        fn execute_bcpack(&self, m: &mut GuestMemory, input: &[u8]) -> Result<(), u64> {
             // decode_bcp rejects empty outputs before writing anything.
             if self.output == 0 {
-                return Err(());
+                return Err(DS_INVALID_DATA);
             }
             let inflated;
             let stage_src: &[u8] = if self.zlib {
                 inflated = crate::zlib::decompress_zlib_at_most(input, self.intermediate)
-                    .map_err(|_| ())?;
+                    .map_err(|_| DS_INVALID_DATA)?;
                 &inflated
             } else {
                 input
@@ -161,7 +163,7 @@
                 // the span and is readable; confirm the whole span is
                 // writable before any decoded byte lands.
                 m.validate_access(self.destination, self.output, "write")
-                    .map_err(|_| ())?;
+                    .map_err(|_| CIV_INVALIDARG)?;
                 // SAFETY: validate_access proved [destination, +output)
                 // mapped, writable and non-guard, and dense_read_span
                 // proved that span lies wholly inside one dense region's
@@ -176,19 +178,20 @@
                         self.output,
                     )
                 };
-                return decode_bcp(self.bcpack, stage_src, dst);
+                return decode_bcp(self.bcpack, stage_src, dst).map_err(|_| DS_INVALID_DATA);
                 }
             }
             DS_DECODE_SCRATCH.with(|cell| {
                 let mut scratch = cell.borrow_mut();
                 if scratch.capacity() < self.output {
                     let missing = self.output - scratch.capacity();
-                    scratch.try_reserve_exact(missing).map_err(|_| ())?;
+                    scratch.try_reserve_exact(missing).map_err(|_| E_OUTOFMEMORY)?;
                 }
                 if scratch.len() < self.output {
                     scratch.resize(self.output, 0);
                 }
-                decode_bcp(self.bcpack, stage_src, &mut scratch[..self.output])?;
+                decode_bcp(self.bcpack, stage_src, &mut scratch[..self.output])
+                    .map_err(|_| DS_INVALID_DATA)?;
                 self.land(m, &scratch[..self.output])
             })
         }
@@ -196,9 +199,9 @@
         /// Landing entry point: plain transfers write directly;
         /// PAGE_DESTINATION transfers scatter through the guest
         /// page list at `destination`.
-        pub(super) fn land(&self, memory: &mut GuestMemory, bytes: &[u8]) -> Result<(), ()> {
+        pub(super) fn land(&self, memory: &mut GuestMemory, bytes: &[u8]) -> Result<(), u64> {
             if bytes.len() > self.output {
-                return Err(());
+                return Err(CIV_INVALIDARG);
             }
             if !self.page_destination {
                 return self.write_output(memory, bytes);
@@ -218,7 +221,7 @@
             &self,
             memory: &mut GuestMemory,
             bytes: &[u8],
-        ) -> Result<(), ()> {
+        ) -> Result<(), u64> {
             if bytes.is_empty() || self.output == 0 {
                 return Ok(());
             }
@@ -232,9 +235,9 @@
                     let at = self
                         .destination
                         .checked_add((index * 8) as u64)
-                        .ok_or(())?;
+                        .ok_or(CIV_INVALIDARG)?;
                     let mut raw = [0u8; 8];
-                    memory.read_bytes(at, &mut raw).map_err(|_| ())?;
+                    memory.read_bytes(at, &mut raw).map_err(|_| CIV_INVALIDARG)?;
                     let base = u64::from_le_bytes(raw);
                     if base == 0 {
                         ready = false;
@@ -245,7 +248,11 @@
                     break;
                 }
                 if attempt == 7 {
-                    return Err(());
+                    // Page list still incomplete after the late-list
+                    // retries: keep the generic failure shape (Xenora
+                    // implements the scatter larpcity refuses, so
+                    // there is no upstream HRESULT to mirror here).
+                    return Err(FAIL);
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -253,10 +260,10 @@
             for (index, &base) in bases.iter().enumerate() {
                 let in_page = if index == 0 { self.page_offset } else { 0 };
                 let take = (PAGE - in_page).min(bytes.len() - done);
-                let at = base.checked_add(in_page as u64).ok_or(())?;
+                let at = base.checked_add(in_page as u64).ok_or(CIV_INVALIDARG)?;
                 memory
                     .write_bytes(at, &bytes[done..done + take])
-                    .map_err(|_| ())?;
+                    .map_err(|_| CIV_INVALIDARG)?;
                 done += take;
                 if done >= bytes.len() {
                     break;
@@ -265,12 +272,12 @@
             Ok(())
         }
 
-        fn write_output(&self, memory: &mut GuestMemory, bytes: &[u8]) -> Result<(), ()> {
+        fn write_output(&self, memory: &mut GuestMemory, bytes: &[u8]) -> Result<(), u64> {
             // Fewer bytes than `output` is a successful short transfer:
             // the tail of the destination stays unwritten. More bytes
             // than the destination holds is the only length failure.
             if bytes.len() > self.output {
-                return Err(());
+                return Err(CIV_INVALIDARG);
             }
             if bytes.is_empty() {
                 return Ok(());
@@ -278,7 +285,7 @@
             // write_bytes re-resolves the whole span and copies only
             // after every piece checks out (all-or-nothing), so the
             // separate validate_access walk here was a pure rescan.
-            memory.write_bytes(self.destination, bytes).map_err(|_| ())
+            memory.write_bytes(self.destination, bytes).map_err(|_| CIV_INVALIDARG)
         }
     }
     enum Command {

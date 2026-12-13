@@ -80,6 +80,15 @@ const PRESENT_SNIFF_STRIDE_STEP_BYTES: u64 = 8;
 /// guest memory for it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PresentPlane {
+    /// Position of this plane in the guest's original `PresentX` array
+    /// (0-based), preserved through every host-side filtering step. The
+    /// service layer drops planes whose resource is unregistered and
+    /// admission below drops structurally unusable ones; without this
+    /// field either step would silently re-index the survivors, so an
+    /// operator's `XENORA_PRESENT_PLANE=0` (or the bottom-first order)
+    /// could name a different guest plane than intended and a promoted
+    /// overlay would look like plane 0 in the logs.
+    pub guest_index: usize,
     pub token: u64,
     pub resource: GraphicsHandle,
     pub count: u32,
@@ -91,6 +100,9 @@ pub(crate) struct PresentPlane {
 /// the caller maps `first_resource` (a guest object pointer) to a handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GuestPresentPlane {
+    /// Record position in the guest's `PresentX` array, before any
+    /// host-side filtering drops or compacts records.
+    pub guest_index: usize,
     pub token: u64,
     pub count: u32,
     pub resources_null: bool,
@@ -120,10 +132,44 @@ fn present_plane_env_override() -> Option<usize> {
     })
 }
 
+/// Parse a `XENORA_PRESENT_ORDER` value: `bottom-first`, `in-order` and
+/// `guest-order` select bottom-first guest order; anything else (unset,
+/// empty, unknown) leaves the default rule order in `present_display_planes`.
+fn parse_present_bottom_first(value: Option<&str>) -> bool {
+    matches!(
+        value.map(str::trim),
+        Some("bottom-first") | Some("in-order") | Some("guest-order")
+    )
+}
+
+/// The `XENORA_PRESENT_ORDER=bottom-first` switch, read once per process
+/// and cached like [`present_plane_env_override`]. Bottom-first is the
+/// the native reference port/the Metal reference port order: every plane is shown in title order with
+/// guest plane 0 as the opaque base, and a present whose plane 0 is
+/// missing is dropped rather than promoting a later plane. It stays
+/// opt-in (see the rule order in [`select_present_base_plane_with_rule`])
+/// so a live run can A/B it against the default on the same title.
+fn present_bottom_first_override() -> bool {
+    static BOTTOM_FIRST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BOTTOM_FIRST.get_or_init(|| {
+        parse_present_bottom_first(
+            std::env::var_os("XENORA_PRESENT_ORDER")
+                .as_deref()
+                .and_then(|value| value.to_str()),
+        )
+    })
+}
+
 /// Select the base plane index over `planes`, in rule order:
 ///
-/// 1. the `XENORA_PRESENT_PLANE` override, when in range for this slice
-///    (an out-of-range index is ignored and selection falls through);
+/// 1. the `XENORA_PRESENT_PLANE` override, matched against each plane's
+///    preserved guest index (an index no admitted plane carries is
+///    ignored and selection falls through — it never selects the
+///    admitted plane that merely sits at that slice position);
+/// 1b. bottom-first guest order when `bottom_first` is set (see
+///    [`present_bottom_first_override`]): the admitted plane with guest
+///    index 0, or no base at all when none carries it (the caller drops
+///    the present rather than promoting a later plane);
 /// 2. the first HDR10 plane with a nonempty, non-null resource list —
 ///    under an HDR10 output the guest gives the interface plane first
 ///    (sRGB) and the scene second (HDR10 colour space), and the scene is
@@ -155,28 +201,41 @@ fn select_present_base_plane(
     drawn: &[bool],
     env_override: Option<usize>,
 ) -> Option<usize> {
-    select_present_base_plane_with_rule(planes, areas, drawn, &[], false, env_override)
+    select_present_base_plane_with_rule(planes, areas, drawn, &[], false, false, env_override)
         .map(|(index, _)| index)
 }
 
 /// [`select_present_base_plane`] plus a short tag naming the rule that
-/// fired (`env-override`, `hdr10`, `largest-drawn`, `fresh-equal-area`,
-/// or `plane0`), carried on the MULTIPLANE-PRESENTED line so a present
-/// log shows which rule chose the base without re-deriving it from the
-/// plane list.
+/// fired (`env-override`, `bottom-first`, `hdr10`, `largest-drawn`,
+/// `fresh-equal-area`, or `plane0`), carried on the MULTIPLANE-PRESENTED
+/// line so a present log shows which rule chose the base without
+/// re-deriving it from the plane list. Rule order: env override by
+/// guest index, then bottom-first (guest plane 0, or `None` when no
+/// admitted plane carries guest index 0), then HDR10, then the
+/// snapshot-evidence rules. The returned index is always a slice
+/// position in `planes`; callers report the guest index alongside it.
 fn select_present_base_plane_with_rule(
     planes: &[PresentPlane],
     areas: &[usize],
     drawn: &[bool],
     fresh: &[bool],
     demote_plane0: bool,
+    bottom_first: bool,
     env_override: Option<usize>,
 ) -> Option<(usize, &'static str)> {
     if planes.is_empty() {
         return None;
     }
-    if let Some(index) = env_override.filter(|index| *index < planes.len()) {
+    if let Some(wanted) = env_override
+        && let Some(index) = planes.iter().position(|plane| plane.guest_index == wanted)
+    {
         return Some((index, "env-override"));
+    }
+    if bottom_first {
+        return planes
+            .iter()
+            .position(|plane| plane.guest_index == 0)
+            .map(|index| (index, "bottom-first"));
     }
     if let Some(index) = planes.iter().position(|plane| {
         plane.colour_space == HDR10_COLOUR_SPACE && plane.count > 0 && !plane.resources_null
@@ -210,13 +269,23 @@ fn select_present_base_plane_with_rule(
 }
 
 /// Index of the base plane over guest planes alone: env override, then
-/// the first HDR10 plane with a resource list, else plane 0. Area and
-/// drawn evidence are unknown at this level (see
+/// bottom-first, then the first HDR10 plane with a resource list, else
+/// plane 0. Area and drawn evidence are unknown at this level (see
 /// [`select_present_base_plane`]), so the largest-drawn step contributes
 /// nothing here; `present_display_planes` re-runs selection over its
-/// admitted snapshots with that evidence supplied.
+/// admitted snapshots with that evidence supplied. The returned index
+/// is a slice position in `planes`.
 pub(crate) fn present_base_plane_index(planes: &[PresentPlane]) -> Option<usize> {
-    select_present_base_plane(planes, &[], &[], present_plane_env_override())
+    select_present_base_plane_with_rule(
+        planes,
+        &[],
+        &[],
+        &[],
+        false,
+        present_bottom_first_override(),
+        present_plane_env_override(),
+    )
+    .map(|(index, _)| index)
 }
 
 /// Record `key` in a process-wide once-log set; true the first time a key
@@ -245,6 +314,7 @@ fn read_sniffed_present_plane_record(
     memory: &GuestMemory,
     base: u64,
     token0: u64,
+    guest_index: usize,
 ) -> Option<GuestPresentPlane> {
     if memory.read_u64(base).ok()? != token0 {
         return None;
@@ -265,6 +335,7 @@ fn read_sniffed_present_plane_record(
         return None;
     }
     Some(GuestPresentPlane {
+        guest_index,
         token: token0,
         count: resource_count,
         resources_null: false,
@@ -309,7 +380,9 @@ fn sniff_guest_present_planes(
                     valid = false;
                     break;
                 };
-                let Some(record) = read_sniffed_present_plane_record(memory, base, token0) else {
+                let Some(record) =
+                    read_sniffed_present_plane_record(memory, base, token0, index as usize)
+                else {
                     valid = false;
                     break;
                 };
@@ -366,7 +439,7 @@ fn discover_present_planes_beyond_plane0(
     if token0 == 0 {
         return None;
     }
-    let anchor = read_sniffed_present_plane_record(memory, desc, token0)?;
+    let anchor = read_sniffed_present_plane_record(memory, desc, token0, 0)?;
     if anchor.token != fixed0.token
         || anchor.count != fixed0.count
         || anchor.first_resource != fixed0.first_resource
@@ -384,7 +457,9 @@ fn discover_present_planes_beyond_plane0(
                 else {
                     break;
                 };
-                let Some(record) = read_sniffed_present_plane_record(memory, base, token0) else {
+                let Some(record) =
+                    read_sniffed_present_plane_record(memory, base, token0, index as usize)
+                else {
                     break;
                 };
                 discovered.push(record);
@@ -461,6 +536,7 @@ pub(crate) fn parse_guest_present_planes(
             continue;
         }
         parsed.push(GuestPresentPlane {
+            guest_index: index as usize,
             token,
             count,
             resources_null: resources == 0,
@@ -1236,6 +1312,10 @@ fn observe_presented_plane_levels(
 /// DXGI format (0 when unknown), and its guest colour space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PresentPlaneLayoutPlane {
+    /// Guest `PresentX` index, preserved through host filtering, so a
+    /// layout line can tell a promoted guest plane 1 (`p0g1=...`) from a
+    /// true guest plane 0 (`p0g0=...`) at a glance.
+    guest_index: usize,
     handle: GraphicsHandle,
     width: usize,
     height: usize,
@@ -1284,8 +1364,13 @@ fn format_present_plane_layout(layout: &PresentPlaneLayout) -> String {
         .enumerate()
         .map(|(index, plane)| {
             format!(
-                "p{index}={:?} {}x{} fmt={} cs={}",
-                plane.handle, plane.width, plane.height, plane.dxgi_format, plane.colour_space
+                "p{index}g{}={:?} {}x{} fmt={} cs={}",
+                plane.guest_index,
+                plane.handle,
+                plane.width,
+                plane.height,
+                plane.dxgi_format,
+                plane.colour_space
             )
         })
         .collect();
@@ -1665,6 +1750,7 @@ impl GraphicsContext {
         self.present_display_planes(
             queue,
             &[PresentPlane {
+                guest_index: 0,
                 token: 0,
                 count: 1,
                 resources_null: false,
@@ -1677,10 +1763,14 @@ impl GraphicsContext {
     /// Present one or more guest display planes through the native
     /// presenter, composing them into a single frame buffer first.
     ///
-    /// Use the latest available guest-backed RGBA8 snapshots even if the
-    /// queue is suspended. Skip unusable planes. Base selection, in rule
+    /// Use the latest available guest-backed RGBA8 snapshots, but defer
+    /// (present nothing, advance no epoch) while work is still pending
+    /// on the queue or in flight on a named plane (see `work_pending`
+    /// below). Skip unusable planes. Base selection, in rule
     /// order over the admitted planes (see [`select_present_base_plane`]):
-    /// `XENORA_PRESENT_PLANE` override, first usable HDR10 plane, largest
+    /// `XENORA_PRESENT_PLANE` override (by preserved guest index),
+    /// `XENORA_PRESENT_ORDER=bottom-first` (guest plane 0, dropping the
+    /// present when it is missing), first usable HDR10 plane, largest
     /// drawn plane strictly larger than plane 0, then plane 0. Remaining
     /// planes are blended over it in the order given (see
     /// [`compose_present_planes`]). The output size is the base plane's
@@ -1752,6 +1842,30 @@ impl GraphicsContext {
                         .any(|plane| submission.resources.contains(&plane.resource))
                 })
             });
+        // Work still queued on this present's queue (or in flight on a
+        // named plane) has not run yet, so the shadow snapshot is stale
+        // by construction. Defer the present instead of showing it: the
+        // guest presents again next frame, and presenting now would
+        // advance every plane's presented epoch and reset its draw count
+        // for a frame that never drew. the native reference port queues PresentX
+        // behind the queue's held work for the same reason
+        // (`native/title.rs` `present`: the action joins the held FIFO
+        // and runs only once earlier work and fences release it), and
+        // `present_swapchain` below already rejects a present while an
+        // in-flight submission owns the buffer. A failed queue with no
+        // work pending is not deferred: its pairs are already paid on
+        // the CPU (see `waits.rs`) and the snapshot is the best frame
+        // available.
+        let work_pending = self.phoenix_v36_pending(queue)
+            || self.phoenix_v33_pending(queue)
+            || self.frame.pending_on(queue)
+            || self.queues.values().any(|q| {
+                q.in_flight.iter().any(|submission| {
+                    planes
+                        .iter()
+                        .any(|plane| submission.resources.contains(&plane.resource))
+                })
+            });
         // Frame boundary (larp `queue::release_held_at_present`): after the
         // normal drain attempt inside the helper, held ordinary signals
         // force-apply in order even if their waits are unmet, before
@@ -1769,6 +1883,15 @@ impl GraphicsContext {
             WARN.call_once(|| {
                 eprintln!("[PresentX] using available snapshots with suspended or in-flight work")
             });
+        }
+        if work_pending {
+            if present_log_once_new((queue.to_u64(), planes.len() as u64, "busy-defer")) {
+                eprintln!(
+                    "[PresentX] deferring present: queue work pending on queue {queue:?} ({} plane(s)); snapshot kept for the next present instead of showing stale pixels",
+                    planes.len()
+                );
+            }
+            return Ok(());
         }
         struct PlaneSnapshot {
             handle: GraphicsHandle,
@@ -1948,14 +2071,29 @@ impl GraphicsContext {
             (s.rendered_epoch > 0 && s.rendered_epoch <= s.presented_epoch && s.draws == 0)
                 || (s.rendered_epoch == 0 && s.draws == 0 && s.clear_epoch > 0)
         });
+        let guest_indices: Vec<usize> = planes.iter().map(|plane| plane.guest_index).collect();
+        let bottom_first = present_bottom_first_override();
         let Some((base_index, selection_rule)) = select_present_base_plane_with_rule(
             planes,
             &areas,
             &drawn,
             &fresh,
             demote_plane0,
+            bottom_first,
             present_plane_env_override(),
         ) else {
+            // Bottom-first with no admitted guest plane 0 (it was
+            // unregistered at the service layer or rejected above):
+            // drop the present rather than promoting a later plane to
+            // base, mirroring the native reference port/the Metal reference port. The guest re-presents
+            // next frame; no epoch or draw count advances.
+            if bottom_first
+                && present_log_once_new((queue.to_u64(), planes.len() as u64, "bottom-first"))
+            {
+                eprintln!(
+                    "[PresentX] bottom-first: guest plane 0 missing from admitted planes {guest_indices:?}; dropping present instead of promoting a later plane (unset XENORA_PRESENT_ORDER to use the default rule)"
+                );
+            }
             return Ok(());
         };
         if self.backend_id != GraphicsBackendId::MetalNative {
@@ -2353,6 +2491,7 @@ impl GraphicsContext {
                 .iter()
                 .zip(planes.iter())
                 .map(|(snapshot, plane)| PresentPlaneLayoutPlane {
+                    guest_index: plane.guest_index,
                     handle: snapshot.handle,
                     width: snapshot.width,
                     height: snapshot.height,
@@ -2366,8 +2505,9 @@ impl GraphicsContext {
             base_index,
         ));
         eprintln!(
-            "[PHOENIX-MULTIPLANE-PRESENTED] seq={seq} planes={} base={base_index} selection={selection_rule} size={width}x{height} draws={total_draws}",
-            planes.len()
+            "[PHOENIX-MULTIPLANE-PRESENTED] seq={seq} planes={} base={base_index} base_guest={} guest={guest_indices:?} selection={selection_rule} size={width}x{height} draws={total_draws}",
+            planes.len(),
+            guest_indices[base_index]
         );
         eprintln!(
             "[PHOENIX-V36.4-PRESENTED] seq={seq} target={:?} size={width}x{height} draws={total_draws}; explicit guest planes",
@@ -2880,6 +3020,7 @@ mod multiplane_present_tests {
     #[test]
     fn base_plane_is_the_first_hdr10_plane() {
         let plane = |colour_space| PresentPlane {
+            guest_index: 0,
             token: 0,
             count: 1,
             resources_null: false,
@@ -2893,6 +3034,7 @@ mod multiplane_present_tests {
         // The HDR10 pick requires a nonempty resource list, mirroring
         // larp's base-plane predicate; otherwise fall back to plane 0.
         let hdr10_no_resources = PresentPlane {
+            guest_index: 0,
             token: 0,
             count: 0,
             resources_null: false,
@@ -2900,6 +3042,7 @@ mod multiplane_present_tests {
             colour_space: HDR10_COLOUR_SPACE,
         };
         let hdr10_null_resources = PresentPlane {
+            guest_index: 0,
             token: 0,
             count: 1,
             resources_null: true,
@@ -2926,14 +3069,15 @@ mod multiplane_present_tests {
         assert_eq!(parse_present_plane_override(Some("")), None);
         assert_eq!(parse_present_plane_override(None), None);
 
-        let plane = |colour_space| PresentPlane {
+        let plane = |guest_index, colour_space| PresentPlane {
+            guest_index,
             token: 0,
             count: 1,
             resources_null: false,
             resource: GraphicsHandle::NULL,
             colour_space,
         };
-        let planes = [plane(0), plane(HDR10_COLOUR_SPACE), plane(0)];
+        let planes = [plane(0, 0), plane(1, HDR10_COLOUR_SPACE), plane(2, 0)];
         // In-range override beats the HDR10 rule in either direction.
         assert_eq!(
             select_present_base_plane(&planes, &[], &[], Some(2)),
@@ -2952,20 +3096,38 @@ mod multiplane_present_tests {
             select_present_base_plane(&planes, &[], &[], Some(99)),
             Some(1)
         );
+        // The override matches the preserved guest index, not the slice
+        // position: with guest plane 0 dropped upstream, `Some(0)` must
+        // not select the surviving first plane (guest 1); it falls
+        // through to the HDR10 rule (guest 2 at slice position 1).
+        let dropped0 = [plane(1, 0), plane(2, HDR10_COLOUR_SPACE)];
+        assert_eq!(
+            select_present_base_plane(&dropped0, &[], &[], Some(0)),
+            Some(1)
+        );
+        assert_eq!(
+            select_present_base_plane(&dropped0, &[], &[], Some(2)),
+            Some(1)
+        );
+        assert_eq!(
+            select_present_base_plane(&dropped0, &[], &[], Some(1)),
+            Some(0)
+        );
         assert_eq!(select_present_base_plane(&[], &[], &[], Some(0)), None);
     }
 
     #[test]
     fn present_base_selection_largest_drawn_only_when_strictly_larger_than_plane0() {
-        let plane = |colour_space| PresentPlane {
+        let plane = |guest_index, colour_space| PresentPlane {
+            guest_index,
             token: 0,
             count: 1,
             resources_null: false,
             resource: GraphicsHandle::NULL,
             colour_space,
         };
-        let sdr_pair = [plane(0), plane(0)];
-        let sdr_trio = [plane(0), plane(0), plane(0)];
+        let sdr_pair = [plane(0, 0), plane(1, 0)];
+        let sdr_trio = [plane(0, 0), plane(1, 0), plane(2, 0)];
         // Small (clear/UI) plane 0, larger drawn scene behind it: the
         // largest drawn plane is the base.
         assert_eq!(
@@ -2996,7 +3158,7 @@ mod multiplane_present_tests {
             Some(0)
         );
         // HDR10 still beats a larger drawn SDR plane.
-        let hdr_last = [plane(0), plane(0), plane(HDR10_COLOUR_SPACE)];
+        let hdr_last = [plane(0, 0), plane(1, 0), plane(2, HDR10_COLOUR_SPACE)];
         assert_eq!(
             select_present_base_plane(&hdr_last, &[4, 64, 4], &[true, true, true], None),
             Some(2)
@@ -3036,6 +3198,7 @@ mod multiplane_present_tests {
             parse_guest_present_planes(&memory, 2, 0x10000).unwrap(),
             vec![
                 GuestPresentPlane {
+                    guest_index: 0,
                     token: 0xaa,
                     count: 1,
                     resources_null: false,
@@ -3043,6 +3206,7 @@ mod multiplane_present_tests {
                     colour_space: 0,
                 },
                 GuestPresentPlane {
+                    guest_index: 1,
                     token: 0xbb,
                     count: 2,
                     resources_null: false,
@@ -3083,6 +3247,7 @@ mod multiplane_present_tests {
             Ok(())
         });
         let plane = |resource| PresentPlane {
+            guest_index: 0,
             token: 0,
             resource,
             count: 1,
@@ -3115,6 +3280,7 @@ mod multiplane_present_tests {
             queue,
             &[
                 PresentPlane {
+                    guest_index: 0,
                     token: 0,
                     count: 1,
                     resources_null: false,
@@ -3122,6 +3288,7 @@ mod multiplane_present_tests {
                     colour_space: 0,
                 },
                 PresentPlane {
+                    guest_index: 0,
                     token: 0,
                     count: 1,
                     resources_null: false,
@@ -3165,6 +3332,7 @@ mod multiplane_present_tests {
             queue,
             &[
                 PresentPlane {
+                    guest_index: 0,
                     token: 0,
                     count: 1,
                     resources_null: false,
@@ -3172,6 +3340,7 @@ mod multiplane_present_tests {
                     colour_space: 0,
                 },
                 PresentPlane {
+                    guest_index: 0,
                     token: 0,
                     count: 1,
                     resources_null: false,
@@ -3212,6 +3381,7 @@ mod multiplane_present_tests {
             queue,
             &[
                 PresentPlane {
+                    guest_index: 0,
                     token: 0,
                     count: 1,
                     resources_null: false,
@@ -3219,6 +3389,7 @@ mod multiplane_present_tests {
                     colour_space: 0,
                 },
                 PresentPlane {
+                    guest_index: 0,
                     token: 0,
                     count: 1,
                     resources_null: false,
@@ -3251,6 +3422,7 @@ mod multiplane_present_tests {
         g.backend_id = GraphicsBackendId::MetalNative;
         let seen = capturing_presenter(&mut g);
         let plane = |resource| PresentPlane {
+            guest_index: 0,
             token: 0,
             count: 1,
             resources_null: false,
@@ -3284,6 +3456,7 @@ mod multiplane_present_tests {
         g.backend_id = GraphicsBackendId::MetalNative;
         let seen = capturing_presenter(&mut g);
         let plane = |resource| PresentPlane {
+            guest_index: 0,
             token: 0,
             count: 1,
             resources_null: false,
@@ -3316,6 +3489,7 @@ mod multiplane_present_tests {
         g.backend_id = GraphicsBackendId::MetalNative;
         let seen = capturing_presenter(&mut g);
         let plane = |resource| PresentPlane {
+            guest_index: 0,
             token: 0,
             count: 1,
             resources_null: false,
@@ -3349,6 +3523,7 @@ mod multiplane_present_tests {
         g.backend_id = GraphicsBackendId::MetalNative;
         let seen = capturing_presenter(&mut g);
         let plane = |resource| PresentPlane {
+            guest_index: 0,
             token: 0,
             count: 1,
             resources_null: false,
@@ -3383,6 +3558,7 @@ mod multiplane_present_tests {
             queue,
             &[
                 PresentPlane {
+                    guest_index: 0,
                     token: 0,
                     count: 1,
                     resources_null: false,
@@ -3390,6 +3566,7 @@ mod multiplane_present_tests {
                     colour_space: 0,
                 },
                 PresentPlane {
+                    guest_index: 0,
                     token: 0,
                     count: 1,
                     resources_null: false,
@@ -3406,7 +3583,7 @@ mod multiplane_present_tests {
     }
 
     #[test]
-    fn present_skips_unusable_planes_and_snapshots_suspended_queues() {
+    fn present_skips_unusable_planes_and_defers_while_queue_work_pending() {
         let mut g = GraphicsContext::new();
         let device = g.create_device().unwrap();
         let queue = g
@@ -3417,6 +3594,7 @@ mod multiplane_present_tests {
         g.backend_id = GraphicsBackendId::MetalNative;
         let seen = capturing_presenter(&mut g);
         let plane = |resource| PresentPlane {
+            guest_index: 0,
             token: 0,
             count: 1,
             resources_null: false,
@@ -3450,10 +3628,20 @@ mod multiplane_present_tests {
             fence: GraphicsHandle::NULL,
             value: 1,
         });
+        // Work pending on the queue defers the present: nothing is
+        // shown, no epoch advances, and the snapshot is kept for the
+        // next present once the queued work has run (the native reference port holds
+        // PresentX behind held queue work the same way). The failed
+        // flag alone, with the job queue drained, does not defer.
+        g.present_display_planes(queue, &[plane(base)]).unwrap();
+        assert_eq!(g.present_sequence, 2);
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert!(g.phoenix_v36_pending(queue));
+        g.queues.get_mut(&queue).unwrap().phoenix_v36_jobs.clear();
         g.present_display_planes(queue, &[plane(base)]).unwrap();
         assert_eq!(g.present_sequence, 3);
         assert_eq!(seen.lock().unwrap()[2].0, vec![9; 16]);
-        assert!(g.phoenix_v36_pending(queue));
+        assert!(!g.phoenix_v36_pending(queue));
     }
 
     #[test]
@@ -3494,11 +3682,11 @@ mod multiplane_present_tests {
     }
 
     #[test]
-    fn present_forces_held_ordinary_signals_behind_unmet_wait() {
-        // Frame-boundary shortcut (larp `queue::release_held_at_present`):
-        // a present force-applies ordinary signals held behind an unmet
-        // wait, so the signal does not survive across frames; the wait's
-        // producer value itself is not invented.
+    fn present_does_not_force_held_ordinary_signals_behind_unmet_wait() {
+        // MetalWatch trap-baremetal-valuewait-stall (#1085): a present must
+        // not invent producer completion. An ordinary signal held behind an
+        // unmet wait stays held across the present and releases only when
+        // the wait's producer genuinely signals.
         let mut g = GraphicsContext::new();
         let device = g.create_device().unwrap();
         let queue = g
@@ -3518,6 +3706,7 @@ mod multiplane_present_tests {
         g.present_display_planes(
             queue,
             &[PresentPlane {
+                guest_index: 0,
                 token: 0,
                 count: 1,
                 resources_null: false,
@@ -3527,10 +3716,16 @@ mod multiplane_present_tests {
         )
         .unwrap();
 
-        assert_eq!(g.fence_completed_value(out).unwrap(), 5);
+        // Not forced by the present: the held signal survives the frame.
+        assert_eq!(g.fence_completed_value(out).unwrap(), 0);
         assert_eq!(g.fence_completed_value(gate).unwrap(), 0);
         assert_eq!(*seen.lock().unwrap(), vec![(scene_pixels, 2, 2, 1)]);
         assert_eq!(g.present_sequence, 1);
+        // Genuine producer signal releases the held signal via normal drain
+        // (restore the CPU backend the fences were created under first).
+        g.backend_id = GraphicsBackendId::SoftwareReference;
+        g.fence_signal(gate, 3).unwrap();
+        assert_eq!(g.fence_completed_value(out).unwrap(), 5);
         g.destroy_fence(out).unwrap();
     }
 
@@ -3586,6 +3781,7 @@ mod multiplane_present_tests {
         g.backend_id = GraphicsBackendId::MetalNative;
         let seen = capturing_presenter(&mut g);
         let plane = |resource| PresentPlane {
+            guest_index: 0,
             token: 0,
             count: 1,
             resources_null: false,
@@ -3618,6 +3814,7 @@ mod multiplane_present_tests {
         g.backend_id = GraphicsBackendId::MetalNative;
         let seen = capturing_presenter(&mut g);
         let plane = |resource| PresentPlane {
+            guest_index: 0,
             token: 0,
             count: 1,
             resources_null: false,
@@ -3679,6 +3876,7 @@ mod multiplane_present_tests {
         let (mut g, queue, dst, src) = present_resolve_setup();
         let seen = capturing_presenter(&mut g);
         let plane = |resource| PresentPlane {
+            guest_index: 0,
             token: 0,
             count: 1,
             resources_null: false,
@@ -3730,6 +3928,7 @@ mod multiplane_present_tests {
         let hud = presentable_plane(&mut g, device, 0x20000, 2, 2, &[200u8; 16], 1, 0, 1);
         let seen = capturing_presenter(&mut g);
         let plane = |resource| PresentPlane {
+            guest_index: 0,
             token: 0,
             count: 1,
             resources_null: false,
@@ -3779,6 +3978,7 @@ mod multiplane_present_tests {
             parse_guest_present_planes(&memory, 2, 0x10000).unwrap(),
             vec![
                 GuestPresentPlane {
+                    guest_index: 0,
                     token: 7,
                     count: 1,
                     resources_null: false,
@@ -3786,6 +3986,7 @@ mod multiplane_present_tests {
                     colour_space: 0,
                 },
                 GuestPresentPlane {
+                    guest_index: 1,
                     token: 7,
                     count: 1,
                     resources_null: false,
@@ -3916,6 +4117,7 @@ mod multiplane_present_tests {
         g.backend_id = GraphicsBackendId::MetalNative;
         let seen = capturing_presenter(&mut g);
         let plane = |resource| PresentPlane {
+            guest_index: 0,
             token: 0,
             count: 1,
             resources_null: false,
@@ -3961,6 +4163,7 @@ mod multiplane_present_tests {
         g.present_display_planes(
             queue,
             &[PresentPlane {
+                guest_index: 0,
                 token: 0,
                 count: 1,
                 resources_null: false,
@@ -3988,25 +4191,52 @@ mod multiplane_present_tests {
 
     #[test]
     fn present_selection_rule_tags_each_rule() {
-        let plane = |colour_space| PresentPlane {
+        let plane = |guest_index, colour_space| PresentPlane {
+            guest_index,
             token: 0,
             count: 1,
             resources_null: false,
             resource: GraphicsHandle::NULL,
             colour_space,
         };
-        let hdr = [plane(0), plane(HDR10_COLOUR_SPACE)];
+        let hdr = [plane(0, 0), plane(1, HDR10_COLOUR_SPACE)];
         assert_eq!(
-            select_present_base_plane_with_rule(&hdr, &[], &[], &[], false, None),
+            select_present_base_plane_with_rule(&hdr, &[], &[], &[], false, false, None),
             Some((1, "hdr10"))
         );
         assert_eq!(
-            select_present_base_plane_with_rule(&hdr, &[], &[], &[], false, Some(0)),
+            select_present_base_plane_with_rule(&hdr, &[], &[], &[], false, false, Some(0)),
             Some((0, "env-override"))
         );
-        let sdr = [plane(0), plane(0)];
+        // Bottom-first: guest plane 0 is the base even over HDR10 and a
+        // larger drawn later plane (the the native reference port/the Metal reference port order), and
+        // with guest plane 0 absent there is no base at all — the
+        // caller drops the present instead of promoting a later plane.
         assert_eq!(
-            select_present_base_plane_with_rule(&sdr, &[4, 16], &[false, true], &[], false, None),
+            select_present_base_plane_with_rule(&hdr, &[4, 64], &[true, true], &[], false, true, None),
+            Some((0, "bottom-first"))
+        );
+        let without_guest0 = [plane(1, 0), plane(2, HDR10_COLOUR_SPACE)];
+        assert_eq!(
+            select_present_base_plane_with_rule(
+                &without_guest0, &[], &[], &[], false, true, None
+            ),
+            None
+        );
+        // The env override still wins over bottom-first when it names a
+        // present guest plane.
+        assert_eq!(
+            select_present_base_plane_with_rule(&hdr, &[], &[], &[], false, true, Some(1)),
+            Some((1, "env-override"))
+        );
+        assert!(parse_present_bottom_first(Some("bottom-first")));
+        assert!(parse_present_bottom_first(Some("in-order")));
+        assert!(parse_present_bottom_first(Some("guest-order")));
+        assert!(!parse_present_bottom_first(Some("largest")));
+        assert!(!parse_present_bottom_first(None));
+        let sdr = [plane(0, 0), plane(1, 0)];
+        assert_eq!(
+            select_present_base_plane_with_rule(&sdr, &[4, 16], &[false, true], &[], false, false, None),
             Some((1, "largest-drawn"))
         );
         // Equal area: without demotion the tie keeps plane 0; with
@@ -4017,6 +4247,7 @@ mod multiplane_present_tests {
                 &[4, 4],
                 &[false, true],
                 &[false, true],
+                false,
                 false,
                 None
             ),
@@ -4029,12 +4260,13 @@ mod multiplane_present_tests {
                 &[false, true],
                 &[false, true],
                 true,
+                false,
                 None
             ),
             Some((1, "fresh-equal-area"))
         );
         // Trio of equal-area planes: the earliest fresh one wins.
-        let trio = [plane(0), plane(0), plane(0)];
+        let trio = [plane(0, 0), plane(1, 0), plane(2, 0)];
         assert_eq!(
             select_present_base_plane_with_rule(
                 &trio,
@@ -4042,6 +4274,7 @@ mod multiplane_present_tests {
                 &[false, true, true],
                 &[false, true, true],
                 true,
+                false,
                 None
             ),
             Some((1, "fresh-equal-area"))
@@ -4053,6 +4286,7 @@ mod multiplane_present_tests {
                 &[false, true, true],
                 &[false, false, true],
                 true,
+                false,
                 None
             ),
             Some((2, "fresh-equal-area"))
@@ -4067,12 +4301,13 @@ mod multiplane_present_tests {
                 &[false, true, true],
                 &[false, true, true],
                 true,
+                false,
                 None
             ),
             Some((2, "largest-drawn"))
         );
         assert_eq!(
-            select_present_base_plane_with_rule(&[], &[], &[], &[], false, None),
+            select_present_base_plane_with_rule(&[], &[], &[], &[], false, false, None),
             None
         );
         // The wrapped selector agrees on the index.
@@ -4195,6 +4430,7 @@ mod multiplane_present_tests {
             parse_guest_present_planes(&memory, 1, 0x10000).unwrap(),
             vec![
                 GuestPresentPlane {
+                    guest_index: 0,
                     token: 0x2a,
                     count: 1,
                     resources_null: false,
@@ -4202,6 +4438,7 @@ mod multiplane_present_tests {
                     colour_space: HDR10_COLOUR_SPACE,
                 },
                 GuestPresentPlane {
+                    guest_index: 1,
                     token: 0x2a,
                     count: 1,
                     resources_null: false,
@@ -4329,6 +4566,7 @@ mod multiplane_present_tests {
     fn plane_layout_tracker_emits_once_per_layout_change() {
         let layout_plane =
             |id: u32, width: usize, height: usize, dxgi_format: u32| PresentPlaneLayoutPlane {
+                guest_index: (id - 1) as usize,
                 handle: GraphicsHandle { id, generation: 1 },
                 width,
                 height,
@@ -4383,6 +4621,7 @@ mod multiplane_present_tests {
             42,
             vec![
                 PresentPlaneLayoutPlane {
+                    guest_index: 1,
                     handle: GraphicsHandle {
                         id: 1,
                         generation: 1,
@@ -4393,6 +4632,7 @@ mod multiplane_present_tests {
                     colour_space: 0,
                 },
                 PresentPlaneLayoutPlane {
+                    guest_index: 2,
                     handle: GraphicsHandle {
                         id: 2,
                         generation: 1,
@@ -4410,6 +4650,10 @@ mod multiplane_present_tests {
         assert!(line.contains("planes=2"), "{line}");
         assert!(line.contains("640x360 fmt=28 cs=0"), "{line}");
         assert!(line.contains("1280x720 fmt=87 cs=12"), "{line}");
+        // Guest indices survive host filtering: a promoted guest plane 1
+        // at slice position 0 reads p0g1, never p0g0.
+        assert!(line.contains("p0g1="), "{line}");
+        assert!(line.contains("p1g2="), "{line}");
         assert!(line.contains("shown=1"), "{line}");
         assert!(line.contains("composite=true"), "{line}");
     }

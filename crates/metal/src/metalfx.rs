@@ -164,6 +164,34 @@
 //! stale-size scaler into a black or stretched frame. Frame
 //! generation itself is not adopted: `interpolation` stays refused
 //! above. No larp-amd measurement is claimed for Xenora.
+//!
+//! Research note (paveledits/ScarlettMac `d39973f`, inspected
+//! 2026-12-13): ScarlettMac's December 12 report
+//! (<https://github.com/paveledits/ScarlettMac/blob/d39973f/docs/measurements/2026-12-12-scarlettmac-prologue.md>)
+//! averages 30.20 FPS (walks 5+6, frame generation off, M3 Max)
+//! rendering at 853x480 upscaled to 1280x720 — an internal-resolution
+//! ratio of 0.667 of the output, a 1.50x upscale. Its leanings here:
+//! the one spatial-MetalFX walk (walk 3, 29.61 FPS) sits within noise
+//! of the temporal walks (29.75/30.65), while the same-settings
+//! warm-up walk-to-walk delta (27.24 cold-compiling to 29.13 warm)
+//! is larger, so on this evidence temporal's premium over spatial at
+//! equal internal resolution is small and Xenora's colour-only
+//! refusal of `temporal` (no guest depth/motion/jitter in the
+//! present stream) forfeits little measurable present-path time.
+//! The transferable lever is therefore the internal resolution
+//! itself, which Xenora already exposes as `XENORA_RENDER_SCALE`
+//! (`[0.5, 1.0)`, default off, present-bound retained draws only in
+//! `runner_graphics.rs`) paired with `spatial` here: scale 0.667 at a
+//! 720p present reproduces ScarlettMac's 853x480 exactly. What does
+//! not transfer: draw distance 0.7, crowd/traffic 0.5, dropping the
+//! finest texture mip level, and skipping ray passes are guest-game
+//! / the Wine reference launcher-renderer settings on a Wine+DirectMetal pinned renderer,
+//! none of which a present-path scaler stage can enact; ScarlettMac's
+//! macOS memory guard stopping native-sampling attempts is likewise
+//! a guest-renderer memory outcome, while this stage's intermediates
+//! are already single bounded private textures recreated only on
+//! configuration change. No ScarlettMac measurement is claimed for
+//! Xenora.
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -481,6 +509,22 @@ fn validate_stage_extents(stage: &PresentationStageDesc) -> Result<(), MetalErro
             ));
         }
     }
+    // The viewport rectangle `(x, y, width, height)` is where the quad
+    // (and the scaler output) lands inside the target; a zero-size or
+    // out-of-target rectangle is a malformed stage the post-processor
+    // exists to refuse before any encode is attempted.
+    let (vx, vy, vw, vh) = stage.viewport;
+    let (tw, th) = stage.target_extent;
+    let inside = vw > 0
+        && vh > 0
+        && vx.checked_add(vw).is_some_and(|end| end <= tw)
+        && vy.checked_add(vh).is_some_and(|end| end <= th);
+    if !inside {
+        return Err(MetalError::new(
+            "metalfx prepare",
+            format!("viewport {vx},{vy} {vw}x{vh} must be nonzero and lie inside target {tw}x{th}"),
+        ));
+    }
     Ok(())
 }
 
@@ -643,14 +687,20 @@ pub const fn spatial_supported_input_format(format: MTLPixelFormat) -> bool {
 }
 
 /// Whether `live` already describes the scaler `requested` asks for.
-/// Extents and output format must match; the input format deliberately
-/// does not, because it is only the initial guess from
-/// `MetalFxSpatialConfig::new` — `encode` adapts the live scaler to the
-/// actual source texture format (see module docs).
+/// Extents (buffer and picture-in-buffer content), and output format
+/// must match; the input format deliberately does not, because it is
+/// only the initial guess from `MetalFxSpatialConfig::new` — `encode`
+/// adapts the live scaler to the actual source texture format (see
+/// module docs). The content rectangle must match: `encode` feeds the
+/// *stored* config's content rect to the scaler, so a cache hit across
+/// a picture-rect change on the same buffer/output would silently
+/// scale the stale region (the larp-amd #622 stale-geometry class).
 #[must_use]
 fn same_scaler_shape(live: MetalFxSpatialConfig, requested: MetalFxSpatialConfig) -> bool {
     live.input_width == requested.input_width
         && live.input_height == requested.input_height
+        && live.input_content_width == requested.input_content_width
+        && live.input_content_height == requested.input_content_height
         && live.output_width == requested.output_width
         && live.output_height == requested.output_height
         && live.output_format == requested.output_format
@@ -785,6 +835,7 @@ impl MetalFxSpatialStage {
         self.output_texture = None;
         self.failed_config = Some(config);
         self.unsupported_adapted_format = None;
+        self.adaptation_logged = false;
         self.log_fallback_once(reason, detail);
     }
 
@@ -826,9 +877,15 @@ impl MetalFxSpatialStage {
         }
         // Configuration changed (or first use): drop the previous scaler
         // before attempting creation so a failure cannot encode stale work.
+        // The encode-time format-adaptation block is per-configuration
+        // too: an extents/format combination whose adapted scaler build
+        // returned nil must not suppress the retry for a *different*
+        // configuration that arrives later (see the field docs).
         self.config = None;
         self.scaler = None;
         self.output_texture = None;
+        self.unsupported_adapted_format = None;
+        self.adaptation_logged = false;
 
         if !spatial_scaler_os_supported() {
             let detail = format!(
@@ -1326,7 +1383,16 @@ impl MetalFxLanczosStage {
             self.fail(config, "input-format", detail);
             return None;
         }
-        let same_config = self.config == Some(config);
+        // A cache hit must also be for this device: the kernel and the
+        // intermediate were created on the device that configured them,
+        // and encoding another device's texture into this device's
+        // command buffer would be invalid. A device change falls
+        // through to recreation below.
+        let same_config = self.config == Some(config)
+            && self
+                .kernel_device
+                .as_ref()
+                .is_some_and(|d| std::ptr::eq(&**d, device));
         if same_config
             && let (Some(_kernel), Some(intermediate)) = (&self.kernel, &self.intermediate)
         {
@@ -1369,9 +1435,12 @@ impl MetalFxLanczosStage {
         };
         let _ = &kernel;
 
-        let intermediate = match reusable_intermediate {
-            Some(texture)
-                if lanczos_intermediate_reusable(
+        // A reused intermediate must also belong to this device; a
+        // texture from another device cannot be the destination of
+        // this device's MPS encode.
+        let reusable_ok = reusable_intermediate.is_some_and(|texture| {
+            std::ptr::eq(&*texture.device(), device)
+                && lanczos_intermediate_reusable(
                     texture.width(),
                     texture.height(),
                     texture.pixelFormat(),
@@ -1380,10 +1449,10 @@ impl MetalFxLanczosStage {
                     config.output_width,
                     config.output_height,
                     config.output_format,
-                ) =>
-            {
-                texture.clone()
-            }
+                )
+        });
+        let intermediate = match reusable_intermediate {
+            Some(texture) if reusable_ok => texture.clone(),
             _ => {
                 // SAFETY: extents were validated above and RGBA8Unorm
                 // is valid on all Apple GPUs; the descriptor is fully
@@ -1806,6 +1875,14 @@ mod tests {
         // though the presenter keeps requesting its RGBA8 guess.
         assert!(same_scaler_shape(bgra, rgba));
         assert!(same_scaler_shape(rgba, bgra));
+        // A picture-rect change on the same buffer/output is a real
+        // reconfiguration: `encode` feeds the stored config's content
+        // rect to the scaler, so reusing the live scaler would scale
+        // the stale region.
+        let picture_in_buffer =
+            MetalFxSpatialConfig::new_with_input_content((1920, 1080), (1280, 720), (2560, 1440));
+        assert!(!same_scaler_shape(picture_in_buffer, rgba));
+        assert!(!same_scaler_shape(rgba, picture_in_buffer));
         // Any extent or output-format change is a real reconfiguration.
         let other_out = MetalFxSpatialConfig::new((1920, 1080), (1920, 1080));
         assert!(!same_scaler_shape(rgba, other_out));
@@ -1858,6 +1935,56 @@ mod tests {
                 .is_err()
         );
         assert_eq!(processor.frames_seen(), 2);
+    }
+
+    #[test]
+    fn metalfx_post_processor_rejects_viewport_outside_target() {
+        let mut processor = MetalFxPostProcessor::new(MetalFxMode::Spatial);
+        // The test helper's viewport is the full target: valid.
+        processor
+            .prepare(&stage((1280, 720), (1920, 1080)))
+            .unwrap();
+        assert_eq!(processor.frames_seen(), 1);
+        // Zero-size, overflowing and out-of-target viewports refuse
+        // before counting a frame.
+        for viewport in [
+            (0, 0, 0, 1080),
+            (0, 0, 1920, 0),
+            (100, 0, 1920, 1080),
+            (0, 100, 1920, 1080),
+            (usize::MAX, 0, 2, 1080),
+        ] {
+            let mut bad = stage((1280, 720), (1920, 1080));
+            bad.viewport = viewport;
+            assert!(
+                processor.prepare(&bad).is_err(),
+                "viewport {viewport:?} must refuse"
+            );
+        }
+        assert_eq!(processor.frames_seen(), 1);
+    }
+
+    #[test]
+    fn metalfx_spatial_ensure_config_change_clears_format_adaptation_block() {
+        // No GPU on this host: nothing to verify (same early-return
+        // shape as the presenter tests in `presentation.rs`).
+        let Ok(gpu) = crate::compute::NativeCompute::new() else {
+            return;
+        };
+        let mut stage = MetalFxSpatialStage::new();
+        stage.unsupported_adapted_format = Some(MTLPixelFormat::BGRA8Unorm);
+        stage.adaptation_logged = true;
+        // A configuration change (here: first use of a new extent)
+        // must clear the previous configuration's format block, so a
+        // later encode retries adaptation instead of permanently
+        // falling back. The clear happens whether scaler creation
+        // succeeds or fails, so only the cleared state is asserted.
+        let _ = stage.ensure(
+            gpu.device(),
+            MetalFxSpatialConfig::new((1280, 720), (1920, 1080)),
+        );
+        assert_eq!(stage.unsupported_adapted_format, None);
+        assert!(!stage.adaptation_logged);
     }
 
     #[test]

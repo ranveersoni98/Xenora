@@ -172,7 +172,12 @@ impl Waitable {
             } => {
                 if owner.is_none_or(|owner| owner == teb) {
                     *owner = Some(teb);
-                    *recursion += 1;
+                    // Saturating: the wait path traps at the i32::MAX
+                    // recursion limit before consuming, but a direct
+                    // consumer must never wrap the count to 0 (which
+                    // would manufacture a free mutex still owned) or
+                    // panic on overflow in a debug build.
+                    *recursion = (*recursion).saturating_add(1);
                     return std::mem::take(abandoned);
                 }
             }
@@ -297,6 +302,17 @@ fn insert_waitable_handle(
     access: u32,
 ) -> Result<u64, ExitReason> {
     let Some(handle) = objects.next_handle() else {
+        // The documented refusal is NULL + ERROR_NOT_ENOUGH_MEMORY; name
+        // Xenora's handle-table bound in the log so a guest that ignores
+        // the NULL and faults later can still be attributed to this
+        // refusal instead of looking like a guest-code null deref.
+        static EXHAUSTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = EXHAUSTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 64 || n % 1024 == 0 {
+            eprintln!(
+                "[handle-exhausted] insert_waitable teb={teb:#x} occurrence={n} (returning NULL+ERROR_NOT_ENOUGH_MEMORY)"
+            );
+        }
         return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
     };
     objects.insert_handle(
@@ -687,7 +703,7 @@ fn signal_waitable(object: &mut Waitable, access: u32, teb: u64) -> Result<bool,
             if *owner != Some(teb) {
                 return Err(ERROR_NOT_OWNER);
             }
-            *recursion -= 1;
+            *recursion = (*recursion).saturating_sub(1);
             if *recursion == 0 {
                 *owner = None;
                 return Ok(true);
@@ -1171,6 +1187,11 @@ fn try_satisfy_pulsed(
         .any(|&position| guards[position].at_recursion_limit())
     {
         // Windows raises STATUS_MUTANT_LIMIT_EXCEEDED; exceptions are unsupported.
+        // Name the cause in the fault report: the dispatcher's [fe-fault]
+        // line only identifies the wait service, not the mutant limit.
+        eprintln!(
+            "[mutant-limit] teb={teb:#x} mutex recursion at the i32::MAX limit (STATUS_MUTANT_LIMIT_EXCEEDED; trapping as an unsupported exception)"
+        );
         return Some(Err(ExitReason::IllegalInstruction(0xFE)));
     }
     let first = distinct[ready[0]].0 as u64;
@@ -1481,12 +1502,24 @@ pub(super) fn release_semaphore_typed(
 /// token costs one failed CAS and a re-park; a lost release (releaser
 /// freed the word but its semaphore post never landed) is recovered.
 /// Token-as-lock semaphores (`maximum == 1`) are never forced.
+///
+/// That recheck premise is verified for the lock-word futex shape the
+/// breaker was added for; it is NOT established for a ticket/count wait
+/// on the same primitive shape (a ring consumer that proceeds on wake
+/// without re-reading its count would copy an unwritten slot on a
+/// forced token). This function cannot distinguish the two waiters --
+/// it sees only the waitable -- so every injection is logged
+/// unconditionally (the scheduler rate-limits injections to one per
+/// parked thread per 4096 turns after a 50,000-turn park, bounding the
+/// volume): a `[stall-breaker]` line immediately before a guest fault
+/// on a thread parked on this semaphore is the discriminator for that
+/// case, and `XENORA_STALL_BREAKER=0` is the A/B switch.
 pub(super) fn force_semaphore_token(
     state: &ServicesState,
     waitable: &Arc<Mutex<Waitable>>,
 ) -> bool {
     let waitable_ptr = Arc::as_ptr(waitable) as u64;
-    {
+    let maximum = {
         let mut guard = waitable.lock().expect("guest waitable state");
         let Waitable::Semaphore { count, maximum, .. } = &mut *guard else {
             return false;
@@ -1495,14 +1528,14 @@ pub(super) fn force_semaphore_token(
             return false;
         }
         *count += 1;
-    }
+        *maximum
+    };
     static FORCED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = FORCED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    if n == 1 || n % 1024 == 0 {
-        eprintln!(
-            "[stall-breaker] forced semaphore token ptr={waitable_ptr:#x} occurrence={n} (futex waiter parked past stall bound; guest CAS recheck arbitrates)"
-        );
-    }
+    eprintln!(
+        "[stall-breaker] forced semaphore token ptr={waitable_ptr:#x} occurrence={n} count=0->1 maximum={maximum} gen={} (futex waiter parked past stall bound; lock-word CAS recheck arbitrates, ticket/count recheck unverified)",
+        state.hooks.wake_generation()
+    );
     wake_object_waiters(state);
     true
 }
@@ -1940,7 +1973,7 @@ pub(super) fn release_mutex_typed(
     if *owner != Some(teb) {
         return state.fail(teb, ERROR_NOT_OWNER, 0);
     }
-    *recursion -= 1;
+    *recursion = (*recursion).saturating_sub(1);
     if *recursion == 0 {
         *owner = None;
         wake_object_waiters(state);
@@ -3253,6 +3286,105 @@ mod tests {
         assert!(event_trace_filtered_due(10_000));
         assert!(!event_trace_filtered_due(10_001));
     }
+
+    #[test]
+    fn named_event_creation_has_no_xenora_name_cap() {
+        // A former 128-name sub-cap returned NULL+ERROR_NOT_ENOUGH_MEMORY
+        // for the 129th distinct named event while handles remained,
+        // unlike named mutexes/semaphores which have no name cap.
+        let (state, mut memory) = test_state();
+        for index in 0..140usize {
+            let wide: Vec<u8> = format!("CappedEv{index}")
+                .encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            memory.write_bytes(TEST_NAME, &wide).unwrap();
+            let handle = create_named_event200(
+                &state,
+                &memory,
+                TEST_TEB,
+                0,
+                TEST_NAME,
+                2,
+                EVENT_ALL_ACCESS,
+            )
+            .unwrap();
+            assert_ne!(handle, 0, "named event {index} must create a handle");
+        }
+    }
+
+    #[test]
+    fn mutex_recursion_count_saturates_instead_of_wrapping() {
+        // Consuming at u32::MAX must not wrap the count to 0 (a free
+        // mutex still owned) or panic on overflow.
+        let waitable = Arc::new(Mutex::new(Waitable::Mutex {
+            owner: Some(TEST_TEB),
+            recursion: u32::MAX,
+            abandoned: false,
+            name: None,
+        }));
+        let mut guard = waitable.lock().unwrap();
+        assert!(!guard.consume_satisfied(TEST_TEB, false));
+        match &*guard {
+            Waitable::Mutex { recursion, .. } => assert_eq!(*recursion, u32::MAX),
+            _ => unreachable!(),
+        }
+        drop(guard);
+        // Releasing at a zero count must not wrap either: it frees the
+        // mutex instead of leaving it owned at u32::MAX.
+        let mut zeroed = Waitable::Mutex {
+            owner: Some(TEST_TEB),
+            recursion: 0,
+            abandoned: false,
+            name: None,
+        };
+        assert_eq!(signal_waitable(&mut zeroed, 0, TEST_TEB), Ok(true));
+        match zeroed {
+            Waitable::Mutex { owner, recursion, .. } => {
+                assert_eq!(owner, None);
+                assert_eq!(recursion, 0);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn mutant_recursion_limit_traps_without_consuming() {
+        let waitable = Arc::new(Mutex::new(Waitable::Mutex {
+            owner: Some(TEST_TEB),
+            recursion: i32::MAX as u32,
+            abandoned: false,
+            name: None,
+        }));
+        let result = try_satisfy(&[&waitable], false, TEST_TEB);
+        assert_eq!(
+            result,
+            Some(Err(ExitReason::IllegalInstruction(0xFE))),
+            "STATUS_MUTANT_LIMIT_EXCEEDED shape is the unsupported-exception trap"
+        );
+        let guard = waitable.lock().unwrap();
+        match &*guard {
+            Waitable::Mutex {
+                owner, recursion, ..
+            } => {
+                assert_eq!(*owner, Some(TEST_TEB));
+                assert_eq!(*recursion, i32::MAX as u32);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn handle_exhaustion_is_a_documented_refusal_not_a_trap() {
+        // Create* refusal contract: NULL handle + ERROR_NOT_ENOUGH_MEMORY,
+        // never an 0xFE trap, when the handle table cannot mint a handle.
+        let (state, _memory) = test_state();
+        state.objects.lock().unwrap().last_handle = u64::MAX - 2;
+        let handle = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
+        assert_eq!(handle, 0);
+        assert_eq!(state.last_error(TEST_TEB), ERROR_NOT_ENOUGH_MEMORY);
+    }
 }
 
 pub(super) fn open_mutex_batch198(
@@ -3353,10 +3485,11 @@ fn create_named_event_inner(
         }
         return Ok(h);
     }
+    // No Xenora-imposed name-count cap: named mutexes and semaphores have
+    // none, live names are bounded by the shared handle table above, and
+    // a sub-cap here manufactures a NULL handle for a guest still well
+    // inside its handle budget.
     o.named_events200.retain(|_, w| w.strong_count() != 0);
-    if o.named_events200.len() >= 128 {
-        return s.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
-    }
     let object = Arc::new(Mutex::new(Waitable::Event {
         manual_reset: flags & 1 != 0,
         signaled: flags & 2 != 0,

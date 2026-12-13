@@ -156,28 +156,52 @@ fn present_x(
             publish_scheduler_fence_cells(state, objects);
             let queue = objects.0.get(&args.rcx).filter(|o| o.kind == Kind::Queue);
             let planes: Vec<_> = match queue {
-                Some(queue) => records
-                    .iter()
-                    .filter_map(|record| {
-                        let obj = objects.0.get(&record.first_resource)?;
-                        // Identity-only admission: registered resource on
-                        // the queue's device (parent). Format/backing are
-                        // left to the structural gate in
-                        // `present_display_planes`; hard-coding flags/format
-                        // here silently dropped planes and promoted later
-                        // (e.g. UI) planes to base.
-                        (obj.kind == Kind::Resource
-                            && obj.parent == queue.parent
-                            && obj.resource.is_some())
-                            .then_some(crate::graphics::PresentPlane {
-                                token: record.token,
-                                resource: obj.handle,
-                                colour_space: record.colour_space,
-                                count: record.count,
-                                resources_null: record.resources_null,
-                            })
-                    })
-                    .collect(),
+                Some(queue) => {
+                    // Preserve each surviving plane's index in the
+                    // guest's original array: dropping an unregistered
+                    // plane here must not re-index the survivors, or
+                    // presentation would mistake guest plane 1 for
+                    // plane 0 (and a promoted overlay would be
+                    // indistinguishable from the scene base in logs).
+                    let mut dropped: Vec<usize> = Vec::new();
+                    let kept: Vec<_> = records
+                        .iter()
+                        .filter_map(|record| {
+                            let obj = objects.0.get(&record.first_resource)?;
+                            // Identity-only admission: registered resource on
+                            // the queue's device (parent). Format/backing are
+                            // left to the structural gate in
+                            // `present_display_planes`; hard-coding flags/format
+                            // here silently dropped planes and promoted later
+                            // (e.g. UI) planes to base.
+                            (obj.kind == Kind::Resource
+                                && obj.parent == queue.parent
+                                && obj.resource.is_some())
+                                .then_some(crate::graphics::PresentPlane {
+                                    guest_index: record.guest_index,
+                                    token: record.token,
+                                    resource: obj.handle,
+                                    colour_space: record.colour_space,
+                                    count: record.count,
+                                    resources_null: record.resources_null,
+                                })
+                        })
+                        .collect();
+                    let kept_indices: Vec<usize> =
+                        kept.iter().map(|plane| plane.guest_index).collect();
+                    dropped.extend(
+                        records.iter().map(|record| record.guest_index).filter(|index| !kept_indices.contains(index)),
+                    );
+                    if dropped.contains(&0) {
+                        static WARN: std::sync::Once = std::sync::Once::new();
+                        WARN.call_once(|| {
+                            eprintln!(
+                                "[PresentX] guest plane 0 unregistered at service layer; dropped guest indices {dropped:?}, kept {kept_indices:?} (indices preserved, no re-index)"
+                            );
+                        });
+                    }
+                    kept
+                }
                 None => Vec::new(),
             };
             let handle = queue.map(|q| q.handle);

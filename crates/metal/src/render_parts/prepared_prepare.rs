@@ -489,30 +489,69 @@ impl NativeCompute {
                             // `copy` property (MTLRenderPipeline.h), and
                             // `archives` additionally stays alive until
                             // creation completes.
+                            //
+                            // In normal (non fail-on-miss) mode the shard
+                            // lock is try-acquired, mirroring the compute
+                            // path (`compile_compute_pipeline_with_archives`):
+                            // a build that loses the race to another build
+                            // on the same shard, or to the archive writer
+                            // serializing that shard, creates without
+                            // searching any archive instead of queueing
+                            // behind a whole-shard creation/serialization
+                            // (the serial compile gate seen during pipeline
+                            // enumeration). The miss compiles from source
+                            // and simply does not harvest. Strict
+                            // fail-on-miss mode keeps the blocking lock so
+                            // a persisted entry behind a contended shard
+                            // still satisfies the strict check.
                             let mut result = {
-                                let mut search_guard =
-                                    shard_handles[selected_shard].lock_for_search();
-                                search_guard.record_render_lookup();
-                                let archives =
+                                let mut search_guard = if fail_on_miss {
+                                    Some(shard_handles[selected_shard].lock_for_search())
+                                } else {
+                                    shard_handles[selected_shard].try_lock_for_search()
+                                };
+                                if let Some(guard) = search_guard.as_mut() {
+                                    guard.record_render_lookup();
+                                }
+                                let archives = search_guard.as_ref().map(|_| {
                                     crate::archive::PipelineBinaryArchive::archives_array(
                                         &shard_handles[selected_shard..=selected_shard],
-                                    );
-                                descriptor.setBinaryArchives(Some(&archives));
+                                    )
+                                });
+                                match &archives {
+                                    Some(archives) => descriptor.setBinaryArchives(Some(archives)),
+                                    None => descriptor.setBinaryArchives(None),
+                                }
+
+                                let contended = archives.is_none();
                                 let mut archive_trace =
                                     crate::archive::BinaryArchiveTraceGuard::begin(
                                         "render_create",
-                                        shard_handles[selected_shard].trace_identity(),
+                                        if contended {
+                                            "-".to_owned()
+                                        } else {
+                                            shard_handles[selected_shard].trace_identity()
+                                        },
                                         format!(
-                                            "attached=1 harvest_shard={harvest_shard:?} \
-                                             mode=selected shards={}",
+                                            "attached={} harvest_shard={harvest_shard:?} \
+                                             mode={} shards={}",
+                                            usize::from(!contended),
+                                            if contended {
+                                                "selected_contended_skip"
+                                            } else {
+                                                "selected"
+                                            },
                                             shard_handles.len()
                                         ),
                                     );
                                 let mut created =
                                     create_pipeline(pipeline_options, &mut reflection);
-                                if created.is_ok() && harvest_shard.is_some() {
+                                if created.is_ok()
+                                    && harvest_shard.is_some()
+                                    && let Some(guard) = search_guard.as_mut()
+                                {
                                     if let Err(error) =
-                                        search_guard.add_render_pipeline_functions(&descriptor)
+                                        guard.add_render_pipeline_functions(&descriptor)
                                     {
                                         created = Err(error);
                                     }
@@ -528,47 +567,72 @@ impl NativeCompute {
                                 created
                             };
                             // Legacy fallback: full search over every shard.
+                            // In normal mode this runs only when every
+                            // shard try-locks immediately (same rule as the
+                            // selected attempt); a partially contended set
+                            // keeps the first result instead of queueing
+                            // behind whole-shard locking. Strict
+                            // fail-on-miss mode keeps blocking full locks.
                             if result.is_err() && shard_handles.len() > 1 {
-                                let mut guards =
-                                    crate::archive::PipelineBinaryArchive::lock_all_for_search(
-                                        &shard_handles,
-                                    );
-                                for guard in guards.iter_mut() {
-                                    guard.record_render_lookup();
-                                }
-                                let archives =
-                                    crate::archive::PipelineBinaryArchive::archives_array(
-                                        &shard_handles,
-                                    );
-                                descriptor.setBinaryArchives(Some(&archives));
-                                let mut archive_trace =
-                                    crate::archive::BinaryArchiveTraceGuard::begin(
-                                        "render_create",
-                                        crate::archive::archive_trace_identities(&shard_handles),
-                                        format!(
-                                            "attached={} harvest_shard={harvest_shard:?} \
-                                             mode=fallback_full_search",
-                                            shard_handles.len()
-                                        ),
-                                    );
-                                let mut created =
-                                    create_pipeline(pipeline_options, &mut reflection);
-                                if created.is_ok() && harvest_shard.is_some() {
-                                    if let Err(error) = guards[selected_shard]
-                                        .add_render_pipeline_functions(&descriptor)
-                                    {
-                                        created = Err(error);
-                                    }
-                                }
-                                archive_trace.set_outcome(if created.is_ok() {
-                                    "ok"
+                                let mut guards = if fail_on_miss {
+                                    Some(
+                                        crate::archive::PipelineBinaryArchive::lock_all_for_search(
+                                            &shard_handles,
+                                        )
+                                        .into_iter()
+                                        .enumerate()
+                                        .collect::<Vec<_>>(),
+                                    )
                                 } else {
-                                    "err"
-                                });
-                                drop(archive_trace);
-                                drop(archives);
-                                drop(guards);
-                                result = created;
+                                    let acquired =
+                                        crate::archive::PipelineBinaryArchive::try_lock_all_for_search(
+                                            &shard_handles,
+                                        );
+                                    (acquired.len() == shard_handles.len()).then_some(acquired)
+                                };
+                                if let Some(mut guards) = guards.take() {
+                                    for (_, guard) in guards.iter_mut() {
+                                        guard.record_render_lookup();
+                                    }
+                                    let archives =
+                                        crate::archive::PipelineBinaryArchive::archives_array(
+                                            &shard_handles,
+                                        );
+                                    descriptor.setBinaryArchives(Some(&archives));
+                                    let mut archive_trace =
+                                        crate::archive::BinaryArchiveTraceGuard::begin(
+                                            "render_create",
+                                            crate::archive::archive_trace_identities(
+                                                &shard_handles,
+                                            ),
+                                            format!(
+                                                "attached={} harvest_shard={harvest_shard:?} \
+                                                 mode=fallback_full_search",
+                                                shard_handles.len()
+                                            ),
+                                        );
+                                    let mut created =
+                                        create_pipeline(pipeline_options, &mut reflection);
+                                    if created.is_ok() && harvest_shard.is_some() {
+                                        if let Some((_, guard)) = guards
+                                            .iter_mut()
+                                            .find(|(index, _)| *index == selected_shard)
+                                            && let Err(error) =
+                                                guard.add_render_pipeline_functions(&descriptor)
+                                        {
+                                            created = Err(error);
+                                        }
+                                    }
+                                    archive_trace.set_outcome(if created.is_ok() {
+                                        "ok"
+                                    } else {
+                                        "err"
+                                    });
+                                    drop(archive_trace);
+                                    drop(archives);
+                                    drop(guards);
+                                    result = created;
+                                }
                             }
                             result
                         };

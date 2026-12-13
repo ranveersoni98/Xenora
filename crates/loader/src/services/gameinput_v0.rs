@@ -774,7 +774,18 @@ fn register_readings(
                     Ok(u64::from(refs))
                 }
                 3 => Ok(u64::from(s.readings[&address].kind)),
-                4 => Ok(s.readings[&address].seq),
+                // SequenceNumber(kind): the reference model answers 0
+                // when the reading's kind does not include the asked
+                // kind (macbox gameinput sequence_number); Xenora
+                // returned the sequence for every kind.
+                4 => Ok({
+                    let reading = &s.readings[&address];
+                    if reading.kind & a.rdx as u32 != 0 {
+                        reading.seq
+                    } else {
+                        0
+                    }
+                }),
                 5 => Ok(s.readings[&address].timestamp),
                 6 => {
                     let device = s.readings[&address].device;
@@ -850,8 +861,12 @@ fn current_reading(
         return Ok(POINTER);
     }
     s.clear_output(m, p)?;
+    // An unknown device pointer is an invalid argument, not a
+    // disconnect: the reference model answers E_INVALIDARG for a
+    // device it never handed out (macbox gameinput current_reading),
+    // while a known-but-disconnected device keeps DISCONNECTED below.
     let Ok(target) = device_filter(s, device) else {
-        return Ok(DISCONNECTED);
+        return Ok(INVALID);
     };
     if filter == 0 {
         return Ok(INVALID);
@@ -876,6 +891,22 @@ fn current_reading(
             }
         }
         return publish_keyboard_reading(s, m, p, snapshot, entries);
+    }
+    // The reference model polls from GameInputCreate on, so its
+    // keyboard stand-in pad is connected whenever no real pad is —
+    // a title that only polls GetCurrentReading (never registering a
+    // device callback) still sees that pad and its scripted Enter=A
+    // press. Xenora adopted the stand-in only at slot-9 registration;
+    // adopt it here too for any-device and merged slot-0 queries so
+    // polling alone finds the always-present pad. A specific other
+    // slot stays generation-exact and reports DISCONNECTED below.
+    let adopt_standin = match target {
+        DeviceTarget::Any => true,
+        DeviceTarget::Gamepad(c) => c.slot() == 0,
+        DeviceTarget::Keyboard => false,
+    };
+    if filter & GAMEPAD != 0 && adopt_standin {
+        ensure_fallback_standin(s, host, m, entries);
     }
     let connection = match target {
         DeviceTarget::Gamepad(c) => Some(c),
@@ -976,8 +1007,11 @@ fn adjacent_reading(
         return Ok(INVALID);
     }
     refresh_device_connection(s, host, args.r9);
+    // Unknown device pointer: E_INVALIDARG, as in current_reading
+    // (the reference model's relative() rejects a device other than
+    // the reference's own with E_INVALIDARG as well).
     let Ok(target) = device_filter(s, args.r9) else {
-        return Ok(DISCONNECTED);
+        return Ok(INVALID);
     };
     // Keyboard reference: walk the bounded keyboard history by sequence.
     if reference_kind == KEYBOARD {
@@ -2245,7 +2279,7 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
                     }
                     refresh_device_connection(&mut s, &host, a.r8);
                     let Ok(target) = device_filter(&s, a.r8) else {
-                        return Ok(DISCONNECTED);
+                        return Ok(INVALID);
                     };
                     // Same units as publication timestamps (the µs-scaled
                     // slot-3 values): compared directly, no conversion.
@@ -2895,6 +2929,46 @@ mod tests {
             reading: [0; READING_NAMES.len()],
             device: [0; DEVICE_NAMES.len()],
         }
+    }
+
+    #[test]
+    fn current_reading_any_adopts_the_fallback_standin_without_a_callback_registration() {
+        use crate::services::MockClock;
+        // No host pad publication and no slot-9 registration: the
+        // reference model still answers a polling-only
+        // GetCurrentReading with its always-present stand-in pad
+        // (its poll thread runs from GameInputCreate), so the
+        // scripted Enter=A press has a device to land on. Xenora
+        // previously answered READING_NOT_FOUND here unless the
+        // --controller poll thread or a device callback had run.
+        let host = ServicesState::new(Arc::new(MockClock::new(0)));
+        let vtables = zero_vtables();
+        let mut memory = GuestMemory::new();
+        let out = memory
+            .map_heap_allocation(PROCESS_HEAP, 8)
+            .expect("reading out allocation");
+        let mut s = InputState::default();
+        let hr = current_reading(&mut s, &host, &mut memory, out, GAMEPAD, 0, &vtables)
+            .expect("current reading call succeeds");
+        assert_eq!(hr, 0, "fallback stand-in reading is handed out");
+        assert_eq!(s.readings.len(), 1);
+        let reading = s.readings.values().next().expect("one reading");
+        let publication = reading.publication.expect("gamepad publication");
+        assert!(publication.fallback, "the stand-in pad answered");
+        assert_eq!(publication.connection.slot(), 0);
+        // An unknown device pointer is E_INVALIDARG, not a disconnect.
+        let hr = current_reading(
+            &mut s,
+            &host,
+            &mut memory,
+            out,
+            GAMEPAD,
+            0xdead_0000,
+            &vtables,
+        )
+        .expect("current reading call succeeds");
+        assert_eq!(hr, INVALID);
+        assert_eq!(memory.read_u64(out).unwrap(), 0, "out pointer cleared");
     }
 
     fn drain_pending(s: &mut InputState) -> Vec<DeviceDelivery> {

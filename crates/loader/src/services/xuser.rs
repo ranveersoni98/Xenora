@@ -658,13 +658,33 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
         },
     );
 
-    // Handle ordering for the named API: -1/0/1 as the handles compare.
+    // Handle ordering for the named API: -1/0/1. Two distinct handles
+    // for the same user (XUserAddAsync and XUserDuplicateHandle mint
+    // fresh handle values here, unlike the reference model's single
+    // static user pointer, whose handles always compare equal) must
+    // compare equal, so resolve both handles to their local ids when
+    // they are known live handles and fall back to the raw handle
+    // ordering for handles this process does not know.
+    let compare_state = std::sync::Arc::clone(state);
     registry.register_with_status(
         MODULE,
         "XUserCompare",
         ServiceStatus::Partial,
         move |args, _cpu, _memory| {
-            Ok(match args.rcx.cmp(&args.rdx) {
+            let ordering = {
+                let users = compare_state.xusers.lock().expect("XUser state");
+                let local_id = |handle: u64| {
+                    users
+                        .user(handle)
+                        .and_then(|user| user.local_id().map_err(|_| E_HANDLE))
+                        .ok()
+                };
+                match (local_id(args.rcx), local_id(args.rdx)) {
+                    (Some(a), Some(b)) => a.cmp(&b),
+                    _ => args.rcx.cmp(&args.rdx),
+                }
+            };
+            Ok(match ordering {
                 std::cmp::Ordering::Less => u64::MAX,
                 std::cmp::Ordering::Equal => 0,
                 std::cmp::Ordering::Greater => 1,
@@ -1640,6 +1660,50 @@ mod tests {
             super::super::xasync::native_offline_status(&state, bad_block),
             E_INVALIDARG
         );
+    }
+
+    #[test]
+    fn compare_treats_two_handles_for_the_same_user_as_equal() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        state.xusers.lock().unwrap().directory = Some(LocalUserDirectory::with_default_fixture());
+        let mut registry = ImportRegistry::new();
+        register(&mut registry, &state);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x2000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let call6 = |name, rcx, rdx, memory: &mut GuestMemory| {
+            let handler = &registry.binding(MODULE, name).unwrap().handler;
+            let args = Win64Args {
+                rcx,
+                rdx,
+                r8: 0,
+                r9: 0,
+                rsp: 0,
+            };
+            handler(&args, &mut CpuState::new(0, 0), memory)
+        };
+        let block = 0x1000;
+        let output = 0x1200;
+        assert_eq!(call6("XUserAddAsync", 0, block, &mut memory), Ok(0));
+        assert_eq!(call6("XUserAddResult", block, output, &mut memory), Ok(0));
+        let user = memory.read_u64(output).unwrap();
+        assert_ne!(user, 0);
+        // A duplicated handle is a different handle value for the same
+        // user; the reference model's singleton compares equal, and so
+        // must ours.
+        assert_eq!(
+            call6("XUserDuplicateHandle", user, output, &mut memory),
+            Ok(0)
+        );
+        let duplicate = memory.read_u64(output).unwrap();
+        assert_ne!(duplicate, user);
+        assert_eq!(call6("XUserCompare", user, duplicate, &mut memory), Ok(0));
+        assert_eq!(call6("XUserCompare", duplicate, user, &mut memory), Ok(0));
+        assert_eq!(call6("XUserCompare", user, user, &mut memory), Ok(0));
+        // Handles this process does not know keep the raw ordering.
+        assert_eq!(call6("XUserCompare", 5, 7, &mut memory), Ok(u64::MAX));
+        assert_eq!(call6("XUserCompare", 7, 5, &mut memory), Ok(1));
     }
 
     #[test]

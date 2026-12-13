@@ -61,12 +61,27 @@ static DRAW_DROP_LOG_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 static RAW_CLEAR_LOG_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DESCRIPTOR_SPAN_LOG_COUNT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+static EMPTY_LIST_LOG_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Advance `counter` and return `Some(n)` when the caller should emit
 /// its sampled log line (first occurrence and every 120th), else `None`.
 fn submit_sync_log_sample(counter: &'static std::sync::atomic::AtomicU64) -> Option<u64> {
     let n = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     (n == 1 || n % 120 == 0).then_some(n)
+}
+
+/// Whether the V36.4 display-clear scope is enabled by the launch-time
+/// `XENORA_PHOENIX_V36_4_DISPLAY_CLEAR=1` toggle, read once per process.
+/// A per-command `var_os` locks the process environment and allocates on
+/// every clear — the same hot-path cost the `XENORA_CMD_CENSUS` singleton
+/// in `phoenix_v36_apply_command_at` already removes. The toggle is a
+/// launch-time diagnostic switch, so caching its first read changes no
+/// steady-state behaviour.
+fn phoenix_v36_4_display_clear_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("XENORA_PHOENIX_V36_4_DISPLAY_CLEAR").is_some_and(|v| v == "1")
+    })
 }
 
 impl GraphicsContext {
@@ -227,6 +242,50 @@ impl GraphicsContext {
         true
     }
 
+    /// Entries in the per-check span-capacity memo (see
+    /// `descriptor_span_capacity_cached`).
+    const DESCRIPTOR_SPAN_CACHE_SLOTS: usize = 8;
+
+    /// Proven capacity of `resource`, reusing positives already proven
+    /// during this check. The previous single-entry memo thrashed on
+    /// alternating resources (A,B,A,B re-probed every slot): an
+    /// 8-entry associative memo — first-empty insertion, then a
+    /// round-robin overwrite once full — keeps the working set of a
+    /// table's distinct buffers resident while staying a fixed stack
+    /// array. Only positives are cached, matching the live cache
+    /// above: an absent/MSAA-only resource probes again on its next
+    /// sighting instead of caching a guess. Sound for the same reason
+    /// as the live cache: the check runs under `&self` with no
+    /// mutation between slots.
+    fn descriptor_span_capacity_cached(
+        cache: &mut [Option<(GraphicsHandle, u64)>],
+        next: &mut usize,
+        resource: GraphicsHandle,
+        capacity_of: impl FnOnce(GraphicsHandle) -> Option<u64>,
+    ) -> Option<u64> {
+        if let Some(&(_, capacity)) = cache
+            .iter()
+            .flatten()
+            .find(|(cached, _)| *cached == resource)
+        {
+            return Some(capacity);
+        }
+        let capacity = capacity_of(resource)?;
+        if cache.is_empty() {
+            return Some(capacity);
+        }
+        let slot = match cache.iter().position(|entry| entry.is_none()) {
+            Some(slot) => slot,
+            None => {
+                let slot = *next % cache.len();
+                *next = slot + 1;
+                slot
+            }
+        };
+        cache[slot] = Some((resource, capacity));
+        Some(capacity)
+    }
+
     /// Fail closed when any filled descriptor named by a root table views a
     /// resource that no longer exists (larp F16/#4810: staged views outliving
     /// their textures), or when a buffer-form view's span runs past its
@@ -247,10 +306,11 @@ impl GraphicsContext {
         base_index: usize,
     ) -> Result<(), GraphicsError> {
         let mut live_cache = [None; Self::DESCRIPTOR_LIVE_CACHE_SLOTS];
-        // Single-entry memo for the last span-checked resource's proven
-        // capacity (see the spanning-view check below): repeated views of
-        // one resource in adjacent slots reuse it instead of re-probing.
-        let mut span_capacity: Option<(GraphicsHandle, u64)> = None;
+        // Small associative memo for span-checked resources' proven
+        // capacities (see the spanning-view check below): repeated views
+        // of one resource across slots reuse it instead of re-probing.
+        let mut span_cache = [None; Self::DESCRIPTOR_SPAN_CACHE_SLOTS];
+        let mut span_cache_next = 0usize;
         let mut cursor = 0u32;
         for range in ranges {
             let start = if range.offset == DESCRIPTOR_RANGE_OFFSET_APPEND {
@@ -293,23 +353,21 @@ impl GraphicsContext {
                 // only for generic-map resources: MSAA-registry views
                 // carry no capacity here and are not guessed at.
                 if let Some(view_end) = Self::descriptor_view_byte_end(descriptor) {
-                    let capacity = match span_capacity {
-                        Some((cached, capacity)) if cached == resource => Some(capacity),
-                        _ => {
-                            let capacity = self.resources.get(&resource).map(|res| {
+                    let capacity = Self::descriptor_span_capacity_cached(
+                        &mut span_cache,
+                        &mut span_cache_next,
+                        resource,
+                        |candidate| {
+                            self.resources.get(&candidate).map(|res| {
                                 let declared = if res.desc.dimension == ResourceDimension::Buffer {
                                     res.desc.width
                                 } else {
                                     0
                                 };
                                 (res.data.len() as u64).max(declared)
-                            });
-                            if let Some(capacity) = capacity {
-                                span_capacity = Some((resource, capacity));
-                            }
-                            capacity
-                        }
-                    };
+                            })
+                        },
+                    );
                     if let Some(capacity) = capacity
                         && view_end > capacity
                     {
@@ -825,10 +883,12 @@ impl GraphicsContext {
             // no-op submission, not an error (upstream titles submit empty
             // lists routinely). The recording-state check above still
             // rejects lists that are not closed.
-            eprintln!(
-                "[PHOENIX-EMPTY-LIST] list={:#x} closed empty list submitted as no-op",
-                list.to_u64()
-            );
+            if let Some(n) = submit_sync_log_sample(&EMPTY_LIST_LOG_COUNT) {
+                eprintln!(
+                    "[PHOENIX-EMPTY-LIST] count={n} list={:#x} closed empty list submitted as no-op",
+                    list.to_u64()
+                );
+            }
         }
         if self
             .queues
@@ -1119,12 +1179,15 @@ impl GraphicsContext {
                 buffer_location: u64,
             },
         }
-        // One lookup for the length the payload arms and the tail checks
-        // below consult on every command.
-        let command_count = self.command_lists.get(&list).unwrap().commands.len();
-        let payload = {
-            let cmd = &self.command_lists.get(&list).unwrap().commands[command_index];
-            match cmd {
+        // One lookup for the length, the payload extraction and — only on
+        // a payload miss — the owned clone the tail path below applies:
+        // three hash probes of the same list became one per command. The
+        // payload is `Copy` data (and the clone is owned), so the borrow
+        // ends before the arm bodies run under `&mut self`.
+        let (command_count, payload, cloned_command) = {
+            let commands = &self.command_lists.get(&list).unwrap().commands;
+            let cmd = &commands[command_index];
+            let payload = match cmd {
                 GraphicsCommand::SetProvisionedDxilPipeline { id } => {
                     Some(CopyPayload::SetProvisionedDxilPipeline { id: *id })
                 }
@@ -1232,7 +1295,9 @@ impl GraphicsContext {
                     buffer_location: *buffer_location,
                 }),
                 _ => None,
-            }
+            };
+            let cloned_command = payload.is_none().then(|| cmd.clone());
+            (commands.len(), payload, cloned_command)
         };
         if let Some(payload) = payload {
             match payload {
@@ -1397,7 +1462,7 @@ impl GraphicsContext {
             }
             return Ok(true);
         }
-        let cmd = self.command_lists.get(&list).unwrap().commands[command_index].clone();
+        let cmd = cloned_command.expect("payload miss clones under the single lookup above");
         let applied = self.phoenix_v36_apply_command(ctx, st, &cmd, command_index)?;
         // Timestamp deferral: only a fully applied last command completes
         // the flight; an unmet wait (`applied == false`) never flushes.
@@ -1788,8 +1853,7 @@ impl GraphicsContext {
             }
             GraphicsCommand::ClearRenderTarget { target, color } => {
                 let scope = ctx.list_type == CommandListType::Direct
-                    && std::env::var_os("XENORA_PHOENIX_V36_4_DISPLAY_CLEAR")
-                        .is_some_and(|v| v == "1")
+                    && phoenix_v36_4_display_clear_enabled()
                     && self.command_lists.get(&list).is_some_and(|l| {
                         phoenix_v36_4_clear_scope(&l.commands, command_index, *target)
                     });
@@ -2352,11 +2416,13 @@ impl GraphicsContext {
                     // a native one (its bind is dropped at the service
                     // boundary). Drop the draw, as larp drops draws against
                     // uncompiled pipelines, instead of faulting the guest.
-                    eprintln!(
-                        "[PHOENIX-V36.8-DRAW-DROP] depth={} pipeline={:?} reason=untranslated",
-                        st.depth_target.is_some(),
-                        st.active_rdna2_pipeline
-                    );
+                    if let Some(n) = submit_sync_log_sample(&DRAW_DROP_LOG_COUNT) {
+                        eprintln!(
+                            "[PHOENIX-V36.8-DRAW-DROP] count={n} depth={} pipeline={:?} reason=untranslated",
+                            st.depth_target.is_some(),
+                            st.active_rdna2_pipeline
+                        );
+                    }
                     return Ok(true);
                 }
                 if let Some(entry) = st
@@ -2789,11 +2855,13 @@ impl GraphicsContext {
                     // a native one (its bind is dropped at the service
                     // boundary). Drop the draw, as larp drops draws against
                     // uncompiled pipelines, instead of faulting the guest.
-                    eprintln!(
-                        "[PHOENIX-V36.8-DRAW-DROP] depth={} pipeline={:?} reason=untranslated",
-                        st.depth_target.is_some(),
-                        st.active_rdna2_pipeline
-                    );
+                    if let Some(n) = submit_sync_log_sample(&DRAW_DROP_LOG_COUNT) {
+                        eprintln!(
+                            "[PHOENIX-V36.8-DRAW-DROP] count={n} depth={} pipeline={:?} reason=untranslated",
+                            st.depth_target.is_some(),
+                            st.active_rdna2_pipeline
+                        );
+                    }
                     return Ok(true);
                 }
                 if let Some(entry) = st
@@ -4027,6 +4095,139 @@ mod root_binding_tests {
         assert!(
             g.check_table_descriptors_live(&g.descriptor_heaps[&heap.id], &ranges, 0)
                 .is_ok()
+        );
+    }
+
+    /// The span-capacity memo keeps alternating resources resident: the
+    /// former single-entry memo re-probed on every A,B,A,B alternation,
+    /// the 8-entry memo probes once per distinct resource. Once full,
+    /// insertion overwrites in round-robin order (the first-filled slot
+    /// goes first), and absent resources are never cached.
+    #[test]
+    fn descriptor_span_capacity_cache_reuses_alternating_resources() {
+        use std::cell::Cell;
+        let handle = |id: u32| GraphicsHandle {
+            id,
+            generation: 1,
+        };
+        let probes = Cell::new(0u32);
+        let mut cached = |cache: &mut [Option<(GraphicsHandle, u64)>],
+                          next: &mut usize,
+                          resource: GraphicsHandle| {
+            GraphicsContext::descriptor_span_capacity_cached(cache, next, resource, |candidate| {
+                probes.set(probes.get() + 1);
+                (candidate.id != 999).then_some(u64::from(candidate.id) * 10)
+            })
+        };
+        let mut cache = [None; GraphicsContext::DESCRIPTOR_SPAN_CACHE_SLOTS];
+        let mut next = 0usize;
+        for resource in [handle(1), handle(2), handle(1), handle(2), handle(1)] {
+            assert_eq!(
+                cached(&mut cache, &mut next, resource),
+                Some(u64::from(resource.id) * 10)
+            );
+        }
+        assert_eq!(probes.get(), 2, "alternating resources must not re-probe");
+        // Absent resources return None and are not cached.
+        assert_eq!(cached(&mut cache, &mut next, handle(999)), None);
+        assert_eq!(cached(&mut cache, &mut next, handle(999)), None);
+        assert_eq!(probes.get(), 4);
+        // Fill the remaining slots, then one more distinct resource
+        // overwrites the first-filled slot in round-robin order.
+        for id in 3..3 + (GraphicsContext::DESCRIPTOR_SPAN_CACHE_SLOTS as u32 - 2) {
+            assert!(cached(&mut cache, &mut next, handle(id)).is_some());
+        }
+        let probes_when_full = probes.get();
+        assert!(cached(&mut cache, &mut next, handle(500)).is_some());
+        assert_eq!(probes.get(), probes_when_full + 1);
+        // handle(1) was first-filled and is evicted; handle(2) survives.
+        // Check the survivor first: re-inserting handle(1) overwrites the
+        // next round-robin slot (handle(2)), which then re-probes too.
+        assert!(cached(&mut cache, &mut next, handle(2)).is_some());
+        assert_eq!(probes.get(), probes_when_full + 1);
+        assert!(cached(&mut cache, &mut next, handle(1)).is_some());
+        assert_eq!(probes.get(), probes_when_full + 2);
+    }
+
+    /// `descriptor_view_resource` covers every resource-bearing variant,
+    /// and the sparse admission-only variants correctly report none:
+    /// they carry a guest address/byte span, no `GraphicsHandle`, so
+    /// there is no resource whose liveness the table check could probe
+    /// (inventing one would misattribute). Their rejection stays with
+    /// the downstream binder that faults them by name.
+    #[test]
+    fn descriptor_view_resource_sparse_variants_have_no_resource() {
+        let resource = GraphicsHandle {
+            id: 9,
+            generation: 1,
+        };
+        assert_eq!(
+            GraphicsContext::descriptor_view_resource(Descriptor::Srv {
+                resource,
+                format: TextureFormat::Rgba8Unorm,
+                level: 0,
+            }),
+            Some(resource)
+        );
+        assert_eq!(
+            GraphicsContext::descriptor_view_resource(Descriptor::PhoenixV17MsaaSrv {
+                resource,
+                format: 28,
+            }),
+            Some(resource)
+        );
+        assert_eq!(
+            GraphicsContext::descriptor_view_resource(Descriptor::SparseTextureSrv {
+                _address: 0x1_0000,
+                _bytes: 4096,
+                _format: 28,
+                _dimension: 0,
+                _width: 64,
+                _height: 64,
+            }),
+            None
+        );
+        assert_eq!(
+            GraphicsContext::descriptor_view_resource(Descriptor::SparseTypedTextureSrv {
+                _format: 28,
+                _dimension: 0,
+                _address: 0x1_0000,
+                _bytes: 4096,
+                _width: 64,
+                _height: 64,
+            }),
+            None
+        );
+        assert_eq!(
+            GraphicsContext::descriptor_view_resource(Descriptor::NullSrv {
+                dimension: SrvDimension::Texture2D,
+                format: 28,
+            }),
+            None
+        );
+    }
+
+    /// The sampled-log gate emits exactly the first occurrence and
+    /// every 120th thereafter, counting every occurrence in between.
+    #[test]
+    fn submit_sync_log_sample_emits_first_and_every_120th() {
+        let counter: &'static std::sync::atomic::AtomicU64 =
+            Box::leak(Box::new(std::sync::atomic::AtomicU64::new(0)));
+        assert_eq!(submit_sync_log_sample(counter), Some(1));
+        for expected in 2..120u64 {
+            assert_eq!(submit_sync_log_sample(counter), None, "n={expected}");
+        }
+        assert_eq!(submit_sync_log_sample(counter), Some(120));
+        assert_eq!(submit_sync_log_sample(counter), None);
+    }
+
+    /// The display-clear toggle is a process singleton: repeated reads
+    /// return the cached value instead of re-locking the environment.
+    #[test]
+    fn display_clear_flag_is_a_stable_singleton_read() {
+        assert_eq!(
+            phoenix_v36_4_display_clear_enabled(),
+            phoenix_v36_4_display_clear_enabled()
         );
     }
 }

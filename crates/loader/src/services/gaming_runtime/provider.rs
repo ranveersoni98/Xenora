@@ -74,17 +74,21 @@ impl Inner {
         Some(heap)
     }
 
-    fn allocate(&mut self, memory: &mut GuestMemory) -> Result<u64, ExitReason> {
+    fn allocate(&mut self, memory: &mut GuestMemory) -> Result<Option<u64>, ExitReason> {
+        // A full table, no heap, or a failed heap map is a refusal
+        // (`None`, answered `UNSUPPORTED` by the authored contract), not
+        // a guest trap: `acquire` already refuses unknown identities
+        // this way, and the reference objects never fail allocation.
         if self.objects.len() >= LIMIT {
-            return Err(ExitReason::IllegalInstruction(0xfe));
+            return Ok(None);
         }
         let Some(heap) = self.heap(memory) else {
-            return Err(ExitReason::IllegalInstruction(0xfe));
+            return Ok(None);
         };
         let size = OBJECT_HEADER + self.methods.len() * 8;
-        let address = memory
-            .map_heap_allocation(heap, size)
-            .map_err(|_| ExitReason::IllegalInstruction(0xfe))?;
+        let Ok(address) = memory.map_heap_allocation(heap, size) else {
+            return Ok(None);
+        };
         let mut data = vec![0_u8; size];
         data[..8].copy_from_slice(&(address + OBJECT_HEADER as u64).to_le_bytes());
         data[8..12].copy_from_slice(&1_u32.to_le_bytes());
@@ -99,7 +103,7 @@ impl Inner {
         }
         self.next_serial = self.next_serial.wrapping_add(1);
         self.objects.insert(address);
-        Ok(address)
+        Ok(Some(address))
     }
 }
 
@@ -160,7 +164,7 @@ impl AuthoredDllProvider for RuntimeDiagnosticsProvider {
         if !inner.supports(&class, &iid) {
             return Ok(None);
         }
-        inner.allocate(memory).map(Some)
+        inner.allocate(memory)
     }
 
     fn active_objects(&self) -> usize {
@@ -498,6 +502,19 @@ mod tests {
         assert_eq!(acquire(&provider, &mut memory, [0xff; 16]), None);
         assert!(acquire(&provider, &mut memory, DIAGNOSTICS_IID).is_some());
         assert_eq!(provider.live_objects(), 1);
+    }
+
+    #[test]
+    fn acquire_at_the_object_limit_refuses_instead_of_trapping() {
+        let (_state, _registry, mut memory, provider) = setup();
+        for _ in 0..LIMIT {
+            assert!(acquire(&provider, &mut memory, DIAGNOSTICS_IID).is_some());
+        }
+        assert_eq!(provider.live_objects(), LIMIT);
+        // The next acquire is a plain refusal (`None`), never a guest
+        // trap: the authored contract answers it `UNSUPPORTED`.
+        assert_eq!(acquire(&provider, &mut memory, DIAGNOSTICS_IID), None);
+        assert_eq!(provider.live_objects(), LIMIT);
     }
 
     #[test]

@@ -630,12 +630,19 @@ impl ThreadTable {
     }
 
     /// Stall-breaker entry (scheduler): if thread `id` is parked in a
-    /// single-object, non-wait-all Objects wait on a futex-style
+    /// single-object, non-wait-all INFINITE Objects wait on a futex-style
     /// semaphore (`maximum > 1`) still at zero, inject one token and
     /// wake its waiters. The guest futex loop re-CASes its lock word
     /// after waking, so a spurious token is a failed CAS plus a
     /// re-park; a release whose post was lost (word freed, token never
     /// landed) is recovered. See `events::force_semaphore_token`.
+    ///
+    /// INFINITE-only: a finite wait completes by age alone (WAIT_TIMEOUT),
+    /// so a forced token there would fabricate WAIT_OBJECT_0 in place of
+    /// the timeout the guest is about to observe — a completion no
+    /// producer posted, which is exactly the empty-slot over-read shape
+    /// for a timed ring consumer. The scheduler additionally gates this
+    /// whole breaker off by default (`XENORA_STALL_BREAKER=1` opts in).
     pub(crate) fn force_semaphore_token_for_id(&self, state: &ServicesState, id: u32) -> bool {
         let object = {
             let Some(thread) = self.threads.get(&id) else {
@@ -643,7 +650,9 @@ impl ThreadTable {
             };
             let teb = thread.teb;
             match self.waits.get(&teb) {
-                Some(Pending::Objects(wait)) if !wait.all && wait.objects.len() == 1 => {
+                Some(Pending::Objects(wait))
+                    if !wait.all && wait.objects.len() == 1 && wait.deadline.is_none() =>
+                {
                     wait.objects[0].clone()
                 }
                 _ => return false,
@@ -2322,6 +2331,59 @@ mod tests {
                 .event_wait_probe_snapshot(999_999, 0),
             EventWaitProbe::NotApplicable
         );
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn forced_semaphore_token_skips_timed_waits() {
+        // The stall-breaker must never fabricate a completion for a timed
+        // wait: that wait completes by age (WAIT_TIMEOUT), and a forced
+        // token would convert it to WAIT_OBJECT_0 with no producer post —
+        // the empty-slot over-read shape for a ring consumer. An INFINITE
+        // single-object wait on a futex-style semaphore (max > 1, count 0)
+        // still recovers its lost post.
+        let state = ServicesState::new(Arc::new(super::super::MockClock::new(0)));
+        let mut memory = GuestMemory::new();
+        let mut main = CpuState::new(0x1000, 0x2000);
+        main.gs_base = 0x3000;
+        let id = state.attach_scheduler(&main, &memory).unwrap();
+        let teb = main.gs_base;
+        let semaphore = Arc::new(Mutex::new(Waitable::Semaphore {
+            count: 0,
+            maximum: 32_767,
+            name: None,
+        }));
+        let park = |deadline: Option<u64>| {
+            state.threads.lock().unwrap().waits.insert(
+                teb,
+                Pending::Objects(PendingWait {
+                    objects: vec![Arc::clone(&semaphore)],
+                    pulse_epochs: vec![0],
+                    all: false,
+                    deadline,
+                }),
+            );
+        };
+        let count = || match &*semaphore.lock().unwrap() {
+            Waitable::Semaphore { count, .. } => *count,
+            _other => panic!("expected semaphore"),
+        };
+        let force = || {
+            state
+                .threads
+                .lock()
+                .unwrap()
+                .force_semaphore_token_for_id(&state, id)
+        };
+        // Timed wait: no token, count untouched.
+        park(Some(1_000));
+        assert!(!force(), "timed wait must not receive a forced token");
+        assert_eq!(count(), 0);
+        // INFINITE wait: one token, consumed exactly once by the breaker.
+        park(None);
+        assert!(force(), "infinite futex-style wait recovers its lost post");
+        assert_eq!(count(), 1);
+        assert!(!force(), "no second token while one is already posted");
         state.detach_scheduler(&mut memory, None);
     }
 

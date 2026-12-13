@@ -448,6 +448,7 @@ fn wave46_bink_packet_bridge() {
     let mut g = Guest::new(
         &[
             (N, "BinkOpenWithOptions"),
+            (N, "BinkStartAsyncThread"),
             (N, "BinkDoFrame"),
             (N, "BinkDoFrameAsyncMulti"),
             (N, "BinkDoFrameAsyncWait"),
@@ -509,8 +510,10 @@ fn wave46_bink_packet_bridge() {
     assert_eq!(g.u32_at(packet), 0x0403_0201);
     g.call("BinkNextFrame", &[h]);
     g.memory.write_u32(workers, 1).unwrap();
-    assert_eq!(g.call("BinkDoFrameAsyncMulti", &[h, workers, 1]), 0);
-    assert_eq!(g.call("StartWorker", &[1]), 0);
+    // Native sequence a real guest runs: start the async thread through
+    // `BinkStartAsyncThread` (never the synthetic `StartWorker`, whose
+    // worker map the native submit does not consult), then submit.
+    assert_eq!(g.call("BinkStartAsyncThread", &[1, 0]), 1);
     assert_eq!(g.call("BinkDoFrameAsyncMulti", &[h, workers, 1]), 1);
     assert_eq!(g.call("BinkDoFrameAsyncWait", &[h, 0]), 0);
     g.fails("BinkDoFrame", &[h]);

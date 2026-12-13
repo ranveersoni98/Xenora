@@ -282,7 +282,21 @@ fn list_batch3_method(
         }
         "ListDrawIndexed" => {
             let list = o.0.get(&a.rcx).ok_or(FAULT)?;
+            // Same rectangle classification as `ListDxilDraw` (dxil.rs):
+            // counts follow the list's most recent topology, routing and
+            // the drop line below are unchanged.
+            let rect_topology = dxil_list_is_rect_topology(a.rcx);
+            if rect_topology {
+                dxil_rect_count(&DXIL_RECT_DRAWS_ATTEMPTED, "indexed-draw-attempted", a.rcx);
+            }
             if list.dxil_suppressed || list.multi_target {
+                if rect_topology {
+                    dxil_rect_count(
+                        &DXIL_RECT_DRAWS_DROPPED,
+                        "indexed-draw-dropped-suppressed",
+                        a.rcx,
+                    );
+                }
                 eprintln!("[PHOENIX-LIST-DRAW-DROP] indexed=true pipeline_suppressed={} target_suppressed={}", list.dxil_suppressed, list.multi_target);
                 return Ok(0);
             }
@@ -301,6 +315,9 @@ fn list_batch3_method(
                     start_instance,
                 )
                 .map_err(|_| FAULT)?;
+            if rect_topology {
+                dxil_rect_count(&DXIL_RECT_DRAWS_RECORDED, "indexed-draw-recorded", a.rcx);
+            }
             Ok(0)
         }
         _ => Err(FAULT),

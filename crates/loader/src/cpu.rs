@@ -539,6 +539,241 @@ pub struct ExecutionResult {
     pub exit_reason: ExitReason,
 }
 
+/// `tex_bink_writeback_frame_planes` intercept (feasibility slice).
+///
+/// Mechanism chosen: an **entry-armed, return-address watch in the
+/// interpreter step** (`Interpreter::step`), not a detour. When RIP reaches
+/// the guest function and the 7 trap bytes at its entry match, the watch
+/// records the return address from `[rsp]` and the first argument (`rcx`,
+/// the player pointer, per the Win64 ABI assumption below). When RIP later
+/// reaches that return address with the stack restored to entry `rsp + 8`
+/// — i.e. the original guest function has already returned, mirroring the
+/// larp detour's "original first" ordering — the watch snapshots the
+/// player's present planes from guest memory and queues their spans.
+///
+/// Why not the DBT predicate witness in `dbt_parts/diagnostics.rs`
+/// (`phoenix_predicate_witness`/`phoenix_predicate_watch`): that hook only
+/// runs at DBT dispatcher block entries, and forcing one-instruction
+/// blocks in its range requires editing the block-limit logic in `dbt.rs`
+/// (outside the allowed `cpu.rs` / `dbt_parts` file scope), while direct
+/// block linking could otherwise skip both the entry and the return RIP.
+/// The interpreter observes every instruction, so the return watch is
+/// exact *on the interpreter path*. The DBT path is therefore **not**
+/// covered by this slice — see the limit note on
+/// [`apply_bink_writeback_spans`].
+///
+/// Layout/gates, from the larp evidence supplied with the task (struct
+/// field widths are the natural reading of that shorthand and every check
+/// fails closed to "no spans" on an unreadable field): player frames are
+/// gated, in order, on `no_textures` (byte at +408, must be 0), `state`
+/// (u32 at +452, must be 9 = playing) and `set` (u32 at +108, must be
+/// < 3). Plane descriptors live in sets based at player +112, stride 80
+/// per set and 16 per plane (hence 5 slots per set; slots beyond the real
+/// plane count are filtered by the same nonzero predicate). A plane is
+/// present iff `buffer` (u64 at descriptor +0) and `alloc` (u64 at
+/// descriptor +8) are both nonzero and the buffer is readable.
+pub(crate) const BINK_WRITEBACK_RVA: u64 = 0x0532_F140;
+/// Preferred image base of the observed build (VA 0x14532F140 at RVA above).
+const BINK_WRITEBACK_PREFERRED_VA: u64 = 0x1453_2F140;
+/// Entry bytes of the observed build: `push rsi; push rdi; push rbx; sub rsp, 0x20`.
+const BINK_WRITEBACK_TRAP: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20];
+const BINK_PLAYER_SET_OFFSET: u64 = 108;
+const BINK_PLAYER_SETS_OFFSET: u64 = 112;
+const BINK_PLAYER_NO_TEXTURES_OFFSET: u64 = 408;
+const BINK_PLAYER_STATE_OFFSET: u64 = 452;
+const BINK_PLAYER_STATE_PLAYING: u32 = 9;
+const BINK_SET_STRIDE: u64 = 80;
+const BINK_PLANE_STRIDE: u64 = 16;
+const BINK_PLANES_PER_SET: u64 = BINK_SET_STRIDE / BINK_PLANE_STRIDE;
+/// Bounded pending-return stack per host thread (recursion/nesting guard).
+const BINK_MAX_PENDING: usize = 16;
+/// Bounded queued-span backlog; oldest span is dropped past this (the
+/// sampled-content hash remains the freshness fallback for dropped spans).
+const BINK_MAX_QUEUED_SPANS: usize = 1024;
+
+/// One present Bink frame plane found by [`snapshot_bink_writeback_planes`].
+/// `len` is a 1-byte probe span: the 16-byte plane descriptor carries only
+/// the buffer/allocation pointers, not the plane extent, so the true byte
+/// length is unknown. A 1-byte span at the buffer start is sufficient for
+/// [`crate::graphics::GraphicsContext::note_guest_write`] epoch-bump
+/// overlap when a resource's guest backing is the plane buffer itself
+/// (the known Bink shape), and no larger extent is claimed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BinkPlaneSpan {
+    pub address: u64,
+    pub len: u64,
+}
+
+/// An armed entry awaiting its return.
+struct BinkPending {
+    teb: u64,
+    player: u64,
+    return_address: u64,
+    entry_rsp: u64,
+}
+
+std::thread_local! {
+    /// Armed entries on this host thread. Thread-local (rather than an
+    /// `Interpreter` field) because the scheduler builds a fresh
+    /// `Interpreter` per slice; keyed by guest TEB + return address +
+    /// restored stack pointer so a watch survives slice boundaries on the
+    /// same host thread and cannot fire for another guest thread.
+    static BINK_WRITEBACK_PENDING: std::cell::RefCell<Vec<BinkPending>> =
+        std::cell::RefCell::new(Vec::new());
+    /// Present-plane spans awaiting a graphics drain (see
+    /// [`apply_bink_writeback_spans`]); filled only at the return watch.
+    static BINK_WRITEBACK_SPANS: std::cell::RefCell<std::collections::VecDeque<BinkPlaneSpan>> =
+        std::cell::RefCell::new(std::collections::VecDeque::new());
+}
+
+static BINK_WATCH_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static BINK_WATCH_PROBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// The intercept is opt-in via `XENORA_BINK_WRITEBACK_WATCH` (presence) and
+/// dormant otherwise, so the per-instruction check is one atomic load.
+fn bink_writeback_watch_enabled() -> bool {
+    if BINK_WATCH_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    let probed = *BINK_WATCH_PROBED
+        .get_or_init(|| std::env::var_os("XENORA_BINK_WRITEBACK_WATCH").is_some());
+    if probed {
+        BINK_WATCH_ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    BINK_WATCH_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn force_bink_writeback_watch_enabled_for_test() {
+    BINK_WATCH_ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Guest VA of the writeback function: main-image base + RVA when the image
+/// is known (and the RVA lies inside it), else the preferred VA.
+fn bink_writeback_func_va(memory: &GuestMemory) -> Option<u64> {
+    if let Some(image) = memory.main_image {
+        if image.size != 0 && BINK_WRITEBACK_RVA >= u64::from(image.size) {
+            return None;
+        }
+        image.base.checked_add(BINK_WRITEBACK_RVA)
+    } else {
+        Some(BINK_WRITEBACK_PREFERRED_VA)
+    }
+}
+
+/// Build-hash gate: the 7 entry bytes must match the observed build.
+fn bink_writeback_traps_match(memory: &GuestMemory, func_va: u64) -> bool {
+    let mut bytes = [0u8; BINK_WRITEBACK_TRAP.len()];
+    memory.read_bytes(func_va, &mut bytes).is_ok() && bytes == BINK_WRITEBACK_TRAP
+}
+
+fn bink_read_u32(memory: &GuestMemory, player: u64, offset: u64) -> Option<u32> {
+    player
+        .checked_add(offset)
+        .and_then(|at| memory.read_u32(at).ok())
+}
+
+/// Snapshot the player's currently-selected set's present planes.
+///
+/// Gates apply in order — `no_textures` byte at +408 must be 0, `state`
+/// u32 at +452 must be 9 (playing), `set` u32 at +108 must be < 3 — then
+/// each plane descriptor (sets at +112, set stride 80, plane stride 16) is
+/// read with `read_bytes`; a plane is present iff buffer (+0) and alloc
+/// (+8) are nonzero and one byte at the buffer is readable. Any unreadable
+/// field fails closed to no spans for that gate/plane. Read-only: guest
+/// memory and register state are never modified.
+pub(crate) fn snapshot_bink_writeback_planes(
+    memory: &GuestMemory,
+    player: u64,
+) -> Vec<BinkPlaneSpan> {
+    if player == 0 {
+        return Vec::new();
+    }
+    let no_textures = player
+        .checked_add(BINK_PLAYER_NO_TEXTURES_OFFSET)
+        .and_then(|at| {
+            let mut byte = [0u8; 1];
+            memory.read_bytes(at, &mut byte).ok().map(|()| byte[0])
+        });
+    if no_textures != Some(0) {
+        return Vec::new();
+    }
+    if bink_read_u32(memory, player, BINK_PLAYER_STATE_OFFSET) != Some(BINK_PLAYER_STATE_PLAYING) {
+        return Vec::new();
+    }
+    let Some(set) = bink_read_u32(memory, player, BINK_PLAYER_SET_OFFSET) else {
+        return Vec::new();
+    };
+    if set >= 3 {
+        return Vec::new();
+    }
+    let Some(set_base) = player
+        .checked_add(BINK_PLAYER_SETS_OFFSET)
+        .and_then(|base| base.checked_add(u64::from(set) * BINK_SET_STRIDE))
+    else {
+        return Vec::new();
+    };
+    let mut spans = Vec::new();
+    for plane in 0..BINK_PLANES_PER_SET {
+        let Some(desc) = set_base.checked_add(plane * BINK_PLANE_STRIDE) else {
+            continue;
+        };
+        let mut bytes = [0u8; 16];
+        if memory.read_bytes(desc, &mut bytes).is_err() {
+            continue;
+        }
+        let buffer = u64::from_le_bytes(bytes[0..8].try_into().expect("8 buffer bytes"));
+        let alloc = u64::from_le_bytes(bytes[8..16].try_into().expect("8 alloc bytes"));
+        if buffer == 0 || alloc == 0 {
+            continue;
+        }
+        let mut probe = [0u8; 1];
+        if memory.read_bytes(buffer, &mut probe).is_err() {
+            continue;
+        }
+        spans.push(BinkPlaneSpan {
+            address: buffer,
+            len: 1,
+        });
+    }
+    spans
+}
+
+/// Drain spans queued by the interpreter return watch. The caller (a
+/// runner/services site that owns the `GraphicsContext`) is expected to
+/// pass them to [`apply_bink_writeback_spans`]; until such a call site is
+/// wired, queued spans have no graphics effect and the sampled-content
+/// hash remains authoritative for Bink plane freshness.
+#[allow(dead_code)] // drain API for the future runner/graphics call site
+pub(crate) fn take_bink_writeback_spans() -> Vec<BinkPlaneSpan> {
+    BINK_WRITEBACK_SPANS.with(|queue| queue.borrow_mut().drain(..).collect())
+}
+
+/// Apply queued/fresh Bink plane spans to a graphics context: each span
+/// bumps the guest-write epoch of overlapping guest-backed resources via
+/// [`crate::graphics::GraphicsContext::note_guest_write`], which is what
+/// invalidates sampled-texture cache entries keyed on
+/// `(handle, guest_write_epoch)`. Returns the bumped handles (unordered,
+/// one entry per span-resource hit).
+///
+/// Limit: neither the interpreter step nor the DBT dispatcher owns a
+/// `GraphicsContext` (it lives behind the services layer), so this cannot
+/// be invoked synchronously at the return watch within the allowed file
+/// scope. The watch therefore queues spans for a future drain call site;
+/// DBT-executed returns are not observed at all by this slice.
+#[allow(dead_code)] // for the future runner/graphics call site; see above
+pub(crate) fn apply_bink_writeback_spans(
+    graphics: &mut crate::graphics::GraphicsContext,
+    spans: &[BinkPlaneSpan],
+) -> Vec<crate::graphics::GraphicsHandle> {
+    let mut bumped = Vec::new();
+    for span in spans {
+        bumped.extend(graphics.note_guest_write(span.address, span.len));
+    }
+    bumped
+}
+
 /// Bounded software interpreter for x86-64 instructions.
 pub struct Interpreter<'a> {
     pub cpu: CpuState,
@@ -591,7 +826,90 @@ impl<'a> Interpreter<'a> {
 
     /// Single-step execution. Returns Ok(Some(ExitReason)) on clean exit
     /// (HLT/SYSCALL). An error leaves the guest state unchanged.
+    /// Bink writeback watch, run before the instruction at RIP executes:
+    /// arms on entry (trap bytes checked, return address read from
+    /// `[rsp]`, player taken from `rcx`) and snapshots on arrival at the
+    /// armed return address with `rsp` restored to entry `rsp + 8`, i.e.
+    /// strictly after the original guest function returned. Never faults
+    /// the guest: every read is checked and a failure is a no-op.
+    fn bink_writeback_before_step(&mut self) {
+        let Some(func_va) = bink_writeback_func_va(self.memory) else {
+            return;
+        };
+        let rip = self.cpu.rip;
+        if rip == func_va {
+            if !bink_writeback_traps_match(self.memory, func_va) {
+                return;
+            }
+            let rsp = self.cpu.get(Register::Rsp);
+            let Ok(return_address) = self.memory.read_u64(rsp) else {
+                return;
+            };
+            if return_address == 0 {
+                return;
+            }
+            let pending = BinkPending {
+                teb: self.cpu.gs_base,
+                player: self.cpu.get(Register::Rcx),
+                return_address,
+                entry_rsp: rsp,
+            };
+            eprintln!(
+                "[bink-writeback] entry player={:#x} ret={return_address:#x}",
+                pending.player
+            );
+            BINK_WRITEBACK_PENDING.with(|slot| {
+                let mut pending_stack = slot.borrow_mut();
+                if pending_stack.len() >= BINK_MAX_PENDING {
+                    pending_stack.remove(0);
+                }
+                pending_stack.push(pending);
+            });
+            return;
+        }
+        let rsp = self.cpu.get(Register::Rsp);
+        let teb = self.cpu.gs_base;
+        let matched = BINK_WRITEBACK_PENDING.with(|slot| {
+            let mut pending_stack = slot.borrow_mut();
+            let position = pending_stack.iter().rposition(|pending| {
+                pending.return_address == rip
+                    && pending.teb == teb
+                    && pending.entry_rsp.checked_add(8) == Some(rsp)
+            });
+            position.map(|index| pending_stack.remove(index))
+        });
+        let Some(matched) = matched else {
+            return;
+        };
+        // Re-check the build gate at return: a self-modifying guest that
+        // rewrote the entry during the call must not snapshot.
+        if !bink_writeback_traps_match(self.memory, func_va) {
+            return;
+        }
+        let spans = snapshot_bink_writeback_planes(self.memory, matched.player);
+        eprintln!(
+            "[bink-writeback] return player={:#x} present_planes={}",
+            matched.player,
+            spans.len()
+        );
+        if spans.is_empty() {
+            return;
+        }
+        BINK_WRITEBACK_SPANS.with(|queue| {
+            let mut queue = queue.borrow_mut();
+            for span in spans {
+                if queue.len() >= BINK_MAX_QUEUED_SPANS {
+                    queue.pop_front();
+                }
+                queue.push_back(span);
+            }
+        });
+    }
+
     pub fn step(&mut self) -> Result<Option<ExitReason>, ExitReason> {
+        if bink_writeback_watch_enabled() {
+            self.bink_writeback_before_step();
+        }
         let rip = self.cpu.rip;
         // When a dense executable region holds a maximum-length instruction
         // at RIP, fetch from its slice instead of rescanning the region
@@ -609,6 +927,185 @@ impl<'a> Interpreter<'a> {
         }
         .map_err(ExitReason::from)?;
         x86_exec::execute(&mut self.cpu, self.memory, &insn)
+    }
+}
+
+#[cfg(test)]
+mod bink_writeback_tests {
+    use super::{
+        BinkPlaneSpan, Interpreter, apply_bink_writeback_spans,
+        force_bink_writeback_watch_enabled_for_test, snapshot_bink_writeback_planes,
+        take_bink_writeback_spans,
+    };
+    use crate::cpu::{CpuState, ExitReason, Register};
+    use crate::memory::{GuestMemory, MemoryPermissions};
+
+    const FUNC_VA: u64 = 0x1453_2F140;
+    const FUNC_REGION: u64 = 0x1453_2F000;
+    // Near the function region so the caller's rel32 reaches it.
+    const CALLER_BASE: u64 = 0x145300000;
+    const PLAYER: u64 = 0x500000;
+    const PLANE0_BUFFER: u64 = 0x600000;
+    const PLANE3_BUFFER: u64 = 0x610000;
+    const ALLOC: u64 = 0x620000;
+    const STACK_BASE: u64 = 0x8000000;
+
+    /// Memory with the writeback function (trap bytes + balanced
+    /// prologue/epilogue + `ret`), a caller (`mov rcx, PLAYER; call func;
+    /// hlt`) and a player whose set 1 has present planes 0 and 3 only.
+    fn writeback_memory(state: u32, trap_ok: bool) -> GuestMemory {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(FUNC_REGION, 0x2000, MemoryPermissions::READ_WRITE_EXECUTE)
+            .expect("func region");
+        let mut func = vec![
+            0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, // trap: push rsi/rdi/rbx; sub rsp,0x20
+            0x48, 0x83, 0xC4, 0x20, // add rsp,0x20
+            0x5B, 0x5F, 0x5E, 0xC3, // pop rbx; pop rdi; pop rsi; ret
+        ];
+        if !trap_ok {
+            // Swap the first two pushes: still stack-balanced (the `ret`
+            // works) but the trap bytes no longer match, so the build
+            // gate must stay dormant.
+            func[0] = 0x57;
+            func[1] = 0x56;
+        }
+        memory.write_bytes(FUNC_VA, &func).expect("func bytes");
+
+        memory
+            .map_region(CALLER_BASE, 0x1000, MemoryPermissions::READ_WRITE_EXECUTE)
+            .expect("caller region");
+        let mut caller = vec![0x48, 0xB9];
+        caller.extend_from_slice(&PLAYER.to_le_bytes());
+        let rel = (i64::try_from(FUNC_VA).expect("func fits i64")
+            - i64::try_from(CALLER_BASE + 15).expect("caller fits i64")) as i32;
+        caller.push(0xE8);
+        caller.extend_from_slice(&rel.to_le_bytes());
+        caller.push(0xF4); // hlt
+        memory
+            .write_bytes(CALLER_BASE, &caller)
+            .expect("caller bytes");
+
+        memory
+            .map_region(PLAYER, 0x1000, MemoryPermissions::READ_WRITE)
+            .expect("player region");
+        memory.write_u32(PLAYER + 108, 1).expect("set index");
+        // Set 1 starts at +112 + 80; plane stride 16, buffer@+0, alloc@+8.
+        let set1 = PLAYER + 112 + 80;
+        let plane = |memory: &mut GuestMemory, index: u64, buffer: u64, alloc: u64| {
+            let desc = set1 + index * 16;
+            memory.write_u64(desc, buffer).expect("plane buffer");
+            memory.write_u64(desc + 8, alloc).expect("plane alloc");
+        };
+        plane(&mut memory, 0, PLANE0_BUFFER, ALLOC);
+        plane(&mut memory, 1, 0, ALLOC); // absent: no buffer
+        plane(&mut memory, 2, PLANE0_BUFFER, 0); // absent: no alloc
+        plane(&mut memory, 3, PLANE3_BUFFER, ALLOC);
+        plane(&mut memory, 4, 0, 0); // absent: both zero
+        memory.write_bytes(PLAYER + 408, &[0]).expect("no_textures");
+        memory.write_u32(PLAYER + 452, state).expect("state");
+
+        for base in [PLANE0_BUFFER, PLANE3_BUFFER, ALLOC] {
+            memory
+                .map_region(base, 0x1000, MemoryPermissions::READ_WRITE)
+                .expect("plane buffer region");
+        }
+        memory
+            .map_region(STACK_BASE, 0x10000, MemoryPermissions::READ_WRITE)
+            .expect("stack region");
+        memory
+    }
+
+    fn run_caller(memory: &mut GuestMemory) -> u64 {
+        force_bink_writeback_watch_enabled_for_test();
+        let _ = take_bink_writeback_spans();
+        let cpu = CpuState::new(CALLER_BASE, STACK_BASE + 0x8000);
+        let mut interp = Interpreter::new(cpu, memory, 64);
+        let result = interp.run();
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        interp.cpu.get(Register::Rcx)
+    }
+
+    #[test]
+    fn return_watch_snapshots_present_planes_after_original_returns() {
+        let mut memory = writeback_memory(9, true);
+        let rcx = run_caller(&mut memory);
+        assert_eq!(rcx, PLAYER);
+        assert_eq!(
+            take_bink_writeback_spans(),
+            vec![
+                BinkPlaneSpan {
+                    address: PLANE0_BUFFER,
+                    len: 1
+                },
+                BinkPlaneSpan {
+                    address: PLANE3_BUFFER,
+                    len: 1
+                },
+            ]
+        );
+        assert!(
+            take_bink_writeback_spans().is_empty(),
+            "drain empties the queue"
+        );
+    }
+
+    #[test]
+    fn snapshot_gates_fail_closed_in_order() {
+        // state != 9 (not playing): no planes, both via snapshot and watch.
+        let memory = writeback_memory(8, true);
+        assert!(snapshot_bink_writeback_planes(&memory, PLAYER).is_empty());
+        let mut memory = writeback_memory(9, true);
+        assert_eq!(snapshot_bink_writeback_planes(&memory, PLAYER).len(), 2);
+        memory
+            .write_bytes(PLAYER + 408, &[1])
+            .expect("no_textures on");
+        assert!(snapshot_bink_writeback_planes(&memory, PLAYER).is_empty());
+        memory
+            .write_bytes(PLAYER + 408, &[0])
+            .expect("no_textures off");
+        memory.write_u32(PLAYER + 108, 3).expect("set 3");
+        assert!(snapshot_bink_writeback_planes(&memory, PLAYER).is_empty());
+        assert!(snapshot_bink_writeback_planes(&memory, 0).is_empty());
+    }
+
+    #[test]
+    fn trap_byte_mismatch_keeps_watch_dormant() {
+        let mut memory = writeback_memory(9, false);
+        run_caller(&mut memory);
+        assert!(take_bink_writeback_spans().is_empty());
+    }
+
+    #[test]
+    fn apply_spans_bumps_only_overlapping_guest_write_epochs() {
+        let mut graphics = crate::graphics::GraphicsContext::new();
+        let device = graphics.create_device().expect("device");
+        let handle = graphics
+            .create_committed_texture2d(
+                device,
+                2,
+                2,
+                28,
+                crate::graphics::ResourceStates::COMMON,
+                Some(PLANE0_BUFFER),
+            )
+            .expect("guest-backed texture");
+        assert_eq!(graphics.guest_write_epoch(handle), Some(0));
+        let bumped = apply_bink_writeback_spans(
+            &mut graphics,
+            &[
+                BinkPlaneSpan {
+                    address: PLANE0_BUFFER,
+                    len: 1,
+                },
+                BinkPlaneSpan {
+                    address: 0x700000,
+                    len: 16,
+                },
+            ],
+        );
+        assert_eq!(bumped, vec![handle]);
+        assert_eq!(graphics.guest_write_epoch(handle), Some(1));
     }
 }
 

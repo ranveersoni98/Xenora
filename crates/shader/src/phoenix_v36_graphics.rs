@@ -13,6 +13,11 @@
 //! * POS0 and PARAM0-7 exports;
 //! * fragment interpolation of those parameters, `v_cvt_pkrtz_f16_f32` and
 //!   packed half or full float color exports to MRT0 through MRT7.
+//! * output-space rectangle completion for rectangle lists
+//!   ([`Topology::RectList`], see [`compile_with_topology`]): the emitted
+//!   vertex entry runs the translated vertex shader three times for the
+//!   three source vertices of a rectangle and synthesises the fourth
+//!   corner from the vertex outputs, as the hardware does.
 //!
 //! Everything is emitted as Metal vertex/fragment functions, so the existing
 //! `Rdna2Draw` production path can execute the result. The existing V36
@@ -138,12 +143,69 @@ pub struct Stage {
     pub compressed_targets: u8,
 }
 
+/// Pipeline primitive topology, as far as this translator consumes it.
+///
+/// Only the two triangle-family topologies admitted by the V36 pipeline are
+/// represented. `RectList` is the console rectangle list: its pipeline
+/// topology *type* value is 19 (the matching command-list topology is 17;
+/// those are separate fields and must not be conflated).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Topology {
+    Triangle,
+    RectList,
+}
+
+impl Topology {
+    /// Map a `D3D12_PRIMITIVE_TOPOLOGY_TYPE` value. Returns `None` for every
+    /// value this translator does not admit, including 17 (a command-list
+    /// topology, not a pipeline topology type).
+    pub const fn from_d3d12_topology_type(raw: u32) -> Option<Self> {
+        match raw {
+            3 => Some(Self::Triangle),
+            19 => Some(Self::RectList),
+            _ => None,
+        }
+    }
+}
+
+/// Number of triangle-list vertices the host must issue per rectangle when
+/// the emitted rect wrapper is active: two triangles, six vertices.
+pub const RECT_EXPANDED_VERTICES_PER_RECT: u32 = 6;
+/// Number of source vertices per rectangle in a rectangle list.
+pub const RECT_SOURCE_VERTICES_PER_RECT: u32 = 3;
+
+/// Expanded (issued) vertex count for a rectangle-list draw with `source`
+/// source vertices, or `None` if `source` is not a whole number of
+/// rectangles or the result overflows.
+pub const fn rect_expanded_vertex_count(source: u32) -> Option<u32> {
+    if !source.is_multiple_of(RECT_SOURCE_VERTICES_PER_RECT) {
+        return None;
+    }
+    let rects = source / RECT_SOURCE_VERTICES_PER_RECT;
+    rects.checked_mul(RECT_EXPANDED_VERTICES_PER_RECT)
+}
+
+/// Source vertex count for an expanded rectangle-list draw, or `None` if
+/// `expanded` is not a whole number of issued rectangles. Host extent
+/// validation ([`validate_extents`]) takes this source count, not the
+/// expanded count: the wrapper re-runs the vertex shader on source vertex
+/// ids only.
+pub const fn rect_source_vertex_count(expanded: u32) -> Option<u32> {
+    if !expanded.is_multiple_of(RECT_EXPANDED_VERTICES_PER_RECT) {
+        return None;
+    }
+    let rects = expanded / RECT_EXPANDED_VERTICES_PER_RECT;
+    rects.checked_mul(RECT_SOURCE_VERTICES_PER_RECT)
+}
+
 /// A compiled vertex/fragment pair.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Compiled {
     pub msl: String,
     pub vertex: Stage,
     pub pixel: Stage,
+    /// Topology the MSL was emitted for.
+    pub topology: Topology,
 }
 
 /// Scalar provenance: either a literal or `initial_sgpr | mask` (or an
@@ -1019,13 +1081,110 @@ fn emit_pixel(nodes: &[DecodedInstruction]) -> Result<String, String> {
     Ok(body)
 }
 
+/// MSL helper completing one console rectangle from its three vertex-shader
+/// outputs, returning the emitted vertex for `slot` (0..6).
+///
+/// Semantics follow the hardware rectangle completion (reference oracle:
+/// the rectangle geometry stage in the larp shader emitter,
+/// `crates/larp-shader/src/emit/rect.rs`):
+///
+/// * the triple is a rectangle only when all three positions share one
+///   positive `w`, no two vertices coincide in `x`/`y`, and one vertex (the
+///   corner) shares `x` with one of the others and `y` with the other; the
+///   first such vertex in `src0, src1, src2` order is the corner;
+/// * the fourth vertex is `a + b - corner` for the position and for every
+///   float output. Every varying this translator emits is a `float4`
+///   (`position` plus `param0..`), so every output is completed that way;
+///   the oracle's flat/integer "take vertex 0" rule has no int-typed
+///   output to apply to in this ABI;
+/// * emitted slots, by corner: corner `src0`:
+///   `(src0, src1, fourth) (src0, fourth, src2)`; corner `src1`:
+///   `(src0, src1, src2) (src0, src2, fourth)`; corner `src2`:
+///   `(src0, src1, src2) (src0, fourth, src1)`; no corner: the plain
+///   triangle plus the degenerate `(src0, src0, src1)`, i.e. the second
+///   triangle is empty and the triple stays the triangle it makes.
+fn emit_rect_helper(parameters: u8) -> String {
+    let mut fields = vec!["position".to_string()];
+    for slot in 0..parameters {
+        fields.push(format!("param{slot}"));
+    }
+    let completion = |a: &str, b: &str, corner: &str| -> String {
+        let mut out = String::new();
+        for field in &fields {
+            let _ = writeln!(
+                out,
+                "        fourth.{field}=src{a}.{field}+src{b}.{field}-src{corner}.{field};"
+            );
+        }
+        out
+    };
+    format!(
+        concat!(
+            "static inline PhoenixV36Varying phoenix_v36_rect_vertex(",
+            "PhoenixV36Varying src0, PhoenixV36Varying src1, PhoenixV36Varying src2, uint slot) {{\n",
+            "    bool plain=src0.position.w>0.0&&src1.position.w==src0.position.w&&src2.position.w==src0.position.w\n",
+            "        &&!(src0.position.x==src1.position.x&&src0.position.y==src1.position.y)\n",
+            "        &&!(src0.position.x==src2.position.x&&src0.position.y==src2.position.y)\n",
+            "        &&!(src1.position.x==src2.position.x&&src1.position.y==src2.position.y);\n",
+            "    bool corner0=plain&&((src0.position.x==src1.position.x&&src0.position.y==src2.position.y)||(src0.position.x==src2.position.x&&src0.position.y==src1.position.y));\n",
+            "    bool corner1=plain&&!corner0&&((src1.position.x==src2.position.x&&src1.position.y==src0.position.y)||(src1.position.x==src0.position.x&&src1.position.y==src2.position.y));\n",
+            "    bool corner2=plain&&!corner0&&!corner1&&((src2.position.x==src0.position.x&&src2.position.y==src1.position.y)||(src2.position.x==src1.position.x&&src2.position.y==src0.position.y));\n",
+            "    PhoenixV36Varying fourth=src0;\n",
+            "    if(corner0) {{\n{completion0}    }} else if(corner1) {{\n{completion1}    }} else if(corner2) {{\n{completion2}    }}\n",
+            "    PhoenixV36Varying third=src2; if(corner0) third=fourth;\n",
+            "    PhoenixV36Varying fifth=fourth; if(corner1) fifth=src2;\n",
+            "    PhoenixV36Varying sixth=src1; if(corner0) sixth=src2; if(corner1) sixth=fourth;\n",
+            "    if(slot==0u) return src0;\n",
+            "    if(slot==1u) return src1;\n",
+            "    if(slot==2u) return third;\n",
+            "    if(slot==3u) return src0;\n",
+            "    if(slot==4u) return fifth;\n",
+            "    return sixth;\n",
+            "}}\n"
+        ),
+        completion0 = completion("1", "2", "0"),
+        completion1 = completion("2", "0", "1"),
+        completion2 = completion("0", "1", "2"),
+    )
+}
+
 /// Compile the captured Wave64 vertex/pixel pair into a Metal vertex and
 /// fragment function. The result is bound to the root resource stream at
 /// [`Abi::root_slot`] and uses [`VERTEX_ENTRY`]/[`PIXEL_ENTRY`].
+///
+/// This is the triangle-list entry point; see [`compile_with_topology`].
 pub fn compile(vertex: &[u8], pixel: &[u8], abi: &Abi) -> Result<Compiled, String> {
+    compile_with_topology(vertex, pixel, abi, Topology::Triangle)
+}
+
+/// Compile the captured Wave64 vertex/pixel pair for `topology`.
+///
+/// For [`Topology::RectList`] the emitted vertex entry is a wrapper around
+/// the extracted vertex-shader helper: given the issued (expanded) vertex
+/// id it computes `rect = vid / 6`, `slot = vid % 6`, runs the translated
+/// vertex shader for the three source vertices `3*rect + {0,1,2}` and
+/// completes the rectangle in output space (see the rect helper emission).
+/// This is correct for vertex shaders that are not linear in their inputs,
+/// unlike input-space expansion of the staged vertex bytes.
+///
+/// Wiring the host must still do (not done by this translator, and not yet
+/// done by any caller): topology is not currently plumbed into this
+/// translator's callers — the production compile closure takes only the
+/// shader bytes, attachments and depth format — so the caller must select
+/// this entry point from its pipeline topology (type 19), issue the draw
+/// as a triangle list with [`rect_expanded_vertex_count`] vertices per
+/// rectangle-source count (expanding an index buffer likewise when the
+/// draw is indexed), and run [`validate_extents`] with the source
+/// (pre-expansion) vertex count from [`rect_source_vertex_count`].
+pub fn compile_with_topology(
+    vertex: &[u8],
+    pixel: &[u8],
+    abi: &Abi,
+    topology: Topology,
+) -> Result<Compiled, String> {
     let vertex_nodes = decode(vertex)?;
     let pixel_nodes = decode(pixel)?;
-    compile_decoded(&vertex_nodes, &pixel_nodes, abi)
+    compile_decoded_with_topology(&vertex_nodes, &pixel_nodes, abi, topology)
 }
 
 /// Compile an already decoded instruction stream (also used by authored tests).
@@ -1033,6 +1192,17 @@ pub fn compile_decoded(
     vertex_nodes: &[DecodedInstruction],
     pixel_nodes: &[DecodedInstruction],
     abi: &Abi,
+) -> Result<Compiled, String> {
+    compile_decoded_with_topology(vertex_nodes, pixel_nodes, abi, Topology::Triangle)
+}
+
+/// Compile an already decoded instruction stream for `topology`; see
+/// [`compile_with_topology`].
+pub fn compile_decoded_with_topology(
+    vertex_nodes: &[DecodedInstruction],
+    pixel_nodes: &[DecodedInstruction],
+    abi: &Abi,
+    topology: Topology,
 ) -> Result<Compiled, String> {
     if abi.root_slot >= FAULT_SLOT {
         return Err("root slot collides with graphics fault ABI".into());
@@ -1079,19 +1249,58 @@ pub fn compile_decoded(
         String::new()
     };
     let expected_params = (1u32 << vertex_analysis.stage.parameters) - 1;
+    // The translated vertex shader becomes a helper taking the source
+    // vertex id, so the triangle entry can call it once and the rect
+    // wrapper three times. Its validity predicate and the fault publish
+    // are unchanged from the previous inline entry.
+    msl.push_str(
+        "struct PhoenixV36VsResult {\n    PhoenixV36Varying out;\n    bool finished;\n    bool fault;\n    bool position_written;\n    uint param_mask;\n};\n",
+    );
     let _ = writeln!(
         msl,
-        "vertex PhoenixV36Varying {VERTEX_ENTRY}(device const uint* root [[buffer({})]], device atomic_uint* status [[buffer({FAULT_SLOT})]], uint vid [[vertex_id]]) {{\n    uint v[256]={{0u}}; bool vvalid[256]={{false}};\n    uint s[128]={{0u}}; bool svalid[128]={{false}};\n    bool scc=false,scc_valid=false,finished=false,fault=false,position_written=false; uint param_mask=0u;\n    PhoenixV36Varying out={{}};\n    ulong guest_vertex=ulong(vid)+ulong(root[1u]); if(guest_vertex>0xfffffffful) fault=true;\n    v[{}]=uint(guest_vertex); vvalid[{}]=true;\n    {initial_sgprs}\n    uint pc=0u;\n    for(uint fuel=0u;fuel<{MAX_STEPS}u&&!finished;fuel++) {{\n        switch(pc) {{\n",
-        abi.root_slot,
-        vertex_analysis.stage.vertex_register.unwrap_or(0),
-        vertex_analysis.stage.vertex_register.unwrap_or(0)
-    )
-    .unwrap();
+        "static inline bool phoenix_v36_vs_valid(PhoenixV36VsResult r) {{ return r.finished&&!r.fault&&r.position_written&&r.param_mask=={expected_params}u&&all(isfinite(r.out.position)); }}\n"
+    );
+    msl.push_str(
+        "static inline PhoenixV36VsResult phoenix_v36_run_vertex(device const uint* root, ulong vid_source) {\n",
+    );
+    let vertex_register = vertex_analysis.stage.vertex_register.unwrap_or(0);
+    let _ = writeln!(
+        msl,
+        "    uint v[256]={{0u}}; bool vvalid[256]={{false}};\n    uint s[128]={{0u}}; bool svalid[128]={{false}};\n    bool scc=false,scc_valid=false,finished=false,fault=false,position_written=false; uint param_mask=0u;\n    PhoenixV36Varying out={{}};\n    ulong guest_vertex=vid_source+ulong(root[1u]); if(guest_vertex>0xfffffffful) fault=true;\n    v[{vertex_register}]=uint(guest_vertex); vvalid[{vertex_register}]=true;\n    {initial_sgprs}\n    uint pc=0u;\n    for(uint fuel=0u;fuel<{MAX_STEPS}u&&!finished;fuel++) {{\n        switch(pc) {{\n"
+    );
     vertex_body.push_str("        default: fault=true;finished=true;break;\n        }\n    }\n");
     msl.push_str(&vertex_body);
+    msl.push_str(
+        "    PhoenixV36VsResult result;\n    result.out=out; result.finished=finished; result.fault=fault; result.position_written=position_written; result.param_mask=param_mask;\n    return result;\n}\n",
+    );
+    if topology == Topology::RectList {
+        msl.push_str(&emit_rect_helper(vertex_analysis.stage.parameters));
+    }
     let _ = writeln!(
         msl,
-        "    if(!finished||fault||!position_written||param_mask!={expected_params}u||!all(isfinite(out.position))) {{ atomic_fetch_or_explicit(status,1u,memory_order_relaxed); out.position=float4(0.0,0.0,0.0,1.0); }}\n    return out;\n}}\n"
+        "vertex PhoenixV36Varying {VERTEX_ENTRY}(device const uint* root [[buffer({})]], device atomic_uint* status [[buffer({FAULT_SLOT})]], uint vid [[vertex_id]]) {{",
+        abi.root_slot
+    );
+    match topology {
+        Topology::Triangle => {
+            msl.push_str(
+                "    PhoenixV36VsResult r=phoenix_v36_run_vertex(root, ulong(vid));\n    PhoenixV36Varying out=r.out;\n",
+            );
+        }
+        Topology::RectList => {
+            msl.push_str(
+                "    uint rect=vid/6u; uint slot=vid%6u;\n    ulong base=ulong(rect)*3ul;\n    PhoenixV36VsResult r0=phoenix_v36_run_vertex(root, base);\n    PhoenixV36VsResult r1=phoenix_v36_run_vertex(root, base+1ul);\n    PhoenixV36VsResult r2=phoenix_v36_run_vertex(root, base+2ul);\n    PhoenixV36Varying out=phoenix_v36_rect_vertex(r0.out, r1.out, r2.out, slot);\n    bool ok=phoenix_v36_vs_valid(r0)&&phoenix_v36_vs_valid(r1)&&phoenix_v36_vs_valid(r2);\n",
+            );
+        }
+    }
+    let _ = writeln!(
+        msl,
+        "    if({}) {{ atomic_fetch_or_explicit(status,1u,memory_order_relaxed); out.position=float4(0.0,0.0,0.0,1.0); }}\n    return out;\n}}\n",
+        if topology == Topology::RectList {
+            "!ok||!all(isfinite(out.position))"
+        } else {
+            "!phoenix_v36_vs_valid(r)"
+        }
     );
     let _ = writeln!(
         msl,
@@ -1108,6 +1317,7 @@ pub fn compile_decoded(
         msl,
         vertex: vertex_analysis.stage,
         pixel,
+        topology,
     })
 }
 
@@ -1461,6 +1671,153 @@ mod tests {
             validate_extents(&vertex, &compiled.vertex, &root[..12], 3, 0).is_err(),
             "a truncated resource must be rejected"
         );
+    }
+
+    #[test]
+    fn rect_list_wrapper_completes_in_output_space() {
+        let vertex = bytes(OBSERVED_VERTEX_WORDS);
+        let pixel = bytes(OBSERVED_PIXEL_WORDS);
+        let compiled = compile_with_topology(&vertex, &pixel, &Abi::new(0), Topology::RectList)
+            .expect("rect pipeline compiles");
+        assert_eq!(compiled.topology, Topology::RectList);
+        let msl = &compiled.msl;
+        // Issued id -> rect/slot, three source runs of the extracted helper.
+        assert!(msl.contains("uint rect=vid/6u; uint slot=vid%6u;"), "{msl}");
+        assert!(msl.contains("phoenix_v36_run_vertex(root, base)"), "{msl}");
+        assert!(
+            msl.contains("phoenix_v36_run_vertex(root, base+1ul)"),
+            "{msl}"
+        );
+        assert!(
+            msl.contains("phoenix_v36_run_vertex(root, base+2ul)"),
+            "{msl}"
+        );
+        assert!(
+            msl.contains("phoenix_v36_rect_vertex(r0.out, r1.out, r2.out, slot)"),
+            "{msl}"
+        );
+        // Plain triple: one positive shared w, no coincident pair.
+        assert!(
+            msl.contains("src1.position.w==src0.position.w&&src2.position.w==src0.position.w"),
+            "{msl}"
+        );
+        assert!(msl.contains("src0.position.w>0.0"), "{msl}");
+        // Corner detection: first vertex sharing x with one other and y
+        // with the other, earlier corners excluded (oracle order).
+        assert!(
+            msl.contains(
+                "bool corner0=plain&&((src0.position.x==src1.position.x&&src0.position.y==src2.position.y)||(src0.position.x==src2.position.x&&src0.position.y==src1.position.y));"
+            ),
+            "{msl}"
+        );
+        assert!(msl.contains("bool corner1=plain&&!corner0&&"), "{msl}");
+        assert!(
+            msl.contains("bool corner2=plain&&!corner0&&!corner1&&"),
+            "{msl}"
+        );
+        // Fourth corner a+b-corner for the position and the float param.
+        assert!(
+            msl.contains("fourth.position=src1.position+src2.position-src0.position;"),
+            "{msl}"
+        );
+        assert!(
+            msl.contains("fourth.param0=src1.param0+src2.param0-src0.param0;"),
+            "{msl}"
+        );
+        assert!(
+            msl.contains("fourth.position=src2.position+src0.position-src1.position;"),
+            "{msl}"
+        );
+        assert!(
+            msl.contains("fourth.position=src0.position+src1.position-src2.position;"),
+            "{msl}"
+        );
+        // Slot order per corner (oracle): corner0 (0,1,fourth)(0,fourth,2);
+        // corner1 (0,1,2)(0,2,fourth); corner2 (0,1,2)(0,fourth,1);
+        // no corner (0,1,2)(0,0,1) degenerate.
+        assert!(
+            msl.contains("PhoenixV36Varying third=src2; if(corner0) third=fourth;"),
+            "{msl}"
+        );
+        assert!(
+            msl.contains("PhoenixV36Varying fifth=fourth; if(corner1) fifth=src2;"),
+            "{msl}"
+        );
+        assert!(
+            msl.contains(
+                "PhoenixV36Varying sixth=src1; if(corner0) sixth=src2; if(corner1) sixth=fourth;"
+            ),
+            "{msl}"
+        );
+        for line in [
+            "if(slot==0u) return src0;",
+            "if(slot==1u) return src1;",
+            "if(slot==2u) return third;",
+            "if(slot==3u) return src0;",
+            "if(slot==4u) return fifth;",
+            "return sixth;",
+        ] {
+            assert!(msl.contains(line), "missing {line} in {msl}");
+        }
+        // Source validity is required for every source vertex.
+        assert!(
+            msl.contains(
+                "bool ok=phoenix_v36_vs_valid(r0)&&phoenix_v36_vs_valid(r1)&&phoenix_v36_vs_valid(r2);"
+            ),
+            "{msl}"
+        );
+    }
+
+    #[test]
+    fn triangle_entry_point_is_unchanged_by_rect_support() {
+        let vertex = bytes(OBSERVED_VERTEX_WORDS);
+        let pixel = bytes(OBSERVED_PIXEL_WORDS);
+        let plain = compile(&vertex, &pixel, &Abi::new(0)).unwrap();
+        let explicit =
+            compile_with_topology(&vertex, &pixel, &Abi::new(0), Topology::Triangle).unwrap();
+        assert_eq!(plain.topology, Topology::Triangle);
+        assert_eq!(plain.msl, explicit.msl);
+        assert!(
+            !plain.msl.contains("phoenix_v36_rect_vertex"),
+            "{}",
+            plain.msl
+        );
+        assert!(!plain.msl.contains("vid/6u"), "{}", plain.msl);
+        // The extracted helper takes the source vertex id as before.
+        assert!(
+            plain
+                .msl
+                .contains("phoenix_v36_run_vertex(root, ulong(vid))"),
+            "{}",
+            plain.msl
+        );
+        assert!(
+            plain.msl.contains("phoenix_v36_vs_valid(r)"),
+            "{}",
+            plain.msl
+        );
+    }
+
+    #[test]
+    fn topology_raw_mapping_and_rect_counts() {
+        assert_eq!(
+            Topology::from_d3d12_topology_type(3),
+            Some(Topology::Triangle)
+        );
+        assert_eq!(
+            Topology::from_d3d12_topology_type(19),
+            Some(Topology::RectList)
+        );
+        // 17 is the command-list rect topology, not a pipeline type.
+        assert_eq!(Topology::from_d3d12_topology_type(17), None);
+        assert_eq!(Topology::from_d3d12_topology_type(0), None);
+        assert_eq!(rect_expanded_vertex_count(3), Some(6));
+        assert_eq!(rect_expanded_vertex_count(0), Some(0));
+        assert_eq!(rect_expanded_vertex_count(4), None);
+        assert_eq!(rect_expanded_vertex_count(u32::MAX - 2), None);
+        assert_eq!(rect_source_vertex_count(6), Some(3));
+        assert_eq!(rect_source_vertex_count(12), Some(6));
+        assert_eq!(rect_source_vertex_count(3), None);
     }
 
     #[test]

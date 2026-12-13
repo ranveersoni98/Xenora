@@ -32,6 +32,30 @@ struct DiamondArm {
     then: ScalarArmState,
 }
 
+/// Scalar-pipe writers execute regardless of EXEC; when their written
+/// span avoids the EXEC pair (s126/s127) they cannot disturb the compare
+/// result a pending `exec_predicate` still has to consume (measured
+/// shape: `v_cmpx_*_e32; s_mov_b32 s2, imm; s_cbranch_exec*`).
+fn scalar_write_preserves_exec(instruction: Instruction) -> bool {
+    let span = match instruction {
+        Instruction::ScalarUnary { dst, .. }
+        | Instruction::ScalarAlu { dst, .. }
+        | Instruction::ScalarImmediate { dst, .. }
+        | Instruction::NativeReadLane { dst, .. }
+        | Instruction::NativeReadFirstLane { dst, .. } => Some((dst, 1u8)),
+        Instruction::ScalarPointerLoad { dst, dwords, .. }
+        | Instruction::NativeScalarPointerLoadReg { dst, dwords, .. }
+        | Instruction::ScalarBufferLoad { dst, dwords, .. } => Some((dst, dwords)),
+        _ => None,
+    };
+    match span {
+        Some((dst, span)) => {
+            !(usize::from(dst) < 128 && usize::from(dst) + usize::from(span) > 126)
+        }
+        None => false,
+    }
+}
+
 fn lift(
     stage: Stage,
     decoded: &[DecodedInstruction],
@@ -837,13 +861,16 @@ fn lift(
                 }
             }
         }
-        // PHOENIX_V70_EXEC_REGION: require the EXEC compare to branch immediately (merge runs above, before the read closure borrows registers).
-        // V77-D: waits/nops between the EXEC compare and its branch do
-        // not disturb EXEC; only a real instruction breaks immediacy.
+        // PHOENIX_V70_EXEC_REGION: require the EXEC compare to branch
+        // promptly (merge runs above, before the read closure borrows
+        // registers). Waits/nops and scalar-pipe writes that avoid the
+        // EXEC pair do not disturb EXEC (their predicate stays in SSA);
+        // only an instruction that can touch EXEC breaks immediacy.
         if exec_predicate.is_some()
             && !matches!(
                 instruction,
                 Instruction::BranchExecZero { .. }
+                    | Instruction::BranchExecNonzero { .. }
                     | Instruction::WaitLoad
                     | Instruction::WaitStore
                     | Instruction::WaitScalarLoad
@@ -852,9 +879,10 @@ fn lift(
                     | Instruction::InstructionPrefetch { .. }
             )
             && !matches!(instruction, Instruction::ScalarNop { cycles } if cycles < 0x8000)
+            && !scalar_write_preserves_exec(instruction)
         {
             return Err(error(
-                "V70 EXEC-setting compare must be consumed by an immediate BranchExecZero",
+                "V70 EXEC-setting compare must be consumed by an immediate BranchExecZero or BranchExecNonzero",
             ));
         }
         if let Some((wdst, wspan)) = write_span {
@@ -865,6 +893,24 @@ fn lift(
                 }
             }
         }
+        // PHOENIX_V81_GENERIC_MASKLOGIC: snapshot generic-pair masklogic
+        // source provenance before the destination-write invalidation
+        // below clears an aliased destination (dst == src0 is the guest
+        // accumulator shape, e.g. s_or_b64 s[0:1], s[0:1], s[2:3]).
+        let masklogic_src0 = match instruction {
+            Instruction::NativeMaskLogic { src0, .. } if src0 <= 104 && src0 % 2 == 0 => Some((
+                saved_exec[usize::from(src0) / 2],
+                mask_pair_predicate[usize::from(src0) / 2],
+            )),
+            _ => None,
+        };
+        let masklogic_src1 = match instruction {
+            Instruction::NativeMaskLogic { src1, .. } if src1 <= 104 && src1 % 2 == 0 => Some((
+                saved_exec[usize::from(src1) / 2],
+                mask_pair_predicate[usize::from(src1) / 2],
+            )),
+            _ => None,
+        };
         // Invalidate saved mask provenance on ordinary scalar writes.
         let write = match instruction {
             Instruction::ScalarUnary { dst, .. }
@@ -964,19 +1010,24 @@ fn lift(
                     ir.push(Some(offset), Op::F32Predicate(op, a, b))
                 });
             }
-            Instruction::BranchExecZero { target } => {
+            Instruction::BranchExecZero { target } | Instruction::BranchExecNonzero { target } => {
+                // s_cbranch_execz falls through when EXEC is nonzero;
+                // s_cbranch_execnz (the symmetric skip edge relocation
+                // already merges) falls through when EXEC is zero, so
+                // its frame predicate is inverted, as for BranchVccNonzero.
+                let invert = matches!(instruction, Instruction::BranchExecNonzero { .. });
                 let predicate = exec_predicate
                     .take()
-                    .ok_or_else(|| error("V70 BranchExecZero without a preceding EXEC compare"))?;
+                    .ok_or_else(|| error("V70 EXEC branch without a preceding EXEC compare"))?;
                 if target <= offset {
-                    return Err(error("V70 BranchExecZero target must be forward"));
+                    return Err(error("V70 EXEC branch target must be forward"));
                 }
                 exec_frames.push(ExecFrame {
                     predicate,
                     target,
                     saved: registers,
                     written: [false; 256],
-                    invert: false,
+                    invert,
                 });
                 frame_snapshots.push(scalar_snapshot!());
                 diamond_arms.push(None);
@@ -1335,6 +1386,165 @@ fn lift(
                             pred,
                         ),
                     ));
+                }
+            }
+            // PHOENIX_V81_GENERIC_MASKLOGIC: aligned ordinary-pair logic
+            // (s_and/s_or/s_xor/s_andn2_b64 on generic SGPR pairs; the
+            // measured guest PS combines two saved-mask pairs with
+            // s_or_b64 s[0:1], s[0:1], s[2:3]). Each half is a uniform
+            // scalar ALU op over the bound halves. When both sources are
+            // saved masks, the destination inherits the boolean
+            // combination of their per-lane predicates (every producer
+            // stores 0.0/1.0 floats), so a later EXEC restore or VCC move
+            // keeps its proof; unbound saved-mask halves poison only the
+            // data result, exactly as in the s_cselect_b64 arm. This is
+            // ordinary scalar SSA work in the per-lane graphics lifter:
+            // no separate native-wave (compute-dispatch) executor is
+            // required or claimed.
+            Instruction::NativeMaskLogic {
+                dst,
+                src0,
+                src1,
+                op,
+            } if !exporting
+                && dst <= 104
+                && dst % 2 == 0
+                && src0 <= 104
+                && src0 % 2 == 0
+                && src1 <= 104
+                && src1 % 2 == 0 =>
+            {
+                let scalar_op = match op {
+                    0 => xenora_decoder::ScalarAluOp::AndB32,
+                    1 => xenora_decoder::ScalarAluOp::OrB32,
+                    2 => xenora_decoder::ScalarAluOp::XorB32,
+                    3 => xenora_decoder::ScalarAluOp::Andn2B32,
+                    _ => return Err(error("generic masklogic opcode is unsupported")),
+                };
+                let d = usize::from(dst);
+                if scalar_pending[d] || scalar_pending[d + 1] {
+                    return Err(error("generic masklogic writes pending scalar"));
+                }
+                let mut poisoned = false;
+                macro_rules! resolve_half {
+                    ($r:expr) => {{
+                        let r = usize::from($r);
+                        if scalar_pending[r] {
+                            return Err(error("generic masklogic reads pending SGPR"));
+                        }
+                        if let Some(v) = scalar_computed[r] {
+                            v
+                        } else if let Some(bits) = scalar_immediate[r] {
+                            ir.push(Some(offset), Op::Constant(bits))
+                        } else if let Some((slot, word)) = scalar_values[r] {
+                            if scalar_from_buffer[r] {
+                                ir.push(Some(offset), Op::BufferLoad { slot, word })
+                            } else {
+                                ir.push(Some(offset), Op::UniformConstant { slot, word })
+                            }
+                        } else {
+                            poisoned = true;
+                            ir.push(Some(offset), Op::Constant(0))
+                        }
+                    }};
+                }
+                let (a_lo, a_hi) = (resolve_half!(src0), resolve_half!(src0 + 1));
+                let (b_lo, b_hi) = (resolve_half!(src1), resolve_half!(src1 + 1));
+                let lo = ir.push(Some(offset), Op::ScalarAlu(scalar_op, a_lo, b_lo));
+                let hi = ir.push(Some(offset), Op::ScalarAlu(scalar_op, a_hi, b_hi));
+                for (reg, value) in [(d, lo), (d + 1, hi)] {
+                    scalar_values[reg] = None;
+                    scalar_immediate[reg] = None;
+                    scalar_from_buffer[reg] = false;
+                    scalar_pending[reg] = false;
+                    live_slot[reg] = None;
+                    live_texture[reg] = None;
+                    desc_consumed[reg] = true;
+                    if poisoned {
+                        scalar_computed[reg] = None;
+                        scalar_unknown[reg] = true;
+                    } else {
+                        scalar_computed[reg] = Some(value);
+                        scalar_unknown[reg] = false;
+                    }
+                }
+                // The hardware form also defines SCC from the pair
+                // result; that uniform value is not modeled here, so any
+                // later SCC consumer rejects as unbound instead of
+                // reading a stale predicate.
+                scc_value = None;
+                if let (Some((saved0, pred0)), Some((saved1, pred1))) =
+                    (masklogic_src0, masklogic_src1)
+                {
+                    if saved0 && saved1 {
+                        saved_exec[d / 2] = true;
+                        if let (Some(pa), Some(pb)) = (pred0, pred1) {
+                            let combined = match op {
+                                0 => ir.push(
+                                    Some(offset),
+                                    Op::Binary(
+                                        Binary::Vector(xenora_decoder::VectorBinary::MinF32),
+                                        pa,
+                                        pb,
+                                    ),
+                                ),
+                                1 => ir.push(
+                                    Some(offset),
+                                    Op::Binary(
+                                        Binary::Vector(xenora_decoder::VectorBinary::MaxF32),
+                                        pa,
+                                        pb,
+                                    ),
+                                ),
+                                2 => {
+                                    let mx = ir.push(
+                                        Some(offset),
+                                        Op::Binary(
+                                            Binary::Vector(xenora_decoder::VectorBinary::MaxF32),
+                                            pa,
+                                            pb,
+                                        ),
+                                    );
+                                    let mn = ir.push(
+                                        Some(offset),
+                                        Op::Binary(
+                                            Binary::Vector(xenora_decoder::VectorBinary::MinF32),
+                                            pa,
+                                            pb,
+                                        ),
+                                    );
+                                    ir.push(
+                                        Some(offset),
+                                        Op::Binary(
+                                            Binary::Vector(xenora_decoder::VectorBinary::SubF32),
+                                            mx,
+                                            mn,
+                                        ),
+                                    )
+                                }
+                                _ => {
+                                    let one = ir.push(None, Op::Constant(0x3f800000));
+                                    let nb = ir.push(
+                                        Some(offset),
+                                        Op::Binary(
+                                            Binary::Vector(xenora_decoder::VectorBinary::SubF32),
+                                            one,
+                                            pb,
+                                        ),
+                                    );
+                                    ir.push(
+                                        Some(offset),
+                                        Op::Binary(
+                                            Binary::Vector(xenora_decoder::VectorBinary::MinF32),
+                                            pa,
+                                            nb,
+                                        ),
+                                    )
+                                }
+                            };
+                            mask_pair_predicate[d / 2] = Some(combined);
+                        }
+                    }
                 }
             }
             Instruction::NativeMaskPair { dst, src, wqm } if !exporting => {
@@ -1781,7 +1991,11 @@ fn lift(
                             phase: InterpolationPhase::First,
                             coordinate: 0,
                             ..
-                        } | Instruction::InterpolateMove { parameter: 2, attribute: 0..=7, .. }
+                        } | Instruction::InterpolateMove {
+                            parameter: 2,
+                            attribute: 0..=7,
+                            ..
+                        }
                     )
                 }) {
                     return Err(error("V63 M0 has no supported interpolation consumer"));
@@ -2582,6 +2796,50 @@ fn lift(
                     (second, first)
                 } else {
                     (first, second)
+                };
+                let value = if matches!(
+                    operation,
+                    VectorBinary::MinF32 | VectorBinary::MaxF32 | VectorBinary::MulLegacyF32
+                ) {
+                    ir.push(Some(offset), Op::IntegerBinary(operation, left, right))
+                } else {
+                    ir.push(
+                        Some(offset),
+                        Op::Binary(Binary::Vector(operation), left, right),
+                    )
+                };
+                registers[usize::from(dst)] = Some(value);
+            }
+            // PHOENIX_V33B_VOP3: the measured guest PS encodes v_add_f32
+            // in VOP3 form (v5 = v5 + v5); it is the same per-lane FP32
+            // binary operation as the VOP2 form above, with VGPR-only
+            // sources and no modifiers.
+            Instruction::VectorAluVop3 {
+                op,
+                dst,
+                src0,
+                src1,
+            } if matches!(op.base().lowering(), VectorLowering::Binary(operation) if operation.is_float()) =>
+            {
+                if synthetic && stage != Stage::Vertex {
+                    return Err(error(
+                        "graphics binary32 arithmetic is supported in the vertex stage only",
+                    ));
+                }
+                if pixel_reserved(dst) {
+                    return Err(error("reserved pixel VGPR"));
+                }
+                let base = op.base();
+                if base.writes_vcc() {
+                    return Err(error("V49 arithmetic writes wave state"));
+                }
+                let VectorLowering::Binary(operation) = base.lowering() else {
+                    unreachable!("the guard selected a binary lowering");
+                };
+                let (left, right) = if base.swaps_sources() {
+                    (read(src1)?, read(src0)?)
+                } else {
+                    (read(src0)?, read(src1)?)
                 };
                 let value = if matches!(
                     operation,
@@ -3616,53 +3874,45 @@ fn lift(
                 // never read (the read closure refuses pending reads),
                 // so dropping it is unobservable. When not proven, the
                 // entry stays strictly pending as before.
-                let dead_scratch = exec_frames.is_empty()
-                    && loop_stack.is_empty()
-                    && {
-                        let mut dead = false;
-                        for node in &decoded[pc..] {
-                            match node.instruction {
-                                Instruction::Interpolate { dst: d, .. } if d == dst => break,
-                                Instruction::Branch { .. }
-                                | Instruction::BranchVccZero { .. }
-                                | Instruction::BranchVccNonzero { .. }
-                                | Instruction::BranchExecZero { .. }
-                                | Instruction::BranchExecNonzero { .. }
-                                | Instruction::BranchSccZero { .. }
-                                | Instruction::BranchSccNonzero { .. }
-                                | Instruction::EndProgram => break,
-                                _ => {}
-                            }
-                            if loop_backedge.contains_key(&node.offset) {
+                let dead_scratch = exec_frames.is_empty() && loop_stack.is_empty() && {
+                    let mut dead = false;
+                    for node in &decoded[pc..] {
+                        match node.instruction {
+                            Instruction::Interpolate { dst: d, .. } if d == dst => break,
+                            Instruction::Branch { .. }
+                            | Instruction::BranchVccZero { .. }
+                            | Instruction::BranchVccNonzero { .. }
+                            | Instruction::BranchExecZero { .. }
+                            | Instruction::BranchExecNonzero { .. }
+                            | Instruction::BranchSccZero { .. }
+                            | Instruction::BranchSccNonzero { .. }
+                            | Instruction::EndProgram => break,
+                            _ => {}
+                        }
+                        if loop_backedge.contains_key(&node.offset) {
+                            break;
+                        }
+                        let (reads, complete) = phoenix_v70_vgpr_reads(node.instruction);
+                        if !complete || reads.contains(&dst) {
+                            break;
+                        }
+                        if let Some((wdst, span)) = phoenix_v70_vgpr_write_span(node.instruction) {
+                            // Only a modeled write span proves a full
+                            // overwrite; the catch-all span is not
+                            // evidence about this destination.
+                            if span >= 256 {
                                 break;
                             }
-                            let (reads, complete) =
-                                phoenix_v70_vgpr_reads(node.instruction);
-                            if !complete || reads.contains(&dst) {
+                            let end = u16::from(wdst).saturating_add(span).min(256);
+                            if u16::from(dst) >= u16::from(wdst) && u16::from(dst) < end {
+                                dead = true;
                                 break;
-                            }
-                            if let Some((wdst, span)) =
-                                phoenix_v70_vgpr_write_span(node.instruction)
-                            {
-                                // Only a modeled write span proves a full
-                                // overwrite; the catch-all span is not
-                                // evidence about this destination.
-                                if span >= 256 {
-                                    break;
-                                }
-                                let end = u16::from(wdst).saturating_add(span).min(256);
-                                if u16::from(dst) >= u16::from(wdst)
-                                    && u16::from(dst) < end
-                                {
-                                    dead = true;
-                                    break;
-                                }
                             }
                         }
-                        dead
-                    };
-                pending_interp[usize::from(dst)]
-                    .set(Some((attribute, component, dead_scratch)));
+                    }
+                    dead
+                };
+                pending_interp[usize::from(dst)].set(Some((attribute, component, dead_scratch)));
             }
             Instruction::Interpolate {
                 phase: InterpolationPhase::Second,

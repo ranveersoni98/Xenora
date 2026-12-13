@@ -666,4 +666,283 @@ mod phoenix_queue_completion_tests {
             CallbackStart::Return(0)
         ));
     }
+
+    /// Device-association delivery on a Manual completion queue (the
+    /// Microsoft sample's ThreadPool-work/Manual-completion shape; work
+    /// mode is irrelevant here and ThreadPool needs an attached
+    /// scheduler in this harness): the callback is queued on
+    /// the completion port at sign-in and reaches the guest only when
+    /// the title dispatches that port, with `(context, change)` args and
+    /// the record (device id, old user 0, new user local id 1) written
+    /// into the registration buffer first.
+    #[test]
+    fn device_association_manual_completion_dispatch_delivers() {
+        // Default fixture user (no host profile env in tests): local id 1.
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region_with_data(0x3000, 0x1000, MemoryPermissions::READ_EXECUTE, &[0xc3])
+            .unwrap();
+        let mut cpu = CpuState::new(0x1000, 0x1800);
+        let call = |registry: &ImportRegistry,
+                    name: &str,
+                    rcx: u64,
+                    rdx: u64,
+                    r8: u64,
+                    r9: u64,
+                    cpu: &mut CpuState,
+                    memory: &mut GuestMemory| {
+            let handler = &registry.binding(MODULE, name).unwrap().handler;
+            handler(
+                &Win64Args {
+                    rcx,
+                    rdx,
+                    r8,
+                    r9,
+                    rsp: 0x1800,
+                },
+                cpu,
+                memory,
+            )
+        };
+
+        // Queue (ThreadPool work, Manual completion), device noted
+        // before any sign-in, association registered on that queue.
+        assert_eq!(
+            call(&registry, "XTaskQueueCreate", 0, 0, 0x1000, 0, &mut cpu, &mut memory).unwrap(),
+            0
+        );
+        let queue = memory.read_u64(0x1000).unwrap();
+        assert!(state
+            .xusers
+            .lock()
+            .unwrap()
+            .note_gamepad_device([7u8; 32])
+            .is_empty());
+        assert_eq!(
+            call(
+                &registry,
+                "XUserRegisterForDeviceAssociationChanged",
+                queue,
+                0xabc,
+                0x3000,
+                0x1008,
+                &mut cpu,
+                &mut memory,
+            )
+            .unwrap(),
+            0
+        );
+        let token = memory.read_u64(0x1008).unwrap();
+        assert_ne!(token, 0);
+        assert_eq!(
+            state.gdk_queues.lock().unwrap().port_is_empty(queue, 1),
+            Some(true)
+        );
+
+        // Sign-in: AddAsync completes on the process queue, AddResult
+        // hands out the fixture user and announces the known device.
+        let block = 0x1100;
+        memory.write_u64(block, 0).unwrap();
+        memory.write_u64(block + 16, 0x3000).unwrap();
+        assert_eq!(
+            call(&registry, "XUserAddAsync", 0, block, 0, 0, &mut cpu, &mut memory).unwrap(),
+            0
+        );
+        assert_eq!(
+            call(&registry, "XUserAddResult", block, 0x1200, 0, 0, &mut cpu, &mut memory)
+                .unwrap(),
+            0
+        );
+        assert_ne!(memory.read_u64(0x1200).unwrap(), 0);
+        assert_eq!(
+            state.gdk_queues.lock().unwrap().port_is_empty(queue, 1),
+            Some(false)
+        );
+
+        // Dispatching the completion port delivers exactly once with
+        // (context, change) arguments; the record was written into the
+        // registration buffer at submission time.
+        let CallbackStart::Call {
+            mut task,
+            entry,
+            args,
+        } = registry
+            .start_callback_task(
+                MODULE,
+                &ImportName::Name("XTaskQueueDispatch".into()),
+                &Win64Args {
+                    rcx: queue,
+                    rdx: 1,
+                    r8: 0,
+                    r9: 0,
+                    rsp: 0x1800,
+                },
+                0,
+                &mut memory,
+                0,
+            )
+            .unwrap()
+        else {
+            panic!("expected association callback on completion dispatch");
+        };
+        assert_eq!(entry, 0x3000);
+        assert_eq!(args[0], 0xabc);
+        assert_eq!(args[2..], [0, 0]);
+        let change_buffer = args[1];
+        assert_ne!(change_buffer, 0);
+        let mut record = [0u8; 48];
+        memory.read_bytes(change_buffer, &mut record).unwrap();
+        assert_eq!(&record[..32], &[7u8; 32]);
+        assert_eq!(u64::from_le_bytes(record[32..40].try_into().unwrap()), 0);
+        assert_eq!(u64::from_le_bytes(record[40..48].try_into().unwrap()), 1);
+        assert!(matches!(
+            task.resume(0, 0, &mut memory).unwrap(),
+            CallbackStep::Return(1)
+        ));
+        assert!(matches!(
+            registry
+                .start_callback_task(
+                    MODULE,
+                    &ImportName::Name("XTaskQueueDispatch".into()),
+                    &Win64Args {
+                        rcx: queue,
+                        rdx: 1,
+                        r8: 0,
+                        r9: 0,
+                        rsp: 0x1800,
+                    },
+                    0,
+                    &mut memory,
+                    0,
+                )
+                .unwrap(),
+            CallbackStart::Return(0)
+        ));
+    }
+
+    /// Unregistering a device-association registration cancels its
+    /// still-pending delivery before the change buffer is released, so
+    /// a later dispatch finds no callback (and no dangling record).
+    #[test]
+    fn device_association_unregister_cancels_pending_delivery() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region_with_data(0x3000, 0x1000, MemoryPermissions::READ_EXECUTE, &[0xc3])
+            .unwrap();
+        let mut cpu = CpuState::new(0x1000, 0x1800);
+        let call = |registry: &ImportRegistry,
+                    name: &str,
+                    rcx: u64,
+                    rdx: u64,
+                    r8: u64,
+                    r9: u64,
+                    cpu: &mut CpuState,
+                    memory: &mut GuestMemory| {
+            let handler = &registry.binding(MODULE, name).unwrap().handler;
+            handler(
+                &Win64Args {
+                    rcx,
+                    rdx,
+                    r8,
+                    r9,
+                    rsp: 0x1800,
+                },
+                cpu,
+                memory,
+            )
+        };
+
+        assert_eq!(
+            call(&registry, "XTaskQueueCreate", 0, 0, 0x1000, 0, &mut cpu, &mut memory).unwrap(),
+            0
+        );
+        let queue = memory.read_u64(0x1000).unwrap();
+        assert!(state
+            .xusers
+            .lock()
+            .unwrap()
+            .note_gamepad_device([7u8; 32])
+            .is_empty());
+        assert_eq!(
+            call(
+                &registry,
+                "XUserRegisterForDeviceAssociationChanged",
+                queue,
+                0xabc,
+                0x3000,
+                0x1008,
+                &mut cpu,
+                &mut memory,
+            )
+            .unwrap(),
+            0
+        );
+        let token = memory.read_u64(0x1008).unwrap();
+        let block = 0x1100;
+        memory.write_u64(block, 0).unwrap();
+        memory.write_u64(block + 16, 0x3000).unwrap();
+        assert_eq!(
+            call(&registry, "XUserAddAsync", 0, block, 0, 0, &mut cpu, &mut memory).unwrap(),
+            0
+        );
+        assert_eq!(
+            call(&registry, "XUserAddResult", block, 0x1200, 0, 0, &mut cpu, &mut memory)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            state.gdk_queues.lock().unwrap().port_is_empty(queue, 1),
+            Some(false)
+        );
+
+        assert_eq!(
+            call(
+                &registry,
+                "XUserUnregisterForDeviceAssociationChanged",
+                token,
+                0,
+                0,
+                0,
+                &mut cpu,
+                &mut memory,
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            state.gdk_queues.lock().unwrap().port_is_empty(queue, 1),
+            Some(true)
+        );
+        assert!(matches!(
+            registry
+                .start_callback_task(
+                    MODULE,
+                    &ImportName::Name("XTaskQueueDispatch".into()),
+                    &Win64Args {
+                        rcx: queue,
+                        rdx: 1,
+                        r8: 0,
+                        r9: 0,
+                        rsp: 0x1800,
+                    },
+                    0,
+                    &mut memory,
+                    0,
+                )
+                .unwrap(),
+            CallbackStart::Return(0)
+        ));
+    }
 }

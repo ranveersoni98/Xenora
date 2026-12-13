@@ -154,6 +154,85 @@ fn dependency_chain_binds_package_and_service_slots_for_readback() {
     );
 }
 
+#[test]
+fn package_export_wins_over_same_key_service_for_runtime_image() {
+    // A host service registered under the same module+symbol key as a
+    // package export must not shadow it: package exports bind first, and
+    // services only fill slots the graph could not resolve. The real image
+    // is admitted as an identity-checked runtime image (the explicit-load
+    // exception to the service-name collision rule), mirroring a
+    // title-provided DLL such as Bink2Scarlett.dll loaded at runtime.
+    let admitting = registry();
+    let mut store = ProvisionedModuleStore::new();
+    store
+        .insert_runtime_image("xenora_math.dll".to_owned(), MATH.to_vec(), &admitting)
+        .expect("identity-checked runtime image admission");
+    store
+        .insert("multidll-consumer.exe", CONSUMER, &admitting)
+        .expect("ordinary consumer admission");
+    store
+        .insert("xenora_chain.dll", CHAIN, &admitting)
+        .expect("ordinary chain admission");
+
+    let mut services = registry();
+    services
+        .try_register(
+            "xenora_math.dll",
+            ImportName::Name("XenoraAdd".to_owned()),
+            ServiceStatus::Implemented,
+            Arc::new(|_, _, _| Ok(0xdead)),
+        )
+        .unwrap();
+
+    let mut memory = GuestMemory::new();
+    let prepared = prepare_runtime_load(
+        &store,
+        &["multidll-consumer.exe"],
+        arena(),
+        &occupied(),
+        &mut services,
+        TLS_BASE,
+        &mut memory,
+    )
+    .expect("the runtime-image package prepares despite the same-key service");
+
+    let package_import = prepared
+        .diagnostics
+        .imports
+        .iter()
+        .find(|import| {
+            import.requested_module == "xenora_math.dll" && import.symbol.to_string() == "XenoraAdd"
+        })
+        .expect("the leaf import");
+    let ImportDisposition::Package { target_address, .. } = package_import.disposition else {
+        panic!(
+            "the package export must win over the same-key service: {:?}",
+            package_import.disposition
+        );
+    };
+    let math = prepared
+        .reservations
+        .iter()
+        .find(|reservation| {
+            prepared.graph.modules()[reservation.image_index].canonical_file_name
+                == "xenora_math.dll"
+        })
+        .expect("the math reservation");
+    assert!(
+        (math.base..math.end).contains(&target_address),
+        "target {target_address:#x} must land inside the package image {:#x}..{:#x}",
+        math.base,
+        math.end
+    );
+    let base = prepared.reservations[package_import.image_index].base;
+    assert_eq!(
+        memory
+            .read_u64(base + u64::from(package_import.iat_rva))
+            .expect("the consumer IAT slot is mapped"),
+        target_address
+    );
+}
+
 fn assert_codecvt_cells(prepared: &PreparedModuleLoad, memory: &mut GuestMemory) {
     let mut addresses = BTreeSet::new();
     for import in prepared

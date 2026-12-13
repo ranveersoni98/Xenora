@@ -43,7 +43,64 @@ pub const MAX_ATTACHED_BINARY_ARCHIVES: usize = 64;
 /// creation. This bounds how much harvested work a process exit can lose:
 /// at most one interval of adds per shard is unsaved at any time. Autosave
 /// failures are logged and never fail the pipeline build.
+///
+/// Prepared *render* pipeline creation no longer autosaves: serializing a
+/// whole shard inline rewrites the entire archive (`serializeToURL` writes
+/// the whole file) under lock, so the render path relies on the finish-time
+/// save (`save_binary_archives`, driven by the runner at session finish) to
+/// persist harvested shards once. This constant now bounds only the
+/// remaining compute-path autosave caller.
 pub const ARCHIVE_AUTOSAVE_EVERY_ADDS: u64 = 32;
+
+/// Maximum functions harvested into one archive object since it was opened.
+///
+/// This is a local Xenora policy bound, not an Apple-derived limit (the same
+/// status as [`MAX_ATTACHED_BINARY_ARCHIVES`]). Harvesting is cross-run
+/// warming only: both creation paths harvest only after pipeline creation
+/// has already succeeded, so refusing a harvest past this bound cannot change
+/// rendered output -- the pipeline simply is not persisted and recompiles
+/// from source on a later run, exactly like an archive miss. The bound caps
+/// in-memory growth of a shard object between saves: the compute path
+/// reopens its shard after every autosave (`ARCHIVE_AUTOSAVE_EVERY_ADDS`
+/// adds, resetting this count), but the render path does not autosave, so
+/// without a bound a long session's shard objects accumulate every distinct
+/// pipeline harvested into them until the finish-time save -- past which a
+/// save rejected at [`MAX_ARCHIVE_BYTES`] would leave the oversized object
+/// attached and still growing. The persisted bound remains the file cap:
+/// an object reopened from disk restarts this count at zero, and its file
+/// can never exceed [`MAX_ARCHIVE_BYTES`] on save.
+pub(crate) const MAX_HARVESTED_FUNCTIONS_PER_SHARD: u64 = 4096;
+
+/// Whether one harvest into a shard object should be admitted.
+///
+/// An already-serialized object is refused first: `serialized` is latched
+/// before the single permitted `serializeToURL` call and never cleared
+/// (see [`ArchiveState::serialized`]), so an object still attached with the
+/// latch set -- its save failed partway, or replacement failed -- can never
+/// be persisted again, and every further add would grow in-memory state
+/// with no persistence path. Successful saves are followed by the caller
+/// replacing the object with a reopened, un-latched copy, so this refusal
+/// does not affect the normal save/replace cycle. Past
+/// [`MAX_HARVESTED_FUNCTIONS_PER_SHARD`] recorded adds the object is likewise
+/// refused further harvests (see that constant); skipping is
+/// correctness-neutral on both creation paths because creation already
+/// succeeded before harvest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HarvestAdmission {
+    Admit,
+    SkipSerialized,
+    SkipFull,
+}
+
+fn harvest_admission(serialized: bool, recorded_functions: u64) -> HarvestAdmission {
+    if serialized {
+        HarvestAdmission::SkipSerialized
+    } else if recorded_functions >= MAX_HARVESTED_FUNCTIONS_PER_SHARD {
+        HarvestAdmission::SkipFull
+    } else {
+        HarvestAdmission::Admit
+    }
+}
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -199,12 +256,12 @@ impl Drop for SignpostInterval {
 ///
 /// `archive` is the underlying `MTLBinaryArchive` object address (or a
 /// comma-separated list for multi-shard intervals, `-` when no archive
-/// is involved). Intervals are inclusive: `add_*` and `serialize_to_url`
-/// events nested inside a `*_create`/`finish_save` interval on the same
-/// thread are expected (autosave runs inside creation); events for the
-/// same archive from different threads, or a `serialize_to_url` interval
-/// overlapping any `*_create` interval, would mean the
-/// `binary_archives` guard was not held across the operation.
+/// is involved). Intervals are inclusive: `add_*` events nested inside a
+/// `*_create` interval on the same thread are expected (harvest runs inside
+/// creation, under the harvested shard's own lock); events for the same
+/// archive from different threads, or a `serialize_to_url` interval
+/// overlapping a `*_create` interval for the same archive, would mean that
+/// shard's lock was not held across the operation.
 pub(crate) struct BinaryArchiveTraceGuard {
     label: &'static str,
     seq: u64,
@@ -315,15 +372,13 @@ pub struct BinaryArchiveStats {
     pub save_count: u64,
 }
 
-/// Bounded wrapper around a device-specific `MTLBinaryArchive`.
-pub struct PipelineBinaryArchive {
-    archive: Retained<ProtocolObject<dyn MTLBinaryArchive>>,
-    shader_validation: bool,
+/// Mutable per-shard state, guarded by [`ArchiveInner::state`]'s mutex.
+struct ArchiveState {
     stats: BinaryArchiveStats,
     /// Serialized-once latch: set immediately before the (single)
-    /// `serializeToURL` Metal call in [`Self::save_to_path`] and never
-    /// cleared for this object. Callers that save attached archives
-    /// replace the whole object with a reopened copy after a successful
+    /// `serializeToURL` Metal call in [`PipelineBinaryArchive::save_to_path`]
+    /// and never cleared for this object. Callers that save attached archives
+    /// replace the whole wrapper with a reopened copy after a successful
     /// save (see `replace_archive_after_save` in `compute.rs`), so the
     /// replacement starts un-latched; a latched object still attached
     /// means its save failed partway or replacement failed, and a second
@@ -332,16 +387,155 @@ pub struct PipelineBinaryArchive {
     serialized: bool,
 }
 
-// SAFETY: `MTLBinaryArchive` calls are synchronized by callers owning
-// `PipelineBinaryArchive` (or `NativeCompute`'s mutex): every add, lookup
-// snapshot, creation search, and serialize happens under that one guard.
-// MTLBinaryArchive.h documents no thread-safety of its own, so this
-// caller-side serialization is the contract (also the reason each shard
-// is replaced after serialization: an archive object is never serialized
-// twice -- now also enforced structurally by `serialized` in
-// `save_to_path`, which rejects a second serialize attempt with an error
-// instead of calling Metal on an already-serialized object).
-unsafe impl Send for PipelineBinaryArchive {}
+/// Shared inner of one binary-archive shard.
+///
+/// The wrapper is an `Arc` handle to this inner so a creation path can
+/// clone the handle for its one selected shard under the brief global
+/// `binary_archives` lock, drop that lock, and then serialize only against
+/// threads using the *same* shard (through `state`'s mutex) while other
+/// shards build in parallel. `shader_validation` is immutable after
+/// construction and is read without the lock.
+struct ArchiveInner {
+    archive: Retained<ProtocolObject<dyn MTLBinaryArchive>>,
+    shader_validation: bool,
+    state: std::sync::Mutex<ArchiveState>,
+}
+
+// SAFETY: the `MTLBinaryArchive` object is only ever used by Metal calls
+// made under the `state` mutex (add, serialize, and creation search via
+// [`PipelineArchiveSearchGuard`]); the remaining shared accesses read
+// fields that never mutate after construction (`archive` pointer identity
+// for tracing, `shader_validation`). `state`'s own contents are only
+// touched under its lock. `MTLBinaryArchive.h` documents no thread-safety
+// of its own, so this interior lock is the serialization contract -- per
+// shard, instead of one global mutex held across lookup+create+harvest.
+unsafe impl Send for ArchiveInner {}
+unsafe impl Sync for ArchiveInner {}
+
+/// Bounded wrapper around a device-specific `MTLBinaryArchive` shard.
+///
+/// Cloning is cheap and intentional: clones are handles to the *same*
+/// shard (same underlying archive object, same lock, same counters), not
+/// independent copies. Creation paths clone the handle of their one
+/// FNV-selected shard so they can drop the global archive-set lock before
+/// creating, holding only that shard's lock across search+create+harvest.
+pub struct PipelineBinaryArchive {
+    inner: std::sync::Arc<ArchiveInner>,
+}
+
+impl Clone for PipelineBinaryArchive {
+    fn clone(&self) -> Self {
+        Self {
+            inner: std::sync::Arc::clone(&self.inner),
+        }
+    }
+}
+
+/// Per-shard lock held across a creation-time archive search, the pipeline
+/// creation that searches it, and the harvest that follows a successful
+/// creation. While a guard is held no other thread adds to, serializes, or
+/// searches the same shard; other shards are unaffected.
+pub(crate) struct PipelineArchiveSearchGuard<'a> {
+    archive: &'a PipelineBinaryArchive,
+    state: std::sync::MutexGuard<'a, ArchiveState>,
+}
+
+impl<'a> PipelineArchiveSearchGuard<'a> {
+    /// Records that a pipeline build searched this archive.
+    pub(crate) fn record_render_lookup(&mut self) {
+        self.state.stats.render_lookups = self.state.stats.render_lookups.saturating_add(1);
+    }
+
+    /// Harvests a successfully created render pipeline's functions into
+    /// this shard (the caller holds this shard's lock).
+    pub(crate) fn add_render_pipeline_functions(
+        &mut self,
+        descriptor: &MTLRenderPipelineDescriptor,
+    ) -> Result<(), MetalError> {
+        let identity = self.archive.trace_identity();
+        add_render_pipeline_functions_locked(
+            &self.archive.inner.archive,
+            identity,
+            &mut self.state,
+            descriptor,
+        )
+    }
+}
+
+/// `add_compute_function` body run with the shard lock already held
+/// (`state` is that lock's guard), so search-guard holders can harvest
+/// without re-locking their own shard.
+fn add_compute_function_locked(
+    archive: &Retained<ProtocolObject<dyn MTLBinaryArchive>>,
+    state: &mut ArchiveState,
+    function: &ProtocolObject<dyn MTLFunction>,
+) -> Result<(), MetalError> {
+    if harvest_admission(state.serialized, state.stats.recorded_functions)
+        != HarvestAdmission::Admit
+    {
+        return Ok(());
+    }
+    let identity = format!("{:p}", Retained::as_ptr(archive).cast::<std::ffi::c_void>());
+    let mut trace = BinaryArchiveTraceGuard::begin(
+        "add_compute",
+        identity,
+        format!("recorded_before={}", state.stats.recorded_functions),
+    );
+    let result = autoreleasepool(|_| {
+        let descriptor = MTLComputePipelineDescriptor::new();
+        descriptor.setComputeFunction(Some(function));
+        let added = archive
+            .addComputePipelineFunctionsWithDescriptor_error(&descriptor)
+            .map_err(|error| {
+                MetalError::new(
+                    "addComputePipelineFunctionsWithDescriptor",
+                    error.localizedDescription().to_string(),
+                )
+            });
+        trace.set_outcome(if added.is_ok() { "ok" } else { "err" });
+        added?;
+        state.stats.recorded_functions = state.stats.recorded_functions.saturating_add(1);
+        Ok(())
+    });
+    drop(trace);
+    result
+}
+
+/// `add_render_pipeline_functions` body run with the shard lock already
+/// held (`state` is that lock's guard).
+fn add_render_pipeline_functions_locked(
+    archive: &Retained<ProtocolObject<dyn MTLBinaryArchive>>,
+    identity: String,
+    state: &mut ArchiveState,
+    descriptor: &MTLRenderPipelineDescriptor,
+) -> Result<(), MetalError> {
+    if harvest_admission(state.serialized, state.stats.recorded_functions)
+        != HarvestAdmission::Admit
+    {
+        return Ok(());
+    }
+    let mut trace = BinaryArchiveTraceGuard::begin(
+        "add_render",
+        identity,
+        format!("recorded_before={}", state.stats.recorded_functions),
+    );
+    let result = autoreleasepool(|_| {
+        let added = archive
+            .addRenderPipelineFunctionsWithDescriptor_error(descriptor)
+            .map_err(|error| {
+                MetalError::new(
+                    "addRenderPipelineFunctionsWithDescriptor",
+                    error.localizedDescription().to_string(),
+                )
+            });
+        trace.set_outcome(if added.is_ok() { "ok" } else { "err" });
+        added?;
+        state.stats.recorded_functions = state.stats.recorded_functions.saturating_add(1);
+        Ok(())
+    });
+    drop(trace);
+    result
+}
 
 impl PipelineBinaryArchive {
     /// Creates an empty in-memory binary archive for `device`.
@@ -404,28 +598,59 @@ impl PipelineBinaryArchive {
                 })?;
 
             Ok(Self {
-                archive,
-                shader_validation,
-                stats: BinaryArchiveStats {
-                    opened_existing,
-                    archive_lookups: 0,
-                    render_lookups: 0,
-                    recorded_functions: 0,
-                    save_count: 0,
-                },
-                serialized: false,
+                inner: std::sync::Arc::new(ArchiveInner {
+                    archive,
+                    shader_validation,
+                    state: std::sync::Mutex::new(ArchiveState {
+                        stats: BinaryArchiveStats {
+                            opened_existing,
+                            archive_lookups: 0,
+                            render_lookups: 0,
+                            recorded_functions: 0,
+                            save_count: 0,
+                        },
+                        serialized: false,
+                    }),
+                }),
             })
         })
     }
 
     /// Returns whether shader validation was active when this archive was opened.
-    pub const fn shader_validation(&self) -> bool {
-        self.shader_validation
+    pub fn shader_validation(&self) -> bool {
+        self.inner.shader_validation
     }
 
     /// Returns accumulated lookup, recording, and save counters.
-    pub const fn stats(&self) -> BinaryArchiveStats {
-        self.stats
+    pub fn stats(&self) -> BinaryArchiveStats {
+        self.lock_state().stats
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ArchiveState> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Locks this shard for a creation-time search: hold the returned guard
+    /// across the archive search (pipeline creation), any harvest after a
+    /// successful creation, and building/using an `NSArray` containing this
+    /// archive for that search. Other shards' guards are independent.
+    pub(crate) fn lock_for_search(&self) -> PipelineArchiveSearchGuard<'_> {
+        PipelineArchiveSearchGuard {
+            archive: self,
+            state: self.lock_state(),
+        }
+    }
+
+    /// Locks every shard in slice order (the legacy full-search fallback).
+    /// Ascending attach order matches
+    /// [`Self::compile_compute_pipeline_with_archives`], so concurrent
+    /// multi-shard lockers cannot deadlock each other; single-shard holders
+    /// never wait on a second shard while holding theirs.
+    pub(crate) fn lock_all_for_search(archives: &[Self]) -> Vec<PipelineArchiveSearchGuard<'_>> {
+        archives.iter().map(Self::lock_for_search).collect()
     }
 
     /// Underlying `MTLBinaryArchive` object address, stable for this
@@ -434,7 +659,7 @@ impl PipelineBinaryArchive {
     pub(crate) fn trace_identity(&self) -> String {
         format!(
             "{:p}",
-            Retained::as_ptr(&self.archive).cast::<std::ffi::c_void>()
+            Retained::as_ptr(&self.inner.archive).cast::<std::ffi::c_void>()
         )
     }
 
@@ -443,90 +668,50 @@ impl PipelineBinaryArchive {
         &mut self,
         function: &ProtocolObject<dyn MTLFunction>,
     ) -> Result<(), MetalError> {
-        let mut trace = BinaryArchiveTraceGuard::begin(
-            "add_compute",
-            self.trace_identity(),
-            format!("recorded_before={}", self.stats.recorded_functions),
-        );
-        let result = autoreleasepool(|_| {
-            let descriptor = MTLComputePipelineDescriptor::new();
-            descriptor.setComputeFunction(Some(function));
-            let added = self
-                .archive
-                .addComputePipelineFunctionsWithDescriptor_error(&descriptor)
-                .map_err(|error| {
-                    MetalError::new(
-                        "addComputePipelineFunctionsWithDescriptor",
-                        error.localizedDescription().to_string(),
-                    )
-                });
-            trace.set_outcome(if added.is_ok() { "ok" } else { "err" });
-            added?;
-            self.stats.recorded_functions = self.stats.recorded_functions.saturating_add(1);
-            Ok(())
-        });
-        drop(trace);
-        result
+        let mut state = self.lock_state();
+        add_compute_function_locked(&self.inner.archive, &mut state, function)
     }
 
     /// Records the compiled machine code for the render pipeline described by
     /// `descriptor` into this archive.
     ///
     /// Mirrors [`Self::add_compute_function`]: on success it increments
-    /// `recorded_functions`. Callers should add before creating the pipeline
-    /// state so the same descriptor object can then be searched against the
-    /// attached archives via `setBinaryArchives` (add-before-create
-    /// harvesting). Render lookups are counted separately by
-    /// [`Self::record_render_lookup`], not by this method.
+    /// `recorded_functions`. The prepared-render path harvests through
+    /// [`PipelineArchiveSearchGuard::add_render_pipeline_functions`] after a
+    /// successful creation, under the shard lock it already holds across
+    /// the creation search; render lookups are counted there too, not by
+    /// this method.
     pub fn add_render_pipeline_functions(
         &mut self,
         descriptor: &MTLRenderPipelineDescriptor,
     ) -> Result<(), MetalError> {
-        let mut trace = BinaryArchiveTraceGuard::begin(
-            "add_render",
-            self.trace_identity(),
-            format!("recorded_before={}", self.stats.recorded_functions),
-        );
-        let result = autoreleasepool(|_| {
-            let added = self
-                .archive
-                .addRenderPipelineFunctionsWithDescriptor_error(descriptor)
-                .map_err(|error| {
-                    MetalError::new(
-                        "addRenderPipelineFunctionsWithDescriptor",
-                        error.localizedDescription().to_string(),
-                    )
-                });
-            trace.set_outcome(if added.is_ok() { "ok" } else { "err" });
-            added?;
-            self.stats.recorded_functions = self.stats.recorded_functions.saturating_add(1);
-            Ok(())
-        });
-        drop(trace);
-        result
-    }
-
-    /// Records that a render pipeline build searched this archive.
-    pub(crate) fn record_render_lookup(&mut self) {
-        self.stats.render_lookups = self.stats.render_lookups.saturating_add(1);
+        let identity = self.trace_identity();
+        let mut state = self.lock_state();
+        add_render_pipeline_functions_locked(&self.inner.archive, identity, &mut state, descriptor)
     }
 
     /// Returns an `NSArray` containing only this archive, for use with
-    /// `MTLPipelineDescriptor::setBinaryArchives`.
+    /// `MTLPipelineDescriptor::setBinaryArchives`. A caller using the array
+    /// for a creation-time search must hold this shard's search lock
+    /// ([`Self::lock_for_search`]) across that search.
     pub fn as_archives_array(&self) -> Retained<NSArray<ProtocolObject<dyn MTLBinaryArchive>>> {
-        let archive_ref: &ProtocolObject<dyn MTLBinaryArchive> = &self.archive;
+        let archive_ref: &ProtocolObject<dyn MTLBinaryArchive> = &self.inner.archive;
         NSArray::from_slice(&[archive_ref])
     }
 
     /// Returns an `NSArray` containing every archive in `archives`, in order,
     /// for use with `MTLPipelineDescriptor::setBinaryArchives`. An empty
     /// slice produces an empty array; callers should only call
-    /// `setBinaryArchives` when at least one archive is attached.
+    /// `setBinaryArchives` when at least one archive is attached. A caller
+    /// using the array for a creation-time search must hold every included
+    /// shard's search lock across that search.
     pub fn archives_array(
         archives: &[Self],
     ) -> Retained<NSArray<ProtocolObject<dyn MTLBinaryArchive>>> {
-        let archive_refs: Vec<&ProtocolObject<dyn MTLBinaryArchive>> =
-            archives.iter().map(|archive| &*archive.archive).collect();
+        let archive_refs: Vec<&ProtocolObject<dyn MTLBinaryArchive>> = archives
+            .iter()
+            .map(|archive| &*archive.inner.archive)
+            .collect();
         NSArray::from_slice(&archive_refs)
     }
 
@@ -548,14 +733,20 @@ impl PipelineBinaryArchive {
             ));
         }
         autoreleasepool(|_| {
+            // Hold every searched shard's own lock across the search, in
+            // attach order, instead of relying on a caller-held global lock.
+            let mut guards: Vec<std::sync::MutexGuard<'_, ArchiveState>> = archives
+                .iter()
+                .map(|archive| archive.lock_state())
+                .collect();
             let descriptor = MTLComputePipelineDescriptor::new();
             descriptor.setComputeFunction(Some(function));
             let ns_archives = Self::archives_array(archives);
             descriptor.setBinaryArchives(Some(&ns_archives));
-            for archive in archives.iter_mut() {
-                archive.stats.archive_lookups = archive.stats.archive_lookups.saturating_add(1);
+            for guard in guards.iter_mut() {
+                guard.stats.archive_lookups = guard.stats.archive_lookups.saturating_add(1);
             }
-            device
+            let created = device
                 .newComputePipelineStateWithDescriptor_options_reflection_error(
                     &descriptor,
                     MTLPipelineOption::None,
@@ -566,7 +757,9 @@ impl PipelineBinaryArchive {
                         "newComputePipelineStateWithDescriptor",
                         error.localizedDescription().to_string(),
                     )
-                })
+                });
+            drop(guards);
+            created
         })
     }
 
@@ -577,13 +770,14 @@ impl PipelineBinaryArchive {
         function: &ProtocolObject<dyn MTLFunction>,
     ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, MetalError> {
         autoreleasepool(|_| {
+            let mut state = self.lock_state();
             let descriptor = MTLComputePipelineDescriptor::new();
             descriptor.setComputeFunction(Some(function));
-            let archive_ref: &ProtocolObject<dyn MTLBinaryArchive> = &self.archive;
+            let archive_ref: &ProtocolObject<dyn MTLBinaryArchive> = &self.inner.archive;
             let archives = NSArray::from_slice(&[archive_ref]);
             descriptor.setBinaryArchives(Some(&archives));
-            self.stats.archive_lookups = self.stats.archive_lookups.saturating_add(1);
-            device
+            state.stats.archive_lookups = state.stats.archive_lookups.saturating_add(1);
+            let created = device
                 .newComputePipelineStateWithDescriptor_options_reflection_error(
                     &descriptor,
                     MTLPipelineOption::None,
@@ -594,7 +788,9 @@ impl PipelineBinaryArchive {
                         "newComputePipelineStateWithDescriptor",
                         error.localizedDescription().to_string(),
                     )
-                })
+                });
+            drop(state);
+            created
         })
     }
 
@@ -659,16 +855,20 @@ impl PipelineBinaryArchive {
         }
 
         let url = path_to_file_url(&temp_path, "save_binary_archive")?;
+        // Hold only this shard's lock across the whole save: no concurrent
+        // add/search on this shard can interleave with `serializeToURL`,
+        // while other shards stay usable.
+        let mut state = self.lock_state();
         let mut trace = BinaryArchiveTraceGuard::begin(
             "serialize_to_url",
             self.trace_identity(),
             format!(
                 "path={} already_serialized={}",
                 path.display(),
-                self.serialized
+                state.serialized
             ),
         );
-        if let Err(error) = ensure_not_serialized(self.serialized) {
+        if let Err(error) = ensure_not_serialized(state.serialized) {
             trace.set_outcome("rejected_already_serialized");
             drop(trace);
             return Err(error);
@@ -676,11 +876,14 @@ impl PipelineBinaryArchive {
         // Latch before the Metal call: from here on this object must
         // never be serialized again, even if serialization succeeds but
         // a later validation/sync/rename step fails.
-        self.serialized = true;
+        state.serialized = true;
         let serialize_result = autoreleasepool(|_| {
-            self.archive.serializeToURL_error(&url).map_err(|error| {
-                MetalError::new("serializeToURL", error.localizedDescription().to_string())
-            })
+            self.inner
+                .archive
+                .serializeToURL_error(&url)
+                .map_err(|error| {
+                    MetalError::new("serializeToURL", error.localizedDescription().to_string())
+                })
         });
         trace.set_outcome(if serialize_result.is_ok() {
             "ok"
@@ -741,7 +944,7 @@ impl PipelineBinaryArchive {
         // Best-effort: make the rename itself durable where the filesystem
         // supports directory fsync.
         sync_parent_dir_best_effort(parent);
-        self.stats.save_count = self.stats.save_count.saturating_add(1);
+        state.stats.save_count = state.stats.save_count.saturating_add(1);
         Ok(written_len)
     }
 }
@@ -945,11 +1148,37 @@ fn path_to_file_url(path: &Path, op: &'static str) -> Result<Retained<NSURL>, Me
 #[cfg(test)]
 mod tests {
     use super::{
-        BinaryArchiveStats, MAX_ARCHIVE_BYTES, MAX_ATTACHED_BINARY_ARCHIVES,
-        binary_archive_identity_dir, ensure_not_serialized, fnv1a_64, sanitize_device_slug,
-        shard_file_names, shard_index, validate_attached_archive_count,
-        validate_serialized_archive_len,
+        BinaryArchiveStats, HarvestAdmission, MAX_ARCHIVE_BYTES, MAX_ATTACHED_BINARY_ARCHIVES,
+        MAX_HARVESTED_FUNCTIONS_PER_SHARD, binary_archive_identity_dir, ensure_not_serialized,
+        fnv1a_64, harvest_admission, sanitize_device_slug, shard_file_names, shard_index,
+        validate_attached_archive_count, validate_serialized_archive_len,
     };
+
+    #[test]
+    fn harvest_admission_refuses_serialized_and_full_objects() {
+        // Admitted below the bound on a never-serialized object.
+        assert_eq!(harvest_admission(false, 0), HarvestAdmission::Admit);
+        assert_eq!(
+            harvest_admission(false, MAX_HARVESTED_FUNCTIONS_PER_SHARD - 1),
+            HarvestAdmission::Admit
+        );
+        // Refused at and past the per-object bound.
+        assert_eq!(
+            harvest_admission(false, MAX_HARVESTED_FUNCTIONS_PER_SHARD),
+            HarvestAdmission::SkipFull
+        );
+        assert_eq!(
+            harvest_admission(false, u64::MAX),
+            HarvestAdmission::SkipFull
+        );
+        // An already-serialized object is refused even when empty, and the
+        // serialized refusal dominates the full refusal.
+        assert_eq!(harvest_admission(true, 0), HarvestAdmission::SkipSerialized);
+        assert_eq!(
+            harvest_admission(true, MAX_HARVESTED_FUNCTIONS_PER_SHARD),
+            HarvestAdmission::SkipSerialized
+        );
+    }
 
     #[test]
     fn fnv1a_64_matches_published_vectors() {

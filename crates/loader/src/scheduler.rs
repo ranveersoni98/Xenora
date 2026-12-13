@@ -13,7 +13,7 @@
 
 use crate::cpu::{CpuState, ExecutionResult, ExitReason, Interpreter, Register};
 use crate::dbt::DbtEngine;
-use crate::graphics::GraphicsContext;
+use crate::graphics::GraphicsHandle;
 use crate::imports::ImportRegistry;
 use crate::memory::GuestMemory;
 use crate::services::ServicesState;
@@ -22,6 +22,50 @@ use std::sync::{Arc, Mutex};
 
 /// Default instructions a thread runs before the next one gets a turn.
 pub const DEFAULT_QUANTUM: usize = 1024;
+
+/// Single source of truth for the 30 Hz guest frame interval. The title
+/// derives its menu/video/sim interval from its display-rate table at
+/// 30 fps -> 33,333 us (`title_frame_us`/`title_interval_us` in the
+/// longroad oracle evidence, `artifacts/oracle/longroad/crates/
+/// longroad-loader/src/frame_rate.rs`): the same rate feeds the present
+/// interval AND the simulation's shortest step (`1 / rate`), so changing
+/// the present rate without the sim site runs the game at 2x speed. Every
+/// Xenora clock site that touches a guest frame must derive from these
+/// constants, never a local literal:
+///
+/// - (a) Present pacing: `crates/cli/src/present_window.rs` — the legacy
+///   loop's `FRAME_PERIOD` wait grid and the `CAMetalDisplayLink`
+///   `CAFrameRateRange` (min = max = preferred = 30 Hz) both read these.
+/// - (b) Scheduler time injection: this file's `idle` sleeps on the
+///   injected `ServicesState::clock` to the next wait deadline, and guest
+///   `QueryPerformanceCounter`/filetime reads come from that same clock
+///   in 100 ns ticks (`PERFORMANCE_FREQUENCY` = 10,000,000), so one guest
+///   frame is `GUEST_FRAME_INTERVAL_TICKS_100NS` ticks. The scheduler
+///   quantum above is instructions, not time, and never quantizes guest
+///   time to a different step.
+/// - (c) Fixed-step loops: none in this file advance guest simulation by
+///   a fixed step (the 500 ms watchdog feed and 10 ms slow-turn threshold
+///   below are host diagnostics only). The present window's
+///   `FRAME_PERIOD` grid is the only host fixed-step loop deriving from
+///   this interval; the title's own minimum sim step stays guest-side.
+pub const GUEST_FRAME_RATE_HZ: u32 = 30;
+
+/// Guest frame interval in microseconds: the title table's truncated
+/// `1_000_000 / 30` at 30 fps, on both 60 Hz and 120 Hz displays.
+pub const GUEST_FRAME_INTERVAL_US: u32 = 33_333;
+
+/// `GUEST_FRAME_INTERVAL_US` in the injected clock's 100 ns ticks.
+pub const GUEST_FRAME_INTERVAL_TICKS_100NS: u64 = 333_330;
+
+/// `GUEST_FRAME_INTERVAL_US` as a `Duration` for host-side pacing.
+pub const GUEST_FRAME_INTERVAL: std::time::Duration =
+    std::time::Duration::from_micros(GUEST_FRAME_INTERVAL_US as u64);
+
+const _: () = {
+    assert!(GUEST_FRAME_INTERVAL_US == 1_000_000 / GUEST_FRAME_RATE_HZ);
+    assert!(GUEST_FRAME_INTERVAL_TICKS_100NS == GUEST_FRAME_INTERVAL_US as u64 * 10);
+    assert!(GUEST_FRAME_INTERVAL.as_micros() == GUEST_FRAME_INTERVAL_US as u128);
+};
 
 /// Why scheduling stopped.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,6 +117,10 @@ pub struct Scheduler {
     stall_s: u64,
     stall: Mutex<StallState>,
     cix_steps: Mutex<std::collections::BTreeMap<u32, usize>>,
+    // PHOENIX_CIX_MILESTONE: `pipelines_created` total latched at the
+    // first milestone snapshot that observed a present (the batch-1
+    // baseline for `pipelines_after_first_present`); see `cix_snapshot`.
+    milestone_first_present_pipelines: Mutex<Option<u64>>,
     interpreter_exit: Mutex<Option<u32>>,
     // PHOENIX_WAKE_GATE: the generation itself lives in the service hooks
     // (`ServicesState::hooks.wake_generation`), bumped directly by
@@ -87,6 +135,26 @@ pub struct Scheduler {
     // checks, so a different title build never feeds unrelated data.
     watchdog_feeding: bool,
     watchdog_feed: Mutex<WatchdogFeedState>,
+    // Reusable `pump_graphics` buffers (see `PumpScratch`): capacities
+    // are retained across turns so the per-turn graphics pump performs
+    // no heap allocation of its own in steady state.
+    pump_scratch: Mutex<PumpScratch>,
+}
+
+/// Per-turn buffers for `pump_graphics`, reused across turns. `cells`
+/// is the revalidated fence-cell list handed to the V33/V36 pumps and
+/// `before` its parallel pre-pump completed values (one `u64` per cell:
+/// every surviving cell had a readable completed value at validation,
+/// so no `Option` wrapper is needed). `changed_cells` collects the
+/// cells whose completed value moved across the pumps. Only
+/// `pump_graphics` takes this scratch, after the graphics lock, and it
+/// releases it before waking address waiters or polling fence events,
+/// so it never extends any existing lock ordering.
+#[derive(Default)]
+struct PumpScratch {
+    cells: Vec<(GraphicsHandle, u64)>,
+    before: Vec<u64>,
+    changed_cells: Vec<u64>,
 }
 
 /// Flat-counter episode tracked across `cix_snapshot` samples for the
@@ -115,6 +183,133 @@ struct StallSummary {
     jobs_word: u32,
     jobs_word_start: u32,
     jobs_flag: u8,
+}
+
+/// Boot-state globals sampled by `cix_snapshot` alongside the heartbeat,
+/// from oracle-measured RVAs for this title build: the splash-screen
+/// pointer at `+0x7453f10` (non-null while the `xbs_splash` loading bar
+/// shows, cleared when the splash ends) and the `fwuiAppManager` pointer
+/// at `+0x9e24e10`. Reads are memory-only — the oracle's
+/// `IsAppActive`/`GetAppState` guest calls are never invoked — and every
+/// field degrades to `None` (unknown) on an unreadable page rather than
+/// faulting. The manager's entry count is deliberately not decoded: no
+/// verified layout offset for it exists in this repo, so only the raw
+/// words at the manager pointer are dumped for correlation with the
+/// oracle's boot-flow sub-state hashes (see `boot_flow_hint`).
+const BOOT_SPLASH_OFFSET: u64 = 0x7453f10;
+const BOOT_MANAGER_OFFSET: u64 = 0x9e24e10;
+/// Raw u32 words dumped from the manager pointer target.
+const BOOT_MANAGER_WORDS: usize = 32;
+
+#[derive(Debug, Clone, Copy)]
+struct BootStateSample {
+    splash_ptr: Option<u64>,
+    manager_ptr: Option<u64>,
+    manager_words: Option<[u32; BOOT_MANAGER_WORDS]>,
+}
+
+impl BootStateSample {
+    /// Sample both globals relative to `main_base`. Only called from
+    /// `cix_snapshot` behind the same trap-byte build gate as the
+    /// heartbeat read, so a different title build never samples these
+    /// offsets. Unreadable memory yields `None` fields, never an error.
+    fn sample(memory: &GuestMemory, main_base: u64) -> Self {
+        let splash_ptr = memory
+            .read_u64(main_base.saturating_add(BOOT_SPLASH_OFFSET))
+            .ok();
+        let manager_ptr = memory
+            .read_u64(main_base.saturating_add(BOOT_MANAGER_OFFSET))
+            .ok();
+        let manager_words = manager_ptr.filter(|ptr| *ptr != 0).and_then(|ptr| {
+            let mut bytes = [0u8; BOOT_MANAGER_WORDS * 4];
+            memory.read_bytes(ptr, &mut bytes).ok()?;
+            let mut words = [0u32; BOOT_MANAGER_WORDS];
+            for (word, chunk) in words.iter_mut().zip(bytes.chunks_exact(4)) {
+                *word = u32::from_le_bytes(chunk.try_into().expect("4-byte chunk"));
+            }
+            Some(words)
+        });
+        Self {
+            splash_ptr,
+            manager_ptr,
+            manager_words,
+        }
+    }
+
+    /// True while the splash pointer is non-null, false once cleared,
+    /// `None` when the global could not be read.
+    fn splash_open(&self) -> Option<bool> {
+        self.splash_ptr.map(|ptr| ptr != 0)
+    }
+
+    fn flow_hint(&self) -> Option<&'static str> {
+        self.manager_words
+            .as_ref()
+            .and_then(|words| boot_flow_hint(words))
+    }
+}
+
+/// Match raw manager words against the oracle-reported boot-flow
+/// sub-state hashes: root app (`0xbaab6434`, pre-IIS / during `.bik`),
+/// IIS (`0x45116851`), and calibration (`~0x20e58783`, approximate in
+/// the oracle, so this match is indicative only).
+fn boot_flow_hint(words: &[u32]) -> Option<&'static str> {
+    words.iter().find_map(|&word| match word {
+        0xbaab_6434 => Some("root"),
+        0x4511_6851 => Some("iis"),
+        0x20e5_8783 => Some("calibration~"),
+        _ => None,
+    })
+}
+
+/// Guest streaming-pool globals sampled by `cix_snapshot` alongside the
+/// heartbeat, from Codex/larp preferred-base RVAs for this title build
+/// (runtime address = main image base + RVA): the starved byte at
+/// `+0x098d26d0`, used bytes at `+0x098d26d8`, the pool budget at
+/// `+0x09c3e060`, and the peak at `+0x075ddb98`. The used/budget/peak
+/// byte counts are read as `u64` (the used counter sits 8 bytes after
+/// the starved byte and the category-budget array follows it 8 bytes
+/// later, consistent with `u64` alignment). Reading `stream_used`
+/// against `stream_budget` with `streaming_starved` set shows whether
+/// the guest streaming pool is starved (the #5467/#2203 deadlock class)
+/// or merely progressing. Reads are memory-only and every field
+/// degrades to `None` (unknown) on an unreadable page rather than
+/// faulting; only called inside the same trap-byte gate as the
+/// heartbeat read, so a different title build never samples these
+/// offsets.
+const STREAMING_STARVED_OFFSET: u64 = 0x098d26d0;
+const STREAMING_USED_OFFSET: u64 = 0x098d26d8;
+const STREAMING_BUDGET_OFFSET: u64 = 0x09c3e060;
+const STREAMING_PEAK_OFFSET: u64 = 0x075ddb98;
+
+#[derive(Debug, Clone, Copy)]
+struct StreamingSample {
+    starved: Option<u8>,
+    used: Option<u64>,
+    budget: Option<u64>,
+    peak: Option<u64>,
+}
+
+impl StreamingSample {
+    /// Sample the streaming globals relative to `main_base`. Only
+    /// called from `cix_snapshot` behind the trap-byte build gate.
+    /// Unreadable memory yields `None` fields, never an error.
+    fn sample(memory: &GuestMemory, main_base: u64) -> Self {
+        Self {
+            starved: memory
+                .read_u8(main_base.saturating_add(STREAMING_STARVED_OFFSET))
+                .ok(),
+            used: memory
+                .read_u64(main_base.saturating_add(STREAMING_USED_OFFSET))
+                .ok(),
+            budget: memory
+                .read_u64(main_base.saturating_add(STREAMING_BUDGET_OFFSET))
+                .ok(),
+            peak: memory
+                .read_u64(main_base.saturating_add(STREAMING_PEAK_OFFSET))
+                .ok(),
+        }
+    }
 }
 
 impl StallState {
@@ -354,17 +549,32 @@ impl Drop for SchedulerSignpost {
 // the watchdog's next slice always sees a heartbeat fed within the last
 // cadence while feed conditions held.
 //
-// Feed conditions, both observable by the scheduler without touching the
-// graphics layer: (a) the previous turn was host-dominated (≥10 ms of
-// wall time for at most one quantum of guest instructions — pipeline
-// creation, graphics pumps, native waits), or (b) any guest thread is
-// currently blocked in a wait (fence/pipeline waits park the waiter while
-// the host progresses it). Neither condition alone feeds: the heartbeat
-// must also have been static for a full cadence, so a guest main loop
-// that is advancing the heartbeat itself is never written to, and a
-// static heartbeat with neither condition (guest code spinning or hung
+// Feed conditions, observable by the scheduler: (a) the previous turn
+// was host-dominated (≥10 ms of wall time for at most one quantum of
+// guest instructions — pipeline creation, graphics pumps, native
+// waits), (b) any guest thread is currently blocked in a wait
+// (fence/pipeline waits park the waiter while the host progresses it),
+// or (c) the WAITING term — pipelines have been created (admitted to
+// the graphics registries) since the last finalized draw, i.e.
+// created-but-not-yet-drawn pipelines are outstanding. This mirrors
+// the reference feeder condition `heartbeat != 0 && (WAITING != 0 ||
+// IN_WAIT != 0 || AT_PHASES || GBV-on)`: (b) is the IN_WAIT analogue
+// and (a) the AT_PHASES/host-busy analogue; (c) was the missing term.
+// Condition (c) is derived in `feed_watchdog` from the milestone
+// counters `milestone_counters()` already exposes (pipelines created
+// and draws finalized) — no new plumbing into the graphics layer.
+// Outside (c), neither condition alone feeds: the heartbeat must also
+// have been static for a full cadence, so a guest main loop that is
+// advancing the heartbeat itself is never written to, and a static
+// heartbeat with no condition holding (guest code spinning or hung
 // with no host work outstanding) is deliberately not fed, leaving the
-// title's own watchdog — and the scheduler's deadlock outcome — intact.
+// title's own watchdog — and the scheduler's deadlock outcome —
+// intact. While (c) holds the feed is unconditional apart from the
+// `heartbeat != 0` gate and the 500 ms cadence: the guest-advanced
+// suppression below is skipped, so a guest advance landing while
+// pipelines are outstanding does not defer feeding. The trap-byte
+// build gate (`watchdog_heartbeat_va`) and the `XENORA_WATCHDOG_FEED=0`
+// opt-out gate every path here, WAITING included.
 //
 // The VA and trap-byte gate are exactly the ones `cix_snapshot` already
 // uses to read this qword (called out there as reference-measured
@@ -413,24 +623,94 @@ struct WatchdogFeedState {
     busy_until: Option<std::time::Instant>,
     feeds: u64,
     announced: bool,
+    /// Last milestone counters sampled by `feed_watchdog` (see
+    /// `note_milestones`): cumulative pipelines admitted and draws
+    /// finalized in the graphics context.
+    milestone_pipelines_created: Option<u64>,
+    milestone_draws: Option<u64>,
+    /// `pipelines_created` as of the most recent draws advance (or of
+    /// the first milestone sample): created-but-not-yet-drawn
+    /// pipelines are the excess over this baseline.
+    pipelines_created_at_last_draw: u64,
 }
 
 impl WatchdogFeedState {
+    /// Record one milestone-counter sample and report the WAITING
+    /// term: pipelines were created since the last finalized draw
+    /// (`pipelines_created` exceeds its value at the most recent draws
+    /// advance). The cumulative totals cannot be compared directly
+    /// (`pipelines_created > draws`): draws count draw calls, which
+    /// quickly and permanently outnumber pipelines, so that form
+    /// would switch WAITING off forever after the first frames and
+    /// miss every later creation burst. The delta form instead
+    /// tracks a creation burst while it is outstanding — no draw can
+    /// finalize while the main loop is blocked inside synchronous
+    /// pipeline creation, so WAITING holds for the whole burst and
+    /// clears at the first draw after it. A draw advance rebaselines
+    /// to the then-current created count, so one draw is taken as
+    /// "created pipelines have begun to be consumed" even though the
+    /// counters cannot say which or how many pipelines it used.
+    fn note_milestones(&mut self, pipelines_created: u64, draws: u64) -> bool {
+        // A created-count regression means the counters restarted
+        // (new graphics context); rebaseline like a draw advance
+        // rather than reporting the stale excess as outstanding.
+        let created_reset = self
+            .milestone_pipelines_created
+            .is_some_and(|prev| pipelines_created < prev);
+        if created_reset || self.milestone_draws.is_none() || self.milestone_draws != Some(draws) {
+            self.pipelines_created_at_last_draw = pipelines_created;
+        }
+        self.milestone_pipelines_created = Some(pipelines_created);
+        self.milestone_draws = Some(draws);
+        pipelines_created > self.pipelines_created_at_last_draw
+    }
+
     /// Sample the heartbeat at `now`. `host_busy_now` is feed condition
-    /// (a) or (b) holding at this iteration. Returns the value to store
-    /// (`heartbeat + 1`, wrapping) when a feed is due.
+    /// (a) or (b) holding at this iteration; `waiting_now` is the
+    /// WAITING term (c) from `note_milestones`. Returns the value to
+    /// store (`heartbeat + 1`, wrapping) when a feed is due.
     fn observe(
         &mut self,
         now: std::time::Instant,
         heartbeat: u64,
         host_busy_now: bool,
+        waiting_now: bool,
     ) -> Option<u64> {
-        if host_busy_now {
+        if host_busy_now || waiting_now {
             self.busy_until = Some(now + WATCHDOG_FEED_INTERVAL);
         }
         let guest_advanced = self.prev_heartbeat.is_some_and(|prev| prev != heartbeat)
             && self.last_fed_value != Some(heartbeat);
         self.prev_heartbeat = Some(heartbeat);
+        if heartbeat == 0 {
+            // Reference feeder gate: a zero heartbeat is never fed,
+            // WAITING included — there is no live main loop to keep.
+            return None;
+        }
+        if waiting_now {
+            // Unconditional while WAITING holds (apart from the
+            // heartbeat != 0 gate above and the cadence below): the
+            // guest-advanced suppression and the static-for-a-cadence
+            // requirement are both skipped, so feeding starts the
+            // first iteration the term is observed and a guest
+            // advance landing during a creation burst does not defer
+            // it. The static clock is still initialized for the
+            // non-WAITING path that follows.
+            if self.static_since.is_none() {
+                self.static_since = Some(now);
+            }
+            if self
+                .last_fed_at
+                .is_some_and(|at| now.duration_since(at) < WATCHDOG_FEED_INTERVAL)
+            {
+                return None;
+            }
+            let new_value = heartbeat.wrapping_add(1);
+            self.last_fed_value = Some(new_value);
+            self.last_fed_at = Some(now);
+            self.feeds = self.feeds.saturating_add(1);
+            return Some(new_value);
+        }
         if guest_advanced || self.static_since.is_none() {
             // The guest moved the heartbeat itself (or this is the first
             // sample): the static clock starts now and nothing is fed.
@@ -577,10 +857,12 @@ impl Scheduler {
             stall_s,
             stall: Mutex::new(StallState::default()),
             cix_steps: Mutex::new(std::collections::BTreeMap::new()),
+            milestone_first_present_pipelines: Mutex::new(None),
             interpreter_exit: Mutex::new(None),
             wake_last_tried: Mutex::new(std::collections::BTreeMap::new()),
             watchdog_feeding: std::env::var("XENORA_WATCHDOG_FEED").ok().as_deref() != Some("0"),
             watchdog_feed: Mutex::new(WatchdogFeedState::default()),
+            pump_scratch: Mutex::new(PumpScratch::default()),
         }
     }
 
@@ -863,29 +1145,63 @@ impl Scheduler {
         let snapshot = self.state.scheduler_fence_cell_snapshot();
         let mut graphics = self.state.graphics.lock().expect("guest graphics state");
         let frame_pending = graphics.frame_pending_submissions();
-        let cells: Vec<_> = snapshot
-            .into_iter()
-            .filter(|&(fence, cell)| {
-                graphics.fence_completed_value(fence).is_ok() && memory.read_u64(cell).is_ok()
-            })
-            .collect();
-        let completed_values = |graphics: &GraphicsContext| {
-            cells
-                .iter()
-                .map(|&(fence, _)| graphics.fence_completed_value(fence).ok())
-                .collect::<Vec<_>>()
-        };
-        let before = completed_values(&graphics);
+        if snapshot.is_empty() {
+            // No fence cells to publish: the pumps still drain suspended
+            // jobs, and a frame-pending change is the only progress
+            // signal available (there are no completed values to
+            // compare). Same sentinel and logging as below.
+            graphics
+                .phoenix_v33_pump_with_cells(memory, &[])
+                .map_err(|error| {
+                    eprintln!("[PHOENIX-V33-PUMP] {error:?}");
+                    ExitReason::IllegalInstruction(0xfe)
+                })?;
+            graphics
+                .phoenix_v36_pump_with_cells(memory, &[])
+                .map_err(|error| {
+                    eprintln!("[PHOENIX-V36-PUMP] {error:?}");
+                    ExitReason::IllegalInstruction(0xfe)
+                })?;
+            let progress = graphics.frame_pending_submissions() != frame_pending;
+            drop(graphics);
+            if progress {
+                self.bump_wake_generation();
+            }
+            self.state.poll_ready_fence_events();
+            return Ok(());
+        }
+        // Reused across turns (see `PumpScratch`): capacities survive,
+        // so a steady-state turn allocates nothing here beyond the
+        // snapshot clone above.
+        let mut scratch = self.pump_scratch.lock().expect("graphics pump scratch");
+        scratch.cells.clear();
+        scratch.before.clear();
+        scratch.changed_cells.clear();
+        // One validation pass per snapshotted cell, in the original
+        // order (fence first, then the mapped-cell read): the pre-pump
+        // completed value is kept from the same `fence_completed_value`
+        // lookup that proves the fence still exists. This replaces the
+        // previous three lookups per cell per turn (validate, collect
+        // `before`, collect `after`) and the two `Vec<Option<u64>>`
+        // snapshots with this single fused pass.
+        for &(fence, cell) in &snapshot {
+            if let Ok(value) = graphics.fence_completed_value(fence)
+                && memory.read_u64(cell).is_ok()
+            {
+                scratch.cells.push((fence, cell));
+                scratch.before.push(value);
+            }
+        }
         // Same sentinel and logging as the fence service boundaries. Their
         // `FAULT` constant is module-private to `d3d12_device`.
         graphics
-            .phoenix_v33_pump_with_cells(memory, &cells)
+            .phoenix_v33_pump_with_cells(memory, &scratch.cells)
             .map_err(|error| {
                 eprintln!("[PHOENIX-V33-PUMP] {error:?}");
                 ExitReason::IllegalInstruction(0xfe)
             })?;
         graphics
-            .phoenix_v36_pump_with_cells(memory, &cells)
+            .phoenix_v36_pump_with_cells(memory, &scratch.cells)
             .map_err(|error| {
                 eprintln!("[PHOENIX-V36-PUMP] {error:?}");
                 ExitReason::IllegalInstruction(0xfe)
@@ -897,16 +1213,24 @@ impl Scheduler {
         // covers a Signal job that completes a fence without changing the
         // frame-pending count. Remaining V33/V36 job progress is still
         // caught by the forced wake when no thread is ready, before
-        // `idle` can declare deadlock.
-        let after = completed_values(&graphics);
-        let mut changed_cells: Vec<u64> = Vec::new();
-        for (i, (_, cell)) in cells.iter().enumerate() {
-            if before.get(i) != after.get(i) {
-                changed_cells.push(*cell);
+        // `idle` can declare deadlock. `before` holds a readable value
+        // for every surviving cell by construction, so comparing the
+        // post-pump `Option` against `Some(before)` preserves the
+        // previous snapshot comparison exactly (a fence that stopped
+        // resolving across the pumps still counts as changed).
+        for i in 0..scratch.cells.len() {
+            let (fence, cell) = scratch.cells[i];
+            if graphics.fence_completed_value(fence).ok() != Some(scratch.before[i]) {
+                scratch.changed_cells.push(cell);
             }
         }
-        let progress =
-            graphics.frame_pending_submissions() != frame_pending || !changed_cells.is_empty();
+        let progress = graphics.frame_pending_submissions() != frame_pending
+            || !scratch.changed_cells.is_empty();
+        // Take the changed list out and release both locks before
+        // waking waiters or polling fence events, as before; its buffer
+        // and capacity go straight back into the scratch below.
+        let mut changed_cells = std::mem::take(&mut scratch.changed_cells);
+        drop(scratch);
         drop(graphics);
         if progress {
             self.bump_wake_generation();
@@ -915,8 +1239,13 @@ impl Scheduler {
         // reference model stores then WakeByAddressAll), so a thread
         // parked in WaitOnAddress on a fence cell completes promptly
         // even without a guest WakeByAddress call.
-        for cell in changed_cells {
+        for &cell in &changed_cells {
             self.state.wake_address(cell, true);
+        }
+        changed_cells.clear();
+        {
+            let mut scratch = self.pump_scratch.lock().expect("graphics pump scratch");
+            scratch.changed_cells = changed_cells;
         }
         // Fence-event registrations complete as the pumps above retire
         // fence work: poll now so a thread waiting in WaitForSingleObject
@@ -934,6 +1263,56 @@ impl Scheduler {
         memory: &GuestMemory,
     ) {
         let now = self.state.clock.performance_count();
+        // Startup-milestone counters, sampled before the locks below:
+        // explicit presents, pipelines admitted, draws finalized, and
+        // DirectStorage outcomes. Taken alone so the graphics lock is
+        // never held across the thread-table lock.
+        let (presents, pipelines_created, draws) = self
+            .state
+            .graphics
+            .lock()
+            .expect("guest graphics state")
+            .milestone_counters();
+        // Batch split at the first present (diagnostic only): latch the
+        // `pipelines_created` total the first time a snapshot observes
+        // `presents > 0`, and report later creations as
+        // `pipelines_after_first_present` (batch 2; batch 1 is the
+        // remainder of `pipelines_created`). On the reference the guest
+        // detours its frame-render-phases creation and waits for all
+        // pipelines to be made before the first phases run, then creates
+        // a second batch after Start; Xenora compiles synchronously at
+        // creation, so no such barrier exists here and this counter is
+        // only a snapshot-cadence approximation of that boundary —
+        // creations between the actual first present and the latching
+        // snapshot count as batch 1. A zero present count (fresh
+        // graphics context) or a regressed total clears/re-latches the
+        // baseline so a reused scheduler cannot report stale values.
+        let pipelines_after_first_present = {
+            let mut baseline = self
+                .milestone_first_present_pipelines
+                .lock()
+                .expect("milestone baseline");
+            if presents == 0 {
+                *baseline = None;
+                0
+            } else {
+                let base = baseline.get_or_insert(pipelines_created);
+                if pipelines_created < *base {
+                    *base = pipelines_created;
+                    0
+                } else {
+                    pipelines_created - *base
+                }
+            }
+        };
+        let storage_completed = self
+            .state
+            .storage_completed
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let storage_failed = self
+            .state
+            .storage_failed
+            .load(std::sync::atomic::Ordering::Relaxed);
         let steps = self.cix_steps.lock().expect("CIX counters");
         let table = self.state.threads.lock().expect("guest thread table");
         // Title watchdog heartbeat (reference-measured offsets, gated on
@@ -942,7 +1321,7 @@ impl Scheduler {
         // frame loop cycling means the main loop is alive and a
         // subsystem is parked; a frozen one means the watchdog thread
         // itself is starved or the build differs.
-        // (heartbeat, quit byte, jobs outstanding, jobs word, jobs flag)
+        // (heartbeat, quit byte, jobs outstanding, jobs word, jobs flag, boot state, streaming state)
         let mut sample = None;
         if let Some(main) = memory.main_image {
             let trap = main.base.saturating_add(0x23cf683);
@@ -969,12 +1348,52 @@ impl Scheduler {
                 let jobs_flag = memory
                     .read_u8(main.base.saturating_add(0x7c21bac))
                     .unwrap_or(u8::MAX);
-                sample = Some((value, quit, jobs, jobs_word, jobs_flag));
+                // Boot state (see `BootStateSample`): read inside this
+                // same trap-byte gate, memory-only, every field
+                // failure-tolerant.
+                let boot = BootStateSample::sample(memory, main.base);
+                // Streaming pool state (see `StreamingSample`): read
+                // inside this same trap-byte gate, memory-only, every
+                // field failure-tolerant.
+                let streaming = StreamingSample::sample(memory, main.base);
+                sample = Some((value, quit, jobs, jobs_word, jobs_flag, boot, streaming));
             }
         }
-        if let Some((value, quit, jobs, jobs_word, jobs_flag)) = sample {
+        if let Some((value, quit, jobs, jobs_word, jobs_flag, boot, streaming)) = sample {
+            let splash_open = boot
+                .splash_open()
+                .map_or("unknown", |open| if open { "true" } else { "false" });
+            let splash_ptr = boot
+                .splash_ptr
+                .map_or_else(|| "unknown".to_owned(), |ptr| format!("{ptr:#x}"));
+            let boot_mgr_ptr = boot
+                .manager_ptr
+                .map_or_else(|| "unknown".to_owned(), |ptr| format!("{ptr:#x}"));
+            let boot_mgr_words = boot.manager_words.map_or_else(
+                || "unknown".to_owned(),
+                |words| {
+                    words
+                        .iter()
+                        .map(|word| format!("{word:#010x}"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                },
+            );
+            let boot_flow = boot.flow_hint().unwrap_or("unknown");
+            let streaming_starved = streaming
+                .starved
+                .map_or_else(|| "unknown".to_owned(), |byte| byte.to_string());
+            let stream_used = streaming
+                .used
+                .map_or_else(|| "unknown".to_owned(), |bytes| bytes.to_string());
+            let stream_budget = streaming
+                .budget
+                .map_or_else(|| "unknown".to_owned(), |bytes| bytes.to_string());
+            let stream_peak = streaming
+                .peak
+                .map_or_else(|| "unknown".to_owned(), |bytes| bytes.to_string());
             eprintln!(
-                "[phoenix-cix] heartbeat={value} quit_byte={quit} jobs_outstanding={jobs} jobs_word={jobs_word} jobs_flag={jobs_flag}"
+                "[phoenix-cix] heartbeat={value} quit_byte={quit} jobs_outstanding={jobs} jobs_word={jobs_word} jobs_flag={jobs_flag} splash_open={splash_open} splash_ptr={splash_ptr} boot_mgr_ptr={boot_mgr_ptr} boot_flow={boot_flow} boot_mgr_words=[{boot_mgr_words}] streaming_starved={streaming_starved} stream_used={stream_used} stream_budget={stream_budget} stream_peak={stream_peak}"
             );
             // Stall dump: main loop alive (heartbeat advancing) but the
             // job counters flat at zero for the whole threshold window.
@@ -993,7 +1412,7 @@ impl Scheduler {
                 );
                 if let Some(summary) = summary {
                     eprintln!(
-                        "[xenora-stall] phase={phase} threshold_s={} flat_s={} snapshots={} heartbeat={}..{} heartbeat_delta={} jobs_outstanding={} jobs_word={} jobs_word_at_start={} jobs_flag={} qpc={now}",
+                        "[xenora-stall] phase={phase} threshold_s={} flat_s={} snapshots={} heartbeat={}..{} heartbeat_delta={} jobs_outstanding={} jobs_word={} jobs_word_at_start={} jobs_flag={} splash_open={splash_open} boot_flow={boot_flow} boot_mgr_ptr={boot_mgr_ptr} qpc={now}",
                         self.stall_s,
                         summary.elapsed.as_secs(),
                         summary.snapshots,
@@ -1012,6 +1431,17 @@ impl Scheduler {
             // claimed, so any open episode (and its one-shot credit) ends.
             self.stall.lock().expect("stall state").reset();
         }
+        // One-line milestone summary: reading presents/draws/storage
+        // against jobs_outstanding shows how far startup got (offline
+        // boot, intro graphics, setup/menus, world loading) without
+        // correlating the scattered per-subsystem lines.
+        let jobs_outstanding = match sample {
+            Some((_, _, jobs, _, _, _, _)) => jobs.to_string(),
+            None => "unavailable".to_owned(),
+        };
+        eprintln!(
+            "[phoenix-cix] milestone phase={phase} presents={presents} pipelines_created={pipelines_created} pipelines_after_first_present={pipelines_after_first_present} draws={draws} storage_completed={storage_completed} storage_failed={storage_failed} jobs_outstanding={jobs_outstanding}"
+        );
         eprintln!(
             "[phoenix-cix] phase={phase} qpc={now} main_id={main_id} main_rip={:#x} total_steps={} turns={} live_threads={} ready_queue={:?} next_deadline={:?} outcome={:?}",
             report.main.rip,
@@ -1071,9 +1501,13 @@ impl Scheduler {
     /// dispatch from the `run_with_engine` loop. `host_busy` is the
     /// previous turn having been host-dominated (≥ `WATCHDOG_SLOW_TURN`:
     /// pipeline compilation and other synchronous host work inside a
-    /// service call) or any thread currently blocked in a wait. A no-op
-    /// when feeding is disabled, the build did not verify, or the
-    /// heartbeat sample cannot be read.
+    /// service call) or any thread currently blocked in a wait. The
+    /// WAITING term is derived here from the graphics milestone
+    /// counters (taken alone, before the watchdog-feed lock, so the
+    /// graphics lock is never held across it — the same standalone
+    /// sampling `cix_snapshot` uses). A no-op when feeding is
+    /// disabled, the build did not verify, or the heartbeat sample
+    /// cannot be read.
     fn feed_watchdog(
         &self,
         memory: &mut GuestMemory,
@@ -1088,14 +1522,22 @@ impl Scheduler {
             return;
         };
         let host_busy = last_turn_duration >= WATCHDOG_SLOW_TURN || self.any_blocked();
+        let (_, pipelines_created, draws) = self
+            .state
+            .graphics
+            .lock()
+            .expect("guest graphics state")
+            .milestone_counters();
         let mut state = self.watchdog_feed.lock().expect("watchdog feed state");
-        if let Some(new_value) = state.observe(std::time::Instant::now(), sample, host_busy)
+        let waiting = state.note_milestones(pipelines_created, draws);
+        if let Some(new_value) =
+            state.observe(std::time::Instant::now(), sample, host_busy, waiting)
             && memory.write_u64(va, new_value).is_ok()
             && !state.announced
         {
             state.announced = true;
             eprintln!(
-                "[xenora-watchdog] feeding the title heartbeat at {va:#x} every 500ms while host work (pipeline compilation or blocked waits) keeps the title's main loop still; XENORA_WATCHDOG_FEED=0 disables"
+                "[xenora-watchdog] feeding the title heartbeat at {va:#x} every 500ms while host work (pipeline compilation, outstanding created-but-not-yet-drawn pipelines, or blocked waits) keeps the title's main loop still; XENORA_WATCHDOG_FEED=0 disables"
             );
         }
     }
@@ -1117,14 +1559,6 @@ impl Scheduler {
             .lock()
             .expect("wake generations")
             .insert(id, generation);
-    }
-
-    fn wake_tried(&self, id: u32) -> Option<u64> {
-        self.wake_last_tried
-            .lock()
-            .expect("wake generations")
-            .get(&id)
-            .copied()
     }
 
     /// Remove and return the first thread that can run.
@@ -1190,12 +1624,35 @@ impl Scheduler {
         loop {
             let (candidates, deadline_due) = self.blocked(report);
             let forced_pass = forced || deadline_due;
+            // One lock for the retain and the per-candidate last-tried
+            // snapshot, replacing the retain lock plus one lock per
+            // candidate: a candidate's entry can only change when that
+            // candidate itself is retried (by this pass, after its
+            // decision) or by `turn`'s Blocked arm, which never runs
+            // inside this pass, so the snapshot decides each retry
+            // exactly as the previous per-candidate reads did. The
+            // wake generation is still re-read per candidate below, so
+            // a signal raised mid-pass by an earlier retry is seen by
+            // later candidates in the same pass, as before. Inline
+            // stack storage covers the common blocked-thread count;
+            // larger passes spill to the heap once.
+            const INLINE_TRIED: usize = 32;
+            let mut inline_tried = [None; INLINE_TRIED];
+            let mut spilled_tried: Vec<Option<u64>> = Vec::new();
             {
                 let mut tried = self.wake_last_tried.lock().expect("wake generations");
-                tried.retain(|id, _| candidates.contains(id));
+                tried.retain(|id, _| candidates.iter().any(|&(_, candidate)| candidate == *id));
+                for (index, &(_, id)) in candidates.iter().enumerate() {
+                    let last_tried = tried.get(&id).copied();
+                    if index < INLINE_TRIED {
+                        inline_tried[index] = last_tried;
+                    } else {
+                        spilled_tried.push(last_tried);
+                    }
+                }
             }
             let mut ended = false;
-            for id in candidates {
+            for (index, &(_, id)) in candidates.iter().enumerate() {
                 if report.instructions >= budget {
                     return None;
                 }
@@ -1205,7 +1662,12 @@ impl Scheduler {
                 // (lock + guest-memory reads), while a satisfiable wait
                 // stays satisfiable until probed within a few turns.
                 let probe_turn = report.turns.wrapping_add(id as usize) % 32 == 0;
-                if !wake_retry_due(self.wake_tried(id), generation, forced_pass)
+                let last_tried = if index < INLINE_TRIED {
+                    inline_tried[index]
+                } else {
+                    spilled_tried[index - INLINE_TRIED]
+                };
+                if !wake_retry_due(last_tried, generation, forced_pass)
                     && !(probe_turn && self.probe_wait_ready(memory, id))
                 {
                     continue;
@@ -1239,7 +1701,10 @@ impl Scheduler {
 
     /// Blocked threads that are not suspended, oldest first, plus whether
     /// any wait deadline has passed (a timed wait can complete on age alone).
-    fn blocked(&self, report: &mut ScheduleReport) -> (Vec<u32>, bool) {
+    /// The `(sequence, id)` pairs are returned as collected and sorted
+    /// in place, so `wake` needs no second `Vec<u32>` allocation (and
+    /// collect pass) per turn.
+    fn blocked(&self, report: &mut ScheduleReport) -> (Vec<(u64, u32)>, bool) {
         let table = self.state.threads.lock().expect("guest thread table");
         report.peak_threads = report.peak_threads.max(table.threads.len());
         let now = self.state.clock.performance_count();
@@ -1258,10 +1723,7 @@ impl Scheduler {
             })
             .collect();
         blocked.sort_unstable();
-        (
-            blocked.into_iter().map(|(_, id)| id).collect(),
-            deadline_due,
-        )
+        (blocked, deadline_due)
     }
 
     /// Nothing can run: advance to the next deadline or stop.
@@ -1323,9 +1785,12 @@ impl Scheduler {
             .imports()
             .map(|registry| registry.module_catalog.clone());
         let modules = catalog.as_ref().and_then(|catalog| catalog.get());
-        if std::env::var_os("XENORA_TLS_ATTACH_TRACE").is_some()
-            && attach_cutoff.is_some()
+        // Cheap state checks first: the environment read (and its
+        // `OsString` allocation) now only runs on the rare attach path
+        // it diagnoses, not on every slice.
+        if attach_cutoff.is_some()
             && modules.is_none()
+            && std::env::var_os("XENORA_TLS_ATTACH_TRACE").is_some()
         {
             eprintln!("[tls-attach] thread {id} notification skipped: catalog unavailable");
         }
@@ -1746,13 +2211,13 @@ mod watchdog_feed_tests {
         let t0 = Instant::now();
         let mut state = WatchdogFeedState::default();
         // First sample only starts the static clock.
-        assert_eq!(state.observe(t0, 100, true), None);
-        assert_eq!(state.observe(at(t0, 499), 100, true), None);
-        assert_eq!(state.observe(at(t0, 500), 100, true), Some(101));
+        assert_eq!(state.observe(t0, 100, true, false), None);
+        assert_eq!(state.observe(at(t0, 499), 100, true, false), None);
+        assert_eq!(state.observe(at(t0, 500), 100, true, false), Some(101));
         // Our own increment (101) is not a guest advance, and the cadence
         // gate holds the next feed for a full interval.
-        assert_eq!(state.observe(at(t0, 900), 101, true), None);
-        assert_eq!(state.observe(at(t0, 1000), 101, true), Some(102));
+        assert_eq!(state.observe(at(t0, 900), 101, true, false), None);
+        assert_eq!(state.observe(at(t0, 1000), 101, true, false), Some(102));
         assert_eq!(state.feeds, 2);
     }
 
@@ -1760,9 +2225,9 @@ mod watchdog_feed_tests {
     fn never_feeds_while_the_guest_is_advancing_the_heartbeat() {
         let t0 = Instant::now();
         let mut state = WatchdogFeedState::default();
-        assert_eq!(state.observe(t0, 100, true), None);
-        assert_eq!(state.observe(at(t0, 600), 200, true), None);
-        assert_eq!(state.observe(at(t0, 1200), 300, true), None);
+        assert_eq!(state.observe(t0, 100, true, false), None);
+        assert_eq!(state.observe(at(t0, 600), 200, true, false), None);
+        assert_eq!(state.observe(at(t0, 1200), 300, true, false), None);
         assert_eq!(state.feeds, 0);
     }
 
@@ -1770,24 +2235,24 @@ mod watchdog_feed_tests {
     fn static_heartbeat_without_host_work_is_not_fed() {
         let t0 = Instant::now();
         let mut state = WatchdogFeedState::default();
-        assert_eq!(state.observe(t0, 100, false), None);
-        assert_eq!(state.observe(at(t0, 10_000), 100, false), None);
+        assert_eq!(state.observe(t0, 100, false, false), None);
+        assert_eq!(state.observe(at(t0, 10_000), 100, false, false), None);
         assert_eq!(state.feeds, 0);
         // Host work starting later feeds immediately: the heartbeat has
         // already been static far past one cadence.
-        assert_eq!(state.observe(at(t0, 10_001), 100, true), Some(101));
+        assert_eq!(state.observe(at(t0, 10_001), 100, true, false), Some(101));
     }
 
     #[test]
     fn busy_latch_expires_one_cadence_after_the_last_busy_observation() {
         let t0 = Instant::now();
         let mut state = WatchdogFeedState::default();
-        assert_eq!(state.observe(t0, 100, true), None);
-        assert_eq!(state.observe(at(t0, 600), 100, true), Some(101));
+        assert_eq!(state.observe(t0, 100, true, false), None);
+        assert_eq!(state.observe(at(t0, 600), 100, true, false), Some(101));
         // Latch ran to t0+1100; past it, with no busy observation, the
         // cadence alone does not feed.
-        assert_eq!(state.observe(at(t0, 1200), 101, false), None);
-        assert_eq!(state.observe(at(t0, 5_000), 101, false), None);
+        assert_eq!(state.observe(at(t0, 1200), 101, false, false), None);
+        assert_eq!(state.observe(at(t0, 5_000), 101, false, false), None);
         assert_eq!(state.feeds, 1);
     }
 
@@ -1795,11 +2260,97 @@ mod watchdog_feed_tests {
     fn guest_advance_after_feeding_restarts_the_static_clock() {
         let t0 = Instant::now();
         let mut state = WatchdogFeedState::default();
-        assert_eq!(state.observe(t0, 100, true), None);
-        assert_eq!(state.observe(at(t0, 600), 100, true), Some(101));
+        assert_eq!(state.observe(t0, 100, true, false), None);
+        assert_eq!(state.observe(at(t0, 600), 100, true, false), Some(101));
         // The guest resumes and writes its own time.
-        assert_eq!(state.observe(at(t0, 700), 5_000, true), None);
-        assert_eq!(state.observe(at(t0, 1_100), 5_000, true), None);
-        assert_eq!(state.observe(at(t0, 1_200), 5_000, true), Some(5_001));
+        assert_eq!(state.observe(at(t0, 700), 5_000, true, false), None);
+        assert_eq!(state.observe(at(t0, 1_100), 5_000, true, false), None);
+        assert_eq!(
+            state.observe(at(t0, 1_200), 5_000, true, false),
+            Some(5_001)
+        );
+    }
+
+    #[test]
+    fn waiting_tracks_pipelines_created_since_the_last_draw() {
+        let mut state = WatchdogFeedState::default();
+        // First sample only establishes the baseline.
+        assert!(!state.note_milestones(10, 0));
+        // Creations with no intervening draw are outstanding.
+        assert!(state.note_milestones(12, 0));
+        assert!(state.note_milestones(15, 0));
+        // The first draw after the burst rebaselines.
+        assert!(!state.note_milestones(15, 5));
+        assert!(!state.note_milestones(15, 9));
+        // A later burst counts again, even though cumulative draws
+        // (9) already exceed cumulative pipelines created: the
+        // delta form, unlike `created > draws`, does not retire.
+        assert!(state.note_milestones(16, 9));
+        assert!(!state.note_milestones(16, 10));
+    }
+
+    #[test]
+    fn waiting_feeds_unconditionally_past_guest_advances() {
+        let t0 = Instant::now();
+        let mut state = WatchdogFeedState::default();
+        assert_eq!(state.observe(t0, 100, false, false), None);
+        // WAITING holds: the guest advance (100 -> 200) does not
+        // suppress the feed, and no static cadence is required.
+        assert_eq!(state.observe(at(t0, 10), 200, false, true), Some(201));
+        // The 500 ms cadence still applies between WAITING feeds.
+        assert_eq!(state.observe(at(t0, 20), 201, false, true), None);
+        assert_eq!(state.observe(at(t0, 510), 201, false, true), Some(202));
+        // A further guest advance while WAITING still feeds.
+        assert_eq!(
+            state.observe(at(t0, 1_020), 9_000, false, true),
+            Some(9_001)
+        );
+        assert_eq!(state.feeds, 3);
+        // Once WAITING drops, guest-advance suppression is back.
+        assert_eq!(state.observe(at(t0, 2_000), 9_500, false, false), None);
+        assert_eq!(state.feeds, 3);
+    }
+
+    #[test]
+    fn zero_heartbeat_is_never_fed_even_while_waiting() {
+        let t0 = Instant::now();
+        let mut state = WatchdogFeedState::default();
+        assert_eq!(state.observe(t0, 0, true, true), None);
+        assert_eq!(state.observe(at(t0, 10_000), 0, true, true), None);
+        assert_eq!(state.feeds, 0);
+    }
+}
+
+#[cfg(test)]
+mod boot_state_tests {
+    use super::{BootStateSample, boot_flow_hint};
+
+    fn sample(splash_ptr: Option<u64>, words: Option<[u32; 32]>) -> BootStateSample {
+        BootStateSample {
+            splash_ptr,
+            manager_ptr: None,
+            manager_words: words,
+        }
+    }
+
+    #[test]
+    fn splash_open_tracks_pointer_presence() {
+        assert_eq!(sample(Some(0x40), None).splash_open(), Some(true));
+        assert_eq!(sample(Some(0), None).splash_open(), Some(false));
+        // Unreadable global stays unknown, never a guessed boolean.
+        assert_eq!(sample(None, None).splash_open(), None);
+    }
+
+    #[test]
+    fn flow_hint_matches_oracle_sub_state_hashes() {
+        let mut words = [0u32; 32];
+        assert_eq!(boot_flow_hint(&words), None);
+        words[3] = 0xbaab_6434;
+        assert_eq!(sample(None, Some(words)).flow_hint(), Some("root"));
+        words[3] = 0x4511_6851;
+        assert_eq!(sample(None, Some(words)).flow_hint(), Some("iis"));
+        words[3] = 0x20e5_8783;
+        assert_eq!(sample(None, Some(words)).flow_hint(), Some("calibration~"));
+        assert_eq!(sample(None, None).flow_hint(), None);
     }
 }

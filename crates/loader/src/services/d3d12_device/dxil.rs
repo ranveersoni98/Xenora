@@ -499,6 +499,86 @@ static DXIL_MRT_BIND_ERRORS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 static DXIL_DRAW_DROPS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+/// Restricting `OMSetDepthBounds` calls recorded by
+/// `dxil_depth_bounds_method` below. The bounds are recorded on the list
+/// and carried to every draw, but no current renderer applies them (Metal
+/// has no depth-bounds test in `MTLRenderPipelineDescriptor`; the encoder
+/// route is macOS 26+ in the Metal crate, and the shader-discard route
+/// needs a translator that already carries fragment depth), so each
+/// restricting call is counted here instead of being silently dropped.
+static DXIL_DEPTH_BOUNDS_UNAPPLIED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Rectangle-list accounting for the DXIL list paths: console list
+/// topology 17 (`RECTANGLES` in larp's `draw.rs`) draws and their fate at
+/// `ListDxilDraw` (below) and `ListDrawIndexed` (`list_batch.rs`).
+///
+/// Xenora stores no list topology (`cmd_set_primitive_topology` in
+/// `graphics/guest_exec.rs` validates and discards it) and the V44 draw
+/// expansion in `phoenix_v44_parts/impl_v44.rs` keys on the *pipeline*
+/// topology (type 19), not on this list topology -- the two values are
+/// separate fields (see `pipeline_stream::PrimitiveTopology`). These
+/// counters therefore only classify each draw by the most recent
+/// `ListDxilTopology` call on the same list object, mirroring larp's
+/// list-state topology: attempted = a draw arrived while the list's last
+/// topology was 17, recorded = it passed the suppression checks and was
+/// recorded (the provisioned-DXIL branch records one triangle), dropped =
+/// it was suppressed (deferred pipeline or multi-target). The map is
+/// diagnostic-only, bounded, and never routes a draw.
+static DXIL_RECT_TOPOLOGY_SETS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static DXIL_RECT_DRAWS_ATTEMPTED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static DXIL_RECT_DRAWS_RECORDED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static DXIL_RECT_DRAWS_DROPPED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static DXIL_LIST_RECT_TOPOLOGY: Mutex<BTreeMap<u64, bool>> = Mutex::new(BTreeMap::new());
+
+/// Advance one rectangle counter and emit a `[PHOENIX-RECT]` snapshot of
+/// all four counters on its first advance and every 1024th thereafter.
+/// Unconditional (unlike `dxil_drop_trace`): the run logs already carry
+/// one unconditional line per topology-17 set from
+/// `cmd_set_primitive_topology`, and this throttled snapshot is what
+/// distinguishes attempted rect draws from recorded and dropped ones.
+fn dxil_rect_count(counter: &std::sync::atomic::AtomicUsize, event: &str, list_ptr: u64) {
+    use std::sync::atomic::Ordering;
+    let total = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if total == 1 || total % 1024 == 0 {
+        eprintln!(
+            "[PHOENIX-RECT] {event} list={list_ptr:#x} topology17_sets={} attempted={} recorded={} dropped={}",
+            DXIL_RECT_TOPOLOGY_SETS.load(Ordering::Relaxed),
+            DXIL_RECT_DRAWS_ATTEMPTED.load(Ordering::Relaxed),
+            DXIL_RECT_DRAWS_RECORDED.load(Ordering::Relaxed),
+            DXIL_RECT_DRAWS_DROPPED.load(Ordering::Relaxed),
+        );
+    }
+}
+
+/// Remember the latest accepted topology for one list object, for the
+/// rectangle classification above. Bounded: at 512 tracked lists the map
+/// is cleared (counters are unaffected; later sets repopulate it).
+fn dxil_rect_note_topology(list_ptr: u64, topology: u32) {
+    let is_rect = topology == 17;
+    let mut map = DXIL_LIST_RECT_TOPOLOGY.lock().unwrap();
+    if map.len() >= 512 && !map.contains_key(&list_ptr) {
+        map.clear();
+    }
+    map.insert(list_ptr, is_rect);
+    drop(map);
+    if is_rect {
+        dxil_rect_count(&DXIL_RECT_TOPOLOGY_SETS, "topology17-set", list_ptr);
+    }
+}
+
+fn dxil_list_is_rect_topology(list_ptr: u64) -> bool {
+    DXIL_LIST_RECT_TOPOLOGY
+        .lock()
+        .unwrap()
+        .get(&list_ptr)
+        .copied()
+        .unwrap_or(false)
+}
 
 /// Re-verify an RTV/DSV slot's source resource at `OMSetRenderTargets`
 /// time (larp F16/#4810: staged views outliving their textures caused GPU
@@ -529,6 +609,155 @@ fn rtv_slot_resource_lifetime(
         return Err(FAULT);
     }
     Ok(())
+}
+
+/// `OMSetDepthBounds(float min, float max)` for the DXIL list path
+/// (`ListDxilDepthBounds`): record the bounds as per-list state via
+/// `GraphicsContext::cmd_set_depth_bounds`.
+///
+/// The float arguments arrive in XMM1/XMM2 (Win64 argument positions 1
+/// and 2; the integer registers hold stale values on this call), the same
+/// source the console `ListDepthBounds` handler reads in
+/// `register_objects.rs`. `dxil_method` cannot serve this call: its
+/// signature carries `Win64Args` only, with no `CpuState`.
+///
+/// Restricting bounds are additionally counted in
+/// `DXIL_DEPTH_BOUNDS_UNAPPLIED` with a throttled diagnostic, because no
+/// current renderer applies the recorded state yet (see the counter's
+/// doc); unrestricted `(0.0, 1.0)` bounds record without a diagnostic.
+///
+/// Registration wiring is pending outside this file: `register_services.rs`
+/// must register this handler under `ListDxilDepthBounds` with a closure
+/// that passes the `CpuState` it currently discards, and
+/// `register_objects.rs` must place its trampoline at the list vtable's
+/// `OMSetDepthBounds` slot. The console layout already reaches the same
+/// recording path through slot 68/70 without this handler.
+#[allow(dead_code)] // pending registration wiring; see doc above
+fn dxil_depth_bounds_method(
+    state: &ServicesState,
+    objects: &Mutex<Objects>,
+    a: &Win64Args,
+    cpu: &crate::cpu::CpuState,
+) -> Result<u64, ExitReason> {
+    let min_depth = f32::from_bits(cpu.xmm[1] as u32);
+    let max_depth = f32::from_bits(cpu.xmm[2] as u32);
+    let mut o = objects.lock().unwrap();
+    let list_handle = o
+        .0
+        .get(&a.rcx)
+        .filter(|x| x.kind == Kind::List)
+        .ok_or(FAULT)?
+        .handle;
+    state
+        .graphics
+        .lock()
+        .unwrap()
+        .cmd_set_depth_bounds(list_handle, min_depth, max_depth)
+        .map_err(|_| FAULT)?;
+    if crate::graphics::depth_bounds_restricts(min_depth, max_depth) {
+        dxil_drop_trace(&DXIL_DEPTH_BOUNDS_UNAPPLIED, |total| {
+            format!(
+                "[depth-bounds-unapplied] list={:#x} min={min_depth} max={max_depth} recorded total={total}: no renderer applies depth bounds yet",
+                a.rcx
+            )
+        });
+    }
+    Ok(0)
+}
+
+/// Bind-time wait for a deferred pipeline (larp `pipeline/make.rs`
+/// `ready`, called from `draw.rs` `host_pipeline` at draw prepare): a
+/// pipeline that is merely being made is waited for, never dropped
+/// sight unseen. Xenora compiles synchronously on a binding thread, so
+/// "being made" here means another binding thread holds the retry
+/// in flight (`RefusedRecent`) or the shared retry window/bank is
+/// spent (`BudgetExhausted` -- the reservation takes the whole window
+/// up front, so concurrent first binds routinely lose that race).
+/// Poll briefly (no locks held while sleeping; the compiling thread
+/// needs only brief Objects/graphics locks to promote) until the
+/// object is promoted, a retry attempt runs to a definite outcome,
+/// or a generous deadline passes. The deadline bounds a pathological
+/// hang (a compiling thread that never finishes); permanent refusals
+/// and failed compilations return immediately as before, exactly as
+/// larp drops only pipelines that cannot be made. The one refusal
+/// not waited out is the timestamp guard after a failed retry with
+/// nothing in flight: that bind drops exactly as before (the next
+/// bind after the guard retries), preserving the guard contract the
+/// pso retry tests assert.
+fn dxil_retry_deferred_waiting(
+    state: &ServicesState,
+    objects: &Mutex<Objects>,
+    pipeline: u64,
+    device: u64,
+) -> Slot86RetryOutcome {
+    // Brief promotion check under the Objects lock: the thread that was
+    // compiling may have promoted the object in place (and removed its
+    // retry entry) while we waited, which a retry call would then
+    // report as a permanent refusal. `Promoted`/`Failed` are terminal;
+    // a still-deferred object falls through to the retry attempt.
+    let promoted_or_failed = |objects: &Mutex<Objects>| -> Option<Slot86RetryOutcome> {
+        let o = objects.lock().unwrap();
+        match o.0.get(&pipeline) {
+            Some(p)
+                if p.kind == Kind::Rdna2Pipeline
+                    && p.handle != GraphicsHandle::NULL
+                    && p.parent == Some(device) =>
+            {
+                Some(Slot86RetryOutcome::Promoted(p.handle))
+            }
+            Some(p) if p.kind == Kind::DxilPipeline => None,
+            _ => Some(Slot86RetryOutcome::Failed(
+                "deferred pipeline object changed or released while waiting".into(),
+            )),
+        }
+    };
+    let retry_key = slot86_deferred_retry_key(objects, pipeline);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(outcome) = promoted_or_failed(objects) {
+            return outcome;
+        }
+        match slot86_retry_deferred_on_bind(state, objects, pipeline, device) {
+            Slot86RetryOutcome::RefusedRecent => {
+                // Distinguish being-made (another binding thread is
+                // compiling: wait for its promotion) from the timestamp
+                // guard after a failed retry (nothing in flight: drop
+                // this bind as before; a later bind retries).
+                let in_flight = SLOT86_DEFERRED_RETRIES
+                    .lock()
+                    .map(|retries| {
+                        retries
+                            .get(&retry_key)
+                            .is_some_and(|entry| entry.in_flight)
+                    })
+                    .unwrap_or(false);
+                if !in_flight || std::time::Instant::now() >= deadline {
+                    return Slot86RetryOutcome::RefusedRecent;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Slot86RetryOutcome::BudgetExhausted => {
+                // The shared window/bank refills with time (and the
+                // holder refunds/promotes when its compile finishes):
+                // wait for admission instead of dropping the bind.
+                if std::time::Instant::now() >= deadline {
+                    return Slot86RetryOutcome::BudgetExhausted;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Slot86RetryOutcome::RefusedPermanent(reason) => {
+                // A concurrent promotion removes the retry entry, which
+                // reads as "no retry snapshot recorded" here; prefer the
+                // promoted object when it landed between the check above
+                // and this attempt.
+                if let Some(Slot86RetryOutcome::Promoted(handle)) = promoted_or_failed(objects) {
+                    return Slot86RetryOutcome::Promoted(handle);
+                }
+                return Slot86RetryOutcome::RefusedPermanent(reason);
+            }
+            other => return other,
+        }
+    }
 }
 
 fn dxil_method(
@@ -574,15 +803,71 @@ fn dxil_method(
                     .map_err(|_| FAULT)?;
                 return Ok(0);
             }
-            // Deferred (recorded, uncompiled) pipeline: drop the bind
-            // instead of trapping the guest. Nothing is recorded for
-            // this list, so its draws drop this frame (larp drops
-            // draws against uncompiled pipelines the same way) and
-            // the guest keeps running.
+            // Deferred (recorded, uncompiled) pipeline: SLOT86_RETRY_ON_BIND
+            // (pso.rs, from larp `pipeline/make.rs` `ready`) -- retry its
+            // native compilation once on this binding thread instead of
+            // dropping the draw sight unseen. The Objects lock is dropped
+            // first: compilation must not run under it (SLOT86_HOLD), and
+            // the retry helper re-validates the object and device under
+            // brief fresh locks. Success promotes the object in place to
+            // a compiled `Rdna2Pipeline` and binds normally below; every
+            // refusal (permanently refused at creation, refused recently
+            // under the timestamp guard, shared budget spent, or the
+            // retry compilation itself refused) drops the bind exactly
+            // as before -- nothing is recorded for this list, so its
+            // draws drop this frame and the guest keeps running.
             let Some(id) = dxil_pipeline else {
+                drop(o);
+                // Wait out a merely-being-made pipeline (another thread
+                // compiling, or the shared retry window spent) instead
+                // of dropping this bind: see dxil_retry_deferred_waiting.
+                let outcome = dxil_retry_deferred_waiting(state, objects, a.rdx, device);
+                let (promoted, reason) = match outcome {
+                    Slot86RetryOutcome::Promoted(handle) => {
+                        (Some(handle), "retry succeeded".to_owned())
+                    }
+                    Slot86RetryOutcome::RefusedPermanent(reason) => {
+                        (None, format!("permanently refused: {reason}"))
+                    }
+                    Slot86RetryOutcome::RefusedRecent => (
+                        None,
+                        "retry refused recently (timestamp guard) or in flight".to_owned(),
+                    ),
+                    Slot86RetryOutcome::BudgetExhausted => {
+                        (None, "shared retry budget exhausted".to_owned())
+                    }
+                    Slot86RetryOutcome::Failed(reason) => {
+                        (None, format!("retry compilation refused: {reason}"))
+                    }
+                };
+                let mut o = objects.lock().unwrap();
+                if let Some(handle) = promoted {
+                    let promoted_live = o.0.get(&a.rdx).is_some_and(|p| {
+                        p.kind == Kind::Rdna2Pipeline
+                            && p.handle == handle
+                            && p.parent == Some(device)
+                    });
+                    if promoted_live {
+                        let list = o.0.get_mut(&a.rcx).unwrap();
+                        list.dxil_mode = false;
+                        list.dxil_suppressed = false;
+                        state
+                            .graphics
+                            .lock()
+                            .unwrap()
+                            .cmd_set_pipeline_state(list_handle, handle)
+                            .map_err(|_| FAULT)?;
+                        return Ok(0);
+                    }
+                }
+                let reason = if promoted.is_some() {
+                    "retry succeeded but the object changed before bind".to_owned()
+                } else {
+                    reason
+                };
                 dxil_drop_trace(&DXIL_DEFERRED_BIND_DROPS, |total| {
                     format!(
-                        "[SLOT86-DEFERRED-BIND] list={:#x} pipeline={:#x} dropped total={total}",
+                        "[SLOT86-DEFERRED-BIND] list={:#x} pipeline={:#x} dropped reason={reason} total={total}",
                         a.rcx, a.rdx
                     )
                 });
@@ -626,6 +911,7 @@ fn dxil_method(
             if !matches!(a.rdx, 4 | 6 | 17 | 18 | 19 | 20) {
                 return Err(FAULT);
             }
+            dxil_rect_note_topology(a.rcx, a.rdx as u32);
             let mut g = state.graphics.lock().unwrap();
             if dxil_mode {
                 g.record_provisioned_dxil(list_handle, C::SetProvisionedDxilTopology)
@@ -718,13 +1004,55 @@ fn dxil_method(
             let mut g = state.graphics.lock().unwrap();
             if colors.len() > 1 {
                 if let Err(error) = g.bind_color_targets(list_handle, &colors, depth_handle) {
-                    dxil_drop_trace(&DXIL_MRT_BIND_ERRORS, |total| {
-                        format!(
-                            "[PHOENIX-MRT-SUPPRESS] list={:#x} rtv={num_rtv} reason={error:?} total={total}",
-                            a.rcx
-                        )
-                    });
-                    o.0.get_mut(&a.rcx).unwrap().multi_target = true;
+                    // The full MRT bind failed; before suppressing the
+                    // list's draws, degrade in steps instead of dropping
+                    // every draw. `bind_color_targets` accepts colour
+                    // targets only from the committed-resource registry
+                    // and the depth target only from the MSAA registry,
+                    // so the common failures are an untranslated depth
+                    // (a committed depth texture absent from the MSAA
+                    // registry) or a placement-only colour. Retrying
+                    // without depth keeps every colour target; the
+                    // single-target binds then keep at least the first
+                    // colour (the V368 bind also accepts MSAA-registry
+                    // colours and clears any stale depth target). Only
+                    // when every form fails are draws suppressed, as
+                    // before. A failed bind records nothing, so the
+                    // retries cannot partially record.
+                    let fallback = if g.bind_color_targets(list_handle, &colors, None).is_ok() {
+                        Some("mrt-without-depth")
+                    } else if g
+                        .phoenix_v368_set_targets(list_handle, colors.first().copied(), None)
+                        .is_ok()
+                    {
+                        Some("single-v368")
+                    } else if g
+                        .cmd_set_render_targets(list_handle, colors.first().copied(), [0, 0, 0, 255])
+                        .is_ok()
+                    {
+                        Some("single-state")
+                    } else {
+                        None
+                    };
+                    match fallback {
+                        Some(kind) => {
+                            dxil_drop_trace(&DXIL_MRT_BIND_ERRORS, |total| {
+                                format!(
+                                    "[PHOENIX-MRT-FALLBACK] list={:#x} rtv={num_rtv} reason={error:?} fallback={kind} total={total}",
+                                    a.rcx
+                                )
+                            });
+                        }
+                        None => {
+                            dxil_drop_trace(&DXIL_MRT_BIND_ERRORS, |total| {
+                                format!(
+                                    "[PHOENIX-MRT-SUPPRESS] list={:#x} rtv={num_rtv} reason={error:?} total={total}",
+                                    a.rcx
+                                )
+                            });
+                            o.0.get_mut(&a.rcx).unwrap().multi_target = true;
+                        }
+                    }
                 }
             } else if dxil_mode {
                 g.record_provisioned_dxil(
@@ -750,7 +1078,14 @@ fn dxil_method(
         }
         "ListDxilDraw" => {
             let start_instance = a.get(4, m).map_err(ExitReason::MemoryFault)?;
+            let rect_topology = dxil_list_is_rect_topology(a.rcx);
+            if rect_topology {
+                dxil_rect_count(&DXIL_RECT_DRAWS_ATTEMPTED, "draw-attempted", a.rcx);
+            }
             if dxil_suppressed || multi_target {
+                if rect_topology {
+                    dxil_rect_count(&DXIL_RECT_DRAWS_DROPPED, "draw-dropped-suppressed", a.rcx);
+                }
                 // Uncompiled pipeline or multi-target output bound earlier on
                 // this list: drop the draw rather than record it against
                 // whatever state was bound before.
@@ -779,9 +1114,31 @@ fn dxil_method(
                 )
                 .map_err(|_| FAULT)?;
             }
+            if rect_topology {
+                dxil_rect_count(&DXIL_RECT_DRAWS_RECORDED, "draw-recorded", a.rcx);
+            }
             Ok(0)
         }
         _ => Err(FAULT),
     }
 }
 
+#[cfg(test)]
+mod rect_topology_diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn rect_topology_map_tracks_latest_topology_per_list() {
+        // Unique guest-address-shaped keys so the shared diagnostic map
+        // cannot collide with another test's list object.
+        const RECT_LIST: u64 = 0xf000_0001;
+        const TRIANGLE_LIST: u64 = 0xf000_0002;
+        dxil_rect_note_topology(RECT_LIST, 17);
+        dxil_rect_note_topology(TRIANGLE_LIST, 4);
+        assert!(dxil_list_is_rect_topology(RECT_LIST));
+        assert!(!dxil_list_is_rect_topology(TRIANGLE_LIST));
+        assert!(!dxil_list_is_rect_topology(0xf000_0003));
+        dxil_rect_note_topology(RECT_LIST, 4);
+        assert!(!dxil_list_is_rect_topology(RECT_LIST));
+    }
+}

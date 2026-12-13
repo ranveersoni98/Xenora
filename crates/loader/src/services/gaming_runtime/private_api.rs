@@ -271,8 +271,8 @@ const USER_SLOTS_NAMES: [&str; 32] = [
     "XUserGetGamerPictureResult",
     "XUserGetAgeGroup",
     "XUserCheckPrivilege",
-    "XUserResolvePrivilegeWithUiAsync",
-    "XUserResolvePrivilegeWithUiResult",
+    "XUserResolvePrivilegeAsync",
+    "XUserResolvePrivilegeResult",
     "XUserGetTokenAndSignatureAsync",
     "XUserGetTokenAndSignatureResultSize",
     "XUserGetTokenAndSignatureResult",
@@ -303,7 +303,7 @@ const USER_ALIASES: [(&str, u8); 7] = [
 /// User slots that alias a same-named export only when a session registration
 /// provides one (their state belongs to the user services); absent the
 /// export they are error-complete stubs.
-const USER_OPTIONAL_ALIASES: [(&str, u8); 9] = [
+const USER_OPTIONAL_ALIASES: [(&str, u8); 15] = [
     ("XUserGetMaxUsers", 1),
     ("XUserFindUserByLocalId", 2),
     ("XUserFindUserById", 2),
@@ -311,8 +311,20 @@ const USER_OPTIONAL_ALIASES: [(&str, u8); 9] = [
     ("XUserGetState", 2),
     ("XUserGetAgeGroup", 2),
     ("XUserCheckPrivilege", 5),
-    ("XUserResolvePrivilegeWithUiAsync", 4),
-    ("XUserResolvePrivilegeWithUiResult", 1),
+    // Slots 0xA8/0xB0 are the plain resolve-privilege pair (larp-hle
+    // vtable order); the WithUi named exports keep the same completion
+    // shape but are not the vtable slots at these offsets.
+    ("XUserResolvePrivilegeAsync", 4),
+    ("XUserResolvePrivilegeResult", 1),
+    // Offline token answers: the named exports complete the block with
+    // the token failure (0x89245111) instead of a placeholder token, so
+    // the slots share that failure rather than the generic stub.
+    ("XUserGetTokenAndSignatureAsync", 9),
+    ("XUserGetTokenAndSignatureResultSize", 2),
+    ("XUserGetTokenAndSignatureResult", 5),
+    ("XUserGetTokenAndSignatureUtf16Async", 9),
+    ("XUserGetTokenAndSignatureUtf16ResultSize", 2),
+    ("XUserGetTokenAndSignatureUtf16Result", 5),
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

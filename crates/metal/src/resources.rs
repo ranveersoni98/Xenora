@@ -1207,9 +1207,81 @@ pub struct PhoenixV16Msaa {
 /// bound, is what limits large entries.
 const MAX_POOLED_STAGING_BUFFERS: usize = 4;
 const MAX_POOLED_STAGING_BYTES: usize = 128 * 1024 * 1024;
+/// Low-water marks for the staging pools (half the high-water bounds
+/// above): a return that crosses a high-water mark evicts oldest-first
+/// in one batch down to these marks instead of rejecting every return
+/// at the cap one at a time, so the pools do not flap at their bounds.
+/// Eviction only drops idle pooled objects (see [`PhoenixStagingPool`]);
+/// contents are rewritten before any reuse, so this is
+/// semantics-preserving.
+const LOW_POOLED_STAGING_BUFFERS: usize = 2;
+const LOW_POOLED_STAGING_BYTES: usize = 64 * 1024 * 1024;
 /// Resolve textures are count-bounded only: at most two are retained, each
 /// already validated to at most 4096x4096 RGBA8 (64 MiB).
 const MAX_POOLED_STAGING_TEXTURES: usize = 2;
+const LOW_POOLED_STAGING_TEXTURES: usize = 1;
+/// Largest width/height (inclusive) of a pooled staging texture pinned
+/// from eviction (the same UI-atlas size rule as the sampled-texture
+/// cache in the CLI runner). Bounded by the two-entry pool cap.
+const POOLED_STAGING_TEXTURE_PIN_MAX_DIMENSION: usize = 256;
+
+fn pooled_staging_texture_is_pinned(width: usize, height: usize) -> bool {
+    (1..=POOLED_STAGING_TEXTURE_PIN_MAX_DIMENSION).contains(&width)
+        && (1..=POOLED_STAGING_TEXTURE_PIN_MAX_DIMENSION).contains(&height)
+}
+
+/// How many oldest-first pooled buffers (sizes in insertion order) a
+/// return of `incoming_bytes` must evict: zero below the high-water
+/// marks, otherwise enough that the pool including the incoming buffer
+/// sits at or below the low-water marks. Pure, for unit tests.
+fn staging_buffer_eviction_count(sizes_oldest_first: &[usize], incoming_bytes: usize) -> usize {
+    let current_bytes: usize = sizes_oldest_first.iter().sum();
+    let over_high_water = sizes_oldest_first.len() >= MAX_POOLED_STAGING_BUFFERS
+        || current_bytes.saturating_add(incoming_bytes) > MAX_POOLED_STAGING_BYTES;
+    if !over_high_water {
+        return 0;
+    }
+    let mut count = 0;
+    let mut entries = sizes_oldest_first.len();
+    let mut bytes = current_bytes;
+    for &size in sizes_oldest_first {
+        if entries + 1 <= LOW_POOLED_STAGING_BUFFERS
+            && bytes.saturating_add(incoming_bytes) <= LOW_POOLED_STAGING_BYTES
+        {
+            break;
+        }
+        count += 1;
+        entries -= 1;
+        bytes = bytes.saturating_sub(size);
+    }
+    count
+}
+
+/// Indices (oldest-first extents) a pooled-texture return must evict
+/// when the pool is at its cap: oldest non-pinned textures until one
+/// pooled texture (the low-water mark) remains for the incoming one
+/// to join, or none when every pooled texture is pinned. With a
+/// two-entry cap a deeper flush would only discard a warm resolve
+/// texture without buying a longer eviction-free run. Pure, for unit
+/// tests.
+fn staging_texture_eviction_indices(extents_oldest_first: &[(usize, usize)]) -> Vec<usize> {
+    if extents_oldest_first.len() < MAX_POOLED_STAGING_TEXTURES {
+        return Vec::new();
+    }
+    let mut indices = Vec::new();
+    let mut remaining = extents_oldest_first.len();
+    for (index, &(width, height)) in extents_oldest_first.iter().enumerate() {
+        if remaining <= LOW_POOLED_STAGING_TEXTURES {
+            break;
+        }
+        if pooled_staging_texture_is_pinned(width, height) {
+            continue;
+        }
+        indices.push(index);
+        remaining -= 1;
+    }
+    indices
+}
 
 struct PooledStagingBuffer {
     device_id: u64,
@@ -1256,6 +1328,24 @@ impl PhoenixStagingPool {
 
     fn put_buffer(&mut self, device_id: u64, buffer: Retained<ProtocolObject<dyn MTLBuffer>>) {
         let byte_len = buffer.length();
+        if byte_len > MAX_POOLED_STAGING_BYTES {
+            return;
+        }
+        // Hysteresis batch eviction (see the low-water constants):
+        // below the high-water marks nothing is evicted; at them the
+        // oldest pooled buffers drop down to the low-water marks so
+        // this and the next returns are accepted without flapping.
+        // Pooled buffers are idle by construction, so an evicted
+        // buffer was never in flight or sampled.
+        let sizes: Vec<usize> = self
+            .buffers
+            .iter()
+            .map(|entry| entry.buffer.0.length())
+            .collect();
+        for _ in 0..staging_buffer_eviction_count(&sizes, byte_len) {
+            let evicted = self.buffers.remove(0);
+            self.buffer_bytes -= evicted.buffer.0.length();
+        }
         if self.buffers.len() >= MAX_POOLED_STAGING_BUFFERS
             || byte_len > MAX_POOLED_STAGING_BYTES.saturating_sub(self.buffer_bytes)
         {
@@ -1288,7 +1378,27 @@ impl PhoenixStagingPool {
         texture: Retained<ProtocolObject<dyn MTLTexture>>,
     ) {
         if self.textures.len() >= MAX_POOLED_STAGING_TEXTURES {
-            return;
+            // At the cap: evict oldest-first down to the low-water
+            // mark (skipping pinned at-most-256x256 textures), or drop
+            // the incoming texture when every pooled one is pinned.
+            // Pooled textures are idle by construction — returned only
+            // after completion, removed on checkout — so none is
+            // sampled or in flight.
+            let extents: Vec<(usize, usize)> = self
+                .textures
+                .iter()
+                .map(|entry| (entry.width, entry.height))
+                .collect();
+            let indices = staging_texture_eviction_indices(&extents);
+            if indices.is_empty() {
+                return;
+            }
+            for index in indices.iter().rev() {
+                self.textures.remove(*index);
+            }
+            if self.textures.len() >= MAX_POOLED_STAGING_TEXTURES {
+                return;
+            }
         }
         self.textures.push(PooledStagingTexture {
             device_id,
@@ -1986,6 +2096,13 @@ impl NativeCompute {
 /// Upper bound on samplers held by one [`MetalSamplerCache`]. Matches the
 /// frame backend's private cache bound.
 pub const MAX_CACHED_METAL_SAMPLERS: usize = 64;
+/// Low-water mark for [`MetalSamplerCache`] eviction (three quarters
+/// of the bound above): an insert at the bound evicts oldest-first in
+/// one batch down to this mark instead of one entry per insert, so a
+/// cache at its cap does not churn an entry on every new sampler.
+/// Eviction drops only the cache's reference; callers hold their own
+/// clones, so no in-use sampler is affected.
+pub const LOW_CACHED_METAL_SAMPLERS: usize = 48;
 
 /// One static sampler decoded from a root-signature record, with every
 /// identity word preserved: filter, the three address modes, LOD bias,
@@ -2346,8 +2463,9 @@ impl SamplerCacheKey {
 }
 
 /// Bounded insertion-ordered sampler entries plus hit accounting. The
-/// oldest entry is evicted first when the bound is reached, mirroring the
-/// frame backend's cache; callers keep their own clone alive.
+/// oldest entries are evicted first, in one hysteresis batch from the
+/// bound down to the low-water mark (see `LOW_CACHED_METAL_SAMPLERS`);
+/// callers keep their own clone alive.
 struct SamplerCacheState<V> {
     entries: BTreeMap<SamplerCacheKey, V>,
     insertion_order: VecDeque<SamplerCacheKey>,
@@ -2383,12 +2501,18 @@ impl<V> SamplerCacheState<V> {
             self.entries.insert(key, value);
             return;
         }
-        while self.entries.len() >= MAX_CACHED_METAL_SAMPLERS {
-            match self.insertion_order.pop_front() {
-                Some(oldest) => {
-                    self.entries.remove(&oldest);
+        // Hysteresis: only an insert that finds the cache at the bound
+        // evicts, and then down to the low-water mark in one batch, so
+        // the following inserts evict nothing until the bound is
+        // reached again.
+        if self.entries.len() >= MAX_CACHED_METAL_SAMPLERS {
+            while self.entries.len() >= LOW_CACHED_METAL_SAMPLERS {
+                match self.insertion_order.pop_front() {
+                    Some(oldest) => {
+                        self.entries.remove(&oldest);
+                    }
+                    None => break,
                 }
-                None => break,
             }
         }
         self.insertion_order.push_back(key);
@@ -2735,7 +2859,9 @@ mod sampler_tests {
             key.explicit_mip = Some(ordinal);
             state.insert(key, ordinal);
         }
-        assert_eq!(state.len(), MAX_CACHED_METAL_SAMPLERS);
+        // Hysteresis: the insert at the bound evicted one batch down
+        // to the low-water mark, so the 65th entry lands at low + 1.
+        assert_eq!(state.len(), LOW_CACHED_METAL_SAMPLERS + 1);
         let oldest = {
             let mut key = key_for(&TextureSamplerDesc::nearest_clamp());
             key.explicit_mip = Some(0);
@@ -2752,6 +2878,38 @@ mod sampler_tests {
             Some(&(MAX_CACHED_METAL_SAMPLERS as u32))
         );
         assert_eq!((state.hits, state.misses), (1, 1));
+    }
+
+    #[test]
+    fn staging_pool_hysteresis_and_texture_pinning() {
+        // Below the high-water marks: no eviction on return.
+        assert_eq!(staging_buffer_eviction_count(&[32 * 1024 * 1024], 1024), 0);
+        // At the caps (4 x 32 MiB, incoming 4 KiB): evict oldest-first
+        // until entries and bytes including the incoming buffer sit
+        // at or below the low-water marks (2 / 64 MiB) — three of the
+        // four buffers go in one batch.
+        let mib = 1024 * 1024;
+        assert_eq!(staging_buffer_eviction_count(&[32 * mib; 4], 4 * 1024), 3);
+        // A byte-only crossing (few, large buffers) evicts just as far
+        // as the byte low-water mark requires.
+        assert_eq!(staging_buffer_eviction_count(&[100 * mib], 100 * mib), 1);
+
+        // Pinned staging textures (at most 256x256) are skipped.
+        assert!(pooled_staging_texture_is_pinned(256, 256));
+        assert!(!pooled_staging_texture_is_pinned(257, 256));
+        // Below the cap: nothing to evict.
+        assert!(staging_texture_eviction_indices(&[(512, 512)]).is_empty());
+        // At the cap, oldest non-pinned goes; pinned stays.
+        assert_eq!(
+            staging_texture_eviction_indices(&[(512, 512), (256, 256)]),
+            vec![0]
+        );
+        assert_eq!(
+            staging_texture_eviction_indices(&[(256, 256), (512, 512)]),
+            vec![1]
+        );
+        // Both pinned: nothing evictable, incoming return is dropped.
+        assert!(staging_texture_eviction_indices(&[(256, 256), (128, 128)]).is_empty());
     }
 
     #[test]

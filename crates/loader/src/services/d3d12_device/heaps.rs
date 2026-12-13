@@ -537,12 +537,20 @@ fn new_rtv_heap_core(
             }
             Err(_) => refuse_heap!(UNSUPPORTED, "graphics heap model rejected descriptor"),
         };
-        if cpu_address == 0 {
+        // The CPU handles guests receive (and dereference) start at the
+        // heap's effective CPU base: its pooled byte base when it holds a
+        // shared-pool range, else its own `id << 32` space. Mapping or
+        // alias-checking any other base leaves the minted range unmapped.
+        let synthetic_base = (cpu_address == 0).then(|| {
+            g.cpu_descriptor_handle_for_heap_start(h)
+                .map(|handle| handle.0)
+                .unwrap_or(u64::from(h.id) << 32)
+        });
+        if let Some(synthetic_base) = synthetic_base {
             // Synthetic ranges share the RTV token space (`heap_id << 32`
             // reaches the token base `0x6000_0000_0000` at id `0x6000`):
             // refuse a heap aliasing a live RTV/DSV heap instead of
             // mapping guest memory over both.
-            let synthetic_base = u64::from(h.id) << 32;
             let synthetic_span = u64::from(count) * RTV_INCREMENT;
             let aliases_rtv = o
                 .0
@@ -564,12 +572,11 @@ fn new_rtv_heap_core(
         match allocate(m, &mut o, Kind::ViewHeap, h, Some(a.rcx), vt) {
             Ok(Some(ptr)) => {
                 o.0.get_mut(&ptr).ok_or(FAULT)?.descriptor_backing = backing;
-                if cpu_address == 0 {
+                if let Some(base) = synthetic_base {
                     // Synthetic handle bases are not guest mappings; console
                     // guests write descriptor structs directly into heap
                     // memory, so map the handle range (best-effort: host
                     // slots stay authoritative for binds).
-                    let base = u64::from(h.id) << 32;
                     let span = u64::from(count) * RTV_INCREMENT;
                     // A wrapped range would alias low guest memory when
                     // mapped; skip it (host slots stay authoritative).
@@ -825,6 +832,77 @@ mod heap_tests {
 
     /// The same RTV creation succeeds when no shader heap aliases its
     /// token range.
+    /// A pooled shader-visible heap's CPU handles start at its pooled byte
+    /// base, not at `id << 32`: the guest range minted by
+    /// `HeapCpuStartAbi` must be mapped guest memory, or title code that
+    /// writes descriptor records in place (32-byte stores) faults on the
+    /// very first slot past the heap start.
+    #[test]
+    fn pooled_view_heap_cpu_range_is_guest_mapped() {
+        let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
+            0,
+        ))));
+        let mut registry = ImportRegistry::new();
+        let objects = register_objects(&mut registry, &state);
+        let (mut memory, args) = heap_test_device(&state, &objects);
+        let mut raw = [0u8; 16];
+        raw[0..4].copy_from_slice(&0u32.to_le_bytes());
+        raw[4..8].copy_from_slice(&64u32.to_le_bytes());
+        raw[8..12].copy_from_slice(&1u32.to_le_bytes());
+        memory.write_bytes(args.rdx, &raw).unwrap();
+        let cpu_base_of = |memory: &GuestMemory| {
+            let ptr = memory.read_u64(args.r9).unwrap();
+            let o = objects.lock().unwrap();
+            let object = o.0.get(&ptr).unwrap();
+            assert_eq!(object.kind, Kind::ViewHeap);
+            state
+                .graphics
+                .lock()
+                .unwrap()
+                .cpu_descriptor_handle_for_heap_start(object.handle)
+                .unwrap()
+                .0
+        };
+        // First heap takes pooled slots [0, 64); the second heap's pooled
+        // byte base is therefore 64 * 32, the shape (not the magnitude) of
+        // the faulting range at 0x2602000.
+        let mut reason = "none";
+        assert_eq!(
+            new_rtv_heap_core(
+                &state,
+                &objects,
+                &[0; 11],
+                &args,
+                &mut memory,
+                HeapLayout::Standard16,
+                &mut reason
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            new_rtv_heap_core(
+                &state,
+                &objects,
+                &[0; 11],
+                &args,
+                &mut memory,
+                HeapLayout::Standard16,
+                &mut reason
+            )
+            .unwrap(),
+            0
+        );
+        let base = cpu_base_of(&memory);
+        assert_eq!(base, 64 * RTV_INCREMENT, "second heap is pooled");
+        let record = [0xa5u8; 32];
+        let at = base + 0x1e0;
+        memory.write_bytes(at, &record).unwrap();
+        let mut back = [0u8; 32];
+        memory.read_bytes(at, &mut back).unwrap();
+        assert_eq!(back, record);
+    }
+
     #[test]
     fn heap_rtv_token_heap_without_alias_is_created() {
         let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
@@ -847,5 +925,57 @@ mod heap_tests {
             0
         );
         assert_ne!(memory.read_u64(args.r9).unwrap(), 0);
+    }
+
+    /// A shader-visible heap's minted CPU range must be guest-mapped in
+    /// full: guests dereference the CPU base (plus slot offsets) directly
+    /// when copying descriptor structs. The base is the heap's effective
+    /// CPU base (pooled byte base for a pooled heap), not `id << 32`.
+    #[test]
+    fn heap_shader_heap_mints_mapped_cpu_range() {
+        let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
+            0,
+        ))));
+        let mut registry = ImportRegistry::new();
+        let objects = register_objects(&mut registry, &state);
+        let (mut memory, args) = heap_test_device(&state, &objects);
+        let mut raw = [0u8; 16];
+        raw[0..4].copy_from_slice(&0u32.to_le_bytes());
+        raw[4..8].copy_from_slice(&64u32.to_le_bytes());
+        raw[8..12].copy_from_slice(&1u32.to_le_bytes());
+        memory.write_bytes(args.rdx, &raw).unwrap();
+        let mut reason = "none";
+        assert_eq!(
+            new_rtv_heap_core(
+                &state,
+                &objects,
+                &[0; 11],
+                &args,
+                &mut memory,
+                HeapLayout::Standard16,
+                &mut reason
+            )
+            .unwrap(),
+            0
+        );
+        let ptr = memory.read_u64(args.r9).unwrap();
+        assert_ne!(ptr, 0);
+        let base = {
+            let o = objects.lock().unwrap();
+            let handle = o.0.get(&ptr).unwrap().handle;
+            state
+                .graphics
+                .lock()
+                .unwrap()
+                .cpu_descriptor_handle_for_heap_start(handle)
+                .unwrap()
+                .0
+        };
+        memory.check_write(base, 64 * 32).unwrap();
+        let slot15 = base + 15 * 32;
+        memory.write_bytes(slot15, &[0xab; 32]).unwrap();
+        let mut back = [0u8; 32];
+        memory.read_bytes(slot15, &mut back).unwrap();
+        assert_eq!(back, [0xab; 32]);
     }
 }

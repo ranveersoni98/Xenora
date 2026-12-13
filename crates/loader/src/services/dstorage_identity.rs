@@ -46,6 +46,11 @@ fn civ_staging(f: &mut Factory, size: u32) -> u64 {
     }
     next.resize(size, 0u8);
     f.staging = next;
+    // The guest staging size is the scheduler's in-flight byte budget
+    // (32 MiB by default, matching CIV_DEFAULT below). Zero releases
+    // the buffer and the budget with it; the scheduler still admits a
+    // first request at staged == 0, so this cannot deadlock.
+    f.storage_batch.set_staging_budget(size as u64);
     0
 }
 
@@ -548,10 +553,11 @@ fn register_configured(
                 .map_err(ExitReason::MemoryFault)?;
             if enabled {
                 eprintln!(
-                    "[civ-dstorage] factory={:#x} refs={} staging={:#x} slots={}",
+                    "[civ-dstorage] factory={:#x} refs={} staging={:#x} staging_budget={:#x} slots={}",
                     f.address,
                     f.refs,
                     f.staging.len(),
+                    f.storage_batch.staging_budget(),
                     entries.len()
                 );
             }
@@ -609,6 +615,26 @@ mod dstorage_fence_unit_tests {
         // Full mask is an exact-tag match.
         assert!(ds_tag_matches(7, u64::MAX, 7));
         assert!(!ds_tag_matches(7, u64::MAX, 8));
+    }
+
+    #[test]
+    fn civ_staging_size_sets_scheduler_budget() {
+        let mut f = Factory::default();
+        // Default budget is the console staging size before any setter.
+        assert_eq!(
+            f.storage_batch.staging_budget(),
+            phoenix_storage_batch::STAGING_BUDGET_DEFAULT
+        );
+        assert_eq!(civ_staging(&mut f, 16 * CIV_MIB as u32), 0);
+        assert_eq!(f.storage_batch.staging_budget(), 16 * CIV_MIB as u64);
+        // Nonzero sizes clamp into the documented 16..512 MiB range and
+        // the clamped size is what the budget adopts.
+        assert_eq!(civ_staging(&mut f, 1), 0);
+        assert_eq!(f.storage_batch.staging_budget(), 16 * CIV_MIB as u64);
+        // Zero releases the buffer and budget together.
+        assert_eq!(civ_staging(&mut f, 0), 0);
+        assert_eq!(f.storage_batch.staging_budget(), 0);
+        assert!(f.staging.is_empty());
     }
 
     #[test]

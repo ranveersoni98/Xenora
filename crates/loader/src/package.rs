@@ -808,6 +808,51 @@ pub fn run_package_startup_with_entry_observer(
             break;
         }
         let base = metadata_base(metadata, &reservations);
+        // Publish the image in the module catalog before its TLS callbacks
+        // and DllMain run, matching the runtime-load path: on Windows a
+        // module is in the loader list while its initializers execute, so
+        // self-lookups (GetModuleHandle by name, GetProcAddress on its own
+        // base, GetModuleHandleEx FROM_ADDRESS) succeed inside DllMain.
+        // Registering only after a successful attach made Bink2Scarlett's
+        // own DllMain invisible to those lookups. The registration carries
+        // the Initializing phase until attach completes, and the package
+        // cleanup drop retires it on every error return below.
+        if let Err(detail) = register_initial_image(
+            &engine,
+            metadata,
+            &reservations,
+            graph
+                .modules()
+                .get(metadata.package_index)
+                .and_then(|node| node.exports.clone()),
+        ) {
+            let rollback = run_detach(
+                &mut engine,
+                &mut memory,
+                &order,
+                &attached,
+                &reservations,
+                layout.stack_top,
+                teb_base,
+                &mut diagnostics.shutdown,
+            );
+            let detail = match rollback {
+                Ok(()) => detail,
+                Err(error) => format!("{detail}; package rollback failed: {error}"),
+            };
+            return Err(PackageStartupError::Initialization {
+                detail,
+                diagnostics: Box::new(diagnostics),
+            });
+        }
+        package_cleanup.registered_bases.push(base);
+        if let Some(modules) = engine
+            .import_registry
+            .as_ref()
+            .and_then(|registry| registry.module_catalog.get())
+        {
+            modules.set_dynamic_phase(base, crate::services::modules::ModulePhase::Initializing);
+        }
         for (callback_index, &address) in metadata.tls_callbacks.iter().enumerate() {
             // Report each callback before the next can fault or exit. The
             // prepared address is already rebased, so the bases agree.
@@ -865,35 +910,13 @@ pub fn run_package_startup_with_entry_observer(
             // The entry image has a process entry, not a DllMain. Its attach
             // phase is the process entry itself and it never detaches.
             attached.push(order_index);
-            if let Err(detail) = register_initial_image(
-                &engine,
-                metadata,
-                &reservations,
-                graph
-                    .modules()
-                    .get(metadata.package_index)
-                    .and_then(|node| node.exports.clone()),
-            ) {
-                let rollback = run_detach(
-                    &mut engine,
-                    &mut memory,
-                    &order,
-                    &attached,
-                    &reservations,
-                    layout.stack_top,
-                    teb_base,
-                    &mut diagnostics.shutdown,
-                );
-                let detail = match rollback {
-                    Ok(()) => detail,
-                    Err(error) => format!("{detail}; package rollback failed: {error}"),
-                };
-                return Err(PackageStartupError::Initialization {
-                    detail,
-                    diagnostics: Box::new(diagnostics),
-                });
+            if let Some(modules) = engine
+                .import_registry
+                .as_ref()
+                .and_then(|registry| registry.module_catalog.get())
+            {
+                modules.set_dynamic_phase(base, crate::services::modules::ModulePhase::Ready);
             }
-            package_cleanup.registered_bases.push(base);
             continue;
         };
         let call = call_guest_callback(
@@ -930,35 +953,13 @@ pub fn run_package_startup_with_entry_observer(
                     });
                 }
                 attached.push(order_index);
-                if let Err(detail) = register_initial_image(
-                    &engine,
-                    metadata,
-                    &reservations,
-                    graph
-                        .modules()
-                        .get(metadata.package_index)
-                        .and_then(|node| node.exports.clone()),
-                ) {
-                    let rollback = run_detach(
-                        &mut engine,
-                        &mut memory,
-                        &order,
-                        &attached,
-                        &reservations,
-                        layout.stack_top,
-                        teb_base,
-                        &mut diagnostics.shutdown,
-                    );
-                    let detail = match rollback {
-                        Ok(()) => detail,
-                        Err(error) => format!("{detail}; package rollback failed: {error}"),
-                    };
-                    return Err(PackageStartupError::Initialization {
-                        detail,
-                        diagnostics: Box::new(diagnostics),
-                    });
+                if let Some(modules) = engine
+                    .import_registry
+                    .as_ref()
+                    .and_then(|registry| registry.module_catalog.get())
+                {
+                    modules.set_dynamic_phase(base, crate::services::modules::ModulePhase::Ready);
                 }
-                package_cleanup.registered_bases.push(base);
             }
             Ok(CallbackResult {
                 steps,
@@ -1276,8 +1277,10 @@ pub(crate) fn classify_unresolved(
 /// The package is authoritative for a module it contains. A missing export or
 /// a malformed provider is therefore a package error, while an absent module,
 /// an API-set contract, or a forwarder whose target is outside the package can
-/// legitimately name a registered service.
-fn may_fall_back_to_service(reason: &UnresolvedBindingReason) -> bool {
+/// legitimately name a registered service. Shared with the runtime-load
+/// preparation in `module_store`, which binds by the same priority: package
+/// exports first, host services only for slots the graph could not resolve.
+pub(crate) fn may_fall_back_to_service(reason: &UnresolvedBindingReason) -> bool {
     match reason {
         UnresolvedBindingReason::Import(reason) => matches!(
             reason,

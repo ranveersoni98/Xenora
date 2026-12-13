@@ -49,10 +49,17 @@ impl Modules {
                         .exports
                         .as_ref()
                         .and_then(|table| export_target(table, &key));
-                    (module.base, target)
+                    (module.base, module.exports.is_some(), target)
                 })
             };
-            if let Some((base, target)) = dynamic_lookup {
+            // A dynamic module with a parsed export table is authoritative:
+            // an absent name resolves to nothing, never to a same-named
+            // built-in service. A module registered without any export
+            // table carries no such inventory, so lookup falls through to
+            // the built-in export map for the handle below.
+            if let Some((base, has_exports, target)) = dynamic_lookup
+                && (has_exports || target.is_some())
+            {
                 match target? {
                     ExportTarget::Empty => return None,
                     ExportTarget::ExportRva(rva) => {

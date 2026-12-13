@@ -514,16 +514,42 @@ fn fence_set_event(
 }
 
 /// Write the current completed value into a fence's slot-12 cell, if one
-/// has been allocated. No-op before the first slot-12 call.
+/// has been allocated. No-op before the first slot-12 call. Returns
+/// whether the cell changed, so callers wake address waiters only on an
+/// actual publication (the reference model's store-then-WakeByAddressAll).
+/// `u64::MAX` is the reserved sentinel and is never written; a cell still
+/// holding it counts as unpublished, so the next real value overwrites it.
+///
+/// This is the synchronous refresh the CPU `FenceSignal` and `QueueSignal`
+/// paths in `command_method` call after applying their signal and before
+/// returning, so a guest thread rescheduling on another service call
+/// always observes the signalled cell. No background follower thread is
+/// needed (and none is added): Xenora runs guest threads cooperatively
+/// on the scheduler's one host thread, so every event that can advance a
+/// fence — a CPU/queue signal, a pump exit, the scheduler's turn-boundary
+/// pump, or a fence service boundary — runs to completion on that same
+/// thread before any guest thread can poll the cell again. Refreshing on
+/// the applying thread is therefore fresher than a periodic follower
+/// (zero stale window instead of up to one poll interval) with no
+/// cross-thread arbitration over guest memory; the boundary syncs in
+/// `sync_all_fence_cells` and the scheduler pump remain as backstops for
+/// fences advanced by native GPU completion between service calls.
 fn sync_fence_completed_cell(
     cell: Option<u64>,
     m: &mut GuestMemory,
     value: u64,
-) -> Result<(), ExitReason> {
-    if let Some(cell) = cell {
-        m.write_u64(cell, value).map_err(ExitReason::MemoryFault)?;
+) -> Result<bool, ExitReason> {
+    let Some(cell) = cell else {
+        return Ok(false);
+    };
+    if value == u64::MAX {
+        return Ok(false);
     }
-    Ok(())
+    if m.read_u64(cell).is_ok_and(|current| current == value) {
+        return Ok(false);
+    }
+    m.write_u64(cell, value).map_err(ExitReason::MemoryFault)?;
+    Ok(true)
 }
 
 /// Snapshot `(graphics fence handle, slot-12 cell)` for every live fence
@@ -596,8 +622,12 @@ impl ServicesState {
 }
 
 /// Write every live fence's current completed value into its slot-12
-/// cell, if one has been allocated. Idempotent; values are exactly what
+/// cell, if one has been allocated, waking address waiters only on cells
+/// whose value actually changed (unchanged cells and the `u64::MAX`
+/// sentinel are left alone). Idempotent; values are exactly what
 /// FenceCompleted would return, only published sooner. No allocation.
+/// This is the boundary backstop behind the synchronous per-signal
+/// refresh in `sync_fence_completed_cell`.
 ///
 /// Locking: takes the objects lock, then the graphics lock inside it —
 /// the same objects-before-graphics order as `command_method` and
@@ -615,7 +645,7 @@ pub(super) fn sync_all_fence_cells(
     m: &mut GuestMemory,
 ) -> Result<(), ExitReason> {
     let o = objects.lock().unwrap();
-    let mut g = state.graphics.lock().unwrap();
+    let g = state.graphics.lock().unwrap();
     publish_scheduler_fence_cells(state, &o);
     let mut written = Vec::new();
     for obj in o.0.values() {
@@ -624,8 +654,9 @@ pub(super) fn sync_all_fence_cells(
         }
         if let Some(cell) = obj.fence_completed_cell {
             if let Ok(value) = g.fence_completed_value(obj.handle) {
-                sync_fence_completed_cell(Some(cell), m, value)?;
-                written.push(cell);
+                if sync_fence_completed_cell(Some(cell), m, value)? {
+                    written.push(cell);
+                }
             }
         }
     }
@@ -682,9 +713,14 @@ fn fence_completed_cell(
         return Ok(cell);
     }
     let cell = m.map_com_object_allocation(8).map_err(|_| FAULT)?;
-    if let Err(error) = m.write_u64(cell, value) {
-        m.release_heap_allocation(PROCESS_HEAP, cell);
-        return Err(ExitReason::MemoryFault(error));
+    // Arm the new cell with the fence's current (max already-signalled)
+    // completed value, read after the pumps above on this same thread;
+    // the `u64::MAX` sentinel is never written into a cell.
+    if value != u64::MAX {
+        if let Err(error) = m.write_u64(cell, value) {
+            m.release_heap_allocation(PROCESS_HEAP, cell);
+            return Err(ExitReason::MemoryFault(error));
+        }
     }
     let mut o = objects.lock().unwrap();
     let Some(obj) = o.0.get_mut(&a.rcx).filter(|x| x.kind == Kind::Fence) else {
@@ -886,6 +922,106 @@ mod fence_wait_tests {
             handles_before,
             "completion must prune the synthetic event handle"
         );
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    /// The shared cell sync reports a change only when the published
+    /// value differs, never writes the `u64::MAX` sentinel, and
+    /// overwrites a sentinel left in the cell by the next real value.
+    #[test]
+    fn cell_sync_publishes_only_on_change_and_excludes_max_sentinel() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x10000, 8192, crate::memory::MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let cell = 0x10000;
+        assert_eq!(sync_fence_completed_cell(None, &mut memory, 5), Ok(false));
+        assert_eq!(
+            sync_fence_completed_cell(Some(cell), &mut memory, 5),
+            Ok(true)
+        );
+        assert_eq!(memory.read_u64(cell).unwrap(), 5);
+        assert_eq!(
+            sync_fence_completed_cell(Some(cell), &mut memory, 5),
+            Ok(false),
+            "republishing the same value must not report a change"
+        );
+        assert_eq!(
+            sync_fence_completed_cell(Some(cell), &mut memory, u64::MAX),
+            Ok(false),
+            "the MAX sentinel must never be published"
+        );
+        assert_eq!(memory.read_u64(cell).unwrap(), 5);
+        memory.write_u64(cell, u64::MAX).unwrap();
+        assert_eq!(
+            sync_fence_completed_cell(Some(cell), &mut memory, 7),
+            Ok(true),
+            "a real value must overwrite a sentinel left in the cell"
+        );
+        assert_eq!(memory.read_u64(cell).unwrap(), 7);
+    }
+
+    /// Boundary sync wakes `WaitOnAddress` waiters on a fence cell only
+    /// when the sync actually changes the cell: a re-sync at the same
+    /// completed value leaves the waiter parked, the next signal wakes it.
+    #[test]
+    fn sync_all_fence_cells_wakes_only_on_change() {
+        use crate::services::threads::{AddressWait, Pending};
+
+        let state = Arc::new(ServicesState::new(Arc::new(
+            crate::MockClock::new(0),
+        )));
+        let (objects, fence_object, fence) = fence_object(&state);
+        let cell = 0x10000u64;
+        {
+            let mut table = objects.lock().unwrap();
+            table.0.get_mut(&fence_object).unwrap().fence_completed_cell = Some(cell);
+        }
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(cell, 8192, crate::memory::MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let cpu = crate::cpu::CpuState::new(0, 0);
+        state.attach_scheduler(&cpu, &memory).unwrap();
+        let teb = state.threads.lock().unwrap().thread_tebs()[0];
+        let plant_waiter = |woken: bool| {
+            state.threads.lock().unwrap().waits.insert(
+                teb,
+                Pending::Address(AddressWait {
+                    address: cell,
+                    deadline: None,
+                    ticket: 0,
+                    woken,
+                    compare: [0; 8],
+                    size: 8,
+                }),
+            );
+        };
+        let waiter_woken = || {
+            matches!(
+                state.threads.lock().unwrap().waits.get(&teb),
+                Some(Pending::Address(wait)) if wait.woken
+            )
+        };
+
+        state.graphics.lock().unwrap().fence_signal(fence, 5).unwrap();
+        plant_waiter(false);
+        sync_all_fence_cells(&state, &objects, &mut memory).unwrap();
+        assert_eq!(memory.read_u64(cell).unwrap(), 5);
+        assert!(waiter_woken(), "changed cell publication must wake");
+
+        plant_waiter(false);
+        sync_all_fence_cells(&state, &objects, &mut memory).unwrap();
+        assert_eq!(memory.read_u64(cell).unwrap(), 5);
+        assert!(
+            !waiter_woken(),
+            "re-sync at the same value must not wake"
+        );
+
+        state.graphics.lock().unwrap().fence_signal(fence, 9).unwrap();
+        sync_all_fence_cells(&state, &objects, &mut memory).unwrap();
+        assert_eq!(memory.read_u64(cell).unwrap(), 9);
+        assert!(waiter_woken(), "next signalled value must wake again");
         state.detach_scheduler(&mut memory, None);
     }
 }

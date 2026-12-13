@@ -188,6 +188,11 @@ pub struct ServicesState {
     winsock_changed: Condvar,
     threadpool: Mutex<threadpool::ThreadpoolState>,
     pub next_alloc_addr: AtomicU64,
+    /// DirectStorage drain outcomes, cumulative (`[DS-DRAIN]` semantics:
+    /// completed copies; failed copies and queued failures, abort
+    /// cancellations excluded). Read by the scheduler milestone line.
+    pub(crate) storage_completed: AtomicU64,
+    pub(crate) storage_failed: AtomicU64,
     pub graphics: Arc<Mutex<crate::graphics::GraphicsContext>>,
     /// The WASAPI endpoint objects of the guest process.
     wasapi: Mutex<wasapi::Wasapi>,
@@ -450,6 +455,8 @@ impl ServicesState {
             winsock_changed: Condvar::new(),
             threadpool: Mutex::default(),
             next_alloc_addr: AtomicU64::new(0x0000_0002_0000_0000), // 8GB guest heap
+            storage_completed: AtomicU64::new(0),
+            storage_failed: AtomicU64::new(0),
             windows: Arc::default(),
             graphics: Arc::new(Mutex::new(crate::graphics::GraphicsContext::new())),
             wasapi: Mutex::default(),

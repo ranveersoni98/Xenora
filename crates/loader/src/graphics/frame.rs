@@ -1122,6 +1122,7 @@ impl GraphicsContext {
         self.frame
             .pipelines
             .insert(handle, Pipeline { device, desc });
+        self.milestone_pipelines_created = self.milestone_pipelines_created.saturating_add(1);
         Ok(handle)
     }
 

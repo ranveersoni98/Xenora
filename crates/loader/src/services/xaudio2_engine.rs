@@ -16,7 +16,7 @@ use crate::imports::Win64Args;
 use crate::memory::GuestMemory;
 use crate::services::ServicesState;
 use xenora_xaudio2::WaveFormat;
-use xenora_xaudio2::hresult::{E_NOTIMPL, E_POINTER, S_OK, XAUDIO2_E_INVALID_CALL};
+use xenora_xaudio2::hresult::{E_INVALIDARG, E_NOTIMPL, E_POINTER, S_OK, XAUDIO2_E_INVALID_CALL};
 
 /// The engine methods of IXAudio2, in the order of the public interface.
 pub(crate) const ENGINE_METHODS: [(&str, Method); 13] = [
@@ -136,24 +136,45 @@ fn release(
 }
 
 /// IXAudio2::RegisterForCallbacks.
+///
+/// Engine callbacks are not modelled, but the lifecycle checks come first:
+/// a released engine, a call from inside a callback (which the public
+/// documentation makes XAUDIO2_E_INVALID_CALL) and a null callback are
+/// refusals of their own, and only a well-formed registration reports the
+/// honest E_NOTIMPL.
 fn register_for_callbacks(
     state: &ServicesState,
     _memory: &mut GuestMemory,
-    _args: &Win64Args,
-    _cpu: &CpuState,
+    args: &Win64Args,
+    cpu: &CpuState,
 ) -> Result<u64, ExitReason> {
-    state.xaudio2().diagnostics.not_implemented += 1;
+    let mut xaudio2 = state.xaudio2();
+    if xaudio2.engine_of(args.rcx).is_none() || xaudio2.callback_from_thread(cpu.gs_base) {
+        xaudio2.diagnostics.invalid_call += 1;
+        return Ok(XAUDIO2_E_INVALID_CALL as u64);
+    }
+    if args.rdx == 0 {
+        return Ok(E_INVALIDARG as u64);
+    }
+    xaudio2.diagnostics.not_implemented += 1;
     Ok(E_NOTIMPL as u64)
 }
 
 /// IXAudio2::UnregisterForCallbacks.
+///
+/// Void, and no engine callback can ever have been registered, so a live
+/// engine has nothing to remove; a released engine records the refusal.
 fn unregister_for_callbacks(
     state: &ServicesState,
     _memory: &mut GuestMemory,
-    _args: &Win64Args,
+    args: &Win64Args,
     _cpu: &CpuState,
 ) -> Result<u64, ExitReason> {
-    state.xaudio2().diagnostics.silent += 1;
+    let mut xaudio2 = state.xaudio2();
+    if xaudio2.engine_of(args.rcx).is_none() {
+        xaudio2.diagnostics.invalid_call += 1;
+    }
+    xaudio2.diagnostics.silent += 1;
     Ok(0)
 }
 
@@ -214,7 +235,11 @@ fn create_source_voice(
     let format = match WaveFormat::parse(&bytes[..size]) {
         Ok(format) => format,
         Err(error) => {
-            xaudio2.diagnostics.not_implemented += 1;
+            // Only an unmodelled codec is a not-implemented refusal; a
+            // malformed format is an invalid argument.
+            if matches!(error, xenora_xaudio2::Error::NotImplemented(_)) {
+                xaudio2.diagnostics.not_implemented += 1;
+            }
             return Ok(error.hresult() as u64);
         }
     };
@@ -490,24 +515,173 @@ fn commit_changes(
     )
 }
 
+/// Bytes of an `XAUDIO2_PERFORMANCE_DATA` record: two 64-bit cycle
+/// counters followed by twelve 32-bit counters.
+const PERFORMANCE_DATA_SIZE: usize = 64;
+/// Offset of `TotalSourceVoiceCount` in that record.
+const PERFORMANCE_TOTAL_SOURCE_VOICES: usize = 40;
+/// Bytes of an `XAUDIO2_DEBUG_CONFIGURATION` record: six 32-bit fields.
+const DEBUG_CONFIGURATION_SIZE: usize = 24;
+
 /// IXAudio2::GetPerformanceData.
+///
+/// Void, so it cannot report an error. With a live engine and a writable
+/// record it writes the record: the total source voice count of this
+/// engine, which the loader owns exactly, and zeroes for the cycle,
+/// latency and glitch counters Xenora does not measure. Leaving the
+/// guest record untouched would hand the guest stale stack contents as
+/// voice counts. A released engine or an unwritable record writes
+/// nothing and records the refusal.
 fn get_performance_data(
     state: &ServicesState,
-    _memory: &mut GuestMemory,
-    _args: &Win64Args,
+    memory: &mut GuestMemory,
+    args: &Win64Args,
     _cpu: &CpuState,
 ) -> Result<u64, ExitReason> {
-    state.xaudio2().diagnostics.silent += 1;
+    let mut xaudio2 = state.xaudio2();
+    let Some(engine) = xaudio2.engine_of(args.rcx) else {
+        xaudio2.diagnostics.invalid_call += 1;
+        xaudio2.diagnostics.silent += 1;
+        return Ok(0);
+    };
+    if args.rdx == 0 || memory.check_write(args.rdx, PERFORMANCE_DATA_SIZE).is_err() {
+        xaudio2.diagnostics.pointer += 1;
+        xaudio2.diagnostics.silent += 1;
+        return Ok(0);
+    }
+    let mut bytes = [0u8; PERFORMANCE_DATA_SIZE];
+    let total_sources = xaudio2
+        .objects
+        .values()
+        .filter(|object| {
+            object.engine == engine && object.kind == Kind::Source && !object.destroyed
+        })
+        .count();
+    bytes[PERFORMANCE_TOTAL_SOURCE_VOICES..PERFORMANCE_TOTAL_SOURCE_VOICES + 4]
+        .copy_from_slice(&(total_sources as u32).to_le_bytes());
+    if memory.write_bytes(args.rdx, &bytes).is_err() {
+        xaudio2.diagnostics.pointer += 1;
+        xaudio2.diagnostics.silent += 1;
+    }
     Ok(0)
 }
 
 /// IXAudio2::SetDebugConfiguration.
+///
+/// Void. Xenora has no XAudio2 debug logging to configure, and the
+/// reserved argument must be null; both refusals are recorded instead of
+/// pretending a configuration was applied. A well-formed configuration
+/// on a live engine changes no guest-visible state beyond logging.
 fn set_debug_configuration(
     state: &ServicesState,
-    _memory: &mut GuestMemory,
-    _args: &Win64Args,
+    memory: &mut GuestMemory,
+    args: &Win64Args,
     _cpu: &CpuState,
 ) -> Result<u64, ExitReason> {
-    state.xaudio2().diagnostics.silent += 1;
+    let mut xaudio2 = state.xaudio2();
+    if xaudio2.engine_of(args.rcx).is_none() {
+        xaudio2.diagnostics.invalid_call += 1;
+        xaudio2.diagnostics.silent += 1;
+        return Ok(0);
+    }
+    if args.r8 != 0 {
+        xaudio2.diagnostics.invalid_call += 1;
+        xaudio2.diagnostics.silent += 1;
+        return Ok(0);
+    }
+    if args.rdx != 0 && !memory.can_read(args.rdx, DEBUG_CONFIGURATION_SIZE) {
+        xaudio2.diagnostics.pointer += 1;
+        xaudio2.diagnostics.silent += 1;
+    }
     Ok(0)
+}
+
+#[cfg(test)]
+mod callback_performance_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+    use crate::services::MockClock;
+    use std::sync::Arc;
+
+    const ENGINE: u64 = 0x1000;
+    const SCRATCH: u64 = 0x5000;
+
+    fn setup() -> (Arc<ServicesState>, GuestMemory, CpuState) {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(SCRATCH, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        {
+            let mut xaudio2 = state.xaudio2();
+            let engine = xaudio2.runtime.create_engine(0, 1).unwrap();
+            xaudio2.objects.insert(
+                ENGINE,
+                Object {
+                    kind: Kind::Engine,
+                    engine,
+                    voice: None,
+                    references: 1,
+                    destroyed: false,
+                    version: 0,
+                },
+            );
+        }
+        (state, memory, CpuState::new(0, SCRATCH + 0xF00))
+    }
+
+    fn args(rcx: u64, rdx: u64, r8: u64) -> Win64Args {
+        Win64Args {
+            rcx,
+            rdx,
+            r8,
+            r9: 0,
+            rsp: SCRATCH + 0xF00,
+        }
+    }
+
+    #[test]
+    fn callback_registration_checks_lifecycle_before_refusing() {
+        let (state, mut memory, cpu) = setup();
+        assert_eq!(
+            register_for_callbacks(&state, &mut memory, &args(0x9999, SCRATCH, 0), &cpu).unwrap(),
+            XAUDIO2_E_INVALID_CALL as u64
+        );
+        assert_eq!(
+            register_for_callbacks(&state, &mut memory, &args(ENGINE, 0, 0), &cpu).unwrap(),
+            E_INVALIDARG as u64
+        );
+        assert_eq!(
+            register_for_callbacks(&state, &mut memory, &args(ENGINE, SCRATCH, 0), &cpu).unwrap(),
+            E_NOTIMPL as u64
+        );
+        let diagnostics = state.xaudio2().diagnostics;
+        assert_eq!(diagnostics.invalid_call, 1);
+        assert_eq!(diagnostics.not_implemented, 1);
+    }
+
+    #[test]
+    fn performance_data_writes_the_record_for_a_live_engine_only() {
+        let (state, mut memory, cpu) = setup();
+        // Pre-fill with a sentinel the call must overwrite.
+        memory.write_bytes(SCRATCH, &[0xAA; 64]).unwrap();
+        get_performance_data(&state, &mut memory, &args(ENGINE, SCRATCH, 0), &cpu).unwrap();
+        let mut record = [0u8; 64];
+        memory.read_bytes(SCRATCH, &mut record).unwrap();
+        assert_eq!(record, [0u8; 64], "no source voices exist yet");
+        // A released engine writes nothing.
+        memory.write_bytes(SCRATCH, &[0xBB; 64]).unwrap();
+        get_performance_data(&state, &mut memory, &args(0x9999, SCRATCH, 0), &cpu).unwrap();
+        let mut record = [0u8; 64];
+        memory.read_bytes(SCRATCH, &mut record).unwrap();
+        assert_eq!(record, [0xBB; 64]);
+        // An unwritable record writes nothing either.
+        assert_eq!(
+            get_performance_data(&state, &mut memory, &args(ENGINE, 0x10, 0), &cpu).unwrap(),
+            0
+        );
+        let diagnostics = state.xaudio2().diagnostics;
+        assert_eq!(diagnostics.invalid_call, 1);
+        assert_eq!(diagnostics.pointer, 1);
+    }
 }

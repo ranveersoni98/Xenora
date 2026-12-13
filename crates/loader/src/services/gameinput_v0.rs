@@ -1128,6 +1128,18 @@ fn transition_diff(known: &BTreeSet<usize>, current: &BTreeSet<usize>) -> Vec<(u
         .collect()
 }
 
+/// Note a gamepad device with the user services: the device becomes the
+/// signed-in user's device, which live `XUserRegisterForDeviceAssociationChanged`
+/// registrations hear on their queues (titles mark the controller connected
+/// from that callback, not from device arrival alone).
+fn note_gamepad_association(host: &ServicesState, m: &mut GuestMemory, device_id: [u8; 32]) {
+    let deliveries = {
+        let mut users = host.xusers.lock().expect("XUser state");
+        users.note_gamepad_device(device_id)
+    };
+    super::xuser::submit_association_deliveries(host, m, deliveries);
+}
+
 /// Poll transition bookkeeping at a GameInput service entry: maintain
 /// the fallback stand-in lifecycle, diff the connected set against the
 /// last snapshot, and queue one delivery per connect/disconnect for
@@ -1202,6 +1214,9 @@ fn poll_transitions(
         };
         if connected {
             new_known.insert(key, device);
+            if let Some(device_id) = s.devices.get(&device).map(|dev| dev.id) {
+                note_gamepad_association(host, m, device_id);
+            }
         }
         let targets: Vec<(u64, u64, u64)> = s
             .callbacks
@@ -1275,6 +1290,11 @@ fn ensure_fallback_standin(
             s.retain_reading_device(m, publication.connection, &vtables.device)
     {
         s.known_connected.insert(FALLBACK_KEY, device);
+        // The stand-in is adopted without a poll transition, so note it
+        // with the user services here as a connect would.
+        if let Some(device_id) = s.devices.get(&device).map(|dev| dev.id) {
+            note_gamepad_association(host, m, device_id);
+        }
     }
 }
 

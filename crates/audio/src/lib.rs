@@ -6,6 +6,7 @@
 #![deny(missing_docs)]
 
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -21,6 +22,45 @@ pub const CHANNELS: usize = 2;
 pub const DEFAULT_CAPACITY_FRAMES: usize = 8192;
 /// Maximum permitted queue capacity in stereo frames.
 pub const MAX_CAPACITY_FRAMES: usize = 65_536;
+
+/// Upper bounds (nanoseconds) of the first seven native callback-duration
+/// buckets in [`AudioDiagnostics::callback_duration_buckets`]. A duration
+/// lands in the first bucket whose bound it is strictly below; durations at
+/// or above the last bound fall in the eighth (overflow) bucket. A 512-frame
+/// buffer at 48 kHz spans about 10.7 ms, so the last bound is the point at
+/// which a callback consumes a whole typical buffer period.
+pub const CALLBACK_DURATION_BUCKET_UPPER_NS: [u64; 7] = [
+    1_000,      // 1 µs
+    10_000,     // 10 µs
+    100_000,    // 100 µs
+    500_000,    // 500 µs
+    1_000_000,  // 1 ms
+    5_000_000,  // 5 ms
+    10_000_000, // 10 ms
+];
+
+/// Number of native callback-duration buckets (seven bounded, one overflow).
+pub const CALLBACK_DURATION_BUCKETS: usize = CALLBACK_DURATION_BUCKET_UPPER_NS.len() + 1;
+
+/// Whether opt-in audio measurement is enabled (`XENORA_AUDIO_TRACE=1`,
+/// read once per process on first use, mirroring the env-gated tracing in
+/// the Metal archive path). When disabled, the native callback performs no
+/// timing calls, no signpost emission and no xrun logging; see the native
+/// module for the overhead contract. The gate is latched, so setting the
+/// variable after the first audio callback has no effect in this process.
+pub(crate) fn audio_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("XENORA_AUDIO_TRACE").as_deref() == Ok("1"))
+}
+
+/// Bucket index for a native callback duration in nanoseconds (documented
+/// on [`CALLBACK_DURATION_BUCKET_UPPER_NS`]).
+pub(crate) fn callback_duration_bucket(duration_ns: u64) -> usize {
+    CALLBACK_DURATION_BUCKET_UPPER_NS
+        .iter()
+        .position(|&upper| duration_ns < upper)
+        .unwrap_or(CALLBACK_DURATION_BUCKETS - 1)
+}
 
 /// Error returned by queue validation or native device setup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,8 +115,18 @@ pub struct AudioDiagnostics {
     pub rendered_frames: u64,
     /// Requested output frames filled with silence because the queue was empty.
     pub underrun_frames: u64,
+    /// Renders (native callbacks or offline pulls) that filled at least one
+    /// requested frame with silence. Unlike `underrun_frames`, which counts
+    /// frames, this counts events: one per starved render however many
+    /// frames it missed.
+    pub underrun_events: u64,
     /// Frames offered beyond the queue capacity.
     pub rejected_frames: u64,
+    /// Native render-callback durations bucketed by
+    /// [`CALLBACK_DURATION_BUCKET_UPPER_NS`]. Only updated while
+    /// `XENORA_AUDIO_TRACE=1` measurement is latched on; all zeros otherwise
+    /// (and always zero for the offline sink, which has no device callback).
+    pub callback_duration_buckets: [u64; CALLBACK_DURATION_BUCKETS],
 }
 
 struct Shared {
@@ -88,7 +138,9 @@ struct Shared {
     submitted: AtomicU64,
     rendered: AtomicU64,
     underrun: AtomicU64,
+    underrun_events: AtomicU64,
     rejected: AtomicU64,
+    callback_buckets: [AtomicU64; CALLBACK_DURATION_BUCKETS],
 }
 
 impl Shared {
@@ -101,7 +153,11 @@ impl Shared {
             submitted_frames: self.submitted.load(Ordering::Relaxed),
             rendered_frames: self.rendered.load(Ordering::Relaxed),
             underrun_frames: self.underrun.load(Ordering::Relaxed),
+            underrun_events: self.underrun_events.load(Ordering::Relaxed),
             rejected_frames: self.rejected.load(Ordering::Relaxed),
+            callback_duration_buckets: std::array::from_fn(|index| {
+                self.callback_buckets[index].load(Ordering::Relaxed)
+            }),
         }
     }
 }
@@ -123,7 +179,9 @@ impl AudioRing {
             submitted: AtomicU64::new(0),
             rendered: AtomicU64::new(0),
             underrun: AtomicU64::new(0),
+            underrun_events: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
+            callback_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
         })))
     }
 
@@ -236,7 +294,29 @@ impl AudioConsumer {
         shared
             .underrun
             .fetch_add((requested - copied) as u64, Ordering::Relaxed);
+        if copied < requested {
+            // One event per starved render, however many frames it missed.
+            // This branch is the common (fed) path's only added cost: a
+            // predictable comparison on values already in registers, and a
+            // relaxed increment only when an underrun actually occurs.
+            shared.underrun_events.fetch_add(1, Ordering::Relaxed);
+        }
         copied
+    }
+
+    /// Cumulative starved-render count ([`AudioDiagnostics::underrun_events`]).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn underrun_events(&self) -> u64 {
+        self.0.underrun_events.load(Ordering::Relaxed)
+    }
+
+    /// Record one native callback duration. Called by the native render
+    /// callback only while measurement is enabled; one relaxed increment of
+    /// the selected bucket, no allocation or locking.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn record_callback_duration_ns(&self, duration_ns: u64) {
+        let bucket = callback_duration_bucket(duration_ns);
+        self.0.callback_buckets[bucket].fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -327,4 +407,50 @@ pub fn interpolate_cubic(p0: f32, p1: f32, p2: f32, p3: f32, fraction: f32) -> f
     let c = 0.5 * (p2 - p0);
     let sample = ((a * fraction + b) * fraction + c) * fraction + p1;
     sample.clamp(p1.min(p2), p1.max(p2)) as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn callback_duration_buckets_are_strictly_below_each_upper_bound() {
+        assert_eq!(callback_duration_bucket(0), 0);
+        assert_eq!(callback_duration_bucket(999), 0);
+        assert_eq!(callback_duration_bucket(1_000), 1);
+        assert_eq!(callback_duration_bucket(9_999), 1);
+        assert_eq!(callback_duration_bucket(10_000), 2);
+        assert_eq!(callback_duration_bucket(500_000), 4);
+        assert_eq!(callback_duration_bucket(1_000_000), 5);
+        assert_eq!(callback_duration_bucket(5_000_000), 6);
+        assert_eq!(callback_duration_bucket(9_999_999), 6);
+        assert_eq!(callback_duration_bucket(10_000_000), 7);
+        assert_eq!(callback_duration_bucket(u64::MAX), 7);
+    }
+
+    #[test]
+    fn underrun_events_count_starved_renders_not_frames() {
+        let mut sink = OfflineAudioSink::new();
+        let mut output = [0.0; 6];
+        // Fully starved render of 3 frames: 3 underrun frames, 1 event.
+        assert_eq!(sink.render_interleaved(&mut output), Ok(0));
+        assert_eq!(sink.diagnostics().underrun_frames, 3);
+        assert_eq!(sink.diagnostics().underrun_events, 1);
+        // One fed frame then a 2-frame-short render: +2 frames, +1 event.
+        assert_eq!(sink.push_interleaved(&[0.25, -0.25]), Ok(1));
+        assert_eq!(sink.render_interleaved(&mut output), Ok(1));
+        assert_eq!(sink.diagnostics().underrun_frames, 5);
+        assert_eq!(sink.diagnostics().underrun_events, 2);
+        // Fully fed render adds no event; offline sink never times callbacks.
+        assert_eq!(sink.push_interleaved(&[0.0; 6]), Ok(3));
+        assert_eq!(sink.render_interleaved(&mut output), Ok(3));
+        assert_eq!(sink.diagnostics().underrun_events, 2);
+        assert_eq!(
+            sink.diagnostics().callback_duration_buckets,
+            [0; CALLBACK_DURATION_BUCKETS]
+        );
+        // Zero-frame render is not an underrun event.
+        assert_eq!(sink.render_interleaved(&mut []), Ok(0));
+        assert_eq!(sink.diagnostics().underrun_events, 2);
+    }
 }

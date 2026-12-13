@@ -1022,11 +1022,17 @@ fn rtv_method(
             if matches!(ty, 0 | 1) {
                 let (dst_h, dst_i) = decode_view_heap_slot(&o, state, a.rcx, a.r8).ok_or(FAULT)?;
                 let (src_h, src_i) = decode_view_heap_slot(&o, state, a.rcx, a.r9).ok_or(FAULT)?;
-                state
-                    .graphics
-                    .lock()
-                    .unwrap()
-                    .copy_descriptors(dst_h, dst_i, src_h, src_i, count)
+                let mut g = state.graphics.lock().unwrap();
+                // Heap-kind separation at the COM surface: the declared
+                // type must name both heaps' actual kind, so a sampler
+                // record can never be copied into a view heap (or the
+                // reverse) under a mismatched type word.
+                if g.descriptor_heap_info(dst_h).map_err(|_| FAULT)?.0 != ty
+                    || g.descriptor_heap_info(src_h).map_err(|_| FAULT)?.0 != ty
+                {
+                    return Err(FAULT);
+                }
+                g.copy_descriptors(dst_h, dst_i, src_h, src_i, count)
                     .map_err(|_| FAULT)?;
                 return Ok(0);
             }
@@ -1077,7 +1083,9 @@ fn rtv_method(
             let src_sizes_ptr = a.get(6, m).map_err(ExitReason::MemoryFault)?;
             let ty = a.get(7, m).map_err(ExitReason::MemoryFault)? as u32;
             let num_dst = a.rdx as u32 as usize;
-            if !o.0.get(&a.rcx).is_some_and(|x| x.kind == Kind::Device) || !matches!(ty, 0 | 1) {
+            if !o.0.get(&a.rcx).is_some_and(|x| x.kind == Kind::Device)
+                || !matches!(ty, 0 | 1 | 2 | 3)
+            {
                 return Err(FAULT);
             }
             if num_dst == 0
@@ -1088,6 +1096,81 @@ fn rtv_method(
                 || src_starts_ptr == 0
             {
                 return Err(FAULT);
+            }
+            if matches!(ty, 2 | 3) {
+                // RTV/DSV heaps carry descriptor identity as a per-slot
+                // (resource pointer, graphics handle) pair plus, for DSV
+                // slots, the recorded view metadata. Copy those tuples
+                // verbatim — never re-derive a descriptor from the
+                // destination slot index — exactly as the ty 2|3 arm of
+                // CopyDescriptorsSimple does. Every source is validated
+                // and snapshotted before any destination validation or
+                // write, so a bad range writes nothing and overlapping
+                // ranges observe the pre-copy contents.
+                let mut dst_slots = Vec::new();
+                let mut src_slots = Vec::new();
+                for (starts, sizes, count, into) in [
+                    (a.r8, a.r9, num_dst, &mut dst_slots),
+                    (src_starts_ptr, src_sizes_ptr, num_src, &mut src_slots),
+                ] {
+                    for i in 0..count {
+                        let start = m
+                            .read_u64(starts + i as u64 * 8)
+                            .map_err(ExitReason::MemoryFault)?;
+                        let cnt = if sizes == 0 {
+                            1
+                        } else {
+                            m.read_u32(sizes + i as u64 * 4)
+                                .map_err(ExitReason::MemoryFault)?
+                        };
+                        if cnt > 64 {
+                            return Err(FAULT);
+                        }
+                        let (hp, base_idx) = rtv_slot(&o, start).ok_or(FAULT)?;
+                        for j in 0..cnt {
+                            into.push((hp, base_idx + j as usize));
+                        }
+                    }
+                }
+                if dst_slots.len() != src_slots.len() {
+                    return Err(FAULT);
+                }
+                let mut copied = Vec::with_capacity(src_slots.len());
+                for (hp, i) in &src_slots {
+                    let heap =
+                        o.0.get(hp)
+                            .filter(|x| x.parent == Some(a.rcx))
+                            .ok_or(FAULT)?;
+                    let r = heap
+                        .rtv
+                        .as_ref()
+                        .filter(|r| r.heap_type == ty)
+                        .ok_or(FAULT)?;
+                    copied.push((
+                        r.slots.get(*i).ok_or(FAULT)?.clone(),
+                        r.dsv_views.get(*i).copied().ok_or(FAULT)?,
+                    ));
+                }
+                for (hp, i) in &dst_slots {
+                    let heap =
+                        o.0.get(hp)
+                            .filter(|x| x.parent == Some(a.rcx))
+                            .ok_or(FAULT)?;
+                    let r = heap
+                        .rtv
+                        .as_ref()
+                        .filter(|r| r.heap_type == ty)
+                        .ok_or(FAULT)?;
+                    if *i >= r.slots.len() {
+                        return Err(FAULT);
+                    }
+                }
+                for ((hp, i), (slot, view)) in dst_slots.into_iter().zip(copied) {
+                    let dr = o.0.get_mut(&hp).ok_or(FAULT)?.rtv.as_mut().ok_or(FAULT)?;
+                    dr.slots[i] = slot;
+                    dr.dsv_views[i] = view;
+                }
+                return Ok(0);
             }
             let mut dst_slots = Vec::new();
             for i in 0..num_dst {
@@ -1131,9 +1214,33 @@ fn rtv_method(
                 return Err(FAULT);
             }
             let mut g = state.graphics.lock().unwrap();
-            for ((dh, di), (sh, si)) in dst_slots.into_iter().zip(src_slots) {
-                g.copy_descriptors(dh, di, sh, si, 1).map_err(|_| FAULT)?;
+            // Heap-kind separation at the COM surface: the declared type
+            // must name every heap's actual kind, so sampler records are
+            // never copied into view heaps (or the reverse) under a
+            // mismatched type word.
+            for (dh, _) in &dst_slots {
+                if g.descriptor_heap_info(*dh).map_err(|_| FAULT)?.0 != ty {
+                    return Err(FAULT);
+                }
             }
+            for (sh, _) in &src_slots {
+                if g.descriptor_heap_info(*sh).map_err(|_| FAULT)?.0 != ty {
+                    return Err(FAULT);
+                }
+            }
+            // Materialise every resolved source descriptor and write the
+            // batch only after all pairs validate (see
+            // `copy_descriptors_multi`): a descriptor copied from a CPU
+            // heap into a shader-visible heap keeps its identity, and a
+            // rejected or overlapping batch never observes or leaves
+            // partially copied slots.
+            let copies: Vec<(crate::graphics::GraphicsHandle, u32, crate::graphics::GraphicsHandle, u32)> =
+                dst_slots
+                    .into_iter()
+                    .zip(src_slots)
+                    .map(|((dh, di), (sh, si))| (dh, di, sh, si))
+                    .collect();
+            g.copy_descriptors_multi(&copies).map_err(|_| FAULT)?;
             Ok(0)
         }
         "CreateRtv" => {

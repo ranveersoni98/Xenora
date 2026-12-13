@@ -102,6 +102,50 @@ pub fn split_compute_dispatch(
 }
 // === END PHOENIX-COMPUTE-SPLIT REGION (arguments) ===
 
+/// Unrestricted depth bounds: every fragment depth in `[0.0, 1.0]` passes,
+/// which is the default recorded by `cmd_set_depth_bounds` callers and the
+/// [`PhoenixV36ExecState`] initial value (`PhoenixV374DepthBounds` is only
+/// recorded once a list sets bounds explicitly).
+pub const DEPTH_BOUNDS_UNRESTRICTED: (f32, f32) = (0.0, 1.0);
+
+/// Whether depth bounds narrower than the unrestricted range actually
+/// restrict any fragment. Recorded bounds are validated finite with
+/// `min <= max` by [`GraphicsContext::cmd_set_depth_bounds`], so this is a
+/// plain comparison against [`DEPTH_BOUNDS_UNRESTRICTED`].
+#[must_use]
+pub fn depth_bounds_restricts(min_depth: f32, max_depth: f32) -> bool {
+    (min_depth, max_depth) != DEPTH_BOUNDS_UNRESTRICTED
+}
+
+/// Depth-bounds pass predicate for a fragment's *incoming* depth: the
+/// fragment passes iff `min_depth <= depth <= max_depth`.
+///
+/// This is the discard-based approximation of `OMSetDepthBounds` for
+/// translators that already have the fragment depth available (the
+/// interpolated `SV_Position.z`, e.g. a Metal stage-in `position.z`):
+/// such a translator discards when this returns `false`. It is deliberately
+/// *not* a test against the stored depth attachment: unlike the depth
+/// test itself, the bounds test in D3D12 gates the incoming fragment.
+/// Non-finite inputs fail closed (no fragment passes).
+///
+/// Metal has no depth-bounds test in `MTLRenderPipelineDescriptor`
+/// (verified against the macOS SDK headers: the descriptor carries only
+/// `depthAttachmentPixelFormat`), so the native route is the encoder
+/// method `setDepthTestMinBound:maxBound:` (`macOS 26.0+`) in the Metal
+/// crate, with this predicate as the pre-26 / no-encoder approximation
+/// where a translator already carries fragment depth. Neither consumer
+/// exists yet, so the DXIL service handler counts restricting bounds as
+/// recorded-but-unapplied instead of dropping them silently (see
+/// `dxil_depth_bounds_method` in `services/d3d12_device/dxil.rs`).
+#[must_use]
+pub fn depth_bounds_allows_fragment(min_depth: f32, max_depth: f32, depth: f32) -> bool {
+    min_depth.is_finite()
+        && max_depth.is_finite()
+        && depth.is_finite()
+        && min_depth <= depth
+        && depth <= max_depth
+}
+
 impl GraphicsContext {
     /// Record resource barrier in command list.
     pub fn cmd_resource_barrier(
@@ -353,6 +397,58 @@ impl GraphicsContext {
             right,
             bottom,
         });
+        Ok(())
+    }
+
+    /// Record depth bounds (`OMSetDepthBounds`): only fragments whose
+    /// incoming depth lies in `[min_depth, max_depth]` may pass the depth
+    /// stage for later draws in this list. This is per-list dynamic state,
+    /// recorded in command order like the viewport and scissor rectangle:
+    /// execution carries it in `PhoenixV36ExecState::depth_bounds` and
+    /// into every later `PhoenixV36GraphicsDraw`. The bounds are recorded
+    /// verbatim (no clamping to `[0.0, 1.0]` here); a future consumer
+    /// whose API requires that range (Metal's encoder depth-bounds test
+    /// does) must clamp or reject at application time.
+    ///
+    /// Non-finite bounds, or `min_depth > max_depth`, are refused and
+    /// nothing is recorded. A consecutive exact duplicate is coalesced at
+    /// record time, comparing the whole recorded pair. No renderer applies
+    /// this state yet (Metal has no pipeline-descriptor depth-bounds
+    /// test): see [`depth_bounds_allows_fragment`] for the discard-based
+    /// approximation and the counted diagnostic in the DXIL handler.
+    pub fn cmd_set_depth_bounds(
+        &mut self,
+        list: GraphicsHandle,
+        min_depth: f32,
+        max_depth: f32,
+    ) -> Result<(), GraphicsError> {
+        let cmd_list = self
+            .command_lists
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if !cmd_list.is_recording {
+            return Err(GraphicsError::CommandListNotRecording);
+        }
+        if !min_depth.is_finite() || !max_depth.is_finite() || min_depth > max_depth {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        // Coalesce a consecutive exact duplicate, as for barriers above:
+        // only the last command is compared.
+        if matches!(
+            cmd_list.commands.last(),
+            Some(GraphicsCommand::PhoenixV374DepthBounds {
+                min: last_min,
+                max: last_max,
+            }) if *last_min == min_depth && *last_max == max_depth
+        ) {
+            return Ok(());
+        }
+        cmd_list
+            .commands
+            .push(GraphicsCommand::PhoenixV374DepthBounds {
+                min: min_depth,
+                max: max_depth,
+            });
         Ok(())
     }
 
@@ -962,7 +1058,7 @@ impl GraphicsContext {
                 || base % u64::from(DESCRIPTOR_HANDLE_INCREMENT) != 0
                 || base.checked_add(span).is_none()
                 || self.descriptor_heaps.values().any(|heap| {
-                    let other_base = heap.cpu_base.unwrap_or(u64::from(heap.handle.id) << 32);
+                    let other_base = heap.effective_cpu_base();
                     let other_end = other_base
                         + heap.slots.len() as u64 * u64::from(DESCRIPTOR_HANDLE_INCREMENT);
                     base < other_end && other_base < base + span
@@ -978,19 +1074,67 @@ impl GraphicsContext {
                 "descriptor heap ID space exhausted",
             ));
         }
-        let synthetic_base = u64::from(handle.id) << 32;
-        if cpu_base.is_none()
-            && self
-                .descriptor_heaps
-                .values()
-                .filter_map(|heap| heap.cpu_base.map(|base| (base, heap.slots.len())))
-                .any(|(base, len)| {
-                    synthetic_base < base + len as u64 * u64::from(DESCRIPTOR_HANDLE_INCREMENT)
-                        && base < synthetic_base + span
+        // Assign a contiguous range from the shared shader-visible pool
+        // (capacity SHARED_DESCRIPTOR_POOL_SLOTS): a bump over the live
+        // ranges, so ranges are disjoint and creation-ordered. The heap
+        // keeps the pool only if it fits whole and — for heaps without an
+        // explicit guest CPU base, whose CPU-synthetic handles would live
+        // at the pooled byte base — that byte range does not collide with
+        // an existing explicitly addressed guest range. Otherwise it
+        // falls back to its own `id << 32` space (the previous behavior)
+        // and the fallback is logged once, at creation.
+        let candidate = self
+            .descriptor_heaps
+            .values()
+            .filter_map(|heap| {
+                heap.range_base
+                    .map(|base| base + heap.slots.len() as u32)
+            })
+            .max()
+            .unwrap_or(0);
+        let pooled_byte_base = u64::from(candidate) * u64::from(DESCRIPTOR_HANDLE_INCREMENT);
+        let pooled_byte_end = pooled_byte_base + span;
+        let collides_guest_cpu = cpu_base.is_none()
+            && self.descriptor_heaps.values().any(|heap| {
+                heap.cpu_base.is_some_and(|base| {
+                    let end = base
+                        + heap.slots.len() as u64 * u64::from(DESCRIPTOR_HANDLE_INCREMENT);
+                    pooled_byte_base < end && base < pooled_byte_end
                 })
+            });
+        let range_base = match candidate
+            .checked_add(num_descriptors)
+            .filter(|&end| end <= SHARED_DESCRIPTOR_POOL_SLOTS)
+            .filter(|_| !collides_guest_cpu)
         {
-            return Err(GraphicsError::InvalidDescriptor);
-        }
+            Some(_) => Some(candidate),
+            None => {
+                // The fallback own space must still not collide with an
+                // explicitly addressed guest range (the previous
+                // creation-time rejection); a guest range parked exactly
+                // on this heap's `id << 32` span leaves no legal space.
+                let own_base = u64::from(handle.id) << 32;
+                if cpu_base.is_none()
+                    && self.descriptor_heaps.values().any(|heap| {
+                        heap.cpu_base.is_some_and(|base| {
+                            let end = base
+                                + heap.slots.len() as u64
+                                    * u64::from(DESCRIPTOR_HANDLE_INCREMENT);
+                            own_base < end && base < own_base + span
+                        })
+                    })
+                {
+                    return Err(GraphicsError::InvalidDescriptor);
+                }
+                eprintln!(
+                    "[descriptor-pool] heap {} slots={num_descriptors} pool_next={candidate} \
+                     collides_guest_cpu={collides_guest_cpu}: no shared range, keeping own \
+                     id<<32 space",
+                    handle.id
+                );
+                None
+            }
+        };
         if let Some(base) = cpu_base {
             self.cpu_heap_bases.insert(base, handle.id);
         }
@@ -1002,6 +1146,7 @@ impl GraphicsContext {
                 heap_type,
                 shader_visible,
                 cpu_base,
+                range_base,
                 slots,
                 revision: 0,
             },
@@ -1035,9 +1180,7 @@ impl GraphicsContext {
         heap: GraphicsHandle,
     ) -> Result<CpuDescriptorHandle, GraphicsError> {
         let found = self.descriptor_heap(heap)?;
-        Ok(CpuDescriptorHandle(
-            found.cpu_base.unwrap_or(u64::from(heap.id) << 32),
-        ))
+        Ok(CpuDescriptorHandle(found.effective_cpu_base()))
     }
 
     /// `GetGPUDescriptorHandleForHeapStart`.
@@ -1051,8 +1194,12 @@ impl GraphicsContext {
                 "GPU descriptor handle for non-shader-visible heap",
             ));
         }
+        // Pooled heaps encode the shared slot index; fallback heaps keep
+        // their own `id << 32` space (see `DescriptorHeap::range_base`).
         Ok(GpuDescriptorHandle(
-            GPU_DESCRIPTOR_SPACE | u64::from(heap.id) << 32,
+            GPU_DESCRIPTOR_SPACE
+                | h.shared_byte_base()
+                    .unwrap_or(u64::from(heap.id) << 32),
         ))
     }
 
@@ -1096,6 +1243,20 @@ impl GraphicsContext {
     /// public `CopyDescriptors` contract for non-overlapping ranges and is
     /// deterministic for overlapping ones instead of observing a partial
     /// write. A zero-length copy succeeds without advancing the revision.
+    ///
+    /// Copies through the shared index: the descriptor *value* is
+    /// snapshotted into the destination slot, but both heaps' slots are
+    /// addressed by their shared pool indices, so a later bind that names
+    /// the destination slot by shared-index arithmetic (including
+    /// arithmetic that crosses a heap range boundary) resolves to the
+    /// copied value. What is deliberately not implemented is reference
+    /// aliasing: the destination slot does not track later writes to the
+    /// source slot (that would require slot storage shared between heaps
+    /// and a bind-time indirection through every slot reader). Guest code
+    /// that rewrites a source slot after copying and expects the
+    /// destination to observe it without re-copying will read the stale
+    /// copied value here. Same-heap overlapping copies keep the snapshot
+    /// determinism above regardless of pool assignment.
     pub fn copy_descriptors(
         &mut self,
         dst_heap: GraphicsHandle,
@@ -1166,13 +1327,90 @@ impl GraphicsContext {
         self.copy_descriptors(heap, dst_index, heap, src_index, count)
     }
 
+    /// Copy many single descriptors, materialising each resolved source
+    /// descriptor before any destination is written.
+    ///
+    /// Every pair is validated first: both heaps must exist, share one
+    /// heap kind and device, and name in-range slots. Heap kinds never
+    /// mix, so a sampler record can never land in a view heap (or the
+    /// reverse), and a rejected batch writes nothing. The resolved
+    /// source descriptors are then snapshotted in full, so a batch whose
+    /// destinations overlap its sources (for example a refresh copy
+    /// within one heap) observes the pre-copy contents rather than
+    /// partially overwritten slots, and each touched destination heap's
+    /// revision advances exactly once. An empty batch is a no-op.
+    /// Snapshots are values copied through the shared slot indices;
+    /// destination slots do not alias later source writes (see
+    /// [`Self::copy_descriptors`] for the precise remainder).
+    pub fn copy_descriptors_multi(
+        &mut self,
+        copies: &[(GraphicsHandle, u32, GraphicsHandle, u32)],
+    ) -> Result<(), GraphicsError> {
+        if copies.is_empty() {
+            return Ok(());
+        }
+        // Materialise first: validate every pair and snapshot every
+        // resolved source descriptor before the first destination write.
+        let mut materialised: Vec<Option<Descriptor>> = Vec::new();
+        materialised
+            .try_reserve_exact(copies.len())
+            .map_err(|_| GraphicsError::Unsupported("descriptor copy allocation failed"))?;
+        for &(dst_heap, dst_index, src_heap, src_index) in copies {
+            let source = self.descriptor_heap(src_heap)?;
+            if (src_index as usize) >= source.slots.len() {
+                return Err(GraphicsError::InvalidDescriptor);
+            }
+            let destination = self.descriptor_heap(dst_heap)?;
+            if destination.heap_type != source.heap_type
+                || destination.device != source.device
+                || (dst_index as usize) >= destination.slots.len()
+            {
+                return Err(GraphicsError::InvalidDescriptor);
+            }
+            materialised.push(source.slots.get(src_index as usize));
+        }
+        let mut touched: Vec<u32> = Vec::new();
+        for (&(dst_heap, dst_index, ..), descriptor) in copies.iter().zip(materialised) {
+            let destination = self
+                .descriptor_heaps
+                .get_mut(&dst_heap.id)
+                .filter(|heap| heap.handle == dst_heap)
+                .ok_or(GraphicsError::InvalidDescriptor)?;
+            destination.slots.set(dst_index as usize, descriptor)?;
+            if !touched.contains(&dst_heap.id) {
+                touched.push(dst_heap.id);
+            }
+        }
+        for heap_id in touched {
+            if let Some(heap) = self.descriptor_heaps.get_mut(&heap_id) {
+                heap.revision = heap.revision.saturating_add(1);
+            }
+        }
+        Ok(())
+    }
+
     /// The heap ID and slot index a handle in the given space names, if it is
     /// increment-aligned. The heap itself is not checked.
+    ///
+    /// This stateless decode only understands the own-space
+    /// (`id << 32 | slot * increment`) form. A pooled GPU handle carries
+    /// only the shared slot index (high 32 bits zero), which no stateless
+    /// decode can map back to its owning heap; the GPU branch therefore
+    /// refuses the pooled shape and callers that resolve binds must use
+    /// [`Self::decode_gpu_descriptor_handle`], which looks the shared
+    /// index up in the live heap ranges. The CPU branch is only reached
+    /// for fallback heaps after the shared CPU lookup in
+    /// [`Self::decode_cpu_descriptor_handle`] has missed.
     fn decode_descriptor_handle(value: u64, gpu: bool) -> Option<(u32, usize)> {
         if (value & GPU_DESCRIPTOR_SPACE != 0) != gpu {
             return None;
         }
         let value = value & !GPU_DESCRIPTOR_SPACE;
+        if gpu && value >> 32 == 0 {
+            // Pooled shared-index shape; heap IDs start at 1, so a zero
+            // high word cannot be an own-space handle.
+            return None;
+        }
         let offset = value as u32;
         if !offset.is_multiple_of(DESCRIPTOR_HANDLE_INCREMENT) {
             return None;
@@ -1181,6 +1419,49 @@ impl GraphicsContext {
             (value >> 32) as u32,
             (offset / DESCRIPTOR_HANDLE_INCREMENT) as usize,
         ))
+    }
+
+    /// Decode a GPU descriptor handle through the shared pool: a pooled
+    /// handle's shared slot index resolves to whichever live heap's range
+    /// contains it (including a heap addressed by an explicit guest CPU
+    /// base, whose GPU form is pooled), and an own-space handle resolves
+    /// by heap ID to a fallback heap. Returns the owning heap and the
+    /// local slot index. Cross-range arithmetic therefore lands in the
+    /// heap that actually owns the addressed slot — the bind-time
+    /// resolution the shared space exists for.
+    pub(crate) fn decode_gpu_descriptor_handle(
+        &self,
+        value: u64,
+    ) -> Option<(GraphicsHandle, u32)> {
+        if value & GPU_DESCRIPTOR_SPACE == 0 {
+            return None;
+        }
+        let bare = value & !GPU_DESCRIPTOR_SPACE;
+        if !bare.is_multiple_of(u64::from(DESCRIPTOR_HANDLE_INCREMENT)) {
+            return None;
+        }
+        let shared = bare / u64::from(DESCRIPTOR_HANDLE_INCREMENT);
+        if bare >> 32 == 0 {
+            return self
+                .descriptor_heaps
+                .values()
+                .find(|heap| {
+                    heap.range_base.is_some_and(|base| {
+                        let base = u64::from(base);
+                        shared >= base && shared < base + heap.slots.len() as u64
+                    })
+                })
+                .map(|heap| {
+                    (
+                        heap.handle,
+                        (shared - u64::from(heap.range_base.unwrap())) as u32,
+                    )
+                });
+        }
+        let (id, index) = Self::decode_descriptor_handle(value, true)?;
+        let heap = self.descriptor_heaps.get(&id)?;
+        (heap.range_base.is_none() && index < heap.slots.len())
+            .then_some((heap.handle, index as u32))
     }
 
     pub(crate) fn decode_cpu_descriptor_handle(&self, value: u64) -> Option<(GraphicsHandle, u32)> {
@@ -1198,14 +1479,42 @@ impl GraphicsContext {
                 ));
             }
         }
+        // Shared synthetic form: a pooled heap without an explicit guest
+        // base mints CPU handles at its pooled byte base, so the shared
+        // slot index resolves through the live ranges exactly as the GPU
+        // form does. Pooled ranges are disjoint from guest bases by the
+        // creation-time checks, and own-space handles (`id << 32`, high
+        // bits set) cannot collide with the pooled byte range (< 2^26).
+        if value & GPU_DESCRIPTOR_SPACE == 0
+            && value.is_multiple_of(u64::from(DESCRIPTOR_HANDLE_INCREMENT))
+        {
+            let shared = value / u64::from(DESCRIPTOR_HANDLE_INCREMENT);
+            if let Some(heap) =
+                self.descriptor_heaps.values().find(|heap| {
+                    heap.cpu_base.is_none()
+                        && heap.range_base.is_some_and(|base| {
+                            let base = u64::from(base);
+                            shared >= base && shared < base + heap.slots.len() as u64
+                        })
+                })
+            {
+                return Some((
+                    heap.handle,
+                    (shared - u64::from(heap.range_base.unwrap())) as u32,
+                ));
+            }
+        }
         let (id, index) = Self::decode_descriptor_handle(value, false)?;
         let heap = self.descriptor_heaps.get(&id)?;
-        (heap.cpu_base.is_none() && index < heap.slots.len()).then_some((heap.handle, index as u32))
+        (heap.cpu_base.is_none()
+            && heap.range_base.is_none()
+            && index < heap.slots.len())
+        .then_some((heap.handle, index as u32))
     }
 
     pub(crate) fn cpu_descriptor_range_overlaps(&self, base: u64, span: u64) -> bool {
         self.descriptor_heaps.values().any(|heap| {
-            let other_base = heap.cpu_base.unwrap_or(u64::from(heap.handle.id) << 32);
+            let other_base = heap.effective_cpu_base();
             let other_end =
                 other_base + heap.slots.len() as u64 * u64::from(DESCRIPTOR_HANDLE_INCREMENT);
             base < other_end && other_base < base.saturating_add(span)
@@ -2443,6 +2752,9 @@ impl GraphicsContext {
         if bound {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
+        // Pooled ranges need no bookkeeping removal: shared decoders look
+        // up live heap ranges. Destroying the maximal range lets the next
+        // heap reuse it (see `DescriptorHeap::range_base`).
         if let Some(base) = self.descriptor_heaps.remove(&heap.id).and_then(|h| h.cpu_base) {
             self.cpu_heap_bases.remove(&base);
         }
@@ -3099,3 +3411,82 @@ mod compute_dispatch_split_tests {
     }
 }
 // === END PHOENIX-COMPUTE-SPLIT REGION (tests) ===
+
+#[cfg(test)]
+mod depth_bounds_tests {
+    use super::*;
+
+    fn recording_list() -> (GraphicsContext, GraphicsHandle) {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let alloc = g
+            .create_command_allocator(device, CommandListType::Direct)
+            .unwrap();
+        let list = g
+            .create_command_list(device, alloc, CommandListType::Direct)
+            .unwrap();
+        (g, list)
+    }
+
+    #[test]
+    fn depth_bounds_recorded_and_duplicate_coalesced() {
+        let (mut g, list) = recording_list();
+        g.cmd_set_depth_bounds(list, 0.25, 0.75).unwrap();
+        // Consecutive exact duplicate: still one record.
+        g.cmd_set_depth_bounds(list, 0.25, 0.75).unwrap();
+        g.cmd_set_depth_bounds(list, 0.0, 1.0).unwrap();
+        let commands = &g.command_lists[&list].commands;
+        assert_eq!(commands.len(), 2);
+        assert!(matches!(
+            &commands[0],
+            GraphicsCommand::PhoenixV374DepthBounds { min, max }
+                if *min == 0.25 && *max == 0.75
+        ));
+        assert!(matches!(
+            &commands[1],
+            GraphicsCommand::PhoenixV374DepthBounds { min, max }
+                if *min == 0.0 && *max == 1.0
+        ));
+    }
+
+    #[test]
+    fn depth_bounds_reject_inverted_nonfinite_and_closed_list() {
+        let (mut g, list) = recording_list();
+        assert_eq!(
+            g.cmd_set_depth_bounds(list, 0.75, 0.25),
+            Err(GraphicsError::InvalidDescriptor)
+        );
+        assert_eq!(
+            g.cmd_set_depth_bounds(list, f32::NAN, 1.0),
+            Err(GraphicsError::InvalidDescriptor)
+        );
+        assert_eq!(
+            g.cmd_set_depth_bounds(list, 0.0, f32::INFINITY),
+            Err(GraphicsError::InvalidDescriptor)
+        );
+        assert_eq!(
+            g.cmd_set_depth_bounds(GraphicsHandle::NULL, 0.0, 1.0),
+            Err(GraphicsError::InvalidCommandListHandle)
+        );
+        assert!(g.command_lists[&list].commands.is_empty());
+        g.close_command_list(list).unwrap();
+        assert_eq!(
+            g.cmd_set_depth_bounds(list, 0.25, 0.75),
+            Err(GraphicsError::CommandListNotRecording)
+        );
+    }
+
+    #[test]
+    fn depth_bounds_predicate_gates_incoming_depth() {
+        assert!(depth_bounds_restricts(0.25, 0.75));
+        assert!(!depth_bounds_restricts(0.0, 1.0));
+        assert!(depth_bounds_allows_fragment(0.25, 0.75, 0.25));
+        assert!(depth_bounds_allows_fragment(0.25, 0.75, 0.5));
+        assert!(depth_bounds_allows_fragment(0.25, 0.75, 0.75));
+        assert!(!depth_bounds_allows_fragment(0.25, 0.75, 0.24));
+        assert!(!depth_bounds_allows_fragment(0.25, 0.75, 0.76));
+        assert!(!depth_bounds_allows_fragment(0.25, 0.75, f32::NAN));
+        assert!(!depth_bounds_allows_fragment(f32::NAN, 0.75, 0.5));
+        assert!(depth_bounds_allows_fragment(0.0, 1.0, 1.0));
+    }
+}

@@ -87,12 +87,14 @@
         context: &mut ServiceContext<'_>,
         object: u64,
         buffer: u64,
+        most_derived: u64,
     ) -> Outcome<u64> {
         super::msvc_ios_lifecycle::basic_iostream_ctor_typed(
             context.state,
             context.memory,
             object,
             buffer,
+            most_derived,
         )
     }
 

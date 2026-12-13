@@ -141,7 +141,8 @@ fn basic_iostream_services_keep_windows_x64_register_and_memory_invariants() {
     // The constructor zeroes gcount and the shared basic_ios data but leaves
     // the guest-owned vtable, vbtable and vtordisp words untouched.
     fill_object(&mut guest);
-    assert_eq!(guest.call(CTOR, &[object, buffer]), object);
+    // Hidden most-derived argument nonzero: complete-object contract.
+    assert_eq!(guest.call(CTOR, &[object, buffer, 1]), object);
     for offset in [0, 16, 24, 32] {
         assert_eq!(
             guest.u64_at(object + offset),
@@ -172,8 +173,34 @@ fn basic_iostream_services_keep_windows_x64_register_and_memory_invariants() {
 
     // A null stream buffer sets badbit without touching gcount's neighbours.
     fill_object(&mut guest);
-    assert_eq!(guest.call(CTOR, &[object, 0]), object);
+    assert_eq!(guest.call(CTOR, &[object, 0, 1]), object);
     assert_eq!(guest.u32_at(object + 48), 4);
     assert_eq!(guest.u64_at(object + 104), 0);
     assert_eq!(guest.call(DTOR, &[object]), 0);
+}
+
+/// Base-subobject construction (hidden most-derived argument zero):
+/// the shared ios subobject is resolved through the caller-owned
+/// vbtables (displacements 0x98/0x88) instead of the complete-object
+/// +32 offset — the shape a derived stream object presents.
+#[test]
+fn basic_iostream_base_construction_resolves_vbtable_ios() {
+    let mut guest = Guest::new(IMPORTS, &[]);
+    let object = SCRATCH;
+    let buffer = SCRATCH + 0x400;
+    let vb1 = SCRATCH + 0x800;
+    let vb2 = SCRATCH + 0x900;
+    fill_object(&mut guest);
+    guest.memory.write_u64(object, vb1).unwrap();
+    guest.memory.write_u64(object + 16, vb2).unwrap();
+    guest.memory.write_u32(vb1 + 4, 0x98).unwrap();
+    guest.memory.write_u32(vb2 + 4, 0x88).unwrap();
+    assert_eq!(guest.call(CTOR, &[object, buffer, 0]), object);
+    let ios = object + 0x98;
+    assert_eq!(guest.u64_at(ios + 72), buffer);
+    assert_ne!(guest.u64_at(ios + 64), 0);
+    assert_eq!(guest.u32_at(ios + 24), 0x0201);
+    assert_eq!(guest.u64_at(object + 8), 0);
+    // The complete-object ios slot keeps the guest fill pattern.
+    assert_eq!(guest.u64_at(object + 32 + 72), 0xA5A500000000 + 13);
 }

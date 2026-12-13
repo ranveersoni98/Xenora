@@ -2772,8 +2772,16 @@ impl GraphicsContext {
             && (!*pending_clear || target.is_none())
             && coverage.is_none_or(|c| c.iter().all(|covered| *covered));
         if all_covered {
+            // Reuse the previous frame allocation even when its extent or
+            // length no longer matches: dropping it here forced a fresh
+            // full-frame allocation (an mmap at 3840x2160) on the next draw.
             let frame = match rendered_output.take() {
                 Some((extent, mut frame)) if extent == viewport && frame.len() == total => {
+                    frame.copy_from_slice(&pixels[..total]);
+                    frame
+                }
+                Some((_, mut frame)) if frame.capacity() >= total => {
+                    frame.resize(total, 0);
                     frame.copy_from_slice(&pixels[..total]);
                     frame
                 }
@@ -2782,7 +2790,13 @@ impl GraphicsContext {
             *pending_clear = false;
             if let Some(resource) = target {
                 if let Some(width) = target_width {
-                    Self::copy_rgba_rows(&frame, viewport.0, &mut resource.data, width);
+                    // Equal widths make the row loop a row-per-memcpy of the
+                    // same bytes; one contiguous copy is the same pixels.
+                    if width == viewport.0 && resource.data.len() >= total {
+                        resource.data[..total].copy_from_slice(&frame[..total]);
+                    } else {
+                        Self::copy_rgba_rows(&frame, viewport.0, &mut resource.data, width);
+                    }
                 } else if resource.data.len() >= total {
                     resource.data[..total].copy_from_slice(&frame);
                 }
@@ -2792,6 +2806,16 @@ impl GraphicsContext {
         }
         let mut frame = match rendered_output.take() {
             Some((extent, frame)) if !*pending_clear && extent == viewport => frame,
+            // Salvage the discarded frame allocation instead of dropping it
+            // and allocating a fresh full-frame clear buffer: refill it with
+            // the clear color, byte-identical to `clear_color.repeat(total)`.
+            Some((_, mut frame)) if frame.capacity() >= total => {
+                frame.resize(total, 0);
+                for texel in frame.chunks_exact_mut(4) {
+                    texel.copy_from_slice(&clear_color);
+                }
+                frame
+            }
             _ => clear_color.repeat(viewport.0 * viewport.1),
         };
         if let Some(resource) = &mut target {
@@ -2800,6 +2824,8 @@ impl GraphicsContext {
                     for texel in resource.data.chunks_exact_mut(4) {
                         texel.copy_from_slice(&clear_color);
                     }
+                } else if width == viewport.0 && resource.data.len() >= total {
+                    frame[..total].copy_from_slice(&resource.data[..total]);
                 } else {
                     Self::copy_rgba_rows(&resource.data, width, &mut frame, viewport.0);
                 }
@@ -2838,7 +2864,11 @@ impl GraphicsContext {
         }
         if let Some(resource) = target {
             if let Some(width) = target_width {
-                Self::copy_rgba_rows(&frame, viewport.0, &mut resource.data, width);
+                if width == viewport.0 && resource.data.len() >= total {
+                    resource.data[..total].copy_from_slice(&frame[..total]);
+                } else {
+                    Self::copy_rgba_rows(&frame, viewport.0, &mut resource.data, width);
+                }
             } else if resource.data.len() >= total {
                 resource.data[..total].copy_from_slice(&frame);
             }
@@ -2872,17 +2902,21 @@ impl GraphicsContext {
             && (!live_memory || has_rendered_output)
             && (!st.phoenix_v18_attachment_work || has_rendered_output);
         if publish_presentation {
-            // Clone before taking the lock: the full-frame copy (and its
-            // allocation) must not stretch the presentation lock hold to
-            // a frame memcpy. Under the lock this is only field updates.
-            // `out` itself still moves into the returned outcome below;
-            // on a poisoned lock the clone is simply discarded, leaving
-            // the presentation untouched exactly as before.
-            let pixels = out.clone();
+            // Refill the retained presentation buffer in place instead of
+            // cloning `out` (a fresh full-frame allocation: 33,177,600 bytes
+            // at 3840x2160, plus dropping the old buffer's allocation after
+            // assignment). Steady state this is one memcpy and no allocation;
+            // `out` still moves into the returned outcome below, so the one
+            // unavoidable copy into presentation storage remains. The copy
+            // runs under the lock (readers still only ever observe a complete
+            // old or new frame, exactly as the field-assignment version
+            // guaranteed); a poisoned lock leaves the presentation untouched
+            // exactly as before.
             if let Ok(mut pres) = self.last_presentation.lock() {
+                pres.pixels.resize(out.len(), 0);
+                pres.pixels.copy_from_slice(&out);
                 pres.width = width;
                 pres.height = height;
-                pres.pixels = pixels;
                 pres.frame_index += 1;
                 pres.draw_count = st.draw_count;
                 pres.backend = Some(backend_id);

@@ -1,3 +1,54 @@
+// Pool of reusable MRT seed buffers for `render_color_set_with_guest_memory`.
+// A seed is a full-frame copy of its target (33,177,600 bytes per RGBA8
+// attachment at 3840x2160); allocating one per attachment per draw meant a
+// large mmap/munmap pair plus a zero-fill that the seed copy immediately
+// overwrote. Buffers are returned at their filled length, so a same-size
+// reuse needs no zeroing: `mrt_seed_take` only truncates or extends to the
+// requested size, and every byte is then overwritten by the seed fill
+// (shadow copy or guest-backing read) before the render callback sees it.
+// Thread-local because execution state has no scratch field for this and
+// the pool is only a cache: dropping it simply loses reuse.
+thread_local! {
+    static MRT_SEED_POOL: std::cell::RefCell<Vec<Vec<u8>>> =
+        std::cell::RefCell::new(Vec::new());
+}
+
+/// Cap on pooled seed buffers (two maximal 8-attachment MRT draws).
+const MRT_SEED_POOL_MAX: usize = 16;
+
+/// Take a seed buffer of `size` bytes, preferring the smallest pooled buffer
+/// that already fits; otherwise allocate.
+fn mrt_seed_take(size: usize) -> Vec<u8> {
+    let pooled = MRT_SEED_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        let best = pool
+            .iter()
+            .enumerate()
+            .filter(|(_, buf)| buf.capacity() >= size)
+            .min_by_key(|(_, buf)| buf.capacity())
+            .map(|(index, _)| index);
+        best.map(|index| pool.swap_remove(index))
+    });
+    let mut seed = pooled.unwrap_or_default();
+    // No-op when a returned buffer already has this length; extends with
+    // zeros (overwritten by the fill) only for a smaller pooled buffer.
+    seed.resize(size, 0);
+    seed
+}
+
+/// Return a dead seed buffer to the pool for the next draw, length preserved.
+fn mrt_seed_return(buf: Vec<u8>) {
+    if buf.is_empty() {
+        return;
+    }
+    MRT_SEED_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if pool.len() < MRT_SEED_POOL_MAX {
+            pool.push(buf);
+        }
+    });
+}
+
 impl GraphicsContext {
     /// Install the host's real Metal evaluator. No change to draw accounting.
     pub fn set_phoenix_v40_fragment_backend<F>(&mut self, backend: F)
@@ -843,17 +894,27 @@ impl GraphicsContext {
         if st.scissor.is_some_and(|r| r != (0, 0, w as i32, h as i32)) {
             return Err(GraphicsError::Unsupported("multi-target partial scissor"));
         }
-        let handles: Vec<_> = std::iter::once(target)
-            .chain(st.additional.iter().flatten().copied()).collect();
+        // Stack-sized attachment lists (at most 1 + 7): no per-draw heap
+        // allocation for the handle/backing/seed-reference lists.
+        let mut handles = [target; 8];
+        let mut handle_count = 1usize;
+        for additional in st.additional.iter().flatten().copied() {
+            handles[handle_count] = additional;
+            handle_count += 1;
+        }
+        let handles = &handles[..handle_count];
         if handles.len() != 1 + additional_formats.len() {
             return Err(GraphicsError::InvalidDescriptor);
         }
         if handles.len() > 1 {
             // OM binding does not clear. Preserve each attachment's contents
             // for blending, partial masks and pixels outside the primitive.
+            // Seeds come from the thread-local pool: after warmup a draw
+            // allocates no seed buffer (the zero-fill the old `vec![0; size]`
+            // paid for was always overwritten by the fill below).
             let formats = std::iter::once(&first_format).chain(additional_formats);
-            let mut seeds: Vec<Vec<u8>> = Vec::with_capacity(handles.len());
-            let mut backings: Vec<Option<u64>> = Vec::with_capacity(handles.len());
+            let mut seeds: [Vec<u8>; 8] = std::array::from_fn(|_| Vec::new());
+            let mut backings = [None::<u64>; 8];
             for (i, (&handle, &fmt)) in handles.iter().zip(formats).enumerate() {
                 let r = self.resources.get(&handle).ok_or(GraphicsError::InvalidResourceHandle)?;
                 let size = crate::graphics_pipeline::phoenix_v36_6_color_bpp(fmt)
@@ -869,26 +930,31 @@ impl GraphicsContext {
                     || self.swizzle_modes.contains_key(&handle) {
                     return Err(GraphicsError::InvalidDescriptor);
                 }
-                let mut seed = vec![0u8; size];
+                let mut seed = mrt_seed_take(size);
                 match (r.guest_backing_addr, memory.as_deref()) {
                     (Some(base), Some(mem)) => {
                         Self::read_resource_with_backing(r, mem, 0, &mut seed, Some(base))?;
                     }
                     _ => seed.copy_from_slice(&r.data),
                 }
-                backings.push(r.guest_backing_addr);
-                seeds.push(seed);
+                backings[i] = r.guest_backing_addr;
+                seeds[i] = seed;
             }
-            let seed_refs: Vec<&[u8]> = seeds.iter().map(Vec::as_slice).collect();
-            let outputs = render(&seed_refs)?;
+            let seed_slice = &seeds[..handle_count];
+            let backing_slice = &backings[..handle_count];
+            let mut seed_refs: [&[u8]; 8] = [&[]; 8];
+            for (slot, seed) in seed_refs[..handle_count].iter_mut().zip(seed_slice.iter()) {
+                *slot = seed;
+            }
+            let outputs = render(&seed_refs[..handle_count])?;
             if outputs.len() != handles.len()
-                || outputs.iter().zip(&seeds).any(|(out, seed)| out.len() != seed.len()) {
+                || outputs.iter().zip(seed_slice).any(|(out, seed)| out.len() != seed.len()) {
                 return Err(GraphicsError::InvalidDescriptor);
             }
             // Pre-check every guest span before mutating anything, so a
             // bad backing cannot leave a half-committed target set.
             if let Some(mem) = memory.as_deref() {
-                for (backing, seed) in backings.iter().zip(&seeds) {
+                for (backing, seed) in backing_slice.iter().zip(seed_slice) {
                     if let Some(base) = backing {
                         base.checked_add(seed.len() as u64)
                             .ok_or(GraphicsError::InvalidDescriptor)?;
@@ -896,26 +962,42 @@ impl GraphicsContext {
                     }
                 }
             }
-            if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+            // Cached like the command census in `submit_sync.rs`: a
+            // per-draw `var_os` locks the process environment and allocates.
+            static SLOT86_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let slot86_trace = *SLOT86_TRACE
+                .get_or_init(|| std::env::var_os("XENORA_SLOT86_TRACE").is_some());
+            if slot86_trace {
                 eprintln!("[PHOENIX-MRT-COMMIT] targets={handles:?} extent={w}x{h}");
             }
             if let Some(mem) = memory.as_deref_mut() {
-                for (backing, pixels) in backings.iter().zip(&outputs) {
+                for (backing, pixels) in backing_slice.iter().zip(&outputs) {
                     if let Some(base) = backing {
                         mem.write_bytes(*base, pixels)?;
                     }
                 }
             }
             for (handle, pixels) in handles.iter().zip(outputs) {
-                self.resources.get_mut(handle).unwrap().data = pixels;
+                // The replaced shadow buffer is full-frame and dead after
+                // this draw: pool it as a future seed instead of freeing
+                // its allocation (steady state: no seed alloc/free per draw;
+                // the renderer's output allocation becomes the new shadow).
+                let replaced =
+                    std::mem::replace(&mut self.resources.get_mut(handle).unwrap().data, pixels);
+                mrt_seed_return(replaced);
                 *st.color_draws.entry(*handle).or_default() += 1;
             }
             if memory.is_some() {
-                for (backing, seed) in backings.iter().zip(&seeds) {
+                for (backing, seed) in backing_slice.iter().zip(seed_slice) {
                     if let Some(base) = backing {
                         self.note_guest_write(*base, seed.len() as u64);
                     }
                 }
+            }
+            // Seeds are dead once outputs are committed and guest-write
+            // notes are recorded; return them to the pool at full length.
+            for seed in seeds {
+                mrt_seed_return(seed);
             }
             st.draw_count += 1;
             st.multi_draw_count += 1;

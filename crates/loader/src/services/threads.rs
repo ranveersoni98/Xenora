@@ -474,6 +474,15 @@ impl ThreadTable {
     }
 
     pub(crate) fn cix_trace(&self, now: u64, steps: &BTreeMap<u32, usize>) {
+        // Sampled CIX dump: full per-thread dump for the first 200
+        // snapshots, then every 10,000th. The scheduler's own snapshot
+        // lines and stall tracking run regardless; only this per-thread
+        // multiplier (one line per live thread per snapshot) is sampled.
+        static DUMP_CALLS: AtomicU64 = AtomicU64::new(0);
+        let call = DUMP_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+        if call > 200 && call % 10_000 != 0 {
+            return;
+        }
         for (&id, thread) in &self.threads {
             let rip = thread.cpu.as_ref().map_or(0, |cpu| cpu.rip);
             let wait = self.waits.get(&thread.teb);

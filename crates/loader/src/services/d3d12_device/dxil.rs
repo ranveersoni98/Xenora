@@ -493,12 +493,10 @@ fn dxil_drop_trace(counter: &std::sync::atomic::AtomicUsize, line: impl FnOnce(u
 
 static DXIL_DEFERRED_BIND_DROPS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
-static DXIL_MRT_SUPPRESSES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static DXIL_MRT_SUPPRESSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static DXIL_MRT_BIND_ERRORS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
-static DXIL_DRAW_DROPS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static DXIL_DRAW_DROPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Restricting `OMSetDepthBounds` calls recorded by
 /// `dxil_depth_bounds_method` below. The bounds are recorded on the list
 /// and carried to every draw, but no current renderer applies them (Metal
@@ -642,12 +640,11 @@ fn dxil_depth_bounds_method(
     let min_depth = f32::from_bits(cpu.xmm[1] as u32);
     let max_depth = f32::from_bits(cpu.xmm[2] as u32);
     let mut o = objects.lock().unwrap();
-    let list_handle = o
-        .0
-        .get(&a.rcx)
-        .filter(|x| x.kind == Kind::List)
-        .ok_or(FAULT)?
-        .handle;
+    let list_handle =
+        o.0.get(&a.rcx)
+            .filter(|x| x.kind == Kind::List)
+            .ok_or(FAULT)?
+            .handle;
     state
         .graphics
         .lock()
@@ -678,6 +675,15 @@ fn dxil_depth_bounds_method(
 /// - Lasting pipelines (compute/bake, classified in the pso retry
 ///   snapshot; see `slot86_retry_is_lasting` in `pso.rs`) keep the
 ///   legacy long wait at every stage.
+/// - Screen/fullscreen pipelines (classified in the pso retry
+///   snapshot; see `slot86_retry_is_screen` in `pso.rs`: vertex
+///   shader, no vertex input layout, no depth, not mesh) likewise
+///   keep the long wait at every stage and are never
+///   burst-tightened. They sit on the present path, so the render
+///   thread waits to a present deadline for them rather than
+///   dropping the frame's screen pass after a 10/25 ms burst
+///   budget; their prewarm also runs ahead of the priority lane on
+///   a dedicated normal-QoS worker in `pso.rs`.
 /// - Startup grace: the long wait also applies while the bind-wait
 ///   ordinal is within the first 300 waits entered this process AND
 ///   the graphics present counter (`milestone_counters`, a process-wide
@@ -719,8 +725,9 @@ fn dxil_bind_wait_budget(
     presents: u64,
     concurrent_waiters: usize,
     lasting: bool,
+    screen: bool,
 ) -> std::time::Duration {
-    if lasting {
+    if lasting || screen {
         return DXIL_BIND_WAIT_LONG;
     }
     if bind_ordinal <= DXIL_BIND_WAIT_GRACE_BINDS && presents < DXIL_BIND_WAIT_GRACE_PRESENTS {
@@ -770,7 +777,7 @@ impl Drop for DxilBindWaiterGuard {
 /// needs brief Objects/graphics locks to promote) until the object is
 /// promoted, a retry attempt runs to a definite outcome, or the
 /// bounded deadline from `dxil_bind_wait_budget` passes (10 s during
-/// startup grace and for lasting pipelines, 25/10 ms for ordinary
+/// startup grace and for lasting/screen pipelines, 25/10 ms for ordinary
 /// binds after grace; see the policy above). The deadline bounds a
 /// pathological hang (a compiling thread that never finishes) and,
 /// after grace, keeps one slow compile from parking the binding guest
@@ -813,30 +820,33 @@ fn dxil_retry_deferred_waiting(
     let retry_key = slot86_deferred_retry_key(objects, pipeline);
     // Snapshot the bounded-wait signals once at entry (no locks are held
     // across the poll loop below): this wait's ordinal and the
-    // concurrent-waiter count, the lasting classification from the
-    // retry snapshot when one is recorded (a snapshot-less entry takes
-    // the ordinary path and still returns its refusal immediately), and
-    // the graphics present count. The present count uses `try_lock`:
+    // concurrent-waiter count, the lasting and screen classifications
+    // from the retry snapshot when one is recorded (a snapshot-less
+    // entry takes the ordinary path and still returns its refusal
+    // immediately), and the graphics present count. The present
+    // count uses `try_lock`:
     // an in-flight compile holding the graphics lock must not extend
     // this wait before its deadline even starts, so a contended read
     // falls back to 0 and the bind-count bound alone governs grace.
     let (_waiter_guard, bind_ordinal, concurrent_waiters) = DxilBindWaiterGuard::enter();
-    let lasting = SLOT86_DEFERRED_RETRIES
+    let (lasting, screen) = SLOT86_DEFERRED_RETRIES
         .lock()
         .map(|retries| {
             retries
                 .get(&retry_key)
                 .and_then(|entry| entry.snapshot.as_ref())
-                .is_some_and(|snapshot| snapshot.lasting)
+                .map_or((false, false), |snapshot| {
+                    (snapshot.lasting, snapshot.screen)
+                })
         })
-        .unwrap_or(false);
+        .unwrap_or((false, false));
     let presents = state
         .graphics
         .try_lock()
         .map(|g| g.milestone_counters().0)
         .unwrap_or(0);
     let deadline = std::time::Instant::now()
-        + dxil_bind_wait_budget(bind_ordinal, presents, concurrent_waiters, lasting);
+        + dxil_bind_wait_budget(bind_ordinal, presents, concurrent_waiters, lasting, screen);
     loop {
         if let Some(outcome) = promoted_or_failed(objects) {
             return outcome;
@@ -850,11 +860,7 @@ fn dxil_retry_deferred_waiting(
                 // bind retries).
                 let in_flight = SLOT86_DEFERRED_RETRIES
                     .lock()
-                    .map(|retries| {
-                        retries
-                            .get(&retry_key)
-                            .is_some_and(|entry| entry.in_flight)
-                    })
+                    .map(|retries| retries.get(&retry_key).is_some_and(|entry| entry.in_flight))
                     .unwrap_or(false);
                 if !in_flight || std::time::Instant::now() >= deadline {
                     return Slot86RetryOutcome::RefusedRecent;
@@ -914,14 +920,13 @@ fn dxil_method(
     match name {
         "ListDxilPipeline" => {
             let (kind, handle, dxil_pipeline) = {
-                let p = o
-                    .0
-                    .get(&a.rdx)
-                    .filter(|x| {
-                        matches!(x.kind, Kind::DxilPipeline | Kind::Rdna2Pipeline)
-                            && x.parent == Some(device)
-                    })
-                    .ok_or(FAULT)?;
+                let p =
+                    o.0.get(&a.rdx)
+                        .filter(|x| {
+                            matches!(x.kind, Kind::DxilPipeline | Kind::Rdna2Pipeline)
+                                && x.parent == Some(device)
+                        })
+                        .ok_or(FAULT)?;
                 (p.kind, p.handle, p.dxil_pipeline)
             };
             if kind == Kind::Rdna2Pipeline {
@@ -1112,8 +1117,10 @@ fn dxil_method(
                     return Err(FAULT);
                 }
                 let token = if single_handle == 1 {
-                    m.read_u64(a.r8).map_err(ExitReason::MemoryFault)?
-                        .checked_add(index * RTV_INCREMENT).ok_or(FAULT)?
+                    m.read_u64(a.r8)
+                        .map_err(ExitReason::MemoryFault)?
+                        .checked_add(index * RTV_INCREMENT)
+                        .ok_or(FAULT)?
                 } else {
                     m.read_u64(a.r8.checked_add(index * 8).ok_or(FAULT)?)
                         .map_err(ExitReason::MemoryFault)?
@@ -1122,8 +1129,12 @@ fn dxil_method(
                 if single_handle == 1 && *first_heap.get_or_insert(hp) != hp {
                     return Err(FAULT);
                 }
-                let heap = o.0.get(&hp).filter(|x| x.parent == Some(device))
-                    .and_then(|x| x.rtv.as_ref()).filter(|r| r.heap_type == 2).ok_or(FAULT)?;
+                let heap =
+                    o.0.get(&hp)
+                        .filter(|x| x.parent == Some(device))
+                        .and_then(|x| x.rtv.as_ref())
+                        .filter(|r| r.heap_type == 2)
+                        .ok_or(FAULT)?;
                 let (ptr, handle) = heap.slots[i].ok_or(FAULT)?;
                 if ptr != 0 {
                     rtv_slot_resource_lifetime(&o, hp, i, ptr, handle, device)?;
@@ -1175,7 +1186,11 @@ fn dxil_method(
                     {
                         Some("single-v368")
                     } else if g
-                        .cmd_set_render_targets(list_handle, colors.first().copied(), [0, 0, 0, 255])
+                        .cmd_set_render_targets(
+                            list_handle,
+                            colors.first().copied(),
+                            [0, 0, 0, 255],
+                        )
                         .is_ok()
                     {
                         Some("single-state")
@@ -1300,9 +1315,35 @@ mod bind_wait_budget_tests {
     fn lasting_pipelines_always_keep_the_long_wait() {
         // Compute/bake class: never tightened, at any ordinal, present
         // count, or waiter burst.
-        assert_eq!(dxil_bind_wait_budget(1, 0, 1, true), DXIL_BIND_WAIT_LONG);
         assert_eq!(
-            dxil_bind_wait_budget(100_000, 100_000, 999, true),
+            dxil_bind_wait_budget(1, 0, 1, true, false),
+            DXIL_BIND_WAIT_LONG
+        );
+        assert_eq!(
+            dxil_bind_wait_budget(100_000, 100_000, 999, true, false),
+            DXIL_BIND_WAIT_LONG
+        );
+    }
+
+    #[test]
+    fn screen_pipelines_always_keep_the_long_wait() {
+        // Screen/fullscreen class: like lasting, never
+        // burst-tightened -- the long wait holds at any ordinal,
+        // present count, or waiter burst, quiet or bursting.
+        assert_eq!(
+            dxil_bind_wait_budget(1, 0, 1, false, true),
+            DXIL_BIND_WAIT_LONG
+        );
+        assert_eq!(
+            dxil_bind_wait_budget(301, 300, 9, false, true),
+            DXIL_BIND_WAIT_LONG
+        );
+        assert_eq!(
+            dxil_bind_wait_budget(100_000, 100_000, 999, false, true),
+            DXIL_BIND_WAIT_LONG
+        );
+        assert_eq!(
+            dxil_bind_wait_budget(100_000, 100_000, 999, true, true),
             DXIL_BIND_WAIT_LONG
         );
     }
@@ -1311,9 +1352,12 @@ mod bind_wait_budget_tests {
     fn startup_grace_keeps_the_long_wait_for_ordinary_binds() {
         // First 300 waits with fewer than 300 presents: grace, even in
         // a waiter burst (tightening is a post-grace policy).
-        assert_eq!(dxil_bind_wait_budget(1, 0, 1, false), DXIL_BIND_WAIT_LONG);
         assert_eq!(
-            dxil_bind_wait_budget(300, 299, 99, false),
+            dxil_bind_wait_budget(1, 0, 1, false, false),
+            DXIL_BIND_WAIT_LONG
+        );
+        assert_eq!(
+            dxil_bind_wait_budget(300, 299, 99, false, false),
             DXIL_BIND_WAIT_LONG
         );
     }
@@ -1322,26 +1366,26 @@ mod bind_wait_budget_tests {
     fn grace_ends_on_either_signal_and_then_quiet_or_burst_applies() {
         // Bind-count bound passed (presents still 0): tightened.
         assert_eq!(
-            dxil_bind_wait_budget(301, 0, 8, false),
+            dxil_bind_wait_budget(301, 0, 8, false, false),
             Duration::from_millis(25)
         );
         assert_eq!(
-            dxil_bind_wait_budget(301, 0, 9, false),
+            dxil_bind_wait_budget(301, 0, 9, false, false),
             Duration::from_millis(10)
         );
         // Present-count bound reached first (few deferred binds):
         // tightened the same way.
         assert_eq!(
-            dxil_bind_wait_budget(1, 300, 8, false),
+            dxil_bind_wait_budget(1, 300, 8, false, false),
             Duration::from_millis(25)
         );
         assert_eq!(
-            dxil_bind_wait_budget(1, 300, 9, false),
+            dxil_bind_wait_budget(1, 300, 9, false, false),
             Duration::from_millis(10)
         );
         // Boundary: exactly 8 concurrent waiters is quiet, not burst.
         assert_eq!(
-            dxil_bind_wait_budget(10_000, 10_000, 8, false),
+            dxil_bind_wait_budget(10_000, 10_000, 8, false, false),
             Duration::from_millis(25)
         );
     }

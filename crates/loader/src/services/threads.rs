@@ -112,9 +112,18 @@ impl SchedulerHooks {
     }
 
     /// An object other threads may wait for changed.
+    ///
+    /// Records both wake channels: the consumable switch flag (a
+    /// `take_switch` elsewhere must not lose this wakeup) and the
+    /// loss-free generation the scheduler samples to re-dispatch
+    /// parked waiters. Centralizing the generation bump here removes
+    /// the recurring bug class where a signal site set the flag but
+    /// never bumped the generation (winsock events, child-process
+    /// completion, DirectStorage event landings).
     pub(super) fn signal(&self) {
         if self.is_attached() {
             self.switch.fetch_max(SWITCH_SIGNAL, Ordering::SeqCst);
+            self.generation.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -259,6 +268,12 @@ impl CallbackTask for FlsThreadExit {
 /// Objects a blocked thread waits for, captured when it first blocked.
 pub(super) struct PendingWait {
     pub(super) objects: Vec<Arc<Mutex<Waitable>>>,
+    /// `PulseEvent` epochs of the waited objects taken at park time,
+    /// aligned with `objects` (0 for objects that cannot be pulsed). A
+    /// pulse that advances an event's epoch past this snapshot readies
+    /// that member for this waiter only; waiters parked later snapshot
+    /// the newer epoch and are not readied by the earlier pulse.
+    pub(super) pulse_epochs: Vec<u64>,
     pub(super) all: bool,
     pub(super) deadline: Option<u64>,
 }
@@ -440,13 +455,24 @@ impl ThreadTable {
         let teb = thread.teb;
         match self.waits.get(&teb) {
             Some(Pending::Objects(wait)) => {
-                let ready = |object: &Arc<Mutex<Waitable>>| {
-                    object.try_lock().is_ok_and(|guard| guard.is_ready(teb))
+                let ready = |index: usize, object: &Arc<Mutex<Waitable>>| {
+                    let snapshot = wait.pulse_epochs.get(index).copied();
+                    object
+                        .try_lock()
+                        .is_ok_and(|guard| guard.is_ready_with_pulse(teb, snapshot))
                 };
                 let satisfied = if wait.all {
-                    !wait.objects.is_empty() && wait.objects.iter().all(ready)
+                    !wait.objects.is_empty()
+                        && wait
+                            .objects
+                            .iter()
+                            .enumerate()
+                            .all(|(index, object)| ready(index, object))
                 } else {
-                    wait.objects.iter().any(ready)
+                    wait.objects
+                        .iter()
+                        .enumerate()
+                        .any(|(index, object)| ready(index, object))
                 };
                 if satisfied {
                     WaitProbe::Ready

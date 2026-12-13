@@ -209,6 +209,7 @@ fn null_event_wait_registration(
     let waitable = Arc::new(Mutex::new(super::events::Waitable::Event {
         manual_reset: true,
         signaled: false,
+        pulse_epoch: 0,
     }));
     let event = {
         let mut objects = state.objects.lock().unwrap();
@@ -365,6 +366,7 @@ fn park_null_event_fence_wait(
     if let Some(teb) = caller {
         let pending = super::threads::Pending::Objects(super::threads::PendingWait {
             objects: vec![Arc::clone(&waitable)],
+            pulse_epochs: vec![waitable.lock().unwrap().pulse_epoch()],
             all: false,
             deadline: None,
         });
@@ -466,11 +468,11 @@ fn fence_set_event(
         // non-native fence (previously it host-slept the full second
         // to the same outcome); a native fence still gets its
         // bounded host wait on the GPU event inside `wait_for_fence`.
-        let wait_result = state
-            .graphics
-            .lock()
-            .unwrap()
-            .wait_for_fence(handle, a.rdx, std::time::Duration::from_secs(1));
+        let wait_result = state.graphics.lock().unwrap().wait_for_fence(
+            handle,
+            a.rdx,
+            std::time::Duration::from_secs(1),
+        );
         let ready = state
             .graphics
             .lock()
@@ -773,8 +775,8 @@ mod fence_wait_tests {
                 fence_completed_cell: None,
                 dxil_pipeline: None,
                 dxil_mode: false,
-            dxil_suppressed: false,
-            multi_target: false,
+                dxil_suppressed: false,
+                multi_target: false,
                 cxviii_queue_desc: None,
                 cxx_list_desc: None,
                 cxxviii_placed_desc: None,
@@ -806,9 +808,7 @@ mod fence_wait_tests {
     /// re-dispatch the same call.
     #[test]
     fn null_event_wait_parks_cooperatively_when_attached() {
-        let state = Arc::new(ServicesState::new(Arc::new(
-            crate::MockClock::new(0),
-        )));
+        let state = Arc::new(ServicesState::new(Arc::new(crate::MockClock::new(0))));
         let (objects, fence_object, fence) = fence_object(&state);
         let mut memory = GuestMemory::new();
         let cpu = crate::cpu::CpuState::new(0, 0);
@@ -826,7 +826,12 @@ mod fence_wait_tests {
             started.elapsed()
         );
 
-        state.graphics.lock().unwrap().fence_signal(fence, 5).unwrap();
+        state
+            .graphics
+            .lock()
+            .unwrap()
+            .fence_signal(fence, 5)
+            .unwrap();
         assert_eq!(
             fence_set_event(&state, &objects, &null_event_args(fence_object, 5)),
             Ok(0),
@@ -841,9 +846,7 @@ mod fence_wait_tests {
     /// host sleep that could change nothing.
     #[test]
     fn null_event_wait_detached_times_out_promptly() {
-        let state = Arc::new(ServicesState::new(Arc::new(
-            crate::MockClock::new(0),
-        )));
+        let state = Arc::new(ServicesState::new(Arc::new(crate::MockClock::new(0))));
         let (objects, fence_object, _fence) = fence_object(&state);
 
         let started = Instant::now();
@@ -866,9 +869,7 @@ mod fence_wait_tests {
     fn null_event_park_records_wakeable_pending_entry() {
         use crate::services::threads::{Pending, WaitProbe};
 
-        let state = Arc::new(ServicesState::new(Arc::new(
-            crate::MockClock::new(0),
-        )));
+        let state = Arc::new(ServicesState::new(Arc::new(crate::MockClock::new(0))));
         let (objects, fence_object, fence) = fence_object(&state);
         let mut memory = GuestMemory::new();
         let cpu = crate::cpu::CpuState::new(0, 0);
@@ -908,7 +909,12 @@ mod fence_wait_tests {
         // A plain cross-thread signal (no cell, no generation bump from
         // a cell sync): the graphics poll signals the synthetic event,
         // and the scheduler probe alone now sees the wait as ready.
-        state.graphics.lock().unwrap().fence_signal(fence, 5).unwrap();
+        state
+            .graphics
+            .lock()
+            .unwrap()
+            .fence_signal(fence, 5)
+            .unwrap();
         state.poll_ready_fence_events();
         {
             let table = state.threads.lock().unwrap();
@@ -978,9 +984,7 @@ mod fence_wait_tests {
     fn sync_all_fence_cells_wakes_only_on_change() {
         use crate::services::threads::{AddressWait, Pending};
 
-        let state = Arc::new(ServicesState::new(Arc::new(
-            crate::MockClock::new(0),
-        )));
+        let state = Arc::new(ServicesState::new(Arc::new(crate::MockClock::new(0))));
         let (objects, fence_object, fence) = fence_object(&state);
         let cell = 0x10000u64;
         {
@@ -1014,7 +1018,12 @@ mod fence_wait_tests {
             )
         };
 
-        state.graphics.lock().unwrap().fence_signal(fence, 5).unwrap();
+        state
+            .graphics
+            .lock()
+            .unwrap()
+            .fence_signal(fence, 5)
+            .unwrap();
         plant_waiter(false);
         sync_all_fence_cells(&state, &objects, &mut memory).unwrap();
         assert_eq!(memory.read_u64(cell).unwrap(), 5);
@@ -1023,16 +1032,17 @@ mod fence_wait_tests {
         plant_waiter(false);
         sync_all_fence_cells(&state, &objects, &mut memory).unwrap();
         assert_eq!(memory.read_u64(cell).unwrap(), 5);
-        assert!(
-            !waiter_woken(),
-            "re-sync at the same value must not wake"
-        );
+        assert!(!waiter_woken(), "re-sync at the same value must not wake");
 
-        state.graphics.lock().unwrap().fence_signal(fence, 9).unwrap();
+        state
+            .graphics
+            .lock()
+            .unwrap()
+            .fence_signal(fence, 9)
+            .unwrap();
         sync_all_fence_cells(&state, &objects, &mut memory).unwrap();
         assert_eq!(memory.read_u64(cell).unwrap(), 9);
         assert!(waiter_woken(), "next signalled value must wake again");
         state.detach_scheduler(&mut memory, None);
     }
 }
-

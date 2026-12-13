@@ -45,6 +45,9 @@ fn root_and_digest() -> (PathBuf, String) {
 
 fn run(root: &Path, provider: &Path, digest: &str, destination: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_xenora"))
+        // The missing-provider witness requires the real provider beside
+        // the exe to stay undiscovered; auto-discovery would admit it.
+        .env("XENORA_NO_AUTO_PACKAGE", "1")
         .args(["run", "--experimental", "--pe"])
         .arg(root)
         .arg("--package")

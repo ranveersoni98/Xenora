@@ -148,6 +148,41 @@ impl XUsers {
         self.open_handle_for_local_id(local_id)
     }
 
+    /// The offline user a device press pairs with, for find-for-device.
+    ///
+    /// Deliberately unlike the strict find-by-id calls: in the reference
+    /// offline model (macbox/xcl) the "press A" screen pairs *any* device
+    /// to the sole signed-in offline user, so every device — recognised
+    /// or not, its id value is never even dereferenced — resolves to that
+    /// user instead of `E_USER_NOT_FOUND`. Answering not-found here left
+    /// a title polling device association stuck before its first press.
+    /// The signed-in user wins when sign-in already happened; before
+    /// that the directory's first (default fixture) user is the user the
+    /// press will pair with. An already-open handle for that user is
+    /// reused (the `find_handle` singleton rule), so repeated finds do
+    /// not burn handles; a closed one is reopened. Only a session with
+    /// no local user at all still answers `E_USER_NOT_FOUND`.
+    pub(crate) fn find_for_device_handle(&mut self) -> Result<u64, u64> {
+        let local_id = match self.signed_in_local_id {
+            Some(local_id) => local_id,
+            None => {
+                let directory = self.directory.as_ref().ok_or(E_USER_NOT_FOUND)?;
+                directory
+                    .local_user_ids()
+                    .map_err(|_| E_USER_NOT_FOUND)?
+                    .first()
+                    .copied()
+                    .ok_or(E_USER_NOT_FOUND)?
+            }
+        };
+        for (handle, user) in &self.handles {
+            if matches!(user.local_id(), Ok(id) if id == local_id) {
+                return Ok(*handle);
+            }
+        }
+        self.open_handle_for_local_id(local_id)
+    }
+
     fn open_handle_for_local_id(&mut self, local_id: u64) -> Result<u64, u64> {
         if self.handles.len() >= MAX_USER_HANDLES {
             return Err(E_OUTOFMEMORY);
@@ -658,6 +693,32 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
             let handle = {
                 let mut users = find_id.xusers.lock().expect("XUser state");
                 match users.find_handle(args.rcx, true) {
+                    Ok(handle) => handle,
+                    Err(error) => return Ok(error),
+                }
+            };
+            write_u64(memory, args.rdx, handle).map_err(ExitReason::MemoryFault)?;
+            Ok(0)
+        },
+    );
+
+    // Find-for-device is the permissive counterpart of the strict
+    // find-by-id calls above: any device value (the device id is never
+    // dereferenced) pairs with the offline signed-in user — see
+    // `XUsers::find_for_device_handle` for the press-A pairing rationale.
+    // Token and device-association registration semantics are unchanged.
+    let find_device = std::sync::Arc::clone(state);
+    registry.register_with_status(
+        MODULE,
+        "XUserFindUserForDevice",
+        ServiceStatus::Partial,
+        move |args, _cpu, memory| {
+            if args.rdx == 0 {
+                return Ok(E_INVALIDARG);
+            }
+            let handle = {
+                let mut users = find_device.xusers.lock().expect("XUser state");
+                match users.find_for_device_handle() {
                     Ok(handle) => handle,
                     Err(error) => return Ok(error),
                 }
@@ -1213,6 +1274,72 @@ mod tests {
         assert_eq!(memory.read_u64(output).unwrap(), next);
         assert_eq!(call("XUserCloseHandle", user, 0, &mut memory), Ok(0));
         assert_eq!(open(), 0);
+    }
+
+    #[test]
+    fn find_for_device_returns_the_signed_in_user_for_any_device() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        state.xusers.lock().unwrap().directory = Some(LocalUserDirectory::with_default_fixture());
+        let mut registry = ImportRegistry::new();
+        register(&mut registry, &state);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let call = |name, rcx, rdx, memory: &mut GuestMemory| {
+            let handler = &registry.binding(MODULE, name).unwrap().handler;
+            let args = Win64Args {
+                rcx,
+                rdx,
+                r8: 0,
+                r9: 0,
+                rsp: 0,
+            };
+            handler(&args, &mut CpuState::new(0, 0), memory)
+        };
+        let output = 0x1200;
+        let block = 0x1400;
+        memory.write_u64(block, 0).unwrap();
+
+        // Sign the fixture user in first, so find-for-device resolves to
+        // the signed-in user (local id 1) rather than merely the default.
+        assert_eq!(call("XUserAddAsync", 0, block, &mut memory), Ok(0));
+        assert_eq!(call("XUserAddResult", block, output, &mut memory), Ok(0));
+        let signed_in = memory.read_u64(output).unwrap();
+        assert_ne!(signed_in, 0);
+
+        // Any device value pairs with that user: an arbitrary (even
+        // unmapped) device pointer value is never dereferenced, and a
+        // null device value answers the same singleton handle.
+        for device in [0xdead_0000u64, 0, 0x1000] {
+            memory.write_u64(output, 0xfeed).unwrap();
+            assert_eq!(
+                call("XUserFindUserForDevice", device, output, &mut memory),
+                Ok(0),
+                "device {device:#x}"
+            );
+            assert_eq!(memory.read_u64(output).unwrap(), signed_in);
+        }
+        // A null out-pointer is still refused, like the find-by-id calls.
+        assert_eq!(
+            call("XUserFindUserForDevice", 0, 0, &mut memory),
+            Ok(E_INVALIDARG)
+        );
+
+        // Closing the signed-in handle does not strand the pairing: the
+        // next find reopens the same local user under a fresh handle.
+        assert_eq!(call("XUserCloseHandle", signed_in, 0, &mut memory), Ok(0));
+        assert_eq!(
+            call("XUserFindUserForDevice", 0xdead_0000, output, &mut memory),
+            Ok(0)
+        );
+        let reopened = memory.read_u64(output).unwrap();
+        assert_ne!(reopened, 0);
+        assert_eq!(
+            call("XUserGetLocalId", reopened, output, &mut memory),
+            Ok(0)
+        );
+        assert_eq!(memory.read_u64(output).unwrap(), 1);
     }
 
     #[test]

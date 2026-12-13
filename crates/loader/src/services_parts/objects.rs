@@ -31,6 +31,11 @@ struct ChildProcess {
     id: u32,
     status: AtomicU32,
     signal: Arc<Mutex<events::Waitable>>,
+    /// Scheduler hooks bound for completion wakes, when a caller with
+    /// `ServicesState` access supplied them. `insert_child_process` has no
+    /// `ServicesState` in scope, so binding happens at completion time via
+    /// `complete_with_hooks` (which also remembers the hooks for later).
+    hooks: Mutex<Option<Arc<threads::SchedulerHooks>>>,
 }
 
 impl ChildProcess {
@@ -38,11 +43,45 @@ impl ChildProcess {
         self.status.load(Ordering::Acquire)
     }
 
+    /// Remember the scheduler hooks completion wakes must go through.
+    #[allow(dead_code)] // bound by `complete_with_hooks`; kept for callers holding only `Arc` hooks
+    fn attach_hooks(&self, hooks: Arc<threads::SchedulerHooks>) {
+        *self.hooks.lock().expect("child process hooks") = Some(hooks);
+    }
+
     fn complete(&self, status: u32) {
+        self.finish(status, None);
+    }
+
+    /// Complete and wake parked waiters through `hooks`, pairing `signal`
+    /// with a wake-generation bump as `events::wake_object_waiters` does,
+    /// after the waitable lock is dropped. The hooks are also remembered
+    /// so a later plain [`Self::complete`] wakes the same way.
+    #[allow(dead_code)] // caller is `run_pending_child` in crt_parts/spawn.rs, outside this change's files
+    fn complete_with_hooks(&self, status: u32, hooks: Arc<threads::SchedulerHooks>) {
+        self.finish(status, Some(hooks));
+    }
+
+    fn finish(&self, status: u32, hooks: Option<Arc<threads::SchedulerHooks>>) {
         self.status.store(status, Ordering::Release);
-        let mut signal = self.signal.lock().expect("child process signal");
-        if let events::Waitable::Event { signaled, .. } = &mut *signal {
-            *signaled = true;
+        {
+            let mut signal = self.signal.lock().expect("child process signal");
+            if let events::Waitable::Event { signaled, .. } = &mut *signal {
+                *signaled = true;
+            }
+        }
+        // The waitable lock is dropped before waking, so a retried waiter
+        // never queues behind the completer.
+        let hooks = match hooks {
+            Some(hooks) => {
+                *self.hooks.lock().expect("child process hooks") = Some(Arc::clone(&hooks));
+                Some(hooks)
+            }
+            None => self.hooks.lock().expect("child process hooks").clone(),
+        };
+        if let Some(hooks) = hooks {
+            hooks.signal();
+            hooks.bump_wake_generation();
         }
     }
 }
@@ -197,7 +236,9 @@ impl ObjectState {
             signal: Arc::new(Mutex::new(events::Waitable::Event {
                 manual_reset: true,
                 signaled,
+                pulse_epoch: 0,
             })),
+            hooks: Mutex::new(None),
         });
         self.child_processes
             .retain(|_, process| process.strong_count() != 0);
@@ -217,4 +258,68 @@ impl ObjectState {
             _ => Err(ERROR_INVALID_HANDLE),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn child_process_complete_bumps_wake_generation_for_parked_waiter() {
+    use crate::cpu::CpuState;
+    use crate::memory::MemoryPermissions;
+
+    let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+    let mut memory = GuestMemory::new();
+    memory
+        .map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+        .unwrap();
+    let main = CpuState {
+        gs_base: 1,
+        ..CpuState::default()
+    };
+    state.attach_scheduler(&main, &memory).unwrap();
+
+    let child = {
+        let mut objects = state.objects.lock().expect("guest object state");
+        objects.insert_child_process(0x5100, 259, false)
+    };
+    let signaled = |child: &ChildProcess| {
+        matches!(
+            &*child.signal.lock().expect("child process signal"),
+            events::Waitable::Event { signaled: true, .. }
+        )
+    };
+    assert_eq!(child.status(), 259);
+    assert!(!signaled(&child));
+
+    // Completion through explicit hooks: status and signal land, then the
+    // signal+bump pairing wakes a waiter parked on this process promptly.
+    let generation = state.hooks.wake_generation();
+    child.complete_with_hooks(7, Arc::clone(&state.hooks));
+    assert_eq!(child.status(), 7);
+    assert!(signaled(&child));
+    assert!(
+        state.hooks.wake_generation() > generation,
+        "complete_with_hooks must bump the wake generation alongside signal()"
+    );
+    assert!(
+        state.hooks.switch_requested(),
+        "complete_with_hooks must signal()"
+    );
+    let bumped = state.hooks.wake_generation();
+    state.hooks.take_switch();
+    assert_eq!(
+        state.hooks.wake_generation(),
+        bumped,
+        "consuming the switch flag must not lose the generation bump"
+    );
+
+    // Hooks bound by the first completion are remembered: the legacy
+    // `complete(status)` entry point wakes through them too.
+    let generation = state.hooks.wake_generation();
+    child.complete(9);
+    assert_eq!(child.status(), 9);
+    assert!(
+        state.hooks.wake_generation() > generation,
+        "complete() must wake through the remembered hooks"
+    );
+    state.detach_scheduler(&mut memory, None);
 }

@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1186] = [
+pub static SERVICES: [ServiceMetadata; 1187] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -6671,6 +6671,17 @@ pub static SERVICES: [ServiceMetadata; 1186] = [
         failure: "0 with ERROR_INVALID_HANDLE for a foreign or non-event handle and ERROR_ACCESS_DENIED without EVENT_MODIFY_STATE exactly as documented",
         reference: "synchapi.h ResetEvent",
         tests: &["runtime_x15::test_guest_event_signaling_through_iat"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "PulseEvent",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a foreign or non-event handle and ERROR_ACCESS_DENIED without EVENT_MODIFY_STATE exactly as documented; a pulse releases only threads already waiting and leaves the event nonsignaled",
+        reference: "synchapi.h PulseEvent",
+        tests: &["pulse_wakes_parked_waiter_and_leaves_event_nonsignaled", "pulse_with_no_waiters_does_not_latch_for_a_later_waiter", "pulse_wakes_all_current_waiters", "wait_all_pulse_satisfies_its_member_for_a_parked_waiter", "pulse_event_validates_handle_and_modify_state"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
@@ -18434,6 +18445,14 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::reset_event(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "PulseEvent", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::pulse_event(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

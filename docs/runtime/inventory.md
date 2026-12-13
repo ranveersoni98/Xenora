@@ -12,17 +12,17 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 2655 |
-| Typed registry services | 1177 |
-| Manual code registrations | 1478 |
+| Canonical services | 2733 |
+| Typed registry services | 1187 |
+| Manual code registrations | 1546 |
 | Canonical libraries | 123 |
-| Implemented | 447 |
-| Partial | 2094 |
-| Stub | 114 |
+| Implemented | 451 |
+| Partial | 2172 |
+| Stub | 110 |
 | Data-import services | 25 |
-| Aliases of every kind | 1341 |
-| API-set aliases | 1051 |
-| Ordinal aliases | 47 |
+| Aliases of every kind | 1351 |
+| API-set aliases | 1059 |
+| Ordinal aliases | 48 |
 | Statuses never explicitly set | 19 |
 | Duplicate canonical registrations | 0 |
 | Structural consistency findings | 150 |
@@ -31,7 +31,7 @@ independent acceptance or compatibility claims.
 
 | Library | Family | Total | Typed | Manual | Data | Implemented | Partial | Stub | Implicit status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| <code>acphal.dll</code> | <code>other</code> | 9 | 0 | 9 | 0 | 0 | 9 | 0 | 0 |
+| <code>acphal.dll</code> | <code>other</code> | 10 | 0 | 10 | 0 | 0 | 10 | 0 | 0 |
 | <code>advapi32.dll</code> | <code>windows-system</code> | 38 | 33 | 5 | 0 | 3 | 35 | 0 | 0 |
 | <code>amd_fidelityfx_loader_xbox.dll</code> | <code>other</code> | 4 | 0 | 4 | 0 | 0 | 4 | 0 | 0 |
 | <code>api-ms-win-appmodel-runtime-l1-1-0.dll</code> | <code>other</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
@@ -87,7 +87,7 @@ independent acceptance or compatibility claims.
 | <code>gameinput.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>gdiplus.dll</code> | <code>other</code> | 9 | 0 | 9 | 0 | 0 | 9 | 0 | 0 |
 | <code>iphlpapi.dll</code> | <code>other</code> | 27 | 27 | 0 | 0 | 20 | 7 | 0 | 0 |
-| <code>kernel32.dll</code> | <code>windows-system</code> | 387 | 322 | 65 | 0 | 20 | 362 | 5 | 4 |
+| <code>kernel32.dll</code> | <code>windows-system</code> | 393 | 328 | 65 | 0 | 20 | 368 | 5 | 4 |
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | <code>libhttpclient.gdk.dll</code> | <code>other</code> | 58 | 0 | 58 | 0 | 0 | 58 | 0 | 0 |
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |
@@ -107,10 +107,10 @@ independent acceptance or compatibility claims.
 | <code>psapi.dll</code> | <code>windows-system</code> | 1 | 1 | 0 | 0 | 0 | 1 | 0 | 0 |
 | <code>rpcrt4.dll</code> | <code>other</code> | 10 | 1 | 9 | 0 | 1 | 9 | 0 | 0 |
 | <code>shell32.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
-| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 359 | 331 | 28 | 0 | 116 | 243 | 0 | 2 |
-| <code>user32.dll</code> | <code>other</code> | 35 | 0 | 35 | 0 | 0 | 35 | 0 | 0 |
+| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 363 | 335 | 28 | 0 | 116 | 247 | 0 | 2 |
+| <code>user32.dll</code> | <code>other</code> | 36 | 0 | 36 | 0 | 0 | 36 | 0 | 0 |
 | <code>userenv.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
-| <code>vcruntime140.dll</code> | <code>other</code> | 17 | 1 | 16 | 0 | 0 | 17 | 0 | 0 |
+| <code>vcruntime140.dll</code> | <code>other</code> | 18 | 1 | 17 | 0 | 0 | 18 | 0 | 0 |
 | <code>vcruntime140_1.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>winhttp.dll</code> | <code>other</code> | 21 | 0 | 21 | 0 | 0 | 21 | 0 | 0 |
 | <code>wintrust.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
@@ -120,6 +120,7 @@ independent acceptance or compatibility claims.
 | <code>xaudio2_9.dll</code> | <code>other</code> | 2 | 2 | 0 | 0 | 0 | 2 | 0 | 0 |
 | <code>xboxbvhbuilder.dll</code> | <code>other</code> | 7 | 0 | 7 | 0 | 0 | 7 | 0 | 0 |
 | <code>xcrdapi.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
+| <code>xenora_acp.dll</code> | <code>xenora-fixture</code> | 14 | 0 | 14 | 0 | 0 | 14 | 0 | 0 |
 | <code>xenora_audio_fixture.dll</code> | <code>xenora-fixture</code> | 19 | 0 | 19 | 0 | 0 | 19 | 0 | 0 |
 | <code>xenora_bink_fixture.dll</code> | <code>xenora-fixture</code> | 29 | 0 | 29 | 0 | 0 | 29 | 0 | 0 |
 | <code>xenora_bvh_fixture.dll</code> | <code>xenora-fixture</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
@@ -130,7 +131,7 @@ independent acceptance or compatibility claims.
 | <code>xenora_dstorage_identity.dll</code> | <code>xenora-fixture</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>xenora_dxgi_com.dll</code> | <code>xenora-fixture</code> | 28 | 0 | 28 | 0 | 0 | 28 | 0 | 0 |
 | <code>xenora_fixture.dll</code> | <code>xenora-fixture</code> | 22 | 20 | 2 | 0 | 22 | 0 | 0 | 0 |
-| <code>xenora_gameinput_v0.dll</code> | <code>xenora-fixture</code> | 69 | 0 | 69 | 0 | 11 | 22 | 36 | 0 |
+| <code>xenora_gameinput_v0.dll</code> | <code>xenora-fixture</code> | 70 | 0 | 70 | 0 | 15 | 23 | 32 | 0 |
 | <code>xenora_graphics.dll</code> | <code>xenora-fixture</code> | 93 | 0 | 93 | 0 | 93 | 0 | 0 | 0 |
 | <code>xenora_malloc201.dll</code> | <code>xenora-fixture</code> | 9 | 0 | 9 | 0 | 0 | 9 | 0 | 0 |
 | <code>xenora_mf_attributes.dll</code> | <code>xenora-fixture</code> | 38 | 0 | 38 | 0 | 0 | 16 | 22 | 0 |
@@ -141,19 +142,18 @@ independent acceptance or compatibility claims.
 | <code>xenora_phoenix_codecvt_char.dll</code> | <code>xenora-fixture</code> | 7 | 0 | 7 | 0 | 0 | 7 | 0 | 0 |
 | <code>xenora_phoenix_facet.dll</code> | <code>xenora-fixture</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>xenora_phoenix_wide_ctype.dll</code> | <code>xenora-fixture</code> | 12 | 0 | 12 | 0 | 0 | 12 | 0 | 0 |
-| <code>xenora_shape_fixture.dll</code> | <code>xenora-fixture</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>xenora_texture_layout_fixture.dll</code> | <code>xenora-fixture</code> | 4 | 0 | 4 | 0 | 4 | 0 | 0 | 0 |
-| <code>xenora_wasapi.dll</code> | <code>xenora-fixture</code> | 35 | 0 | 35 | 0 | 0 | 35 | 0 | 0 |
+| <code>xenora_wasapi.dll</code> | <code>xenora-fixture</code> | 62 | 0 | 62 | 0 | 0 | 62 | 0 | 0 |
 | <code>xenora_wnf.dll</code> | <code>xenora-fixture</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>xenora_xaudio2.dll</code> | <code>xenora-fixture</code> | 44 | 0 | 44 | 0 | 0 | 44 | 0 | 0 |
 | <code>xenora_xg_linear_computer.dll</code> | <code>xenora-fixture</code> | 13 | 0 | 13 | 0 | 0 | 13 | 0 | 0 |
 | <code>xg_xs.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
-| <code>xgameruntime.dll</code> | <code>xbox-gaming</code> | 65 | 11 | 54 | 0 | 7 | 58 | 0 | 0 |
+| <code>xgameruntime.dll</code> | <code>xbox-gaming</code> | 88 | 11 | 77 | 0 | 7 | 81 | 0 | 0 |
 | <code>xinput1_3.dll</code> | <code>other</code> | 8 | 7 | 1 | 0 | 0 | 8 | 0 | 0 |
 | <code>xinput1_4.dll</code> | <code>other</code> | 8 | 7 | 1 | 0 | 0 | 8 | 0 | 0 |
 | <code>xinput9_1_0.dll</code> | <code>other</code> | 4 | 4 | 0 | 0 | 0 | 4 | 0 | 0 |
 | <code>xinputuap.dll</code> | <code>other</code> | 7 | 7 | 0 | 0 | 0 | 7 | 0 | 0 |
-| <code>xmem.dll</code> | <code>xbox-gaming</code> | 12 | 0 | 12 | 0 | 0 | 12 | 0 | 0 |
+| <code>xmem.dll</code> | <code>xbox-gaming</code> | 13 | 0 | 13 | 0 | 0 | 13 | 0 | 0 |
 
 The full canonical rows, including kind, data-import, source and explicit-status
 metadata, are in `inventory.json`.
@@ -162,9 +162,9 @@ metadata, are in `inventory.json`.
 
 | Alias kind | Count |
 | --- | --- |
-| API-set | 1051 |
-| Ordinal | 47 |
-| Other module | 243 |
+| API-set | 1059 |
+| Ordinal | 48 |
+| Other module | 244 |
 
 Every API-set, module and ordinal alias is listed in `inventory.json`.
 

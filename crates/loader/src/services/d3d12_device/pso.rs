@@ -61,14 +61,23 @@ fn allocate_deferred_pipeline(
         if entry.references == u32::MAX {
             return Ok(OUT_OF_MEMORY);
         }
-        allocate(m, &mut o, Kind::DxilPipeline, GraphicsHandle::NULL, Some(device), vt)
+        allocate(
+            m,
+            &mut o,
+            Kind::DxilPipeline,
+            GraphicsHandle::NULL,
+            Some(device),
+            vt,
+        )
     };
     match allocated {
         Ok(Some(ptr)) => {
             m.write_u64(out, ptr).map_err(ExitReason::MemoryFault)?;
             slot86_register_deferred_refused(objects, ptr, reason);
             if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
-                eprintln!("[SLOT86-DEFERRED] handle={ptr:#x} reason={reason}; draws fail loudly at bind");
+                eprintln!(
+                    "[SLOT86-DEFERRED] handle={ptr:#x} reason={reason}; draws fail loudly at bind"
+                );
             }
             Ok(0)
         }
@@ -522,6 +531,39 @@ fn slot86_retry_is_lasting(is_compute_descriptor: bool, pixel_container: &[u8]) 
     slot86_bake_pixel_hash(&first_eight)
 }
 
+/// Screen/fullscreen-pass classification for a retry snapshot
+/// (macbox `screen` lane, pipeline research P1-4): a graphics
+/// pipeline that is presented full-screen -- it has a vertex shader,
+/// declares no vertex input layout, attaches no depth, and is not a
+/// mesh/amplification pipeline. These passes sit on the present path:
+/// the render thread blocks on their first bind, so they must never
+/// be burst-tightened to the short bind waits ordinary pipelines get
+/// after startup grace (see `dxil_bind_wait_budget` in `dxil.rs`,
+/// where the screen class keeps the lasting long wait), and their
+/// background prewarm runs on a dedicated normal-QoS worker ahead of
+/// the priority lane (see SLOT86_PREWARM_POOL below) instead of
+/// behind UTILITY-QoS creation-only compiles -- a UTILITY compile the
+/// render thread waits on is a priority inversion.
+///
+/// The test is deliberately conjunctive and structural: any vertex
+/// input element (an input-layout subobject with a non-zero element
+/// count, or a derived spec carrying vertex buffers/attributes), any
+/// depth format, a mesh/amplification subobject, or a missing vertex
+/// shader each disqualify the pipeline. A false negative only loses
+/// the exemption; a false positive would let an ordinary pipeline
+/// park a bind for the long wait. The pixel shader is not required
+/// here: the classification describes the pass shape, and both
+/// snapshot sites are in any case only reachable for vertex+pixel
+/// streams (mesh and single-stage streams return earlier).
+fn slot86_retry_is_screen(
+    has_vertex_shader: bool,
+    is_mesh: bool,
+    has_vertex_input_layout: bool,
+    depth_format: u32,
+) -> bool {
+    has_vertex_shader && !is_mesh && !has_vertex_input_layout && depth_format == 0
+}
+
 // SLOT86_BLAKE3: the unkeyed BLAKE3 compression/tree construction from
 // the BLAKE3 specification, restricted to one-shot hashing of a byte
 // slice (the only shape the bake classification needs). Larp computes
@@ -785,6 +827,12 @@ struct Slot86DeferredRetrySnapshot {
     depth_stencil: Option<([u32; 2], [u32; 7])>,
     cache_key: Option<Vec<u8>>,
     lasting: bool,
+    /// Screen/fullscreen-pass class (`slot86_retry_is_screen`):
+    /// exempt from burst-tightened bind waits in `dxil.rs` and queued
+    /// on the dedicated screen prewarm lane, ahead of the priority
+    /// lane. Classified once at snapshot creation from the parsed
+    /// stream and the derived spec.
+    screen: bool,
 }
 
 struct Slot86DeferredRetryEntry {
@@ -879,9 +927,8 @@ fn slot86_register_deferred_refused(objects: &Mutex<Objects>, pipeline: u64, rea
 /// Snapshots shared by pipeline-cache key: lazy creation records one
 /// snapshot per distinct pipeline content, not per guest handle, so a
 /// 151k-create enumeration clones shader bytes once per distinct combo.
-static SLOT86_RETRY_SNAPSHOT_SHARING: Mutex<
-    BTreeMap<Vec<u8>, Arc<Slot86DeferredRetrySnapshot>>,
-> = Mutex::new(BTreeMap::new());
+static SLOT86_RETRY_SNAPSHOT_SHARING: Mutex<BTreeMap<Vec<u8>, Arc<Slot86DeferredRetrySnapshot>>> =
+    Mutex::new(BTreeMap::new());
 
 fn slot86_register_deferred_retry(
     objects: &Mutex<Objects>,
@@ -903,10 +950,7 @@ fn slot86_register_deferred_retry(
         None => Arc::new(snapshot),
     };
     if let Ok(mut by_objects) = SLOT86_GRAPHICS_BY_OBJECTS.lock() {
-        by_objects.insert(
-            std::ptr::addr_of!(*objects) as usize,
-            Arc::clone(graphics),
-        );
+        by_objects.insert(std::ptr::addr_of!(*objects) as usize, Arc::clone(graphics));
     }
     let recorded = {
         let Ok(mut retries) = SLOT86_DEFERRED_RETRIES.lock() else {
@@ -947,8 +991,11 @@ fn slot86_register_deferred_retry(
         // on the priority lane instead (SLOT86_USED_PIPELINES below):
         // creation enumerates far more pipelines than any run draws
         // from, so previously drawn work must not sit behind
-        // never-drawn creations in the normal lane.
-        let priority = slot86_used_pipelines_contains_snapshot(&shared);
+        // never-drawn creations in the normal lane. Screen-class
+        // snapshots are priority too: `slot86_prewarm_try_enqueue`
+        // routes them to the dedicated screen lane (falling back to
+        // this priority lane when no dedicated worker is running).
+        let priority = shared.screen || slot86_used_pipelines_contains_snapshot(&shared);
         slot86_prewarm_try_enqueue(objects, pipeline, shared, graphics, priority);
     }
 }
@@ -1131,10 +1178,7 @@ fn slot86_used_load(path: &std::path::Path) -> VecDeque<[u8; 32]> {
     order
 }
 
-fn slot86_used_save(
-    path: &std::path::Path,
-    order: &VecDeque<[u8; 32]>,
-) -> std::io::Result<()> {
+fn slot86_used_save(path: &std::path::Path, order: &VecDeque<[u8; 32]>) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -1323,6 +1367,27 @@ fn slot86_note_used_snapshot(snapshot: &Slot86DeferredRetrySnapshot) {
 // only moves an already-admitted job between lanes; claims, dedup, and
 // shedding of new enqueues are unchanged.
 //
+// Screen lane: screen/fullscreen-class snapshots
+// (`slot86_retry_is_screen`, the present-path passes) get a third,
+// front-most lane served by one dedicated worker
+// (`xenora-pso-screen`) at normal (DEFAULT) QoS instead of UTILITY.
+// The render thread blocks on a screen pipeline's first bind, so a
+// UTILITY compile it waits on is a priority inversion, and the
+// deep creation-only queue must never sit ahead of it. The lane has
+// its own condvar (a shared one could wake a UTILITY worker that
+// cannot take the job and strand it), and the UTILITY workers never
+// pop it: dedication is exclusive. If the dedicated thread fails to
+// spawn, screen jobs fall back to the priority lane
+// (`SLOT86_SCREEN_WORKER_AVAILABLE` stays false) and are compiled by
+// the ordinary pool, and a panic in the dedicated worker's job
+// completion is caught, its claim released like an ordinary failure,
+// and the loop continues, so the single worker cannot strand its
+// lane. A screen compile queued behind one already running on the
+// dedicated worker is the accepted cost of that exclusivity; there
+// are only a handful of screen passes. `slot86_prewarm_pop_front`
+// (the UTILITY lanes) is unchanged in what it pops; the screen lane
+// is popped only by `slot86_prewarm_pop_screen`.
+//
 // Lifecycle: workers are spawned lazily on first enqueue, are named
 // `xenora-pso-prewarm`, and park on a condvar when idle. They are
 // deliberately detached and never joined: the pool is process-lifetime
@@ -1333,6 +1398,21 @@ fn slot86_note_used_snapshot(snapshot: &Slot86DeferredRetrySnapshot) {
 const SLOT86_PREWARM_WORKERS_MIN: usize = 2;
 const SLOT86_PREWARM_WORKERS_MAX: usize = 6;
 const SLOT86_PREWARM_QUEUE_MAX: usize = 512;
+
+/// Normal QoS for the dedicated screen worker: Apple's
+/// `QOS_CLASS_DEFAULT` (`<sys/qos.h>`, 0x15), mirroring the
+/// BACKGROUND/UTILITY raw values `tasks.rs` spells out for
+/// `apply_host_qos`. Local to this file so the screen lane needs no
+/// change outside `pso.rs`; on non-macOS hosts `apply_host_qos` is a
+/// no-op and the value is unused.
+const SLOT86_QOS_CLASS_DEFAULT: u32 = 0x15;
+
+/// Set when the dedicated screen worker thread was spawned; screen
+/// snapshots queue on the screen lane only while this holds, and on
+/// the priority lane otherwise (see the SLOT86_PREWARM_POOL screen
+/// lane note above).
+static SLOT86_SCREEN_WORKER_AVAILABLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Worker count for `parallelism` logical cores:
 /// `min(parallelism - 2, 6)`, floored at 2 so a small machine still
@@ -1345,10 +1425,8 @@ fn slot86_prewarm_worker_count_for(parallelism: usize) -> usize {
 }
 
 fn slot86_prewarm_worker_count() -> usize {
-    let parallelism = std::thread::available_parallelism().map_or(
-        SLOT86_PREWARM_WORKERS_MIN,
-        |count| count.get(),
-    );
+    let parallelism = std::thread::available_parallelism()
+        .map_or(SLOT86_PREWARM_WORKERS_MIN, |count| count.get());
     slot86_prewarm_worker_count_for(parallelism)
 }
 
@@ -1364,6 +1442,10 @@ struct Slot86PrewarmInner {
     /// Bind-requested (promoted at bind) and previously-used jobs,
     /// FIFO, always popped before `queue`.
     priority_queue: VecDeque<Slot86PrewarmJob>,
+    /// Screen-class jobs, FIFO, ahead of both lanes above. Only the
+    /// dedicated screen worker pops this lane (see
+    /// `slot86_prewarm_pop_screen`); the UTILITY workers never do.
+    screen_queue: VecDeque<Slot86PrewarmJob>,
     /// Cache keys with a queued or running compile, for dedup.
     active_cache_keys: BTreeMap<Vec<u8>, ()>,
 }
@@ -1371,10 +1453,13 @@ struct Slot86PrewarmInner {
 static SLOT86_PREWARM_INNER: Mutex<Slot86PrewarmInner> = Mutex::new(Slot86PrewarmInner {
     queue: VecDeque::new(),
     priority_queue: VecDeque::new(),
+    screen_queue: VecDeque::new(),
     active_cache_keys: BTreeMap::new(),
 });
 
-/// Pops the next job: priority lane first, then the normal lane.
+/// Pops the next UTILITY-pool job: priority lane first, then the
+/// normal lane. The screen lane is deliberately not popped here; it
+/// belongs exclusively to the dedicated screen worker.
 fn slot86_prewarm_pop_front(inner: &mut Slot86PrewarmInner) -> Option<Slot86PrewarmJob> {
     inner
         .priority_queue
@@ -1382,14 +1467,16 @@ fn slot86_prewarm_pop_front(inner: &mut Slot86PrewarmInner) -> Option<Slot86Prew
         .or_else(|| inner.queue.pop_front())
 }
 
+/// Pops the next screen-lane job (dedicated worker only).
+fn slot86_prewarm_pop_screen(inner: &mut Slot86PrewarmInner) -> Option<Slot86PrewarmJob> {
+    inner.screen_queue.pop_front()
+}
+
 /// Moves `key`'s queued job from the normal lane to the back of the
 /// priority lane. Returns false when no normal-lane job matches (the
 /// job is already prioritized, already running, or was never queued);
 /// the entry's `in_flight` claim is untouched either way.
-fn slot86_prewarm_promote_in(
-    inner: &mut Slot86PrewarmInner,
-    key: &Slot86DeferredRetryKey,
-) -> bool {
+fn slot86_prewarm_promote_in(inner: &mut Slot86PrewarmInner, key: &Slot86DeferredRetryKey) -> bool {
     let Some(at) = inner.queue.iter().position(|job| job.key == *key) else {
         return false;
     };
@@ -1407,24 +1494,33 @@ fn slot86_prewarm_promote_in(
 /// caller must not hold the retry registry across this call, keeping
 /// the pool-inner-then-registry lock order.
 fn slot86_prewarm_promote(key: &Slot86DeferredRetryKey) {
-    let promoted = {
+    let (promoted, screen_queued) = {
         let mut inner = SLOT86_PREWARM_INNER
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        slot86_prewarm_promote_in(&mut inner, key)
+        let screen_queued = inner.screen_queue.iter().any(|job| job.key == *key);
+        let promoted = slot86_prewarm_promote_in(&mut inner, key);
+        (promoted, screen_queued)
     };
     if promoted {
         SLOT86_PREWARM_CV.notify_one();
     }
+    if screen_queued {
+        // Already on the front-most lane; just make sure the
+        // dedicated worker is awake to take it.
+        SLOT86_PREWARM_SCREEN_CV.notify_one();
+    }
 }
 static SLOT86_PREWARM_CV: std::sync::Condvar = std::sync::Condvar::new();
+/// Screen lane's own condvar, so a screen enqueue wakes only the
+/// dedicated worker (a shared condvar could wake a UTILITY worker
+/// that cannot pop the screen lane and strand the job).
+static SLOT86_PREWARM_SCREEN_CV: std::sync::Condvar = std::sync::Condvar::new();
 static SLOT86_PREWARM_STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
 fn slot86_prewarm_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        !std::env::var_os("XENORA_PSO_PREWARM").is_some_and(|v| v == "0")
-    })
+    *ENABLED.get_or_init(|| !std::env::var_os("XENORA_PSO_PREWARM").is_some_and(|v| v == "0"))
 }
 
 fn slot86_prewarm_ensure_pool() {
@@ -1434,7 +1530,7 @@ fn slot86_prewarm_ensure_pool() {
                 .name("xenora-pso-prewarm".into())
                 .spawn(|| {
                     crate::tasks::apply_host_qos(crate::tasks::QOS_CLASS_UTILITY);
-                    slot86_prewarm_worker();
+                    slot86_prewarm_worker_loop(false);
                 });
             if spawned.is_err() {
                 // A smaller (or empty) pool still serves binds through
@@ -1444,13 +1540,30 @@ fn slot86_prewarm_ensure_pool() {
                 break;
             }
         }
+        // One dedicated screen worker at normal QoS, on top of the
+        // UTILITY pool: screen compiles run ahead of the priority
+        // lane and never at UTILITY while the render thread waits on
+        // them. Attempted even when a UTILITY spawn failed above; on
+        // failure `SLOT86_SCREEN_WORKER_AVAILABLE` stays false and
+        // screen jobs fall back to the priority lane.
+        let spawned = std::thread::Builder::new()
+            .name("xenora-pso-screen".into())
+            .spawn(|| {
+                crate::tasks::apply_host_qos(SLOT86_QOS_CLASS_DEFAULT);
+                slot86_prewarm_worker_loop(true);
+            });
+        SLOT86_SCREEN_WORKER_AVAILABLE.store(spawned.is_ok(), std::sync::atomic::Ordering::Relaxed);
     });
 }
 
 /// Claims the retry entry for `pipeline` and queues its snapshot for
 /// background compilation, on the priority lane when `priority` (the
 /// cache key was bound successfully before; see
-/// SLOT86_USED_PIPELINES) and the normal lane otherwise. Returns false
+/// SLOT86_USED_PIPELINES) and the normal lane otherwise. A
+/// screen-class snapshot (`snapshot.screen`) instead takes the
+/// dedicated screen lane when that worker is running -- ahead of
+/// the priority lane -- and the priority lane when it is not.
+/// Returns false
 /// (entry left unclaimed, bind falls back to the budgeted inline path)
 /// when prewarm is disabled, the target lane is full, or the same
 /// cache key is already queued/running for another handle. Lock order
@@ -1468,10 +1581,19 @@ fn slot86_prewarm_try_enqueue(
     }
     slot86_prewarm_ensure_pool();
     let key = slot86_deferred_retry_key(objects, pipeline);
+    // Screen snapshots go to the dedicated worker's lane when it is
+    // running; otherwise they join the priority lane (the caller
+    // already passes `priority` for them, and it is forced here so a
+    // future caller cannot strand one in the normal lane).
+    let screen_lane = snapshot.screen
+        && SLOT86_SCREEN_WORKER_AVAILABLE.load(std::sync::atomic::Ordering::Relaxed);
+    let priority = priority || snapshot.screen;
     let mut inner = SLOT86_PREWARM_INNER
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let lane_full = if priority {
+    let lane_full = if screen_lane {
+        inner.screen_queue.len() >= SLOT86_PREWARM_QUEUE_MAX
+    } else if priority {
         inner.priority_queue.len() >= SLOT86_PREWARM_QUEUE_MAX
     } else {
         inner.queue.len() >= SLOT86_PREWARM_QUEUE_MAX
@@ -1513,80 +1635,127 @@ fn slot86_prewarm_try_enqueue(
         snapshot,
         graphics: Arc::clone(graphics),
     };
-    if priority {
+    if screen_lane {
+        inner.screen_queue.push_back(job);
+    } else if priority {
         inner.priority_queue.push_back(job);
     } else {
         inner.queue.push_back(job);
     }
     drop(inner);
-    SLOT86_PREWARM_CV.notify_one();
+    if screen_lane {
+        SLOT86_PREWARM_SCREEN_CV.notify_one();
+    } else {
+        SLOT86_PREWARM_CV.notify_one();
+    }
     true
 }
 
-fn slot86_prewarm_worker() {
+/// UTILITY pool workers (`screen_only == false`, popping the
+/// priority/normal lanes) and the dedicated screen worker
+/// (`screen_only == true`, popping only the screen lane on its own
+/// condvar) share this loop and the job completion below.
+fn slot86_prewarm_worker_loop(screen_only: bool) {
     loop {
         let job = {
             let mut inner = SLOT86_PREWARM_INNER
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             loop {
-                if let Some(job) = slot86_prewarm_pop_front(&mut inner) {
+                let popped = if screen_only {
+                    slot86_prewarm_pop_screen(&mut inner)
+                } else {
+                    slot86_prewarm_pop_front(&mut inner)
+                };
+                if let Some(job) = popped {
                     break job;
                 }
-                inner = SLOT86_PREWARM_CV
-                    .wait(inner)
-                    .unwrap_or_else(|e| e.into_inner());
+                inner = if screen_only {
+                    SLOT86_PREWARM_SCREEN_CV
+                        .wait(inner)
+                        .unwrap_or_else(|e| e.into_inner())
+                } else {
+                    SLOT86_PREWARM_CV
+                        .wait(inner)
+                        .unwrap_or_else(|e| e.into_inner())
+                };
             }
         };
-        // A panicking backend must not shrink the pool or strand the
-        // claim: record it as an ordinary compilation failure below.
-        let compiled = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            slot86_compile_with_graphics(&job.graphics, &job.snapshot)
-        })) {
-            Ok(result) => result,
-            Err(_) => Err(GraphicsError::Unsupported(
-                "prewarm compilation panicked",
-            )),
-        };
-        let failed = compiled.is_err();
-        let mut orphaned = None;
-        if let Ok(mut retries) = SLOT86_DEFERRED_RETRIES.lock() {
-            let matched = retries.get_mut(&job.key).is_some_and(|entry| {
-                entry.in_flight
-                    && entry
-                        .snapshot
-                        .as_ref()
-                        .is_some_and(|current| Arc::ptr_eq(current, &job.snapshot))
-            });
-            if matched {
-                let entry = retries.get_mut(&job.key).expect("matched above");
-                entry.in_flight = false;
-                if let Ok(handle) = compiled {
-                    entry.prewarmed = Some(handle);
-                } else {
-                    entry.last_failure = Some(Instant::now());
-                }
-            } else if let Ok(handle) = compiled {
-                orphaned = Some(handle);
+        // The screen worker is the screen lane's only consumer: a
+        // panic here must not kill it and strand every queued screen
+        // job with its claim held. Release the claim exactly like an
+        // ordinary failure (timestamp guard set) and keep looping.
+        // (Backend panics are already caught inside the job; this
+        // guards only the completion bookkeeping.)
+        let key = job.key;
+        let cache_key = job.snapshot.cache_key.clone();
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| slot86_prewarm_run_job(job)))
+            .is_err()
+        {
+            slot86_note_retry_failure(key, Instant::now());
+            if let Some(cache_key) = &cache_key {
+                let mut inner = SLOT86_PREWARM_INNER
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                inner.active_cache_keys.remove(cache_key);
+            }
+            if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                eprintln!(
+                    "[SLOT86-PREWARM] pipeline={:#x} background compilation panicked outside the backend; claim released",
+                    key.1
+                );
+            }
+        }
+    }
+}
+
+fn slot86_prewarm_run_job(job: Slot86PrewarmJob) {
+    // A panicking backend must not shrink the pool or strand the
+    // claim: record it as an ordinary compilation failure below.
+    let compiled = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        slot86_compile_with_graphics(&job.graphics, &job.snapshot)
+    })) {
+        Ok(result) => result,
+        Err(_) => Err(GraphicsError::Unsupported("prewarm compilation panicked")),
+    };
+    let failed = compiled.is_err();
+    let mut orphaned = None;
+    if let Ok(mut retries) = SLOT86_DEFERRED_RETRIES.lock() {
+        let matched = retries.get_mut(&job.key).is_some_and(|entry| {
+            entry.in_flight
+                && entry
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &job.snapshot))
+        });
+        if matched {
+            let entry = retries.get_mut(&job.key).expect("matched above");
+            entry.in_flight = false;
+            if let Ok(handle) = compiled {
+                entry.prewarmed = Some(handle);
+            } else {
+                entry.last_failure = Some(Instant::now());
             }
         } else if let Ok(handle) = compiled {
             orphaned = Some(handle);
         }
-        if let Some(handle) = orphaned {
-            slot86_destroy_parked_handle(&job.graphics, handle);
-        }
-        if failed && std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
-            eprintln!(
-                "[SLOT86-PREWARM] pipeline={:#x} background compilation refused; bind retries within guard/budget rules",
-                job.key.1
-            );
-        }
-        if let Some(cache_key) = &job.snapshot.cache_key {
-            let mut inner = SLOT86_PREWARM_INNER
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            inner.active_cache_keys.remove(cache_key);
-        }
+    } else if let Ok(handle) = compiled {
+        orphaned = Some(handle);
+    }
+    if let Some(handle) = orphaned {
+        slot86_destroy_parked_handle(&job.graphics, handle);
+    }
+    if failed && std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+        eprintln!(
+            "[SLOT86-PREWARM] pipeline={:#x} background compilation refused; bind retries within guard/budget rules",
+            job.key.1
+        );
+    }
+    if let Some(cache_key) = &job.snapshot.cache_key {
+        let mut inner = SLOT86_PREWARM_INNER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        inner.active_cache_keys.remove(cache_key);
     }
 }
 
@@ -1607,12 +1776,13 @@ struct Slot86RetryReservation {
     window_start: Instant,
 }
 
-static SLOT86_RETRY_BUDGET_STATE: Mutex<Slot86RetryBudgetState> = Mutex::new(Slot86RetryBudgetState {
-    window_start: None,
-    window_spent: Duration::ZERO,
-    bank: SLOT86_LASTING_BANK_MAX,
-    bank_at: None,
-});
+static SLOT86_RETRY_BUDGET_STATE: Mutex<Slot86RetryBudgetState> =
+    Mutex::new(Slot86RetryBudgetState {
+        window_start: None,
+        window_spent: Duration::ZERO,
+        bank: SLOT86_LASTING_BANK_MAX,
+        bank_at: None,
+    });
 
 /// Admits one retry compilation within the shared window budget and
 /// reserves the admitted remainder whole (larp `run_with_frame_budget`);
@@ -1730,7 +1900,9 @@ fn slot86_compile_with_graphics(
                     depth,
                     stencil,
                 ),
-                None => Err(GraphicsError::Unsupported("V46 invalid depth/stencil state")),
+                None => Err(GraphicsError::Unsupported(
+                    "V46 invalid depth/stencil state",
+                )),
             }
         } else {
             Err(GraphicsError::Unsupported(
@@ -1803,9 +1975,7 @@ fn slot86_retry_deferred_on_bind(
             Err(_) => return Slot86RetryOutcome::Failed("retry registry poisoned".into()),
         };
         let Some(entry) = retries.get_mut(&key) else {
-            return Slot86RetryOutcome::RefusedPermanent(
-                "no retry snapshot recorded".into(),
-            );
+            return Slot86RetryOutcome::RefusedPermanent("no retry snapshot recorded".into());
         };
         let Some(snapshot) = entry.snapshot.clone() else {
             return Slot86RetryOutcome::RefusedPermanent(entry.reason.clone());
@@ -1823,8 +1993,7 @@ fn slot86_retry_deferred_on_bind(
         if let Some(handle) = entry.prewarmed.take() {
             entry.in_flight = true;
             Some((snapshot, Some(handle)))
-        } else if entry.in_flight
-            || !slot86_retry_guard_allows(entry.last_failure, Instant::now())
+        } else if entry.in_flight || !slot86_retry_guard_allows(entry.last_failure, Instant::now())
         {
             // `in_flight` here is either a prewarm worker compiling or
             // another bind's inline retry; the caller's waiting loop
@@ -1863,7 +2032,17 @@ fn slot86_retry_deferred_on_bind(
                     return Slot86RetryOutcome::Failed("retry budget poisoned".into());
                 }
             };
-            slot86_retry_reserve(&mut budget, snapshot.lasting, Instant::now())
+            // Screen-class pipelines take the lasting admission cap
+            // too: an inline fallback compile for a present-path pass
+            // must not be the one the ordinary 500 ms window squeezes
+            // out while `dxil.rs` waits on it (its long screen wait
+            // would only poll for the window to refill). The bank
+            // still bounds sustained spend exactly as for lasting.
+            slot86_retry_reserve(
+                &mut budget,
+                snapshot.lasting || snapshot.screen,
+                Instant::now(),
+            )
         };
         let Some(reserved) = reserved else {
             slot86_clear_retry_in_flight(key);
@@ -1999,9 +2178,7 @@ fn slot86_retry_deferred_on_bind(
                 .lock()
                 .map(|mut g| g.destroy_rdna2_pipeline(handle));
             slot86_note_retry_failure(key, Instant::now());
-            Slot86RetryOutcome::Failed(
-                "pipeline object changed during retry compilation".into(),
-            )
+            Slot86RetryOutcome::Failed("pipeline object changed during retry compilation".into())
         }
     }
 }
@@ -2234,8 +2411,12 @@ fn slot86_create_pipeline_state(
     // Mesh/amplification streams keep their containers only (larp's
     // shortcut: only vertex+pixel streams get host pipelines). Record a
     // deferred handle instead of rejecting.
-    if parsed.get(crate::pipeline_stream::SubobjectKind::AmplificationShader).is_some()
-        || parsed.get(crate::pipeline_stream::SubobjectKind::MeshShader).is_some()
+    if parsed
+        .get(crate::pipeline_stream::SubobjectKind::AmplificationShader)
+        .is_some()
+        || parsed
+            .get(crate::pipeline_stream::SubobjectKind::MeshShader)
+            .is_some()
     {
         // Counted, never silent: unlike the env-gated SLOT86-DEFERRED line
         // in allocate_deferred_pipeline, emit unconditionally on the first
@@ -2751,9 +2932,7 @@ fn slot86_create_pipeline_state(
         };
         if d.references == u32::MAX {
             if trace {
-                eprintln!(
-                    "[SLOT86] pipeline ownership rejected: device reference count exhausted"
-                );
+                eprintln!("[SLOT86] pipeline ownership rejected: device reference count exhausted");
             }
             return Ok(OUT_OF_MEMORY);
         }
@@ -2788,9 +2967,8 @@ fn slot86_create_pipeline_state(
         if let Some(entry) = slot86_pipeline_cache_get(key) {
             let reused = {
                 let mut o = objects.lock().map_err(|_| FAULT)?;
-                let bumped =
-                    o.0.len() < PHOENIX_CXXIII_MAX_COM_OBJECTS && match o.0.get_mut(&entry.pointer)
-                    {
+                let bumped = o.0.len() < PHOENIX_CXXIII_MAX_COM_OBJECTS
+                    && match o.0.get_mut(&entry.pointer) {
                         Some(obj)
                             if obj.kind == Kind::Rdna2Pipeline
                                 && obj.handle == entry.handle
@@ -2843,23 +3021,42 @@ fn slot86_create_pipeline_state(
     // never-drawn pipelines costs no Metal compiles.
     {
         static LAZY_PSO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let lazy = *LAZY_PSO.get_or_init(|| {
-            std::env::var_os("XENORA_LAZY_PSO_COMPILE").is_some_and(|v| v == "1")
-        });
+        let lazy = *LAZY_PSO
+            .get_or_init(|| std::env::var_os("XENORA_LAZY_PSO_COMPILE").is_some_and(|v| v == "1"));
         if lazy {
-            let is_compute_descriptor =
-                parsed.get(crate::pipeline_stream::SubobjectKind::ComputeShader).is_some()
-                    && parsed
-                        .get(crate::pipeline_stream::SubobjectKind::VertexShader)
-                        .is_none()
-                    && parsed
-                        .get(crate::pipeline_stream::SubobjectKind::PixelShader)
-                        .is_none();
+            let is_compute_descriptor = parsed
+                .get(crate::pipeline_stream::SubobjectKind::ComputeShader)
+                .is_some()
+                && parsed
+                    .get(crate::pipeline_stream::SubobjectKind::VertexShader)
+                    .is_none()
+                && parsed
+                    .get(crate::pipeline_stream::SubobjectKind::PixelShader)
+                    .is_none();
             let pixel_container = shaders
                 .iter()
                 .find(|(stage, _)| matches!(stage, crate::cci::ShaderStage::Pixel))
                 .map_or(&[][..], |(_, blob)| blob.as_slice());
             let lasting = slot86_retry_is_lasting(is_compute_descriptor, pixel_container);
+            // Screen class (see `slot86_retry_is_screen`): vertex
+            // shader present, no vertex input (derived ABI buffers/
+            // attributes and any nonzero input-layout element count
+            // both disqualify), no depth format, not mesh.
+            let screen = slot86_retry_is_screen(
+                parsed
+                    .get(crate::pipeline_stream::SubobjectKind::VertexShader)
+                    .is_some(),
+                parsed
+                    .get(crate::pipeline_stream::SubobjectKind::MeshShader)
+                    .is_some()
+                    || parsed
+                        .get(crate::pipeline_stream::SubobjectKind::AmplificationShader)
+                        .is_some(),
+                !spec.abi.vertex_buffers.is_empty()
+                    || !spec.abi.vertex_attributes.is_empty()
+                    || parsed.input_layout().is_ok_and(|layout| layout.count > 0),
+                spec.depth_format,
+            );
             let snapshot = Slot86DeferredRetrySnapshot {
                 device_ptr: a.rcx,
                 dev_handle,
@@ -2871,6 +3068,7 @@ fn slot86_create_pipeline_state(
                 depth_stencil: pipeline_depth_stencil,
                 cache_key: pipeline_cache_key.clone(),
                 lasting,
+                screen,
             };
             let allocated = allocate_deferred_pipeline(
                 objects,
@@ -2990,19 +3188,39 @@ fn slot86_create_pipeline_state(
             // The bake half hashes the raw guest pixel container blob
             // (`shaders`), not the derived `pixel_code` -- see the
             // hash-domain caveat on `slot86_retry_is_lasting`.
-            let is_compute_descriptor =
-                parsed.get(crate::pipeline_stream::SubobjectKind::ComputeShader).is_some()
-                    && parsed
-                        .get(crate::pipeline_stream::SubobjectKind::VertexShader)
-                        .is_none()
-                    && parsed
-                        .get(crate::pipeline_stream::SubobjectKind::PixelShader)
-                        .is_none();
+            let is_compute_descriptor = parsed
+                .get(crate::pipeline_stream::SubobjectKind::ComputeShader)
+                .is_some()
+                && parsed
+                    .get(crate::pipeline_stream::SubobjectKind::VertexShader)
+                    .is_none()
+                && parsed
+                    .get(crate::pipeline_stream::SubobjectKind::PixelShader)
+                    .is_none();
             let pixel_container = shaders
                 .iter()
                 .find(|(stage, _)| matches!(stage, crate::cci::ShaderStage::Pixel))
                 .map_or(&[][..], |(_, blob)| blob.as_slice());
             let lasting = slot86_retry_is_lasting(is_compute_descriptor, pixel_container);
+            // Screen class (see `slot86_retry_is_screen`): vertex
+            // shader present, no vertex input (derived ABI buffers/
+            // attributes and any nonzero input-layout element count
+            // both disqualify), no depth format, not mesh.
+            let screen = slot86_retry_is_screen(
+                parsed
+                    .get(crate::pipeline_stream::SubobjectKind::VertexShader)
+                    .is_some(),
+                parsed
+                    .get(crate::pipeline_stream::SubobjectKind::MeshShader)
+                    .is_some()
+                    || parsed
+                        .get(crate::pipeline_stream::SubobjectKind::AmplificationShader)
+                        .is_some(),
+                !spec.abi.vertex_buffers.is_empty()
+                    || !spec.abi.vertex_attributes.is_empty()
+                    || parsed.input_layout().is_ok_and(|layout| layout.count > 0),
+                spec.depth_format,
+            );
             let snapshot = Slot86DeferredRetrySnapshot {
                 device_ptr: a.rcx,
                 dev_handle,
@@ -3014,6 +3232,7 @@ fn slot86_create_pipeline_state(
                 depth_stencil: pipeline_depth_stencil,
                 cache_key: pipeline_cache_key.clone(),
                 lasting,
+                screen,
             };
             let allocated = allocate_deferred_pipeline(
                 objects,
@@ -3055,10 +3274,9 @@ fn slot86_create_pipeline_state(
     // never nests Objects -> graphics outside the compile above.
     let (device_live, allocated) = {
         let mut o = objects.lock().map_err(|_| FAULT)?;
-        let device_live = o
-            .0
-            .get(&a.rcx)
-            .is_some_and(|x| x.kind == Kind::Device && x.references != u32::MAX);
+        let device_live =
+            o.0.get(&a.rcx)
+                .is_some_and(|x| x.kind == Kind::Device && x.references != u32::MAX);
         let allocated = if device_live {
             allocate(
                 m,
@@ -3241,10 +3459,7 @@ mod pso_tests {
             },
             code: vec![1, 2, 3, 4],
         };
-        let key = slot86_numeric_cache_key(
-            crate::cci::ShaderStage::Vertex,
-            b"pso-cache-test-blob",
-        );
+        let key = slot86_numeric_cache_key(crate::cci::ShaderStage::Vertex, b"pso-cache-test-blob");
         slot86_numeric_cache_put(key.clone(), Ok(vec![program.clone()]));
         let mut got = slot86_numeric_cache_get(&key)
             .expect("cache hit")
@@ -3260,24 +3475,17 @@ mod pso_tests {
 
         // The stage is part of the key: the same bytes as a pixel container
         // are a different extraction.
-        let pixel_key = slot86_numeric_cache_key(
-            crate::cci::ShaderStage::Pixel,
-            b"pso-cache-test-blob",
-        );
+        let pixel_key =
+            slot86_numeric_cache_key(crate::cci::ShaderStage::Pixel, b"pso-cache-test-blob");
         assert_ne!(key, pixel_key);
         assert!(slot86_numeric_cache_get(&pixel_key).is_none());
 
         // Extraction failures cache as failures (pure parse of identical
         // bytes), distinct from a miss.
-        let err_key = slot86_numeric_cache_key(
-            crate::cci::ShaderStage::Vertex,
-            b"pso-cache-test-err",
-        );
+        let err_key =
+            slot86_numeric_cache_key(crate::cci::ShaderStage::Vertex, b"pso-cache-test-err");
         slot86_numeric_cache_put(err_key.clone(), Err("synthetic"));
-        assert_eq!(
-            slot86_numeric_cache_get(&err_key),
-            Some(Err("synthetic"))
-        );
+        assert_eq!(slot86_numeric_cache_get(&err_key), Some(Err("synthetic")));
     }
 
     #[test]
@@ -3395,22 +3603,30 @@ mod pso_tests {
         m.write_bytes(0x20400, &input_elements()).unwrap();
         let compiles = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let compiles_probe = Arc::clone(&compiles);
-        state.graphics.lock().unwrap().set_rdna2_abi_pipeline_backend(
-            move |vs, ps, abi: &GraphicsAbi| {
-                compiles_probe.fetch_add(1, Ordering::SeqCst);
-                let compiled =
-                    xenora_shader::compile_graphics_with_abi(Architecture::Gfx1030, vs, ps, abi)
-                        .map_err(|error: CompileError| {
-                            GraphicsError::BackendError(error.to_string())
-                        })?;
-                Ok(CompiledRdna2Pipeline {
-                    uses_textures: false,
-                    msl: compiled.msl,
-                    prepared: None,
-                })
-            },
-            |_| Err(GraphicsError::Unsupported("test renderer")),
-        );
+        state
+            .graphics
+            .lock()
+            .unwrap()
+            .set_rdna2_abi_pipeline_backend(
+                move |vs, ps, abi: &GraphicsAbi| {
+                    compiles_probe.fetch_add(1, Ordering::SeqCst);
+                    let compiled = xenora_shader::compile_graphics_with_abi(
+                        Architecture::Gfx1030,
+                        vs,
+                        ps,
+                        abi,
+                    )
+                    .map_err(|error: CompileError| {
+                        GraphicsError::BackendError(error.to_string())
+                    })?;
+                    Ok(CompiledRdna2Pipeline {
+                        uses_textures: false,
+                        msl: compiled.msl,
+                        prepared: None,
+                    })
+                },
+                |_| Err(GraphicsError::Unsupported("test renderer")),
+            );
         let vs =
             crate::cci::build_console_shader(crate::cci::ShaderStage::Vertex, 6, VERTEX_CODE, 0, 0);
         let ps =
@@ -3536,8 +3752,8 @@ mod pso_tests {
     fn guid_text(a: u32, b: u16, c: u16, d: [u8; 8]) -> [u8; 16] {
         let (a, b, c) = (a.to_le_bytes(), b.to_le_bytes(), c.to_le_bytes());
         [
-            a[0], a[1], a[2], a[3], b[0], b[1], c[0], c[1], d[0], d[1], d[2], d[3], d[4], d[5], d[6],
-            d[7],
+            a[0], a[1], a[2], a[3], b[0], b[1], c[0], c[1], d[0], d[1], d[2], d[3], d[4], d[5],
+            d[6], d[7],
         ]
     }
 
@@ -3597,8 +3813,7 @@ mod pso_tests {
             let settled = {
                 let retries = SLOT86_DEFERRED_RETRIES.lock().unwrap();
                 let entry = retries.get(&key).expect("retry entry recorded");
-                !entry.in_flight
-                    && (entry.prewarmed.is_some() || entry.last_failure.is_some())
+                !entry.in_flight && (entry.prewarmed.is_some() || entry.last_failure.is_some())
             };
             if settled {
                 return;
@@ -3644,7 +3859,10 @@ mod pso_tests {
         assert_eq!(PIPELINE_IIDS, expected);
         for iid in &expected {
             assert!(is_pipeline_iid(iid));
-            assert!(Kind::DxilPipeline.supports_iid(iid), "QI answers {iid:02x?}");
+            assert!(
+                Kind::DxilPipeline.supports_iid(iid),
+                "QI answers {iid:02x?}"
+            );
             assert!(Kind::Rdna2Pipeline.supports_iid(iid));
         }
         assert!(!is_pipeline_iid(&[0xee; 16]));
@@ -3883,11 +4101,7 @@ mod pso_tests {
         assert_eq!(object_count(&objects), before + 8);
     }
 
-    fn create_list_for_bind(
-        registry: &ImportRegistry,
-        m: &mut GuestMemory,
-        device: u64,
-    ) -> u64 {
+    fn create_list_for_bind(registry: &ImportRegistry, m: &mut GuestMemory, device: u64) -> u64 {
         m.write_bytes(0x100a0, &LIST).unwrap();
         m.write_bytes(0x10040, &ALLOCATOR).unwrap();
         assert_eq!(
@@ -3964,22 +4178,30 @@ mod pso_tests {
         let list = create_list_for_bind(&registry, &mut m, device);
         let compiles = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let compiles_probe = Arc::clone(&compiles);
-        state.graphics.lock().unwrap().set_rdna2_abi_pipeline_backend(
-            move |vs, ps, abi: &GraphicsAbi| {
-                compiles_probe.fetch_add(1, Ordering::SeqCst);
-                let compiled =
-                    xenora_shader::compile_graphics_with_abi(Architecture::Gfx1030, vs, ps, abi)
-                        .map_err(|error: CompileError| {
-                            GraphicsError::BackendError(error.to_string())
-                        })?;
-                Ok(CompiledRdna2Pipeline {
-                    uses_textures: false,
-                    msl: compiled.msl,
-                    prepared: None,
-                })
-            },
-            |_| Err(GraphicsError::Unsupported("test renderer")),
-        );
+        state
+            .graphics
+            .lock()
+            .unwrap()
+            .set_rdna2_abi_pipeline_backend(
+                move |vs, ps, abi: &GraphicsAbi| {
+                    compiles_probe.fetch_add(1, Ordering::SeqCst);
+                    let compiled = xenora_shader::compile_graphics_with_abi(
+                        Architecture::Gfx1030,
+                        vs,
+                        ps,
+                        abi,
+                    )
+                    .map_err(|error: CompileError| {
+                        GraphicsError::BackendError(error.to_string())
+                    })?;
+                    Ok(CompiledRdna2Pipeline {
+                        uses_textures: false,
+                        msl: compiled.msl,
+                        prepared: None,
+                    })
+                },
+                |_| Err(GraphicsError::Unsupported("test renderer")),
+            );
 
         // The failed prewarm started the timestamp guard; expire it
         // (the guard test's technique) so this first bind is the retry
@@ -4043,13 +4265,17 @@ mod pso_tests {
         write_vs_ps_stream(&mut m);
         let compiles = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let compiles_probe = Arc::clone(&compiles);
-        state.graphics.lock().unwrap().set_rdna2_abi_pipeline_backend(
-            move |_vs, _ps, _abi: &GraphicsAbi| {
-                compiles_probe.fetch_add(1, Ordering::SeqCst);
-                Err(GraphicsError::Unsupported("test backend refuses"))
-            },
-            |_| Err(GraphicsError::Unsupported("test renderer")),
-        );
+        state
+            .graphics
+            .lock()
+            .unwrap()
+            .set_rdna2_abi_pipeline_backend(
+                move |_vs, _ps, _abi: &GraphicsAbi| {
+                    compiles_probe.fetch_add(1, Ordering::SeqCst);
+                    Err(GraphicsError::Unsupported("test backend refuses"))
+                },
+                |_| Err(GraphicsError::Unsupported("test renderer")),
+            );
         m.write_u64(0x20920, 0xdead_beef).unwrap();
         assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20920), 0);
         let deferred = m.read_u64(0x20920).unwrap();
@@ -4089,7 +4315,15 @@ mod pso_tests {
         assert_eq!(bind(&registry, &mut m, deferred), 0);
         assert_eq!(compiles.load(Ordering::SeqCst), 2);
         assert_eq!(deferred_kind(&objects, deferred), Kind::DxilPipeline);
-        assert!(objects.lock().unwrap().0.get(&list).unwrap().dxil_suppressed);
+        assert!(
+            objects
+                .lock()
+                .unwrap()
+                .0
+                .get(&list)
+                .unwrap()
+                .dxil_suppressed
+        );
         // An immediate re-bind is covered by the timestamp guard.
         assert_eq!(bind(&registry, &mut m, deferred), 0);
         assert_eq!(compiles.load(Ordering::SeqCst), 2);
@@ -4107,22 +4341,30 @@ mod pso_tests {
         // reached a compilable pair) never retries, even with a working
         // backend installed.
         let compiles_probe = Arc::clone(&compiles);
-        state.graphics.lock().unwrap().set_rdna2_abi_pipeline_backend(
-            move |vs, ps, abi: &GraphicsAbi| {
-                compiles_probe.fetch_add(1, Ordering::SeqCst);
-                let compiled =
-                    xenora_shader::compile_graphics_with_abi(Architecture::Gfx1030, vs, ps, abi)
-                        .map_err(|error: CompileError| {
-                            GraphicsError::BackendError(error.to_string())
-                        })?;
-                Ok(CompiledRdna2Pipeline {
-                    uses_textures: false,
-                    msl: compiled.msl,
-                    prepared: None,
-                })
-            },
-            |_| Err(GraphicsError::Unsupported("test renderer")),
-        );
+        state
+            .graphics
+            .lock()
+            .unwrap()
+            .set_rdna2_abi_pipeline_backend(
+                move |vs, ps, abi: &GraphicsAbi| {
+                    compiles_probe.fetch_add(1, Ordering::SeqCst);
+                    let compiled = xenora_shader::compile_graphics_with_abi(
+                        Architecture::Gfx1030,
+                        vs,
+                        ps,
+                        abi,
+                    )
+                    .map_err(|error: CompileError| {
+                        GraphicsError::BackendError(error.to_string())
+                    })?;
+                    Ok(CompiledRdna2Pipeline {
+                        uses_textures: false,
+                        msl: compiled.msl,
+                        prepared: None,
+                    })
+                },
+                |_| Err(GraphicsError::Unsupported("test renderer")),
+            );
         write_stream(
             &mut m,
             &crate::pipeline_stream::PipelineStreamBuilder::new()
@@ -4175,22 +4417,30 @@ mod pso_tests {
         // compiles in the background and parks its handle.
         let compiles = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let compiles_probe = Arc::clone(&compiles);
-        state.graphics.lock().unwrap().set_rdna2_abi_pipeline_backend(
-            move |vs, ps, abi: &GraphicsAbi| {
-                compiles_probe.fetch_add(1, Ordering::SeqCst);
-                let compiled =
-                    xenora_shader::compile_graphics_with_abi(Architecture::Gfx1030, vs, ps, abi)
-                        .map_err(|error: CompileError| {
-                            GraphicsError::BackendError(error.to_string())
-                        })?;
-                Ok(CompiledRdna2Pipeline {
-                    uses_textures: false,
-                    msl: compiled.msl,
-                    prepared: None,
-                })
-            },
-            |_| Err(GraphicsError::Unsupported("test renderer")),
-        );
+        state
+            .graphics
+            .lock()
+            .unwrap()
+            .set_rdna2_abi_pipeline_backend(
+                move |vs, ps, abi: &GraphicsAbi| {
+                    compiles_probe.fetch_add(1, Ordering::SeqCst);
+                    let compiled = xenora_shader::compile_graphics_with_abi(
+                        Architecture::Gfx1030,
+                        vs,
+                        ps,
+                        abi,
+                    )
+                    .map_err(|error: CompileError| {
+                        GraphicsError::BackendError(error.to_string())
+                    })?;
+                    Ok(CompiledRdna2Pipeline {
+                        uses_textures: false,
+                        msl: compiled.msl,
+                        prepared: None,
+                    })
+                },
+                |_| Err(GraphicsError::Unsupported("test renderer")),
+            );
         slot86_register_deferred_retry(
             &objects,
             deferred,
@@ -4289,8 +4539,16 @@ mod pso_tests {
         let mut inner = Slot86PrewarmInner {
             queue: VecDeque::from([make_job(101), make_job(102)]),
             priority_queue: VecDeque::from([make_job(103)]),
+            screen_queue: VecDeque::from([make_job(104)]),
             active_cache_keys: BTreeMap::new(),
         };
+        // The screen lane is not popped by the UTILITY pop: only the
+        // dedicated screen worker takes it (checked below).
+        assert_eq!(
+            slot86_prewarm_pop_screen(&mut inner).unwrap().key,
+            (0, 104),
+            "screen job is served by the dedicated screen worker"
+        );
         assert_eq!(
             slot86_prewarm_pop_front(&mut inner).unwrap().key,
             (0, 103),
@@ -4305,6 +4563,7 @@ mod pso_tests {
         let mut inner = Slot86PrewarmInner {
             queue: VecDeque::from([make_job(201), make_job(202), make_job(203)]),
             priority_queue: VecDeque::new(),
+            screen_queue: VecDeque::new(),
             active_cache_keys: BTreeMap::new(),
         };
         assert!(slot86_prewarm_promote_in(&mut inner, &(0, 202)));
@@ -4346,10 +4605,8 @@ mod pso_tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_nanos())
             .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "xenora-pso-used-{}-{unique}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("xenora-pso-used-{}-{unique}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(SLOT86_USED_PIPELINES_FILE);
         slot86_used_save(&path, &used.order).unwrap();
@@ -4502,6 +4759,32 @@ mod pso_tests {
     }
 
     #[test]
+    fn pso_retry_screen_classification() {
+        // Screen/fullscreen shape: vertex shader, no vertex input
+        // layout, no depth format, not mesh.
+        assert!(slot86_retry_is_screen(true, false, false, 0));
+        // Each disqualifier alone removes the exemption.
+        assert!(
+            !slot86_retry_is_screen(false, false, false, 0),
+            "no vertex shader (compute/pixel-only) is not a screen pass"
+        );
+        assert!(
+            !slot86_retry_is_screen(true, true, false, 0),
+            "mesh/amplification pipelines are excluded"
+        );
+        assert!(
+            !slot86_retry_is_screen(true, false, true, 0),
+            "a vertex input layout is not a fullscreen pass"
+        );
+        assert!(
+            !slot86_retry_is_screen(true, false, false, 20),
+            "a depth attachment (format 20) is not a screen pass"
+        );
+        assert!(!slot86_retry_is_screen(false, true, true, 20));
+        assert!(!slot86_retry_is_screen(true, true, true, 0));
+    }
+
+    #[test]
     fn pso_retry_ordinary_snapshot_is_not_lasting() {
         // An ordinary authored VS+PS pipeline refused at creation (no
         // backend installed) records a retryable snapshot on the
@@ -4520,6 +4803,44 @@ mod pso_tests {
             !snapshot.lasting,
             "ordinary pipeline must take the 500 ms path, not the lasting bank"
         );
+        assert!(
+            !snapshot.screen,
+            "the authored stream declares two vertex inputs, so it is not a screen pass"
+        );
+    }
+
+    #[test]
+    fn pso_retry_screen_snapshot_is_classified_screen() {
+        // Same authored VS+PS pair as the ordinary snapshot test, but
+        // the stream declares zero input elements and depth format 0:
+        // a fullscreen/screen shape. Creation (no backend installed)
+        // records a retryable snapshot classified screen, so its
+        // prewarm takes the dedicated screen lane and its bind wait
+        // keeps the long budget in `dxil.rs`.
+        let (_state, registry, objects, mut m, device) = device_setup();
+        m.write_bytes(0x20900, &DXIL_PIPELINE).unwrap();
+        let vs =
+            crate::cci::build_console_shader(crate::cci::ShaderStage::Vertex, 6, VERTEX_CODE, 0, 0);
+        let ps =
+            crate::cci::build_console_shader(crate::cci::ShaderStage::Pixel, 6, PIXEL_CODE, 0, 0);
+        let ps_at = (0x20000 + vs.len() as u64 + 3) & !3;
+        m.write_bytes(0x20000, &vs).unwrap();
+        m.write_bytes(ps_at, &ps).unwrap();
+        let stream = pipeline_stream((0x20000, vs.len() as u64), (ps_at, ps.len() as u64), 0, 0);
+        write_stream(&mut m, &stream);
+        m.write_u64(0x20920, 0xdead_beef).unwrap();
+        assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20920), 0);
+        let deferred = m.read_u64(0x20920).unwrap();
+        assert_eq!(deferred_kind(&objects, deferred), Kind::DxilPipeline);
+        wait_prewarm_settled(&objects, deferred);
+        let key = slot86_deferred_retry_key(&objects, deferred);
+        let retries = SLOT86_DEFERRED_RETRIES.lock().unwrap();
+        let entry = retries.get(&key).expect("retry entry recorded");
+        let snapshot = entry.snapshot.as_ref().expect("retryable snapshot");
+        assert!(
+            snapshot.screen,
+            "no vertex input + no depth + vertex shader must classify screen"
+        );
+        assert!(!snapshot.lasting);
     }
 }
-

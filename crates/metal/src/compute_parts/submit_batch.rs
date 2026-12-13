@@ -263,6 +263,15 @@ impl NativeCompute {
             }
         };
         if let Some(gate) = gate {
+            // Deliberately not CPU-held before encoding, unlike the
+            // timeline/presentation/fence waits: this gate's handle is
+            // vended to the caller only after this submit returns, so
+            // no one can open it while this call runs and holding for
+            // it here would deadlock. Opening the gate later than
+            // Metal's ~5 s GPU event-wait window can therefore still
+            // fail this buffer; closing that needs deferred commit
+            // (hold the uncommitted buffer until the gate opens), not
+            // a CPU hold inside this submission call.
             command.encodeWaitForEvent_value(gate.as_ref(), 1);
         }
 
@@ -500,5 +509,4 @@ impl NativeCompute {
         }
         Ok((result?, host_seconds))
     }
-
 }

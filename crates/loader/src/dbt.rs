@@ -673,6 +673,39 @@ impl DbtEngine {
             // Predicate witness (env-gated inside; cheap OnceLock check).
             phoenix_predicate_witness(cpu, memory);
 
+            // Targeted RIP execution counters (diagnostic): env
+            // XENORA_WATCH_RIPS=0x...,0x... lists guest RIPs whose block
+            // entries are counted; first hit and every 1000th are logged.
+            // Empty by default; one predictable branch when unset.
+            {
+                static WATCH_RIPS: std::sync::OnceLock<Vec<(u64, std::sync::atomic::AtomicU64)>> =
+                    std::sync::OnceLock::new();
+                let watched = WATCH_RIPS.get_or_init(|| {
+                    std::env::var("XENORA_WATCH_RIPS")
+                        .map(|v| {
+                            v.split(',')
+                                .filter_map(|p| {
+                                    u64::from_str_radix(p.trim().trim_start_matches("0x"), 16)
+                                        .ok()
+                                        .map(|rip| (rip, std::sync::atomic::AtomicU64::new(0)))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                });
+                if !watched.is_empty() {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    for (rip, counter) in watched {
+                        if cpu.rip == *rip {
+                            let n = counter.fetch_add(1, Relaxed);
+                            if n == 0 || n % 1000 == 999 {
+                                eprintln!("[watch-rip] rip={rip:#x} hits={}", n + 1);
+                            }
+                        }
+                    }
+                }
+            }
+
             // Look up or translate block at cpu.rip
             let block_limit = if exact {
                 (max_instructions - instructions_count).min(MAX_BLOCK_INSTRUCTIONS)

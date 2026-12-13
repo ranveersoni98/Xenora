@@ -22,6 +22,7 @@ fn register_wsa_events(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                         state: Arc::new(std::sync::Mutex::new(Waitable::Event {
                             manual_reset: true,
                             signaled: false,
+                            pulse_epoch: 0,
                         })),
                         access: EVENT_ALL_ACCESS,
                     },
@@ -481,4 +482,3 @@ fn register_ioctl_and_reverse(registry: &mut ImportRegistry, state: &Arc<Service
         },
     );
 }
-

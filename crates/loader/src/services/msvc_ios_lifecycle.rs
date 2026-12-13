@@ -683,6 +683,19 @@ pub(super) fn basic_iostream_dtor_typed(
     memory: &mut GuestMemory,
     object: u64,
 ) -> Result<u64, ExitReason> {
+    // Adjusted base entry (Microsoft x64 vtordisp(32) ABI, mirroring
+    // the wide spelling): `this` arrives at complete-object+32 and
+    // the shared virtual basic_ios destroys separately through its
+    // own entry, so a resolving candidate is a validated no-op here.
+    // Unresolvable candidates keep the complete-object contract.
+    if let Some(candidate) = object.checked_sub(IOSTREAM_IOS)
+        && let Ok(ios) = iostream_base(memory, candidate)
+    {
+        memory
+            .read_u64(field(ios, 64)?)
+            .map_err(ExitReason::MemoryFault)?;
+        return Ok(0);
+    }
     destroy_basic_iostream(memory, &state.msvc_ios_storage, object)
 }
 

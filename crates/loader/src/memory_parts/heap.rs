@@ -231,15 +231,16 @@ impl GuestMemory {
             let allocation_protect = region.allocation_protect;
             let old_permissions = region.permissions;
             let old_guard = region.guard;
-            let RegionData::Dense(data) = region.data else {
-                unreachable!("protection validation refuses non-dense allocations");
-            };
+            // Sparse (Wave49) regions split by rebasing materialized
+            // pages onto each piece, preserving shape; dense slices
+            // copy bytes (RAM audit R7).
+            let data = region.data;
             let mut push_piece =
                 |piece_base: u64, offset: usize, len: usize, piece_permissions, piece_guard| {
                     if len != 0 {
                         rebuilt.push(MappedRegion {
                             base: piece_base,
-                            data: RegionData::Dense(data[offset..offset + len].to_vec()),
+                            data: Self::virtual_piece_data(&data, offset, len),
                             permissions: piece_permissions,
                             guard: piece_guard,
                             allocation,

@@ -75,10 +75,12 @@ impl GraphicsContext {
             ResourceStates::COMMON,
             None,
         )?;
-        self.resources
+        let created = self
+            .resources
             .get_mut(&resource)
-            .expect("newly created resource")
-            .data = backing;
+            .expect("newly created resource");
+        created.shadow_len = backing.len() as u64;
+        created.data = backing;
         self.swizzle_modes.insert(resource, swizzle);
         Ok(resource)
     }
@@ -220,7 +222,7 @@ impl GraphicsContext {
         for resource in self.resources.values() {
             if let Some(other) = resource.guest_backing_addr {
                 let limit = other
-                    .checked_add(resource.data.len() as u64)
+                    .checked_add((resource.data.len() as u64).max(resource.shadow_len))
                     .ok_or(GraphicsError::InvalidDescriptor)?;
                 if base < limit && other < end {
                     return Err(GraphicsError::InvalidDescriptor);
@@ -444,7 +446,7 @@ impl GraphicsContext {
                 pipe_bank_xor: 0,
             })
             .map_err(|_| GraphicsError::Unsupported("tiled BC surface layout"))?;
-        if texture.data.len() != layout.byte_len() {
+        if (texture.data.len() as u64).max(texture.shadow_len) as usize != layout.byte_len() {
             return Err(GraphicsError::InvalidDescriptor);
         }
         let linear = Self::read_and_detile_tiled_scratch(
@@ -847,7 +849,9 @@ impl GraphicsContext {
                     pipe_bank_xor: 0,
                 })
                 .map_err(|_| GraphicsError::Unsupported("tiled surface layout"))?;
-            if texture.data.len() != layout.tiled_byte_len() {
+            if (texture.data.len() as u64).max(texture.shadow_len) as usize
+                != layout.tiled_byte_len()
+            {
                 return Err(GraphicsError::InvalidDescriptor);
             }
             // Detile straight into the reserved linear buffer instead of
@@ -882,10 +886,9 @@ impl GraphicsContext {
         }
         let size = format.level_size(width, height);
         let offset = format.level_offset(full_width, full_height, level);
-        if offset
-            .checked_add(size)
-            .is_none_or(|end| end > texture.data.len())
-        {
+        if offset.checked_add(size).is_none_or(|end| {
+            end > (texture.data.len() as u64).max(texture.shadow_len) as usize
+        }) {
             return Err(GraphicsError::IndexOutOfRange);
         }
         let bytes = Self::fill_uninit_buffer(
@@ -1816,9 +1819,12 @@ impl GraphicsContext {
         out: &mut [u8],
         backing: Option<u64>,
     ) -> Result<(), GraphicsError> {
+        // Capacity is `shadow_len`: a bind-dropped shadow has empty
+        // `data` but the full span is guest-readable via `backing`.
+        let capacity = (res.data.len() as u64).max(res.shadow_len);
         let end = offset
             .checked_add(out.len())
-            .filter(|&end| end <= res.data.len())
+            .filter(|&end| end as u64 <= capacity)
             .ok_or(GraphicsError::IndexOutOfRange)?;
         match backing {
             Some(guest_addr) => {
@@ -1828,7 +1834,12 @@ impl GraphicsContext {
                     .ok_or(GraphicsError::IndexOutOfRange)?;
                 memory.read_bytes(address, out)?;
             }
-            None => out.copy_from_slice(&res.data[offset..end]),
+            None => {
+                if end > res.data.len() {
+                    return Err(GraphicsError::IndexOutOfRange);
+                }
+                out.copy_from_slice(&res.data[offset..end]);
+            }
         }
         Ok(())
     }

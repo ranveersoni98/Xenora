@@ -23,14 +23,12 @@
 //! [`GuestMemory`] once. If image
 //! validation or mapping fails later, that clone is assigned back, restoring
 //! the prior address space and its metadata rather than merely unmapping the
-//! successful images. Each single-image primitive can additionally snapshot
-//! the whole address space for its own partial-section rollback. In the worst
-//! case this is one whole-memory copy before the batch plus one nested
-//! whole-memory copy for every image attempted: time cost scales with the
-//! batch length times the committed guest bytes and metadata, while peak host
-//! memory includes the live address space, the batch snapshot and one nested
-//! image snapshot. This is not the final memory-ownership or efficient
-//! reservation design.
+//! successful images. The single-image primitive is invoked without its own
+//! snapshot inside the batch: the batch snapshot (or a calling preparation's
+//! snapshot, via the without-snapshot entry points) is the one rollback
+//! authority, so peak host memory includes the live address space and one
+//! snapshot rather than one snapshot per attempted image. This is not the
+//! final memory-ownership or efficient reservation design.
 //!
 //! The returned reservations describe `[base, end)` spans derived from the
 //! planned `SizeOfImage`. Only headers and sections are committed, but the
@@ -466,6 +464,28 @@ pub fn relocate_module_batch(
     reservations: &[ModuleReservation],
     memory: &mut GuestMemory,
 ) -> Result<Vec<RelocationReport>, ModuleRelocationError> {
+    relocate_module_batch_inner(images, reservations, memory, true)
+}
+
+/// Relocate as [`relocate_module_batch`], but take no whole-address-space
+/// snapshot. On error, relocation writes already applied may remain in
+/// `memory`; the caller must own rollback (a preparation snapshot restored
+/// by the caller). Preparation callers that already snapshot the whole
+/// address space use this so relocation does not snapshot it a second time.
+pub(crate) fn relocate_module_batch_without_snapshot(
+    images: &[ExplicitModuleImage<'_>],
+    reservations: &[ModuleReservation],
+    memory: &mut GuestMemory,
+) -> Result<Vec<RelocationReport>, ModuleRelocationError> {
+    relocate_module_batch_inner(images, reservations, memory, false)
+}
+
+fn relocate_module_batch_inner(
+    images: &[ExplicitModuleImage<'_>],
+    reservations: &[ModuleReservation],
+    memory: &mut GuestMemory,
+    snapshot: bool,
+) -> Result<Vec<RelocationReport>, ModuleRelocationError> {
     let ordered =
         validate_reservations(images, reservations).map_err(ModuleRelocationError::from)?;
     if images.is_empty() {
@@ -485,14 +505,16 @@ pub fn relocate_module_batch(
         image_base_fields.push(source);
     }
 
-    let before = memory.clone();
+    let mut before = snapshot.then(|| memory.clone());
     let mut reports = Vec::with_capacity(images.len());
     for (image_index, image) in images.iter().enumerate() {
         let base = ordered[image_index].base;
         let report = match apply_relocations(image.pe, image.bytes, base, memory) {
             Ok(report) => report,
             Err(source) => {
-                *memory = before;
+                if let Some(before) = before.take() {
+                    *memory = before;
+                }
                 return Err(ModuleRelocationError::RelocationFailed {
                     image_index,
                     source,
@@ -500,7 +522,9 @@ pub fn relocate_module_batch(
             }
         };
         if let Err(source) = memory.write_u64_bypass(image_base_fields[image_index], base) {
-            *memory = before;
+            if let Some(before) = before.take() {
+                *memory = before;
+            }
             return Err(ModuleRelocationError::ImageBaseWriteFailed {
                 image_index,
                 source,
@@ -631,6 +655,28 @@ pub fn map_module_batch(
     plan: &ModuleLayoutPlan,
     memory: &mut GuestMemory,
 ) -> Result<Vec<ModuleReservation>, ModuleMemoryError> {
+    map_module_batch_inner(images, plan, memory, true)
+}
+
+/// Map as [`map_module_batch`], but take no whole-address-space snapshot.
+/// On error, images already mapped by this call may remain in `memory`; the
+/// caller must own rollback (a preparation snapshot restored by the caller).
+/// Preparation callers that already snapshot the whole address space use
+/// this so batch mapping does not snapshot it a second time.
+pub(crate) fn map_module_batch_without_snapshot(
+    images: &[ExplicitModuleImage<'_>],
+    plan: &ModuleLayoutPlan,
+    memory: &mut GuestMemory,
+) -> Result<Vec<ModuleReservation>, ModuleMemoryError> {
+    map_module_batch_inner(images, plan, memory, false)
+}
+
+fn map_module_batch_inner(
+    images: &[ExplicitModuleImage<'_>],
+    plan: &ModuleLayoutPlan,
+    memory: &mut GuestMemory,
+    snapshot: bool,
+) -> Result<Vec<ModuleReservation>, ModuleMemoryError> {
     let placements = validate_complete_plan(images, plan)?;
     if images.is_empty() {
         return Ok(Vec::new());
@@ -647,13 +693,18 @@ pub fn map_module_batch(
         }
     }
 
-    let before = memory.clone();
+    let mut before = snapshot.then(|| memory.clone());
     let mut reservations = Vec::with_capacity(images.len());
     for (image_index, image) in images.iter().enumerate() {
         let placement = placements[image_index];
+        // No per-image snapshot: this batch's snapshot (or the calling
+        // preparation's snapshot, for the without-snapshot entry) is the
+        // rollback authority, and it restores the exact pre-batch state on
+        // any image failure. A nested per-image clone only repeated that
+        // deep copy once per attempted image.
         match image
             .pe
-            .map_into_memory(image.bytes, memory, placement.base)
+            .map_into_memory_without_snapshot(image.bytes, memory, placement.base)
         {
             Ok(entry_point) => reservations.push(ModuleReservation {
                 image_index,
@@ -663,7 +714,9 @@ pub fn map_module_batch(
                 entry_point,
             }),
             Err(source) => {
-                *memory = before;
+                if let Some(before) = before.take() {
+                    *memory = before;
+                }
                 return Err(ModuleMemoryError::MappingFailed {
                     image_index,
                     source,
@@ -673,7 +726,9 @@ pub fn map_module_batch(
     }
     for reservation in &reservations {
         if let Err(source) = memory.reserve_module_image_span(reservation.base, reservation.end) {
-            *memory = before;
+            if let Some(before) = before.take() {
+                *memory = before;
+            }
             return Err(ModuleMemoryError::ReservationFailed {
                 image_index: reservation.image_index,
                 source,

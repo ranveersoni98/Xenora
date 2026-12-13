@@ -216,12 +216,22 @@ impl ObjectState {
         {
             return None;
         }
-        self.last_handle.checked_add(4 * count as u64)
+        // Never hand out a number a live object still owns: a caller may
+        // have inserted an arbitrary handle (the spawn-child fallback at
+        // table exhaustion) below the monotonic counter.
+        let mut candidate = self.last_handle.checked_add(4 * count as u64)?;
+        while self.handles.contains_key(&candidate) {
+            candidate = candidate.checked_add(4)?;
+        }
+        Some(candidate)
     }
 
     fn insert_handle(&mut self, handle: u64, object: GuestObject) {
         self.handles.insert(handle, object);
-        self.last_handle = handle;
+        // The counter only moves forward. Regressing it to an arbitrary
+        // inserted handle would reissue numbers later inserts still own,
+        // silently replacing live objects in the table.
+        self.last_handle = self.last_handle.max(handle);
     }
 
     fn insert_child_process(

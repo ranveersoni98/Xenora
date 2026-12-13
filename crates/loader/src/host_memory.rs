@@ -2,14 +2,71 @@
 
 //! Native process and system memory counters with explicit availability.
 
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct HostMemorySnapshot {
     pub(crate) resident_bytes: Option<u64>,
     pub(crate) physical_footprint_bytes: Option<u64>,
     pub(crate) compressed_bytes: Option<u64>,
     pub(crate) anonymous_bytes: Option<u64>,
+    /// `purgeable_volatile_resident` (REV0): resident purgeable-volatile
+    /// bytes, droppable by the kernel under memory pressure.
+    pub(crate) purgeable_volatile_resident_bytes: Option<u64>,
+    /// `ledger_phys_footprint_peak` (REV3, signed ledger accounting).
+    pub(crate) ledger_phys_footprint_peak_bytes: Option<u64>,
+    /// `ledger_purgeable_nonvolatile` (REV3, signed ledger accounting).
+    pub(crate) ledger_purgeable_nonvolatile_bytes: Option<u64>,
+    /// `ledger_purgeable_volatile` (REV3, signed ledger accounting).
+    pub(crate) ledger_purgeable_volatile_bytes: Option<u64>,
     pub(crate) system_compressor_bytes: Option<u64>,
     pub(crate) system_swap_used_bytes: Option<u64>,
+}
+
+/// Whether `[phase-footprint]` startup logging is enabled
+/// (`XENORA_PHASE_FOOTPRINT=1`), read once and cached. When unset this is
+/// a single `OnceLock` load, so call sites cost nothing in normal runs.
+fn phase_footprint_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("XENORA_PHASE_FOOTPRINT").is_some_and(|value| value == "1")
+    })
+}
+
+fn phase_mb(bytes: Option<u64>) -> String {
+    bytes.map_or_else(
+        || "unavailable".to_owned(),
+        |bytes| format!("{:.1}", bytes as f64 / 1_048_576.0),
+    )
+}
+
+/// Emit one `[phase-footprint]` line for a startup phase, reusing the same
+/// `TASK_VM_INFO` snapshot as the memory ledger. No-op (one cached-bool
+/// check) unless `XENORA_PHASE_FOOTPRINT=1`.
+pub fn log_phase_footprint(phase: &str) {
+    if !phase_footprint_enabled() {
+        return;
+    }
+    let host = HostMemorySnapshot::capture();
+    eprintln!(
+        "[phase-footprint] phase={phase} footprint_mb={} anonymous_mb={} compressed_mb={}",
+        phase_mb(host.physical_footprint_bytes),
+        phase_mb(host.anonymous_bytes),
+        phase_mb(host.compressed_bytes),
+    );
+}
+
+/// Emit the `scheduler-milestone` phase line on the first scheduler
+/// milestone that observes completed storage work, and never again.
+pub fn log_phase_footprint_first_storage(storage_completed: u64) {
+    if storage_completed == 0 || !phase_footprint_enabled() {
+        return;
+    }
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        log_phase_footprint("scheduler-milestone");
+    }
 }
 
 impl HostMemorySnapshot {
@@ -25,6 +82,19 @@ impl HostMemorySnapshot {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase_mb_formats_mebibytes_and_unavailable() {
+        assert_eq!(phase_mb(Some(0)), "0.0");
+        assert_eq!(phase_mb(Some(1_048_576)), "1.0");
+        assert_eq!(phase_mb(Some(1_572_864)), "1.5");
+        assert_eq!(phase_mb(None), "unavailable");
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod darwin {
     use std::ffi::{c_char, c_int, c_uint, c_void};
@@ -37,11 +107,23 @@ mod darwin {
     const TASK_VM_INFO: c_int = 22;
     const TASK_VM_INFO_REV0_COUNT: c_uint = 36;
     const TASK_VM_INFO_REV1_COUNT: c_uint = 38;
+    const TASK_VM_INFO_REV3_COUNT: c_uint = 84;
     const HOST_VM_INFO64: c_int = 4;
     const HOST_VM_INFO64_REV1_COUNT: c_uint = 38;
     const MACH_PORT_NULL: c_uint = 0;
 
-    // Public mach/task_info.h layout through TASK_VM_INFO_REV1.
+    // Public mach/task_info.h layout through TASK_VM_INFO_REV3 (SDK 27.2;
+    // unchanged from 26.5 for this struct). Counts are in 4-byte naturals:
+    // REV0=36 ends before `phys_footprint`; REV1=38 adds it; REV2=42 adds
+    // min/max address; REV3=84 adds the signed ledger block. Field offsets
+    // read below: resident_size 16, internal 48, compressed 120,
+    // phys_footprint 144, purgeable_volatile_resident 104,
+    // ledger_phys_footprint_peak 168, ledger_purgeable_nonvolatile 176,
+    // ledger_purgeable_volatile 192. REV4+ are not requested: REV6/7 are
+    // unsafe to extend naively in Rust, because the C layout places
+    // `ledger_swapins` at 348 (4 bytes after the i32 `decompressions`),
+    // while Rust `repr(C)` aligns the following i64 to 8, shifting it
+    // and the REV7 neural fields by 4.
     #[repr(C)]
     #[derive(Default)]
     struct TaskVmInfo {
@@ -65,6 +147,29 @@ mod darwin {
         compressed_peak: u64,
         compressed_lifetime: u64,
         phys_footprint: u64,
+        min_address: u64,
+        max_address: u64,
+        ledger_phys_footprint_peak: i64,
+        ledger_purgeable_nonvolatile: i64,
+        ledger_purgeable_novolatile_compressed: i64,
+        ledger_purgeable_volatile: i64,
+        ledger_purgeable_volatile_compressed: i64,
+        ledger_tag_network_nonvolatile: i64,
+        ledger_tag_network_nonvolatile_compressed: i64,
+        ledger_tag_network_volatile: i64,
+        ledger_tag_network_volatile_compressed: i64,
+        ledger_tag_media_footprint: i64,
+        ledger_tag_media_footprint_compressed: i64,
+        ledger_tag_media_nofootprint: i64,
+        ledger_tag_media_nofootprint_compressed: i64,
+        ledger_tag_graphics_footprint: i64,
+        ledger_tag_graphics_footprint_compressed: i64,
+        ledger_tag_graphics_nofootprint: i64,
+        ledger_tag_graphics_nofootprint_compressed: i64,
+        ledger_tag_neural_footprint: i64,
+        ledger_tag_neural_footprint_compressed: i64,
+        ledger_tag_neural_nofootprint: i64,
+        ledger_tag_neural_nofootprint_compressed: i64,
     }
 
     // Public mach/vm_statistics.h layout through HOST_VM_INFO64_REV1.
@@ -110,14 +215,18 @@ mod darwin {
 
     const _: () = {
         assert!(size_of::<c_int>() == 4);
-        assert!(size_of::<TaskVmInfo>() == TASK_VM_INFO_REV1_COUNT as usize * size_of::<c_int>());
+        assert!(size_of::<TaskVmInfo>() == TASK_VM_INFO_REV3_COUNT as usize * size_of::<c_int>());
         assert!(offset_of!(TaskVmInfo, resident_size) == 16);
         assert!(offset_of!(TaskVmInfo, internal) == 48);
+        assert!(offset_of!(TaskVmInfo, purgeable_volatile_resident) == 104);
         assert!(offset_of!(TaskVmInfo, compressed) == 120);
         assert!(
             offset_of!(TaskVmInfo, phys_footprint)
                 == TASK_VM_INFO_REV0_COUNT as usize * size_of::<c_int>()
         );
+        assert!(offset_of!(TaskVmInfo, ledger_phys_footprint_peak) == 168);
+        assert!(offset_of!(TaskVmInfo, ledger_purgeable_nonvolatile) == 176);
+        assert!(offset_of!(TaskVmInfo, ledger_purgeable_volatile) == 192);
         assert!(size_of::<HostVmInfo>() == HOST_VM_INFO64_REV1_COUNT as usize * size_of::<c_int>());
         assert!(offset_of!(HostVmInfo, compressor_page_count) == 128);
         assert!(size_of::<SwapUsage>() == 32);
@@ -150,7 +259,10 @@ mod darwin {
         // SAFETY: libSystem provides the borrowed task-self port initialized for this process.
         let task = unsafe { mach_task_self_ };
         let mut info = TaskVmInfo::default();
-        let mut count = TASK_VM_INFO_REV1_COUNT;
+        // Requesting a newer revision is safe on older kernels: they fill
+        // only up to their own revision and report it in `count`, which
+        // `task_snapshot` gates each field group on.
+        let mut count = TASK_VM_INFO_REV3_COUNT;
         // SAFETY: The aligned output buffer holds exactly the advertised count of Mach words.
         let result = unsafe {
             task_info(
@@ -178,8 +290,24 @@ mod darwin {
                 .then_some(info.phys_footprint),
             compressed_bytes: Some(info.compressed),
             anonymous_bytes: Some(info.internal),
+            purgeable_volatile_resident_bytes: Some(info.purgeable_volatile_resident),
+            ledger_phys_footprint_peak_bytes: ledger_bytes(count, info.ledger_phys_footprint_peak),
+            ledger_purgeable_nonvolatile_bytes: ledger_bytes(
+                count,
+                info.ledger_purgeable_nonvolatile,
+            ),
+            ledger_purgeable_volatile_bytes: ledger_bytes(count, info.ledger_purgeable_volatile),
             ..HostMemorySnapshot::default()
         }
+    }
+
+    /// Ledger fields are signed i64 accounting values present only from
+    /// REV3. A negative value is reported as unavailable, never wrapped.
+    fn ledger_bytes(count: c_uint, value: i64) -> Option<u64> {
+        if count < TASK_VM_INFO_REV3_COUNT {
+            return None;
+        }
+        u64::try_from(value).ok()
     }
 
     fn system_compressor_bytes(task: c_uint) -> Option<u64> {
@@ -251,9 +379,13 @@ mod darwin {
                 phys_footprint: 20,
                 compressed: 0,
                 internal: 30,
+                purgeable_volatile_resident: 40,
+                ledger_phys_footprint_peak: 50,
+                ledger_purgeable_nonvolatile: -1,
+                ledger_purgeable_volatile: 60,
                 ..TaskVmInfo::default()
             };
-            assert_eq!(task_snapshot(5, 38, &info), HostMemorySnapshot::default());
+            assert_eq!(task_snapshot(5, 84, &info), HostMemorySnapshot::default());
             assert_eq!(
                 task_snapshot(KERN_SUCCESS, 35, &info),
                 HostMemorySnapshot::default()
@@ -264,9 +396,19 @@ mod darwin {
             assert_eq!(rev0.physical_footprint_bytes, None);
             assert_eq!(rev0.compressed_bytes, Some(0));
             assert_eq!(rev0.anonymous_bytes, Some(30));
+            assert_eq!(rev0.purgeable_volatile_resident_bytes, Some(40));
+            assert_eq!(rev0.ledger_phys_footprint_peak_bytes, None);
 
             let rev1 = task_snapshot(KERN_SUCCESS, TASK_VM_INFO_REV1_COUNT, &info);
             assert_eq!(rev1.physical_footprint_bytes, Some(20));
+            assert_eq!(rev1.ledger_phys_footprint_peak_bytes, None);
+            assert_eq!(rev1.ledger_purgeable_volatile_bytes, None);
+
+            let rev3 = task_snapshot(KERN_SUCCESS, TASK_VM_INFO_REV3_COUNT, &info);
+            assert_eq!(rev3.ledger_phys_footprint_peak_bytes, Some(50));
+            // Negative ledger accounting is unavailable, not wrapped.
+            assert_eq!(rev3.ledger_purgeable_nonvolatile_bytes, None);
+            assert_eq!(rev3.ledger_purgeable_volatile_bytes, Some(60));
         }
 
         #[test]
@@ -294,6 +436,7 @@ mod darwin {
             );
             assert!(snapshot.compressed_bytes.is_some());
             assert!(snapshot.anonymous_bytes.is_some());
+            assert!(snapshot.purgeable_volatile_resident_bytes.is_some());
         }
     }
 }

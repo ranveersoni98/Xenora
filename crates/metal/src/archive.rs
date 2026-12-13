@@ -498,13 +498,108 @@ fn record_completed_save(state: &mut ArchiveState, record: CompletedArchiveSave)
 }
 
 /// Clones the shard's live archive object handle (brief lock; callers drop
-/// the clone's lock before any Metal call on it).
-fn clone_archive_object(inner: &ArchiveInner) -> Retained<ProtocolObject<dyn MTLBinaryArchive>> {
+/// the clone's lock before any Metal call on it). `None` when the shard is
+/// lazily deferred/detached and has not been materialized yet: callers that
+/// hold the shard lock materialize first (see `ensure_archive_object`);
+/// lock-free callers (trace identities, `archives_array` under an already
+/// held search guard) treat `None` as "not resident".
+fn clone_archive_object(
+    inner: &ArchiveInner,
+) -> Option<Retained<ProtocolObject<dyn MTLBinaryArchive>>> {
     inner
         .archive
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
+}
+
+/// Opens (or creates, when `path` is absent/`None`) one bare
+/// `MTLBinaryArchive` object, returning it and whether an existing file was
+/// loaded. Same leaf/size validation as [`PipelineBinaryArchive::open`].
+fn open_or_create_archive_object(
+    device: &ProtocolObject<dyn MTLDevice>,
+    path: Option<&Path>,
+) -> Result<(Retained<ProtocolObject<dyn MTLBinaryArchive>>, bool), MetalError> {
+    let mut opened_existing = false;
+    autoreleasepool(|_| {
+        let descriptor = MTLBinaryArchiveDescriptor::new();
+        if let Some(archive_path) = path
+            && let Some(meta) = inspect_leaf_path(archive_path, "open_or_create_archive")?
+        {
+            if meta.len() > MAX_ARCHIVE_BYTES {
+                return Err(MetalError::new(
+                    "open_or_create_archive",
+                    format!(
+                        "archive file ({} bytes) exceeds {}-byte bound",
+                        meta.len(),
+                        MAX_ARCHIVE_BYTES
+                    ),
+                ));
+            }
+            let url = path_to_file_url(archive_path, "open_or_create_archive")?;
+            descriptor.setUrl(Some(&url));
+            opened_existing = true;
+        }
+        let archive = device
+            .newBinaryArchiveWithDescriptor_error(&descriptor)
+            .map_err(|error| {
+                MetalError::new(
+                    "newBinaryArchiveWithDescriptor",
+                    error.localizedDescription().to_string(),
+                )
+            })?;
+        Ok((archive, opened_existing))
+    })
+}
+
+/// Materializes the shard's `MTLBinaryArchive` object from its remembered
+/// source path when it is currently deferred/detached. Must be called with
+/// `state` held: that lock is the singleflight (other searchers either
+/// block on it in `lock_for_search` or skip this shard via try-lock), and
+/// no other lock is taken before the leaf `archive` mutex on install.
+/// Opening runs under `state` exactly like the reopen in
+/// `apply_completed_periodic_save`. Failures latch `lazy_open_failed` (one
+/// log line, no per-build retry) and leave the shard unloaded; searches
+/// then miss on this shard and compile from source.
+fn ensure_archive_object(inner: &ArchiveInner, state: &mut ArchiveState) -> bool {
+    if inner
+        .archive
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some()
+    {
+        return true;
+    }
+    if state.lazy_open_failed {
+        return false;
+    }
+    let source = inner
+        .source_path
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    match open_or_create_archive_object(&inner.device, source.as_deref()) {
+        Ok((archive, opened_existing)) => {
+            state.stats.opened_existing |= opened_existing;
+            *inner
+                .archive
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(archive);
+            true
+        }
+        Err(error) => {
+            eprintln!(
+                "xenora-metal: lazy binary archive open failed for {}: {error} \
+                 (shard stays unloaded this session; builds miss on it and compile from source)",
+                source
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "<empty archive>".to_string())
+            );
+            state.lazy_open_failed = true;
+            false
+        }
+    }
 }
 
 /// Folds this object's counters into [`ArchiveState::stats_base`] and
@@ -592,6 +687,7 @@ fn apply_completed_periodic_save(inner: &ArchiveInner, state: &mut ArchiveState)
     let Some(record) = state.completed_save.take() else {
         return false;
     };
+    let saved_path = record.path.clone();
     match record.outcome {
         Ok(_) => {
             let replacement = match reopen_archive_object(&inner.device, &record.path) {
@@ -603,10 +699,7 @@ fn apply_completed_periodic_save(inner: &ArchiveInner, state: &mut ArchiveState)
                         record.path.display()
                     );
                     match PipelineBinaryArchive::create_empty(&inner.device) {
-                        Ok(fresh) => {
-                            let obj = clone_archive_object_from(&fresh.inner);
-                            Some(obj)
-                        }
+                        Ok(fresh) => clone_archive_object_from(&fresh.inner),
                         Err(error) => {
                             eprintln!(
                                 "xenora-metal: creating a fresh binary archive failed too: \
@@ -624,7 +717,11 @@ fn apply_completed_periodic_save(inner: &ArchiveInner, state: &mut ArchiveState)
                 *inner
                     .archive
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = fresh;
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fresh);
+                *inner
+                    .source_path
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(saved_path.clone());
             } else {
                 state.autosave_failed = true;
             }
@@ -650,6 +747,10 @@ fn apply_completed_periodic_save(inner: &ArchiveInner, state: &mut ArchiveState)
                     .archive
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = obj;
+                *inner
+                    .source_path
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             }
         }
     }
@@ -660,7 +761,7 @@ fn apply_completed_periodic_save(inner: &ArchiveInner, state: &mut ArchiveState)
 /// fallback path above).
 fn clone_archive_object_from(
     inner: &ArchiveInner,
-) -> Retained<ProtocolObject<dyn MTLBinaryArchive>> {
+) -> Option<Retained<ProtocolObject<dyn MTLBinaryArchive>>> {
     clone_archive_object(inner)
 }
 
@@ -693,6 +794,10 @@ struct ArchiveState {
     /// the autosave poll or the finish-time flush in `save_to_path`.
     /// `None` until the writer thread records it.
     completed_save: Option<CompletedArchiveSave>,
+    /// A lazy (deferred/detached) shard's first materialization failed;
+    /// don't retry the Metal open on every build (one log line per
+    /// session per shard). Cleared by `detach_loaded_object_keeping_path`.
+    lazy_open_failed: bool,
 }
 
 /// Shared inner of one binary-archive shard.
@@ -711,7 +816,20 @@ struct ArchiveInner {
     /// this lock and drops it before calling Metal, so the lock is never
     /// held across a Metal call. Lock order is always `state` before this
     /// mutex (the search/serialize paths hold `state` throughout).
-    archive: std::sync::Mutex<Retained<ProtocolObject<dyn MTLBinaryArchive>>>,
+    ///
+    /// `None` means lazily deferred/detached: no `MTLBinaryArchive` object
+    /// is resident for this shard (see `PipelineBinaryArchive::deferred`
+    /// and `detach_loaded_object_keeping_path`) until the next shard-lock
+    /// acquisition materializes it from `source_path`. This is the
+    /// retention cut: attaching 16 shards no longer makes 16 archives
+    /// resident when each render build searches only its FNV-selected one.
+    archive: std::sync::Mutex<Option<Retained<ProtocolObject<dyn MTLBinaryArchive>>>>,
+    /// File this shard was opened from / last saved to, remembered so a
+    /// deferred/detached shard can materialize lazily. `None` for a purely
+    /// in-memory archive. Written at construction and by the
+    /// periodic-save replacement/detach paths, always under `state` or
+    /// before the shard is shared.
+    source_path: std::sync::Mutex<Option<PathBuf>>,
     /// Owning device, retained so a self-replacement can reopen the
     /// just-written file without the caller threading a device through
     /// the shard-lock helpers.
@@ -1045,7 +1163,10 @@ impl<'a> PipelineArchiveSearchGuard<'a> {
         descriptor: &MTLRenderPipelineDescriptor,
     ) -> Result<(), MetalError> {
         let identity = self.archive.trace_identity();
-        let archive = clone_archive_object(&self.archive.inner);
+        let Some(archive) = clone_archive_object(&self.archive.inner) else {
+            // Lazy open failed (latched in lock_for_search); skip harvest.
+            return Ok(());
+        };
         let result =
             add_render_pipeline_functions_locked(&archive, identity, &mut self.state, descriptor);
         // Periodic render save: this guard holds the shard lock across
@@ -1208,7 +1329,8 @@ impl PipelineBinaryArchive {
 
             Ok(Self {
                 inner: std::sync::Arc::new(ArchiveInner {
-                    archive: std::sync::Mutex::new(archive),
+                    archive: std::sync::Mutex::new(Some(archive)),
+                    source_path: std::sync::Mutex::new(path.map(|p| p.to_path_buf())),
                     device: device.retain(),
                     periodic_save_path: std::sync::Mutex::new(None),
                     shader_validation,
@@ -1226,6 +1348,7 @@ impl PipelineBinaryArchive {
                         autosave_failed: false,
                         serialized: false,
                         completed_save: None,
+                        lazy_open_failed: false,
                     }),
                     save_pending: AtomicBool::new(false),
                     queued_saves: AtomicU64::new(0),
@@ -1233,6 +1356,80 @@ impl PipelineBinaryArchive {
                 }),
             })
         })
+    }
+
+    /// Creates a lazily-deferred shard for `path`: validates the leaf/size
+    /// exactly like [`Self::open`] (absent file is fine, it will be created
+    /// empty on first use) but does NOT create the `MTLBinaryArchive`
+    /// object, so attaching many shards keeps only the eagerly-opened ones
+    /// resident. The object materializes on the first shard-lock
+    /// acquisition for this shard (`lock_for_search`/`try_lock_for_search`,
+    /// direct adds, or a save), via [`ensure_archive_object`]. A Metal-open
+    /// failure that eager attach would have surfaced is therefore deferred
+    /// to first use, where it is logged once and the shard misses.
+    pub(crate) fn deferred(
+        device: &ProtocolObject<dyn MTLDevice>,
+        path: &Path,
+    ) -> Result<Self, MetalError> {
+        if let Some(meta) = inspect_leaf_path(path, "deferred_binary_archive")?
+            && meta.len() > MAX_ARCHIVE_BYTES
+        {
+            return Err(MetalError::new(
+                "deferred_binary_archive",
+                format!(
+                    "archive file ({} bytes) exceeds {}-byte bound",
+                    meta.len(),
+                    MAX_ARCHIVE_BYTES
+                ),
+            ));
+        }
+        Ok(Self {
+            inner: std::sync::Arc::new(ArchiveInner {
+                archive: std::sync::Mutex::new(None),
+                source_path: std::sync::Mutex::new(Some(path.to_path_buf())),
+                device: device.retain(),
+                periodic_save_path: std::sync::Mutex::new(None),
+                shader_validation: current_shader_validation(),
+                state: std::sync::Mutex::new(ArchiveState {
+                    stats: BinaryArchiveStats::default(),
+                    stats_base: BinaryArchiveStats::default(),
+                    autosave_failed: false,
+                    serialized: false,
+                    completed_save: None,
+                    lazy_open_failed: false,
+                }),
+                save_pending: AtomicBool::new(false),
+                queued_saves: AtomicU64::new(0),
+                dropped_saves: AtomicU64::new(0),
+            }),
+        })
+    }
+
+    /// Detaches the resident archive object, keeping `path` as the source
+    /// to reopen from on next use. Only when clean: no save pending or
+    /// awaiting collection and the object was not serialized (i.e. call
+    /// it right after a successful save has been collected and the shard
+    /// replaced, as the compute autosave poll does). Otherwise a no-op:
+    /// dropping the object then would lose unsaved harvests or race the
+    /// writer. Takes the shard lock blocking; callers must not already
+    /// hold it (the compute poll calls it after its try-lock poll and
+    /// wrapper replacement have released it).
+    pub(crate) fn detach_loaded_object_keeping_path(&self, path: &Path) {
+        let mut state = self.lock_state();
+        if state.serialized || state.completed_save.is_some() || self.save_pending() {
+            return;
+        }
+        *self
+            .inner
+            .source_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path.to_path_buf());
+        *self
+            .inner
+            .archive
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        state.lazy_open_failed = false;
     }
 
     /// Returns whether shader validation was active when this archive was opened.
@@ -1370,6 +1567,8 @@ impl PipelineBinaryArchive {
         // the search, so the search and any harvest use the fresh,
         // never-serialized replacement object.
         apply_completed_periodic_save(&self.inner, &mut state);
+        // Lazy shards materialize here, under the shard lock (singleflight).
+        ensure_archive_object(&self.inner, &mut state);
         PipelineArchiveSearchGuard {
             archive: self,
             state,
@@ -1387,6 +1586,7 @@ impl PipelineBinaryArchive {
         // Same periodic-save collection as `lock_for_search`: at most one
         // reopen per interval, under this shard's lock only.
         apply_completed_periodic_save(&self.inner, &mut state);
+        ensure_archive_object(&self.inner, &mut state);
         Some(PipelineArchiveSearchGuard {
             archive: self,
             state,
@@ -1425,11 +1625,13 @@ impl PipelineBinaryArchive {
     /// object across Rust moves of the wrapper (unlike the wrapper's own
     /// address inside a `Vec`). For binary-archive trace lines only.
     pub(crate) fn trace_identity(&self) -> String {
-        let archive = clone_archive_object(&self.inner);
-        format!(
-            "{:p}",
-            Retained::as_ptr(&archive).cast::<std::ffi::c_void>()
-        )
+        match clone_archive_object(&self.inner) {
+            Some(archive) => format!(
+                "{:p}",
+                Retained::as_ptr(&archive).cast::<std::ffi::c_void>()
+            ),
+            None => String::from("lazy"),
+        }
     }
 
     /// Records the compiled machine code for `function` into this archive.
@@ -1438,7 +1640,10 @@ impl PipelineBinaryArchive {
         function: &ProtocolObject<dyn MTLFunction>,
     ) -> Result<(), MetalError> {
         let mut state = self.lock_state();
-        let archive = clone_archive_object(&self.inner);
+        ensure_archive_object(&self.inner, &mut state);
+        let Some(archive) = clone_archive_object(&self.inner) else {
+            return Ok(());
+        };
         add_compute_function_locked(&archive, &mut state, function)
     }
 
@@ -1457,7 +1662,10 @@ impl PipelineBinaryArchive {
     ) -> Result<(), MetalError> {
         let identity = self.trace_identity();
         let mut state = self.lock_state();
-        let archive = clone_archive_object(&self.inner);
+        ensure_archive_object(&self.inner, &mut state);
+        let Some(archive) = clone_archive_object(&self.inner) else {
+            return Ok(());
+        };
         let result =
             add_render_pipeline_functions_locked(&archive, identity, &mut state, descriptor);
         drop(state);
@@ -1472,9 +1680,15 @@ impl PipelineBinaryArchive {
     /// for a creation-time search must hold this shard's search lock
     /// ([`Self::lock_for_search`]) across that search.
     pub fn as_archives_array(&self) -> Retained<NSArray<ProtocolObject<dyn MTLBinaryArchive>>> {
-        let archive = clone_archive_object(&self.inner);
-        let archive_ref: &ProtocolObject<dyn MTLBinaryArchive> = &archive;
-        NSArray::from_slice(&[archive_ref])
+        // Lock-free by design (callers may hold the search guard, which
+        // materialized the shard): a deferred shard yields an empty array.
+        match clone_archive_object(&self.inner) {
+            Some(archive) => {
+                let archive_ref: &ProtocolObject<dyn MTLBinaryArchive> = &archive;
+                NSArray::from_slice(&[archive_ref])
+            }
+            None => NSArray::from_slice(&[] as &[&ProtocolObject<dyn MTLBinaryArchive>]),
+        }
     }
 
     /// Returns an `NSArray` containing every archive in `archives`, in order,
@@ -1486,9 +1700,11 @@ impl PipelineBinaryArchive {
     pub fn archives_array(
         archives: &[Self],
     ) -> Retained<NSArray<ProtocolObject<dyn MTLBinaryArchive>>> {
+        // Deferred shards are skipped (search callers hold search guards,
+        // which materialized their shards before calling this).
         let archive_objs: Vec<Retained<ProtocolObject<dyn MTLBinaryArchive>>> = archives
             .iter()
-            .map(|archive| clone_archive_object(&archive.inner))
+            .filter_map(|archive| clone_archive_object(&archive.inner))
             .collect();
         let archive_refs: Vec<&ProtocolObject<dyn MTLBinaryArchive>> =
             archive_objs.iter().map(|archive| &**archive).collect();
@@ -1532,7 +1748,7 @@ impl PipelineBinaryArchive {
             } else {
                 let searched_objs: Vec<Retained<ProtocolObject<dyn MTLBinaryArchive>>> = guards
                     .iter()
-                    .map(|(_, guard)| clone_archive_object(&guard.archive.inner))
+                    .filter_map(|(_, guard)| clone_archive_object(&guard.archive.inner))
                     .collect();
                 let searched: Vec<&ProtocolObject<dyn MTLBinaryArchive>> =
                     searched_objs.iter().map(|archive| &**archive).collect();
@@ -1571,12 +1787,17 @@ impl PipelineBinaryArchive {
         autoreleasepool(|_| {
             let mut state = self.lock_state();
             apply_completed_periodic_save(&self.inner, &mut state);
+            ensure_archive_object(&self.inner, &mut state);
             let descriptor = MTLComputePipelineDescriptor::new();
             descriptor.setComputeFunction(Some(function));
             let archive_obj = clone_archive_object(&self.inner);
-            let archive_ref: &ProtocolObject<dyn MTLBinaryArchive> = &archive_obj;
-            let archives = NSArray::from_slice(&[archive_ref]);
-            descriptor.setBinaryArchives(Some(&archives));
+            let archives = archive_obj.as_ref().map(|archive_obj| {
+                let archive_ref: &ProtocolObject<dyn MTLBinaryArchive> = archive_obj;
+                NSArray::from_slice(&[archive_ref])
+            });
+            if let Some(archives) = &archives {
+                descriptor.setBinaryArchives(Some(archives));
+            }
             state.stats.archive_lookups = state.stats.archive_lookups.saturating_add(1);
             let created = device
                 .newComputePipelineStateWithDescriptor_options_reflection_error(
@@ -1841,7 +2062,15 @@ fn serialize_shard_to_path(inner: &ArchiveInner, path: &Path) -> Result<u64, Met
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let archive_obj = clone_archive_object(inner);
+    // A deferred/detached shard (e.g. finish-time save of a never-used
+    // shard) materializes from its source path under this same lock.
+    ensure_archive_object(inner, &mut state);
+    let Some(archive_obj) = clone_archive_object(inner) else {
+        return Err(MetalError::new(
+            "save_binary_archive",
+            "binary archive object is not loaded (lazy open failed); cannot serialize",
+        ));
+    };
     let mut trace = BinaryArchiveTraceGuard::begin(
         "serialize_to_url",
         format!(
@@ -2042,13 +2271,40 @@ pub fn sanitize_device_slug(name: &str) -> String {
     }
 }
 
+/// Manual layout version of the on-disk binary-archive namespace.
+///
+/// Bump this (by one) whenever a change can make previously harvested
+/// archive entries be filed, searched, or compiled under different rules
+/// than the pipeline identity Metal itself matches on -- MSL source,
+/// entry names, and the pipeline descriptor are matched by Metal, so a
+/// translator change that alters the emitted MSL already misses in the
+/// archive. What Metal does *not* see in that identity is this crate's
+/// `MTLCompileOptions` (see `compile_options` in `compute_parts`, currently
+/// Safe math mode with Precise floating-point functions): harvesting under
+/// one set of options and hitting under another would silently reuse a
+/// binary compiled with the old options. Bump together with
+/// [`BINARY_ARCHIVE_COMPILER_OPTIONS_FINGERPRINT`] on any such change.
+pub const BINARY_ARCHIVE_LAYOUT_VERSION: u32 = 1;
+
+/// Fingerprint of the compile options every archive-harvested pipeline is
+/// compiled with (Safe math mode, Precise floating-point functions; see
+/// [`BINARY_ARCHIVE_LAYOUT_VERSION`]). Bump -- and bump the layout version
+/// -- when `compile_options` changes any option that can affect generated
+/// code; a label-only edit here is not a substitute for the bump.
+const BINARY_ARCHIVE_COMPILER_OPTIONS_FINGERPRINT: &str = "safe-precise";
+
 /// Directory name identifying one binary-archive cache namespace: the
 /// sanitized device slug, the low 32 bits of the FNV-1a 64-bit hash of the
 /// full device name as eight hex digits, the GPU family (`0` when unknown),
-/// the macOS version, and the shader-validation mode. Two devices whose
-/// names sanitize alike still differ here unless their full names also
-/// collide in the low 32 hash bits. This is a cache namespace label, not a
-/// claim about the devices involved.
+/// the macOS version (the available proxy for the OS-bundled Metal driver
+/// generation), the shader-validation mode, and a Xenora fingerprint
+/// segment (archive layout version, this crate's package version, and the
+/// compile-options fingerprint). Two devices whose names sanitize alike
+/// still differ here unless their full names also collide in the low 32
+/// hash bits. This is a cache namespace label, not a claim about the
+/// devices involved. A fingerprint-segment change deliberately orphans the
+/// previous namespace (its files are left in place, unsearched) rather
+/// than risk serving entries harvested under different rules.
 pub fn binary_archive_identity_dir(
     device_name: &str,
     os: (isize, isize, isize),
@@ -2059,9 +2315,12 @@ pub fn binary_archive_identity_dir(
     let fnv8 = fnv1a_64(&[device_name.as_bytes()]) as u32;
     let (major, minor, patch) = os;
     format!(
-        "{slug}-{fnv8:08x}-f{}-macos{major}.{minor}.{patch}-val{}",
+        "{slug}-{fnv8:08x}-f{}-macos{major}.{minor}.{patch}-val{}-xv{}-pkg{}-cc{}",
         family.unwrap_or(0),
         u8::from(shader_validation),
+        BINARY_ARCHIVE_LAYOUT_VERSION,
+        env!("CARGO_PKG_VERSION"),
+        BINARY_ARCHIVE_COMPILER_OPTIONS_FINGERPRINT,
     )
 }
 
@@ -2134,13 +2393,14 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        ArchiveSaveEnqueue, ArchiveState, AsyncSaveQueue, BinaryArchiveStats, CompletedArchiveSave,
-        HarvestAdmission, MAX_ARCHIVE_BYTES, MAX_ATTACHED_BINARY_ARCHIVES,
-        MAX_HARVESTED_FUNCTIONS_PER_SHARD, RENDER_ARCHIVE_AUTOSAVE_EVERY_ADDS,
-        binary_archive_identity_dir, ensure_not_serialized, fnv1a_64, fold_stats_for_replacement,
-        harvest_admission, record_completed_save, render_autosave_due, sanitize_device_slug,
-        shard_file_names, shard_index, validate_attached_archive_count,
-        validate_serialized_archive_len,
+        ArchiveSaveEnqueue, ArchiveState, AsyncSaveQueue,
+        BINARY_ARCHIVE_COMPILER_OPTIONS_FINGERPRINT, BINARY_ARCHIVE_LAYOUT_VERSION,
+        BinaryArchiveStats, CompletedArchiveSave, HarvestAdmission, MAX_ARCHIVE_BYTES,
+        MAX_ATTACHED_BINARY_ARCHIVES, MAX_HARVESTED_FUNCTIONS_PER_SHARD,
+        RENDER_ARCHIVE_AUTOSAVE_EVERY_ADDS, binary_archive_identity_dir, ensure_not_serialized,
+        fnv1a_64, fold_stats_for_replacement, harvest_admission, record_completed_save,
+        render_autosave_due, sanitize_device_slug, shard_file_names, shard_index,
+        validate_attached_archive_count, validate_serialized_archive_len,
     };
 
     #[test]
@@ -2235,6 +2495,7 @@ mod tests {
             autosave_failed: false,
             serialized: true,
             completed_save: None,
+            lazy_open_failed: false,
         };
         fold_stats_for_replacement(&mut state);
         assert_eq!(
@@ -2340,6 +2601,7 @@ mod tests {
             autosave_failed: false,
             serialized: false,
             completed_save: None,
+            lazy_open_failed: false,
         };
         assert!(record_completed_save(
             &mut state,
@@ -2502,7 +2764,15 @@ mod tests {
         );
         // The hash component is the low 32 bits of the existing FNV-1a helper.
         let fnv8 = fnv1a_64(&[b"Apple M4"]) as u32;
-        assert_eq!(first, format!("apple-m4-{fnv8:08x}-f9-macos26.3.1-val1"));
+        assert_eq!(
+            first,
+            format!(
+                "apple-m4-{fnv8:08x}-f9-macos26.3.1-val1-xv{}-pkg{}-cc{}",
+                BINARY_ARCHIVE_LAYOUT_VERSION,
+                env!("CARGO_PKG_VERSION"),
+                BINARY_ARCHIVE_COMPILER_OPTIONS_FINGERPRINT,
+            )
+        );
         // Distinct devices differ even when their slugs would collide.
         assert_ne!(
             first,
@@ -2512,10 +2782,11 @@ mod tests {
             first,
             binary_archive_identity_dir("Apple M5", os, Some(9), true)
         );
-        // Unknown family and validation-off encodings.
+        // Unknown family and validation-off encodings (the Xenora
+        // fingerprint segment still trails the validation component).
         assert!(
             binary_archive_identity_dir("Apple M4", os, None, false)
-                .ends_with("-f0-macos26.3.1-val0")
+                .contains("-f0-macos26.3.1-val0-xv")
         );
         assert!(
             binary_archive_identity_dir("???", (0, 0, 0), Some(7), false)

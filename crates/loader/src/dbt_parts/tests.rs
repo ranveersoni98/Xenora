@@ -1136,7 +1136,14 @@
             .jit
             .emit_block(&vec![0xD503_201F; engine.jit.capacity() / size_of::<u32>()])
             .unwrap();
-        engine.recycle_jit();
+        // Recreate the pre-discard recycle residue this test is about:
+        // plain `clear()` retires the epoch but leaves
+        // `written_since_discard` at the large prior-epoch value, so the
+        // inactive suffix still spans (used, capacity). Production
+        // `recycle_jit` now advises MADV_FREE itself via `discard_code`,
+        // which resets that counter — the residue is set up directly.
+        engine.retire_translations();
+        engine.jit.clear();
         engine
             .select_block(ENTRY, &memory, MAX_BLOCK_INSTRUCTIONS)
             .unwrap();

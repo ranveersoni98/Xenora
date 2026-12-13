@@ -347,11 +347,17 @@ impl GraphicsContext {
                 // Spanning-view guard: a live resource is not enough —
                 // the view's own byte span must fit the backing creation
                 // proved (`desc.width` for buffers, as the recording.rs
-                // validators bound) or the bytes actually present
-                // (`data.len()`, the span `read_resource_with_backing`
-                // enforces). Only the larger proven bound is used, and
-                // only for generic-map resources: MSAA-registry views
-                // carry no capacity here and are not guessed at.
+                // validators bound), the bytes present (`data.len()`),
+                // or the logical shadow capacity (`shadow_len`). The
+                // shadow term is load-bearing for guest-backed textures:
+                // `bind_proven_guest_backing` drops the shadow bytes
+                // (`data` empty) while keeping the proven span in
+                // `shadow_len`, so a texture raw view over such backing
+                // (created with no span check of its own) would otherwise
+                // measure capacity 0 and fault every legit in-span view.
+                // Only the larger proven bound is used, and only for
+                // generic-map resources: MSAA-registry views carry no
+                // capacity here and are not guessed at.
                 if let Some(view_end) = Self::descriptor_view_byte_end(descriptor) {
                     let capacity = Self::descriptor_span_capacity_cached(
                         &mut span_cache,
@@ -364,7 +370,7 @@ impl GraphicsContext {
                                 } else {
                                     0
                                 };
-                                (res.data.len() as u64).max(declared)
+                                (res.data.len() as u64).max(declared).max(res.shadow_len)
                             })
                         },
                     );
@@ -857,6 +863,47 @@ impl GraphicsContext {
         queue: GraphicsHandle,
         list: GraphicsHandle,
     ) -> Result<(), GraphicsError> {
+        self.preflight_command_submission_with_in_flight(queue, list, None)
+    }
+
+    /// Snapshot of every list currently in flight on any queue, taken
+    /// once per batch submission. Steady state this is empty (the
+    /// synchronous executor retires an entry on success; only a failed
+    /// submission stays in flight until its list is reset), so building
+    /// it is one pass over the queues instead of one all-queues scan per
+    /// list per preflight pass.
+    fn in_flight_list_snapshot(&self) -> std::collections::HashSet<GraphicsHandle> {
+        let capacity = self
+            .queues
+            .values()
+            .fold(0usize, |total, queue| total.saturating_add(queue.in_flight.len()));
+        let mut snapshot = std::collections::HashSet::with_capacity(capacity);
+        for queue in self.queues.values() {
+            for submission in &queue.in_flight {
+                snapshot.insert(submission.list);
+            }
+        }
+        snapshot
+    }
+
+    /// `preflight_command_submission` with the in-flight membership test
+    /// answered from `in_flight` when a caller supplies a snapshot taken
+    /// at the start of the same batch. Every other check (queue/list
+    /// lookup, device, list type, recording state, empty-list sample)
+    /// still runs against live state on every call, so a snapshot only
+    /// replaces the repeated all-queues scan, never a validation. With
+    /// `None` the membership test is the original all-queues scan.
+    /// A supplied snapshot is sound only for the batch that took it:
+    /// `execute_command_lists` rejects duplicates up front and aborts on
+    /// the first execution failure, so between the snapshot and a later
+    /// list's preflight the only in-flight mutations are earlier lists
+    /// of the same batch, which are never the list being checked.
+    fn preflight_command_submission_with_in_flight(
+        &self,
+        queue: GraphicsHandle,
+        list: GraphicsHandle,
+        in_flight: Option<&std::collections::HashSet<GraphicsHandle>>,
+    ) -> Result<(), GraphicsError> {
         let queue = self
             .queues
             .get(&queue)
@@ -890,11 +937,14 @@ impl GraphicsContext {
                 );
             }
         }
-        if self
-            .queues
-            .values()
-            .any(|q| q.in_flight.iter().any(|s| s.list == list))
-        {
+        let already_in_flight = match in_flight {
+            Some(snapshot) => snapshot.contains(&list),
+            None => self
+                .queues
+                .values()
+                .any(|q| q.in_flight.iter().any(|s| s.list == list)),
+        };
+        if already_in_flight {
             return Err(GraphicsError::SubmissionFailed);
         }
         Ok(())
@@ -917,16 +967,45 @@ impl GraphicsContext {
         if !self.queues.contains_key(&queue) {
             return Err(GraphicsError::InvalidQueueHandle);
         }
+        // One in-flight snapshot for the whole batch: the preflight pass
+        // below and the per-list preflight inside execution then answer
+        // membership in O(1) instead of rescanning every queue's
+        // in-flight vec for every list, twice (batch pass + execution).
+        let in_flight_snapshot = self.in_flight_list_snapshot();
         for (index, &list) in lists.iter().enumerate() {
-            self.preflight_command_submission(queue, list)?;
+            self.preflight_command_submission_with_in_flight(
+                queue,
+                list,
+                Some(&in_flight_snapshot),
+            )?;
             if lists[..index].contains(&list) {
                 return Err(GraphicsError::Unsupported(
                     "duplicate list in synchronous batch",
                 ));
             }
         }
+        // Resolve the backend once for the batch (previously re-cloned
+        // per list via `execute_command_list`, whose ReadOnly-memory
+        // wrapper this reproduces) and thread the same snapshot into
+        // each list's execution preflight.
+        let backend_closure = self.backend.clone();
+        let backend_id = self.backend_id;
+        let renderer_ref: Option<&BackendRenderer<'_>> = match &backend_closure {
+            Some(arc) => {
+                let renderer: &BackendRenderer<'_> = arc.as_ref();
+                Some(renderer)
+            }
+            None => None,
+        };
         for &list in lists {
-            self.execute_command_list(queue, list, memory)?;
+            self.execute_command_list_internal_with_in_flight(
+                queue,
+                list,
+                PhoenixV27Memory::ReadOnly(memory),
+                renderer_ref,
+                backend_id,
+                Some(&in_flight_snapshot),
+            )?;
         }
         Ok(())
     }
@@ -944,13 +1023,37 @@ impl GraphicsContext {
         &mut self,
         queue: GraphicsHandle,
         list: GraphicsHandle,
-        mut memory_access: PhoenixV27Memory<'_>,
+        memory_access: PhoenixV27Memory<'_>,
         backend_renderer: Option<&BackendRenderer<'_>>,
         backend_id: GraphicsBackendId,
     ) -> Result<ExecutionOutcome, GraphicsError> {
+        self.execute_command_list_internal_with_in_flight(
+            queue,
+            list,
+            memory_access,
+            backend_renderer,
+            backend_id,
+            None,
+        )
+    }
+
+    /// `execute_command_list_internal` with the preflight in-flight test
+    /// answered from a batch snapshot (see
+    /// `preflight_command_submission_with_in_flight`); `None` keeps the
+    /// original all-queues scan for single-list callers.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_command_list_internal_with_in_flight(
+        &mut self,
+        queue: GraphicsHandle,
+        list: GraphicsHandle,
+        mut memory_access: PhoenixV27Memory<'_>,
+        backend_renderer: Option<&BackendRenderer<'_>>,
+        backend_id: GraphicsBackendId,
+        in_flight: Option<&std::collections::HashSet<GraphicsHandle>>,
+    ) -> Result<ExecutionOutcome, GraphicsError> {
         let submission_started_ns = monotonic_nanos();
         let textured_backend = self.textured_backend.clone();
-        self.preflight_command_submission(queue, list)?;
+        self.preflight_command_submission_with_in_flight(queue, list, in_flight)?;
 
         if self.phoenix_v33_pending(queue) {
             return Err(GraphicsError::Unsupported(
@@ -2726,7 +2829,7 @@ impl GraphicsContext {
                             .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
                             .and_then(|p| p.compiled.as_ref())
                             .filter(|_| ctx.rdna2_backend.is_some())
-                            .map(|c| (c.msl.as_str(), ctx.rdna2_backend.as_ref().unwrap()));
+                            .map(|c| (&*c.msl, ctx.rdna2_backend.as_ref().unwrap()));
                         self.textured_draw_with_pipeline(
                             memory,
                             &st.bindings,
@@ -2746,7 +2849,7 @@ impl GraphicsContext {
                             .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
                             .and_then(|p| p.compiled.as_ref())
                             .filter(|_| ctx.rdna2_backend.is_some())
-                            .map(|c| (c.msl.as_str(), ctx.rdna2_backend.as_ref().unwrap()));
+                            .map(|c| (&*c.msl, ctx.rdna2_backend.as_ref().unwrap()));
                         let mut pixels = if let Some((msl, r)) = custom_msl {
                             r(&Rdna2Draw {
                                 msl,
@@ -2973,7 +3076,7 @@ impl GraphicsContext {
                             .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
                             .and_then(|p| p.compiled.as_ref())
                             .filter(|_| ctx.rdna2_backend.is_some())
-                            .map(|c| (c.msl.as_str(), ctx.rdna2_backend.as_ref().unwrap()));
+                            .map(|c| (&*c.msl, ctx.rdna2_backend.as_ref().unwrap()));
                         let (pixels, coverage) = self.textured_draw_with_pipeline(
                             memory,
                             &st.bindings,
@@ -3146,7 +3249,7 @@ impl GraphicsContext {
                     .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
                     .and_then(|p| p.compiled.as_ref())
                     .filter(|_| ctx.rdna2_backend.is_some())
-                    .map(|c| (c.msl.as_str(), ctx.rdna2_backend.as_ref().unwrap()));
+                    .map(|c| (&*c.msl, ctx.rdna2_backend.as_ref().unwrap()));
                 // The native backend needs its renderer. Without one the
                 // draw cannot run at all, so that error is reported
                 // before the vertices are read.
@@ -4095,6 +4198,54 @@ mod root_binding_tests {
         assert!(
             g.check_table_descriptors_live(&g.descriptor_heaps[&heap.id], &ranges, 0)
                 .is_ok()
+        );
+        // Guest-backed texture: binding proven backing drops the shadow
+        // bytes (`data` empty, `shadow_len` kept). A raw view spanning
+        // exactly the proven span must pass on `shadow_len` capacity,
+        // and one element past it must still fail — capacity must not
+        // collapse to 0, nor become unbounded.
+        let texture = g
+            .create_committed_resource(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Texture2D,
+                    width: 8,
+                    height: 2,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: false,
+                },
+                ResourceStates::COMMON,
+                None,
+            )
+            .unwrap();
+        g.bind_proven_guest_backing(texture, 0x10_000, 4096).unwrap();
+        assert_eq!(g.resources[&texture].data.len(), 0);
+        assert_eq!(g.resources[&texture].shadow_len, 64);
+        write(
+            &mut g,
+            Descriptor::RawBufferSrv {
+                resource: texture,
+                _offset: 32,
+                _element_count: 8,
+            },
+        );
+        assert!(
+            g.check_table_descriptors_live(&g.descriptor_heaps[&heap.id], &ranges, 0)
+                .is_ok(),
+            "in-span view over dropped-shadow backing must pass on shadow_len"
+        );
+        write(
+            &mut g,
+            Descriptor::RawBufferSrv {
+                resource: texture,
+                _offset: 32,
+                _element_count: 9,
+            },
+        );
+        assert_eq!(
+            g.check_table_descriptors_live(&g.descriptor_heaps[&heap.id], &ranges, 0),
+            Err(GraphicsError::ResourceLifetimeViolation)
         );
     }
 

@@ -104,12 +104,62 @@ fn allocate_deferred_pipeline(
 // container admission (V36/V33B acceptance), `phoenix_v70_capture_slot86`
 // and native compilation still run per attempt, and failures of native
 // creation are never memoized (a backend installed later must be able to
-// turn an earlier unsupported attempt into a success). Bounded: at the
-// entry cap the cache stops inserting (no eviction).
+// turn an earlier unsupported attempt into a success). Bounded by
+// charged bytes (below), with the entry cap kept as a secondary guard
+// against many tiny entries: on insertion the oldest entries (BTreeMap
+// `pop_first`, i.e. lexicographic key order, not recency) are evicted
+// until the new entry fits, replacing the former stop-inserting at the
+// cap. An evicted entry is simply recomputed on its next attempt.
 const SLOT86_NUMERIC_CACHE_MAX: usize = 4096;
-static SLOT86_NUMERIC_CACHE: Mutex<
-    BTreeMap<Vec<u8>, Result<Vec<crate::cci::PhoenixV3Program>, &'static str>>,
-> = Mutex::new(BTreeMap::new());
+/// Charged-byte budget for SLOT86_NUMERIC_CACHE. 256 MiB holds the few
+/// hundred distinct containers a boot enumerates (see above) even at
+/// ~0.5-1 MiB of key (full container) plus extracted code per entry,
+/// while capping the cache at ~3% of an 8 GiB base Apple Silicon
+/// unified-memory machine. The former count-only cap allowed
+/// 4096 entries of unbounded key/value size (multi-GiB worst case).
+const SLOT86_NUMERIC_CACHE_BYTE_BUDGET: usize = 256 * 1024 * 1024;
+
+struct Slot86NumericCache {
+    map: BTreeMap<
+        Vec<u8>,
+        (usize, Result<Vec<crate::cci::PhoenixV3Program>, &'static str>),
+    >,
+    /// Summed charged bytes of all entries (key + value, see
+    /// `slot86_numeric_cache_entry_bytes`); maintained on every
+    /// insert/replace/evict so the budget check is O(1).
+    bytes: usize,
+}
+
+static SLOT86_NUMERIC_CACHE: Mutex<Slot86NumericCache> = Mutex::new(Slot86NumericCache {
+    map: BTreeMap::new(),
+    bytes: 0,
+});
+
+fn slot86_numeric_cache_value_bytes(
+    value: &Result<Vec<crate::cci::PhoenixV3Program>, &'static str>,
+) -> usize {
+    match value {
+        Err(_) => std::mem::size_of::<&'static str>(),
+        Ok(programs) => {
+            let mut total = std::mem::size_of_val(programs.as_slice());
+            for program in programs {
+                total = total
+                    .saturating_add(std::mem::size_of_val(program))
+                    .saturating_add(program.code.len())
+                    .saturating_add(std::mem::size_of_val(program.record.roots.as_slice()))
+                    .saturating_add(std::mem::size_of_val(program.record.used.as_slice()));
+            }
+            total
+        }
+    }
+}
+
+fn slot86_numeric_cache_entry_bytes(
+    key: &[u8],
+    value: &Result<Vec<crate::cci::PhoenixV3Program>, &'static str>,
+) -> usize {
+    key.len().saturating_add(slot86_numeric_cache_value_bytes(value))
+}
 
 fn slot86_numeric_cache_key(stage: crate::cci::ShaderStage, blob: &[u8]) -> Vec<u8> {
     let mut key = Vec::with_capacity(blob.len() + 16);
@@ -124,7 +174,7 @@ fn slot86_numeric_cache_get(
     key: &[u8],
 ) -> Option<Result<Vec<crate::cci::PhoenixV3Program>, &'static str>> {
     match SLOT86_NUMERIC_CACHE.lock() {
-        Ok(cache) => cache.get(key).cloned(),
+        Ok(cache) => cache.map.get(key).map(|(_, value)| value.clone()),
         Err(_) => None,
     }
 }
@@ -133,10 +183,29 @@ fn slot86_numeric_cache_put(
     key: Vec<u8>,
     value: Result<Vec<crate::cci::PhoenixV3Program>, &'static str>,
 ) {
+    let entry_bytes = slot86_numeric_cache_entry_bytes(&key, &value);
+    // An entry that alone exceeds the budget is never cached (and must
+    // not evict useful entries trying to fit); its callers still get
+    // the freshly computed result, exactly as a cache miss.
+    if entry_bytes > SLOT86_NUMERIC_CACHE_BYTE_BUDGET {
+        return;
+    }
     if let Ok(mut cache) = SLOT86_NUMERIC_CACHE.lock() {
-        if cache.len() < SLOT86_NUMERIC_CACHE_MAX {
-            cache.insert(key, value);
+        if let Some((old_bytes, _)) = cache.map.remove(&key) {
+            cache.bytes = cache.bytes.saturating_sub(old_bytes);
         }
+        while !cache.map.is_empty()
+            && (cache.bytes.saturating_add(entry_bytes) > SLOT86_NUMERIC_CACHE_BYTE_BUDGET
+                || cache.map.len() >= SLOT86_NUMERIC_CACHE_MAX)
+        {
+            let (_, (evicted_bytes, _)) = cache
+                .map
+                .pop_first()
+                .expect("loop guard: map is non-empty");
+            cache.bytes = cache.bytes.saturating_sub(evicted_bytes);
+        }
+        cache.map.insert(key, (entry_bytes, value));
+        cache.bytes = cache.bytes.saturating_add(entry_bytes);
     }
 }
 
@@ -172,10 +241,22 @@ fn slot86_extract_numeric_cached(
 // unsupported attempt into a success, as with the numeric cache above).
 // A stale entry (its object was finally released and destroyed) is
 // detected at lookup by kind/handle/parent verification under the
-// Objects lock and falls through to a fresh native creation. Bounded:
-// at the entry cap the cache stops inserting new keys (no eviction),
-// following the numeric-cache precedent.
+// Objects lock and falls through to a fresh native creation. Bounded
+// by charged bytes (below), with the entry cap kept as a secondary
+// guard: on insertion the oldest entries (BTreeMap `pop_first`, i.e.
+// lexicographic key order, not recency) are evicted until the new
+// entry fits, replacing the former stop-inserting at the cap. Eviction
+// only drops this dedup pointer; it never releases the COM object,
+// whose lifetime is governed by the guest's references.
 const SLOT86_PIPELINE_CACHE_MAX: usize = 4096;
+/// Charged-byte budget for SLOT86_PIPELINE_CACHE. The value is only a
+/// pointer/handle pair, so the charge is dominated by the key (full
+/// vertex+pixel code and derived spec): 256 MiB retains ~4096 typical
+/// ~64 KiB-key pipelines, or ~256 pipelines with ~1 MiB keys, and caps
+/// this cache at ~3% of an 8 GiB base Apple Silicon unified-memory
+/// machine. The former count-only cap allowed 4096 unbounded keys
+/// (multi-GiB worst case).
+const SLOT86_PIPELINE_CACHE_BYTE_BUDGET: usize = 256 * 1024 * 1024;
 
 #[derive(Clone)]
 struct Slot86PipelineCacheEntry {
@@ -183,21 +264,54 @@ struct Slot86PipelineCacheEntry {
     handle: GraphicsHandle,
 }
 
-static SLOT86_PIPELINE_CACHE: Mutex<BTreeMap<Vec<u8>, Slot86PipelineCacheEntry>> =
-    Mutex::new(BTreeMap::new());
+struct Slot86PipelineCache {
+    map: BTreeMap<Vec<u8>, (usize, Slot86PipelineCacheEntry)>,
+    /// Summed charged bytes of all entries (key + entry, see
+    /// `slot86_pipeline_cache_entry_bytes`); maintained on every
+    /// insert/replace/evict so the budget check is O(1).
+    bytes: usize,
+}
+
+static SLOT86_PIPELINE_CACHE: Mutex<Slot86PipelineCache> = Mutex::new(Slot86PipelineCache {
+    map: BTreeMap::new(),
+    bytes: 0,
+});
+
+fn slot86_pipeline_cache_entry_bytes(key: &[u8], entry: &Slot86PipelineCacheEntry) -> usize {
+    key.len().saturating_add(std::mem::size_of_val(entry))
+}
 
 fn slot86_pipeline_cache_get(key: &[u8]) -> Option<Slot86PipelineCacheEntry> {
     match SLOT86_PIPELINE_CACHE.lock() {
-        Ok(cache) => cache.get(key).cloned(),
+        Ok(cache) => cache.map.get(key).map(|(_, entry)| entry.clone()),
         Err(_) => None,
     }
 }
 
 fn slot86_pipeline_cache_put(key: Vec<u8>, entry: Slot86PipelineCacheEntry) {
+    let entry_bytes = slot86_pipeline_cache_entry_bytes(&key, &entry);
+    // An entry that alone exceeds the budget is never cached (and must
+    // not evict useful entries trying to fit); creation still succeeds
+    // uncached, exactly as a cache miss.
+    if entry_bytes > SLOT86_PIPELINE_CACHE_BYTE_BUDGET {
+        return;
+    }
     if let Ok(mut cache) = SLOT86_PIPELINE_CACHE.lock() {
-        if cache.contains_key(&key) || cache.len() < SLOT86_PIPELINE_CACHE_MAX {
-            cache.insert(key, entry);
+        if let Some((old_bytes, _)) = cache.map.remove(&key) {
+            cache.bytes = cache.bytes.saturating_sub(old_bytes);
         }
+        while !cache.map.is_empty()
+            && (cache.bytes.saturating_add(entry_bytes) > SLOT86_PIPELINE_CACHE_BYTE_BUDGET
+                || cache.map.len() >= SLOT86_PIPELINE_CACHE_MAX)
+        {
+            let (_, (evicted_bytes, _)) = cache
+                .map
+                .pop_first()
+                .expect("loop guard: map is non-empty");
+            cache.bytes = cache.bytes.saturating_sub(evicted_bytes);
+        }
+        cache.map.insert(key, (entry_bytes, entry));
+        cache.bytes = cache.bytes.saturating_add(entry_bytes);
     }
 }
 
@@ -815,6 +929,29 @@ fn slot86_blake3(input: &[u8]) -> [u8; 32] {
 /// released object's classification.
 const SLOT86_DEFERRED_RETRY_MAX: usize = 262_144;
 
+/// Bound on parked-undrawn prewarm handles (SLOT86_PREWARM_POOL):
+/// entries whose background compile landed (`prewarmed`) but which no
+/// bind has consumed yet. Each such entry pins a live native pipeline
+/// (loader `rdna2_pipelines` entry, Metal state, archive copy) for the
+/// process life until first bind, and creation enumerates far more
+/// pipelines than any run draws from, so without a bound that pinned
+/// set grows with total creations. 4096 matches the neighbouring
+/// pipeline/numeric cache caps (`SLOT86_PIPELINE_CACHE_MAX`,
+/// `SLOT86_NUMERIC_CACHE_MAX`): large enough that a run's drawn working
+/// set parks without eviction churn, small enough that never-drawn
+/// enumeration excess is reclaimed instead of retained. Screen-class,
+/// lasting, and used-pipeline entries are exempt (see
+/// `slot86_evict_excess_parked`) and do not count toward the bound.
+const SLOT86_PARKED_MAX: usize = 4096;
+
+/// Monotonic insertion sequence assigned when a prewarm handle parks,
+/// giving parked entries their eviction age order. Process-lifetime;
+/// wrap is unreachable at any realizable park count, and a wrapped
+/// duplicate sequence would only make eviction between the tied
+/// entries arbitrary, never incorrect.
+static SLOT86_PARKED_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 #[derive(Clone)]
 struct Slot86DeferredRetrySnapshot {
     device_ptr: u64,
@@ -848,6 +985,12 @@ struct Slot86DeferredRetryEntry {
     // `in_flight` is the worker claim while a prewarm (or an inline bind
     // retry) is compiling this entry.
     prewarmed: Option<GraphicsHandle>,
+    /// Park order of `prewarmed` (SLOT86_PARKED_SEQ at park time);
+    /// `None` whenever nothing is parked. Cleared when a bind takes
+    /// the parked handle for promotion, and by construction on entry
+    /// overwrite (address reuse), so eviction only ever sees entries
+    /// still parked-undrawn.
+    parked_seq: Option<u64>,
     in_flight: bool,
     attempts: u32,
 }
@@ -898,6 +1041,7 @@ fn slot86_register_deferred_refused(objects: &Mutex<Objects>, pipeline: u64, rea
                         snapshot: None,
                         last_failure: None,
                         prewarmed: None,
+                        parked_seq: None,
                         in_flight: false,
                         attempts: 0,
                     },
@@ -979,6 +1123,7 @@ fn slot86_register_deferred_retry(
                         snapshot: Some(value),
                         last_failure: None,
                         prewarmed: None,
+                        parked_seq: None,
                         in_flight: false,
                         attempts: 0,
                     },
@@ -1365,7 +1510,10 @@ fn slot86_note_used_snapshot(snapshot: &Slot86DeferredRetrySnapshot) {
 // content many times; distinct handles sharing a key fall back to the
 // budgeted inline bind path). When the relevant lane is full the entry
 // is left unclaimed, so shedding prewarm work degrades to today's
-// behaviour rather than blocking creation. `XENORA_PSO_PREWARM=0`
+// behaviour rather than blocking creation. Parked-undrawn retention
+// past landing is bounded separately at `SLOT86_PARKED_MAX` by
+// `slot86_evict_excess_parked` (oldest-first, screen/lasting/used
+// exempt). `XENORA_PSO_PREWARM=0`
 // disables the pool entirely (creation and bind behaviour unchanged).
 //
 // Priority lanes: the queue is two FIFO lanes popped priority-first.
@@ -1731,6 +1879,7 @@ fn slot86_prewarm_run_job(job: Slot86PrewarmJob) {
         Err(_) => Err(GraphicsError::Unsupported("prewarm compilation panicked")),
     };
     let failed = compiled.is_err();
+    let mut parked_now = false;
     let mut orphaned = None;
     if let Ok(mut retries) = SLOT86_DEFERRED_RETRIES.lock() {
         let matched = retries.get_mut(&job.key).is_some_and(|entry| {
@@ -1745,6 +1894,10 @@ fn slot86_prewarm_run_job(job: Slot86PrewarmJob) {
             entry.in_flight = false;
             if let Ok(handle) = compiled {
                 entry.prewarmed = Some(handle);
+                entry.parked_seq = Some(
+                    SLOT86_PARKED_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+                );
+                parked_now = true;
             } else {
                 entry.last_failure = Some(Instant::now());
             }
@@ -1757,6 +1910,9 @@ fn slot86_prewarm_run_job(job: Slot86PrewarmJob) {
     if let Some(handle) = orphaned {
         slot86_destroy_parked_handle(&job.graphics, handle);
     }
+    if parked_now {
+        slot86_evict_excess_parked();
+    }
     if failed && std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
         eprintln!(
             "[SLOT86-PREWARM] pipeline={:#x} background compilation refused; bind retries within guard/budget rules",
@@ -1768,6 +1924,140 @@ fn slot86_prewarm_run_job(job: Slot86PrewarmJob) {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         inner.active_cache_keys.remove(cache_key);
+    }
+}
+
+/// Reclaims excess parked-undrawn prewarm handles
+/// (`SLOT86_PARKED_MAX`), oldest park first. Called after a prewarm
+/// landing parks its handle (`slot86_prewarm_run_job`), with no
+/// registry/pool/graphics lock held. Eviction destroys the parked
+/// handle via `slot86_destroy_parked_handle` -- whose
+/// `destroy_rdna2_pipeline` drops the loader `rdna2_pipelines` entry
+/// (and with it the pinned Metal state) when present; a
+/// parked-undrawn handle is by construction bound in no command list,
+/// so that removal applies -- and drops the retry entry.
+///
+/// Exempt entries are never counted and never evicted: screen-class
+/// (`snapshot.screen`, present-path passes), lasting
+/// (`snapshot.lasting`, compute/bake), and used-pipeline snapshots
+/// (`slot86_used_pipelines_contains_snapshot`, bound successfully by
+/// this or a previous run). The bound therefore applies to the
+/// evictable parked-undrawn population; exempt classes are expected
+/// small by construction, and if one ever grew past the bound it
+/// would be retained rather than evicted here.
+///
+/// Next bind of an evicted handle: the retry entry is gone, so
+/// `slot86_retry_deferred_on_bind` takes its existing
+/// `RefusedPermanent("no retry snapshot recorded")` path and the
+/// caller drops the bind loudly, exactly as for a deferred pipeline
+/// that was never recorded -- no phantom draw, and no silent
+/// recompile. The guest must recreate the pipeline state to obtain a
+/// fresh handle/snapshot if it still needs that pipeline.
+///
+/// Lock discipline: the retries lock is held only to count, collect
+/// candidates, and re-validate-then-remove; the used-pipeline check,
+/// graphics-context lookup, and destroy all run with it dropped. A
+/// candidate whose entry was promoted, overwritten, or already
+/// evicted meanwhile fails re-validation (park sequence/handle and
+/// snapshot identity must still match, and it must still be
+/// parked-undrawn) and is skipped. A candidate with no known
+/// graphics context is likewise retained parked rather than dropped
+/// pointer-less; registration records that context before any park,
+/// so this is a belt-and-braces guard only. On a poisoned registry
+/// lock the pass is skipped, matching the registration sites.
+fn slot86_evict_excess_parked() {
+    let excess = {
+        let Ok(retries) = SLOT86_DEFERRED_RETRIES.lock() else {
+            return;
+        };
+        let parked = retries
+            .values()
+            .filter(|entry| {
+                entry.prewarmed.is_some()
+                    && entry.parked_seq.is_some()
+                    && !entry.in_flight
+                    && entry
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| !snapshot.screen && !snapshot.lasting)
+            })
+            .count();
+        parked.saturating_sub(SLOT86_PARKED_MAX)
+    };
+    if excess == 0 {
+        return;
+    }
+    let mut candidates: Vec<(
+        u64,
+        Slot86DeferredRetryKey,
+        GraphicsHandle,
+        Arc<Slot86DeferredRetrySnapshot>,
+    )> = {
+        let Ok(retries) = SLOT86_DEFERRED_RETRIES.lock() else {
+            return;
+        };
+        retries
+            .iter()
+            .filter_map(|(key, entry)| {
+                let seq = entry.parked_seq?;
+                let handle = entry.prewarmed?;
+                if entry.in_flight {
+                    return None;
+                }
+                let snapshot = entry.snapshot.as_ref()?;
+                if snapshot.screen || snapshot.lasting {
+                    return None;
+                }
+                Some((seq, *key, handle, Arc::clone(snapshot)))
+            })
+            .collect()
+    };
+    candidates.sort_by_key(|(seq, ..)| *seq);
+    let mut evicted = 0usize;
+    for (seq, key, handle, snapshot) in candidates {
+        if evicted >= excess {
+            break;
+        }
+        if slot86_used_pipelines_contains_snapshot(&snapshot) {
+            continue;
+        }
+        let graphics = {
+            let Ok(by_objects) = SLOT86_GRAPHICS_BY_OBJECTS.lock() else {
+                continue;
+            };
+            by_objects.get(&key.0).cloned()
+        };
+        let Some(graphics) = graphics else {
+            continue;
+        };
+        let removed = {
+            let Ok(mut retries) = SLOT86_DEFERRED_RETRIES.lock() else {
+                break;
+            };
+            let still_parked = retries.get(&key).is_some_and(|entry| {
+                !entry.in_flight
+                    && entry.parked_seq == Some(seq)
+                    && entry.prewarmed == Some(handle)
+                    && entry
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &snapshot))
+            });
+            if still_parked {
+                retries.remove(&key);
+            }
+            still_parked
+        };
+        if removed {
+            slot86_destroy_parked_handle(&graphics, handle);
+            evicted += 1;
+            if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                eprintln!(
+                    "[SLOT86-PARKED-EVICT] pipeline={:#x} parked_seq={seq} evicted oldest undrawn beyond bound {SLOT86_PARKED_MAX}; its next bind is refused (no retry snapshot recorded)",
+                    key.1
+                );
+            }
+        }
     }
 }
 
@@ -2046,6 +2336,9 @@ fn slot86_retry_deferred_on_bind(
         // compiling a duplicate). No budget is spent: no compilation
         // runs on this thread.
         if let Some(handle) = entry.prewarmed.take() {
+            // Promotion consumes the park: clear its order so the
+            // entry is never an eviction candidate while promoting.
+            entry.parked_seq = None;
             entry.in_flight = true;
             Some((snapshot, Some(handle)))
         } else if entry.in_flight || !slot86_retry_guard_allows(entry.last_failure, Instant::now())
@@ -3633,8 +3926,9 @@ mod pso_tests {
                     })?;
                     Ok(CompiledRdna2Pipeline {
                         uses_textures: false,
-                        msl: compiled.msl,
+                        msl: compiled.msl.into(),
                         prepared: None,
+                        prepared_desc: None,
                     })
                 },
                 |_| Err(GraphicsError::Unsupported("test renderer")),
@@ -3712,8 +4006,9 @@ mod pso_tests {
                     })?;
                     Ok(CompiledRdna2Pipeline {
                         uses_textures: false,
-                        msl: compiled.msl,
+                        msl: compiled.msl.into(),
                         prepared: None,
+                        prepared_desc: None,
                     })
                 },
                 |_| Err(GraphicsError::Unsupported("test renderer")),
@@ -4287,8 +4582,9 @@ mod pso_tests {
                     })?;
                     Ok(CompiledRdna2Pipeline {
                         uses_textures: false,
-                        msl: compiled.msl,
+                        msl: compiled.msl.into(),
                         prepared: None,
+                        prepared_desc: None,
                     })
                 },
                 |_| Err(GraphicsError::Unsupported("test renderer")),
@@ -4450,8 +4746,9 @@ mod pso_tests {
                     })?;
                     Ok(CompiledRdna2Pipeline {
                         uses_textures: false,
-                        msl: compiled.msl,
+                        msl: compiled.msl.into(),
                         prepared: None,
+                        prepared_desc: None,
                     })
                 },
                 |_| Err(GraphicsError::Unsupported("test renderer")),
@@ -4526,8 +4823,9 @@ mod pso_tests {
                     })?;
                     Ok(CompiledRdna2Pipeline {
                         uses_textures: false,
-                        msl: compiled.msl,
+                        msl: compiled.msl.into(),
                         prepared: None,
+                        prepared_desc: None,
                     })
                 },
                 |_| Err(GraphicsError::Unsupported("test renderer")),

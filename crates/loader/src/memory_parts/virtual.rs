@@ -85,6 +85,51 @@ impl GuestMemory {
         Ok(base)
     }
 
+    /// Backing slice `[offset, offset + len)` of a Virtual region, keeping
+    /// its shape: dense bytes copy, demand-backed Wave49 pages rebase onto
+    /// the piece (materialized pages outside the slice are dropped, which
+    /// is what partial decommit relies on to free them).
+    pub(super) fn virtual_piece_data(data: &RegionData, offset: usize, len: usize) -> RegionData {
+        match data {
+            RegionData::Dense(bytes) => RegionData::Dense(bytes[offset..offset + len].to_vec()),
+            RegionData::Wave49 { pages, .. } => RegionData::Wave49 {
+                len,
+                pages: Self::virtual_wave49_slice(pages, offset, len),
+            },
+            _ => unreachable!("virtual allocations are dense or Wave49 sparse"),
+        }
+    }
+
+    /// Materialized pages covering `[offset, offset + len)` of a Wave49
+    /// region, rebased to page 0 of the piece. Chunked on both source and
+    /// destination page boundaries, so any offset works; virtual-commit
+    /// and decommit boundaries are page-aligned in practice.
+    pub(super) fn virtual_wave49_slice(
+        pages: &std::collections::BTreeMap<usize, Box<[u8; W49_PAGE]>>,
+        offset: usize,
+        len: usize,
+    ) -> std::collections::BTreeMap<usize, Box<[u8; W49_PAGE]>> {
+        let mut sliced = std::collections::BTreeMap::new();
+        let mut done = 0usize;
+        while done < len {
+            let source = offset + done;
+            let source_within = source % W49_PAGE;
+            let take = (W49_PAGE - source_within)
+                .min(len - done)
+                .min(W49_PAGE - done % W49_PAGE);
+            if let Some(page) = pages.get(&(source / W49_PAGE)) {
+                let dest_within = done % W49_PAGE;
+                let piece = sliced
+                    .entry(done / W49_PAGE)
+                    .or_insert_with(|| Box::new([0u8; W49_PAGE]));
+                piece[dest_within..dest_within + take]
+                    .copy_from_slice(&page[source_within..source_within + take]);
+            }
+            done += take;
+        }
+        sliced
+    }
+
     pub(crate) fn virtual_commit(
         &mut self,
         requested: u64,
@@ -139,17 +184,64 @@ impl GuestMemory {
             gaps.push((cursor, end));
         }
 
-        let new_bytes: u64 = gaps.iter().map(|&(a, b)| b - a).sum();
-        let remaining = clxviii_dynamic_budget(AllocationKind::Virtual)
+        // Mirror the XMem sparse route in `map_xmem_allocation_sized` /
+        // `map_xmem_sparse_allocation` (budgets.rs): gaps above a small
+        // threshold commit no host bytes up front. Each becomes one
+        // demand-backed Wave49 region, bounded by the Wave50 logical pool
+        // and, on first nonzero write, by that pool's resident cap.
+        // Dense gaps keep the exact preallocated-zero path below, still
+        // bounded by the shared Virtual/XMem dense budget (`dynamic_bytes`
+        // counts only dense Virtual/XMem regions).
+        const DENSE_DIRECT_MAX: u64 = 4 << 20;
+        let dense_remaining = clxviii_dynamic_budget(AllocationKind::Virtual)
             .saturating_sub(self.dynamic_bytes(AllocationKind::Virtual)) as u64;
-        if new_bytes > remaining {
+        let mut dense_bytes = 0u64;
+        let mut sparse_bytes = 0u64;
+        let mut sparse_gaps: Vec<(u64, usize)> = Vec::new();
+        for &(gap_start, gap_end) in &gaps {
+            let len = gap_end - gap_start;
+            if len > DENSE_DIRECT_MAX {
+                let len = usize::try_from(len).map_err(|_| VirtualError::OutOfMemory)?;
+                sparse_bytes += len as u64;
+                sparse_gaps.push((gap_start, len));
+            } else {
+                dense_bytes += len;
+            }
+        }
+        if dense_bytes > dense_remaining {
             return Err(VirtualError::OutOfMemory);
+        }
+        if !sparse_gaps.is_empty() {
+            // `wave50_xmem_usage` counts every Wave49-data region by
+            // length, whatever its allocation kind, so the sparse Virtual
+            // regions inserted below draw on the same logical pool exactly
+            // once.
+            let (logical_used, _) = self.wave50_xmem_usage();
+            if sparse_bytes > self.wave50_budget().logical.saturating_sub(logical_used) {
+                return Err(VirtualError::OutOfMemory);
+            }
+            // One region per sparse gap, mirroring the 262,144-region
+            // bound in `map_xmem_sparse_allocation`.
+            let sparse_regions = self
+                .regions
+                .iter()
+                .filter(|region| {
+                    region.allocation == AllocationKind::Virtual
+                        && matches!(region.data, RegionData::Wave49 { .. })
+                })
+                .count();
+            if sparse_regions + sparse_gaps.len() > 262_144 {
+                return Err(VirtualError::OutOfMemory);
+            }
         }
 
         let mut pending: Vec<(u64, Vec<u8>)> = Vec::with_capacity(gaps.len());
-        for (gap_start, gap_end) in gaps {
-            let len =
-                usize::try_from(gap_end - gap_start).map_err(|_| VirtualError::OutOfMemory)?;
+        for &(gap_start, gap_end) in &gaps {
+            let len = gap_end - gap_start;
+            if len > DENSE_DIRECT_MAX {
+                continue;
+            }
+            let len = usize::try_from(len).map_err(|_| VirtualError::OutOfMemory)?;
             let mut bytes = Vec::new();
             bytes
                 .try_reserve_exact(len)
@@ -158,9 +250,75 @@ impl GuestMemory {
             pending.push((gap_start, bytes));
         }
 
+        // Insert the sparse gaps first, while nothing else has changed,
+        // so a failure here leaves the commit untouched (the protection
+        // update and dense inserts below have not run yet). `insert_region`
+        // builds demand-backed pages only for `Wave49Committed` and
+        // refuses any overlap with reservations -- including this
+        // allocation's own virtual reservation -- so remove that one
+        // reservation for the duration (restored even on failure; no
+        // guest-visible state is observable in between: one `&mut self`,
+        // no callouts), insert under `Wave49Committed`, then retag
+        // ownership as Virtual exactly as `map_xmem_sparse_allocation`
+        // retags its regions as XMem.
+        if !sparse_gaps.is_empty() {
+            let reservation_index = self
+                .virtual_reservations
+                .iter()
+                .position(|r| r.base == reservation.base)
+                .expect("reservation enclosing this commit");
+            self.virtual_reservations.remove(reservation_index);
+            let mut inserted: Vec<u64> = Vec::with_capacity(sparse_gaps.len());
+            let mut sparse_error = false;
+            for &(gap_start, len) in &sparse_gaps {
+                if self
+                    .insert_region(
+                        gap_start,
+                        len,
+                        permissions,
+                        &[],
+                        AllocationKind::Wave49Committed,
+                    )
+                    .is_err()
+                {
+                    sparse_error = true;
+                    break;
+                }
+                let region = self
+                    .regions
+                    .iter_mut()
+                    .find(|region| {
+                        region.base == gap_start
+                            && region.allocation == AllocationKind::Wave49Committed
+                            && region.data.len() == len
+                    })
+                    .expect("sparse Virtual region just inserted");
+                region.allocation = AllocationKind::Virtual;
+                region.allocation_base = reservation.base;
+                region.allocation_protect = reservation.allocation_protect;
+                region.guard = guard;
+                inserted.push(gap_start);
+            }
+            self.virtual_reservations
+                .insert(reservation_index, reservation);
+            if sparse_error {
+                self.regions.retain(|region| {
+                    !(region.allocation == AllocationKind::Virtual
+                        && region.allocation_base == reservation.base
+                        && inserted.contains(&region.base))
+                });
+                return Err(VirtualError::OutOfMemory);
+            }
+        }
+
         // Update protection on already-committed pages in [start, end) without
-        // touching their bytes, splitting only when partially covered.
-        if pending.len() != 1 || pending[0].0 != start || pending[0].1.len() as u64 != end - start {
+        // touching their bytes, splitting only when partially covered. A
+        // single gap spanning the whole range means nothing was already
+        // committed there. The sparse gaps inserted above are wholly inside
+        // the range and already carry `permissions`/`guard`, so the
+        // fully-covered branch below leaves them unchanged.
+        let whole_gap = gaps.len() == 1 && gaps[0] == (start, end);
+        if !whole_gap {
             let regions = std::mem::take(&mut self.regions);
             let mut rebuilt = Vec::with_capacity(regions.len() + 2);
             for mut region in regions {
@@ -185,15 +343,16 @@ impl GuestMemory {
                 let base = region.base;
                 let old_permissions = region.permissions;
                 let old_guard = region.guard;
-                let RegionData::Dense(data) = region.data else {
-                    unreachable!("virtual allocations are dense");
-                };
+                // Virtual backing is dense for small gaps and
+                // demand-backed Wave49 for sparse gaps; slice either
+                // shape, preserving it in every piece.
+                let data = &region.data;
                 let mut push_piece =
                     |piece_base: u64, offset: usize, len: usize, p: MemoryPermissions, g: bool| {
                         if len != 0 {
                             rebuilt.push(MappedRegion {
                                 base: piece_base,
-                                data: RegionData::Dense(data[offset..offset + len].to_vec()),
+                                data: Self::virtual_piece_data(data, offset, len),
                                 permissions: p,
                                 guard: g,
                                 allocation: AllocationKind::Virtual,
@@ -260,10 +419,23 @@ impl GuestMemory {
                 .ok_or(VirtualError::InvalidParameter)?;
             end - base
         };
-        let remaining = clxviii_dynamic_budget(AllocationKind::Virtual)
-            .saturating_sub(self.dynamic_bytes(AllocationKind::Virtual)) as u64;
-        if span > remaining {
-            return Err(VirtualError::OutOfMemory);
+        // Small spans keep the dense-budget gate. Spans above the sparse
+        // threshold in `virtual_commit` commit no host bytes up front, so
+        // gate them on the Wave50 logical pool instead of the dense
+        // budget; `virtual_commit` rechecks per gap, and its failure
+        // still rolls the reservation back below.
+        const DENSE_DIRECT_MAX: u64 = 4 << 20;
+        if span <= DENSE_DIRECT_MAX {
+            let remaining = clxviii_dynamic_budget(AllocationKind::Virtual)
+                .saturating_sub(self.dynamic_bytes(AllocationKind::Virtual)) as u64;
+            if span > remaining {
+                return Err(VirtualError::OutOfMemory);
+            }
+        } else {
+            let (logical_used, _) = self.wave50_xmem_usage();
+            if span > self.wave50_budget().logical.saturating_sub(logical_used) {
+                return Err(VirtualError::OutOfMemory);
+            }
         }
         let base = self.virtual_reserve(requested, size, allocation_protect, requirements)?;
         let end = self
@@ -328,14 +500,15 @@ impl GuestMemory {
             let permissions = region.permissions;
             let guard = region.guard;
             let allocation_protect = region.allocation_protect;
-            let RegionData::Dense(data) = region.data else {
-                unreachable!("virtual allocations are dense");
-            };
+            // Dense and demand-backed (Wave49) pieces both survive a
+            // partial decommit by slicing; the covered middle -- and any
+            // materialized sparse pages in it -- is dropped because it is
+            // not rebuilt.
             if base < start {
                 let len = (start - base) as usize;
                 rebuilt.push(MappedRegion {
                     base,
-                    data: RegionData::Dense(data[..len].to_vec()),
+                    data: Self::virtual_piece_data(&region.data, 0, len),
                     permissions,
                     guard,
                     allocation: AllocationKind::Virtual,
@@ -347,7 +520,11 @@ impl GuestMemory {
                 let offset = (end - base) as usize;
                 rebuilt.push(MappedRegion {
                     base: end,
-                    data: RegionData::Dense(data[offset..].to_vec()),
+                    data: Self::virtual_piece_data(
+                        &region.data,
+                        offset,
+                        (region_end - end) as usize,
+                    ),
                     permissions,
                     guard,
                     allocation: AllocationKind::Virtual,

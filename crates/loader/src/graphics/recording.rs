@@ -353,7 +353,7 @@ impl GraphicsContext {
             || desc.height == 0
             || desc.depth_or_array_size != 1
             || desc.mip_levels != 1
-            || packed_len != Some(resource.data.len())
+            || packed_len != Some(resource.shadow_len as usize)
         {
             return Err(GraphicsError::Unsupported(
                 "clear requires a nonempty single-subresource R8G8B8A8_UNORM 2D texture",
@@ -503,7 +503,7 @@ impl GraphicsContext {
         let end = offset
             .checked_add(stride)
             .ok_or(GraphicsError::InvalidDescriptor)?;
-        if end > res.data.len() && res.guest_backing_addr.is_none() {
+        if end > res.shadow_len as usize && res.guest_backing_addr.is_none() {
             return Err(GraphicsError::InvalidDescriptor);
         }
         cmd_list.commands.push(GraphicsCommand::SetVertexBuffer {
@@ -592,7 +592,9 @@ impl GraphicsContext {
                 .checked_add(num_bytes)
                 .is_some_and(|end| end <= len as u64)
         };
-        if !in_range(dst_offset, dst_res.data.len()) || !in_range(src_offset, src_res.data.len()) {
+        if !in_range(dst_offset, dst_res.shadow_len as usize)
+            || !in_range(src_offset, src_res.shadow_len as usize)
+        {
             return Err(GraphicsError::CopyOutOfRange);
         }
         cmd_list.commands.push(GraphicsCommand::CopyBufferRegion {
@@ -664,7 +666,7 @@ impl GraphicsContext {
             || dst_res.desc.depth_or_array_size != src_res.desc.depth_or_array_size
             || dst_res.desc.mip_levels != src_res.desc.mip_levels
             || dst_res.texture_format != src_res.texture_format
-            || dst_res.data.len() != src_res.data.len()
+            || dst_res.shadow_len != src_res.shadow_len
         {
             return Err(GraphicsError::CopyResourceMismatch);
         }
@@ -693,7 +695,7 @@ impl GraphicsContext {
                 && desc.height != 0
                 && desc.depth_or_array_size == 1
                 && desc.mip_levels == 1
-                && size == Some(resource.data.len())
+                && size == Some(resource.shadow_len as usize)
         };
         if !valid_shape(dst_res) || !valid_shape(src_res) {
             return Err(GraphicsError::Unsupported(
@@ -784,7 +786,7 @@ impl GraphicsContext {
         }
         if res.desc.dimension != ResourceDimension::Buffer
             || !offset.is_multiple_of(format.size())
-            || offset > res.data.len()
+            || offset > res.shadow_len as usize
         {
             return Err(GraphicsError::InvalidDescriptor);
         }
@@ -986,11 +988,13 @@ impl GraphicsContext {
                 state: initial_state,
                 guest_backing_addr: guest_addr,
                 data: vec![0; format.level_offset(width, height, mip_levels)],
+                shadow_len: format.level_offset(width, height, mip_levels) as u64,
                 texture_format: Some(format),
                 rendered_epoch: 0,
                 guest_write_epoch: 0,
                 phoenix_v36_4_clear_epoch: 0,
                 presented_epoch: 0,
+                presented_guest_epoch: 0,
                 draw_count_since_present: 0,
                 explicit_clear_since_present: false,
                 last_submitted_ns: 0,
@@ -1744,7 +1748,7 @@ impl GraphicsContext {
                     .and_then(|n| n.checked_mul(4))
                     .ok_or(GraphicsError::InvalidDescriptor)?;
 
-                if bytes > res.data.len() as u64 {
+                if bytes > res.shadow_len {
                     return Err(GraphicsError::InvalidDescriptor);
                 }
 
@@ -2371,7 +2375,7 @@ impl GraphicsContext {
                 let Some(base) = resource.guest_backing_addr else {
                     continue;
                 };
-                let capacity = resource.desc.width.min(resource.data.len() as u64);
+                let capacity = resource.desc.width.min(resource.shadow_len);
                 let Some(limit) = base.checked_add(capacity) else {
                     continue;
                 };
@@ -2571,7 +2575,7 @@ impl GraphicsContext {
             let lo = res.guest_backing_addr?;
             let rel = base.checked_sub(lo)?;
             let end = rel.checked_add(bytes)?;
-            let span = res.data.len() as u64;
+            let span = res.shadow_len;
             (span > 0 && end <= span).then_some((res.handle, rel))
         })
     }

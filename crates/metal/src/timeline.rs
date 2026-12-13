@@ -97,6 +97,34 @@ fn timeline_qos_disabled() -> bool {
     *DISABLED.get_or_init(|| std::env::var(TIMELINE_QOS_ENV_VAR).is_ok_and(|value| value == "0"))
 }
 
+/// BMV #1085-shape probe (diagnostics only, default off): when
+/// `XENORA_WAIT_TRACE=1` (shared with the loader graphics layer), CPU
+/// holds and submission collects lasting at least
+/// `WAIT_TRACE_MIN_MS` are logged with queue/value, so a live run
+/// shows whether a CPU-held value wait stalls here the way
+/// BareMetalVI #1085 stalls per command buffer (~0.7 s/CB). The
+/// loader layer reads the same variable in `graphics/waits.rs`.
+const WAIT_TRACE_ENV_VAR: &str = "XENORA_WAIT_TRACE";
+const WAIT_TRACE_MIN_MS: u64 = 50;
+
+fn wait_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var(WAIT_TRACE_ENV_VAR).is_ok_and(|value| value == "1"))
+}
+
+fn wait_trace_log<F: FnOnce() -> String>(site: &str, detail: F, started: Instant, outcome: &str) {
+    if !wait_trace_enabled() {
+        return;
+    }
+    let elapsed_ms = started.elapsed().as_millis();
+    if elapsed_ms >= u128::from(WAIT_TRACE_MIN_MS) {
+        eprintln!(
+            "[wait-trace] timeline {site} {} elapsed_ms={elapsed_ms} outcome={outcome}",
+            detail()
+        );
+    }
+}
+
 /// Raise the calling submit thread to at most user-initiated QoS,
 /// once per thread, before `submit` may block it in the unbounded
 /// CPU dependency hold.
@@ -825,7 +853,26 @@ impl MetalTimeline {
                 "result has already been collected",
             ));
         }
-        match self.collect(submission.id, submission.queue, submission.value, timeout)? {
+        let trace_started = Instant::now();
+        let collected = self.collect(submission.id, submission.queue, submission.value, timeout);
+        wait_trace_log(
+            "collect",
+            || {
+                format!(
+                    "queue={:?} value={} budget_ms={}",
+                    submission.queue,
+                    submission.value,
+                    timeout.min(TIMELINE_WAIT_LIMIT).as_millis()
+                )
+            },
+            trace_started,
+            match &collected {
+                Ok(Some(_)) => "ok",
+                Ok(None) => "timeout",
+                Err(_) => "err",
+            },
+        );
+        match collected? {
             Some(result) => {
                 submission.collected.set(true);
                 Ok(result)
@@ -854,7 +901,26 @@ impl MetalTimeline {
                 "ticket belongs to another scheduler",
             ));
         }
-        self.collect(ticket.id, ticket.queue, ticket.value, timeout)
+        let trace_started = Instant::now();
+        let collected = self.collect(ticket.id, ticket.queue, ticket.value, timeout);
+        wait_trace_log(
+            "collect_ticket",
+            || {
+                format!(
+                    "queue={:?} value={} budget_ms={}",
+                    ticket.queue,
+                    ticket.value,
+                    timeout.min(TIMELINE_WAIT_LIMIT).as_millis()
+                )
+            },
+            trace_started,
+            match &collected {
+                Ok(Some(_)) => "ok",
+                Ok(None) => "timeout",
+                Err(_) => "err",
+            },
+        );
+        collected
     }
 
     /// Give up a detached submission: its entry is released once complete.
@@ -1140,10 +1206,29 @@ where
     W: Fn(&MetalTimelineDependency),
     B: Fn(&MetalTimelineDependency) -> Result<(), MetalError>,
 {
+    let trace_started = Instant::now();
+    let mut slices: u64 = 0;
+    let mut last_wait: Option<MetalTimelineDependency> = None;
     while let Some(wait) = first_not_satisfied(waits, &satisfied_of) {
-        check_blocker(wait)?;
+        last_wait = Some(*wait);
+        if let Err(error) = check_blocker(wait) {
+            wait_trace_log(
+                "hold_dependencies_on_cpu",
+                || format!("dep={last_wait:?} deps={} slices={slices}", waits.len()),
+                trace_started,
+                "err",
+            );
+            return Err(error);
+        }
+        slices += 1;
         wait_slice(wait);
     }
+    wait_trace_log(
+        "hold_dependencies_on_cpu",
+        || format!("dep={last_wait:?} deps={} slices={slices}", waits.len()),
+        trace_started,
+        "ok",
+    );
     Ok(())
 }
 

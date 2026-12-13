@@ -247,7 +247,7 @@ fn wave35_native_bink_worker_lifecycle() {
     );
     assert_eq!(g.call("BinkStartAsyncThread", &[2, 0]), 1);
     assert_eq!(g.call("BinkStartAsyncThread", &[2, 0]), 0);
-    assert_eq!(g.call("BinkStartAsyncThread", &[3, 1]), 0);
+    assert_eq!(g.call("BinkStartAsyncThread", &[3, 1]), 1);
     assert_eq!(g.call("BinkWaitStopAsyncThread", &[2]), 0);
     assert_eq!(g.call("BinkRequestStopAsyncThread", &[2]), 1);
     assert_eq!(g.call("BinkWaitStopAsyncThread", &[2]), 1);

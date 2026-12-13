@@ -63,26 +63,41 @@ fn apply_prepared_blend(
 /// callers holding the evicted `Arc` keep their pipeline, and a later
 /// prepare of the evicted key simply recompiles it exactly.
 const MAX_CACHED_PREPARED_PIPELINES: usize = 8192;
+/// Upper bound on the total MSL/entry-name bytes retained in prepared
+/// cache keys. The count bound alone permits 8192 * 64 KiB = 512 MiB of
+/// key text (each key's MSL is validated to at most 64 KiB); this budget
+/// caps the host-retained text at 64 MiB. Driver pipeline-state bytes
+/// are not measurable from Rust and remain bounded only by the count
+/// above. A key whose own text exceeds this budget runs uncached.
+const MAX_CACHED_PREPARED_PIPELINE_KEY_BYTES: usize = 64 * 1024 * 1024;
 
-/// Drop one entry from a full prepared-pipeline cache. Prefers an entry
-/// whose only strong reference is the cache itself (dropping it frees
-/// the pipeline state immediately); if every entry is also held by a
-/// caller, drops an arbitrary one (the caller keeps the pipeline alive
-/// through its own `Arc`). The caller holds the cache lock.
+/// Host-retained key text bytes of one prepared-pipeline entry.
+fn prepared_key_bytes(key: &PreparedPipelineKey) -> usize {
+    key.msl.len() + key.entries[0].len() + key.entries[1].len()
+}
+
+/// Drop one entry from a full prepared-pipeline cache, returning its
+/// key-text bytes. Prefers an entry whose only strong reference is the
+/// cache itself (dropping it frees the pipeline state immediately); if
+/// every entry is also held by a caller, drops an arbitrary one (the
+/// caller keeps the pipeline alive through its own `Arc`). The caller
+/// holds the cache lock.
 fn evict_one_prepared_pipeline(
     cache: &mut std::collections::HashMap<
         PreparedPipelineKey,
         std::sync::Arc<PreparedRenderPipeline>,
     >,
-) {
+) -> Option<usize> {
     let victim = cache
         .iter()
         .find(|(_, pipeline)| std::sync::Arc::strong_count(pipeline) == 1)
         .map(|(key, _)| key.clone())
-        .or_else(|| cache.keys().next().cloned());
-    if let Some(victim) = victim {
-        cache.remove(&victim);
-    }
+        .or_else(|| cache.keys().next().cloned())?;
+    let freed = cache
+        .get_key_value(&victim)
+        .map_or(0, |(key, _)| prepared_key_bytes(key));
+    cache.remove(&victim);
+    Some(freed)
 }
 
 /// ABI-derived binding slots for a prepared pipeline, per stage and kind.
@@ -693,25 +708,45 @@ impl NativeCompute {
                 if let Some(hit) = cache.get(&key) {
                     return Ok(std::sync::Arc::clone(hit));
                 }
+                let new_key_bytes = prepared_key_bytes(&key);
+                if new_key_bytes > MAX_CACHED_PREPARED_PIPELINE_KEY_BYTES {
+                    return Ok(arc);
+                }
+                let mut evicted = 0usize;
                 if cache.len() >= MAX_CACHED_PREPARED_PIPELINES {
                     // Batch-evict down to the low-water mark (3/4) in
                     // one insert instead of one entry per insert:
                     // evict-one at the cap churns a full entry on every
                     // miss while the entry count sits at the bound.
                     let low_water = MAX_CACHED_PREPARED_PIPELINES * 3 / 4;
-                    let mut evicted = 0usize;
                     while cache.len() > low_water {
                         let before = cache.len();
-                        evict_one_prepared_pipeline(&mut cache);
+                        let _ = evict_one_prepared_pipeline(&mut cache);
                         if cache.len() == before {
                             break;
                         }
                         evicted += 1;
                     }
-                    if evicted > 0 {
-                        self.prepared_cache_evictions
-                            .fetch_add(evicted, std::sync::atomic::Ordering::Relaxed);
+                }
+                // Byte budget: evict (oldest-arbitrary, per the helper)
+                // until the new key fits. The total is recomputed from
+                // the live keys under this one lock hold, so it cannot
+                // desync from entries removed by any other path.
+                let mut cached_bytes: usize = cache.keys().map(prepared_key_bytes).sum();
+                while cached_bytes.saturating_add(new_key_bytes)
+                    > MAX_CACHED_PREPARED_PIPELINE_KEY_BYTES
+                {
+                    match evict_one_prepared_pipeline(&mut cache) {
+                        Some(freed) => {
+                            cached_bytes = cached_bytes.saturating_sub(freed);
+                            evicted += 1;
+                        }
+                        None => break,
                     }
+                }
+                if evicted > 0 {
+                    self.prepared_cache_evictions
+                        .fetch_add(evicted, std::sync::atomic::Ordering::Relaxed);
                 }
                 Ok(std::sync::Arc::clone(cache.entry(key).or_insert(arc)))
             },

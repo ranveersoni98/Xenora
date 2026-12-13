@@ -22,13 +22,13 @@
 //! permission is not a guest-store permission and does not prevent the loader
 //! from binding an IAT. Unresolved binding outcomes are never written.
 //!
-//! Rollback is deliberately exact and deliberately expensive. For a nonempty
-//! package the whole [`GuestMemory`] is cloned once after initial validation.
-//! If slot validation or any write fails, that snapshot is assigned back,
-//! restoring bytes, permissions and metadata even when earlier slots were
-//! written successfully. Peak host memory therefore includes both the live
-//! address space and its snapshot. This is not the final memory-ownership or
-//! efficient reservation design.
+//! Rollback is exact for guest bytes without cloning the address space:
+//! after initial validation, each resolved slot that will be written has its
+//! prior eight bytes journaled (one entry per slot address). `write_slots`
+//! performs no other memory mutation, so if slot validation or any write
+//! fails, rewriting the journaled slots in reverse order restores the prior
+//! bytes even when earlier slots were written successfully. The journal
+//! scales with the slot count, not with the committed guest address space.
 //!
 //! The layer performs no relocation, service registration, API-set resolution,
 //! exception or TLS initialization, DllMain or other entry execution,
@@ -401,8 +401,9 @@ impl ModuleIatReport {
 /// finishes before mutation. On success, every resolved plan slot was written;
 /// unresolved slots are reported and retain their prior memory bytes.
 ///
-/// If slot validation or a memory write fails, the complete pre-binding memory
-/// snapshot is restored before the structured error is returned.
+/// If slot validation or a memory write fails, every slot written so far is
+/// restored to its journaled pre-binding value before the structured error
+/// is returned.
 pub fn bind_module_iat(
     images: &[ExplicitModuleImage<'_>],
     reservations: &[ModuleReservation],
@@ -438,11 +439,33 @@ pub(crate) fn bind_module_iat_selected(
         return write_slots(plan, reservations, images, memory, fresh);
     }
 
-    let before = memory.clone();
+    // Targeted rollback instead of a whole-address-space clone: the only
+    // writes `write_slots` performs are the eight-byte bypass writes to
+    // resolved slots, so journal each such slot's prior value (once per
+    // address) before writing. A slot whose prior value cannot be read
+    // through the same bypass path cannot be written through it either, so
+    // it needs no journal entry. On failure the journaled slots are
+    // rewritten with their prior values in reverse order.
+    let mut journal: Vec<(u64, u64)> = Vec::new();
+    for slot in plan.slots() {
+        if fresh.is_some_and(|fresh| !fresh.contains(&slot.consumer.index)) {
+            continue;
+        }
+        if let BindingOutcome::Resolved(binding) = &slot.outcome
+            && !journal
+                .iter()
+                .any(|&(address, _)| address == binding.slot_address)
+            && let Ok(prior) = memory.read_u64_bypass(binding.slot_address)
+        {
+            journal.push((binding.slot_address, prior));
+        }
+    }
     match write_slots(plan, reservations, images, memory, fresh) {
         Ok(report) => Ok(report),
         Err(error) => {
-            *memory = before;
+            for &(address, prior) in journal.iter().rev() {
+                let _ = memory.write_u64_bypass(address, prior);
+            }
             Err(error)
         }
     }

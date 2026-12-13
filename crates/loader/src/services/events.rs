@@ -263,6 +263,60 @@ fn event_trace_wanted(kind: u8, key: u64, pointers: impl FnOnce() -> Vec<u64>) -
     }
 }
 
+/// Bound on distinct `(kind, key)` sampled-trace counters (RAM2 leak
+/// hunt). Only PARK/RESUME are keyed by a per-thread TEB, so thread churn
+/// otherwise grows this map for the process lifetime; those entries are
+/// pruned on thread end (see `event_trace_prune_thread`) and this cap is
+/// the backstop: at saturation the map is cleared before inserting a new
+/// key, restarting counts at 1. That only restarts the diagnostic
+/// first-200 window — the bool gates an `eprintln!` only.
+const EVENT_TRACE_MAX_KEYS: usize = 4096;
+
+/// Process-lifetime sampled-trace counters, lifted to module scope so
+/// thread-end pruning (`abandon_mutexes`) can share the same map.
+fn event_trace_counts() -> &'static Mutex<BTreeMap<(u8, u64), u64>> {
+    static COUNTS: OnceLock<Mutex<BTreeMap<(u8, u64), u64>>> = OnceLock::new();
+    COUNTS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Advance the counter for `(kind, key)` and return its new value,
+/// clearing `counts` first when a new key would exceed `max_keys`.
+fn event_trace_count_next(
+    counts: &mut BTreeMap<(u8, u64), u64>,
+    kind: u8,
+    key: u64,
+    max_keys: usize,
+) -> u64 {
+    let entry = (kind, key);
+    if !counts.contains_key(&entry) && counts.len() >= max_keys {
+        counts.clear();
+    }
+    let count = counts.entry(entry).or_default();
+    *count = count.saturating_add(1);
+    *count
+}
+
+/// Drop the TEB-keyed PARK/RESUME counters of an ended thread. Other
+/// kinds are keyed by waitable variant/0/signal state, not by thread, and
+/// are left alone. A reused TEB therefore restarts its first-200 window,
+/// exactly as on saturation.
+fn event_trace_prune_thread(counts: &mut BTreeMap<(u8, u64), u64>, teb: u64) {
+    counts.remove(&(EVENT_TRACE_PARK, teb));
+    counts.remove(&(EVENT_TRACE_RESUME, teb));
+}
+
+/// Prune an ended thread's TEB-keyed counters from the shared map. Cheap
+/// when tracing is off: counters are only ever populated behind
+/// `event_trace_enabled()`, so the gate read alone proves the map empty
+/// of sampled entries (filtered mode uses a separate atomic budget).
+fn prune_event_trace_thread(teb: u64) {
+    if !event_trace_enabled() {
+        return;
+    }
+    let mut counts = event_trace_counts().lock().expect("event trace counters");
+    event_trace_prune_thread(&mut counts, teb);
+}
+
 /// Sampled `[event-trace]` decision: first 200 events per `(kind, key)`
 /// pair, then every 10,000th. Counters are only touched when tracing is
 /// on, keeping the tracing-off path allocation-free apart from the gate.
@@ -270,12 +324,9 @@ fn event_trace_sampled(kind: u8, key: u64) -> bool {
     if !event_trace_enabled() {
         return false;
     }
-    static COUNTS: OnceLock<Mutex<BTreeMap<(u8, u64), u64>>> = OnceLock::new();
-    let counts = COUNTS.get_or_init(|| Mutex::new(BTreeMap::new()));
-    let mut counts = counts.lock().expect("event trace counters");
-    let count = counts.entry((kind, key)).or_default();
-    *count = count.saturating_add(1);
-    *count <= 200 || *count % 10_000 == 0
+    let mut counts = event_trace_counts().lock().expect("event trace counters");
+    let count = event_trace_count_next(&mut counts, kind, key, EVENT_TRACE_MAX_KEYS);
+    count <= 200 || count % 10_000 == 0
 }
 
 fn insert_waitable(
@@ -1222,6 +1273,11 @@ fn try_satisfy_pulsed(
 impl ServicesState {
     /// Release every mutex owned by a guest thread that has ended.
     pub(super) fn abandon_mutexes(&self, teb: u64) {
+        // Thread-end trace pruning (before any other lock, so the counter
+        // mutex stays a leaf): `end_thread` calls this only after removing
+        // the thread, and the dead thread emits no further park/resume
+        // traces for its TEB.
+        prune_event_trace_thread(teb);
         let objects = self.objects.lock().expect("guest object state");
         let table = self.threads.lock().expect("guest thread table");
         let handles = objects.handles.values().filter_map(|object| match object {
@@ -3288,6 +3344,47 @@ mod tests {
     }
 
     #[test]
+    fn event_trace_counters_cap_distinct_keys_and_prune_dead_teb() {
+        let mut counts: BTreeMap<(u8, u64), u64> = BTreeMap::new();
+        // Existing keys count normally up to saturation.
+        assert_eq!(
+            event_trace_count_next(&mut counts, EVENT_TRACE_PARK, 0x1, 2),
+            1
+        );
+        assert_eq!(
+            event_trace_count_next(&mut counts, EVENT_TRACE_PARK, 0x1, 2),
+            2
+        );
+        assert_eq!(
+            event_trace_count_next(&mut counts, EVENT_TRACE_RESUME, 0x1, 2),
+            1
+        );
+        assert_eq!(counts.len(), 2);
+        // A new key at saturation clears the map, then counts from 1.
+        assert_eq!(
+            event_trace_count_next(&mut counts, EVENT_TRACE_PARK, 0x2, 2),
+            1
+        );
+        assert_eq!(counts.len(), 1);
+
+        // Thread-end prune drops only that TEB's PARK/RESUME counters
+        // (fresh map, generous cap so saturation cannot interfere).
+        let mut counts: BTreeMap<(u8, u64), u64> = BTreeMap::new();
+        event_trace_count_next(&mut counts, EVENT_TRACE_PARK, 0x2, 16);
+        event_trace_count_next(&mut counts, EVENT_TRACE_RESUME, 0x2, 16);
+        event_trace_count_next(&mut counts, EVENT_TRACE_PARK, 0x3, 16);
+        event_trace_count_next(&mut counts, 0, 0x2, 16);
+        event_trace_prune_thread(&mut counts, 0x2);
+        assert!(!counts.contains_key(&(EVENT_TRACE_PARK, 0x2)));
+        assert!(!counts.contains_key(&(EVENT_TRACE_RESUME, 0x2)));
+        assert!(counts.contains_key(&(EVENT_TRACE_PARK, 0x3)));
+        // Non-TEB-keyed kinds (here INSERT=0 keyed by variant) survive.
+        assert!(counts.contains_key(&(0, 0x2)));
+        // The production cap must stay a small fixed bound.
+        assert_eq!(EVENT_TRACE_MAX_KEYS, 4096);
+    }
+
+    #[test]
     fn named_event_creation_has_no_xenora_name_cap() {
         // A former 128-name sub-cap returned NULL+ERROR_NOT_ENOUGH_MEMORY
         // for the 129th distinct named event while handles remained,
@@ -3300,16 +3397,9 @@ mod tests {
                 .flat_map(u16::to_le_bytes)
                 .collect();
             memory.write_bytes(TEST_NAME, &wide).unwrap();
-            let handle = create_named_event200(
-                &state,
-                &memory,
-                TEST_TEB,
-                0,
-                TEST_NAME,
-                2,
-                EVENT_ALL_ACCESS,
-            )
-            .unwrap();
+            let handle =
+                create_named_event200(&state, &memory, TEST_TEB, 0, TEST_NAME, 2, EVENT_ALL_ACCESS)
+                    .unwrap();
             assert_ne!(handle, 0, "named event {index} must create a handle");
         }
     }
@@ -3341,7 +3431,9 @@ mod tests {
         };
         assert_eq!(signal_waitable(&mut zeroed, 0, TEST_TEB), Ok(true));
         match zeroed {
-            Waitable::Mutex { owner, recursion, .. } => {
+            Waitable::Mutex {
+                owner, recursion, ..
+            } => {
                 assert_eq!(owner, None);
                 assert_eq!(recursion, 0);
             }

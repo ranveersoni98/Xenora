@@ -2176,11 +2176,10 @@ impl GraphicsContext {
         let target = st
             .target_handle
             .ok_or(GraphicsError::InvalidResourceHandle)?;
-        let prepared = entry
-            .compiled
-            .as_ref()
-            .and_then(|c| c.prepared.as_ref())
-            .ok_or(GraphicsError::NativeMetalRequired)?;
+        let (prepared, prepared_desc) = match entry.compiled.as_ref() {
+            Some(c) => (c.prepared.as_ref(), c.prepared_desc.as_ref()),
+            None => (None, None),
+        };
         let renderer = self
             .phoenix_v44_renderer
             .clone()
@@ -2188,6 +2187,7 @@ impl GraphicsContext {
         let invoke = |initial: Option<&[u8]>, additional: &[&[u8]]| {
             renderer(&PhoenixV44Draw {
                 prepared,
+                prepared_desc,
                 vertex_buffers: &vertices,
                 constant_buffers: &constants,
                 textures: &textures,
@@ -2227,6 +2227,7 @@ impl GraphicsContext {
                 |seeds| {
                     renderer(&PhoenixV44Draw {
                         prepared,
+                        prepared_desc,
                         vertex_buffers: &vertices,
                         constant_buffers: &constants,
                         textures: &textures,

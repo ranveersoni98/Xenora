@@ -664,7 +664,27 @@ impl ParsedPe {
         memory: &mut GuestMemory,
         base: u64,
     ) -> Result<Option<u64>, PeError> {
-        let mapped = self.map_transactional(bytes, memory, base, DEFAULT_MAPPED_IMAGE_BUDGET)?;
+        let mapped =
+            self.map_transactional(bytes, memory, base, DEFAULT_MAPPED_IMAGE_BUDGET, true)?;
+        Ok((self.entry_point_rva != 0).then_some(mapped.entry_point))
+    }
+
+    /// Map as [`Self::map_into_memory`], but take no whole-address-space
+    /// snapshot. On error, sections already inserted by this call may remain
+    /// in `memory`; the caller must own rollback (a batch snapshot restored
+    /// by the caller, an outer preparation snapshot, or a fresh address
+    /// space that is dropped on error). This exists so a caller that already
+    /// snapshots does not snapshot again per image: `GuestMemory::clone`
+    /// deep-copies every dense region, so nested snapshots multiply peak
+    /// host memory during startup module mapping.
+    pub(crate) fn map_into_memory_without_snapshot(
+        &self,
+        bytes: &[u8],
+        memory: &mut GuestMemory,
+        base: u64,
+    ) -> Result<Option<u64>, PeError> {
+        let mapped =
+            self.map_transactional(bytes, memory, base, DEFAULT_MAPPED_IMAGE_BUDGET, false)?;
         Ok((self.entry_point_rva != 0).then_some(mapped.entry_point))
     }
 
@@ -674,13 +694,20 @@ impl ParsedPe {
         memory: &mut GuestMemory,
         base: u64,
         budget: u64,
+        snapshot: bool,
     ) -> Result<MappingOutcome, PeError> {
         let plan = self.mapping_plan(bytes, base, budget)?;
-        let before = memory.clone();
+        // The plan validates headers, extents, arithmetic, budget and entry
+        // before any insertion. The snapshot covers the remaining failures
+        // in `map_plan` (overlap with existing regions/reservations and host
+        // allocation failure part-way through the section list).
+        let mut before = snapshot.then(|| memory.clone());
         match map_plan(base, memory, plan) {
             Ok(mapped) => Ok(mapped),
             Err(error) => {
-                *memory = before;
+                if let Some(before) = before.take() {
+                    *memory = before;
+                }
                 Err(error)
             }
         }
@@ -721,7 +748,9 @@ impl ParsedPe {
         budget: u64,
     ) -> Result<(GuestMemory, u64, u64), PeError> {
         let mut memory = GuestMemory::new();
-        let mapped = self.map_transactional(bytes, &mut memory, base, budget)?;
+        // Fresh address space: on error it is dropped with this call, so no
+        // snapshot is needed for rollback here.
+        let mapped = self.map_transactional(bytes, &mut memory, base, budget, false)?;
         Ok((memory, mapped.entry_point, mapped.image_base_field))
     }
 }

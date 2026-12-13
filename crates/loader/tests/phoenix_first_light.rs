@@ -161,8 +161,9 @@ where
                     .map_err(|e| GraphicsError::BackendError(format!("RDNA2 compile: {e}")))?;
                 Ok(CompiledRdna2Pipeline {
                     uses_textures: compiled.msl.contains("texture2d<float>"),
-                    msl: compiled.msl,
+                    msl: compiled.msl.into(),
                     prepared: None,
+                    prepared_desc: None,
                 })
             },
             move |draw: &Rdna2Draw<'_>| {

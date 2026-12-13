@@ -67,6 +67,11 @@ const MAX_CACHED_PIPELINES: usize = 16;
 /// (no eviction): later distinct sources compile uncached instead of
 /// displacing entries already held for this device.
 const MAX_CACHED_LIBRARIES: usize = 256;
+/// Upper bound on the total MSL bytes retained in library cache keys.
+/// Validated sources are at most 64 KiB, so 256 entries already bound
+/// key text to 16 MiB; this budget makes the byte bound explicit and
+/// also covers any caller that reaches `compile_library` unvalidated.
+const MAX_CACHED_LIBRARY_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_POOLED_BUFFERS: usize = MAX_IN_FLIGHT * 2;
 const MAX_POOLED_BUFFER_BYTES: usize = 1024 * 1024;
 
@@ -1166,13 +1171,29 @@ impl NativeCompute {
     /// which is its `recorded_functions` at attach: `open_or_create`
     /// initializes that counter to 0, so even a loaded archive counts only
     /// functions added during this session.
+    ///
+    /// Lazy retention (S24): only the first shard is opened eagerly; the
+    /// remaining shards are deferred (`PipelineBinaryArchive::deferred`)
+    /// and keep no resident `MTLBinaryArchive` object until the first
+    /// search/harvest/save for that shard materializes it under that
+    /// shard's lock. Attach still validates every path (leaf/size) up
+    /// front, so bad-path errors keep failing the attach; only a
+    /// Metal-open failure on a deferred shard surfaces later, logged once
+    /// at first use, where that shard simply misses.
     pub fn attach_binary_archives_from_paths(
         &self,
         paths: &[std::path::PathBuf],
     ) -> Result<(), MetalError> {
         let results: Vec<_> = paths
             .iter()
-            .map(|path| self.create_binary_archive(Some(path)))
+            .enumerate()
+            .map(|(index, path)| {
+                if index == 0 {
+                    self.create_binary_archive(Some(path))
+                } else {
+                    crate::archive::PipelineBinaryArchive::deferred(&self.device, path)
+                }
+            })
             .collect();
         let archives: Vec<crate::archive::PipelineBinaryArchive> =
             results.into_iter().collect::<Result<_, _>>()?;
@@ -1362,6 +1383,12 @@ impl NativeCompute {
             match done.outcome {
                 Ok(_) => {
                     self.replace_archive_after_save(archive, &done.path, shard);
+                    // Successful-save collection point: drop the reopened
+                    // object again (keeping the just-written path) so an
+                    // idle shard stays non-resident until its next build
+                    // materializes it. No-op if not clean (save pending /
+                    // serialized); see `detach_loaded_object_keeping_path`.
+                    archive.detach_loaded_object_keeping_path(&done.path);
                     let mut counts = self
                         .binary_archive_saved_counts
                         .lock()

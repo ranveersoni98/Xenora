@@ -27,8 +27,9 @@ pub fn phoenix_v70_capture_slot86(code:&[u8],stage:&str,record:&NativeRecordCens
     use std::hash::{Hash,Hasher};
     let mut h=std::hash::DefaultHasher::new();stage.hash(&mut h);code.hash(&mut h);let key=h.finish();
     let Ok(mut seen)=SEEN.get_or_init(||std::sync::Mutex::new(std::collections::HashSet::new())).lock() else{return;};
-    if !seen.insert(key){return;}
+    if seen.contains(&key){return;}
     let n=COUNT.fetch_add(1,Ordering::Relaxed);if n>=512{return;}
+    seen.insert(key);
     drop(seen);
     let base=std::path::PathBuf::from(dir).join(format!("phoenix-{}-{n:03}-{stage}-slot86",std::process::id()));
     let mut bin=base.clone();bin.set_extension("rdna");

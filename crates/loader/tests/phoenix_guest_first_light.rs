@@ -171,8 +171,9 @@ fn install_native_abi_backend(g: &mut Guest, gpu: Arc<NativeCompute>) {
                 .map_err(|error| GraphicsError::BackendError(error.to_string()))?;
             Ok(CompiledRdna2Pipeline {
                 uses_textures: false,
-                msl: compiled.msl,
+                msl: compiled.msl.into(),
                 prepared: Some(Arc::clone(&prepared) as Arc<dyn std::any::Any + Send + Sync>),
+                prepared_desc: None,
             })
         },
         move |draw: &AbiGeometryDraw<'_>| {
@@ -1403,14 +1404,15 @@ fn install_v44_backend(g: &mut Guest, gpu: Arc<NativeCompute>) {
                 .map_err(|e| GraphicsError::BackendError(format!("V44 prepare: {e}")))?;
             Ok(CompiledRdna2Pipeline {
                 uses_textures: compiled.msl.contains("texture2d<float>"),
-                msl: compiled.msl,
+                msl: compiled.msl.into(),
                 prepared: Some(prepared as Arc<dyn std::any::Any + Send + Sync>),
+                prepared_desc: None,
             })
         },
         move |draw| {
             let prepared = draw
                 .prepared
-                .downcast_ref::<PreparedRenderPipeline>()
+                .and_then(|any| any.downcast_ref::<PreparedRenderPipeline>())
                 .ok_or(GraphicsError::NativeMetalRequired)?;
             let vertex: Vec<MetalBufferStream<'_>> = draw
                 .vertex_buffers

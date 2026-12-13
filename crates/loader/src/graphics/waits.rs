@@ -423,6 +423,18 @@ impl GraphicsContext {
     /// Apply held ordinary queue signals in submission order once the
     /// waits ahead of them are satisfied. Stops at the first signal whose
     /// preceding waits are still unmet.
+    ///
+    /// Peek-not-pop: the front entry leaves `pending_signals` only after
+    /// its native signal succeeds (or it is proven stale, below). Popping
+    /// first and then propagating a native error with `?` lost the signal
+    /// forever — no retry could ever redeliver it, so any waiter on that
+    /// fence value froze deterministically. On error the entry stays at
+    /// the front, order is preserved, and the next drain retries it
+    /// (the waits ahead were already applied and cleared, so the retry
+    /// re-signals only). A value a later signal already passed
+    /// (`value < last_signal`) is the one deliberate drop: popping it
+    /// without a native call cannot lose a completion anyone still waits
+    /// for, since `last_signal` already covers it.
     fn drain_pending_signals(&mut self, queue: GraphicsHandle) -> Result<(), GraphicsError> {
         loop {
             let front = self
@@ -439,22 +451,24 @@ impl GraphicsContext {
                 return Ok(());
             }
             self.apply_queue_waits_inner(queue, self.backend_id)?;
+            {
+                let timeline = self
+                    .fences
+                    .get_mut(&fence)
+                    .ok_or(GraphicsError::InvalidFenceHandle)?;
+                if value >= timeline.last_signal {
+                    if let Some(native) = &timeline.native {
+                        native(FenceOperation::Signal(value))?;
+                    }
+                    timeline.last_signal = value;
+                    timeline.completed_ns = Some(monotonic_nanos());
+                }
+            }
             self.queues
                 .get_mut(&queue)
                 .unwrap()
                 .pending_signals
                 .pop_front();
-            let timeline = self
-                .fences
-                .get_mut(&fence)
-                .ok_or(GraphicsError::InvalidFenceHandle)?;
-            if value >= timeline.last_signal {
-                if let Some(native) = &timeline.native {
-                    native(FenceOperation::Signal(value))?;
-                }
-                timeline.last_signal = value;
-                timeline.completed_ns = Some(monotonic_nanos());
-            }
         }
     }
 
@@ -476,9 +490,21 @@ impl GraphicsContext {
     /// waits are not submitted, so later executes and V33/V36 steps still
     /// gate on the producer exactly as before; the Phoenix V33/V36 job
     /// queues are not touched at all. Best-effort like the other present
-    /// pumps: a native signal error is logged and the drain continues, so
-    /// a held signal can never fail the present itself.
+    /// pumps in that a held signal can never fail the present itself (this
+    /// returns a count, not a `Result`), but peek-not-pop: a native signal
+    /// error is logged and the entry stays at the front of its queue for
+    /// the next present/drain retry instead of being lost, and the rest of
+    /// that queue stops there so no later signal overtakes the failed one.
+    /// The one deliberate drop is a stale value a later signal already
+    /// passed (`value < last_signal`), popped uncounted as in the normal
+    /// drain.
     fn force_drain_pending_signals_at_present(&mut self) -> usize {
+        enum ForcedOutcome {
+            Applied,
+            Stale,
+            NativeFailed(GraphicsError),
+            UnknownFence,
+        }
         let mut queues: Vec<GraphicsHandle> = self.queues.keys().copied().collect();
         queues.sort_by_key(|handle| handle.to_u64());
         let mut forced = 0usize;
@@ -492,32 +518,54 @@ impl GraphicsContext {
                 let Some((fence, value)) = front else {
                     break;
                 };
-                self.queues
-                    .get_mut(&queue)
-                    .unwrap()
-                    .pending_signals
-                    .pop_front();
-                let Some(timeline) = self.fences.get_mut(&fence) else {
-                    eprintln!(
-                        "[PresentX] forced signal drain: held signal for unknown fence {fence:?} dropped"
-                    );
-                    continue;
+                let outcome = match self.fences.get_mut(&fence) {
+                    None => ForcedOutcome::UnknownFence,
+                    Some(timeline) => {
+                        if value < timeline.last_signal {
+                            ForcedOutcome::Stale
+                        } else {
+                            match timeline
+                                .native
+                                .as_ref()
+                                .map(|native| native(FenceOperation::Signal(value)))
+                            {
+                                Some(Err(error)) => ForcedOutcome::NativeFailed(error),
+                                _ => {
+                                    timeline.last_signal = value;
+                                    timeline.completed_ns = Some(monotonic_nanos());
+                                    ForcedOutcome::Applied
+                                }
+                            }
+                        }
+                    }
                 };
-                if value < timeline.last_signal {
-                    continue;
-                }
-                let native_result = timeline
-                    .native
-                    .as_ref()
-                    .map(|native| native(FenceOperation::Signal(value)));
-                match native_result {
-                    Some(Err(error)) => eprintln!(
-                        "[PresentX] forced signal drain: native signal {value} on fence {fence:?} failed: {error:?}"
-                    ),
-                    _ => {
-                        timeline.last_signal = value;
-                        timeline.completed_ns = Some(monotonic_nanos());
+                match outcome {
+                    ForcedOutcome::Applied => {
+                        self.queues
+                            .get_mut(&queue)
+                            .unwrap()
+                            .pending_signals
+                            .pop_front();
                         forced += 1;
+                    }
+                    ForcedOutcome::Stale => {
+                        self.queues
+                            .get_mut(&queue)
+                            .unwrap()
+                            .pending_signals
+                            .pop_front();
+                    }
+                    ForcedOutcome::NativeFailed(error) => {
+                        eprintln!(
+                            "[PresentX] forced signal drain: native signal {value} on fence {fence:?} failed: {error:?}; signal retained for retry"
+                        );
+                        break;
+                    }
+                    ForcedOutcome::UnknownFence => {
+                        eprintln!(
+                            "[PresentX] forced signal drain: held signal for unknown fence {fence:?} retained for retry"
+                        );
+                        break;
                     }
                 }
             }
@@ -792,5 +840,115 @@ mod wait_promptness_tests {
         ));
         assert_eq!(g.fence_completed_value(out).unwrap(), 7);
         assert_eq!(g.poll_ready_fence_events().unwrap(), vec![0x123]);
+    }
+
+    /// Native-fence context whose fake backend fails `Signal(5)` while
+    /// `fail_five` is set and stores every other signal value as that
+    /// fence's completed value (per-fence, via the factory's initial
+    /// value). Other values (the gate's 3, a later signal's 7) succeed,
+    /// so a test can prove a failed front signal blocks neither its own
+    /// retry nor — in the forced drain — is overtaken by a later one.
+    fn native_context_failing_signal_5() -> (GraphicsContext, Arc<std::sync::atomic::AtomicBool>) {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let fail_five = Arc::new(AtomicBool::new(false));
+        let fail_factory = fail_five.clone();
+        let mut g = GraphicsContext::new();
+        g.backend_id = GraphicsBackendId::MetalNative;
+        g.set_native_fence_factory(move |initial_value| {
+            let completed = Arc::new(AtomicU64::new(initial_value));
+            let fail_five = fail_factory.clone();
+            Ok(Box::new(move |operation| match operation {
+                FenceOperation::CompletedValue => Ok(completed.load(Ordering::SeqCst)),
+                FenceOperation::Signal(value) => {
+                    if value == 5 && fail_five.load(Ordering::SeqCst) {
+                        Err(GraphicsError::Unsupported("injected native signal failure"))
+                    } else {
+                        completed.store(value, Ordering::SeqCst);
+                        Ok(value)
+                    }
+                }
+                FenceOperation::QueueWait { .. } | FenceOperation::HostWait { .. } => {
+                    Ok(completed.load(Ordering::SeqCst))
+                }
+            }))
+        })
+        .unwrap();
+        (g, fail_five)
+    }
+
+    /// Lost-signal regression (normal drain): a held signal whose native
+    /// signal call fails must stay at the front of `pending_signals`
+    /// (peek-not-pop) and be delivered by a later drain once the backend
+    /// recovers — popping before the call handed the error back with the
+    /// signal already gone, freezing every waiter on that value.
+    #[test]
+    fn drain_pending_signals_retains_signal_on_native_failure_and_delivers_on_retry() {
+        let (mut g, fail_five) = native_context_failing_signal_5();
+        let device = g.create_device().unwrap();
+        let queue = g
+            .create_command_queue(device, CommandListType::Direct)
+            .unwrap();
+        let gate = g.create_fence(device, 0).unwrap();
+        let out = g.create_fence(device, 0).unwrap();
+        g.queue_wait(queue, gate, 3).unwrap();
+        g.queue_signal(queue, out, 5).unwrap();
+        assert_eq!(g.queues[&queue].pending_signals.len(), 1);
+
+        // The producer satisfies the wait, but the held signal's native
+        // call fails (the CPU-signal drain path swallows the error, as
+        // before — retention is what changed).
+        fail_five.store(true, std::sync::atomic::Ordering::SeqCst);
+        g.fence_signal(gate, 3).unwrap();
+        assert_eq!(g.fence_completed_value(out).unwrap(), 0);
+        assert_eq!(g.queues[&queue].pending_signals.len(), 1);
+        assert_eq!(g.queues[&queue].pending_signals.front(), Some(&(out, 5)));
+        // The direct drain reports the failure and still retains it.
+        assert!(g.drain_pending_signals(queue).is_err());
+        assert_eq!(g.queues[&queue].pending_signals.front(), Some(&(out, 5)));
+        assert!(g.destroy_fence(out).is_err());
+
+        // Backend recovers: the retry delivers the retained signal.
+        fail_five.store(false, std::sync::atomic::Ordering::SeqCst);
+        g.drain_pending_signals(queue).unwrap();
+        assert_eq!(g.fence_completed_value(out).unwrap(), 5);
+        assert!(g.queues[&queue].pending_signals.is_empty());
+        g.destroy_fence(out).unwrap();
+        g.destroy_fence(gate).unwrap();
+    }
+
+    /// Lost-signal regression (present-time forced drain): a native
+    /// failure logs but retains the front signal and stops that queue —
+    /// a later held signal whose native call would succeed must not
+    /// overtake it. Once the backend recovers, the next present delivers
+    /// both retained signals in submission order.
+    #[test]
+    fn present_forced_drain_retains_failed_signal_in_order_and_delivers_on_retry() {
+        let (mut g, fail_five) = native_context_failing_signal_5();
+        let device = g.create_device().unwrap();
+        let queue = g
+            .create_command_queue(device, CommandListType::Direct)
+            .unwrap();
+        let gate = g.create_fence(device, 0).unwrap();
+        let out = g.create_fence(device, 0).unwrap();
+        let out2 = g.create_fence(device, 0).unwrap();
+        g.queue_wait(queue, gate, 3).unwrap();
+        g.queue_signal(queue, out, 5).unwrap();
+        g.queue_signal(queue, out2, 7).unwrap();
+        assert_eq!(g.queues[&queue].pending_signals.len(), 2);
+
+        fail_five.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(g.force_drain_pending_signals_at_present(), 0);
+        assert_eq!(g.fence_completed_value(out).unwrap(), 0);
+        // Not overtaken: out2's signal would succeed, but it stayed held
+        // behind the retained front signal.
+        assert_eq!(g.fence_completed_value(out2).unwrap(), 0);
+        assert_eq!(g.queues[&queue].pending_signals.len(), 2);
+        assert_eq!(g.queues[&queue].pending_signals.front(), Some(&(out, 5)));
+
+        fail_five.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(g.force_drain_pending_signals_at_present(), 2);
+        assert_eq!(g.fence_completed_value(out).unwrap(), 5);
+        assert_eq!(g.fence_completed_value(out2).unwrap(), 7);
+        assert!(g.queues[&queue].pending_signals.is_empty());
     }
 }

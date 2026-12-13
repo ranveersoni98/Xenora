@@ -21,7 +21,7 @@
 //! boundary, matching the critical-section primitive.
 
 use super::ServicesState;
-use super::synch::{self, CS_SIZE, blocked, enter_section, initialize_section, leave_section};
+use super::synch::{self, CS_SIZE, initialize_section, leave_section};
 use crate::cpu::ExitReason;
 use crate::memory::{GuestMemory, PROCESS_HEAP};
 
@@ -58,9 +58,10 @@ fn lock_slot(
     index: u64,
 ) -> Result<u64, ExitReason> {
     let base = hidden_base(state, memory)?;
-    if !enter_section(state, memory, base + index * CS_SIZE as u64, teb)? {
-        return blocked(state);
-    }
+    // The blocking enter registers the scheduler-visible park: parking
+    // through the bare `enter_section` + `blocked` pair left the waiter
+    // probe-invisible and starvable by a spinning third thread.
+    synch::enter_section_blocking(state, memory, teb, base + index * CS_SIZE as u64)?;
     Ok(0)
 }
 
@@ -242,9 +243,9 @@ pub(super) fn mtx_lock_typed(
     teb: u64,
     object: u64,
 ) -> Result<u64, ExitReason> {
-    if !enter_section(state, memory, object, teb)? {
-        return synch::blocked(state);
-    }
+    // As in `lock_slot`: the blocking enter owns the contended park so
+    // the scheduler probe can confirm readiness at release time.
+    synch::enter_section_blocking(state, memory, teb, object)?;
     Ok(0)
 }
 

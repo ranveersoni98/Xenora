@@ -36,6 +36,43 @@ fn mrt_seed_take(size: usize) -> Vec<u8> {
     seed
 }
 
+/// Serialize first-time pipeline compilation process-wide.
+///
+/// The compiler callbacks installed on `GraphicsContext` are `Arc<Fn>`
+/// shared across worker lanes, and the native backends behind them do
+/// Metal shader conversion / PSO preparation. the Wine reference launcher PR #24
+/// (sahib453/the Wine reference launcher) measured the parallel form of that work: handing
+/// ~3000 early pipelines to workers at once made the Metal Shader
+/// Converter return damaged libraries, with ~1150 pipelines refused
+/// (`Failed to materializeAll`, unlowered `air.sample_`) and a black
+/// screen; one conversion at a time brought refused pipelines to 0.
+/// Xenora's callbacks have no such exclusion, so every innermost
+/// compiler invocation in this file runs under this gate. It is a
+/// plain `Mutex`, deliberately not per-key: the corruption came from
+/// concurrent conversions of *different* pipelines, which a per-key
+/// lock would still allow. The gate is non-reentrant — a compiler
+/// callback must not create a pipeline on the same thread.
+/// `XENORA_PSO_SERIAL_COMPILE=0` restores parallel compilation.
+static PSO_COMPILE_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static PSO_COMPILE_SERIAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn pso_compile_is_serial() -> bool {
+    *PSO_COMPILE_SERIAL
+        .get_or_init(|| std::env::var_os("XENORA_PSO_SERIAL_COMPILE").is_none_or(|v| v != "0"))
+}
+
+fn with_serial_pso_compile<T>(compile: impl FnOnce() -> T) -> T {
+    if !pso_compile_is_serial() {
+        return compile();
+    }
+    // Recover from poisoning instead of falling back to parallel
+    // compilation: a panicked compile must not reopen the race.
+    let _guard = PSO_COMPILE_GATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    compile()
+}
+
 /// Return a dead seed buffer to the pool for the next draw, length preserved.
 fn mrt_seed_return(buf: Vec<u8>) {
     if buf.is_empty() {
@@ -1822,7 +1859,14 @@ impl GraphicsContext {
     /// Install the native V36 renderer without modifying the existing ABI paths.
     pub fn set_phoenix_v36_graphics_backend<C, R>(&mut self, compiler: C, renderer: R)
     where
-        C: Fn(&[u8], &[u8], u32, u32, [u8; 8]) -> Result<CompiledRdna2Pipeline, GraphicsError>
+        C: Fn(
+                &[u8],
+                &[u8],
+                u32,
+                u32,
+                [u8; 8],
+                xenora_shader::phoenix_v36_graphics::Topology,
+            ) -> Result<CompiledRdna2Pipeline, GraphicsError>
             + Send
             + Sync
             + 'static,
@@ -1832,11 +1876,11 @@ impl GraphicsContext {
             + 'static,
     {
         self.set_phoenix_v36_attachment_backend(
-            move |vs, ps, colors, depth| {
+            move |vs, ps, colors, depth, topology| {
                 let [(format, blend)] = colors else {
                     return Err(GraphicsError::Unsupported("single-target compiler"));
                 };
-                compiler(vs, ps, *format, depth, *blend)
+                compiler(vs, ps, *format, depth, *blend, topology)
             },
             move |draw| renderer(draw).map(|out| vec![out]),
         );
@@ -1844,7 +1888,13 @@ impl GraphicsContext {
 
     pub fn set_phoenix_v36_attachment_backend<C, R>(&mut self, compiler: C, renderer: R)
     where
-        C: Fn(&[u8], &[u8], &[(u32, [u8; 8])], u32) -> Result<CompiledRdna2Pipeline, GraphicsError>
+        C: Fn(
+                &[u8],
+                &[u8],
+                &[(u32, [u8; 8])],
+                u32,
+                xenora_shader::phoenix_v36_graphics::Topology,
+            ) -> Result<CompiledRdna2Pipeline, GraphicsError>
             + Send
             + Sync
             + 'static,
@@ -1875,17 +1925,21 @@ impl GraphicsContext {
         if std::env::var_os("XENORA_PHOENIX_V44_EXPLICIT").is_some_and(|v| v == "1")
             && !spec.abi.vertex_buffers.is_empty()
         {
-            let result = self.phoenix_v44_create_numeric(
-                device,
-                vertex,
-                pixel,
-                vs,
-                ps,
-                root_signature,
-                spec,
-                depth_state,
-                stencil_state,
-            );
+            // The v44 compiler lives in another module and does not take
+            // the gate itself, so serialize the whole creation here.
+            let result = with_serial_pso_compile(|| {
+                self.phoenix_v44_create_numeric(
+                    device,
+                    vertex,
+                    pixel,
+                    vs,
+                    ps,
+                    root_signature,
+                    spec,
+                    depth_state,
+                    stencil_state,
+                )
+            });
             if let Err(ref error) = result {
                 if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
                     eprintln!("[PHOENIX-V46-PSO-REJECT] {error:?}");
@@ -1998,7 +2052,15 @@ impl GraphicsContext {
                 "V36.6 color format backend not enabled",
             ));
         }
-        let translated = v36::compile(vertex, pixel, &v36::Abi::new(0))
+        // RectList pipelines (stream topology type 19) compile through
+        // the output-space completion wrapper; every other type keeps
+        // the triangle-list entry it compiled with before.
+        let topology = if spec.topology == crate::pipeline_stream::PrimitiveTopology::RectList {
+            v36::Topology::RectList
+        } else {
+            v36::Topology::Triangle
+        };
+        let translated = v36::compile_with_topology(vertex, pixel, &v36::Abi::new(0), topology)
             .map_err(|e| GraphicsError::BackendError(format!("V36 graphics analysis: {e}")))?;
         let descriptor = translated
             .vertex
@@ -2067,7 +2129,9 @@ impl GraphicsContext {
                     .ok_or(GraphicsError::InvalidDescriptor)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let compiled = compiler(vertex, pixel, &attachments, spec.depth_format)?;
+        let compiled = with_serial_pso_compile(|| {
+            compiler(vertex, pixel, &attachments, spec.depth_format, topology)
+        })?;
         if compiled.prepared.is_none() || compiled.msl != translated.msl {
             return Err(GraphicsError::Unsupported(
                 "V36 backend did not prepare the exact translation",
@@ -2085,6 +2149,7 @@ impl GraphicsContext {
             depth_format: spec.depth_format,
             depth_state,
             stencil_state,
+            topology,
         };
         let handle = self.allocate_handle();
         self.rdna2_pipelines.insert(
@@ -2133,6 +2198,19 @@ impl GraphicsContext {
         if entry.device != device || count == 0 || count % 3 != 0 {
             return Err(GraphicsError::InvalidDescriptor);
         }
+        // RectList completion lives in the vertex wrapper keyed on the
+        // issued vertex id, so it covers non-indexed draws only; an
+        // indexed RectList draw would need index-buffer expansion.
+        let issued_count = if plan.topology == v36::Topology::RectList {
+            if indices.is_some() {
+                return Err(GraphicsError::Unsupported(
+                    "V36 RectList indexed draws are not expanded",
+                ));
+            }
+            v36::rect_expanded_vertex_count(count).ok_or(GraphicsError::InvalidDescriptor)?
+        } else {
+            count
+        };
         let (signature, layout) = st
             .bindings
             .root_signature
@@ -2323,7 +2401,7 @@ impl GraphicsContext {
                         prepared,
                         root_packet: &packet,
                         indices,
-                        vertex_count: count,
+                        vertex_count: issued_count,
                         viewport,
                         clear_color,
                         initial_pixels: Some(seeds[0]),
@@ -2448,7 +2526,7 @@ impl GraphicsContext {
                 prepared,
                 root_packet: &packet,
                 indices,
-                vertex_count: count,
+                vertex_count: issued_count,
                 viewport: st.viewport,
                 clear_color: st.clear_color,
                 initial_pixels: None,
@@ -2589,7 +2667,7 @@ impl GraphicsContext {
                 prepared,
                 root_packet: &packet,
                 indices,
-                vertex_count: count,
+                vertex_count: issued_count,
                 viewport: st.viewport,
                 clear_color: st.clear_color,
                 initial_pixels: None,
@@ -2682,7 +2760,7 @@ impl GraphicsContext {
                 prepared,
                 root_packet: &packet,
                 indices,
-                vertex_count: count,
+                vertex_count: issued_count,
                 viewport: st.viewport,
                 clear_color: st.clear_color,
                 initial_pixels: Some(&target.data),
@@ -2769,7 +2847,7 @@ impl GraphicsContext {
             prepared,
             root_packet: &packet,
             indices,
-            vertex_count: count,
+            vertex_count: issued_count,
             viewport: st.viewport,
             clear_color: st.clear_color,
             initial_pixels,
@@ -2827,7 +2905,7 @@ impl GraphicsContext {
         let vs_code = Self::parse_xr2s_container(vs_container, 0)?;
         let ps_code = Self::parse_xr2s_container(ps_container, 1)?;
         let compiled = if let Some(compiler) = &self.rdna2_compiler {
-            Some(compiler(vs_code, ps_code)?)
+            Some(with_serial_pso_compile(|| compiler(vs_code, ps_code))?)
         } else if self.backend_id == GraphicsBackendId::MetalNative {
             return Err(GraphicsError::NativeMetalRequired);
         } else {
@@ -2883,7 +2961,7 @@ impl GraphicsContext {
             .ok_or(GraphicsError::Unsupported(
                 "no explicit-ABI RDNA2 pipeline compiler is configured",
             ))?;
-        let compiled = compiler(vertex_code, pixel_code, abi)?;
+        let compiled = with_serial_pso_compile(|| compiler(vertex_code, pixel_code, abi))?;
         let handle = self.allocate_handle();
         self.rdna2_pipelines.insert(
             handle,
@@ -3126,7 +3204,7 @@ impl GraphicsContext {
             .map_err(GraphicsError::Unsupported)?;
         let p = xenora_shader::phoenix_v33b_graphics_code(pixel, ps.wave32)
             .map_err(GraphicsError::Unsupported)?;
-        let compiled = compiler(v, p, &va, &pa)?;
+        let compiled = with_serial_pso_compile(|| compiler(v, p, &va, &pa))?;
         if compiled.prepared.is_none() {
             return Err(GraphicsError::NativeMetalRequired);
         }
@@ -3440,6 +3518,49 @@ mod pipeline_snapshot_tests {
         let second = ctx.rdna2_pipelines_snapshot_arc();
         assert_eq!(Arc::as_ptr(&second), first_arc);
         assert!(second[&a].abi.is_some());
+    }
+
+    #[test]
+    fn serial_pso_compile_gate_admits_one_compile_at_a_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Default is serial; the OnceLock may already be initialized by
+        // another test in this process, so only assert when serial.
+        if !pso_compile_is_serial() {
+            return;
+        }
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let in_flight = Arc::clone(&in_flight);
+                let max_in_flight = Arc::clone(&max_in_flight);
+                let completed = Arc::clone(&completed);
+                std::thread::spawn(move || {
+                    with_serial_pso_compile(|| {
+                        let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_in_flight.fetch_max(now, Ordering::SeqCst);
+                        // Widen the race window: without the gate these
+                        // spins overlap and max_in_flight exceeds 1.
+                        for _ in 0..20_000 {
+                            std::hint::spin_loop();
+                        }
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                        completed.fetch_add(1, Ordering::SeqCst);
+                    });
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(completed.load(Ordering::SeqCst), 8);
+        assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
+        // Values and errors pass through the gate unchanged.
+        assert_eq!(with_serial_pso_compile(|| 42), 42);
+        let err: Result<(), GraphicsError> =
+            with_serial_pso_compile(|| Err(GraphicsError::InvalidDescriptor));
+        assert!(matches!(err, Err(GraphicsError::InvalidDescriptor)));
     }
 }
 

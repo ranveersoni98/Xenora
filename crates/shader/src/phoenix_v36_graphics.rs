@@ -1165,17 +1165,20 @@ pub fn compile(vertex: &[u8], pixel: &[u8], abi: &Abi) -> Result<Compiled, Strin
 /// vertex shader for the three source vertices `3*rect + {0,1,2}` and
 /// completes the rectangle in output space (see the rect helper emission).
 /// This is correct for vertex shaders that are not linear in their inputs,
-/// unlike input-space expansion of the staged vertex bytes.
+/// unlike input-space expansion of the staged vertex bytes. Timeout guard
+/// on the miss path: once a source vertex is invalid, the remaining source
+/// runs are skipped (fault-invalid sentinels stand in for them). The helper
+/// is side-effect free, so skipped runs could not change `ok`, the single
+/// fault publish, or the degenerate output; not running them avoids burning
+/// GPU time on draws that are already doomed (vodka-macos issue #2 shows
+/// repeated failed command buffers escalating to a Metal GPU timeout).
 ///
-/// Wiring the host must still do (not done by this translator, and not yet
-/// done by any caller): topology is not currently plumbed into this
-/// translator's callers — the production compile closure takes only the
-/// shader bytes, attachments and depth format — so the caller must select
-/// this entry point from its pipeline topology (type 19), issue the draw
-/// as a triangle list with [`rect_expanded_vertex_count`] vertices per
-/// rectangle-source count (expanding an index buffer likewise when the
-/// draw is indexed), and run [`validate_extents`] with the source
-/// (pre-expansion) vertex count from [`rect_source_vertex_count`].
+/// Host wiring for the V36 vertex-pulling path selects this entry point
+/// from the pipeline topology (type 19), issues non-indexed draws as a
+/// triangle list with [`rect_expanded_vertex_count`] vertices per
+/// rectangle-source count, and runs extent validation with the source
+/// (pre-expansion) vertex count. Indexed RectList draws are not expanded
+/// on that path and refuse explicitly.
 pub fn compile_with_topology(
     vertex: &[u8],
     pixel: &[u8],
@@ -1289,7 +1292,7 @@ pub fn compile_decoded_with_topology(
         }
         Topology::RectList => {
             msl.push_str(
-                "    uint rect=vid/6u; uint slot=vid%6u;\n    ulong base=ulong(rect)*3ul;\n    PhoenixV36VsResult r0=phoenix_v36_run_vertex(root, base);\n    PhoenixV36VsResult r1=phoenix_v36_run_vertex(root, base+1ul);\n    PhoenixV36VsResult r2=phoenix_v36_run_vertex(root, base+2ul);\n    PhoenixV36Varying out=phoenix_v36_rect_vertex(r0.out, r1.out, r2.out, slot);\n    bool ok=phoenix_v36_vs_valid(r0)&&phoenix_v36_vs_valid(r1)&&phoenix_v36_vs_valid(r2);\n",
+                "    uint rect=vid/6u; uint slot=vid%6u;\n    ulong base=ulong(rect)*3ul;\n    PhoenixV36VsResult r0=phoenix_v36_run_vertex(root, base);\n    PhoenixV36VsResult r1=r0; r1.finished=false; r1.fault=true; r1.position_written=false; r1.param_mask=0u;\n    PhoenixV36VsResult r2=r1;\n    bool ok0=phoenix_v36_vs_valid(r0);\n    if(ok0) r1=phoenix_v36_run_vertex(root, base+1ul);\n    bool ok1=ok0&&phoenix_v36_vs_valid(r1);\n    if(ok1) r2=phoenix_v36_run_vertex(root, base+2ul);\n    PhoenixV36Varying out=phoenix_v36_rect_vertex(r0.out, r1.out, r2.out, slot);\n    bool ok=phoenix_v36_vs_valid(r0)&&phoenix_v36_vs_valid(r1)&&phoenix_v36_vs_valid(r2);\n",
             );
         }
     }
@@ -1764,6 +1767,20 @@ mod tests {
             msl.contains(
                 "bool ok=phoenix_v36_vs_valid(r0)&&phoenix_v36_vs_valid(r1)&&phoenix_v36_vs_valid(r2);"
             ),
+            "{msl}"
+        );
+        // Timeout guard: a failed source skips the remaining source runs;
+        // fault-invalid sentinels keep `ok` false and the output degenerate.
+        assert!(
+            msl.contains("r1.finished=false; r1.fault=true; r1.position_written=false;"),
+            "{msl}"
+        );
+        assert!(
+            msl.contains("if(ok0) r1=phoenix_v36_run_vertex(root, base+1ul);"),
+            "{msl}"
+        );
+        assert!(
+            msl.contains("if(ok1) r2=phoenix_v36_run_vertex(root, base+2ul);"),
             "{msl}"
         );
     }

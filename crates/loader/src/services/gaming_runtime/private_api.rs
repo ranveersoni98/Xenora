@@ -15,8 +15,11 @@
 //! - The experimental mode-2 decoder preserves two 64-bit words; each
 //!   has a low and high 32-bit component. Evidence: user-observed argument
 //!   normalization in a signed Windows reference, not a complete ABI.
-//! - Modes other than the legacy default and mode 2, and non-null Ex2
-//!   options, are not supported by this synthetic provider.
+//! - Modes other than the legacy default and mode 2 are not supported by
+//!   this synthetic provider. A non-null Ex2 options pointer is admitted
+//!   only for the default payload shape the authored contract documents
+//!   (`super::authored_dll_contract`: words `1, 0` and a zero qword); any
+//!   other payload is refused rather than ignored.
 //! - `QueryApiImpl(const GUID* class_id, REFIID iid, void** out)`
 //! - `UninitializeApiImpl()`
 //! - `XErrorReport(HRESULT, const char*)`
@@ -58,7 +61,7 @@ use crate::cpu::ExitReason;
 use crate::import_table::ImportName;
 use crate::imports::{ImportRegistry, MethodGuard, ServiceStatus, Win64Args};
 use crate::memory::{GuestMemory, MemoryError};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 const DLL: &str = "xgameruntime.dll";
@@ -212,6 +215,12 @@ const GAMEUI_IID: [u8; 16] = [
     0xdf, 0x69, 0xf6, 0xea, 0x42, 0x55, 0x90, 0x45, 0x99, 0xa3, 0x8d, 0xc0, 0x61, 0xf8, 0x37, 0xcc,
 ];
 const GAMEUI_VTABLE_SLOTS: usize = 20;
+/// Synthetic XUID written as the picked-player entry. Picker entries are
+/// player XUIDs, which titles compare against `XUserGetId`, not user
+/// handles. This is the same value `XUserGetId` returns for the default
+/// fixture user in `xuser.rs` (`0x5845_4e4f_0000_0000 | local_id`, local
+/// id 1) — reuse that value here, do not write the handle.
+const GAMEUI_PICKER_SYNTHETIC_XUID: u64 = 0x5845_4e4f_0000_0001;
 
 /// Game saves provider class (also asked for as its own interface id) and
 /// the 2026 interface id.
@@ -594,7 +603,31 @@ struct Inner {
     // without a strong cycle back into this provider.
     state: std::sync::Weak<ServicesState>,
     next_token: u64,
+    /// Occurrence counts per distinct rejected initialization argument set,
+    /// so the rejection trace can be sampled instead of repeating on every
+    /// retry. See `init_rejection_sampled`.
+    init_rejections: BTreeMap<InitRejectionKey, u64>,
+    /// Occurrence counts per distinct rejected `QueryApiImpl` probe
+    /// `(class, iid, outcome tag)`, so the probe trace is sampled once per
+    /// exact pair instead of repeating on every retry.
+    query_probes: BTreeMap<([u8; 16], [u8; 16], u8), u64>,
 }
+
+/// Identity of one rejected initialization attempt for trace sampling:
+/// `(generation, gdk, services, flags, options pointer, hresult, options
+/// words)`. The options words are the readable payload projection, so a
+/// different payload behind the same pointer is a different rejection.
+type InitRejectionKey = (
+    u8,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    Option<u32>,
+    Option<u32>,
+    Option<u64>,
+);
 
 impl Inner {
     fn heap(&mut self, memory: &mut GuestMemory) -> Option<u64> {
@@ -604,6 +637,22 @@ impl Inner {
         let heap = memory.create_private_heap(0)?;
         self.heap = Some(heap);
         Some(heap)
+    }
+
+    /// Count one rejected initialization attempt and return its occurrence
+    /// number for this exact argument set (1 for the first).
+    fn record_init_rejection(&mut self, key: InitRejectionKey) -> u64 {
+        let occurrence = self.init_rejections.entry(key).or_insert(0);
+        *occurrence += 1;
+        *occurrence
+    }
+
+    /// Count one rejected `QueryApiImpl` probe and return its occurrence
+    /// number for this exact `(class, iid, outcome tag)` (1 for the first).
+    fn record_query_probe(&mut self, class: [u8; 16], iid: [u8; 16], outcome: u8) -> u64 {
+        let occurrence = self.query_probes.entry((class, iid, outcome)).or_insert(0);
+        *occurrence += 1;
+        *occurrence
     }
 
     /// Allocate one interface object of the requested class. `None` means the
@@ -807,6 +856,72 @@ fn trace(message: impl std::fmt::Display) {
     }
 }
 
+/// Whether an initialization rejection with this occurrence number (for one
+/// exact argument set) earns a trace line: the first occurrence, then every
+/// 1024th repeat, so a retry loop cannot flood the module trace.
+fn init_rejection_sampled(occurrence: u64) -> bool {
+    occurrence == 1 || occurrence % 1024 == 0
+}
+
+/// Two-digit hex byte list for a GUID, e.g. `[cb, 7d, 3b, 07, ...]`. This is
+/// the searchable form the module trace has always used for class and
+/// interface identities; keep it stable so captured runs stay greppable by
+/// exact byte content.
+fn format_guid_bytes(guid: &[u8; 16]) -> String {
+    format!("{guid:02x?}")
+}
+
+/// Count one rejected `QueryApiImpl` probe and return its occurrence number
+/// when this occurrence earns a trace line (the first for the exact pair,
+/// then every 1024th, via the shared `init_rejection_sampled` predicate);
+/// `None` when tracing is off or this repeat is sampled out.
+fn query_probe_occurrence(
+    inner: &Arc<Mutex<Inner>>,
+    class: &[u8; 16],
+    iid: &[u8; 16],
+    outcome: u8,
+) -> Option<u64> {
+    if std::env::var_os("XENORA_MODULE_TRACE").is_none() {
+        return None;
+    }
+    let occurrence = inner
+        .lock()
+        .expect("private runtime state")
+        .record_query_probe(*class, *iid, outcome);
+    init_rejection_sampled(occurrence).then_some(occurrence)
+}
+
+/// The readable projection of an Ex2 options payload: two u32 words at
+/// offsets 0 and 4 and one u64 at offset 8. A word that cannot be read
+/// (unmapped or overflowing address) is `None`, never substituted.
+fn ex2_options_words(memory: &GuestMemory, at: u64) -> (Option<u32>, Option<u32>, Option<u64>) {
+    (
+        memory.read_u32(at).ok(),
+        at.checked_add(4).and_then(|p| memory.read_u32(p).ok()),
+        at.checked_add(8).and_then(|p| memory.read_u64(p).ok()),
+    )
+}
+
+/// The one documented non-null Ex2 options shape: the default payload the
+/// authored contract admits (`authored_dll_contract::request` reads exactly
+/// these words: `1`, `0`, `0`). Anything else requests behaviour this
+/// synthetic provider does not model and must not be silently ignored.
+fn is_default_ex2_options(words: (Option<u32>, Option<u32>, Option<u64>)) -> bool {
+    words == (Some(1), Some(0), Some(0))
+}
+
+fn format_options_words(words: (Option<u32>, Option<u32>, Option<u64>)) -> String {
+    fn word(value: Option<u64>) -> String {
+        value.map_or_else(|| "unreadable".to_owned(), |value| format!("{value:#x}"))
+    }
+    format!(
+        "{},{},{}",
+        word(words.0.map(u64::from)),
+        word(words.1.map(u64::from)),
+        word(words.2)
+    )
+}
+
 fn read_guid(memory: &GuestMemory, at: u64) -> Result<[u8; 16], ExitReason> {
     let mut guid = [0; 16];
     memory.read_bytes(at, &mut guid).map_err(fault)?;
@@ -895,33 +1010,54 @@ fn split_version_words(raw: u64) -> (u32, u32) {
     (raw as u32, (raw >> 32) as u32)
 }
 
-fn decode_init_request(generation: u8, args: &Win64Args) -> Result<InitRequest, u64> {
+/// Why an initialization attempt was refused, with the HRESULT it answers.
+/// The reason exists so the trace can name the exact rejected input instead
+/// of a generic invalid-arguments line.
+struct InitReject {
+    hresult: u64,
+    reason: &'static str,
+}
+
+fn decode_init_request(
+    generation: u8,
+    args: &Win64Args,
+    memory: &GuestMemory,
+) -> Result<InitRequest, InitReject> {
+    fn reject(hresult: u64, reason: &'static str) -> InitReject {
+        InitReject { hresult, reason }
+    }
     if generation > 2 {
-        return Err(E_INVALIDARG);
+        return Err(reject(E_INVALIDARG, "generation-out-of-range"));
     }
     // The no-mode wrapper supplies zero flags. The reference rejects flag
     // bits outside the low nibble; only 0 and 2 have fixture coverage here.
     let flags = if generation == 0 { 0 } else { args.r8 };
     if flags & !0xf != 0 {
-        return Err(E_INVALIDARG);
+        return Err(reject(E_INVALIDARG, "flags-outside-low-nibble"));
     }
     if flags != 0 && flags != 2 {
-        return Err(ERROR_NOT_SUPPORTED);
+        return Err(reject(ERROR_NOT_SUPPORTED, "unsupported-mode"));
     }
+    let mut options = false;
     if generation == 2 && args.r9 != 0 {
-        // The options payload is not implemented. Never ignore an unknown
-        // requested behavior or dereference an unvalidated guest pointer.
-        return Err(ERROR_NOT_SUPPORTED);
+        // Admit only the documented default payload shape. Any other
+        // payload (including an unreadable pointer) requests behaviour this
+        // provider does not model: refuse it, never ignore it and never
+        // fault on an unvalidated guest pointer.
+        if !is_default_ex2_options(ex2_options_words(memory, args.r9)) {
+            return Err(reject(ERROR_NOT_SUPPORTED, "unsupported-options"));
+        }
+        options = true;
     }
     if flags == 0 && (args.rcx > u64::from(u32::MAX) || args.rdx > u64::from(u32::MAX)) {
-        return Err(E_INVALIDARG);
+        return Err(reject(E_INVALIDARG, "version-word-too-wide"));
     }
     Ok(InitRequest {
         generation,
         gdk: args.rcx,
         services: args.rdx,
         mode: (generation != 0).then_some(flags as u8),
-        options: false,
+        options,
     })
 }
 
@@ -930,18 +1066,55 @@ fn initialize(
     generation: u8,
     name: &'static str,
     args: &Win64Args,
+    memory: &GuestMemory,
 ) -> u64 {
     trace(format_args!(
         "api={name} raw-args rcx={:#018x} rdx={:#018x} r8={:#018x} r9={:#018x}",
         args.rcx, args.rdx, args.r8, args.r9
     ));
-    let request = match decode_init_request(generation, args) {
+    let request = match decode_init_request(generation, args, memory) {
         Ok(request) => request,
-        Err(hr) => {
-            trace(format_args!(
-                "api={name} result=invalid-arguments hresult={hr:#x}"
-            ));
-            return hr;
+        Err(reject) => {
+            // Name the exact rejected input on one line (effective flags,
+            // options pointer and, when readable, its payload words), but
+            // sample repeats of the identical argument set so a guest retry
+            // loop cannot flood the trace.
+            if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
+                let words = if generation == 2 && args.r9 != 0 {
+                    ex2_options_words(memory, args.r9)
+                } else {
+                    (None, None, None)
+                };
+                let key: InitRejectionKey = (
+                    generation,
+                    args.rcx,
+                    args.rdx,
+                    args.r8,
+                    args.r9,
+                    reject.hresult,
+                    words.0,
+                    words.1,
+                    words.2,
+                );
+                let occurrence = inner
+                    .lock()
+                    .expect("private runtime state")
+                    .record_init_rejection(key);
+                if init_rejection_sampled(occurrence) {
+                    let flags = if generation == 0 { 0 } else { args.r8 };
+                    let mut line = format!(
+                        "api={name} result=rejected reason={} generation={generation} \
+                         flags={flags:#x} options={:#018x} gdk={:#x} services={:#x} \
+                         hresult={:#x} occurrence={occurrence}",
+                        reject.reason, args.r9, args.rcx, args.rdx, reject.hresult
+                    );
+                    if generation == 2 && args.r9 != 0 {
+                        line.push_str(&format!(" options-words={}", format_options_words(words)));
+                    }
+                    trace(line);
+                }
+            }
+            return reject.hresult;
         }
     };
     if request.mode == Some(2) {
@@ -1132,9 +1305,16 @@ fn query_api_impl(
     } else if class == USER_DEVICE_CLASS {
         (InterfaceClass::UserDevice, "XUserDeviceImpl")
     } else {
-        trace(format_args!(
-            "api=QueryApiImpl class={class:02x?} iid={iid:02x?} result=not-supported"
-        ));
+        // Outcome tag 0: unknown class. Sampled once per exact pair so a
+        // probing retry loop cannot flood the trace; both GUIDs are the
+        // full 16 bytes, exactly as read from the guest.
+        if let Some(occurrence) = query_probe_occurrence(inner, &class, &iid, 0) {
+            trace(format_args!(
+                "api=QueryApiImpl class={} iid={} result=not-supported occurrence={occurrence}",
+                format_guid_bytes(&class),
+                format_guid_bytes(&iid)
+            ));
+        }
         return Ok(ERROR_NOT_SUPPORTED);
     };
     let known_iid = match served_class {
@@ -1186,9 +1366,16 @@ fn query_api_impl(
         }
     };
     if !known_iid {
-        trace(format_args!(
-            "api=QueryApiImpl class={served_name} result=no-interface"
-        ));
+        // Outcome tag 1: known class, unknown interface. Sampled once per
+        // exact pair; `class-bytes` carries the exact class GUID alongside
+        // the served name so the captured `(class, iid)` pair is complete.
+        if let Some(occurrence) = query_probe_occurrence(inner, &class, &iid, 1) {
+            trace(format_args!(
+                "api=QueryApiImpl class={served_name} result=no-interface iid={} class-bytes={} occurrence={occurrence}",
+                format_guid_bytes(&iid),
+                format_guid_bytes(&class)
+            ));
+        }
         return Ok(E_NOINTERFACE);
     }
     let mut inner = inner.lock().expect("private runtime state");
@@ -2234,8 +2421,8 @@ fn gameui_text_result(
 }
 
 /// The signed-in offline user singleton, resolved through the same
-/// `XUsers` state `user_find_for_device` serves, so the picker and
-/// find-for-device hand out the same value.
+/// `XUsers` state `user_find_for_device` serves, so the picker answers
+/// for the same user find-for-device serves.
 fn offline_user_handle(state_ref: &std::sync::Weak<ServicesState>) -> Result<u64, u64> {
     let Some(state) = state_ref.upgrade() else {
         return Err(E_HANDLE);
@@ -2270,9 +2457,10 @@ fn gameui_picker_count(
 
 /// Game-UI player-picker result
 /// `(this, block, buffer_count, buffer, &u32 used)`: the picked player
-/// list holds the one offline user (the value `user_find_for_device`
-/// returns), written when the caller's buffer has room for it; `used`
-/// (optional) reports how many entries were written.
+/// list holds the one offline user's synthetic XUID (the value
+/// `XUserGetId` returns for that user, not its handle), written when
+/// the caller's buffer has room for it; `used` (optional) reports how
+/// many entries were written.
 fn gameui_picker_result(
     inner: &Arc<Mutex<Inner>>,
     state_ref: &std::sync::Weak<ServicesState>,
@@ -2283,17 +2471,18 @@ fn gameui_picker_result(
     if status != 0 {
         return Ok(status);
     }
-    let handle = match offline_user_handle(state_ref) {
-        Ok(handle) => handle,
-        Err(error) => return Ok(error),
-    };
+    if let Err(error) = offline_user_handle(state_ref) {
+        return Ok(error);
+    }
     let mut written: u32 = 0;
     if args.r8 > 0 {
         if args.r9 == 0 {
             return Ok(E_POINTER);
         }
         memory.check_write(args.r9, 8).map_err(fault)?;
-        memory.write_u64(args.r9, handle).map_err(fault)?;
+        memory
+            .write_u64(args.r9, GAMEUI_PICKER_SYNTHETIC_XUID)
+            .map_err(fault)?;
         written = 1;
     }
     let used = args.get(4, memory).map_err(fault)?;
@@ -2472,8 +2661,8 @@ pub fn register_private_runtime_exports(
     .enumerate()
     {
         let shared = Arc::clone(&inner);
-        registry.register_with_status(DLL, name, ServiceStatus::Partial, move |args, _, _| {
-            Ok(initialize(&shared, generation as u8, name, args))
+        registry.register_with_status(DLL, name, ServiceStatus::Partial, move |args, _, memory| {
+            Ok(initialize(&shared, generation as u8, name, args, memory))
         });
     }
     let shared = Arc::clone(&inner);
@@ -2967,6 +3156,46 @@ impl PrivateRuntimeApi {
                 "XUserGetGamerPictureResultSize" | "XUserGetGamerPictureResult"
                     if registry.service_index(DLL, name).is_none() =>
                 {
+                    let shared = Arc::clone(&self.inner);
+                    let state_ref = state_ref()?;
+                    registry.register_with_status(
+                        USER_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, _| Ok(async_status(&shared, &state_ref, args, args.rdx)),
+                    );
+                    registry
+                        .service_index(USER_SLOTS, name)
+                        .ok_or("interface slot registration missing")?
+                }
+                // Resolve-privilege pair: the named exports complete the
+                // block at once with S_OK (xuser.rs: the offline user is
+                // granted privileges 254/203, the same answer
+                // XUserCheckPrivilege writes as a granted flag). Absent
+                // those exports the slot shape `(this, handle, options,
+                // privilege, block)` puts the block on the first stack
+                // argument, so complete it here
+                // instead of the synchronous stub (which would strand
+                // pollers pending forever); the result slot reports the
+                // stored status. This is the account/profile gate a
+                // title resolves after the picker, before gameplay.
+                "XUserResolvePrivilegeAsync" if registry.service_index(DLL, name).is_none() => {
+                    let shared = Arc::clone(&self.inner);
+                    let state_ref = state_ref()?;
+                    registry.register_with_status(
+                        USER_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, memory| {
+                            let block = args.get(4, memory).map_err(fault)?;
+                            async_complete(&shared, &state_ref, args, memory, block)
+                        },
+                    );
+                    registry
+                        .service_index(USER_SLOTS, name)
+                        .ok_or("interface slot registration missing")?
+                }
+                "XUserResolvePrivilegeResult" if registry.service_index(DLL, name).is_none() => {
                     let shared = Arc::clone(&self.inner);
                     let state_ref = state_ref()?;
                     registry.register_with_status(
@@ -4794,6 +5023,173 @@ mod tests {
     }
 
     #[test]
+    fn ex2_default_options_payload_is_accepted_and_recorded() {
+        let (_state, registry, private, mut memory) = setup();
+        // The documented default payload shape (authored contract): words
+        // 1, 0 and a zero qword at offsets 0, 4 and 8.
+        memory.write_u32(0x10080, 1).unwrap();
+        memory.write_u32(0x10084, 0).unwrap();
+        memory.write_u64(0x10088, 0).unwrap();
+        let gdk = 0x1234_5678_0000_0009u64;
+        let services = 0xabcd_ef01_0000_000au64;
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                "InitializeApiImplEx2",
+                [gdk, services, 2, 0x10080]
+            ),
+            S_OK
+        );
+        {
+            let inner = private.inner.lock().unwrap();
+            assert_eq!(inner.refs, 1);
+            assert_eq!(
+                inner.request,
+                Some(InitRequest {
+                    generation: 2,
+                    gdk,
+                    services,
+                    mode: Some(2),
+                    options: true,
+                })
+            );
+        }
+        // Mode 0 with checked 32-bit versions admits the same payload.
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                "InitializeApiImplEx2",
+                [10002, 7901, 0, 0x10080]
+            ),
+            S_OK
+        );
+        assert_eq!(private.inner.lock().unwrap().refs, 2);
+        assert_eq!(
+            call(&registry, &mut memory, "UninitializeApiImpl", [0; 4]),
+            S_OK
+        );
+        assert_eq!(
+            call(&registry, &mut memory, "UninitializeApiImpl", [0; 4]),
+            S_OK
+        );
+        assert_eq!(private.inner.lock().unwrap().refs, 0);
+    }
+
+    #[test]
+    fn ex2_nondefault_options_payloads_are_refused_without_faulting() {
+        let (_state, registry, private, mut memory) = setup();
+        fn write_payload(memory: &mut GuestMemory, at: u64, w0: u32, w1: u32, w2: u64) {
+            memory.write_u32(at, w0).unwrap();
+            memory.write_u32(at + 4, w1).unwrap();
+            memory.write_u64(at + 8, w2).unwrap();
+        }
+        for (w0, w1, w2) in [
+            (0, 0, 0),
+            (2, 0, 0),
+            (1, 1, 0),
+            (1, 0, 1),
+            (u32::MAX, u32::MAX, u64::MAX),
+        ] {
+            write_payload(&mut memory, 0x10080, w0, w1, w2);
+            assert_eq!(
+                call(
+                    &registry,
+                    &mut memory,
+                    "InitializeApiImplEx2",
+                    [10002, 7901, 2, 0x10080]
+                ),
+                ERROR_NOT_SUPPORTED,
+                "payload {w0:#x} {w1:#x} {w2:#x}"
+            );
+            let inner = private.inner.lock().unwrap();
+            assert_eq!(inner.refs, 0);
+            assert!(inner.request.is_none());
+        }
+        // A payload truncated by the end of the mapped region (0x12000):
+        // the third word is unreadable, so the shape is not the default.
+        write_payload(&mut memory, 0x11ff0, 1, 0, 0);
+        memory.write_u32(0x11ff8, 1).unwrap();
+        memory.write_u32(0x11ffc, 0).unwrap();
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                "InitializeApiImplEx2",
+                [10002, 7901, 2, 0x11ff8]
+            ),
+            ERROR_NOT_SUPPORTED
+        );
+        // An entirely unreadable options pointer is refused, not faulted.
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                "InitializeApiImplEx2",
+                [10002, 7901, 2, 0xdead_0000]
+            ),
+            ERROR_NOT_SUPPORTED
+        );
+        let inner = private.inner.lock().unwrap();
+        assert_eq!(inner.refs, 0);
+        assert!(inner.request.is_none());
+    }
+
+    #[test]
+    fn init_rejection_sampling_emits_first_then_every_1024th() {
+        let mut inner = Inner::default();
+        let key: InitRejectionKey = (2, 10002, 7901, 3, 0, ERROR_NOT_SUPPORTED, None, None, None);
+        let mut emitted = Vec::new();
+        for occurrence in 1..=2049 {
+            assert_eq!(inner.record_init_rejection(key), occurrence);
+            if init_rejection_sampled(occurrence) {
+                emitted.push(occurrence);
+            }
+        }
+        assert_eq!(emitted, vec![1, 1024, 2048]);
+        // A different payload behind the options pointer is a new first
+        // occurrence, with its own count.
+        let other: InitRejectionKey = (
+            2,
+            10002,
+            7901,
+            2,
+            0x10080,
+            ERROR_NOT_SUPPORTED,
+            Some(2),
+            Some(0),
+            Some(0),
+        );
+        assert_eq!(inner.record_init_rejection(other), 1);
+        assert!(init_rejection_sampled(1));
+    }
+
+    #[test]
+    fn guid_trace_bytes_are_two_digit_hex() {
+        // The searchable byte-list form captured runs are grepped by.
+        assert_eq!(
+            format_guid_bytes(&THREADING_CLASS),
+            "[cb, 7d, 3b, 07, cf, 1f, 30, 40, 94, be, e3, c9, eb, 62, 34, 28]"
+        );
+        assert_eq!(
+            format_guid_bytes(&IID_UNKNOWN),
+            "[00, 00, 00, 00, 00, 00, 00, 00, c0, 00, 00, 00, 00, 00, 00, 46]"
+        );
+    }
+
+    #[test]
+    fn query_probe_recording_counts_each_exact_pair_separately() {
+        // Sampling is once per exact (class, iid, outcome) pair: the same
+        // pair counts up, a different iid or outcome starts at one again.
+        let mut inner = Inner::default();
+        assert_eq!(inner.record_query_probe(THREADING_CLASS, IID_UNKNOWN, 1), 1);
+        assert_eq!(inner.record_query_probe(THREADING_CLASS, IID_UNKNOWN, 1), 2);
+        assert_eq!(inner.record_query_probe(THREADING_CLASS, [1; 16], 1), 1);
+        assert_eq!(inner.record_query_probe(THREADING_CLASS, IID_UNKNOWN, 0), 1);
+    }
+
+    #[test]
     fn initialization_is_refcounted_and_records_the_measured_pair() {
         let (_state, registry, private, mut memory) = setup();
         assert_eq!(
@@ -5550,13 +5946,18 @@ mod tests {
         let (state, registry, _private, mut memory) = setup();
         let object = acquire_pair(&registry, &mut memory, &GAMEUI_CLASS, &GAMEUI_IID);
         assert_vtable_complete(&memory, object, GAMEUI_VTABLE_SLOTS);
-        let expected = state
+        let handle = state
             .xusers
             .lock()
             .unwrap()
             .find_for_device_handle()
             .unwrap();
-        assert_ne!(expected, 0);
+        assert_ne!(handle, 0);
+        // Picker entries are XUIDs (compared against `XUserGetId`), not
+        // the user handle find-for-device returns.
+        let expected_xuid: u64 = 0x5845_4e4f_0000_0001;
+        assert_eq!(expected_xuid, GAMEUI_PICKER_SYNTHETIC_XUID);
+        assert_ne!(expected_xuid, handle);
         // Slot 11 (0x58) picker async completes at once; the prompt and
         // player-list arguments are not dereferenced offline.
         assert_eq!(
@@ -5569,8 +5970,8 @@ mod tests {
             S_OK
         );
         assert_eq!(memory.read_u32(0x10190).unwrap(), 1);
-        // Slot 13 (0x68) result: buffer holds the offline user (the same
-        // value find-for-device returns) and used reports one entry.
+        // Slot 13 (0x68) result: buffer holds the offline user's
+        // synthetic XUID (not its handle) and used reports one entry.
         assert_eq!(
             dispatch_slot(
                 &registry,
@@ -5584,7 +5985,7 @@ mod tests {
             ),
             S_OK
         );
-        assert_eq!(memory.read_u64(0x10198).unwrap(), expected);
+        assert_eq!(memory.read_u64(0x10198).unwrap(), expected_xuid);
         assert_eq!(memory.read_u32(0x101a0).unwrap(), 1);
         // A zero-entry buffer writes nothing and reports zero used.
         memory.write_u64(0x10198, 0xdead_beef).unwrap();
@@ -5730,6 +6131,34 @@ mod tests {
         assert_eq!(
             dispatch_slot(&registry, &mut memory, gamesave, 29, 0x10a00, 0, 0, 0),
             E_NOTIMPL
+        );
+    }
+
+    #[test]
+    fn resolve_privilege_slots_complete_at_once() {
+        let (_state, registry, _private, mut memory) = setup();
+        // User slots 21/22 (XUserResolvePrivilegeAsync/Result): slot
+        // shape `(this, handle, options, privilege, block)` puts the
+        // block on the first stack argument. The begin completes S_OK
+        // (privilege 254 granted, as XUserCheckPrivilege answers) and
+        // the result slot reports the stored status.
+        let user = acquire_pair(&registry, &mut memory, &USER_CLASS, &USER_CLASS);
+        assert_eq!(
+            dispatch_slot(
+                &registry,
+                &mut memory,
+                user,
+                21,
+                0xdead_beef,
+                0,
+                254,
+                0x10b00
+            ),
+            S_OK
+        );
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, user, 22, 0x10b00, 0, 0, 0),
+            S_OK
         );
     }
 

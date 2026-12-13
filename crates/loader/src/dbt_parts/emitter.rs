@@ -27,7 +27,10 @@ struct Emitter<'a> {
     portable: bool,
     /// Backedge target when this block is a polling loop iteration (see
     /// `polling_loop_backedge` in translate.rs). A taken branch to it sets
-    /// `wait_hint`, ending a scheduled slice at the backedge.
+    /// `wait_hint`, ending a scheduled slice at the backedge. Memory reads
+    /// at or after this loop head never take the inline dense-span load
+    /// cache: dispatch forces them to the shared semantics, and
+    /// `load_rm` refuses the inline path for them as well.
     spin_backedge: Option<u64>,
 }
 
@@ -173,12 +176,24 @@ impl Emitter<'_> {
             Some(RmOperand::Reg(reg)) => self.load_reg(xd, reg),
             Some(RmOperand::Mem(operand)) => {
                 self.effective_address(&operand, true);
+                // A load in a classified polling-loop body (its RIP is at
+                // or after the loop head, which is the backedge target)
+                // must re-read through checked guest memory every
+                // iteration, never through the cached dense-span proof.
+                // Dispatch already forces such loads to the shared
+                // semantics; this guard keeps the invariant if one ever
+                // reaches `lower` again.
+                let polling_body_load = self.spin_backedge.is_some_and(|head| insn.rip >= head);
                 match inline_load_size(insn) {
                     // The effective address is already in X1, segment base
                     // included, so the inline guard compares the address the
                     // helper would have received.
-                    Some(size) => self.emit_inline_load(xd, insn, completed, size),
-                    None => {
+                    Some(size) if !polling_body_load => {
+                        self.emit_inline_load(xd, insn, completed, size)
+                    }
+                    // No inline form, or a polling-body load refused above:
+                    // the checked load helper reads current guest memory.
+                    _ => {
                         self.call_helper(load_helper(insn.rm_size));
                         self.guard(insn, completed);
                         self.asm.mov_reg_64(xd, X0);
@@ -1853,8 +1868,9 @@ fn emit_fault_guard(
 mod inline_load_tests {
     use super::*;
 
+    const RIP: u64 = 0x1000;
+
     fn decode_one(code: &[u8]) -> Insn {
-        const RIP: u64 = 0x1000;
         let mut memory = GuestMemory::new();
         memory
             .map_region_with_data(RIP, code.len(), MemoryPermissions::READ_EXECUTE, code)
@@ -1923,5 +1939,77 @@ mod inline_load_tests {
         assert!(words.contains(&epoch_load), "{words:08x?}");
         // Somewhere below, the miss path calls the probe through BLR.
         assert!(words.iter().any(|word| word & 0xffff_fc1f == 0xd63f_0000));
+    }
+
+    fn fast_epoch_load_word() -> u32 {
+        // LDR X13, [X20, #offset_of(fast_epoch)]: the inline-load cache check.
+        0xf940_0000
+            | (((std::mem::offset_of!(BlockContext, fast_epoch) as u32) / 8) << 10)
+            | ((u32::from(X20) & 0x1f) << 5)
+            | (u32::from(X13) & 0x1f)
+    }
+
+    fn emit_block(code: &[u8]) -> (Vec<u32>, bool) {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(RIP, code.len(), MemoryPermissions::READ_EXECUTE, code)
+            .unwrap();
+        let mut insns = Vec::new();
+        decode_block(&memory, RIP, MAX_BLOCK_INSTRUCTIONS, &mut insns).unwrap();
+        let next = insns.last().map_or(RIP, Insn::next_rip);
+        let mut asm = Arm64Assembler::new();
+        let mut guards = Vec::new();
+        let emitted = emit_translation_words(
+            &mut asm,
+            &mut guards,
+            &insns,
+            next,
+            MAX_BLOCK_INSTRUCTIONS,
+            None,
+        );
+        // helper_insns is Some exactly when a shared-semantics call (which
+        // embeds the decoded instruction) was emitted.
+        (asm.instructions().to_vec(), emitted.helper_insns.is_some())
+    }
+
+    #[test]
+    fn polling_loads_bypass_the_inline_cache_for_shared_semantics() {
+        let epoch_load = fast_epoch_load_word();
+        // L: mov eax, [rcx]; cmp eax, 8; jne L — the polled load is forced
+        // to the shared semantics: no inline cache check is emitted.
+        let (words, shared) = emit_block(&[0x8B, 0x01, 0x83, 0xF8, 0x08, 0x75, 0xF9]);
+        assert!(shared, "{words:08x?}");
+        assert!(!words.contains(&epoch_load), "{words:08x?}");
+        // L: cmp dword [rcx], 0; jne L — the compare reads the polled word
+        // the same way, so it is forced too.
+        let (words, shared) = emit_block(&[0x83, 0x39, 0x00, 0x75, 0xFB]);
+        assert!(shared, "{words:08x?}");
+        assert!(!words.contains(&epoch_load), "{words:08x?}");
+    }
+
+    #[test]
+    fn polling_forcing_starts_at_the_loop_head() {
+        // mov eax, [rax]                       (once, before the head)
+        // L: mov eax, [rcx]; cmp eax, 8; jne L (the polling body)
+        // Exactly one of the two plain loads keeps the inline path.
+        let (words, shared) = emit_block(&[0x8B, 0x00, 0x8B, 0x01, 0x83, 0xF8, 0x08, 0x75, 0xF9]);
+        assert!(shared, "{words:08x?}");
+        assert_eq!(
+            words
+                .iter()
+                .filter(|&&word| word == fast_epoch_load_word())
+                .count(),
+            1,
+            "{words:08x?}"
+        );
+    }
+
+    #[test]
+    fn locked_cmpxchg_spin_keeps_no_polling_forcing_or_inline_load() {
+        // L: lock cmpxchg [rcx], edx; jne L — not classified polling, and
+        // the locked RMW runs on the shared semantics with no inline load.
+        let (words, shared) = emit_block(&[0xF0, 0x0F, 0xB1, 0x11, 0x75, 0xFA]);
+        assert!(shared, "{words:08x?}");
+        assert!(!words.contains(&fast_epoch_load_word()), "{words:08x?}");
     }
 }

@@ -105,17 +105,26 @@ fn emit_translation_words(
     let body = asm.current_offset();
 
     let guards = std::mem::take(fault_guards);
+    let polling_head = polling_loop_head(insns);
     let mut emitter = Emitter {
         asm,
         fault_guards: guards,
         portable: true,
-        spin_backedge: polling_loop_backedge(insns),
+        spin_backedge: polling_head.map(|head| insns[head].rip),
     };
     debug_assert!(emitter.fault_guards.is_empty());
     let mut helper_insns: Option<Box<[Insn]>> = None;
     let live = flags_live_after(insns);
     for (index, insn) in insns.iter().enumerate() {
-        if is_native(insn) {
+        // A classified polling loop re-reads its cell through the shared
+        // semantics on every iteration: any memory operand in the loop
+        // body (a load, or a compare/test of the polled word) is forced
+        // there even when a native lowering exists, so no iteration can
+        // be served from the inline dense-span load cache. Instructions
+        // before the loop head keep their ordinary lowering.
+        let force_shared =
+            polling_head.is_some_and(|head| index >= head) && insn.memory().is_some();
+        if is_native(insn) && !force_shared {
             emitter.lower(insn, index, live[index]);
         } else {
             // Only a shared helper embeds an instruction address. Give it
@@ -206,7 +215,38 @@ fn emit_translation_words(
 /// `PAUSE`/`MWAITX`. Exact-budget runs ignore `wait_hint` and simply
 /// re-dispatch the block per iteration. A loop spread over several blocks
 /// is not classified; it keeps the existing quantum behaviour.
+///
+/// A `CMP`/`TEST` of a memory operand counts as a read of the polled cell
+/// just as a load does: a lock-word spin is commonly `cmp [lock], 0; jne L`
+/// with no register load at all.
+///
+/// Any `LOCK`-prefixed (or VEX) instruction in the loop — from the head
+/// through the backedge itself — disqualifies the loop. A lock-acquisition
+/// spin (a TLS owner check, a locked `CMPXCHG`/`XCHG`, then a spin) must
+/// not be slice-broken as a polling loop: its atomic read-modify-write
+/// already runs on the shared semantics (see [`is_native`]), and ending
+/// slices at its backedge would only add dispatcher turns inside the
+/// acquisition attempt. The exemption is scoped to the loop body, not the
+/// whole block: a locked attempt *before* the head, followed by a plain
+/// load/`CMP` spin back to that head, still classifies — the slice break
+/// there lands between polls, after the atomic instruction has completed
+/// as one shared-semantics step with register and flag state committed.
+/// That plain end of a lock spin, with or without `PAUSE`, is exactly the
+/// shape the slice break protects: ending each scheduled slice at the
+/// backedge gives the lock holder its scheduler turn promptly instead of
+/// letting this block chain against itself until the backedge bound.
+///
+/// Loads and compare/test reads in a classified body are forced to the
+/// shared semantics at dispatch (see `emit_translation_words`), so the
+/// polled word is re-read through checked guest memory on every iteration
+/// and never served from the inline dense-span load cache.
 fn polling_loop_backedge(insns: &[Insn]) -> Option<u64> {
+    polling_loop_head(insns).map(|head| insns[head].rip)
+}
+
+/// Index of the loop head when this block is one iteration of a polling
+/// loop (see [`polling_loop_backedge`]), else `None`.
+fn polling_loop_head(insns: &[Insn]) -> Option<usize> {
     let last = insns.last()?;
     if !matches!(last.op, Op::Jmp | Op::Jcc) || last.encoding != Encoding::Rel {
         return None;
@@ -216,23 +256,28 @@ fn polling_loop_backedge(insns: &[Insn]) -> Option<u64> {
         return None;
     }
     let body = &insns[head..];
-    let mut loads = 0usize;
+    if body.iter().any(|insn| insn.lock || insn.vex.is_some()) {
+        return None;
+    }
+    let mut reads = 0usize;
     for insn in &body[..body.len() - 1] {
-        if insn.lock || insn.vex.is_some() {
-            return None;
-        }
         match insn.op {
             Op::Mov | Op::Movzx | Op::Movsx | Op::Movsxd
                 if insn.encoding == Encoding::RegRm
                     && matches!(insn.rm, Some(RmOperand::Mem(_))) =>
             {
-                loads += 1;
+                reads += 1;
             }
-            Op::Cmp | Op::Test | Op::Nop => {}
+            Op::Cmp | Op::Test => {
+                if insn.memory().is_some() {
+                    reads += 1;
+                }
+            }
+            Op::Nop => {}
             _ => return None,
         }
     }
-    (loads > 0).then_some(last.imm)
+    (reads > 0).then_some(head)
 }
 
 /// Guest addresses a block's last instruction passes control to that are
@@ -722,3 +767,129 @@ fn flags_live_after(insns: &[Insn]) -> [u8; MAX_BLOCK_INSTRUCTIONS] {
     after
 }
 
+#[cfg(test)]
+mod lock_spin_polling_tests {
+    use super::*;
+
+    const BASE: u64 = 0x1000;
+
+    fn decoded(code: &[u8]) -> Vec<Insn> {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(BASE, code.len(), MemoryPermissions::READ_EXECUTE, code)
+            .unwrap();
+        let mut insns = Vec::new();
+        decode_block(&memory, BASE, MAX_BLOCK_INSTRUCTIONS, &mut insns)
+            .unwrap_or_else(|e| panic!("test bytes must decode as a block: {code:02x?}: {e:?}"));
+        insns
+    }
+
+    fn classified(code: &[u8]) -> Option<u64> {
+        polling_loop_backedge(&decoded(code))
+    }
+
+    #[test]
+    fn plain_load_spin_on_a_lock_word_classifies_without_pause() {
+        // mov eax, [rcx]; test eax, eax; jne L — no PAUSE, no LOCK prefix:
+        // the backedge slice break is what lets the holder run.
+        assert_eq!(
+            classified(&[0x8B, 0x01, 0x84, 0xC0, 0x75, 0xFA, 0xF4]),
+            Some(BASE)
+        );
+        // cmp dword [rcx], 0; jne L — the polled word is read by the
+        // compare itself, with no register load.
+        assert_eq!(
+            classified(&[0x83, 0x39, 0x00, 0x75, 0xFB, 0xF4]),
+            Some(BASE)
+        );
+        // test dword [rcx], 1; jne L (the F7 form takes a 32-bit immediate)
+        assert_eq!(
+            classified(&[0xF7, 0x01, 0x01, 0x00, 0x00, 0x00, 0x75, 0xF8, 0xF4]),
+            Some(BASE)
+        );
+    }
+
+    #[test]
+    fn locked_atomic_loops_are_exempt_from_the_slice_break() {
+        // L: lock cmpxchg [rcx], edx; jne L
+        assert_eq!(
+            classified(&[0xF0, 0x0F, 0xB1, 0x11, 0x75, 0xFA, 0xF4]),
+            None
+        );
+        // L: lock xchg [rcx], eax; jne L
+        assert_eq!(classified(&[0xF0, 0x87, 0x01, 0x75, 0xFA, 0xF4]), None);
+        // L: lock inc dword [rcx]; jne L
+        assert_eq!(classified(&[0xF0, 0xFF, 0x01, 0x75, 0xFA, 0xF4]), None);
+        // Unlocked cmpxchg to memory is not a polling read either.
+        assert_eq!(classified(&[0x0F, 0xB1, 0x11, 0x75, 0xFB, 0xF4]), None);
+        // A register-only cmpxchg loop carries no external read.
+        assert_eq!(classified(&[0x0F, 0xB1, 0xD1, 0x75, 0xFB, 0xF4]), None);
+    }
+
+    #[test]
+    fn lock_prefix_on_any_loop_instruction_disqualifies() {
+        // The decoder only sets `lock` on lockable memory forms, whose ops
+        // the classifier already rejects; stamp it onto an otherwise
+        // polling shape to prove the explicit guard, on the body load and
+        // on the backedge itself.
+        let plain = [0x8B, 0x01, 0x83, 0xF8, 0x08, 0x75, 0xF9, 0xF4];
+        let mut on_load = decoded(&plain);
+        on_load[0].lock = true;
+        assert_eq!(polling_loop_backedge(&on_load), None);
+        let mut on_backedge = decoded(&plain);
+        let last = on_backedge.len() - 1;
+        on_backedge[last].lock = true;
+        assert_eq!(polling_loop_backedge(&on_backedge), None);
+    }
+
+    #[test]
+    fn lock_spin_scopes_the_exemption_to_the_loop_body() {
+        // Owner check via TLS runs once before the spin head:
+        //   mov rax, gs:[0]; test eax, eax
+        // L: mov eax, [rcx]; cmp eax, 8; jne L
+        // The pre-head TLS load does not exempt the plain spin.
+        assert_eq!(
+            classified(&[
+                0x65, 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x85, 0xC0, 0x8B, 0x01, 0x83,
+                0xF8, 0x08, 0x75, 0xF9, 0xF4,
+            ]),
+            Some(BASE + 11)
+        );
+        // A failed locked attempt before the head, then a plain spin on
+        // the same word back to the spin head only:
+        //   lock cmpxchg [rcx], edx
+        // L: mov eax, [rcx]; cmp eax, 8; jne L
+        assert_eq!(
+            classified(&[
+                0xF0, 0x0F, 0xB1, 0x11, 0x8B, 0x01, 0x83, 0xF8, 0x08, 0x75, 0xF9, 0xF4,
+            ]),
+            Some(BASE + 4)
+        );
+    }
+
+    #[test]
+    fn pause_spin_is_not_double_classified() {
+        // mov eax, [rcx]; pause; cmp eax, 8; jne L — PAUSE already ends
+        // the slice natively, so the polling classifier stays out.
+        assert_eq!(
+            classified(&[0x8B, 0x01, 0xF3, 0x90, 0x83, 0xF8, 0x08, 0x75, 0xF7, 0xF4]),
+            None
+        );
+    }
+
+    #[test]
+    fn memory_cmpxchg_stays_on_the_shared_semantics() {
+        // Locked and unlocked memory CMPXCHG are never lowered natively:
+        // only the register form is, and it is not a polling read.
+        for code in [
+            &[0xF0, 0x0F, 0xB1, 0x11, 0xF4][..],
+            &[0x0F, 0xB1, 0x11, 0xF4][..],
+        ] {
+            let insns = decoded(code);
+            assert_eq!(insns[0].op, Op::Cmpxchg);
+            assert!(!is_native(&insns[0]), "{code:02x?}");
+        }
+        let register = decoded(&[0x0F, 0xB1, 0xD1, 0xF4]);
+        assert!(is_native(&register[0]));
+    }
+}

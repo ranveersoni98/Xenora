@@ -31,9 +31,190 @@ use std::time::Instant;
 
 const MAX_BLOCK_INSTRUCTIONS: usize = 16;
 
+/// Minimum guest instructions a scheduled slice must execute before a
+/// `wait_hint` (PAUSE/MWAITX or a taken polling-loop backedge) may end
+/// it. A hint is not a yield: guest spin counts are calibrated for a
+/// ~30-cycle PAUSE, so ending the slice at the first hint turns every
+/// spin iteration into a full scheduler turn (wake pass, pumps, thread
+/// table) and collapses throughput, delaying the lock holder's release
+/// path in wall time even though turn order is unchanged. The slice
+/// budget (the scheduler quantum) already bounds work per turn, so
+/// hints only break the slice once it has done meaningful work.
+const WAIT_HINT_MIN_SLICE_INSTRUCTIONS: usize = 64;
+
 include!("dbt_parts/diagnostics.rs");
 include!("dbt_parts/profile.rs");
 include!("dbt_parts/cache.rs");
+
+/// Guest RIPs registered programmatically for execution counting (see
+/// [`register_watch_rip`]), merged with the `XENORA_WATCH_RIPS` env list at
+/// every dispatcher run. Registration is idempotent per RIP and cannot be
+/// undone: a watch set only grows within a process.
+static WATCH_RIP_REGISTRY: std::sync::Mutex<
+    Vec<(u64, std::sync::Arc<std::sync::atomic::AtomicU64>)>,
+> = std::sync::Mutex::new(Vec::new());
+/// Bumped on every registration so a running dispatcher rebuilds its merged
+/// snapshot when a load registers a new RIP mid-run.
+static WATCH_RIP_REGISTRY_VERSION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Register `rip` in the DBT watch-RIP set: block entries at that guest RIP
+/// increment its counter and log `[watch-rip]` on the first hit and every
+/// 1000th thereafter, with the same semantics as an `XENORA_WATCH_RIPS`
+/// entry. A RIP already watched (by env list or an earlier registration)
+/// keeps its existing counter.
+pub(crate) fn register_watch_rip(rip: u64) {
+    if env_watch_rips().iter().any(|(r, _)| *r == rip) {
+        return;
+    }
+    let mut registry = WATCH_RIP_REGISTRY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if registry.iter().any(|(r, _)| *r == rip) {
+        return;
+    }
+    registry.push((
+        rip,
+        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    ));
+    drop(registry);
+    WATCH_RIP_REGISTRY_VERSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether `rip` is in the programmatic watch registry (test seam).
+#[cfg(test)]
+pub(crate) fn watch_rip_registered(rip: u64) -> bool {
+    WATCH_RIP_REGISTRY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .any(|(r, _)| *r == rip)
+}
+
+fn env_watch_rips() -> &'static [(u64, std::sync::Arc<std::sync::atomic::AtomicU64>)] {
+    static ENV_WATCH_RIPS: std::sync::OnceLock<
+        Vec<(u64, std::sync::Arc<std::sync::atomic::AtomicU64>)>,
+    > = std::sync::OnceLock::new();
+    ENV_WATCH_RIPS
+        .get_or_init(|| {
+            std::env::var("XENORA_WATCH_RIPS")
+                .map(|v| {
+                    v.split(',')
+                        .filter_map(|p| {
+                            u64::from_str_radix(p.trim().trim_start_matches("0x"), 16)
+                                .ok()
+                                .map(|rip| {
+                                    (
+                                        rip,
+                                        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                                    )
+                                })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .as_slice()
+}
+
+fn watch_rip_registry_version() -> u64 {
+    WATCH_RIP_REGISTRY_VERSION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Env watch RIPs merged with the programmatic registry (env wins on a
+/// duplicate RIP, keeping its counter).
+fn merged_watch_rips() -> Vec<(u64, std::sync::Arc<std::sync::atomic::AtomicU64>)> {
+    let mut merged: Vec<(u64, std::sync::Arc<std::sync::atomic::AtomicU64>)> =
+        env_watch_rips().to_vec();
+    let registry = WATCH_RIP_REGISTRY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for (rip, counter) in registry.iter() {
+        if !merged.iter().any(|(r, _)| r == rip) {
+            merged.push((*rip, std::sync::Arc::clone(counter)));
+        }
+    }
+    merged
+}
+
+/// MXCSR bits that change SSE arithmetic results: DAZ (bit 6), RC (13-14)
+/// and FTZ (15). All clear is the reset state (round-to-nearest, denormals
+/// preserved), which is also the host FPCR state native blocks assume.
+const MXCSR_DAZ: u32 = 1 << 6;
+const MXCSR_RC_MASK: u32 = 0b11 << 13;
+const MXCSR_FTZ: u32 = 1 << 15;
+
+/// Map guest MXCSR onto the host AArch64 FPCR for one native block call
+/// (MetalWatch Playbook v3.7 erratum `err-apple7-10-ftz-subnormal`, limit
+/// `lim-fp32-denorm-inf-nan`: M1-M5 have no full FP32 denormal parity, so a
+/// guest that enables flush-to-zero/denormals-as-zero or a non-nearest
+/// rounding mode after the opening scene must not silently run under the
+/// host's round-to-nearest, denormal-preserving FPCR). FTZ and DAZ both
+/// map to FPCR.FZ (bit 24) — AArch64 has no separate DAZ bit, the same
+/// folding QEMU uses. RC maps to FPCR.RMode (bits 23-22) with the directed
+/// modes swapped (x86: 01=-inf, 10=+inf; ARM: 01=+inf, 10=-inf). DN
+/// (bit 25) is cleared so NaN payloads propagate as x86 does instead of
+/// collapsing to the default NaN. Every other host FPCR bit (exception
+/// enables, AHP) is preserved. Pure and host-FPCR based: the caller saves
+/// the host FPCR before the block and restores it after, so guest FP
+/// state never leaks into host Rust executed between blocks.
+fn guest_fpcr(mxcsr: u32, host_fpcr: u64) -> u64 {
+    const FPCR_RMODE: u64 = 0b11 << 22;
+    const FPCR_FZ: u64 = 1 << 24;
+    const FPCR_DN: u64 = 1 << 25;
+    let rc = (mxcsr & MXCSR_RC_MASK) >> 13;
+    // Swap the low two bits: 00 and 11 are already identical in both encodings.
+    let rmode = u64::from(((rc & 1) << 1) | (rc >> 1));
+    let fz = u64::from(mxcsr & (MXCSR_FTZ | MXCSR_DAZ) != 0);
+    (host_fpcr & !(FPCR_RMODE | FPCR_FZ | FPCR_DN)) | (rmode << 22) | (fz << 24)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn host_fpcr() -> u64 {
+    let value: u64;
+    // SAFETY: FPCR is EL0-accessible; a plain read has no side effects.
+    unsafe {
+        std::arch::asm!("mrs {}, fpcr", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn host_fpcr() -> u64 {
+    0
+}
+
+#[cfg(target_arch = "aarch64")]
+fn set_host_fpcr(value: u64) {
+    // SAFETY: FPCR is EL0-accessible. Callers always restore the saved host
+    // value after the native block returns.
+    unsafe {
+        std::arch::asm!("msr fpcr, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn set_host_fpcr(_value: u64) {}
+
+#[cfg(test)]
+mod mxcsr_fpcr_tests {
+    use super::{MXCSR_DAZ, MXCSR_FTZ, guest_fpcr};
+
+    #[test]
+    fn guest_fpcr_maps_ftz_daz_and_rounding() {
+        let host = (1 << 25) | (0b11 << 8); // DN set plus unrelated bits
+        // FTZ|DAZ|round-toward-+inf (x86 RC=10) -> FZ=1, RMODE=01, DN=0.
+        let mapped = guest_fpcr(MXCSR_FTZ | MXCSR_DAZ | (0b10 << 13), host);
+        assert_eq!(mapped & (0b11 << 22), 0b01 << 22);
+        assert_eq!(mapped & (1 << 24), 1 << 24);
+        assert_eq!(mapped & (1 << 25), 0);
+        assert_eq!(mapped & (0b11 << 8), 0b11 << 8, "host bits preserved");
+        // Round-toward--inf (x86 RC=01) -> RMODE=10; reset MXCSR -> RN, no FZ.
+        assert_eq!(guest_fpcr(0b01 << 13, 0) & (0b11 << 22), 0b10 << 22);
+        assert_eq!(guest_fpcr(0x1F80, (1 << 24) | (0b11 << 22)), 0);
+    }
+}
+
 /// Dynamic Binary Translator and native execution runtime.
 ///
 /// # Direct block linking
@@ -548,7 +729,10 @@ impl DbtEngine {
     /// budget. Repeated slices reuse whole blocks instead of compiling a
     /// shortened one at every cutoff. The budget may be exceeded by less than
     /// one block. PAUSE, MWAITX and a taken polling-loop backedge (see
-    /// `polling_loop_backedge`) can return a shorter slice.
+    /// `polling_loop_backedge`) can return a shorter slice, but only
+    /// once the slice has executed [`WAIT_HINT_MIN_SLICE_INSTRUCTIONS`]
+    /// instructions (see that constant); below it, hints are coalesced
+    /// and the slice runs to its budget.
     pub(crate) fn run_slice(
         &mut self,
         cpu: &mut CpuState,
@@ -603,23 +787,13 @@ impl DbtEngine {
         static VALIDATOR_WATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let watch_validator =
             *VALIDATOR_WATCH.get_or_init(|| std::env::var_os("XENORA_VALIDATOR_WATCH").is_some());
-        // Targeted RIP counters, resolved once per run (see the per-entry
-        // use below): one predictable empty check per block entry when unset.
-        static WATCH_RIPS: std::sync::OnceLock<Vec<(u64, std::sync::atomic::AtomicU64)>> =
-            std::sync::OnceLock::new();
-        let watched_rips = WATCH_RIPS.get_or_init(|| {
-            std::env::var("XENORA_WATCH_RIPS")
-                .map(|v| {
-                    v.split(',')
-                        .filter_map(|p| {
-                            u64::from_str_radix(p.trim().trim_start_matches("0x"), 16)
-                                .ok()
-                                .map(|rip| (rip, std::sync::atomic::AtomicU64::new(0)))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        });
+        // Targeted RIP counters: the `XENORA_WATCH_RIPS` env list merged
+        // with programmatically registered RIPs (`register_watch_rip`),
+        // resolved once per run and rebuilt when the registry version
+        // changes (see the per-entry use below). Empty check per block
+        // entry when unset.
+        let mut watched_rips = merged_watch_rips();
+        let mut watch_registry_version_seen = watch_rip_registry_version();
         // The host may have changed guest memory since the last run, or
         // passed another address space.
         self.advance_epoch();
@@ -709,10 +883,16 @@ impl DbtEngine {
 
             // Targeted RIP execution counters (diagnostic), hoisted to
             // `execute` entry above: first hit and every 1000th are logged.
+            // Rebuilt when a load registered a RIP since the snapshot.
             // Empty by default; one predictable branch when unset.
+            let registry_version = watch_rip_registry_version();
+            if registry_version != watch_registry_version_seen {
+                watched_rips = merged_watch_rips();
+                watch_registry_version_seen = registry_version;
+            }
             if !watched_rips.is_empty() {
                 use std::sync::atomic::Ordering::Relaxed;
-                for (rip, counter) in watched_rips {
+                for (rip, counter) in &watched_rips {
                     if cpu.rip == *rip {
                         let n = counter.fetch_add(1, Relaxed);
                         if n == 0 || n % 1000 == 999 {
@@ -863,7 +1043,24 @@ impl DbtEngine {
             } else {
                 None
             };
+            // Mirror a non-reset guest MXCSR (FTZ/DAZ or non-nearest
+            // rounding, typically enabled by physics/audio code after the
+            // opening scene) into the host FPCR for this block call only,
+            // restoring the host value immediately after (see
+            // `guest_fpcr`). The reset-state fast path costs one branch.
+            // A mid-block LDMXCSR takes effect from the next block: the
+            // mirror is per dispatch, not per instruction.
+            let saved_fpcr = if cpu.mxcsr.0 & (MXCSR_FTZ | MXCSR_DAZ | MXCSR_RC_MASK) != 0 {
+                let host = host_fpcr();
+                set_host_fpcr(guest_fpcr(cpu.mxcsr.0, host));
+                Some(host)
+            } else {
+                None
+            };
             let insns_in_block = unsafe { block_fn(cpu_raw_ptr, &mut ctx) };
+            if let Some(host) = saved_fpcr {
+                set_host_fpcr(host);
+            }
             if let Some(started) = dispatch_started {
                 self.profile.dispatch_ns += started.elapsed().as_nanos();
             }
@@ -905,7 +1102,10 @@ impl DbtEngine {
             // The scheduler requeues an exhausted slice at the back. GuestYield
             // would count an extra service call and normally requeue at the front.
             // Exact-budget runs have no scheduler and simply continue.
-            if !exact && ctx.wait_hint != 0 {
+            if !exact
+                && ctx.wait_hint != 0
+                && instructions_count >= WAIT_HINT_MIN_SLICE_INSTRUCTIONS
+            {
                 break;
             }
             if ctx.missed_slot != 0 {
@@ -1382,6 +1582,103 @@ fn phoenix_v26_null_call_witness() {
             .iter()
             .any(|s| s.contains("candidate=0x1000"))
     );
+}
+
+/// Guest lock spin (owner-free cmpxchg retry with a PAUSE stub, the
+/// 0x140004b40 shape) makes progress across scheduled slices and
+/// acquires once the holder frees the lock word between slices. The
+/// first slice must execute at least [`WAIT_HINT_MIN_SLICE_INSTRUCTIONS`]
+/// guest instructions before a PAUSE hint may end it: coalescing keeps
+/// one spin iteration from becoming a full scheduler turn. A warm
+/// first acquisition on the same engine precedes the contended second
+/// one, so cached blocks and links are exercised on the contended path.
+#[cfg(test)]
+#[test]
+fn lock_cmpxchg_spin_progresses_across_coalesced_slices() {
+    const BASE: u64 = 0x1000;
+    const LOCK: u64 = 0x4000;
+    const STACK: u64 = 0x8000;
+    // spin: mov rax, r14; lock cmpxchg [rsi], r15; je done
+    //       call pause_stub; dec ebp; jne spin; mov eax, 0x2A; hlt
+    // done: mov eax, 0x11; hlt
+    // pause_stub: pause; ret
+    let code = [
+        0x4C, 0x89, 0xF0, // mov rax, r14
+        0xF0, 0x4C, 0x0F, 0xB1, 0x3E, // lock cmpxchg [rsi], r15
+        0x74, 0x0F, // je done
+        0xE8, 0x10, 0x00, 0x00, 0x00, // call pause_stub
+        0xFF, 0xCD, // dec ebp
+        0x75, 0xED, // jne spin
+        0xB8, 0x2A, 0x00, 0x00, 0x00, // mov eax, 0x2A (spin exhausted: park path)
+        0xF4, // hlt
+        0xB8, 0x11, 0x00, 0x00, 0x00, // done: mov eax, 0x11 (acquired)
+        0xF4, // hlt
+        0xF3, 0x90, 0xC3, // pause_stub: pause; ret
+    ];
+    let free = 0xFFFF_FFFF_0000_0000u64;
+    let desired = 0x0000_002A_0000_0001u64;
+    let contended = 0x0000_0007_0000_0001u64;
+    let mut memory = GuestMemory::new();
+    memory
+        .map_region_with_data(BASE, code.len(), MemoryPermissions::READ_EXECUTE, &code)
+        .unwrap();
+    memory
+        .map_region_with_data(LOCK, 16, MemoryPermissions::READ_WRITE, &[0u8; 16])
+        .unwrap();
+    memory
+        .map_region_with_data(STACK, 0x1000, MemoryPermissions::READ_WRITE, &[0u8; 0x1000])
+        .unwrap();
+    memory.write_u64(LOCK, free).unwrap();
+    let mut engine = DbtEngine::new(64 * 1024).unwrap();
+    let mut cpu = CpuState::new(BASE, STACK + 0x800);
+    cpu.set(Register::Rsi, LOCK);
+    cpu.set(Register::R14, free);
+    cpu.set(Register::R15, desired);
+
+    // Warm first acquisition on the free lock.
+    cpu.set(Register::Rbp, 3);
+    let warm = engine.run_slice(&mut cpu, &mut memory, 1024);
+    assert_eq!(warm.exit_reason, ExitReason::Halt);
+    assert_eq!(cpu.get(Register::Rax), 0x11);
+    assert_eq!(memory.read_u64(LOCK).unwrap(), desired);
+
+    // Second, contended acquisition: the spin count must drain by
+    // whole iterations inside the first slice, not one PAUSE per turn.
+    memory.write_u64(LOCK, contended).unwrap();
+    cpu.rip = BASE;
+    cpu.set(Register::Rsp, STACK + 0x800);
+    cpu.set(Register::Rbp, 200);
+    let first = engine.run_slice(&mut cpu, &mut memory, 4096);
+    assert_eq!(first.exit_reason, ExitReason::StepLimitExceeded);
+    assert!(
+        first.instructions_executed >= WAIT_HINT_MIN_SLICE_INSTRUCTIONS,
+        "first contended slice ended after {} instructions",
+        first.instructions_executed
+    );
+    let ebp_after_first = cpu.get(Register::Rbp) & 0xFFFF_FFFF;
+    assert!(
+        ebp_after_first < 200,
+        "spin count made no progress in first slice (ebp={ebp_after_first})"
+    );
+    assert_eq!(memory.read_u64(LOCK).unwrap(), contended);
+
+    // The holder frees the lock between slices; the spin must observe
+    // it through the cmpxchg retry and acquire well before the count
+    // (already partly drained) runs out.
+    memory.write_u64(LOCK, free).unwrap();
+    let mut slices = 0;
+    loop {
+        let result = engine.run_slice(&mut cpu, &mut memory, 4096);
+        slices += 1;
+        assert!(slices < 100, "contended spin did not acquire after release");
+        if result.exit_reason == ExitReason::Halt {
+            break;
+        }
+        assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded);
+    }
+    assert_eq!(cpu.get(Register::Rax), 0x11);
+    assert_eq!(memory.read_u64(LOCK).unwrap(), desired);
+    assert!(cpu.get(Register::Rbp) & 0xFFFF_FFFF > 0);
 }
 
 // PHOENIX_FIRST_LIGHT_V26

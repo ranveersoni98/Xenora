@@ -67,6 +67,27 @@
 //! treats as insufficient for temporal scaling (see
 //! `docs/app/metalfx-presentation.md`).
 //!
+//! Research note (saltignefer/MetalX, inspected 2026-12-13): MetalX does
+//! *not* take a zero-motion shortcut on the guest path. Its
+//! `MetalFxUpscaler::process`
+//! (`crates/victory-gpu/src/backend/metal_fx.rs`) engages temporal only
+//! when both real depth and real motion textures are present, feeds the
+//! title's depth-reversed flag, jitter and motion scale through
+//! (`geometry`), and sets `reset = geometry.reset || changed ||
+//! !history_valid` — history counts valid only after an encode onto a
+//! real command buffer, and any encode error falls back to spatial. The
+//! native bridge (`native/victorymetal/src/unix/metalfx_unix.m`) binds
+//! colour/depth/motion/output plus jitter, motion-vector scale,
+//! depth-reversed and reset per frame. No zero-depth/zero-motion or
+//! reset-every-frame temporal path is documented there, so none is
+//! fabricated here: `temporal` stays refused on this colour-only stream.
+//! The implementable lessons taken from MetalX instead are its
+//! user-interactive thread QoS (below) and its reset-on-change policy
+//! shape, which the spatial stage already mirrors by recreating the
+//! scaler on any configuration change. MetalX's reported 49% async
+//! compute overlap is a property of its guest command-buffer graph, not
+//! of a present-path scaler stage, so it is not reproduced here.
+//!
 //! ## Spatial encode integration
 //!
 //! `presentation.rs` owns the encode: after the source texture upload in
@@ -119,7 +140,10 @@
 //!   fallback. Local probes confirmed BGRA8-in/RGBA8-out encodes with
 //!   correct channel order on the probe machine.
 
+use std::cell::Cell;
 use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::sync::OnceLock;
 
 use objc2::AnyThread;
 use objc2::Message;
@@ -221,6 +245,144 @@ impl MetalFxMode {
 /// Parses a value in the shape [`MetalFxMode::from_env`] receives.
 pub fn mode_from_env_value(value: Option<&str>) -> Result<MetalFxMode, String> {
     value.map_or(Ok(MetalFxMode::Off), MetalFxMode::parse)
+}
+
+/// Environment variable selecting the QoS class promoted onto the
+/// presenter encode thread when a MetalFX stage engages
+/// (`user-interactive|user-initiated|utility|off`); unset or empty means
+/// `user-interactive`, matching MetalX's `VICTORY_METAL_THREAD_QOS`
+/// default (`crates/victory-metal/src/thread_qos.rs` in saltignefer/MetalX).
+/// `0`, `off` and `default` ask for nothing; an unknown value logs once
+/// and asks for nothing. MetalX reports a self-reported 11% mean
+/// frame-time reduction from user-interactive QoS on its Metal and title
+/// threads on one M3 Max (MetalWatch disclosure); that figure is
+/// MetalX's, not a Xenora measurement, and is not claimed here.
+pub const METALFX_QOS_ENV_VAR: &str = "XENORA_METALFX_QOS";
+
+/// A macOS QoS class this present path may promote its encode thread to.
+/// Raw values are `qos_class_t` (`sys/qos.h`), as in MetalX.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetalFxThreadQos {
+    UserInteractive,
+    UserInitiated,
+    Utility,
+}
+
+impl MetalFxThreadQos {
+    /// The `qos_class_t` value for this class.
+    #[must_use]
+    pub const fn raw(self) -> u32 {
+        match self {
+            Self::UserInteractive => 0x21,
+            Self::UserInitiated => 0x19,
+            Self::Utility => 0x11,
+        }
+    }
+
+    /// Stable lowercase option value.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::UserInteractive => "user-interactive",
+            Self::UserInitiated => "user-initiated",
+            Self::Utility => "utility",
+        }
+    }
+
+    /// Parses an environment value with MetalX's semantics: unset or
+    /// empty is `user-interactive`; `0`/`off`/`default` ask for nothing
+    /// (`Ok(None)`); anything else unknown is `Err` carrying the value.
+    pub fn parse(value: Option<&OsStr>) -> Result<Option<Self>, String> {
+        let Some(value) = value else {
+            return Ok(Some(Self::UserInteractive));
+        };
+        let text = value.to_string_lossy();
+        match text.trim() {
+            "" => Ok(Some(Self::UserInteractive)),
+            "0" | "off" | "default" => Ok(None),
+            "user-interactive" => Ok(Some(Self::UserInteractive)),
+            "user-initiated" => Ok(Some(Self::UserInitiated)),
+            "utility" => Ok(Some(Self::Utility)),
+            other => Err(other.to_owned()),
+        }
+    }
+}
+
+/// Parses a QoS value in the shape the environment lookup receives.
+pub fn metalfx_thread_qos_from_env_value(
+    value: Option<&OsStr>,
+) -> Result<Option<MetalFxThreadQos>, String> {
+    MetalFxThreadQos::parse(value)
+}
+
+/// The QoS class `XENORA_METALFX_QOS` asks for, resolved once per process.
+/// An unknown value logs once and asks for nothing (the caller then
+/// leaves the thread's class untouched).
+#[must_use]
+pub fn metalfx_present_thread_qos() -> Option<MetalFxThreadQos> {
+    static CELL: OnceLock<Option<MetalFxThreadQos>> = OnceLock::new();
+    *CELL.get_or_init(|| {
+        match metalfx_thread_qos_from_env_value(std::env::var_os(METALFX_QOS_ENV_VAR).as_deref()) {
+            Ok(class) => class,
+            Err(value) => {
+                eprintln!(
+                    "[metalfx] unknown {METALFX_QOS_ENV_VAR} value {value:?} \
+                     (user-interactive, user-initiated, utility; 0/off/default for none); \
+                     no QoS class is set"
+                );
+                None
+            }
+        }
+    })
+}
+
+unsafe extern "C" {
+    /// `pthread_set_qos_class_self_np(qos_class_t, relative_priority)`
+    /// from libSystem; `relative_priority` 0 mirrors MetalX's native
+    /// bridge (`_VM_ThreadQos` in `winemetal_unix.c`).
+    fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+}
+
+thread_local! {
+    /// Raw QoS class already attempted on this thread (0 = none yet);
+    /// promotion is once per thread, so repeat `ensure` calls are free.
+    static METALFX_QOS_ATTEMPTED: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Promote the calling thread to the class `XENORA_METALFX_QOS` asks
+/// for, at most once per thread. Called when a spatial/Lanczos stage
+/// engages so the presenter encode thread (the stage's single encode
+/// thread) carries an interactive QoS class instead of inheriting
+/// whatever a plain worker thread started with. Returns `true` when
+/// the requested class is in effect on this thread after the call
+/// (set now, or already attempted this thread); `false` when nothing
+/// was asked for or the set was refused (logged once per thread).
+pub fn apply_metalfx_present_thread_qos() -> bool {
+    let Some(class) = metalfx_present_thread_qos() else {
+        return false;
+    };
+    let raw = class.raw();
+    let already = METALFX_QOS_ATTEMPTED.with(|cell| {
+        let attempted = cell.get();
+        if attempted == 0 {
+            cell.set(raw);
+        }
+        attempted == raw
+    });
+    if already {
+        return true;
+    }
+    // SAFETY: `raw` is a valid `qos_class_t` from the closed set above;
+    // the `_self_np` form applies to the calling thread only.
+    let error = unsafe { pthread_set_qos_class_self_np(raw, 0) };
+    if error != 0 {
+        eprintln!(
+            "[metalfx] setting {} QoS on the present thread failed (errno {error})",
+            class.name()
+        );
+        return false;
+    }
+    true
 }
 
 /// Running macOS major version, via `NSProcessInfo`.
@@ -547,6 +709,7 @@ impl MetalFxSpatialStage {
         {
             // SAFETY: `scaler` was created by this stage for this device.
             let required_color_usage = unsafe { scaler.colorTextureUsage() };
+            apply_metalfx_present_thread_qos();
             return Some(MetalFxSpatialPrepared {
                 required_color_usage,
                 output_texture: output_texture.clone(),
@@ -635,6 +798,7 @@ impl MetalFxSpatialStage {
         self.scaler = Some(scaler);
         self.output_texture = Some(output_texture.clone());
         self.failed_config = None;
+        apply_metalfx_present_thread_qos();
         Some(MetalFxSpatialPrepared {
             required_color_usage,
             output_texture,
@@ -1035,6 +1199,7 @@ impl MetalFxLanczosStage {
         if same_config
             && let (Some(_kernel), Some(intermediate)) = (&self.kernel, &self.intermediate)
         {
+            apply_metalfx_present_thread_qos();
             return Some(MetalFxLanczosPrepared {
                 required_usage: MTLTextureUsage::ShaderRead,
                 output_texture: intermediate.clone(),
@@ -1128,6 +1293,7 @@ impl MetalFxLanczosStage {
         self.config = Some(config);
         self.intermediate = Some(intermediate.clone());
         self.failed_config = None;
+        apply_metalfx_present_thread_qos();
         Some(MetalFxLanczosPrepared {
             required_usage: MTLTextureUsage::ShaderRead,
             output_texture: intermediate,
@@ -1702,6 +1868,63 @@ mod tests {
         let spatial = MetalFxSpatialStage::new();
         assert_eq!(spatial.scaler_creations(), 0);
         assert_eq!(spatial.config(), None);
+    }
+
+    #[test]
+    fn metalfx_thread_qos_parse_mirrors_metalx_switch_semantics() {
+        use std::ffi::OsStr;
+        // Unset/empty defaults to user-interactive (MetalX
+        // VICTORY_METAL_THREAD_QOS behaviour).
+        assert_eq!(
+            MetalFxThreadQos::parse(None),
+            Ok(Some(MetalFxThreadQos::UserInteractive))
+        );
+        assert_eq!(
+            MetalFxThreadQos::parse(Some(OsStr::new(""))),
+            Ok(Some(MetalFxThreadQos::UserInteractive))
+        );
+        // Explicit opt-outs ask for nothing.
+        for off in ["0", "off", "default"] {
+            assert_eq!(
+                MetalFxThreadQos::parse(Some(OsStr::new(off))),
+                Ok(None),
+                "{off:?}"
+            );
+        }
+        assert_eq!(
+            MetalFxThreadQos::parse(Some(OsStr::new("user-interactive"))),
+            Ok(Some(MetalFxThreadQos::UserInteractive))
+        );
+        assert_eq!(
+            MetalFxThreadQos::parse(Some(OsStr::new("user-initiated"))),
+            Ok(Some(MetalFxThreadQos::UserInitiated))
+        );
+        assert_eq!(
+            MetalFxThreadQos::parse(Some(OsStr::new("utility"))),
+            Ok(Some(MetalFxThreadQos::Utility))
+        );
+        // Unknown values are rejected, never silently mapped.
+        assert_eq!(
+            MetalFxThreadQos::parse(Some(OsStr::new("1"))),
+            Err("1".to_owned())
+        );
+        assert_eq!(
+            MetalFxThreadQos::parse(Some(OsStr::new("background"))),
+            Err("background".to_owned())
+        );
+        // Raw qos_class_t values and stable names.
+        assert_eq!(MetalFxThreadQos::UserInteractive.raw(), 0x21);
+        assert_eq!(MetalFxThreadQos::UserInitiated.raw(), 0x19);
+        assert_eq!(MetalFxThreadQos::Utility.raw(), 0x11);
+        assert_eq!(MetalFxThreadQos::UserInteractive.name(), "user-interactive");
+        assert_eq!(MetalFxThreadQos::UserInitiated.name(), "user-initiated");
+        assert_eq!(MetalFxThreadQos::Utility.name(), "utility");
+        // The env-value shim goes through the same parser.
+        assert_eq!(
+            metalfx_thread_qos_from_env_value(Some(OsStr::new("utility"))),
+            Ok(Some(MetalFxThreadQos::Utility))
+        );
+        assert_eq!(METALFX_QOS_ENV_VAR, "XENORA_METALFX_QOS");
     }
 
     #[test]

@@ -59,6 +59,8 @@ static V30_WRITE_LOG_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 static MRT_DRAW_DROP_LOG_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DRAW_DROP_LOG_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static RAW_CLEAR_LOG_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DESCRIPTOR_SPAN_LOG_COUNT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// Advance `counter` and return `Some(n)` when the caller should emit
 /// its sampled log line (first occurrence and every 120th), else `None`.
@@ -120,6 +122,67 @@ impl GraphicsContext {
         }
     }
 
+    /// Exclusive byte end of a buffer-form view's span within its
+    /// resource, when the variant proves one; `None` for texture/null
+    /// views, whose span this check does not second-guess. Overflow
+    /// saturates to `u64::MAX` so an unrepresentable end reads as
+    /// spanning past any real backing instead of wrapping in-bounds.
+    /// Element sizes and semantics mirror the creation-side validators
+    /// in recording.rs (raw/R32 4-byte elements, R16 2, R8 1, structured
+    /// `first`/`count` in elements of `stride` bytes, UAV
+    /// `element_count * stride_bytes` from offset 0).
+    fn descriptor_view_byte_end(descriptor: Descriptor) -> Option<u64> {
+        fn end(offset: u64, bytes: u64) -> u64 {
+            offset.checked_add(bytes).unwrap_or(u64::MAX)
+        }
+        fn scaled(count: u32, unit: u64) -> u64 {
+            u64::from(count).checked_mul(unit).unwrap_or(u64::MAX)
+        }
+        match descriptor {
+            Descriptor::Cbv { offset, size, .. } => Some(end(offset, u64::from(size))),
+            Descriptor::RawBufferSrv {
+                _offset,
+                _element_count,
+                ..
+            }
+            | Descriptor::RawBufferUav {
+                _offset,
+                _element_count,
+                ..
+            }
+            | Descriptor::R32UintBufferSrv {
+                _offset,
+                _element_count,
+                ..
+            } => Some(end(_offset, scaled(_element_count, 4))),
+            Descriptor::R16UintBufferSrv {
+                _offset,
+                _element_count,
+                ..
+            } => Some(end(_offset, scaled(_element_count, 2))),
+            Descriptor::R8UintBufferSrv {
+                _offset,
+                _element_count,
+                ..
+            } => Some(end(_offset, scaled(_element_count, 1))),
+            Descriptor::StructuredBufferSrv {
+                first,
+                count,
+                stride,
+                ..
+            } => Some(end(
+                first.checked_mul(u64::from(stride)).unwrap_or(u64::MAX),
+                scaled(count, u64::from(stride)),
+            )),
+            Descriptor::Uav {
+                _element_count,
+                _stride_bytes,
+                ..
+            } => Some(scaled(_element_count, u64::from(_stride_bytes))),
+            _ => None,
+        }
+    }
+
     fn descriptor_resource_live(&self, resource: GraphicsHandle) -> bool {
         // Handles carry a monotonic id at a fixed generation (creation.rs),
         // so map membership is the generation check: a destroyed resource's
@@ -127,17 +190,67 @@ impl GraphicsContext {
         self.resources.contains_key(&resource) || self.phoenix_v16_msaa.contains_key(&resource)
     }
 
+    /// Distinct resources remembered as live by one
+    /// `check_table_descriptors_live` call. A fixed stack bound, not a
+    /// growing cache: past it, later slots simply probe again.
+    const DESCRIPTOR_LIVE_CACHE_SLOTS: usize = 32;
+
+    /// Liveness of `resource`, reusing positives already proven live
+    /// during this check. A table can name the same resource from many
+    /// slots (repeated SRV/CBV views), and `descriptor_resource_live`
+    /// hash-probes one or two maps per call; proving a handle once per
+    /// check instead of once per slot is the batching the reference
+    /// host applies when it resolves a whole table's views under one
+    /// lock acquisition (`views_for_records` / `CheckedTables` in
+    /// the Rust reference port) rather than per record. Sound here because the
+    /// check runs under `&self` with no callback or mutation between
+    /// slots, so a handle live at its first slot is live at every
+    /// later slot of the same call. Only positives are cached: a dead
+    /// handle fails the check at its first slot, so a cached negative
+    /// would never be read and must not outlive the call. A full
+    /// cache caches nothing further (correctness over hit rate); the
+    /// scratch is a stack array, so the check still allocates nothing.
+    fn descriptor_resource_live_cached(
+        resource: GraphicsHandle,
+        cache: &mut [Option<GraphicsHandle>],
+        mut is_live: impl FnMut(GraphicsHandle) -> bool,
+    ) -> bool {
+        if cache.contains(&Some(resource)) {
+            return true;
+        }
+        if !is_live(resource) {
+            return false;
+        }
+        if let Some(slot) = cache.iter_mut().find(|entry| entry.is_none()) {
+            *slot = Some(resource);
+        }
+        true
+    }
+
     /// Fail closed when any filled descriptor named by a root table views a
     /// resource that no longer exists (larp F16/#4810: staged views outliving
-    /// their textures). Empty and null slots pass; their contents are still
+    /// their textures), or when a buffer-form view's span runs past its
+    /// resource's proven capacity — the spanning-view shape behind the
+    /// the GDK reference #278/#254 page faults (a view crossing its backing's end
+    /// must fault here on the CPU, not as a GPU address fault downstream;
+    /// cf. #258/#295 making spanning lazy sections resident before use).
+    /// Empty and null slots pass; their contents are still
     /// read at the draw. APPEND offsets resolve in declaration order,
-    /// matching `validate_table_capacity`.
+    /// matching `validate_table_capacity`. Resources proven live are
+    /// remembered for the rest of this call only (see
+    /// `descriptor_resource_live_cached`), so a handle repeated across
+    /// slots/ranges is hash-probed once, not once per slot.
     fn check_table_descriptors_live(
         &self,
         heap: &DescriptorHeap,
         ranges: &[Rts0Range],
         base_index: usize,
     ) -> Result<(), GraphicsError> {
+        let mut live_cache = [None; Self::DESCRIPTOR_LIVE_CACHE_SLOTS];
+        // Single-entry memo for the last span-checked resource's proven
+        // capacity (see the spanning-view check below): repeated views of
+        // one resource in adjacent slots reuse it instead of re-probing.
+        let mut span_capacity: Option<(GraphicsHandle, u64)> = None;
         let mut cursor = 0u32;
         for range in ranges {
             let start = if range.offset == DESCRIPTOR_RANGE_OFFSET_APPEND {
@@ -162,12 +275,52 @@ impl GraphicsContext {
                 let Some(resource) = Self::descriptor_view_resource(descriptor) else {
                     continue;
                 };
-                if !self.descriptor_resource_live(resource) {
+                if !Self::descriptor_resource_live_cached(resource, &mut live_cache, |candidate| {
+                    self.descriptor_resource_live(candidate)
+                }) {
                     eprintln!(
                         "[descriptor-lifetime] stale view heap={} slot={slot} resource={resource:?}",
                         heap.handle.id
                     );
                     return Err(GraphicsError::ResourceLifetimeViolation);
+                }
+                // Spanning-view guard: a live resource is not enough —
+                // the view's own byte span must fit the backing creation
+                // proved (`desc.width` for buffers, as the recording.rs
+                // validators bound) or the bytes actually present
+                // (`data.len()`, the span `read_resource_with_backing`
+                // enforces). Only the larger proven bound is used, and
+                // only for generic-map resources: MSAA-registry views
+                // carry no capacity here and are not guessed at.
+                if let Some(view_end) = Self::descriptor_view_byte_end(descriptor) {
+                    let capacity = match span_capacity {
+                        Some((cached, capacity)) if cached == resource => Some(capacity),
+                        _ => {
+                            let capacity = self.resources.get(&resource).map(|res| {
+                                let declared = if res.desc.dimension == ResourceDimension::Buffer {
+                                    res.desc.width
+                                } else {
+                                    0
+                                };
+                                (res.data.len() as u64).max(declared)
+                            });
+                            if let Some(capacity) = capacity {
+                                span_capacity = Some((resource, capacity));
+                            }
+                            capacity
+                        }
+                    };
+                    if let Some(capacity) = capacity
+                        && view_end > capacity
+                    {
+                        if let Some(n) = submit_sync_log_sample(&DESCRIPTOR_SPAN_LOG_COUNT) {
+                            eprintln!(
+                                "[descriptor-span] count={n} heap={} slot={slot} resource={resource:?} view_end={view_end} capacity={capacity}",
+                                heap.handle.id
+                            );
+                        }
+                        return Err(GraphicsError::ResourceLifetimeViolation);
+                    }
                 }
             }
         }
@@ -3725,6 +3878,156 @@ mod root_binding_tests {
         assert_eq!(g.descriptor_heap_revision(heap).unwrap(), 3);
         assert_eq!(g.descriptor_heap_guest_epoch(heap), Some(1));
         assert_eq!(bindings.table_revisions[0], Some(3));
+    }
+
+    /// One table check probes each distinct live resource once, however
+    /// many slots repeat it; dead handles are never cached, and a full
+    /// cache falls back to probing (correct, just uncached) instead of
+    /// growing or evicting. The probe is a counting stand-in for the
+    /// two map lookups in `descriptor_resource_live`, so the counts
+    /// are the evidence for the dedup, not a mock of the check itself
+    /// (the real maps are exercised by the root-table tests above).
+    #[test]
+    fn descriptor_live_check_probes_each_resource_once_per_table_check() {
+        use std::cell::Cell;
+        let handle = |id: u32| GraphicsHandle {
+            id,
+            generation: 1,
+        };
+        let (live, other, dead) = (handle(41), handle(42), handle(43));
+        let probes = Cell::new(0u32);
+        let mut cache = [None; GraphicsContext::DESCRIPTOR_LIVE_CACHE_SLOTS];
+        let mut check = |cache: &mut [Option<GraphicsHandle>], resource: GraphicsHandle| {
+            GraphicsContext::descriptor_resource_live_cached(resource, cache, |candidate| {
+                probes.set(probes.get() + 1);
+                candidate != dead
+            })
+        };
+        // Repeated views of one live resource: one probe, then hits.
+        assert!(check(&mut cache, live));
+        assert!(check(&mut cache, live));
+        assert!(check(&mut cache, live));
+        assert_eq!(probes.get(), 1, "repeat slots must reuse the proof");
+        // A distinct live resource probes once and is then cached too.
+        assert!(check(&mut cache, other));
+        assert!(check(&mut cache, other));
+        assert_eq!(probes.get(), 2);
+        // Dead handles fail and are not cached: every sighting probes.
+        assert!(!check(&mut cache, dead));
+        assert!(!check(&mut cache, dead));
+        assert_eq!(probes.get(), 4);
+        // Fill the remaining slots, then an uncached distinct resource
+        // probes on every sighting while cached ones still hit.
+        for id in 100..100 + (GraphicsContext::DESCRIPTOR_LIVE_CACHE_SLOTS as u32 - 2) {
+            assert!(check(&mut cache, handle(id)));
+        }
+        let probes_when_full = probes.get();
+        let overflow = handle(999);
+        assert!(check(&mut cache, overflow));
+        assert!(check(&mut cache, overflow));
+        assert_eq!(probes.get(), probes_when_full + 2);
+        assert!(check(&mut cache, live));
+        assert_eq!(probes.get(), probes_when_full + 2);
+    }
+
+    /// Spanning-view guard (the GDK reference #278/#258): a buffer view whose
+    /// span runs past its live resource's capacity fails the table check
+    /// on the CPU, while an in-span view and a texture SRV (whose span
+    /// this check does not second-guess) still pass. The view is written
+    /// directly, bypassing creation-side validation, as a plain-store
+    /// adopted descriptor can arrive.
+    #[test]
+    fn descriptor_table_check_rejects_view_spanning_past_backing() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let buffer = g
+            .create_committed_resource(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Buffer,
+                    width: 64,
+                    height: 1,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: false,
+                },
+                ResourceStates::COMMON,
+                None,
+            )
+            .unwrap();
+        let heap = g
+            .create_com_descriptor_heap_at(device, 0, 4, true, Some(0x20_000))
+            .unwrap();
+        let slot0 = g.cpu_descriptor_handle_for_heap_start(heap).unwrap();
+        let ranges = [Rts0Range {
+            kind: 0,
+            count: 1,
+            register: 0,
+            space: 0,
+            flags: 0,
+            offset: 0,
+        }];
+        let write = |g: &mut GraphicsContext, descriptor: Descriptor| {
+            g.write_descriptor(
+                slot0,
+                DescriptorHeapType::CbvSrvUav,
+                descriptor,
+                Some(device),
+            )
+            .unwrap();
+        };
+        // In-span: offset 32 + 8 elements * 4 bytes == capacity 64.
+        write(
+            &mut g,
+            Descriptor::RawBufferSrv {
+                resource: buffer,
+                _offset: 32,
+                _element_count: 8,
+            },
+        );
+        assert!(
+            g.check_table_descriptors_live(&g.descriptor_heaps[&heap.id], &ranges, 0)
+                .is_ok()
+        );
+        // Spanning: one element past the end.
+        write(
+            &mut g,
+            Descriptor::RawBufferSrv {
+                resource: buffer,
+                _offset: 32,
+                _element_count: 9,
+            },
+        );
+        assert_eq!(
+            g.check_table_descriptors_live(&g.descriptor_heaps[&heap.id], &ranges, 0),
+            Err(GraphicsError::ResourceLifetimeViolation)
+        );
+        // Overflow must not wrap in-bounds.
+        write(
+            &mut g,
+            Descriptor::Cbv {
+                resource: buffer,
+                offset: u64::MAX - 8,
+                size: 256,
+            },
+        );
+        assert_eq!(
+            g.check_table_descriptors_live(&g.descriptor_heaps[&heap.id], &ranges, 0),
+            Err(GraphicsError::ResourceLifetimeViolation)
+        );
+        // Texture SRVs carry no buffer span for this guard to judge.
+        write(
+            &mut g,
+            Descriptor::Srv {
+                resource: buffer,
+                format: TextureFormat::Rgba8Unorm,
+                level: 0,
+            },
+        );
+        assert!(
+            g.check_table_descriptors_live(&g.descriptor_heaps[&heap.id], &ranges, 0)
+                .is_ok()
+        );
     }
 }
 

@@ -112,7 +112,9 @@ mod registry;
 mod startup_info;
 mod static_cxx;
 mod synch;
-pub(crate) use synch::section_owner_is_free;
+pub(crate) use synch::{
+    init_once_owner, section_owner_is_free, section_owner_thread, srw_can_acquire,
+};
 pub mod sysinfo;
 mod task_fixture;
 mod texture_layout_fixture;

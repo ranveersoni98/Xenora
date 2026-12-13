@@ -17,7 +17,7 @@ use crate::services::ServicesState;
 use crate::services::{events::Waitable, threads::ThreadRequest};
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
-use xenora_xaudio2::clock::ProcessingEvent;
+use xenora_xaudio2::clock::{EngineProcessingEvent, ProcessingEvent};
 use xenora_xaudio2::consts::XAUDIO2_VOICE_NOSAMPLESPLAYED;
 use xenora_xaudio2::hresult::{
     E_NOTIMPL, E_POINTER, S_OK, XAUDIO2_E_DEVICE_INVALIDATED, XAUDIO2_E_INVALID_CALL,
@@ -143,6 +143,77 @@ pub(crate) fn valid_callback(memory: &GuestMemory, callback: u64) -> bool {
         return false;
     };
     table != 0 && memory.read_u64(table).is_ok()
+}
+
+/// Vtable slots of `IXAudio2EngineCallback` after the three `IUnknown`
+/// slots, in interface order: `OnProcessingPassStart`,
+/// `OnProcessingPassEnd`, `OnCriticalError`.
+const ENGINE_CALLBACK_PASS_START: u64 = 3;
+const ENGINE_CALLBACK_PASS_END: u64 = 4;
+const ENGINE_CALLBACK_CRITICAL_ERROR: u64 = 5;
+
+/// Which callback object a queued invocation was entered for, so the
+/// in-flight bookkeeping can be retired when the invocation returns.
+enum ActiveCallback {
+    Voice(VoiceId),
+    Engine(EngineId),
+}
+
+/// One queued guest-callback invocation of an audio worker task: either a
+/// per-voice processing event for a source-voice callback, or an
+/// engine-level processing-pass event for the engine callback recorded by
+/// `RegisterForCallbacks`. Engine events bracket the voice events of the
+/// same pass and fire once per engine, never per voice.
+enum CallbackEvent {
+    Source(VoiceId, ProcessingEvent),
+    Engine(EngineId, EngineProcessingEvent),
+}
+
+fn source_callback_events(events: Vec<(VoiceId, ProcessingEvent)>) -> Vec<CallbackEvent> {
+    events
+        .into_iter()
+        .map(|(voice, event)| CallbackEvent::Source(voice, event))
+        .collect()
+}
+
+fn engine_pass_start_events(audio: &XAudio2, engines: &[EngineId]) -> Vec<CallbackEvent> {
+    engines
+        .iter()
+        .filter_map(|&engine| {
+            audio
+                .runtime
+                .engine_processing_pass_start(engine)
+                .ok()
+                .map(|event| CallbackEvent::Engine(engine, event))
+        })
+        .collect()
+}
+
+fn engine_pass_end_events(audio: &XAudio2, engines: &[EngineId]) -> Vec<CallbackEvent> {
+    engines
+        .iter()
+        .filter_map(|&engine| {
+            audio
+                .runtime
+                .engine_processing_pass_end(engine)
+                .ok()
+                .map(|_| engine)
+        })
+        .map(|engine| CallbackEvent::Engine(engine, EngineProcessingEvent::PassEnd))
+        .collect()
+}
+
+fn engine_critical_events(audio: &XAudio2, engines: &[EngineId], error: u32) -> Vec<CallbackEvent> {
+    engines
+        .iter()
+        .filter_map(|&engine| {
+            audio
+                .runtime
+                .engine_critical_error(engine, error)
+                .ok()
+                .map(|event| CallbackEvent::Engine(engine, event))
+        })
+        .collect()
 }
 
 // 10ms at the Windows performance-counter rate of 10,000,000 ticks/sec.
@@ -291,6 +362,7 @@ fn start_audio_pump(
             owns_pump: true,
             teb,
             active_voice: None,
+            active_engine: None,
         },
         memory,
     ))
@@ -327,7 +399,7 @@ fn fail_source_voices(
 }
 
 struct PreparedPass {
-    events: Vec<(VoiceId, ProcessingEvent)>,
+    events: Vec<CallbackEvent>,
     render_pass: Option<RenderPass>,
     engines: Vec<EngineId>,
     result: u64,
@@ -367,19 +439,28 @@ fn prepare_pass(audio: &mut XAudio2, wasapi_started: bool) -> PreparedPass {
         return PreparedPass::empty(0);
     }
     match audio.prepare_output() {
-        Ok(()) => PreparedPass {
-            render_pass: Some(RenderPass::new(&starts)),
-            events: starts,
-            engines,
-            result: 0,
-        },
+        Ok(()) => {
+            // The engine pass-start notification precedes every voice event
+            // of the pass, once per participating engine.
+            let mut events = engine_pass_start_events(audio, &engines);
+            events.extend(source_callback_events(starts.clone()));
+            PreparedPass {
+                render_pass: Some(RenderPass::new(&starts)),
+                events,
+                engines,
+                result: 0,
+            }
+        }
         Err(error) => {
-            let events = fail_source_voices(
+            let mut events = source_callback_events(fail_source_voices(
                 audio,
                 starts.into_iter().map(|(voice, _)| voice),
                 &error,
                 false,
-            );
+            ));
+            // Opening the output failed: the affected voices hear their
+            // errors first, then each engine hears the critical error.
+            events.extend(engine_critical_events(audio, &engines, error.hresult()));
             audio.end_processing_passes(engines);
             PreparedPass {
                 events,
@@ -428,7 +509,7 @@ impl RenderPass {
 
 struct VoiceCallbacks {
     state: Arc<ServicesState>,
-    events: VecDeque<(VoiceId, ProcessingEvent)>,
+    events: VecDeque<CallbackEvent>,
     result: u64,
     render_pass: Option<RenderPass>,
     pass_engines: Vec<EngineId>,
@@ -437,6 +518,7 @@ struct VoiceCallbacks {
     owns_pump: bool,
     teb: u64,
     active_voice: Option<VoiceId>,
+    active_engine: Option<EngineId>,
 }
 
 impl Drop for VoiceCallbacks {
@@ -444,6 +526,9 @@ impl Drop for VoiceCallbacks {
         let mut audio = self.state.xaudio2();
         if let Some(voice) = self.active_voice.take() {
             audio.leave_callback(self.teb, voice);
+        }
+        if let Some(engine) = self.active_engine.take() {
+            audio.leave_engine_callback(self.teb, engine);
         }
         audio.end_processing_passes(std::mem::take(&mut self.pass_engines));
         audio.callback_tasks -= 1;
@@ -454,7 +539,7 @@ impl Drop for VoiceCallbacks {
 }
 
 impl VoiceCallbacks {
-    fn enqueue(&mut self, events: Vec<(VoiceId, ProcessingEvent)>) -> Result<(), Error> {
+    fn enqueue(&mut self, events: Vec<CallbackEvent>) -> Result<(), Error> {
         self.event_budget =
             self.event_budget
                 .checked_sub(events.len())
@@ -475,21 +560,27 @@ impl VoiceCallbacks {
                 .xaudio2()
                 .finish_render_events(&self.pass_engines)?;
             if !finishes.is_empty() {
-                return self.enqueue(finishes);
+                return self.enqueue(source_callback_events(finishes));
             }
             let pass = self.render_pass.as_ref().expect("render pass");
-            if self.event_budget < pass.voices.len() {
+            if self.event_budget < pass.voices.len() + self.pass_engines.len() {
                 return Err(Error::OutOfMemory(
                     "the guest audio callback event budget is exhausted",
                 ));
             }
             self.state.xaudio2().submit_render_quantum(&pass.pcm)?;
             let pass = self.render_pass.take().expect("render pass");
-            let ends = pass
+            // Voice pass-ends first; the engine pass-end follows them, once
+            // per engine, just after the pass has ended.
+            let mut ends: Vec<CallbackEvent> = pass
                 .voices
                 .into_iter()
-                .map(|voice| (voice, ProcessingEvent::PassEnd))
+                .map(|voice| CallbackEvent::Source(voice, ProcessingEvent::PassEnd))
                 .collect();
+            ends.extend(engine_pass_end_events(
+                &self.state.xaudio2(),
+                &self.pass_engines,
+            ));
             return self.enqueue(ends);
         }
         // A different guest thread may start another source while callbacks
@@ -504,7 +595,7 @@ impl VoiceCallbacks {
             .expect("render pass")
             .newly_started(starts);
         if !new_starts.is_empty() {
-            return self.enqueue(new_starts);
+            return self.enqueue(source_callback_events(new_starts));
         }
         // Notify a buffer's start before any of its bytes can be read. The
         // callback may write the samples, requeue data or change voice state,
@@ -514,7 +605,7 @@ impl VoiceCallbacks {
             .xaudio2()
             .prepare_render_events(&self.pass_engines)?;
         if !starts.is_empty() {
-            return self.enqueue(starts);
+            return self.enqueue(source_callback_events(starts));
         }
         let frames = self
             .state
@@ -537,36 +628,71 @@ impl VoiceCallbacks {
         let pass = self.render_pass.as_mut().expect("render pass");
         pass.remaining -= frames;
         pass.pcm.extend(mixed);
-        self.enqueue(events)
+        self.enqueue(source_callback_events(events))
     }
 
     fn next(&mut self, memory: &mut GuestMemory) -> CallbackStep {
         if let Some(voice) = self.active_voice.take() {
             self.state.xaudio2().leave_callback(self.teb, voice);
         }
+        if let Some(engine) = self.active_engine.take() {
+            self.state.xaudio2().leave_engine_callback(self.teb, engine);
+        }
         loop {
-            while let Some((voice, event)) = self.events.pop_front() {
+            while let Some(event) = self.events.pop_front() {
                 let mut audio = self.state.xaudio2();
-                let Some(&callback) = audio.source_callbacks.get(&voice) else {
-                    continue;
-                };
-                let (slot, value, error) = match event {
-                    ProcessingEvent::PassStart(bytes) => (0, u64::from(bytes), 0),
-                    ProcessingEvent::PassEnd => (1, 0, 0),
-                    ProcessingEvent::Playback(Event::StreamEnd) => (2, 0, 0),
-                    ProcessingEvent::Playback(Event::BufferStart { context }) => (3, context, 0),
-                    ProcessingEvent::Playback(Event::BufferEnd { context }) => (4, context, 0),
-                    ProcessingEvent::Playback(Event::LoopEnd { context }) => (5, context, 0),
-                    ProcessingEvent::VoiceError { context, error } => {
-                        (6, context, u64::from(error))
+                let (callback, slot, value, error, active) = match event {
+                    CallbackEvent::Source(voice, event) => {
+                        let Some(&callback) = audio.source_callbacks.get(&voice) else {
+                            continue;
+                        };
+                        let (slot, value, error) = match event {
+                            ProcessingEvent::PassStart(bytes) => (0, u64::from(bytes), 0),
+                            ProcessingEvent::PassEnd => (1, 0, 0),
+                            ProcessingEvent::Playback(Event::StreamEnd) => (2, 0, 0),
+                            ProcessingEvent::Playback(Event::BufferStart { context }) => {
+                                (3, context, 0)
+                            }
+                            ProcessingEvent::Playback(Event::BufferEnd { context }) => {
+                                (4, context, 0)
+                            }
+                            ProcessingEvent::Playback(Event::LoopEnd { context }) => {
+                                (5, context, 0)
+                            }
+                            ProcessingEvent::VoiceError { context, error } => {
+                                (6, context, u64::from(error))
+                            }
+                        };
+                        (callback, slot, value, error, ActiveCallback::Voice(voice))
+                    }
+                    CallbackEvent::Engine(engine, event) => {
+                        let Some(&callback) = audio.engine_callbacks.get(&engine) else {
+                            continue;
+                        };
+                        let (slot, value, error) = match event {
+                            EngineProcessingEvent::PassStart => (ENGINE_CALLBACK_PASS_START, 0, 0),
+                            EngineProcessingEvent::PassEnd => (ENGINE_CALLBACK_PASS_END, 0, 0),
+                            EngineProcessingEvent::CriticalError(error) => {
+                                (ENGINE_CALLBACK_CRITICAL_ERROR, u64::from(error), 0)
+                            }
+                        };
+                        (callback, slot, value, error, ActiveCallback::Engine(engine))
                     }
                 };
                 let Some(entry) = callback_entry(memory, callback, slot) else {
                     audio.diagnostics.pointer += 1;
                     continue;
                 };
-                audio.enter_callback(self.teb, voice);
-                self.active_voice = Some(voice);
+                match active {
+                    ActiveCallback::Voice(voice) => {
+                        audio.enter_callback(self.teb, voice);
+                        self.active_voice = Some(voice);
+                    }
+                    ActiveCallback::Engine(engine) => {
+                        audio.enter_engine_callback(self.teb, engine);
+                        self.active_engine = Some(engine);
+                    }
+                }
                 return CallbackStep::Call {
                     entry,
                     args: [callback, value, error, 0],
@@ -582,12 +708,27 @@ impl VoiceCallbacks {
                     // operation indefinitely. Participants get terminal error
                     // and pass-end notifications even if its event budget ran out.
                     if let Some(pass) = self.render_pass.take() {
-                        let events = fail_source_voices(
+                        let mut events = source_callback_events(fail_source_voices(
                             &mut self.state.xaudio2(),
                             pass.voices,
                             &error,
                             true,
-                        );
+                        ));
+                        // A device failure ends the pass critically: the
+                        // engine hears OnCriticalError instead of a normal
+                        // pass end. Any other failure still ends the pass.
+                        {
+                            let audio = self.state.xaudio2();
+                            if matches!(error, Error::DeviceInvalidated(_)) {
+                                events.extend(engine_critical_events(
+                                    &audio,
+                                    &self.pass_engines,
+                                    error.hresult(),
+                                ));
+                            } else {
+                                events.extend(engine_pass_end_events(&audio, &self.pass_engines));
+                            }
+                        }
                         self.events.clear();
                         self.events.extend(events);
                     }
@@ -630,7 +771,7 @@ pub(crate) fn dispatch_events(
         VoiceCallbacks {
             state: Arc::clone(state),
             event_budget: MAX_PASS_EVENTS - events.len(),
-            events: events.into(),
+            events: source_callback_events(events).into(),
             result,
             render_pass: None,
             pass_engines: Vec::new(),
@@ -638,6 +779,7 @@ pub(crate) fn dispatch_events(
             owns_pump: false,
             teb,
             active_voice: None,
+            active_engine: None,
         },
         memory,
     )
@@ -879,6 +1021,7 @@ fn get_state(
             owns_pump: false,
             teb,
             active_voice: None,
+            active_engine: None,
         },
         memory,
     ))
@@ -1174,5 +1317,214 @@ mod discontinuity_submit_tests {
             submit_source_buffer(&state, &mut memory, &args(VOICE, SCRATCH, 0), &cpu).unwrap(),
             S_OK as u64
         );
+    }
+}
+
+#[cfg(test)]
+mod engine_callback_delivery_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+    use crate::services::MockClock;
+    use crate::services::xaudio2::Object;
+
+    const ENGINE: u64 = 0x1000;
+    const VOICE: u64 = 0x2000;
+    const SCRATCH: u64 = 0x5000;
+    const CODE: u64 = 0x7000;
+    const TEB: u64 = 0xB000;
+    const ENGINE_CALLBACK: u64 = SCRATCH + 0x200;
+    const SOURCE_CALLBACK: u64 = SCRATCH + 0x400;
+    // Distinct executable entries per delivered slot, so the test can tell
+    // the invocations apart without running guest code.
+    const ENGINE_START: u64 = CODE;
+    const ENGINE_END: u64 = CODE + 0x10;
+    const ENGINE_CRITICAL: u64 = CODE + 0x20;
+    const SOURCE_BUFFER_END: u64 = CODE + 0x30;
+    const BUFFER_CONTEXT: u64 = 0xABCD;
+    const CRITICAL_ERROR: u32 = 0x8896_0004;
+
+    fn setup() -> (Arc<ServicesState>, GuestMemory, EngineId, VoiceId) {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(SCRATCH, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(CODE, 0x1000, MemoryPermissions::READ_WRITE_EXECUTE)
+            .unwrap();
+        for entry in [ENGINE_START, ENGINE_END, ENGINE_CRITICAL, SOURCE_BUFFER_END] {
+            memory.write_bytes(entry, &[0xC3]).unwrap();
+        }
+        // Engine callback object: vtable slots 3/4/5 are the three
+        // IXAudio2EngineCallback methods after IUnknown.
+        let engine_table = SCRATCH + 0x100;
+        memory.write_u64(ENGINE_CALLBACK, engine_table).unwrap();
+        memory
+            .write_u64(engine_table + 3 * 8, ENGINE_START)
+            .unwrap();
+        memory.write_u64(engine_table + 4 * 8, ENGINE_END).unwrap();
+        memory
+            .write_u64(engine_table + 5 * 8, ENGINE_CRITICAL)
+            .unwrap();
+        // Source callback object: slot 4 is OnBufferEnd.
+        let source_table = SCRATCH + 0x300;
+        memory.write_u64(SOURCE_CALLBACK, source_table).unwrap();
+        memory
+            .write_u64(source_table + 4 * 8, SOURCE_BUFFER_END)
+            .unwrap();
+
+        let (engine, voice) = {
+            let mut audio = state.xaudio2();
+            let engine = audio.runtime.create_engine(0, 1).unwrap();
+            audio
+                .runtime
+                .create_mastering_voice(engine, 2, 48_000, 0, 0, 0, 0)
+                .unwrap();
+            let mut bytes = [0u8; 18];
+            bytes[0..2].copy_from_slice(&1u16.to_le_bytes());
+            bytes[2..4].copy_from_slice(&2u16.to_le_bytes());
+            bytes[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+            bytes[8..12].copy_from_slice(&192_000u32.to_le_bytes());
+            bytes[12..14].copy_from_slice(&4u16.to_le_bytes());
+            bytes[14..16].copy_from_slice(&16u16.to_le_bytes());
+            let format = xenora_xaudio2::WaveFormat::parse(&bytes).unwrap();
+            let voice = audio
+                .runtime
+                .create_source_voice(engine, &format, 0, 2.0, 0, 0, 0)
+                .unwrap();
+            audio.objects.insert(
+                ENGINE,
+                Object {
+                    kind: Kind::Engine,
+                    engine,
+                    voice: None,
+                    references: 1,
+                    destroyed: false,
+                    version: 0,
+                },
+            );
+            audio.objects.insert(
+                VOICE,
+                Object {
+                    kind: Kind::Source,
+                    engine,
+                    voice: Some(voice),
+                    references: 1,
+                    destroyed: false,
+                    version: 0,
+                },
+            );
+            audio.source_callbacks.insert(voice, SOURCE_CALLBACK);
+            audio.engine_callbacks.insert(engine, ENGINE_CALLBACK);
+            audio.callback_tasks += 1;
+            (engine, voice)
+        };
+        (state, memory, engine, voice)
+    }
+
+    #[test]
+    fn engine_pass_events_bracket_the_source_buffer_end() {
+        let (state, mut memory, engine, voice) = setup();
+        let mut task = VoiceCallbacks {
+            state: Arc::clone(&state),
+            events: vec![
+                CallbackEvent::Engine(engine, EngineProcessingEvent::PassStart),
+                CallbackEvent::Source(
+                    voice,
+                    ProcessingEvent::Playback(Event::BufferEnd {
+                        context: BUFFER_CONTEXT,
+                    }),
+                ),
+                CallbackEvent::Engine(engine, EngineProcessingEvent::PassEnd),
+                CallbackEvent::Engine(engine, EngineProcessingEvent::CriticalError(CRITICAL_ERROR)),
+            ]
+            .into(),
+            result: 0,
+            render_pass: None,
+            pass_engines: Vec::new(),
+            event_budget: 1024,
+            query: None,
+            owns_pump: false,
+            teb: TEB,
+            active_voice: None,
+            active_engine: None,
+        };
+
+        // OnProcessingPassStart first, with the thread and engine marked
+        // in-callback and no voice marked.
+        let CallbackStep::Call { entry, args } = task.next(&mut memory) else {
+            panic!("expected the engine pass-start call");
+        };
+        assert_eq!((entry, args), (ENGINE_START, [ENGINE_CALLBACK, 0, 0, 0]));
+        let (from_thread, engine_in_flight, voice_in_flight) = {
+            let audio = state.xaudio2();
+            (
+                audio.callback_from_thread(TEB),
+                audio.engine_callback_in_flight(engine),
+                audio.voice_callback_in_flight(voice),
+            )
+        };
+        assert!(from_thread && engine_in_flight && !voice_in_flight);
+
+        // The source OnBufferEnd runs inside the pass, with its context.
+        let CallbackStep::Call { entry, args } = task.next(&mut memory) else {
+            panic!("expected the source buffer-end call");
+        };
+        assert_eq!(
+            (entry, args),
+            (SOURCE_BUFFER_END, [SOURCE_CALLBACK, BUFFER_CONTEXT, 0, 0])
+        );
+        // The source callback replaces the engine one as the in-flight
+        // callback; the engine-level check stays true through its voice.
+        let (from_thread, voice_in_flight) = {
+            let audio = state.xaudio2();
+            (
+                audio.callback_from_thread(TEB),
+                audio.voice_callback_in_flight(voice),
+            )
+        };
+        assert!(from_thread && voice_in_flight);
+
+        // OnProcessingPassEnd after the voice events, then OnCriticalError
+        // carrying its HRESULT as the second argument.
+        let CallbackStep::Call { entry, args } = task.next(&mut memory) else {
+            panic!("expected the engine pass-end call");
+        };
+        assert_eq!((entry, args), (ENGINE_END, [ENGINE_CALLBACK, 0, 0, 0]));
+        let CallbackStep::Call { entry, args } = task.next(&mut memory) else {
+            panic!("expected the engine critical-error call");
+        };
+        assert_eq!(
+            (entry, args),
+            (
+                ENGINE_CRITICAL,
+                [ENGINE_CALLBACK, u64::from(CRITICAL_ERROR), 0, 0]
+            )
+        );
+        assert!(matches!(task.next(&mut memory), CallbackStep::Return(0)));
+    }
+
+    #[test]
+    fn an_unregistered_engine_is_skipped_without_a_call() {
+        let (state, mut memory, engine, _voice) = setup();
+        state.xaudio2().engine_callbacks.remove(&engine);
+        let mut task = VoiceCallbacks {
+            state: Arc::clone(&state),
+            events: vec![CallbackEvent::Engine(
+                engine,
+                EngineProcessingEvent::PassStart,
+            )]
+            .into(),
+            result: 0,
+            render_pass: None,
+            pass_engines: Vec::new(),
+            event_budget: 1024,
+            query: None,
+            owns_pump: false,
+            teb: TEB,
+            active_voice: None,
+            active_engine: None,
+        };
+        assert!(matches!(task.next(&mut memory), CallbackStep::Return(0)));
     }
 }

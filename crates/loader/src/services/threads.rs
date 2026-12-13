@@ -201,6 +201,10 @@ pub(crate) struct GuestThread {
     /// Set by ExitThread and TerminateThread.
     pub(crate) exit: Option<u32>,
     pub(crate) clean_exit: bool,
+    /// Deferred thread-attach snapshot: `Some(u64::MAX)` until the
+    /// scheduler's first slice takes it, so the snapshot covers every
+    /// module ready when the thread actually starts (see `create_thread`).
+    /// `None` on the main thread, which received process attach at startup.
     pub(crate) attach_cutoff: Option<u64>,
     pub(crate) notification: Option<ThreadNotification>,
     fls_cleanup_started: bool,
@@ -1312,10 +1316,18 @@ impl ServicesState {
         );
         table.slots.insert(slot);
         table.last_id = id;
-        let attach_cutoff = table
-            .module_catalog
-            .get()
-            .map(|modules| modules.ready_epoch());
+        // Do not freeze the thread-attach snapshot at creation. The
+        // scheduler consumes this cutoff at the worker's first slice, and
+        // a suspended or simply unscheduled worker may start only after a
+        // runtime `LoadLibrary` (for example a beside-executable DLL)
+        // completed meanwhile. Windows takes the snapshot when the thread
+        // initializes (`RtlUserThreadStart`), and the reference loader
+        // likewise notifies after its suspend gate; both include modules
+        // loaded in between. Their static TLS is already replicated into
+        // this worker's array by the load preparation
+        // (`other_static_tls_arrays`), so delivering their attach
+        // callbacks is safe. `u64::MAX` is the all-ready-modules cutoff.
+        let attach_cutoff = Some(u64::MAX);
         table.threads.insert(
             id,
             GuestThread {
@@ -1830,6 +1842,83 @@ mod tests {
             0
         );
         assert_eq!(state.last_error(main.gs_base), ERROR_NOT_ENOUGH_MEMORY);
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn suspended_worker_receives_attach_for_dll_loaded_after_creation() {
+        use crate::services::modules::{DetachInit, DynamicModuleRegistration};
+        let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
+            0,
+        ))));
+        let mut registry = ImportRegistry::new();
+        crate::register_standard_services(&mut registry, Arc::clone(&state));
+        let catalog = registry.module_catalog.clone();
+        let registration = |name: &str, base: u64| DynamicModuleRegistration {
+            name: name.into(),
+            base,
+            size: 0x1000,
+            exports: None,
+            detach: Some(DetachInit {
+                tls_callbacks: vec![base + 0x10],
+                dll_main: base + 0x100,
+            }),
+            batch_members: Vec::new(),
+        };
+        const EARLY: u64 = 0x1_8000_0000;
+        const LATE: u64 = 0x1_8001_0000;
+        catalog
+            .register_dynamic_module(registration("early.dll", EARLY))
+            .unwrap();
+        let mut memory = GuestMemory::new();
+        let mut main = CpuState::new(0x1000, 0x2000);
+        main.gs_base = 0x3000;
+        state.attach_scheduler(&main, &memory).unwrap();
+        let handle = state
+            .create_thread(
+                main.gs_base,
+                &mut memory,
+                &ThreadRequest {
+                    stack: 0,
+                    start: 0x1000,
+                    parameter: 0,
+                    suspended: true,
+                    reservation: false,
+                    id_output: 0,
+                },
+            )
+            .unwrap();
+        // A runtime load completes after creation but before the suspended
+        // worker's first slice (the scheduler takes the cutoff only then).
+        catalog
+            .register_dynamic_module(registration("late.dll", LATE))
+            .unwrap();
+        let (cutoff, suspend) = {
+            let table = state.threads.lock().unwrap();
+            let thread = table
+                .threads
+                .values()
+                .find(|thread| thread.slot.is_some())
+                .expect("worker created");
+            (thread.attach_cutoff, thread.suspend)
+        };
+        assert_eq!(suspend, 1);
+        assert_eq!(cutoff, Some(u64::MAX));
+        let modules = catalog.get().expect("catalog installed");
+        let calls = modules.begin_thread_notification(cutoff).unwrap();
+        let entries: Vec<u64> = calls.iter().map(|call| call.entry).collect();
+        assert!(
+            entries.contains(&(EARLY + 0x100))
+                && entries.contains(&(LATE + 0x10))
+                && entries.contains(&(LATE + 0x100)),
+            "thread-attach fan-out missing a ready module: {entries:x?}"
+        );
+        assert!(calls.iter().all(|call| call.args[1] == 2));
+        modules.end_thread_notification();
+        // `CREATE_SUSPENDED` counting: one resume reports the previous
+        // count 1 and brings the worker to 0; the next reports 0.
+        assert_eq!(state.change_suspend(main.gs_base, handle, true).unwrap(), 1);
+        assert_eq!(state.change_suspend(main.gs_base, handle, true).unwrap(), 0);
         state.detach_scheduler(&mut memory, None);
     }
 

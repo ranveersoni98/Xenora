@@ -1177,9 +1177,17 @@ fn install_metal_backend(
                     sampler_desc.address_u = address(samp.address_u)?;
                     sampler_desc.address_v = address(samp.address_v)?;
                     sampler_desc.border_color = border_color(&samp)?;
-                    let sampler = abi_gpu.cached_sampler(sampler_desc).map_err(backend_error)?;
-                    let key = sampled_texture_key_with_hash(tex.format, tex.width, tex.height, tex.bytes, tex.sampled_content_hash())
-                        .ok_or(GraphicsError::InvalidDescriptor)?;
+                    let sampler = abi_gpu
+                        .cached_sampler(sampler_desc)
+                        .map_err(backend_error)?;
+                    let key = sampled_texture_key_with_hash(
+                        tex.format,
+                        tex.width,
+                        tex.height,
+                        tex.bytes,
+                        tex.sampled_content_hash(),
+                    )
+                    .ok_or(GraphicsError::InvalidDescriptor)?;
                     let texture = cached_sampled_rgba8_texture(&abi_texture_cache, key, || {
                         // Cache miss only: this closure is never run on a hit.
                         let expanded;

@@ -26,7 +26,9 @@ static Record record;
 static void *ready, *hold;
 
 static unsigned long old_worker(void *) {
-    if (read_value() != 7)
+    // Thread attach for the late-loaded DLL ran before this routine and
+    // its DllMain set the thread-local value to 20.
+    if (read_value() != 20)
         ExitProcess(10);
     write_value(31);
     return 0;
@@ -91,26 +93,28 @@ extern "C" void entry() {
     if (ResumeThread(existing) != 1)
         ExitProcess(5);
     join(existing, 6);
-    if (count() != 4)
+    if (count() != 6)
         ExitProcess(7);
-    check(2, 1, 3, existing_id, 31, 8);
-    check(3, 2, 3, existing_id, 131, 9);
+    check(2, 1, 2, existing_id, 7, 8);
+    check(3, 2, 2, existing_id, 12, 9);
+    check(4, 1, 3, existing_id, 31, 45);
+    check(5, 2, 3, existing_id, 131, 46);
 
     join(CreateThread(nullptr, 0, (void *)&new_worker, (void *)1, 0, &new_id), 20);
-    if (count() != 8 || read_value() != 7)
+    if (count() != 10 || read_value() != 7)
         ExitProcess(21);
-    check(4, 1, 2, new_id, 7, 22);
-    check(5, 2, 2, new_id, 12, 23);
-    check(6, 1, 3, new_id, 32, 24);
-    check(7, 2, 3, new_id, 132, 25);
+    check(6, 1, 2, new_id, 7, 22);
+    check(7, 2, 2, new_id, 12, 23);
+    check(8, 1, 3, new_id, 32, 24);
+    check(9, 2, 3, new_id, 132, 25);
 
     join(CreateThread(nullptr, 0, (void *)&new_worker, nullptr, 0, &returning_id), 26);
-    if (count() != 12)
+    if (count() != 14)
         ExitProcess(27);
-    check(8, 1, 2, returning_id, 7, 28);
-    check(9, 2, 2, returning_id, 12, 29);
-    check(10, 1, 3, returning_id, 32, 43);
-    check(11, 2, 3, returning_id, 132, 44);
+    check(10, 1, 2, returning_id, 7, 28);
+    check(11, 2, 2, returning_id, 12, 29);
+    check(12, 1, 3, returning_id, 32, 43);
+    check(13, 2, 3, returning_id, 132, 44);
 
     ready = CreateEventA(nullptr, 1, 0, nullptr);
     hold = CreateEventA(nullptr, 1, 0, nullptr);
@@ -119,10 +123,10 @@ extern "C" void entry() {
         !TerminateThread(doomed, 80))
         ExitProcess(30);
     join(doomed, 31);
-    if (!CloseHandle(ready) || !CloseHandle(hold) || count() != 14)
+    if (!CloseHandle(ready) || !CloseHandle(hold) || count() != 16)
         ExitProcess(32);
-    check(12, 1, 2, doomed_id, 7, 33);
-    check(13, 2, 2, doomed_id, 12, 34);
+    check(14, 1, 2, doomed_id, 7, 33);
+    check(15, 2, 2, doomed_id, 12, 34);
 
     // The unload must send process detach alone even though this worker exists.
     void *unstarted = CreateThread(nullptr, 0, (void *)&old_worker, nullptr, 4, nullptr);

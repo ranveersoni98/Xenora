@@ -188,9 +188,24 @@ impl ImportRegistry {
             };
             let result = cpu.get(Register::Rax);
             let step =
-                task.lock()
+                match task
+                    .lock()
                     .expect("guest callback task")
-                    .resume(result, cpu.gs_base, memory)?;
+                    .resume(result, cpu.gs_base, memory)
+                {
+                    Ok(step) => step,
+                    Err(reason @ ExitReason::GuestBlocked) => {
+                        // The task parked itself (e.g. a threadpool drain
+                        // waiting for escape-parallel workers). Restore the
+                        // frame this dispatch removed so the woken thread
+                        // re-enters `resume` at CALLBACK_RETURN instead of
+                        // faulting on a missing frame; tasks that park must
+                        // make their re-entry idempotent.
+                        memory.callback_frames.insert(key, frame);
+                        return Err(reason);
+                    }
+                    Err(reason) => return Err(reason),
+                };
             return match step {
                 CallbackStep::Call { entry, args } => {
                     let slot = key.1 - 8;

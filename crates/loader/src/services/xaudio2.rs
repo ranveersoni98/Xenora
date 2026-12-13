@@ -101,14 +101,17 @@ pub(crate) struct XAudio2 {
     pub(crate) callback_tasks: usize,
     callback_threads: BTreeMap<u64, usize>,
     callback_voices: HashMap<VoiceId, usize>,
+    /// Engines whose `IXAudio2EngineCallback` is executing, by live engine
+    /// generation. Engine callbacks have no voice, so they are tracked
+    /// separately from `callback_voices`; the thread depth is shared.
+    callback_engines: HashMap<EngineId, usize>,
     // Guest callback pointers keyed by the live generation of each source.
     pub(crate) source_callbacks: HashMap<VoiceId, u64>,
-    /// Recorded IXAudio2EngineCallback pointers keyed by engine
-    /// generation (`RegisterForCallbacks`). Record-only today: no
-    /// engine-callback dispatch path exists (the core clock emits
-    /// per-voice `ProcessingEvent`s delivered to *source* callbacks),
-    /// so nothing calls through these yet. Cleared on unregister and
-    /// on engine release (`free_objects`).
+    /// IXAudio2EngineCallback pointers keyed by engine generation
+    /// (`RegisterForCallbacks`). The audio worker delivers the engine
+    /// processing-pass events of the core clock through these pointers
+    /// (see `xaudio2_source`). Cleared on unregister and on engine
+    /// release (`free_objects`).
     pub(crate) engine_callbacks: HashMap<EngineId, u64>,
     pub(crate) output: output::GuestAudioOutput,
     /// Hidden guest worker service used by the scheduler's audio clock.
@@ -133,6 +136,7 @@ impl Default for XAudio2 {
             callback_tasks: 0,
             callback_threads: BTreeMap::new(),
             callback_voices: HashMap::new(),
+            callback_engines: HashMap::new(),
             source_callbacks: HashMap::new(),
             engine_callbacks: HashMap::new(),
             output: output::GuestAudioOutput::default(),
@@ -164,14 +168,16 @@ impl XAudio2 {
         self.callback_voices.contains_key(&voice)
     }
 
-    /// Releasing an engine cannot tear down an executing source callback.
+    /// Releasing an engine cannot tear down an executing source or engine
+    /// callback of that engine.
     pub(crate) fn engine_callback_in_flight(&self, engine: EngineId) -> bool {
-        self.objects.values().any(|object| {
-            object.engine == engine
-                && object
-                    .voice
-                    .is_some_and(|voice| self.voice_callback_in_flight(voice))
-        })
+        self.callback_engines.contains_key(&engine)
+            || self.objects.values().any(|object| {
+                object.engine == engine
+                    && object
+                        .voice
+                        .is_some_and(|voice| self.voice_callback_in_flight(voice))
+            })
     }
 
     pub(crate) fn enter_callback(&mut self, teb: u64, voice: VoiceId) {
@@ -179,17 +185,39 @@ impl XAudio2 {
         *self.callback_voices.entry(voice).or_default() += 1;
     }
 
+    /// Marks the calling thread as running an engine callback, so the
+    /// in-callback refusals (registration, creation, destruction) apply to
+    /// `IXAudio2EngineCallback` invocations exactly as to voice callbacks.
+    pub(crate) fn enter_engine_callback(&mut self, teb: u64, engine: EngineId) {
+        *self.callback_threads.entry(teb).or_default() += 1;
+        *self.callback_engines.entry(engine).or_default() += 1;
+    }
+
     pub(crate) fn leave_callback(&mut self, teb: u64, voice: VoiceId) {
-        if let Some(depth) = self.callback_threads.get_mut(&teb) {
-            *depth -= 1;
-            if *depth == 0 {
-                self.callback_threads.remove(&teb);
-            }
-        }
+        self.leave_callback_thread(teb);
         if let Some(depth) = self.callback_voices.get_mut(&voice) {
             *depth -= 1;
             if *depth == 0 {
                 self.callback_voices.remove(&voice);
+            }
+        }
+    }
+
+    pub(crate) fn leave_engine_callback(&mut self, teb: u64, engine: EngineId) {
+        self.leave_callback_thread(teb);
+        if let Some(depth) = self.callback_engines.get_mut(&engine) {
+            *depth -= 1;
+            if *depth == 0 {
+                self.callback_engines.remove(&engine);
+            }
+        }
+    }
+
+    fn leave_callback_thread(&mut self, teb: u64) {
+        if let Some(depth) = self.callback_threads.get_mut(&teb) {
+            *depth -= 1;
+            if *depth == 0 {
+                self.callback_threads.remove(&teb);
             }
         }
     }

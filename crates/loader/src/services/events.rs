@@ -722,7 +722,11 @@ pub(super) fn wait_for_objects(
     let objects = state.objects.lock().expect("guest object state");
     let mut waitables: Vec<&Arc<Mutex<Waitable>>> = Vec::with_capacity(handles.len());
     for (index, handle) in handles.iter().enumerate() {
-        if handles[..index].contains(handle) {
+        // A repeated handle is invalid only for a wait-all, which could
+        // otherwise consume the same object twice. A wait-any names the
+        // object at its lowest index (the dedup in `try_satisfy_pulsed`)
+        // and takes that one signal once, so duplicates are allowed there.
+        if all && handles[..index].contains(handle) {
             return state.fail(teb, ERROR_INVALID_PARAMETER, WAIT_FAILED);
         }
         let event = match waitable_for_handle(objects.handles.get(handle), *handle) {
@@ -2090,6 +2094,73 @@ mod tests {
             WAIT_TIMEOUT
         );
         assert_eq!(poll(&state, &mut memory, manual), WAIT_TIMEOUT);
+        assert_eq!(poll(&state, &mut memory, auto), WAIT_OBJECT_0);
+        assert_eq!(poll(&state, &mut memory, auto), WAIT_TIMEOUT);
+    }
+
+    #[test]
+    fn duplicate_handle_in_wait_any_takes_lowest_index_once_but_wait_all_fails() {
+        let (state, mut memory) = test_state();
+        let manual = create_event_typed(&state, TEST_TEB, 0, 1, 1, 0).unwrap();
+        let auto = create_event_typed(&state, TEST_TEB, 0, 0, 1, 0).unwrap();
+        let blocker = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
+        assert_ne!(manual, 0);
+        assert_ne!(auto, 0);
+        assert_ne!(blocker, 0);
+
+        // Wait-any over a repeated handle is a valid wait on that object at
+        // its lowest index; a manual-reset signal is not consumed by it.
+        assert_eq!(
+            wait_for_objects(&state, TEST_TEB, &[manual, manual], false, 0).unwrap(),
+            WAIT_OBJECT_0
+        );
+        assert_eq!(poll(&state, &mut memory, manual), WAIT_OBJECT_0);
+
+        // The lowest ready index wins and takes the auto-reset signal
+        // exactly once, even though the handle appears twice after it.
+        assert_eq!(
+            wait_for_objects(&state, TEST_TEB, &[blocker, auto, auto], false, 0).unwrap(),
+            WAIT_OBJECT_0 + 1
+        );
+        assert_eq!(poll(&state, &mut memory, auto), WAIT_TIMEOUT);
+
+        // A repeated unsignaled handle times out rather than failing: the
+        // duplicate is not an error in a wait-any.
+        assert_eq!(
+            wait_for_objects(&state, TEST_TEB, &[blocker, blocker], false, 0).unwrap(),
+            WAIT_TIMEOUT
+        );
+
+        // The parked form carries the repeated object too: resuming takes
+        // the lowest index and consumes the signal once.
+        let parked = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
+        assert_ne!(parked, 0);
+        let parked_arc = waitable_arc(&state, parked);
+        park_wait(
+            &state,
+            TEST_TEB + 0x1000,
+            vec![Arc::clone(&parked_arc), parked_arc],
+            false,
+        );
+        assert!(matches!(
+            resume_wait(&state, TEST_TEB + 0x1000),
+            Some(Err(ExitReason::GuestBlocked))
+        ));
+        set_or_reset_event_typed(&state, TEST_TEB, parked, true).unwrap();
+        assert_eq!(
+            resume_wait(&state, TEST_TEB + 0x1000),
+            Some(Ok(WAIT_OBJECT_0))
+        );
+        assert_eq!(poll(&state, &mut memory, parked), WAIT_TIMEOUT);
+
+        // The same repetition in a wait-all stays WAIT_FAILED with
+        // ERROR_INVALID_PARAMETER and consumes nothing.
+        set_or_reset_event_typed(&state, TEST_TEB, auto, true).unwrap();
+        assert_eq!(
+            wait_for_objects(&state, TEST_TEB, &[auto, auto], true, 0).unwrap(),
+            WAIT_FAILED
+        );
+        assert_eq!(state.last_error(TEST_TEB), ERROR_INVALID_PARAMETER);
         assert_eq!(poll(&state, &mut memory, auto), WAIT_OBJECT_0);
         assert_eq!(poll(&state, &mut memory, auto), WAIT_TIMEOUT);
     }

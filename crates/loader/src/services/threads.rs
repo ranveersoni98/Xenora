@@ -8,7 +8,7 @@
 //! `ERROR_NOT_SUPPORTED`, no thread object exists, and waits behave as they do
 //! for a single thread.
 
-use super::events::{INFINITE, SYNCHRONIZE, TICKS_PER_MILLI, Waitable};
+use super::events::{INFINITE, SYNCHRONIZE, TICKS_PER_MILLI, Waitable, force_semaphore_token};
 use super::{
     CURRENT_THREAD, ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
     ERROR_NOACCESS, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, GuestObject, KERNEL32, PAGE_SIZE,
@@ -627,6 +627,29 @@ impl ThreadTable {
             // so a false positive costs one counted instruction.
             Err(_) => EventWaitProbe::Ready,
         }
+    }
+
+    /// Stall-breaker entry (scheduler): if thread `id` is parked in a
+    /// single-object, non-wait-all Objects wait on a futex-style
+    /// semaphore (`maximum > 1`) still at zero, inject one token and
+    /// wake its waiters. The guest futex loop re-CASes its lock word
+    /// after waking, so a spurious token is a failed CAS plus a
+    /// re-park; a release whose post was lost (word freed, token never
+    /// landed) is recovered. See `events::force_semaphore_token`.
+    pub(crate) fn force_semaphore_token_for_id(&self, state: &ServicesState, id: u32) -> bool {
+        let object = {
+            let Some(thread) = self.threads.get(&id) else {
+                return false;
+            };
+            let teb = thread.teb;
+            match self.waits.get(&teb) {
+                Some(Pending::Objects(wait)) if !wait.all && wait.objects.len() == 1 => {
+                    wait.objects[0].clone()
+                }
+                _ => return false,
+            }
+        };
+        force_semaphore_token(state, &object)
     }
 
     pub(crate) fn wait_probe_snapshot(&self, id: u32, now: u64) -> WaitProbe {

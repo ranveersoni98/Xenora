@@ -175,6 +175,10 @@ pub struct Scheduler {
     // the priority is one pick, mirroring the boost's one-turn credit.
     wake_front_inserted: Mutex<Vec<u32>>,
     blocked_since_turn: Mutex<std::collections::BTreeMap<u32, usize>>,
+    // Stall-breaker (see `force_longparked_semaphore_tokens`): last
+    // forced-token turn per thread id, rate-limiting injections.
+    forced_semaphore_turn: Mutex<std::collections::BTreeMap<u32, usize>>,
+    stall_breaker_enabled: bool,
     // Latch-stall alarm state (see `LatchStallState`): episodes tracked
     // across `cix_snapshot` samples, one-shot per episode. Only fed from
     // snapshots, which run only under `cix_trace`.
@@ -1382,6 +1386,9 @@ impl Scheduler {
             releaser_boost: Mutex::new(None),
             wake_front_inserted: Mutex::new(Vec::new()),
             blocked_since_turn: Mutex::new(std::collections::BTreeMap::new()),
+            forced_semaphore_turn: Mutex::new(std::collections::BTreeMap::new()),
+            stall_breaker_enabled: std::env::var("XENORA_STALL_BREAKER").ok().as_deref()
+                != Some("0"),
             latch_stall: Mutex::new(LatchStallState::default()),
             deadlock_cycle: Mutex::new(DeadlockCycleState::default()),
             watchdog_feeding: std::env::var("XENORA_WATCHDOG_FEED").ok().as_deref() != Some("0"),
@@ -2501,6 +2508,58 @@ impl Scheduler {
             .or_insert(turns);
     }
 
+    /// Stall-breaker: a futex-style semaphore waiter parked past
+    /// `STALL_BREAKER_MIN_AGE_TURNS` gets one forced token (rate-limited
+    /// to one per `STALL_BREAKER_MIN_INTERVAL_TURNS` per thread). The
+    /// guest lock loop re-CASes its lock word on wake, so a spurious
+    /// token is a failed CAS plus re-park; a lost release — releaser
+    /// freed the guest lock word but its semaphore post never landed
+    /// (the wr13 graph freeze shape: registry/guest lock words sampled
+    /// free while semaphore waiters stayed parked) — is recovered on
+    /// the forced wake. Token-as-lock semaphores (`maximum == 1`) are
+    /// excluded inside `force_semaphore_token`. Disabled by
+    /// `XENORA_STALL_BREAKER=0`.
+    fn force_longparked_semaphore_tokens(&self, turns: usize) {
+        const MIN_AGE_TURNS: usize = 50_000;
+        const MIN_INTERVAL_TURNS: usize = 4_096;
+        if !self.stall_breaker_enabled {
+            return;
+        }
+        let parked: Vec<u32> = {
+            let parked = self.blocked_since_turn.lock().expect("blocked-since turns");
+            parked
+                .iter()
+                .filter(|(_, since)| blocked_turns(**since, turns) >= MIN_AGE_TURNS)
+                .map(|(&id, _)| id)
+                .collect()
+        };
+        if parked.is_empty() {
+            return;
+        }
+        let mut due: Vec<u32> = Vec::new();
+        {
+            let mut forced = self
+                .forced_semaphore_turn
+                .lock()
+                .expect("forced semaphore turns");
+            forced.retain(|id, _| parked.contains(id));
+            for id in parked {
+                let last = forced.get(&id).copied().unwrap_or(0);
+                if turns.saturating_sub(last) >= MIN_INTERVAL_TURNS {
+                    forced.insert(id, turns);
+                    due.push(id);
+                }
+            }
+        }
+        if due.is_empty() {
+            return;
+        }
+        let table = self.state.threads.lock().expect("guest thread table");
+        for id in due {
+            table.force_semaphore_token_for_id(&self.state, id);
+        }
+    }
+
     /// Forget `id`'s park turn (it left Blocked: preempted, notified,
     /// ended, or faulted).
     fn clear_blocked_since(&self, id: u32) {
@@ -2871,6 +2930,14 @@ impl Scheduler {
         // instead of only from the periodic snapshot. Diagnostic only.
         if forced {
             self.observe_deadlock_cycle(memory, "wake-forced", true);
+        }
+        // Stall-breaker: recover lost futex-semaphore releases for
+        // waiters parked past the stall bound (see
+        // `force_longparked_semaphore_tokens`). Periodic here, and
+        // always on the forced pass, before candidates are collected
+        // so a recovered waiter joins this pass.
+        if forced || report.turns % 256 == 0 {
+            self.force_longparked_semaphore_tokens(report.turns);
         }
         loop {
             let (candidates, deadline_due) = self.blocked(report);

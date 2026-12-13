@@ -2114,6 +2114,38 @@ impl Scheduler {
                         memory.read_u32(owner + 0x48).ok(),
                     ))
                 });
+                // Optional graph-owner field dump (diagnostic): the owner
+                // VA varies per run, so fixed watch words cannot reach it;
+                // dereference the cell here instead and sample the head
+                // fields, the outstanding-count neighbourhood, and the
+                // latch counters. Env-gated, off by default.
+                static GRAPH_OWNER_DUMP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let graph_owner_dump_enabled = *GRAPH_OWNER_DUMP.get_or_init(|| {
+                    std::env::var_os("XENORA_GRAPH_OWNER_DUMP").is_some_and(|v| v == "1")
+                });
+                let graph_owner_dump = if graph_owner_dump_enabled {
+                    latch_global.and_then(|cell| {
+                        let owner = memory.read_u64(cell).ok()?;
+                        if owner == 0 {
+                            return None;
+                        }
+                        const OFFSETS: [u64; 20] = [
+                            0x00, 0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x38, 0x40, 0x48, 0x50, 0x58,
+                            0x60, 0xA0, 0xA8, 0xB0, 0xB8, 0xC0, 0x600, 0x608,
+                        ];
+                        let words = OFFSETS
+                            .iter()
+                            .map(|&off| match memory.read_u64(owner + off) {
+                                Ok(word) => format!("{word:#x}"),
+                                Err(_) => "?".to_owned(),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        Some(format!("owner={owner:#x} words=[{words}]"))
+                    })
+                } else {
+                    None
+                };
                 // Optional ring-buffer watch (diagnostic):
                 // XENORA_RING_WATCH holds the runtime address of the
                 // ring lock struct (hex). Count at +0x1E8, head
@@ -2182,6 +2214,7 @@ impl Scheduler {
                     ring_count,
                     ring_head_vtable,
                     guest_words,
+                    graph_owner_dump,
                 ));
             }
         }
@@ -2199,6 +2232,7 @@ impl Scheduler {
             ring_count,
             ring_head_vtable,
             ref guest_words,
+            ref graph_owner_dump,
         )) = sample
         {
             let splash_open = boot
@@ -2236,7 +2270,8 @@ impl Scheduler {
             let graph_outstanding = graph_fields_watch.and_then(|(out, _)| out);
             let graph_latch48 = graph_fields_watch.and_then(|(_, latch)| latch);
             eprintln!(
-                "[phoenix-cix] heartbeat={value} quit_byte={quit} jobs_outstanding={jobs} jobs_word={jobs_word} jobs_flag={jobs_flag} splash_open={splash_open} splash_ptr={splash_ptr} boot_mgr_ptr={boot_mgr_ptr} boot_flow={boot_flow} boot_mgr_words=[{boot_mgr_words}] streaming_starved={streaming_starved} stream_used={stream_used} stream_budget={stream_budget} stream_peak={stream_peak} latch_watch={latch_watch:x?} latch_global={latch_global_watch:x?} graph_outstanding={graph_outstanding:x?} graph_latch48={graph_latch48:x?} ring_count={ring_count:x?} ring_head_vtable={ring_head_vtable:x?} guest_words=[{guest_words}]"
+                "[phoenix-cix] heartbeat={value} quit_byte={quit} jobs_outstanding={jobs} jobs_word={jobs_word} jobs_flag={jobs_flag} splash_open={splash_open} splash_ptr={splash_ptr} boot_mgr_ptr={boot_mgr_ptr} boot_flow={boot_flow} boot_mgr_words=[{boot_mgr_words}] streaming_starved={streaming_starved} stream_used={stream_used} stream_budget={stream_budget} stream_peak={stream_peak} latch_watch={latch_watch:x?} latch_global={latch_global_watch:x?} graph_outstanding={graph_outstanding:x?} graph_latch48={graph_latch48:x?} ring_count={ring_count:x?} ring_head_vtable={ring_head_vtable:x?} guest_words=[{guest_words}] graph_owner_dump={graph_owner_dump_str}",
+                graph_owner_dump_str = graph_owner_dump.as_deref().unwrap_or("none"),
             );
             // Stall dump: main loop alive (heartbeat advancing) but the
             // job counters flat at zero for the whole threshold window.
@@ -2317,7 +2352,7 @@ impl Scheduler {
         // boot, intro graphics, setup/menus, world loading) without
         // correlating the scattered per-subsystem lines.
         let jobs_outstanding = match sample {
-            Some((_, _, jobs, _, _, _, _, _, _, _, _, _, _)) => jobs.to_string(),
+            Some((_, _, jobs, _, _, _, _, _, _, _, _, _, _, _)) => jobs.to_string(),
             None => "unavailable".to_owned(),
         };
         eprintln!(

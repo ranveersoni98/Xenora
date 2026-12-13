@@ -10,7 +10,28 @@
 /// one lock, as larp's `CLOCK` mutex does, so a wait never mixes a new
 /// interval with the old epoch's start or first tick when an interval
 /// change lands mid-frame.
+///
+/// `FRAME_INTERVAL_DEFAULT_NS` is only the explicit
+/// `SetFrameIntervalX(0)` mapping (the sixtieth, larp semantics). It is
+/// NOT the lazy-init default: a clock created by a wait before any
+/// `SetFrameIntervalX` call uses `FRAME_INTERVAL_LAZY_DEFAULT_NS`, which
+/// derives from the scheduler's 30 Hz guest interval
+/// (`GUEST_FRAME_INTERVAL_US`) so guest ticks pace at the same rate the
+/// host display link presents at, instead of silently superseding half
+/// the frames in the mailbox.
 const FRAME_INTERVAL_DEFAULT_NS: u64 = 16_667_000;
+/// Lazy-init interval (no `SetFrameIntervalX` yet): the scheduler's
+/// 30 Hz guest interval in nanoseconds (33,333,000 ns).
+const FRAME_INTERVAL_LAZY_DEFAULT_NS: u64 =
+    crate::scheduler::GUEST_FRAME_INTERVAL_US as u64 * 1_000;
+
+/// Claim the single `[frame-interval]` log slot: true for the first
+/// caller only, so the handler logs the effective interval once instead
+/// of on every call.
+fn frame_interval_take_log_slot(logged: &std::sync::atomic::AtomicBool) -> bool {
+    !logged.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
 const FRAME_KIND_ORIGIN: u32 = 0;
 /// `flags` bit: make the frame's token even if an origin wait times out
 /// (larp `TOKEN_ON_TIMEOUT`, frame.rs:25).
@@ -139,18 +160,12 @@ impl FrameIntervalClock {
     /// comes first (larp `next_tick` + the wait body's time-out and
     /// missed-tick rules, frame.rs:139-198). Pure: consuming the tick is
     /// the caller's `consume`, only on a non-timed-out decision.
-    fn decision(
-        &self,
-        kind: u32,
-        now_ns: u64,
-        timeout_ms: u32,
-        flags: u64,
-    ) -> FrameWaitDecision {
+    fn decision(&self, kind: u32, now_ns: u64, timeout_ms: u32, flags: u64) -> FrameWaitDecision {
         let interval_ns = u128::from(self.interval_ns.max(1));
         let elapsed = u128::from(now_ns.saturating_sub(self.start_ns));
         let last = self.last_tick[frame_kind_slot(kind)];
-        let raw_tick = (u128::from(self.first_tick) + elapsed / interval_ns + 1)
-            .max(u128::from(last) + 1);
+        let raw_tick =
+            (u128::from(self.first_tick) + elapsed / interval_ns + 1).max(u128::from(last) + 1);
         let mut tick = u64::try_from(raw_tick).unwrap_or(u64::MAX);
         let at = u128::from(tick.saturating_sub(self.first_tick)) * interval_ns;
         let mut wait_ns = u64::try_from(at.saturating_sub(elapsed)).unwrap_or(u64::MAX);
@@ -287,6 +302,31 @@ mod frame_interval_clock_tests {
     }
 
     #[test]
+    fn frame_interval_lazy_default_is_the_scheduler_30hz() {
+        // Lazy init (a wait before any SetFrameIntervalX) paces at the
+        // host scheduler's 30 Hz guest interval, not the sixtieth.
+        assert_eq!(FRAME_INTERVAL_LAZY_DEFAULT_NS, 33_333_000);
+        assert_eq!(
+            FRAME_INTERVAL_LAZY_DEFAULT_NS,
+            u64::from(crate::scheduler::GUEST_FRAME_INTERVAL_US) * 1_000
+        );
+        let clock = FrameIntervalClock::started(0, FRAME_INTERVAL_LAZY_DEFAULT_NS);
+        assert_eq!(clock.interval_ns, 33_333_000);
+        // Explicit lengths keep their larp mapping: 0 -> sixtieth,
+        // 33333 us -> the scheduler's 30 Hz interval.
+        assert_eq!(frame_interval_ns_from_length_us(0), 16_667_000);
+        assert_eq!(frame_interval_ns_from_length_us(33_333), 33_333_000);
+    }
+
+    #[test]
+    fn frame_interval_log_slot_is_first_only() {
+        let logged = std::sync::atomic::AtomicBool::new(false);
+        assert!(frame_interval_take_log_slot(&logged));
+        assert!(!frame_interval_take_log_slot(&logged));
+        assert!(!frame_interval_take_log_slot(&logged));
+    }
+
+    #[test]
     fn frame_pending_timeout_snapshot_survives_its_sleep_span() {
         // Origin poll at 5 ms: tick 1 is 11.667 ms away, past the 5 ms
         // time-out, so the snapshot times out (S_FALSE) but mints the
@@ -308,9 +348,15 @@ mod frame_interval_clock_tests {
         clock.store_pending(pending);
         // Inside the span the snapshot is still sleeping; a wait with
         // different arguments is not this snapshot.
-        assert_eq!(clock.pending_wait(7, 0, 5, FRAME_TOKEN_ON_TIMEOUT, 0x1000), Some(pending));
+        assert_eq!(
+            clock.pending_wait(7, 0, 5, FRAME_TOKEN_ON_TIMEOUT, 0x1000),
+            Some(pending)
+        );
         assert_eq!(clock.pending_wait(7, 0, 5, 0, 0x1000), None);
-        assert_eq!(clock.pending_wait(9, 0, 5, FRAME_TOKEN_ON_TIMEOUT, 0x1000), None);
+        assert_eq!(
+            clock.pending_wait(9, 0, 5, FRAME_TOKEN_ON_TIMEOUT, 0x1000),
+            None
+        );
         // Past the span (tick 1 has since passed; at 46 ms a fresh
         // decision would succeed on tick 2 at once) the snapshot outcome
         // still stands: no tick consumed, token minted, S_FALSE.
@@ -504,10 +550,7 @@ impl QueryRecorder {
     fn record(&mut self, heap: u64, desc: [u32; 3]) -> &mut QueryHeapRecord {
         self.heaps.entry(heap).or_insert_with(|| QueryHeapRecord {
             desc,
-            slots: vec![
-                QuerySlot::default();
-                (desc[1] as usize).min(CLXXI_MAX_QUERIES as usize)
-            ],
+            slots: vec![QuerySlot::default(); (desc[1] as usize).min(CLXXI_MAX_QUERIES as usize)],
         })
     }
 
@@ -651,7 +694,8 @@ fn list_query_heap_desc(
     heap: u64,
 ) -> Result<Option<[u32; 3]>, ExitReason> {
     let o = objects.lock().map_err(|_| FAULT)?;
-    Ok(o.0.get(&heap)
+    Ok(o.0
+        .get(&heap)
         .filter(|x| x.kind == Kind::QueryHeap)
         .and_then(|x| x.clxxi_query_heap))
 }
@@ -989,10 +1033,7 @@ fn barrier146_buffer_scoped(sync: [u32; 2]) -> bool {
 /// Unknown kinds (including a PC-style GLOBAL group, which larp's title
 /// reader maps to its FULL global barrier) reject the whole plan: the
 /// established handler's global recording remains the only record.
-fn barrier146_parse_group_headers(
-    bytes: &[u8],
-    count: usize,
-) -> Option<Vec<(u32, u32, u64)>> {
+fn barrier146_parse_group_headers(bytes: &[u8], count: usize) -> Option<Vec<(u32, u32, u64)>> {
     if count == 0 || bytes.len() < count.checked_mul(BARRIER146_GROUP_HEADER_LEN)? {
         return None;
     }
@@ -1016,9 +1057,7 @@ fn barrier146_parse_group_headers(
 
 /// `(sync, access, layout, resource)` of one 64-byte texture record;
 /// pResource is at offset 24 (see the layout note above).
-fn barrier146_texture_record(
-    raw: &[u8],
-) -> Option<([u32; 2], [u32; 2], [u32; 2], u64)> {
+fn barrier146_texture_record(raw: &[u8]) -> Option<([u32; 2], [u32; 2], [u32; 2], u64)> {
     if raw.len() < BARRIER146_TEXTURE_RECORD_LEN {
         return None;
     }
@@ -1095,20 +1134,21 @@ fn barrier146_larp_plan(
         let len = records as usize * record_len;
         if !m.can_read(ptr, len) {
             eprintln!(
-            "[BARRIER146-LARP] record array unreadable kind={kind} records={records} ptr={ptr:#x}; global-only"
-        );
+                "[BARRIER146-LARP] record array unreadable kind={kind} records={records} ptr={ptr:#x}; global-only"
+            );
             return Vec::new();
         }
         let mut raw = vec![0u8; len];
         if m.read_bytes(ptr, &mut raw).is_err() {
-            eprintln!("[BARRIER146-LARP] record array read failed kind={kind} ptr={ptr:#x}; global-only");
+            eprintln!(
+                "[BARRIER146-LARP] record array read failed kind={kind} ptr={ptr:#x}; global-only"
+            );
             return Vec::new();
         }
         for j in 0..records as usize {
             let rec = &raw[j * record_len..(j + 1) * record_len];
             let (transition, scoped_uav, res_ptr) = if kind == BARRIER146_GROUP_TEXTURE {
-                let Some((sync, access, layout, res_ptr)) = barrier146_texture_record(rec)
-                else {
+                let Some((sync, access, layout, res_ptr)) = barrier146_texture_record(rec) else {
                     return Vec::new();
                 };
                 let (transition, scoped_uav) = barrier146_texture_entry(sync, access, layout);
@@ -1125,11 +1165,10 @@ fn barrier146_larp_plan(
                 );
                 return Vec::new();
             }
-            let Some(handle) = o
-                .0
-                .get(&res_ptr)
-                .filter(|x| x.kind == Kind::Resource)
-                .map(|x| x.handle)
+            let Some(handle) =
+                o.0.get(&res_ptr)
+                    .filter(|x| x.kind == Kind::Resource)
+                    .map(|x| x.handle)
             else {
                 eprintln!(
                     "[BARRIER146-LARP] unregistered resource kind={kind} record={j} ptr={res_ptr:#x}; global-only"
@@ -1168,7 +1207,10 @@ fn barrier146_apply_larp_plan(
             .map(|x| x.handle)
     };
     let Some(list) = list else {
-        eprintln!("[BARRIER146-LARP] list {:#x} not found; plan dropped", a.rcx);
+        eprintln!(
+            "[BARRIER146-LARP] list {:#x} not found; plan dropped",
+            a.rcx
+        );
         return;
     };
     let mut g = match state.graphics.lock() {
@@ -1248,8 +1290,8 @@ mod barrier146_larp_tests {
                 fence_completed_cell: None,
                 dxil_pipeline: None,
                 dxil_mode: false,
-            dxil_suppressed: false,
-            multi_target: false,
+                dxil_suppressed: false,
+                multi_target: false,
                 cxviii_queue_desc: None,
                 cxx_list_desc: None,
                 cxxviii_placed_desc: None,
@@ -1267,10 +1309,7 @@ mod barrier146_larp_tests {
     #[test]
     fn barrier146_layout_state_mapping() {
         assert_eq!(barrier146_layout_state(0), Some(ResourceStates::COMMON));
-        assert_eq!(
-            barrier146_layout_state(8),
-            Some(ResourceStates::COPY_DEST)
-        );
+        assert_eq!(barrier146_layout_state(8), Some(ResourceStates::COPY_DEST));
         assert_eq!(
             barrier146_layout_state(7),
             Some(ResourceStates::COPY_SOURCE)
@@ -1363,8 +1402,7 @@ mod barrier146_larp_tests {
         );
         // A sync bit outside the title mapping image suppresses only the
         // transition, never the scoped ordering.
-        let (transition, scoped) =
-            barrier146_texture_entry([0x2, SYNC_ALL], [0, 0], [0, 8]);
+        let (transition, scoped) = barrier146_texture_entry([0x2, SYNC_ALL], [0, 0], [0, 8]);
         assert_eq!(transition, None);
         assert!(scoped);
     }
@@ -1485,7 +1523,10 @@ mod barrier146_larp_tests {
             Some((ResourceStates::COMMON, ResourceStates::COPY_DEST))
         );
         assert!(plan[0].scoped_uav);
-        assert_eq!(plan[1].transition, None, "split begin half must not transition");
+        assert_eq!(
+            plan[1].transition, None,
+            "split begin half must not transition"
+        );
         assert!(plan[1].scoped_uav);
         // A record naming an unregistered resource discards the plan.
         let mut bad = rec0;
@@ -1539,8 +1580,11 @@ pub(super) fn register_objects(
     // (frame.rs:35-36), holding the whole epoch so an interval change
     // and a tick computation cannot interleave across epochs.
     static FRAME_CLOCK: Mutex<Option<FrameIntervalClock>> = Mutex::new(None);
-    static FRAME_TOKENS: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(0);
+    static FRAME_TOKENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // First-only guard for the SetFrameIntervalX handler's
+    // `[frame-interval]` log line (see frame_interval_take_log_slot).
+    static FRAME_INTERVAL_LOGGED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
     // Query-slot (28-30) recorder shared by the ListClose/ListReset arms
     // in the loop below and the query handlers registered after
     // CreateQueryHeap; see the query section above register_objects.
@@ -1779,7 +1823,19 @@ pub(super) fn register_objects(
                     {
                         return Err(FAULT);
                     }
-                    let interval_ns = frame_interval_ns_from_length_us(args.r8 as u32);
+                    let requested_us = args.r8 as u32;
+                    let interval_ns = frame_interval_ns_from_length_us(requested_us);
+                    // Surface the guest-visible pacing once, first call
+                    // only: an explicit 0 maps to the sixtieth while a
+                    // title that never calls this paces lazily at the
+                    // scheduler's 30 Hz interval, and the two diverge
+                    // silently against the host display range otherwise.
+                    if frame_interval_take_log_slot(&FRAME_INTERVAL_LOGGED) {
+                        eprintln!(
+                            "[frame-interval] guest requested_us={} effective_ns={}",
+                            requested_us, interval_ns
+                        );
+                    }
                     let now_ns = crate::graphics::monotonic_nanos();
                     let mut clock = FRAME_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
                     match clock.as_mut() {
@@ -1866,7 +1922,7 @@ pub(super) fn register_objects(
                             let mut clock =
                                 FRAME_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
                             let clock = clock.get_or_insert_with(|| {
-                                FrameIntervalClock::started(now_ns, FRAME_INTERVAL_DEFAULT_NS)
+                                FrameIntervalClock::started(now_ns, FRAME_INTERVAL_LAZY_DEFAULT_NS)
                             });
                             clock.pending_wait(cpu.gs_base, kind, timeout_ms, flags, token_out)
                         };
@@ -1886,7 +1942,7 @@ pub(super) fn register_objects(
                             let mut clock =
                                 FRAME_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
                             let clock = clock.get_or_insert_with(|| {
-                                FrameIntervalClock::started(now_ns, FRAME_INTERVAL_DEFAULT_NS)
+                                FrameIntervalClock::started(now_ns, FRAME_INTERVAL_LAZY_DEFAULT_NS)
                             });
                             clock.decision(kind, now_ns, timeout_ms, flags)
                         };
@@ -1912,7 +1968,7 @@ pub(super) fn register_objects(
                             let mut clock =
                                 FRAME_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
                             let clock = clock.get_or_insert_with(|| {
-                                FrameIntervalClock::started(now_ns, FRAME_INTERVAL_DEFAULT_NS)
+                                FrameIntervalClock::started(now_ns, FRAME_INTERVAL_LAZY_DEFAULT_NS)
                             });
                             clock.store_pending(FramePendingWait {
                                 thread: cpu.gs_base,
@@ -2452,11 +2508,10 @@ pub(super) fn register_objects(
             ServiceStatus::Partial,
             move |a, _, _| {
                 let o = obs.lock().map_err(|_| FAULT)?;
-                let l = o
-                    .0
-                    .get(&a.rcx)
-                    .filter(|x| x.kind == Kind::List)
-                    .ok_or(FAULT)?;
+                let l =
+                    o.0.get(&a.rcx)
+                        .filter(|x| x.kind == Kind::List)
+                        .ok_or(FAULT)?;
                 let Some(desc) = l.cxx_list_desc.as_ref() else {
                     eprintln!(
                         "[get-type-unknown] list={:#x} type not recorded (desktop-created list)",
@@ -2486,19 +2541,15 @@ pub(super) fn register_objects(
             move |a, _, _| {
                 let ty = {
                     let o = obs.lock().map_err(|_| FAULT)?;
-                    let l = o
-                        .0
-                        .get(&a.rcx)
-                        .filter(|x| x.kind == Kind::List)
-                        .ok_or(FAULT)?;
+                    let l =
+                        o.0.get(&a.rcx)
+                            .filter(|x| x.kind == Kind::List)
+                            .ok_or(FAULT)?;
                     l.cxx_list_desc.as_ref().map(|d| read32(d, 0))
                 };
                 eprintln!(
                     "[dispatch-unrecorded] list={:#x} x={} y={} z={} desc_type={ty:?}",
-                    a.rcx,
-                    a.rdx as u32,
-                    a.r8 as u32,
-                    a.r9 as u32
+                    a.rcx, a.rdx as u32, a.r8 as u32, a.r9 as u32
                 );
                 Err(FAULT)
             },
@@ -2762,11 +2813,10 @@ pub(super) fn register_objects(
                 let min = f32::from_bits(cpu.xmm[1] as u32);
                 let max = f32::from_bits(cpu.xmm[2] as u32);
                 let o = obs.lock().map_err(|_| FAULT)?;
-                let l = o
-                    .0
-                    .get(&a.rcx)
-                    .filter(|x| x.kind == Kind::List)
-                    .ok_or(FAULT)?;
+                let l =
+                    o.0.get(&a.rcx)
+                        .filter(|x| x.kind == Kind::List)
+                        .ok_or(FAULT)?;
                 eprintln!(
                     "[PHOENIX-V374-DEPTHBOUNDS] list={:#x} min={min:?} max={max:?}",
                     a.rcx
@@ -3580,7 +3630,14 @@ mod query_slot_tests {
             QueryAvailability::NotReady
         );
         assert_eq!(
-            rec.end(0x1000, 0x2000, [0, 4, 0], QUERY_KIND_OCCLUSION, 2, 5_000_000),
+            rec.end(
+                0x1000,
+                0x2000,
+                [0, 4, 0],
+                QUERY_KIND_OCCLUSION,
+                2,
+                5_000_000
+            ),
             QueryEndOutcome::Admitted
         );
         assert_eq!(
@@ -3599,7 +3656,14 @@ mod query_slot_tests {
             QueryBeginOutcome::Admitted
         );
         assert_eq!(
-            rec.end(0x1000, 0x3000, [1, 2, 0], QUERY_KIND_TIMESTAMP, 1, 1_000_000),
+            rec.end(
+                0x1000,
+                0x3000,
+                [1, 2, 0],
+                QUERY_KIND_TIMESTAMP,
+                1,
+                1_000_000
+            ),
             QueryEndOutcome::Admitted
         );
         assert_eq!(rec.retire_list(0x9999), 0, "another list does not retire");
@@ -3614,7 +3678,14 @@ mod query_slot_tests {
             QueryBeginOutcome::Admitted
         );
         assert_eq!(
-            rec.end(0x1000, 0x4000, [2, 1, 0], QUERY_KIND_PIPELINE_STATISTICS, 0, 123),
+            rec.end(
+                0x1000,
+                0x4000,
+                [2, 1, 0],
+                QUERY_KIND_PIPELINE_STATISTICS,
+                0,
+                123
+            ),
             QueryEndOutcome::Admitted
         );
         assert_eq!(rec.retire_list(0x1000), 1);
@@ -3751,13 +3822,26 @@ mod query_slot_tests {
         // A list object and a CPU-mapped destination resource.
         let (list, dest_res) = {
             let mut o = objects.lock().unwrap();
-            let list = allocate(&mut m, &mut o, Kind::List, GraphicsHandle::NULL, Some(dev), &vt)
-                .unwrap()
-                .unwrap();
-            let dest_res =
-                allocate(&mut m, &mut o, Kind::Resource, GraphicsHandle::NULL, Some(dev), &vt)
-                    .unwrap()
-                    .unwrap();
+            let list = allocate(
+                &mut m,
+                &mut o,
+                Kind::List,
+                GraphicsHandle::NULL,
+                Some(dev),
+                &vt,
+            )
+            .unwrap()
+            .unwrap();
+            let dest_res = allocate(
+                &mut m,
+                &mut o,
+                Kind::Resource,
+                GraphicsHandle::NULL,
+                Some(dev),
+                &vt,
+            )
+            .unwrap()
+            .unwrap();
             o.0.get_mut(&dest_res).unwrap().resource = Some(ResourceInfo {
                 bytes: 4096,
                 upload: Some(0x10400),
@@ -3833,7 +3917,11 @@ mod query_slot_tests {
             list_resolve_query_data(&recorder, &objects, &rargs, &mut m).unwrap(),
             0
         );
-        assert_eq!(m.read_u64(0x10408).unwrap(), 0xdead, "not-ready until retire");
+        assert_eq!(
+            m.read_u64(0x10408).unwrap(),
+            0xdead,
+            "not-ready until retire"
+        );
         // Retire via the same transition the ListReset arms run.
         assert_eq!(recorder.lock().unwrap().on_list_reset(list), (1, 0));
         let ready = recorder

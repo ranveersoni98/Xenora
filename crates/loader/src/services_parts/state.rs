@@ -193,6 +193,10 @@ pub struct ServicesState {
     /// cancellations excluded). Read by the scheduler milestone line.
     pub(crate) storage_completed: AtomicU64,
     pub(crate) storage_failed: AtomicU64,
+    /// Cumulative `BinkOpen`/`BinkOpenWithOptions` invocations against the
+    /// fallback Bink fixture, counted per call before the open is attempted.
+    /// Read by the scheduler milestone line.
+    pub(crate) bink_open_calls: AtomicU64,
     pub graphics: Arc<Mutex<crate::graphics::GraphicsContext>>,
     /// The WASAPI endpoint objects of the guest process.
     wasapi: Mutex<wasapi::Wasapi>,
@@ -280,10 +284,17 @@ impl ServicesState {
         templates: Vec<crate::module_tls::StaticTlsTemplate>,
     ) -> bool {
         use std::sync::atomic::Ordering;
-        if self.package_session_active.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        if self
+            .package_session_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             return false;
         }
-        let mut current = self.static_tls_templates.lock().expect("static TLS templates");
+        let mut current = self
+            .static_tls_templates
+            .lock()
+            .expect("static TLS templates");
         if !current.is_empty() {
             self.package_session_active.store(false, Ordering::Release);
             return false;
@@ -293,7 +304,8 @@ impl ServicesState {
     }
 
     pub(crate) fn release_package_session(&self) {
-        self.package_session_active.store(false, std::sync::atomic::Ordering::Release);
+        self.package_session_active
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     /// The templates every created worker replicates, in package order.
@@ -457,6 +469,7 @@ impl ServicesState {
             next_alloc_addr: AtomicU64::new(0x0000_0002_0000_0000), // 8GB guest heap
             storage_completed: AtomicU64::new(0),
             storage_failed: AtomicU64::new(0),
+            bink_open_calls: AtomicU64::new(0),
             windows: Arc::default(),
             graphics: Arc::new(Mutex::new(crate::graphics::GraphicsContext::new())),
             wasapi: Mutex::default(),

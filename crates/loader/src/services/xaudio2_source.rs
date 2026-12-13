@@ -126,9 +126,23 @@ fn callback_entry(memory: &GuestMemory, callback: u64, slot: u64) -> Option<u64>
     Some(entry)
 }
 
-/// Validates the public IXAudio2VoiceCallback vtable at registration.
+/// Validates a guest callback object at voice creation.
+///
+/// Only the object and its vtable pointer (plus the first vtable slot, which
+/// every processing pass calls) must be readable. A title may legitimately
+/// leave event slots it never expects unfilled — a streaming voice that only
+/// refills from `OnBufferEnd` has no use for `OnLoopEnd` — and the public
+/// contract documents no creation-time check of every slot. Event dispatch
+/// already skips any slot that cannot be called (`callback_entry`), so a
+/// partial vtable plays silently instead of refusing the voice outright.
 pub(crate) fn valid_callback(memory: &GuestMemory, callback: u64) -> bool {
-    callback == 0 || (0..7).all(|slot| callback_entry(memory, callback, slot).is_some())
+    if callback == 0 {
+        return true;
+    }
+    let Some(table) = memory.read_u64(callback).ok() else {
+        return false;
+    };
+    table != 0 && memory.read_u64(table).is_ok()
 }
 
 // 10ms at the Windows performance-counter rate of 10,000,000 ticks/sec.
@@ -769,10 +783,12 @@ fn flush_source_buffers(
 
 /// IXAudio2SourceVoice::Discontinuity.
 ///
-/// Applying XAUDIO2_END_OF_STREAM retroactively to the last queued buffer
-/// needs queue access the core model does not expose to the loader, so a
-/// well-formed call on a live source voice reports the honest E_NOTIMPL;
-/// a stale or non-source voice is XAUDIO2_E_INVALID_CALL first.
+/// The public contract is that this applies `XAUDIO2_END_OF_STREAM`
+/// retroactively to the last buffer in the queue, so the stream-end callback
+/// fires when that buffer completes. Streaming sound implementations (the
+/// movie-audio refill shape in particular) call this at stream boundaries
+/// and treat a failure HRESULT as fatal, so a live source voice accepts the
+/// call; a stale or non-source voice is `XAUDIO2_E_INVALID_CALL` first.
 fn discontinuity(
     state: &ServicesState,
     _memory: &mut GuestMemory,
@@ -780,12 +796,14 @@ fn discontinuity(
     _cpu: &CpuState,
 ) -> Result<u64, ExitReason> {
     let mut xaudio2 = state.xaudio2();
-    if xaudio2.voice_of(args.rcx, Kind::Source).is_none() {
+    let Some(voice) = xaudio2.voice_of(args.rcx, Kind::Source) else {
         xaudio2.diagnostics.invalid_call += 1;
         return Ok(XAUDIO2_E_INVALID_CALL as u64);
+    };
+    match xaudio2.runtime.discontinuity(voice) {
+        Ok(()) => Ok(S_OK as u64),
+        Err(error) => Ok(error.hresult() as u64),
     }
-    xaudio2.diagnostics.not_implemented += 1;
-    Ok(E_NOTIMPL as u64)
 }
 
 /// IXAudio2SourceVoice::ExitLoop.
@@ -1073,7 +1091,7 @@ mod discontinuity_submit_tests {
     }
 
     #[test]
-    fn discontinuity_refuses_stale_voices_and_honestly_refuses_live_ones() {
+    fn discontinuity_refuses_stale_voices_and_accepts_live_ones() {
         let (state, mut memory, cpu) = setup();
         assert_eq!(
             discontinuity(&state, &mut memory, &args(0x9999, 0, 0), &cpu).unwrap(),
@@ -1083,10 +1101,56 @@ mod discontinuity_submit_tests {
             discontinuity(&state, &mut memory, &args(ENGINE, 0, 0), &cpu).unwrap(),
             XAUDIO2_E_INVALID_CALL as u64
         );
+        // A live voice with an empty queue accepts the call as a no-op.
         assert_eq!(
             discontinuity(&state, &mut memory, &args(VOICE, 0, 0), &cpu).unwrap(),
-            E_NOTIMPL as u64
+            S_OK as u64
         );
+        // With a queued buffer the call tags it end-of-stream (verified in
+        // the core clock tests); a second call stays accepted.
+        let mut buffer = [0u8; 44];
+        buffer[4..8].copy_from_slice(&64u32.to_le_bytes());
+        buffer[8..16].copy_from_slice(&AUDIO.to_le_bytes());
+        memory.write_bytes(SCRATCH, &buffer).unwrap();
+        assert_eq!(
+            submit_source_buffer(&state, &mut memory, &args(VOICE, SCRATCH, 0), &cpu).unwrap(),
+            S_OK as u64
+        );
+        assert_eq!(
+            discontinuity(&state, &mut memory, &args(VOICE, 0, 0), &cpu).unwrap(),
+            S_OK as u64
+        );
+        assert_eq!(
+            discontinuity(&state, &mut memory, &args(VOICE, 0, 0), &cpu).unwrap(),
+            S_OK as u64
+        );
+        // The tagged buffer completes with a stream end in the core queue.
+        let mut audio = state.xaudio2();
+        let voice = audio.voice_of(VOICE, Kind::Source).unwrap();
+        audio.runtime.start(voice, 0, 0).unwrap();
+        let events = audio.runtime.consume(voice, 32).unwrap();
+        assert!(
+            matches!(events.last(), Some(Event::StreamEnd)),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn callback_validation_accepts_a_partial_vtable() {
+        let (_state, mut memory, _cpu) = setup();
+        // Null is the documented no-callback shape.
+        assert!(valid_callback(&memory, 0));
+        // An unreadable object pointer is a pointer error.
+        assert!(!valid_callback(&memory, 0x10));
+        // A readable object whose vtable holds only the pass-start slot (the
+        // rest zero, as a refill-only streaming callback may leave them) is
+        // accepted: dispatch skips slots it cannot call.
+        memory.write_u64(SCRATCH, SCRATCH + 0x100).unwrap();
+        memory.write_u64(SCRATCH + 0x100, AUDIO).unwrap();
+        assert!(valid_callback(&memory, SCRATCH));
+        // A readable object pointing at an unreadable vtable is refused.
+        memory.write_u64(SCRATCH, 0x10).unwrap();
+        assert!(!valid_callback(&memory, SCRATCH));
     }
 
     #[test]

@@ -191,7 +191,14 @@ impl CallbackTask for Pending {
         m: &mut GuestMemory,
     ) -> Result<CallbackStep, ExitReason> {
         if teb != self.teb {
-            return Err(LIMIT);
+            // A resume on the wrong thread is Xenora bookkeeping gone
+            // wrong, not a guest fault: an allocation answers null and a
+            // free answers the void success value.
+            eprintln!(
+                "[CLXIV] XMem hook resume teb mismatch wanted={:#x} got={teb:#x}; returning null",
+                self.teb
+            );
+            return Ok(CallbackStep::Return(0));
         }
         // A poisoned bookkeeping lock or a hook result Xenora cannot
         // record is an allocation failure the guest must see as null,
@@ -241,8 +248,12 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     if std::env::var_os("XENORA_CLXIV_XMEM_HOOKS").as_deref() != Some(std::ffi::OsStr::new("1")) {
         return;
     }
-    assert!(registry.can_attach_phoenix_callback("xmem.dll", "XMemAlloc"));
-    assert!(registry.can_attach_phoenix_callback("xmem.dll", "XMemFree"));
+    if !registry.can_attach_phoenix_callback("xmem.dll", "XMemAlloc")
+        || !registry.can_attach_phoenix_callback("xmem.dll", "XMemFree")
+    {
+        eprintln!("[CLXIV] XMemAlloc/XMemFree plain handlers missing; hook dispatch not installed");
+        return;
+    }
     eprintln!("[CLXIV] installed XMemAlloc/XMemFree export dispatch");
     let shared: Shared = Arc::default();
     let s = shared.clone();
@@ -251,7 +262,20 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         if a.rcx == 0 {
             return Ok(CallbackStart::Return(0));
         }
-        let Some((entry, free)) = hooks(m)? else {
+        // A malformed or half-filled hook table (bad export directory, a
+        // single null hook pointer, a hook outside executable memory) must
+        // not trap a heavy allocation loop: fall back to the default
+        // allocator, which itself answers null on failure.
+        let hook_pair = match hooks(m) {
+            Ok(pair) => pair,
+            Err(error) => {
+                eprintln!(
+                    "[CLXIV] XMemAlloc hooks unusable error={error:?}; using default allocator"
+                );
+                None
+            }
+        };
+        let Some((entry, free)) = hook_pair else {
             return Ok(CallbackStart::Return(default_alloc(&host, m, a.rcx, a.rdx)));
         };
         // Allocation failures (unrepresentable size, full live table, a
@@ -431,6 +455,58 @@ mod tests {
         );
         // Default alignment keeps the sequential bump placement.
         assert_eq!(default_alloc(&state, &mut m, 0x1000, 0), 0x2_0000_0000);
+    }
+
+    #[test]
+    fn phoenix_clxiv_default_alloc_failure_shapes_return_null() {
+        let state = Arc::new(ServicesState::new(Arc::new(
+            crate::services::MockClock::new(0),
+        )));
+        let mut m = GuestMemory::new();
+        // Unaffordable sizes fail closed as null on every placement path.
+        assert_eq!(default_alloc(&state, &mut m, 1 << 62, 0), 0);
+        assert_eq!(default_alloc(&state, &mut m, 1 << 62, 16 << 24), 0);
+        assert_eq!(default_alloc(&state, &mut m, 1 << 62, 1 << 33), 0);
+        // The maximum alignment code (2 GiB) either places a correctly
+        // aligned block or fails as null; it never traps.
+        for attr in [31 << 24, (31 << 24) | (1 << 33)] {
+            let placed = default_alloc(&state, &mut m, 0x1000, attr);
+            assert!(
+                placed == 0 || placed % (1 << 31) == 0,
+                "attr={attr:#x} placed={placed:#x}"
+            );
+            if attr & (1 << 33) != 0 && placed != 0 {
+                assert!(placed < 0x1_0000_0000, "{placed:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn phoenix_clxiv_resume_on_wrong_teb_returns_null_not_a_trap() {
+        let mut m = image();
+        let shared: Shared = Arc::default();
+        let mut alloc = Pending {
+            shared: shared.clone(),
+            teb: 7,
+            action: Action::Alloc {
+                bytes: 64,
+                free: 0x1000,
+            },
+        };
+        assert!(matches!(
+            alloc.resume(0x12340800, 9, &mut m).unwrap(),
+            CallbackStep::Return(0)
+        ));
+        assert!(shared.lock().unwrap().live.is_empty());
+        let mut free = Pending {
+            shared: shared.clone(),
+            teb: 7,
+            action: Action::Free { ptr: 0x12340800 },
+        };
+        assert!(matches!(
+            free.resume(0, 9, &mut m).unwrap(),
+            CallbackStep::Return(0)
+        ));
     }
 
     #[test]

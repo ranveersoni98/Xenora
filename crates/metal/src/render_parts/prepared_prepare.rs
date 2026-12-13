@@ -274,6 +274,8 @@ impl NativeCompute {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(hit) = cache.get(&key) {
+                self.prepared_cache_hits
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return Ok(std::sync::Arc::clone(hit));
             }
         }
@@ -298,6 +300,8 @@ impl NativeCompute {
         // `render_pipelines` before publishing, so followers share that one
         // build instead of compiling duplicates and discarding the losers.
         // Different keys build in parallel.
+        self.prepared_cache_misses
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (prepared_arc, _leader) = super::singleflight(
             &self.render_pipeline_in_flight,
             key.clone(),
@@ -326,8 +330,8 @@ impl NativeCompute {
                 // Leaders for different keys build in parallel, so the
                 // interval id is generated, not exclusive.
                 let _signpost = crate::archive::SignpostInterval::begin(c"pipeline_compile");
-                let prepared =
-                    autoreleasepool(|_| -> Result<PreparedRenderPipeline, MetalError> {
+                let prepared = autoreleasepool(
+                    |_| -> Result<PreparedRenderPipeline, MetalError> {
                         let options = compile_options()?;
                         let library = self.compile_library(&desc.msl, &options)?;
                         let vertex = find_function(&library, &desc.entries[0])?;
@@ -446,16 +450,13 @@ impl NativeCompute {
                             Retained<MTLAutoreleasedRenderPipelineReflection>,
                         > = None;
                         let created_pipeline = if shard_handles.is_empty() {
-                            let mut archive_trace =
-                                crate::archive::BinaryArchiveTraceGuard::begin(
-                                    "render_create",
-                                    "-",
-                                    "attached=0",
-                                );
-                            let created =
-                                create_pipeline(base_pipeline_options, &mut reflection);
-                            archive_trace
-                                .set_outcome(if created.is_ok() { "ok" } else { "err" });
+                            let mut archive_trace = crate::archive::BinaryArchiveTraceGuard::begin(
+                                "render_create",
+                                "-",
+                                "attached=0",
+                            );
+                            let created = create_pipeline(base_pipeline_options, &mut reflection);
+                            archive_trace.set_outcome(if created.is_ok() { "ok" } else { "err" });
                             drop(archive_trace);
                             created
                         } else {
@@ -510,15 +511,17 @@ impl NativeCompute {
                                 let mut created =
                                     create_pipeline(pipeline_options, &mut reflection);
                                 if created.is_ok() && harvest_shard.is_some() {
-                                    if let Err(error) = search_guard
-                                        .add_render_pipeline_functions(&descriptor)
+                                    if let Err(error) =
+                                        search_guard.add_render_pipeline_functions(&descriptor)
                                     {
                                         created = Err(error);
                                     }
                                 }
-                                archive_trace.set_outcome(
-                                    if created.is_ok() { "ok" } else { "err" },
-                                );
+                                archive_trace.set_outcome(if created.is_ok() {
+                                    "ok"
+                                } else {
+                                    "err"
+                                });
                                 drop(archive_trace);
                                 drop(archives);
                                 drop(search_guard);
@@ -541,9 +544,7 @@ impl NativeCompute {
                                 let mut archive_trace =
                                     crate::archive::BinaryArchiveTraceGuard::begin(
                                         "render_create",
-                                        crate::archive::archive_trace_identities(
-                                            &shard_handles,
-                                        ),
+                                        crate::archive::archive_trace_identities(&shard_handles),
                                         format!(
                                             "attached={} harvest_shard={harvest_shard:?} \
                                              mode=fallback_full_search",
@@ -559,9 +560,11 @@ impl NativeCompute {
                                         created = Err(error);
                                     }
                                 }
-                                archive_trace.set_outcome(
-                                    if created.is_ok() { "ok" } else { "err" },
-                                );
+                                archive_trace.set_outcome(if created.is_ok() {
+                                    "ok"
+                                } else {
+                                    "err"
+                                });
                                 drop(archive_trace);
                                 drop(archives);
                                 drop(guards);
@@ -607,7 +610,8 @@ impl NativeCompute {
                             fragment_texture_slots,
                             fragment_sampler_slots,
                         })
-                    })?;
+                    },
+                )?;
 
                 let arc = std::sync::Arc::new(prepared);
                 let mut cache = self
@@ -627,14 +631,31 @@ impl NativeCompute {
                 }
                 if cache.len() >= MAX_CACHED_PREPARED_PIPELINES {
                     evict_one_prepared_pipeline(&mut cache);
+                    self.prepared_cache_evictions
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-                Ok(std::sync::Arc::clone(
-                    cache.entry(key).or_insert(arc),
-                ))
+                Ok(std::sync::Arc::clone(cache.entry(key).or_insert(arc)))
             },
             super::SingleflightPoison::Recover,
         )?;
         Ok(prepared_arc)
+    }
+
+    /// Cumulative `(hits, misses, evictions)` for the prepared-pipeline
+    /// cache on this device context: fast-path hits, calls that missed
+    /// the fast path and entered the singleflight build, and entries
+    /// evicted at insertion when the cache was at its bound. Counters
+    /// are cumulative for the life of the context; clearing the cache
+    /// does not reset them. A leader re-check hit inside the build
+    /// counts as a miss (it missed the fast path), never as a hit.
+    #[must_use]
+    pub fn prepared_pipeline_cache_stats(&self) -> (usize, usize, usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.prepared_cache_hits.load(Relaxed),
+            self.prepared_cache_misses.load(Relaxed),
+            self.prepared_cache_evictions.load(Relaxed),
+        )
     }
 
     /// Number of cached prepared render pipelines.
@@ -653,7 +674,6 @@ impl NativeCompute {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
     }
-
 }
 
 #[cfg(test)]

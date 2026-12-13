@@ -137,11 +137,24 @@ fn release(
 
 /// IXAudio2::RegisterForCallbacks.
 ///
-/// Engine callbacks are not modelled, but the lifecycle checks come first:
-/// a released engine, a call from inside a callback (which the public
-/// documentation makes XAUDIO2_E_INVALID_CALL) and a null callback are
-/// refusals of their own, and only a well-formed registration reports the
-/// honest E_NOTIMPL.
+/// Lifecycle checks come first, preserving XAUDIO2_E_INVALID_CALL
+/// precedence: a released engine, or a call from inside a callback
+/// (which the public documentation makes XAUDIO2_E_INVALID_CALL),
+/// refuses before the null-callback E_INVALIDARG check. A well-formed
+/// registration on a live engine records the callback pointer in the
+/// loader's runtime state and answers S_OK — replacing the callback
+/// previously recorded for this engine, as the real registration does
+/// by replacing the current callback set.
+///
+/// Delivery is record-only today: the core clock
+/// (`crates/xaudio2/src/clock.rs`) emits per-voice `ProcessingEvent`s
+/// which the loader delivers to *source-voice* callbacks
+/// (`OnBufferEnd` is a source-voice slot, already delivered there),
+/// and there is no engine-keyed dispatch path for
+/// `IXAudio2EngineCallback` slots (`OnProcessingPassStart/End`,
+/// `OnCriticalError`, `OnDeviceInvalidated`), nor a core
+/// `OnCriticalError` event. Wiring that dispatch is a separate task;
+/// the recorded pointer is retained so it can be delivered then.
 fn register_for_callbacks(
     state: &ServicesState,
     _memory: &mut GuestMemory,
@@ -149,21 +162,26 @@ fn register_for_callbacks(
     cpu: &CpuState,
 ) -> Result<u64, ExitReason> {
     let mut xaudio2 = state.xaudio2();
-    if xaudio2.engine_of(args.rcx).is_none() || xaudio2.callback_from_thread(cpu.gs_base) {
+    let Some(engine) = xaudio2.engine_of(args.rcx) else {
+        xaudio2.diagnostics.invalid_call += 1;
+        return Ok(XAUDIO2_E_INVALID_CALL as u64);
+    };
+    if xaudio2.callback_from_thread(cpu.gs_base) {
         xaudio2.diagnostics.invalid_call += 1;
         return Ok(XAUDIO2_E_INVALID_CALL as u64);
     }
     if args.rdx == 0 {
         return Ok(E_INVALIDARG as u64);
     }
-    xaudio2.diagnostics.not_implemented += 1;
-    Ok(E_NOTIMPL as u64)
+    xaudio2.engine_callbacks.insert(engine, args.rdx);
+    Ok(S_OK as u64)
 }
 
 /// IXAudio2::UnregisterForCallbacks.
 ///
-/// Void, and no engine callback can ever have been registered, so a live
-/// engine has nothing to remove; a released engine records the refusal.
+/// Void. On a live engine it drops the callback recorded by
+/// `RegisterForCallbacks`; a released engine records the refusal.
+/// The call is void either way, so only diagnostics distinguish them.
 fn unregister_for_callbacks(
     state: &ServicesState,
     _memory: &mut GuestMemory,
@@ -171,8 +189,11 @@ fn unregister_for_callbacks(
     _cpu: &CpuState,
 ) -> Result<u64, ExitReason> {
     let mut xaudio2 = state.xaudio2();
-    if xaudio2.engine_of(args.rcx).is_none() {
-        xaudio2.diagnostics.invalid_call += 1;
+    match xaudio2.engine_of(args.rcx) {
+        Some(engine) => {
+            xaudio2.engine_callbacks.remove(&engine);
+        }
+        None => xaudio2.diagnostics.invalid_call += 1,
     }
     xaudio2.diagnostics.silent += 1;
     Ok(0)
@@ -651,13 +672,42 @@ mod callback_performance_tests {
             register_for_callbacks(&state, &mut memory, &args(ENGINE, 0, 0), &cpu).unwrap(),
             E_INVALIDARG as u64
         );
+        // Live engine + non-null callback: accepted, recorded, S_OK.
         assert_eq!(
             register_for_callbacks(&state, &mut memory, &args(ENGINE, SCRATCH, 0), &cpu).unwrap(),
-            E_NOTIMPL as u64
+            S_OK as u64
         );
-        let diagnostics = state.xaudio2().diagnostics;
-        assert_eq!(diagnostics.invalid_call, 1);
-        assert_eq!(diagnostics.not_implemented, 1);
+        {
+            let xaudio2 = state.xaudio2();
+            let engine = xaudio2.engine_of(ENGINE).unwrap();
+            assert_eq!(xaudio2.engine_callbacks.get(&engine), Some(&SCRATCH));
+        }
+        // Re-registration replaces the recorded pointer.
+        assert_eq!(
+            register_for_callbacks(&state, &mut memory, &args(ENGINE, SCRATCH + 0x100, 0), &cpu)
+                .unwrap(),
+            S_OK as u64
+        );
+        {
+            let xaudio2 = state.xaudio2();
+            let engine = xaudio2.engine_of(ENGINE).unwrap();
+            assert_eq!(
+                xaudio2.engine_callbacks.get(&engine),
+                Some(&(SCRATCH + 0x100))
+            );
+        }
+        // Unregister (void) on the live engine drops the record; a
+        // released engine records the refusal and registers nothing.
+        unregister_for_callbacks(&state, &mut memory, &args(ENGINE, 0, 0), &cpu).unwrap();
+        assert_eq!(
+            register_for_callbacks(&state, &mut memory, &args(0x9999, SCRATCH, 0), &cpu).unwrap(),
+            XAUDIO2_E_INVALID_CALL as u64
+        );
+        let xaudio2 = state.xaudio2();
+        let engine = xaudio2.engine_of(ENGINE).unwrap();
+        assert!(!xaudio2.engine_callbacks.contains_key(&engine));
+        assert_eq!(xaudio2.diagnostics.invalid_call, 2);
+        assert_eq!(xaudio2.diagnostics.not_implemented, 0);
     }
 
     #[test]

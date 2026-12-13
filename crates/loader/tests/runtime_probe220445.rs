@@ -177,11 +177,9 @@ fn xmem_default_allocation_round_trips_and_frees_once() {
     assert_eq!(guest.call("XMemGetWorkingSetStatistics", &[0, 0]), 0);
 
     assert_eq!(guest.call("XMemFreeDefault", &[base, 0]), 0);
-    // A second release of the same base is refused explicitly.
-    assert_eq!(
-        guest.fails("XMemFreeDefault", &[base, 0]),
-        xenora_loader::cpu::ExitReason::IllegalInstruction(0xFE)
-    );
+    // A second release of the same base is a tolerated void no-op: the
+    // signature has no error channel and the guest must not be trapped.
+    assert_eq!(guest.call("XMemFreeDefault", &[base, 0]), 0);
 }
 
 #[test]

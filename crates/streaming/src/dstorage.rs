@@ -817,6 +817,16 @@ impl StorageFactory {
         };
         let queue = self.queues.get_mut(&id).expect("validated queue exists");
         let count = queue.staged.len();
+        // Advise provisioning ranges now, while the requests wait to be
+        // dispatched/executed, so the kernel can prefetch ahead of the
+        // `pread` in `execute_request`. Purely advisory; errors ignored.
+        for command in &queue.staged {
+            if let Command::Request(request) = command {
+                if let RequestSource::File { file, offset } = &request.source {
+                    file.file.advise_range(*offset, request.source_len as u64);
+                }
+            }
+        }
         for (sequence, command) in (self.next_sequence..end).zip(queue.staged.drain(..)) {
             queue.submitted.push_back(Submitted { sequence, command });
         }
@@ -1082,10 +1092,15 @@ impl StorageFactory {
 
     fn execute_request(request: &StorageRequest) -> Result<Vec<u8>, StorageFailure> {
         let encoded = match &request.source {
-            RequestSource::File { file, offset } => file
-                .file
-                .read_range(*offset, request.source_len)
-                .map_err(StorageFailure::Read)?,
+            RequestSource::File { file, offset } => {
+                // Re-advise immediately before the read: pages primed at
+                // submit may have aged out while the request waited.
+                // Purely advisory; errors ignored, `pread` unchanged.
+                file.file.advise_range(*offset, request.source_len as u64);
+                file.file
+                    .read_range(*offset, request.source_len)
+                    .map_err(StorageFailure::Read)?
+            }
             RequestSource::Memory { bytes, offset } => {
                 let slice = bytes
                     .get(*offset..*offset + request.source_len)

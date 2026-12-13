@@ -2,9 +2,15 @@
 // mirroring `note_fence_poll_error` in services/events.rs: one line per
 // distinct queue/fence/requested/completed tuple (cap 64), reported via
 // `try_lock` so a contended or poisoned lock only skips the diagnostic and
-// never changes scheduling or fails the step.
+// never changes scheduling or fails the step. The dedup key is the raw
+// tuple, checked before any string is formatted, so a repeated stall
+// poll costs one bounded tuple scan and no allocation.
 const PHOENIX_V36_FENCE_STALL_CAP: usize = 64;
-static PHOENIX_V36_FENCE_STALL_SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static PHOENIX_V36_FENCE_STALL_SEEN: Mutex<Vec<(u64, u64, u64, u64)>> = Mutex::new(Vec::new());
+
+/// Completed-list retirements reported by `note_v36_retire` below.
+static PHOENIX_V36_RETIRE_REPORTED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// Maximum commands applied in one cooperative step (run-to-boundary
 /// budget). The step builds `PhoenixV36ExecCtx` once — including the
@@ -23,20 +29,50 @@ fn note_v36_fence_stall(
     requested: u64,
     completed: u64,
 ) {
-    let line = format!(
-        "[fence-stall] queue={:#x} fence={:#x} requested={requested} completed={completed}",
-        queue.to_u64(),
-        fence.to_u64()
-    );
+    // Tuple-keyed dedup first: no formatting or allocation happens
+    // unless this distinct tuple is actually going to be reported.
+    let key = (queue.to_u64(), fence.to_u64(), requested, completed);
     let fresh = match PHOENIX_V36_FENCE_STALL_SEEN.try_lock() {
-        Ok(mut seen) if seen.len() < PHOENIX_V36_FENCE_STALL_CAP && !seen.contains(&line) => {
-            seen.push(line.clone());
+        Ok(mut seen) if seen.len() < PHOENIX_V36_FENCE_STALL_CAP && !seen.contains(&key) => {
+            seen.push(key);
             true
         }
         _ => false,
     };
     if fresh {
-        eprintln!("{line}");
+        eprintln!(
+            "[fence-stall] queue={:#x} fence={:#x} requested={requested} completed={completed}",
+            queue.to_u64(),
+            fence.to_u64()
+        );
+    }
+}
+
+/// Report a retired list, sampled: the counter always advances (the
+/// retire count itself is unchanged -- queue retirement, draw counts
+/// and scheduling are untouched), but the log line is emitted only
+/// for the first completion and every 1024th thereafter, instead of
+/// one unconditional line per completed list. Empty-list retirements
+/// keep their `empty=true` marker in the sampled line.
+fn note_v36_retire(queue: GraphicsHandle, list: GraphicsHandle, draws: usize, empty: bool) {
+    use std::sync::atomic::Ordering;
+    let total = PHOENIX_V36_RETIRE_REPORTED.fetch_add(1, Ordering::Relaxed) + 1;
+    if total == 1 || total % 1024 == 0 {
+        if empty {
+            eprintln!(
+                "[PHOENIX-V36-RETIRE] queue={:#x} list={:#x} draws={} empty=true total_completed={total}",
+                queue.to_u64(),
+                list.to_u64(),
+                draws
+            );
+        } else {
+            eprintln!(
+                "[PHOENIX-V36-RETIRE] queue={:#x} list={:#x} draws={} total_completed={total}",
+                queue.to_u64(),
+                list.to_u64(),
+                draws
+            );
+        }
     }
 }
 
@@ -240,12 +276,7 @@ impl GraphicsContext {
                     let q = self.queues.get_mut(&queue).unwrap();
                     q.phoenix_v36_jobs.pop_front();
                     q.in_flight.retain(|s| s.list != list);
-                    eprintln!(
-                        "[PHOENIX-V36-RETIRE] queue={:#x} list={:#x} draws={} empty=true",
-                        queue.to_u64(),
-                        list.to_u64(),
-                        st.draw_count
-                    );
+                    note_v36_retire(queue, list, st.draw_count, true);
                     return Ok(true);
                 }
                 if next >= len {
@@ -314,12 +345,7 @@ impl GraphicsContext {
                                 let q = self.queues.get_mut(&queue).unwrap();
                                 q.phoenix_v36_jobs.pop_front();
                                 q.in_flight.retain(|s| s.list != list);
-                                eprintln!(
-                                    "[PHOENIX-V36-RETIRE] queue={:#x} list={:#x} draws={}",
-                                    queue.to_u64(),
-                                    list.to_u64(),
-                                    st.draw_count
-                                );
+                                note_v36_retire(queue, list, st.draw_count, false);
                                 return Ok(true);
                             }
                             if applied_count >= PHOENIX_V36_COMMANDS_PER_STEP {

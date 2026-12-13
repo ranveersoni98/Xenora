@@ -105,6 +105,131 @@ fn push_translation_cache_env(key: &mut Vec<u8>) {
     }
 }
 
+/// Apple `os_signpost` interval around one cache-miss translation (the
+/// decode/lift/emit closure in [`cached_translation`]). Follows the
+/// generated-id pattern in `crates/metal/src/archive.rs`: a
+/// process-lifetime log handle (category `DynamicTracing`, created once)
+/// and one `os_signpost_enabled` check at `begin` — the single
+/// enablement check per interval. When Instruments is not recording,
+/// that check is false, no id is generated, and nothing is emitted, so
+/// the interval costs ~nothing off-trace; `Drop` emits END with the
+/// stored generated id without re-checking, keeping the pair matched on
+/// every exit path (`?`, early return, unwind). Generated ids (not the
+/// scheduler's exclusive id) because translations compile in parallel
+/// on several pipeline-builder threads. Targets without the macOS
+/// signpost ABI get a no-op interval of the same shape.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[used]
+static SHADER_TRANSLATE_SIGNPOST_DSO: u8 = 0;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+unsafe extern "C" {
+    fn _os_log_create(
+        dso: *mut std::ffi::c_void,
+        subsystem: *const std::ffi::c_char,
+        category: *const std::ffi::c_char,
+    ) -> *mut std::ffi::c_void;
+    fn os_signpost_enabled(log: *mut std::ffi::c_void) -> bool;
+    fn os_signpost_id_generate(log: *mut std::ffi::c_void) -> u64;
+    fn _os_signpost_emit_with_name_impl(
+        dso: *mut std::ffi::c_void,
+        log: *mut std::ffi::c_void,
+        signpost_type: u8,
+        signpost_id: u64,
+        name: *const std::ffi::c_char,
+        format: *const std::ffi::c_char,
+        buf: *mut u8,
+        size: u32,
+    );
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const SHADER_TRANSLATE_INTERVAL_BEGIN: u8 = 1;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const SHADER_TRANSLATE_INTERVAL_END: u8 = 2;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn shader_translate_signpost_log() -> *mut std::ffi::c_void {
+    // Stored as an address: raw pointers are neither `Send` nor `Sync`
+    // for the `OnceLock`, while `os_log_t` handles are thread-safe and
+    // this one is process-lifetime.
+    static LOG: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LOG.get_or_init(|| unsafe {
+        _os_log_create(
+            &raw const SHADER_TRANSLATE_SIGNPOST_DSO as *mut std::ffi::c_void,
+            c"org.xenora.app".as_ptr(),
+            c"DynamicTracing".as_ptr(),
+        ) as usize
+    }) as *mut std::ffi::c_void
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn shader_translate_signpost_emit(signpost_type: u8, signpost_id: u64, name: &std::ffi::CStr) {
+    // SAFETY: `shader_translate_signpost_log` is process-lifetime,
+    // `name` is a `&'static CStr`, and the empty format carries no
+    // arguments. The buffer replicates the SDK macro's no-argument form
+    // exactly: `__builtin_os_log_format_buffer_size("")` is 2 and the
+    // packed bytes for an empty format are `00 00`, so a zeroed buffer
+    // passed with size 2 matches `OS_LOG_CALL_WITH_FORMAT_NAME`.
+    let mut buf = [0u64; 1];
+    unsafe {
+        _os_signpost_emit_with_name_impl(
+            &raw const SHADER_TRANSLATE_SIGNPOST_DSO as *mut std::ffi::c_void,
+            shader_translate_signpost_log(),
+            signpost_type,
+            signpost_id,
+            name.as_ptr(),
+            c"".as_ptr(),
+            buf.as_mut_ptr().cast::<u8>(),
+            2,
+        );
+    }
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+fn shader_translate_signpost_emit(_signpost_type: u8, _signpost_id: u64, _name: &std::ffi::CStr) {}
+
+/// One `os_signpost` interval; `id == 0` (`OS_SIGNPOST_ID_NULL`, also
+/// what id generation returns while disabled) is the inactive interval.
+struct ShaderTranslateSignpost {
+    id: u64,
+    name: &'static std::ffi::CStr,
+}
+
+impl ShaderTranslateSignpost {
+    fn begin(name: &'static std::ffi::CStr) -> Self {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let id = {
+            let log = shader_translate_signpost_log();
+            // SAFETY: `log` is the process-lifetime handle from
+            // `shader_translate_signpost_log`. This is the interval's
+            // single `os_signpost_enabled` check.
+            let generated = unsafe {
+                if log.is_null() || !os_signpost_enabled(log) {
+                    0
+                } else {
+                    os_signpost_id_generate(log)
+                }
+            };
+            if generated != 0 {
+                shader_translate_signpost_emit(SHADER_TRANSLATE_INTERVAL_BEGIN, generated, name);
+            }
+            generated
+        };
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let id = 0;
+        Self { id, name }
+    }
+}
+
+impl Drop for ShaderTranslateSignpost {
+    fn drop(&mut self) {
+        if self.id != 0 {
+            shader_translate_signpost_emit(SHADER_TRANSLATE_INTERVAL_END, self.id, self.name);
+        }
+    }
+}
+
 fn cached_translation(
     key: Vec<u8>,
     compile: impl FnOnce() -> Result<CompiledShader, CompileError>,
@@ -116,7 +241,13 @@ fn cached_translation(
             return Ok(shader.clone());
         }
     }
-    let shader = compile()?;
+    // Signpost only the cache-miss translation itself (cache hits return
+    // above); the guard drops at the end of this block, before the
+    // result is inserted into the cache.
+    let shader = {
+        let _signpost = ShaderTranslateSignpost::begin(c"shader_translate");
+        compile()?
+    };
     {
         let cache = translation_cache();
         let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());

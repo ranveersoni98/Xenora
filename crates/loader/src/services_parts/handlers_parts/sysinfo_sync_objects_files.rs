@@ -355,7 +355,17 @@ pub fn create_event_ex(
     access: u64,
 ) -> Outcome<u64> {
     let teb = context.teb;
-    super::events::create_event_ex_typed(context.state, teb, attributes, name, flags, access)
+    // Legacy CreateEventExA: narrow name, unified onto the named path.
+    super::events::create_event_ex_typed_mem(
+        context.state,
+        context.memory,
+        teb,
+        attributes,
+        name,
+        flags,
+        access,
+        false,
+    )
 }
 
 pub fn set_event(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
@@ -421,13 +431,16 @@ pub fn create_event(
     name: u64,
 ) -> Outcome<u64> {
     let teb = context.teb;
-    let result = super::events::create_event_typed(
+    // Legacy CreateEventA: narrow name, unified onto the named path.
+    let result = super::events::create_event_typed_mem(
         context.state,
+        context.memory,
         teb,
         attributes,
         manual_reset,
         signaled,
         name,
+        false,
     );
     if std::env::var_os("XENORA_EVENT_TRACE").is_some_and(|v| v == "1") {
         eprintln!(

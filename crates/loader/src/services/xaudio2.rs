@@ -103,6 +103,13 @@ pub(crate) struct XAudio2 {
     callback_voices: HashMap<VoiceId, usize>,
     // Guest callback pointers keyed by the live generation of each source.
     pub(crate) source_callbacks: HashMap<VoiceId, u64>,
+    /// Recorded IXAudio2EngineCallback pointers keyed by engine
+    /// generation (`RegisterForCallbacks`). Record-only today: no
+    /// engine-callback dispatch path exists (the core clock emits
+    /// per-voice `ProcessingEvent`s delivered to *source* callbacks),
+    /// so nothing calls through these yet. Cleared on unregister and
+    /// on engine release (`free_objects`).
+    pub(crate) engine_callbacks: HashMap<EngineId, u64>,
     pub(crate) output: output::GuestAudioOutput,
     /// Hidden guest worker service used by the scheduler's audio clock.
     pub(crate) pump_trampoline: u64,
@@ -127,6 +134,7 @@ impl Default for XAudio2 {
             callback_threads: BTreeMap::new(),
             callback_voices: HashMap::new(),
             source_callbacks: HashMap::new(),
+            engine_callbacks: HashMap::new(),
             output: output::GuestAudioOutput::default(),
             pump_trampoline: 0,
             pump_deadline: None,
@@ -288,6 +296,7 @@ impl XAudio2 {
 
     /// Frees the guest objects of one engine.
     pub(crate) fn free_objects(&mut self, memory: &mut GuestMemory, engine: EngineId) {
+        self.engine_callbacks.remove(&engine);
         let addresses: Vec<u64> = self
             .objects
             .iter()

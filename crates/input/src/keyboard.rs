@@ -59,6 +59,8 @@ pub mod keycode {
     pub const SHIFT: u16 = 0x38;
     /// `kVK_RightShift`.
     pub const RIGHT_SHIFT: u16 = 0x3C;
+    /// `kVK_ANSI_KeypadEnter`, the numeric keypad's Enter key.
+    pub const KP_ENTER: u16 = 0x4C;
     /// `kVK_LeftArrow`.
     pub const LEFT_ARROW: u16 = 0x7B;
     /// `kVK_RightArrow`.
@@ -127,6 +129,11 @@ impl Default for KeyboardConfig {
             },
             KeyBinding {
                 key: keycode::SPACE,
+                target: Target::Button(buttons::A),
+            },
+            KeyBinding {
+                // Keypad Enter is the same accept key as Return.
+                key: keycode::KP_ENTER,
                 target: Target::Button(buttons::A),
             },
             KeyBinding {
@@ -529,4 +536,28 @@ fn stick_vector(factors: &[f64; 4], magnitude: f64) -> (i16, i16) {
         }
     }
     (axis(x * magnitude), axis(y * magnitude))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{KeyboardConfig, KeyboardTranslator, Target, keycode};
+    use crate::pad::buttons;
+
+    #[test]
+    fn keypad_enter_is_bound_to_a_like_return() {
+        let config = KeyboardConfig::default();
+        assert!(
+            config
+                .bindings
+                .iter()
+                .any(|binding| binding.key == keycode::KP_ENTER
+                    && binding.target == Target::Button(buttons::A)),
+            "default config binds KP_ENTER (0x4C) to A"
+        );
+        let mut translator = KeyboardTranslator::new(config);
+        assert!(translator.key_down(keycode::KP_ENTER, 0));
+        assert_eq!(translator.state(0).buttons, buttons::A);
+        assert!(translator.key_up(keycode::KP_ENTER, 8));
+        assert_eq!(translator.state(8).buttons, 0);
+    }
 }

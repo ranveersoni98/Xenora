@@ -5,8 +5,7 @@
 /// not only `c:` (`None` when the path carries no drive prefix).
 fn drive_letter_rest(path: &str) -> Option<&str> {
     let bytes = path.as_bytes();
-    (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
-        .then(|| &path[2..])
+    (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':').then(|| &path[2..])
 }
 
 /// The rooted form a drive prefix canonicalises to: `g:\name` anchors
@@ -16,6 +15,45 @@ fn rooted_drive_name(path: &str) -> String {
     match drive_letter_rest(path) {
         Some(rest) if rest.starts_with('\\') => rest.to_owned(),
         _ => path.to_owned(),
+    }
+}
+
+/// The `platform:` scheme a title builds for its package-relative data
+/// (`platform:/shaders/v2`, then a file name appended): the scheme names
+/// the volume root exactly as a rooted drive does, so `platform:/x`,
+/// `platform:\x`, `platform://x` and the slash-less `platform:x` all
+/// anchor at the root instead of resolving against the working
+/// directory. The match is ASCII case-insensitive (the readers already
+/// lowercase, but direct callers need not). Only the exact scheme is
+/// stripped: `platformx:/x` keeps its colon and stays the invalid name
+/// it was. Leading and trailing separators of the remainder collapse
+/// into the single root anchor, so a trailing slash on the directory
+/// form (`platform:/shaders/v2/`) still names the directory; interior
+/// double separators keep the rejection they have everywhere else, and
+/// dot segments resolve lexically at the root, so no `..` climbs out of
+/// the volume.
+fn platform_rest(path: &str) -> Option<&str> {
+    path.as_bytes()
+        .get(..9)
+        .filter(|prefix| prefix.eq_ignore_ascii_case(b"platform:"))
+        .map(|_| &path[9..])
+}
+
+fn platform_rooted(path: &str) -> String {
+    let rest = platform_rest(path).unwrap_or(path).replace('/', "\\");
+    let rest = rest.trim_start_matches('\\').trim_end_matches('\\');
+    if rest.is_empty() {
+        "\\".to_owned()
+    } else {
+        format!("\\{rest}")
+    }
+}
+
+fn rooted_scheme_name(path: &str) -> String {
+    if platform_rest(path).is_some() {
+        platform_rooted(path)
+    } else {
+        rooted_drive_name(path)
     }
 }
 
@@ -48,7 +86,7 @@ fn read_guest_path(memory: &GuestMemory, address: u64) -> Result<Option<String>,
             // than collapsing into the relative `foo` - which would
             // resolve against the working directory and stop resolving
             // the moment the process leaves its start directory (#1342).
-            return Ok(Some(rooted_drive_name(&path)));
+            return Ok(Some(rooted_scheme_name(&path)));
         }
         units.push(unit);
     }
@@ -134,7 +172,18 @@ fn resolve_bare_path_from(cwd: &str, name: &str) -> Option<String> {
     // remains resolves against the working directory, dot segments
     // included.
     let stripped = name.replace('/', "\\");
-    let body = drive_letter_rest(&stripped).unwrap_or(&stripped);
+    // The `platform:` scheme anchors at the volume root like a rooted
+    // drive, whatever the working directory is; the rooted form keeps
+    // the shape validation below (interior double separators and the
+    // like stay rejected) while the scheme's own leading and trailing
+    // separators collapse in `platform_rooted`.
+    let platform_owned;
+    let body: &str = if platform_rest(&stripped).is_some() {
+        platform_owned = platform_rooted(&stripped);
+        &platform_owned
+    } else {
+        drive_letter_rest(&stripped).unwrap_or(&stripped)
+    };
     // `resolve_directory` deliberately drops empty segments while resolving
     // dot components against the working directory. Validate the raw shape
     // first so that an empty drive key or a single leading separator stays
@@ -218,7 +267,7 @@ fn read_guest_path_a(memory: &GuestMemory, address: u64) -> Result<Option<String
             // than collapsing into the relative `foo` - which would
             // resolve against the working directory and stop resolving
             // the moment the process leaves its start directory (#1342).
-            return Ok(Some(rooted_drive_name(&path)));
+            return Ok(Some(rooted_scheme_name(&path)));
         }
         bytes.push(byte);
     }
@@ -314,5 +363,74 @@ mod drive_letter_tests {
             resolve_bare_path_from("sub", "c:\\appdata0.rpf"),
             Some("appdata0.rpf".to_owned())
         );
+    }
+
+    /// The `platform:` scheme a title builds for its package data names
+    /// the volume (asset) root in every spelling: through both readers
+    /// it keeps the root anchor the drive letters keep, case folds with
+    /// the rest of the path, and the resolved key ignores the working
+    /// directory - where the unschemed `platform:\...` form used to die
+    /// in name validation on its colon.
+    #[test]
+    fn platform_scheme_anchors_at_the_volume_root() {
+        let mut memory = mapped_memory();
+        narrow_at(&mut memory, 0x1000, "platform:/shaders/v2/tex.pso");
+        assert_eq!(
+            read_guest_path_a(&memory, 0x1000).expect("read"),
+            Some("\\shaders\\v2\\tex.pso".to_owned())
+        );
+        assert_eq!(
+            guest_path_a(&memory, 0x1000).expect("read"),
+            Some("shaders\\v2\\tex.pso".to_owned())
+        );
+        wide_at(&mut memory, 0x1100, "PLATFORM:\\Shaders\\V2\\Tex.PSO");
+        assert_eq!(
+            read_guest_path(&memory, 0x1100).expect("read"),
+            Some("\\shaders\\v2\\tex.pso".to_owned())
+        );
+        assert_eq!(
+            guest_path(&memory, 0x1100).expect("read"),
+            Some("shaders\\v2\\tex.pso".to_owned())
+        );
+        // The scheme alone is the root, a doubled separator after it
+        // still roots once, the slash-less form roots too, and a
+        // trailing separator names the directory without it.
+        narrow_at(&mut memory, 0x1200, "platform:/");
+        assert_eq!(
+            read_guest_path_a(&memory, 0x1200).expect("read"),
+            Some("\\".to_owned())
+        );
+        assert_eq!(
+            guest_path_a(&memory, 0x1200).expect("read"),
+            Some(String::new())
+        );
+        narrow_at(&mut memory, 0x1300, "platform://shaders/v2/");
+        assert_eq!(
+            read_guest_path_a(&memory, 0x1300).expect("read"),
+            Some("\\shaders\\v2".to_owned())
+        );
+        assert_eq!(
+            resolve_bare_path_from("sub", "platform:shaders/v2/tex.pso"),
+            Some("shaders\\v2\\tex.pso".to_owned())
+        );
+        assert_eq!(
+            resolve_bare_path_from("sub", "platform:/shaders/v2/"),
+            Some("shaders\\v2".to_owned())
+        );
+        // Dot segments resolve inside the root: a `..` at the scheme
+        // root stays there, so nothing climbs out of the volume.
+        assert_eq!(
+            resolve_bare_path_from("sub", "platform:/../outside"),
+            Some("outside".to_owned())
+        );
+        assert_eq!(
+            resolve_bare_path_from("sub", "platform:/shaders/../shaders/v2"),
+            Some("shaders\\v2".to_owned())
+        );
+        // Only the exact scheme maps: a longer prefix keeps its colon
+        // and stays the invalid name it always was.
+        assert_eq!(resolve_bare_path_from("sub", "platformx:/shaders"), None);
+        narrow_at(&mut memory, 0x1400, "platformx:/shaders");
+        assert_eq!(guest_path_a(&memory, 0x1400).expect("read"), None);
     }
 }

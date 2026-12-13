@@ -27,6 +27,46 @@ fn span(m: &GuestMemory, p: u64, n: usize, mode: &'static str) -> R<()> {
     }
     m.validate_access(p, n, mode).map_err(|_| INVALID)
 }
+/// Accelerate/vDSP on native ARM64 macOS; elsewhere the scalar radix-2
+/// transform below remains the fallback. `vDSP_Length` is `unsigned long`
+/// and `vDSP_Stride` is `long` (both 64-bit on this LP64 target), so
+/// `usize`/`isize` have the same layout; `FFTDirection`/`FFTRadix` are `int`.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[repr(C)]
+struct DSPSplitComplex {
+    realp: *mut f32,
+    imagp: *mut f32,
+}
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[link(name = "Accelerate", kind = "framework")]
+unsafe extern "C" {
+    fn vDSP_create_fftsetup(log2n: usize, radix: i32) -> *mut std::ffi::c_void;
+    fn vDSP_destroy_fftsetup(setup: *mut std::ffi::c_void);
+    fn vDSP_fft_zip(
+        setup: *mut std::ffi::c_void,
+        c: *const DSPSplitComplex,
+        ic: isize,
+        log2n: usize,
+        direction: i32,
+    );
+    fn vDSP_zvcma(
+        a: *const DSPSplitComplex,
+        ia: isize,
+        b: *const DSPSplitComplex,
+        ib: isize,
+        c: *const DSPSplitComplex,
+        ic: isize,
+        d: *mut DSPSplitComplex,
+        id: isize,
+        n: usize,
+    );
+    fn vDSP_vclr(c: *mut f32, ic: isize, n: usize);
+}
+/// `kFFTDirection_Forward` / `kFFTDirection_Inverse` from the vDSP header.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const FFT_FORWARD: i32 = 1;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const FFT_INVERSE: i32 = -1;
 /// Partitioned overlap-save convolution for one mono stream. The guest
 /// supplies the impulse response as frequency-domain partitions: each
 /// partition is `2 * block` floats holding `block` complex bins, and the
@@ -35,6 +75,10 @@ fn span(m: &GuestMemory, p: u64, n: usize, mode: &'static str) -> R<()> {
 /// not response data.
 struct Convolution {
     block: usize,
+    /// Impulse response with its imaginary part negated at activation
+    /// (pre-conjugated). Both multiply-accumulate paths then compute
+    /// `conj(ir) * spectrum`: `vDSP_zvcma` conjugates its first operand,
+    /// and the scalar fallback below applies the same conjugate.
     ir_re: Vec<f32>,
     ir_im: Vec<f32>,
     ring_re: Vec<f32>,
@@ -42,7 +86,17 @@ struct Convolution {
     ring_head: usize,
     fft_re: Vec<f32>,
     fft_im: Vec<f32>,
+    /// Persistent accumulate buffers, reused every block instead of a
+    /// per-block heap allocation and zeroed at the head of `process`.
+    acc_re: Vec<f32>,
+    acc_im: Vec<f32>,
+    /// `FFTSetup` for a `2 * block` transform, created once in `new` and
+    /// freed by `Drop` on the vDSP path; absent on the scalar fallback.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fft_setup: *mut std::ffi::c_void,
 }
+/// Scalar radix-2 fallback, used only where vDSP is unavailable.
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 fn fft(re: &mut [f32], im: &mut [f32], inverse: bool) {
     let n = re.len();
     debug_assert!(n.is_power_of_two() && im.len() == n);
@@ -95,9 +149,21 @@ impl Convolution {
         for p in 0..partitions {
             for b in 0..block {
                 ir_re.push(ir[p * width + 2 * b]);
-                ir_im.push(ir[p * width + 2 * b + 1]);
+                // Pre-conjugate (see the `ir_im` field): both MAC paths
+                // compute `conj(ir) * spectrum` from this storage.
+                ir_im.push(-ir[p * width + 2 * b + 1]);
             }
         }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let fft_setup = {
+            // Radix 2 for a `2 * block` transform; setup is created once
+            // here and freed in `Drop`, never per block.
+            let setup = unsafe { vDSP_create_fftsetup(width.trailing_zeros() as usize, 0) };
+            if setup.is_null() {
+                return None;
+            }
+            setup
+        };
         Some(Self {
             block,
             ir_re,
@@ -107,7 +173,34 @@ impl Convolution {
             ring_head: 0,
             fft_re: vec![0.0; width],
             fft_im: vec![0.0; width],
+            acc_re: vec![0.0; block],
+            acc_im: vec![0.0; block],
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            fft_setup,
         })
+    }
+    /// In-place `vDSP_fft_zip` on the existing split buffers, twice per
+    /// block (forward on the input, inverse before the output copy).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn fft_zip(&mut self, inverse: bool) {
+        debug_assert!(!self.fft_setup.is_null());
+        debug_assert!((2 * self.block).is_power_of_two());
+        let split = DSPSplitComplex {
+            realp: self.fft_re.as_mut_ptr(),
+            imagp: self.fft_im.as_mut_ptr(),
+        };
+        // SAFETY: `fft_setup` was created for exactly `2 * block` in `new`
+        // and is only used here, under the service `Mutex`; both buffers
+        // hold `2 * block` floats for the setup's whole lifetime.
+        unsafe {
+            vDSP_fft_zip(
+                self.fft_setup,
+                &split,
+                1,
+                (2 * self.block).trailing_zeros() as usize,
+                if inverse { FFT_INVERSE } else { FFT_FORWARD },
+            );
+        }
     }
     fn process(&mut self, input: &[f32], gains: [f32; 2], output: &mut [f32]) {
         let block = self.block;
@@ -117,12 +210,74 @@ impl Convolution {
         self.fft_re[..block].copy_from_slice(input);
         self.fft_re[block..].fill(0.0);
         self.fft_im.fill(0.0);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        self.fft_zip(false);
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         fft(&mut self.fft_re, &mut self.fft_im, false);
         let head = self.ring_head;
         self.ring_re[head * block..(head + 1) * block].copy_from_slice(&self.fft_re[..block]);
         self.ring_im[head * block..(head + 1) * block].copy_from_slice(&self.fft_im[..block]);
-        let mut acc_re = vec![0.0f32; block];
-        let mut acc_im = vec![0.0f32; block];
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            // SAFETY: both buffers hold exactly `block` floats and are not
+            // aliased by any other live reference for this call.
+            unsafe {
+                vDSP_vclr(self.acc_re.as_mut_ptr(), 1, block);
+                vDSP_vclr(self.acc_im.as_mut_ptr(), 1, block);
+            }
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            self.acc_re.fill(0.0);
+            self.acc_im.fill(0.0);
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            // Raw base pointers avoid holding field borrows across the
+            // per-partition calls; the vectors never move during `process`.
+            let (ir_re, ir_im) = (
+                self.ir_re.as_ptr() as *mut f32,
+                self.ir_im.as_ptr() as *mut f32,
+            );
+            let (ring_re, ring_im) = (
+                self.ring_re.as_ptr() as *mut f32,
+                self.ring_im.as_ptr() as *mut f32,
+            );
+            let (acc_re, acc_im) = (self.acc_re.as_mut_ptr(), self.acc_im.as_mut_ptr());
+            for k in 0..partitions {
+                let slot = if head >= k {
+                    head - k
+                } else {
+                    head + partitions - k
+                };
+                // SAFETY: `k`/`slot` index whole partitions inside buffers
+                // of `partitions * block` floats; `acc` holds `block`
+                // floats. `vDSP_zvcma` computes `conj(A) * B + C` into `D`;
+                // `A` is the pre-conjugated IR and `C`/`D` intentionally
+                // share the accumulator (per-element in-place, verified
+                // against the vDSP header maps and the tests below).
+                unsafe {
+                    let a = DSPSplitComplex {
+                        realp: ir_re.add(k * block),
+                        imagp: ir_im.add(k * block),
+                    };
+                    let b = DSPSplitComplex {
+                        realp: ring_re.add(slot * block),
+                        imagp: ring_im.add(slot * block),
+                    };
+                    let c = DSPSplitComplex {
+                        realp: acc_re,
+                        imagp: acc_im,
+                    };
+                    let mut d = DSPSplitComplex {
+                        realp: acc_re,
+                        imagp: acc_im,
+                    };
+                    vDSP_zvcma(&a, 1, &b, 1, &c, 1, &mut d, 1, block);
+                }
+            }
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         for k in 0..partitions {
             let slot = if head >= k {
                 head - k
@@ -135,29 +290,59 @@ impl Convolution {
                     self.ring_im[slot * block + b],
                 );
                 let (hr, hi) = (self.ir_re[k * block + b], self.ir_im[k * block + b]);
-                acc_re[b] += xr * hr - xi * hi;
-                acc_im[b] += xr * hi + xi * hr;
+                // `conj(ir) * spectrum` for the pre-conjugated storage,
+                // matching the `vDSP_zvcma` form above.
+                self.acc_re[b] += xr * hr + xi * hi;
+                self.acc_im[b] += -xr * hi + xi * hr;
             }
         }
         self.ring_head = if head + 1 == partitions { 0 } else { head + 1 };
-        self.fft_re[..block].copy_from_slice(&acc_re);
-        self.fft_im[..block].copy_from_slice(&acc_im);
+        self.fft_re[..block].copy_from_slice(&self.acc_re);
+        self.fft_im[..block].copy_from_slice(&self.acc_im);
         self.fft_re[block] = 0.0;
         self.fft_im[block] = 0.0;
         for b in 1..block {
-            self.fft_re[2 * block - b] = acc_re[b];
-            self.fft_im[2 * block - b] = -acc_im[b];
+            self.fft_re[2 * block - b] = self.acc_re[b];
+            self.fft_im[2 * block - b] = -self.acc_im[b];
         }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        self.fft_zip(true);
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         fft(&mut self.fft_re, &mut self.fft_im, true);
         let step = (gains[1] - gains[0]) / block as f32;
-        // The transform pair above is unnormalized in both directions, so
-        // the second half carries a factor of two over a 1/N inverse FFT.
+        // The transform pair is unnormalized in both directions — the
+        // scalar pair, and `vDSP_fft_zip` too (verified on this machine:
+        // an impulse spectrum inverse-transforms to N at bin 0, and a
+        // forward+inverse roundtrip returns N * x, so neither direction
+        // applies a 1/N factor) — so the second half carries a factor of
+        // two over a 1/N inverse FFT and this scale is `2 / (2 * block)`
+        // on both paths, unchanged.
         let scale = 2.0 / (2 * block) as f32;
         for (i, out) in output.iter_mut().enumerate() {
             *out = self.fft_re[block + i] * scale * (gains[0] + step * i as f32);
         }
     }
 }
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl Drop for Convolution {
+    fn drop(&mut self) {
+        if !self.fft_setup.is_null() {
+            // SAFETY: the setup was created by `vDSP_create_fftsetup` in
+            // `new`, is owned solely by this `Convolution`, and is used
+            // nowhere after the drop.
+            unsafe { vDSP_destroy_fftsetup(self.fft_setup) };
+            self.fft_setup = std::ptr::null_mut();
+        }
+    }
+}
+// SAFETY: `Convolution` is only ever reached through `State`, which
+// `register` holds behind an `Arc<Mutex<_>>` and locks before every
+// `invoke`. The raw FFT-setup pointer is therefore never accessed
+// concurrently, and the setup is used only by the thread holding that
+// lock; moving a whole `Convolution` between threads under that
+// discipline cannot alias the setup or the split buffers.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+unsafe impl Send for Convolution {}
 struct Stream {
     client: u64,
     status: u64,

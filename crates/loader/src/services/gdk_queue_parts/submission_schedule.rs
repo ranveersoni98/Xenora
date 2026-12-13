@@ -67,6 +67,37 @@ fn spawn_pool_worker(
     Ok(Ok(()))
 }
 
+/// Queue a callback for pump (or guest dispatch) delivery without the
+/// per-port pending cap `QueueHandles::submit` enforces. Used when a
+/// ThreadPool submission cannot spawn a worker right now — the guest
+/// thread table is at its ceiling — and when the pending queue itself
+/// is at `MAX_CALLBACKS_PER_PORT`: the submission must not be dropped
+/// or errored (a running callback may be blocked waiting for this one
+/// to run), so it waits host-side and the pump delivers it when a
+/// thread slot frees. The guest-thread ceiling itself is unchanged;
+/// this only moves the wait from the submitting guest to the host
+/// pending queue.
+fn queue_callback_for_pump(
+    queues: &mut QueueHandles,
+    handle: u64,
+    port: u32,
+    mut callback: ScheduledCallback,
+) -> Result<(), u32> {
+    let queue = queues.queues.get(&handle).ok_or(ERROR_INVALID_HANDLE)?;
+    callback.owner = queue.id;
+    let port_handle = *queue
+        .ports
+        .get(port as usize)
+        .ok_or(ERROR_INVALID_PARAMETER)?;
+    let pending = queues.pending.entry(port_handle).or_default();
+    let index = pending.partition_point(|item| match (item.ready_ticks, callback.ready_ticks) {
+        (Some(item), Some(callback)) => item <= callback,
+        _ => item.ready_at <= callback.ready_at,
+    });
+    pending.insert(index, callback);
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)] // mirrors the ABI-shaped callback parameters
 pub(super) fn schedule_callback_plan(
     state: &ServicesState,
@@ -140,7 +171,10 @@ pub(super) fn schedule_callback_plan(
                     cancelled: false,
                 },
             };
-            if let Err(err) = queues.submit(handle, port, callback) {
+            // At the pending cap this queues host-side for later pump
+            // delivery instead of erroring: an error here would drop a
+            // submission a blocked callback may be waiting on.
+            if let Err(err) = queue_callback_for_pump(&mut queues, handle, port, callback) {
                 return Ok(Err(guest_hresult(Err(err))));
             }
             state.gdk_queue_changed.notify_all();
@@ -152,13 +186,49 @@ pub(super) fn schedule_callback_plan(
         }
     };
     let _ = mode;
-    if let Err(err) = spawn_pool_worker(state, teb, memory, owner, port, entry, args, kind)? {
-        return Ok(Err(guest_hresult(Err(err))));
+    match spawn_pool_worker(state, teb, memory, owner, port, entry, args, kind)? {
+        Ok(()) => Ok(Ok(SubmissionOutcome {
+            monitors,
+            immediate: None,
+        })),
+        Err(err) if err == ERROR_OUTOFMEMORY => {
+            // Grow-on-block within the fixed guest-thread table: every
+            // running worker holds a thread, so a callback blocked on a
+            // further queued callback can exhaust the table. Queue this
+            // submission for the pump to spawn when a slot frees and
+            // still answer success, instead of losing the callback to
+            // ERROR_OUTOFMEMORY. Monitors keep their submission-time
+            // delivery through the returned outcome, exactly as on the
+            // queued path above.
+            let callback = ScheduledCallback {
+                owner: 0,
+                termination: false,
+                kind,
+                ready_at: Instant::now(),
+                ready_ticks: Some(state.clock.performance_count()),
+                invoke_args,
+                callback: GuestCallback {
+                    entry,
+                    context: if invoke_args.is_none() { args[0] } else { 0 },
+                    cancelled: false,
+                },
+            };
+            let queued = {
+                let mut queues = state.gdk_queues.lock().expect("GDK queue handle table");
+                queue_callback_for_pump(&mut queues, handle, port, callback)
+            };
+            if let Err(queue_err) = queued {
+                return Ok(Err(guest_hresult(Err(queue_err))));
+            }
+            state.gdk_queue_changed.notify_all();
+            state.hooks.signal();
+            Ok(Ok(SubmissionOutcome {
+                monitors,
+                immediate: None,
+            }))
+        }
+        Err(err) => Ok(Err(guest_hresult(Err(err)))),
     }
-    Ok(Ok(SubmissionOutcome {
-        monitors,
-        immediate: None,
-    }))
 }
 
 #[allow(clippy::too_many_arguments)] // mirrors the ABI-shaped callback parameters

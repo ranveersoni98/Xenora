@@ -84,6 +84,7 @@ fn draw(vertical: bool, sampler: SamplerDesc) -> Result<Vec<u8>, GraphicsError> 
             width: size.0,
             height: size.1,
             bytes: &bytes,
+            content_hash: None,
         },
         sampler,
     })

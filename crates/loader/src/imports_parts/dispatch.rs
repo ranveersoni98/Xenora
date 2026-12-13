@@ -80,17 +80,39 @@ impl ImportRegistry {
 
     /// Check if target RIP matches a synthetic service trampoline.
     pub fn is_service_trampoline(&self, rip: u64) -> bool {
-        rip == CALLBACK_RETURN
-            || rip == ENTRY_RETURN
-            || rip == crate::exceptions::EXCEPTION_RETURN
-            || rip == crate::exceptions::SCOPE_RETURN
-            || rip == crate::exceptions::FILTER_RETURN
-            || rip == crate::exceptions::EH3_RETURN
-            || rip == crate::exceptions::EH3_CATCH
-            || rip == crate::tls::TLS_CALLBACK_RETURN
-            || rip == crate::services::threads::THREAD_RETURN
-            || self.trampoline_to_service.contains_key(&rip)
-            || self.dynamic_trampolines.get(rip).is_some()
+        // Range gate before any hash/lock lookup: this runs at every DBT
+        // block entry and almost every guest RIP is plain guest code.
+        // Every trampoline address is arithmetic from
+        // `IMPORT_TRAMPOLINE_BASE_VA`: the return sentinels below it are
+        // one stride apart down to `EH3_CATCH`, and both bound trampolines
+        // (`bind_slot`) and dynamic ones (`trampoline_address`) sit at
+        // `BASE + index * STRIDE` for a service index. `handlers` only
+        // ever grows (registration appends), so `handlers.len()` is a
+        // conservative high-water bound on those indices — stale-high
+        // after a revoke is fine, it only admits a hash lookup that then
+        // misses. The bound is also an invariant `dispatch` itself relies
+        // on, indexing `handlers[service_idx]`.
+        if rip < crate::exceptions::EH3_CATCH {
+            return false;
+        }
+        if rip < IMPORT_TRAMPOLINE_BASE_VA {
+            return rip == CALLBACK_RETURN
+                || rip == ENTRY_RETURN
+                || rip == crate::exceptions::EXCEPTION_RETURN
+                || rip == crate::exceptions::SCOPE_RETURN
+                || rip == crate::exceptions::FILTER_RETURN
+                || rip == crate::exceptions::EH3_RETURN
+                || rip == crate::exceptions::EH3_CATCH
+                || rip == crate::tls::TLS_CALLBACK_RETURN
+                || rip == crate::services::threads::THREAD_RETURN;
+        }
+        let offset = rip - IMPORT_TRAMPOLINE_BASE_VA;
+        if offset % IMPORT_TRAMPOLINE_STRIDE != 0
+            || offset / IMPORT_TRAMPOLINE_STRIDE >= self.handlers.len() as u64
+        {
+            return false;
+        }
+        self.trampoline_to_service.contains_key(&rip) || self.dynamic_trampolines.get(rip).is_some()
     }
 
     /// Dispatch a service call when guest RIP hits a service trampoline.
@@ -191,13 +213,11 @@ impl ImportRegistry {
         let descriptor = &self.handlers[service_idx];
 
         let cxciii_trace = cxciii_graphics_trace_enabled()
-            && (
-                descriptor.module.contains("d3d12")
+            && (descriptor.module.contains("d3d12")
                 || descriptor.module.contains("dxgi")
                 || descriptor.module.contains("D3D12")
                 || descriptor.module.contains("DXGI")
-                || descriptor.module.contains("xmem")
-            );
+                || descriptor.module.contains("xmem"));
 
         if service_trace_enabled() || cxciii_trace {
             // Sampled trace: one decision per call (first 200 per symbol,
@@ -233,8 +253,11 @@ impl ImportRegistry {
             if phoenix_lv_trace {
                 eprintln!(
                     "[phoenix-lv-call] module={} symbol={:?} teb={:#x} caller={:?} rsp={:#x}",
-                    descriptor.module, descriptor.symbol, cpu.gs_base,
-                    phoenix_lv_caller, phoenix_lv_rsp,
+                    descriptor.module,
+                    descriptor.symbol,
+                    cpu.gs_base,
+                    phoenix_lv_caller,
+                    phoenix_lv_rsp,
                 );
             }
             let result = self.dispatch_service(service_idx, cpu, memory);
@@ -254,8 +277,12 @@ impl ImportRegistry {
                     && phoenix_lv_rsp.checked_add(8) == Some(cpu.get(Register::Rsp));
                 eprintln!(
                     "[phoenix-lv-return] module={} symbol={:?} teb={:#x} direct_return={} next_rip={:#x} raw_rax={:#x} result={result:?}",
-                    descriptor.module, descriptor.symbol, cpu.gs_base,
-                    returned, cpu.rip, cpu.get(Register::Rax),
+                    descriptor.module,
+                    descriptor.symbol,
+                    cpu.gs_base,
+                    returned,
+                    cpu.rip,
+                    cpu.get(Register::Rax),
                 );
             }
             if sampled {
@@ -269,13 +296,25 @@ impl ImportRegistry {
         let result = self.dispatch_service(service_idx, cpu, memory);
         if let Err(reason) = &result {
             if fault_trace_enabled()
-                && !matches!(reason, ExitReason::GuestYield | ExitReason::GuestBlocked | ExitReason::ProcessExit(_)) {
+                && !matches!(
+                    reason,
+                    ExitReason::GuestYield | ExitReason::GuestBlocked | ExitReason::ProcessExit(_)
+                )
+            {
                 let descriptor = &self.handlers[service_idx];
                 let rsp = cpu.get(Register::Rsp);
-                eprintln!("[xcviii-service-fail] module={} symbol={:?} status={:?} reason={reason:?} rip={:#x} stack_top={:?} rcx={:#x} rdx={:#x} r8={:#x} r9={:#x}",
-                    descriptor.module, descriptor.symbol, descriptor.status, cpu.rip,
-                    memory.read_u64(rsp).ok(), cpu.get(Register::Rcx), cpu.get(Register::Rdx),
-                    cpu.get(Register::R8), cpu.get(Register::R9));
+                eprintln!(
+                    "[xcviii-service-fail] module={} symbol={:?} status={:?} reason={reason:?} rip={:#x} stack_top={:?} rcx={:#x} rdx={:#x} r8={:#x} r9={:#x}",
+                    descriptor.module,
+                    descriptor.symbol,
+                    descriptor.status,
+                    cpu.rip,
+                    memory.read_u64(rsp).ok(),
+                    cpu.get(Register::Rcx),
+                    cpu.get(Register::Rdx),
+                    cpu.get(Register::R8),
+                    cpu.get(Register::R9)
+                );
             }
         }
         result

@@ -37,7 +37,19 @@ impl GraphicsContext {
         device: GraphicsHandle,
         memory: &GuestMemory,
         constants: &[AbiBufferStream],
-    ) -> Result<Vec<(u8, u8, TextureFormat, u32, u32, Vec<u8>, SamplerDesc)>, GraphicsError> {
+    ) -> Result<
+        Vec<(
+            u8,
+            u8,
+            TextureFormat,
+            u32,
+            u32,
+            Vec<u8>,
+            Option<(u64, u64)>,
+            SamplerDesc,
+        )>,
+        GraphicsError,
+    > {
         if plan.textures.is_empty() {
             return Ok(Vec::new());
         }
@@ -208,7 +220,7 @@ impl GraphicsContext {
                 }
             };
             phoenix_v46_validate_sampler(&sampler)?;
-            let (format, width, height, bytes) = match srv {
+            let (format, width, height, bytes, content_hash) = match srv {
                 Descriptor::Srv {
                     resource,
                     format,
@@ -228,7 +240,7 @@ impl GraphicsContext {
                     {
                         return Err(GraphicsError::ResourceLifetimeViolation);
                     }
-                    self.read_sampled_texture_level(resource, memory, format, level)?
+                    self.read_sampled_texture_level_with_hash(resource, memory, format, level)?
                 }
                 Descriptor::PhoenixV17MsaaSrv {
                     resource,
@@ -237,7 +249,8 @@ impl GraphicsContext {
                     if st.target_handle == Some(resource) || st.depth_target == Some(resource) {
                         return Err(GraphicsError::ResourceLifetimeViolation);
                     }
-                    self.phoenix_v370_sample_bgra(resource, device, memory)?
+                    let (f, w, h, b) = self.phoenix_v370_sample_bgra(resource, device, memory)?;
+                    (f, w, h, b, None)
                 }
                 Descriptor::PhoenixV17MsaaSrv {
                     resource,
@@ -246,7 +259,8 @@ impl GraphicsContext {
                     if st.target_handle == Some(resource) || st.depth_target == Some(resource) {
                         return Err(GraphicsError::ResourceLifetimeViolation);
                     }
-                    self.phoenix_v369_sample_alpha(resource, device, memory)?
+                    let (f, w, h, b) = self.phoenix_v369_sample_alpha(resource, device, memory)?;
+                    (f, w, h, b, None)
                 }
                 // A real null SRV has specific per-format behavior. No fake
                 // black texture is substituted for unknown/missing views.
@@ -267,9 +281,17 @@ impl GraphicsContext {
                 .checked_add(bytes.len())
                 .filter(|v| *v <= 128 * 1024 * 1024)
                 .ok_or(GraphicsError::InvalidDescriptor)?;
-            out.push((b.texture, b.sampler, format, width, height, bytes, sampler));
+            out.push((
+                b.texture,
+                b.sampler,
+                format,
+                width,
+                height,
+                bytes,
+                content_hash,
+                sampler,
+            ));
         }
         Ok(out)
     }
 }
-

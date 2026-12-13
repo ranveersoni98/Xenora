@@ -7,8 +7,7 @@ static DROPPED_COMPUTE_DISPATCHES: std::sync::atomic::AtomicU64 =
 
 /// Sum of the requested group counts of those dropped dispatches,
 /// saturating at `u64::MAX`.
-static DROPPED_COMPUTE_GROUPS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static DROPPED_COMPUTE_GROUPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Dropped dispatches *attributable to the guest `XboxBvhBuilder.dll`
 /// builder compute*, counted separately from the generic compute drops
@@ -46,6 +45,27 @@ static DROPPED_BVH_BUILDER_DISPATCHES: std::sync::atomic::AtomicU64 =
 /// dropped dispatches, saturating at `u64::MAX`.
 static DROPPED_BVH_BUILDER_GROUPS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+
+/// Per-tag occurrence counters for the formerly ungated per-command
+/// `eprintln!` diagnostics in this file. Each site counts every
+/// occurrence (the counter is the evidence record) but emits its line
+/// only for the first occurrence and every 120th thereafter — the
+/// sampling shape the presentation frame-evidence line already uses
+/// (`seq == 1 || seq % 120 == 0` in presentation.rs) — so a hot draw
+/// loop no longer pays for formatting and writing a line per command.
+static DSV_BIND_LOG_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static V30_WAIT_LOG_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static V30_WRITE_LOG_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MRT_DRAW_DROP_LOG_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DRAW_DROP_LOG_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RAW_CLEAR_LOG_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Advance `counter` and return `Some(n)` when the caller should emit
+/// its sampled log line (first occurrence and every 120th), else `None`.
+fn submit_sync_log_sample(counter: &'static std::sync::atomic::AtomicU64) -> Option<u64> {
+    let n = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    (n == 1 || n % 120 == 0).then_some(n)
+}
 
 impl GraphicsContext {
     /// How many recorded compute dispatches execution has counted-dropped
@@ -154,6 +174,43 @@ impl GraphicsContext {
         Ok(())
     }
 
+    /// Record `(heap_id, slot)` as a holder of guest `record` bytes in
+    /// the reverse mirror index. Re-inserting the same slot under the
+    /// same bytes (a re-learn) is a no-op, so candidates never duplicate.
+    fn mirror_index_insert(
+        index: &mut HashMap<[u8; 32], Vec<(u32, usize)>>,
+        record: &[u8; 32],
+        heap_id: u32,
+        slot: usize,
+    ) {
+        let candidates = index.entry(*record).or_default();
+        if !candidates.contains(&(heap_id, slot)) {
+            candidates.push((heap_id, slot));
+        }
+    }
+
+    /// Drop `(heap_id, slot)` from `record`'s candidate list in the
+    /// reverse mirror index, removing the key when its last candidate
+    /// goes. Records are only ever forgotten under the exact bytes the
+    /// slot held, so other slots sharing those bytes keep their entry.
+    fn mirror_index_forget(
+        index: &mut HashMap<[u8; 32], Vec<(u32, usize)>>,
+        record: &[u8; 32],
+        heap_id: u32,
+        slot: usize,
+    ) {
+        let now_empty = match index.get_mut(record) {
+            Some(candidates) => {
+                candidates.retain(|&candidate| candidate != (heap_id, slot));
+                candidates.is_empty()
+            }
+            None => false,
+        };
+        if now_empty {
+            index.remove(record);
+        }
+    }
+
     /// Re-mirror bound descriptor-heap guest records before a draw or
     /// dispatch resolves them.
     ///
@@ -178,17 +235,26 @@ impl GraphicsContext {
     ///   bytes exactly match a mirrored record of another slot whose
     ///   guest bytes still read back equal, this slot adopts that
     ///   slot's host descriptor — the memcpy semantics the title
-    ///   relies on, with no guest record format assumed. A changed
-    ///   record matching no mirrored source keeps its host descriptor
-    ///   (only the invalidation lands): decoding title-constructed
-    ///   hardware records needs a format decoder Xenora does not have
-    ///   in-tree, which stays a documented research task, not a silent
-    ///   guess.
+    ///   relies on, with no guest record format assumed. The source is
+    ///   found through `descriptor_mirror_index` (guest bytes ->
+    ///   `(heap, slot)` candidates), maintained at every mirror
+    ///   insert/remove site, so resolution is one hash lookup plus
+    ///   verification of the identical-record candidates rather than a
+    ///   scan of every heap's mirrored slots. A changed record matching
+    ///   no mirrored source keeps its host descriptor (only the
+    ///   invalidation lands): decoding title-constructed hardware
+    ///   records needs a format decoder Xenora does not have in-tree,
+    ///   which stays a documented research task, not a silent guess.
     ///
     /// Cost is bounded: per bound heap, the first 16 slots plus the
     /// first 16 slots of every bound table into that heap, deduplicated
     /// and capped at 256 slots per heap per call, one 32-byte guest read
-    /// each. Heaps whose guest range is unmapped (synthetic ranges the
+    /// each. The table-base and checked-slot scratch are fixed stack
+    /// arrays (64 tables, at most 16 + 64*16 candidates), so this
+    /// per-draw path allocates nothing; hoisting that scratch into the
+    /// per-list exec state instead would need a proof that bindings
+    /// cannot mutate mid-list, which this change deliberately does not
+    /// claim. Heaps whose guest range is unmapped (synthetic ranges the
     /// service did not map) are skipped — host slots stay authoritative
     /// there. All-zero records are unwritten slots and are neither
     /// learned nor adopted from.
@@ -207,14 +273,20 @@ impl GraphicsContext {
         const MAX_MIRRORED_SLOTS: usize = 4096;
 
         let bound_heaps: [Option<u32>; 2] = [bindings.srv_heap, bindings.sampler_heap];
-        // Bound table bases per heap, decoded once: (parameter, heap_id, base_index).
-        let mut table_bases: Vec<(usize, u32, usize)> = Vec::new();
+        // Bound table bases per heap, decoded once: (parameter, heap_id,
+        // base_index). `bindings.tables` is a fixed [Option; 64], so the
+        // decoded bases fit a stack array of the same size; entries past
+        // `table_base_count` are unused padding.
+        let mut table_bases: [(usize, u32, usize); 64] = [(0, 0, 0); 64];
+        let mut table_base_count = 0usize;
         for (parameter, base) in bindings.tables.iter().enumerate() {
             let Some(base) = base else { continue };
             if let Some((handle, index)) = self.decode_gpu_descriptor_handle(base.0) {
-                table_bases.push((parameter, handle.id, index as usize));
+                table_bases[table_base_count] = (parameter, handle.id, index as usize);
+                table_base_count += 1;
             }
         }
+        let table_bases = &table_bases[..table_base_count];
 
         for heap_id in bound_heaps.into_iter().flatten() {
             let Some(heap) = self.descriptor_heaps.get(&heap_id) else {
@@ -222,22 +294,41 @@ impl GraphicsContext {
             };
             let heap_len = heap.slots.len();
             let guest_base = heap.effective_cpu_base();
-            // Slots to check (deduped below).
-            let mut checked: Vec<usize> = (0..heap_len.min(HEAD_SLOTS)).collect();
-            for &(_, table_heap, base_index) in &table_bases {
+            // Slots to check (deduped below), on the stack: the head
+            // range plus at most HEAD_SLOTS per bound table (at most 64
+            // tables), so the candidate count is fixed at
+            // HEAD_SLOTS * 65 before dedup/cap.
+            const MAX_CANDIDATE_SLOTS: usize = HEAD_SLOTS * 65;
+            let mut checked: [usize; MAX_CANDIDATE_SLOTS] = [0; MAX_CANDIDATE_SLOTS];
+            let mut checked_count = heap_len.min(HEAD_SLOTS);
+            for (offset, slot) in checked[..checked_count].iter_mut().enumerate() {
+                *slot = offset;
+            }
+            for &(_, table_heap, base_index) in table_bases {
                 if table_heap == heap_id {
                     let end = base_index.saturating_add(HEAD_SLOTS).min(heap_len);
-                    checked.extend(base_index.min(heap_len)..end);
+                    for slot in base_index.min(heap_len)..end {
+                        checked[checked_count] = slot;
+                        checked_count += 1;
+                    }
                 }
             }
-            checked.sort_unstable();
-            checked.dedup();
-            checked.truncate(MAX_CHECKED_SLOTS);
+            let checked_slice = &mut checked[..checked_count];
+            checked_slice.sort_unstable();
+            let mut write = 0usize;
+            for read in 0..checked_slice.len() {
+                let value = checked_slice[read];
+                if write == 0 || value != checked_slice[write - 1] {
+                    checked_slice[write] = value;
+                    write += 1;
+                }
+            }
+            let checked_slice = &checked_slice[..write.min(MAX_CHECKED_SLOTS)];
 
             let mut heap_changed = false;
-            for slot in checked {
-                let Some(address) = guest_base
-                    .checked_add(slot as u64 * u64::from(DESCRIPTOR_HANDLE_INCREMENT))
+            for &slot in checked_slice {
+                let Some(address) =
+                    guest_base.checked_add(slot as u64 * u64::from(DESCRIPTOR_HANDLE_INCREMENT))
                 else {
                     continue;
                 };
@@ -264,10 +355,16 @@ impl GraphicsContext {
                                 || heap.mirror_records.contains_key(&slot))
                         {
                             heap.mirror_records.insert(slot, record);
+                            Self::mirror_index_insert(
+                                &mut self.descriptor_mirror_index,
+                                &record,
+                                heap_id,
+                                slot,
+                            );
                         }
                     }
                     Some(previous) if previous == record => {}
-                    Some(_) => {
+                    Some(previous) => {
                         // Changed by a plain store no device call reported.
                         // Re-resolve by verbatim copy from a mirrored
                         // source slot whose guest bytes still match.
@@ -277,6 +374,20 @@ impl GraphicsContext {
                             .get_mut(&heap_id)
                             .expect("heap checked above still lives");
                         heap.mirror_records.insert(slot, record);
+                        // The slot's bytes changed under the old index
+                        // entry: forget the previous record, index the new.
+                        Self::mirror_index_forget(
+                            &mut self.descriptor_mirror_index,
+                            &previous,
+                            heap_id,
+                            slot,
+                        );
+                        Self::mirror_index_insert(
+                            &mut self.descriptor_mirror_index,
+                            &record,
+                            heap_id,
+                            slot,
+                        );
                         heap.revision = heap.revision.saturating_add(1);
                         heap.guest_write_epoch = heap.guest_write_epoch.saturating_add(1);
                         if let Some(descriptor) = adopted {
@@ -291,7 +402,7 @@ impl GraphicsContext {
                     .descriptor_heaps
                     .get(&heap_id)
                     .map_or(0, |heap| heap.revision);
-                for &(parameter, table_heap, _) in &table_bases {
+                for &(parameter, table_heap, _) in table_bases {
                     if table_heap == heap_id {
                         bindings.table_revisions[parameter] = Some(revision);
                     }
@@ -304,9 +415,19 @@ impl GraphicsContext {
     }
 
     /// The host descriptor of a mirrored slot in another heap whose
-    /// current guest record still exactly equals `record`, if any. The
-    /// source guest record is re-read before adopting so a stale mirror
-    /// entry cannot lend its descriptor to a different record.
+    /// current guest record still exactly equals `record`, if any.
+    ///
+    /// Resolution is one reverse-index hash lookup
+    /// (`descriptor_mirror_index`): only slots whose mirrored bytes are
+    /// exactly `record` are candidates, instead of scanning every heap's
+    /// mirrored slots (up to the 4096-per-heap cap each) and re-reading
+    /// guest memory per byte-match. Each candidate is still verified
+    /// before adopting — its heap must still mirror `record` at that
+    /// slot, and the live guest bytes must still read back equal — so a
+    /// stale candidate whose guest record changed by a plain store
+    /// since it was learned cannot lend its descriptor. Verification
+    /// work is bounded by the number of slots holding these exact bytes
+    /// (the duplicate set), never by the total mirror population.
     fn descriptor_copy_source(
         &self,
         record: &[u8; 32],
@@ -314,24 +435,29 @@ impl GraphicsContext {
         _exclude_slot: usize,
         memory: &GuestMemory,
     ) -> Option<Descriptor> {
-        for (heap_id, source) in &self.descriptor_heaps {
-            if *heap_id == exclude_heap {
+        let candidates = self.descriptor_mirror_index.get(record)?;
+        for &(heap_id, slot) in candidates {
+            if heap_id == exclude_heap {
                 continue;
             }
-            for (slot, mirrored) in &source.mirror_records {
-                if mirrored != record {
-                    continue;
-                }
-                let Some(descriptor) = source.slots.get(*slot) else {
-                    continue;
-                };
-                let base = source.effective_cpu_base();
-                let address = base
-                    .checked_add(*slot as u64 * u64::from(DESCRIPTOR_HANDLE_INCREMENT))?;
-                let mut current = [0u8; 32];
-                if memory.read_bytes(address, &mut current).is_ok() && &current == record {
-                    return Some(descriptor);
-                }
+            let Some(source) = self.descriptor_heaps.get(&heap_id) else {
+                continue;
+            };
+            if source.mirror_records.get(&slot) != Some(record) {
+                continue;
+            }
+            let Some(descriptor) = source.slots.get(slot) else {
+                continue;
+            };
+            let base = source.effective_cpu_base();
+            let Some(address) =
+                base.checked_add(slot as u64 * u64::from(DESCRIPTOR_HANDLE_INCREMENT))
+            else {
+                continue;
+            };
+            let mut current = [0u8; 32];
+            if memory.read_bytes(address, &mut current).is_ok() && &current == record {
+                return Some(descriptor);
             }
         }
         None
@@ -396,9 +522,11 @@ impl GraphicsContext {
             GraphicsCommand::UavBarrier {
                 resource: Some(named),
             } => *named == resource,
-            GraphicsCommand::SetRenderTargets { color_target, additional, .. } => {
-                color_target == &Some(resource) || additional.contains(&Some(resource))
-            }
+            GraphicsCommand::SetRenderTargets {
+                color_target,
+                additional,
+                ..
+            } => color_target == &Some(resource) || additional.contains(&Some(resource)),
             GraphicsCommand::ClearRenderTarget { target, .. }
             | GraphicsCommand::PhoenixV18AttachmentClear { target, .. }
             | GraphicsCommand::PhoenixV366ColorClear { target, .. } => *target == resource,
@@ -434,7 +562,9 @@ impl GraphicsContext {
                 resource: Some(resource),
             } => push(*resource),
             GraphicsCommand::SetRenderTargets {
-                color_target: Some(target), additional, ..
+                color_target: Some(target),
+                additional,
+                ..
             } => {
                 push(*target);
                 out.extend(additional.iter().flatten().copied());
@@ -673,21 +803,17 @@ impl GraphicsContext {
             // An unmet wait in the synchronous executor has no producer to
             // pump, so it stays the historical hard error. The cooperative
             // V36 queue suspends instead.
-            let failure = match self.phoenix_v36_apply_command_at(
-                &mut ctx,
-                &mut st,
-                list,
-                command_index,
-            ) {
-                Ok(true) => None,
-                Ok(false) => Some((
-                    GraphicsError::Unsupported(
-                        "V30 pending memory wait requires asynchronous queue scheduling",
-                    ),
-                    true,
-                )),
-                Err(e) => Some((e, false)),
-            };
+            let failure =
+                match self.phoenix_v36_apply_command_at(&mut ctx, &mut st, list, command_index) {
+                    Ok(true) => None,
+                    Ok(false) => Some((
+                        GraphicsError::Unsupported(
+                            "V30 pending memory wait requires asynchronous queue scheduling",
+                        ),
+                        true,
+                    )),
+                    Err(e) => Some((e, false)),
+                };
             if let Some((e, unmet_wait)) = failure {
                 // Only an unmet wait drops this submission's in-flight entry
                 // (preflight made it unique for this list): no work ran for
@@ -840,7 +966,9 @@ impl GraphicsContext {
                     Some(CopyPayload::SetProvisionedDxilPipeline { id: *id })
                 }
                 GraphicsCommand::SetRdna2Pipeline { pipeline } => {
-                    Some(CopyPayload::SetRdna2Pipeline { pipeline: *pipeline })
+                    Some(CopyPayload::SetRdna2Pipeline {
+                        pipeline: *pipeline,
+                    })
                 }
                 GraphicsCommand::SetProvisionedDxilRoot => {
                     Some(CopyPayload::SetProvisionedDxilRoot)
@@ -860,9 +988,9 @@ impl GraphicsContext {
                     before: *before,
                     after: *after,
                 }),
-                GraphicsCommand::UavBarrier { resource } => {
-                    Some(CopyPayload::UavBarrier { resource: *resource })
-                }
+                GraphicsCommand::UavBarrier { resource } => Some(CopyPayload::UavBarrier {
+                    resource: *resource,
+                }),
                 GraphicsCommand::SetRenderTargets {
                     additional,
                     color_target,
@@ -873,7 +1001,9 @@ impl GraphicsContext {
                     clear_color: *clear_color,
                 }),
                 GraphicsCommand::PhoenixV371StencilRef { reference } => {
-                    Some(CopyPayload::PhoenixV371StencilRef { reference: *reference })
+                    Some(CopyPayload::PhoenixV371StencilRef {
+                        reference: *reference,
+                    })
                 }
                 GraphicsCommand::PhoenixV372BlendFactor { factor } => {
                     Some(CopyPayload::PhoenixV372BlendFactor { factor: *factor })
@@ -890,12 +1020,10 @@ impl GraphicsContext {
                 GraphicsCommand::PhoenixV368DepthTarget { depth } => {
                     Some(CopyPayload::PhoenixV368DepthTarget { depth: *depth })
                 }
-                GraphicsCommand::SetViewport { width, height } => {
-                    Some(CopyPayload::SetViewport {
-                        width: *width,
-                        height: *height,
-                    })
-                }
+                GraphicsCommand::SetViewport { width, height } => Some(CopyPayload::SetViewport {
+                    width: *width,
+                    height: *height,
+                }),
                 GraphicsCommand::SetScissorRect {
                     left,
                     top,
@@ -1026,7 +1154,9 @@ impl GraphicsContext {
                 CopyPayload::PhoenixV368DepthTarget { depth } => {
                     st.depth_target = depth;
                     st.pending_clear = false;
-                    eprintln!("[PHOENIX-V36.8-DSV-BIND] {depth:?}");
+                    if let Some(n) = submit_sync_log_sample(&DSV_BIND_LOG_COUNT) {
+                        eprintln!("[PHOENIX-V36.8-DSV-BIND] count={n} {depth:?}");
+                    }
                 }
                 CopyPayload::SetViewport { width, height } => {
                     st.viewport = (width, height);
@@ -1235,7 +1365,10 @@ impl GraphicsContext {
                 "pipeline belongs to another device",
             ));
         }
-        let requested_groups = group_counts.iter().map(|&n| u128::from(n)).product::<u128>();
+        let requested_groups = group_counts
+            .iter()
+            .map(|&n| u128::from(n))
+            .product::<u128>();
         if requested_groups == 0 {
             return Ok(());
         }
@@ -1257,14 +1390,20 @@ impl GraphicsContext {
             std::sync::atomic::Ordering::Relaxed,
             |current| Some(current.saturating_add(groups_added)),
         );
-        eprintln!(
-            "[compute-dispatch-dropped] list={:?} pipeline={pipeline:?} groups={group_counts:?} requested_groups={requested_groups} split_parts={runnable_parts} parts={parts:?} total_dropped={total_dropped} total_groups_dropped={} reason={reason} bvh_builder_dropped={} bvh_builder_origin=unattributable-at-this-layer; no compute executor exists yet, work not run",
-            ctx.list,
-            DROPPED_COMPUTE_GROUPS.load(std::sync::atomic::Ordering::Relaxed),
-            // Separate builder counter (see DROPPED_BVH_BUILDER_DISPATCHES):
-            // deliberately not incremented by this generic arm.
-            DROPPED_BVH_BUILDER_DISPATCHES.load(std::sync::atomic::Ordering::Relaxed),
-        );
+        // Sampled like the other submit_sync diagnostics: the atomic
+        // counters above remain the per-dispatch evidence record, and
+        // the line prints on the first drop and every 120th thereafter
+        // (carrying the running totals) instead of once per dispatch.
+        if total_dropped == 1 || total_dropped % 120 == 0 {
+            eprintln!(
+                "[compute-dispatch-dropped] list={:?} pipeline={pipeline:?} groups={group_counts:?} requested_groups={requested_groups} split_parts={runnable_parts} parts={parts:?} total_dropped={total_dropped} total_groups_dropped={} reason={reason} bvh_builder_dropped={} bvh_builder_origin=unattributable-at-this-layer; no compute executor exists yet, work not run",
+                ctx.list,
+                DROPPED_COMPUTE_GROUPS.load(std::sync::atomic::Ordering::Relaxed),
+                // Separate builder counter (see DROPPED_BVH_BUILDER_DISPATCHES):
+                // deliberately not incremented by this generic arm.
+                DROPPED_BVH_BUILDER_DISPATCHES.load(std::sync::atomic::Ordering::Relaxed),
+            );
+        }
         Ok(())
     }
 
@@ -1314,9 +1453,11 @@ impl GraphicsContext {
                 };
                 let satisfied = phoenix_v30_compare(*comparison, observed & *mask, *value)
                     .ok_or(GraphicsError::InvalidDescriptor)?;
-                eprintln!(
-                    "[PHOENIX-V30-WAIT] address={address:#x} width={width} op={comparison} observed={observed:#x} reference={value:#x} mask={mask:#x} satisfied={satisfied}"
-                );
+                if let Some(n) = submit_sync_log_sample(&V30_WAIT_LOG_COUNT) {
+                    eprintln!(
+                        "[PHOENIX-V30-WAIT] count={n} address={address:#x} width={width} op={comparison} observed={observed:#x} reference={value:#x} mask={mask:#x} satisfied={satisfied}"
+                    );
+                }
                 // The current queue is synchronous. Never skip an unmet wait or
                 // spin while the guest thread cannot publish its next store.
                 // The cooperative V36 queue suspends the list instead.
@@ -1354,9 +1495,11 @@ impl GraphicsContext {
                     ));
                 };
                 Self::phoenix_v33_store(&mut self.resources, m, *address, *width, *value)?;
-                eprintln!(
-                    "[PHOENIX-V30-WRITE] address={address:#x} width={width} value={value:#x}"
-                );
+                if let Some(n) = submit_sync_log_sample(&V30_WRITE_LOG_COUNT) {
+                    eprintln!(
+                        "[PHOENIX-V30-WRITE] count={n} address={address:#x} width={width} value={value:#x}"
+                    );
+                }
             }
             GraphicsCommand::Dispatch {
                 pipeline,
@@ -1461,10 +1604,12 @@ impl GraphicsContext {
                     st.rendered_output = None;
                 }
                 st.phoenix_v18_attachment_work = true;
-                eprintln!(
-                    "[PHOENIX-V36.6-RAW-CLEAR] target={target:?} format={fmt} bytes={}",
-                    raw.len()
-                );
+                if let Some(n) = submit_sync_log_sample(&RAW_CLEAR_LOG_COUNT) {
+                    eprintln!(
+                        "[PHOENIX-V36.6-RAW-CLEAR] count={n} target={target:?} format={fmt} bytes={}",
+                        raw.len()
+                    );
+                }
             }
             GraphicsCommand::PhoenixV368Resolve { dst, src } => {
                 self.phoenix_v368_execute_resolve(*dst, *src, ctx.device, memory)?;
@@ -1814,13 +1959,16 @@ impl GraphicsContext {
                     viewport: st.viewport,
                     clear_color: st.clear_color,
                     initial_pixels,
-                    texture: sampled.as_ref().map(|(fmt, w, h, bytes, _)| TextureView {
-                        format: *fmt,
-                        width: *w,
-                        height: *h,
-                        bytes,
-                    }),
-                    sampler: sampled.as_ref().map(|(_, _, _, _, s)| *s),
+                    texture: sampled
+                        .as_ref()
+                        .map(|(fmt, w, h, bytes, hash, _)| TextureView {
+                            format: *fmt,
+                            width: *w,
+                            height: *h,
+                            bytes,
+                            content_hash: *hash,
+                        }),
+                    sampler: sampled.as_ref().map(|(_, _, _, _, _, s)| *s),
                 })?;
                 st.draw_count += 1;
                 Self::phoenix_v36_commit_draw_full(
@@ -1866,9 +2014,15 @@ impl GraphicsContext {
                 }
                 // Console COM layouts preserve equivalent bindings. The
                 // authored texture ABI invalidates tables on identity change.
-                if !st.bindings.root_signature.as_ref().is_some_and(|(handle, bound)| {
-                    handle == root_signature || (layout.preserve_equal_com_layout && bound == &layout)
-                }) {
+                if !st
+                    .bindings
+                    .root_signature
+                    .as_ref()
+                    .is_some_and(|(handle, bound)| {
+                        handle == root_signature
+                            || (layout.preserve_equal_com_layout && bound == &layout)
+                    })
+                {
                     st.bindings.clear_root_bindings();
                 }
                 st.bindings.root_signature = Some((*root_signature, layout));
@@ -2011,10 +2165,15 @@ impl GraphicsContext {
                     }
                     return Ok(true);
                 }
-                if st.additional[0].is_some() && !st.active_rdna2_pipeline
-                    .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
-                    .is_some_and(|e| e.phoenix_v36_graphics.is_some()) {
-                    eprintln!("[PHOENIX-MRT-DRAW-DROP] no matching native pipeline");
+                if st.additional[0].is_some()
+                    && !st
+                        .active_rdna2_pipeline
+                        .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
+                        .is_some_and(|e| e.phoenix_v36_graphics.is_some())
+                {
+                    if let Some(n) = submit_sync_log_sample(&MRT_DRAW_DROP_LOG_COUNT) {
+                        eprintln!("[PHOENIX-MRT-DRAW-DROP] count={n} no matching native pipeline");
+                    }
                     return Ok(true);
                 }
                 if (st.depth_target.is_some()
@@ -2214,13 +2373,16 @@ impl GraphicsContext {
                         viewport: st.viewport,
                         clear_color: st.clear_color,
                         initial_pixels,
-                        texture: sampled.as_ref().map(|(fmt, w, h, bytes, _)| TextureView {
-                            format: *fmt,
-                            width: *w,
-                            height: *h,
-                            bytes,
-                        }),
-                        sampler: sampled.as_ref().map(|(_, _, _, _, s)| *s),
+                        texture: sampled
+                            .as_ref()
+                            .map(|(fmt, w, h, bytes, hash, _)| TextureView {
+                                format: *fmt,
+                                width: *w,
+                                height: *h,
+                                bytes,
+                                content_hash: *hash,
+                            }),
+                        sampler: sampled.as_ref().map(|(_, _, _, _, _, s)| *s),
                     })?;
                     st.draw_count += 1;
                     Self::phoenix_v36_commit_draw_full(
@@ -2440,10 +2602,15 @@ impl GraphicsContext {
                     }
                     return Ok(true);
                 }
-                if st.additional[0].is_some() && !st.active_rdna2_pipeline
-                    .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
-                    .is_some_and(|e| e.phoenix_v36_graphics.is_some()) {
-                    eprintln!("[PHOENIX-MRT-DRAW-DROP] no matching native pipeline");
+                if st.additional[0].is_some()
+                    && !st
+                        .active_rdna2_pipeline
+                        .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
+                        .is_some_and(|e| e.phoenix_v36_graphics.is_some())
+                {
+                    if let Some(n) = submit_sync_log_sample(&MRT_DRAW_DROP_LOG_COUNT) {
+                        eprintln!("[PHOENIX-MRT-DRAW-DROP] count={n} no matching native pipeline");
+                    }
                     return Ok(true);
                 }
                 if (st.depth_target.is_some()
@@ -2694,13 +2861,16 @@ impl GraphicsContext {
                         viewport: st.viewport,
                         clear_color: st.clear_color,
                         initial_pixels,
-                        texture: sampled.as_ref().map(|(fmt, w, h, bytes, _)| TextureView {
-                            format: *fmt,
-                            width: *w,
-                            height: *h,
-                            bytes,
-                        }),
-                        sampler: sampled.as_ref().map(|(_, _, _, _, s)| *s),
+                        texture: sampled
+                            .as_ref()
+                            .map(|(fmt, w, h, bytes, hash, _)| TextureView {
+                                format: *fmt,
+                                width: *w,
+                                height: *h,
+                                bytes,
+                                content_hash: *hash,
+                            }),
+                        sampler: sampled.as_ref().map(|(_, _, _, _, _, s)| *s),
                     })?;
                     st.draw_count += 1;
                     Self::phoenix_v36_commit_draw_full(
@@ -3137,10 +3307,11 @@ impl GraphicsContext {
             *st.color_draws.entry(th).or_default() += single_draws;
         }
         for (handle, draws) in st.color_draws.drain() {
-            let Some(res) = self.resources.get_mut(&handle) else { continue };
+            let Some(res) = self.resources.get_mut(&handle) else {
+                continue;
+            };
             res.rendered_epoch = res.rendered_epoch.saturating_add(1);
-            res.draw_count_since_present =
-                res.draw_count_since_present.saturating_add(draws);
+            res.draw_count_since_present = res.draw_count_since_present.saturating_add(draws);
             res.last_submitted_ns = submission_started_ns;
             res.last_gpu_completed_ns = completed_ns;
         }
@@ -3162,9 +3333,9 @@ impl GraphicsContext {
             q.last_completed_ns = completed_ns;
         }
 
-        self.milestone_draws_total = self.milestone_draws_total.saturating_add(
-            u64::try_from(st.draw_count).unwrap_or(u64::MAX),
-        );
+        self.milestone_draws_total = self
+            .milestone_draws_total
+            .saturating_add(u64::try_from(st.draw_count).unwrap_or(u64::MAX));
         Ok(ExecutionOutcome {
             backend: backend_id,
             pixels: out,
@@ -3282,7 +3453,9 @@ mod root_binding_tests {
         };
         let mut st = PhoenixV36ExecState::new();
         let heaps = GraphicsCommand::SetDescriptorHeaps { heaps: vec![heap] };
-        let sig_a = GraphicsCommand::SetGraphicsRootSignature { root_signature: root_a };
+        let sig_a = GraphicsCommand::SetGraphicsRootSignature {
+            root_signature: root_a,
+        };
         let table = GraphicsCommand::SetGraphicsRootDescriptorTable {
             root_parameter_index: 0,
             base: GpuDescriptorHandle(0x20_000),
@@ -3292,10 +3465,17 @@ mod root_binding_tests {
             dest_offset: 0,
             values: vec![1, 2],
         };
-        let sig_b = GraphicsCommand::SetGraphicsRootSignature { root_signature: root_b };
-        let sig_c = GraphicsCommand::SetGraphicsRootSignature { root_signature: root_c };
+        let sig_b = GraphicsCommand::SetGraphicsRootSignature {
+            root_signature: root_b,
+        };
+        let sig_c = GraphicsCommand::SetGraphicsRootSignature {
+            root_signature: root_c,
+        };
         for cmd in [&heaps, &sig_a, &table, &constants] {
-            assert!(g.phoenix_v36_apply_command(&mut ctx, &mut st, cmd, 0).unwrap());
+            assert!(
+                g.phoenix_v36_apply_command(&mut ctx, &mut st, cmd, 0)
+                    .unwrap()
+            );
         }
         // Console-form base normalized to the canonical GPU handle.
         assert_eq!(
@@ -3304,14 +3484,20 @@ mod root_binding_tests {
         );
         assert_eq!(st.bindings.root_constants[&1], vec![1, 2, 0, 0]);
         // Equal layout under a new signature object: bindings survive.
-        assert!(g.phoenix_v36_apply_command(&mut ctx, &mut st, &sig_b, 0).unwrap());
+        assert!(
+            g.phoenix_v36_apply_command(&mut ctx, &mut st, &sig_b, 0)
+                .unwrap()
+        );
         assert_eq!(
             st.bindings.tables[0],
             Some(GpuDescriptorHandle(gpu_start.0))
         );
         assert_eq!(st.bindings.root_constants[&1], vec![1, 2, 0, 0]);
         // Different layout: bindings are invalidated as before.
-        assert!(g.phoenix_v36_apply_command(&mut ctx, &mut st, &sig_c, 0).unwrap());
+        assert!(
+            g.phoenix_v36_apply_command(&mut ctx, &mut st, &sig_c, 0)
+                .unwrap()
+        );
         assert_eq!(st.bindings.tables[0], None);
         assert!(st.bindings.root_constants.is_empty());
     }
@@ -3365,13 +3551,21 @@ mod root_binding_tests {
         // holds the title's record bytes.
         let record = [0xa5u8; 32];
         memory.write_bytes(0x20_000, &record).unwrap();
-        g.create_shader_resource_view(tex_a, &srv, g.cpu_descriptor_handle_for_heap_start(src).unwrap())
-            .unwrap();
+        g.create_shader_resource_view(
+            tex_a,
+            &srv,
+            g.cpu_descriptor_handle_for_heap_start(src).unwrap(),
+        )
+        .unwrap();
         // Destination heap slot 0: device-created SRV(tex_b) (stale), with
         // distinct stale guest bytes.
         memory.write_bytes(0x21_000, &[0x5au8; 32]).unwrap();
-        g.create_shader_resource_view(tex_b, &srv, g.cpu_descriptor_handle_for_heap_start(dst).unwrap())
-            .unwrap();
+        g.create_shader_resource_view(
+            tex_b,
+            &srv,
+            g.cpu_descriptor_handle_for_heap_start(dst).unwrap(),
+        )
+        .unwrap();
 
         let mut bindings_for = |g: &GraphicsContext, heap: GraphicsHandle| {
             let mut bindings = TableBindings::default();
@@ -3496,7 +3690,10 @@ mod dispatch_counted_drop_tests {
         let builder_groups_before = GraphicsContext::dropped_bvh_builder_group_count();
         // Applied (Ok(true)): counted + logged, list continues — not the
         // wildcard "state-bind command reached clone apply path" error.
-        assert!(g.phoenix_v36_apply_command(&mut ctx, &mut st, &cmd, 0).unwrap());
+        assert!(
+            g.phoenix_v36_apply_command(&mut ctx, &mut st, &cmd, 0)
+                .unwrap()
+        );
         assert_eq!(
             GraphicsContext::dropped_compute_dispatch_count(),
             before + 1
@@ -3524,7 +3721,10 @@ mod dispatch_counted_drop_tests {
             group_count_y: 4,
             group_count_z: 1,
         };
-        assert!(g.phoenix_v36_apply_command(&mut ctx, &mut st, &empty, 0).unwrap());
+        assert!(
+            g.phoenix_v36_apply_command(&mut ctx, &mut st, &empty, 0)
+                .unwrap()
+        );
         assert_eq!(
             GraphicsContext::dropped_compute_dispatch_count(),
             before + 1
@@ -3574,10 +3774,18 @@ mod fence_wait_tests {
     fn cross_queue_fence_fixture(cell: u64) -> CrossQueueFenceFixture {
         let mut g = GraphicsContext::new();
         let d = g.create_device().unwrap();
-        let pa = g.create_command_allocator(d, CommandListType::Direct).unwrap();
-        let ca = g.create_command_allocator(d, CommandListType::Direct).unwrap();
-        let producer = g.create_command_list(d, pa, CommandListType::Direct).unwrap();
-        let consumer = g.create_command_list(d, ca, CommandListType::Direct).unwrap();
+        let pa = g
+            .create_command_allocator(d, CommandListType::Direct)
+            .unwrap();
+        let ca = g
+            .create_command_allocator(d, CommandListType::Direct)
+            .unwrap();
+        let producer = g
+            .create_command_list(d, pa, CommandListType::Direct)
+            .unwrap();
+        let consumer = g
+            .create_command_list(d, ca, CommandListType::Direct)
+            .unwrap();
         let producer_q = g.create_command_queue(d, CommandListType::Direct).unwrap();
         let consumer_q = g.create_command_queue(d, CommandListType::Direct).unwrap();
         let f = g.create_fence(d, 0).unwrap();
@@ -3587,9 +3795,11 @@ mod fence_wait_tests {
         m.write_bytes(0x10000, &cell.to_le_bytes()).unwrap();
         g.phoenix_v30_record_wait(producer, &m, 0x10000, 8, 3, 1, u64::MAX)
             .unwrap();
-        g.phoenix_v30_record_write(producer, &m, 0x10008, 4, 42).unwrap();
+        g.phoenix_v30_record_write(producer, &m, 0x10008, 4, 42)
+            .unwrap();
         g.close_command_list(producer).unwrap();
-        g.phoenix_v30_record_write(consumer, &m, 0x1000c, 4, 77).unwrap();
+        g.phoenix_v30_record_write(consumer, &m, 0x1000c, 4, 77)
+            .unwrap();
         g.close_command_list(consumer).unwrap();
         g.phoenix_v36_enqueue(producer_q, &[producer]).unwrap();
         g.queue_signal(producer_q, f, 5).unwrap();
@@ -3611,13 +3821,8 @@ mod fence_wait_tests {
         // consumer queue's wait is checked, and the consumer list runs.
         let mut fx = cross_queue_fence_fixture(1);
         assert_eq!(fx.g.fence_completed_value(fx.fence).unwrap(), 0);
-        fx.g.phoenix_v27_execute_guest_lists_with(
-            fx.consumer_q,
-            &[fx.consumer],
-            &mut fx.m,
-            false,
-        )
-        .unwrap();
+        fx.g.phoenix_v27_execute_guest_lists_with(fx.consumer_q, &[fx.consumer], &mut fx.m, false)
+            .unwrap();
         assert_eq!(fx.m.read_u32(0x10008).unwrap(), 42);
         assert_eq!(fx.m.read_u32(0x1000c).unwrap(), 77);
         assert_eq!(fx.g.fence_completed_value(fx.fence).unwrap(), 5);
@@ -3671,11 +3876,21 @@ mod fence_wait_tests {
 mod timestamp_deferred_tests {
     use super::*;
 
-    fn fixture() -> (GraphicsContext, GuestMemory, GraphicsHandle, GraphicsHandle, GraphicsHandle) {
+    fn fixture() -> (
+        GraphicsContext,
+        GuestMemory,
+        GraphicsHandle,
+        GraphicsHandle,
+        GraphicsHandle,
+    ) {
         let mut g = GraphicsContext::new();
         let d = g.create_device().unwrap();
-        let a = g.create_command_allocator(d, CommandListType::Direct).unwrap();
-        let l = g.create_command_list(d, a, CommandListType::Direct).unwrap();
+        let a = g
+            .create_command_allocator(d, CommandListType::Direct)
+            .unwrap();
+        let l = g
+            .create_command_list(d, a, CommandListType::Direct)
+            .unwrap();
         let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
         let mut m = GuestMemory::new();
         m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE)

@@ -61,9 +61,14 @@ fn get_voice_details(
         xaudio2.diagnostics.silent += 1;
         return Ok(0);
     };
+    let creation_flags = xaudio2.runtime.voice_creation_flags(voice).unwrap_or(0);
     // XAUDIO2_VOICE_DETAILS: the creation flags, the active flags, the
-    // channel count and the sample rate of the voice.
+    // channel count and the sample rate of the voice. The modelled creation
+    // flags (NOPITCH/NOSRC) are set for the voice's whole life, so they are
+    // also the active flags.
     let mut bytes = [0u8; 16];
+    bytes[0..4].copy_from_slice(&creation_flags.to_le_bytes());
+    bytes[4..8].copy_from_slice(&creation_flags.to_le_bytes());
     bytes[8..12].copy_from_slice(&channels.to_le_bytes());
     bytes[12..16].copy_from_slice(&sample_rate.to_le_bytes());
     if memory.write_bytes(args.rdx, &bytes).is_err() {

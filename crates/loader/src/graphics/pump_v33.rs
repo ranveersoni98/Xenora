@@ -238,12 +238,17 @@ impl GraphicsContext {
                     q.phoenix_v33_jobs.pop_front();
                     q.in_flight.retain(|s| s.list != list);
                     q.retired_submissions = q.retired_submissions.saturating_add(1);
+                    let retired = q.retired_submissions;
                     // Host memory retirement is not evidence of GPU execution.
-                    eprintln!(
-                        "[PHOENIX-V33-RETIRE] queue={:#x} list={:#x} memory_only=true",
-                        queue.to_u64(),
-                        list.to_u64()
-                    );
+                    // Sampled per queue: first three retirements, then every
+                    // 120th, reusing the existing retired_submissions count.
+                    if retired <= 3 || retired % 120 == 0 {
+                        eprintln!(
+                            "[PHOENIX-V33-RETIRE] seq={retired} queue={:#x} list={:#x} memory_only=true",
+                            queue.to_u64(),
+                            list.to_u64()
+                        );
+                    }
                 } else {
                     *q.phoenix_v33_jobs.front_mut().unwrap() = PhoenixV33Job::List {
                         list,

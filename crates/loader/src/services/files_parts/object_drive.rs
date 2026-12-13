@@ -15,7 +15,9 @@ impl super::ObjectState {
         let mut free_bytes = MAX_BYTES.saturating_sub(self.drive_used_bytes());
         let mut staged = BTreeMap::new();
         for (path, bytes) in files {
-            if path.is_empty() || path.encode_utf16().take(260).count() >= 260 || path.contains('\0')
+            if path.is_empty()
+                || path.encode_utf16().take(260).count() >= 260
+                || path.contains('\0')
             {
                 return Err("invalid startup file path");
             }
@@ -32,7 +34,9 @@ impl super::ObjectState {
             let key = resolve_bare_path_from("", &folded).ok_or("invalid startup file path")?;
             match self.drive_entry(&key) {
                 DriveEntry::Missing { parent: true } => {}
-                DriveEntry::Missing { parent: false } => return Err("startup file parent is absent"),
+                DriveEntry::Missing { parent: false } => {
+                    return Err("startup file parent is absent");
+                }
                 _ => return Err("startup file path already exists"),
             }
             if self.drive_follow(&key, false).as_deref() != Some(key.as_str()) {
@@ -73,9 +77,20 @@ impl super::ObjectState {
         let path = String::from_utf8_lossy(name)
             .replace('/', "\\")
             .to_lowercase();
-        let path = match path.as_bytes() {
-            [letter, b':', ..] if letter.is_ascii_alphabetic() => &path[2..],
-            _ => &path,
+        // The `platform:` scheme anchors at the package root exactly as
+        // the kernel32 readers map it (`platform:/shaders/v2/x` names
+        // `shaders\v2\x`), so a CRT `fopen` through the scheme finds the
+        // same admitted assets; any other drive letter keeps the prefix
+        // stripping this entrance has always applied.
+        let platform_owned;
+        let path = if platform_rest(&path).is_some() {
+            platform_owned = platform_rooted(&path);
+            platform_owned.as_str()
+        } else {
+            match path.as_bytes() {
+                [letter, b':', ..] if letter.is_ascii_alphabetic() => &path[2..],
+                _ => &path,
+            }
         };
         // The empty string is no path at all, while a path of dot components
         // - or the root anchor itself - resolves to the root, which is valid.
@@ -202,9 +217,16 @@ impl super::ObjectState {
     }
 
     pub(super) fn drive_file_len(&self, path: &str) -> Option<u64> {
-        let followed = self.drive_follow(path, true).unwrap_or_else(|| path.to_owned());
-        let canonical = self.hardlinks.get(&followed).map_or(followed.as_str(), String::as_str);
-        self.files.get(canonical).map(|data| data.lock().expect("synthetic file").len())
+        let followed = self
+            .drive_follow(path, true)
+            .unwrap_or_else(|| path.to_owned());
+        let canonical = self
+            .hardlinks
+            .get(&followed)
+            .map_or(followed.as_str(), String::as_str);
+        self.files
+            .get(canonical)
+            .map(|data| data.lock().expect("synthetic file").len())
     }
 
     pub(super) fn drive_file_bytes(&self, path: &str) -> Option<Vec<u8>> {
@@ -317,7 +339,9 @@ impl super::ObjectState {
     /// mark set serves the two without confusion.
     pub(super) fn drive_chmod(&mut self, path: &str, readonly: bool) -> bool {
         let canonical = self.hardlinks.get(path).map_or(path, String::as_str);
-        if self.cxiii_streams.contains_key(canonical) || (!self.files.contains_key(canonical) && !self.directories.contains(path)) {
+        if self.cxiii_streams.contains_key(canonical)
+            || (!self.files.contains_key(canonical) && !self.directories.contains(path))
+        {
             return false;
         }
         if readonly {
@@ -405,7 +429,9 @@ impl super::ObjectState {
     /// carries the aliases along, as they name the file rather than the
     /// directory entry.
     pub(super) fn drive_rename(&mut self, from: &str, to: &str) {
-        if self.cxiii_streams.contains_key(to) { return; }
+        if self.cxiii_streams.contains_key(to) {
+            return;
+        }
         // Renaming a symlink renames the link - the target text travels
         // unchanged, exactly as the reparse point of Windows moves rather
         // than anything it names.
@@ -451,7 +477,9 @@ impl super::ObjectState {
             .hardlinks
             .get(&followed)
             .map_or(followed.as_str(), String::as_str);
-        if self.cxiii_streams.contains_key(canonical) { return false; }
+        if self.cxiii_streams.contains_key(canonical) {
+            return false;
+        }
         if let Some(file) = self.files.get(canonical) {
             file.lock().expect("synthetic file").clear();
             let canonical = canonical.to_owned();
@@ -476,7 +504,9 @@ impl super::ObjectState {
             .hardlinks
             .get(&followed)
             .map_or(followed.as_str(), String::as_str);
-        if self.cxiii_streams.contains_key(canonical) { return Some(false); }
+        if self.cxiii_streams.contains_key(canonical) {
+            return Some(false);
+        }
         let data = self.files.get(canonical)?;
         let Some(end) = position
             .checked_add(bytes.len() as u64)

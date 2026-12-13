@@ -294,6 +294,79 @@ fn preflight_section_mirror(memory: &GuestMemory, address: u64) -> Result<(), Ex
     memory.check_write(start, 16).map_err(fault)
 }
 
+/// Outcome of one enter attempt under the synch lock.
+enum SectionEnter {
+    Acquired,
+    Contended,
+}
+
+/// Acquire for `teb` under a synch hold the caller already owns, so a
+/// caller that must also park can observe contention and register the
+/// park before releasing that hold (see `enter_critical_section`).
+fn enter_section_locked(
+    synch: &mut Synch,
+    memory: &mut GuestMemory,
+    address: u64,
+    teb: u64,
+    thread_id: u32,
+) -> Result<SectionEnter, ExitReason> {
+    if !synch.sections.contains_key(&address) {
+        lazy_init_section(synch, memory, address)?;
+    }
+    let section = synch.section(address)?;
+    match section.owner {
+        Some(owner) if owner != teb => return Ok(SectionEnter::Contended),
+        Some(_) if section.recursion >= i32::MAX as u32 => return unsupported(),
+        _ => {}
+    }
+    preflight_section_mirror(memory, address)?;
+    section.owner = Some(teb);
+    section.recursion += 1;
+    mirror_section(memory, address, section, thread_id)?;
+    Ok(SectionEnter::Acquired)
+}
+
+/// Register a default section for a statically shaped guest cell.
+/// Statically declared critical sections are never passed through
+/// `InitializeCriticalSection`; their cell is zero-initialized by the
+/// loader image, with LockCount (-1 = free) the one field an initialized
+/// static carries. That exact shape — every byte zero except the -1 at
+/// `CS_LOCK_COUNT` — is accepted and registered with spin 0. Anything
+/// else (garbage, a live-looking cell, an unreadable address) keeps the
+/// documented unsupported fault for an uninitialized section.
+fn lazy_init_section(
+    synch: &mut Synch,
+    memory: &GuestMemory,
+    address: u64,
+) -> Result<(), ExitReason> {
+    let mut image = [0u8; CS_SIZE];
+    if memory.read_bytes(address, &mut image).is_err() {
+        return unsupported();
+    }
+    let lock_count = i32::from_le_bytes(
+        image[CS_LOCK_COUNT as usize..CS_RECURSION as usize]
+            .try_into()
+            .expect("lock-count field width"),
+    );
+    let static_shape = lock_count == -1
+        && image[..CS_LOCK_COUNT as usize]
+            .iter()
+            .all(|&byte| byte == 0)
+        && image[CS_RECURSION as usize..].iter().all(|&byte| byte == 0);
+    if !static_shape {
+        return unsupported();
+    }
+    synch.sections.insert(
+        address,
+        CriticalSection {
+            owner: None,
+            recursion: 0,
+            spin: 0,
+        },
+    );
+    Ok(())
+}
+
 /// Acquire for `teb`. Returns false when another guest thread owns it.
 pub(super) fn enter_section(
     state: &ServicesState,
@@ -303,17 +376,10 @@ pub(super) fn enter_section(
 ) -> Result<bool, ExitReason> {
     let thread_id = state.thread_id_of(teb);
     let mut synch = state.synch.lock().expect("guest synchronization state");
-    let section = synch.section(address)?;
-    match section.owner {
-        Some(owner) if owner != teb => return Ok(false),
-        Some(_) if section.recursion >= i32::MAX as u32 => return unsupported(),
-        _ => {}
-    }
-    preflight_section_mirror(memory, address)?;
-    section.owner = Some(teb);
-    section.recursion += 1;
-    mirror_section(memory, address, section, thread_id)?;
-    Ok(true)
+    Ok(matches!(
+        enter_section_locked(&mut synch, memory, address, teb, thread_id)?,
+        SectionEnter::Acquired
+    ))
 }
 
 pub(super) fn leave_section(
@@ -330,12 +396,18 @@ pub(super) fn leave_section(
     }
     preflight_section_mirror(memory, address)?;
     section.recursion -= 1;
-    if section.recursion == 0 {
+    let freed = section.recursion == 0;
+    if freed {
         section.owner = None;
     }
     mirror_section(memory, address, section, thread_id)?;
     drop(synch);
-    state.wake_blocked();
+    // Wake only on the transition to free, mirroring ReleaseMutex: a
+    // partial release (recursion still held by this thread) gives a
+    // waiter nothing to take, and a woken waiter would only re-park.
+    if freed {
+        state.wake_blocked();
+    }
     Ok(())
 }
 
@@ -661,19 +733,36 @@ pub(super) fn enter_critical_section(
     teb: u64,
     address: u64,
 ) -> Result<(), ExitReason> {
-    if !enter_section(state, memory, address, teb)? {
-        // Record the park so the scheduler can probe ownership instead of
-        // relying solely on generation bumps from LeaveCriticalSection.
-        let mut table = state.threads.lock().expect("guest thread table");
-        table.waits.insert(teb, Pending::Section { lock: address });
-        drop(table);
-        return blocked(state);
+    let thread_id = state.thread_id_of(teb);
+    // Check-and-park under one synch hold (lock order synch -> threads, as
+    // the module header documents): the Pending::Section registration
+    // lands before the synch lock is released, so a racing
+    // LeaveCriticalSection cannot free the section and fire its wake
+    // between the contention check and the park. The woken waiter still
+    // re-enters under the synch lock on retry, so exactly one waiter
+    // takes the section.
+    let outcome = {
+        let mut synch = state.synch.lock().expect("guest synchronization state");
+        match enter_section_locked(&mut synch, memory, address, teb, thread_id)? {
+            SectionEnter::Acquired => SectionEnter::Acquired,
+            SectionEnter::Contended => {
+                let mut table = state.threads.lock().expect("guest thread table");
+                table.waits.insert(teb, Pending::Section { lock: address });
+                SectionEnter::Contended
+            }
+        }
+    };
+    match outcome {
+        SectionEnter::Contended => blocked(state),
+        SectionEnter::Acquired => {
+            let mut table = state.threads.lock().expect("guest thread table");
+            if matches!(table.waits.get(&teb), Some(Pending::Section { lock }) if *lock == address)
+            {
+                table.waits.remove(&teb);
+            }
+            Ok(())
+        }
     }
-    let mut table = state.threads.lock().expect("guest thread table");
-    if matches!(table.waits.get(&teb), Some(Pending::Section { lock }) if *lock == address) {
-        table.waits.remove(&teb);
-    }
-    Ok(())
 }
 
 /// Whether `teb` could acquire the section at `address` right now (free, or
@@ -1062,8 +1151,10 @@ pub(super) fn init_once_begin_initialize(
     if flags & !(INIT_ONCE_CHECK_ONLY | INIT_ONCE_ASYNC) != 0 || pending == 0 {
         return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
     }
-    if flags & INIT_ONCE_ASYNC != 0 {
-        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    // INIT_ONCE_ASYNC (2) cannot be combined with INIT_ONCE_CHECK_ONLY (1):
+    // a check-only call never starts or waits on an initialization.
+    if flags & INIT_ONCE_ASYNC != 0 && flags & INIT_ONCE_CHECK_ONLY != 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
     }
     let value = check_word(memory, once)?;
     let mut synch = state.synch.lock().expect("guest synchronization state");
@@ -1094,6 +1185,17 @@ pub(super) fn init_once_begin_initialize(
             synch.init_once_pending.insert(once, teb);
             Ok(1)
         }
+        // Async begin while another thread's initialization is in flight:
+        // succeed at once without parking and without taking ownership
+        // (*fPending = FALSE), exactly as the documented contract states.
+        // The synchronous arm below parks instead.
+        INIT_ONCE_PENDING
+            if value == INIT_ONCE_PENDING && pending_here && flags & INIT_ONCE_ASYNC != 0 =>
+        {
+            memory.check_write(pending, 4).map_err(fault)?;
+            memory.write_u32(pending, 0).map_err(fault)?;
+            Ok(1)
+        }
         INIT_ONCE_PENDING if value == INIT_ONCE_PENDING => {
             wait_for_once(state, synch.init_once_pending.get(&once), teb)
         }
@@ -1114,9 +1216,9 @@ pub(super) fn init_once_complete(
     if flags & !(INIT_ONCE_ASYNC | INIT_ONCE_INIT_FAILED) != 0 {
         return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
     }
-    if flags & INIT_ONCE_ASYNC != 0 {
-        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
-    }
+    // INIT_ONCE_ASYNC is accepted here alongside INIT_ONCE_INIT_FAILED: it
+    // only records that the initialization was begun asynchronously, which
+    // changes nothing about publishing or waking the waiters below.
     let failed = flags & INIT_ONCE_INIT_FAILED != 0;
     if context & INIT_ONCE_CTX_RESERVED_MASK != 0 || (failed && context != 0) {
         return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
@@ -1720,5 +1822,298 @@ mod phoenix_xvii_batch04_sync_tests {
             Ok(7)
         );
         assert_eq!(memory.read_u64(0x10000 + CS_SPIN), Ok(23));
+    }
+}
+
+#[cfg(test)]
+mod critical_section_wake_tests {
+    use super::*;
+    use crate::cpu::CpuState;
+    use crate::memory::MemoryPermissions;
+    use crate::services::MockClock;
+
+    const SECTION: u64 = 0x10000;
+
+    fn attached_state() -> (Arc<ServicesState>, GuestMemory) {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(SECTION, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        assert!(initialize_section(&state, &mut memory, SECTION, 0).unwrap());
+        let main = CpuState {
+            gs_base: 1,
+            ..CpuState::default()
+        };
+        state.attach_scheduler(&main, &memory).unwrap();
+        (state, memory)
+    }
+
+    fn section_pending(state: &ServicesState, teb: u64) -> bool {
+        matches!(
+            state.threads.lock().unwrap().waits.get(&teb),
+            Some(Pending::Section { lock: SECTION })
+        )
+    }
+
+    #[test]
+    fn contended_release_wakes_waiter_promptly() {
+        let (state, mut memory) = attached_state();
+        assert_eq!(
+            enter_critical_section(&state, &mut memory, 1, SECTION),
+            Ok(())
+        );
+        // Second thread parks inside EnterCriticalSection.
+        assert_eq!(
+            enter_critical_section(&state, &mut memory, 2, SECTION),
+            Err(ExitReason::GuestBlocked)
+        );
+        assert!(section_pending(&state, 2));
+        // The waiter's run state is still Ready here (the scheduler has
+        // not run to mark it Blocked); the release must still bump the
+        // wake generation so the retry is next-turn, not probe-interval.
+        let generation = state.hooks.wake_generation();
+        assert_eq!(
+            leave_critical_section(&state, &mut memory, 1, SECTION),
+            Ok(())
+        );
+        assert!(
+            state.hooks.wake_generation() > generation,
+            "release to free must bump the wake generation"
+        );
+        // The woken waiter re-checks under the synch lock and takes the
+        // section exactly once.
+        assert_eq!(
+            enter_critical_section(&state, &mut memory, 2, SECTION),
+            Ok(())
+        );
+        assert!(!section_pending(&state, 2));
+        assert_eq!(memory.read_u32(SECTION + CS_RECURSION), Ok(1));
+        assert_eq!(
+            memory.read_u64(SECTION + CS_OWNER),
+            Ok(u64::from(state.thread_id_of(2)))
+        );
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn recursive_acquire_never_parks_and_partial_release_keeps_waiter() {
+        let (state, mut memory) = attached_state();
+        // Owner re-entry succeeds immediately at recursion 2.
+        assert_eq!(
+            enter_critical_section(&state, &mut memory, 1, SECTION),
+            Ok(())
+        );
+        assert_eq!(
+            enter_critical_section(&state, &mut memory, 1, SECTION),
+            Ok(())
+        );
+        assert_eq!(memory.read_u32(SECTION + CS_RECURSION), Ok(2));
+        assert_eq!(
+            enter_critical_section(&state, &mut memory, 2, SECTION),
+            Err(ExitReason::GuestBlocked)
+        );
+        // Partial release: owner and recursion preserved for the owner,
+        // no wake fired, waiter still parked and still refused.
+        let generation = state.hooks.wake_generation();
+        assert_eq!(
+            leave_critical_section(&state, &mut memory, 1, SECTION),
+            Ok(())
+        );
+        assert_eq!(state.hooks.wake_generation(), generation);
+        assert_eq!(memory.read_u32(SECTION + CS_RECURSION), Ok(1));
+        assert_eq!(
+            memory.read_u64(SECTION + CS_OWNER),
+            Ok(u64::from(state.thread_id_of(1)))
+        );
+        assert_eq!(
+            enter_critical_section(&state, &mut memory, 2, SECTION),
+            Err(ExitReason::GuestBlocked)
+        );
+        // Final release frees the section and wakes the waiter.
+        assert_eq!(
+            leave_critical_section(&state, &mut memory, 1, SECTION),
+            Ok(())
+        );
+        assert!(state.hooks.wake_generation() > generation);
+        assert_eq!(
+            enter_critical_section(&state, &mut memory, 2, SECTION),
+            Ok(())
+        );
+        assert_eq!(memory.read_u32(SECTION + CS_RECURSION), Ok(1));
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn release_by_non_owner_fails_without_waking() {
+        let (state, mut memory) = attached_state();
+        assert_eq!(
+            enter_critical_section(&state, &mut memory, 1, SECTION),
+            Ok(())
+        );
+        assert_eq!(
+            enter_critical_section(&state, &mut memory, 2, SECTION),
+            Err(ExitReason::GuestBlocked)
+        );
+        // A third thread (and the parked waiter itself) cannot release:
+        // both fail, neither ownership nor the wake generation moves.
+        let generation = state.hooks.wake_generation();
+        assert!(leave_critical_section(&state, &mut memory, 3, SECTION).is_err());
+        assert!(leave_critical_section(&state, &mut memory, 2, SECTION).is_err());
+        assert_eq!(state.hooks.wake_generation(), generation);
+        assert_eq!(memory.read_u32(SECTION + CS_RECURSION), Ok(1));
+        assert_eq!(
+            memory.read_u64(SECTION + CS_OWNER),
+            Ok(u64::from(state.thread_id_of(1)))
+        );
+        assert!(section_pending(&state, 2));
+        assert_eq!(
+            enter_critical_section(&state, &mut memory, 2, SECTION),
+            Err(ExitReason::GuestBlocked)
+        );
+        // The real owner releases once and the waiter proceeds.
+        assert_eq!(
+            leave_critical_section(&state, &mut memory, 1, SECTION),
+            Ok(())
+        );
+        assert_eq!(
+            enter_critical_section(&state, &mut memory, 2, SECTION),
+            Ok(())
+        );
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn lazy_init_accepts_static_shape_and_rejects_garbage_cells() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x10000, 0x3000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let write_cell = |memory: &mut GuestMemory, address: u64, image: &[u8; CS_SIZE]| {
+            memory.write_bytes(address, image).unwrap();
+        };
+        // Static shape: all zero except LockCount == -1 at +8.
+        let mut image = [0u8; CS_SIZE];
+        image[CS_LOCK_COUNT as usize..CS_RECURSION as usize]
+            .copy_from_slice(&(-1i32).to_le_bytes());
+        write_cell(&mut memory, SECTION, &image);
+        // Never InitializeCriticalSection'd: first enter registers lazily.
+        assert!(enter_section(&state, &mut memory, SECTION, 1).unwrap());
+        assert_eq!(memory.read_u32(SECTION + CS_RECURSION), Ok(1));
+        assert!(!enter_section(&state, &mut memory, SECTION, 2).unwrap());
+        leave_section(&state, &mut memory, SECTION, 1).unwrap();
+        assert!(enter_section(&state, &mut memory, SECTION, 2).unwrap());
+
+        // Garbage cell (LockCount -1 but Recursion preset) keeps faulting
+        // and is never registered.
+        let garbage = SECTION + 0x1000;
+        let mut image = [0u8; CS_SIZE];
+        image[CS_LOCK_COUNT as usize..CS_RECURSION as usize]
+            .copy_from_slice(&(-1i32).to_le_bytes());
+        image[CS_RECURSION as usize..CS_OWNER as usize].copy_from_slice(&7u32.to_le_bytes());
+        write_cell(&mut memory, garbage, &image);
+        assert!(matches!(
+            enter_section(&state, &mut memory, garbage, 1),
+            Err(ExitReason::IllegalInstruction(_))
+        ));
+        assert!(matches!(
+            enter_section(&state, &mut memory, garbage, 1),
+            Err(ExitReason::IllegalInstruction(_))
+        ));
+        // An all-zero cell (LockCount 0, not the free marker) also faults.
+        let zeroed = SECTION + 0x2000;
+        assert!(matches!(
+            enter_section(&state, &mut memory, zeroed, 1),
+            Err(ExitReason::IllegalInstruction(_))
+        ));
+        // An unmapped cell faults instead of being registered.
+        assert!(matches!(
+            enter_section(&state, &mut memory, 0xDEAD_0000, 1),
+            Err(ExitReason::IllegalInstruction(_))
+        ));
+    }
+
+    #[test]
+    fn init_once_async_race_complete_and_failed_retry() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let once = 0x10000;
+        memory.write_u64(once, 0).unwrap();
+
+        // CHECK_ONLY|ASYNC is an invalid combination.
+        assert_eq!(
+            init_once_begin_initialize(&state, &mut memory, 1, once, 3, 0x10100, 0).unwrap(),
+            0
+        );
+        assert_eq!(state.last_error(1), ERROR_INVALID_PARAMETER);
+
+        // Thread A begins asynchronously and takes ownership.
+        assert_eq!(
+            init_once_begin_initialize(&state, &mut memory, 1, once, INIT_ONCE_ASYNC, 0x10100, 0)
+                .unwrap(),
+            1
+        );
+        assert_eq!(memory.read_u32(0x10100), Ok(1));
+        assert_eq!(memory.read_u64(once), Ok(INIT_ONCE_PENDING));
+        // Thread B begins asynchronously while A is in flight: immediate
+        // TRUE with *fPending = FALSE, no park, no ownership.
+        assert_eq!(
+            init_once_begin_initialize(&state, &mut memory, 2, once, INIT_ONCE_ASYNC, 0x10200, 0)
+                .unwrap(),
+            1
+        );
+        assert_eq!(memory.read_u32(0x10200), Ok(0));
+        assert_eq!(memory.read_u64(once), Ok(INIT_ONCE_PENDING));
+        // A completes (async flag accepted) and publishes its context.
+        assert_eq!(
+            init_once_complete(&state, &mut memory, 1, once, INIT_ONCE_ASYNC, 0x1230).unwrap(),
+            1
+        );
+        assert_eq!(memory.read_u64(once), Ok(0x1230 | INIT_ONCE_COMPLETE));
+        // B now observes completion with the published context.
+        assert_eq!(
+            init_once_begin_initialize(&state, &mut memory, 2, once, 0, 0x10200, 0x10208).unwrap(),
+            1
+        );
+        assert_eq!(memory.read_u32(0x10200), Ok(0));
+        assert_eq!(memory.read_u64(0x10208), Ok(0x1230));
+
+        // A failed async initialization returns the cell to zero, and the
+        // next async caller retries by taking ownership again.
+        let once2 = 0x10300;
+        memory.write_u64(once2, 0).unwrap();
+        assert_eq!(
+            init_once_begin_initialize(&state, &mut memory, 1, once2, INIT_ONCE_ASYNC, 0x10400, 0)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            init_once_complete(
+                &state,
+                &mut memory,
+                1,
+                once2,
+                INIT_ONCE_ASYNC | INIT_ONCE_INIT_FAILED,
+                0
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(memory.read_u64(once2), Ok(0));
+        assert_eq!(
+            init_once_begin_initialize(&state, &mut memory, 2, once2, INIT_ONCE_ASYNC, 0x10500, 0)
+                .unwrap(),
+            1
+        );
+        assert_eq!(memory.read_u32(0x10500), Ok(1));
+        assert_eq!(
+            init_once_complete(&state, &mut memory, 2, once2, 0, 0x220).unwrap(),
+            1
+        );
+        assert_eq!(memory.read_u64(once2), Ok(0x220 | INIT_ONCE_COMPLETE));
     }
 }

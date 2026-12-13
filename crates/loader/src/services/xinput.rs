@@ -18,6 +18,11 @@ const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
 const ERROR_EMPTY: u32 = 4306;
 const XUSER_MAX_COUNT: u32 = 4;
 const XUSER_INDEX_ANY: u32 = 0xff;
+/// Per-slot reading-history retention is count-bounded only: the
+/// newest this many publications per slot are kept, regardless of how
+/// old they are. There is no time-based expiry, so a guest holding a
+/// reading across a long idle screen can still walk adjacent/temporal
+/// from it until enough newer publications evict it by count.
 const READING_HISTORY_PER_SLOT: usize = 128;
 const XINPUT_STATE_BYTES: usize = 16;
 const XINPUT_KEYSTROKE_BYTES: usize = 8;
@@ -126,6 +131,17 @@ impl XInputConnection {
     pub(super) fn slot(self) -> usize {
         self.slot
     }
+}
+
+/// Whether a history/current entry belongs to `connection`'s walk.
+/// Slot 0 is the merged always-present device (fallback stand-in and
+/// real pad are one device across source swaps), so for slot 0 any
+/// generation of the slot matches: temporal/adjacent walks cross a
+/// stand-in↔pad swap instead of reporting the device disconnected.
+/// Every other slot is generation-exact — a stale connection from a
+/// previous episode does not match the reconnected pad's history.
+fn connection_entry_matches(entry: XInputConnection, connection: XInputConnection) -> bool {
+    entry.slot == connection.slot && (connection.slot == 0 || entry == connection)
 }
 
 #[derive(Clone, Copy)]
@@ -311,7 +327,10 @@ impl ServicesState {
 
     /// Latest publication at or before `time_us` for a connection (or
     /// any connection when None), searching retained reading history.
-    /// GameInput timestamps are 100ns units; callers convert to µs.
+    /// `time_us` is in the same units as publication timestamps and as
+    /// the values `InputGetCurrentTimestamp` returns
+    /// (`performance_count() / 10`, i.e. microseconds): guests pass such
+    /// a timestamp back unchanged, so no conversion happens here.
     pub(super) fn xinput_temporal_publication(
         &self,
         connection: Option<XInputConnection>,
@@ -327,7 +346,7 @@ impl ServicesState {
                 if entry.timestamp > time_us {
                     continue;
                 }
-                if connection.is_some_and(|c| entry.connection != c) {
+                if connection.is_some_and(|c| !connection_entry_matches(entry.connection, c)) {
                     continue;
                 }
                 if best.is_none_or(|b| (entry.timestamp, entry.ordinal) > (b.timestamp, b.ordinal))
@@ -349,7 +368,7 @@ impl ServicesState {
         if let Some(connection) = connection
             && slots
                 .publication(connection.slot)
-                .is_none_or(|current| current.connection != connection)
+                .is_none_or(|current| !connection_entry_matches(current.connection, connection))
         {
             return Err(XInputHistoryError::Disconnected);
         }
@@ -361,12 +380,10 @@ impl ServicesState {
             return Err(XInputHistoryError::ReferenceTooOld);
         }
 
-        let candidates = slots
-            .history
-            .iter()
-            .flatten()
-            .copied()
-            .filter(|entry| connection.is_none_or(|connection| entry.connection == connection));
+        let candidates = slots.history.iter().flatten().copied().filter(|entry| {
+            connection
+                .is_none_or(|connection| connection_entry_matches(entry.connection, connection))
+        });
         Ok(if next {
             candidates
                 .filter(|entry| entry.ordinal > reference.ordinal)
@@ -1809,6 +1826,141 @@ mod tests {
             .expect("fallback adopted after pre-adoption None republication");
         assert!(publication.fallback);
         assert_eq!(publication.connection.slot(), 0);
+    }
+
+    #[test]
+    fn slot0_temporal_and_adjacent_walks_cross_a_generation_swap() {
+        let clock = Arc::new(MockClock::new(0));
+        let state = Arc::new(ServicesState::new(clock.clone()));
+        let first = state
+            .xinput_ensure_fallback_publication()
+            .expect("stand-in publication");
+        clock.advance(1_000); // 100 µs of publication timestamps
+        assert!(state.set_xinput_controller(
+            0,
+            Some(XInputControllerState {
+                buttons: 0x1000,
+                ..XInputControllerState::default()
+            })
+        ));
+        let second = state.xinput_publication_slot(0).unwrap();
+        assert_eq!(second.connection, first.connection, "seamless merge");
+        clock.advance(1_000);
+        // Force a generation swap: disconnect, then re-adopt the stand-in.
+        assert!(state.set_xinput_controller(0, None));
+        let third = state
+            .xinput_ensure_fallback_publication()
+            .expect("re-adopted stand-in");
+        assert_ne!(third.connection, first.connection);
+        // Publication sequence numbers are strictly monotonic across swaps.
+        assert!(first.ordinal < second.ordinal && second.ordinal < third.ordinal);
+
+        // Temporal with the pre-swap connection at the pre-swap time
+        // returns the pre-swap reading; at MAX it crosses the swap to
+        // the re-adopted stand-in instead of stopping at the old episode.
+        let temporal = state
+            .xinput_temporal_publication(Some(first.connection), second.timestamp)
+            .expect("temporal reading at swap time");
+        assert_eq!(temporal.ordinal, second.ordinal);
+        let temporal_latest = state
+            .xinput_temporal_publication(Some(first.connection), u64::MAX)
+            .expect("temporal reading at MAX");
+        assert_eq!(temporal_latest.ordinal, third.ordinal);
+        // Previous-walk from the new generation reaches the old
+        // generation's last reading, and next-walk from the old
+        // generation (stale connection) no longer reports DISCONNECTED.
+        let previous = state
+            .xinput_adjacent_publication(third, Some(third.connection), false)
+            .expect("previous lookup succeeds")
+            .expect("previous reading exists across the swap");
+        assert_eq!(previous.ordinal, second.ordinal);
+        let next = state
+            .xinput_adjacent_publication(first, Some(first.connection), true)
+            .expect("next lookup succeeds across the swap")
+            .expect("next reading exists across the swap");
+        assert_eq!(next.ordinal, second.ordinal);
+    }
+
+    #[test]
+    fn slot2_stale_connection_still_reports_disconnected() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        assert!(state.set_xinput_controller(
+            2,
+            Some(XInputControllerState {
+                buttons: 0x1000,
+                ..XInputControllerState::default()
+            })
+        ));
+        let first = state.xinput_publication_slot(2).unwrap();
+        assert!(state.set_xinput_controller(2, None));
+        assert!(state.set_xinput_controller(
+            2,
+            Some(XInputControllerState {
+                buttons: 0x2000,
+                ..XInputControllerState::default()
+            })
+        ));
+        let second = state.xinput_publication_slot(2).unwrap();
+        assert_ne!(second.connection, first.connection);
+        // Slots other than 0 stay generation-exact: the stale episode's
+        // connection does not match the reconnected pad.
+        assert!(matches!(
+            state.xinput_adjacent_publication(first, Some(first.connection), true),
+            Err(XInputHistoryError::Disconnected)
+        ));
+        // Temporal for the stale connection only ever returns its own
+        // episode's entries, never the reconnected pad's.
+        let temporal = state
+            .xinput_temporal_publication(Some(first.connection), u64::MAX)
+            .expect("temporal reading for stale slot-2 connection");
+        assert_eq!(temporal.ordinal, first.ordinal);
+        // Previous from the new episode does not cross into the old one.
+        assert!(
+            state
+                .xinput_adjacent_publication(second, Some(second.connection), false)
+                .expect("previous lookup succeeds")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn reading_history_retention_is_count_bounded_not_time_bounded() {
+        let clock = Arc::new(MockClock::new(0));
+        let state = Arc::new(ServicesState::new(clock.clone()));
+        assert!(state.set_xinput_controller(1, Some(XInputControllerState::default())));
+        let anchor = state.xinput_publication_slot(1).unwrap();
+        // A very long idle gap does not age the anchor out: retention
+        // is by publication count only (no time expiry), so the walk
+        // still finds it (no next entry yet -> Ok(None), not TooOld).
+        clock.advance(500_000_000);
+        assert!(
+            state
+                .xinput_adjacent_publication(anchor, Some(anchor.connection), true)
+                .expect("adjacent lookup after long idle gap")
+                .is_none(),
+            "no next entry yet, but the anchor is not aged out"
+        );
+        // Evict by count: 128 newer changed publications push the
+        // anchor out of the per-slot history, with strictly increasing
+        // publication sequence numbers throughout.
+        let mut previous_ordinal = anchor.ordinal;
+        for index in 0..READING_HISTORY_PER_SLOT {
+            let buttons = if index % 2 == 0 { 0x1000 } else { 0x2000 };
+            assert!(state.set_xinput_controller(
+                1,
+                Some(XInputControllerState {
+                    buttons,
+                    ..XInputControllerState::default()
+                })
+            ));
+            let ordinal = state.xinput_publication_slot(1).unwrap().ordinal;
+            assert!(ordinal > previous_ordinal, "ordinals strictly increase");
+            previous_ordinal = ordinal;
+        }
+        assert!(matches!(
+            state.xinput_adjacent_publication(anchor, Some(anchor.connection), true),
+            Err(XInputHistoryError::ReferenceTooOld)
+        ));
     }
 
     #[test]

@@ -150,10 +150,22 @@ fn find_first(
     // working directory. Only the trailing component is the wildcard
     // pattern, so a search of `./*` enumerates the working directory as
     // Windows does.
-    let folded = path.replace('/', "\\");
+    let folded_raw = path.replace('/', "\\");
+    // The `platform:` scheme anchors at the volume root here too, so
+    // `platform:/shaders/v2/*` enumerates the admitted `shaders\v2`
+    // directory instead of failing name validation on the colon. The
+    // readers already map the scheme; this keeps any direct caller
+    // honest as well.
+    let folded_owned;
+    let folded: &str = if platform_rest(&folded_raw).is_some() {
+        folded_owned = platform_rooted(&folded_raw);
+        &folded_owned
+    } else {
+        &folded_raw
+    };
     let (root, pattern) = match folded.rsplit_once('\\') {
         Some((root, pattern)) => (root, pattern),
-        None => ("", folded.as_str()),
+        None => ("", folded),
     };
     if pattern.is_empty() || !valid_component(&pattern.replace(['*', '?'], "x")) {
         return Err(INVALID_NAME);
@@ -290,6 +302,15 @@ fn full_name(cwd: &str, name: &str) -> Option<String> {
     if name.is_empty() {
         return None;
     }
+    // A `platform:` name expands against the volume root, never the
+    // working directory, exactly as the readers map it.
+    let platform_owned;
+    let name = if platform_rest(name).is_some() {
+        platform_owned = platform_rooted(name);
+        platform_owned.as_str()
+    } else {
+        name
+    };
     let resolved = super::crt::resolve_directory(cwd, name);
     if !resolved
         .split('\\')

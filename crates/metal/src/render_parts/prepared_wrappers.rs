@@ -42,7 +42,10 @@ impl NativeCompute {
     /// draw completes synchronously before this returns, so the caller
     /// may read the texture immediately afterwards. This is the general
     /// bindings counterpart of `render_prepared_pipeline_into_texture_checked`;
-    /// its pixels are never copied to or from CPU memory.
+    /// its pixels are never copied to or from CPU memory. Production
+    /// present-bound callers should prefer submitting through
+    /// [`RetainedDrawQueue`] (no per-draw host wait); this synchronous
+    /// variant remains for readback callers and tests.
     #[allow(clippy::too_many_arguments)]
     pub fn render_with_prepared_pipeline_into_texture(
         &self,
@@ -261,53 +264,11 @@ impl NativeCompute {
         state: DepthState,
         stencil: [u32; 7],
     ) -> Result<Retained<ProtocolObject<dyn MTLDepthStencilState>>, MetalError> {
-        use objc2_metal::{MTLStencilDescriptor, MTLStencilOperation as O};
-        if stencil[0] == 0 {
-            return self.depth_state(state);
-        }
-        let err = || MetalError::new("V37.1 stencil", "invalid stencil state");
-        if stencil[0] != 1 || stencil[1] > 255 || stencil[2] > 255 {
-            return Err(err());
-        }
-        let op = |n| {
-            Ok(match n {
-                1 => O::Keep,
-                2 => O::Zero,
-                3 => O::Replace,
-                4 => O::IncrementClamp,
-                5 => O::DecrementClamp,
-                6 => O::Invert,
-                7 => O::IncrementWrap,
-                8 => O::DecrementWrap,
-                _ => return Err(err()),
-            })
-        };
-        let compare = match stencil[6] {
-            1 => DepthCompare::Never,
-            2 => DepthCompare::Less,
-            3 => DepthCompare::Equal,
-            4 => DepthCompare::LessEqual,
-            5 => DepthCompare::Greater,
-            6 => DepthCompare::NotEqual,
-            7 => DepthCompare::GreaterEqual,
-            8 => DepthCompare::Always,
-            _ => return Err(err()),
-        };
-        let face = MTLStencilDescriptor::new();
-        face.setStencilCompareFunction(compare.metal());
-        face.setStencilFailureOperation(op(stencil[3])?);
-        face.setDepthFailureOperation(op(stencil[4])?);
-        face.setDepthStencilPassOperation(op(stencil[5])?);
-        face.setReadMask(stencil[1]);
-        face.setWriteMask(stencil[2]);
-        let d = MTLDepthStencilDescriptor::new();
-        d.setDepthCompareFunction(state.compare.metal());
-        d.setDepthWriteEnabled(state.write);
-        d.setFrontFaceStencil(Some(&face));
-        d.setBackFaceStencil(Some(&face));
-        self.device
-            .newDepthStencilStateWithDescriptor(&d)
-            .ok_or_else(|| MetalError::new("V37.1 stencil", "native state creation failed"))
+        // Memoized in the bounded depth-stencil cache (see
+        // `cached_depth_state` in depth.rs): word 0 == 0 takes the plain
+        // path, other words are validated and resolved exactly as this
+        // wrapper previously did inline, then cached by (state, words).
+        self.cached_depth_state(state, stencil)
     }
 
     /// Draw independently authored, bounds-checked translated MSL with
@@ -401,7 +362,10 @@ impl NativeCompute {
     /// Checked draw rendered directly into a retained target texture
     /// (load action, no initial upload, no readback). The caller owns
     /// ordering: the token texture must not be read until this returns
-    /// (the call waits for completion internally).
+    /// (the call waits for completion internally). For the queued
+    /// production path use [`RetainedDrawQueue::submit`] /
+    /// `submit_with_depth_and_stencil`, which commit without waiting and
+    /// surface deferred faults in FIFO order on retirement.
     #[allow(clippy::too_many_arguments)]
     pub fn render_prepared_pipeline_into_texture_checked(
         &self,
@@ -416,8 +380,16 @@ impl NativeCompute {
         target: &Retained<ProtocolObject<dyn MTLTexture>>,
     ) -> Result<(), MetalError> {
         self.render_retained_with_stencil_checked(
-            prepared, root, index_buffer, vertex_count, extent, fault_slot,
-            blend_color, depth, None, target,
+            prepared,
+            root,
+            index_buffer,
+            vertex_count,
+            extent,
+            fault_slot,
+            blend_color,
+            depth,
+            None,
+            target,
         )
     }
 
@@ -437,8 +409,17 @@ impl NativeCompute {
         target: &Retained<ProtocolObject<dyn MTLTexture>>,
     ) -> Result<(), MetalError> {
         self.encode_retained_checked(
-            prepared, root, index_buffer, vertex_count, extent, fault_slot,
-            blend_color, depth, stencil, target, None,
+            prepared,
+            root,
+            index_buffer,
+            vertex_count,
+            extent,
+            fault_slot,
+            blend_color,
+            depth,
+            stencil,
+            target,
+            None,
         )
     }
 
@@ -458,7 +439,10 @@ impl NativeCompute {
         pending: Option<&mut std::collections::VecDeque<PendingDraw>>,
     ) -> Result<(), MetalError> {
         if root.bytes.len() < 16 || root.bytes.len() % 4 != 0 {
-            return Err(MetalError::new("V36 into-texture root ABI", "short or unaligned packet"));
+            return Err(MetalError::new(
+                "V36 into-texture root ABI",
+                "short or unaligned packet",
+            ));
         }
         let declared =
             u32::from_le_bytes(root.bytes[..4].try_into().expect("checked header")) as usize;

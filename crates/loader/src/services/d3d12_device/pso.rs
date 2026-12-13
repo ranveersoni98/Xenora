@@ -1945,6 +1945,49 @@ fn slot86_note_retry_failure(key: Slot86DeferredRetryKey, at: Instant) {
     }
 }
 
+/// Screen-class pending-compile handoff after a bind wait (in
+/// `dxil.rs`) exhausts its long screen budget without a promotion:
+/// clear the entry's timestamp guard -- a screen pass's next bind
+/// must be free to retry immediately, not be refused for the guard
+/// remainder -- and queue its snapshot on the prewarm lanes again
+/// (the screen lane when the dedicated worker is running, via
+/// `slot86_prewarm_try_enqueue`) so the compile continues in the
+/// background and the next bind can promote it. Returns whether a
+/// background compile was queued. Non-screen entries are untouched
+/// (guard and claim state exactly as before), as is a screen entry
+/// already in flight or holding a landed prewarm. The bind that
+/// exhausted its wait still drops for that recording -- binding a
+/// phantom pipeline would draw wrong, not merely late -- but the
+/// pipeline itself stays queued for its next bind instead of being
+/// stranded by the guard, and the caller counts the drop loudly.
+fn slot86_requeue_screen_after_pending_drop(
+    state: &ServicesState,
+    objects: &Mutex<Objects>,
+    pipeline: u64,
+) -> bool {
+    let key = slot86_deferred_retry_key(objects, pipeline);
+    let snapshot = {
+        let Ok(mut retries) = SLOT86_DEFERRED_RETRIES.lock() else {
+            return false;
+        };
+        let Some(entry) = retries.get_mut(&key) else {
+            return false;
+        };
+        let Some(snapshot) = entry.snapshot.clone() else {
+            return false;
+        };
+        if !snapshot.screen {
+            return false;
+        }
+        entry.last_failure = None;
+        if entry.in_flight || entry.prewarmed.is_some() {
+            return false;
+        }
+        snapshot
+    };
+    slot86_prewarm_try_enqueue(objects, pipeline, snapshot, &state.graphics, true)
+}
+
 /// First-use retry for the deferred pipeline bound at `pipeline` on a list
 /// of `device_ptr` (larp `ready`): unless the pipeline is permanently
 /// refused, a compilation is already in flight (a prewarm worker or
@@ -4842,5 +4885,76 @@ mod pso_tests {
             "no vertex input + no depth + vertex shader must classify screen"
         );
         assert!(!snapshot.lasting);
+    }
+
+    #[test]
+    fn pso_screen_pending_drop_requeues_for_next_bind() {
+        // Screen snapshot as in the classification test above. With
+        // no backend installed its prewarm fails and records the
+        // guard timestamp; the pending-drop handoff
+        // (`slot86_requeue_screen_after_pending_drop`, called from
+        // `dxil.rs` when a screen long wait expires) must clear that
+        // guard and queue a fresh background compile so the next
+        // bind can promote instead of being refused by the guard.
+        let (state, registry, objects, mut m, device) = device_setup();
+        m.write_bytes(0x20900, &DXIL_PIPELINE).unwrap();
+        let vs =
+            crate::cci::build_console_shader(crate::cci::ShaderStage::Vertex, 6, VERTEX_CODE, 0, 0);
+        let ps =
+            crate::cci::build_console_shader(crate::cci::ShaderStage::Pixel, 6, PIXEL_CODE, 0, 0);
+        let ps_at = (0x20000 + vs.len() as u64 + 3) & !3;
+        m.write_bytes(0x20000, &vs).unwrap();
+        m.write_bytes(ps_at, &ps).unwrap();
+        let stream = pipeline_stream((0x20000, vs.len() as u64), (ps_at, ps.len() as u64), 0, 0);
+        write_stream(&mut m, &stream);
+        m.write_u64(0x20920, 0xdead_beef).unwrap();
+        assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20920), 0);
+        let deferred = m.read_u64(0x20920).unwrap();
+        wait_prewarm_settled(&objects, deferred);
+        // The failed first prewarm may still be dropping its
+        // active-cache-key record in its final bookkeeping, which
+        // makes the first enqueue attempts refuse as a duplicate;
+        // poll within a bound (the settled state already proves the
+        // compile outcome; only the duplicate record lags).
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if slot86_requeue_screen_after_pending_drop(&state, &objects, deferred) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "screen snapshot was not re-queued for its next bind"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // The re-queued compile runs to an outcome like any prewarm
+        // (still no backend here, so it records a fresh failure).
+        wait_prewarm_settled(&objects, deferred);
+    }
+
+    #[test]
+    fn pso_ordinary_pending_drop_is_not_requeued() {
+        // Ordinary snapshot (authored stream declares vertex inputs,
+        // so not screen): the pending-drop handoff must leave the
+        // entry exactly as the pre-existing guard contract leaves
+        // it -- no re-queue, guard timestamp untouched.
+        let (state, registry, objects, mut m, device) = device_setup();
+        write_vs_ps_stream(&mut m);
+        m.write_u64(0x20920, 0xdead_beef).unwrap();
+        assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20920), 0);
+        let deferred = m.read_u64(0x20920).unwrap();
+        wait_prewarm_settled(&objects, deferred);
+        assert!(
+            !slot86_requeue_screen_after_pending_drop(&state, &objects, deferred),
+            "ordinary pipelines never take the screen re-queue"
+        );
+        let key = slot86_deferred_retry_key(&objects, deferred);
+        let retries = SLOT86_DEFERRED_RETRIES.lock().unwrap();
+        let entry = retries.get(&key).expect("retry entry recorded");
+        assert!(!entry.in_flight);
+        assert!(
+            entry.last_failure.is_some(),
+            "the ordinary guard timestamp is untouched"
+        );
     }
 }

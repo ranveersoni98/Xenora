@@ -143,12 +143,15 @@ pub(super) fn read_write_file_typed(
     // OVERLAPPED to specify a byte offset. It still completes before return.
     // Restrict to regular reads without event/IOCP completion; do not pretend
     // that an asynchronous request has completed.
-    if overlapped != 0 && !file.overlapped && !writing && !is_nul_path(&file.path) && !file.reparse {
+    if overlapped != 0 && !file.overlapped && !writing && !is_nul_path(&file.path) && !file.reparse
+    {
         if transferred_out != 0 {
             if memory.check_write(transferred_out, 4).is_err() {
                 return state.fail(teb, ERROR_NOACCESS, 0);
             }
-            memory.write_u32(transferred_out, 0).map_err(ExitReason::MemoryFault)?;
+            memory
+                .write_u32(transferred_out, 0)
+                .map_err(ExitReason::MemoryFault)?;
         }
         if overlapped.checked_add(32).is_none() || memory.check_write(overlapped, 24).is_err() {
             return state.fail(teb, ERROR_NOACCESS, 0);
@@ -162,21 +165,36 @@ pub(super) fn read_write_file_typed(
         if event != 0 || file.completion.is_some() {
             return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
         }
-        if file.no_buffering && count != 0 && (position % CVIII_SECTOR != 0
-            || count as u64 % CVIII_SECTOR != 0 || buffer % CVIII_SECTOR != 0) {
+        if file.no_buffering
+            && count != 0
+            && (position % CVIII_SECTOR != 0
+                || count as u64 % CVIII_SECTOR != 0
+                || buffer % CVIII_SECTOR != 0)
+        {
             return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
         }
         let Some(data) = files.get(&file.path) else {
             return state.fail(teb, FILE_NOT_FOUND, 0);
         };
-        let data = data.lock().expect("synthetic file");
-        let transferred = usize::try_from(data.len().saturating_sub(position))
-            .unwrap_or(usize::MAX).min(count);
+        // Brief lock for the length (a stream entry holds length only);
+        // the fill takes the lock again only on the sparse branch — the
+        // stream pread runs unlocked.
+        let file_len = data.lock().expect("synthetic file").len();
+        let transferred = usize::try_from(file_len.saturating_sub(position))
+            .unwrap_or(usize::MAX)
+            .min(count);
         if count != 0 && transferred == 0 {
-            memory.write_u64(overlapped, 0xc0000011).map_err(ExitReason::MemoryFault)?;
-            memory.write_u64(overlapped + 8, 0).map_err(ExitReason::MemoryFault)?;
+            memory
+                .write_u64(overlapped, 0xc0000011)
+                .map_err(ExitReason::MemoryFault)?;
+            memory
+                .write_u64(overlapped + 8, 0)
+                .map_err(ExitReason::MemoryFault)?;
             if std::env::var_os("XENORA_CXI_IO_TRACE").is_some() {
-                eprintln!("[phoenix-cxi] ReadFile EOF handle={handle:#x} path={:?} offset={position:#x} requested={count}", file.path);
+                eprintln!(
+                    "[phoenix-cxi] ReadFile EOF handle={handle:#x} path={:?} offset={position:#x} requested={count}",
+                    file.path
+                );
             }
             return state.fail(teb, 38, 0); // ERROR_HANDLE_EOF
         }
@@ -184,26 +202,70 @@ pub(super) fn read_write_file_typed(
             if buffer == 0 || memory.check_write(buffer, transferred).is_err() {
                 return state.fail(teb, ERROR_NOACCESS, 0);
             }
-            let mut output = vec![0; transferred];
-            if let Err(error) = cxiii_read_exact(stream, &data, position, &mut output) {
-                eprintln!("[phoenix-cxiii] host-read-failed path={:?} offset={position:#x} error={error}", file.path);
-                memory.write_u64(overlapped, 0xc0000185).map_err(ExitReason::MemoryFault)?;
-                memory.write_u64(overlapped + 8, 0).map_err(ExitReason::MemoryFault)?;
+            let landed = if let Some(file) = stream {
+                cxiii_read_into_guest(&memory, buffer, transferred, Some(file), None, position)
+            } else {
+                let data = data.lock().expect("synthetic file");
+                cxiii_read_into_guest(&memory, buffer, transferred, None, Some(&data), position)
+            };
+            let read_error = match landed {
+                Ok(CxiiiGuestRead::Landed) => None,
+                Ok(CxiiiGuestRead::NotDense) => {
+                    let mut output = vec![0; transferred];
+                    let read = if let Some(file) = stream {
+                        cxiii_read_exact_inner(Some(file), None, position, &mut output)
+                    } else {
+                        let data = data.lock().expect("synthetic file");
+                        cxiii_read_exact(stream, &data, position, &mut output)
+                    };
+                    if let Err(error) = read {
+                        Some(error)
+                    } else {
+                        memory
+                            .write_bytes(buffer, &output)
+                            .map_err(ExitReason::MemoryFault)?;
+                        None
+                    }
+                }
+                Err(error) => Some(error),
+            };
+            if let Some(error) = read_error {
+                eprintln!(
+                    "[phoenix-cxiii] host-read-failed path={:?} offset={position:#x} error={error}",
+                    file.path
+                );
+                memory
+                    .write_u64(overlapped, 0xc0000185)
+                    .map_err(ExitReason::MemoryFault)?;
+                memory
+                    .write_u64(overlapped + 8, 0)
+                    .map_err(ExitReason::MemoryFault)?;
                 return state.fail(teb, 30, 0); // ERROR_READ_FAULT
             }
-            memory.write_bytes(buffer, &output).map_err(ExitReason::MemoryFault)?;
         }
-        let next = position.checked_add(transferred as u64)
+        let next = position
+            .checked_add(transferred as u64)
             .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
-        memory.write_u64(overlapped, 0).map_err(ExitReason::MemoryFault)?;
-        memory.write_u64(overlapped + 8, transferred as u64).map_err(ExitReason::MemoryFault)?;
-        memory.write_u64(overlapped + 16, next).map_err(ExitReason::MemoryFault)?;
+        memory
+            .write_u64(overlapped, 0)
+            .map_err(ExitReason::MemoryFault)?;
+        memory
+            .write_u64(overlapped + 8, transferred as u64)
+            .map_err(ExitReason::MemoryFault)?;
+        memory
+            .write_u64(overlapped + 16, next)
+            .map_err(ExitReason::MemoryFault)?;
         if transferred_out != 0 {
-            memory.write_u32(transferred_out, transferred as u32).map_err(ExitReason::MemoryFault)?;
+            memory
+                .write_u32(transferred_out, transferred as u32)
+                .map_err(ExitReason::MemoryFault)?;
         }
         file.position.store(next, Ordering::Relaxed);
         if std::env::var_os("XENORA_CXI_IO_TRACE").is_some() {
-            eprintln!("[phoenix-cxi] ReadFile handle={handle:#x} path={:?} offset={position:#x} requested={count} transferred={transferred} next={next:#x}", file.path);
+            eprintln!(
+                "[phoenix-cxi] ReadFile handle={handle:#x} path={:?} offset={position:#x} requested={count} transferred={transferred} next={next:#x}",
+                file.path
+            );
         }
         return Ok(1);
     }
@@ -265,16 +327,21 @@ pub(super) fn read_write_file_typed(
     let Some(data) = files.get(&file.path) else {
         return state.fail(teb, FILE_NOT_FOUND, 0);
     };
-    let mut file_data = data.lock().expect("synthetic file");
     let position = overlapped_transfer.as_ref().map_or_else(
         || file.position.load(Ordering::Relaxed),
         |(offset, _)| *offset,
     );
-    if file.no_buffering && (writing || (count != 0 &&
-        (position % CVIII_SECTOR != 0 || count as u64 % CVIII_SECTOR != 0
-            || buffer % CVIII_SECTOR != 0))) {
+    if file.no_buffering
+        && (writing
+            || (count != 0
+                && (position % CVIII_SECTOR != 0
+                    || count as u64 % CVIII_SECTOR != 0
+                    || buffer % CVIII_SECTOR != 0)))
+    {
         if transferred_out != 0 {
-            memory.write_u32(transferred_out, 0).map_err(ExitReason::MemoryFault)?;
+            memory
+                .write_u32(transferred_out, 0)
+                .map_err(ExitReason::MemoryFault)?;
         }
         return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
     }
@@ -293,6 +360,7 @@ pub(super) fn read_write_file_typed(
             if buffer == 0 || memory.read_bytes(buffer, &mut input).is_err() {
                 return state.fail(teb, ERROR_NOACCESS, 0);
             }
+            let mut file_data = data.lock().expect("synthetic file");
             let growth = storage_write_growth(&file_data, position, &input);
             if growth > MAX_BYTES.saturating_sub(used) {
                 return state.fail(teb, DISK_FULL, 0);
@@ -308,27 +376,71 @@ pub(super) fn read_write_file_typed(
             count
         }
     } else {
-        let available = file_data.len().saturating_sub(position);
-        let transferred = usize::try_from(available).unwrap_or(usize::MAX).min(count);
+        // Brief lock for the length (a stream entry holds length only);
+        // the fill takes the lock again only on the sparse branch — the
+        // stream pread runs unlocked. A non-dense guest span keeps the
+        // old Vec path, including its ordering (host read first, guest
+        // buffer check second).
+        let file_len = data.lock().expect("synthetic file").len();
+        let transferred = usize::try_from(file_len.saturating_sub(position))
+            .unwrap_or(usize::MAX)
+            .min(count);
         if transferred != 0 {
-            let mut output = vec![0; transferred];
-            if let Err(error) = cxiii_read_exact(stream, &file_data, position, &mut output) {
-                eprintln!("[phoenix-cxiii] host-read-failed path={:?} offset={position:#x} error={error}", file.path);
+            let landed = if let Some(file) = stream {
+                cxiii_read_into_guest(&memory, buffer, transferred, Some(file), None, position)
+            } else {
+                let file_data = data.lock().expect("synthetic file");
+                cxiii_read_into_guest(
+                    &memory,
+                    buffer,
+                    transferred,
+                    None,
+                    Some(&file_data),
+                    position,
+                )
+            };
+            let read_error = match landed {
+                Ok(CxiiiGuestRead::Landed) => None,
+                Ok(CxiiiGuestRead::NotDense) => {
+                    let mut output = vec![0; transferred];
+                    let read = if let Some(file) = stream {
+                        cxiii_read_exact_inner(Some(file), None, position, &mut output)
+                    } else {
+                        let file_data = data.lock().expect("synthetic file");
+                        cxiii_read_exact(stream, &file_data, position, &mut output)
+                    };
+                    match read {
+                        Ok(()) => {
+                            if buffer == 0 || memory.write_bytes(buffer, &output).is_err() {
+                                return state.fail(teb, ERROR_NOACCESS, 0);
+                            }
+                            None
+                        }
+                        Err(error) => Some(error),
+                    }
+                }
+                Err(error) => Some(error),
+            };
+            if let Some(error) = read_error {
+                eprintln!(
+                    "[phoenix-cxiii] host-read-failed path={:?} offset={position:#x} error={error}",
+                    file.path
+                );
                 if transferred_out != 0 {
-                    memory.write_u32(transferred_out, 0).map_err(ExitReason::MemoryFault)?;
+                    memory
+                        .write_u32(transferred_out, 0)
+                        .map_err(ExitReason::MemoryFault)?;
                 }
                 return state.fail(teb, 30, 0); // ERROR_READ_FAULT
-            }
-            if buffer == 0 || memory.write_bytes(buffer, &output).is_err() {
-                return state.fail(teb, ERROR_NOACCESS, 0);
             }
         }
         transferred
     };
     if file.no_buffering && std::env::var_os("XENORA_MODULE_TRACE").is_some() {
-        eprintln!("[phoenix-cviii] ReadFile handle={handle:#x} offset={position:#x} requested={count} transferred={transferred}");
+        eprintln!(
+            "[phoenix-cviii] ReadFile handle={handle:#x} offset={position:#x} requested={count} transferred={transferred}"
+        );
     }
-    drop(file_data);
     if transferred_out != 0 {
         memory
             .write_u32(transferred_out, transferred as u32)

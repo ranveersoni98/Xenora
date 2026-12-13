@@ -10,23 +10,21 @@ mod tests {
 
         let base = 0x400000u64;
 
-        memory.map_region(
-            base,
-            65536,
-            crate::memory::MemoryPermissions::READ_WRITE,
-        ).unwrap();
+        memory
+            .map_region(base, 65536, crate::memory::MemoryPermissions::READ_WRITE)
+            .unwrap();
 
         memory.write_bytes(base, &[13]).unwrap();
         memory.write_bytes(base + 16, &[77]).unwrap();
         memory.write_bytes(base + 512, &[199]).unwrap();
 
-        let h = g.create_borrowed_standard_r8(
-            device, &memory, base, 256, 128,
-        ).unwrap();
+        let h = g
+            .create_borrowed_standard_r8(device, &memory, base, 256, 128)
+            .unwrap();
 
-        let (_, _, _, pixels) = g.read_sampled_texture_level(
-            h, &memory, TextureFormat::R8Unorm, 0,
-        ).unwrap();
+        let (_, _, _, pixels) = g
+            .read_sampled_texture_level(h, &memory, TextureFormat::R8Unorm, 0)
+            .unwrap();
 
         assert_eq!(pixels[0], 13);
         assert_eq!(pixels[256], 77);
@@ -35,16 +33,17 @@ mod tests {
         // Read actual backing changes rather than stale shadow bytes.
         memory.write_bytes(base + 16, &[241]).unwrap();
 
-        let (_, _, _, pixels) = g.read_sampled_texture_level(
-            h, &memory, TextureFormat::R8Unorm, 0,
-        ).unwrap();
+        let (_, _, _, pixels) = g
+            .read_sampled_texture_level(h, &memory, TextureFormat::R8Unorm, 0)
+            .unwrap();
 
         assert_eq!(pixels[256], 241);
 
         // Reject an overlapping borrowed view.
-        assert!(g.create_borrowed_standard_r8(
-            device, &memory, base, 256, 128,
-        ).is_err());
+        assert!(
+            g.create_borrowed_standard_r8(device, &memory, base, 256, 128,)
+                .is_err()
+        );
 
         g.destroy_resource(h).unwrap();
 
@@ -66,17 +65,34 @@ mod tests {
         tiled[16] = 77;
         tiled[512] = 199;
         tiled[49151] = 241;
-        let h = g.create_committed_standard_texture2d_format(device, 256, 128,
-            TextureFormat::R8Unorm, SwizzleMode::Block64KBS, &tiled).unwrap();
-        let (fmt, w, height, linear) = g.read_sampled_texture_level(h, &memory, TextureFormat::R8Unorm, 0).unwrap();
+        let h = g
+            .create_committed_standard_texture2d_format(
+                device,
+                256,
+                128,
+                TextureFormat::R8Unorm,
+                SwizzleMode::Block64KBS,
+                &tiled,
+            )
+            .unwrap();
+        let (fmt, w, height, linear) = g
+            .read_sampled_texture_level(h, &memory, TextureFormat::R8Unorm, 0)
+            .unwrap();
         assert_eq!((fmt, w, height), (TextureFormat::R8Unorm, 256, 128));
         assert_eq!(linear.len(), 32768);
-        for (i, value) in [(0,13), (256,77), (16,199), (32767,241)] {
+        for (i, value) in [(0, 13), (256, 77), (16, 199), (32767, 241)] {
             assert_eq!(linear[i], value);
         }
-        let rgba = decode_texture(&TextureView { format: fmt, width: w, height, bytes: &linear }).unwrap();
-        assert_eq!(&rgba[0..4], &[13,0,0,255]);
-        assert_eq!(&rgba[rgba.len()-4..], &[241,0,0,255]);
+        let rgba = decode_texture(&TextureView {
+            format: fmt,
+            width: w,
+            height,
+            bytes: &linear,
+            content_hash: None,
+        })
+        .unwrap();
+        assert_eq!(&rgba[0..4], &[13, 0, 0, 255]);
+        assert_eq!(&rgba[rgba.len() - 4..], &[241, 0, 0, 255]);
         g.destroy_resource(h).unwrap();
     }
 
@@ -86,25 +102,47 @@ mod tests {
         let mut g = GraphicsContext::new();
         let memory = GuestMemory::new();
         let device = g.create_device().unwrap();
-        let queue = g.create_command_queue(device, CommandListType::Direct).unwrap();
-        let alloc = g.create_command_allocator(device, CommandListType::Direct).unwrap();
-        let list = g.create_command_list(device, alloc, CommandListType::Direct).unwrap();
-        let dst = g.create_committed_standard_texture2d(
-            device, 5, 3, SwizzleMode::Block64KBS, &vec![0; 65536],
-        ).unwrap();
-        let src = g.create_committed_resource(device, ResourceDesc {
-            dimension: ResourceDimension::Buffer,
-            width: 768, height: 1, depth_or_array_size: 1,
-            mip_levels: 1, format_rgba8: false,
-        }, ResourceStates::COPY_SOURCE, None).unwrap();
+        let queue = g
+            .create_command_queue(device, CommandListType::Direct)
+            .unwrap();
+        let alloc = g
+            .create_command_allocator(device, CommandListType::Direct)
+            .unwrap();
+        let list = g
+            .create_command_list(device, alloc, CommandListType::Direct)
+            .unwrap();
+        let dst = g
+            .create_committed_standard_texture2d(
+                device,
+                5,
+                3,
+                SwizzleMode::Block64KBS,
+                &vec![0; 65536],
+            )
+            .unwrap();
+        let src = g
+            .create_committed_resource(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Buffer,
+                    width: 768,
+                    height: 1,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: false,
+                },
+                ResourceStates::COPY_SOURCE,
+                None,
+            )
+            .unwrap();
         let mut expected = Vec::new();
         {
             let bytes = &mut g.resources.get_mut(&src).unwrap().data;
             bytes.fill(0xcc);
             for y in 0usize..3 {
                 for x in 0usize..5 {
-                    let pixel = [x as u8, y as u8, (x + 5*y) as u8, 255];
-                    bytes[y*256+x*4..y*256+x*4+4].copy_from_slice(&pixel);
+                    let pixel = [x as u8, y as u8, (x + 5 * y) as u8, 255];
+                    bytes[y * 256 + x * 4..y * 256 + x * 4 + 4].copy_from_slice(&pixel);
                     expected.extend_from_slice(&pixel);
                 }
             }
@@ -113,22 +151,32 @@ mod tests {
         // than allowing the old linear framebuffer path to corrupt storage.
         assert!(g.cmd_set_render_targets(list, Some(dst), [0; 4]).is_err());
         assert!(g.cmd_clear_render_target(list, dst, [0; 4]).is_err());
-        g.cmd_resource_barrier(list, dst, ResourceStates::COMMON, ResourceStates::COPY_DEST).unwrap();
-        g.cmd_copy_buffer_to_texture_mip(list, dst, 0, src, 0, 256).unwrap();
-        g.cmd_resource_barrier(list, dst, ResourceStates::COPY_DEST, ResourceStates::PIXEL_SHADER_RESOURCE).unwrap();
+        g.cmd_resource_barrier(list, dst, ResourceStates::COMMON, ResourceStates::COPY_DEST)
+            .unwrap();
+        g.cmd_copy_buffer_to_texture_mip(list, dst, 0, src, 0, 256)
+            .unwrap();
+        g.cmd_resource_barrier(
+            list,
+            dst,
+            ResourceStates::COPY_DEST,
+            ResourceStates::PIXEL_SHADER_RESOURCE,
+        )
+        .unwrap();
         g.close_command_list(list).unwrap();
         let outcome = g.execute_command_list(queue, list, &memory).unwrap();
         assert_eq!(outcome.draw_count, 0);
-        let (_, w, h, actual) = g.read_sampled_texture_level(dst, &memory, TextureFormat::Rgba8Unorm, 0).unwrap();
+        let (_, w, h, actual) = g
+            .read_sampled_texture_level(dst, &memory, TextureFormat::Rgba8Unorm, 0)
+            .unwrap();
         assert_eq!((w, h), (5, 3));
         assert_eq!(actual, expected);
         // Independent measured byte addresses, including crossing the x=4 boundary.
         let mut expected_tiled = vec![0u8; 65536];
         for y in 0usize..3 {
             for x in 0usize..5 {
-                let off = (x & 3)*4 + (x >> 2)*128 + y*16;
-                let linear = (y*5+x)*4;
-                expected_tiled[off..off+4].copy_from_slice(&expected[linear..linear+4]);
+                let off = (x & 3) * 4 + (x >> 2) * 128 + y * 16;
+                let linear = (y * 5 + x) * 4;
+                expected_tiled[off..off + 4].copy_from_slice(&expected[linear..linear + 4]);
             }
         }
         assert_eq!(g.resources[&dst].data, expected_tiled);
@@ -147,23 +195,43 @@ mod tests {
             for x in 0usize..5 {
                 let off = (x & 3) * 4 + (x >> 2) * 128 + y * 16;
                 let pixel = [x as u8, y as u8, (x + y * 5) as u8, 255];
-                tiled[off..off+4].copy_from_slice(&pixel);
+                tiled[off..off + 4].copy_from_slice(&pixel);
                 expected.extend_from_slice(&pixel);
             }
         }
-        assert!(g.create_committed_standard_texture2d(device, 5, 3, SwizzleMode::Block64KBS, &tiled[..65535]).is_err());
-        let h = g.create_committed_standard_texture2d(device, 5, 3, SwizzleMode::Block64KBS, &tiled).unwrap();
+        assert!(
+            g.create_committed_standard_texture2d(
+                device,
+                5,
+                3,
+                SwizzleMode::Block64KBS,
+                &tiled[..65535]
+            )
+            .is_err()
+        );
+        let h = g
+            .create_committed_standard_texture2d(device, 5, 3, SwizzleMode::Block64KBS, &tiled)
+            .unwrap();
         assert_eq!(g.resources[&h].data.len(), 65536);
-        let (format, w, hgt, actual) = g.read_sampled_texture_level(
-            h, &memory, TextureFormat::Rgba8Unorm, 0
-        ).unwrap();
+        let (format, w, hgt, actual) = g
+            .read_sampled_texture_level(h, &memory, TextureFormat::Rgba8Unorm, 0)
+            .unwrap();
         assert_eq!((format, w, hgt), (TextureFormat::Rgba8Unorm, 5, 3));
         assert_eq!(actual, expected);
-        assert!(g.read_sampled_texture_level(h, &memory, TextureFormat::Rgba8Unorm, 1).is_err());
-        assert!(g.create_committed_standard_texture2d(device, 5, 3, SwizzleMode::Block64KBZ, &tiled).is_err());
+        assert!(
+            g.read_sampled_texture_level(h, &memory, TextureFormat::Rgba8Unorm, 1)
+                .is_err()
+        );
+        assert!(
+            g.create_committed_standard_texture2d(device, 5, 3, SwizzleMode::Block64KBZ, &tiled)
+                .is_err()
+        );
         g.destroy_resource(h).unwrap();
         assert!(!g.swizzle_modes.contains_key(&h));
-        assert!(g.read_sampled_texture_level(h, &memory, TextureFormat::Rgba8Unorm, 0).is_err());
+        assert!(
+            g.read_sampled_texture_level(h, &memory, TextureFormat::Rgba8Unorm, 0)
+                .is_err()
+        );
     }
 
     #[test]
@@ -215,41 +283,43 @@ mod tests {
         let mut graphics = GraphicsContext::new();
         let device = graphics.create_device().unwrap();
 
-        let resource = graphics.create_committed_resource(
-            device,
-            ResourceDesc {
-                dimension: ResourceDimension::Buffer,
-                width: 4096,
-                height: 1,
-                depth_or_array_size: 1,
-                mip_levels: 1,
-                format_rgba8: false,
-            },
-            ResourceStates::COMMON,
-            None,
-        ).unwrap();
+        let resource = graphics
+            .create_committed_resource(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Buffer,
+                    width: 4096,
+                    height: 1,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: false,
+                },
+                ResourceStates::COMMON,
+                None,
+            )
+            .unwrap();
 
         let heap = graphics
             .create_com_descriptor_heap(device, 0, 4, true)
             .unwrap();
 
-        let dest = graphics
-            .cpu_descriptor_handle_for_heap_start(heap)
+        let dest = graphics.cpu_descriptor_handle_for_heap_start(heap).unwrap();
+
+        assert!(
+            graphics
+                .create_raw_buffer_shader_resource_view(resource, 0, 1025, dest)
+                .is_err()
+        );
+
+        assert!(
+            graphics
+                .create_raw_buffer_shader_resource_view(resource, 4, 16, dest)
+                .is_err()
+        );
+
+        graphics
+            .create_raw_buffer_shader_resource_view(resource, 0, 1024, dest)
             .unwrap();
-
-        assert!(graphics
-            .create_raw_buffer_shader_resource_view(
-                resource, 0, 1025, dest
-            ).is_err());
-
-        assert!(graphics
-            .create_raw_buffer_shader_resource_view(
-                resource, 4, 16, dest
-            ).is_err());
-
-        graphics.create_raw_buffer_shader_resource_view(
-            resource, 0, 1024, dest
-        ).unwrap();
 
         assert!(graphics.destroy_resource(resource).is_err());
 
@@ -262,41 +332,43 @@ mod tests {
         let mut graphics = GraphicsContext::new();
         let device = graphics.create_device().unwrap();
 
-        let resource = graphics.create_committed_resource(
-            device,
-            ResourceDesc {
-                dimension: ResourceDimension::Buffer,
-                width: 4096,
-                height: 1,
-                depth_or_array_size: 1,
-                mip_levels: 1,
-                format_rgba8: false,
-            },
-            ResourceStates::COMMON,
-            None,
-        ).unwrap();
+        let resource = graphics
+            .create_committed_resource(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Buffer,
+                    width: 4096,
+                    height: 1,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: false,
+                },
+                ResourceStates::COMMON,
+                None,
+            )
+            .unwrap();
 
         let heap = graphics
             .create_com_descriptor_heap(device, 0, 4, true)
             .unwrap();
 
-        let dest = graphics
-            .cpu_descriptor_handle_for_heap_start(heap)
+        let dest = graphics.cpu_descriptor_handle_for_heap_start(heap).unwrap();
+
+        assert!(
+            graphics
+                .create_raw_buffer_unordered_access_view(resource, 0, 1025, dest)
+                .is_err()
+        );
+
+        assert!(
+            graphics
+                .create_raw_buffer_unordered_access_view(resource, 4, 16, dest)
+                .is_err()
+        );
+
+        graphics
+            .create_raw_buffer_unordered_access_view(resource, 0, 1024, dest)
             .unwrap();
-
-        assert!(graphics
-            .create_raw_buffer_unordered_access_view(
-                resource, 0, 1025, dest
-            ).is_err());
-
-        assert!(graphics
-            .create_raw_buffer_unordered_access_view(
-                resource, 4, 16, dest
-            ).is_err());
-
-        graphics.create_raw_buffer_unordered_access_view(
-            resource, 0, 1024, dest
-        ).unwrap();
 
         assert!(graphics.destroy_resource(resource).is_err());
 
@@ -309,27 +381,27 @@ mod tests {
         let mut graphics = GraphicsContext::new();
         let device = graphics.create_device().unwrap();
 
-        let resource = graphics.create_committed_resource(
-            device,
-            ResourceDesc {
-                dimension: ResourceDimension::Texture2D,
-                width: 128,
-                height: 128,
-                depth_or_array_size: 1,
-                mip_levels: 1,
-                format_rgba8: true,
-            },
-            ResourceStates::COMMON,
-            None,
-        ).unwrap();
+        let resource = graphics
+            .create_committed_resource(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Texture2D,
+                    width: 128,
+                    height: 128,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: true,
+                },
+                ResourceStates::COMMON,
+                None,
+            )
+            .unwrap();
 
         let heap = graphics
             .create_com_descriptor_heap(device, 0, 4, true)
             .unwrap();
 
-        let dest = graphics
-            .cpu_descriptor_handle_for_heap_start(heap)
-            .unwrap();
+        let dest = graphics.cpu_descriptor_handle_for_heap_start(heap).unwrap();
 
         let desc = ShaderResourceViewDesc {
             format: 28,
@@ -338,13 +410,15 @@ mod tests {
             mip_levels: 1,
         };
 
-        assert!(graphics.create_shader_resource_view_impl(
-            resource, &desc, dest, false
-        ).is_err());
+        assert!(
+            graphics
+                .create_shader_resource_view_impl(resource, &desc, dest, false)
+                .is_err()
+        );
 
-        graphics.create_shader_resource_view_impl(
-            resource, &desc, dest, true
-        ).unwrap();
+        graphics
+            .create_shader_resource_view_impl(resource, &desc, dest, true)
+            .unwrap();
 
         // The descriptor must retain a resource dependency.
         assert!(graphics.destroy_resource(resource).is_err());
@@ -361,27 +435,27 @@ mod tests {
         let mut graphics = GraphicsContext::new();
         let device = graphics.create_device().unwrap();
 
-        let resource = graphics.create_committed_resource(
-            device,
-            ResourceDesc {
-                dimension: ResourceDimension::Texture2D,
-                width: 128,
-                height: 128,
-                depth_or_array_size: 1,
-                mip_levels: 1,
-                format_rgba8: true,
-            },
-            ResourceStates::COMMON,
-            None,
-        ).unwrap();
+        let resource = graphics
+            .create_committed_resource(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Texture2D,
+                    width: 128,
+                    height: 128,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: true,
+                },
+                ResourceStates::COMMON,
+                None,
+            )
+            .unwrap();
 
         let heap = graphics
             .create_com_descriptor_heap(device, 0, 4, true)
             .unwrap();
 
-        let dest = graphics
-            .cpu_descriptor_handle_for_heap_start(heap)
-            .unwrap();
+        let dest = graphics.cpu_descriptor_handle_for_heap_start(heap).unwrap();
 
         let desc = ShaderResourceViewDesc {
             format: 28,
@@ -390,9 +464,9 @@ mod tests {
             mip_levels: 1,
         };
 
-        graphics.create_shader_resource_view_impl(
-            resource, &desc, dest, true
-        ).unwrap();
+        graphics
+            .create_shader_resource_view_impl(resource, &desc, dest, true)
+            .unwrap();
 
         let ranges = [Rts0Range {
             kind: 0,
@@ -403,20 +477,18 @@ mod tests {
             offset: DESCRIPTOR_RANGE_OFFSET_APPEND,
         }];
 
-        assert!(graphics
-            .check_table_descriptors_live(&graphics.descriptor_heaps[&heap.id], &ranges, 0)
-            .is_ok());
+        assert!(
+            graphics
+                .check_table_descriptors_live(&graphics.descriptor_heaps[&heap.id], &ranges, 0)
+                .is_ok()
+        );
 
         // Simulate the source being destroyed behind the descriptor's back:
         // the view variants not counted by `destroy_resource` reach this
         // state through the ordinary destroy path today.
         assert!(graphics.resources.remove(&resource).is_some());
         assert!(matches!(
-            graphics.check_table_descriptors_live(
-                &graphics.descriptor_heaps[&heap.id],
-                &ranges,
-                0
-            ),
+            graphics.check_table_descriptors_live(&graphics.descriptor_heaps[&heap.id], &ranges, 0),
             Err(GraphicsError::ResourceLifetimeViolation)
         ));
 
@@ -424,9 +496,11 @@ mod tests {
         graphics
             .create_null_shader_resource_view(SrvDimension::Texture2D, 28, dest)
             .unwrap();
-        assert!(graphics
-            .check_table_descriptors_live(&graphics.descriptor_heaps[&heap.id], &ranges, 0)
-            .is_ok());
+        assert!(
+            graphics
+                .check_table_descriptors_live(&graphics.descriptor_heaps[&heap.id], &ranges, 0)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -625,6 +699,7 @@ mod tests {
                 width: 4,
                 height: 1,
                 bytes: &RAMP,
+                content_hash: None,
             },
             sampler,
         }
@@ -781,21 +856,39 @@ mod phoenix_xii_resource_tests {
     fn ordered_render_targets_track_lifetimes_and_commit_atomically() {
         let mut g = GraphicsContext::new();
         let device = g.create_device().unwrap();
-        let allocator = g.create_command_allocator(device, CommandListType::Direct).unwrap();
-        let list = g.create_command_list(device, allocator, CommandListType::Direct).unwrap();
+        let allocator = g
+            .create_command_allocator(device, CommandListType::Direct)
+            .unwrap();
+        let list = g
+            .create_command_list(device, allocator, CommandListType::Direct)
+            .unwrap();
         let formats = [29, 28, 28, 28, 28];
         let mut colors = Vec::new();
         for (i, format) in formats.into_iter().enumerate() {
-            let h = g.create_committed_resource(device, ResourceDesc {
-                dimension: ResourceDimension::Texture2D, width: 2, height: 2,
-                depth_or_array_size: 1, mip_levels: 1, format_rgba8: true,
-            }, ResourceStates::RENDER_TARGET, None).unwrap();
+            let h = g
+                .create_committed_resource(
+                    device,
+                    ResourceDesc {
+                        dimension: ResourceDimension::Texture2D,
+                        width: 2,
+                        height: 2,
+                        depth_or_array_size: 1,
+                        mip_levels: 1,
+                        format_rgba8: true,
+                    },
+                    ResourceStates::RENDER_TARGET,
+                    None,
+                )
+                .unwrap();
             let r = g.resources.get_mut(&h).unwrap();
             r.dxgi_format = format;
             r.data.fill(i as u8);
             colors.push(h);
         }
-        assert!(g.bind_color_targets(list, &[colors[0], colors[0]], None).is_err());
+        assert!(
+            g.bind_color_targets(list, &[colors[0], colors[0]], None)
+                .is_err()
+        );
         assert!(g.command_lists[&list].commands.is_empty());
         g.bind_color_targets(list, &colors, None).unwrap();
         let cmd = &g.command_lists[&list].commands[0];
@@ -804,23 +897,31 @@ mod phoenix_xii_resource_tests {
         assert_eq!(refs, colors);
         assert!(GraphicsContext::command_references_resource(cmd, colors[4]));
         let mut st = PhoenixV36ExecState::new();
-        st.viewport = (2,2);
-        let GraphicsCommand::SetRenderTargets { additional, .. } = cmd else { panic!() };
+        st.viewport = (2, 2);
+        let GraphicsCommand::SetRenderTargets { additional, .. } = cmd else {
+            panic!()
+        };
         st.additional = *additional;
-        assert!(g.render_color_set(&mut st, device, colors[0], 29, &formats[1..], |_| {
-            let mut outputs = vec![vec![99;16];5];
-            outputs[4].pop();
-            Ok(outputs)
-        }).is_err());
+        assert!(
+            g.render_color_set(&mut st, device, colors[0], 29, &formats[1..], |_| {
+                let mut outputs = vec![vec![99; 16]; 5];
+                outputs[4].pop();
+                Ok(outputs)
+            })
+            .is_err()
+        );
         g.render_color_set(&mut st, device, colors[0], 29, &formats[1..], |seeds| {
-            for (i, seed) in seeds.iter().enumerate() { assert_eq!(*seed, &[i as u8;16]); }
-            Ok((10..15).map(|v| vec![v;16]).collect())
-        }).unwrap();
+            for (i, seed) in seeds.iter().enumerate() {
+                assert_eq!(*seed, &[i as u8; 16]);
+            }
+            Ok((10..15).map(|v| vec![v; 16]).collect())
+        })
+        .unwrap();
         assert_eq!(st.draw_count, 1);
         assert_eq!(st.color_draws.len(), 5);
-        for (i,h) in colors.iter().enumerate() {
+        for (i, h) in colors.iter().enumerate() {
             assert_eq!(st.color_draws[h], 1);
-            assert_eq!(g.resources[h].data.as_slice(), &[10+i as u8;16]);
+            assert_eq!(g.resources[h].data.as_slice(), &[10 + i as u8; 16]);
         }
     }
 
@@ -891,27 +992,58 @@ mod phoenix_batch4_presentation_tests {
     fn explicit_clear_is_consumed_once_without_draw_evidence() {
         let mut g = GraphicsContext::new();
         let device = g.create_device().unwrap();
-        let queue = g.create_command_queue(device, CommandListType::Direct).unwrap();
-        let alloc = g.create_command_allocator(device, CommandListType::Direct).unwrap();
-        let (id, buffers) = g.create_swapchain_resources(SwapChainDesc {
-            queue, device, hwnd: 1, width: 4, height: 4, format: 28,
-            buffer_count: 2, swap_effect: 3, flags: 0,
-        }).unwrap();
+        let queue = g
+            .create_command_queue(device, CommandListType::Direct)
+            .unwrap();
+        let alloc = g
+            .create_command_allocator(device, CommandListType::Direct)
+            .unwrap();
+        let (id, buffers) = g
+            .create_swapchain_resources(SwapChainDesc {
+                queue,
+                device,
+                hwnd: 1,
+                width: 4,
+                height: 4,
+                format: 28,
+                buffer_count: 2,
+                swap_effect: 3,
+                flags: 0,
+            })
+            .unwrap();
         for (index, target) in buffers.into_iter().enumerate() {
-            let list = g.create_command_list(device, alloc, CommandListType::Direct).unwrap();
+            let list = g
+                .create_command_list(device, alloc, CommandListType::Direct)
+                .unwrap();
             let color = [index as u8, 23, 91, 255];
-            g.cmd_resource_barrier(list, target, ResourceStates::PRESENT, ResourceStates::RENDER_TARGET).unwrap();
+            g.cmd_resource_barrier(
+                list,
+                target,
+                ResourceStates::PRESENT,
+                ResourceStates::RENDER_TARGET,
+            )
+            .unwrap();
             g.cmd_clear_render_target(list, target, color).unwrap();
-            g.cmd_resource_barrier(list, target, ResourceStates::RENDER_TARGET, ResourceStates::PRESENT).unwrap();
+            g.cmd_resource_barrier(
+                list,
+                target,
+                ResourceStates::RENDER_TARGET,
+                ResourceStates::PRESENT,
+            )
+            .unwrap();
             g.close_command_list(list).unwrap();
-            g.execute_command_list(queue, list, &GuestMemory::new()).unwrap();
+            g.execute_command_list(queue, list, &GuestMemory::new())
+                .unwrap();
             assert!(g.present_swapchain(id, 0, 1).unwrap().is_none());
             let frame = g.present_swapchain(id, 1, 0).unwrap().unwrap();
             assert_eq!(frame.pixels, color.repeat(16));
             assert_eq!(frame.draw_count, 0);
             assert_eq!(g.resources[&target].rendered_epoch, 0);
         }
-        assert_eq!(g.present_swapchain(id, 1, 0), Err(GraphicsError::ResourceLifetimeViolation));
+        assert_eq!(
+            g.present_swapchain(id, 1, 0),
+            Err(GraphicsError::ResourceLifetimeViolation)
+        );
     }
 
     #[test]
@@ -1109,7 +1241,6 @@ mod phoenix_batch4_presentation_tests {
     }
 }
 
-
 // CLXXXIII: observed console sampler descriptor prefixes.
 //
 // Two distinct observations exist across Phoenix compatibility runs (slot 0
@@ -1121,51 +1252,15 @@ mod phoenix_batch4_presentation_tests {
 // `D3D12_SAMPLER_DESC`, and keep installed descriptors metadata-only with
 // execution explicitly unsupported.
 const CLXXXIII_OBSERVED_SAMPLER: [u32; 21] = [
-    0x00000000,
-    0x00000001,
-    0x00000001,
-    0x00000002,
-    0x00000002,
-    0x00000000,
-    0x00000001,
-    0x00000001,
-    0x00000001,
-    0x00000000,
-    0x41400000,
-    0x00000000,
-    0x00000000,
-    0x00000001,
-    0x00000000,
-    0x00000000,
-    0x00000001,
-    0x00000000,
-    0x00000000,
-    0x00000000,
-    0x00000000,
+    0x00000000, 0x00000001, 0x00000001, 0x00000002, 0x00000002, 0x00000000, 0x00000001, 0x00000001,
+    0x00000001, 0x00000000, 0x41400000, 0x00000000, 0x00000000, 0x00000001, 0x00000000, 0x00000000,
+    0x00000001, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
 ];
 
 const CLXXXIII_OBSERVED_SAMPLER_SLOT_1: [u32; 21] = [
-    0x00000000,
-    0x00000002,
-    0x00000002,
-    0x00000001,
-    0x00000001,
-    0x00000000,
-    0x00000001,
-    0x00000001,
-    0x00000001,
-    0x00000000,
-    0x41400000,
-    0x00000000,
-    0x00000000,
-    0x00000001,
-    0x00000000,
-    0x00000000,
-    0x00000001,
-    0x00000000,
-    0x00000000,
-    0x00000000,
-    0x00000000,
+    0x00000000, 0x00000002, 0x00000002, 0x00000001, 0x00000001, 0x00000000, 0x00000001, 0x00000001,
+    0x00000001, 0x00000000, 0x41400000, 0x00000000, 0x00000000, 0x00000001, 0x00000000, 0x00000000,
+    0x00000001, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
 ];
 
 /// Whether one console sampler word is inside the value set the runtime
@@ -1215,8 +1310,7 @@ impl ConsoleSamplerRejection {
     }
 }
 
-
-fn phoenix_v36_6_sampler_address_word(index:usize, word:u32, enabled:bool)->bool {
+fn phoenix_v36_6_sampler_address_word(index: usize, word: u32, enabled: bool) -> bool {
     // PHOENIX_V77_SAMPLER_BORDER: the guest's warmup sampler uses address
     // mode 4 (BORDER) on all axes (run 55 witness); 5 is MIRROR_ONCE.
     enabled && (6..=8).contains(&index) && (1..=5).contains(&word)
@@ -1224,34 +1318,80 @@ fn phoenix_v36_6_sampler_address_word(index:usize, word:u32, enabled:bool)->bool
 
 #[cfg(test)]
 #[test]
-fn phoenix_v36_6_sampler_address_modes(){
+fn phoenix_v36_6_sampler_address_modes() {
     for i in 6..=8 {
-        for v in 1..=5 {assert!(phoenix_v36_6_sampler_address_word(i,v,true));}
-        for v in [0,6,7,8,u32::MAX] {assert!(!phoenix_v36_6_sampler_address_word(i,v,true));}
-        assert!(!phoenix_v36_6_sampler_address_word(i,3,false));
+        for v in 1..=5 {
+            assert!(phoenix_v36_6_sampler_address_word(i, v, true));
+        }
+        for v in [0, 6, 7, 8, u32::MAX] {
+            assert!(!phoenix_v36_6_sampler_address_word(i, v, true));
+        }
+        assert!(!phoenix_v36_6_sampler_address_word(i, 3, false));
     }
-    assert!(!phoenix_v36_6_sampler_address_word(5,3,true));
-    assert!(!phoenix_v36_6_sampler_address_word(9,3,true));
+    assert!(!phoenix_v36_6_sampler_address_word(5, 3, true));
+    assert!(!phoenix_v36_6_sampler_address_word(9, 3, true));
 }
-
 
 // Console field offsets cross-checked against ReVIctory sampler.rs.
 // Only plain point/bilinear modes are translated; no guessed anisotropy,
 // comparison, reduction, or alternate border semantics.
-fn phoenix_v368_sampler(words:&[u32;21])->Result<SamplerDesc,GraphicsError>{
-    if words[0]!=0||words[1]>1||words[2]>1||words[3]>2||words[5]!=0||words[13]!=1||!matches!(words[16],0|1|8)||!words[6..9].iter().all(|x|(1..=5).contains(x))||words[11]!=0||words[12]!=0||words[9]!=0{return Err(GraphicsError::Unsupported("V36.8 console sampler mode"));}
-    let max=f32::from_bits(words[10]);if !max.is_finite()||max<0.0{return Err(GraphicsError::InvalidDescriptor);}
+fn phoenix_v368_sampler(words: &[u32; 21]) -> Result<SamplerDesc, GraphicsError> {
+    if words[0] != 0
+        || words[1] > 1
+        || words[2] > 1
+        || words[3] > 2
+        || words[5] != 0
+        || words[13] != 1
+        || !matches!(words[16], 0 | 1 | 8)
+        || !words[6..9].iter().all(|x| (1..=5).contains(x))
+        || words[11] != 0
+        || words[12] != 0
+        || words[9] != 0
+    {
+        return Err(GraphicsError::Unsupported("V36.8 console sampler mode"));
+    }
+    let max = f32::from_bits(words[10]);
+    if !max.is_finite() || max < 0.0 {
+        return Err(GraphicsError::InvalidDescriptor);
+    }
     // PHOENIX_V77_SAMPLER_BORDER_COLOR: words 17..=20 carry the border
     // color floats (observed 0.0 and 1.0, run 57 witness).
-    let mut border_color=[0f32;4];for i in 0..4{border_color[i]=f32::from_bits(words[17+i]);if !border_color[i].is_finite(){return Err(GraphicsError::InvalidDescriptor);}}
-    Ok(SamplerDesc{filter:(words[2]<<4)|(words[1]<<2)|u32::from(words[3]==2),address_u:words[6],address_v:words[7],address_w:words[8],mip_lod_bias:0.0,min_lod:0.0,max_lod:if words[3]==0{0.0}else{max},border_color})
+    let mut border_color = [0f32; 4];
+    for i in 0..4 {
+        border_color[i] = f32::from_bits(words[17 + i]);
+        if !border_color[i].is_finite() {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+    }
+    Ok(SamplerDesc {
+        filter: (words[2] << 4) | (words[1] << 2) | u32::from(words[3] == 2),
+        address_u: words[6],
+        address_v: words[7],
+        address_w: words[8],
+        mip_lod_bias: 0.0,
+        min_lod: 0.0,
+        max_lod: if words[3] == 0 { 0.0 } else { max },
+        border_color,
+    })
 }
 #[cfg(test)]
 #[test]
-fn phoenix_v36_8_sampler_translation(){
-    let mut w=[0u32;21];w[1]=1;w[2]=1;w[3]=2;w[4]=2;w[6..9].copy_from_slice(&[1,2,3]);w[10]=12f32.to_bits();w[13]=1;w[16]=1;
-    let s=phoenix_v368_sampler(&w).unwrap();assert_eq!(s.filter,0x15);assert_eq!((s.address_u,s.address_v,s.address_w),(1,2,3));assert_eq!(s.max_lod,12.);
-    w[1]=2;assert!(phoenix_v368_sampler(&w).is_err());
+fn phoenix_v36_8_sampler_translation() {
+    let mut w = [0u32; 21];
+    w[1] = 1;
+    w[2] = 1;
+    w[3] = 2;
+    w[4] = 2;
+    w[6..9].copy_from_slice(&[1, 2, 3]);
+    w[10] = 12f32.to_bits();
+    w[13] = 1;
+    w[16] = 1;
+    let s = phoenix_v368_sampler(&w).unwrap();
+    assert_eq!(s.filter, 0x15);
+    assert_eq!((s.address_u, s.address_v, s.address_w), (1, 2, 3));
+    assert_eq!(s.max_lod, 12.);
+    w[1] = 2;
+    assert!(phoenix_v368_sampler(&w).is_err());
 }
 
 fn clxxxiii_check_console_sampler(
@@ -1277,8 +1417,13 @@ fn clxxxiii_check_console_sampler(
     }
 
     for (index, &word) in words.iter().enumerate() {
-        if !clxxxiii_sampler_word_admitted(index, word) &&
-            !phoenix_v36_6_sampler_address_word(index,word,std::env::var_os("XENORA_PHOENIX_V36_6_SAMPLER").is_some_and(|v|v=="1")) {
+        if !clxxxiii_sampler_word_admitted(index, word)
+            && !phoenix_v36_6_sampler_address_word(
+                index,
+                word,
+                std::env::var_os("XENORA_PHOENIX_V36_6_SAMPLER").is_some_and(|v| v == "1"),
+            )
+        {
             return Err(ConsoleSamplerRejection::Word { index, value: word });
         }
     }
@@ -1301,8 +1446,6 @@ fn clxxxiii_validate_console_sampler(
     })
 }
 
-
-
 #[cfg(test)]
 mod phoenix_clxxxiii_tests {
     use super::*;
@@ -1318,18 +1461,14 @@ mod phoenix_clxxxiii_tests {
 
     fn sampler_heap_dest(heap: GraphicsHandle, slot: u32) -> CpuDescriptorHandle {
         CpuDescriptorHandle(
-            (u64::from(heap.id) << 32)
-                + u64::from(slot) * u64::from(DESCRIPTOR_HANDLE_INCREMENT),
+            (u64::from(heap.id) << 32) + u64::from(slot) * u64::from(DESCRIPTOR_HANDLE_INCREMENT),
         )
     }
 
     #[test]
     fn phoenix_clxxxiii_observed_samplers_admitted() {
         for (words, arg4, arg5, _) in observed_samplers() {
-            assert!(
-                clxxxiii_validate_console_sampler(&words, arg4, arg5, 4)
-                    .is_ok()
-            );
+            assert!(clxxxiii_validate_console_sampler(&words, arg4, arg5, 4).is_ok());
         }
 
         // No slot semantics are asserted, so each observed descriptor stays
@@ -1346,17 +1485,13 @@ mod phoenix_clxxxiii_tests {
 
         // Argument 4 is observed as one only.
         for arg4 in [0u64, 2, u64::MAX] {
-            assert!(
-                clxxxiii_validate_console_sampler(&words, arg4, 1, 4).is_err()
-            );
+            assert!(clxxxiii_validate_console_sampler(&words, arg4, 1, 4).is_err());
         }
 
         // Argument 5 must stay nonzero and inside the destination heap
         // capacity.
         for arg5 in [0u64, 5, u64::MAX] {
-            assert!(
-                clxxxiii_validate_console_sampler(&words, 1, arg5, 4).is_err()
-            );
+            assert!(clxxxiii_validate_console_sampler(&words, 1, arg5, 4).is_err());
         }
     }
 
@@ -1374,8 +1509,7 @@ mod phoenix_clxxxiii_tests {
                 };
 
                 assert!(
-                    clxxxiii_validate_console_sampler(&mutated, 1, 1, 4)
-                        .is_err(),
+                    clxxxiii_validate_console_sampler(&mutated, 1, 1, 4).is_err(),
                     "word {index} outside its admitted set was accepted",
                 );
             }
@@ -1396,9 +1530,7 @@ mod phoenix_clxxxiii_tests {
     fn phoenix_clxxxiii_console_sampler_install_copy_and_rewrite() {
         let mut g = GraphicsContext::new();
         let device = g.create_device().unwrap();
-        let heap = g
-            .create_descriptor_heap(device, 1, 4, true)
-            .unwrap();
+        let heap = g.create_descriptor_heap(device, 1, 4, true).unwrap();
 
         // Both observed samplers install into consecutive slots.
         g.clxxxiii_create_console_sampler(
@@ -1527,9 +1659,7 @@ mod phoenix_clxxxiii_tests {
                 CLXXXIII_OBSERVED_SAMPLER,
                 1,
                 1,
-                CpuDescriptorHandle(
-                    u64::from(heap.id) << 32 | 5,
-                ),
+                CpuDescriptorHandle(u64::from(heap.id) << 32 | 5,),
             ),
             Err(GraphicsError::InvalidDescriptor),
         ));
@@ -1551,7 +1681,10 @@ mod phoenix_clxxxiii_tests {
         // Unknown device.
         assert!(matches!(
             g.clxxxiii_create_console_sampler(
-                GraphicsHandle { id: u32::MAX, generation: 0 },
+                GraphicsHandle {
+                    id: u32::MAX,
+                    generation: 0
+                },
                 CLXXXIII_OBSERVED_SAMPLER,
                 1,
                 1,
@@ -1567,7 +1700,13 @@ mod phoenix_clxxxiii_tests {
                 CLXXXIII_OBSERVED_SAMPLER,
                 1,
                 1,
-                sampler_heap_dest(GraphicsHandle { id: u32::MAX, generation: 0 }, 0),
+                sampler_heap_dest(
+                    GraphicsHandle {
+                        id: u32::MAX,
+                        generation: 0
+                    },
+                    0
+                ),
             ),
             Err(GraphicsError::InvalidDescriptor),
         ));
@@ -1602,7 +1741,7 @@ mod phoenix_clxxxiii_tests {
 
         let mut g = GraphicsContext::new();
         let device = g.create_device().unwrap();
-        let heap = g.create_descriptor_heap(device, 1, 4,true).unwrap();
+        let heap = g.create_descriptor_heap(device, 1, 4, true).unwrap();
         assert_eq!(
             g.clxxxiii_console_sampler_rejection(
                 &CLXXXIII_OBSERVED_SAMPLER,
@@ -1634,7 +1773,8 @@ mod phoenix_cxcvii_root_signature_tests {
     /// space 0, with both SM 6.6 direct heap-indexing flags enabled.
     fn observed_mixed_model() -> Rts0RootSignature {
         Rts0RootSignature {
-            static_samplers: vec![], version: 2,
+            static_samplers: vec![],
+            version: 2,
             flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
                 | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
             parameters: vec![
@@ -1664,15 +1804,42 @@ mod phoenix_cxcvii_root_signature_tests {
         let mut g = GraphicsContext::new();
         let device = g.create_device().unwrap();
         let model = Rts0RootSignature {
-            static_samplers: vec![], version: 2, flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
-            parameters: vec![Rts0Parameter { visibility: 0,
+            static_samplers: vec![],
+            version: 2,
+            flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+            parameters: vec![Rts0Parameter {
+                visibility: 0,
                 binding: Binding::Table(vec![
-                    Rts0Range { kind: 0, count: 1, register: 7, space: 1, flags: 1, offset: u32::MAX },
-                    Rts0Range { kind: 2, count: 1, register: 0, space: 1, flags: 1, offset: u32::MAX },
-                    Rts0Range { kind: 2, count: 1, register: 27, space: 1, flags: 1, offset: u32::MAX },
-                ]) }],
+                    Rts0Range {
+                        kind: 0,
+                        count: 1,
+                        register: 7,
+                        space: 1,
+                        flags: 1,
+                        offset: u32::MAX,
+                    },
+                    Rts0Range {
+                        kind: 2,
+                        count: 1,
+                        register: 0,
+                        space: 1,
+                        flags: 1,
+                        offset: u32::MAX,
+                    },
+                    Rts0Range {
+                        kind: 2,
+                        count: 1,
+                        register: 27,
+                        space: 1,
+                        flags: 1,
+                        offset: u32::MAX,
+                    },
+                ]),
+            }],
         };
-        let handle = g.create_com_root_signature_model(device, model.clone()).unwrap();
+        let handle = g
+            .create_com_root_signature_model(device, model.clone())
+            .unwrap();
         let stored = g.root_signatures.get(&handle).unwrap();
         assert_eq!(stored.model, model);
         assert!(stored.srv.is_none() && stored.sampler.is_none());
@@ -1722,7 +1889,8 @@ mod phoenix_cxcvii_root_signature_tests {
         // Root CBV and UAV descriptors in nonzero spaces with shader
         // visibility, plus another root constant parameter.
         let model = Rts0RootSignature {
-            static_samplers: vec![], version: 2,
+            static_samplers: vec![],
+            version: 2,
             flags: 0,
             parameters: vec![
                 Rts0Parameter {
@@ -1753,15 +1921,14 @@ mod phoenix_cxcvii_root_signature_tests {
                 },
             ],
         };
-        let handle = g
-            .create_com_root_signature_model(device, model)
-            .unwrap();
+        let handle = g.create_com_root_signature_model(device, model).unwrap();
         assert!(g.root_signatures.contains_key(&handle));
 
         // Version 2 admits a single descriptor flag bit inside the codec's
         // bounded descriptor-flag set.
         let flagged = Rts0RootSignature {
-            static_samplers: vec![], version: 2,
+            static_samplers: vec![],
+            version: 2,
             flags: 0,
             parameters: vec![Rts0Parameter {
                 visibility: 0,
@@ -1773,20 +1940,14 @@ mod phoenix_cxcvii_root_signature_tests {
                 },
             }],
         };
-        assert!(
-            g.create_com_root_signature_model(device, flagged)
-                .is_ok()
-        );
+        assert!(g.create_com_root_signature_model(device, flagged).is_ok());
     }
 
     #[test]
     fn phoenix_cxcvii_observed_signature_serialization_round_trip() {
         let model = observed_mixed_model();
         let payload = model.encode_rts0().unwrap();
-        assert_eq!(
-            Rts0RootSignature::decode_rts0(&payload),
-            Ok(model)
-        );
+        assert_eq!(Rts0RootSignature::decode_rts0(&payload), Ok(model));
     }
 
     #[test]
@@ -1874,8 +2035,13 @@ mod phoenix_cxcvii_root_signature_tests {
 }
 
 fn phoenix_v3_raw_range(base: u64, size: u64, address: u64, count: u32) -> bool {
-    count != 0 && size != 0 && address % 16 == 0 && address >= base
-        && base.checked_add(size).zip(address.checked_add(u64::from(count) * 4))
+    count != 0
+        && size != 0
+        && address % 16 == 0
+        && address >= base
+        && base
+            .checked_add(size)
+            .zip(address.checked_add(u64::from(count) * 4))
             .is_some_and(|(limit, end)| end <= limit)
 }
 #[cfg(test)]
@@ -1901,45 +2067,129 @@ mod phoenix_v6_texture_tests {
         let mut g = GraphicsContext::new();
         let device = g.create_device().unwrap();
         let mut m = GuestMemory::new();
-        m.map_region(0x40000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        m.map_region(0x40000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
         let rgba = [17u8, 34, 51, 255];
         m.write_bytes(0x40000, &rgba).unwrap();
-        let h = g.create_borrowed_standard_texture(device, &m, 0x40000, 1, 1, TextureFormat::Rgba8Unorm).unwrap();
-        let (f, w, ht, pixels) = g.read_sampled_texture_level(h, &m, TextureFormat::Rgba8Unorm, 0).unwrap();
-        assert_eq!((f,w,ht), (TextureFormat::Rgba8Unorm,1,1));
+        let h = g
+            .create_borrowed_standard_texture(device, &m, 0x40000, 1, 1, TextureFormat::Rgba8Unorm)
+            .unwrap();
+        let (f, w, ht, pixels) = g
+            .read_sampled_texture_level(h, &m, TextureFormat::Rgba8Unorm, 0)
+            .unwrap();
+        assert_eq!((f, w, ht), (TextureFormat::Rgba8Unorm, 1, 1));
         assert_eq!(pixels.as_slice(), &rgba);
-        m.write_bytes(0x40000, &[9,8,7,6]).unwrap();
-        assert_eq!(g.read_sampled_texture_level(h, &m, TextureFormat::Rgba8Unorm, 0).unwrap().3, vec![9,8,7,6]);
-        assert!(g.create_borrowed_standard_texture(device, &m, 0x40000, 1, 1, TextureFormat::Rgba8Unorm).is_err());
+        m.write_bytes(0x40000, &[9, 8, 7, 6]).unwrap();
+        assert_eq!(
+            g.read_sampled_texture_level(h, &m, TextureFormat::Rgba8Unorm, 0)
+                .unwrap()
+                .3,
+            vec![9, 8, 7, 6]
+        );
+        assert!(
+            g.create_borrowed_standard_texture(
+                device,
+                &m,
+                0x40000,
+                1,
+                1,
+                TextureFormat::Rgba8Unorm
+            )
+            .is_err()
+        );
     }
 }
 
 #[cfg(test)]
 #[test]
-fn phoenix_v16_msaa_lifetime_and_alias_identity(){
-    let mut g=GraphicsContext::new();let dev=g.create_device().unwrap();
-    let desc=PhoenixV16MsaaDesc{base:0x1c57c00000,bytes:0x400000,width:1,height:1,samples:4,mip_levels:1,depth:false,clear:[0;20]};
-    assert!(g.create_phoenix_v16_msaa(dev,desc).is_err());
-    g.set_phoenix_v16_msaa_factory(|_,alias|Ok(alias.cloned().unwrap_or_else(||Arc::new(123u32))));
-    let a=g.create_phoenix_v16_msaa(dev,desc).unwrap();let b=g.create_phoenix_v16_msaa(dev,PhoenixV16MsaaDesc{depth:true,..desc}).unwrap();
-    assert!(Arc::ptr_eq(&g.phoenix_v16_msaa[&a].token,&g.phoenix_v16_msaa[&b].token));
-    assert!(g.create_phoenix_v16_msaa(dev,PhoenixV16MsaaDesc{base:desc.base+65536,..desc}).is_err());
-    assert!(g.resource_bytes(a).is_err());assert!(g.destroy_device(dev).is_err());g.destroy_resource(a).unwrap();assert!(g.destroy_device(dev).is_err());g.destroy_resource(b).unwrap();g.destroy_device(dev).unwrap();
+fn phoenix_v16_msaa_lifetime_and_alias_identity() {
+    let mut g = GraphicsContext::new();
+    let dev = g.create_device().unwrap();
+    let desc = PhoenixV16MsaaDesc {
+        base: 0x1c57c00000,
+        bytes: 0x400000,
+        width: 1,
+        height: 1,
+        samples: 4,
+        mip_levels: 1,
+        depth: false,
+        clear: [0; 20],
+    };
+    assert!(g.create_phoenix_v16_msaa(dev, desc).is_err());
+    g.set_phoenix_v16_msaa_factory(|_, alias| {
+        Ok(alias.cloned().unwrap_or_else(|| Arc::new(123u32)))
+    });
+    let a = g.create_phoenix_v16_msaa(dev, desc).unwrap();
+    let b = g
+        .create_phoenix_v16_msaa(
+            dev,
+            PhoenixV16MsaaDesc {
+                depth: true,
+                ..desc
+            },
+        )
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        &g.phoenix_v16_msaa[&a].token,
+        &g.phoenix_v16_msaa[&b].token
+    ));
+    assert!(
+        g.create_phoenix_v16_msaa(
+            dev,
+            PhoenixV16MsaaDesc {
+                base: desc.base + 65536,
+                ..desc
+            }
+        )
+        .is_err()
+    );
+    assert!(g.resource_bytes(a).is_err());
+    assert!(g.destroy_device(dev).is_err());
+    g.destroy_resource(a).unwrap();
+    assert!(g.destroy_device(dev).is_err());
+    g.destroy_resource(b).unwrap();
+    g.destroy_device(dev).unwrap();
 }
 
 // PHOENIX_FIRST_LIGHT_V16
 
 #[cfg(test)]
 #[test]
-fn phoenix_v17_msaa_srv_lifetime(){
-    let mut g=GraphicsContext::new();let dev=g.create_device().unwrap();let other=g.create_device().unwrap();
-    let desc=PhoenixV16MsaaDesc{base:0x1c57c00000,bytes:0x400000,width:1,height:1,samples:4,mip_levels:1,depth:false,clear:[0;20]};
-    g.set_phoenix_v16_msaa_factory(|_,alias|Ok(alias.cloned().unwrap_or_else(||Arc::new(123u32))));
-    let r=g.create_phoenix_v16_msaa(dev,desc).unwrap();let heap=g.create_descriptor_heap(dev,0,2,true).unwrap();let dest=g.cpu_descriptor_handle_for_heap_start(heap).unwrap();
-    let foreign=g.create_descriptor_heap(other,0,1,true).unwrap();let foreign_dest=g.cpu_descriptor_handle_for_heap_start(foreign).unwrap();
-    assert!(g.phoenix_v17_create_msaa_srv(r,21,dest).is_err());assert!(g.phoenix_v17_create_msaa_srv(r,28,foreign_dest).is_err());
-    g.phoenix_v17_create_msaa_srv(r,28,dest).unwrap();let (d,f,token)=g.phoenix_v17_msaa_srv(dev,dest).unwrap();assert_eq!(d.samples,4);assert_eq!(f,28);assert_eq!(token.downcast_ref::<u32>(),Some(&123));assert!(g.phoenix_v17_msaa_srv(other,dest).is_err());
-    assert!(g.destroy_resource(r).is_err());g.create_null_shader_resource_view(SrvDimension::Texture2DMs,28,dest).unwrap();assert!(g.phoenix_v17_msaa_srv(dev,dest).is_err());g.destroy_resource(r).unwrap();
+fn phoenix_v17_msaa_srv_lifetime() {
+    let mut g = GraphicsContext::new();
+    let dev = g.create_device().unwrap();
+    let other = g.create_device().unwrap();
+    let desc = PhoenixV16MsaaDesc {
+        base: 0x1c57c00000,
+        bytes: 0x400000,
+        width: 1,
+        height: 1,
+        samples: 4,
+        mip_levels: 1,
+        depth: false,
+        clear: [0; 20],
+    };
+    g.set_phoenix_v16_msaa_factory(|_, alias| {
+        Ok(alias.cloned().unwrap_or_else(|| Arc::new(123u32)))
+    });
+    let r = g.create_phoenix_v16_msaa(dev, desc).unwrap();
+    let heap = g.create_descriptor_heap(dev, 0, 2, true).unwrap();
+    let dest = g.cpu_descriptor_handle_for_heap_start(heap).unwrap();
+    let foreign = g.create_descriptor_heap(other, 0, 1, true).unwrap();
+    let foreign_dest = g.cpu_descriptor_handle_for_heap_start(foreign).unwrap();
+    assert!(g.phoenix_v17_create_msaa_srv(r, 21, dest).is_err());
+    assert!(g.phoenix_v17_create_msaa_srv(r, 28, foreign_dest).is_err());
+    g.phoenix_v17_create_msaa_srv(r, 28, dest).unwrap();
+    let (d, f, token) = g.phoenix_v17_msaa_srv(dev, dest).unwrap();
+    assert_eq!(d.samples, 4);
+    assert_eq!(f, 28);
+    assert_eq!(token.downcast_ref::<u32>(), Some(&123));
+    assert!(g.phoenix_v17_msaa_srv(other, dest).is_err());
+    assert!(g.destroy_resource(r).is_err());
+    g.create_null_shader_resource_view(SrvDimension::Texture2DMs, 28, dest)
+        .unwrap();
+    assert!(g.phoenix_v17_msaa_srv(dev, dest).is_err());
+    g.destroy_resource(r).unwrap();
 }
 
 // PHOENIX_FIRST_LIGHT_V17
@@ -1952,173 +2202,490 @@ fn stencil_plane_srv_keeps_integer_format_and_refuses_colour_sampling() {
     graphics.set_phoenix_v16_msaa_factory(|_, alias| {
         Ok(alias.cloned().unwrap_or_else(|| Arc::new(123u32)))
     });
-    let resource = graphics.create_phoenix_v16_msaa(device, PhoenixV16MsaaDesc {
-        base: 0x400000,
-        bytes: 0x10000,
-        width: 2,
-        height: 2,
-        samples: 1,
-        mip_levels: 1,
-        depth: true,
-        clear: [0; 20],
-    }).unwrap();
+    let resource = graphics
+        .create_phoenix_v16_msaa(
+            device,
+            PhoenixV16MsaaDesc {
+                base: 0x400000,
+                bytes: 0x10000,
+                width: 2,
+                height: 2,
+                samples: 1,
+                mip_levels: 1,
+                depth: true,
+                clear: [0; 20],
+            },
+        )
+        .unwrap();
     let heap = graphics.create_descriptor_heap(device, 0, 1, true).unwrap();
     let destination = graphics.cpu_descriptor_handle_for_heap_start(heap).unwrap();
-    graphics.create_shader_resource_view(resource, &ShaderResourceViewDesc {
-        format: 22,
-        view_dimension: SrvDimension::Texture2D,
-        most_detailed_mip: 0,
-        mip_levels: 1,
-    }, destination).unwrap();
-    assert_eq!(TextureFormat::from_dxgi(22), Some(TextureFormat::X32TypelessG8X24Uint));
+    graphics
+        .create_shader_resource_view(
+            resource,
+            &ShaderResourceViewDesc {
+                format: 22,
+                view_dimension: SrvDimension::Texture2D,
+                most_detailed_mip: 0,
+                mip_levels: 1,
+            },
+            destination,
+        )
+        .unwrap();
+    assert_eq!(
+        TextureFormat::from_dxgi(22),
+        Some(TextureFormat::X32TypelessG8X24Uint)
+    );
     let bytes = [0u8; 32];
-    assert!(matches!(decode_texture(&TextureView {
-        format: TextureFormat::X32TypelessG8X24Uint,
-        width: 2,
-        height: 2,
-        bytes: &bytes,
-    }), Err(GraphicsError::Unsupported(_))));
+    assert!(matches!(
+        decode_texture(&TextureView {
+            format: TextureFormat::X32TypelessG8X24Uint,
+            width: 2,
+            height: 2,
+            bytes: &bytes,
+            content_hash: None,
+        }),
+        Err(GraphicsError::Unsupported(_))
+    ));
 }
 
 #[cfg(test)]
 #[test]
-fn phoenix_v18_attachment_view_validation(){
-    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();let other=g.create_device().unwrap();
-    g.set_phoenix_v16_msaa_factory(|_,_|Ok(Arc::new(1u32)));
-    let desc=PhoenixV16MsaaDesc{base:0x1c57c00000,bytes:0x400000,width:1,height:1,samples:4,mip_levels:1,depth:false,clear:[0;20]};
-    let h=g.create_phoenix_v16_msaa(d,desc).unwrap();assert!(g.phoenix_v18_validate_attachment(d,h,false,28).is_ok());assert!(g.phoenix_v18_validate_attachment(other,h,false,28).is_err());assert!(g.phoenix_v18_validate_attachment(d,h,true,20).is_err());
-    let z=g.create_phoenix_v16_msaa(d,PhoenixV16MsaaDesc{base:desc.base+desc.bytes,depth:true,..desc}).unwrap();assert!(g.phoenix_v18_validate_attachment(d,z,true,20).is_ok());assert!(g.phoenix_v18_validate_attachment(d,z,true,19).is_err());assert_eq!(g.resource_state(z).unwrap(),ResourceStates(0xc0));
+fn phoenix_v18_attachment_view_validation() {
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let other = g.create_device().unwrap();
+    g.set_phoenix_v16_msaa_factory(|_, _| Ok(Arc::new(1u32)));
+    let desc = PhoenixV16MsaaDesc {
+        base: 0x1c57c00000,
+        bytes: 0x400000,
+        width: 1,
+        height: 1,
+        samples: 4,
+        mip_levels: 1,
+        depth: false,
+        clear: [0; 20],
+    };
+    let h = g.create_phoenix_v16_msaa(d, desc).unwrap();
+    assert!(g.phoenix_v18_validate_attachment(d, h, false, 28).is_ok());
+    assert!(
+        g.phoenix_v18_validate_attachment(other, h, false, 28)
+            .is_err()
+    );
+    assert!(g.phoenix_v18_validate_attachment(d, h, true, 20).is_err());
+    let z = g
+        .create_phoenix_v16_msaa(
+            d,
+            PhoenixV16MsaaDesc {
+                base: desc.base + desc.bytes,
+                depth: true,
+                ..desc
+            },
+        )
+        .unwrap();
+    assert!(g.phoenix_v18_validate_attachment(d, z, true, 20).is_ok());
+    assert!(g.phoenix_v18_validate_attachment(d, z, true, 19).is_err());
+    assert_eq!(g.resource_state(z).unwrap(), ResourceStates(0xc0));
 }
 
 // PHOENIX_FIRST_LIGHT_V18
 
 #[cfg(test)]
 #[test]
-fn phoenix_v19_cube_descriptor_identity(){
-    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();let other=g.create_device().unwrap();
-    let h=g.create_descriptor_heap(d,0,2,true).unwrap();let dst=g.cpu_descriptor_handle_for_heap_start(h).unwrap();
-    let mut m=GuestMemory::new();m.wave48_configure_gpu_va(4).unwrap();let base=m.wave49_commit_gpu_va(0x200000).unwrap();
-    assert!(g.phoenix_v19_create_cube_srv(d,&m,base,9,dst).is_ok());
-    assert!(g.phoenix_v19_create_cube_srv(other,&m,base,9,dst).is_err());
-    assert!(g.phoenix_v19_create_cube_srv(d,&m,base,4,dst).is_err());
-    assert!(g.phoenix_v19_create_cube_srv(d,&m,base+1,9,dst).is_err());
-    assert!(g.phoenix_v19_create_cube_srv(d,&m,0x40000,9,dst).is_err());
-    g.copy_descriptors_simple(h,1,0,1).unwrap();
-    for i in 0..2{assert!(matches!(g.descriptor_heap(h).unwrap().slots.get(i),Some(Descriptor::PhoenixV19CubeSrv{address,bytes:24576,dimension:9,faces:6,format:28}) if address==base));}
+fn phoenix_v19_cube_descriptor_identity() {
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let other = g.create_device().unwrap();
+    let h = g.create_descriptor_heap(d, 0, 2, true).unwrap();
+    let dst = g.cpu_descriptor_handle_for_heap_start(h).unwrap();
+    let mut m = GuestMemory::new();
+    m.wave48_configure_gpu_va(4).unwrap();
+    let base = m.wave49_commit_gpu_va(0x200000).unwrap();
+    assert!(g.phoenix_v19_create_cube_srv(d, &m, base, 9, dst).is_ok());
+    assert!(
+        g.phoenix_v19_create_cube_srv(other, &m, base, 9, dst)
+            .is_err()
+    );
+    assert!(g.phoenix_v19_create_cube_srv(d, &m, base, 4, dst).is_err());
+    assert!(
+        g.phoenix_v19_create_cube_srv(d, &m, base + 1, 9, dst)
+            .is_err()
+    );
+    assert!(
+        g.phoenix_v19_create_cube_srv(d, &m, 0x40000, 9, dst)
+            .is_err()
+    );
+    g.copy_descriptors_simple(h, 1, 0, 1).unwrap();
+    for i in 0..2 {
+        assert!(
+            matches!(g.descriptor_heap(h).unwrap().slots.get(i),Some(Descriptor::PhoenixV19CubeSrv{address,bytes:24576,dimension:9,faces:6,format:28}) if address==base)
+        );
+    }
 }
 
 // PHOENIX_FIRST_LIGHT_V19
 
 #[cfg(test)]
 #[test]
-fn phoenix_v20_cube_array_descriptor(){
-    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();let other=g.create_device().unwrap();
-    let h=g.create_descriptor_heap(d,0,2,true).unwrap();let dst=g.cpu_descriptor_handle_for_heap_start(h).unwrap();
-    let mut m=GuestMemory::new();m.wave48_configure_gpu_va(4).unwrap();let base=m.wave49_commit_gpu_va(0x200000).unwrap();
-    assert!(g.phoenix_v20_create_cube_array_srv(d,&m,base,10,dst).is_ok());
-    assert!(g.phoenix_v20_create_cube_array_srv(other,&m,base,10,dst).is_err());
-    assert!(g.phoenix_v20_create_cube_array_srv(d,&m,base,9,dst).is_err());
-    assert!(g.phoenix_v20_create_cube_array_srv(d,&m,base+1,10,dst).is_err());
-    assert!(g.phoenix_v20_create_cube_array_srv(d,&m,base+0x200000-4096,10,dst).is_err());
-    g.copy_descriptors_simple(h,1,0,1).unwrap();
-    for i in 0..2{assert!(matches!(g.descriptor_heap(h).unwrap().slots.get(i),Some(Descriptor::PhoenixV19CubeSrv{address,bytes:49152,dimension:10,faces:12,format:28}) if address==base));}
+fn phoenix_v20_cube_array_descriptor() {
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let other = g.create_device().unwrap();
+    let h = g.create_descriptor_heap(d, 0, 2, true).unwrap();
+    let dst = g.cpu_descriptor_handle_for_heap_start(h).unwrap();
+    let mut m = GuestMemory::new();
+    m.wave48_configure_gpu_va(4).unwrap();
+    let base = m.wave49_commit_gpu_va(0x200000).unwrap();
+    assert!(
+        g.phoenix_v20_create_cube_array_srv(d, &m, base, 10, dst)
+            .is_ok()
+    );
+    assert!(
+        g.phoenix_v20_create_cube_array_srv(other, &m, base, 10, dst)
+            .is_err()
+    );
+    assert!(
+        g.phoenix_v20_create_cube_array_srv(d, &m, base, 9, dst)
+            .is_err()
+    );
+    assert!(
+        g.phoenix_v20_create_cube_array_srv(d, &m, base + 1, 10, dst)
+            .is_err()
+    );
+    assert!(
+        g.phoenix_v20_create_cube_array_srv(d, &m, base + 0x200000 - 4096, 10, dst)
+            .is_err()
+    );
+    g.copy_descriptors_simple(h, 1, 0, 1).unwrap();
+    for i in 0..2 {
+        assert!(
+            matches!(g.descriptor_heap(h).unwrap().slots.get(i),Some(Descriptor::PhoenixV19CubeSrv{address,bytes:49152,dimension:10,faces:12,format:28}) if address==base)
+        );
+    }
 }
 
 // PHOENIX_FIRST_LIGHT_V20
 
 #[cfg(test)]
 #[test]
-fn phoenix_v21_live_array_snapshot(){
-    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();let other=g.create_device().unwrap();let h=g.create_descriptor_heap(d,0,2,true).unwrap();let dst=g.cpu_descriptor_handle_for_heap_start(h).unwrap();
-    let mut m=GuestMemory::new();m.wave48_configure_gpu_va(4).unwrap();let base=m.wave49_commit_gpu_va(0x200000).unwrap();
-    g.phoenix_v21_create_array_srv(d,&m,base,5,2,dst).unwrap();
-    m.write_bytes(base,&[1,2,3,4]).unwrap();m.write_bytes(base+4096,&[5,6,7,8]).unwrap();
-    assert_eq!(g.phoenix_v21_array_snapshot(d,&m,dst).unwrap(),(5,vec![[1,2,3,4],[5,6,7,8]]));
-    m.write_bytes(base+4096,&[9,10,11,12]).unwrap();assert_eq!(g.phoenix_v21_array_snapshot(d,&m,dst).unwrap().1[1],[9,10,11,12]);
-    assert!(g.phoenix_v21_array_snapshot(other,&m,dst).is_err());assert!(g.phoenix_v21_create_array_srv(d,&m,base,9,2,dst).is_err());assert!(g.phoenix_v21_create_array_srv(d,&m,base,10,13,dst).is_err());
+fn phoenix_v21_live_array_snapshot() {
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let other = g.create_device().unwrap();
+    let h = g.create_descriptor_heap(d, 0, 2, true).unwrap();
+    let dst = g.cpu_descriptor_handle_for_heap_start(h).unwrap();
+    let mut m = GuestMemory::new();
+    m.wave48_configure_gpu_va(4).unwrap();
+    let base = m.wave49_commit_gpu_va(0x200000).unwrap();
+    g.phoenix_v21_create_array_srv(d, &m, base, 5, 2, dst)
+        .unwrap();
+    m.write_bytes(base, &[1, 2, 3, 4]).unwrap();
+    m.write_bytes(base + 4096, &[5, 6, 7, 8]).unwrap();
+    assert_eq!(
+        g.phoenix_v21_array_snapshot(d, &m, dst).unwrap(),
+        (5, vec![[1, 2, 3, 4], [5, 6, 7, 8]])
+    );
+    m.write_bytes(base + 4096, &[9, 10, 11, 12]).unwrap();
+    assert_eq!(
+        g.phoenix_v21_array_snapshot(d, &m, dst).unwrap().1[1],
+        [9, 10, 11, 12]
+    );
+    assert!(g.phoenix_v21_array_snapshot(other, &m, dst).is_err());
+    assert!(
+        g.phoenix_v21_create_array_srv(d, &m, base, 9, 2, dst)
+            .is_err()
+    );
+    assert!(
+        g.phoenix_v21_create_array_srv(d, &m, base, 10, 13, dst)
+            .is_err()
+    );
 }
 
 // PHOENIX_FIRST_LIGHT_V21
 
 #[cfg(test)]
 #[test]
-fn phoenix_v22_srgb_1d_descriptor_snapshot(){
-    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();let other=g.create_device().unwrap();let h=g.create_descriptor_heap(d,0,2,true).unwrap();let dst=g.cpu_descriptor_handle_for_heap_start(h).unwrap();
-    let mut m=GuestMemory::new();m.wave48_configure_gpu_va(4).unwrap();let base=m.wave49_commit_gpu_va(0x200000).unwrap();
-    g.phoenix_v22_create_srgb_1d_srv(d,&m,base,256,dst).unwrap();
-    m.write_bytes(base,&[128,64,32,255]).unwrap();
-    let snapshot=g.phoenix_v22_srgb_1d_snapshot(d,&m,dst).unwrap();assert_eq!(snapshot.len(),1024);assert_eq!(&snapshot[..4],&[128,64,32,255]);
-    m.write_bytes(base,&[4,5,6,7]).unwrap();assert_eq!(&g.phoenix_v22_srgb_1d_snapshot(d,&m,dst).unwrap()[..4],&[4,5,6,7]);
-    assert!(g.phoenix_v22_srgb_1d_snapshot(other,&m,dst).is_err());
-    assert!(g.phoenix_v22_create_srgb_1d_srv(d,&m,base+1,256,dst).is_err());
-    assert!(g.phoenix_v22_create_srgb_1d_srv(d,&m,base,0,dst).is_err());
-    assert!(g.phoenix_v22_create_srgb_1d_srv(d,&m,base,16385,dst).is_err());
+fn phoenix_v22_srgb_1d_descriptor_snapshot() {
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let other = g.create_device().unwrap();
+    let h = g.create_descriptor_heap(d, 0, 2, true).unwrap();
+    let dst = g.cpu_descriptor_handle_for_heap_start(h).unwrap();
+    let mut m = GuestMemory::new();
+    m.wave48_configure_gpu_va(4).unwrap();
+    let base = m.wave49_commit_gpu_va(0x200000).unwrap();
+    g.phoenix_v22_create_srgb_1d_srv(d, &m, base, 256, dst)
+        .unwrap();
+    m.write_bytes(base, &[128, 64, 32, 255]).unwrap();
+    let snapshot = g.phoenix_v22_srgb_1d_snapshot(d, &m, dst).unwrap();
+    assert_eq!(snapshot.len(), 1024);
+    assert_eq!(&snapshot[..4], &[128, 64, 32, 255]);
+    m.write_bytes(base, &[4, 5, 6, 7]).unwrap();
+    assert_eq!(
+        &g.phoenix_v22_srgb_1d_snapshot(d, &m, dst).unwrap()[..4],
+        &[4, 5, 6, 7]
+    );
+    assert!(g.phoenix_v22_srgb_1d_snapshot(other, &m, dst).is_err());
+    assert!(
+        g.phoenix_v22_create_srgb_1d_srv(d, &m, base + 1, 256, dst)
+            .is_err()
+    );
+    assert!(
+        g.phoenix_v22_create_srgb_1d_srv(d, &m, base, 0, dst)
+            .is_err()
+    );
+    assert!(
+        g.phoenix_v22_create_srgb_1d_srv(d, &m, base, 16385, dst)
+            .is_err()
+    );
 }
 
 // PHOENIX_FIRST_LIGHT_V22
 
 #[cfg(test)]
 #[test]
-fn phoenix_v23_structured_bounds_and_live_snapshot(){
-    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();let other=g.create_device().unwrap();let h=g.create_descriptor_heap(d,0,2,true).unwrap();let dst=g.cpu_descriptor_handle_for_heap_start(h).unwrap();
-    let mut m=GuestMemory::new();m.wave48_configure_gpu_va(4).unwrap();let base=m.wave49_commit_gpu_va(0x200000).unwrap();
-    assert_eq!(GraphicsContext::phoenix_v23_structured_range(base,2048,0,1,2048),Some((base,2048)));
-    g.phoenix_v23_create_structured_srv(d,&m,base,4096,1,1,2048,0,dst).unwrap();
-    m.write_bytes(base+2048,&[1,2,3,4]).unwrap();let (count,stride,data)=g.phoenix_v23_structured_snapshot(d,&m,dst).unwrap();assert_eq!((count,stride,data.len()),(1,2048,2048));assert_eq!(&data[..4],&[1,2,3,4]);
-    m.write_bytes(base+2048,&[5,6,7,8]).unwrap();assert_eq!(&g.phoenix_v23_structured_snapshot(d,&m,dst).unwrap().2[..4],&[5,6,7,8]);
-    assert!(g.phoenix_v23_structured_snapshot(other,&m,dst).is_err());
-    for (first,count,stride) in [(2,1,2048),(0,0,2048),(0,1,2049),(0,1,3),(u64::MAX,1,2048)]{assert!(g.phoenix_v23_create_structured_srv(d,&m,base,4096,first,count,stride,0,dst).is_err());}
-    assert!(g.phoenix_v23_create_structured_srv(d,&m,base+0x200000,2048,0,1,2048,0,dst).is_err());
+fn phoenix_v23_structured_bounds_and_live_snapshot() {
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let other = g.create_device().unwrap();
+    let h = g.create_descriptor_heap(d, 0, 2, true).unwrap();
+    let dst = g.cpu_descriptor_handle_for_heap_start(h).unwrap();
+    let mut m = GuestMemory::new();
+    m.wave48_configure_gpu_va(4).unwrap();
+    let base = m.wave49_commit_gpu_va(0x200000).unwrap();
+    assert_eq!(
+        GraphicsContext::phoenix_v23_structured_range(base, 2048, 0, 1, 2048),
+        Some((base, 2048))
+    );
+    g.phoenix_v23_create_structured_srv(d, &m, base, 4096, 1, 1, 2048, 0, dst)
+        .unwrap();
+    m.write_bytes(base + 2048, &[1, 2, 3, 4]).unwrap();
+    let (count, stride, data) = g.phoenix_v23_structured_snapshot(d, &m, dst).unwrap();
+    assert_eq!((count, stride, data.len()), (1, 2048, 2048));
+    assert_eq!(&data[..4], &[1, 2, 3, 4]);
+    m.write_bytes(base + 2048, &[5, 6, 7, 8]).unwrap();
+    assert_eq!(
+        &g.phoenix_v23_structured_snapshot(d, &m, dst).unwrap().2[..4],
+        &[5, 6, 7, 8]
+    );
+    assert!(g.phoenix_v23_structured_snapshot(other, &m, dst).is_err());
+    for (first, count, stride) in [
+        (2, 1, 2048),
+        (0, 0, 2048),
+        (0, 1, 2049),
+        (0, 1, 3),
+        (u64::MAX, 1, 2048),
+    ] {
+        assert!(
+            g.phoenix_v23_create_structured_srv(d, &m, base, 4096, first, count, stride, 0, dst)
+                .is_err()
+        );
+    }
+    assert!(
+        g.phoenix_v23_create_structured_srv(d, &m, base + 0x200000, 2048, 0, 1, 2048, 0, dst)
+            .is_err()
+    );
 }
 #[cfg(test)]
 #[test]
-fn phoenix_v23_recorded_root_state(){
-    use crate::cci::{NativeRecordCensus,NativeRootBinding,NativeUsedBinding,V17DirectRoot};
-    let mut g=GraphicsContext::new();let dev=g.create_device().unwrap();let a=g.create_command_allocator(dev,CommandListType::Direct).unwrap();let list=g.create_command_list(dev,a,CommandListType::Direct).unwrap();
-    let model=Rts0RootSignature{version:2,flags:0,static_samplers:vec![],parameters:vec![Rts0Parameter{visibility:1,binding:Binding::Descriptor{kind:2,register:0,space:0,flags:0}}]};
-    let root=g.create_com_root_signature_model(dev,model.clone()).unwrap();let root2=g.create_com_root_signature_model(dev,model).unwrap();
-    let mut m=GuestMemory::new();m.wave48_configure_gpu_va(4).unwrap();let base=m.wave49_commit_gpu_va(0x200000).unwrap();
-    let r=NativeRecordCensus{slot:"VS",code_offset:0,code_size:4,wave32:false,root_count:1,resource_count:1,vgprs:8,roots:vec![NativeRootBinding{kind:1,table_offset_dwords:0,words:2,register:0,user_data:8,root_slot:0}],used:vec![NativeUsedBinding{kind:0,root_kind:1,table_offset_dwords:0,register:0,stride:1,descriptor_words:4,user_data:8,root_slot:0}]};
-    let spans=[V17DirectRoot{root_slot:0,register:0,address:base,bytes:64,writable:false}];
-    g.cmd_set_graphics_root_signature(list,root).unwrap();g.cmd_set_graphics_root_constant_buffer_view(list,0,base).unwrap();
-    let b=g.phoenix_v23_recorded_roots(list,2,&r,&spans,&m).unwrap();assert_eq!(b.sgprs[8],Some(base as u32));assert_eq!(b.sgprs[9],Some((base>>32)as u32));
-    assert!(g.phoenix_v23_recorded_roots(list,1,&r,&spans,&m).is_err());assert!(g.phoenix_v23_recorded_roots(list,2,&r,&[],&m).is_err());
-    let mut ps=r.clone();ps.slot="PS";assert!(g.phoenix_v23_recorded_roots(list,2,&ps,&spans,&m).is_err());
-    g.cmd_set_graphics_root_signature(list,root).unwrap();assert!(g.phoenix_v23_recorded_roots(list,3,&r,&spans,&m).is_ok());
-    g.cmd_set_graphics_root_signature(list,root2).unwrap();assert!(g.phoenix_v23_recorded_roots(list,4,&r,&spans,&m).is_err());
+fn phoenix_v23_recorded_root_state() {
+    use crate::cci::{NativeRecordCensus, NativeRootBinding, NativeUsedBinding, V17DirectRoot};
+    let mut g = GraphicsContext::new();
+    let dev = g.create_device().unwrap();
+    let a = g
+        .create_command_allocator(dev, CommandListType::Direct)
+        .unwrap();
+    let list = g
+        .create_command_list(dev, a, CommandListType::Direct)
+        .unwrap();
+    let model = Rts0RootSignature {
+        version: 2,
+        flags: 0,
+        static_samplers: vec![],
+        parameters: vec![Rts0Parameter {
+            visibility: 1,
+            binding: Binding::Descriptor {
+                kind: 2,
+                register: 0,
+                space: 0,
+                flags: 0,
+            },
+        }],
+    };
+    let root = g
+        .create_com_root_signature_model(dev, model.clone())
+        .unwrap();
+    let root2 = g.create_com_root_signature_model(dev, model).unwrap();
+    let mut m = GuestMemory::new();
+    m.wave48_configure_gpu_va(4).unwrap();
+    let base = m.wave49_commit_gpu_va(0x200000).unwrap();
+    let r = NativeRecordCensus {
+        slot: "VS",
+        code_offset: 0,
+        code_size: 4,
+        wave32: false,
+        root_count: 1,
+        resource_count: 1,
+        vgprs: 8,
+        roots: vec![NativeRootBinding {
+            kind: 1,
+            table_offset_dwords: 0,
+            words: 2,
+            register: 0,
+            user_data: 8,
+            root_slot: 0,
+        }],
+        used: vec![NativeUsedBinding {
+            kind: 0,
+            root_kind: 1,
+            table_offset_dwords: 0,
+            register: 0,
+            stride: 1,
+            descriptor_words: 4,
+            user_data: 8,
+            root_slot: 0,
+        }],
+    };
+    let spans = [V17DirectRoot {
+        root_slot: 0,
+        register: 0,
+        address: base,
+        bytes: 64,
+        writable: false,
+    }];
+    g.cmd_set_graphics_root_signature(list, root).unwrap();
+    g.cmd_set_graphics_root_constant_buffer_view(list, 0, base)
+        .unwrap();
+    let b = g
+        .phoenix_v23_recorded_roots(list, 2, &r, &spans, &m)
+        .unwrap();
+    assert_eq!(b.sgprs[8], Some(base as u32));
+    assert_eq!(b.sgprs[9], Some((base >> 32) as u32));
+    assert!(
+        g.phoenix_v23_recorded_roots(list, 1, &r, &spans, &m)
+            .is_err()
+    );
+    assert!(g.phoenix_v23_recorded_roots(list, 2, &r, &[], &m).is_err());
+    let mut ps = r.clone();
+    ps.slot = "PS";
+    assert!(
+        g.phoenix_v23_recorded_roots(list, 2, &ps, &spans, &m)
+            .is_err()
+    );
+    g.cmd_set_graphics_root_signature(list, root).unwrap();
+    assert!(
+        g.phoenix_v23_recorded_roots(list, 3, &r, &spans, &m)
+            .is_ok()
+    );
+    g.cmd_set_graphics_root_signature(list, root2).unwrap();
+    assert!(
+        g.phoenix_v23_recorded_roots(list, 4, &r, &spans, &m)
+            .is_err()
+    );
 }
 
 // PHOENIX_FIRST_LIGHT_V23
 
-
 #[cfg(test)]
 #[test]
-fn phoenix_v26_live_root_provenance(){
-    use crate::cci::{NativeRecordCensus,NativeRootBinding,NativeUsedBinding};
-    let mut g=GraphicsContext::new();let dev=g.create_device().unwrap();let a=g.create_command_allocator(dev,CommandListType::Direct).unwrap();let list=g.create_command_list(dev,a,CommandListType::Direct).unwrap();
-    let model=Rts0RootSignature{version:2,flags:0,static_samplers:vec![],parameters:vec![Rts0Parameter{visibility:1,binding:Binding::Descriptor{kind:2,register:0,space:0,flags:0}}]};
-    let root=g.create_com_root_signature_model(dev,model).unwrap();
-    let mut m=GuestMemory::new();m.wave48_configure_gpu_va(4).unwrap();let base=m.wave49_commit_gpu_va(0x200000).unwrap();
-    let r=NativeRecordCensus{slot:"VS",code_offset:0,code_size:4,wave32:false,root_count:1,resource_count:1,vgprs:8,roots:vec![NativeRootBinding{kind:1,table_offset_dwords:0,words:2,register:0,user_data:8,root_slot:0}],used:vec![NativeUsedBinding{kind:0,root_kind:1,table_offset_dwords:0,register:0,stride:1,descriptor_words:4,user_data:8,root_slot:0}]};
-    g.cmd_set_graphics_root_signature(list,root).unwrap();g.cmd_set_graphics_root_constant_buffer_view(list,0,base+256).unwrap();
-    assert!(g.phoenix_v26_recorded_live_roots(list,2,&r,&[(0,0,64)],&m).is_err());
-    let desc=ResourceDesc{dimension:ResourceDimension::Buffer,width:4096,height:1,depth_or_array_size:1,mip_levels:1,format_rgba8:false};
-    let _resource=g.create_committed_resource(dev,desc,ResourceStates::COMMON,Some(base)).unwrap();
-    let bound=g.phoenix_v26_recorded_live_roots(list,2,&r,&[(0,0,64)],&m).unwrap();
-    assert_eq!(bound.sgprs[8],Some((base+256) as u32));assert_eq!(bound.direct[0].bytes,64);
-    assert!(g.phoenix_v26_recorded_live_roots(list,2,&r,&[(0,0,4096)],&m).is_err());
-    assert!(g.phoenix_v26_recorded_live_roots(list,2,&r,&[],&m).is_err());
-    assert!(g.phoenix_v26_recorded_live_roots(list,2,&r,&[(0,0,64),(0,0,64)],&m).is_err());
+fn phoenix_v26_live_root_provenance() {
+    use crate::cci::{NativeRecordCensus, NativeRootBinding, NativeUsedBinding};
+    let mut g = GraphicsContext::new();
+    let dev = g.create_device().unwrap();
+    let a = g
+        .create_command_allocator(dev, CommandListType::Direct)
+        .unwrap();
+    let list = g
+        .create_command_list(dev, a, CommandListType::Direct)
+        .unwrap();
+    let model = Rts0RootSignature {
+        version: 2,
+        flags: 0,
+        static_samplers: vec![],
+        parameters: vec![Rts0Parameter {
+            visibility: 1,
+            binding: Binding::Descriptor {
+                kind: 2,
+                register: 0,
+                space: 0,
+                flags: 0,
+            },
+        }],
+    };
+    let root = g.create_com_root_signature_model(dev, model).unwrap();
+    let mut m = GuestMemory::new();
+    m.wave48_configure_gpu_va(4).unwrap();
+    let base = m.wave49_commit_gpu_va(0x200000).unwrap();
+    let r = NativeRecordCensus {
+        slot: "VS",
+        code_offset: 0,
+        code_size: 4,
+        wave32: false,
+        root_count: 1,
+        resource_count: 1,
+        vgprs: 8,
+        roots: vec![NativeRootBinding {
+            kind: 1,
+            table_offset_dwords: 0,
+            words: 2,
+            register: 0,
+            user_data: 8,
+            root_slot: 0,
+        }],
+        used: vec![NativeUsedBinding {
+            kind: 0,
+            root_kind: 1,
+            table_offset_dwords: 0,
+            register: 0,
+            stride: 1,
+            descriptor_words: 4,
+            user_data: 8,
+            root_slot: 0,
+        }],
+    };
+    g.cmd_set_graphics_root_signature(list, root).unwrap();
+    g.cmd_set_graphics_root_constant_buffer_view(list, 0, base + 256)
+        .unwrap();
+    assert!(
+        g.phoenix_v26_recorded_live_roots(list, 2, &r, &[(0, 0, 64)], &m)
+            .is_err()
+    );
+    let desc = ResourceDesc {
+        dimension: ResourceDimension::Buffer,
+        width: 4096,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format_rgba8: false,
+    };
+    let _resource = g
+        .create_committed_resource(dev, desc, ResourceStates::COMMON, Some(base))
+        .unwrap();
+    let bound = g
+        .phoenix_v26_recorded_live_roots(list, 2, &r, &[(0, 0, 64)], &m)
+        .unwrap();
+    assert_eq!(bound.sgprs[8], Some((base + 256) as u32));
+    assert_eq!(bound.direct[0].bytes, 64);
+    assert!(
+        g.phoenix_v26_recorded_live_roots(list, 2, &r, &[(0, 0, 4096)], &m)
+            .is_err()
+    );
+    assert!(
+        g.phoenix_v26_recorded_live_roots(list, 2, &r, &[], &m)
+            .is_err()
+    );
+    assert!(
+        g.phoenix_v26_recorded_live_roots(list, 2, &r, &[(0, 0, 64), (0, 0, 64)], &m)
+            .is_err()
+    );
 }
 
 // PHOENIX_FIRST_LIGHT_V26
 
-
-#[derive(Clone,Debug)]
+#[derive(Clone, Debug)]
 struct PhoenixV27StageRoots {
     record: crate::cci::NativeRecordCensus,
     // root slot, register, required bytes, Metal slot.
-    bindings: Vec<(u8,u32,u64,u8)>,
+    bindings: Vec<(u8, u32, u64, u8)>,
 }
 
 // The existing software/reference entry points retain their immutable memory
@@ -2133,171 +2700,503 @@ struct PhoenixV27StageRoots {
 // clear carries the same ordering proof (a global barrier orders at least
 // as much as a scoped one). This does NOT establish the full Barrier146
 // ABI and does not globally promote UAVs.
-fn phoenix_v36_4_clear_scope(commands:&[GraphicsCommand],index:usize,target:GraphicsHandle)->bool {
-    let is_barrier=|c:&GraphicsCommand|matches!(c,GraphicsCommand::UavBarrier{resource} if resource.is_none()||*resource==Some(target));
+fn phoenix_v36_4_clear_scope(
+    commands: &[GraphicsCommand],
+    index: usize,
+    target: GraphicsHandle,
+) -> bool {
+    let is_barrier = |c: &GraphicsCommand| matches!(c,GraphicsCommand::UavBarrier{resource} if resource.is_none()||*resource==Some(target));
     commands[..index.min(commands.len())].iter().any(is_barrier)
-        && commands.get(index+1..).is_some_and(|rest|rest.iter().any(is_barrier))
+        && commands
+            .get(index + 1..)
+            .is_some_and(|rest| rest.iter().any(is_barrier))
 }
-fn phoenix_v36_4_clear_pixels(resource:&mut GraphicsResource,color:[u8;4],scope:bool,
-    memory:&mut PhoenixV27Memory<'_>)->Result<(),GraphicsError>{
-    let expected=usize::try_from(resource.desc.width).ok()
-        .and_then(|w|w.checked_mul(resource.desc.height as usize)).and_then(|n|n.checked_mul(4));
-    let display=scope && resource.guest_backing_addr.is_some() && resource.desc.dimension==ResourceDimension::Texture2D
-        && resource.texture_format==Some(TextureFormat::Rgba8Unorm) && resource.desc.depth_or_array_size==1
-        && resource.desc.mip_levels==1 && expected==Some(resource.data.len()) && !resource.data.is_empty()
-        && resource.data.len()<=64*1024*1024;
-    if resource.state!=ResourceStates::RENDER_TARGET && !(display && resource.state==ResourceStates::UNORDERED_ACCESS) {
-        eprintln!("[PHOENIX-V36.4-CLEAR-REJECT] target={:?} state={:#x} scope={scope} backing={:?} expected=0x4",resource.handle,resource.state.0,resource.guest_backing_addr);
+fn phoenix_v36_4_clear_pixels(
+    resource: &mut GraphicsResource,
+    color: [u8; 4],
+    scope: bool,
+    memory: &mut PhoenixV27Memory<'_>,
+) -> Result<(), GraphicsError> {
+    let expected = usize::try_from(resource.desc.width)
+        .ok()
+        .and_then(|w| w.checked_mul(resource.desc.height as usize))
+        .and_then(|n| n.checked_mul(4));
+    let display = scope
+        && resource.guest_backing_addr.is_some()
+        && resource.desc.dimension == ResourceDimension::Texture2D
+        && resource.texture_format == Some(TextureFormat::Rgba8Unorm)
+        && resource.desc.depth_or_array_size == 1
+        && resource.desc.mip_levels == 1
+        && expected == Some(resource.data.len())
+        && !resource.data.is_empty()
+        && resource.data.len() <= 64 * 1024 * 1024;
+    if resource.state != ResourceStates::RENDER_TARGET
+        && !(display && resource.state == ResourceStates::UNORDERED_ACCESS)
+    {
+        eprintln!(
+            "[PHOENIX-V36.4-CLEAR-REJECT] target={:?} state={:#x} scope={scope} backing={:?} expected=0x4",
+            resource.handle, resource.state.0, resource.guest_backing_addr
+        );
         return Err(GraphicsError::ResourceLifetimeViolation);
     }
     if display {
         // CLXVI is Xenora's packed display shadow, not an implementation of
         // proprietary tile/compression metadata. A full uniform RGBA8 clear
         // updates both existing representations. Validate before mutating.
-        let base=resource.guest_backing_addr.unwrap();
-        let PhoenixV27Memory::Live(m)=memory else{return Err(GraphicsError::Unsupported("console display clear needs live memory"));};
-        base.checked_add(resource.data.len() as u64).ok_or(GraphicsError::CopyOutOfRange)?;
-        m.check_write(base,resource.data.len())?;
-        let pixels=color.repeat(resource.data.len()/4);
-        m.write_bytes(base,&pixels)?;
+        let base = resource.guest_backing_addr.unwrap();
+        let PhoenixV27Memory::Live(m) = memory else {
+            return Err(GraphicsError::Unsupported(
+                "console display clear needs live memory",
+            ));
+        };
+        base.checked_add(resource.data.len() as u64)
+            .ok_or(GraphicsError::CopyOutOfRange)?;
+        m.check_write(base, resource.data.len())?;
+        let pixels = color.repeat(resource.data.len() / 4);
+        m.write_bytes(base, &pixels)?;
         resource.data.copy_from_slice(&pixels);
-        resource.phoenix_v36_4_clear_epoch=resource.phoenix_v36_4_clear_epoch.saturating_add(1);
-        eprintln!("[PHOENIX-V36.4-DISPLAY-CLEAR] target={:?} state={:#x} backing={base:#x} bytes={} rgba={color:?}; scoped attachment access",resource.handle,resource.state.0,resource.data.len());
+        resource.phoenix_v36_4_clear_epoch = resource.phoenix_v36_4_clear_epoch.saturating_add(1);
+        eprintln!(
+            "[PHOENIX-V36.4-DISPLAY-CLEAR] target={:?} state={:#x} backing={base:#x} bytes={} rgba={color:?}; scoped attachment access",
+            resource.handle,
+            resource.state.0,
+            resource.data.len()
+        );
         // Preserve the original logical state after this scoped operation.
         // No fabricated draw, rendered epoch, present, or fence completion.
     } else {
-        for texel in resource.data.as_chunks_mut::<4>().0 {*texel=color;}
+        for texel in resource.data.as_chunks_mut::<4>().0 {
+            *texel = color;
+        }
     }
     Ok(())
 }
 #[cfg(test)]
 #[test]
-fn phoenix_v36_4_display_clear_pixels_and_strict_scope(){
-    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();
-    let desc=ResourceDesc{dimension:ResourceDimension::Texture2D,width:4,height:4,depth_or_array_size:1,mip_levels:1,format_rgba8:true};
-    let h=g.create_committed_resource(d,desc,ResourceStates::UNORDERED_ACCESS,None).unwrap();
-    g.clxvi_bind_guest_backing(h,0x10000).unwrap();
-    let mut m=GuestMemory::new();m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
-    let color=[11,22,33,255];
-    let a=GraphicsCommand::UavBarrier{resource:Some(h)};
-    let c=GraphicsCommand::ClearRenderTarget{target:h,color};
-    let commands=[a.clone(),c.clone(),a];
-    assert!(!phoenix_v36_4_clear_scope(&commands,0,h));
-    assert!(!phoenix_v36_4_clear_scope(&commands[..2],1,h));
-    assert!(!phoenix_v36_4_clear_scope(&commands,1,GraphicsHandle::NULL));
-    assert!(phoenix_v36_4_clear_scope(&commands,1,h));
-    let r=g.resources.get_mut(&h).unwrap();
-    assert!(phoenix_v36_4_clear_pixels(r,color,false,&mut PhoenixV27Memory::Live(&mut m)).is_err());
-    assert!(phoenix_v36_4_clear_pixels(r,color,true,&mut PhoenixV27Memory::ReadOnly(&m)).is_err());
-    assert!(r.data.iter().all(|v|*v==0));
-    phoenix_v36_4_clear_pixels(r,color,true,&mut PhoenixV27Memory::Live(&mut m)).unwrap();
-    let mut bytes=[0u8;64];m.read_bytes(0x10000,&mut bytes).unwrap();
-    assert_eq!(bytes.as_slice(),color.repeat(16).as_slice());
-    assert_eq!(r.data.as_slice(),bytes.as_slice());
-    assert_eq!(r.state,ResourceStates::UNORDERED_ACCESS);
-    assert_eq!(r.rendered_epoch,0);assert_eq!(r.draw_count_since_present,0);
-    assert_eq!(r.phoenix_v36_4_clear_epoch,1);
-    r.state=ResourceStates::COPY_DEST;
-    assert!(phoenix_v36_4_clear_pixels(r,[1,2,3,4],true,&mut PhoenixV27Memory::Live(&mut m)).is_err());
-    assert_eq!(r.data.as_slice(),bytes.as_slice());
-    r.state=ResourceStates::UNORDERED_ACCESS;
-    let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
-    assert!(g.phoenix_v36_4_present_display(q,h).is_err());
-    g.backend_id=GraphicsBackendId::MetalNative;
+fn phoenix_v36_4_display_clear_pixels_and_strict_scope() {
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let desc = ResourceDesc {
+        dimension: ResourceDimension::Texture2D,
+        width: 4,
+        height: 4,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format_rgba8: true,
+    };
+    let h = g
+        .create_committed_resource(d, desc, ResourceStates::UNORDERED_ACCESS, None)
+        .unwrap();
+    g.clxvi_bind_guest_backing(h, 0x10000).unwrap();
+    let mut m = GuestMemory::new();
+    m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+        .unwrap();
+    let color = [11, 22, 33, 255];
+    let a = GraphicsCommand::UavBarrier { resource: Some(h) };
+    let c = GraphicsCommand::ClearRenderTarget { target: h, color };
+    let commands = [a.clone(), c.clone(), a];
+    assert!(!phoenix_v36_4_clear_scope(&commands, 0, h));
+    assert!(!phoenix_v36_4_clear_scope(&commands[..2], 1, h));
+    assert!(!phoenix_v36_4_clear_scope(
+        &commands,
+        1,
+        GraphicsHandle::NULL
+    ));
+    assert!(phoenix_v36_4_clear_scope(&commands, 1, h));
+    let r = g.resources.get_mut(&h).unwrap();
+    assert!(
+        phoenix_v36_4_clear_pixels(r, color, false, &mut PhoenixV27Memory::Live(&mut m)).is_err()
+    );
+    assert!(
+        phoenix_v36_4_clear_pixels(r, color, true, &mut PhoenixV27Memory::ReadOnly(&m)).is_err()
+    );
+    assert!(r.data.iter().all(|v| *v == 0));
+    phoenix_v36_4_clear_pixels(r, color, true, &mut PhoenixV27Memory::Live(&mut m)).unwrap();
+    let mut bytes = [0u8; 64];
+    m.read_bytes(0x10000, &mut bytes).unwrap();
+    assert_eq!(bytes.as_slice(), color.repeat(16).as_slice());
+    assert_eq!(r.data.as_slice(), bytes.as_slice());
+    assert_eq!(r.state, ResourceStates::UNORDERED_ACCESS);
+    assert_eq!(r.rendered_epoch, 0);
+    assert_eq!(r.draw_count_since_present, 0);
+    assert_eq!(r.phoenix_v36_4_clear_epoch, 1);
+    r.state = ResourceStates::COPY_DEST;
+    assert!(
+        phoenix_v36_4_clear_pixels(r, [1, 2, 3, 4], true, &mut PhoenixV27Memory::Live(&mut m))
+            .is_err()
+    );
+    assert_eq!(r.data.as_slice(), bytes.as_slice());
+    r.state = ResourceStates::UNORDERED_ACCESS;
+    let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+    assert!(g.phoenix_v36_4_present_display(q, h).is_err());
+    g.backend_id = GraphicsBackendId::MetalNative;
     // Test callback only; actual native Metal presentation is a runtime gate.
-    g.set_native_presenter(move |pixels,w,h,seq| {
-        assert_eq!((w,h,seq),(4,4,1));assert_eq!(pixels,color.repeat(16).as_slice());Ok(())
+    g.set_native_presenter(move |pixels, w, h, seq| {
+        assert_eq!((w, h, seq), (4, 4, 1));
+        assert_eq!(pixels, color.repeat(16).as_slice());
+        Ok(())
     });
-    g.phoenix_v36_4_present_display(q,h).unwrap();
-    assert_eq!(g.present_sequence,1);
+    g.phoenix_v36_4_present_display(q, h).unwrap();
+    assert_eq!(g.present_sequence, 1);
     assert!(!g.phoenix_v36_5_native_draw_presented());
-    assert_eq!(g.resources[&h].rendered_epoch,0);
-    assert_eq!(g.resources[&h].draw_count_since_present,0);
+    assert_eq!(g.resources[&h].rendered_epoch, 0);
+    assert_eq!(g.resources[&h].draw_count_since_present, 0);
 }
 
-enum PhoenixV27Memory<'a>{ReadOnly(&'a GuestMemory),Live(&'a mut GuestMemory)}
-impl PhoenixV27Memory<'_>{
-    fn read(&self)->&GuestMemory{match self{Self::ReadOnly(m)=>m,Self::Live(m)=>&**m}}
-    fn write_buffer(&mut self,res:&GraphicsResource,offset:usize,bytes:&[u8])->Result<(),GraphicsError>{
-        if res.desc.dimension!=ResourceDimension::Buffer{return Ok(());}
-        let Some(base)=res.guest_backing_addr else{return Ok(());};
-        let Self::Live(m)=self else{return Err(GraphicsError::Unsupported("guest-backed buffer copy requires mutable guest memory"));};
-        let end=offset.checked_add(bytes.len()).filter(|end|*end<=res.data.len()).ok_or(GraphicsError::CopyOutOfRange)?;
-        let address=base.checked_add(offset as u64).ok_or(GraphicsError::CopyOutOfRange)?;
-        base.checked_add(end as u64).ok_or(GraphicsError::CopyOutOfRange)?;
-        m.check_write(address,bytes.len())?;
-        m.write_bytes(address,bytes)?;Ok(())
+enum PhoenixV27Memory<'a> {
+    ReadOnly(&'a GuestMemory),
+    Live(&'a mut GuestMemory),
+}
+impl PhoenixV27Memory<'_> {
+    fn read(&self) -> &GuestMemory {
+        match self {
+            Self::ReadOnly(m) => m,
+            Self::Live(m) => &**m,
+        }
+    }
+    fn write_buffer(
+        &mut self,
+        res: &GraphicsResource,
+        offset: usize,
+        bytes: &[u8],
+    ) -> Result<(), GraphicsError> {
+        if res.desc.dimension != ResourceDimension::Buffer {
+            return Ok(());
+        }
+        let Some(base) = res.guest_backing_addr else {
+            return Ok(());
+        };
+        let Self::Live(m) = self else {
+            return Err(GraphicsError::Unsupported(
+                "guest-backed buffer copy requires mutable guest memory",
+            ));
+        };
+        let end = offset
+            .checked_add(bytes.len())
+            .filter(|end| *end <= res.data.len())
+            .ok_or(GraphicsError::CopyOutOfRange)?;
+        let address = base
+            .checked_add(offset as u64)
+            .ok_or(GraphicsError::CopyOutOfRange)?;
+        base.checked_add(end as u64)
+            .ok_or(GraphicsError::CopyOutOfRange)?;
+        m.check_write(address, bytes.len())?;
+        m.write_bytes(address, bytes)?;
+        Ok(())
     }
 }
 
-
 #[cfg(test)]
 #[test]
-fn phoenix_v27_guest_copy_chain(){
-    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();let a=g.create_command_allocator(d,CommandListType::Direct).unwrap();let l=g.create_command_list(d,a,CommandListType::Direct).unwrap();let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
-    let mut m=GuestMemory::new();m.map_region(0x10000,0x3000,crate::memory::MemoryPermissions::READ_WRITE).unwrap();m.write_bytes(0x10000,&[7,9,11,13]).unwrap();
-    let desc=ResourceDesc{dimension:ResourceDimension::Buffer,width:4096,height:1,depth_or_array_size:1,mip_levels:1,format_rgba8:false};
-    let x=g.create_committed_resource(d,desc.clone(),ResourceStates::COPY_SOURCE,Some(0x10000)).unwrap();let y=g.create_committed_resource(d,desc.clone(),ResourceStates::COPY_DEST,Some(0x11000)).unwrap();let z=g.create_committed_resource(d,desc,ResourceStates::COPY_DEST,Some(0x12000)).unwrap();
-    assert!(g.cmd_copy_buffer_region(l,y,8,x,0,4).is_err());g.phoenix_v27_cmd_copy_buffer_region(l,y,8,x,0,4).unwrap();g.cmd_resource_barrier(l,y,ResourceStates::COPY_DEST,ResourceStates::COPY_SOURCE).unwrap();g.phoenix_v27_cmd_copy_buffer_region(l,z,16,y,8,4).unwrap();g.close_command_list(l).unwrap();g.phoenix_v27_execute_guest_lists(q,&[l],&mut m).unwrap();
-    let mut out=[0;4];m.read_bytes(0x11008,&mut out).unwrap();assert_eq!(out,[7,9,11,13]);m.read_bytes(0x12010,&mut out).unwrap();assert_eq!(out,[7,9,11,13]);assert_eq!(&g.resources[&z].data[16..20],&out);
+fn phoenix_v27_guest_copy_chain() {
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let a = g
+        .create_command_allocator(d, CommandListType::Direct)
+        .unwrap();
+    let l = g
+        .create_command_list(d, a, CommandListType::Direct)
+        .unwrap();
+    let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+    let mut m = GuestMemory::new();
+    m.map_region(
+        0x10000,
+        0x3000,
+        crate::memory::MemoryPermissions::READ_WRITE,
+    )
+    .unwrap();
+    m.write_bytes(0x10000, &[7, 9, 11, 13]).unwrap();
+    let desc = ResourceDesc {
+        dimension: ResourceDimension::Buffer,
+        width: 4096,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format_rgba8: false,
+    };
+    let x = g
+        .create_committed_resource(d, desc.clone(), ResourceStates::COPY_SOURCE, Some(0x10000))
+        .unwrap();
+    let y = g
+        .create_committed_resource(d, desc.clone(), ResourceStates::COPY_DEST, Some(0x11000))
+        .unwrap();
+    let z = g
+        .create_committed_resource(d, desc, ResourceStates::COPY_DEST, Some(0x12000))
+        .unwrap();
+    assert!(g.cmd_copy_buffer_region(l, y, 8, x, 0, 4).is_err());
+    g.phoenix_v27_cmd_copy_buffer_region(l, y, 8, x, 0, 4)
+        .unwrap();
+    g.cmd_resource_barrier(l, y, ResourceStates::COPY_DEST, ResourceStates::COPY_SOURCE)
+        .unwrap();
+    g.phoenix_v27_cmd_copy_buffer_region(l, z, 16, y, 8, 4)
+        .unwrap();
+    g.close_command_list(l).unwrap();
+    g.phoenix_v27_execute_guest_lists(q, &[l], &mut m).unwrap();
+    let mut out = [0; 4];
+    m.read_bytes(0x11008, &mut out).unwrap();
+    assert_eq!(out, [7, 9, 11, 13]);
+    m.read_bytes(0x12010, &mut out).unwrap();
+    assert_eq!(out, [7, 9, 11, 13]);
+    assert_eq!(&g.resources[&z].data[16..20], &out);
 }
 #[cfg(test)]
 #[test]
-fn phoenix_v27_guest_copy_permissions_and_full_resource(){
-    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();let a=g.create_command_allocator(d,CommandListType::Direct).unwrap();let l=g.create_command_list(d,a,CommandListType::Direct).unwrap();let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
-    let mut m=GuestMemory::new();m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();m.map_region(0x11000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();m.map_region(0x12000,4096,crate::memory::MemoryPermissions::READ_ONLY).unwrap();
-    m.write_bytes(0x10000,&[7,9,11,13]).unwrap();
-    let desc=ResourceDesc{dimension:ResourceDimension::Buffer,width:4096,height:1,depth_or_array_size:1,mip_levels:1,format_rgba8:false};
-    let x=g.create_committed_resource(d,desc.clone(),ResourceStates::COPY_SOURCE,Some(0x10000)).unwrap();let y=g.create_committed_resource(d,desc.clone(),ResourceStates::COPY_DEST,Some(0x11000)).unwrap();let z=g.create_committed_resource(d,desc,ResourceStates::COPY_DEST,Some(0x12000)).unwrap();
-    assert!(g.cmd_copy_resource(l,y,x).is_err());
-    assert!(g.phoenix_v27_cmd_copy_buffer_region(l,y,4094,x,0,4).is_err());
-    assert!(PhoenixV27Memory::ReadOnly(&m).write_buffer(&g.resources[&y],0,&[1,2,3,4]).is_err());
-    assert!(PhoenixV27Memory::Live(&mut m).write_buffer(&g.resources[&z],0,&[1,2,3,4]).is_err());
-    g.phoenix_v27_cmd_copy_resource(l,y,x).unwrap();g.close_command_list(l).unwrap();g.phoenix_v27_execute_guest_lists(q,&[l],&mut m).unwrap();
-    let mut out=[0;4];m.read_bytes(0x11000,&mut out).unwrap();assert_eq!(out,[7,9,11,13]);assert_eq!(&g.resources[&y].data[..4],&out);m.read_bytes(0x12000,&mut out).unwrap();assert_eq!(out,[0;4]);
+fn phoenix_v27_guest_copy_permissions_and_full_resource() {
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let a = g
+        .create_command_allocator(d, CommandListType::Direct)
+        .unwrap();
+    let l = g
+        .create_command_list(d, a, CommandListType::Direct)
+        .unwrap();
+    let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+    let mut m = GuestMemory::new();
+    m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+        .unwrap();
+    m.map_region(0x11000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+        .unwrap();
+    m.map_region(0x12000, 4096, crate::memory::MemoryPermissions::READ_ONLY)
+        .unwrap();
+    m.write_bytes(0x10000, &[7, 9, 11, 13]).unwrap();
+    let desc = ResourceDesc {
+        dimension: ResourceDimension::Buffer,
+        width: 4096,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format_rgba8: false,
+    };
+    let x = g
+        .create_committed_resource(d, desc.clone(), ResourceStates::COPY_SOURCE, Some(0x10000))
+        .unwrap();
+    let y = g
+        .create_committed_resource(d, desc.clone(), ResourceStates::COPY_DEST, Some(0x11000))
+        .unwrap();
+    let z = g
+        .create_committed_resource(d, desc, ResourceStates::COPY_DEST, Some(0x12000))
+        .unwrap();
+    assert!(g.cmd_copy_resource(l, y, x).is_err());
+    assert!(
+        g.phoenix_v27_cmd_copy_buffer_region(l, y, 4094, x, 0, 4)
+            .is_err()
+    );
+    assert!(
+        PhoenixV27Memory::ReadOnly(&m)
+            .write_buffer(&g.resources[&y], 0, &[1, 2, 3, 4])
+            .is_err()
+    );
+    assert!(
+        PhoenixV27Memory::Live(&mut m)
+            .write_buffer(&g.resources[&z], 0, &[1, 2, 3, 4])
+            .is_err()
+    );
+    g.phoenix_v27_cmd_copy_resource(l, y, x).unwrap();
+    g.close_command_list(l).unwrap();
+    g.phoenix_v27_execute_guest_lists(q, &[l], &mut m).unwrap();
+    let mut out = [0; 4];
+    m.read_bytes(0x11000, &mut out).unwrap();
+    assert_eq!(out, [7, 9, 11, 13]);
+    assert_eq!(&g.resources[&y].data[..4], &out);
+    m.read_bytes(0x12000, &mut out).unwrap();
+    assert_eq!(out, [0; 4]);
 }
 #[cfg(test)]
 #[test]
-fn phoenix_v27_direct_extent_plan(){
-    use crate::cci::{NativeRecordCensus,NativeRootBinding,NativeUsedBinding};
-    let code:Vec<u8>=[0xf4080202u32,0xfa000040,0xbf8cc07f,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();let end=0xbf810000u32.to_le_bytes();
-    let r=NativeRecordCensus{slot:"VS",code_offset:0,code_size:16,wave32:true,root_count:1,resource_count:1,vgprs:8,roots:vec![NativeRootBinding{kind:1,table_offset_dwords:0,words:2,register:0,user_data:4,root_slot:0}],used:vec![NativeUsedBinding{kind:0,root_kind:1,table_offset_dwords:0,register:0,stride:1,descriptor_words:4,user_data:4,root_slot:0}]};
-    let p=NativeRecordCensus{slot:"PS",code_offset:0,code_size:4,wave32:true,root_count:0,resource_count:0,vgprs:8,roots:vec![],used:vec![]};
-    let (abi,plan)=GraphicsContext::phoenix_v27_direct_plan(&code,&end,&r,&p,&GraphicsAbi::default()).unwrap();assert_eq!(abi.constant_buffers[0].size,80);assert_eq!(plan[0].bindings[0].2,80);
-    let mut bad=r.clone();bad.roots[0].user_data=6;assert!(GraphicsContext::phoenix_v27_direct_plan(&code,&end,&bad,&p,&GraphicsAbi::default()).is_err());
-    let mut wave=r;wave.wave32=false;assert!(GraphicsContext::phoenix_v27_direct_plan(&code,&end,&wave,&p,&GraphicsAbi::default()).is_ok());
+fn phoenix_v27_direct_extent_plan() {
+    use crate::cci::{NativeRecordCensus, NativeRootBinding, NativeUsedBinding};
+    let code: Vec<u8> = [0xf4080202u32, 0xfa000040, 0xbf8cc07f, 0xbf810000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let end = 0xbf810000u32.to_le_bytes();
+    let r = NativeRecordCensus {
+        slot: "VS",
+        code_offset: 0,
+        code_size: 16,
+        wave32: true,
+        root_count: 1,
+        resource_count: 1,
+        vgprs: 8,
+        roots: vec![NativeRootBinding {
+            kind: 1,
+            table_offset_dwords: 0,
+            words: 2,
+            register: 0,
+            user_data: 4,
+            root_slot: 0,
+        }],
+        used: vec![NativeUsedBinding {
+            kind: 0,
+            root_kind: 1,
+            table_offset_dwords: 0,
+            register: 0,
+            stride: 1,
+            descriptor_words: 4,
+            user_data: 4,
+            root_slot: 0,
+        }],
+    };
+    let p = NativeRecordCensus {
+        slot: "PS",
+        code_offset: 0,
+        code_size: 4,
+        wave32: true,
+        root_count: 0,
+        resource_count: 0,
+        vgprs: 8,
+        roots: vec![],
+        used: vec![],
+    };
+    let (abi, plan) =
+        GraphicsContext::phoenix_v27_direct_plan(&code, &end, &r, &p, &GraphicsAbi::default())
+            .unwrap();
+    assert_eq!(abi.constant_buffers[0].size, 80);
+    assert_eq!(plan[0].bindings[0].2, 80);
+    let mut bad = r.clone();
+    bad.roots[0].user_data = 6;
+    assert!(
+        GraphicsContext::phoenix_v27_direct_plan(&code, &end, &bad, &p, &GraphicsAbi::default())
+            .is_err()
+    );
+    let mut wave = r;
+    wave.wave32 = false;
+    assert!(
+        GraphicsContext::phoenix_v27_direct_plan(&code, &end, &wave, &p, &GraphicsAbi::default())
+            .is_ok()
+    );
     // Verify the same adapter used by the draw executor reads the live
     // resource, including a later CPU write, and refuses an active UAV state.
-    let mut g=GraphicsContext::new();let dev=g.create_device().unwrap();let allocator=g.create_command_allocator(dev,CommandListType::Direct).unwrap();let list=g.create_command_list(dev,allocator,CommandListType::Direct).unwrap();
-    let model=Rts0RootSignature{version:2,flags:0,static_samplers:vec![],parameters:vec![Rts0Parameter{visibility:1,binding:Binding::Descriptor{kind:2,register:0,space:0,flags:0}}]};
-    let root=g.create_com_root_signature_model(dev,model).unwrap();
-    let mut m=GuestMemory::new();m.wave48_configure_gpu_va(4).unwrap();let base=m.wave49_commit_gpu_va(0x200000).unwrap();
-    let desc=ResourceDesc{dimension:ResourceDimension::Buffer,width:4096,height:1,depth_or_array_size:1,mip_levels:1,format_rgba8:false};
-    let res=g.create_committed_resource(dev,desc,ResourceStates::VERTEX_AND_CONSTANT_BUFFER,Some(base)).unwrap();
-    g.cmd_set_graphics_root_signature(list,root).unwrap();g.cmd_set_graphics_root_constant_buffer_view(list,0,base+256).unwrap();
-    let entry=Rdna2PipelineEntry{phoenix_v44:None,device:dev,compiled:None,abi:Some(abi),phoenix_v27_roots:Some(plan),phoenix_v36_graphics:None};
-    m.write_bytes(base+256+64,&[1,2,3,4]).unwrap();let x=g.phoenix_v27_draw_constants(list,2,&entry,&m).unwrap();assert_eq!(&x[0].bytes[64..68],&[1,2,3,4]);
-    m.write_bytes(base+256+64,&[4,3,2,1]).unwrap();let x=g.phoenix_v27_draw_constants(list,2,&entry,&m).unwrap();assert_eq!(&x[0].bytes[64..68],&[4,3,2,1]);
-    g.resources.get_mut(&res).unwrap().state=ResourceStates::UNORDERED_ACCESS;assert!(g.phoenix_v27_draw_constants(list,2,&entry,&m).is_err());
+    let mut g = GraphicsContext::new();
+    let dev = g.create_device().unwrap();
+    let allocator = g
+        .create_command_allocator(dev, CommandListType::Direct)
+        .unwrap();
+    let list = g
+        .create_command_list(dev, allocator, CommandListType::Direct)
+        .unwrap();
+    let model = Rts0RootSignature {
+        version: 2,
+        flags: 0,
+        static_samplers: vec![],
+        parameters: vec![Rts0Parameter {
+            visibility: 1,
+            binding: Binding::Descriptor {
+                kind: 2,
+                register: 0,
+                space: 0,
+                flags: 0,
+            },
+        }],
+    };
+    let root = g.create_com_root_signature_model(dev, model).unwrap();
+    let mut m = GuestMemory::new();
+    m.wave48_configure_gpu_va(4).unwrap();
+    let base = m.wave49_commit_gpu_va(0x200000).unwrap();
+    let desc = ResourceDesc {
+        dimension: ResourceDimension::Buffer,
+        width: 4096,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format_rgba8: false,
+    };
+    let res = g
+        .create_committed_resource(
+            dev,
+            desc,
+            ResourceStates::VERTEX_AND_CONSTANT_BUFFER,
+            Some(base),
+        )
+        .unwrap();
+    g.cmd_set_graphics_root_signature(list, root).unwrap();
+    g.cmd_set_graphics_root_constant_buffer_view(list, 0, base + 256)
+        .unwrap();
+    let entry = Rdna2PipelineEntry {
+        phoenix_v44: None,
+        device: dev,
+        compiled: None,
+        abi: Some(abi),
+        phoenix_v27_roots: Some(plan),
+        phoenix_v36_graphics: None,
+    };
+    m.write_bytes(base + 256 + 64, &[1, 2, 3, 4]).unwrap();
+    let x = g.phoenix_v27_draw_constants(list, 2, &entry, &m).unwrap();
+    assert_eq!(&x[0].bytes[64..68], &[1, 2, 3, 4]);
+    m.write_bytes(base + 256 + 64, &[4, 3, 2, 1]).unwrap();
+    let x = g.phoenix_v27_draw_constants(list, 2, &entry, &m).unwrap();
+    assert_eq!(&x[0].bytes[64..68], &[4, 3, 2, 1]);
+    g.resources.get_mut(&res).unwrap().state = ResourceStates::UNORDERED_ACCESS;
+    assert!(g.phoenix_v27_draw_constants(list, 2, &entry, &m).is_err());
 }
 
 // PHOENIX_FIRST_LIGHT_V27
 
 #[cfg(test)]
 #[test]
-fn phoenix_v28_live_copy_state_after_barrier(){
-    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();let a=g.create_command_allocator(d,CommandListType::Direct).unwrap();let l=g.create_command_list(d,a,CommandListType::Direct).unwrap();let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
-    let mut m=GuestMemory::new();m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();m.write_bytes(0x10000,&[1,3,5,7]).unwrap();
-    let desc=ResourceDesc{dimension:ResourceDimension::Buffer,width:4096,height:1,depth_or_array_size:1,mip_levels:1,format_rgba8:false};
-    let x=g.create_committed_resource(d,desc.clone(),ResourceStates::COMMON,Some(0x10000)).unwrap();let y=g.create_committed_resource(d,desc,ResourceStates::COMMON,None).unwrap();
-    g.cmd_resource_barrier(l,x,ResourceStates::COMMON,ResourceStates::COPY_SOURCE).unwrap();g.cmd_resource_barrier(l,y,ResourceStates::COMMON,ResourceStates::COPY_DEST).unwrap();g.phoenix_v27_cmd_copy_buffer_region(l,y,0,x,0,4).unwrap();g.close_command_list(l).unwrap();g.phoenix_v27_execute_guest_lists(q,&[l],&mut m).unwrap();assert_eq!(&g.resources[&y].data[..4],&[1,3,5,7]);
-    let a2=g.create_command_allocator(d,CommandListType::Direct).unwrap();let l2=g.create_command_list(d,a2,CommandListType::Direct).unwrap();g.cmd_resource_barrier(l2,y,ResourceStates::COPY_DEST,ResourceStates::UNORDERED_ACCESS).unwrap();g.phoenix_v27_cmd_copy_buffer_region(l2,y,0,x,0,4).unwrap();g.close_command_list(l2).unwrap();assert!(matches!(g.phoenix_v27_execute_guest_lists(q,&[l2],&mut m),Err(GraphicsError::ResourceLifetimeViolation)));assert_eq!(&g.resources[&y].data[..4],&[1,3,5,7]);
+fn phoenix_v28_live_copy_state_after_barrier() {
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let a = g
+        .create_command_allocator(d, CommandListType::Direct)
+        .unwrap();
+    let l = g
+        .create_command_list(d, a, CommandListType::Direct)
+        .unwrap();
+    let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+    let mut m = GuestMemory::new();
+    m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+        .unwrap();
+    m.write_bytes(0x10000, &[1, 3, 5, 7]).unwrap();
+    let desc = ResourceDesc {
+        dimension: ResourceDimension::Buffer,
+        width: 4096,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format_rgba8: false,
+    };
+    let x = g
+        .create_committed_resource(d, desc.clone(), ResourceStates::COMMON, Some(0x10000))
+        .unwrap();
+    let y = g
+        .create_committed_resource(d, desc, ResourceStates::COMMON, None)
+        .unwrap();
+    g.cmd_resource_barrier(l, x, ResourceStates::COMMON, ResourceStates::COPY_SOURCE)
+        .unwrap();
+    g.cmd_resource_barrier(l, y, ResourceStates::COMMON, ResourceStates::COPY_DEST)
+        .unwrap();
+    g.phoenix_v27_cmd_copy_buffer_region(l, y, 0, x, 0, 4)
+        .unwrap();
+    g.close_command_list(l).unwrap();
+    g.phoenix_v27_execute_guest_lists(q, &[l], &mut m).unwrap();
+    assert_eq!(&g.resources[&y].data[..4], &[1, 3, 5, 7]);
+    let a2 = g
+        .create_command_allocator(d, CommandListType::Direct)
+        .unwrap();
+    let l2 = g
+        .create_command_list(d, a2, CommandListType::Direct)
+        .unwrap();
+    g.cmd_resource_barrier(
+        l2,
+        y,
+        ResourceStates::COPY_DEST,
+        ResourceStates::UNORDERED_ACCESS,
+    )
+    .unwrap();
+    g.phoenix_v27_cmd_copy_buffer_region(l2, y, 0, x, 0, 4)
+        .unwrap();
+    g.close_command_list(l2).unwrap();
+    assert!(matches!(
+        g.phoenix_v27_execute_guest_lists(q, &[l2], &mut m),
+        Err(GraphicsError::ResourceLifetimeViolation)
+    ));
+    assert_eq!(&g.resources[&y].data[..4], &[1, 3, 5, 7]);
 }
 
 // PHOENIX_FIRST_LIGHT_V28
 
 // PHOENIX_FIRST_LIGHT_V29
-
 
 /// Resource states that a copy source may legally be in.
 ///
@@ -2333,7 +3232,16 @@ fn phoenix_v30_compare(op: u32, observed: u64, reference: u64) -> Option<bool> {
 #[cfg(test)]
 #[test]
 fn phoenix_v30_compare_domain() {
-    for (op, yes) in [(1,false),(2,false),(3,true),(4,true),(5,false),(6,false),(7,true),(8,true)] {
+    for (op, yes) in [
+        (1, false),
+        (2, false),
+        (3, true),
+        (4, true),
+        (5, false),
+        (6, false),
+        (7, true),
+        (8, true),
+    ] {
         assert_eq!(phoenix_v30_compare(op, 7, 7), Some(yes));
     }
     assert_eq!(phoenix_v30_compare(0, 0, 0), None);
@@ -2350,29 +3258,58 @@ fn phoenix_v30_compare_domain() {
 fn phoenix_v30_ordered_memory_commands() {
     let mut g = GraphicsContext::new();
     let d = g.create_device().unwrap();
-    let a = g.create_command_allocator(d, CommandListType::Direct).unwrap();
-    let l = g.create_command_list(d, a, CommandListType::Direct).unwrap();
+    let a = g
+        .create_command_allocator(d, CommandListType::Direct)
+        .unwrap();
+    let l = g
+        .create_command_list(d, a, CommandListType::Direct)
+        .unwrap();
     let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
     let mut m = GuestMemory::new();
-    m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE).unwrap();
-    let desc = ResourceDesc { dimension: ResourceDimension::Buffer, width:4096, height:1,
-        depth_or_array_size:1, mip_levels:1, format_rgba8:false };
-    let b = g.create_committed_resource(d, desc, ResourceStates::COMMON, Some(0x10000)).unwrap();
-    assert!(g.phoenix_v30_record_wait(l,&m,0x10000,4,0,0,0).is_err());
-    assert!(g.phoenix_v30_record_wait(l,&m,0x10001,4,3,0,0).is_err());
-    assert!(g.phoenix_v30_record_wait(l,&m,0x20000,4,3,0,0).is_err());
-    assert!(g.phoenix_v30_record_write(l,&m,0x10001,4,1).is_err());
-    g.phoenix_v30_record_write(l,&m,0x10000,4,0x1234).unwrap();
-    g.phoenix_v30_record_wait(l,&m,0x10000,4,3,0x34,0xff).unwrap();
-    g.phoenix_v30_record_write(l,&m,0x10008,8,0x123456789abcdef0).unwrap();
-    g.phoenix_v30_record_wait(l,&m,0x10008,8,3,0x123456789abcdef0,u64::MAX).unwrap();
-    assert_eq!(m.read_u32(0x10000).unwrap(),0);
+    m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+        .unwrap();
+    let desc = ResourceDesc {
+        dimension: ResourceDimension::Buffer,
+        width: 4096,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format_rgba8: false,
+    };
+    let b = g
+        .create_committed_resource(d, desc, ResourceStates::COMMON, Some(0x10000))
+        .unwrap();
+    assert!(
+        g.phoenix_v30_record_wait(l, &m, 0x10000, 4, 0, 0, 0)
+            .is_err()
+    );
+    assert!(
+        g.phoenix_v30_record_wait(l, &m, 0x10001, 4, 3, 0, 0)
+            .is_err()
+    );
+    assert!(
+        g.phoenix_v30_record_wait(l, &m, 0x20000, 4, 3, 0, 0)
+            .is_err()
+    );
+    assert!(g.phoenix_v30_record_write(l, &m, 0x10001, 4, 1).is_err());
+    g.phoenix_v30_record_write(l, &m, 0x10000, 4, 0x1234)
+        .unwrap();
+    g.phoenix_v30_record_wait(l, &m, 0x10000, 4, 3, 0x34, 0xff)
+        .unwrap();
+    g.phoenix_v30_record_write(l, &m, 0x10008, 8, 0x123456789abcdef0)
+        .unwrap();
+    g.phoenix_v30_record_wait(l, &m, 0x10008, 8, 3, 0x123456789abcdef0, u64::MAX)
+        .unwrap();
+    assert_eq!(m.read_u32(0x10000).unwrap(), 0);
     g.close_command_list(l).unwrap();
-    assert!(g.phoenix_v30_record_write(l,&m,0x10000,4,5).is_err());
-    g.phoenix_v27_execute_guest_lists(q,&[l],&mut m).unwrap();
-    assert_eq!(m.read_u32(0x10000).unwrap(),0x1234);
-    assert_eq!(m.read_u64(0x10008).unwrap(),0x123456789abcdef0);
-    assert_eq!(&g.resources[&b].data[8..16],&0x123456789abcdef0u64.to_le_bytes());
+    assert!(g.phoenix_v30_record_write(l, &m, 0x10000, 4, 5).is_err());
+    g.phoenix_v27_execute_guest_lists(q, &[l], &mut m).unwrap();
+    assert_eq!(m.read_u32(0x10000).unwrap(), 0x1234);
+    assert_eq!(m.read_u64(0x10008).unwrap(), 0x123456789abcdef0);
+    assert_eq!(
+        &g.resources[&b].data[8..16],
+        &0x123456789abcdef0u64.to_le_bytes()
+    );
 }
 
 #[cfg(test)]
@@ -2380,62 +3317,94 @@ fn phoenix_v30_ordered_memory_commands() {
 fn phoenix_v30_unmet_wait_blocks_following_write() {
     let mut g = GraphicsContext::new();
     let d = g.create_device().unwrap();
-    let a = g.create_command_allocator(d, CommandListType::Direct).unwrap();
-    let l = g.create_command_list(d, a, CommandListType::Direct).unwrap();
+    let a = g
+        .create_command_allocator(d, CommandListType::Direct)
+        .unwrap();
+    let l = g
+        .create_command_list(d, a, CommandListType::Direct)
+        .unwrap();
     let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
     let mut m = GuestMemory::new();
-    m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
-    g.phoenix_v30_record_wait(l,&m,0x10000,4,3,1,0xffffffff).unwrap();
-    g.phoenix_v30_record_write(l,&m,0x10004,4,9).unwrap();
+    m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+        .unwrap();
+    g.phoenix_v30_record_wait(l, &m, 0x10000, 4, 3, 1, 0xffffffff)
+        .unwrap();
+    g.phoenix_v30_record_write(l, &m, 0x10004, 4, 9).unwrap();
     g.close_command_list(l).unwrap();
     // Wait-containing lists now suspend cooperatively instead of erroring:
     // submission succeeds, the suffix write stays blocked behind the wait.
-    g.phoenix_v27_execute_guest_lists(q,&[l],&mut m).unwrap();
-    assert_eq!(m.read_u32(0x10004).unwrap(),0);
+    g.phoenix_v27_execute_guest_lists(q, &[l], &mut m).unwrap();
+    assert_eq!(m.read_u32(0x10004).unwrap(), 0);
     // An external store satisfying the wait resumes the suffix on pump.
-    m.write_bytes(0x10000,&1u32.to_le_bytes()).unwrap();
+    m.write_bytes(0x10000, &1u32.to_le_bytes()).unwrap();
     g.phoenix_v33_pump(&mut m).unwrap();
-    assert_eq!(m.read_u32(0x10004).unwrap(),9);
+    assert_eq!(m.read_u32(0x10004).unwrap(), 9);
 }
 
 // PHOENIX_FIRST_LIGHT_V32: live-memory synchronization regression coverage.
 #[cfg(test)]
 #[test]
 fn phoenix_v32_wait_width_and_ordering() {
-    let mut g=GraphicsContext::new();
-    let d=g.create_device().unwrap();
-    let a=g.create_command_allocator(d,CommandListType::Direct).unwrap();
-    let l=g.create_command_list(d,a,CommandListType::Direct).unwrap();
-    let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
-    let mut m=GuestMemory::new();
-    m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
-    assert!(g.phoenix_v30_record_wait(l,&m,0x10000,4,3,1u64<<32,0xffff_ffff).is_err());
-    assert!(g.phoenix_v30_record_wait(l,&m,0x10000,4,3,0,1u64<<32).is_err());
-    assert!(g.phoenix_v30_record_write(l,&m,0x10000,4,1u64<<32).is_err());
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let a = g
+        .create_command_allocator(d, CommandListType::Direct)
+        .unwrap();
+    let l = g
+        .create_command_list(d, a, CommandListType::Direct)
+        .unwrap();
+    let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+    let mut m = GuestMemory::new();
+    m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+        .unwrap();
+    assert!(
+        g.phoenix_v30_record_wait(l, &m, 0x10000, 4, 3, 1u64 << 32, 0xffff_ffff)
+            .is_err()
+    );
+    assert!(
+        g.phoenix_v30_record_wait(l, &m, 0x10000, 4, 3, 0, 1u64 << 32)
+            .is_err()
+    );
+    assert!(
+        g.phoenix_v30_record_write(l, &m, 0x10000, 4, 1u64 << 32)
+            .is_err()
+    );
     // Equal low dwords must not accidentally satisfy a full-width wait.
-    g.phoenix_v30_record_write(l,&m,0x10000,8,0x0000_0001_0000_0000).unwrap();
-    g.phoenix_v30_record_wait(l,&m,0x10000,4,3,0,0xffff_ffff).unwrap();
-    g.phoenix_v30_record_write(l,&m,0x10008,4,17).unwrap();
-    g.phoenix_v30_record_wait(l,&m,0x10000,8,3,0,u64::MAX).unwrap();
-    g.phoenix_v30_record_write(l,&m,0x1000c,4,99).unwrap();
+    g.phoenix_v30_record_write(l, &m, 0x10000, 8, 0x0000_0001_0000_0000)
+        .unwrap();
+    g.phoenix_v30_record_wait(l, &m, 0x10000, 4, 3, 0, 0xffff_ffff)
+        .unwrap();
+    g.phoenix_v30_record_write(l, &m, 0x10008, 4, 17).unwrap();
+    g.phoenix_v30_record_wait(l, &m, 0x10000, 8, 3, 0, u64::MAX)
+        .unwrap();
+    g.phoenix_v30_record_write(l, &m, 0x1000c, 4, 99).unwrap();
     g.close_command_list(l).unwrap();
     // Cooperative suspension: prefix and satisfied mid-wait run, suffix
     // stays blocked behind the full-width wait64, submission returns Ok.
-    g.phoenix_v27_execute_guest_lists(q,&[l],&mut m).unwrap();
-    assert_eq!(m.read_u64(0x10000).unwrap(),1u64<<32);
-    assert_eq!(m.read_u32(0x10008).unwrap(),17);
-    assert_eq!(m.read_u32(0x1000c).unwrap(),0);
-    m.write_bytes(0x10000,&0u64.to_le_bytes()).unwrap();
+    g.phoenix_v27_execute_guest_lists(q, &[l], &mut m).unwrap();
+    assert_eq!(m.read_u64(0x10000).unwrap(), 1u64 << 32);
+    assert_eq!(m.read_u32(0x10008).unwrap(), 17);
+    assert_eq!(m.read_u32(0x1000c).unwrap(), 0);
+    m.write_bytes(0x10000, &0u64.to_le_bytes()).unwrap();
     g.phoenix_v33_pump(&mut m).unwrap();
-    assert_eq!(m.read_u32(0x1000c).unwrap(),99);
+    assert_eq!(m.read_u32(0x1000c).unwrap(), 99);
 }
 #[cfg(test)]
 #[test]
 fn phoenix_v32_wait_comparison_matrix() {
-    for a in [0u64,1,0xffff_ffff,1u64<<32,u64::MAX] {
-        for b in [0u64,1,0xffff_ffff,1u64<<32,u64::MAX] {
-            for (op,expected) in [(1,false),(2,a<b),(3,a==b),(4,a<=b),(5,a>b),(6,a!=b),(7,a>=b),(8,true)] {
-                assert_eq!(phoenix_v30_compare(op,a,b),Some(expected));
+    for a in [0u64, 1, 0xffff_ffff, 1u64 << 32, u64::MAX] {
+        for b in [0u64, 1, 0xffff_ffff, 1u64 << 32, u64::MAX] {
+            for (op, expected) in [
+                (1, false),
+                (2, a < b),
+                (3, a == b),
+                (4, a <= b),
+                (5, a > b),
+                (6, a != b),
+                (7, a >= b),
+                (8, true),
+            ] {
+                assert_eq!(phoenix_v30_compare(op, a, b), Some(expected));
             }
         }
     }
@@ -2444,120 +3413,212 @@ fn phoenix_v32_wait_comparison_matrix() {
 #[cfg(test)]
 #[test]
 fn phoenix_v33_cooperative_cross_queue() {
-    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();
-    let a=g.create_command_allocator(d,CommandListType::Direct).unwrap();
-    let b=g.create_command_allocator(d,CommandListType::Direct).unwrap();
-    let l=g.create_command_list(d,a,CommandListType::Direct).unwrap();
-    let p=g.create_command_list(d,b,CommandListType::Direct).unwrap();
-    let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
-    let producer=g.create_command_queue(d,CommandListType::Direct).unwrap();
-    let mut m=GuestMemory::new();m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
-    g.phoenix_v30_record_write(l,&m,0x10008,4,17).unwrap();
-    g.phoenix_v30_record_wait(l,&m,0x10000,8,3,1,u64::MAX).unwrap();
-    g.phoenix_v30_record_write(l,&m,0x1000c,4,99).unwrap();
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let a = g
+        .create_command_allocator(d, CommandListType::Direct)
+        .unwrap();
+    let b = g
+        .create_command_allocator(d, CommandListType::Direct)
+        .unwrap();
+    let l = g
+        .create_command_list(d, a, CommandListType::Direct)
+        .unwrap();
+    let p = g
+        .create_command_list(d, b, CommandListType::Direct)
+        .unwrap();
+    let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+    let producer = g.create_command_queue(d, CommandListType::Direct).unwrap();
+    let mut m = GuestMemory::new();
+    m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+        .unwrap();
+    g.phoenix_v30_record_write(l, &m, 0x10008, 4, 17).unwrap();
+    g.phoenix_v30_record_wait(l, &m, 0x10000, 8, 3, 1, u64::MAX)
+        .unwrap();
+    g.phoenix_v30_record_write(l, &m, 0x1000c, 4, 99).unwrap();
     g.close_command_list(l).unwrap();
-    g.phoenix_v33_enqueue(q,&[l]).unwrap();g.phoenix_v33_pump(&mut m).unwrap();
-    assert_eq!(m.read_u32(0x10008).unwrap(),17);assert_eq!(m.read_u32(0x1000c).unwrap(),0);
-    assert!(g.phoenix_v33_pending(q));assert_eq!(g.queue_retired_submissions(q).unwrap(),0);
-    assert!(g.reset_command_list(l,a).is_err());assert!(g.reset_command_allocator(a).is_err());assert!(g.destroy_command_list(l).is_err());
+    g.phoenix_v33_enqueue(q, &[l]).unwrap();
+    g.phoenix_v33_pump(&mut m).unwrap();
+    assert_eq!(m.read_u32(0x10008).unwrap(), 17);
+    assert_eq!(m.read_u32(0x1000c).unwrap(), 0);
+    assert!(g.phoenix_v33_pending(q));
+    assert_eq!(g.queue_retired_submissions(q).unwrap(), 0);
+    assert!(g.reset_command_list(l, a).is_err());
+    assert!(g.reset_command_allocator(a).is_err());
+    assert!(g.destroy_command_list(l).is_err());
     // Change the completed prefix; it must not be replayed after resumption.
-    g.phoenix_v30_record_write(p,&m,0x10008,4,23).unwrap();
-    g.phoenix_v30_record_write(p,&m,0x10000,8,1).unwrap();g.close_command_list(p).unwrap();
-    g.phoenix_v33_enqueue(producer,&[p]).unwrap();g.phoenix_v33_pump(&mut m).unwrap();
-    assert_eq!(m.read_u32(0x10008).unwrap(),23);assert_eq!(m.read_u32(0x1000c).unwrap(),99);
-    assert!(!g.phoenix_v33_pending(q));assert_eq!(g.queue_retired_submissions(q).unwrap(),1);
-    assert_eq!(g.queue_completion_stats(q).unwrap().gpu_completed,0);
-    assert_eq!(g.last_presentation.lock().unwrap().frame_index,0);
-    g.reset_command_list(l,a).unwrap();
+    g.phoenix_v30_record_write(p, &m, 0x10008, 4, 23).unwrap();
+    g.phoenix_v30_record_write(p, &m, 0x10000, 8, 1).unwrap();
+    g.close_command_list(p).unwrap();
+    g.phoenix_v33_enqueue(producer, &[p]).unwrap();
+    g.phoenix_v33_pump(&mut m).unwrap();
+    assert_eq!(m.read_u32(0x10008).unwrap(), 23);
+    assert_eq!(m.read_u32(0x1000c).unwrap(), 99);
+    assert!(!g.phoenix_v33_pending(q));
+    assert_eq!(g.queue_retired_submissions(q).unwrap(), 1);
+    assert_eq!(g.queue_completion_stats(q).unwrap().gpu_completed, 0);
+    assert_eq!(g.last_presentation.lock().unwrap().frame_index, 0);
+    g.reset_command_list(l, a).unwrap();
 }
 
 #[cfg(test)]
 #[test]
-fn phoenix_v33_deferred_fence_order(){
-    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();
-    let a=g.create_command_allocator(d,CommandListType::Direct).unwrap();
-    let l=g.create_command_list(d,a,CommandListType::Direct).unwrap();
-    let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
-    let f=g.create_fence(d,0).unwrap();let gate=g.create_fence(d,0).unwrap();
-    let mut m=GuestMemory::new();m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
-    g.phoenix_v30_record_wait(l,&m,0x10000,8,3,1,u64::MAX).unwrap();g.close_command_list(l).unwrap();
-    g.phoenix_v33_enqueue(q,&[l]).unwrap();
-    g.queue_signal(q,f,1).unwrap();g.queue_wait(q,gate,3).unwrap();g.queue_signal(q,f,2).unwrap();
-    assert!(g.queue_signal(q,f,0).is_err());assert!(g.destroy_fence(f).is_err());assert!(g.destroy_fence(gate).is_err());
-    g.phoenix_v33_pump(&mut m).unwrap();assert_eq!(g.fence_completed_value(f).unwrap(),0);
-    m.write_bytes(0x10000,&1u64.to_le_bytes()).unwrap();g.phoenix_v33_pump(&mut m).unwrap();
-    assert_eq!(g.fence_completed_value(f).unwrap(),1);assert!(g.phoenix_v33_pending(q));
-    g.fence_signal(gate,3).unwrap();g.phoenix_v33_pump(&mut m).unwrap();
-    assert_eq!(g.fence_completed_value(f).unwrap(),2);assert!(!g.phoenix_v33_pending(q));
-    g.destroy_fence(f).unwrap();g.destroy_fence(gate).unwrap();
+fn phoenix_v33_deferred_fence_order() {
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let a = g
+        .create_command_allocator(d, CommandListType::Direct)
+        .unwrap();
+    let l = g
+        .create_command_list(d, a, CommandListType::Direct)
+        .unwrap();
+    let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+    let f = g.create_fence(d, 0).unwrap();
+    let gate = g.create_fence(d, 0).unwrap();
+    let mut m = GuestMemory::new();
+    m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+        .unwrap();
+    g.phoenix_v30_record_wait(l, &m, 0x10000, 8, 3, 1, u64::MAX)
+        .unwrap();
+    g.close_command_list(l).unwrap();
+    g.phoenix_v33_enqueue(q, &[l]).unwrap();
+    g.queue_signal(q, f, 1).unwrap();
+    g.queue_wait(q, gate, 3).unwrap();
+    g.queue_signal(q, f, 2).unwrap();
+    assert!(g.queue_signal(q, f, 0).is_err());
+    assert!(g.destroy_fence(f).is_err());
+    assert!(g.destroy_fence(gate).is_err());
+    g.phoenix_v33_pump(&mut m).unwrap();
+    assert_eq!(g.fence_completed_value(f).unwrap(), 0);
+    m.write_bytes(0x10000, &1u64.to_le_bytes()).unwrap();
+    g.phoenix_v33_pump(&mut m).unwrap();
+    assert_eq!(g.fence_completed_value(f).unwrap(), 1);
+    assert!(g.phoenix_v33_pending(q));
+    g.fence_signal(gate, 3).unwrap();
+    g.phoenix_v33_pump(&mut m).unwrap();
+    assert_eq!(g.fence_completed_value(f).unwrap(), 2);
+    assert!(!g.phoenix_v33_pending(q));
+    g.destroy_fence(f).unwrap();
+    g.destroy_fence(gate).unwrap();
 }
 
 #[cfg(test)]
 #[test]
-fn phoenix_v33_same_queue_order_and_validation(){
-    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();
-    let a=g.create_command_allocator(d,CommandListType::Direct).unwrap();
-    let b=g.create_command_allocator(d,CommandListType::Direct).unwrap();
-    let l=g.create_command_list(d,a,CommandListType::Direct).unwrap();
-    let p=g.create_command_list(d,b,CommandListType::Direct).unwrap();
-    let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
-    let mut m=GuestMemory::new();m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
-    g.phoenix_v30_record_wait(l,&m,0x10000,4,3,7,0xffff_ffff).unwrap();g.close_command_list(l).unwrap();
-    g.phoenix_v30_record_write(p,&m,0x10000,4,7).unwrap();g.close_command_list(p).unwrap();
-    assert!(g.phoenix_v33_enqueue(q,&[l,l]).is_err());assert!(!g.phoenix_v33_pending(q));
-    g.phoenix_v33_enqueue(q,&[l,p]).unwrap();g.phoenix_v33_pump(&mut m).unwrap();
-    assert_eq!(m.read_u32(0x10000).unwrap(),0);assert!(g.phoenix_v33_pending(q));
-    assert!(g.phoenix_v33_enqueue(q,&[p]).is_err());assert!(g.destroy_command_queue(q).is_err());
-    m.write_bytes(0x10000,&7u32.to_le_bytes()).unwrap();g.phoenix_v33_pump(&mut m).unwrap();
-    assert_eq!(g.queue_retired_submissions(q).unwrap(),2);assert!(!g.phoenix_v33_pending(q));
+fn phoenix_v33_same_queue_order_and_validation() {
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let a = g
+        .create_command_allocator(d, CommandListType::Direct)
+        .unwrap();
+    let b = g
+        .create_command_allocator(d, CommandListType::Direct)
+        .unwrap();
+    let l = g
+        .create_command_list(d, a, CommandListType::Direct)
+        .unwrap();
+    let p = g
+        .create_command_list(d, b, CommandListType::Direct)
+        .unwrap();
+    let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+    let mut m = GuestMemory::new();
+    m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+        .unwrap();
+    g.phoenix_v30_record_wait(l, &m, 0x10000, 4, 3, 7, 0xffff_ffff)
+        .unwrap();
+    g.close_command_list(l).unwrap();
+    g.phoenix_v30_record_write(p, &m, 0x10000, 4, 7).unwrap();
+    g.close_command_list(p).unwrap();
+    assert!(g.phoenix_v33_enqueue(q, &[l, l]).is_err());
+    assert!(!g.phoenix_v33_pending(q));
+    g.phoenix_v33_enqueue(q, &[l, p]).unwrap();
+    g.phoenix_v33_pump(&mut m).unwrap();
+    assert_eq!(m.read_u32(0x10000).unwrap(), 0);
+    assert!(g.phoenix_v33_pending(q));
+    assert!(g.phoenix_v33_enqueue(q, &[p]).is_err());
+    assert!(g.destroy_command_queue(q).is_err());
+    m.write_bytes(0x10000, &7u32.to_le_bytes()).unwrap();
+    g.phoenix_v33_pump(&mut m).unwrap();
+    assert_eq!(g.queue_retired_submissions(q).unwrap(), 2);
+    assert!(!g.phoenix_v33_pending(q));
 }
 
 #[cfg(test)]
 #[test]
-fn phoenix_v33b_timestamp_order(){
-    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();
-    let a=g.create_command_allocator(d,CommandListType::Direct).unwrap();
-    let l=g.create_command_list(d,a,CommandListType::Direct).unwrap();
-    let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
-    let mut m=GuestMemory::new();m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
-    assert!(g.phoenix_v33b_record_timestamp(l,&m,0x10001).is_err());
-    assert!(g.phoenix_v33b_record_timestamp(l,&m,0x20000).is_err());
-    m.write_bytes(0x10008,&u64::MAX.to_le_bytes()).unwrap();
-    g.phoenix_v30_record_wait(l,&m,0x10000,4,3,1,0xffffffff).unwrap();
-    g.phoenix_v33b_record_timestamp(l,&m,0x10008).unwrap();
-    g.phoenix_v30_record_write(l,&m,0x10010,4,19).unwrap();
-    g.close_command_list(l).unwrap();g.phoenix_v33_enqueue(q,&[l]).unwrap();g.phoenix_v33_pump(&mut m).unwrap();
-    assert_eq!(m.read_u64(0x10008).unwrap(),u64::MAX);assert_eq!(m.read_u32(0x10010).unwrap(),0);
-    let before=monotonic_nanos()/10;
-    m.write_bytes(0x10000,&1u32.to_le_bytes()).unwrap();g.phoenix_v33_pump(&mut m).unwrap();
-    let after=monotonic_nanos()/10;
+fn phoenix_v33b_timestamp_order() {
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let a = g
+        .create_command_allocator(d, CommandListType::Direct)
+        .unwrap();
+    let l = g
+        .create_command_list(d, a, CommandListType::Direct)
+        .unwrap();
+    let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+    let mut m = GuestMemory::new();
+    m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+        .unwrap();
+    assert!(g.phoenix_v33b_record_timestamp(l, &m, 0x10001).is_err());
+    assert!(g.phoenix_v33b_record_timestamp(l, &m, 0x20000).is_err());
+    m.write_bytes(0x10008, &u64::MAX.to_le_bytes()).unwrap();
+    g.phoenix_v30_record_wait(l, &m, 0x10000, 4, 3, 1, 0xffffffff)
+        .unwrap();
+    g.phoenix_v33b_record_timestamp(l, &m, 0x10008).unwrap();
+    g.phoenix_v30_record_write(l, &m, 0x10010, 4, 19).unwrap();
+    g.close_command_list(l).unwrap();
+    g.phoenix_v33_enqueue(q, &[l]).unwrap();
+    g.phoenix_v33_pump(&mut m).unwrap();
+    assert_eq!(m.read_u64(0x10008).unwrap(), u64::MAX);
+    assert_eq!(m.read_u32(0x10010).unwrap(), 0);
+    let before = monotonic_nanos() / 10;
+    m.write_bytes(0x10000, &1u32.to_le_bytes()).unwrap();
+    g.phoenix_v33_pump(&mut m).unwrap();
+    let after = monotonic_nanos() / 10;
     assert!((before..=after).contains(&m.read_u64(0x10008).unwrap()));
-    assert_eq!(m.read_u32(0x10010).unwrap(),19);assert_eq!(g.queue_retired_submissions(q).unwrap(),1);
-    assert_eq!(g.queue_completion_stats(q).unwrap().gpu_completed,0);
+    assert_eq!(m.read_u32(0x10010).unwrap(), 19);
+    assert_eq!(g.queue_retired_submissions(q).unwrap(), 1);
+    assert_eq!(g.queue_completion_stats(q).unwrap().gpu_completed, 0);
 }
 
 #[cfg(test)]
 #[test]
-fn phoenix_v33b_cooperative_wait64_width(){
-    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();
-    let a=g.create_command_allocator(d,CommandListType::Direct).unwrap();
-    let l=g.create_command_list(d,a,CommandListType::Direct).unwrap();
-    let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
-    let mut m=GuestMemory::new();m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
-    g.phoenix_v30_record_write(l,&m,0x10000,8,1u64<<32).unwrap();
-    g.phoenix_v30_record_wait(l,&m,0x10000,4,3,0,0xffffffff).unwrap();
-    g.phoenix_v30_record_write(l,&m,0x10008,4,17).unwrap();
-    g.phoenix_v30_record_wait(l,&m,0x10000,8,3,0,u64::MAX).unwrap();
-    g.phoenix_v30_record_write(l,&m,0x1000c,4,99).unwrap();
-    g.close_command_list(l).unwrap();g.phoenix_v33_enqueue(q,&[l]).unwrap();g.phoenix_v33_pump(&mut m).unwrap();
-    assert!(g.phoenix_v33_pending(q));assert_eq!(g.queue_retired_submissions(q).unwrap(),0);
-    assert_eq!(m.read_u64(0x10000).unwrap(),1u64<<32);
-    assert_eq!(m.read_u32(0x10008).unwrap(),17);assert_eq!(m.read_u32(0x1000c).unwrap(),0);
-    m.write_bytes(0x10008,&23u32.to_le_bytes()).unwrap();
-    m.write_bytes(0x10000,&0u64.to_le_bytes()).unwrap();g.phoenix_v33_pump(&mut m).unwrap();
-    assert_eq!(m.read_u64(0x10000).unwrap(),0);assert_eq!(m.read_u32(0x10008).unwrap(),23);
-    assert_eq!(m.read_u32(0x1000c).unwrap(),99);assert!(!g.phoenix_v33_pending(q));
-    assert_eq!(g.queue_retired_submissions(q).unwrap(),1);assert_eq!(g.queue_completion_stats(q).unwrap().gpu_completed,0);
+fn phoenix_v33b_cooperative_wait64_width() {
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let a = g
+        .create_command_allocator(d, CommandListType::Direct)
+        .unwrap();
+    let l = g
+        .create_command_list(d, a, CommandListType::Direct)
+        .unwrap();
+    let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+    let mut m = GuestMemory::new();
+    m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+        .unwrap();
+    g.phoenix_v30_record_write(l, &m, 0x10000, 8, 1u64 << 32)
+        .unwrap();
+    g.phoenix_v30_record_wait(l, &m, 0x10000, 4, 3, 0, 0xffffffff)
+        .unwrap();
+    g.phoenix_v30_record_write(l, &m, 0x10008, 4, 17).unwrap();
+    g.phoenix_v30_record_wait(l, &m, 0x10000, 8, 3, 0, u64::MAX)
+        .unwrap();
+    g.phoenix_v30_record_write(l, &m, 0x1000c, 4, 99).unwrap();
+    g.close_command_list(l).unwrap();
+    g.phoenix_v33_enqueue(q, &[l]).unwrap();
+    g.phoenix_v33_pump(&mut m).unwrap();
+    assert!(g.phoenix_v33_pending(q));
+    assert_eq!(g.queue_retired_submissions(q).unwrap(), 0);
+    assert_eq!(m.read_u64(0x10000).unwrap(), 1u64 << 32);
+    assert_eq!(m.read_u32(0x10008).unwrap(), 17);
+    assert_eq!(m.read_u32(0x1000c).unwrap(), 0);
+    m.write_bytes(0x10008, &23u32.to_le_bytes()).unwrap();
+    m.write_bytes(0x10000, &0u64.to_le_bytes()).unwrap();
+    g.phoenix_v33_pump(&mut m).unwrap();
+    assert_eq!(m.read_u64(0x10000).unwrap(), 0);
+    assert_eq!(m.read_u32(0x10008).unwrap(), 23);
+    assert_eq!(m.read_u32(0x1000c).unwrap(), 99);
+    assert!(!g.phoenix_v33_pending(q));
+    assert_eq!(g.queue_retired_submissions(q).unwrap(), 1);
+    assert_eq!(g.queue_completion_stats(q).unwrap().gpu_completed, 0);
 }
 
 // PHOENIX_V35_ORDERED_WAIT: a greater-or-equal wait uses the complete 64-bit
@@ -2565,35 +3626,52 @@ fn phoenix_v33b_cooperative_wait64_width(){
 #[cfg(test)]
 #[test]
 fn phoenix_v35_ge_wait_ordered_completion() {
-    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();
-    let a=g.create_command_allocator(d,CommandListType::Direct).unwrap();
-    let b=g.create_command_allocator(d,CommandListType::Direct).unwrap();
-    let l=g.create_command_list(d,a,CommandListType::Direct).unwrap();
-    let p=g.create_command_list(d,b,CommandListType::Direct).unwrap();
-    let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
-    let producer=g.create_command_queue(d,CommandListType::Direct).unwrap();
-    let f=g.create_fence(d,0).unwrap();
-    let mut m=GuestMemory::new();m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
-    let reference=0x0000_0001_0000_0001u64;
-    m.write_bytes(0x10000,&0x0000_0000_ffff_ffffu64.to_le_bytes()).unwrap();
-    g.phoenix_v30_record_write(l,&m,0x10008,4,42).unwrap();
-    g.phoenix_v30_record_wait(l,&m,0x10000,8,7,reference,u64::MAX).unwrap();
-    g.phoenix_v30_record_write(l,&m,0x1000c,4,77).unwrap();
-    g.close_command_list(l).unwrap();g.phoenix_v33_enqueue(q,&[l]).unwrap();
-    g.queue_signal(q,f,9).unwrap();g.phoenix_v33_pump(&mut m).unwrap();
-    assert_eq!(m.read_u32(0x10008).unwrap(),42);
-    assert_eq!(m.read_u32(0x1000c).unwrap(),0);
-    assert_eq!(g.fence_completed_value(f).unwrap(),0);
-    assert!(g.phoenix_v33_pending(q));
-    m.write_bytes(0x10008,&21u32.to_le_bytes()).unwrap();
-    g.phoenix_v30_record_write(p,&m,0x10000,8,reference+1).unwrap();
-    g.close_command_list(p).unwrap();g.phoenix_v33_enqueue(producer,&[p]).unwrap();
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let a = g
+        .create_command_allocator(d, CommandListType::Direct)
+        .unwrap();
+    let b = g
+        .create_command_allocator(d, CommandListType::Direct)
+        .unwrap();
+    let l = g
+        .create_command_list(d, a, CommandListType::Direct)
+        .unwrap();
+    let p = g
+        .create_command_list(d, b, CommandListType::Direct)
+        .unwrap();
+    let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+    let producer = g.create_command_queue(d, CommandListType::Direct).unwrap();
+    let f = g.create_fence(d, 0).unwrap();
+    let mut m = GuestMemory::new();
+    m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+        .unwrap();
+    let reference = 0x0000_0001_0000_0001u64;
+    m.write_bytes(0x10000, &0x0000_0000_ffff_ffffu64.to_le_bytes())
+        .unwrap();
+    g.phoenix_v30_record_write(l, &m, 0x10008, 4, 42).unwrap();
+    g.phoenix_v30_record_wait(l, &m, 0x10000, 8, 7, reference, u64::MAX)
+        .unwrap();
+    g.phoenix_v30_record_write(l, &m, 0x1000c, 4, 77).unwrap();
+    g.close_command_list(l).unwrap();
+    g.phoenix_v33_enqueue(q, &[l]).unwrap();
+    g.queue_signal(q, f, 9).unwrap();
     g.phoenix_v33_pump(&mut m).unwrap();
-    assert_eq!(m.read_u32(0x10008).unwrap(),21);
-    assert_eq!(m.read_u32(0x1000c).unwrap(),77);
-    assert_eq!(g.fence_completed_value(f).unwrap(),9);
+    assert_eq!(m.read_u32(0x10008).unwrap(), 42);
+    assert_eq!(m.read_u32(0x1000c).unwrap(), 0);
+    assert_eq!(g.fence_completed_value(f).unwrap(), 0);
+    assert!(g.phoenix_v33_pending(q));
+    m.write_bytes(0x10008, &21u32.to_le_bytes()).unwrap();
+    g.phoenix_v30_record_write(p, &m, 0x10000, 8, reference + 1)
+        .unwrap();
+    g.close_command_list(p).unwrap();
+    g.phoenix_v33_enqueue(producer, &[p]).unwrap();
+    g.phoenix_v33_pump(&mut m).unwrap();
+    assert_eq!(m.read_u32(0x10008).unwrap(), 21);
+    assert_eq!(m.read_u32(0x1000c).unwrap(), 77);
+    assert_eq!(g.fence_completed_value(f).unwrap(), 9);
     assert!(!g.phoenix_v33_pending(q));
-    assert_eq!(g.queue_completion_stats(q).unwrap().gpu_completed,0);
+    assert_eq!(g.queue_completion_stats(q).unwrap().gpu_completed, 0);
 }
 
 // PHOENIX_V36_MIXED_QUEUE: full graphics lists through the cooperative
@@ -2602,56 +3680,89 @@ fn phoenix_v35_ge_wait_ordered_completion() {
 #[cfg(test)]
 #[test]
 fn phoenix_v36_mixed_draw_wait_resume_no_replay() {
-    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();
-    let a=g.create_command_allocator(d,CommandListType::Direct).unwrap();
-    let b=g.create_command_allocator(d,CommandListType::Direct).unwrap();
-    let l=g.create_command_list(d,a,CommandListType::Direct).unwrap();
-    let p=g.create_command_list(d,b,CommandListType::Direct).unwrap();
-    let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
-    let producer=g.create_command_queue(d,CommandListType::Direct).unwrap();
-    let mut m=GuestMemory::new();m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let a = g
+        .create_command_allocator(d, CommandListType::Direct)
+        .unwrap();
+    let b = g
+        .create_command_allocator(d, CommandListType::Direct)
+        .unwrap();
+    let l = g
+        .create_command_list(d, a, CommandListType::Direct)
+        .unwrap();
+    let p = g
+        .create_command_list(d, b, CommandListType::Direct)
+        .unwrap();
+    let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+    let producer = g.create_command_queue(d, CommandListType::Direct).unwrap();
+    let mut m = GuestMemory::new();
+    m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+        .unwrap();
     // The vertex resource is backed by the next guest page, so the fixture
     // maps it too instead of writing into unmapped guest memory.
-    m.map_region(0x11000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
-    let desc=ResourceDesc{dimension:ResourceDimension::Buffer,width:4096,height:1,depth_or_array_size:1,mip_levels:1,format_rgba8:false};
-    let vb=g.create_committed_resource(d,desc,ResourceStates::VERTEX_AND_CONSTANT_BUFFER,Some(0x11000)).unwrap();
-    let tri:Vec<u8>=[[-1.0f32,1.0,0.5,1.0],[3.0,1.0,0.5,1.0],[-1.0,-3.0,0.5,1.0]]
-        .iter().flat_map(|v|v.iter().flat_map(|f|f.to_le_bytes())).collect();
-    m.write_bytes(0x11000,&tri).unwrap();
-    g.cmd_set_vertex_buffer(l,vb,0,16).unwrap();
-    g.phoenix_v30_record_write(l,&m,0x10008,4,17).unwrap();
-    g.cmd_draw_instanced(l,3,1,0,0).unwrap();
-    g.phoenix_v30_record_wait(l,&m,0x10000,8,3,1,u64::MAX).unwrap();
-    g.phoenix_v30_record_write(l,&m,0x1000c,4,99).unwrap();
+    m.map_region(0x11000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+        .unwrap();
+    let desc = ResourceDesc {
+        dimension: ResourceDimension::Buffer,
+        width: 4096,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format_rgba8: false,
+    };
+    let vb = g
+        .create_committed_resource(
+            d,
+            desc,
+            ResourceStates::VERTEX_AND_CONSTANT_BUFFER,
+            Some(0x11000),
+        )
+        .unwrap();
+    let tri: Vec<u8> = [
+        [-1.0f32, 1.0, 0.5, 1.0],
+        [3.0, 1.0, 0.5, 1.0],
+        [-1.0, -3.0, 0.5, 1.0],
+    ]
+    .iter()
+    .flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes()))
+    .collect();
+    m.write_bytes(0x11000, &tri).unwrap();
+    g.cmd_set_vertex_buffer(l, vb, 0, 16).unwrap();
+    g.phoenix_v30_record_write(l, &m, 0x10008, 4, 17).unwrap();
+    g.cmd_draw_instanced(l, 3, 1, 0, 0).unwrap();
+    g.phoenix_v30_record_wait(l, &m, 0x10000, 8, 3, 1, u64::MAX)
+        .unwrap();
+    g.phoenix_v30_record_write(l, &m, 0x1000c, 4, 99).unwrap();
     g.close_command_list(l).unwrap();
-    g.phoenix_v36_enqueue(q,&[l]).unwrap();
+    g.phoenix_v36_enqueue(q, &[l]).unwrap();
     g.phoenix_v36_pump(&mut m).unwrap();
     // The draw and the pre-wait write applied; the blocked wait stops the list
     // before the post-wait write, and nothing is retired or presented yet.
-    assert_eq!(m.read_u32(0x10008).unwrap(),17);
-    assert_eq!(m.read_u32(0x1000c).unwrap(),0);
+    assert_eq!(m.read_u32(0x10008).unwrap(), 17);
+    assert_eq!(m.read_u32(0x1000c).unwrap(), 0);
     assert!(g.phoenix_v36_pending(q));
-    assert_eq!(g.queue_retired_submissions(q).unwrap(),0);
-    assert!(g.reset_command_list(l,a).is_err());
+    assert_eq!(g.queue_retired_submissions(q).unwrap(), 0);
+    assert!(g.reset_command_list(l, a).is_err());
     assert!(g.destroy_command_list(l).is_err());
     assert!(g.reset_command_allocator(a).is_err());
-    assert_eq!(g.last_presentation.lock().unwrap().frame_index,0);
-    let producer_list=m.read_u32(0x10008).unwrap();
-    let _=producer_list;
-    g.phoenix_v30_record_write(p,&m,0x10000,8,1).unwrap();
+    assert_eq!(g.last_presentation.lock().unwrap().frame_index, 0);
+    let producer_list = m.read_u32(0x10008).unwrap();
+    let _ = producer_list;
+    g.phoenix_v30_record_write(p, &m, 0x10000, 8, 1).unwrap();
     g.close_command_list(p).unwrap();
-    g.phoenix_v36_enqueue(producer,&[p]).unwrap();
+    g.phoenix_v36_enqueue(producer, &[p]).unwrap();
     g.phoenix_v36_pump(&mut m).unwrap();
     // Resumption applied exactly one post-wait write and exactly one draw:
     // a replayed prefix would have drawn a second time.
-    assert_eq!(m.read_u32(0x1000c).unwrap(),99);
-    assert_eq!(m.read_u32(0x10008).unwrap(),17);
-    let pres=g.last_presentation.lock().unwrap().clone();
-    assert_eq!(pres.frame_index,1);
-    assert_eq!(pres.draw_count,1);
+    assert_eq!(m.read_u32(0x1000c).unwrap(), 99);
+    assert_eq!(m.read_u32(0x10008).unwrap(), 17);
+    let pres = g.last_presentation.lock().unwrap().clone();
+    assert_eq!(pres.frame_index, 1);
+    assert_eq!(pres.draw_count, 1);
     assert!(!g.phoenix_v36_pending(q));
-    assert_eq!(g.queue_retired_submissions(q).unwrap(),1);
-    g.reset_command_list(l,a).unwrap();
+    assert_eq!(g.queue_retired_submissions(q).unwrap(), 1);
+    g.reset_command_list(l, a).unwrap();
 }
 
 // PHOENIX_V36_MIXED_QUEUE: bound state recorded before a suspended wait is
@@ -2660,38 +3771,71 @@ fn phoenix_v36_mixed_draw_wait_resume_no_replay() {
 #[cfg(test)]
 #[test]
 fn phoenix_v36_state_preserved_across_suspension() {
-    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();
-    let a=g.create_command_allocator(d,CommandListType::Direct).unwrap();
-    let b=g.create_command_allocator(d,CommandListType::Direct).unwrap();
-    let l=g.create_command_list(d,a,CommandListType::Direct).unwrap();
-    let p=g.create_command_list(d,b,CommandListType::Direct).unwrap();
-    let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
-    let producer=g.create_command_queue(d,CommandListType::Direct).unwrap();
-    let mut m=GuestMemory::new();m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let a = g
+        .create_command_allocator(d, CommandListType::Direct)
+        .unwrap();
+    let b = g
+        .create_command_allocator(d, CommandListType::Direct)
+        .unwrap();
+    let l = g
+        .create_command_list(d, a, CommandListType::Direct)
+        .unwrap();
+    let p = g
+        .create_command_list(d, b, CommandListType::Direct)
+        .unwrap();
+    let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+    let producer = g.create_command_queue(d, CommandListType::Direct).unwrap();
+    let mut m = GuestMemory::new();
+    m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+        .unwrap();
     // The vertex resource is backed by the next guest page, so the fixture
     // maps it too instead of writing into unmapped guest memory.
-    m.map_region(0x11000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
-    let desc=ResourceDesc{dimension:ResourceDimension::Buffer,width:4096,height:1,depth_or_array_size:1,mip_levels:1,format_rgba8:false};
-    let vb=g.create_committed_resource(d,desc,ResourceStates::VERTEX_AND_CONSTANT_BUFFER,Some(0x11000)).unwrap();
-    let tri:Vec<u8>=[[-1.0f32,1.0,0.5,1.0],[3.0,1.0,0.5,1.0],[-1.0,-3.0,0.5,1.0]]
-        .iter().flat_map(|v|v.iter().flat_map(|f|f.to_le_bytes())).collect();
-    m.write_bytes(0x11000,&tri).unwrap();
-    g.cmd_set_viewport(l,6,4).unwrap();
-    g.cmd_set_vertex_buffer(l,vb,0,16).unwrap();
-    g.phoenix_v30_record_wait(l,&m,0x10000,8,7,1,u64::MAX).unwrap();
-    g.cmd_draw_instanced(l,3,1,0,0).unwrap();
+    m.map_region(0x11000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+        .unwrap();
+    let desc = ResourceDesc {
+        dimension: ResourceDimension::Buffer,
+        width: 4096,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format_rgba8: false,
+    };
+    let vb = g
+        .create_committed_resource(
+            d,
+            desc,
+            ResourceStates::VERTEX_AND_CONSTANT_BUFFER,
+            Some(0x11000),
+        )
+        .unwrap();
+    let tri: Vec<u8> = [
+        [-1.0f32, 1.0, 0.5, 1.0],
+        [3.0, 1.0, 0.5, 1.0],
+        [-1.0, -3.0, 0.5, 1.0],
+    ]
+    .iter()
+    .flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes()))
+    .collect();
+    m.write_bytes(0x11000, &tri).unwrap();
+    g.cmd_set_viewport(l, 6, 4).unwrap();
+    g.cmd_set_vertex_buffer(l, vb, 0, 16).unwrap();
+    g.phoenix_v30_record_wait(l, &m, 0x10000, 8, 7, 1, u64::MAX)
+        .unwrap();
+    g.cmd_draw_instanced(l, 3, 1, 0, 0).unwrap();
     g.close_command_list(l).unwrap();
-    g.phoenix_v36_enqueue(q,&[l]).unwrap();
+    g.phoenix_v36_enqueue(q, &[l]).unwrap();
     g.phoenix_v36_pump(&mut m).unwrap();
     assert!(g.phoenix_v36_pending(q));
-    g.phoenix_v30_record_write(p,&m,0x10000,8,1).unwrap();
+    g.phoenix_v30_record_write(p, &m, 0x10000, 8, 1).unwrap();
     g.close_command_list(p).unwrap();
-    g.phoenix_v36_enqueue(producer,&[p]).unwrap();
+    g.phoenix_v36_enqueue(producer, &[p]).unwrap();
     g.phoenix_v36_pump(&mut m).unwrap();
-    let pres=g.last_presentation.lock().unwrap().clone();
-    assert_eq!(pres.draw_count,1);
+    let pres = g.last_presentation.lock().unwrap().clone();
+    assert_eq!(pres.draw_count, 1);
     // 6x4, not the 4x3 default: the SetViewport survived the suspension.
-    assert_eq!((pres.width,pres.height),(6,4));
+    assert_eq!((pres.width, pres.height), (6, 4));
     assert!(!g.phoenix_v36_pending(q));
 }
 
@@ -2700,40 +3844,73 @@ fn phoenix_v36_state_preserved_across_suspension() {
 #[cfg(test)]
 #[test]
 fn phoenix_v36_fence_order_behind_suspended_list() {
-    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();
-    let a=g.create_command_allocator(d,CommandListType::Direct).unwrap();
-    let b=g.create_command_allocator(d,CommandListType::Direct).unwrap();
-    let l=g.create_command_list(d,a,CommandListType::Direct).unwrap();
-    let p=g.create_command_list(d,b,CommandListType::Direct).unwrap();
-    let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
-    let producer=g.create_command_queue(d,CommandListType::Direct).unwrap();
-    let f=g.create_fence(d,0).unwrap();
-    let mut m=GuestMemory::new();m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let a = g
+        .create_command_allocator(d, CommandListType::Direct)
+        .unwrap();
+    let b = g
+        .create_command_allocator(d, CommandListType::Direct)
+        .unwrap();
+    let l = g
+        .create_command_list(d, a, CommandListType::Direct)
+        .unwrap();
+    let p = g
+        .create_command_list(d, b, CommandListType::Direct)
+        .unwrap();
+    let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+    let producer = g.create_command_queue(d, CommandListType::Direct).unwrap();
+    let f = g.create_fence(d, 0).unwrap();
+    let mut m = GuestMemory::new();
+    m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+        .unwrap();
     // The vertex resource is backed by the next guest page, so the fixture
     // maps it too instead of writing into unmapped guest memory.
-    m.map_region(0x11000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
-    let desc=ResourceDesc{dimension:ResourceDimension::Buffer,width:4096,height:1,depth_or_array_size:1,mip_levels:1,format_rgba8:false};
-    let vb=g.create_committed_resource(d,desc,ResourceStates::VERTEX_AND_CONSTANT_BUFFER,Some(0x11000)).unwrap();
-    let tri:Vec<u8>=[[-1.0f32,1.0,0.5,1.0],[3.0,1.0,0.5,1.0],[-1.0,-3.0,0.5,1.0]]
-        .iter().flat_map(|v|v.iter().flat_map(|f|f.to_le_bytes())).collect();
-    m.write_bytes(0x11000,&tri).unwrap();
-    g.cmd_set_vertex_buffer(l,vb,0,16).unwrap();
-    g.cmd_draw_instanced(l,3,1,0,0).unwrap();
-    g.phoenix_v30_record_wait(l,&m,0x10000,8,3,4,u64::MAX).unwrap();
+    m.map_region(0x11000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+        .unwrap();
+    let desc = ResourceDesc {
+        dimension: ResourceDimension::Buffer,
+        width: 4096,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format_rgba8: false,
+    };
+    let vb = g
+        .create_committed_resource(
+            d,
+            desc,
+            ResourceStates::VERTEX_AND_CONSTANT_BUFFER,
+            Some(0x11000),
+        )
+        .unwrap();
+    let tri: Vec<u8> = [
+        [-1.0f32, 1.0, 0.5, 1.0],
+        [3.0, 1.0, 0.5, 1.0],
+        [-1.0, -3.0, 0.5, 1.0],
+    ]
+    .iter()
+    .flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes()))
+    .collect();
+    m.write_bytes(0x11000, &tri).unwrap();
+    g.cmd_set_vertex_buffer(l, vb, 0, 16).unwrap();
+    g.cmd_draw_instanced(l, 3, 1, 0, 0).unwrap();
+    g.phoenix_v30_record_wait(l, &m, 0x10000, 8, 3, 4, u64::MAX)
+        .unwrap();
     g.close_command_list(l).unwrap();
-    g.phoenix_v36_enqueue(q,&[l]).unwrap();
-    g.queue_signal(q,f,5).unwrap();
+    g.phoenix_v36_enqueue(q, &[l]).unwrap();
+    g.queue_signal(q, f, 5).unwrap();
     assert!(g.destroy_fence(f).is_err());
     g.phoenix_v36_pump(&mut m).unwrap();
-    assert_eq!(g.fence_completed_value(f).unwrap(),0);
+    assert_eq!(g.fence_completed_value(f).unwrap(), 0);
     assert!(g.phoenix_v36_pending(q));
-    g.phoenix_v30_record_write(p,&m,0x10000,8,4).unwrap();
+    g.phoenix_v30_record_write(p, &m, 0x10000, 8, 4).unwrap();
     g.close_command_list(p).unwrap();
-    g.phoenix_v36_enqueue(producer,&[p]).unwrap();
+    g.phoenix_v36_enqueue(producer, &[p]).unwrap();
     g.phoenix_v36_pump(&mut m).unwrap();
-    assert_eq!(g.fence_completed_value(f).unwrap(),5);
+    assert_eq!(g.fence_completed_value(f).unwrap(), 5);
     assert!(!g.phoenix_v36_pending(q));
-    assert_eq!(g.queue_completion_stats(q).unwrap().gpu_completed,1);
+    assert_eq!(g.queue_completion_stats(q).unwrap().gpu_completed, 1);
     g.destroy_fence(f).unwrap();
 }
 
@@ -2743,33 +3920,45 @@ fn phoenix_v36_fence_order_behind_suspended_list() {
 #[cfg(test)]
 #[test]
 fn phoenix_v36_ge_wait_service_shape_suspends() {
-    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();
-    let a=g.create_command_allocator(d,CommandListType::Direct).unwrap();
-    let b=g.create_command_allocator(d,CommandListType::Direct).unwrap();
-    let l=g.create_command_list(d,a,CommandListType::Direct).unwrap();
-    let p=g.create_command_list(d,b,CommandListType::Direct).unwrap();
-    let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
-    let producer=g.create_command_queue(d,CommandListType::Direct).unwrap();
-    let mut m=GuestMemory::new();m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let a = g
+        .create_command_allocator(d, CommandListType::Direct)
+        .unwrap();
+    let b = g
+        .create_command_allocator(d, CommandListType::Direct)
+        .unwrap();
+    let l = g
+        .create_command_list(d, a, CommandListType::Direct)
+        .unwrap();
+    let p = g
+        .create_command_list(d, b, CommandListType::Direct)
+        .unwrap();
+    let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+    let producer = g.create_command_queue(d, CommandListType::Direct).unwrap();
+    let mut m = GuestMemory::new();
+    m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+        .unwrap();
     // The observed cell starts below the reference; the wait must block.
-    m.write_bytes(0x10000,&0u64.to_le_bytes()).unwrap();
-    g.phoenix_v30_record_write(l,&m,0x10008,4,7).unwrap();
-    g.phoenix_v30_record_wait(l,&m,0x10000,8,7,1,u64::MAX).unwrap();
-    g.phoenix_v30_record_write(l,&m,0x1000c,4,91).unwrap();
+    m.write_bytes(0x10000, &0u64.to_le_bytes()).unwrap();
+    g.phoenix_v30_record_write(l, &m, 0x10008, 4, 7).unwrap();
+    g.phoenix_v30_record_wait(l, &m, 0x10000, 8, 7, 1, u64::MAX)
+        .unwrap();
+    g.phoenix_v30_record_write(l, &m, 0x1000c, 4, 91).unwrap();
     g.close_command_list(l).unwrap();
-    g.phoenix_v36_enqueue(q,&[l]).unwrap();
+    g.phoenix_v36_enqueue(q, &[l]).unwrap();
     g.phoenix_v36_pump(&mut m).unwrap();
-    assert_eq!(m.read_u32(0x10008).unwrap(),7);
-    assert_eq!(m.read_u32(0x1000c).unwrap(),0);
+    assert_eq!(m.read_u32(0x10008).unwrap(), 7);
+    assert_eq!(m.read_u32(0x1000c).unwrap(), 0);
     assert!(g.phoenix_v36_pending(q));
     // A producer writing exactly the reference satisfies GREATER_EQUAL.
-    g.phoenix_v30_record_write(p,&m,0x10000,8,1).unwrap();
+    g.phoenix_v30_record_write(p, &m, 0x10000, 8, 1).unwrap();
     g.close_command_list(p).unwrap();
-    g.phoenix_v36_enqueue(producer,&[p]).unwrap();
+    g.phoenix_v36_enqueue(producer, &[p]).unwrap();
     g.phoenix_v36_pump(&mut m).unwrap();
-    assert_eq!(m.read_u32(0x1000c).unwrap(),91);
+    assert_eq!(m.read_u32(0x1000c).unwrap(), 91);
     assert!(!g.phoenix_v36_pending(q));
-    assert_eq!(g.queue_retired_submissions(q).unwrap(),1);
+    assert_eq!(g.queue_retired_submissions(q).unwrap(), 1);
 }
 
 // PHOENIX_V36_MIXED_QUEUE routing: the opt-in routes full graphics lists
@@ -2780,56 +3969,97 @@ fn phoenix_v36_ge_wait_service_shape_suspends() {
 #[cfg(test)]
 #[test]
 fn phoenix_v36_mixed_queue_routing_is_opt_in() {
-    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();
-    let a=g.create_command_allocator(d,CommandListType::Direct).unwrap();
-    let b=g.create_command_allocator(d,CommandListType::Direct).unwrap();
-    let c=g.create_command_allocator(d,CommandListType::Direct).unwrap();
-    let sync_list=g.create_command_list(d,a,CommandListType::Direct).unwrap();
-    let coop_list=g.create_command_list(d,b,CommandListType::Direct).unwrap();
-    let wait_free_list=g.create_command_list(d,c,CommandListType::Direct).unwrap();
-    let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
-    let mut m=GuestMemory::new();m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
-    m.map_region(0x11000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
-    let desc=ResourceDesc{dimension:ResourceDimension::Buffer,width:4096,height:1,depth_or_array_size:1,mip_levels:1,format_rgba8:false};
-    let vb=g.create_committed_resource(d,desc,ResourceStates::VERTEX_AND_CONSTANT_BUFFER,Some(0x11000)).unwrap();
-    let tri:Vec<u8>=[[-1.0f32,1.0,0.5,1.0],[3.0,1.0,0.5,1.0],[-1.0,-3.0,0.5,1.0]]
-        .iter().flat_map(|v|v.iter().flat_map(|f|f.to_le_bytes())).collect();
-    m.write_bytes(0x11000,&tri).unwrap();
-    let record=|g:&mut GraphicsContext,list,memory:&GuestMemory|{
-        g.cmd_set_vertex_buffer(list,vb,0,16).unwrap();
-        g.cmd_draw_instanced(list,3,1,0,0).unwrap();
-        g.phoenix_v30_record_wait(list,memory,0x10000,8,3,1,u64::MAX).unwrap();
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let a = g
+        .create_command_allocator(d, CommandListType::Direct)
+        .unwrap();
+    let b = g
+        .create_command_allocator(d, CommandListType::Direct)
+        .unwrap();
+    let c = g
+        .create_command_allocator(d, CommandListType::Direct)
+        .unwrap();
+    let sync_list = g
+        .create_command_list(d, a, CommandListType::Direct)
+        .unwrap();
+    let coop_list = g
+        .create_command_list(d, b, CommandListType::Direct)
+        .unwrap();
+    let wait_free_list = g
+        .create_command_list(d, c, CommandListType::Direct)
+        .unwrap();
+    let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+    let mut m = GuestMemory::new();
+    m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+        .unwrap();
+    m.map_region(0x11000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+        .unwrap();
+    let desc = ResourceDesc {
+        dimension: ResourceDimension::Buffer,
+        width: 4096,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format_rgba8: false,
+    };
+    let vb = g
+        .create_committed_resource(
+            d,
+            desc,
+            ResourceStates::VERTEX_AND_CONSTANT_BUFFER,
+            Some(0x11000),
+        )
+        .unwrap();
+    let tri: Vec<u8> = [
+        [-1.0f32, 1.0, 0.5, 1.0],
+        [3.0, 1.0, 0.5, 1.0],
+        [-1.0, -3.0, 0.5, 1.0],
+    ]
+    .iter()
+    .flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes()))
+    .collect();
+    m.write_bytes(0x11000, &tri).unwrap();
+    let record = |g: &mut GraphicsContext, list, memory: &GuestMemory| {
+        g.cmd_set_vertex_buffer(list, vb, 0, 16).unwrap();
+        g.cmd_draw_instanced(list, 3, 1, 0, 0).unwrap();
+        g.phoenix_v30_record_wait(list, memory, 0x10000, 8, 3, 1, u64::MAX)
+            .unwrap();
         g.close_command_list(list).unwrap();
     };
     // Wait-free list with the opt-in off: the synchronous default runs it
     // to completion (one retired submission, one presented frame).
-    g.cmd_set_vertex_buffer(wait_free_list,vb,0,16).unwrap();
-    g.cmd_draw_instanced(wait_free_list,3,1,0,0).unwrap();
+    g.cmd_set_vertex_buffer(wait_free_list, vb, 0, 16).unwrap();
+    g.cmd_draw_instanced(wait_free_list, 3, 1, 0, 0).unwrap();
     g.close_command_list(wait_free_list).unwrap();
-    g.phoenix_v27_execute_guest_lists_with(q,&[wait_free_list],&mut m,false).unwrap();
+    g.phoenix_v27_execute_guest_lists_with(q, &[wait_free_list], &mut m, false)
+        .unwrap();
     assert!(!g.phoenix_v36_pending(q));
-    assert_eq!(g.queue_retired_submissions(q).unwrap(),1);
-    assert_eq!(g.last_presentation.lock().unwrap().frame_index,1);
-    record(&mut g,sync_list,&m);
+    assert_eq!(g.queue_retired_submissions(q).unwrap(), 1);
+    assert_eq!(g.last_presentation.lock().unwrap().frame_index, 1);
+    record(&mut g, sync_list, &m);
     // Wait-containing list with the opt-in off: now cooperative, so the
     // unmet wait suspends with its cursor intact instead of erroring.
-    g.phoenix_v27_execute_guest_lists_with(q,&[sync_list],&mut m,false).unwrap();
+    g.phoenix_v27_execute_guest_lists_with(q, &[sync_list], &mut m, false)
+        .unwrap();
     assert!(g.phoenix_v36_pending(q));
-    assert_eq!(g.queue_retired_submissions(q).unwrap(),1);
-    assert_eq!(g.last_presentation.lock().unwrap().frame_index,1);
-    record(&mut g,coop_list,&m);
+    assert_eq!(g.queue_retired_submissions(q).unwrap(), 1);
+    assert_eq!(g.last_presentation.lock().unwrap().frame_index, 1);
+    record(&mut g, coop_list, &m);
     // Opt-in path: the same shape of list suspends behind the first job.
-    g.phoenix_v27_execute_guest_lists_with(q,&[coop_list],&mut m,true).unwrap();
+    g.phoenix_v27_execute_guest_lists_with(q, &[coop_list], &mut m, true)
+        .unwrap();
     assert!(g.phoenix_v36_pending(q));
-    assert_eq!(g.queue_retired_submissions(q).unwrap(),1);
-    assert_eq!(g.last_presentation.lock().unwrap().frame_index,1);
+    assert_eq!(g.queue_retired_submissions(q).unwrap(), 1);
+    assert_eq!(g.last_presentation.lock().unwrap().frame_index, 1);
     // Satisfying the cell lets both suspended jobs retire exactly once, in
     // order, on top of the wait-free list's frame and retirement.
-    m.write_bytes(0x10000,&1u64.to_le_bytes()).unwrap();
-    g.phoenix_v27_execute_guest_lists_with(q,&[],&mut m,true).unwrap();
+    m.write_bytes(0x10000, &1u64.to_le_bytes()).unwrap();
+    g.phoenix_v27_execute_guest_lists_with(q, &[], &mut m, true)
+        .unwrap();
     assert!(!g.phoenix_v36_pending(q));
-    assert_eq!(g.queue_retired_submissions(q).unwrap(),3);
-    assert_eq!(g.last_presentation.lock().unwrap().frame_index,3);
+    assert_eq!(g.queue_retired_submissions(q).unwrap(), 3);
+    assert_eq!(g.last_presentation.lock().unwrap().frame_index, 3);
 }
 
 // PHOENIX_V36_MIXED_QUEUE / Wait64 overlap: a 64-bit prefix store to the
@@ -2840,40 +4070,53 @@ fn phoenix_v36_mixed_queue_routing_is_opt_in() {
 #[cfg(test)]
 #[test]
 fn phoenix_v36_wait_prefix_satisfies_overlapping_wait() {
-    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();
-    let a=g.create_command_allocator(d,CommandListType::Direct).unwrap();
-    let b=g.create_command_allocator(d,CommandListType::Direct).unwrap();
-    let l=g.create_command_list(d,a,CommandListType::Direct).unwrap();
-    let p=g.create_command_list(d,b,CommandListType::Direct).unwrap();
-    let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
-    let mut m=GuestMemory::new();m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let a = g
+        .create_command_allocator(d, CommandListType::Direct)
+        .unwrap();
+    let b = g
+        .create_command_allocator(d, CommandListType::Direct)
+        .unwrap();
+    let l = g
+        .create_command_list(d, a, CommandListType::Direct)
+        .unwrap();
+    let p = g
+        .create_command_list(d, b, CommandListType::Direct)
+        .unwrap();
+    let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+    let mut m = GuestMemory::new();
+    m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+        .unwrap();
     // Prefix writes 1 to the cell, Wait64 >= 1 reads it back, suffix writes 2.
-    g.phoenix_v30_record_write(l,&m,0x10000,8,1).unwrap();
-    g.phoenix_v30_record_wait(l,&m,0x10000,8,7,1,u64::MAX).unwrap();
-    g.phoenix_v30_record_write(l,&m,0x10000,8,2).unwrap();
+    g.phoenix_v30_record_write(l, &m, 0x10000, 8, 1).unwrap();
+    g.phoenix_v30_record_wait(l, &m, 0x10000, 8, 7, 1, u64::MAX)
+        .unwrap();
+    g.phoenix_v30_record_write(l, &m, 0x10000, 8, 2).unwrap();
     g.close_command_list(l).unwrap();
-    g.phoenix_v36_enqueue(q,&[l]).unwrap();
+    g.phoenix_v36_enqueue(q, &[l]).unwrap();
     g.phoenix_v36_pump(&mut m).unwrap();
-    assert_eq!(m.read_u64(0x10000).unwrap(),2);
+    assert_eq!(m.read_u64(0x10000).unwrap(), 2);
     assert!(!g.phoenix_v36_pending(q));
-    assert_eq!(g.queue_retired_submissions(q).unwrap(),1);
+    assert_eq!(g.queue_retired_submissions(q).unwrap(), 1);
     // Prefix 0 does not satisfy the wait: the list suspends before the suffix.
-    g.phoenix_v30_record_write(p,&m,0x10000,8,0).unwrap();
-    g.phoenix_v30_record_wait(p,&m,0x10000,8,7,1,u64::MAX).unwrap();
-    g.phoenix_v30_record_write(p,&m,0x10000,8,2).unwrap();
+    g.phoenix_v30_record_write(p, &m, 0x10000, 8, 0).unwrap();
+    g.phoenix_v30_record_wait(p, &m, 0x10000, 8, 7, 1, u64::MAX)
+        .unwrap();
+    g.phoenix_v30_record_write(p, &m, 0x10000, 8, 2).unwrap();
     g.close_command_list(p).unwrap();
-    g.phoenix_v36_enqueue(q,&[p]).unwrap();
+    g.phoenix_v36_enqueue(q, &[p]).unwrap();
     g.phoenix_v36_pump(&mut m).unwrap();
-    assert_eq!(m.read_u64(0x10000).unwrap(),0);
+    assert_eq!(m.read_u64(0x10000).unwrap(), 0);
     assert!(g.phoenix_v36_pending(q));
-    assert_eq!(g.queue_retired_submissions(q).unwrap(),1);
+    assert_eq!(g.queue_retired_submissions(q).unwrap(), 1);
     // An external store of exactly the reference completes the wait; the
     // suffix overwrite is again the final value.
-    m.write_bytes(0x10000,&1u64.to_le_bytes()).unwrap();
+    m.write_bytes(0x10000, &1u64.to_le_bytes()).unwrap();
     g.phoenix_v36_pump(&mut m).unwrap();
-    assert_eq!(m.read_u64(0x10000).unwrap(),2);
+    assert_eq!(m.read_u64(0x10000).unwrap(), 2);
     assert!(!g.phoenix_v36_pending(q));
-    assert_eq!(g.queue_retired_submissions(q).unwrap(),2);
+    assert_eq!(g.queue_retired_submissions(q).unwrap(), 2);
 }
 
 // PHOENIX_V36_MIXED_QUEUE / Wait64 NEVER pinning: comparison 1 is NEVER, so
@@ -2883,65 +4126,124 @@ fn phoenix_v36_wait_prefix_satisfies_overlapping_wait() {
 #[cfg(test)]
 #[test]
 fn phoenix_v36_never_wait_blocks_suffix() {
-    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();
-    let a=g.create_command_allocator(d,CommandListType::Direct).unwrap();
-    let l=g.create_command_list(d,a,CommandListType::Direct).unwrap();
-    let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
-    let mut m=GuestMemory::new();m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
-    g.phoenix_v30_record_write(l,&m,0x10008,4,7).unwrap();
-    g.phoenix_v30_record_wait(l,&m,0x10000,8,1,1,u64::MAX).unwrap();
-    g.phoenix_v30_record_write(l,&m,0x1000c,4,91).unwrap();
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let a = g
+        .create_command_allocator(d, CommandListType::Direct)
+        .unwrap();
+    let l = g
+        .create_command_list(d, a, CommandListType::Direct)
+        .unwrap();
+    let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+    let mut m = GuestMemory::new();
+    m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+        .unwrap();
+    g.phoenix_v30_record_write(l, &m, 0x10008, 4, 7).unwrap();
+    g.phoenix_v30_record_wait(l, &m, 0x10000, 8, 1, 1, u64::MAX)
+        .unwrap();
+    g.phoenix_v30_record_write(l, &m, 0x1000c, 4, 91).unwrap();
     g.close_command_list(l).unwrap();
-    g.phoenix_v36_enqueue(q,&[l]).unwrap();
+    g.phoenix_v36_enqueue(q, &[l]).unwrap();
     g.phoenix_v36_pump(&mut m).unwrap();
-    assert_eq!(m.read_u32(0x10008).unwrap(),7);
-    assert_eq!(m.read_u32(0x1000c).unwrap(),0);
+    assert_eq!(m.read_u32(0x10008).unwrap(), 7);
+    assert_eq!(m.read_u32(0x1000c).unwrap(), 0);
     assert!(g.phoenix_v36_pending(q));
-    assert_eq!(g.queue_retired_submissions(q).unwrap(),0);
-    m.write_bytes(0x10000,&999u64.to_le_bytes()).unwrap();
+    assert_eq!(g.queue_retired_submissions(q).unwrap(), 0);
+    m.write_bytes(0x10000, &999u64.to_le_bytes()).unwrap();
     g.phoenix_v36_pump(&mut m).unwrap();
-    assert_eq!(m.read_u32(0x10008).unwrap(),7);
-    assert_eq!(m.read_u32(0x1000c).unwrap(),0);
+    assert_eq!(m.read_u32(0x10008).unwrap(), 7);
+    assert_eq!(m.read_u32(0x1000c).unwrap(), 0);
     assert!(g.phoenix_v36_pending(q));
-    assert_eq!(g.queue_retired_submissions(q).unwrap(),0);
+    assert_eq!(g.queue_retired_submissions(q).unwrap(), 0);
 }
 
-fn phoenix_v369_expand_alpha(a:&[u8])->Vec<u8>{a.iter().flat_map(|&x|[0,0,0,x]).collect()}
+fn phoenix_v369_expand_alpha(a: &[u8]) -> Vec<u8> {
+    a.iter().flat_map(|&x| [0, 0, 0, x]).collect()
+}
 #[cfg(test)]
 #[test]
-fn phoenix_v36_9_alpha_view_lifetime(){
-    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();let other=g.create_device().unwrap();
-    g.set_phoenix_v16_msaa_factory(|_,_|Ok(Arc::new(1u32)));
-    let mut clear=[0u8;20];clear[..4].copy_from_slice(&65u32.to_le_bytes());
-    let desc=PhoenixV16MsaaDesc{base:0x100000,bytes:65536,width:2,height:2,samples:1,mip_levels:1,depth:false,clear};
-    let h=g.create_phoenix_v16_msaa(d,desc).unwrap();
-    let heap=g.create_descriptor_heap(d,0,2,true).unwrap();let dest=g.cpu_descriptor_handle_for_heap_start(heap).unwrap();
-    let foreign=g.create_descriptor_heap(other,0,1,true).unwrap();let foreign_dest=g.cpu_descriptor_handle_for_heap_start(foreign).unwrap();
-    assert!(g.phoenix_v369_create_alpha_srv(h,foreign_dest).is_err());
-    assert!(g.phoenix_v17_create_msaa_srv(h,28,dest).is_err());
-    g.phoenix_v369_create_alpha_srv(h,dest).unwrap();
-    assert!(g.phoenix_v17_msaa_srv(d,dest).is_err());
-    g.copy_descriptors_simple(heap,1,0,1).unwrap();
+fn phoenix_v36_9_alpha_view_lifetime() {
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let other = g.create_device().unwrap();
+    g.set_phoenix_v16_msaa_factory(|_, _| Ok(Arc::new(1u32)));
+    let mut clear = [0u8; 20];
+    clear[..4].copy_from_slice(&65u32.to_le_bytes());
+    let desc = PhoenixV16MsaaDesc {
+        base: 0x100000,
+        bytes: 65536,
+        width: 2,
+        height: 2,
+        samples: 1,
+        mip_levels: 1,
+        depth: false,
+        clear,
+    };
+    let h = g.create_phoenix_v16_msaa(d, desc).unwrap();
+    let heap = g.create_descriptor_heap(d, 0, 2, true).unwrap();
+    let dest = g.cpu_descriptor_handle_for_heap_start(heap).unwrap();
+    let foreign = g.create_descriptor_heap(other, 0, 1, true).unwrap();
+    let foreign_dest = g.cpu_descriptor_handle_for_heap_start(foreign).unwrap();
+    assert!(g.phoenix_v369_create_alpha_srv(h, foreign_dest).is_err());
+    assert!(g.phoenix_v17_create_msaa_srv(h, 28, dest).is_err());
+    g.phoenix_v369_create_alpha_srv(h, dest).unwrap();
+    assert!(g.phoenix_v17_msaa_srv(d, dest).is_err());
+    g.copy_descriptors_simple(heap, 1, 0, 1).unwrap();
     assert!(g.destroy_resource(h).is_err());
-    assert!(g.phoenix_v369_sample_alpha(h,d,&GuestMemory::new()).is_err());
-    assert!(matches!(g.descriptor_heap(heap).unwrap().slots.get(1),Some(Descriptor::PhoenixV17MsaaSrv{resource,format:65}) if resource==h));
-    assert_eq!(phoenix_v369_expand_alpha(&[0,127,255]),vec![0,0,0,0,0,0,0,127,0,0,0,255]);
+    assert!(
+        g.phoenix_v369_sample_alpha(h, d, &GuestMemory::new())
+            .is_err()
+    );
+    assert!(
+        matches!(g.descriptor_heap(heap).unwrap().slots.get(1),Some(Descriptor::PhoenixV17MsaaSrv{resource,format:65}) if resource==h)
+    );
+    assert_eq!(
+        phoenix_v369_expand_alpha(&[0, 127, 255]),
+        vec![0, 0, 0, 0, 0, 0, 0, 127, 0, 0, 0, 255]
+    );
 }
 
 #[cfg(test)]
 #[test]
-fn phoenix_v37_0_bgra_view_lifetime(){
-    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();let other=g.create_device().unwrap();
-    g.set_phoenix_v16_msaa_factory(|_,_|Ok(Arc::new(1u32)));
-    let mut clear=[0u8;20];clear[..4].copy_from_slice(&87u32.to_le_bytes());
-    let h=g.create_phoenix_v16_msaa(d,PhoenixV16MsaaDesc{base:0x100000,bytes:65536,width:2,height:2,samples:1,mip_levels:1,depth:false,clear}).unwrap();
-    let heap=g.create_descriptor_heap(d,0,2,true).unwrap();let dst=g.cpu_descriptor_handle_for_heap_start(heap).unwrap();
-    let foreign=g.create_descriptor_heap(other,0,1,true).unwrap();let fd=g.cpu_descriptor_handle_for_heap_start(foreign).unwrap();
-    assert!(g.phoenix_v370_create_color_srv(h,87,fd).is_err());assert!(g.phoenix_v370_create_color_srv(h,65,dst).is_err());
-    g.phoenix_v370_create_color_srv(h,87,dst).unwrap();g.copy_descriptors_simple(heap,1,0,1).unwrap();
-    assert!(g.destroy_resource(h).is_err());assert!(g.phoenix_v17_msaa_srv(d,dst).is_err());
-    assert!(g.phoenix_v370_sample_bgra(h,d,&GuestMemory::new()).is_err());
-    assert!(matches!(g.descriptor_heap(heap).unwrap().slots.get(1),Some(Descriptor::PhoenixV17MsaaSrv{resource,format:87}) if resource==h));
+fn phoenix_v37_0_bgra_view_lifetime() {
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let other = g.create_device().unwrap();
+    g.set_phoenix_v16_msaa_factory(|_, _| Ok(Arc::new(1u32)));
+    let mut clear = [0u8; 20];
+    clear[..4].copy_from_slice(&87u32.to_le_bytes());
+    let h = g
+        .create_phoenix_v16_msaa(
+            d,
+            PhoenixV16MsaaDesc {
+                base: 0x100000,
+                bytes: 65536,
+                width: 2,
+                height: 2,
+                samples: 1,
+                mip_levels: 1,
+                depth: false,
+                clear,
+            },
+        )
+        .unwrap();
+    let heap = g.create_descriptor_heap(d, 0, 2, true).unwrap();
+    let dst = g.cpu_descriptor_handle_for_heap_start(heap).unwrap();
+    let foreign = g.create_descriptor_heap(other, 0, 1, true).unwrap();
+    let fd = g.cpu_descriptor_handle_for_heap_start(foreign).unwrap();
+    assert!(g.phoenix_v370_create_color_srv(h, 87, fd).is_err());
+    assert!(g.phoenix_v370_create_color_srv(h, 65, dst).is_err());
+    g.phoenix_v370_create_color_srv(h, 87, dst).unwrap();
+    g.copy_descriptors_simple(heap, 1, 0, 1).unwrap();
+    assert!(g.destroy_resource(h).is_err());
+    assert!(g.phoenix_v17_msaa_srv(d, dst).is_err());
+    assert!(
+        g.phoenix_v370_sample_bgra(h, d, &GuestMemory::new())
+            .is_err()
+    );
+    assert!(
+        matches!(g.descriptor_heap(heap).unwrap().slots.get(1),Some(Descriptor::PhoenixV17MsaaSrv{resource,format:87}) if resource==h)
+    );
 }
 
 // Phoenix V44 RectList end-to-end regression net.
@@ -3023,10 +4325,10 @@ mod phoenix_v44_rect_e2e_tests {
                 })
             },
             move |draw| {
-                renderer_capture.lock().unwrap().push((
-                    draw.vertex_count,
-                    draw.vertex_buffers.to_vec(),
-                ));
+                renderer_capture
+                    .lock()
+                    .unwrap()
+                    .push((draw.vertex_count, draw.vertex_buffers.to_vec()));
                 Ok(vec![9u8; draw.viewport.0 * draw.viewport.1 * 4])
             },
         );
@@ -3054,10 +4356,7 @@ mod phoenix_v44_rect_e2e_tests {
                 &blend_disabled_payload(&[0xf, 0, 0, 0, 0, 0, 0, 0]),
             )
             .subobject(SubobjectKind::SampleMask, &u32::MAX.to_le_bytes())
-            .subobject(
-                SubobjectKind::Rasterizer,
-                &rasterizer_payload(3, 1, true),
-            )
+            .subobject(SubobjectKind::Rasterizer, &rasterizer_payload(3, 1, true))
             .subobject(SubobjectKind::SampleDesc, &sample_desc_payload(1, 0))
             .subobject(SubobjectKind::InputLayout, &input_layout_payload(0, 0))
             .subobject(
@@ -3139,7 +4438,13 @@ mod phoenix_v44_rect_e2e_tests {
         }
     }
 
-    fn buffer(g: &mut GraphicsContext, device: GraphicsHandle, width: u64, state: ResourceStates, bytes: &[u8]) -> GraphicsHandle {
+    fn buffer(
+        g: &mut GraphicsContext,
+        device: GraphicsHandle,
+        width: u64,
+        state: ResourceStates,
+        bytes: &[u8],
+    ) -> GraphicsHandle {
         let h = g
             .create_committed_resource(
                 device,
@@ -3208,28 +4513,24 @@ mod phoenix_v44_rect_e2e_tests {
             &vb_bytes,
         );
 
-        let alloc = fx
-            .g
-            .create_command_allocator(fx.device, CommandListType::Direct)
-            .unwrap();
-        let list = fx
-            .g
-            .create_command_list(fx.device, alloc, CommandListType::Direct)
-            .unwrap();
+        let alloc =
+            fx.g.create_command_allocator(fx.device, CommandListType::Direct)
+                .unwrap();
+        let list =
+            fx.g.create_command_list(fx.device, alloc, CommandListType::Direct)
+                .unwrap();
         fx.g.cmd_set_graphics_root_signature(list, fx.root).unwrap();
         fx.g.cmd_set_pipeline_state(list, fx.pipeline).unwrap();
         fx.g.cmd_set_viewport(list, VIEWPORT, VIEWPORT).unwrap();
-        fx.g
-            .cmd_set_render_targets(list, Some(fx.target), [0, 0, 0, 255])
+        fx.g.cmd_set_render_targets(list, Some(fx.target), [0, 0, 0, 255])
             .unwrap();
         fx.g.cmd_set_vertex_buffer(list, vb, 0, 16).unwrap();
         fx.g.cmd_draw_instanced(list, 3, 1, 0, 0).unwrap();
         fx.g.close_command_list(list).unwrap();
 
-        let outcome = fx
-            .g
-            .execute_command_list(fx.queue, list, &GuestMemory::new())
-            .unwrap();
+        let outcome =
+            fx.g.execute_command_list(fx.queue, list, &GuestMemory::new())
+                .unwrap();
         assert_eq!(outcome.draw_count, 1);
         assert_expanded(&fx.captured, verts);
     }
@@ -3271,29 +4572,26 @@ mod phoenix_v44_rect_e2e_tests {
             &ib_bytes,
         );
 
-        let alloc = fx
-            .g
-            .create_command_allocator(fx.device, CommandListType::Direct)
-            .unwrap();
-        let list = fx
-            .g
-            .create_command_list(fx.device, alloc, CommandListType::Direct)
-            .unwrap();
+        let alloc =
+            fx.g.create_command_allocator(fx.device, CommandListType::Direct)
+                .unwrap();
+        let list =
+            fx.g.create_command_list(fx.device, alloc, CommandListType::Direct)
+                .unwrap();
         fx.g.cmd_set_graphics_root_signature(list, fx.root).unwrap();
         fx.g.cmd_set_pipeline_state(list, fx.pipeline).unwrap();
         fx.g.cmd_set_viewport(list, VIEWPORT, VIEWPORT).unwrap();
-        fx.g
-            .cmd_set_render_targets(list, Some(fx.target), [0, 0, 0, 255])
+        fx.g.cmd_set_render_targets(list, Some(fx.target), [0, 0, 0, 255])
             .unwrap();
         fx.g.cmd_set_vertex_buffer(list, vb, 0, 16).unwrap();
         fx.g.cmd_set_index_buffer(list, ib, 0, 57).unwrap(); // R16_UINT
-        fx.g.cmd_draw_indexed_instanced(list, 3, 1, 0, 0, 0).unwrap();
+        fx.g.cmd_draw_indexed_instanced(list, 3, 1, 0, 0, 0)
+            .unwrap();
         fx.g.close_command_list(list).unwrap();
 
-        let outcome = fx
-            .g
-            .execute_command_list(fx.queue, list, &GuestMemory::new())
-            .unwrap();
+        let outcome =
+            fx.g.execute_command_list(fx.queue, list, &GuestMemory::new())
+                .unwrap();
         assert_eq!(outcome.draw_count, 1);
         assert_expanded(&fx.captured, [slots[2], slots[1], slots[0]]);
     }
@@ -3304,18 +4602,52 @@ mod phoenix_v44_rect_e2e_tests {
 fn phoenix_v43_stage_roots_are_independent() {
     use crate::cci::{NativeRecordCensus, NativeRootBinding, NativeUsedBinding};
     let code: Vec<u8> = [0xf4080202u32, 0xfa000040, 0xbf8cc07f, 0xbf810000]
-        .into_iter().flat_map(u32::to_le_bytes).collect();
-    let record = |slot, root_slot, register| NativeRecordCensus { slot, code_offset: 0, code_size: 16,
-        wave32: false, root_count: 1, resource_count: 1, vgprs: 8,
-        roots: vec![NativeRootBinding { kind: 1, table_offset_dwords: 0, words: 2, register, user_data: 4, root_slot }],
-        used: vec![NativeUsedBinding { kind: 0, root_kind: 1, table_offset_dwords: 0, register, stride: 1, descriptor_words: 4, user_data: 4, root_slot }] };
-    let vs = record("VS", 0, 0); let ps = record("PS", 1, 1);
-    let (v,p,d,plan) = GraphicsContext::phoenix_v43_direct_plan(&code,&code,&vs,&ps,&GraphicsAbi::default()).unwrap();
-    assert_eq!(v.scalar_buffers[0].sgpr, 4); assert_eq!(p.scalar_buffers[0].sgpr, 4);
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let record = |slot, root_slot, register| NativeRecordCensus {
+        slot,
+        code_offset: 0,
+        code_size: 16,
+        wave32: false,
+        root_count: 1,
+        resource_count: 1,
+        vgprs: 8,
+        roots: vec![NativeRootBinding {
+            kind: 1,
+            table_offset_dwords: 0,
+            words: 2,
+            register,
+            user_data: 4,
+            root_slot,
+        }],
+        used: vec![NativeUsedBinding {
+            kind: 0,
+            root_kind: 1,
+            table_offset_dwords: 0,
+            register,
+            stride: 1,
+            descriptor_words: 4,
+            user_data: 4,
+            root_slot,
+        }],
+    };
+    let vs = record("VS", 0, 0);
+    let ps = record("PS", 1, 1);
+    let (v, p, d, plan) =
+        GraphicsContext::phoenix_v43_direct_plan(&code, &code, &vs, &ps, &GraphicsAbi::default())
+            .unwrap();
+    assert_eq!(v.scalar_buffers[0].sgpr, 4);
+    assert_eq!(p.scalar_buffers[0].sgpr, 4);
     assert_ne!(v.scalar_buffers[0].slot, p.scalar_buffers[0].slot);
-    assert_eq!(d.constant_buffers.len(), 2); assert!(d.scalar_buffers.is_empty());
-    assert_eq!(plan[0].bindings[0].0, 0); assert_eq!(plan[1].bindings[0].0, 1);
-    let mut bad = ps.clone(); bad.used[0].root_kind = 3;
-    assert!(GraphicsContext::phoenix_v43_direct_plan(&code,&code,&vs,&bad,&GraphicsAbi::default()).is_err());
+    assert_eq!(d.constant_buffers.len(), 2);
+    assert!(d.scalar_buffers.is_empty());
+    assert_eq!(plan[0].bindings[0].0, 0);
+    assert_eq!(plan[1].bindings[0].0, 1);
+    let mut bad = ps.clone();
+    bad.used[0].root_kind = 3;
+    assert!(
+        GraphicsContext::phoenix_v43_direct_plan(&code, &code, &vs, &bad, &GraphicsAbi::default())
+            .is_err()
+    );
 }
-

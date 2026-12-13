@@ -99,14 +99,22 @@ impl GraphicsContext {
     /// render-produced resource is refused so GPU-drawn contents are never
     /// replaced by a stale or unrelated guest read.
     pub(crate) fn bind_proven_guest_backing(
-        &mut self, resource: GraphicsHandle, address: u64, alignment: u64,
+        &mut self,
+        resource: GraphicsHandle,
+        address: u64,
+        alignment: u64,
     ) -> Result<(), GraphicsError> {
         let (len, _device) = {
-            let res = self.resources.get(&resource).ok_or(GraphicsError::InvalidResourceHandle)?;
+            let res = self
+                .resources
+                .get(&resource)
+                .ok_or(GraphicsError::InvalidResourceHandle)?;
             if res.desc.dimension != ResourceDimension::Texture2D
                 || res.guest_backing_addr.is_some()
             {
-                return Err(GraphicsError::Unsupported("proven backing: not an unbound texture"));
+                return Err(GraphicsError::Unsupported(
+                    "proven backing: not an unbound texture",
+                ));
             }
             if Self::resource_is_render_produced(res) {
                 return Err(GraphicsError::Unsupported(
@@ -120,7 +128,9 @@ impl GraphicsContext {
             || alignment < 16
             || address % alignment != 0
         {
-            return Err(GraphicsError::Unsupported("proven backing: address alignment"));
+            return Err(GraphicsError::Unsupported(
+                "proven backing: address alignment",
+            ));
         }
         let end = address
             .checked_add(len)
@@ -152,6 +162,7 @@ impl GraphicsContext {
             .get_mut(&resource)
             .expect("resource checked above")
             .guest_backing_addr = Some(address);
+        self.bump_range_table_version();
         Ok(())
     }
 
@@ -160,9 +171,7 @@ impl GraphicsContext {
     /// offset 0 over its full shadow length. Any partial, duplicate or
     /// render-produced mapping is unproven and resolves to `None`, leaving
     /// sampled reads on the host shadow.
-    pub(crate) fn proven_mapped_guest_backing(
-        &self, resource: GraphicsHandle,
-    ) -> Option<u64> {
+    pub(crate) fn proven_mapped_guest_backing(&self, resource: GraphicsHandle) -> Option<u64> {
         let res = self.resources.get(&resource)?;
         if res.desc.dimension != ResourceDimension::Texture2D
             || res.guest_backing_addr.is_some()
@@ -190,12 +199,28 @@ impl GraphicsContext {
         found
     }
 
+    /// The effective guest backing of a resource: its bound
+    /// `guest_backing_addr` when present, else a proven whole-resource
+    /// GPU-address mapping. This is the single definition shared by
+    /// the sampled live-read, the film classification, guest-write
+    /// epoch accounting and the sampled freshness key, so a
+    /// CPU-written plane is covered identically whichever proof
+    /// source established it.
+    pub(crate) fn effective_guest_backing_addr(&self, resource: GraphicsHandle) -> Option<u64> {
+        self.resources
+            .get(&resource)
+            .and_then(|res| res.guest_backing_addr)
+            .or_else(|| self.proven_mapped_guest_backing(resource))
+    }
+
     // Associate an already validated guest allocation with a texture shadow.
     // This does not implement GPU tiling or coherent native Metal storage.
     // The CLXVI arena returns 64 KiB-aligned allocations only, so its proof
     // alignment is 65536; the shared proof gate above carries the rest.
     pub(crate) fn clxvi_bind_guest_backing(
-        &mut self, resource: GraphicsHandle, address: u64,
+        &mut self,
+        resource: GraphicsHandle,
+        address: u64,
     ) -> Result<(), GraphicsError> {
         self.bind_proven_guest_backing(resource, address, 65536)
     }
@@ -255,9 +280,17 @@ impl GraphicsContext {
             _ => usize::try_from(desc.width)
                 .map_err(|_| GraphicsError::Unsupported("resource size"))?,
         };
-        if let Some(base)=guest_addr {
-            let stop=base.checked_add(size as u64).ok_or(GraphicsError::InvalidGpuAddress)?;
-            if self.phoenix_v16_msaa.values().any(|r|r.device==device&&base<r.desc.base+r.desc.bytes&&r.desc.base<stop){return Err(GraphicsError::Unsupported("ordinary resource overlaps native MSAA"));}
+        if let Some(base) = guest_addr {
+            let stop = base
+                .checked_add(size as u64)
+                .ok_or(GraphicsError::InvalidGpuAddress)?;
+            if self.phoenix_v16_msaa.values().any(|r| {
+                r.device == device && base < r.desc.base + r.desc.bytes && r.desc.base < stop
+            }) {
+                return Err(GraphicsError::Unsupported(
+                    "ordinary resource overlaps native MSAA",
+                ));
+            }
         }
         let dxgi_format = texture_format
             .map(|format| match format {
@@ -266,45 +299,44 @@ impl GraphicsContext {
                 TextureFormat::R8Uint => 62,
                 TextureFormat::R32Uint => DXGI_FORMAT_R32_UINT,
                 TextureFormat::Bc1Unorm => DXGI_FORMAT_BC1_UNORM,
-                    TextureFormat::Rgba16Float => 10,
-                    TextureFormat::Rg16Float => 34,
-                    TextureFormat::Rg16Unorm => 35,
-                    TextureFormat::Rg32Float => 16,
-                    TextureFormat::R32Float => 41,
-                    TextureFormat::Rgba32Float => 2,
-                    TextureFormat::Rgba32Uint => 3,
-                    TextureFormat::Rgba32Sint => 4,
-                    TextureFormat::Rgba16Unorm => 11,
-                    TextureFormat::Rgba16Uint => 12,
-                    TextureFormat::Rgba16Snorm => 13,
-                    TextureFormat::Rgba16Sint => 14,
-                    TextureFormat::Rg32Uint => 17,
-                    TextureFormat::Rg32Sint => 18,
-                    TextureFormat::Rgb10A2Unorm => 24,
-                    TextureFormat::Rgb10A2Uint => 25,
-                    TextureFormat::Rgba8UnormSrgb => 29,
-                    TextureFormat::Rgba8Uint => 30,
-                    TextureFormat::Rgba8Snorm => 31,
-                    TextureFormat::Rgba8Sint => 32,
-                    TextureFormat::Rg16Uint => 36,
-                    TextureFormat::Rg16Snorm => 37,
-                    TextureFormat::Rg16Sint => 38,
-                    TextureFormat::R32Sint => 43,
-                    TextureFormat::Rg8Unorm => 49,
-                    TextureFormat::Rg8Uint => 50,
-                    TextureFormat::Rg8Snorm => 51,
-                    TextureFormat::Rg8Sint => 52,
-                    TextureFormat::R16Float => 54,
-                    TextureFormat::R16Unorm => 56,
-                    TextureFormat::R16Uint => 57,
-                    TextureFormat::R16Snorm => 58,
-                    TextureFormat::R16Sint => 59,
-                    TextureFormat::R8Snorm => 63,
-                    TextureFormat::R8Sint => 64,
-                    TextureFormat::R11G11B10Float => 26,
+                TextureFormat::Rgba16Float => 10,
+                TextureFormat::Rg16Float => 34,
+                TextureFormat::Rg16Unorm => 35,
+                TextureFormat::Rg32Float => 16,
+                TextureFormat::R32Float => 41,
+                TextureFormat::Rgba32Float => 2,
+                TextureFormat::Rgba32Uint => 3,
+                TextureFormat::Rgba32Sint => 4,
+                TextureFormat::Rgba16Unorm => 11,
+                TextureFormat::Rgba16Uint => 12,
+                TextureFormat::Rgba16Snorm => 13,
+                TextureFormat::Rgba16Sint => 14,
+                TextureFormat::Rg32Uint => 17,
+                TextureFormat::Rg32Sint => 18,
+                TextureFormat::Rgb10A2Unorm => 24,
+                TextureFormat::Rgb10A2Uint => 25,
+                TextureFormat::Rgba8UnormSrgb => 29,
+                TextureFormat::Rgba8Uint => 30,
+                TextureFormat::Rgba8Snorm => 31,
+                TextureFormat::Rgba8Sint => 32,
+                TextureFormat::Rg16Uint => 36,
+                TextureFormat::Rg16Snorm => 37,
+                TextureFormat::Rg16Sint => 38,
+                TextureFormat::R32Sint => 43,
+                TextureFormat::Rg8Unorm => 49,
+                TextureFormat::Rg8Uint => 50,
+                TextureFormat::Rg8Snorm => 51,
+                TextureFormat::Rg8Sint => 52,
+                TextureFormat::R16Float => 54,
+                TextureFormat::R16Unorm => 56,
+                TextureFormat::R16Uint => 57,
+                TextureFormat::R16Snorm => 58,
+                TextureFormat::R16Sint => 59,
+                TextureFormat::R8Snorm => 63,
+                TextureFormat::R8Sint => 64,
+                TextureFormat::R11G11B10Float => 26,
                 TextureFormat::R32FloatX8X24Typeless => 21,
                 TextureFormat::X32TypelessG8X24Uint => 22,
-                
             })
             .unwrap_or(0);
         // CXXVIII: fail cleanly when the software shadow cannot be allocated.
@@ -334,6 +366,7 @@ impl GraphicsContext {
                 dxgi_format,
             },
         );
+        self.bump_range_table_version();
         Ok(handle)
     }
 
@@ -381,8 +414,18 @@ impl GraphicsContext {
             ));
         }
         let resource_len = length.data.len() as u64;
-        self.gpu_addresses
-            .map(device, base, size, resource, offset, resource_len)
+        let mapped = self
+            .gpu_addresses
+            .map(device, base, size, resource, offset, resource_len);
+        if mapped.is_ok() {
+            // A new whole-resource mapping can make
+            // `proven_mapped_guest_backing` resolve where it did not
+            // (or stop resolving, on a duplicate mapping): the cached
+            // range table must rebuild before the next slice counts
+            // stores against it.
+            self.bump_range_table_version();
+        }
+        mapped
     }
 
     /// Remove the resource mapping from a reservation without releasing it.
@@ -394,7 +437,11 @@ impl GraphicsContext {
         if !self.devices.contains_key(&device) {
             return Err(GraphicsError::InvalidDeviceHandle);
         }
-        self.gpu_addresses.unmap(device, base)
+        let unmapped = self.gpu_addresses.unmap(device, base);
+        if unmapped.is_ok() {
+            self.bump_range_table_version();
+        }
+        unmapped
     }
 
     /// Release an unmapped reservation.
@@ -449,5 +496,4 @@ impl GraphicsContext {
             Err(err) => Err(err),
         }
     }
-
 }

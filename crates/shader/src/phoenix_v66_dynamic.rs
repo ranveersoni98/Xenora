@@ -769,15 +769,17 @@ pub fn phoenix_v66_dynamic_table_loads(
                             && prior_origin[usize::from(resource) + 2]
                                 == prior_origin[usize::from(resource)].map(|r| r + 2);
                         value[usize::from(dst)] = if quad_ok {
-                            soff_const.and_then(|s| offset.checked_add(s)).and_then(|byte_offset| {
-                                v66_loaded_leaf(
-                                    resource,
-                                    byte_offset,
-                                    &prior_origin,
-                                    table_roots,
-                                    compact_roots,
-                                )
-                            })
+                            soff_const
+                                .and_then(|s| offset.checked_add(s))
+                                .and_then(|byte_offset| {
+                                    v66_loaded_leaf(
+                                        resource,
+                                        byte_offset,
+                                        &prior_origin,
+                                        table_roots,
+                                        compact_roots,
+                                    )
+                                })
                         } else {
                             None
                         };

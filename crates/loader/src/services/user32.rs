@@ -875,6 +875,91 @@ fn msg_wait_wakes_on_posted_message_only_when_mask_allows() {
 
 #[cfg(test)]
 #[test]
+fn parked_msg_wait_wakes_on_thread_post_after_signal() {
+    use crate::cpu::{CpuState, Register};
+    use crate::import_table::ImportName;
+    use crate::imports::Win64Args;
+    use crate::memory::{GuestMemory, MemoryPermissions};
+    use crate::services::MockClock;
+
+    let mut registry = ImportRegistry::new();
+    let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+    register(&mut registry, &state);
+    let mut memory = GuestMemory::new();
+    memory
+        .map_region(0x1000, 8192, MemoryPermissions::READ_WRITE)
+        .unwrap();
+    let main = CpuState::default();
+    state.attach_scheduler(&main, &memory).unwrap();
+
+    let event = crate::services::events::create_event_typed(&state, 0, 0, 0, 0, 0).unwrap();
+    assert_ne!(event, 0);
+    memory.write_u64(0x1300, event).unwrap();
+
+    let call = |memory: &mut GuestMemory, symbol: &str, args: &[u64]| -> Result<u64, ExitReason> {
+        let descriptor = registry
+            .resolve(MODULE, &ImportName::Name(symbol.to_owned()))
+            .unwrap();
+        let mut cpu = CpuState::default();
+        for (reg, &value) in [Register::Rcx, Register::Rdx, Register::R8, Register::R9]
+            .into_iter()
+            .zip(args)
+        {
+            cpu.set(reg, value);
+        }
+        cpu.set(Register::Rsp, 0x2000);
+        for (index, &value) in args.iter().enumerate().skip(4) {
+            memory
+                .write_u64(0x2000 + 0x28 + (index as u64 - 4) * 8, value)
+                .unwrap();
+        }
+        (descriptor.handler)(&Win64Args::new(&cpu), &mut cpu, memory)
+    };
+
+    // An empty PeekMessage creates this thread's queue.
+    assert_eq!(
+        call(
+            &mut memory,
+            "PeekMessageW",
+            &[0x1400, 0, 0, 0, u64::from(PM_QS_INPUT)]
+        )
+        .unwrap(),
+        0
+    );
+
+    // Park in MsgWaitForMultipleObjectsEx: unsignaled event, empty queue,
+    // infinite timeout, QS_POSTMESSAGE wake mask.
+    let wait_args = [1, 0x1300, u64::from(u32::MAX), u64::from(QS_POSTMESSAGE), 0];
+    assert!(matches!(
+        call(&mut memory, "MsgWaitForMultipleObjectsEx", &wait_args),
+        Err(ExitReason::GuestBlocked)
+    ));
+
+    let generation = state.hooks.wake_generation();
+    assert_eq!(
+        call(
+            &mut memory,
+            "PostThreadMessageA",
+            &[u64::from(state.thread_id), u64::from(WM_USER)]
+        )
+        .unwrap(),
+        1
+    );
+    assert!(
+        state.hooks.wake_generation() > generation,
+        "PostThreadMessage must signal (loss-free) so the parked MsgWait retries"
+    );
+    // Next turn: the resume sees the posted message under the wake mask and
+    // returns WAIT_OBJECT_0 + count without consuming the event.
+    assert_eq!(
+        call(&mut memory, "MsgWaitForMultipleObjectsEx", &wait_args).unwrap(),
+        1
+    );
+    state.detach_scheduler(&mut memory, None);
+}
+
+#[cfg(test)]
+#[test]
 fn synthetic_window_filters_and_destruction_preserve_thread_messages() {
     let posted = |hwnd, message| PostedMessage {
         hwnd,

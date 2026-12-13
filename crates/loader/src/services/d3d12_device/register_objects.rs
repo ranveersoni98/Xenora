@@ -3353,12 +3353,8 @@ pub(super) fn register_objects(
         "CreateSamplerX",
         ServiceStatus::Partial,
         move |a, _, m| {
-            if !std::env::var_os("XENORA_CLXXXII_SAMPLER_TRACE")
-                .is_some_and(|v| v == "1")
-            {
-                return Err(FAULT);
-            }
-
+            // Diagnostic CLXXXII tracing must never gate sampler creation:
+            // untraced runs crash the guest here if this env is absent.
             let o = clxxxii_objects.lock().unwrap();
 
             if !o.0.get(&a.rcx)

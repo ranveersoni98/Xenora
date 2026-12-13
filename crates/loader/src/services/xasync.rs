@@ -1912,6 +1912,10 @@ pub(super) fn complete_native_offline(
             },
         );
     }
+    // Publish terminal status/results-size into the guest block before any
+    // completion routine can run, matching the ordinary completion path;
+    // guest code polling the block words must observe completion here too.
+    republish_async_status(state, memory, block);
     if callback != 0 {
         let mut queues = state.gdk_queues.lock().expect("GDK queue handle table");
         if let Err(error) = queues.schedule_completion(block, queue, callback) {

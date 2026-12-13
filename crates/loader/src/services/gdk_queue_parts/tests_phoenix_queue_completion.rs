@@ -5,10 +5,13 @@ mod phoenix_queue_completion_tests {
     #[test]
     fn pending_worker_completion_results_survive_until_drain() {
         let mut queues = QueueHandles::default();
-        queues.completed_run_results.push((0x1000, 0));
-        queues.completed_run_results.push((0x2000, 0x8000_4004));
+        queues.completed_run_results.push((0x1000, None, 0));
+        queues.completed_run_results.push((0x2000, Some(7), 0x8000_4004));
         let results = std::mem::take(&mut queues.completed_run_results);
-        assert_eq!(results, vec![(0x1000, 0), (0x2000, 0x8000_4004)]);
+        assert_eq!(
+            results,
+            vec![(0x1000, None, 0), (0x2000, Some(7), 0x8000_4004)]
+        );
         assert!(queues.completed_run_results.is_empty());
     }
 

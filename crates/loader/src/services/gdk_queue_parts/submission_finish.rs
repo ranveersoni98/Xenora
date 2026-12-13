@@ -21,9 +21,23 @@ impl CallbackTask for ChainTask {
                 .expect("post task")
                 .resume(result, teb, memory);
         }
-        if let Some(CallbackKind::XAsyncRunWork { block }) = self.current_kind.take() {
+        let run_block = match self.current_kind.take() {
+            Some(CallbackKind::XAsyncRunWork { block }) => Some((block, None)),
+            Some(CallbackKind::XAsyncScheduleWork { block, generation }) => {
+                Some((block, Some(generation)))
+            }
+            _ => None,
+        };
+        if let Some((block, generation)) = run_block {
             let hr = result & 0xffff_ffff;
-            if hr != 0x8000_000A
+            // Scheduled DoWork auto-completes on any terminal return
+            // (reference model); the generation guard keeps a stale item
+            // from completing a reused block's new operation.
+            let applicable = generation.is_none_or(|generation| {
+                super::xasync::scheduled_work_is_current(&self.state, block, generation)
+            });
+            if applicable
+                && hr != 0x8000_000A
                 && let Some(outcome) =
                     super::xasync::complete_from_run(&self.state, teb, memory, block, hr)?
             {
@@ -167,8 +181,16 @@ pub(crate) fn pump_serialized_callback(
         }
         (completed_runs, selected)
     };
-    for (block, exit_code) in completed_runs {
+    for (block, generation, exit_code) in completed_runs {
         let hr = u64::from(exit_code);
+        // Scheduled DoWork: a terminal provider return completes the
+        // operation (reference model), unless the scheduled generation is
+        // no longer current. E_PENDING leaves the operation pending.
+        if let Some(generation) = generation
+            && !super::xasync::scheduled_work_is_current(state, block, generation)
+        {
+            continue;
+        }
         if hr != 0x8000_000A
             && let Some(outcome) =
                 super::xasync::complete_from_run(state, parent_teb, memory, block, hr)?

@@ -54,7 +54,10 @@ pub(super) struct QueueHandles {
     terminations: BTreeMap<u64, QueueTermination>,
     pending: BTreeMap<u64, VecDeque<ScheduledCallback>>,
     pool_workers: Vec<PoolWorker>,
-    completed_run_results: Vec<(u64, u32)>,
+    /// `(block, generation, exit_code)` for finished pool workers whose
+    /// return completes an operation: `Some(generation)` for scheduled
+    /// DoWork (generation-checked at apply time), `None` for XAsyncRun work.
+    completed_run_results: Vec<(u64, Option<u64>, u32)>,
     serialized_dispatches: BTreeSet<(u64, u32)>,
     monitors: BTreeMap<u64, Vec<MonitorRegistration>>,
     waiters: BTreeMap<u64, Vec<WaiterRegistration>>,

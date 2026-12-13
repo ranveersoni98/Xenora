@@ -1525,6 +1525,41 @@ impl Scheduler {
                         .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
                 });
                 let latch_watch = latch_watch_addr.and_then(|addr| memory.read_u32(addr).ok());
+                // Optional latch-counter watch via the guest global
+                // pointer (diagnostic): XENORA_LATCH_WATCH_GLOBAL holds
+                // the runtime address of a pointer cell whose target is
+                // the latch owner struct; the completion counter lives
+                // at target+0x608 (static trace: submit increments once
+                // per graph submission, the barrier callback xadds -1,
+                // the wait arms with xadd 0x80000000).
+                static LATCH_WATCH_GLOBAL: std::sync::OnceLock<Option<u64>> =
+                    std::sync::OnceLock::new();
+                let latch_global = *LATCH_WATCH_GLOBAL.get_or_init(|| {
+                    std::env::var("XENORA_LATCH_WATCH_GLOBAL")
+                        .ok()
+                        .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+                });
+                let latch_global_watch = latch_global.and_then(|cell| {
+                    let owner = memory.read_u64(cell).ok()?;
+                    if owner == 0 {
+                        return None;
+                    }
+                    memory.read_u32(owner + 0x608).ok()
+                });
+                // Same owner, graph fields (static trace): +0xB0 is the
+                // outstanding graph-node count (zero at the submit gate
+                // `0x14509b412` means nothing was enqueued), +0x48 is the
+                // graph lifecycle latch armed by the previous-graph wait.
+                let graph_fields_watch = latch_global.and_then(|cell| {
+                    let owner = memory.read_u64(cell).ok()?;
+                    if owner == 0 {
+                        return None;
+                    }
+                    Some((
+                        memory.read_u32(owner + 0xB0).ok(),
+                        memory.read_u32(owner + 0x48).ok(),
+                    ))
+                });
                 sample = Some((
                     value,
                     quit,
@@ -1534,11 +1569,23 @@ impl Scheduler {
                     boot,
                     streaming,
                     latch_watch,
+                    latch_global_watch,
+                    graph_fields_watch,
                 ));
             }
         }
-        if let Some((value, quit, jobs, jobs_word, jobs_flag, boot, streaming, latch_watch)) =
-            sample
+        if let Some((
+            value,
+            quit,
+            jobs,
+            jobs_word,
+            jobs_flag,
+            boot,
+            streaming,
+            latch_watch,
+            latch_global_watch,
+            graph_fields_watch,
+        )) = sample
         {
             let splash_open = boot
                 .splash_open()
@@ -1572,8 +1619,10 @@ impl Scheduler {
             let stream_peak = streaming
                 .peak
                 .map_or_else(|| "unknown".to_owned(), |bytes| bytes.to_string());
+            let graph_outstanding = graph_fields_watch.and_then(|(out, _)| out);
+            let graph_latch48 = graph_fields_watch.and_then(|(_, latch)| latch);
             eprintln!(
-                "[phoenix-cix] heartbeat={value} quit_byte={quit} jobs_outstanding={jobs} jobs_word={jobs_word} jobs_flag={jobs_flag} splash_open={splash_open} splash_ptr={splash_ptr} boot_mgr_ptr={boot_mgr_ptr} boot_flow={boot_flow} boot_mgr_words=[{boot_mgr_words}] streaming_starved={streaming_starved} stream_used={stream_used} stream_budget={stream_budget} stream_peak={stream_peak} latch_watch={latch_watch:x?}"
+                "[phoenix-cix] heartbeat={value} quit_byte={quit} jobs_outstanding={jobs} jobs_word={jobs_word} jobs_flag={jobs_flag} splash_open={splash_open} splash_ptr={splash_ptr} boot_mgr_ptr={boot_mgr_ptr} boot_flow={boot_flow} boot_mgr_words=[{boot_mgr_words}] streaming_starved={streaming_starved} stream_used={stream_used} stream_budget={stream_budget} stream_peak={stream_peak} latch_watch={latch_watch:x?} latch_global={latch_global_watch:x?} graph_outstanding={graph_outstanding:x?} graph_latch48={graph_latch48:x?}"
             );
             // Stall dump: main loop alive (heartbeat advancing) but the
             // job counters flat at zero for the whole threshold window.
@@ -1629,7 +1678,7 @@ impl Scheduler {
         // boot, intro graphics, setup/menus, world loading) without
         // correlating the scattered per-subsystem lines.
         let jobs_outstanding = match sample {
-            Some((_, _, jobs, _, _, _, _, _)) => jobs.to_string(),
+            Some((_, _, jobs, _, _, _, _, _, _, _)) => jobs.to_string(),
             None => "unavailable".to_owned(),
         };
         eprintln!(

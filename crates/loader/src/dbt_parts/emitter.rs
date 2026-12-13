@@ -55,6 +55,19 @@ impl Emitter<'_> {
         };
         self.call_helper(helper as u64);
         self.guard(insn, completed);
+        // PAUSE/MWAITX normally lower natively and set `wait_hint`
+        // themselves; one that reaches the shared semantics (e.g. with a
+        // LOCK prefix) sets the same word here, after the fault guard, so
+        // the dispatcher ends a scheduled slice at this block boundary
+        // instead of re-dispatching the spin until the budget is spent.
+        if matches!(insn.op, Op::Pause | Op::Mwaitx) {
+            self.asm.load_imm_64(X9, 1);
+            self.asm.str_uoff_64(
+                X9,
+                X20,
+                std::mem::offset_of!(BlockContext, wait_hint) as u32,
+            );
+        }
     }
 
     /// Load a register operand into `xd`, with AH/CH/DH/BH in bits 7:0. Bits

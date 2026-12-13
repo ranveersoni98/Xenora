@@ -9,10 +9,12 @@
 //! `MTL_SHADER_VALIDATION` mode matching so cached pipelines never silently
 //! cross validation configurations.
 
+use std::collections::VecDeque;
 use std::ffi::{CStr, c_char, c_void};
 use std::fs;
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
@@ -44,6 +46,13 @@ pub const MAX_ATTACHED_BINARY_ARCHIVES: usize = 64;
 /// at most one interval of adds per shard is unsaved at any time. Autosave
 /// failures are logged and never fail the pipeline build.
 ///
+/// The save itself is asynchronous: reaching this interval *enqueues* a
+/// save on the shared writer thread (see [`MAX_PENDING_ARCHIVE_SAVES`])
+/// instead of serializing inline on the pipeline-build thread, so a build
+/// never waits on `serializeToURL`, the temp-file sync, or the rename.
+/// The compute caller polls for the finished write on a later build and
+/// only then swaps in the reopened replacement object.
+///
 /// Prepared *render* pipeline creation no longer autosaves: serializing a
 /// whole shard inline rewrites the entire archive (`serializeToURL` writes
 /// the whole file) under lock, so the render path relies on the finish-time
@@ -51,6 +60,20 @@ pub const MAX_ATTACHED_BINARY_ARCHIVES: usize = 64;
 /// persist harvested shards once. This constant now bounds only the
 /// remaining compute-path autosave caller.
 pub const ARCHIVE_AUTOSAVE_EVERY_ADDS: u64 = 32;
+
+/// Maximum number of not-yet-started asynchronous archive saves held in
+/// the shared writer queue (the job currently being written is not counted
+/// against this bound). Enqueueing beyond it drops the new save request
+/// instead of blocking the caller: the drop is counted (per-shard
+/// [`BinaryArchiveStats::dropped_saves`] and the queue's own dropped
+/// counter) and the shard simply saves on a later retry, exactly like an
+/// autosave that never fired. At most one save per shard object can be
+/// outstanding at a time (an object serializes at most once), so a second
+/// enqueue for a shard whose save is already queued or running coalesces
+/// into that save rather than consuming queue space; with at most
+/// [`MAX_ATTACHED_BINARY_ARCHIVES`] attached shards the queue bound is
+/// reached only when detached/replaced objects' saves are also queued.
+pub const MAX_PENDING_ARCHIVE_SAVES: usize = 64;
 
 /// Maximum functions harvested into one archive object since it was opened.
 ///
@@ -370,6 +393,40 @@ pub struct BinaryArchiveStats {
     pub recorded_functions: u64,
     /// Number of successful atomic saves performed via [`PipelineBinaryArchive::save_to_path`].
     pub save_count: u64,
+    /// Number of asynchronous saves successfully enqueued for this shard
+    /// object via [`PipelineBinaryArchive::enqueue_save_to_path`]. A queued
+    /// save may still fail on the writer thread (then no `save_count` is
+    /// recorded for it); coalesced and dropped enqueues are not counted here.
+    pub queued_saves: u64,
+    /// Number of asynchronous save enqueues dropped because the bounded
+    /// writer queue was full ([`MAX_PENDING_ARCHIVE_SAVES`]). A drop loses
+    /// no harvested functions -- the shard object stays unserialized and
+    /// the next autosave interval retries -- it only defers persistence.
+    pub dropped_saves: u64,
+}
+
+/// Outcome of one finished asynchronous save, recorded on the shard by the
+/// writer thread before the job is marked complete in the queue, so a
+/// flush waiter that observes completion always sees this record.
+/// Write-once: the first record for an object wins (a duplicate job for
+/// the same already-serialized object must not overwrite the outcome of
+/// the save that actually wrote the file).
+pub(crate) struct CompletedArchiveSave {
+    pub(crate) path: PathBuf,
+    /// Bytes written on success, or `(operation, detail)` on failure --
+    /// the same pair [`MetalError`] carries, kept as data so the record
+    /// stays plain owned values.
+    pub(crate) outcome: Result<u64, (&'static str, String)>,
+}
+
+/// Records `record` as the object's completed-save outcome unless one is
+/// already present. Returns whether the record was stored.
+fn record_completed_save(state: &mut ArchiveState, record: CompletedArchiveSave) -> bool {
+    if state.completed_save.is_some() {
+        return false;
+    }
+    state.completed_save = Some(record);
+    true
 }
 
 /// Mutable per-shard state, guarded by [`ArchiveInner::state`]'s mutex.
@@ -385,6 +442,10 @@ struct ArchiveState {
     /// serialize attempt is rejected with an error instead of calling
     /// Metal again on an already-serialized archive.
     serialized: bool,
+    /// Finished asynchronous save for this object, awaiting collection by
+    /// the autosave poll or the finish-time flush in `save_to_path`.
+    /// `None` until the writer thread records it.
+    completed_save: Option<CompletedArchiveSave>,
 }
 
 /// Shared inner of one binary-archive shard.
@@ -399,6 +460,19 @@ struct ArchiveInner {
     archive: Retained<ProtocolObject<dyn MTLBinaryArchive>>,
     shader_validation: bool,
     state: std::sync::Mutex<ArchiveState>,
+    /// An asynchronous save job for this object is queued or running on
+    /// the shared writer thread. Kept outside `state`'s mutex so enqueue
+    /// never blocks on a shard lock held across a pipeline creation or a
+    /// writer-thread serialize: `compare_exchange` failure means the
+    /// in-flight save already covers this request (coalesced). Cleared by
+    /// the writer job only after it records the completion in `state`.
+    save_pending: AtomicBool,
+    /// Successful async enqueues for this object (merged into
+    /// [`BinaryArchiveStats::queued_saves`] by `stats()`).
+    queued_saves: AtomicU64,
+    /// Async enqueues dropped on queue overflow for this object (merged
+    /// into [`BinaryArchiveStats::dropped_saves`] by `stats()`).
+    dropped_saves: AtomicU64,
 }
 
 // SAFETY: the `MTLBinaryArchive` object is only ever used by Metal calls
@@ -411,6 +485,262 @@ struct ArchiveInner {
 // shard, instead of one global mutex held across lookup+create+harvest.
 unsafe impl Send for ArchiveInner {}
 unsafe impl Sync for ArchiveInner {}
+
+/// Result of offering one save to [`AsyncSaveQueue`] (or, by extension, to
+/// [`PipelineBinaryArchive::enqueue_save_to_path`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArchiveSaveEnqueue {
+    /// The job was accepted; the writer thread will run it.
+    Queued,
+    /// A job for the same shard object is already queued or running; the
+    /// new request dropped into that save (it serializes the object as of
+    /// write time, which includes everything harvested up to the latch).
+    Coalesced,
+    /// The bounded pending queue was full; the job was dropped and counted,
+    /// never having run. The shard object was not serialized by it, so a
+    /// later retry can still persist the same functions.
+    DroppedFull,
+}
+
+/// One queued writer job: an opaque unit of work plus the shard-object key
+/// it belongs to (the `ArchiveInner` address), used for per-shard
+/// coalescing and for flush waits. Production jobs serialize one shard to
+/// its path and record the completion on that shard; tests enqueue gated
+/// closures to stand in for a slow writer.
+struct QueuedArchiveSave {
+    key: usize,
+    run: Box<dyn FnOnce() + Send + 'static>,
+}
+
+#[derive(Default)]
+struct AsyncSaveQueueState {
+    pending: VecDeque<QueuedArchiveSave>,
+    /// Keys with a job queued *or* running (coalescing + flush domain).
+    in_flight: std::collections::HashSet<usize>,
+    running: Option<usize>,
+    spawned: bool,
+    closed: bool,
+    /// Join handle kept only so tests can `close` their own queue; the
+    /// production shared queue's writer is detached for the process and
+    /// this handle is never taken there.
+    #[allow(dead_code)]
+    writer_handle: Option<std::thread::JoinHandle<()>>,
+    dropped: u64,
+    coalesced: u64,
+    finished: u64,
+}
+
+/// Single-writer asynchronous save queue.
+///
+/// One writer thread (spawned lazily on the first enqueue) drains jobs in
+/// FIFO order, so shard serializations never run concurrently with each
+/// other and a pipeline-build thread never waits on one: `enqueue` only
+/// takes the queue mutex briefly. The pending (not-yet-started) count is
+/// bounded by `capacity`; beyond it, jobs are dropped and counted rather
+/// than blocking the caller. The writer thread is process-lifetime in
+/// production (the shared queue below is never closed); `close` exists for
+/// tests that build their own queue.
+struct AsyncSaveQueue {
+    state: std::sync::Mutex<AsyncSaveQueueState>,
+    job_available: std::sync::Condvar,
+    drained: std::sync::Condvar,
+    capacity: usize,
+}
+
+impl AsyncSaveQueue {
+    fn new(capacity: usize) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            state: std::sync::Mutex::new(AsyncSaveQueueState::default()),
+            job_available: std::sync::Condvar::new(),
+            drained: std::sync::Condvar::new(),
+            capacity,
+        })
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, AsyncSaveQueueState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Offers `run` for `key` without ever blocking on a running job.
+    fn enqueue(
+        self: &std::sync::Arc<Self>,
+        key: usize,
+        run: Box<dyn FnOnce() + Send + 'static>,
+    ) -> ArchiveSaveEnqueue {
+        let mut state = self.lock_state();
+        if state.in_flight.contains(&key) {
+            state.coalesced = state.coalesced.saturating_add(1);
+            return ArchiveSaveEnqueue::Coalesced;
+        }
+        if state.closed || state.pending.len() >= self.capacity {
+            state.dropped = state.dropped.saturating_add(1);
+            return ArchiveSaveEnqueue::DroppedFull;
+        }
+        state.in_flight.insert(key);
+        state.pending.push_back(QueuedArchiveSave { key, run });
+        if !state.spawned && !state.closed {
+            state.spawned = true;
+            let queue = std::sync::Arc::clone(self);
+            state.writer_handle = Some(
+                std::thread::Builder::new()
+                    .name("xenora-archive-writer".to_string())
+                    .spawn(move || queue.writer_loop())
+                    .expect("spawn binary archive writer thread"),
+            );
+        }
+        drop(state);
+        self.job_available.notify_one();
+        ArchiveSaveEnqueue::Queued
+    }
+
+    fn writer_loop(self: &std::sync::Arc<Self>) {
+        loop {
+            let job = {
+                let mut state = self.lock_state();
+                loop {
+                    if let Some(job) = state.pending.pop_front() {
+                        state.running = Some(job.key);
+                        break job;
+                    }
+                    if state.closed {
+                        return;
+                    }
+                    state = self
+                        .job_available
+                        .wait(state)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            };
+            let QueuedArchiveSave { key, run } = job;
+            // A panicking job must not kill the writer or wedge its key
+            // in `in_flight` (flush waiters would hang): count it finished,
+            // clear the key, and keep draining. Production jobs record
+            // their own outcome before returning, so a panic here means
+            // the completion record is simply absent and the finish-time
+            // path falls back to its inline attempt.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+            let mut state = self.lock_state();
+            state.in_flight.remove(&key);
+            state.running = None;
+            state.finished = state.finished.saturating_add(1);
+            drop(state);
+            self.drained.notify_all();
+        }
+    }
+
+    /// Waits until no job for `key` is queued or running. With `timeout`
+    /// `None` this waits for the (finite) running job to finish; with a
+    /// deadline it returns `false` when the budget expires first. Returns
+    /// `true` when `key` is not in flight (never enqueued, dropped, or done).
+    fn wait_for_key(&self, key: usize, timeout: Option<Duration>) -> bool {
+        let deadline = timeout.map(|limit| Instant::now() + limit);
+        let mut state = self.lock_state();
+        loop {
+            if !state.in_flight.contains(&key) {
+                return true;
+            }
+            match deadline {
+                None => {
+                    state = self
+                        .drained
+                        .wait(state)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return !state.in_flight.contains(&key);
+                    }
+                    let (next, waited) = self
+                        .drained
+                        .wait_timeout(state, remaining)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state = next;
+                    if waited.timed_out() {
+                        return !state.in_flight.contains(&key);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Waits until the queue holds no pending job and none is running.
+    #[cfg(test)]
+    fn wait_for_drain(&self, timeout: Option<Duration>) -> bool {
+        let deadline = timeout.map(|limit| Instant::now() + limit);
+        let mut state = self.lock_state();
+        loop {
+            if state.pending.is_empty() && state.running.is_none() {
+                return true;
+            }
+            match deadline {
+                None => {
+                    state = self
+                        .drained
+                        .wait(state)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return state.pending.is_empty() && state.running.is_none();
+                    }
+                    let (next, waited) = self
+                        .drained
+                        .wait_timeout(state, remaining)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state = next;
+                    if waited.timed_out() {
+                        return state.pending.is_empty() && state.running.is_none();
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn dropped(&self) -> u64 {
+        self.lock_state().dropped
+    }
+
+    #[cfg(test)]
+    fn coalesced(&self) -> u64 {
+        self.lock_state().coalesced
+    }
+
+    #[cfg(test)]
+    fn finished(&self) -> u64 {
+        self.lock_state().finished
+    }
+
+    /// Stops the writer after queued jobs drain and joins it. Production
+    /// never closes the shared queue; tests close their own.
+    #[cfg(test)]
+    fn close(&self) {
+        let handle = {
+            let mut state = self.lock_state();
+            state.closed = true;
+            state.writer_handle.take()
+        };
+        self.job_available.notify_all();
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// The process-wide save queue (capacity [`MAX_PENDING_ARCHIVE_SAVES`]).
+/// Its writer thread spawns lazily on the first enqueue and lives for the
+/// process: queued jobs hold their shard alive (`Arc<ArchiveInner>`), so
+/// dropping the attached-archive set cannot cancel a write in flight, and
+/// the explicit finish-time save flushes pending jobs synchronously (see
+/// [`PipelineBinaryArchive::save_to_path`]).
+fn shared_save_queue() -> std::sync::Arc<AsyncSaveQueue> {
+    static QUEUE: std::sync::OnceLock<std::sync::Arc<AsyncSaveQueue>> = std::sync::OnceLock::new();
+    std::sync::Arc::clone(QUEUE.get_or_init(|| AsyncSaveQueue::new(MAX_PENDING_ARCHIVE_SAVES)))
+}
 
 /// Bounded wrapper around a device-specific `MTLBinaryArchive` shard.
 ///
@@ -608,9 +938,15 @@ impl PipelineBinaryArchive {
                             render_lookups: 0,
                             recorded_functions: 0,
                             save_count: 0,
+                            queued_saves: 0,
+                            dropped_saves: 0,
                         },
                         serialized: false,
+                        completed_save: None,
                     }),
+                    save_pending: AtomicBool::new(false),
+                    queued_saves: AtomicU64::new(0),
+                    dropped_saves: AtomicU64::new(0),
                 }),
             })
         })
@@ -623,7 +959,10 @@ impl PipelineBinaryArchive {
 
     /// Returns accumulated lookup, recording, and save counters.
     pub fn stats(&self) -> BinaryArchiveStats {
-        self.lock_state().stats
+        let mut stats = self.lock_state().stats;
+        stats.queued_saves = self.inner.queued_saves.load(Ordering::Relaxed);
+        stats.dropped_saves = self.inner.dropped_saves.load(Ordering::Relaxed);
+        stats
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, ArchiveState> {
@@ -644,6 +983,23 @@ impl PipelineBinaryArchive {
         }
     }
 
+    /// Non-blocking form of [`Self::lock_for_search`]: `None` when this
+    /// shard's lock is currently held (by a creation search, a harvest, or
+    /// the writer thread serializing this shard), so the caller can search
+    /// the remaining settled/loaded shards instead of waiting on this one.
+    /// Skipping a contended shard is a search miss for that shard only;
+    /// pipeline creation itself still proceeds from source.
+    pub(crate) fn try_lock_for_search(&self) -> Option<PipelineArchiveSearchGuard<'_>> {
+        self.inner
+            .state
+            .try_lock()
+            .ok()
+            .map(|state| PipelineArchiveSearchGuard {
+                archive: self,
+                state,
+            })
+    }
+
     /// Locks every shard in slice order (the legacy full-search fallback).
     /// Ascending attach order matches
     /// [`Self::compile_compute_pipeline_with_archives`], so concurrent
@@ -651,6 +1007,25 @@ impl PipelineBinaryArchive {
     /// never wait on a second shard while holding theirs.
     pub(crate) fn lock_all_for_search(archives: &[Self]) -> Vec<PipelineArchiveSearchGuard<'_>> {
         archives.iter().map(Self::lock_for_search).collect()
+    }
+
+    /// Non-blocking multi-shard form of [`Self::lock_all_for_search`]:
+    /// locks, in attach order, only the shards whose lock is free right
+    /// now, returning each acquired guard with its shard index. Contended
+    /// shards (a search or the writer's serialize in progress on them) are
+    /// skipped -- the caller searches the acquired shards only. Because
+    /// acquisition never waits, this cannot deadlock against a blocking
+    /// locker, and acquired guards keep attach order.
+    pub(crate) fn try_lock_all_for_search(
+        archives: &[Self],
+    ) -> Vec<(usize, PipelineArchiveSearchGuard<'_>)> {
+        archives
+            .iter()
+            .enumerate()
+            .filter_map(|(index, archive)| {
+                archive.try_lock_for_search().map(|guard| (index, guard))
+            })
+            .collect()
     }
 
     /// Underlying `MTLBinaryArchive` object address, stable for this
@@ -715,12 +1090,19 @@ impl PipelineBinaryArchive {
         NSArray::from_slice(&archive_refs)
     }
 
-    /// Builds a compute pipeline state searching every archive in `archives`.
+    /// Builds a compute pipeline state searching the archives in `archives`.
     ///
-    /// Each archive in the slice records one archive lookup, matching the
+    /// The search is non-blocking per shard: shards whose lock is held
+    /// (by a concurrent creation, or by the archive writer serializing
+    /// that shard) are skipped for this build and only the acquired
+    /// shards are searched, so a build never waits behind a whole-shard
+    /// write. When every shard is contended the pipeline is created
+    /// without searching any archive -- a miss, compiled from source.
+    /// Each *searched* archive records one archive lookup, matching the
     /// single-archive [`Self::compile_compute_pipeline`] counter when the
-    /// slice has one element. Fails without creating a pipeline when the
-    /// slice is empty rather than silently compiling without any archive.
+    /// slice has one element and it is uncontended. Fails without creating
+    /// a pipeline when the slice is empty rather than silently compiling
+    /// without any archive.
     pub fn compile_compute_pipeline_with_archives(
         device: &ProtocolObject<dyn MTLDevice>,
         function: &ProtocolObject<dyn MTLFunction>,
@@ -733,18 +1115,27 @@ impl PipelineBinaryArchive {
             ));
         }
         autoreleasepool(|_| {
-            // Hold every searched shard's own lock across the search, in
-            // attach order, instead of relying on a caller-held global lock.
-            let mut guards: Vec<std::sync::MutexGuard<'_, ArchiveState>> = archives
-                .iter()
-                .map(|archive| archive.lock_state())
-                .collect();
+            // Try-lock every shard in attach order (never waits, so no
+            // deadlock against blocking lockers); hold the acquired
+            // shards' locks across the search as before.
+            let mut guards: Vec<(usize, PipelineArchiveSearchGuard<'_>)> =
+                Self::try_lock_all_for_search(archives);
             let descriptor = MTLComputePipelineDescriptor::new();
             descriptor.setComputeFunction(Some(function));
-            let ns_archives = Self::archives_array(archives);
-            descriptor.setBinaryArchives(Some(&ns_archives));
-            for guard in guards.iter_mut() {
-                guard.stats.archive_lookups = guard.stats.archive_lookups.saturating_add(1);
+            let ns_archives = if guards.is_empty() {
+                None
+            } else {
+                let searched: Vec<&ProtocolObject<dyn MTLBinaryArchive>> = guards
+                    .iter()
+                    .map(|(_, guard)| &*guard.archive.inner.archive)
+                    .collect();
+                let array = NSArray::from_slice(&searched);
+                descriptor.setBinaryArchives(Some(&array));
+                Some(array)
+            };
+            for (_, guard) in guards.iter_mut() {
+                guard.state.stats.archive_lookups =
+                    guard.state.stats.archive_lookups.saturating_add(1);
             }
             let created = device
                 .newComputePipelineStateWithDescriptor_options_reflection_error(
@@ -758,6 +1149,7 @@ impl PipelineBinaryArchive {
                         error.localizedDescription().to_string(),
                     )
                 });
+            drop(ns_archives);
             drop(guards);
             created
         })
@@ -794,6 +1186,154 @@ impl PipelineBinaryArchive {
         })
     }
 
+    /// Queue key identifying this shard object in the writer queue: the
+    /// `ArchiveInner` address, stable across wrapper clones/moves.
+    fn inner_key(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.inner) as usize
+    }
+
+    /// Whether an asynchronous save for this shard object is queued or
+    /// running on the writer thread. Lock-free; never waits on the shard.
+    pub(crate) fn save_pending(&self) -> bool {
+        self.inner.save_pending.load(Ordering::Acquire)
+    }
+
+    /// Takes this object's finished asynchronous save, if the writer has
+    /// recorded one. Non-blocking (`try_lock`): while the shard lock is
+    /// held -- by the writer recording the outcome, or by a concurrent
+    /// creation search -- this returns `None` and a later poll collects
+    /// the record. The compute autosave poll uses this to perform the
+    /// reopen-and-replace step on a build thread *after* the write, so
+    /// the write itself never runs on a build thread.
+    pub(crate) fn poll_completed_save(&self) -> Option<CompletedArchiveSave> {
+        let mut state = self.inner.state.try_lock().ok()?;
+        state.completed_save.take()
+    }
+
+    /// Enqueues an asynchronous save of this archive to `path` on the
+    /// shared writer thread and returns immediately.
+    ///
+    /// The cheap path checks (leaf symlink refusal, parent directory,
+    /// file name) run synchronously here so bad-path errors surface at
+    /// enqueue time, exactly as the inline save reported them; the writer
+    /// re-validates before writing. Everything expensive -- the shard
+    /// lock held across `serializeToURL`, the temp-file sync, and the
+    /// rename -- runs on the writer thread and is recorded as a
+    /// [`CompletedArchiveSave`] for [`Self::poll_completed_save`] (or for
+    /// the finish-time flush in [`Self::save_to_path`]) to collect.
+    /// Functions harvested between enqueue and the writer's latch are
+    /// included in the write; harvests after the latch are refused by the
+    /// usual serialized-once admission rule until the caller replaces
+    /// this object with a reopened copy.
+    ///
+    /// Never blocks on a running write: if a save for this object is
+    /// already queued/running the request coalesces into it
+    /// ([`ArchiveSaveEnqueue::Coalesced`]); if the bounded writer queue
+    /// ([`MAX_PENDING_ARCHIVE_SAVES`]) is full the request is dropped and
+    /// counted ([`ArchiveSaveEnqueue::DroppedFull`],
+    /// [`BinaryArchiveStats::dropped_saves`]) with the object left
+    /// unserialized for a later retry.
+    pub(crate) fn enqueue_save_to_path(
+        &self,
+        path: &Path,
+    ) -> Result<ArchiveSaveEnqueue, MetalError> {
+        validate_save_target(path)?;
+        // Best-effort synchronous short-circuits when the shard lock is
+        // free: an already-recorded completion covers this request, and
+        // an already-serialized object fails here with the same error the
+        // inline save would return. When the lock is contended (creation
+        // in progress, or the writer mid-serialize) skip the check -- the
+        // writer's own latch/record logic resolves those cases, and the
+        // outcome is collected through the completion record.
+        if let Ok(state) = self.inner.state.try_lock() {
+            if state.completed_save.is_some() {
+                return Ok(ArchiveSaveEnqueue::Coalesced);
+            }
+            ensure_not_serialized(state.serialized)?;
+        }
+        if self
+            .inner
+            .save_pending
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(ArchiveSaveEnqueue::Coalesced);
+        }
+        let inner = std::sync::Arc::clone(&self.inner);
+        let job_path = path.to_path_buf();
+        let job: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
+            let outcome = serialize_shard_to_path(&inner, &job_path)
+                .map_err(|error| (error.operation, error.detail));
+            {
+                let mut state = inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                record_completed_save(
+                    &mut state,
+                    CompletedArchiveSave {
+                        path: job_path,
+                        outcome,
+                    },
+                );
+            }
+            // Clear the pending flag only after the completion record is
+            // stored, so flush waiters that observe the flag clearing (or
+            // the queue key disappearing right after) always find it.
+            inner.save_pending.store(false, Ordering::Release);
+        });
+        match shared_save_queue().enqueue(self.inner_key(), job) {
+            ArchiveSaveEnqueue::Queued => {
+                self.inner.queued_saves.fetch_add(1, Ordering::Relaxed);
+                Ok(ArchiveSaveEnqueue::Queued)
+            }
+            ArchiveSaveEnqueue::Coalesced => {
+                // Another job for this object is already in flight (the
+                // flag CAS normally makes this unreachable); the dropped
+                // closure recorded nothing, so clear the flag we set.
+                self.inner.save_pending.store(false, Ordering::Release);
+                Ok(ArchiveSaveEnqueue::Coalesced)
+            }
+            ArchiveSaveEnqueue::DroppedFull => {
+                self.inner.save_pending.store(false, Ordering::Release);
+                self.inner.dropped_saves.fetch_add(1, Ordering::Relaxed);
+                Ok(ArchiveSaveEnqueue::DroppedFull)
+            }
+        }
+    }
+
+    /// Finish-time flush consumed by [`Self::save_to_path`]: waits for a
+    /// pending asynchronous save of this object to complete, then takes
+    /// its recorded outcome when it was written to `path`. Returns `None`
+    /// when no asynchronous save is outstanding or recorded (the caller
+    /// then performs the inline save as before), and the recorded error
+    /// when the writer's save to a *different* path already consumed this
+    /// object's single serialize.
+    fn flush_completed_save_for(&self, path: &Path) -> Option<Result<u64, MetalError>> {
+        if self.save_pending() {
+            // Finite job (at most one whole-shard serialize): wait without
+            // a timeout so the finish-time save keeps its previous
+            // complete-the-write semantics.
+            let _ = shared_save_queue().wait_for_key(self.inner_key(), None);
+        }
+        let record = self.lock_state().completed_save.take()?;
+        if record.path != path {
+            return Some(Err(MetalError::new(
+                "serializeToURL",
+                format!(
+                    "binary archive was already saved asynchronously to {}; \
+                     reopen or reattach a fresh archive object instead of serializing it twice",
+                    record.path.display()
+                ),
+            )));
+        }
+        Some(
+            record
+                .outcome
+                .map_err(|(operation, detail)| MetalError::new(operation, detail)),
+        )
+    }
+
     /// Atomically serializes this archive to `path` via a sibling temp file and rename.
     ///
     /// The serialized temp file is flushed to storage with `sync_all`
@@ -801,6 +1341,12 @@ impl PipelineBinaryArchive {
     /// `path`, so a crash cannot expose a renamed-but-unsynced or partially
     /// written archive. Zero-length serialized output is rejected as an
     /// error rather than installed at `path`.
+    ///
+    /// If an asynchronous save for this object is pending (see
+    /// [`Self::enqueue_save_to_path`]), this first flushes it: the call
+    /// waits for the writer to finish that job and returns its outcome
+    /// when it targeted the same `path`, so finish-time saves complete
+    /// pending writes instead of racing or skipping them.
     ///
     /// Serialized-once: each archive object may be serialized at most
     /// once. `serialized` is latched immediately before the
@@ -814,139 +1360,165 @@ impl PipelineBinaryArchive {
     /// already-serialized object stayed attached; reopen/reattach a
     /// fresh archive object to save again.
     pub fn save_to_path(&mut self, path: &Path) -> Result<u64, MetalError> {
-        let _ = inspect_leaf_path(path, "save_binary_archive")?;
-        let parent = path
-            .parent()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .ok_or_else(|| {
-                MetalError::new("save_binary_archive", "archive path must name a directory")
-            })?;
-        let parent_meta = fs::metadata(parent).map_err(|error| {
-            MetalError::new(
-                "save_binary_archive",
-                format!("archive parent directory unavailable: {error}"),
-            )
-        })?;
-        if !parent_meta.is_dir() {
-            return Err(MetalError::new(
-                "save_binary_archive",
-                "archive parent path is not a directory",
-            ));
+        validate_save_target(path)?;
+        if let Some(flushed) = self.flush_completed_save_for(path) {
+            return flushed;
         }
-
-        let file_name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .filter(|name| !name.is_empty())
-            .ok_or_else(|| {
-                MetalError::new(
-                    "save_binary_archive",
-                    "archive file name must be valid UTF-8",
-                )
-            })?;
-
-        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-        if fs::symlink_metadata(&temp_path).is_ok() {
-            return Err(MetalError::new(
-                "save_binary_archive",
-                "temporary archive path already exists",
-            ));
-        }
-
-        let url = path_to_file_url(&temp_path, "save_binary_archive")?;
-        // Hold only this shard's lock across the whole save: no concurrent
-        // add/search on this shard can interleave with `serializeToURL`,
-        // while other shards stay usable.
-        let mut state = self.lock_state();
-        let mut trace = BinaryArchiveTraceGuard::begin(
-            "serialize_to_url",
-            self.trace_identity(),
-            format!(
-                "path={} already_serialized={}",
-                path.display(),
-                state.serialized
-            ),
-        );
-        if let Err(error) = ensure_not_serialized(state.serialized) {
-            trace.set_outcome("rejected_already_serialized");
-            drop(trace);
-            return Err(error);
-        }
-        // Latch before the Metal call: from here on this object must
-        // never be serialized again, even if serialization succeeds but
-        // a later validation/sync/rename step fails.
-        state.serialized = true;
-        let serialize_result = autoreleasepool(|_| {
-            self.inner
-                .archive
-                .serializeToURL_error(&url)
-                .map_err(|error| {
-                    MetalError::new("serializeToURL", error.localizedDescription().to_string())
-                })
-        });
-        trace.set_outcome(if serialize_result.is_ok() {
-            "ok"
-        } else {
-            "err"
-        });
-        drop(trace);
-        if let Err(err) = serialize_result {
-            let _ = fs::remove_file(&temp_path);
-            return Err(err);
-        }
-
-        let written_len = match fs::symlink_metadata(&temp_path) {
-            Ok(meta) if meta.file_type().is_file() => meta.len(),
-            Ok(_) => {
-                let _ = fs::remove_file(&temp_path);
-                return Err(MetalError::new(
-                    "save_binary_archive",
-                    "serialized archive is not a regular file",
-                ));
-            }
-            Err(error) => {
-                let _ = fs::remove_file(&temp_path);
-                return Err(MetalError::new(
-                    "save_binary_archive",
-                    format!("failed to stat serialized archive: {error}"),
-                ));
-            }
-        };
-
-        if let Err(error) = validate_serialized_archive_len(written_len) {
-            let _ = fs::remove_file(&temp_path);
-            return Err(error);
-        }
-
-        // Flush the serialized bytes to storage before the rename so the
-        // replacement at `path` is never a renamed-but-unsynced file.
-        if let Err(error) = fs::OpenOptions::new()
-            .write(true)
-            .open(&temp_path)
-            .and_then(|file| file.sync_all())
-        {
-            let _ = fs::remove_file(&temp_path);
-            return Err(MetalError::new(
-                "save_binary_archive",
-                format!("failed to sync serialized archive: {error}"),
-            ));
-        }
-        sync_parent_dir_best_effort(parent);
-
-        fs::rename(&temp_path, path).map_err(|error| {
-            let _ = fs::remove_file(&temp_path);
-            MetalError::new(
-                "save_binary_archive",
-                format!("failed to replace archive file: {error}"),
-            )
-        })?;
-        // Best-effort: make the rename itself durable where the filesystem
-        // supports directory fsync.
-        sync_parent_dir_best_effort(parent);
-        state.stats.save_count = state.stats.save_count.saturating_add(1);
-        Ok(written_len)
+        serialize_shard_to_path(&self.inner, path)
     }
+}
+
+/// Synchronous save-target checks shared by the inline save, the async
+/// enqueue, and the writer thread's re-validation: leaf symlink refusal,
+/// an existing parent directory, and a usable UTF-8 file name. Returns
+/// the parent directory and file name the temp path is built from.
+/// Rejected-on-path-grounds calls never consume the one serialize.
+fn validate_save_target(path: &Path) -> Result<(&Path, &str), MetalError> {
+    let _ = inspect_leaf_path(path, "save_binary_archive")?;
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .ok_or_else(|| {
+            MetalError::new("save_binary_archive", "archive path must name a directory")
+        })?;
+    let parent_meta = fs::metadata(parent).map_err(|error| {
+        MetalError::new(
+            "save_binary_archive",
+            format!("archive parent directory unavailable: {error}"),
+        )
+    })?;
+    if !parent_meta.is_dir() {
+        return Err(MetalError::new(
+            "save_binary_archive",
+            "archive parent path is not a directory",
+        ));
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            MetalError::new(
+                "save_binary_archive",
+                "archive file name must be valid UTF-8",
+            )
+        })?;
+    Ok((parent, file_name))
+}
+
+/// The whole-shard serialize body, run either inline by
+/// [`PipelineBinaryArchive::save_to_path`] or on the archive writer
+/// thread for an enqueued save. Holds only this shard's lock across the
+/// write, exactly as the inline save always has, so no concurrent
+/// add/search on this shard interleaves with `serializeToURL` while
+/// other shards stay usable; which thread waits on that lock is the only
+/// difference between the two callers. The on-disk result (sibling temp
+/// file, length validation, `sync_all`, atomic rename) is unchanged.
+fn serialize_shard_to_path(inner: &ArchiveInner, path: &Path) -> Result<u64, MetalError> {
+    let (parent, file_name) = validate_save_target(path)?;
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    if fs::symlink_metadata(&temp_path).is_ok() {
+        return Err(MetalError::new(
+            "save_binary_archive",
+            "temporary archive path already exists",
+        ));
+    }
+    let url = path_to_file_url(&temp_path, "save_binary_archive")?;
+    // Hold only this shard's lock across the whole save: no concurrent
+    // add/search on this shard can interleave with `serializeToURL`,
+    // while other shards stay usable.
+    let mut state = inner
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut trace = BinaryArchiveTraceGuard::begin(
+        "serialize_to_url",
+        format!(
+            "{:p}",
+            Retained::as_ptr(&inner.archive).cast::<std::ffi::c_void>()
+        ),
+        format!(
+            "path={} already_serialized={}",
+            path.display(),
+            state.serialized
+        ),
+    );
+    if let Err(error) = ensure_not_serialized(state.serialized) {
+        trace.set_outcome("rejected_already_serialized");
+        drop(trace);
+        return Err(error);
+    }
+    // Latch before the Metal call: from here on this object must
+    // never be serialized again, even if serialization succeeds but
+    // a later validation/sync/rename step fails.
+    state.serialized = true;
+    let serialize_result = autoreleasepool(|_| {
+        inner.archive.serializeToURL_error(&url).map_err(|error| {
+            MetalError::new("serializeToURL", error.localizedDescription().to_string())
+        })
+    });
+    trace.set_outcome(if serialize_result.is_ok() {
+        "ok"
+    } else {
+        "err"
+    });
+    drop(trace);
+    if let Err(err) = serialize_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err);
+    }
+
+    let written_len = match fs::symlink_metadata(&temp_path) {
+        Ok(meta) if meta.file_type().is_file() => meta.len(),
+        Ok(_) => {
+            let _ = fs::remove_file(&temp_path);
+            return Err(MetalError::new(
+                "save_binary_archive",
+                "serialized archive is not a regular file",
+            ));
+        }
+        Err(error) => {
+            let _ = fs::remove_file(&temp_path);
+            return Err(MetalError::new(
+                "save_binary_archive",
+                format!("failed to stat serialized archive: {error}"),
+            ));
+        }
+    };
+
+    if let Err(error) = validate_serialized_archive_len(written_len) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+
+    // Flush the serialized bytes to storage before the rename so the
+    // replacement at `path` is never a renamed-but-unsynced file.
+    if let Err(error) = fs::OpenOptions::new()
+        .write(true)
+        .open(&temp_path)
+        .and_then(|file| file.sync_all())
+    {
+        let _ = fs::remove_file(&temp_path);
+        return Err(MetalError::new(
+            "save_binary_archive",
+            format!("failed to sync serialized archive: {error}"),
+        ));
+    }
+    sync_parent_dir_best_effort(parent);
+
+    fs::rename(&temp_path, path).map_err(|error| {
+        let _ = fs::remove_file(&temp_path);
+        MetalError::new(
+            "save_binary_archive",
+            format!("failed to replace archive file: {error}"),
+        )
+    })?;
+    // Best-effort: make the rename itself durable where the filesystem
+    // supports directory fsync.
+    sync_parent_dir_best_effort(parent);
+    state.stats.save_count = state.stats.save_count.saturating_add(1);
+    Ok(written_len)
 }
 
 /// Validates the length of a serialized archive temp file: zero-length
@@ -1147,11 +1719,16 @@ fn path_to_file_url(path: &Path, op: &'static str) -> Result<Retained<NSURL>, Me
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::sync::{Arc, atomic::AtomicU64, mpsc};
+    use std::time::Duration;
+
     use super::{
-        BinaryArchiveStats, HarvestAdmission, MAX_ARCHIVE_BYTES, MAX_ATTACHED_BINARY_ARCHIVES,
+        ArchiveSaveEnqueue, ArchiveState, AsyncSaveQueue, BinaryArchiveStats, CompletedArchiveSave,
+        HarvestAdmission, MAX_ARCHIVE_BYTES, MAX_ATTACHED_BINARY_ARCHIVES,
         MAX_HARVESTED_FUNCTIONS_PER_SHARD, binary_archive_identity_dir, ensure_not_serialized,
-        fnv1a_64, harvest_admission, sanitize_device_slug, shard_file_names, shard_index,
-        validate_attached_archive_count, validate_serialized_archive_len,
+        fnv1a_64, harvest_admission, record_completed_save, sanitize_device_slug, shard_file_names,
+        shard_index, validate_attached_archive_count, validate_serialized_archive_len,
     };
 
     #[test]
@@ -1244,7 +1821,149 @@ mod tests {
         assert_eq!(stats.render_lookups, 0);
         assert_eq!(stats.recorded_functions, 0);
         assert_eq!(stats.save_count, 0);
+        assert_eq!(stats.queued_saves, 0);
+        assert_eq!(stats.dropped_saves, 0);
         assert!(!stats.opened_existing);
+    }
+
+    #[test]
+    fn completed_save_record_is_write_once_and_preserves_first_outcome() {
+        // The writer records exactly one outcome per shard object: a
+        // duplicate job for the already-serialized object (which the
+        // serialize-once latch rejects) must not overwrite the outcome of
+        // the save that actually wrote the file, so the poll/flush that
+        // collects it sees the bytes that were saved.
+        let mut state = ArchiveState {
+            stats: BinaryArchiveStats::default(),
+            serialized: false,
+            completed_save: None,
+        };
+        assert!(record_completed_save(
+            &mut state,
+            CompletedArchiveSave {
+                path: PathBuf::from("shard-00.metallib"),
+                outcome: Ok(4096),
+            }
+        ));
+        assert!(!record_completed_save(
+            &mut state,
+            CompletedArchiveSave {
+                path: PathBuf::from("shard-00.metallib"),
+                outcome: Err(("serializeToURL", "boom".to_string())),
+            }
+        ));
+        let record = state.completed_save.expect("first outcome preserved");
+        assert_eq!(record.path, PathBuf::from("shard-00.metallib"));
+        assert_eq!(record.outcome, Ok(4096));
+    }
+
+    #[test]
+    fn async_queue_enqueue_does_not_block_on_slow_writer() {
+        // Mock slow writer: the running job blocks on a channel until the
+        // test releases it. Enqueue must return immediately (this test
+        // would hang at the enqueue if it waited on the writer), a
+        // bounded flush must report not-drained while the writer is
+        // gated, and draining after release completes both jobs.
+        let queue = AsyncSaveQueue::new(4);
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let ran = std::sync::Arc::new(AtomicU64::new(0));
+        let ran_job = std::sync::Arc::clone(&ran);
+        let gated: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+            ran_job.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert_eq!(
+            queue.enqueue(1, gated),
+            ArchiveSaveEnqueue::Queued,
+            "enqueue returns queued without waiting for the gated writer"
+        );
+        started_rx.recv().expect("writer picked up the gated job");
+        // A second key also enqueues behind the slow writer, lock-free.
+        let ran_second = std::sync::Arc::new(AtomicU64::new(0));
+        let ran_second_job = std::sync::Arc::clone(&ran_second);
+        let second: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
+            ran_second_job.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert_eq!(queue.enqueue(2, second), ArchiveSaveEnqueue::Queued);
+        // Bounded flush times out while the writer is still gated; the
+        // gated job has not run to completion yet.
+        assert!(!queue.wait_for_key(1, Some(Duration::from_millis(50))));
+        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 0);
+        release_tx.send(()).expect("release the gated writer");
+        assert!(queue.wait_for_key(1, None), "flush completes the gated job");
+        assert!(queue.wait_for_drain(Some(Duration::from_secs(5))));
+        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(ran_second.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(queue.finished(), 2);
+        queue.close();
+    }
+
+    #[test]
+    fn async_queue_drops_beyond_capacity_counts_and_recovers() {
+        // Capacity 1: with the writer gated on job A and job B pending,
+        // a duplicate for B coalesces, a new key C is dropped and counted
+        // (its closure never runs), and after draining the same key as a
+        // finished job accepts new work again (the settled object's
+        // successor save, in queue terms).
+        let queue = AsyncSaveQueue::new(1);
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let ran_a = std::sync::Arc::new(AtomicU64::new(0));
+        let ran_a_job = std::sync::Arc::clone(&ran_a);
+        let job_a: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+            ran_a_job.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        let counter_job = |counter: &Arc<AtomicU64>| -> Box<dyn FnOnce() + Send + 'static> {
+            let counter = std::sync::Arc::clone(counter);
+            Box::new(move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        let ran_b = std::sync::Arc::new(AtomicU64::new(0));
+        let ran_c = std::sync::Arc::new(AtomicU64::new(0));
+        assert_eq!(queue.enqueue(1, job_a), ArchiveSaveEnqueue::Queued);
+        started_rx.recv().expect("writer gated on job A");
+        assert_eq!(
+            queue.enqueue(2, counter_job(&ran_b)),
+            ArchiveSaveEnqueue::Queued,
+            "first pending job fits the capacity"
+        );
+        assert_eq!(
+            queue.enqueue(2, counter_job(&ran_b)),
+            ArchiveSaveEnqueue::Coalesced,
+            "duplicate key coalesces into the pending job"
+        );
+        assert_eq!(
+            queue.enqueue(3, counter_job(&ran_c)),
+            ArchiveSaveEnqueue::DroppedFull,
+            "pending queue full: new key is dropped, never blocking"
+        );
+        assert_eq!(queue.dropped(), 1);
+        assert_eq!(queue.coalesced(), 1);
+        release_tx.send(()).expect("release the gated writer");
+        assert!(queue.wait_for_drain(Some(Duration::from_secs(5))));
+        assert_eq!(ran_a.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(ran_b.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            ran_c.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "dropped job never ran"
+        );
+        assert_eq!(queue.finished(), 2);
+        // After completion the key is free again: a successor save for
+        // the same shard object (a reopened replacement, in production)
+        // enqueues normally.
+        assert_eq!(
+            queue.enqueue(1, counter_job(&ran_a)),
+            ArchiveSaveEnqueue::Queued
+        );
+        assert!(queue.wait_for_drain(Some(Duration::from_secs(5))));
+        assert_eq!(queue.finished(), 3);
+        queue.close();
     }
 
     #[test]
@@ -1317,5 +2036,87 @@ mod tests {
         assert_eq!(many.len(), 101);
         assert_eq!(many[99], "shard-99.metallib");
         assert_eq!(many[100], "shard-100.metallib");
+    }
+
+    /// Device-level round trip of the asynchronous autosave: 33 distinct
+    /// kernels cross the autosave interval (32 recorded functions), which
+    /// now enqueues the write instead of serializing inline. The finish
+    /// save must complete the pending write (or the already-polled
+    /// replacement), and a cold context must execute the early kernels
+    /// from the persisted file. Kernels harvested inside the pending
+    /// window past the writer's serialize latch are not asserted
+    /// persisted: whether they joined the write is timing-dependent, and
+    /// skipping them is the documented harvest semantics.
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[test]
+    fn async_autosave_enqueue_and_finish_flush_roundtrip_on_device() {
+        use crate::compute::NativeCompute;
+
+        let dir = std::env::temp_dir().join(format!(
+            "xenora-async-autosave-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("shard-00.metallib");
+        let inputs = [1u32, 2, 3, 4];
+        let expected: Vec<u32> = inputs.iter().map(|v| v ^ 0x5a5a_5a5a).collect();
+        let kernel = |index: u32| {
+            format!(
+                "#include <metal_stdlib>\nusing namespace metal;\n\
+                 kernel void k{index}(device const uint *input [[buffer(0)]], \
+                 device uint *output [[buffer(1)]], \
+                 uint index [[thread_position_in_grid]]) \
+                 {{ output[index] = input[index] ^ 0x5a5a5a5au; }}"
+            )
+        };
+
+        let ctx = NativeCompute::new().expect("Metal context should open");
+        ctx.attach_binary_archives_from_paths(std::slice::from_ref(&path))
+            .expect("attach archive from path");
+        for index in 0..33_u32 {
+            let entry = format!("k{index}");
+            assert_eq!(
+                ctx.run_words(&kernel(index), &entry, &inputs)
+                    .expect("run distinct kernel"),
+                expected,
+                "build {index} succeeds while the autosave write is async"
+            );
+        }
+        let stats = ctx.binary_archive_stats().expect("archive stats present");
+        assert!(
+            stats.queued_saves >= 1,
+            "crossing the autosave interval enqueued an async save: {stats:?}"
+        );
+        let saved = ctx
+            .save_binary_archives(std::slice::from_ref(&path))
+            .expect("finish save flushes any pending async write");
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0] > 0, "finish save wrote a non-empty archive");
+        assert_eq!(
+            std::fs::metadata(&path).expect("archive file exists").len(),
+            saved[0]
+        );
+
+        let cold = NativeCompute::new().expect("second Metal context should open");
+        let reopened = cold
+            .open_binary_archive(&path)
+            .expect("reopen async-saved archive");
+        cold.attach_binary_archive(reopened)
+            .expect("attach reopened archive");
+        assert_eq!(
+            cold.run_words(&kernel(0), "k0", &inputs)
+                .expect("cold first kernel"),
+            expected
+        );
+        assert_eq!(
+            cold.run_words(&kernel(31), "k31", &inputs)
+                .expect("cold kernel at the autosave boundary"),
+            expected
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

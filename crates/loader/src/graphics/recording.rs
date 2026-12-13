@@ -1149,6 +1149,8 @@ impl GraphicsContext {
                 range_base,
                 slots,
                 revision: 0,
+                guest_write_epoch: 0,
+                mirror_records: HashMap::new(),
             },
         );
         Ok(handle)
@@ -1306,10 +1308,12 @@ impl GraphicsContext {
         if source_count <= copied_small.len() {
             for (index, value) in destination_range.zip(copied_small) {
                 destination.slots.set(index, value)?;
+                destination.mirror_records.remove(&index);
             }
         } else {
             for (index, value) in destination_range.zip(copied) {
                 destination.slots.set(index, value)?;
+                destination.mirror_records.remove(&index);
             }
         }
         destination.revision = destination.revision.saturating_add(1);
@@ -1377,6 +1381,7 @@ impl GraphicsContext {
                 .filter(|heap| heap.handle == dst_heap)
                 .ok_or(GraphicsError::InvalidDescriptor)?;
             destination.slots.set(dst_index as usize, descriptor)?;
+            destination.mirror_records.remove(&(dst_index as usize));
             if !touched.contains(&dst_heap.id) {
                 touched.push(dst_heap.id);
             }
@@ -1544,6 +1549,11 @@ impl GraphicsContext {
             ));
         }
         heap.slots.set(index as usize, Some(descriptor))?;
+        // The host slot changed under any guest record the re-mirror
+        // associated with it; drop the association so the next draw
+        // re-learns it from live guest bytes instead of adopting this
+        // slot's old descriptor into a plain-store copy elsewhere.
+        heap.mirror_records.remove(&(index as usize));
         heap.revision = heap.revision.saturating_add(1);
         Ok(())
     }

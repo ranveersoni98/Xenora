@@ -942,9 +942,332 @@ fn slot86_register_deferred_retry(
         // compile to whichever bind first asks for the pipeline on the
         // guest thread. Best-effort: a full queue or a duplicate of an
         // already-queued compile leaves the entry unclaimed for the
-        // existing budgeted inline bind path.
-        slot86_prewarm_try_enqueue(objects, pipeline, shared, graphics);
+        // existing budgeted inline bind path. A pipeline whose cache
+        // key a previous run (or this one) bound successfully is queued
+        // on the priority lane instead (SLOT86_USED_PIPELINES below):
+        // creation enumerates far more pipelines than any run draws
+        // from, so previously drawn work must not sit behind
+        // never-drawn creations in the normal lane.
+        let priority = slot86_used_pipelines_contains_snapshot(&shared);
+        slot86_prewarm_try_enqueue(objects, pipeline, shared, graphics, priority);
     }
+}
+
+// SLOT86_USED_PIPELINES: cross-run record of pipeline cache keys that a
+// run actually bound successfully (promoted at first bind by
+// `slot86_retry_deferred_on_bind`), most-recent-first, capped at 8192
+// entries. At deferred-snapshot registration a key in this list queues
+// on the prewarm priority lane (see `slot86_register_deferred_retry`),
+// so pipelines a previous run drew from compile ahead of pipelines
+// that were only ever created. The Metal drawn summary
+// (`drawn-summary.txt`, written by the CLI's binary-archive session
+// from `NativeCompute::drawn_pipeline_key_hashes`) is not reachable
+// from this file: it stores truncated u64 hashes in the Metal
+// prepared-pipeline key domain, which cannot be matched against the
+// loader's exact-content cache keys, and its directory identity needs
+// Metal-only inputs (device name, Apple GPU family, latched shader
+// validation) the loader does not have. So the used list keeps its own
+// small file, one BLAKE3 hex digest per line of the STABLE pipeline
+// identity (`slot86_used_identity` below: shader code, derived spec,
+// numeric census records, depth/stencil -- explicitly NOT the dedup
+// cache key, which embeds the per-process `state_token` and runtime
+// device handle and would never match across runs). Recording is
+// throttled (a dirty counter flushed at most about once a second after
+// 64 changes, and after 10 s with any change), so first-bind and
+// creation paths never rewrite the whole file synchronously per
+// pipeline; the in-memory list is authoritative within the run.
+// beside the binary archives: in `XENORA_BINARY_ARCHIVE_DIR` when set
+// (absolute only, mirroring the archive session; that directory also
+// holds `drawn-summary.txt`), else under
+// `~/Library/Caches/local.xenora.Xenora/metal-binary-archives/` (the
+// `macos_cache_directory` pattern in `output_path.rs`, beside the
+// per-identity archive subdirectories). Writes are atomic (temporary
+// beside the target, then rename, as the drawn summary does) and
+// fail-open: a lost record only means ordinary-lane prewarm next run.
+// `XENORA_PSO_PREWARM=0` disables the list with the pool: nothing is
+// loaded, checked, recorded, or written.
+const SLOT86_USED_PIPELINES_MAX: usize = 8192;
+const SLOT86_USED_PIPELINES_FILE: &str = "pso-used-pipelines.txt";
+
+struct Slot86UsedPipelines {
+    /// Most-recent-first order; the persisted file order.
+    order: VecDeque<[u8; 32]>,
+    set: std::collections::BTreeSet<[u8; 32]>,
+    loaded: bool,
+    /// Order changes not yet flushed to the file (throttled writer).
+    unsaved: usize,
+    last_save: Option<Instant>,
+}
+
+static SLOT86_USED_PIPELINES: Mutex<Slot86UsedPipelines> = Mutex::new(Slot86UsedPipelines {
+    order: VecDeque::new(),
+    set: std::collections::BTreeSet::new(),
+    loaded: false,
+    unsaved: 0,
+    last_save: None,
+});
+
+fn slot86_used_digest(cache_key: &[u8]) -> [u8; 32] {
+    slot86_blake3(cache_key)
+}
+
+fn slot86_used_hex(digest: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut text = String::with_capacity(64);
+    for byte in digest {
+        text.push(HEX[(byte >> 4) as usize] as char);
+        text.push(HEX[(byte & 0xf) as usize] as char);
+    }
+    text
+}
+
+fn slot86_used_parse_hex(line: &str) -> Option<[u8; 32]> {
+    let bytes = line.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let nibble = |byte: u8| -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut digest = [0u8; 32];
+    for (index, pair) in bytes.chunks_exact(2).enumerate() {
+        digest[index] = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+    }
+    Some(digest)
+}
+
+impl Slot86UsedPipelines {
+    fn new() -> Self {
+        Self {
+            order: VecDeque::new(),
+            set: std::collections::BTreeSet::new(),
+            loaded: false,
+            unsaved: 0,
+            last_save: None,
+        }
+    }
+
+    /// Moves `digest` to the most-recent front (inserting and evicting
+    /// the least-recent entry past the cap when new). Returns whether
+    /// the order changed, i.e. whether the file needs a rewrite.
+    fn note(&mut self, digest: [u8; 32]) -> bool {
+        if self.set.contains(&digest) {
+            if self.order.front() == Some(&digest) {
+                return false;
+            }
+            if let Some(at) = self.order.iter().position(|held| *held == digest) {
+                self.order.remove(at);
+            }
+            self.order.push_front(digest);
+            return true;
+        }
+        self.set.insert(digest);
+        self.order.push_front(digest);
+        if self.order.len() > SLOT86_USED_PIPELINES_MAX {
+            if let Some(evicted) = self.order.pop_back() {
+                self.set.remove(&evicted);
+            }
+        }
+        true
+    }
+}
+
+fn slot86_used_pipelines_path() -> Option<std::path::PathBuf> {
+    // Unit tests exercise save/load on explicit paths; the global
+    // wrappers must not read or write a developer's real cache during
+    // `cargo test` (the in-memory list still operates under test).
+    #[cfg(test)]
+    {
+        return None;
+    }
+    #[cfg(not(test))]
+    {
+        if let Some(raw) = std::env::var_os("XENORA_BINARY_ARCHIVE_DIR") {
+            let dir = std::path::PathBuf::from(raw);
+            if !dir.is_absolute() {
+                return None;
+            }
+            return Some(dir.join(SLOT86_USED_PIPELINES_FILE));
+        }
+        let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
+        let cache = crate::output_path::macos_cache_directory(&home).ok()?;
+        Some(
+            cache
+                .join("metal-binary-archives")
+                .join(SLOT86_USED_PIPELINES_FILE),
+        )
+    }
+}
+
+fn slot86_used_load(path: &std::path::Path) -> VecDeque<[u8; 32]> {
+    use std::io::BufRead as _;
+    let mut order = VecDeque::new();
+    let Ok(file) = std::fs::File::open(path) else {
+        return order;
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    // The file is most-recent-first and we only ever write the capped
+    // list, so scanning is bounded well past the cap for stray lines.
+    for line in std::io::BufReader::new(file)
+        .lines()
+        .take(SLOT86_USED_PIPELINES_MAX * 2)
+    {
+        let Ok(line) = line else { break };
+        let Some(digest) = slot86_used_parse_hex(line.trim()) else {
+            continue;
+        };
+        if seen.insert(digest) {
+            order.push_back(digest);
+            if order.len() >= SLOT86_USED_PIPELINES_MAX {
+                break;
+            }
+        }
+    }
+    order
+}
+
+fn slot86_used_save(
+    path: &std::path::Path,
+    order: &VecDeque<[u8; 32]>,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut text = String::with_capacity(order.len() * 65 + 128);
+    text.push_str("# pso used pipelines: BLAKE3(pipeline cache key) hex, most-recent-first\n");
+    for digest in order {
+        text.push_str(&slot86_used_hex(digest));
+        text.push('\n');
+    }
+    let tmp_path = path.with_extension(format!("tmp-{}", std::process::id()));
+    let written = std::fs::write(&tmp_path, &text).and_then(|()| std::fs::rename(&tmp_path, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    written
+}
+
+fn slot86_used_ensure_loaded(used: &mut Slot86UsedPipelines) {
+    if used.loaded {
+        return;
+    }
+    used.loaded = true;
+    let Some(path) = slot86_used_pipelines_path() else {
+        return;
+    };
+    for digest in slot86_used_load(&path) {
+        if used.set.insert(digest) {
+            used.order.push_back(digest);
+        }
+    }
+}
+
+/// Stable cross-run pipeline identity for the used list: final shader
+/// code, derived `PipelineSpec`, numeric census records, and
+/// depth/stencil state -- the same content encodings the dedup cache
+/// key uses, minus its per-process parts (`state_token` = address of
+/// `ServicesState`, runtime device handle, V36 root handle). Those
+/// change every run, so a persisted digest of the dedup key would
+/// never match next run. A false positive here only earns a pipeline
+/// the priority lane (a scheduling hint), never a wrong pipeline: the
+/// compile itself still runs from the snapshot.
+fn slot86_used_identity_parts(
+    vertex_code: &[u8],
+    pixel_code: &[u8],
+    spec: &crate::graphics_pipeline::PipelineSpec,
+    numeric: &[crate::cci::PhoenixV3Program],
+    depth_stencil: Option<([u32; 2], [u32; 7])>,
+) -> Vec<u8> {
+    let mut key = Vec::new();
+    slot86_pso_cache_bytes(&mut key, vertex_code);
+    slot86_pso_cache_bytes(&mut key, pixel_code);
+    slot86_pso_cache_spec(&mut key, spec);
+    slot86_pso_cache_usize(&mut key, numeric.len());
+    for program in numeric {
+        slot86_pso_cache_record(&mut key, &program.record);
+    }
+    match depth_stencil {
+        Some((depth, stencil)) => {
+            key.push(1);
+            for value in depth.iter().chain(stencil.iter()) {
+                slot86_pso_cache_u32(&mut key, *value);
+            }
+        }
+        None => key.push(0),
+    }
+    key
+}
+
+fn slot86_used_identity(snapshot: &Slot86DeferredRetrySnapshot) -> Vec<u8> {
+    slot86_used_identity_parts(
+        &snapshot.vertex_code,
+        &snapshot.pixel_code,
+        &snapshot.spec,
+        &snapshot.numeric,
+        snapshot.depth_stencil,
+    )
+}
+
+/// Whether this pipeline was bound successfully by this or a previous
+/// run. Loads the persisted list on first use; a missing or unreadable
+/// file simply yields an empty list.
+fn slot86_used_pipelines_contains_snapshot(snapshot: &Slot86DeferredRetrySnapshot) -> bool {
+    if !slot86_prewarm_enabled() {
+        return false;
+    }
+    let digest = slot86_used_digest(&slot86_used_identity(snapshot));
+    let mut used = SLOT86_USED_PIPELINES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    slot86_used_ensure_loaded(&mut used);
+    used.set.contains(&digest)
+}
+
+/// Records a pipeline identity as most-recently used. Persistence is
+/// throttled: the dirty counter flushes only after 64 changes and at
+/// least a second since the last save, or after 10 s with any change
+/// pending -- never a whole-file rewrite per bind. The first flush in
+/// a run happens at 64 changes. Best-effort: a persistence failure
+/// keeps the dirty counter and never affects the caller.
+fn slot86_note_used_identity(identity: &[u8]) {
+    if !slot86_prewarm_enabled() {
+        return;
+    }
+    let digest = slot86_used_digest(identity);
+    let mut used = SLOT86_USED_PIPELINES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    slot86_used_ensure_loaded(&mut used);
+    if !used.note(digest) {
+        return;
+    }
+    used.unsaved += 1;
+    let due = match used.last_save {
+        None => used.unsaved >= 64,
+        Some(at) => {
+            (used.unsaved >= 64 && at.elapsed() >= Duration::from_secs(1))
+                || at.elapsed() >= Duration::from_secs(10)
+        }
+    };
+    if due {
+        if let Some(path) = slot86_used_pipelines_path() {
+            if slot86_used_save(&path, &used.order).is_ok() {
+                used.unsaved = 0;
+                used.last_save = Some(Instant::now());
+            }
+        }
+    }
+}
+
+fn slot86_note_used_snapshot(snapshot: &Slot86DeferredRetrySnapshot) {
+    slot86_note_used_identity(&slot86_used_identity(snapshot));
 }
 
 // SLOT86_PREWARM_POOL: background prewarm of deferred snapshots.
@@ -977,13 +1300,28 @@ fn slot86_register_deferred_retry(
 // address was reused meanwhile) destroys its orphaned pipeline instead
 // of writing into the new object's entry.
 //
-// Bounds: two workers, a 512-job queue, and at most one queued/running
+// Bounds: workers = `min(available_parallelism - 2, 6)`, floor 2 (no
+// Metal Shader Converter serialization bottleneck applies here -- the
+// workers compile through the ordinary frontend/Metal pipeline path,
+// so more workers do parallelize; six caps the RAM of concurrent
+// compiles), a 512-job queue per lane, and at most one queued/running
 // compile per pipeline-cache key (the enumeration creates the same
 // content many times; distinct handles sharing a key fall back to the
-// budgeted inline bind path). When the queue is full the entry is left
-// unclaimed, so shedding prewarm work degrades to today's behaviour
-// rather than blocking creation. `XENORA_PSO_PREWARM=0` disables the
-// pool entirely (creation and bind behaviour unchanged).
+// budgeted inline bind path). When the relevant lane is full the entry
+// is left unclaimed, so shedding prewarm work degrades to today's
+// behaviour rather than blocking creation. `XENORA_PSO_PREWARM=0`
+// disables the pool entirely (creation and bind behaviour unchanged).
+//
+// Priority lanes: the queue is two FIFO lanes popped priority-first.
+// Jobs for pipelines already requested at bind (the waiting loop in
+// `dxil.rs` re-enters `slot86_retry_deferred_on_bind`, which promotes
+// its still-queued job to the priority lane) and jobs whose cache key
+// a previous run bound successfully (SLOT86_USED_PIPELINES above) jump
+// ahead of creation-only prewarm jobs, instead of a drawn pipeline's
+// compile sitting behind hundreds of never-drawn creations while the
+// bind falls back to an inline compile on the guest thread. Promotion
+// only moves an already-admitted job between lanes; claims, dedup, and
+// shedding of new enqueues are unchanged.
 //
 // Lifecycle: workers are spawned lazily on first enqueue, are named
 // `xenora-pso-prewarm`, and park on a condvar when idle. They are
@@ -992,8 +1330,27 @@ fn slot86_register_deferred_retry(
 // drop could run a shutdown, and process exit simply abandons the
 // parked threads. Dropping queued jobs mid-compile is unnecessary
 // because every job owns its inputs (`Arc` snapshot + graphicsArc).
-const SLOT86_PREWARM_WORKERS: usize = 2;
+const SLOT86_PREWARM_WORKERS_MIN: usize = 2;
+const SLOT86_PREWARM_WORKERS_MAX: usize = 6;
 const SLOT86_PREWARM_QUEUE_MAX: usize = 512;
+
+/// Worker count for `parallelism` logical cores:
+/// `min(parallelism - 2, 6)`, floored at 2 so a small machine still
+/// gets a pipelined pool. Two cores are left for the guest thread and
+/// host runtime; six caps concurrent-compile RAM.
+fn slot86_prewarm_worker_count_for(parallelism: usize) -> usize {
+    parallelism
+        .saturating_sub(2)
+        .clamp(SLOT86_PREWARM_WORKERS_MIN, SLOT86_PREWARM_WORKERS_MAX)
+}
+
+fn slot86_prewarm_worker_count() -> usize {
+    let parallelism = std::thread::available_parallelism().map_or(
+        SLOT86_PREWARM_WORKERS_MIN,
+        |count| count.get(),
+    );
+    slot86_prewarm_worker_count_for(parallelism)
+}
 
 struct Slot86PrewarmJob {
     key: Slot86DeferredRetryKey,
@@ -1002,15 +1359,64 @@ struct Slot86PrewarmJob {
 }
 
 struct Slot86PrewarmInner {
+    /// Creation-only prewarm jobs, FIFO.
     queue: VecDeque<Slot86PrewarmJob>,
+    /// Bind-requested (promoted at bind) and previously-used jobs,
+    /// FIFO, always popped before `queue`.
+    priority_queue: VecDeque<Slot86PrewarmJob>,
     /// Cache keys with a queued or running compile, for dedup.
     active_cache_keys: BTreeMap<Vec<u8>, ()>,
 }
 
 static SLOT86_PREWARM_INNER: Mutex<Slot86PrewarmInner> = Mutex::new(Slot86PrewarmInner {
     queue: VecDeque::new(),
+    priority_queue: VecDeque::new(),
     active_cache_keys: BTreeMap::new(),
 });
+
+/// Pops the next job: priority lane first, then the normal lane.
+fn slot86_prewarm_pop_front(inner: &mut Slot86PrewarmInner) -> Option<Slot86PrewarmJob> {
+    inner
+        .priority_queue
+        .pop_front()
+        .or_else(|| inner.queue.pop_front())
+}
+
+/// Moves `key`'s queued job from the normal lane to the back of the
+/// priority lane. Returns false when no normal-lane job matches (the
+/// job is already prioritized, already running, or was never queued);
+/// the entry's `in_flight` claim is untouched either way.
+fn slot86_prewarm_promote_in(
+    inner: &mut Slot86PrewarmInner,
+    key: &Slot86DeferredRetryKey,
+) -> bool {
+    let Some(at) = inner.queue.iter().position(|job| job.key == *key) else {
+        return false;
+    };
+    let Some(job) = inner.queue.remove(at) else {
+        return false;
+    };
+    inner.priority_queue.push_back(job);
+    true
+}
+
+/// Promotes `key`'s queued prewarm job so waiting binds reach it
+/// before creation-only work queued ahead of it. A no-op when the job
+/// is already running (the bind waiting loop already waits on that
+/// compile) or was never admitted. Locks only the pool inner; the
+/// caller must not hold the retry registry across this call, keeping
+/// the pool-inner-then-registry lock order.
+fn slot86_prewarm_promote(key: &Slot86DeferredRetryKey) {
+    let promoted = {
+        let mut inner = SLOT86_PREWARM_INNER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        slot86_prewarm_promote_in(&mut inner, key)
+    };
+    if promoted {
+        SLOT86_PREWARM_CV.notify_one();
+    }
+}
 static SLOT86_PREWARM_CV: std::sync::Condvar = std::sync::Condvar::new();
 static SLOT86_PREWARM_STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
@@ -1023,7 +1429,7 @@ fn slot86_prewarm_enabled() -> bool {
 
 fn slot86_prewarm_ensure_pool() {
     SLOT86_PREWARM_STARTED.get_or_init(|| {
-        for _ in 0..SLOT86_PREWARM_WORKERS {
+        for _ in 0..slot86_prewarm_worker_count() {
             let spawned = std::thread::Builder::new()
                 .name("xenora-pso-prewarm".into())
                 .spawn(|| {
@@ -1042,16 +1448,20 @@ fn slot86_prewarm_ensure_pool() {
 }
 
 /// Claims the retry entry for `pipeline` and queues its snapshot for
-/// background compilation. Returns false (entry left unclaimed, bind
-/// falls back to the budgeted inline path) when prewarm is disabled,
-/// the queue is full, or the same cache key is already queued/running
-/// for another handle. Lock order is pool-inner then retry-registry;
-/// the worker never holds both at once.
+/// background compilation, on the priority lane when `priority` (the
+/// cache key was bound successfully before; see
+/// SLOT86_USED_PIPELINES) and the normal lane otherwise. Returns false
+/// (entry left unclaimed, bind falls back to the budgeted inline path)
+/// when prewarm is disabled, the target lane is full, or the same
+/// cache key is already queued/running for another handle. Lock order
+/// is pool-inner then retry-registry; the worker never holds both at
+/// once.
 fn slot86_prewarm_try_enqueue(
     objects: &Mutex<Objects>,
     pipeline: u64,
     snapshot: Arc<Slot86DeferredRetrySnapshot>,
     graphics: &Arc<Mutex<crate::graphics::GraphicsContext>>,
+    priority: bool,
 ) -> bool {
     if !slot86_prewarm_enabled() {
         return false;
@@ -1061,7 +1471,12 @@ fn slot86_prewarm_try_enqueue(
     let mut inner = SLOT86_PREWARM_INNER
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if inner.queue.len() >= SLOT86_PREWARM_QUEUE_MAX {
+    let lane_full = if priority {
+        inner.priority_queue.len() >= SLOT86_PREWARM_QUEUE_MAX
+    } else {
+        inner.queue.len() >= SLOT86_PREWARM_QUEUE_MAX
+    };
+    if lane_full {
         return false;
     }
     if let Some(cache_key) = &snapshot.cache_key {
@@ -1093,11 +1508,16 @@ fn slot86_prewarm_try_enqueue(
     if let Some(cache_key) = &snapshot.cache_key {
         inner.active_cache_keys.insert(cache_key.clone(), ());
     }
-    inner.queue.push_back(Slot86PrewarmJob {
+    let job = Slot86PrewarmJob {
         key,
         snapshot,
         graphics: Arc::clone(graphics),
-    });
+    };
+    if priority {
+        inner.priority_queue.push_back(job);
+    } else {
+        inner.queue.push_back(job);
+    }
     drop(inner);
     SLOT86_PREWARM_CV.notify_one();
     true
@@ -1110,7 +1530,7 @@ fn slot86_prewarm_worker() {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             loop {
-                if let Some(job) = inner.queue.pop_front() {
+                if let Some(job) = slot86_prewarm_pop_front(&mut inner) {
                     break job;
                 }
                 inner = SLOT86_PREWARM_CV
@@ -1359,7 +1779,9 @@ fn slot86_note_retry_failure(key: Slot86DeferredRetryKey, at: Instant) {
 /// another bind's inline retry -- see `SLOT86_PREWARM_POOL`), the
 /// timestamp guard still covers its last failure, or the shared budget
 /// is spent, this either promotes a prewarm compile that already landed
-/// (no compilation, no budget spent on this thread) or, as the fallback,
+/// (no compilation, no budget spent on this thread) -- promoting its
+/// still-queued job to the prewarm priority lane when a worker has not
+/// picked it up yet -- or, as the fallback,
 /// compiles synchronously on this thread within the budget (no
 /// watchdog-fed unbounded wait exists to feed -- the compile itself is
 /// the wait, and the guard/bank bound its repetition); on success
@@ -1374,7 +1796,8 @@ fn slot86_retry_deferred_on_bind(
     device_ptr: u64,
 ) -> Slot86RetryOutcome {
     let key = slot86_deferred_retry_key(objects, pipeline);
-    let (snapshot, prewarmed) = {
+    let mut promote_queued = false;
+    let claimed = {
         let mut retries = match SLOT86_DEFERRED_RETRIES.lock() {
             Ok(retries) => retries,
             Err(_) => return Slot86RetryOutcome::Failed("retry registry poisoned".into()),
@@ -1399,19 +1822,32 @@ fn slot86_retry_deferred_on_bind(
         // runs on this thread.
         if let Some(handle) = entry.prewarmed.take() {
             entry.in_flight = true;
-            (snapshot, Some(handle))
+            Some((snapshot, Some(handle)))
         } else if entry.in_flight
             || !slot86_retry_guard_allows(entry.last_failure, Instant::now())
         {
             // `in_flight` here is either a prewarm worker compiling or
             // another bind's inline retry; the caller's waiting loop
-            // distinguishes the two by re-reading the flag.
-            return Slot86RetryOutcome::RefusedRecent;
+            // distinguishes the two by re-reading the flag. When the
+            // claim is a still-queued prewarm job, this bind is what
+            // the job was waiting for: promote it to the priority lane
+            // (after the registry lock drops, keeping the pool-inner
+            // lock order) so it jumps ahead of creation-only work
+            // queued before it instead of leaving this bind to fall
+            // back to an inline compile after its wait expires.
+            promote_queued = entry.in_flight;
+            None
         } else {
             entry.in_flight = true;
             entry.attempts += 1;
-            (snapshot, None)
+            Some((snapshot, None))
         }
+    };
+    let Some((snapshot, prewarmed)) = claimed else {
+        if promote_queued {
+            slot86_prewarm_promote(&key);
+        }
+        return Slot86RetryOutcome::RefusedRecent;
     };
     // The shared budget gates only an inline compile on this thread
     // (the fallback when no prewarm landed, was queued, or was shed);
@@ -1532,6 +1968,10 @@ fn slot86_retry_deferred_on_bind(
                     },
                 );
             }
+            // SLOT86_USED_PIPELINES: this was a successful first bind --
+            // remember the stable identity across runs so its next
+            // creation queues on the priority lane.
+            slot86_note_used_snapshot(&snapshot);
             if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
                 eprintln!(
                     "[SLOT86-RETRY] pipeline={pipeline:#x} promoted handle={} at first bind",
@@ -1548,6 +1988,9 @@ fn slot86_retry_deferred_on_bind(
             if let Ok(mut retries) = SLOT86_DEFERRED_RETRIES.lock() {
                 retries.remove(&key);
             }
+            // The racing bind already promoted (and recorded) this
+            // pipeline; recording again only refreshes recency.
+            slot86_note_used_snapshot(&snapshot);
             Slot86RetryOutcome::Promoted(existing)
         }
         Promote::Gone => {
@@ -2375,6 +2818,19 @@ fn slot86_create_pipeline_state(
                 }
                 m.write_u64(a.r9, entry.pointer)
                     .map_err(ExitReason::MemoryFault)?;
+                // SLOT86_USED_PIPELINES: binds of an already-compiled
+                // pipeline never re-enter this file (the Rdna2 bind
+                // path returns in dxil.rs), so a successful cache-hit
+                // creation is the reachable success signal here. The
+                // LRU cap bounds never-drawn pollution; writes are
+                // throttled in `slot86_note_used_identity`.
+                slot86_note_used_identity(&slot86_used_identity_parts(
+                    vertex_code,
+                    pixel_code,
+                    &spec,
+                    &numeric,
+                    pipeline_depth_stencil,
+                ));
                 return Ok(0);
             }
         }
@@ -2632,6 +3088,17 @@ fn slot86_create_pipeline_state(
                     },
                 );
             }
+            // SLOT86_USED_PIPELINES: synchronous creation success is
+            // recorded like a cache hit (see above); a later deferred
+            // creation of the same content in lazy mode then queues
+            // on the priority lane.
+            slot86_note_used_identity(&slot86_used_identity_parts(
+                vertex_code,
+                pixel_code,
+                &spec,
+                &numeric,
+                pipeline_depth_stencil,
+            ));
             Ok(0)
         }
         result => {
@@ -3763,6 +4230,172 @@ mod pso_tests {
             assert_ne!(object.handle, GraphicsHandle::NULL);
             assert!(!objects.0.get(&list).unwrap().dxil_suppressed);
         }
+    }
+
+    #[test]
+    fn pso_prewarm_priority_lane_pops_first_and_promotion_moves_jobs() {
+        // Worker count: min(parallelism - 2, 6), floored at 2.
+        assert_eq!(slot86_prewarm_worker_count_for(0), 2);
+        assert_eq!(slot86_prewarm_worker_count_for(1), 2);
+        assert_eq!(slot86_prewarm_worker_count_for(2), 2);
+        assert_eq!(slot86_prewarm_worker_count_for(3), 2);
+        assert_eq!(slot86_prewarm_worker_count_for(4), 2);
+        assert_eq!(slot86_prewarm_worker_count_for(7), 5);
+        assert_eq!(slot86_prewarm_worker_count_for(8), 6);
+        assert_eq!(slot86_prewarm_worker_count_for(16), 6);
+
+        // A real snapshot to carry in dummy jobs (its contents never
+        // compile here; only queue order is exercised).
+        let (state, registry, objects, mut m, device) = device_setup();
+        write_vs_ps_stream(&mut m);
+        m.write_u64(0x20920, 0xdead_beef).unwrap();
+        assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20920), 0);
+        let deferred = m.read_u64(0x20920).unwrap();
+        wait_prewarm_settled(&objects, deferred);
+        let snapshot = {
+            let key = slot86_deferred_retry_key(&objects, deferred);
+            let retries = SLOT86_DEFERRED_RETRIES.lock().unwrap();
+            retries
+                .get(&key)
+                .expect("retry entry recorded")
+                .snapshot
+                .clone()
+                .expect("retryable snapshot")
+        };
+        // SLOT86_USED_PIPELINES stability: per-process fields (device
+        // pointer/handle, dedup cache key with its state token) must
+        // not change the used-list identity, or persisted digests
+        // could never match the next run.
+        {
+            let mut other = (*snapshot).clone();
+            other.device_ptr ^= 0xffff;
+            other.dev_handle = GraphicsHandle::NULL;
+            other.cache_key = Some(vec![9, 9, 9]);
+            assert_eq!(
+                slot86_used_identity(&other),
+                slot86_used_identity(&snapshot),
+                "used identity excludes per-process state"
+            );
+            slot86_note_used_snapshot(&snapshot);
+            assert!(slot86_used_pipelines_contains_snapshot(&other));
+        }
+        let make_job = |ptr: u64| Slot86PrewarmJob {
+            key: (0, ptr),
+            snapshot: Arc::clone(&snapshot),
+            graphics: Arc::clone(&state.graphics),
+        };
+
+        // Priority lane pops before every queued normal-lane job.
+        let mut inner = Slot86PrewarmInner {
+            queue: VecDeque::from([make_job(101), make_job(102)]),
+            priority_queue: VecDeque::from([make_job(103)]),
+            active_cache_keys: BTreeMap::new(),
+        };
+        assert_eq!(
+            slot86_prewarm_pop_front(&mut inner).unwrap().key,
+            (0, 103),
+            "priority job runs before queued prewarm jobs"
+        );
+        assert_eq!(slot86_prewarm_pop_front(&mut inner).unwrap().key, (0, 101));
+        assert_eq!(slot86_prewarm_pop_front(&mut inner).unwrap().key, (0, 102));
+        assert!(slot86_prewarm_pop_front(&mut inner).is_none());
+
+        // Bind-time promotion moves a still-queued normal job behind
+        // no other normal work, ahead of jobs queued before it.
+        let mut inner = Slot86PrewarmInner {
+            queue: VecDeque::from([make_job(201), make_job(202), make_job(203)]),
+            priority_queue: VecDeque::new(),
+            active_cache_keys: BTreeMap::new(),
+        };
+        assert!(slot86_prewarm_promote_in(&mut inner, &(0, 202)));
+        assert!(
+            !slot86_prewarm_promote_in(&mut inner, &(0, 202)),
+            "already on the priority lane"
+        );
+        assert!(
+            !slot86_prewarm_promote_in(&mut inner, &(0, 999)),
+            "unknown key (e.g. already running) is a no-op"
+        );
+        assert_eq!(slot86_prewarm_pop_front(&mut inner).unwrap().key, (0, 202));
+        assert_eq!(slot86_prewarm_pop_front(&mut inner).unwrap().key, (0, 201));
+        assert_eq!(slot86_prewarm_pop_front(&mut inner).unwrap().key, (0, 203));
+    }
+
+    #[test]
+    fn pso_used_pipelines_roundtrip_cap_and_recency() {
+        let digest_a = slot86_used_digest(b"used-key-a");
+        let digest_b = slot86_used_digest(b"used-key-b");
+        let digest_c = slot86_used_digest(b"used-key-c");
+        assert_ne!(digest_a, digest_b);
+
+        let mut used = Slot86UsedPipelines::new();
+        assert!(used.note(digest_a));
+        assert!(used.note(digest_b));
+        // Re-noting the front entry changes nothing; re-noting an
+        // older entry moves it to most-recent without duplicating.
+        assert!(!used.note(digest_b));
+        assert!(used.note(digest_a));
+        assert!(!used.note(digest_a));
+        assert_eq!(used.order.len(), 2);
+        assert_eq!(used.order.front(), Some(&digest_a));
+        assert_eq!(used.order.back(), Some(&digest_b));
+        assert!(used.set.contains(&digest_a) && used.set.contains(&digest_b));
+        assert!(!used.set.contains(&digest_c));
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "xenora-pso-used-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(SLOT86_USED_PIPELINES_FILE);
+        slot86_used_save(&path, &used.order).unwrap();
+        assert_eq!(
+            slot86_used_load(&path),
+            used.order,
+            "used-list roundtrip preserves most-recent-first order"
+        );
+
+        // Junk lines are skipped, duplicates collapse to their first
+        // (most-recent) occurrence, and uppercase hex parses.
+        let junk_path = dir.join("junk.txt");
+        std::fs::write(
+            &junk_path,
+            format!(
+                "# header\n\n{}\nnot-a-digest\n{}\n{}\nshort\n",
+                slot86_used_hex(&digest_a),
+                slot86_used_hex(&digest_b).to_uppercase(),
+                slot86_used_hex(&digest_a),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            slot86_used_load(&junk_path),
+            VecDeque::from([digest_a, digest_b])
+        );
+        assert!(
+            slot86_used_load(&dir.join("absent.txt")).is_empty(),
+            "missing file loads as an empty list"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Cap: the least-recent entry is evicted past 8192.
+        let digest_of = |i: u64| {
+            let mut digest = [0u8; 32];
+            digest[..8].copy_from_slice(&i.to_le_bytes());
+            digest
+        };
+        let mut capped = Slot86UsedPipelines::new();
+        for i in 0..=SLOT86_USED_PIPELINES_MAX as u64 {
+            assert!(capped.note(digest_of(i)));
+        }
+        assert_eq!(capped.order.len(), SLOT86_USED_PIPELINES_MAX);
+        assert_eq!(capped.order.front(), Some(&digest_of(8192)));
+        assert_eq!(capped.order.back(), Some(&digest_of(1)));
+        assert!(!capped.set.contains(&digest_of(0)));
     }
 
     #[test]

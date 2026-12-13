@@ -29,6 +29,12 @@ const BC_HISTORY: usize = 256;
 const BC_DICT: usize = 255;
 const BC_LOW: u32 = 1 << 24;
 const BC_ROUND_BYTES: usize = 8;
+/// Blocks decoded per chunk. The lane pass fills a reusable records
+/// buffer of at most this many blocks and those blocks are rebuilt
+/// before the next chunk's lanes start, so the records allocation is
+/// bounded by one chunk (16384 blocks * 32 records bytes = 512 KiB for
+/// the paired formats) instead of the whole stream.
+const BC_CHUNK_BLOCKS: usize = 16384;
 
 const BC_TABLE_SIZE: usize = BC_MODELS * BC_BUCKETS * 2
     + 256
@@ -240,7 +246,10 @@ fn bc_table_parse(bytes: &[u8]) -> Result<BcTables, ()> {
 
 fn bc_builtin_tables() -> Result<&'static BcTables, ()> {
     static TABLES: std::sync::OnceLock<Result<BcTables, ()>> = std::sync::OnceLock::new();
-    TABLES.get_or_init(|| bc_table_parse(BC_TABLE_BYTES)).as_ref().map_err(|_| ())
+    TABLES
+        .get_or_init(|| bc_table_parse(BC_TABLE_BYTES))
+        .as_ref()
+        .map_err(|_| ())
 }
 
 /// Decodes BCPack data of BC format `bc` (1 and 3-7) from `src` into
@@ -253,12 +262,37 @@ fn decode_bcp(bc: u8, src: &[u8], dst: &mut [u8]) -> Result<(), ()> {
 }
 
 fn bc_decode_with(bc: u8, src: &[u8], dst: &mut [u8], t: &BcTables) -> Result<(), ()> {
+    bc_decode_with_chunk(bc, src, dst, t, BC_CHUNK_BLOCKS)
+}
+
+/// Chunked decode: lanes fill at most `chunk_blocks` blocks of records,
+/// the chunk is validated and rebuilt into `dst`, then the lanes resume
+/// for the next chunk with their state (rANS state, latches, input
+/// cursor) intact. `records` is allocated once for the largest chunk
+/// with `try_reserve_exact`, so an allocation failure is an `Err`
+/// instead of an aborting infallible allocation, and the buffer never
+/// grows to the whole stream. Rebuild history persists across chunks
+/// because back references reach up to 256 blocks back.
+///
+/// Error visibility in `dst`: a chunk that fails its lane pass or its
+/// BC6/BC7 pre-validation writes nothing of that chunk (validation
+/// runs before any rebuild write of the chunk, which matters when
+/// `dst` is guest backing). Blocks of earlier completed chunks are
+/// already in `dst` when a later chunk fails; before chunking, a
+/// rebuild error likewise left every earlier block written.
+fn bc_decode_with_chunk(
+    bc: u8,
+    src: &[u8],
+    dst: &mut [u8],
+    t: &BcTables,
+    chunk_blocks: usize,
+) -> Result<(), ()> {
     let block_size = match bc {
         1 | 4 => 8,
         3 | 5 | 6 | 7 => 16,
         _ => return Err(()),
     };
-    if dst.is_empty() || !dst.len().is_multiple_of(block_size) {
+    if dst.is_empty() || !dst.len().is_multiple_of(block_size) || chunk_blocks == 0 {
         return Err(());
     }
     let (widths, per): (&[u8], usize) = match bc {
@@ -271,16 +305,184 @@ fn bc_decode_with(bc: u8, src: &[u8], dst: &mut [u8], t: &BcTables) -> Result<()
     };
     let blocks = dst.len() / block_size;
     let stride = widths.len() * per;
-    let mut records = vec![0u8; blocks * stride];
-    bc_run_lanes(t, widths, per, blocks, src, &mut records)?;
-    match bc {
-        1 => bc_rebuild_plain(&records, dst, block_size, &t.bc1, &BC1_W, bc1_residual, bc1_pack, t),
-        3 => bc_rebuild_plain(&records, dst, block_size, &t.bc3, &BC3_W, bc3_residual, bc3_pack, t),
-        4 => bc_rebuild_plain(&records, dst, block_size, &t.bc4, &BC4_W, bc4_residual, bc4_pack, t),
-        5 => bc_rebuild_plain(&records, dst, block_size, &t.bc5, &BC5_W, bc5_residual, bc5_pack, t),
-        6 => bc_rebuild_bc6(&records, dst, &t.bc6),
-        _ => bc_rebuild_bc7(&records, dst, t),
+    let chunk_records = blocks.min(chunk_blocks).checked_mul(stride).ok_or(())?;
+    let mut records = Vec::new();
+    records.try_reserve_exact(chunk_records).map_err(|_| ())?;
+    records.resize(chunk_records, 0);
+    let mut history = match bc {
+        1 | 3 | 4 | 5 => BcHistory::Plain(bc_try_history()?),
+        6 => BcHistory::Bc6(bc_try_history()?),
+        _ => BcHistory::Bc7(bc_try_history()?),
+    };
+    let mut lanes = BcLaneRun::new(widths);
+    let mut first_block = 0;
+    while first_block < blocks {
+        let chunk = (blocks - first_block).min(chunk_blocks);
+        let chunk_len = chunk * stride;
+        lanes.run_chunk(
+            t,
+            per,
+            stride,
+            first_block + chunk,
+            src,
+            &mut records[..chunk_len],
+        )?;
+        bc_validate_chunk(bc, &records[..chunk_len], stride, t)?;
+        bc_rebuild_chunk(
+            bc,
+            &records[..chunk_len],
+            &mut dst[first_block * block_size..(first_block + chunk) * block_size],
+            first_block,
+            block_size,
+            &mut history,
+            t,
+        )?;
+        first_block += chunk;
     }
+    Ok(())
+}
+
+fn bc_try_history<T: Default>() -> Result<Vec<T>, ()> {
+    let mut history = Vec::new();
+    history.try_reserve_exact(BC_HISTORY).map_err(|_| ())?;
+    history.resize_with(BC_HISTORY, Default::default);
+    Ok(history)
+}
+
+enum BcHistory {
+    Plain(Vec<BcPlain>),
+    Bc6(Vec<(Bc6Ep, Bc6Ix)>),
+    Bc7(Vec<(Bc7Ep, Bc7Ix)>),
+}
+
+fn bc_rebuild_chunk(
+    bc: u8,
+    records: &[u8],
+    dst: &mut [u8],
+    first_block: usize,
+    block_size: usize,
+    history: &mut BcHistory,
+    t: &BcTables,
+) -> Result<(), ()> {
+    match bc {
+        1 => {
+            let BcHistory::Plain(history) = history else {
+                return Err(());
+            };
+            bc_rebuild_plain(
+                records,
+                dst,
+                first_block,
+                history,
+                block_size,
+                &t.bc1,
+                &BC1_W,
+                bc1_residual,
+                bc1_pack,
+                t,
+            )
+        }
+        3 => {
+            let BcHistory::Plain(history) = history else {
+                return Err(());
+            };
+            bc_rebuild_plain(
+                records,
+                dst,
+                first_block,
+                history,
+                block_size,
+                &t.bc3,
+                &BC3_W,
+                bc3_residual,
+                bc3_pack,
+                t,
+            )
+        }
+        4 => {
+            let BcHistory::Plain(history) = history else {
+                return Err(());
+            };
+            bc_rebuild_plain(
+                records,
+                dst,
+                first_block,
+                history,
+                block_size,
+                &t.bc4,
+                &BC4_W,
+                bc4_residual,
+                bc4_pack,
+                t,
+            )
+        }
+        5 => {
+            let BcHistory::Plain(history) = history else {
+                return Err(());
+            };
+            bc_rebuild_plain(
+                records,
+                dst,
+                first_block,
+                history,
+                block_size,
+                &t.bc5,
+                &BC5_W,
+                bc5_residual,
+                bc5_pack,
+                t,
+            )
+        }
+        6 => {
+            let BcHistory::Bc6(history) = history else {
+                return Err(());
+            };
+            bc_rebuild_bc6(records, dst, first_block, history, &t.bc6)
+        }
+        _ => {
+            let BcHistory::Bc7(history) = history else {
+                return Err(());
+            };
+            bc_rebuild_bc7(records, dst, first_block, history, t)
+        }
+    }
+}
+
+/// BC6 endpoint modes are `s[30] + 1` and must land in 1..=14.
+fn bc6_mode(s: &[u8]) -> u8 {
+    s[30].wrapping_add(1)
+}
+
+/// The BC7 control word for a record's mode/partition symbols.
+fn bc7_ctrl(s: &[u8], t: &BcTables) -> u16 {
+    t.ctrl7[usize::from(s[31] & 15) << 5 | usize::from(s[30] & 31)]
+}
+
+/// Pre-validates one chunk's BC6 modes / BC7 control words before the
+/// chunk is rebuilt into the caller's destination, so a bad control in
+/// the chunk fails without any block of the chunk being written. The
+/// plain formats have no invalid records and skip this. The rebuilds
+/// keep their own checks (now unreachable for a validated chunk) as a
+/// guard against the two drifting apart.
+fn bc_validate_chunk(bc: u8, records: &[u8], stride: usize, t: &BcTables) -> Result<(), ()> {
+    match bc {
+        6 => {
+            for s in records.chunks_exact(stride) {
+                if !(1..=14).contains(&bc6_mode(s)) {
+                    return Err(());
+                }
+            }
+        }
+        7 => {
+            for s in records.chunks_exact(stride) {
+                if bc7_ctrl(s, t) == 0 {
+                    return Err(());
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 // --- rANS lanes -----------------------------------------------------------
@@ -357,7 +559,11 @@ impl BcLane {
             } else {
                 let offset = slot - t.start[m][b];
                 let q = ((u64::from(offset) * t.recip[m][b]) >> 32) as u32;
-                ((1u32 << (b - 1)) + q, t.freq[m][b], offset - q * t.freq[m][b])
+                (
+                    (1u32 << (b - 1)) + q,
+                    t.freq[m][b],
+                    offset - q * t.freq[m][b],
+                )
             };
             self.x = (x >> 16).wrapping_mul(f).wrapping_add(rem);
             self.out = Some(sym as u8);
@@ -373,68 +579,101 @@ impl BcLane {
     }
 }
 
-/// Runs the lane schedule: each round the lanes step in order and take at
-/// most eight input bytes between them, delivering `per` symbols per lane
-/// per block into `records`. A lane that has delivered a symbol waits for
-/// the others at the same position before stepping again.
-fn bc_run_lanes(
-    t: &BcTables,
-    widths: &[u8],
-    per: usize,
-    blocks: usize,
-    src: &[u8],
-    records: &mut [u8],
-) -> Result<(), ()> {
-    let mut lanes = [BcLane::default(); 16];
-    let lanes = &mut lanes[..widths.len()];
-    for (lane, &width) in lanes.iter_mut().zip(widths) {
-        lane.width = width;
-        lane.need = true;
+/// Resumable lane schedule: each round the lanes step in order and take
+/// at most eight input bytes between them, delivering `per` symbols per
+/// lane per block into the current chunk's records. A lane that has
+/// delivered a symbol waits for the others at the same position before
+/// stepping again. A chunk ends between rounds at a block boundary, so
+/// every piece of schedule state (lane rANS state and pending
+/// latch/output/stall flags, the delivered-symbol mask and idle count,
+/// and the input cursor) carries into the next chunk unchanged; only
+/// `at`, the offset into the records buffer, resets because each chunk
+/// has its own records slice.
+struct BcLaneRun {
+    lanes: [BcLane; 16],
+    lane_count: usize,
+    full: u32,
+    pos: usize,
+    done: u32,
+    idle: u32,
+    at: usize,
+    next: usize,
+}
+
+impl BcLaneRun {
+    fn new(widths: &[u8]) -> Self {
+        let mut lanes = [BcLane::default(); 16];
+        for (lane, &width) in lanes[..widths.len()].iter_mut().zip(widths) {
+            lane.width = width;
+            lane.need = true;
+        }
+        Self {
+            lanes,
+            lane_count: widths.len(),
+            full: (1u32 << widths.len()) - 1,
+            pos: 0,
+            done: 0,
+            idle: 0,
+            at: 0,
+            next: 0,
+        }
     }
-    let stride = widths.len() * per;
-    let full = (1u32 << widths.len()) - 1;
-    let (mut pos, mut done, mut idle, mut at, mut next) = (0usize, 0u32, 0u32, 0usize, 0usize);
-    while pos < blocks * per {
-        let (mut taken, mut moved) = (0u32, false);
-        for (j, lane) in lanes.iter_mut().enumerate() {
-            let bit = 1 << j;
-            let before = taken;
-            if !lane.stalled {
-                lane.step(t);
-            }
-            let waiting = lane.out.is_some() && done & bit != 0;
-            if lane.need && !waiting && taken < BC_ROUND_BYTES as u32 {
-                if let Some(&b) = src.get(next) {
-                    next += 1;
-                    lane.latch = Some(b);
-                    taken += 1;
+
+    /// Runs rounds until `end_block` blocks have been delivered into
+    /// `records` (this chunk's slice, starting at offset 0).
+    fn run_chunk(
+        &mut self,
+        t: &BcTables,
+        per: usize,
+        stride: usize,
+        end_block: usize,
+        src: &[u8],
+        records: &mut [u8],
+    ) -> Result<(), ()> {
+        debug_assert_eq!(self.pos % per, 0, "chunks end at block boundaries");
+        self.at = 0;
+        while self.pos < end_block * per {
+            let (mut taken, mut moved) = (0u32, false);
+            for (j, lane) in self.lanes[..self.lane_count].iter_mut().enumerate() {
+                let bit = 1 << j;
+                let before = taken;
+                if !lane.stalled {
+                    lane.step(t);
+                }
+                let waiting = lane.out.is_some() && self.done & bit != 0;
+                if lane.need && !waiting && taken < BC_ROUND_BYTES as u32 {
+                    if let Some(&b) = src.get(self.next) {
+                        self.next += 1;
+                        lane.latch = Some(b);
+                        taken += 1;
+                    }
+                }
+                lane.stalled = (lane.need && before >= BC_ROUND_BYTES as u32) || waiting;
+                if !lane.stalled
+                    && let Some(sym) = lane.out.take()
+                {
+                    records[self.at + j * per] = sym;
+                    self.done |= bit;
+                    moved = true;
                 }
             }
-            lane.stalled = (lane.need && before >= BC_ROUND_BYTES as u32) || waiting;
-            if !lane.stalled
-                && let Some(sym) = lane.out.take()
-            {
-                records[at + j * per] = sym;
-                done |= bit;
+            if self.done == self.full {
+                self.pos += 1;
+                self.at += if self.pos.is_multiple_of(per) {
+                    stride - per + 1
+                } else {
+                    1
+                };
+                self.done = 0;
                 moved = true;
             }
+            self.idle = if taken > 0 || moved { 0 } else { self.idle + 1 };
+            if self.idle > 3 {
+                return Err(());
+            }
         }
-        if done == full {
-            pos += 1;
-            at += if pos.is_multiple_of(per) {
-                stride - per + 1
-            } else {
-                1
-            };
-            done = 0;
-            moved = true;
-        }
-        idle = if taken > 0 || moved { 0 } else { idle + 1 };
-        if idle > 3 {
-            return Err(());
-        }
+        Ok(())
     }
-    Ok(())
 }
 
 // --- shared reconstruction helpers ---------------------------------------
@@ -538,6 +777,8 @@ const BC5_W: BcWidths = bc_widths([8, 8, 8, 8, 0, 0, 0, 0], 32, 0, true);
 fn bc_rebuild_plain(
     records: &[u8],
     dst: &mut [u8],
+    first_block: usize,
+    history: &mut [BcPlain],
     block_size: usize,
     dict: &[BcPlain],
     w: &BcWidths,
@@ -546,14 +787,14 @@ fn bc_rebuild_plain(
     t: &BcTables,
 ) -> Result<(), ()> {
     let stride = records.len() / (dst.len() / block_size);
-    let mut history = vec![BcPlain::default(); BC_HISTORY];
     let zero = BcPlain::default();
-    for i in 0..dst.len() / block_size {
-        let s = &records[i * stride..(i + 1) * stride];
-        let block = &mut dst[i * block_size..(i + 1) * block_size];
+    for k in 0..dst.len() / block_size {
+        let i = first_block + k;
+        let s = &records[k * stride..(k + 1) * stride];
+        let block = &mut dst[k * block_size..(k + 1) * block_size];
         let (ep_ref, ix_ref) = bc_refs(s, w.paired);
-        let ep_ref = bc_pick(i, ep_ref, &history, dict, &zero).ep;
-        let ix_ref = bc_pick(i, ix_ref, &history, dict, &zero).ix;
+        let ep_ref = bc_pick(i, ep_ref, history, dict, &zero).ep;
+        let ix_ref = bc_pick(i, ix_ref, history, dict, &zero).ix;
         let mut v = residual(t, s);
         for ((val, r), bits) in v.ep.iter_mut().zip(ep_ref).zip(w.ep) {
             *val = (*val).wrapping_add(r) & ((1u16 << bits) - 1) as u8;
@@ -637,7 +878,9 @@ const BC4_CODE: [u64; 8] = [0, 2, 3, 4, 5, 6, 7, 1];
 fn bc1_color(ep: &[u8], ix: &[u8], out: &mut [u8]) {
     let c0 = u16::from(ep[0]) << 11 | u16::from(ep[1]) << 5 | u16::from(ep[2]);
     let c1 = u16::from(ep[3]) << 11 | u16::from(ep[4]) << 5 | u16::from(ep[5]);
-    let bits = (0..16).fold(0, |acc, p| acc | BC1_CODE[usize::from(ix[p] & 3)] << (2 * p));
+    let bits = (0..16).fold(0, |acc, p| {
+        acc | BC1_CODE[usize::from(ix[p] & 3)] << (2 * p)
+    });
     out[..2].copy_from_slice(&c0.to_le_bytes());
     out[2..4].copy_from_slice(&c1.to_le_bytes());
     out[4..8].copy_from_slice(&bits.to_le_bytes());
@@ -645,7 +888,9 @@ fn bc1_color(ep: &[u8], ix: &[u8], out: &mut [u8]) {
 
 /// One BC4 half: endpoints are stored 128 below their decoded value.
 fn bc4_alpha(e0: u8, e1: u8, ix: &[u8], out: &mut [u8]) {
-    let bits = (0..16).fold(0u64, |acc, p| acc | BC4_CODE[usize::from(ix[p] & 7)] << (16 + 3 * p));
+    let bits = (0..16).fold(0u64, |acc, p| {
+        acc | BC4_CODE[usize::from(ix[p] & 7)] << (16 + 3 * p)
+    });
     let v = u64::from(e0 ^ 0x80) | u64::from(e1 ^ 0x80) << 8 | bits;
     out[..8].copy_from_slice(&v.to_le_bytes());
 }
@@ -728,15 +973,21 @@ fn bc7_precision(ctrl: u16) -> [u8; 4] {
     p
 }
 
-fn bc_rebuild_bc7(records: &[u8], dst: &mut [u8], t: &BcTables) -> Result<(), ()> {
+fn bc_rebuild_bc7(
+    records: &[u8],
+    dst: &mut [u8],
+    first_block: usize,
+    history: &mut [(Bc7Ep, Bc7Ix)],
+    t: &BcTables,
+) -> Result<(), ()> {
     let blocks = dst.len() / 16;
-    let mut history = vec![(Bc7Ep::default(), Bc7Ix::default()); BC_HISTORY];
     let zero = (Bc7Ep::default(), Bc7Ix::default());
-    for i in 0..blocks {
-        let s = &records[i * 32..(i + 1) * 32];
-        let block = &mut dst[i * 16..(i + 1) * 16];
+    for k in 0..blocks {
+        let i = first_block + k;
+        let s = &records[k * 32..(k + 1) * 32];
+        let block = &mut dst[k * 16..(k + 1) * 16];
         let (ep_ref, ix_ref) = bc_refs(s, true);
-        let ctrl = t.ctrl7[usize::from(s[31] & 15) << 5 | usize::from(s[30] & 31)];
+        let ctrl = bc7_ctrl(s, t);
         if ctrl == 0 {
             return Err(());
         }
@@ -748,10 +999,28 @@ fn bc_rebuild_bc7(records: &[u8], dst: &mut [u8], t: &BcTables) -> Result<(), ()
         let if3 = |v: u8| if three { v } else { 0 };
         let stored = [
             [s[4], s[5], s[6], s[7], s[8], s[9], or0(s[10]), or0(s[11])],
-            [s[12], s[13], s[14], s[15], s[16], s[17], or0(s[18]), or0(s[19])],
-            [s[20], s[21], if3(s[10]), if3(s[11]), if3(s[18]), if3(s[19]), 0, 0],
+            [
+                s[12],
+                s[13],
+                s[14],
+                s[15],
+                s[16],
+                s[17],
+                or0(s[18]),
+                or0(s[19]),
+            ],
+            [
+                s[20],
+                s[21],
+                if3(s[10]),
+                if3(s[11]),
+                if3(s[18]),
+                if3(s[19]),
+                0,
+                0,
+            ],
         ];
-        let r = bc_pick(i, ep_ref, &history, &t.bc7, &zero).0;
+        let r = bc_pick(i, ep_ref, history, &t.bc7, &zero).0;
         let mut ep = Bc7Ep {
             ctrl,
             ..Default::default()
@@ -774,7 +1043,7 @@ fn bc_rebuild_bc7(records: &[u8], dst: &mut [u8], t: &BcTables) -> Result<(), ()
             }
         }
         let bits = BC7_INDEX[mode];
-        let rx = bc_pick(i, ix_ref, &history, &t.bc7, &zero).1;
+        let rx = bc_pick(i, ix_ref, history, &t.bc7, &zero).1;
         let mut ix = Bc7Ix {
             bits,
             ..Default::default()
@@ -835,9 +1104,7 @@ fn bc7_pack(ep: &Bc7Ep, ix: &Bc7Ix, prec: [u8; 4], out: &mut [u8]) {
     }
     match mode {
         1 => (0..subsets).for_each(|row| w.put(field(row, 0, prec[0]) & 1, 1)),
-        m if bc7_has_pbits(m) => {
-            (0..ends).for_each(|e| w.put(field(e / 2, e % 2, prec[0]) & 1, 1))
-        }
+        m if bc7_has_pbits(m) => (0..ends).for_each(|e| w.put(field(e / 2, e % 2, prec[0]) & 1, 1)),
         _ => {}
     }
     let anchors: &[u8] = match subsets {
@@ -1011,9 +1278,14 @@ fn bc6_index_bits(mode: u8) -> u8 {
     }
 }
 
-fn bc_rebuild_bc6(records: &[u8], dst: &mut [u8], dict: &[(Bc6Ep, Bc6Ix)]) -> Result<(), ()> {
+fn bc_rebuild_bc6(
+    records: &[u8],
+    dst: &mut [u8],
+    first_block: usize,
+    history: &mut [(Bc6Ep, Bc6Ix)],
+    dict: &[(Bc6Ep, Bc6Ix)],
+) -> Result<(), ()> {
     let blocks = dst.len() / 16;
-    let mut history = vec![(Bc6Ep::default(), Bc6Ix::default()); BC_HISTORY];
     let zero = (
         Bc6Ep::default(),
         Bc6Ix {
@@ -1027,11 +1299,12 @@ fn bc_rebuild_bc6(records: &[u8], dst: &mut [u8], dict: &[(Bc6Ep, Bc6Ix)]) -> Re
             acc | u16::from(a >> k & 1) << (2 * k) | u16::from(b >> k & 1) << (2 * k + 1)
         })
     };
-    for i in 0..blocks {
-        let s = &records[i * 32..(i + 1) * 32];
-        let block = &mut dst[i * 16..(i + 1) * 16];
+    for k in 0..blocks {
+        let i = first_block + k;
+        let s = &records[k * 32..(k + 1) * 32];
+        let block = &mut dst[k * 16..(k + 1) * 16];
         let (ep_ref, ix_ref) = bc_refs(s, true);
-        let mode = s[30].wrapping_add(1);
+        let mode = bc6_mode(s);
         if !(1..=14).contains(&mode) {
             return Err(());
         }
@@ -1049,7 +1322,7 @@ fn bc_rebuild_bc6(records: &[u8], dst: &mut [u8], dict: &[(Bc6Ep, Bc6Ix)]) -> Re
         } else {
             (e0, e1)
         };
-        let r = bc_pick(i, ep_ref, &history, dict, &zero).0;
+        let r = bc_pick(i, ep_ref, history, dict, &zero).0;
         let mut ep = Bc6Ep::default();
         let mask = |sh: u32| 0xffffu16 << sh;
         for ((e, &rv), res) in ep.e[0].iter_mut().zip(&r.e[0]).zip(e0) {
@@ -1071,7 +1344,7 @@ fn bc_rebuild_bc6(records: &[u8], dst: &mut [u8], dict: &[(Bc6Ep, Bc6Ix)]) -> Re
             }
             ep.e[3] = ep.e[1];
         }
-        let rx = bc_pick(i, ix_ref, &history, dict, &zero).1;
+        let rx = bc_pick(i, ix_ref, history, dict, &zero).1;
         let bits = bc6_index_bits(mode);
         let mut ix = Bc6Ix {
             mode,
@@ -1103,7 +1376,11 @@ fn bc_rebuild_bc6(records: &[u8], dst: &mut [u8], dict: &[(Bc6Ep, Bc6Ix)]) -> Re
                 );
             }
         }
-        let anchor = if two { BC7_ANCHOR2[usize::from(part)] } else { 0 };
+        let anchor = if two {
+            BC7_ANCHOR2[usize::from(part)]
+        } else {
+            0
+        };
         for (p, &v) in ix.ix.iter().enumerate() {
             let short = p == 0 || p == usize::from(anchor);
             let v = (v as u16).wrapping_add(1 << (bits - 1));
@@ -1236,6 +1513,93 @@ mod bcpack_tests {
         assert!(bc_decode_with(4, &src, &mut [], &t).is_err());
         assert!(bc_decode_with(2, &src, &mut dst, &t).is_err());
         assert!(bc_decode_with(4, &src, &mut [0u8; 24], &t).is_err());
+    }
+
+    /// The same independently produced streams and expected outputs as
+    /// the single-chunk tests, decoded with a one-block chunk so the
+    /// lane state pauses and resumes at every block boundary (and with
+    /// two-block and production-size chunks). Chunking must not change
+    /// a decoded byte.
+    #[test]
+    fn chunk_boundaries_match_known_answers() {
+        let t = synthetic_tables();
+        let src4 = hex(
+            "0000000000000000050505050404040401010101101010100201000000000000000014052068b0f803030202242424240200000000000000000000000404040410101010000000002068b0f8242424240000000000000000",
+        );
+        for chunk in [1, 2, BC_CHUNK_BLOCKS] {
+            let mut dst = [0u8; 16];
+            bc_decode_with_chunk(4, &src4, &mut dst, &t, chunk).unwrap();
+            assert_eq!(
+                dst.to_vec(),
+                hex("8a7dd0583fd0583f8b7e1aeb071aeb07"),
+                "BC4 chunk={chunk}"
+            );
+        }
+        let cases: [(u8, &str, &str); 5] = [
+            (
+                1,
+                "0000000000000000050504040404040401010410040410040201000000000000000070ccc0e888380303e8083860c4b0020000000000000000000000050505050101010100000000ec11365bfb20456a00000000000000000000",
+                "cc3c3c8aa3e0cdcae8c407bf0be31beb",
+            ),
+            (
+                3,
+                "000000000000000005050706060606050101010101010110000000000000000002039fa4ccf41c8d0302c4386088b0b0030313749cc4ec50000000000605070701100101000300006d29ef390050145e3ef063ad0202380830588000d00088d20000000000000000000000",
+                "30e2e2a082471f175dbe05580cf2eacd26fe4c2c4513f7eb50a5548379c97a88",
+            ),
+            (
+                5,
+                "00000000000000000505070706060606010101010101010100000000000000000203a2ecd80128500302c7116c95bce4030392dc98c0e8100000000006060606010101010000000078a0c8f00c345c84386088b00202b7012c547ca4ccf41c44000000000000000000000000",
+                "d11cdf0cdc013aaaf677e9b6b4bda1941ac07aed1a571e10647628b65a80b969",
+            ),
+            (
+                6,
+                "000000000000000005050707070505050101010101101010000000000003010402030e58a266b0020302337dc788d82d0303c00a541868b80000000000000000060606070707070501010101010101100000000000000001285078a8f23c8652bce40ccd1761ab18f018405aa4ee38280202e52f7900000084acd47fc9135d000000000000000000000000000000000000",
+                "e3e5f82f48f9f9088f2de147bb3a3907036834c0c31e08d4eba9f7fc03096b1f",
+            ),
+            (
+                7,
+                "0000000000000000050507070707070601010101010101100000000000000000020380ca145ea8e40302a5ef3983cd2e0303ee3882cc16c000000000000000000605060707070705101001010101011000020000000000087834401a64aef800c258d43f89d31d0954c8f888d21c66330202135da7f13b0a9e008cadf7418b05000000000000000000000000000000000000000000000101010101010101000000000000000000000000000000000101010000000000",
+                "803fb08a1594a91afe3d3fb412ace99c80ff8eaf879ce27af3d4d2da77db63e6",
+            ),
+        ];
+        for chunk in [1, 2, BC_CHUNK_BLOCKS] {
+            for (bc, src, expected) in cases {
+                let expected = hex(expected);
+                let mut dst = vec![0u8; expected.len()];
+                bc_decode_with_chunk(bc, &hex(src), &mut dst, bc_builtin_tables().unwrap(), chunk)
+                    .unwrap();
+                assert_eq!(dst, expected, "BC{bc} chunk={chunk}");
+            }
+        }
+    }
+
+    /// A failed single-chunk BC6/BC7 decode (lane exhaustion or a bad
+    /// mode/control caught by the chunk pre-validation) must not write
+    /// any block into the destination. Synthetic tables reject almost
+    /// every BC7 control and most BC6 modes, so most rounds fail.
+    #[test]
+    fn single_chunk_error_leaves_dst_untouched() {
+        let t = synthetic_tables();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut saw_err = [false; 2];
+        for round in 0..64 {
+            let src: Vec<u8> = (0..96 + round % 64)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed as u8
+                })
+                .collect();
+            for (slot, bc) in [6, 7].into_iter().enumerate() {
+                let mut dst = [0xa5u8; 32];
+                if bc_decode_with(bc, &src, &mut dst, &t).is_err() {
+                    assert_eq!(dst, [0xa5u8; 32], "BC{bc} round {round}");
+                    saw_err[slot] = true;
+                }
+            }
+        }
+        assert_eq!(saw_err, [true, true]);
     }
 
     #[test]

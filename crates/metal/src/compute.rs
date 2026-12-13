@@ -1210,6 +1210,8 @@ impl NativeCompute {
                         .recorded_functions
                         .saturating_add(outgoing.recorded_functions);
                     base.save_count = base.save_count.saturating_add(outgoing.save_count);
+                    base.queued_saves = base.queued_saves.saturating_add(outgoing.queued_saves);
+                    base.dropped_saves = base.dropped_saves.saturating_add(outgoing.dropped_saves);
                 }
             }
             *archive = fresh;
@@ -1231,11 +1233,12 @@ impl NativeCompute {
     /// otherwise ignored: autosave never fails a pipeline build, and the
     /// next attempt happens only after at least another interval of adds.
     /// No-op when no save path is remembered for the shard (plain
-    /// `attach_binary_archives` attaches). After a successful save the
-    /// shard is replaced by a reopened copy (see
-    /// `replace_archive_after_save`) and its baseline resets to 0, so the
-    /// next autosave is a first serialize of a fresh archive object after
-    /// another full interval of adds.
+    /// `attach_binary_archives` attaches). The save runs asynchronously
+    /// on the archive writer thread: this function only enqueues it, and
+    /// a later call collects the finished write, replaces the shard by a
+    /// reopened copy (see `replace_archive_after_save`) and resets its
+    /// baseline to 0, so the next autosave is a first serialize of a
+    /// fresh archive object after another full interval of adds.
     fn maybe_autosave_shard(
         &self,
         archives: &mut [crate::archive::PipelineBinaryArchive],
@@ -1275,30 +1278,64 @@ impl NativeCompute {
             counts.get(shard).copied()
         };
         let Some(baseline) = baseline else { return };
-        let Some(archive) = archives.get(shard) else {
+        let Some(archive) = archives.get_mut(shard) else {
             return;
         };
+        // Collect a finished asynchronous autosave first. The writer
+        // thread serialized the shard on an earlier build's behalf; only
+        // now, on this build thread, do the serialize-once replacement
+        // (reopen the file just written) and the baseline reset happen,
+        // so no build ever waits on the write itself.
+        if let Some(done) = archive.poll_completed_save() {
+            match done.outcome {
+                Ok(_) => {
+                    self.replace_archive_after_save(archive, &done.path, shard);
+                    let mut counts = self
+                        .binary_archive_saved_counts
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if let Some(count) = counts.get_mut(shard) {
+                        *count = 0;
+                    }
+                }
+                Err((operation, detail)) => {
+                    eprintln!(
+                        "xenora-metal: binary archive autosave failed for shard {shard} \
+                         at {}: {} (autosave disabled for this shard until reattach)",
+                        done.path.display(),
+                        MetalError::new(operation, detail)
+                    );
+                    let mut failed = self
+                        .binary_archive_save_failed
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if let Some(slot) = failed.get_mut(shard) {
+                        *slot = true;
+                    }
+                }
+            }
+            return;
+        }
+        if archive.save_pending() {
+            // Write still in flight on the writer thread; functions
+            // harvested meanwhile join it up to the serialize latch.
+            return;
+        }
         if archive.stats().recorded_functions.saturating_sub(baseline)
             < crate::archive::ARCHIVE_AUTOSAVE_EVERY_ADDS
         {
             return;
         }
-        let Some(archive) = archives.get_mut(shard) else {
-            return;
-        };
-        match archive.save_to_path(&path) {
-            Ok(_) => {
-                // Serialize-once: swap in a reopened copy of the file just
-                // written, then restart the baseline at its zero counter.
-                self.replace_archive_after_save(archive, &path, shard);
-                let mut counts = self
-                    .binary_archive_saved_counts
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if let Some(count) = counts.get_mut(shard) {
-                    *count = 0;
-                }
-            }
+        // Enqueue instead of serializing inline: this build thread never
+        // waits on `serializeToURL`, the temp-file sync, or the rename.
+        // A queue-full drop leaves the baseline untouched (counted in the
+        // shard's `dropped_saves`), so the next build retries.
+        match archive.enqueue_save_to_path(&path) {
+            Ok(
+                crate::archive::ArchiveSaveEnqueue::Queued
+                | crate::archive::ArchiveSaveEnqueue::Coalesced
+                | crate::archive::ArchiveSaveEnqueue::DroppedFull,
+            ) => {}
             Err(error) => {
                 eprintln!(
                     "xenora-metal: binary archive autosave failed for shard {shard} \
@@ -1480,6 +1517,8 @@ impl NativeCompute {
                 .recorded_functions
                 .saturating_add(base.recorded_functions);
             stats.save_count = stats.save_count.saturating_add(base.save_count);
+            stats.queued_saves = stats.queued_saves.saturating_add(base.queued_saves);
+            stats.dropped_saves = stats.dropped_saves.saturating_add(base.dropped_saves);
         }
         stats
     }
@@ -1510,6 +1549,8 @@ impl NativeCompute {
                         .recorded_functions
                         .saturating_add(stats.recorded_functions);
                     total.save_count = total.save_count.saturating_add(stats.save_count);
+                    total.queued_saves = total.queued_saves.saturating_add(stats.queued_saves);
+                    total.dropped_saves = total.dropped_saves.saturating_add(stats.dropped_saves);
                 }
             }
         }

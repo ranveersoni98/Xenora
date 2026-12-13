@@ -62,6 +62,21 @@ fn request(
     // then, only on Submit, on the timed hold expiry, or on the
     // >2 s continuous-poll release in the status handlers below.
     let page_destination = options & (1 << 21) != 0;
+    // PAGE_DESTINATION requests carry a page offset in the low 16
+    // bits of the offset field: the rest is the (page-aligned)
+    // source offset. Strip and carry it instead of rejecting the
+    // request as E_INVALIDARG; the scatter landing enters the
+    // first listed page at this offset.
+    let page_offset = if page_destination {
+        (offset & 0xffff) as usize
+    } else {
+        0
+    };
+    let effective_offset = if page_destination {
+        offset & !0xffffu64
+    } else {
+        offset
+    };
     let zlib = options & 1 != 0;
     // BCPack format number in bits 1-4 (0: none).
     let bcpack = ((options >> 1) & 0xf) as u8;
@@ -96,17 +111,18 @@ fn request(
         // successful short copy (the tail stays unwritten). Compressed
         // requests relate input to output through their stages instead.
         || (!zlib && bcpack == 0 && input > output)
-        || (mem && offset != 0)
-        || offset.checked_add(input as u64).is_none()
+        || (mem && effective_offset != 0)
+        || effective_offset.checked_add(input as u64).is_none()
         || lane.bytes > MAX_BYTES - PENDING_REQUEST_BYTES
     {
         return Err(CIV_INVALIDARG);
     }
     let source = if mem {
+        let base = source_ptr.checked_add(effective_offset).ok_or(CIV_INVALIDARG)?;
         memory
-            .validate_access(source_ptr, input, "read")
+            .validate_access(base, input, "read")
             .map_err(|_| CIV_INVALIDARG)?;
-        Source::Memory(source_ptr)
+        Source::Memory(base)
     } else {
         let file = f.files.get_mut(&source_ptr).ok_or(CIV_INVALIDARG)?;
         let handle = file.handle.ok_or(CIV_INVALIDARG)?;
@@ -117,7 +133,7 @@ fn request(
         }
         Source::File(
             Arc::clone(file.pinned.as_ref().ok_or(CIV_INVALIDARG)?),
-            offset,
+            effective_offset,
         )
     };
     if std::env::var_os("XENORA_DS_REQUEST_TRACE").is_some() {
@@ -135,66 +151,86 @@ fn request(
             bcpack,
             intermediate,
             tag: q(b, 56),
+            page_destination,
+            page_offset,
         },
         page_destination,
     ))
 }
 
-/// Held page-read keys on `queue`'s commands strictly before the
-/// `(status, index)` marker, in queue order (multiset-matched against
-/// the lane's held keys, so identical plain copies queued alongside
-/// are not mistaken for held ones beyond their recorded count).
-fn held_prefix_keys(
-    f: &Factory,
-    queue: u64,
-    status: u64,
-    index: usize,
-) -> Vec<(u64, usize, usize, u64)> {
+/// Number of held page reads on `queue`'s commands strictly before
+/// the `(status, index)` marker, counted structurally from the
+/// queued transfers (`Transfer::page_destination`).
+fn held_prefix_count(f: &Factory, queue: u64, status: u64, index: usize) -> usize {
     let Some(lane) = f.storage_batch.queues.get(&queue) else {
-        return Vec::new();
+        return 0;
     };
-    let mut held = f.storage_batch.held_page_keys(queue);
-    let mut keys = Vec::new();
+    let mut count = 0;
     for command in &lane.commands {
         match command {
             Command::Marker(array, entry) if *array == status && *entry == index => break,
-            Command::Copy(transfer) => {
-                let key = transfer.held_key();
-                if let Some(count) = held.get_mut(&key)
-                    && *count > 0
-                {
-                    *count -= 1;
-                    keys.push(key);
-                }
-            }
+            Command::Copy(transfer) if transfer.is_held_page() => count += 1,
             _ => {}
         }
     }
-    keys
+    count
 }
 
-/// Queues holding the `(status, index)` marker with at least one held
-/// page read queued before it: exactly the lanes a poll/timed release
-/// through that marker may run, in queue order.
-fn queues_with_held_before_marker(f: &Factory, status: u64, index: usize) -> Vec<u64> {
+/// Queues holding the `(status, index)` marker, in queue order: the
+/// lanes a poll/timed release through that marker may run. The poll
+/// breaker intentionally does not require a held-prefix key match
+/// (see the status handlers): held keys are a side multiset keyed by
+/// a transfer tuple, so a key mismatch must not disarm the breaker
+/// for the plain (or held) batch standing in front of the marker.
+fn queues_holding_marker(f: &Factory, status: u64, index: usize) -> Vec<u64> {
     f.storage_batch
         .queues
-        .keys()
-        .copied()
-        .filter(|queue| !held_prefix_keys(f, *queue, status, index).is_empty())
+        .iter()
+        .filter(|(_, lane)| {
+            lane.commands.iter().any(|command| {
+                matches!(command, Command::Marker(array, entry)
+                    if *array == status && *entry == index)
+            })
+        })
+        .map(|(queue, _)| *queue)
         .collect()
 }
 
-/// Multiset of copy keys queued on `lane`, for cancel bookkeeping:
-/// keys removed by a cancel pass are forgotten from the held set.
-fn copy_key_counts(lane: &Lane) -> BTreeMap<(u64, usize, usize, u64), usize> {
-    let mut counts = BTreeMap::new();
-    for command in &lane.commands {
-        if let Command::Copy(transfer) = command {
-            *counts.entry(transfer.held_key()).or_insert(0) += 1;
-        }
+/// Whether `(status, index)` has left `PENDING`: its value was
+/// published, or the status array itself was dropped by the marker's
+/// final reference release. A deferred drain (staging/publish
+/// deferral) requeues the marker with the entry still `PENDING`, so
+/// this stays false then — exactly the signal the held-key
+/// bookkeeping must respect before forgetting anything.
+fn status_left_pending(f: &Factory, status: u64, index: usize) -> bool {
+    match f.storage_batch.statuses.get(&status) {
+        Some(st) => st.values.get(index).is_some_and(|value| *value != PENDING),
+        None => true,
     }
-    counts
+}
+
+/// Whether the `(status, index)` marker on `queue` actually left
+/// `PENDING` on that lane: the entry was published and this lane no
+/// longer holds the marker (a deferred drain puts it back). Only
+/// then may prefix held keys be forgotten for this lane.
+fn marker_published_on_lane(f: &Factory, queue: u64, status: u64, index: usize) -> bool {
+    if !status_left_pending(f, status, index) {
+        return false;
+    }
+    let Some(lane) = f.storage_batch.queues.get(&queue) else {
+        return true;
+    };
+    !lane.commands.iter().any(|command| {
+        matches!(command, Command::Marker(array, entry)
+            if *array == status && *entry == index)
+    })
+}
+
+fn lane_is_empty(f: &Factory, queue: u64) -> bool {
+    f.storage_batch
+        .queues
+        .get(&queue)
+        .is_some_and(|lane| lane.commands.is_empty())
 }
 
 fn query_identity(
@@ -234,6 +270,7 @@ pub(super) fn register(
     shared: &Arc<Mutex<Factory>>,
     state: &Arc<super::super::ServicesState>,
 ) -> ([u64; 5], [u64; 14]) {
+    spawn_held_watchdog(shared, state);
     let sn = [
         "StatusQI",
         "StatusAddRef",
@@ -275,20 +312,33 @@ pub(super) fn register(
                     // Status read, as in the reference model's
                     // status_result/is_complete pair, with one late
                     // release: requests normally start only at the
-                    // guest's Submit (or the full-queue auto-drain in
-                    // the queue handlers below) — never at a poll,
-                    // which would execute against destinations/pages
-                    // the guest has not mapped yet in its own submit
-                    // path. The exception is a held PAGE_DESTINATION
-                    // batch standing in front of this entry's marker:
-                    // once the entry has been polled continuously
-                    // pending for HELD_PAGE_POLL_RELEASE (2 s), or the
-                    // held batch's timed hold has expired
-                    // (VICTORY_DSTORAGE_HOLD_MS, default 2 s), the poll
-                    // releases those held reads through the marker, in
-                    // queue order, logs the lane state once per poll
-                    // episode, and only then reads the entry. A poll
-                    // with no held page reads ahead of its marker
+                    // guest's Submit (or the full/half-queue
+                    // auto-drains in the queue handlers below) —
+                    // never at a young poll, which would execute
+                    // against destinations/pages the guest has not
+                    // mapped yet in its own submit path. The
+                    // exception is the poll breaker: once the entry
+                    // has been polled continuously pending for
+                    // HELD_PAGE_POLL_RELEASE (2 s), or a held batch
+                    // in front of its marker has passed its timed
+                    // hold (VICTORY_DSTORAGE_HOLD_MS, default 2 s),
+                    // the poll releases everything through the
+                    // marker, in queue order, logs the lane state
+                    // once per poll episode, and only then reads
+                    // the entry. The breaker deliberately does not
+                    // consult held-prefix key bookkeeping: those
+                    // keys are a side multiset keyed by a transfer
+                    // tuple (the page flag is not carried on
+                    // `Transfer`), so a key mismatch must not
+                    // disarm it. Plain reads in the prefix execute
+                    // at the breaker; PAGE_DESTINATION reads
+                    // execute as-is too (after hold expiry on the
+                    // timed path, at the breaker on the poll path)
+                    // — a stale page list then completes the read
+                    // with an error through the marker instead of
+                    // hanging the polling guest forever, and the
+                    // oracle's late-list retry handles reissue. A
+                    // poll with no marker queued for the entry
                     // never executes anything.
                     //
                     // The index is a u32 parameter (as in EnqueueStatus
@@ -309,20 +359,21 @@ pub(super) fn register(
                             f.storage_batch.note_status_poll(a.rcx, index, now);
                         let poll_due = pending_for >= HELD_PAGE_POLL_RELEASE;
                         let hold = held_page_hold_delay();
-                        let due_queues: Vec<(u64, Vec<(u64, usize, usize, u64)>)> =
-                            queues_with_held_before_marker(&f, a.rcx, index)
-                                .into_iter()
-                                .filter_map(|queue| {
-                                    let timed =
-                                        f.storage_batch.held_page_expired(queue, hold, now);
-                                    poll_due
-                                        .then_some(queue)
-                                        .or(timed.then_some(queue))
-                                        .map(|queue| {
-                                            (queue, held_prefix_keys(&f, queue, a.rcx, index))
-                                        })
-                                })
-                                .collect();
+                        // Candidate lanes are exactly those holding
+                        // this entry's marker. A lane is due when
+                        // the poll breaker fires (2 s of continuous
+                        // pending polls, held keys or not) or when
+                        // its held batch's timed hold expired
+                        // (tracked per lane, not per transfer key).
+                        // Prefix keys are still collected, but only
+                        // to forget them after a published release.
+                        let due_queues: Vec<u64> = queues_holding_marker(&f, a.rcx, index)
+                            .into_iter()
+                            .filter(|&queue| {
+                                poll_due
+                                    || f.storage_batch.held_page_expired(queue, hold, now)
+                            })
+                            .collect();
                         if !due_queues.is_empty() {
                             if !reported {
                                 log_held_lanes(&f, "a queue holds what the title polls for");
@@ -338,18 +389,18 @@ pub(super) fn register(
                                     },
                                     due_queues
                                         .iter()
-                                        .map(|(queue, _)| format!("{queue:#x}"))
+                                        .map(|queue| format!("{queue:#x}"))
                                         .collect::<Vec<_>>()
                                         .join(",")
                                 );
                                 f.storage_batch.mark_status_poll_reported(a.rcx, index);
                             }
-                            for (queue, keys) in &due_queues {
-                                // Through-marker drain only: the held
-                                // reads run first, in order, so the
-                                // status completes behind them; later
-                                // commands stay queued for their own
-                                // submit or poll.
+                            for queue in &due_queues {
+                                // Through-marker drain only: the
+                                // prefix reads run first, in order,
+                                // so the status completes behind
+                                // them; later commands stay queued
+                                // for their own submit or poll.
                                 if let Err(error) = drain_lane(
                                     &mut f,
                                     m,
@@ -364,13 +415,29 @@ pub(super) fn register(
                                     );
                                     continue;
                                 }
-                                for key in keys {
-                                    f.storage_batch.forget_held_page_key(*queue, key);
+                                // `drain_lane` returns `Ok` for a
+                                // deferred drain too (staging or
+                                // publish deferral requeues the
+                                // prefix copies and this marker, the
+                                // entry still `PENDING`). Forget the
+                                // prefix's held keys only when this
+                                // lane's marker actually left
+                                // `PENDING`; forgetting them on a
+                                // deferred `Ok` would empty the held
+                                // set while the reads are still
+                                // queued, freezing the batch (the
+                                // retained poll episode below keeps
+                                // the breaker primed for the retry).
+                                if marker_published_on_lane(&f, *queue, a.rcx, index) {
+                                    f.storage_batch
+                                        .forget_held_page_if_none_queued(*queue);
                                 }
                             }
-                            f.storage_batch.clear_status_poll(a.rcx, index);
                             let st = f.storage_batch.statuses.get(&a.rcx).ok_or(LIMIT)?;
                             hr = *st.values.get(index).ok_or(LIMIT)?;
+                            if hr != PENDING {
+                                f.storage_batch.clear_status_poll(a.rcx, index);
+                            }
                         }
                     } else {
                         f.storage_batch.clear_status_poll(a.rcx, index);
@@ -406,6 +473,9 @@ pub(super) fn register(
         let service = Arc::clone(state);
         reg.register_with_status(PRIVATE,name,ServiceStatus::Partial,move|a,_,m|{
                 let mut f=shared.lock().expect("storage factory");
+                if matches!(slot, 3..=6 | 12) {
+                    capture_watchdog_memory(m);
+                }
                 if matches!(slot, 11 | 13) {
                     // Timed release: held page reads whose hold has
                     // expired start on this call (the next DS call on
@@ -418,7 +488,12 @@ pub(super) fn register(
                         log_held_lanes(&f, "held page reads timed out");
                         eprintln!("[DS-HELD-RELEASE] queue={p:#x} reason=timed hold expired (Query)");
                         match drain(&mut f, m, p, false, &service) {
-                            Ok(())=>f.storage_batch.clear_held_pages(p),
+                            // A deferred drain returns Ok too, with
+                            // the copies/markers requeued and still
+                            // pending: only a lane the drain actually
+                            // emptied may forget its held keys.
+                            Ok(()) if lane_is_empty(&f, p)=>f.storage_batch.clear_held_pages(p),
+                            Ok(())=>eprintln!("[DS-HELD-RELEASE] queue={p:#x} timed release deferred; held reads stay queued"),
                             Err(error)=>eprintln!("[DS-HELD-RELEASE] queue={p:#x} timed release failed ({error:?}); held reads stay queued"),
                         }
                     }
@@ -444,7 +519,11 @@ pub(super) fn register(
                     log_held_lanes(&f, "held page reads timed out");
                     eprintln!("[DS-HELD-RELEASE] queue={p:#x} reason=timed hold expired (Enqueue)");
                     match drain(&mut f, m, p, false, &service) {
-                        Ok(())=>{f.storage_batch.clear_held_pages(p);held_pages_pending=false},
+                        // As on Query: a deferred Ok (requeued,
+                        // still-pending commands) must not forget
+                        // the held keys or disarm later releases.
+                        Ok(()) if lane_is_empty(&f, p)=>{f.storage_batch.clear_held_pages(p);held_pages_pending=false},
+                        Ok(())=>eprintln!("[DS-HELD-RELEASE] queue={p:#x} timed release deferred; held reads stay queued"),
                         Err(error)=>eprintln!("[DS-HELD-RELEASE] queue={p:#x} timed release failed ({error:?}); held reads stay queued"),
                     }
                 }
@@ -458,42 +537,80 @@ pub(super) fn register(
                 }
                 if matches!(slot, 9 | 10) {return Ok(NOT_IMPL)}
                 if lane.closed{return Err(LIMIT)}
-                // Requests must not execute before the guest's Submit: the
-                // guest maps destinations and fills source/page lists in its
-                // own submit path, after enqueueing. The only automatic
-                // drain is the last-resort full-queue self-submit (as in
-                // the reference model's `queue`): one slot always stays
-                // free (usable capacity is capacity-1, matching Query's
-                // empty count), and it fires only when the queue is full
-                // with unsubmitted work — every queued command here is by
-                // definition unsubmitted, so a non-empty lane at capacity
-                // qualifies. No half-capacity or post-enqueue auto-submit.
+                // Automatic drains restore the reference queue
+                // model, evaluated before accepting the incoming
+                // command (which is always preserved behind whatever
+                // this drain ran):
                 //
-                // A failed auto-drain must not trap this enqueue or lose
-                // the incoming command: log it and fall through, deferring
-                // the held commands (still in FIFO order) to the guest's
-                // next Submit or a later auto-drain, and queue the new
-                // command behind them. The lane may then exceed usable
-                // capacity until that drain; completion stays in-order
+                // - Full queue (one slot always stays free; usable
+                //   capacity is capacity-1, matching Query's empty
+                //   count): the next enqueue would block, so the
+                //   whole FIFO submits as-is — including any
+                //   unexpired held PAGE_DESTINATION reads, whose
+                //   page lists may not be filled yet (a stale list
+                //   completes that read with an error through its
+                //   marker rather than freezing the queue; the
+                //   oracle's late-list retry handles reissue).
+                //   Held reads no longer exempt the lane here.
+                // - Half-full queue, on automatic queues only
+                //   (`auto_threshold`: explicit-submit queues report
+                //   no threshold and keep their Submit-only shape):
+                //   the plain prefix submits — leading plain reads
+                //   and the markers ahead of the first held page
+                //   read run in order, the held read and everything
+                //   behind it (including the status behind it) stay
+                //   queued. See `drain_plain_prefix`.
+                //
+                // A failed or deferred auto-drain must not trap this
+                // enqueue or lose the incoming command: log it and
+                // fall through, deferring the queued commands (still
+                // in FIFO order) to the guest's next Submit or a
+                // later auto-drain, and queue the new command behind
+                // them. The lane may then exceed usable capacity
+                // until that drain; completion stays in-order
                 // because nothing is reordered or dropped.
-                // Held PAGE_DESTINATION reads are exempt from this
-                // auto-drain while unexpired: executing them here
-                // would read page lists the guest has not filled yet.
-                // The lane may exceed usable capacity until Submit, a
-                // timed release, or a >2 s poll releases them; in-order
-                // completion is preserved because nothing is reordered.
-                if matches!(slot, 3..=5 | 12)
-                    && !held_pages_pending
-                    && !lane.commands.is_empty()
-                    && lane.commands.len() + 1 >= lane.capacity.max(2)
-                    && let Err(error) = drain(&mut f, m, p, false, &service)
-                {
-                    eprintln!(
-                        "[DS-AUTODRAIN] queue={p:#x} auto-drain failed ({error:?}); \
-                         deferring held commands to next Submit and preserving this enqueue"
-                    );
+                if matches!(slot, 3..=5 | 12) && !lane.commands.is_empty() {
+                    let depth = lane.commands.len();
+                    let capacity = lane.capacity;
+                    let auto_enabled = lane.auto_threshold().is_some();
+                    let full_at = capacity.max(2);
+                    let half_at = ((full_at + 1) / 2).max(1);
+                    if depth + 1 >= full_at {
+                        if held_pages_pending {
+                            static WARN_FULL_HELD: std::sync::Once = std::sync::Once::new();
+                            WARN_FULL_HELD.call_once(|| {
+                                eprintln!(
+                                    "[DS-HELD-RELEASE] queue={p:#x} reason=full queue submits held page reads as-is"
+                                )
+                            });
+                        }
+                        match drain(&mut f, m, p, false, &service) {
+                            // Deferred Ok: commands were requeued
+                            // still pending, so the held keys must
+                            // survive for the retry (as on poll).
+                            Ok(()) if lane_is_empty(&f, p) => {
+                                f.storage_batch.clear_held_pages(p);
+                            }
+                            Ok(()) => {}
+                            Err(error) => eprintln!(
+                                "[DS-AUTODRAIN] queue={p:#x} auto-drain failed ({error:?}); \
+                                 deferring held commands to next Submit and preserving this enqueue"
+                            ),
+                        }
+                    } else if auto_enabled && depth + 1 >= half_at {
+                        match drain_plain_prefix(&mut f, m, p, &service) {
+                            Ok(_) if lane_is_empty(&f, p) => {
+                                f.storage_batch.clear_held_pages(p);
+                            }
+                            Ok(_) => {}
+                            Err(error) => eprintln!(
+                                "[DS-AUTODRAIN] queue={p:#x} half-full auto-drain failed ({error:?}); \
+                                 deferring held commands to next Submit and preserving this enqueue"
+                            ),
+                        }
+                    }
                 }
-                let mut queued_page_key: Option<(u64, usize, usize, u64)> = None;
+                let mut queued_held_page = false;
                 let mut queued_poll_to_clear: Option<(u64, usize)> = None;
                 let command = match slot {
                     3 => {
@@ -504,7 +621,7 @@ pub(super) fn register(
                         match transfer {
                             Ok((transfer, page_destination)) => {
                                 if page_destination {
-                                    queued_page_key = Some(transfer.held_key());
+                                    queued_held_page = true;
                                 }
                                 Command::Copy(transfer)
                             }
@@ -548,14 +665,22 @@ pub(super) fn register(
                             }).collect()
                         });
                         drain(&mut f, m, p, false, &service)?;
-                        f.storage_batch.clear_held_pages(p);
+                        // Only a drain that actually emptied the
+                        // lane (markers published, nothing requeued
+                        // by a staging/publish deferral) forgets the
+                        // held keys and the poll episodes; a deferred
+                        // Ok leaves both in place for the retry.
+                        if lane_is_empty(&f, p) {
+                            f.storage_batch.clear_held_pages(p);
+                        }
                         for (status, index) in markers {
-                            f.storage_batch.clear_status_poll(status, index);
+                            if marker_published_on_lane(&f, p, status, index) {
+                                f.storage_batch.clear_status_poll(status, index);
+                            }
                         }
                         return Ok(0)
                     }
                     7 => {
-                        let before = f.storage_batch.queues.get(&p).map_or_else(BTreeMap::new, copy_key_counts);
                         {
                             let lane = f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?;
                             lane.commands.retain(|cmd| match cmd {
@@ -567,14 +692,9 @@ pub(super) fn register(
                                 _ => true,
                             });
                         }
-                        // Cancelled copies are no longer held reads.
-                        let after = f.storage_batch.queues.get(&p).map_or_else(BTreeMap::new, copy_key_counts);
-                        for (key, count) in &before {
-                            let removed = count.saturating_sub(after.get(key).copied().unwrap_or(0));
-                            for _ in 0..removed {
-                                f.storage_batch.forget_held_page_key(p, key);
-                            }
-                        }
+                        // Cancelled copies are no longer held reads;
+                        // drop the batch clock if none remain queued.
+                        f.storage_batch.forget_held_page_if_none_queued(p);
                         return Ok(0)
                     }
                     12 => {
@@ -593,8 +713,8 @@ pub(super) fn register(
                     }
                     lane.commands.push_back(command);
                 }
-                if let Some(key) = queued_page_key {
-                    f.storage_batch.note_held_page_key(p, key, Instant::now());
+                if queued_held_page {
+                    f.storage_batch.note_held_page(p, Instant::now());
                 }
                 if let Some((status, index)) = queued_poll_to_clear {
                     f.storage_batch.clear_status_poll(status, index);
@@ -607,6 +727,119 @@ pub(super) fn register(
             .expose(reg.service_index(PRIVATE, name).expect("storage method"))
     };
     (sn.map(expose), qn.map(expose))
+}
+
+/// Latest guest-memory clone captured from a DS queue call, for the
+/// held-batch watchdog below. `GuestMemory` clones share the mapped
+/// host backing; the wrapper's `Send` assertion covers handing the
+/// clone to the watchdog thread, which only ever drains under the
+/// Factory lock (the same lock every DS handler holds while it
+/// lands bytes through its own clone).
+struct WatchdogMemory(Option<GuestMemory>);
+// SAFETY: see the field comment above.
+unsafe impl Send for WatchdogMemory {}
+
+fn watchdog_memory_slot() -> &'static Mutex<WatchdogMemory> {
+    static SLOT: std::sync::OnceLock<Mutex<WatchdogMemory>> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(WatchdogMemory(None)))
+}
+
+fn capture_watchdog_memory(m: &GuestMemory) {
+    if let Ok(mut slot) = watchdog_memory_slot().lock() {
+        slot.0 = Some(m.clone());
+    }
+}
+
+/// Spawn the held-batch watchdog once per process (mirroring the
+/// oracle's independent release thread): every second, expire held
+/// PAGE_DESTINATION batches past the hold delay and drain them,
+/// whether or not the guest makes another DS call. This matters
+/// when the guest main thread parks INFINITE on an event the DS
+/// completion should set: no poll/Query/Enqueue would ever recur
+/// to evaluate the timed release, and the event would never fire.
+/// The thread sleeps (never spins) and lives for the process, as
+/// the oracles' do. One `[DS-HELD-RELEASE] reason=watchdog` line
+/// per held batch.
+fn spawn_held_watchdog(shared: &Arc<Mutex<Factory>>, state: &Arc<super::super::ServicesState>) {
+    static WATCHDOG: std::sync::Once = std::sync::Once::new();
+    static REPORTED: std::sync::OnceLock<Mutex<std::collections::BTreeSet<(u64, String)>>> =
+        std::sync::OnceLock::new();
+    WATCHDOG.call_once(|| {
+        let shared = Arc::clone(shared);
+        let service = Arc::clone(state);
+        let reported = REPORTED.get_or_init(|| Mutex::new(Default::default()));
+        std::thread::spawn(move || {
+            let reported = reported;
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let mut memory = {
+                    let Ok(slot) = watchdog_memory_slot().lock() else {
+                        continue;
+                    };
+                    match &slot.0 {
+                        Some(m) => m.clone(),
+                        None => continue,
+                    }
+                };
+                let mut f = match shared.lock() {
+                    Ok(f) => f,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                let hold = held_page_hold_delay();
+                let now = Instant::now();
+                let due: Vec<u64> = f
+                    .storage_batch
+                    .queues
+                    .iter()
+                    .filter(|(queue, lane)| {
+                        !lane.closed
+                            && f.storage_batch.held_page_expired(**queue, hold, now)
+                    })
+                    .map(|(queue, _)| *queue)
+                    .collect();
+                let mut drained_any = false;
+                for queue in due {
+                    let batch = f
+                        .storage_batch
+                        .held_pages
+                        .get(&queue)
+                        .map(|held| format!("{:?}", held.since));
+                    if let Some(batch) = &batch
+                        && let Ok(mut seen) = reported.lock()
+                        && seen.insert((queue, batch.clone()))
+                    {
+                        eprintln!(
+                            "[DS-HELD-RELEASE] queue={queue:#x} reason=watchdog timed hold expired"
+                        );
+                    }
+                    match drain(&mut f, &mut memory, queue, false, &service) {
+                        Ok(()) => {
+                            drained_any = true;
+                            if lane_is_empty(&f, queue) {
+                                f.storage_batch.clear_held_pages(queue);
+                            }
+                        }
+                        Err(error) => eprintln!(
+                            "[DS-HELD-RELEASE] queue={queue:#x} watchdog release failed ({error:?}); held reads stay queued"
+                        ),
+                    }
+                }
+                if drained_any {
+                    service.hooks.signal();
+                    service.hooks.bump_wake_generation();
+                }
+                // Prune reported batches that are no longer current.
+                if let Ok(mut seen) = reported.lock() {
+                    seen.retain(|(queue, batch)| {
+                        f.storage_batch
+                            .held_pages
+                            .get(queue)
+                            .is_some_and(|held| format!("{:?}", held.since) == *batch)
+                    });
+                }
+            }
+        });
+    });
 }
 
 #[cfg(test)]
@@ -870,22 +1103,25 @@ fn ds_held_page_fixture() -> (ImportRegistry, Arc<Mutex<Factory>>, GuestMemory, 
     let (reg, shared, _service, mut m) = ds_poll_fixture();
     let heap = m.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
     m.write_bytes(heap + 0x200, b"abcd").unwrap();
+    // Destination is the page list at heap+0x180, listing heap+0x300.
+    m.write_bytes(heap + 0x180, &(heap + 0x300).to_le_bytes()).unwrap();
     let transfer = Transfer {
         source: Source::Memory(heap + 0x200),
-        destination: heap + 0x300,
+        destination: heap + 0x180,
         input: 4,
         output: 4,
         zlib: false,
         bcpack: 0,
         intermediate: 0,
         tag: 7,
+        page_destination: true,
+        page_offset: 0,
     };
-    let key = transfer.held_key();
     let mut f = shared.lock().unwrap();
     let lane = f.storage_batch.queues.get_mut(&3).unwrap();
     lane.commands = VecDeque::from([Command::Copy(transfer), Command::Marker(2, 0)]);
     lane.bytes = PENDING_REQUEST_BYTES;
-    f.storage_batch.note_held_page_key(3, key, Instant::now());
+    f.storage_batch.note_held_page(3, Instant::now());
     drop(f);
     (reg, shared, m, heap)
 }
@@ -966,6 +1202,222 @@ fn ds_held_page_submit_releases_to_mapped_destination() {
     assert_eq!(ds_held_destination(&m, heap), *b"abcd");
     let f = shared.lock().unwrap();
     assert_eq!(f.storage_batch.statuses[&2].values, [0, PENDING]);
+    assert_eq!(f.storage_batch.held_page_count(3), 0);
+    assert!(f.storage_batch.queues[&3].commands.is_empty());
+}
+
+/// Poll breaker without any held-key bookkeeping: a plain batch
+/// queued in front of its marker (no PAGE_DESTINATION copy, so no
+/// held key was ever recorded) still executes through the marker
+/// once the entry has been polled continuously pending past the
+/// release threshold — a held-key mismatch must not disarm it.
+#[cfg(test)]
+#[test]
+fn ds_plain_batch_poll_releases_after_hold_without_held_keys() {
+    let (reg, shared, _service, mut m) = ds_poll_fixture();
+    let heap = m.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
+    m.write_bytes(heap + 0x200, b"abcd").unwrap();
+    let transfer = Transfer {
+        source: Source::Memory(heap + 0x200),
+        destination: heap + 0x300,
+        input: 4,
+        output: 4,
+        zlib: false,
+        bcpack: 0,
+        intermediate: 0,
+        tag: 7,
+        page_destination: false,
+        page_offset: 0,
+    };
+    {
+        let mut f = shared.lock().unwrap();
+        let lane = f.storage_batch.queues.get_mut(&3).unwrap();
+        lane.commands = VecDeque::from([Command::Copy(transfer), Command::Marker(2, 0)]);
+        lane.bytes = PENDING_REQUEST_BYTES;
+        assert_eq!(f.storage_batch.held_page_count(3), 0);
+    }
+    assert_eq!(
+        ds_poll_invoke(&reg, &mut m, "StatusIsComplete", 2, 0),
+        Ok(0)
+    );
+    assert_eq!(ds_held_destination(&m, heap), [0, 0, 0, 0]);
+    shared.lock().unwrap().storage_batch.status_polls.get_mut(&(2, 0)).unwrap().since =
+        Instant::now() - Duration::from_secs(3);
+    assert_eq!(
+        ds_poll_invoke(&reg, &mut m, "StatusIsComplete", 2, 0),
+        Ok(1)
+    );
+    assert_eq!(ds_held_destination(&m, heap), *b"abcd");
+    let f = shared.lock().unwrap();
+    assert_eq!(f.storage_batch.statuses[&2].values, [0, PENDING]);
+    assert!(f.storage_batch.queues[&3].commands.is_empty());
+}
+
+/// A poll-triggered drain deferred by publish contention returns
+/// `Ok` with the marker requeued still `PENDING`: the prefix's held
+/// keys (and the poll episode) must survive, and a later poll —
+/// still primed by the retained episode — completes the marker.
+#[cfg(test)]
+#[test]
+fn ds_deferred_poll_drain_retains_held_keys_and_later_poll_completes() {
+    let (reg, shared, service, mut m) = ds_poll_fixture();
+    let heap = m.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
+    m.write_bytes(heap + 0x200, b"abcd").unwrap();
+    m.write_bytes(heap + 0x180, &(heap + 0x300).to_le_bytes()).unwrap();
+    let transfer = Transfer {
+        source: Source::Memory(heap + 0x200),
+        destination: heap + 0x180,
+        input: 4,
+        output: 4,
+        zlib: false,
+        bcpack: 0,
+        intermediate: 0,
+        tag: 7,
+        page_destination: true,
+        page_offset: 0,
+    };
+    {
+        let mut f = shared.lock().unwrap();
+        let lane = f.storage_batch.queues.get_mut(&3).unwrap();
+        lane.commands = VecDeque::from([Command::Copy(transfer), Command::Marker(2, 0)]);
+        lane.bytes = PENDING_REQUEST_BYTES;
+        f.storage_batch.note_held_page(3, Instant::now());
+    }
+    // Age the poll episode past the breaker threshold, then hold the
+    // graphics lock so the drain's `publish` defers at the marker.
+    assert_eq!(
+        ds_poll_invoke(&reg, &mut m, "StatusIsComplete", 2, 0),
+        Ok(0)
+    );
+    shared.lock().unwrap().storage_batch.status_polls.get_mut(&(2, 0)).unwrap().since =
+        Instant::now() - Duration::from_secs(3);
+    let held_graphics = service.graphics.lock().unwrap();
+    assert_eq!(
+        ds_poll_invoke(&reg, &mut m, "StatusIsComplete", 2, 0),
+        Ok(0)
+    );
+    {
+        let f = shared.lock().unwrap();
+        assert_eq!(f.storage_batch.statuses[&2].values, [PENDING, PENDING]);
+        assert_eq!(f.storage_batch.held_page_count(3), 1);
+        assert_eq!(f.storage_batch.queues[&3].commands.len(), 2);
+        assert!(f.storage_batch.status_polls.contains_key(&(2, 0)));
+    }
+    drop(held_graphics);
+    // The retained episode keeps the breaker due: this poll replays
+    // the deferred prefix and completes the marker behind it.
+    assert_eq!(
+        ds_poll_invoke(&reg, &mut m, "StatusIsComplete", 2, 0),
+        Ok(1)
+    );
+    assert_eq!(ds_held_destination(&m, heap), *b"abcd");
+    let f = shared.lock().unwrap();
+    assert_eq!(f.storage_batch.statuses[&2].values, [0, PENDING]);
+    assert_eq!(f.storage_batch.held_page_count(3), 0);
+    assert!(f.storage_batch.queues[&3].commands.is_empty());
+    assert!(!f.storage_batch.status_polls.contains_key(&(2, 0)));
+}
+
+/// Full queue with an unexpired held page read: the enqueue that
+/// would overflow submits the held read as-is instead of blocking
+/// behind (or exceeding) capacity, and the held state is forgotten
+/// only because that drain actually emptied the lane.
+#[cfg(test)]
+#[test]
+fn ds_full_queue_submits_held_page_read_as_is() {
+    let (reg, shared, mut m, heap) = ds_held_page_fixture();
+    shared.lock().unwrap().storage_batch.queues.get_mut(&3).unwrap().capacity = 2;
+    // Depth 2 (held copy + marker) at capacity 2: this enqueue is
+    // the one that would overflow usable capacity.
+    assert_eq!(ds_poll_invoke(&reg, &mut m, "QueueEnqueueStatus", 3, 2), Ok(0));
+    assert_eq!(ds_held_destination(&m, heap), *b"abcd");
+    {
+        let f = shared.lock().unwrap();
+        assert_eq!(f.storage_batch.held_page_count(3), 0);
+        // The incoming marker was preserved behind the drained
+        // prefix; it re-pended entry 0 at enqueue.
+        assert_eq!(f.storage_batch.statuses[&2].values, [PENDING, PENDING]);
+        assert_eq!(f.storage_batch.queues[&3].commands.len(), 1);
+    }
+    assert_eq!(ds_poll_invoke(&reg, &mut m, "QueueSubmit", 3, 0), Ok(0));
+    let f = shared.lock().unwrap();
+    assert_eq!(f.storage_batch.statuses[&2].values, [0, PENDING]);
+    assert!(f.storage_batch.queues[&3].commands.is_empty());
+}
+
+/// Half-full auto-submit on an automatic queue runs the leading
+/// plain prefix (and publishes the marker ahead of the held read,
+/// in order) while the held page read and the status behind it
+/// stay queued until Submit.
+#[cfg(test)]
+#[test]
+fn ds_half_full_autosubmit_executes_plain_prefix_in_order() {
+    let (reg, shared, _service, mut m) = ds_poll_fixture();
+    let heap = m.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
+    m.write_bytes(heap + 0x200, b"abcd").unwrap();
+    let copy = |destination: u64, tag: u64| Transfer {
+        source: Source::Memory(heap + 0x200),
+        destination,
+        input: 4,
+        output: 4,
+        zlib: false,
+        bcpack: 0,
+        intermediate: 0,
+        tag,
+        page_destination: false,
+        page_offset: 0,
+    };
+    m.write_bytes(heap + 0x180, &(heap + 0x310).to_le_bytes()).unwrap();
+    let held = Transfer {
+        page_destination: true,
+        destination: heap + 0x180,
+        tag: 8,
+        ..copy(heap + 0x310, 8)
+    };
+    {
+        let mut f = shared.lock().unwrap();
+        let lane = f.storage_batch.queues.get_mut(&3).unwrap();
+        lane.capacity = 8;
+        lane.options = 0; // automatic queue: reports a threshold
+        lane.commands = VecDeque::from([
+            Command::Copy(copy(heap + 0x300, 7)),
+            Command::Marker(2, 0),
+            Command::Copy(held),
+            Command::Copy(copy(heap + 0x320, 9)),
+            Command::Marker(2, 1),
+        ]);
+        lane.bytes = 3 * PENDING_REQUEST_BYTES;
+        f.storage_batch.note_held_page(3, Instant::now());
+    }
+    // Depth 4 reaches the rounded-up half of capacity 8 on this
+    // enqueue (QueueSignal with no fence queues a skipped fence
+    // behind everything, triggering the gate without side effects).
+    assert_eq!(ds_poll_invoke(&reg, &mut m, "QueueSignal", 3, 0), Ok(0));
+    let mut written = [0u8; 4];
+    m.read_bytes(heap + 0x300, &mut written).unwrap();
+    assert_eq!(&written, b"abcd");
+    m.read_bytes(heap + 0x310, &mut written).unwrap();
+    assert_eq!(written, [0u8; 4]);
+    // Segregation: the plain read behind the held copy also ran.
+    m.read_bytes(heap + 0x320, &mut written).unwrap();
+    assert_eq!(&written, b"abcd");
+    {
+        let f = shared.lock().unwrap();
+        // Plain prefix published in order; the status behind the
+        // held read still waits.
+        assert_eq!(f.storage_batch.statuses[&2].values, [0, PENDING]);
+        assert_eq!(f.storage_batch.held_page_count(3), 1);
+        assert_eq!(f.storage_batch.queues[&3].commands.len(), 3);
+        assert!(matches!(
+            f.storage_batch.queues[&3].commands.front(),
+            Some(Command::Copy(_))
+        ));
+    }
+    assert_eq!(ds_poll_invoke(&reg, &mut m, "QueueSubmit", 3, 0), Ok(0));
+    m.read_bytes(heap + 0x310, &mut written).unwrap();
+    assert_eq!(&written, b"abcd");
+    let f = shared.lock().unwrap();
+    assert_eq!(f.storage_batch.statuses[&2].values, [0, 0]);
     assert_eq!(f.storage_batch.held_page_count(3), 0);
     assert!(f.storage_batch.queues[&3].commands.is_empty());
 }

@@ -490,6 +490,12 @@ struct CpuWriteRange {
     end: u64,
     prefix_end: u64,
     handle: GraphicsHandle,
+    /// `Some(heap_id)` for a descriptor-heap range (explicit guest
+    /// `cpu_base`, span `slots * 32`) instead of a resource range. Heap
+    /// ranges publish into `DescriptorHeap::guest_write_epoch` so caches
+    /// keyed on `(heap, epoch)` can see plain guest stores to heap
+    /// records, which no device call reports.
+    heap: Option<u32>,
     stores: u64,
 }
 
@@ -551,8 +557,25 @@ impl Drop for PublishCpuWrites<'_> {
         }
         let mut graphics = self.graphics.lock().unwrap_or_else(|e| e.into_inner());
         for range in scope.ranges {
-            if range.stores != 0
-                && let Some(r) = graphics.resources.get_mut(&range.handle)
+            if range.stores == 0 {
+                continue;
+            }
+            if let Some(heap_id) = range.heap {
+                // Heap identity is (id, base, span): a destroyed heap's id
+                // is never recycled, and the base/span recheck keeps a
+                // heap recreated at a different guest base from inheriting
+                // stores counted against its predecessor's range.
+                if let Some(heap) = graphics.descriptor_heaps.get_mut(&heap_id)
+                    && heap.cpu_base == Some(range.base)
+                    && heap.slots.len() as u64 * u64::from(DESCRIPTOR_HANDLE_INCREMENT)
+                        == range.end - range.base
+                {
+                    heap.guest_write_epoch =
+                        heap.guest_write_epoch.saturating_add(range.stores);
+                }
+                continue;
+            }
+            if let Some(r) = graphics.resources.get_mut(&range.handle)
                 && r.guest_backing_addr == Some(range.base)
                 && r.data.len() as u64 == range.end - range.base
             {
@@ -577,9 +600,28 @@ impl GraphicsContext {
                 let base = r.guest_backing_addr?;
                 let end = base.checked_add(r.data.len() as u64)?;
                 (base < end).then_some(CpuWriteRange {
-                    base, end, prefix_end: 0, handle, stores: 0,
+                    base, end, prefix_end: 0, handle, heap: None, stores: 0,
                 })
             }).collect();
+        // Descriptor heaps addressed at an explicit guest CPU base are
+        // guest-writable spans too (console guests write descriptor
+        // records directly into heap memory), so their ranges join the
+        // same store-count scope and publish into the heap's own epoch.
+        // Synthetic pooled ranges are not covered here: the graphics
+        // layer cannot know they are mapped (the service maps them), and
+        // the draw-time re-mirror in submit_sync re-reads them live when
+        // they are, which is the freshness signal that path consumes.
+        ranges.extend(graphics.lock().unwrap_or_else(|e| e.into_inner())
+            .descriptor_heaps.values().filter_map(|heap| {
+                let base = heap.cpu_base?;
+                let span = heap.slots.len() as u64 * u64::from(DESCRIPTOR_HANDLE_INCREMENT);
+                let end = base.checked_add(span)?;
+                (base < end).then_some(CpuWriteRange {
+                    base, end, prefix_end: 0,
+                    handle: GraphicsHandle::NULL,
+                    heap: Some(heap.handle.id), stores: 0,
+                })
+            }));
         ranges.sort_unstable_by_key(|r| r.base);
         let mut max_end = 0;
         for range in &mut ranges {
@@ -607,6 +649,26 @@ impl GraphicsContext {
                 bumped.push(handle);
             }
         }
+        // Descriptor heaps at an explicit guest CPU base: a write
+        // overlapping `[cpu_base, cpu_base + slots * 32)` advances the
+        // heap epoch even though heaps are not resources. The returned
+        // list stays resource-only (its callers key resource caches on
+        // it); heap consumers read `descriptor_heap_guest_epoch`.
+        if len != 0
+            && let Some(write_end) = address.checked_add(len)
+        {
+            for heap in self.descriptor_heaps.values_mut() {
+                let Some(base) = heap.cpu_base else { continue };
+                let span =
+                    heap.slots.len() as u64 * u64::from(DESCRIPTOR_HANDLE_INCREMENT);
+                let Some(span_end) = base.checked_add(span) else {
+                    continue;
+                };
+                if address < span_end && base < write_end {
+                    heap.guest_write_epoch = heap.guest_write_epoch.saturating_add(1);
+                }
+            }
+        }
         bumped
     }
 
@@ -614,6 +676,17 @@ impl GraphicsContext {
     /// cache keying; `None` for an unknown or stale handle.
     pub fn guest_write_epoch(&self, handle: GraphicsHandle) -> Option<u64> {
         self.resources.get(&handle).map(|r| r.guest_write_epoch)
+    }
+
+    /// Current guest-write epoch of a live descriptor heap: advances when
+    /// guest writes overlap the heap's explicit guest-backed span, and
+    /// when the draw-time re-mirror (submit_sync) observes changed guest
+    /// records. `None` for an unknown or stale handle.
+    pub fn descriptor_heap_guest_epoch(&self, heap: GraphicsHandle) -> Option<u64> {
+        self.descriptor_heaps
+            .get(&heap.id)
+            .filter(|found| found.handle == heap)
+            .map(|found| found.guest_write_epoch)
     }
 }
 
@@ -652,6 +725,38 @@ fn guest_write_epoch_cpu_stores_publish_once_per_overlap() {
     assert_eq!(g.guest_write_epoch(a), Some(4));
     assert_eq!(g.guest_write_epoch(b), Some(4));
     assert_eq!(g.guest_write_epoch(c), Some(0));
+}
+
+#[test]
+fn descriptor_heap_guest_epoch_covers_plain_stores() {
+    use crate::memory::MemoryPermissions;
+    let mut memory = GuestMemory::new();
+    memory
+        .map_region(0x20000, 4096, MemoryPermissions::READ_WRITE)
+        .unwrap();
+    let mut g = GraphicsContext::new();
+    let device = g.create_device().unwrap();
+    // Four slots at the explicit guest base: span [0x20000, 0x20080).
+    let heap = g
+        .create_com_descriptor_heap_at(device, 0, 4, true, Some(0x20000))
+        .unwrap();
+    let graphics = Mutex::new(g);
+    GraphicsContext::with_guest_write_epochs(&graphics, &mut memory, |m| {
+        m.guest_write_u32(0x20000, 7).unwrap();
+        m.guest_write_bytes(0x20020, &[1; 4]).unwrap();
+        // Outside the heap span: mapped, but must not bump the epoch.
+        m.guest_write_u32(0x20100, 9).unwrap();
+    });
+    {
+        let g = graphics.lock().unwrap();
+        assert_eq!(g.descriptor_heap_guest_epoch(heap), Some(2));
+    }
+    // The explicit note_guest_write path covers heaps too.
+    let mut g = graphics.lock().unwrap();
+    g.note_guest_write(0x20004, 4);
+    g.note_guest_write(0x30000, 4);
+    assert_eq!(g.descriptor_heap_guest_epoch(heap), Some(3));
+    assert_eq!(g.descriptor_heap_guest_epoch(GraphicsHandle::NULL), None);
 }
 
 #[test]
@@ -2111,6 +2216,26 @@ struct DescriptorHeap {
     /// compare this value with the revision it observed to detect a rewritten
     /// descriptor instead of reusing a stale host resource.
     revision: u64,
+    /// Plain guest stores to this heap's guest-backed span
+    /// (`[cpu_base, cpu_base + slots * 32)` for explicitly addressed
+    /// heaps), counted by `note_guest_write` /
+    /// `with_guest_write_epochs` and advanced by the draw-time
+    /// re-mirror when it observes changed guest records. Descriptor
+    /// heaps are not `GraphicsResource`s, so the resource epoch never
+    /// covered them before this field; caches resolving heap contents
+    /// key on `(heap handle, guest_write_epoch, revision)` instead.
+    guest_write_epoch: u64,
+    /// Last guest record bytes observed per slot by the draw-time
+    /// re-mirror (submit_sync), for the slots it checks. Console guests
+    /// copy view records into heaps with plain stores that no device
+    /// call reports, so the host slot mirror alone cannot see them; the
+    /// re-mirror compares live guest bytes against this map and
+    /// re-resolves changed entries (verbatim-copy adoption from a
+    /// mirrored source slot, else revision/epoch invalidation). Bounded
+    /// by the re-mirror's checked set (head + bound-table entries); a
+    /// device write to a slot drops its entry so the next draw re-learns
+    /// the association.
+    mirror_records: HashMap<usize, [u8; 32]>,
 }
 
 impl DescriptorHeap {

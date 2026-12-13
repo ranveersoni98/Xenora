@@ -29,6 +29,9 @@ mod module_graph {
     const IMPORT_RVA: u32 = EXPORT_END;
     const IMPORT_LEN: u32 = 0x1000;
     const IMPORT_END: u32 = IMPORT_RVA + IMPORT_LEN;
+    const DELAY_RVA: u32 = 0x5000;
+    const DELAY_LEN: u32 = 0x1000;
+    const DELAY_END: u32 = DELAY_RVA + DELAY_LEN;
     const HEADER_EXPORT_RVA: u32 = 0x1d8;
     const DATA_SECTION_HEADER: usize = OPTIONAL + 240 + 40;
 
@@ -219,6 +222,52 @@ mod module_graph {
         }
     }
 
+    fn write_delay_imports(pe: &mut [u8], imports: &[ImportSpec]) {
+        // Data directory 13 at optional-header offset 216.
+        put32(pe, OPTIONAL + 216, DELAY_RVA);
+        put32(pe, OPTIONAL + 220, DELAY_LEN);
+        let descriptor_len = 32 * (imports.len() as u32 + 1);
+        let mut cursor = (DELAY_RVA + descriptor_len).next_multiple_of(8);
+        for (index, import) in imports.iter().enumerate() {
+            let descriptor = data_offset(DELAY_RVA) + 32 * index;
+            let (module, lookup_value) = match import {
+                ImportSpec::Named { module, symbol } => {
+                    let hint = allocate(&mut cursor, symbol.len() + 3, DELAY_END);
+                    put(pe, data_offset(hint) + 2, symbol.as_bytes());
+                    (module, u64::from(hint))
+                }
+                ImportSpec::Ordinal { module, ordinal } => {
+                    (module, (1u64 << 63) | u64::from(*ordinal))
+                }
+                ImportSpec::BrokenDescriptor => panic!("delay fixture is not broken"),
+            };
+            let module_rva = write_string(pe, &mut cursor, DELAY_END, module);
+            let names = allocate(&mut cursor, 16, DELAY_END);
+            let iat = allocate(&mut cursor, 16, DELAY_END);
+            let hmod = allocate(&mut cursor, 8, DELAY_END);
+            put(pe, data_offset(names), &lookup_value.to_le_bytes());
+            put(pe, data_offset(iat), &lookup_value.to_le_bytes());
+            // RVA-based descriptor: attributes, DLL name, handle, IAT, names.
+            put32(pe, descriptor, 1);
+            put32(pe, descriptor + 4, module_rva);
+            put32(pe, descriptor + 8, hmod);
+            put32(pe, descriptor + 12, iat);
+            put32(pe, descriptor + 16, names);
+        }
+    }
+
+    fn build_image_delayed(
+        imports: &[ImportSpec],
+        delay_imports: &[ImportSpec],
+        exports: Option<&ExportSpec>,
+    ) -> Vec<u8> {
+        let mut pe = build_image(false, imports, exports);
+        if !delay_imports.is_empty() {
+            write_delay_imports(&mut pe, delay_imports);
+        }
+        pe
+    }
+
     fn build_image(dll: bool, imports: &[ImportSpec], exports: Option<&ExportSpec>) -> Vec<u8> {
         let mut pe = vec![0; DATA_RAW + DATA_LEN];
         put(&mut pe, 0, b"MZ");
@@ -343,6 +392,48 @@ mod module_graph {
                 DependencyComponent::Acyclic(2),
                 DependencyComponent::Acyclic(1),
                 DependencyComponent::Acyclic(3),
+                DependencyComponent::Acyclic(0),
+            ]
+        );
+    }
+
+    #[test]
+    fn delay_load_references_create_edges_without_resolutions() {
+        let leaf = build_image(true, &[], Some(&export("leaf.dll", &["Value"])));
+        let provider = build_image(
+            true,
+            &[named("leaf.dll", "Value")],
+            Some(&export("delayed.dll", &["Late"])),
+        );
+        let root = build_image_delayed(
+            &[],
+            &[named("delayed.dll", "Late"), named("ghost.dll", "Absent")],
+            None,
+        );
+        let items = [
+            ("root.exe", root),
+            ("delayed.dll", provider),
+            ("leaf.dll", leaf),
+        ];
+        let graph = analyze(&items);
+
+        assert!(graph.inspection_is_complete());
+        let root_node = &graph.modules()[0];
+        assert_eq!(root_node.delay_imports.len(), 2);
+        assert_eq!(root_node.delay_imports[0].module, "delayed.dll");
+        assert_eq!(root_node.delay_import_error, None);
+        // Only the provider's ordinary import resolves; delay-load slots
+        // are bound at first use, never eagerly by the graph.
+        assert_eq!(graph.import_resolutions().len(), 1);
+        assert_eq!(resolved_provider(&graph.import_resolutions()[0]), 2);
+        // The in-package delay provider is ordered before its consumer;
+        // the absent ghost module contributes no edge.
+        assert_eq!(edge_tuples(&graph), vec![(0, 1), (1, 2)]);
+        assert_eq!(
+            graph.dependency_order(),
+            [
+                DependencyComponent::Acyclic(2),
+                DependencyComponent::Acyclic(1),
                 DependencyComponent::Acyclic(0),
             ]
         );

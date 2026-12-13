@@ -466,6 +466,8 @@ fn clone_transfer(transfer: &Transfer) -> Transfer {
         bcpack: transfer.bcpack,
         intermediate: transfer.intermediate,
         tag: transfer.tag,
+        page_destination: transfer.page_destination,
+        page_offset: transfer.page_offset,
     }
 }
 
@@ -619,6 +621,96 @@ impl FilePipeline {
     }
 }
 
+/// Extraction scope for one drain pass over a lane: how much of the
+/// FIFO this pass takes. Everything extracted still executes
+/// strictly front-to-back inside the pass; the scope only decides
+/// where the pass stops, never reorders.
+enum DrainScope {
+    /// The whole lane (Submit, timed/full-queue release, abort).
+    All,
+    /// Through (and including) one status marker; the suffix behind
+    /// it stays queued (poll breaker).
+    Through(u64, usize),
+    /// Segregated plain execution (half-full auto-submit): plain
+    /// copies anywhere in the lane execute; held PAGE_DESTINATION
+    /// copies and every publication behind the first held copy
+    /// (markers, fence signals, events, failures) stay queued in
+    /// their original relative order. Statuses therefore flush
+    /// only in order — a status behind a held read still waits —
+    /// while plain reads behind a held copy are not frozen by it.
+    PlainSegregated,
+}
+
+/// Staging head-of-line bypass: when the lane-front copy is refused
+/// its staging charge, scan a bounded window behind it for a fresh
+/// copy that fits now (zero-staging copies always fit) and execute
+/// that one inline, ahead of the refused winner. Returns true when
+/// a bypass copy ran (the refused front stays queued at the head
+/// and is retried next iteration, bounded by the caller's
+/// MAX_HOL_BYPASS budget). The bypassed copy's landing is recorded
+/// and published exactly like a front copy's; its completion folds
+/// into the same in-order `hr` a marker behind the whole segment
+/// will report, so no status completes past work that has not run
+/// except the bypassed-ahead landing itself (the oracle's HoL
+/// trade-off, bounded).
+fn execute_staging_bypass(
+    f: &mut Factory,
+    m: &mut GuestMemory,
+    queue: u64,
+    priority: i8,
+    items: &mut VecDeque<PipeItem>,
+    stats: &mut DrainStats,
+    landings: &mut LandingSegment,
+    hr: &mut u64,
+) -> bool {
+    let staged_now = f.storage_batch.staging_staged();
+    let budget = f.storage_batch.staging_budget();
+    let fits = |transfer: &Transfer| {
+        let bytes = transfer.staging_bytes();
+        bytes == 0 || staged_now == 0 || staged_now.saturating_add(bytes) <= budget
+    };
+    let position = items.iter().take(8).position(|item| {
+        matches!(item, PipeItem::Copy { transfer, charged: false, submitted: false, submit_failed: false, .. } if fits(transfer))
+    });
+    let Some(position) = position else {
+        return false;
+    };
+    let Some(PipeItem::Copy {
+        transfer, ..
+    }) = items.remove(position)
+    else {
+        return false;
+    };
+    let staged_bytes = transfer.staging_bytes();
+    if !f.storage_batch.try_reserve_staging(
+        queue,
+        priority,
+        staged_bytes,
+        transfer.clock_size(),
+    ) {
+        items.insert(position, PipeItem::fresh_copy(transfer));
+        return false;
+    }
+    let mut input = Vec::new();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if transfer.page_destination
+            || range_free(f, transfer.destination, transfer.output as u64)
+        {
+            transfer.execute(m, &mut input)
+        } else {
+            Err(())
+        }
+    }))
+    .unwrap_or(Err(()));
+    let landed = result.is_ok();
+    stats.completion(queue, &transfer, result, hr);
+    if landed {
+        landings.record(&transfer, 0, IoStats::default());
+    }
+    f.storage_batch.release_staging(queue, staged_bytes);
+    true
+}
+
 fn drain_lane(
     f: &mut Factory,
     m: &mut GuestMemory,
@@ -627,17 +719,77 @@ fn drain_lane(
     service: &ServicesState,
     through: Option<(u64, usize)>,
 ) -> Result<usize, ExitReason> {
+    let scope = match through {
+        None => DrainScope::All,
+        Some((status, index)) => DrainScope::Through(status, index),
+    };
+    drain_lane_scoped(f, m, p, abort, service, scope)
+}
+
+/// Half-full auto-submit: execute the lane's plain reads,
+/// segregating held page reads and the publications behind them
+/// (see `DrainScope::PlainSegregated`). Returns how many extracted
+/// (plain) commands completed published.
+fn drain_plain_prefix(
+    f: &mut Factory,
+    m: &mut GuestMemory,
+    p: u64,
+    service: &ServicesState,
+) -> Result<usize, ExitReason> {
+    drain_lane_scoped(f, m, p, false, service, DrainScope::PlainSegregated)
+}
+
+fn drain_lane_scoped(
+    f: &mut Factory,
+    m: &mut GuestMemory,
+    p: u64,
+    abort: bool,
+    service: &ServicesState,
+    scope: DrainScope,
+) -> Result<usize, ExitReason> {
     let (file_lane, priority, cmds) = {
         let lane = f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?;
         let file_lane = !lane.memory_source;
         let priority = lane.priority;
-        let cmds = match through {
-            None => {
+        let cmds = match scope {
+            DrainScope::All => {
                 let cmds = std::mem::take(&mut lane.commands);
                 lane.bytes = 0;
                 cmds
             }
-            Some((status, index)) => {
+            DrainScope::PlainSegregated => {
+                // Partition the FIFO structurally: plain copies run
+                // (wherever they stand); held copies and every
+                // publication/failure behind the first held copy
+                // stay queued in original relative order. The held
+                // queue is left in the lane before the pass runs,
+                // so the existing deferral requeues (staging /
+                // publish) land ahead of it and nothing behind a
+                // held read is ever dropped.
+                let all = std::mem::take(&mut lane.commands);
+                let mut run: VecDeque<Command> = VecDeque::new();
+                let mut held_queue: VecDeque<Command> = VecDeque::new();
+                let mut blocked = false;
+                for command in all {
+                    let held = matches!(&command, Command::Copy(t) if t.is_held_page());
+                    if held {
+                        blocked = true;
+                    }
+                    match command {
+                        Command::Copy(t) if !held => run.push_back(Command::Copy(t)),
+                        _ if blocked => held_queue.push_back(command),
+                        other => run.push_back(other),
+                    }
+                }
+                let held_copies = held_queue
+                    .iter()
+                    .filter(|command| matches!(command, Command::Copy(_)))
+                    .count();
+                lane.bytes = held_copies * PENDING_REQUEST_BYTES;
+                lane.commands = held_queue;
+                run
+            }
+            DrainScope::Through(status, index) => {
                 // Stop after the polled marker: every earlier command on
                 // this queue runs first, in order, so the marker can never
                 // complete past a failed or still-held earlier request,
@@ -676,6 +828,10 @@ fn drain_lane(
     // refused copy (and everything behind it) still queued; see the
     // requeue after the loop. Nothing is dropped or completed past it.
     let mut staging_deferred = false;
+    // Staging head-of-line bypasses granted in this drain (bounded
+    // by MAX_HOL_BYPASS per refusal episode; reset whenever the
+    // lane-front copy itself runs).
+    let mut hol_bypasses = 0usize;
     // A failed landing publication (`publish` returned false: the
     // graphics lock stayed contended past its bounded wait) stops
     // this drain before the publication that needed it; see the
@@ -738,8 +894,9 @@ fn drain_lane(
                         // prime-after-release already refused this
                         // copy's charge against the current budget, and
                         // submission stops at refusals, so no read is
-                        // in flight behind it. Defer exactly like the
-                        // inline refusal below.
+                        // in flight behind it. Bounded HoL bypass
+                        // first: a fitting/zero-staging copy behind
+                        // the refused front may run ahead of it.
                         items.push_front(PipeItem::Copy {
                             transfer,
                             slot,
@@ -748,6 +905,15 @@ fn drain_lane(
                             submitted,
                             submit_failed,
                         });
+                        if hol_bypasses < MAX_HOL_BYPASS
+                            && execute_staging_bypass(
+                                f, m, p, priority, &mut items, &mut stats,
+                                &mut landings, &mut hr,
+                            )
+                        {
+                            hol_bypasses += 1;
+                            continue 'drain;
+                        }
                         staging_deferred = true;
                         break;
                     }
@@ -771,21 +937,31 @@ fn drain_lane(
                             stats.io.add(io);
                             // Retain the buffer even when the read,
                             // decode or guest write fails.
-                            let landing = (|| {
-                                let data = data?;
-                                if !range_free(f, transfer.destination, transfer.output as u64) {
-                                    return Err(());
-                                }
-                                let bytes = match &data {
-                                    FileData::Plain => scratch.as_slice(),
-                                    FileData::Decoded(bytes) => bytes.as_slice(),
-                                };
-                                transfer.write_output(m, bytes)
-                            })();
+                            let landing = std::panic::catch_unwind(
+                                std::panic::AssertUnwindSafe(|| {
+                                    let data = data?;
+                                    if !transfer.page_destination
+                                        && !range_free(
+                                            f,
+                                            transfer.destination,
+                                            transfer.output as u64,
+                                        )
+                                    {
+                                        return Err(());
+                                    }
+                                    let bytes = match &data {
+                                        FileData::Plain => scratch.as_slice(),
+                                        FileData::Decoded(bytes) => bytes.as_slice(),
+                                    };
+                                    transfer.land(m, bytes)
+                                }),
+                            )
+                            .unwrap_or(Err(()));
                             returned_scratch = Some(scratch);
                             landing
                         }
                     };
+                    hol_bypasses = 0;
                     let landed = result.is_ok();
                     stats.completion(p, &transfer, result, &mut hr);
                     if landed {
@@ -816,14 +992,35 @@ fn drain_lane(
                             submitted,
                             submit_failed,
                         });
+                        if hol_bypasses < MAX_HOL_BYPASS
+                            && execute_staging_bypass(
+                                f, m, p, priority, &mut items, &mut stats,
+                                &mut landings, &mut hr,
+                            )
+                        {
+                            hol_bypasses += 1;
+                            continue 'drain;
+                        }
                         staging_deferred = true;
                         break;
                     }
-                    let result = if range_free(f, transfer.destination, transfer.output as u64) {
-                        transfer.execute(m, &mut input)
-                    } else {
-                        Err(())
-                    };
+                    // A panicking execute (worker-side decode or
+                    // landing faults included) completes this copy
+                    // with E_FAIL through its marker — staging is
+                    // released below exactly once and in-order
+                    // flush continues; a dead copy must never strand
+                    // every later status.
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if transfer.page_destination
+                            || range_free(f, transfer.destination, transfer.output as u64)
+                        {
+                            transfer.execute(m, &mut input)
+                        } else {
+                            Err(())
+                        }
+                    }))
+                    .unwrap_or(Err(()));
+                    hol_bypasses = 0;
                     let landed = result.is_ok();
                     stats.completion(p, &transfer, result, &mut hr);
                     if landed {
@@ -920,7 +1117,23 @@ fn drain_lane(
                 drop(event);
                 service.hooks.signal();
             }
-            PipeItem::SetEvent(_) => {}
+            // Abort path: the copies ahead of this event are
+            // cancelled unlanded and their status (if any) reports
+            // ABORT, but the event itself still signals — a waiter
+            // parked on it must wake to observe the abort instead
+            // of hanging forever. (Staging/publish deferrals never
+            // drop this command: the requeue paths above put it
+            // back at the lane head for the next drain.)
+            PipeItem::SetEvent(event) => {
+                landings.discard();
+                let mut event = event.lock().expect("guest waitable state");
+                let Waitable::Event { signaled, .. } = &mut *event else {
+                    unreachable!("only validated events can be enqueued");
+                };
+                *signaled = true;
+                drop(event);
+                service.hooks.signal();
+            }
         }
     }
     // Publish deferral may stop the drain with read-ahead jobs still
@@ -1247,6 +1460,8 @@ fn held_batch_releases_through_polled_marker_in_order() {
         bcpack: 0,
         intermediate: 0,
         tag: 0,
+        page_destination: false,
+        page_offset: 0,
     };
     f.storage_batch.statuses.insert(
         2,
@@ -1329,6 +1544,8 @@ fn drain_test_copy(heap: u64, destination: u64) -> Transfer {
         bcpack: 0,
         intermediate: 0,
         tag: 0,
+        page_destination: false,
+        page_offset: 0,
     }
 }
 
@@ -1433,6 +1650,8 @@ fn landing_test_transfer(destination: u64, output: usize) -> Transfer {
         bcpack: 0,
         intermediate: 0,
         tag: 0,
+        page_destination: false,
+        page_offset: 0,
     }
 }
 
@@ -1617,6 +1836,8 @@ fn plain_short_copy_writes_source_bytes_and_leaves_tail() {
                     bcpack: 0,
                     intermediate: 0,
                     tag: 0,
+                    page_destination: false,
+                    page_offset: 0,
                 }),
                 Command::Marker(2, 0),
             ])
@@ -1661,6 +1882,8 @@ fn bcpack_and_zlib_bcpack_chain_decode_at_drain() {
                     bcpack: 4,
                     intermediate: 0,
                     tag: 0,
+                    page_destination: false,
+                    page_offset: 0,
                 }),
                 Command::Marker(2, 0),
                 Command::Copy(Transfer {
@@ -1672,6 +1895,8 @@ fn bcpack_and_zlib_bcpack_chain_decode_at_drain() {
                     bcpack: 4,
                     intermediate: packed.len(),
                     tag: 0,
+                    page_destination: false,
+                    page_offset: 0,
                 }),
                 Command::Marker(2, 1),
             ])
@@ -1724,6 +1949,8 @@ fn staging_refusal_defers_without_drop_and_retries_after_release() {
                     bcpack: 4,
                     intermediate,
                     tag: 0,
+                    page_destination: false,
+                    page_offset: 0,
                 }),
                 Command::Marker(2, 0),
             ])

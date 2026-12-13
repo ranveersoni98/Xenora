@@ -161,6 +161,25 @@ fn publish_async_status(
     Ok(())
 }
 
+/// The guest-visible status word (HRESULT as i32 at internal+8), for
+/// queries that arrive after the operation left the host table: the word
+/// the terminal publish left in the block is the only record left, and a
+/// fresh zeroed block reads S_OK there exactly as the reference's acquire
+/// of the same word does.
+fn guest_status_word(memory: &GuestMemory, block: u64) -> Option<u64> {
+    let address = block_field(block, BLOCK_INTERNAL + 8).ok()?;
+    let mut bytes = [0u8; 4];
+    memory.read_bytes(address, &mut bytes).ok()?;
+    Some(u64::from(u32::from_le_bytes(bytes)))
+}
+
+/// The guest-visible result-size word at internal+16, the counterpart of
+/// [`guest_status_word`] for `XAsyncGetResultSize` after table removal.
+fn guest_size_word(memory: &GuestMemory, block: u64) -> Option<u64> {
+    let address = block_field(block, BLOCK_INTERNAL + 16).ok()?;
+    memory.read_u64(address).ok()
+}
+
 /// Re-publish an operation's recorded terminal status from the host table
 /// (best-effort: the operation may already have left the table).
 fn republish_async_status(state: &ServicesState, memory: &mut GuestMemory, block: u64) {
@@ -245,6 +264,11 @@ impl BeginTask {
                 self.follow_up.push_back((entry, args));
             }
         }
+        // complete_from_run's provisional Cleanup provider-data write
+        // zeroed the status words; restore the terminal values before
+        // the follow-up completion calls run. This task writes fresh
+        // provider data again at Cleanup entry below.
+        republish_async_status(&self.state, memory, self.block);
         self.cleanup_pending = self.provider != 0;
         Ok(())
     }
@@ -294,8 +318,10 @@ impl CallbackTask for BeginTask {
         if self.cleanup_pending {
             self.cleanup_pending = false;
             self.cleanup_running = true;
+            // Fresh zeroed provider data for the Cleanup invocation: the
+            // provider observes bufferSize 0, and the cleanup_running
+            // resume above republishes the terminal status afterwards.
             let data = write_provider_data(memory, self.block, 0, 0, self.context)?;
-            republish_async_status(&self.state, memory, self.block);
             return Ok(CallbackStep::Call {
                 entry: self.provider,
                 args: [OP_CLEANUP, data, 0, 0],
@@ -452,7 +478,7 @@ struct CompleteCleanupChainTask {
     state: Arc<ServicesState>,
     block: u64,
     provider: u64,
-    data: u64,
+    context: u64,
     started_cleanup: bool,
     answer: u64,
 }
@@ -466,13 +492,15 @@ impl CallbackTask for CompleteCleanupChainTask {
     ) -> Result<CallbackStep, ExitReason> {
         if !self.started_cleanup {
             self.started_cleanup = true;
-            // Provider-data was rewritten for Cleanup after the terminal
-            // publish; restore the status words before the routine and
-            // any poller observe them.
-            republish_async_status(&self.state, memory, self.block);
+            // Write the Cleanup provider data only now, at Cleanup entry:
+            // any completion calls chained before this task read the
+            // terminal status words the completion published, the Cleanup
+            // provider observes fresh zeroed buffer fields, and the
+            // resume after Cleanup republishes the terminal status.
+            let data = write_provider_data(memory, self.block, 0, 0, self.context)?;
             return Ok(CallbackStep::Call {
                 entry: self.provider,
-                args: [OP_CLEANUP, self.data, 0, 0],
+                args: [OP_CLEANUP, data, 0, 0],
             });
         }
         if let Some(op) = self
@@ -628,11 +656,15 @@ pub(super) fn complete_from_run(
     // XAsyncComplete handler does for a failure or zero-size result, when
     // no inline completion call will run first (immediate stays with the
     // completion routine; callers that chain their own Cleanup after an
-    // inline completion strip this monitor). Without it a scheduled
-    // DoWork auto-completion stranded the provider forever: GetResult
-    // returns early for failure/zero-size and never runs Cleanup. The
-    // provider-data write reuses the status words, so republish the
-    // terminal values right after it, before any guest call observes them.
+    // inline completion strip this monitor and republish the terminal
+    // words for the intervening completion calls themselves). Without it
+    // a scheduled DoWork auto-completion stranded the provider forever:
+    // GetResult returns early for failure/zero-size and never runs
+    // Cleanup. The provider-data write reuses the status words and is
+    // deliberately not followed by a republish here: the Cleanup
+    // provider must observe the fresh zeroed buffer fields, and the
+    // callers that strip this monitor restore the terminal words (and
+    // write fresh provider data again) around their own chained Cleanup.
     let needs_cleanup = provider != 0 && (((result as u32 as i32) < 0) || result_size == 0);
     let outcome = if needs_cleanup
         && outcome
@@ -640,7 +672,6 @@ pub(super) fn complete_from_run(
             .is_none_or(|outcome| outcome.immediate.is_none())
     {
         let data = write_provider_data(memory, block, 0, 0, context)?;
-        republish_async_status(state, memory, block);
         let cleanup = (provider, [OP_CLEANUP, data, 0, 0]);
         match outcome {
             Some(mut outcome) => {
@@ -694,9 +725,13 @@ pub(super) fn provider_cleanup_call(
         (provider, op.context)
     };
     let data = write_provider_data(memory, block, 0, 0, context)?;
-    // The write reused the status words and this delivery path has no
-    // post-cleanup task to restore them; republish now, before the
-    // spawned Cleanup worker runs.
+    // Audit note: this delivery path (serialized pump pool worker) has
+    // no post-cleanup task in this module to restore the status words
+    // the write reused, so they are republished right after the write,
+    // before the spawned Cleanup worker runs. Unlike the task-chained
+    // Cleanup paths, that leaves the terminal values in the alias slots
+    // for this one worker delivery; the host table stays authoritative
+    // for XAsyncGetStatus either way.
     republish_async_status(state, memory, block);
     Ok(Some((provider, [OP_CLEANUP, data, 0, 0])))
 }
@@ -736,22 +771,26 @@ pub(super) fn abort_provider_start(
             .monitors
             .retain(|(entry, args)| !(*entry == provider && args[0] == OP_CLEANUP));
     }
-    let data = write_provider_data(memory, block, 0, 0, context)?;
-    republish_async_status(state, memory, block);
     let has_calls = outcome
         .as_ref()
         .is_some_and(|o| !o.monitors.is_empty() || o.immediate.is_some());
     if has_calls {
+        // complete_from_run's provisional Cleanup write zeroed the
+        // status words; restore the terminal values before the chained
+        // completion calls run. The chain task writes fresh provider
+        // data at Cleanup entry and republishes after Cleanup.
+        republish_async_status(state, memory, block);
         let post = Box::new(CompleteCleanupChainTask {
             state: Arc::clone(state),
             block,
             provider,
-            data,
+            context,
             started_cleanup: false,
             answer: return_value,
         });
         finish_submission(state, outcome.unwrap(), Some(post), return_value)
     } else {
+        let data = write_provider_data(memory, block, 0, 0, context)?;
         Ok(CallbackStart::Call {
             task: Box::new(CompleteCleanupTask {
                 state: Arc::clone(state),
@@ -833,6 +872,11 @@ impl CallbackTask for CancelTask {
                     self.follow_up.push_back((entry, args));
                 }
             }
+            // complete_from_run's provisional Cleanup write zeroed the
+            // status words; restore the terminal E_ABORT values before
+            // the follow-up completion calls run. This task writes fresh
+            // provider data again at Cleanup entry below.
+            republish_async_status(&self.state, memory, self.block);
             self.cleanup_pending = self.provider != 0;
         }
         if let Some((entry, args)) = self.follow_up.pop_front() {
@@ -841,8 +885,10 @@ impl CallbackTask for CancelTask {
         if self.cleanup_pending {
             self.cleanup_pending = false;
             self.cleanup_running = true;
+            // Fresh zeroed provider data for Cleanup; the terminal
+            // status is republished by the cleanup_running resume above
+            // once the provider returns.
             let data = write_provider_data(memory, self.block, 0, 0, self.context)?;
-            republish_async_status(&self.state, memory, self.block);
             return Ok(CallbackStep::Call {
                 entry: self.provider,
                 args: [OP_CLEANUP, data, 0, 0],
@@ -872,16 +918,24 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         move |args, teb, memory, _| {
             let block = args.rcx;
             let delay = args.rdx as u32;
-            let (provider, queue, generation) = {
+            let (provider, queue, generation, context) = {
                 let ops = schedule.xasync_ops.lock().expect("XAsync operation table");
                 match ops.ops.get(&block) {
                     Some(op) if op.result.is_none() && op.provider != 0 => {
-                        (op.provider, op.queue, op.generation)
+                        (op.provider, op.queue, op.generation, op.context)
                     }
                     _ => return Ok(CallbackStart::Return(E_INVALIDARG)),
                 }
             };
-            let data = block_field(block, BLOCK_INTERNAL)?;
+            // Fresh zeroed provider data for the DoWork invocation, as
+            // the reference builds per invocation: the queued provider
+            // must observe bufferSize 0, not the E_PENDING (or last
+            // terminal) status word Begin/the last completion published
+            // into the alias slot. The guest-visible status words are
+            // republished by the completion path when the provider's
+            // DoWork return completes the operation, and API pollers
+            // read the pending state from the host table meanwhile.
+            let data = write_provider_data(memory, block, 0, 0, context)?;
             match schedule_callback_plan(
                 &schedule,
                 teb,
@@ -1004,10 +1058,11 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             complete.hooks.signal();
             let needs_cleanup = provider != 0 && ((result as u32 as i32) < 0 || size == 0);
             if needs_cleanup {
-                let data = write_provider_data(memory, block, 0, 0, context)?;
-                // Restore the terminal words this write reused, before an
-                // inline completion routine or the Cleanup call observes them.
-                republish_async_status(&complete, memory, block);
+                // No provider-data write yet: an inline completion
+                // routine chained before Cleanup must observe the
+                // terminal words published above. The chain task writes
+                // fresh zeroed provider data at Cleanup entry and
+                // CompleteCleanupTask republishes after a direct Cleanup.
                 let has_calls = outcome
                     .as_ref()
                     .is_some_and(|o| !o.monitors.is_empty() || o.immediate.is_some());
@@ -1016,12 +1071,13 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                         state: Arc::clone(&complete),
                         block,
                         provider,
-                        data,
+                        context,
                         started_cleanup: false,
                         answer: 0,
                     });
                     finish_submission(&complete, outcome.unwrap(), Some(post), 0)
                 } else {
+                    let data = write_provider_data(memory, block, 0, 0, context)?;
                     Ok(CallbackStart::Call {
                         task: Box::new(CompleteCleanupTask {
                             state: Arc::clone(&complete),
@@ -1051,17 +1107,27 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         MODULE,
         "XAsyncGetStatus",
         ServiceStatus::Partial,
-        move |args, _cpu, _memory| {
+        move |args, _cpu, memory| {
             let block = args.rcx;
             let wait = args.rdx != 0;
-            let ops = status.xasync_ops.lock().expect("XAsync operation table");
-            match ops.ops.get(&block) {
-                None => Ok(E_INVALIDARG),
-                Some(op) => match op.result {
-                    Some(result) => Ok(result),
-                    None if wait => Err(ExitReason::GuestBlocked),
-                    None => Ok(E_PENDING),
-                },
+            if block == 0 {
+                return Ok(E_INVALIDARG);
+            }
+            let recorded = {
+                let ops = status.xasync_ops.lock().expect("XAsync operation table");
+                ops.ops.get(&block).map(|op| op.result)
+            };
+            match recorded {
+                // No operation is recorded (never begun, or GetResult
+                // already removed it): answer from the guest-visible
+                // status word the terminal publish left in the block,
+                // exactly as the reference acquires that word. A fresh
+                // zeroed block therefore reads S_OK, and a block whose
+                // words cannot be read keeps the E_INVALIDARG answer.
+                None => Ok(guest_status_word(memory, block).unwrap_or(E_INVALIDARG)),
+                Some(Some(result)) => Ok(result),
+                Some(None) if wait => Err(ExitReason::GuestBlocked),
+                Some(None) => Ok(E_PENDING),
             }
         },
     );
@@ -1088,10 +1154,12 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             if provider == 0 {
                 return Ok(CallbackStart::Return(0));
             }
+            // Fresh zeroed provider data for OP_CANCEL: the provider
+            // observes bufferSize 0. The operation stays pending in the
+            // host table (XAsyncGetStatus still answers E_PENDING during
+            // the call), and CancelTask republishes the terminal status
+            // once the provider returns.
             let data = write_provider_data(memory, block, 0, 0, context)?;
-            // The write zeroed the E_PENDING words Begin published; restore
-            // them for the provider/pollers during OP_CANCEL.
-            publish_async_status(memory, block, E_PENDING, 0)?;
             Ok(CallbackStart::Call {
                 task: Box::new(CancelTask {
                     state: Arc::clone(&cancel),
@@ -1120,17 +1188,47 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         move |args, _cpu, memory| {
             let block = args.rcx;
             let output = args.rdx;
-            let (result, size) = {
+            if block == 0 {
+                return Ok(E_INVALIDARG);
+            }
+            enum Lookup {
+                Absent,
+                Pending,
+                Done(u64, u64),
+            }
+            let lookup = {
                 let ops = result_size
                     .xasync_ops
                     .lock()
                     .expect("XAsync operation table");
-                let Some(op) = ops.ops.get(&block) else {
-                    return Ok(E_INVALIDARG);
-                };
-                match op.result {
-                    None => return Ok(E_PENDING),
-                    Some(result) => (result, op.result_size),
+                match ops.ops.get(&block) {
+                    None => Lookup::Absent,
+                    Some(op) => match op.result {
+                        None => Lookup::Pending,
+                        Some(result) => Lookup::Done(result, op.result_size),
+                    },
+                }
+            };
+            let (result, size) = match lookup {
+                Lookup::Pending => return Ok(E_PENDING),
+                Lookup::Done(result, size) => (result, size),
+                // No operation is recorded (never begun, or GetResult
+                // already removed it): answer from the guest-visible
+                // words, mirroring the recorded-operation answers below
+                // (failure status returns as-is, otherwise the size word
+                // is published through the output). A block whose words
+                // cannot be read keeps the E_INVALIDARG answer.
+                Lookup::Absent => {
+                    let Some(status) = guest_status_word(memory, block) else {
+                        return Ok(E_INVALIDARG);
+                    };
+                    if (status as u32 as i32) < 0 {
+                        return Ok(status);
+                    }
+                    let Some(size) = guest_size_word(memory, block) else {
+                        return Ok(E_INVALIDARG);
+                    };
+                    (status, size)
                 }
             };
             if (result as u32 as i32) < 0 {
@@ -1252,9 +1350,10 @@ impl CallbackTask for GetResultTask {
     ) -> Result<CallbackStep, ExitReason> {
         if self.step == 0 {
             self.answer = result & 0xffff_ffff;
-            // Cleanup is the operation's final provider invocation.
+            // Cleanup is the operation's final provider invocation, with
+            // fresh zeroed provider data; the recorded terminal words are
+            // published below once the operation leaves the table.
             let data = write_provider_data(memory, self.block, 0, 0, self.context)?;
-            republish_async_status(&self.state, memory, self.block);
             self.step = 1;
             return Ok(CallbackStep::Call {
                 entry: self.provider,
@@ -1522,10 +1621,10 @@ mod tests {
             Err(ExitReason::GuestBlocked)
         );
         args.rcx = block + 64;
-        assert_eq!(
-            (status.handler)(&args, &mut cpu, &mut memory),
-            Ok(E_INVALIDARG)
-        );
+        // No operation is recorded there: the answer comes from the
+        // guest-visible status word, and this fresh zeroed block reads
+        // S_OK, as the reference's acquire of the same word does.
+        assert_eq!((status.handler)(&args, &mut cpu, &mut memory), Ok(0));
         args.rcx = block;
         args.rdx = E_PENDING;
         assert!(matches!(
@@ -1910,6 +2009,292 @@ mod tests {
         let size = memory.read_u64(block + BLOCK_INTERNAL + 16).unwrap();
         assert_eq!(status, failure as u32 as i32);
         assert_eq!(size, 0);
+    }
+
+    #[test]
+    fn schedule_dowork_provider_observes_zero_buffer_size() {
+        let (state, mut memory, mut args, queue) = begin_fixture();
+        let block = 0x1400;
+        args.rcx = block;
+        memory.write_u64(block, queue).unwrap();
+        assert!(matches!(
+            xasync_begin_start(&state, &args, &mut memory),
+            Ok(CallbackStart::Call { .. })
+        ));
+        // Begin published E_PENDING into the alias slot; scheduling must
+        // hand the DoWork provider fresh zeroed provider data instead.
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, Arc::clone(&state));
+        assert!(matches!(
+            registry
+                .start_callback_task(
+                    MODULE,
+                    &ImportName::Name("XAsyncSchedule".into()),
+                    &Win64Args {
+                        rcx: block,
+                        rdx: 0,
+                        r8: 0,
+                        r9: 0,
+                        rsp: 0x1800,
+                    },
+                    0,
+                    &mut memory,
+                    0,
+                )
+                .unwrap(),
+            CallbackStart::Return(0)
+        ));
+        assert_eq!(memory.read_u64(block + BLOCK_INTERNAL).unwrap(), block);
+        assert_eq!(memory.read_u64(block + BLOCK_INTERNAL + 8).unwrap(), 0);
+        assert_eq!(memory.read_u64(block + BLOCK_INTERNAL + 16).unwrap(), 0);
+        assert_eq!(memory.read_u64(block + BLOCK_INTERNAL + 24).unwrap(), 0x55);
+        // At provider entry on dispatch the same fields still read zero.
+        let CallbackStart::Call {
+            task: _dispatch_task,
+            entry,
+            args: dowork_args,
+        } = registry
+            .start_callback_task(
+                MODULE,
+                &ImportName::Name("XTaskQueueDispatch".into()),
+                &Win64Args {
+                    rcx: queue,
+                    rdx: 0,
+                    r8: 0,
+                    r9: 0,
+                    rsp: 0x1800,
+                },
+                0,
+                &mut memory,
+                0,
+            )
+            .unwrap()
+        else {
+            panic!("scheduled DoWork must be dispatched to the provider");
+        };
+        assert_eq!(entry, 0x3000);
+        assert_eq!(dowork_args[0], OP_DO_WORK);
+        assert_eq!(memory.read_u64(dowork_args[1] + 8).unwrap(), 0);
+    }
+
+    #[test]
+    fn cancel_and_cleanup_providers_observe_zero_buffer_size() {
+        let (state, mut memory, mut args, queue) = begin_fixture();
+        let block = 0x1400;
+        args.rcx = block;
+        memory.write_u64(block, queue).unwrap();
+        memory.write_u64(block + BLOCK_CALLBACK, 0x3000).unwrap();
+        assert!(matches!(
+            xasync_begin_start(&state, &args, &mut memory),
+            Ok(CallbackStart::Call { .. })
+        ));
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let status = registry
+            .resolve(MODULE, &ImportName::Name("XAsyncGetStatus".into()))
+            .unwrap();
+        let mut cpu = CpuState::new(0, 0x1800);
+        let CallbackStart::Call {
+            mut task,
+            entry,
+            args: cancel_args,
+        } = registry
+            .start_callback_task(
+                MODULE,
+                &ImportName::Name("XAsyncCancel".into()),
+                &Win64Args {
+                    rcx: block,
+                    rdx: 0,
+                    r8: 0,
+                    r9: 0,
+                    rsp: 0x1800,
+                },
+                0,
+                &mut memory,
+                0,
+            )
+            .unwrap()
+        else {
+            panic!("pending provider operation must invoke OP_CANCEL");
+        };
+        assert_eq!(entry, 0x3000);
+        assert_eq!(cancel_args[0], OP_CANCEL);
+        // The Cancel provider observes fresh zeroed buffer fields...
+        assert_eq!(memory.read_u64(cancel_args[1] + 8).unwrap(), 0);
+        assert_eq!(memory.read_u64(cancel_args[1] + 16).unwrap(), 0);
+        // ...while an API poller during the call still sees the pending
+        // operation, not the zeroed alias words.
+        let poll = Win64Args {
+            rcx: block,
+            rdx: 0,
+            r8: 0,
+            r9: 0,
+            rsp: 0x1800,
+        };
+        assert_eq!(
+            (status.handler)(&poll, &mut cpu, &mut memory),
+            Ok(E_PENDING)
+        );
+        // Drive the provider returns: the chained Cleanup provider must
+        // also observe zeroed buffer fields.
+        let mut saw_cleanup = false;
+        loop {
+            match task.resume(0, 0, &mut memory).unwrap() {
+                CallbackStep::Call {
+                    args: call_args, ..
+                } => {
+                    if call_args[0] == OP_CLEANUP {
+                        saw_cleanup = true;
+                        assert_eq!(memory.read_u64(call_args[1] + 8).unwrap(), 0);
+                        assert_eq!(memory.read_u64(call_args[1] + 16).unwrap(), 0);
+                    }
+                }
+                CallbackStep::Return(answer) => {
+                    assert_eq!(answer, 0);
+                    break;
+                }
+            }
+        }
+        assert!(saw_cleanup, "cancel must chain provider Cleanup");
+        // After the calls return, the terminal E_ABORT words are back.
+        let mut status_bytes = [0u8; 4];
+        memory
+            .read_bytes(block + BLOCK_INTERNAL + 8, &mut status_bytes)
+            .unwrap();
+        assert_eq!(i32::from_le_bytes(status_bytes), E_ABORT as u32 as i32);
+        assert_eq!(memory.read_u64(block + BLOCK_INTERNAL + 16).unwrap(), 0);
+        assert_eq!((status.handler)(&poll, &mut cpu, &mut memory), Ok(E_ABORT));
+    }
+
+    #[test]
+    fn status_and_size_after_get_result_read_terminal_guest_words() {
+        let (state, mut memory, mut args, queue) = begin_fixture();
+        let block = 0x1400;
+        let buffer = 0x1500;
+        let used = 0x1600;
+        let out = 0x1700;
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, Arc::clone(&state));
+        state.xasync_ops.lock().unwrap().ops.insert(
+            block,
+            AsyncOp {
+                provider: 0x3000,
+                context: 0x55,
+                identity: 0,
+                result: Some(0),
+                result_size: 16,
+                queue,
+                generation: 0,
+            },
+        );
+        memory.write_u64(args.rsp + 40, used).unwrap();
+        args.rcx = block;
+        args.rdx = 0;
+        args.r8 = 16;
+        args.r9 = buffer;
+        let CallbackStart::Call {
+            mut task,
+            args: call_args,
+            ..
+        } = registry
+            .start_callback_task(
+                MODULE,
+                &ImportName::Name("XAsyncGetResult".into()),
+                &args,
+                0,
+                &mut memory,
+                0,
+            )
+            .unwrap()
+        else {
+            panic!("valid GetResult must invoke the provider");
+        };
+        // The meaningful-buffer GetResult write stays: bufferSize and
+        // buffer carry the caller's retrieval buffer.
+        assert_eq!(call_args[0], OP_GET_RESULT);
+        assert_eq!(memory.read_u64(call_args[1] + 8).unwrap(), 16);
+        assert_eq!(memory.read_u64(call_args[1] + 16).unwrap(), buffer);
+        // The chained Cleanup provider observes zeroed buffer fields.
+        let CallbackStep::Call {
+            args: cleanup_args, ..
+        } = task.resume(0, 0, &mut memory).unwrap()
+        else {
+            panic!("GetResult must chain provider Cleanup");
+        };
+        assert_eq!(cleanup_args[0], OP_CLEANUP);
+        assert_eq!(memory.read_u64(cleanup_args[1] + 8).unwrap(), 0);
+        assert!(matches!(
+            task.resume(0, 0, &mut memory),
+            Ok(CallbackStep::Return(0))
+        ));
+        assert!(!state.xasync_ops.lock().unwrap().ops.contains_key(&block));
+        // The operation has left the table; status and size now answer
+        // from the terminal guest words: S_OK and the payload size 16.
+        let status = registry
+            .resolve(MODULE, &ImportName::Name("XAsyncGetStatus".into()))
+            .unwrap();
+        let result_size = registry
+            .resolve(MODULE, &ImportName::Name("XAsyncGetResultSize".into()))
+            .unwrap();
+        let mut cpu = CpuState::new(0, 0x1800);
+        let query = Win64Args {
+            rcx: block,
+            rdx: out,
+            r8: 0,
+            r9: 0,
+            rsp: 0x1800,
+        };
+        assert_eq!(
+            (status.handler)(&query, &mut cpu, &mut memory),
+            Ok(0),
+            "GetStatus after GetResult must return the terminal status"
+        );
+        memory.write_u64(out, u64::MAX).unwrap();
+        assert_eq!((result_size.handler)(&query, &mut cpu, &mut memory), Ok(0));
+        assert_eq!(memory.read_u64(out).unwrap(), 16);
+        // A terminal failure word left in the block answers as-is, and
+        // GetResultSize returns it without touching the output.
+        memory
+            .write_bytes(
+                block + BLOCK_INTERNAL + 8,
+                &(E_ABORT as u32 as i32).to_le_bytes(),
+            )
+            .unwrap();
+        memory.write_u64(out, u64::MAX).unwrap();
+        assert_eq!((status.handler)(&query, &mut cpu, &mut memory), Ok(E_ABORT));
+        assert_eq!(
+            (result_size.handler)(&query, &mut cpu, &mut memory),
+            Ok(E_ABORT)
+        );
+        assert_eq!(memory.read_u64(out).unwrap(), u64::MAX);
+        // A fresh zeroed block reads S_OK / size 0 from its words; a
+        // null block keeps E_INVALIDARG.
+        let fresh = Win64Args {
+            rcx: 0x1900,
+            rdx: out,
+            r8: 0,
+            r9: 0,
+            rsp: 0x1800,
+        };
+        assert_eq!((status.handler)(&fresh, &mut cpu, &mut memory), Ok(0));
+        memory.write_u64(out, u64::MAX).unwrap();
+        assert_eq!((result_size.handler)(&fresh, &mut cpu, &mut memory), Ok(0));
+        assert_eq!(memory.read_u64(out).unwrap(), 0);
+        let null_block = Win64Args {
+            rcx: 0,
+            rdx: out,
+            r8: 0,
+            r9: 0,
+            rsp: 0x1800,
+        };
+        assert_eq!(
+            (status.handler)(&null_block, &mut cpu, &mut memory),
+            Ok(E_INVALIDARG)
+        );
+        assert_eq!(
+            (result_size.handler)(&null_block, &mut cpu, &mut memory),
+            Ok(E_INVALIDARG)
+        );
     }
 
     #[test]

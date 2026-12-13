@@ -1,4 +1,3 @@
-
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let modules = registry.module_catalog.clone();
     state.set_thread_module_catalog(modules.clone());
@@ -106,7 +105,10 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     }
                     return Ok(CallbackStart::Return(handle));
                 }
-                // Not loaded: the closed-world provisioned store is the only source.
+                // Not loaded: the provisioned store is the primary source.
+                // Only a name absent from the store may fall back to the
+                // bounded beside-executable directory (see below); a name
+                // the store holds but the search flags reject stays rejected.
                 if args.rcx == 0 {
                     return state.fail(teb, MODULE_NOT_FOUND, CallbackStart::Return(0));
                 }
@@ -137,12 +139,75 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                             .collect::<Vec<_>>()
                     );
                 }
-                let Some(snapshot) = store
+                // Beside-executable fallback, on a clone so the shared
+                // provisioned store is never mutated by a guest request:
+                // only when the name is absent from the store entirely.
+                // The directory is the store's recorded one when the host
+                // set it, otherwise the directory of argv[0]'s program
+                // path. Admission excludes every host-provided name, so a
+                // title file can never shadow an HLE/built-in module; the
+                // admitted snapshot then flows through the same
+                // prepare/map/bind/initialize machinery as a `--module`
+                // provisioned load (datafile loads take the same snapshot
+                // path). Search-flag filtering below still applies: a
+                // beside-executable admission sits at the application
+                // location.
+                let mut resolved_store = (*store).clone();
+                if resolved_store.get(&canonical).is_none() {
+                    if resolved_store.beside_exe_dir().is_none()
+                        && let Some(dir) = beside_exe_directory(&load_state)
+                    {
+                        resolved_store.set_beside_exe_dir(dir);
+                    }
+                    match resolved_store.admit_beside_exe(&canonical, |candidate| {
+                        modules.host_owned_module(candidate, &load_state)
+                    }) {
+                        Ok(admitted) => {
+                            if diagnostic {
+                                eprintln!(
+                                    "[module-load] beside-exe-exact={canonical:?} admitted={admitted}"
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            use crate::module_store::ModuleStoreError;
+                            let code = match error {
+                                ModuleStoreError::InvalidImage { .. }
+                                | ModuleStoreError::InvalidImportTable { .. }
+                                | ModuleStoreError::InvalidExportTable { .. } => {
+                                    ERROR_BAD_EXE_FORMAT
+                                }
+                                // A separator/drive-bearing or otherwise
+                                // non-flat name is simply not in the flat
+                                // beside-executable namespace.
+                                ModuleStoreError::InvalidName { .. } => MODULE_NOT_FOUND,
+                                ModuleStoreError::TooManyModules { .. }
+                                | ModuleStoreError::AggregateBudgetExceeded { .. } => {
+                                    ERROR_NOT_ENOUGH_MEMORY
+                                }
+                                ModuleStoreError::BesideImageUnreadable { .. } => {
+                                    ERROR_BAD_EXE_FORMAT
+                                }
+                                ModuleStoreError::DuplicateModule { .. }
+                                | ModuleStoreError::ServiceNameCollision { .. } => {
+                                    MODULE_NOT_FOUND
+                                }
+                            };
+                            if diagnostic {
+                                eprintln!(
+                                    "[module-load] result=beside-exe-admission-failed last-error={code} detail={error}"
+                                );
+                            }
+                            return state.fail(teb, code, CallbackStart::Return(0));
+                        }
+                    }
+                }
+                let Some(snapshot) = resolved_store
                     .get(&canonical)
                     .filter(|module| matches_search(module.location(), flags))
                 else {
                     if diagnostic {
-                        let reason = if store.get(&canonical).is_some() {
+                        let reason = if resolved_store.get(&canonical).is_some() {
                             "search-location-rejected"
                         } else {
                             "module-not-provisioned"
@@ -181,7 +246,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     data.mappings.insert(handle, base);
                     return Ok(CallbackStart::Return(handle));
                 }
-                let selected_store = store.selected(|module| {
+                let selected_store = resolved_store.selected(|module| {
                     matches_search(module.location(), flags)
                         || modules
                             .handle_for_normalized(module.canonical_name())
@@ -445,8 +510,12 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     // a fake HINSTANCE or an attempt to execute arbitrary host applications.
     if !registry.has_binding("shell32.dll", "ShellExecuteW") {
         let shell_state = Arc::clone(state);
-        registry.register_with_status("shell32.dll", "ShellExecuteW", ServiceStatus::Partial,
-            move |_, cpu, _| shell_state.fail(cpu.gs_base, 5, 5u64));
+        registry.register_with_status(
+            "shell32.dll",
+            "ShellExecuteW",
+            ServiceStatus::Partial,
+            move |_, cpu, _| shell_state.fail(cpu.gs_base, 5, 5u64),
+        );
     }
     register_phoenix_delay(registry, state, &modules);
 }

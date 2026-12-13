@@ -54,6 +54,48 @@ impl CompletionSignal {
 // and release the retained command under the pending-signal mutex.
 unsafe impl Send for EventCommand {}
 
+/// Slice for one CPU hold of a queue-wait value on the render fence.
+/// Mirrors the timeline scheduler's 10 ms dependency poll.
+const QUEUE_WAIT_POLL_MS: u64 = 10;
+
+/// Outcome of a CPU-held queue wait that did not fail.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum QueueWaitHoldOutcome {
+    /// The shared event reached the waited value on the CPU.
+    Signaled,
+    /// The caller's budget expired before the value signaled. Nothing
+    /// was encoded, so the caller may retry the wait.
+    BudgetExhausted,
+}
+
+/// Hold one render-fence value on the CPU until it signals or the
+/// caller's budget expires. Each round checks the blocker for the
+/// still-unsatisfied value, then the budget, then waits one slice on
+/// the event (which returns early when it signals). Already-signaled
+/// values return without waiting.
+fn hold_queue_wait_on_cpu<F, W, B, E>(
+    value: u64,
+    signaled_of: F,
+    wait_slice: W,
+    check_blocker: B,
+    budget_exhausted: E,
+) -> Result<QueueWaitHoldOutcome, MetalError>
+where
+    F: Fn() -> u64,
+    W: Fn(),
+    B: Fn() -> Result<(), MetalError>,
+    E: Fn() -> bool,
+{
+    while signaled_of() < value {
+        check_blocker()?;
+        if budget_exhausted() {
+            return Ok(QueueWaitHoldOutcome::BudgetExhausted);
+        }
+        wait_slice();
+    }
+    Ok(QueueWaitHoldOutcome::Signaled)
+}
+
 impl MetalRenderFence {
     /// Schedule an update after already-committed work on the render queue.
     /// At most one signal per fence remains in flight.
@@ -107,8 +149,18 @@ impl MetalRenderFence {
     /// [`Self::signal`]. A value that was never enqueued is refused rather
     /// than treated as complete, because the event will not reach it on its
     /// own.
+    ///
+    /// An unsignaled value is first held on the CPU in short slices
+    /// within the caller's `timeout` budget: no command buffer exists
+    /// while the producer is in flight, so a producer delayed past
+    /// Metal's ~5 s GPU event-wait window cannot fail a committed wait
+    /// buffer. Budget exhaustion before the signal is a retryable error
+    /// and leaves the fence usable (nothing was encoded, so there is no
+    /// failed buffer to retire). Once the value is signaled, the encoded
+    /// wait below is already satisfied and takes the previous path
+    /// unchanged.
     pub fn queue_wait(&self, value: u64, timeout: Duration) -> Result<u64, MetalError> {
-        autoreleasepool(|_| {
+        {
             let mut state = self.state()?;
             Self::retire_signal(&mut state)?;
             if value > state.enqueued_value {
@@ -128,6 +180,37 @@ impl MetalRenderFence {
                     "queue wait budget exhausted",
                 ));
             }
+        }
+        let deadline = Instant::now().checked_add(timeout);
+        let outcome = hold_queue_wait_on_cpu(
+            value,
+            || self.event.signaledValue(),
+            || {
+                let slice_ms = match deadline {
+                    Some(deadline) => u64::try_from(
+                        deadline
+                            .saturating_duration_since(Instant::now())
+                            .as_millis(),
+                    )
+                    .unwrap_or(0)
+                    .min(QUEUE_WAIT_POLL_MS)
+                    .max(1),
+                    None => QUEUE_WAIT_POLL_MS,
+                };
+                self.event.waitUntilSignaledValue_timeoutMS(value, slice_ms);
+            },
+            || self.check_queue_wait_blocker(value),
+            || deadline.is_some_and(|deadline| Instant::now() >= deadline),
+        )?;
+        if outcome == QueueWaitHoldOutcome::BudgetExhausted {
+            return Err(MetalError::new(
+                "render fence",
+                "queue wait budget exhausted",
+            ));
+        }
+        autoreleasepool(|_| {
+            let mut state = self.state()?;
+            Self::retire_signal(&mut state)?;
             let command = Self::event_command(&self.wait_queue)?;
             command
                 .0
@@ -143,6 +226,29 @@ impl MetalRenderFence {
             }
             Self::retire_signal(&mut state)?;
             Ok(self.event.signaledValue())
+        })
+    }
+
+    /// Fail a CPU-held queue wait whose producer can never signal: its
+    /// signal command completed with an error, or the fence was retired
+    /// by an earlier failed wait. The signaled value is re-checked
+    /// first because the producer may signal between the caller's check
+    /// and this one. A still-running producer is not a blocker; its
+    /// command buffer is already committed, so its GPU progress needs
+    /// no fence lock while the caller waits.
+    fn check_queue_wait_blocker(&self, value: u64) -> Result<(), MetalError> {
+        if self.event.signaledValue() >= value {
+            return Ok(());
+        }
+        let mut state = self.state()?;
+        Self::retire_signal(&mut state).map_err(|error| {
+            MetalError::new(
+                "render fence",
+                format!(
+                    "producer for queue wait value {value} failed: {}: {}",
+                    error.operation, error.detail
+                ),
+            )
         })
     }
 
@@ -229,5 +335,115 @@ impl MetalRenderFence {
         // surfaces the command-buffer error.
         let status = command.0.status();
         check_command_status(&command.0, status)
+    }
+}
+
+#[cfg(test)]
+mod queue_wait_hold_tests {
+    use std::cell::Cell;
+
+    use super::{QUEUE_WAIT_POLL_MS, QueueWaitHoldOutcome, hold_queue_wait_on_cpu};
+
+    #[test]
+    fn queue_wait_hold_fast_path_when_already_signaled() {
+        // Boundary included: signaled == waited is satisfied, and the
+        // hold must not wait, consult the blocker, or spend budget.
+        let waits_taken = Cell::new(0_u64);
+        let outcome = hold_queue_wait_on_cpu(
+            4,
+            || 4,
+            || waits_taken.set(waits_taken.get() + 1),
+            || {
+                Err(super::super::MetalError::new(
+                    "render fence",
+                    "must not be consulted",
+                ))
+            },
+            || true,
+        )
+        .expect("signaled value holds for zero slices");
+        assert_eq!(outcome, QueueWaitHoldOutcome::Signaled);
+        assert_eq!(waits_taken.get(), 0, "fast path must not wait at all");
+    }
+
+    #[test]
+    fn queue_wait_hold_releases_after_delay_beyond_gpu_event_window() {
+        // Simulation only: each slice stands for one real 10 ms poll, and
+        // the producer signals after 501 slices (~5.01 s of polling) --
+        // past the window in which an encoded GPU event wait would have
+        // timed out the wait buffer. Because the hold runs before any
+        // buffer is encoded, encoding is reached with the value already
+        // signaled.
+        let signaled = Cell::new(0_u64);
+        let slices = Cell::new(0_u64);
+        let outcome = hold_queue_wait_on_cpu(
+            4,
+            || signaled.get(),
+            || {
+                let elapsed = slices.get() + 1;
+                slices.set(elapsed);
+                if elapsed * QUEUE_WAIT_POLL_MS > 5_000 {
+                    signaled.set(4);
+                }
+            },
+            || Ok(()),
+            || false,
+        )
+        .expect("long-delayed producer releases the CPU hold");
+        assert_eq!(outcome, QueueWaitHoldOutcome::Signaled);
+        assert!(
+            slices.get() * QUEUE_WAIT_POLL_MS > 5_000,
+            "hold released before the simulated long delay elapsed"
+        );
+        assert_eq!(signaled.get(), 4);
+    }
+
+    #[test]
+    fn queue_wait_hold_reports_budget_exhaustion_without_signaling() {
+        let slices = Cell::new(0_u64);
+        let budget_checks = Cell::new(0_u64);
+        let outcome = hold_queue_wait_on_cpu(
+            9,
+            || 0,
+            || slices.set(slices.get() + 1),
+            || Ok(()),
+            || {
+                let check = budget_checks.get() + 1;
+                budget_checks.set(check);
+                check > 3
+            },
+        )
+        .expect("budget exhaustion is an outcome, not a failure");
+        assert_eq!(outcome, QueueWaitHoldOutcome::BudgetExhausted);
+        // Three slices ran; the fourth budget check stopped the hold
+        // before a fourth slice.
+        assert_eq!(slices.get(), 3);
+    }
+
+    #[test]
+    fn queue_wait_hold_stops_when_producer_can_never_signal() {
+        let slices = Cell::new(0_u64);
+        let checks = Cell::new(0_u64);
+        let error = hold_queue_wait_on_cpu(
+            2,
+            || 0,
+            || slices.set(slices.get() + 1),
+            || {
+                let check = checks.get() + 1;
+                checks.set(check);
+                if check == 1 {
+                    Ok(())
+                } else {
+                    Err(super::super::MetalError::new(
+                        "render fence",
+                        "producer failed",
+                    ))
+                }
+            },
+            || false,
+        )
+        .expect_err("failed producer must stop the CPU hold");
+        assert_eq!(error.operation, "render fence");
+        assert_eq!(slices.get(), 1, "hold must not wait again after failure");
     }
 }

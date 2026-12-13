@@ -19,9 +19,22 @@
 //! Package exports resolve before host services, exactly as in package
 //! startup: a service may only satisfy a slot the graph could not resolve
 //! inside the package (see `package::may_fall_back_to_service`).
+//!
+//! One bounded exception to the closed world: when the host records the
+//! directory beside the main executable ([`ProvisionedModuleStore::set_beside_exe_dir`]),
+//! a runtime `LoadLibrary` for a name absent from the store may admit that
+//! flat file name from that directory alone (see
+//! [`ProvisionedModuleStore::admit_beside_exe`]). The admission reads through
+//! the same bounded snapshot, graph and budget checks as a provisioned
+//! `--module` image, never escapes the recorded directory, and never admits
+//! a name the caller reports as host-provided. Admission happens on the
+//! caller's cloned store for that one load; the shared provisioned store is
+//! unchanged.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::export_table::ExportTableError;
@@ -33,7 +46,8 @@ use crate::module_exceptions::{
     ModuleExceptionError, ModuleExceptionReport, register_module_exception_directories,
 };
 use crate::module_graph::{
-    FileNameError, ModuleGraph, ModuleGraphError, PackageModule, validate_file_name,
+    FileNameError, ModuleGraph, ModuleGraphError, PackageModule, normalize_module_reference,
+    validate_file_name,
 };
 use crate::module_iat::{ModuleIatError, ModuleIatReport, bind_module_iat};
 use crate::module_layout::{
@@ -134,6 +148,13 @@ pub enum ModuleStoreError {
         name: String,
         source: ExportTableError,
     },
+    /// A contained beside-executable candidate existed but could not be
+    /// read as a bounded snapshot (permissions, a race with removal, or a
+    /// read failure). Distinguished from absence so a load failure is not
+    /// misreported as module-not-found.
+    BesideImageUnreadable {
+        name: String,
+    },
 }
 
 impl fmt::Display for ModuleStoreError {
@@ -185,6 +206,12 @@ impl fmt::Display for ModuleStoreError {
                     "module image {name:?} has an invalid export table: {source}"
                 )
             }
+            Self::BesideImageUnreadable { name } => {
+                write!(
+                    f,
+                    "beside-executable module image {name:?} could not be read"
+                )
+            }
         }
     }
 }
@@ -207,6 +234,9 @@ pub struct ProvisionedModuleStore {
     index: BTreeMap<String, usize>,
     total_bytes: u64,
     runtime_images: BTreeSet<String>,
+    /// Host directory beside the main executable, consulted only by
+    /// [`Self::admit_beside_exe`]. `None` keeps the closed world exact.
+    beside_exe_dir: Option<PathBuf>,
 }
 
 impl ProvisionedModuleStore {
@@ -257,7 +287,22 @@ impl ProvisionedModuleStore {
             }
             selected.modules.push(module.clone());
         }
+        selected.beside_exe_dir.clone_from(&self.beside_exe_dir);
         selected
+    }
+
+    /// Record the host directory beside the main executable. This is the
+    /// only host path a runtime load may ever read, and only for a flat
+    /// non-host-provided file name absent from the store; see
+    /// [`Self::admit_beside_exe`]. The directory is not canonicalized here:
+    /// containment is re-checked at admission time.
+    pub fn set_beside_exe_dir(&mut self, dir: impl Into<PathBuf>) {
+        self.beside_exe_dir = Some(dir.into());
+    }
+
+    /// The recorded beside-executable directory, when the host set one.
+    pub fn beside_exe_dir(&self) -> Option<&Path> {
+        self.beside_exe_dir.as_deref()
     }
 
     /// Explicit snapshot admission into the synthetic system location.
@@ -309,7 +354,7 @@ impl ProvisionedModuleStore {
             ProvisionedModuleLocation::System,
             name,
             bytes,
-            services,
+            Some(services),
             true,
         )
         .map_err(|error| error.to_string())?;
@@ -355,7 +400,7 @@ impl ProvisionedModuleStore {
         bytes: impl Into<Arc<[u8]>>,
         services: &ImportRegistry,
     ) -> Result<(), ModuleStoreError> {
-        self.insert_at_checked(location, name, bytes, services, false)
+        self.insert_at_checked(location, name, bytes, Some(services), false)
     }
 
     fn insert_at_checked(
@@ -363,7 +408,11 @@ impl ProvisionedModuleStore {
         location: ProvisionedModuleLocation,
         name: impl Into<String>,
         bytes: impl Into<Arc<[u8]>>,
-        services: &ImportRegistry,
+        // `None` is the beside-executable admission, where the caller has
+        // already excluded every host-provided name against the live
+        // registry snapshot (see `admit_beside_exe`); no registry exists at
+        // runtime to consult again.
+        services: Option<&ImportRegistry>,
         explicit_runtime_image: bool,
     ) -> Result<(), ModuleStoreError> {
         let name = name.into();
@@ -378,9 +427,11 @@ impl ProvisionedModuleStore {
             });
         }
         if !explicit_runtime_image
-            && services
-                .iter_resolution_keys()
-                .any(|(module, _, _)| module.eq_ignore_ascii_case(&canonical_name))
+            && services.is_some_and(|services| {
+                services
+                    .iter_resolution_keys()
+                    .any(|(module, _, _)| module.eq_ignore_ascii_case(&canonical_name))
+            })
         {
             return Err(ModuleStoreError::ServiceNameCollision {
                 name,
@@ -435,6 +486,182 @@ impl ProvisionedModuleStore {
         self.total_bytes = self.total_bytes.saturating_add(size);
         Ok(())
     }
+
+    /// Admit the flat file `canonical_name` (already normalized: ASCII
+    /// lowercase, `.dll` appended exactly as `LoadLibrary` normalization
+    /// dictates) from the recorded beside-executable directory, together
+    /// with any still-missing beside-executable dependencies it then
+    /// reveals. Returns `true` when the root was admitted.
+    ///
+    /// This is the runtime counterpart of a provisioned `--module`
+    /// admission: the snapshot is read under the store's remaining
+    /// aggregate budget, validated as a complete PE/graph image, and held
+    /// at the application location, so the existing
+    /// `prepare_runtime_module_load` machinery maps, relocates, binds and
+    /// initializes it (dependencies first) exactly like a provisioned
+    /// load. It refuses, returning `Ok(false)`, when no directory is
+    /// recorded, the name is already stored, `host_provided` claims the
+    /// canonical name, no contained regular file carries that flat name,
+    /// or the contained file is not a DLL. A name carrying a separator or
+    /// a drive colon is rejected by [`validate_file_name`] before any
+    /// path is formed, and a candidate whose canonical path escapes the
+    /// canonical recorded directory (for example through a symlink) is
+    /// treated as absent. Invalid or over-budget contained images are
+    /// errors, not silent absences.
+    ///
+    /// `host_provided` is consulted with the canonical name for the root
+    /// and every transitive candidate; the caller owns the live registry
+    /// snapshot (built-in identities, runtime service keys and the main
+    /// image name), so a host/HLE DLL is never shadowed by a title file.
+    /// Admission mutates only this (cloned) store, never a shared one.
+    pub fn admit_beside_exe(
+        &mut self,
+        canonical_name: &str,
+        host_provided: impl Fn(&str) -> bool,
+    ) -> Result<bool, ModuleStoreError> {
+        if let Err(reason) = validate_file_name(canonical_name) {
+            return Err(ModuleStoreError::InvalidName {
+                name: canonical_name.to_owned(),
+                reason,
+            });
+        }
+        if self.get(canonical_name).is_some() || host_provided(canonical_name) {
+            return Ok(false);
+        }
+        let Some(dir) = self.beside_exe_dir.clone() else {
+            return Ok(false);
+        };
+        if !self.admit_beside_file(&dir, canonical_name)? {
+            return Ok(false);
+        }
+        // Transitive beside-executable dependencies, admitted through the
+        // same path until a full graph pass reveals nothing new. Each pass
+        // either admits at least one module (bounded by the store count
+        // and budget checks in `insert_at_checked`) or stops.
+        loop {
+            let mut candidates = BTreeSet::new();
+            let package: Vec<PackageModule<'_>> = self
+                .modules
+                .iter()
+                .map(|module| PackageModule {
+                    file_name: module.name(),
+                    bytes: module.bytes(),
+                })
+                .collect();
+            let graph =
+                ModuleGraph::build(&package).map_err(|source| ModuleStoreError::InvalidImage {
+                    name: canonical_name.to_owned(),
+                    source,
+                })?;
+            for node in graph.modules() {
+                let referenced = node
+                    .imports
+                    .iter()
+                    .chain(node.delay_imports.iter())
+                    .map(|entry| normalize_module_reference(&entry.module));
+                for normalized in referenced {
+                    if normalized != node.canonical_file_name
+                        && self.get(&normalized).is_none()
+                        && validate_file_name(&normalized).is_ok()
+                        && !host_provided(&normalized)
+                    {
+                        candidates.insert(normalized);
+                    }
+                }
+            }
+            let mut admitted_any = false;
+            for candidate in candidates {
+                admitted_any |= self.admit_beside_file(&dir, &candidate)?;
+            }
+            if !admitted_any {
+                return Ok(true);
+            }
+        }
+    }
+
+    /// Read and admit one contained beside-executable file. `false` means
+    /// no contained regular DLL file carries the flat name.
+    fn admit_beside_file(
+        &mut self,
+        dir: &Path,
+        canonical_name: &str,
+    ) -> Result<bool, ModuleStoreError> {
+        let Some(path) = beside_exe_candidate(dir, canonical_name) else {
+            return Ok(false);
+        };
+        let remaining = self.remaining_budget();
+        let mut file =
+            std::fs::File::open(&path).map_err(|_| ModuleStoreError::BesideImageUnreadable {
+                name: canonical_name.to_owned(),
+            })?;
+        let mut bytes = Vec::new();
+        // One byte past the remaining budget proves excess without ever
+        // holding more than the store could admit anyway.
+        let limit = remaining.saturating_add(1);
+        file.by_ref()
+            .take(limit)
+            .read_to_end(&mut bytes)
+            .map_err(|_| ModuleStoreError::BesideImageUnreadable {
+                name: canonical_name.to_owned(),
+            })?;
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > remaining {
+            return Err(ModuleStoreError::AggregateBudgetExceeded {
+                bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                max: MAX_PROVISIONED_TOTAL_BYTES,
+                remaining,
+            });
+        }
+        // Only a DLL may enter through `LoadLibrary`; an executable image
+        // beside the title executable is not a loadable module here.
+        let package = [PackageModule {
+            file_name: canonical_name,
+            bytes: &bytes,
+        }];
+        let graph =
+            ModuleGraph::build(&package).map_err(|source| ModuleStoreError::InvalidImage {
+                name: canonical_name.to_owned(),
+                source,
+            })?;
+        if !graph.modules()[0].is_dll {
+            return Ok(false);
+        }
+        self.insert_at_checked(
+            ProvisionedModuleLocation::Application,
+            canonical_name.to_owned(),
+            bytes,
+            None,
+            false,
+        )?;
+        Ok(true)
+    }
+}
+
+/// The contained regular file carrying flat `canonical_name` beside an
+/// executable: an exact join first, then a case-insensitive directory
+/// entry scan (title trees are routinely authored with mixed case). The
+/// canonical candidate must stay inside the canonical directory, so a
+/// symlink cannot smuggle a file in from elsewhere.
+fn beside_exe_candidate(dir: &Path, canonical_name: &str) -> Option<PathBuf> {
+    let canonical_dir = std::fs::canonicalize(dir).ok()?;
+    let contained = |candidate: &Path| -> Option<PathBuf> {
+        let canonical = std::fs::canonicalize(candidate).ok()?;
+        (canonical.starts_with(&canonical_dir) && canonical.is_file())
+            .then(|| candidate.to_path_buf())
+    };
+    if let Some(candidate) = contained(&dir.join(canonical_name)) {
+        return Some(candidate);
+    }
+    for entry in std::fs::read_dir(dir).ok()? {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.eq_ignore_ascii_case(canonical_name) {
+            if let Some(candidate) = contained(&entry.path()) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 /// Why a runtime load could not be prepared.

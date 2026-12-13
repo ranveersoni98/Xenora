@@ -486,96 +486,170 @@ fn bc_validate_chunk(bc: u8, records: &[u8], stride: usize, t: &BcTables) -> Res
 }
 
 // --- rANS lanes -----------------------------------------------------------
+//
+// Branchless scalar lane core. This is the scalar form of the production
+// "Quick" lane step: instead of an `Option` latch / `Option` output, a
+// per-lane stalled flag and a bucket-0 branch, presence and stall state
+// are packed flag bits in the lane row and one mask in the run, the
+// payload transitions are conditional selects, and the symbol decode
+// folds bucket 0 into the reciprocal path (see `bc_decode_symbol`). No
+// SIMD is involved, so this stays portable to every ARM64 target Xenora
+// supports.
+//
+// Lane state is one fused row (`BcRow`, 16 bytes): the rANS state `x`,
+// the fragment bytes remaining `left`, a packed `ctl` word (model,
+// phase, long/reset flags, width, latch byte) and a packed `state` word
+// (need / latch-present / output-present flags and the output byte), so
+// stepping a lane touches one compact struct. `BcLaneRun` schedules the
+// rows steps-first per round: every lane that is not stalled steps,
+// then input bytes are fed in lane order (at most eight per round,
+// exactly the byte-to-lane assignment of the previous per-lane
+// schedule) and finished outputs are delivered. The per-lane order of
+// step -> feed -> stall -> deliver is preserved inside each round, so
+// the sequence of rounds, the delivered records and the idle-round
+// error are unchanged; only whole-round passes replace the interleaved
+// per-lane pass.
 
+/// One lane's fused state. `ctl` packs model (bits 0-7), phase (8-9),
+/// long (10), reset (11), width (12-15) and the latch byte (16-23);
+/// `state` packs need (bit 0), latch present (bit 1), output present
+/// (bit 2) and the output byte (bits 8-15). Latch and output bytes are
+/// only meaningful while their present bit is set.
 #[derive(Clone, Copy, Default)]
-struct BcLane {
-    width: u8,
-    phase: u8,
-    long: bool,
-    reset: bool,
-    model: u8,
-    need: bool,
-    latch: Option<u8>,
-    out: Option<u8>,
-    stalled: bool,
+struct BcRow {
     x: u32,
     left: u32,
+    ctl: u32,
+    state: u32,
 }
 
-fn bc_bucket_of(t: &BcTables, model: u8, slot: u32) -> usize {
-    let starts = &t.start[usize::from(model)];
-    let mut b = usize::from(t.bucket_hint[usize::from(model)][(slot >> 8) as usize]);
-    while starts[b + 1] <= slot {
-        b += 1;
+/// Decodes one symbol from `x` (`x > BC_LOW` at every call site in the
+/// lane step). Bucket 0 folds into the same reciprocal formula as every
+/// other bucket: its stored reciprocal is 0, so the quotient is 0 and
+/// the symbol base `(1 << bucket) >> 1` is 0; subtracting the bucket-0
+/// flag from the frequency and the remainder reproduces the special
+/// case (effective frequency `f - 1`, remainder `slot - 1`). The bucket
+/// itself comes from the per-model hint table plus the usual short
+/// forward scan (the hint is exact for almost every slot).
+#[inline(always)]
+fn bc_decode_symbol(t: &BcTables, model: u32, x: u32) -> (u32, u32) {
+    let m = model as usize;
+    let slot = x & 0xffff;
+    let starts = &t.start[m];
+    let mut bucket = u32::from(t.bucket_hint[m][(slot >> 8) as usize]);
+    while starts[bucket as usize + 1] <= slot {
+        bucket += 1;
     }
-    b
+    let bucket0 = u32::from(bucket == 0);
+    let f = t.freq[m][bucket as usize];
+    let offset = slot.wrapping_sub(starts[bucket as usize]);
+    let q = ((u64::from(offset) * t.recip[m][bucket as usize]) >> 32) as u32;
+    let sym = ((1u32 << bucket) >> 1).wrapping_add(q);
+    let rem = offset.wrapping_sub(q.wrapping_mul(f)).wrapping_sub(bucket0);
+    let nx = (x >> 16)
+        .wrapping_mul(f.wrapping_sub(bucket0))
+        .wrapping_add(rem);
+    (sym, nx)
 }
 
-impl BcLane {
-    fn step(&mut self, t: &BcTables) {
-        if self.phase != 3 {
-            let Some(b) = self.latch.take() else {
-                return;
-            };
-            self.need = true;
-            match self.phase {
-                0 => {
-                    let group = self.width - (b >> 6);
-                    self.model = group * 16 + (b & 15);
-                    self.reset = b & 0x10 != 0;
-                    self.long = b & 0x20 != 0;
-                    self.left = 0;
-                    self.phase = 1;
-                }
-                1 if self.long => {
-                    self.left = u32::from(b);
-                    self.phase = 2;
-                }
-                1 => {
-                    self.left = u32::from(b) + 1;
-                    self.phase = 3;
-                }
-                _ => {
-                    self.left = (u32::from(b) << 8 | self.left) + 257;
-                    self.phase = 3;
-                }
+impl BcRow {
+    /// One lane step, returning the new `state` word. Header phases
+    /// consume a latched byte and return at once when none is latched.
+    /// The payload phase selects its next state with conditional moves:
+    /// refill below `BC_LOW`, decode above it (at exactly `BC_LOW`
+    /// neither happens), otherwise keep the refilled state or end the
+    /// fragment, keeping the pre-refill `x` on a refill-ending step
+    /// unless the reset flag clears it.
+    #[inline(always)]
+    fn step(&mut self, t: &BcTables) -> u32 {
+        let x0 = self.x;
+        let left0 = self.left;
+        let ctl0 = self.ctl;
+        let state0 = self.state;
+        let phase = (ctl0 >> 8) & 3;
+
+        if phase != 3 {
+            if state0 & 0b10 == 0 {
+                return state0;
             }
-            return;
-        }
-        let mut x = self.x;
-        if x < BC_LOW
-            && let Some(b) = self.latch.take()
-        {
-            self.left = self.left.wrapping_sub(1);
-            x = x << 8 | u32::from(b);
-        }
-        self.need = self.left != 0 && self.latch.is_none();
-        if x > BC_LOW {
-            let m = usize::from(self.model);
-            let slot = x & 0xffff;
-            let b = bc_bucket_of(t, self.model, slot);
-            let (sym, f, rem) = if b == 0 {
-                (0, t.freq[m][0] - 1, slot.wrapping_sub(1))
+            let long = (ctl0 >> 10) & 1;
+            let latch_byte = (ctl0 >> 16) & 0xff;
+            let (left_new, phase_new) = if phase == 0 {
+                (0, 1)
+            } else if phase == 1 {
+                if long != 0 {
+                    (latch_byte, 2)
+                } else {
+                    (latch_byte + 1, 3)
+                }
             } else {
-                let offset = slot - t.start[m][b];
-                let q = ((u64::from(offset) * t.recip[m][b]) >> 32) as u32;
-                (
-                    (1u32 << (b - 1)) + q,
-                    t.freq[m][b],
-                    offset - q * t.freq[m][b],
-                )
+                (((latch_byte << 8) | left0).wrapping_add(257), 3)
             };
-            self.x = (x >> 16).wrapping_mul(f).wrapping_add(rem);
-            self.out = Some(sym as u8);
-        } else if self.left != 0 {
-            self.x = x;
-        } else {
-            self.phase = 0;
-            self.need = self.latch.is_none();
-            if self.reset {
-                self.x = 0;
-            }
+            let (model_new, long_new, reset_new) = if phase == 0 {
+                let width = (ctl0 >> 12) & 15;
+                (
+                    (width - (latch_byte >> 6)) * 16 + (latch_byte & 15),
+                    (latch_byte >> 5) & 1,
+                    (latch_byte >> 4) & 1,
+                )
+            } else {
+                (ctl0 & 0xff, long, (ctl0 >> 11) & 1)
+            };
+            let ctl_new = model_new
+                | (phase_new << 8)
+                | (long_new << 10)
+                | (reset_new << 11)
+                | (ctl0 & 0xffff_f000);
+            // need = 1, latch consumed, output state preserved.
+            let state_new = 1 | (state0 & 0xff04);
+            self.left = left_new;
+            self.ctl = ctl_new;
+            self.state = state_new;
+            return state_new;
         }
+
+        let has = (state0 >> 1) & 1;
+        let refill = has & u32::from(x0 < BC_LOW);
+        let left_pay = left0.wrapping_sub(refill);
+        let x_refilled = if refill != 0 {
+            (x0 << 8) | ((ctl0 >> 16) & 0xff)
+        } else {
+            x0
+        };
+        let latch_left = has & !refill;
+        let no_latch = u32::from(latch_left == 0);
+
+        let (decoded, sym, x_decoded) = if x_refilled > BC_LOW {
+            let (sym, nx) = bc_decode_symbol(t, ctl0 & 0xff, x_refilled);
+            (true, sym, nx)
+        } else {
+            (false, 0, 0)
+        };
+        let finished = !decoded && left_pay == 0;
+        let need_pay = if finished {
+            no_latch
+        } else {
+            u32::from(left_pay != 0) & no_latch
+        };
+        let x_new = if decoded {
+            x_decoded
+        } else if finished {
+            if (ctl0 >> 11) & 1 != 0 { 0 } else { x0 }
+        } else {
+            x_refilled
+        };
+        let (out_has_new, out_new) = if decoded {
+            (1, sym & 0xff)
+        } else {
+            ((state0 >> 2) & 1, (state0 >> 8) & 0xff)
+        };
+        let ctl_new = (ctl0 & !0x300) | (u32::from(!finished) * 3 << 8);
+        let state_new = need_pay | (latch_left << 1) | (out_has_new << 2) | (out_new << 8);
+        self.x = x_new;
+        self.left = left_pay;
+        self.ctl = ctl_new;
+        self.state = state_new;
+        state_new
     }
 }
 
@@ -584,17 +658,17 @@ impl BcLane {
 /// lane per block into the current chunk's records. A lane that has
 /// delivered a symbol waits for the others at the same position before
 /// stepping again. A chunk ends between rounds at a block boundary, so
-/// every piece of schedule state (lane rANS state and pending
-/// latch/output/stall flags, the delivered-symbol mask and idle count,
-/// and the input cursor) carries into the next chunk unchanged; only
-/// `at`, the offset into the records buffer, resets because each chunk
-/// has its own records slice.
+/// every piece of schedule state (lane rows, the delivered-symbol mask,
+/// the step-gating stall mask and the input cursor) carries into the next chunk unchanged; only `at`, the offset
+/// into the records buffer, resets because each chunk has its own
+/// records slice.
 struct BcLaneRun {
-    lanes: [BcLane; 16],
+    lanes: [BcRow; 16],
     lane_count: usize,
     full: u32,
     pos: usize,
     done: u32,
+    stalled: u32,
     idle: u32,
     at: usize,
     next: usize,
@@ -602,10 +676,10 @@ struct BcLaneRun {
 
 impl BcLaneRun {
     fn new(widths: &[u8]) -> Self {
-        let mut lanes = [BcLane::default(); 16];
+        let mut lanes = [BcRow::default(); 16];
         for (lane, &width) in lanes[..widths.len()].iter_mut().zip(widths) {
-            lane.width = width;
-            lane.need = true;
+            lane.ctl = u32::from(width) << 12;
+            lane.state = 1; // need
         }
         Self {
             lanes,
@@ -613,6 +687,7 @@ impl BcLaneRun {
             full: (1u32 << widths.len()) - 1,
             pos: 0,
             done: 0,
+            stalled: 0,
             idle: 0,
             at: 0,
             next: 0,
@@ -620,7 +695,12 @@ impl BcLaneRun {
     }
 
     /// Runs rounds until `end_block` blocks have been delivered into
-    /// `records` (this chunk's slice, starting at offset 0).
+    /// `records` (this chunk's slice, starting at offset 0). Each round
+    /// steps every lane that is not stalled, then makes one feed and
+    /// deliver pass in lane order; the per-lane order of step -> feed ->
+    /// stall -> deliver, the eight-byte round budget and the waiting
+    /// rule are exactly those of the interleaved schedule, so rounds,
+    /// delivered records and the idle-round error are unchanged.
     fn run_chunk(
         &mut self,
         t: &BcTables,
@@ -633,30 +713,52 @@ impl BcLaneRun {
         debug_assert_eq!(self.pos % per, 0, "chunks end at block boundaries");
         self.at = 0;
         while self.pos < end_block * per {
-            let (mut taken, mut moved) = (0u32, false);
-            for (j, lane) in self.lanes[..self.lane_count].iter_mut().enumerate() {
-                let bit = 1 << j;
-                let before = taken;
-                if !lane.stalled {
+            // Steps first: every lane not stalled by the previous round.
+            let stepping = !self.stalled & self.full;
+            let mut bit = 1u32;
+            for lane in self.lanes[..self.lane_count].iter_mut() {
+                if stepping & bit != 0 {
                     lane.step(t);
                 }
-                let waiting = lane.out.is_some() && self.done & bit != 0;
-                if lane.need && !waiting && taken < BC_ROUND_BYTES as u32 {
-                    if let Some(&b) = src.get(self.next) {
-                        self.next += 1;
-                        lane.latch = Some(b);
-                        taken += 1;
-                    }
-                }
-                lane.stalled = (lane.need && before >= BC_ROUND_BYTES as u32) || waiting;
-                if !lane.stalled
-                    && let Some(sym) = lane.out.take()
+                bit <<= 1;
+            }
+
+            // Feed and deliver in lane order. The budget a lane saw is
+            // the feed count before it; a lane that still needs a byte
+            // after the budget is spent stalls for a round, and a lane
+            // holding a finished output while already delivered at this
+            // position waits (and is not fed) until the position moves.
+            let mut feeds = 0u32;
+            let mut stalled_next = 0u32;
+            let mut moved = false;
+            let mut bit = 1u32;
+            for (j, lane) in self.lanes[..self.lane_count].iter_mut().enumerate() {
+                let before = feeds;
+                let need_j = lane.state & 1;
+                let wait_j = ((lane.state >> 2) & 1) & ((self.done >> j) & 1);
+                if need_j != 0
+                    && wait_j == 0
+                    && feeds < BC_ROUND_BYTES as u32
+                    && let Some(&byte) = src.get(self.next)
                 {
-                    records[self.at + j * per] = sym;
+                    self.next += 1;
+                    feeds += 1;
+                    lane.ctl = (lane.ctl & !(0xff << 16)) | (u32::from(byte) << 16);
+                    lane.state |= 1 << 1;
+                }
+                let stalled_j = wait_j != 0 || (need_j != 0 && before >= BC_ROUND_BYTES as u32);
+                if stalled_j {
+                    stalled_next |= bit;
+                } else if lane.state & 0b100 != 0 {
+                    records[self.at + j * per] = ((lane.state >> 8) & 0xff) as u8;
+                    lane.state &= !(1 << 2);
                     self.done |= bit;
                     moved = true;
                 }
+                bit <<= 1;
             }
+            self.stalled = stalled_next;
+
             if self.done == self.full {
                 self.pos += 1;
                 self.at += if self.pos.is_multiple_of(per) {
@@ -667,7 +769,7 @@ impl BcLaneRun {
                 self.done = 0;
                 moved = true;
             }
-            self.idle = if taken > 0 || moved { 0 } else { self.idle + 1 };
+            self.idle = if feeds > 0 || moved { 0 } else { self.idle + 1 };
             if self.idle > 3 {
                 return Err(());
             }
@@ -675,7 +777,6 @@ impl BcLaneRun {
         Ok(())
     }
 }
-
 // --- shared reconstruction helpers ---------------------------------------
 
 fn bc_spread(v: u8) -> u8 {
@@ -1619,6 +1720,212 @@ mod bcpack_tests {
             for bc in [1, 3, 4, 5, 6, 7] {
                 let mut dst = vec![0u8; 16 * (1 + round % 24)];
                 let _ = bc_decode_with(bc, &src, &mut dst, &t);
+            }
+        }
+    }
+
+    /// Reference symbol decode with the bucket-0 special case spelled
+    /// out, against which the folded branchless form is checked.
+    fn ref_decode_symbol(t: &BcTables, model: u32, x: u32) -> (u32, u32) {
+        let m = model as usize;
+        let slot = x & 0xffff;
+        let mut b = 0usize;
+        while b + 1 < t.start[m].len() && t.start[m][b + 1] <= slot {
+            b += 1;
+        }
+        if b == 0 {
+            (
+                0,
+                (x >> 16)
+                    .wrapping_mul(t.freq[m][0] - 1)
+                    .wrapping_add(slot.wrapping_sub(1)),
+            )
+        } else {
+            let offset = slot - t.start[m][b];
+            let q = ((u64::from(offset) * t.recip[m][b]) >> 32) as u32;
+            (
+                (1u32 << (b - 1)) + q,
+                (x >> 16)
+                    .wrapping_mul(t.freq[m][b])
+                    .wrapping_add(offset - q * t.freq[m][b]),
+            )
+        }
+    }
+
+    /// Reference lane step transcribed from the pre-branchless scalar
+    /// schedule (`Option` latch/output, per-lane stalled flag handled by
+    /// the caller there, bucket-0 special case). The packed branchless
+    /// row step must reproduce it transition-for-transition, including
+    /// the `BC_LOW` boundary cases. The known-answer stream tests above
+    /// remain the end-to-end oracle for the whole decoder.
+    #[test]
+    fn branchless_row_step_matches_reference_step() {
+        #[derive(Clone, Copy)]
+        struct RefLane {
+            width: u32,
+            phase: u32,
+            long: bool,
+            reset: bool,
+            model: u32,
+            need: bool,
+            latch: Option<u8>,
+            out: Option<u8>,
+            x: u32,
+            left: u32,
+        }
+        fn ref_step(l: &mut RefLane, t: &BcTables) {
+            if l.phase != 3 {
+                let Some(b) = l.latch.take() else { return };
+                let b = u32::from(b);
+                l.need = true;
+                match l.phase {
+                    0 => {
+                        l.model = (l.width - (b >> 6)) * 16 + (b & 15);
+                        l.reset = b & 0x10 != 0;
+                        l.long = b & 0x20 != 0;
+                        l.left = 0;
+                        l.phase = 1;
+                    }
+                    1 if l.long => {
+                        l.left = b;
+                        l.phase = 2;
+                    }
+                    1 => {
+                        l.left = b + 1;
+                        l.phase = 3;
+                    }
+                    _ => {
+                        l.left = ((b << 8) | l.left) + 257;
+                        l.phase = 3;
+                    }
+                }
+                return;
+            }
+            let mut x = l.x;
+            if x < BC_LOW
+                && let Some(b) = l.latch.take()
+            {
+                l.left = l.left.wrapping_sub(1);
+                x = (x << 8) | u32::from(b);
+            }
+            l.need = l.left != 0 && l.latch.is_none();
+            if x > BC_LOW {
+                let (sym, nx) = ref_decode_symbol(t, l.model, x);
+                l.x = nx;
+                l.out = Some(sym as u8);
+            } else if l.left != 0 {
+                l.x = x;
+            } else {
+                l.phase = 0;
+                l.need = l.latch.is_none();
+                if l.reset {
+                    l.x = 0;
+                }
+            }
+        }
+
+        let t = bc_builtin_tables().unwrap();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for iter in 0..20_000u32 {
+            let dm = (rnd() % 128) as u32;
+            let dx = rnd() as u32;
+            assert_eq!(
+                bc_decode_symbol(t, dm, dx),
+                ref_decode_symbol(t, dm, dx),
+                "decode_symbol iter {iter}"
+            );
+
+            let width = 3 + (rnd() % 5) as u32;
+            let phase = (rnd() % 4) as u32;
+            let restore_long = rnd() & 1 != 0;
+            let restore_reset = rnd() & 1 != 0;
+            let model = (rnd() % 128) as u32;
+            let need = rnd() & 1 != 0;
+            let latch = if rnd() % 3 != 0 {
+                Some(rnd() as u8)
+            } else {
+                None
+            };
+            let out = if rnd() % 3 != 0 {
+                Some(rnd() as u8)
+            } else {
+                None
+            };
+            let x = match rnd() % 6 {
+                0 => rnd() as u32,
+                1 => BC_LOW - 1 - (rnd() % 3) as u32,
+                2 => BC_LOW + (rnd() % 3) as u32,
+                3 => (rnd() % 0x3_0000) as u32,
+                4 => (rnd() & 0xffff) as u32,
+                _ => BC_LOW,
+            };
+            let left = match rnd() % 4 {
+                0 => 0,
+                1 => (rnd() % 70_000) as u32,
+                2 => (rnd() % 300) as u32,
+                _ => rnd() as u32,
+            };
+            let mut lane = RefLane {
+                width,
+                phase,
+                long: restore_long,
+                reset: restore_reset,
+                model,
+                need,
+                latch,
+                out,
+                x,
+                left,
+            };
+            // Stale packed bytes behind absent flags must be ignored.
+            let latch_byte = u32::from(latch.unwrap_or_else(|| rnd() as u8));
+            let out_byte = u32::from(out.unwrap_or_else(|| rnd() as u8));
+            let mut row = BcRow {
+                x,
+                left,
+                ctl: model
+                    | (phase << 8)
+                    | (u32::from(restore_long) << 10)
+                    | (u32::from(restore_reset) << 11)
+                    | (width << 12)
+                    | (latch_byte << 16),
+                state: u32::from(need)
+                    | (u32::from(latch.is_some()) << 1)
+                    | (u32::from(out.is_some()) << 2)
+                    | (out_byte << 8),
+            };
+            row.step(t);
+            ref_step(&mut lane, t);
+
+            assert_eq!(row.x, lane.x, "x iter {iter}");
+            assert_eq!(row.left, lane.left, "left iter {iter}");
+            assert_eq!(row.ctl & 0xff, lane.model, "model iter {iter}");
+            assert_eq!((row.ctl >> 8) & 3, lane.phase, "phase iter {iter}");
+            assert_eq!((row.ctl >> 10) & 1 != 0, lane.long, "long iter {iter}");
+            assert_eq!((row.ctl >> 11) & 1 != 0, lane.reset, "reset iter {iter}");
+            assert_eq!((row.ctl >> 12) & 15, lane.width, "width iter {iter}");
+            assert_eq!(row.state & 1 != 0, lane.need, "need iter {iter}");
+            assert_eq!(
+                row.state & 0b10 != 0,
+                lane.latch.is_some(),
+                "latch presence iter {iter}"
+            );
+            if let Some(b) = lane.latch {
+                assert_eq!((row.ctl >> 16) & 0xff, u32::from(b), "latch iter {iter}");
+            }
+            assert_eq!(
+                row.state & 0b100 != 0,
+                lane.out.is_some(),
+                "out presence iter {iter}"
+            );
+            if let Some(b) = lane.out {
+                assert_eq!((row.state >> 8) & 0xff, u32::from(b), "out iter {iter}");
             }
         }
     }

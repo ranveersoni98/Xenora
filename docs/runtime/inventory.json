@@ -1004,6 +1004,26 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "AddVectoredExceptionHandler",
+      "kind": "name",
+      "library": "api-ms-win-core-errorhandling-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "AddVectoredExceptionHandler"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "RemoveVectoredExceptionHandler",
+      "kind": "name",
+      "library": "api-ms-win-core-errorhandling-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "RemoveVectoredExceptionHandler"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "FlsAlloc",
       "kind": "name",
       "library": "api-ms-win-core-fibers-l1-1-0.dll",
@@ -1749,6 +1769,16 @@
       "library": "api-ms-win-core-file-l1-1-0.dll",
       "status": "partial",
       "symbol": "WriteFile"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "CreateFile2",
+      "kind": "name",
+      "library": "api-ms-win-core-file-l1-2-0.dll",
+      "status": "partial",
+      "symbol": "CreateFile2"
     },
     {
       "api_set": true,
@@ -4054,6 +4084,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "SetThreadIdealProcessorEx",
+      "kind": "name",
+      "library": "api-ms-win-core-processthreads-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "SetThreadIdealProcessorEx"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "FlushProcessWriteBuffers",
       "kind": "name",
       "library": "api-ms-win-core-processthreads-l1-1-2.dll",
@@ -4309,6 +4349,26 @@
       "library": "api-ms-win-core-processtopology-l1-1-0.dll",
       "status": "partial",
       "symbol": "SetThreadGroupAffinity"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "SetThreadIdealProcessorEx",
+      "kind": "name",
+      "library": "api-ms-win-core-processtopology-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "SetThreadIdealProcessorEx"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "SetThreadAffinityMask",
+      "kind": "name",
+      "library": "api-ms-win-core-processtopology-obsolete-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "SetThreadAffinityMask"
     },
     {
       "api_set": true,
@@ -4929,6 +4989,16 @@
       "library": "api-ms-win-core-synch-l1-1-0.dll",
       "status": "partial",
       "symbol": "OpenSemaphoreW"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "PulseEvent",
+      "kind": "name",
+      "library": "api-ms-win-core-synch-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "PulseEvent"
     },
     {
       "api_set": true,
@@ -7793,6 +7863,16 @@
     {
       "api_set": true,
       "canonical_kind": "name",
+      "canonical_library": "vcruntime140.dll",
+      "canonical_symbol": "__std_type_info_destroy_list",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "__std_type_info_destroy_list"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "_setjmp",
       "kind": "name",
@@ -10559,6 +10639,16 @@
       "library": "gameinput.dll",
       "status": "partial",
       "symbol": "Ordinal#1"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "CreateFile2",
+      "kind": "name",
+      "library": "kernelbase.dll",
+      "status": "partial",
+      "symbol": "CreateFile2"
     },
     {
       "api_set": false,
@@ -13409,6 +13499,16 @@
       "library": "ws2_32.dll",
       "status": "implemented",
       "symbol": "Ordinal#9"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "xaudio2_9.dll",
+      "canonical_symbol": "XAudio2Create",
+      "kind": "ordinal",
+      "library": "xaudio2_9.dll",
+      "status": "partial",
+      "symbol": "Ordinal#1"
     }
   ],
   "findings": {
@@ -14670,6 +14770,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "ApuFree"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "acphal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ApuHeapGetState"
     },
     {
       "data_import": false,
@@ -18579,6 +18689,16 @@
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "AddVectoredExceptionHandler"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "AreFileApisANSI"
     },
     {
@@ -18740,6 +18860,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateEventW"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CreateFile2"
     },
     {
       "data_import": false,
@@ -21219,6 +21349,16 @@
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "PulseEvent"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "QueryDepthSList"
     },
     {
@@ -21420,6 +21560,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "RemoveDirectoryW"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RemoveVectoredExceptionHandler"
     },
     {
       "data_import": false,
@@ -21639,6 +21789,16 @@
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "SetCurrentDirectoryA"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "SetEndOfFile"
     },
     {
@@ -21830,6 +21990,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetThreadGroupAffinity"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SetThreadIdealProcessorEx"
     },
     {
       "data_import": false,
@@ -29189,7 +29359,37 @@
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "_wfopen_s"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_wfsopen"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "_wmkdir"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_wopen"
     },
     {
       "data_import": false,
@@ -29240,6 +29440,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "_wunlink"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_wutime64"
     },
     {
       "data_import": false,
@@ -31649,6 +31859,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "MsgWaitForMultipleObjectsEx"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "user32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "PeekMessageA"
     },
     {
@@ -31920,6 +32140,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "__std_type_info_compare"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "vcruntime140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "__std_type_info_destroy_list"
     },
     {
       "data_import": false,
@@ -33060,6 +33290,146 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "DStorageGetFactory"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_acp.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Beyond0"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_acp.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Beyond1"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_acp.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Beyond2"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_acp.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Beyond3"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_acp.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Beyond4"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_acp.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Beyond5"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_acp.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Beyond6"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_acp.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Beyond7"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_acp.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Connect"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_acp.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Disconnect"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_acp.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "MessageCount"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_acp.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "PopMessage"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_acp.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Release"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_acp.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Submit"
     },
     {
       "data_import": false,
@@ -35797,7 +36167,7 @@
       "kind": "name",
       "library": "xenora_gameinput_v0.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "implemented",
       "status_explicit": true,
       "symbol": "DeviceGetDeviceInfo"
     },
@@ -35950,6 +36320,16 @@
       "status": "stub",
       "status_explicit": true,
       "symbol": "DeviceSetRumbleState"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GameInputDeliver"
     },
     {
       "data_import": false,
@@ -36297,7 +36677,7 @@
       "kind": "name",
       "library": "xenora_gameinput_v0.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "implemented",
       "status_explicit": true,
       "symbol": "ReadingGetKeyCount"
     },
@@ -36307,7 +36687,7 @@
       "kind": "name",
       "library": "xenora_gameinput_v0.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "implemented",
       "status_explicit": true,
       "symbol": "ReadingGetKeyState"
     },
@@ -36357,7 +36737,7 @@
       "kind": "name",
       "library": "xenora_gameinput_v0.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "implemented",
       "status_explicit": true,
       "symbol": "ReadingGetSequenceNumber"
     },
@@ -39125,16 +39505,6 @@
       "data_import": false,
       "family": "xenora-fixture",
       "kind": "name",
-      "library": "xenora_shape_fixture.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "DestroyShapeHal"
-    },
-    {
-      "data_import": false,
-      "family": "xenora-fixture",
-      "kind": "name",
       "library": "xenora_texture_layout_fixture.dll",
       "source": "manual",
       "status": "implemented",
@@ -39320,6 +39690,56 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "IAudioClient.Stop"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IAudioFormatEnumerator.AddRef"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IAudioFormatEnumerator.GetCount"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IAudioFormatEnumerator.GetFormat"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IAudioFormatEnumerator.QueryInterface"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IAudioFormatEnumerator.Release"
     },
     {
       "data_import": false,
@@ -39520,6 +39940,226 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "IMMDeviceEnumerator.UnregisterEndpointNotificationCallback"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ISpatialAudioClient.ActivateSpatialAudioStream"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ISpatialAudioClient.AddRef"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ISpatialAudioClient.GetMaxDynamicObjectCount"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ISpatialAudioClient.GetMaxFrameCount"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ISpatialAudioClient.GetNativeStaticObjectTypeMask"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ISpatialAudioClient.GetStaticObjectPosition"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ISpatialAudioClient.GetSupportedAudioObjectFormatEnumerator"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ISpatialAudioClient.IsAudioObjectFormatSupported"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ISpatialAudioClient.IsSpatialAudioStreamAvailable"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ISpatialAudioClient.QueryInterface"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ISpatialAudioClient.Release"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ISpatialAudioObjectRenderStream.ActivateSpatialAudioObject"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ISpatialAudioObjectRenderStream.AddRef"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ISpatialAudioObjectRenderStream.BeginUpdatingAudioObjects"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ISpatialAudioObjectRenderStream.EndUpdatingAudioObjects"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ISpatialAudioObjectRenderStream.GetAvailableDynamicObjectCount"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ISpatialAudioObjectRenderStream.GetService"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ISpatialAudioObjectRenderStream.QueryInterface"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ISpatialAudioObjectRenderStream.Release"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ISpatialAudioObjectRenderStream.Reset"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ISpatialAudioObjectRenderStream.Start"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ISpatialAudioObjectRenderStream.Stop"
     },
     {
       "data_import": false,
@@ -40729,6 +41369,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "XUserCheckPrivilege"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "XUserCloseHandle"
     },
     {
@@ -40739,7 +41389,57 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "XUserCompare"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "XUserDuplicateHandle"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XUserFindUserById"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XUserFindUserByLocalId"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XUserFindUserForDevice"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XUserGetAgeGroup"
     },
     {
       "data_import": false,
@@ -40769,7 +41469,177 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "XUserGetIsGuest"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "XUserGetLocalId"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XUserGetMaxUsers"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XUserGetState"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XUserGetTokenAndSignatureAsync"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XUserGetTokenAndSignatureResult"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XUserGetTokenAndSignatureResultSize"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XUserGetTokenAndSignatureUtf16Async"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XUserGetTokenAndSignatureUtf16Result"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XUserGetTokenAndSignatureUtf16ResultSize"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XUserRegisterForChangeEvent"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XUserRegisterForDeviceAssociationChanged"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XUserResolvePrivilegeAsync"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XUserResolvePrivilegeResult"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XUserResolvePrivilegeWithUiAsync"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XUserResolvePrivilegeWithUiResult"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XUserUnregisterForChangeEvent"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XUserUnregisterForDeviceAssociationChanged"
     },
     {
       "data_import": false,
@@ -41160,24 +42030,34 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "XMemVirtualAlloc"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xmem.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XMemVirtualQuery"
     }
   ],
   "summary": {
-    "aliases": 1341,
-    "api_set_aliases": 1051,
-    "canonical_services": 2655,
+    "aliases": 1351,
+    "api_set_aliases": 1059,
+    "canonical_services": 2733,
     "data_import_services": 25,
     "duplicate_registrations": 0,
-    "implemented": 447,
+    "implemented": 451,
     "implicit_status_services": 19,
     "libraries": 123,
-    "manual_services": 1478,
-    "ordinal_aliases": 47,
-    "partial": 2094,
+    "manual_services": 1546,
+    "ordinal_aliases": 48,
+    "partial": 2172,
     "structural_consistency_findings": 150,
-    "stub": 114,
-    "typed_registry_entries": 1177,
-    "typed_services": 1177,
+    "stub": 110,
+    "typed_registry_entries": 1187,
+    "typed_services": 1187,
     "wanted_imports": null,
     "wanted_missing": null
   },

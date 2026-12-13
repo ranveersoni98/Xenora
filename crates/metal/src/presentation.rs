@@ -88,6 +88,10 @@ pub const PRESENT_PIXEL_FORMAT: MTLPixelFormat = MTLPixelFormat::RGBA8Unorm;
 /// `CAMetalLayer.colorspace`, set at layer construction.
 const LAYER_PIXEL_FORMAT: MTLPixelFormat = MTLPixelFormat::BGRA8Unorm;
 const PRESENT_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
+/// Slice for one CPU hold of the previous frame's shared event while
+/// acquiring the next frame (see `hold_previous_frame_on_cpu`). Mirrors
+/// the timeline scheduler's 10 ms dependency poll.
+const PREVIOUS_FRAME_POLL_MS: u64 = 10;
 
 const PRESENT_SHADER_SOURCE: &str = r"
 #include <metal_stdlib>
@@ -1468,6 +1472,15 @@ impl MetalPresenter {
                     "zero-sized layer has no drawable",
                 ));
             }
+            // Hold the previous frame's event on the CPU before any
+            // command buffer exists: an encoded GPU event wait left
+            // unsatisfied past Metal's ~5 s window fails this frame's
+            // buffer and loses its signal, stalling every frame behind
+            // it. Already-signaled frames take the previous path with
+            // no wait at all.
+            if sequence > 1 {
+                self.hold_previous_frame_on_cpu(sequence - 1)?;
+            }
 
             let command = self.queue.commandBuffer().ok_or_else(|| {
                 MetalError::new(
@@ -1477,6 +1490,9 @@ impl MetalPresenter {
             })?;
             // Commands on a queue may overlap: each presentation depends on
             // the prior event signal so a later sequence cannot bypass it.
+            // The CPU hold above has already observed that signal, and
+            // signaled values are monotonic, so this encoded wait is
+            // satisfied and cannot age into the event-wait timeout.
             if sequence > 1 {
                 command.encodeWaitForEvent_value((*self.event).as_ref(), sequence - 1);
             }
@@ -1573,6 +1589,15 @@ impl MetalPresenter {
                     "zero-sized layer has no drawable",
                 ));
             }
+            // Same CPU hold as `acquire_frame`: observe the previous
+            // frame's signal on the CPU before encoding any GPU event
+            // wait, so a producer delayed past Metal's ~5 s event-wait
+            // window cannot fail this frame's buffer (and, through its
+            // signal, every frame behind it). Already-signaled frames
+            // do not wait at all.
+            if sequence > 1 {
+                self.hold_previous_frame_on_cpu(sequence - 1)?;
+            }
 
             let command = self.queue.commandBuffer().ok_or_else(|| {
                 MetalError::new(
@@ -1582,6 +1607,9 @@ impl MetalPresenter {
             })?;
             // Commands on a queue may overlap: each presentation depends on
             // the prior event signal so a later sequence cannot bypass it.
+            // The CPU hold above has already observed that signal, and
+            // signaled values are monotonic, so this encoded wait is
+            // satisfied and cannot age into the event-wait timeout.
             if sequence > 1 {
                 command.encodeWaitForEvent_value((*self.event).as_ref(), sequence - 1);
             }
@@ -1800,6 +1828,71 @@ impl MetalPresenter {
             // this does not require a newer runtime's event-wait selector.
             sleep(remaining.min(Duration::from_millis(1)));
         }
+    }
+
+    /// Hold frame `target`'s shared-event signal on the CPU until it is
+    /// signaled, in short slices. No command buffer exists yet when this
+    /// runs, so no GPU event wait ages during a long producer delay: a
+    /// previous frame that legitimately takes longer than Metal's ~5 s
+    /// event-wait window releases this hold instead of failing the next
+    /// frame's buffer. There is deliberately no total deadline (a hung
+    /// producer is reported by `check_previous_frame_blocker` only once
+    /// it has terminally failed); already-signaled frames return
+    /// immediately. The previous frame's command buffer is already
+    /// committed by `PresentFrame::finish`, so its GPU progress needs
+    /// nothing from this presenter while the caller waits.
+    fn hold_previous_frame_on_cpu(&self, target: u64) -> Result<(), MetalError> {
+        hold_event_value_on_cpu(
+            target,
+            || self.event.signaledValue(),
+            || {
+                self.event
+                    .waitUntilSignaledValue_timeoutMS(target, PREVIOUS_FRAME_POLL_MS);
+            },
+            || self.check_previous_frame_blocker(target),
+        )
+    }
+
+    /// Fail a CPU-held acquisition whose previous frame can never
+    /// signal: a frame up to `target` completed with an error (its
+    /// signal is lost with its command buffer), or `target` is neither
+    /// retired nor tracked. The signaled value is re-checked first
+    /// because the producer may signal between the caller's check and
+    /// this one. A still-running frame is not a blocker.
+    fn check_previous_frame_blocker(&self, target: u64) -> Result<(), MetalError> {
+        if self.event.signaledValue() >= target {
+            return Ok(());
+        }
+        for frame in self
+            .submitted
+            .iter()
+            .take_while(|frame| frame.sequence <= target)
+        {
+            let status = frame.command.status();
+            if status == MTLCommandBufferStatus::Error {
+                let error = check_command_status(&frame.command, status)
+                    .expect_err("error status must fail the status check");
+                return Err(MetalError::new(
+                    "presentation previous frame",
+                    format!(
+                        "frame {} failed before signaling {target}: {}: {}",
+                        frame.sequence, error.operation, error.detail
+                    ),
+                ));
+            }
+        }
+        if self.retired_sequence < target
+            && !self.submitted.iter().any(|frame| frame.sequence == target)
+        {
+            return Err(MetalError::new(
+                "presentation previous frame",
+                format!(
+                    "frame {target} is no longer tracked and its value was never signaled; \
+                     the acquisition can never proceed"
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// Test support: read tightly packed RGBA8 bytes from a completed headless
@@ -2539,6 +2632,31 @@ impl PresentFrame<'_> {
             })
         })
     }
+}
+
+/// Hold one shared-event value on the CPU until it is signaled. Each
+/// round checks the blocker for the still-unsatisfied value, then waits
+/// one slice on the event (which returns early when it signals). There
+/// is deliberately no total deadline: a producer that legitimately
+/// takes longer than Metal's GPU event-wait window must still release
+/// the hold, while a producer that can never signal fails via
+/// `check_blocker`. Already-signaled values return without waiting.
+fn hold_event_value_on_cpu<F, W, B>(
+    wait_value: u64,
+    signaled_of: F,
+    wait_slice: W,
+    check_blocker: B,
+) -> Result<(), MetalError>
+where
+    F: Fn() -> u64,
+    W: Fn(),
+    B: Fn() -> Result<(), MetalError>,
+{
+    while signaled_of() < wait_value {
+        check_blocker()?;
+        wait_slice();
+    }
+    Ok(())
 }
 
 /// Whether the timed (`presentDrawable:afterMinimumDuration:`) present path
@@ -3583,5 +3701,75 @@ mod tests {
         }
         // Drop detaches from the queue without ending the layer's set.
         drop(presenter);
+    }
+
+    #[test]
+    fn previous_frame_hold_fast_path_when_already_signaled() {
+        // Boundary included: signaled == waited is satisfied, and the
+        // hold must not wait or consult the blocker at all.
+        let waits_taken = std::cell::Cell::new(0_u64);
+        hold_event_value_on_cpu(
+            4,
+            || 4,
+            || waits_taken.set(waits_taken.get() + 1),
+            || Err(MetalError::new("previous frame", "must not be consulted")),
+        )
+        .expect("signaled previous frame holds for zero slices");
+        assert_eq!(waits_taken.get(), 0, "fast path must not wait at all");
+    }
+
+    #[test]
+    fn previous_frame_hold_releases_after_delay_beyond_gpu_event_window() {
+        // Simulation only: each slice stands for one real 10 ms poll, and
+        // the producer signals after 501 slices (~5.01 s of polling) --
+        // past the window in which an encoded GPU event wait would have
+        // timed out the next frame's buffer. The CPU hold has no total
+        // deadline, so acquisition is reached with the value signaled.
+        let signaled = std::cell::Cell::new(0_u64);
+        let slices = std::cell::Cell::new(0_u64);
+        hold_event_value_on_cpu(
+            4,
+            || signaled.get(),
+            || {
+                let elapsed = slices.get() + 1;
+                slices.set(elapsed);
+                if elapsed * PREVIOUS_FRAME_POLL_MS > 5_000 {
+                    signaled.set(4);
+                }
+            },
+            || Ok(()),
+        )
+        .expect("long-delayed previous frame releases the CPU hold");
+        assert!(
+            slices.get() * PREVIOUS_FRAME_POLL_MS > 5_000,
+            "hold released before the simulated long delay elapsed"
+        );
+        assert_eq!(signaled.get(), 4);
+    }
+
+    #[test]
+    fn previous_frame_hold_stops_when_producer_can_never_signal() {
+        let slices = std::cell::Cell::new(0_u64);
+        let checks = std::cell::Cell::new(0_u64);
+        let error = hold_event_value_on_cpu(
+            2,
+            || 0,
+            || slices.set(slices.get() + 1),
+            || {
+                let check = checks.get() + 1;
+                checks.set(check);
+                if check == 1 {
+                    Ok(())
+                } else {
+                    Err(MetalError::new(
+                        "presentation previous frame",
+                        "producer failed",
+                    ))
+                }
+            },
+        )
+        .expect_err("failed previous frame must stop the CPU hold");
+        assert_eq!(error.operation, "presentation previous frame");
+        assert_eq!(slices.get(), 1, "hold must not wait again after failure");
     }
 }

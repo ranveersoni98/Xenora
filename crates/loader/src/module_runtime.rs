@@ -121,7 +121,7 @@ impl RuntimeServiceKeys {
         }
     }
 
-    fn owns_module(&self, module: &str) -> bool {
+    pub(crate) fn owns_module(&self, module: &str) -> bool {
         self.keys
             .keys()
             .any(|(registered, _)| registered.eq_ignore_ascii_case(module))

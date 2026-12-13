@@ -139,12 +139,19 @@ pub struct Scheduler {
     // thread), due deadlines (generation gate only), and host-side
     // probe-ready waits bypass the bound — see `wake`.
     wake_last_dispatch_turn: Mutex<std::collections::BTreeMap<u32, usize>>,
-    // Consecutive tiny front-requeued turns per thread (see
+    // Consecutive front-requeued turns per thread (see
     // `front_yield_streak_next`): a guest loop whose every slice stops
-    // at a signaling service call after consuming only a few
-    // instructions would otherwise requeue at the front turn after
-    // turn, paying a full graphics/wake pass per instruction.
+    // at a signaling service call would otherwise requeue at the front
+    // turn after turn — paying a full graphics/wake pass per slice and
+    // starving every other ready thread — regardless of how many
+    // instructions each slice consumed. The streak therefore counts
+    // front turns of any slice size while another thread is ready.
     front_yield_streak: Mutex<std::collections::BTreeMap<u32, u32>>,
+    // Spin sampler (see `SpinTrack`): per-thread consecutive-turn
+    // same-RIP/backedge counter, updated once at each preempted turn
+    // end. The top spinner is surfaced by the stall dump so a freeze
+    // names the spinning thread and RIP instead of only flat counters.
+    spin_tracks: Mutex<std::collections::BTreeMap<u32, SpinTrack>>,
     // Title-watchdog feeder (see `WatchdogFeedState` below): enabled unless
     // `XENORA_WATCHDOG_FEED=0`. The heartbeat VA itself is resolved per run
     // in `run_with_engine`, gated on the same trap bytes `cix_snapshot`
@@ -199,6 +206,68 @@ struct StallSummary {
     jobs_word: u32,
     jobs_word_start: u32,
     jobs_flag: u8,
+    /// Top spin-sampler entry at dump time (thread, RIP, consecutive
+    /// same-RIP/backedge turn-end count), when any thread had ended at
+    /// least two consecutive quanta at the same RIP.
+    spin: Option<SpinSample>,
+}
+
+/// One thread's spin-sampler attribution at a point in time: the guest
+/// thread, the RIP its quanta keep ending at, and how many consecutive
+/// turn ends landed there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpinSample {
+    thread: u32,
+    rip: u64,
+    spins: u32,
+}
+
+/// Per-thread spin-sampler state. Updated only at a preempted turn end
+/// (see `Scheduler::note_spin`), never per instruction, so sampling a
+/// spinning guest costs one map update per quantum.
+#[derive(Debug, Clone, Copy)]
+struct SpinTrack {
+    rip: u64,
+    spins: u32,
+}
+
+/// Next spin track after a turn that started at `start_rip` and ended
+/// at `end_rip`: the streak grows when the turn ends where the
+/// previous turn end did (same-RIP quantum ends) or where this slice
+/// began (a backedge to the slice entry — the slice looped back to
+/// its own start); any other end RIP restarts the streak at one.
+fn spin_count_next(prev: Option<SpinTrack>, start_rip: u64, end_rip: u64) -> SpinTrack {
+    match prev {
+        Some(track) if track.rip == end_rip || start_rip == end_rip => SpinTrack {
+            rip: end_rip,
+            spins: track.spins.saturating_add(1),
+        },
+        _ => SpinTrack {
+            rip: end_rip,
+            spins: 1,
+        },
+    }
+}
+
+/// The spinner to name in a stall dump: the highest consecutive
+/// same-RIP/backedge count, offered only once a thread has repeated
+/// an end RIP (at least two consecutive turn ends). Lowest thread id
+/// wins ties, keeping the choice deterministic.
+fn top_spin_sample(tracks: &std::collections::BTreeMap<u32, SpinTrack>) -> Option<SpinSample> {
+    let mut best: Option<SpinSample> = None;
+    for (&thread, track) in tracks {
+        if track.spins < 2 {
+            continue;
+        }
+        if best.is_none_or(|sample| track.spins > sample.spins) {
+            best = Some(SpinSample {
+                thread,
+                rip: track.rip,
+                spins: track.spins,
+            });
+        }
+    }
+    best
 }
 
 /// Boot-state globals sampled by `cix_snapshot` alongside the heartbeat,
@@ -350,6 +419,7 @@ impl StallState {
         jobs_outstanding: u32,
         jobs_word: u32,
         jobs_flag: u8,
+        spin: Option<SpinSample>,
         threshold_s: u64,
     ) -> Option<StallSummary> {
         let advancing = self.prev_heartbeat.is_some_and(|prev| prev != heartbeat);
@@ -393,6 +463,7 @@ impl StallState {
             jobs_word,
             jobs_word_start,
             jobs_flag,
+            spin,
         })
     }
 }
@@ -878,6 +949,7 @@ impl Scheduler {
             wake_last_tried: Mutex::new(std::collections::BTreeMap::new()),
             wake_last_dispatch_turn: Mutex::new(std::collections::BTreeMap::new()),
             front_yield_streak: Mutex::new(std::collections::BTreeMap::new()),
+            spin_tracks: Mutex::new(std::collections::BTreeMap::new()),
             watchdog_feeding: std::env::var("XENORA_WATCHDOG_FEED").ok().as_deref() != Some("0"),
             watchdog_feed: Mutex::new(WatchdogFeedState::default()),
             pump_scratch: Mutex::new(PumpScratch::default()),
@@ -955,6 +1027,7 @@ impl Scheduler {
             .lock()
             .expect("front yield streaks")
             .clear();
+        self.spin_tracks.lock().expect("spin sampler").clear();
         self.bump_wake_generation();
         let mut cix_last = std::time::Instant::now();
         let mut cix_sample = 0usize;
@@ -1102,17 +1175,25 @@ impl Scheduler {
             return Turn::Continue;
         }
         let before = report.instructions;
+        // Slice-entry RIP for the spin sampler's backedge check; read
+        // once here (the sampler itself updates only at turn end).
+        let start_rip = self.thread_rip(id, main_id, report);
         let stop = self.run_thread(engine, memory, id, main_id, limit, report);
         match stop {
-            Stop::Outcome(outcome) => Turn::Stop(outcome),
+            Stop::Outcome(outcome) => {
+                self.clear_spin(id);
+                Turn::Stop(outcome)
+            }
             Stop::Ended => {
                 self.clear_front_yield_streak(id);
+                self.clear_spin(id);
                 // Waiters on this thread's object can now complete.
                 self.bump_wake_generation();
                 Turn::Continue
             }
             Stop::Notification => {
                 self.clear_front_yield_streak(id);
+                self.clear_spin(id);
                 // Even when this quantum is exhausted the callback sequence
                 // retains the next turn. The total run budget still applies.
                 self.requeue(id);
@@ -1120,6 +1201,7 @@ impl Scheduler {
             }
             Stop::Blocked => {
                 self.clear_front_yield_streak(id);
+                self.clear_spin(id);
                 self.note_wake_dispatched(id, report.turns);
                 {
                     let mut table = self.state.threads.lock().expect("guest thread table");
@@ -1137,21 +1219,39 @@ impl Scheduler {
                 // Signaling keeps the caller's turn, but never renews it.
                 let consumed = report.instructions - before;
                 let left = turn.saturating_sub(consumed);
+                // Spin sampler: one update per preempted turn end,
+                // naming a thread whose quanta keep ending at the
+                // same RIP (or looping back to the slice entry). The
+                // count is only ever read by the stall dump.
+                match (start_rip, self.thread_rip(id, main_id, report)) {
+                    (Some(start), Some(end)) => {
+                        self.note_spin(id, start, end);
+                    }
+                    _ => self.clear_spin(id),
+                }
                 // Bound the signaling-keeps-the-turn rule: a slice that
-                // stops at a service call having consumed only a few
-                // instructions (a tight call/yield/poll loop) requeues at
-                // the front turn after turn — each turn also pays the
-                // graphics pump and wake pass — so after
-                // `MAX_CONSECUTIVE_FRONT_YIELDS` such tiny front turns the
-                // thread rotates to the back instead. Its leftover credit
-                // is preserved, so no quantum is lost or invented, and
-                // the streak restarts once other threads have run.
+                // stops at a service call requeues at the front, so a
+                // tight call/yield/poll loop holds the front turn after
+                // turn — each turn also pays the graphics pump and wake
+                // pass — starving every other ready thread. The streak
+                // therefore counts consecutive front TURNS of any slice
+                // size (a ≥5-instruction poll slice must not reset it
+                // forever), but only while another thread is ready to
+                // take the turn being monopolized: with nobody else
+                // ready, front requeueing starves no one. After
+                // `MAX_CONSECUTIVE_FRONT_YIELDS` such front turns the
+                // thread rotates to the back instead. Its leftover
+                // credit is preserved, so no quantum is lost or
+                // invented, and the streak restarts once other threads
+                // have run. (`id` is not in the queue right now, so
+                // `has_ready` sees only the other threads.)
                 // Explicit yields (`Sleep(0)`, `SwitchToThread`) already
                 // arrive with `front == false` and rotate immediately;
                 // immediate-return polls (timeout=0 waits) consume one
                 // counted instruction per call toward this same credit.
-                let streak = self.next_front_yield_streak(id, consumed, front);
-                let rotate = front && front_yield_rotates(streak);
+                let another_ready = self.has_ready();
+                let streak = self.next_front_yield_streak(id, front, another_ready);
+                let rotate = front && another_ready && front_yield_rotates(streak);
                 if rotate {
                     self.clear_front_yield_streak(id);
                 }
@@ -1418,8 +1518,7 @@ impl Scheduler {
                 let streaming = StreamingSample::sample(memory, main.base);
                 // Optional latch-counter watch (diagnostic): guest address
                 // from XENORA_LATCH_WATCH_ADDR (hex), read memory-only.
-                static LATCH_WATCH: std::sync::OnceLock<Option<u64>> =
-                    std::sync::OnceLock::new();
+                static LATCH_WATCH: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
                 let latch_watch_addr = *LATCH_WATCH.get_or_init(|| {
                     std::env::var("XENORA_LATCH_WATCH_ADDR")
                         .ok()
@@ -1438,16 +1537,8 @@ impl Scheduler {
                 ));
             }
         }
-        if let Some((
-            value,
-            quit,
-            jobs,
-            jobs_word,
-            jobs_flag,
-            boot,
-            streaming,
-            latch_watch,
-        )) = sample
+        if let Some((value, quit, jobs, jobs_word, jobs_flag, boot, streaming, latch_watch)) =
+            sample
         {
             let splash_open = boot
                 .splash_open()
@@ -1491,17 +1582,30 @@ impl Scheduler {
             // `cix_trace` like the snapshots themselves (and `stall_s`
             // is forced to 0 when that trace is off).
             if self.cix_trace && self.stall_s > 0 {
+                // Spin attribution sampled before the stall lock (the
+                // two locks are never held together): the thread whose
+                // quanta keep ending at one RIP, if any.
+                let spin = self.top_spinner();
                 let summary = self.stall.lock().expect("stall state").observe(
                     std::time::Instant::now(),
                     value,
                     jobs,
                     jobs_word,
                     jobs_flag,
+                    spin,
                     self.stall_s,
                 );
                 if let Some(summary) = summary {
+                    let (spin_thread, spin_rip, spins) = match summary.spin {
+                        Some(sample) => (
+                            sample.thread.to_string(),
+                            format!("{:#x}", sample.rip),
+                            sample.spins,
+                        ),
+                        None => ("unknown".to_owned(), "unknown".to_owned(), 0),
+                    };
                     eprintln!(
-                        "[xenora-stall] phase={phase} threshold_s={} flat_s={} snapshots={} heartbeat={}..{} heartbeat_delta={} jobs_outstanding={} jobs_word={} jobs_word_at_start={} jobs_flag={} splash_open={splash_open} boot_flow={boot_flow} boot_mgr_ptr={boot_mgr_ptr} qpc={now}",
+                        "[xenora-stall] phase={phase} threshold_s={} flat_s={} snapshots={} heartbeat={}..{} heartbeat_delta={} jobs_outstanding={} jobs_word={} jobs_word_at_start={} jobs_flag={} spin_thread={spin_thread} spin_rip={spin_rip} spins={spins} splash_open={splash_open} boot_flow={boot_flow} boot_mgr_ptr={boot_mgr_ptr} qpc={now}",
                         self.stall_s,
                         summary.elapsed.as_secs(),
                         summary.snapshots,
@@ -1672,11 +1776,12 @@ impl Scheduler {
         wake_retry_rate_limited(last, turns)
     }
 
-    /// Advance `id`'s tiny-front-turn streak (see `turn`'s Preempted
-    /// arm) and return the new value; a zero streak removes the entry.
-    fn next_front_yield_streak(&self, id: u32, consumed: usize, front: bool) -> u32 {
+    /// Advance `id`'s front-turn streak (see `turn`'s Preempted arm)
+    /// and return the new value; a zero streak removes the entry.
+    fn next_front_yield_streak(&self, id: u32, front: bool, another_ready: bool) -> u32 {
         let mut streaks = self.front_yield_streak.lock().expect("front yield streaks");
-        let next = front_yield_streak_next(streaks.get(&id).copied().unwrap_or(0), consumed, front);
+        let next =
+            front_yield_streak_next(streaks.get(&id).copied().unwrap_or(0), front, another_ready);
         if next == 0 {
             streaks.remove(&id);
         } else {
@@ -1690,6 +1795,46 @@ impl Scheduler {
             .lock()
             .expect("front yield streaks")
             .remove(&id);
+    }
+
+    /// Current RIP of a thread: the report's main CPU for the main
+    /// thread, otherwise the CPU stored in its thread-table entry
+    /// (`None` when the thread has ended or its CPU is not stored).
+    /// Used only for the spin sampler's turn-boundary samples.
+    fn thread_rip(&self, id: u32, main_id: u32, report: &ScheduleReport) -> Option<u64> {
+        if id == main_id {
+            return Some(report.main.rip);
+        }
+        let table = self.state.threads.lock().expect("guest thread table");
+        table
+            .threads
+            .get(&id)
+            .and_then(|thread| thread.cpu.as_ref())
+            .map(|cpu| cpu.rip)
+    }
+
+    /// Record one preempted turn end for the spin sampler (see
+    /// `SpinTrack`) and return the updated consecutive count.
+    fn note_spin(&self, id: u32, start_rip: u64, end_rip: u64) -> u32 {
+        let mut tracks = self.spin_tracks.lock().expect("spin sampler");
+        let track = spin_count_next(tracks.get(&id).copied(), start_rip, end_rip);
+        let spins = track.spins;
+        tracks.insert(id, track);
+        spins
+    }
+
+    /// Forget `id`'s spin streak (its turn blocked, ended, notified,
+    /// or its end RIP could not be sampled), so a parked thread is
+    /// never named as the spinner.
+    fn clear_spin(&self, id: u32) {
+        self.spin_tracks.lock().expect("spin sampler").remove(&id);
+    }
+
+    /// The spinner to surface in the stall dump, if any (see
+    /// `top_spin_sample`).
+    fn top_spinner(&self) -> Option<SpinSample> {
+        let tracks = self.spin_tracks.lock().expect("spin sampler");
+        top_spin_sample(&tracks)
     }
 
     /// Remove and return the first thread that can run.
@@ -1832,8 +1977,16 @@ impl Scheduler {
                 let stop = self.run_thread(engine, memory, id, main_id, 1, report);
                 match stop {
                     Stop::Outcome(outcome) => return Some(outcome),
-                    Stop::Blocked => self.note_wake_tried(id),
+                    Stop::Blocked => {
+                        // A parked waiter is not a spinner: forget any
+                        // streak from before it blocked. (Wake retries
+                        // are synthetic 1-instruction slices and never
+                        // feed the sampler.)
+                        self.clear_spin(id);
+                        self.note_wake_tried(id);
+                    }
                     Stop::Ended => {
+                        self.clear_spin(id);
                         ended = true;
                         self.bump_wake_generation();
                     }
@@ -2007,6 +2160,49 @@ impl Scheduler {
             }
         }
         // The engine does not count a call that stops it.
+        //
+        // Slice-budget charging audit (helper instructions and service
+        // dispatches). `ExecutionResult` carries no per-slice counts
+        // for either — only `instructions_executed`, `final_state`,
+        // and `exit_reason` — so there is no per-slice field reachable
+        // here. The DBT counters do exist, but only as cumulative,
+        // process-lifetime `DbtMetrics` on the engine (`service_calls`,
+        // and `interpreter_fallbacks`, which the DBT dispatcher feeds
+        // from each block's per-dispatch `helper_instructions`):
+        // reachable from this file through the `SliceEngine::Dbt`
+        // engine reference, but only as a before/after delta around
+        // `run_slice`, and that delta is already charged exactly once:
+        //
+        // - Every successful DBT service dispatch (import trampoline
+        //   or registered host service) increments the dispatcher's
+        //   loop counter, so it already counts toward the slice limit
+        //   `run_slice` was given and toward `instructions_executed`
+        //   here. The one dispatch that stops the slice is the `+1`
+        //   this arm adds for the stopping reasons below. The
+        //   interpreter engine matches: it counts each successful
+        //   dispatch in its loop and this same `+1` covers its
+        //   stopping dispatch.
+        // - A helper instruction is one guest instruction the block
+        //   executed through the shared semantics instead of native
+        //   code; it is part of the block's executed count, which the
+        //   dispatcher folds into the same loop counter. It is a
+        //   guest instruction already charged, not extra guest work
+        //   on top of it.
+        //
+        // Charging a metrics delta on top would therefore double-count
+        // `report.instructions` (documented as guest instructions and
+        // service calls, including repeated waits) and, through
+        // `consumed`, shrink the leftover credit in `turn` for work
+        // already accounted. What cannot be done from here is
+        // *preventive* mid-slice enforcement — ending a slice when
+        // host-dispatch/helper cost exhausts the quantum before the
+        // guest-instruction count does — because the slice has already
+        // run when the scheduler regains control. That needs the DBT
+        // dispatch loop itself (`DbtEngine::execute` in `dbt.rs`,
+        // outside this file's scope) to consult a charged budget, or
+        // per-slice fields on `ExecutionResult` (`cpu.rs`) populated
+        // there; either is a follow-up outside the scheduler-only
+        // change.
         let stopped = matches!(
             result.exit_reason,
             ExitReason::GuestYield
@@ -2217,22 +2413,21 @@ fn wake_retry_rate_limited(last_dispatch_turn: Option<usize>, turns: usize) -> b
     last_dispatch_turn.is_some_and(|t| turns.wrapping_sub(t) < WAKE_RETRY_MIN_TURNS)
 }
 
-/// A front-requeued slice consuming at most this many instructions made
-/// no progress beyond the stopping service call (the call itself plus a
-/// few guest instructions around it).
-const FRONT_YIELD_TINY_MAX: usize = 4;
-
-/// Consecutive tiny front turns after which the thread rotates to the
-/// back of the queue instead of requeuing at the front (leftover credit
-/// preserved; see `turn`'s Preempted arm).
+/// Consecutive front turns (any slice size) after which the thread
+/// rotates to the back of the queue instead of requeuing at the front
+/// (leftover credit preserved; see `turn`'s Preempted arm).
 const MAX_CONSECUTIVE_FRONT_YIELDS: u32 = 8;
 
-/// Next tiny-front-turn streak: increments only for a front slice that
-/// consumed at most `FRONT_YIELD_TINY_MAX` instructions, resets otherwise
-/// (back yields such as `Sleep(0)`/`SwitchToThread`, and slices that did
-/// real work).
-fn front_yield_streak_next(streak: u32, consumed: usize, front: bool) -> u32 {
-    if front && consumed <= FRONT_YIELD_TINY_MAX {
+/// Next front-turn streak: increments for every front turn, whatever
+/// the slice consumed, while another thread is ready to be starved by
+/// the monopolized front; resets otherwise — back yields such as
+/// `Sleep(0)`/`SwitchToThread`, and front turns with nobody else ready
+/// (requeueing at the front then costs no other thread its turn).
+/// Slice size is deliberately not an input: a poll loop whose slices
+/// each consume five or more instructions before stopping at a front
+/// service call must still rotate after the bound, not reset forever.
+fn front_yield_streak_next(streak: u32, front: bool, another_ready: bool) -> u32 {
+    if front && another_ready {
         streak.saturating_add(1)
     } else {
         0
@@ -2279,13 +2474,25 @@ mod wake_gate_tests {
     }
 
     #[test]
-    fn tiny_front_turns_streak_and_rotate() {
-        // Tiny front slices streak; back yields and real work reset.
-        assert_eq!(front_yield_streak_next(0, 1, true), 1);
-        assert_eq!(front_yield_streak_next(3, 4, true), 4);
-        assert_eq!(front_yield_streak_next(3, 5, true), 0);
-        assert_eq!(front_yield_streak_next(3, 1, false), 0);
-        assert_eq!(front_yield_streak_next(u32::MAX, 1, true), u32::MAX);
+    fn front_turns_streak_regardless_of_slice_size_and_rotate_at_bound() {
+        // Eight consecutive front turns while another thread is ready
+        // rotate, whatever each slice consumed. The slice sizes in
+        // this run are all >= 5 instructions (and up to a full quantum
+        // and beyond): the streak no longer takes a size at all, so a
+        // poll loop with large slices cannot reset it every turn and
+        // hold the front forever.
+        let mut streak = 0;
+        for _slice_instructions in [5_usize, 1024, 7, 64, 5, 2048, 9, 33] {
+            streak = front_yield_streak_next(streak, true, true);
+        }
+        assert_eq!(streak, 8);
+        assert!(front_yield_rotates(streak));
+        // Reset paths: a back yield (`Sleep(0)`/`SwitchToThread`), and
+        // a front turn with nobody else ready (nothing is starved, so
+        // nothing accumulates toward a rotation that cannot help).
+        assert_eq!(front_yield_streak_next(3, false, true), 0);
+        assert_eq!(front_yield_streak_next(3, true, false), 0);
+        assert_eq!(front_yield_streak_next(u32::MAX, true, true), u32::MAX);
         // Rotation only at the bound.
         assert!(!front_yield_rotates(0));
         assert!(!front_yield_rotates(7));
@@ -2309,7 +2516,11 @@ mod wake_gate_tests {
 
 #[cfg(test)]
 mod stall_tests {
-    use super::{StallState, parse_stall_threshold_s};
+    use super::{
+        SpinSample, SpinTrack, StallState, parse_stall_threshold_s, spin_count_next,
+        top_spin_sample,
+    };
+    use std::collections::BTreeMap;
     use std::time::{Duration, Instant};
 
     fn at(base: Instant, secs: u64) -> Instant {
@@ -2331,6 +2542,7 @@ mod stall_tests {
             jobs_outstanding,
             jobs_word,
             jobs_flag,
+            None,
             threshold_s,
         )
     }
@@ -2406,6 +2618,89 @@ mod stall_tests {
         let mut state = StallState::default();
         assert!(observe(&mut state, t0, 100, 0, 0, 0, 0).is_none());
         assert!(observe(&mut state, at(t0, 3600), 200, 0, 0, 0, 0).is_none());
+    }
+
+    #[test]
+    fn spin_counts_consecutive_same_rip_and_backedge_turn_ends() {
+        // First turn end at a RIP starts the streak at one.
+        let track = spin_count_next(None, 0x1000, 0x2000);
+        assert_eq!((track.rip, track.spins), (0x2000, 1));
+        // Ending at the same RIP again increments.
+        let track = spin_count_next(Some(track), 0x2000, 0x2000);
+        assert_eq!((track.rip, track.spins), (0x2000, 2));
+        // Ending at a new RIP resets.
+        let track = spin_count_next(Some(track), 0x2000, 0x3000);
+        assert_eq!((track.rip, track.spins), (0x3000, 1));
+        // A backedge to the slice entry increments even when the
+        // previous turn ended elsewhere.
+        let track = spin_count_next(Some(track), 0x4000, 0x4000);
+        assert_eq!((track.rip, track.spins), (0x4000, 2));
+        // The count saturates instead of wrapping.
+        let saturated = spin_count_next(
+            Some(SpinTrack {
+                rip: 0x4000,
+                spins: u32::MAX,
+            }),
+            0x4000,
+            0x4000,
+        );
+        assert_eq!(saturated.spins, u32::MAX);
+    }
+
+    #[test]
+    fn top_spinner_names_highest_repeat_and_ignores_single_quanta() {
+        let mut tracks = BTreeMap::new();
+        // A single quantum at one RIP is not yet a spinner.
+        tracks.insert(
+            3,
+            SpinTrack {
+                rip: 0x3000,
+                spins: 1,
+            },
+        );
+        assert_eq!(top_spin_sample(&tracks), None);
+        tracks.insert(
+            7,
+            SpinTrack {
+                rip: 0x2000,
+                spins: 5,
+            },
+        );
+        tracks.insert(
+            9,
+            SpinTrack {
+                rip: 0x9000,
+                spins: 5,
+            },
+        );
+        // Highest count wins; the tie goes to the lowest thread id.
+        assert_eq!(
+            top_spin_sample(&tracks),
+            Some(SpinSample {
+                thread: 7,
+                rip: 0x2000,
+                spins: 5,
+            })
+        );
+    }
+
+    #[test]
+    fn stall_summary_surfaces_the_spinner() {
+        let t0 = Instant::now();
+        let mut state = StallState::default();
+        let spin = SpinSample {
+            thread: 7,
+            rip: 0x2000,
+            spins: 42,
+        };
+        assert!(observe(&mut state, t0, 100, 0, 0, 0, 5).is_none());
+        assert!(observe(&mut state, at(t0, 3), 110, 0, 0, 0, 5).is_none());
+        // At the dump sample the observed spinner is carried into the
+        // summary the dump line prints (thread, RIP, spins).
+        let summary = state
+            .observe(at(t0, 8), 120, 0, 0, 0, Some(spin), 5)
+            .expect("flat for 5s with advancing heartbeat dumps");
+        assert_eq!(summary.spin, Some(spin));
     }
 
     #[test]

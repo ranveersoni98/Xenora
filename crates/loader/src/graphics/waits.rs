@@ -169,12 +169,7 @@ impl GraphicsContext {
         }
         let completed = fence.completed_value()?;
         if completed >= value || timeout.is_zero() {
-            return Self::check_fence_value(
-                fence_handle,
-                GraphicsHandle::NULL,
-                value,
-                completed,
-            );
+            return Self::check_fence_value(fence_handle, GraphicsHandle::NULL, value, completed);
         }
         let reached = match &fence.native {
             Some(native) => native(FenceOperation::HostWait { value, timeout })?,
@@ -212,17 +207,29 @@ impl GraphicsContext {
         // PHOENIX_V36_MIXED_QUEUE: a wait recorded while a full list is
         // suspended is a queued dependency, applied only after that list
         // retires. It is never satisfied early and never bypassed.
-        if self.phoenix_v36_pending(queue){
-            let q=self.queues.get_mut(&queue).unwrap();
-            if q.phoenix_v36_failed{return Err(GraphicsError::SubmissionFailed);}
-            if q.phoenix_v36_jobs.len()>=4096{return Err(GraphicsError::FenceLimitExceeded);}
-            q.phoenix_v36_jobs.push_back(PhoenixV36Job::Wait{fence,value});return Ok(());
+        if self.phoenix_v36_pending(queue) {
+            let q = self.queues.get_mut(&queue).unwrap();
+            if q.phoenix_v36_failed {
+                return Err(GraphicsError::SubmissionFailed);
+            }
+            if q.phoenix_v36_jobs.len() >= 4096 {
+                return Err(GraphicsError::FenceLimitExceeded);
+            }
+            q.phoenix_v36_jobs
+                .push_back(PhoenixV36Job::Wait { fence, value });
+            return Ok(());
         }
-        if self.phoenix_v33_pending(queue){
-            let q=self.queues.get_mut(&queue).unwrap();
-            if q.phoenix_v33_failed{return Err(GraphicsError::SubmissionFailed);}
-            if q.phoenix_v33_jobs.len()>=4096{return Err(GraphicsError::FenceLimitExceeded);}
-            q.phoenix_v33_jobs.push_back(PhoenixV33Job::Wait{fence,value});return Ok(());
+        if self.phoenix_v33_pending(queue) {
+            let q = self.queues.get_mut(&queue).unwrap();
+            if q.phoenix_v33_failed {
+                return Err(GraphicsError::SubmissionFailed);
+            }
+            if q.phoenix_v33_jobs.len() >= 4096 {
+                return Err(GraphicsError::FenceLimitExceeded);
+            }
+            q.phoenix_v33_jobs
+                .push_back(PhoenixV33Job::Wait { fence, value });
+            return Ok(());
         }
         let waits = &mut self.queues.get_mut(&queue).unwrap().fence_waits;
         if let Some((_, wanted)) = waits.iter_mut().find(|(handle, _)| *handle == fence) {
@@ -234,6 +241,58 @@ impl GraphicsContext {
             waits.push((fence, value));
         }
         Ok(())
+    }
+
+    /// BMV #532: pay Signal jobs queued on a failed queue in submission
+    /// order on the CPU, dropping List/Wait jobs (cleaning in-flight
+    /// entries). Memory-less counterpart of the pump drains: the caller
+    /// (service layer) syncs fence cells and wakes waiters afterwards.
+    /// Best-effort per signal, so a stale value never blocks later ones.
+    fn drain_failed_queue_signals_cpu(&mut self, queue: GraphicsHandle) {
+        loop {
+            let Some(job) = self
+                .queues
+                .get_mut(&queue)
+                .and_then(|q| q.phoenix_v36_jobs.pop_front())
+            else {
+                break;
+            };
+            match job {
+                PhoenixV36Job::List { list, .. } => {
+                    if let Some(q) = self.queues.get_mut(&queue) {
+                        q.in_flight.retain(|s| s.list != list);
+                    }
+                }
+                PhoenixV36Job::Wait { .. } => {}
+                PhoenixV36Job::Signal { fence, value } => {
+                    if self.check_queue_fence(queue, fence).is_ok() {
+                        let _ = self.fence_signal(fence, value);
+                    }
+                }
+            }
+        }
+        loop {
+            let Some(job) = self
+                .queues
+                .get_mut(&queue)
+                .and_then(|q| q.phoenix_v33_jobs.pop_front())
+            else {
+                break;
+            };
+            match job {
+                PhoenixV33Job::List { list, .. } => {
+                    if let Some(q) = self.queues.get_mut(&queue) {
+                        q.in_flight.retain(|s| s.list != list);
+                    }
+                }
+                PhoenixV33Job::Wait { .. } => {}
+                PhoenixV33Job::Signal { fence, value } => {
+                    if self.check_queue_fence(queue, fence).is_ok() {
+                        let _ = self.fence_signal(fence, value);
+                    }
+                }
+            }
+        }
     }
 
     /// Signal after earlier work on this queue. The existing render backend
@@ -256,21 +315,56 @@ impl GraphicsContext {
                 "reserved or decreasing fence signal",
             ));
         }
+        // BMV #532: a signal on a failed queue must still land. Drain
+        // earlier queued signals in order, pay this signal on the CPU,
+        // then return SubmissionFailed (the existing contract, mapped to
+        // INVALID by the service layer, which syncs the cell and wakes
+        // waiters). Checking the failed flags before the pending branches
+        // matters: once a failure drain empties the job queues, pending
+        // is false but the queue is still failed for this submission.
+        let failed = {
+            let q = self.queues.get(&queue).unwrap();
+            q.phoenix_v36_failed || q.phoenix_v33_failed
+        };
+        if failed {
+            self.drain_failed_queue_signals_cpu(queue);
+            let _ = self.drain_pending_signals(queue);
+            let _ = self.fence_signal(fence, value);
+            return Err(GraphicsError::SubmissionFailed);
+        }
         // A signal behind a suspended V36 list is queued, so the fence must
         // not complete before the list's draws and writes have retired.
-        if self.phoenix_v36_pending(queue){
-            let q=self.queues.get_mut(&queue).unwrap();
-            if q.phoenix_v36_failed{return Err(GraphicsError::SubmissionFailed);}
-            if q.phoenix_v36_jobs.len()>=4096{return Err(GraphicsError::FenceLimitExceeded);}
-            if q.phoenix_v36_jobs.iter().any(|j|matches!(j,PhoenixV36Job::Signal{fence:f,value:v} if *f==fence && *v>value)){return Err(GraphicsError::Unsupported("V36 decreasing queued fence signal"));}
-            q.phoenix_v36_jobs.push_back(PhoenixV36Job::Signal{fence,value});return Ok(());
+        if self.phoenix_v36_pending(queue) {
+            let q = self.queues.get_mut(&queue).unwrap();
+            if q.phoenix_v36_jobs.len() >= 4096 {
+                return Err(GraphicsError::FenceLimitExceeded);
+            }
+            if q.phoenix_v36_jobs.iter().any(
+                |j| matches!(j,PhoenixV36Job::Signal{fence:f,value:v} if *f==fence && *v>value),
+            ) {
+                return Err(GraphicsError::Unsupported(
+                    "V36 decreasing queued fence signal",
+                ));
+            }
+            q.phoenix_v36_jobs
+                .push_back(PhoenixV36Job::Signal { fence, value });
+            return Ok(());
         }
-        if self.phoenix_v33_pending(queue){
-            let q=self.queues.get_mut(&queue).unwrap();
-            if q.phoenix_v33_failed{return Err(GraphicsError::SubmissionFailed);}
-            if q.phoenix_v33_jobs.len()>=4096{return Err(GraphicsError::FenceLimitExceeded);}
-            if q.phoenix_v33_jobs.iter().any(|j|matches!(j,PhoenixV33Job::Signal{fence:f,value:v} if *f==fence && *v>value)){return Err(GraphicsError::Unsupported("V33 decreasing queued fence signal"));}
-            q.phoenix_v33_jobs.push_back(PhoenixV33Job::Signal{fence,value});return Ok(());
+        if self.phoenix_v33_pending(queue) {
+            let q = self.queues.get_mut(&queue).unwrap();
+            if q.phoenix_v33_jobs.len() >= 4096 {
+                return Err(GraphicsError::FenceLimitExceeded);
+            }
+            if q.phoenix_v33_jobs.iter().any(
+                |j| matches!(j,PhoenixV33Job::Signal{fence:f,value:v} if *f==fence && *v>value),
+            ) {
+                return Err(GraphicsError::Unsupported(
+                    "V33 decreasing queued fence signal",
+                ));
+            }
+            q.phoenix_v33_jobs
+                .push_back(PhoenixV33Job::Signal { fence, value });
+            return Ok(());
         }
         // A signal behind unmet waits is legal queueing: hold it in order
         // instead of failing. It applies once the waits ahead of it are
@@ -306,10 +400,7 @@ impl GraphicsContext {
 
     /// Whether every ordinary fence wait recorded on `queue` is already
     /// satisfied by its producer's last signal.
-    fn queue_waits_satisfied(
-        &self,
-        queue: GraphicsHandle,
-    ) -> Result<bool, GraphicsError> {
+    fn queue_waits_satisfied(&self, queue: GraphicsHandle) -> Result<bool, GraphicsError> {
         let waits = &self
             .queues
             .get(&queue)
@@ -332,10 +423,7 @@ impl GraphicsContext {
     /// Apply held ordinary queue signals in submission order once the
     /// waits ahead of them are satisfied. Stops at the first signal whose
     /// preceding waits are still unmet.
-    fn drain_pending_signals(
-        &mut self,
-        queue: GraphicsHandle,
-    ) -> Result<(), GraphicsError> {
+    fn drain_pending_signals(&mut self, queue: GraphicsHandle) -> Result<(), GraphicsError> {
         loop {
             let front = self
                 .queues
@@ -532,7 +620,6 @@ impl GraphicsContext {
         self.queues.get_mut(&queue).unwrap().fence_waits.clear();
         Ok(())
     }
-
 }
 
 #[cfg(test)]
@@ -577,7 +664,9 @@ mod wait_promptness_tests {
     fn ordinary_queue_signal_behind_unmet_wait_is_held_then_applied() {
         let mut g = GraphicsContext::new();
         let device = g.create_device().unwrap();
-        let queue = g.create_command_queue(device, CommandListType::Direct).unwrap();
+        let queue = g
+            .create_command_queue(device, CommandListType::Direct)
+            .unwrap();
         let gate = g.create_fence(device, 0).unwrap();
         let out = g.create_fence(device, 0).unwrap();
         g.queue_wait(queue, gate, 3).unwrap();
@@ -599,7 +688,9 @@ mod wait_promptness_tests {
     fn present_force_drains_held_signals_behind_unmet_wait() {
         let mut g = GraphicsContext::new();
         let device = g.create_device().unwrap();
-        let queue = g.create_command_queue(device, CommandListType::Direct).unwrap();
+        let queue = g
+            .create_command_queue(device, CommandListType::Direct)
+            .unwrap();
         let gate = g.create_fence(device, 0).unwrap();
         let out = g.create_fence(device, 0).unwrap();
         let out2 = g.create_fence(device, 0).unwrap();
@@ -633,8 +724,12 @@ mod wait_promptness_tests {
     fn present_normal_drain_applies_satisfied_held_signal_without_forcing() {
         let mut g = GraphicsContext::new();
         let device = g.create_device().unwrap();
-        let q1 = g.create_command_queue(device, CommandListType::Direct).unwrap();
-        let q2 = g.create_command_queue(device, CommandListType::Direct).unwrap();
+        let q1 = g
+            .create_command_queue(device, CommandListType::Direct)
+            .unwrap();
+        let q2 = g
+            .create_command_queue(device, CommandListType::Direct)
+            .unwrap();
         let gate = g.create_fence(device, 0).unwrap();
         let out = g.create_fence(device, 0).unwrap();
         g.queue_wait(q2, gate, 3).unwrap();
@@ -647,5 +742,55 @@ mod wait_promptness_tests {
 
         assert_eq!(g.force_drain_pending_signals_at_present(), 0);
         assert_eq!(g.fence_completed_value(out).unwrap(), 5);
+    }
+
+    /// BMV #532: a signal queued behind a list that then fails is drained
+    /// on the CPU by the pump, and a later `queue_signal` on the failed
+    /// queue still pays its signal (in order, after the earlier drained
+    /// signal) and wakes its waiter, while returning SubmissionFailed
+    /// for the submission itself.
+    #[test]
+    fn queue_signal_on_failed_queue_pays_on_cpu_then_returns_submission_failed() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let allocator = g
+            .create_command_allocator(device, CommandListType::Direct)
+            .unwrap();
+        let list = g
+            .create_command_list(device, allocator, CommandListType::Direct)
+            .unwrap();
+        let queue = g
+            .create_command_queue(device, CommandListType::Direct)
+            .unwrap();
+        let out = g.create_fence(device, 0).unwrap();
+        let mut m = GuestMemory::new();
+        m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+            .unwrap();
+        g.phoenix_v30_record_write(list, &m, 0x10008, 4, 17)
+            .unwrap();
+        g.close_command_list(list).unwrap();
+        g.phoenix_v33_enqueue(queue, &[list]).unwrap();
+        // Queued behind the list; the pump failure drains it (value 5).
+        g.queue_signal(queue, out, 5).unwrap();
+        // Retarget the write at unmapped memory so apply fails in the pump.
+        match &mut g.command_lists.get_mut(&list).unwrap().commands[0] {
+            GraphicsCommand::PhoenixV30WriteValue { address, .. } => *address = 0x20000,
+            other => panic!("expected write command, got {other:?}"),
+        }
+        assert!(g.phoenix_v33_pump(&mut m).is_err());
+        assert_eq!(g.fence_completed_value(out).unwrap(), 5);
+        assert!(g.queues[&queue].phoenix_v33_failed);
+        assert!(!g.phoenix_v33_pending(queue));
+
+        // The job queue is now empty, but the queue is still failed: the
+        // signal lands on the CPU and wakes its waiter, then the
+        // submission returns SubmissionFailed.
+        assert!(!g.set_fence_event_on_completion(out, 7, 0x123).unwrap());
+        assert!(matches!(
+            g.queue_signal(queue, out, 7),
+            Err(GraphicsError::SubmissionFailed)
+        ));
+        assert_eq!(g.fence_completed_value(out).unwrap(), 7);
+        assert_eq!(g.poll_ready_fence_events().unwrap(), vec![0x123]);
     }
 }

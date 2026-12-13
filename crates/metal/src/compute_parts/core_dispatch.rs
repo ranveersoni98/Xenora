@@ -158,9 +158,7 @@ where
     K: Eq + std::hash::Hash,
 {
     match map.entry(key) {
-        std::collections::hash_map::Entry::Occupied(entry) => {
-            (Arc::clone(entry.get()), false)
-        }
+        std::collections::hash_map::Entry::Occupied(entry) => (Arc::clone(entry.get()), false),
         std::collections::hash_map::Entry::Vacant(entry) => {
             let slot = Arc::new(SingleflightSlot::new());
             entry.insert(Arc::clone(&slot));
@@ -389,6 +387,15 @@ impl NativeCompute {
             }
         };
         if let Some(gate) = gate {
+            // Deliberately not CPU-held before encoding, unlike the
+            // timeline/presentation/fence waits: this gate's handle is
+            // vended to the caller only after this submit returns, so
+            // no one can open it while this call runs and holding for
+            // it here would deadlock. Opening the gate later than
+            // Metal's ~5 s GPU event-wait window can therefore still
+            // fail this buffer; closing that needs deferred commit
+            // (hold the uncommitted buffer until the gate opens), not
+            // a CPU hold inside this submission call.
             command.encodeWaitForEvent_value(gate.as_ref(), 1);
         }
         let encoder = match command.computeCommandEncoder() {
@@ -560,10 +567,7 @@ impl NativeCompute {
                 self.ready.notify_all();
             }
 
-            fn wait(
-                &self,
-                timeout: std::time::Duration,
-            ) -> Option<Result<CachedLibrary, String>> {
+            fn wait(&self, timeout: std::time::Duration) -> Option<Result<CachedLibrary, String>> {
                 let mut state = self.result.lock().unwrap_or_else(PoisonError::into_inner);
                 let deadline = Instant::now() + timeout;
                 loop {
@@ -944,7 +948,6 @@ impl NativeCompute {
             complete_command(&command)
         })
     }
-
 }
 
 #[cfg(test)]
@@ -1031,7 +1034,11 @@ mod singleflight_tests {
         assert!(!follower_flag);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(follower_calls.load(Ordering::SeqCst), 0);
-        assert!(map.lock().unwrap_or_else(PoisonError::into_inner).is_empty());
+        assert!(
+            map.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1078,7 +1085,11 @@ mod singleflight_tests {
         assert_eq!(follower_error.operation, leader_error.operation);
         assert_eq!(follower_error.detail, leader_error.detail);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(map.lock().unwrap_or_else(PoisonError::into_inner).is_empty());
+        assert!(
+            map.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1091,17 +1102,36 @@ mod singleflight_tests {
         };
         // Same key sequentially: singleflight is not a cache, so the second
         // call compiles again after the first entry was removed.
-        let (first, _) = singleflight(&map, "a".to_string(), || compile(&calls), SingleflightPoison::Recover)
-            .expect("first call failed");
-        let (second, _) = singleflight(&map, "a".to_string(), || compile(&calls), SingleflightPoison::Recover)
-            .expect("second call failed");
-        let (other, _) = singleflight(&map, "b".to_string(), || compile(&calls), SingleflightPoison::Recover)
-            .expect("other-key call failed");
+        let (first, _) = singleflight(
+            &map,
+            "a".to_string(),
+            || compile(&calls),
+            SingleflightPoison::Recover,
+        )
+        .expect("first call failed");
+        let (second, _) = singleflight(
+            &map,
+            "a".to_string(),
+            || compile(&calls),
+            SingleflightPoison::Recover,
+        )
+        .expect("second call failed");
+        let (other, _) = singleflight(
+            &map,
+            "b".to_string(),
+            || compile(&calls),
+            SingleflightPoison::Recover,
+        )
+        .expect("other-key call failed");
         assert_eq!(first, "value");
         assert_eq!(second, "value");
         assert_eq!(other, "value");
         assert_eq!(calls.load(Ordering::SeqCst), 3);
-        assert!(map.lock().unwrap_or_else(PoisonError::into_inner).is_empty());
+        assert!(
+            map.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1141,8 +1171,15 @@ mod singleflight_tests {
             .expect("follower thread panicked")
             .expect_err("follower must get the leader-panic error, not hang");
         assert_eq!(follower_error.operation, "singleflight");
-        assert!(follower_error.detail.contains("panicked"), "{follower_error}");
-        assert!(map.lock().unwrap_or_else(PoisonError::into_inner).is_empty());
+        assert!(
+            follower_error.detail.contains("panicked"),
+            "{follower_error}"
+        );
+        assert!(
+            map.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1181,9 +1218,11 @@ mod singleflight_tests {
         assert_eq!(value, "bypassed");
         assert!(leader);
         // Bypass never registers, so the map stays empty once recovered.
-        assert!(bypass_map
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_empty());
+        assert!(
+            bypass_map
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
     }
 }

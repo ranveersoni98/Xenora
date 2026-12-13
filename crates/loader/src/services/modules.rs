@@ -15,7 +15,10 @@
 //! case-insensitive comparison, the `GetModuleHandleEx` flags and the exclusion
 //! of pinning with an unchanged count, and that a module a call did not count
 //! must not be freed. Microsoft gives no error codes here; the ones used are
-//! Xenora's choice. No host library is ever searched for or loaded.
+//! Xenora's choice. No host system library is ever searched for; the one
+//! bounded filesystem fallback is a flat file beside the main executable
+//! for a name absent from the provisioned store and not host-provided
+//! (see `ProvisionedModuleStore::admit_beside_exe`).
 
 use super::{
     CURRENT_PROCESS, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOACCESS,
@@ -148,6 +151,47 @@ pub(crate) struct Modules {
     /// Service resolution keys captured at registration time, for runtime
     /// module loading after the registry has moved into the engine.
     runtime_keys: Option<crate::module_runtime::RuntimeServiceKeys>,
+}
+
+impl Modules {
+    /// Whether the host already owns `canonical_name`: a built-in catalog
+    /// identity, any name in the captured runtime service keys, or the
+    /// main image's own normalized name. A beside-executable title file is
+    /// never admitted over such a name, so host-provided/HLE modules keep
+    /// resolving to their host implementations.
+    fn host_owned_module(&self, canonical_name: &str, state: &ServicesState) -> bool {
+        if self.handle_for_normalized(canonical_name).is_some() {
+            return true;
+        }
+        if self
+            .runtime_keys
+            .as_ref()
+            .is_some_and(|keys| keys.owns_module(canonical_name))
+        {
+            return true;
+        }
+        let main = state.spawn_image_name();
+        !main.is_empty() && normalize_module_reference(&main).eq_ignore_ascii_case(canonical_name)
+    }
+}
+
+/// The host directory beside the main executable, derived from the first
+/// program argument (argv[0] as the runner invoked it: the full program
+/// path). Both separators are honored because a synthetic guest path may
+/// use `\`. A bare file name has no directory and yields `None`, keeping
+/// the closed-world store exact for hosts that never record a path.
+fn beside_exe_directory(state: &ServicesState) -> Option<std::path::PathBuf> {
+    let argv0 = state
+        .crt_arguments()
+        .for_command_line()
+        .into_iter()
+        .next()?;
+    let split = argv0.rfind(['/', '\\'])?;
+    let dir = &argv0[..split];
+    if dir.is_empty() {
+        return None;
+    }
+    Some(std::path::PathBuf::from(dir.replace('\\', "/")))
 }
 
 #[derive(Default)]

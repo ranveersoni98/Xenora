@@ -675,26 +675,20 @@ fn execute_staging_bypass(
     let Some(position) = position else {
         return false;
     };
-    let Some(PipeItem::Copy {
-        transfer, ..
-    }) = items.remove(position)
-    else {
+    let Some(PipeItem::Copy { transfer, .. }) = items.remove(position) else {
         return false;
     };
     let staged_bytes = transfer.staging_bytes();
-    if !f.storage_batch.try_reserve_staging(
-        queue,
-        priority,
-        staged_bytes,
-        transfer.clock_size(),
-    ) {
+    if !f
+        .storage_batch
+        .try_reserve_staging(queue, priority, staged_bytes, transfer.clock_size())
+    {
         items.insert(position, PipeItem::fresh_copy(transfer));
         return false;
     }
     let mut input = Vec::new();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if transfer.page_destination
-            || range_free(f, transfer.destination, transfer.output as u64)
+        if transfer.page_destination || range_free(f, transfer.destination, transfer.output as u64)
         {
             transfer.execute(m, &mut input)
         } else {
@@ -814,7 +808,8 @@ fn drain_lane_scoped(
     let counts = lane_counts(f, p, cmds.len());
     let executed = cmds.len();
     let mut hr = std::mem::take(
-        &mut f.storage_batch
+        &mut f
+            .storage_batch
             .queues
             .get_mut(&p)
             .ok_or(LIMIT)?
@@ -853,8 +848,7 @@ fn drain_lane_scoped(
             }
         }
     }
-    let mut items: VecDeque<PipeItem> =
-        cmds.into_iter().map(PipeItem::from_command).collect();
+    let mut items: VecDeque<PipeItem> = cmds.into_iter().map(PipeItem::from_command).collect();
     if let Some(pipe) = pipeline.as_mut() {
         let peak = pipe.prime(f, p, priority, &mut items);
         stats.widest_batch = stats.widest_batch.max(peak);
@@ -907,8 +901,14 @@ fn drain_lane_scoped(
                         });
                         if hol_bypasses < MAX_HOL_BYPASS
                             && execute_staging_bypass(
-                                f, m, p, priority, &mut items, &mut stats,
-                                &mut landings, &mut hr,
+                                f,
+                                m,
+                                p,
+                                priority,
+                                &mut items,
+                                &mut stats,
+                                &mut landings,
+                                &mut hr,
                             )
                         {
                             hol_bypasses += 1;
@@ -937,8 +937,8 @@ fn drain_lane_scoped(
                             stats.io.add(io);
                             // Retain the buffer even when the read,
                             // decode or guest write fails.
-                            let landing = std::panic::catch_unwind(
-                                std::panic::AssertUnwindSafe(|| {
+                            let landing =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     let data = data?;
                                     if !transfer.page_destination
                                         && !range_free(
@@ -954,9 +954,8 @@ fn drain_lane_scoped(
                                         FileData::Decoded(bytes) => bytes.as_slice(),
                                     };
                                     transfer.land(m, bytes)
-                                }),
-                            )
-                            .unwrap_or(Err(()));
+                                }))
+                                .unwrap_or(Err(()));
                             returned_scratch = Some(scratch);
                             landing
                         }
@@ -994,8 +993,14 @@ fn drain_lane_scoped(
                         });
                         if hol_bypasses < MAX_HOL_BYPASS
                             && execute_staging_bypass(
-                                f, m, p, priority, &mut items, &mut stats,
-                                &mut landings, &mut hr,
+                                f,
+                                m,
+                                p,
+                                priority,
+                                &mut items,
+                                &mut stats,
+                                &mut landings,
+                                &mut hr,
                             )
                         {
                             hol_bypasses += 1;
@@ -1402,6 +1407,7 @@ fn missing_marker_does_not_strand_following_status_or_event() {
     let event = Arc::new(Mutex::new(Waitable::Event {
         manual_reset: true,
         signaled: false,
+        pulse_epoch: 0,
     }));
     f.storage_batch.statuses.insert(
         2,
@@ -1799,7 +1805,10 @@ fn through_marker_preserves_failure_after_marker() {
     assert_eq!(f.storage_batch.queues[&3].commands.len(), 2);
     assert!(matches!(
         f.storage_batch.queues[&3].commands.front(),
-        Some(Command::Failed { hr: NOT_IMPL, tag: 1 })
+        Some(Command::Failed {
+            hr: NOT_IMPL,
+            tag: 1
+        })
     ));
     assert!(matches!(
         f.storage_batch.queues[&3].commands.back(),
@@ -2140,6 +2149,7 @@ fn publish_contention_defers_event_then_release_signals() {
     let event = Arc::new(Mutex::new(Waitable::Event {
         manual_reset: true,
         signaled: false,
+        pulse_epoch: 0,
     }));
     let (mut f, mut memory, heap) = drain_test_factory(
         |heap| {

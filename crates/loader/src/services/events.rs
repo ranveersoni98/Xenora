@@ -60,6 +60,10 @@ pub(super) enum Waitable {
     Event {
         manual_reset: bool,
         signaled: bool,
+        /// Bumped by every `PulseEvent`. A waiter parked before the bump
+        /// sees the advance as readiness for that member; the pulse does
+        /// not change `signaled`, so it never latches for later waiters.
+        pulse_epoch: u64,
     },
     Semaphore {
         count: i32,
@@ -75,10 +79,7 @@ pub(super) enum Waitable {
         name: Option<SemaphoreName>,
     },
     /// Signaled for good once the guest thread has ended.
-    Thread {
-        id: u32,
-        exit_code: Option<u32>,
-    },
+    Thread { id: u32, exit_code: Option<u32> },
 }
 
 pub(super) struct SemaphoreName {
@@ -98,6 +99,42 @@ impl Waitable {
         }
     }
 
+    /// Current `PulseEvent` epoch; 0 for objects that cannot be pulsed.
+    pub(super) fn pulse_epoch(&self) -> u64 {
+        match self {
+            Self::Event { pulse_epoch, .. } => *pulse_epoch,
+            _ => 0,
+        }
+    }
+
+    /// Whether a pulse advanced an event past the epoch a waiter
+    /// snapshotted when it parked. Only events can pulse.
+    pub(super) fn pulse_advanced(&self, snapshot: Option<u64>) -> bool {
+        match self {
+            Self::Event { pulse_epoch, .. } => snapshot.is_some_and(|epoch| *pulse_epoch != epoch),
+            _ => false,
+        }
+    }
+
+    /// Readiness for a parked waiter: the ordinary signal, or a pulse
+    /// that landed after the waiter parked (its snapshot).
+    pub(super) fn is_ready_with_pulse(&self, teb: u64, snapshot: Option<u64>) -> bool {
+        self.is_ready(teb) || self.pulse_advanced(snapshot)
+    }
+
+    /// Consume a satisfied wait whose readiness came from `pulse_advanced`.
+    /// A pulse wakes every waiter parked at the time without touching the
+    /// signaled state, so an event readied by a pulse keeps its signaled
+    /// state (a signaled auto-reset event is not cleared by the pulse
+    /// take) and the epoch stays advanced for the other parked waiters.
+    /// Non-pulse readiness delegates to [`Self::consume`].
+    pub(super) fn consume_satisfied(&mut self, teb: u64, via_pulse: bool) -> bool {
+        if via_pulse && matches!(self, Self::Event { .. }) {
+            return false;
+        }
+        self.consume(teb)
+    }
+
     /// Take the signal if it is still present; true if it was an abandoned
     /// mutex. Taking is conditional, never a blind assignment: a cleared
     /// event stays cleared (no manual-reset resurrection after a racing
@@ -111,6 +148,7 @@ impl Waitable {
             Self::Event {
                 manual_reset,
                 signaled,
+                ..
             } => {
                 if *signaled && !*manual_reset {
                     *signaled = false;
@@ -156,6 +194,7 @@ const EVENT_TRACE_PARK: u8 = 1;
 const EVENT_TRACE_RELEASE_SEMAPHORE: u8 = 2;
 const EVENT_TRACE_SET_OR_RESET: u8 = 3;
 const EVENT_TRACE_SIGNAL_HANDLE: u8 = 4;
+const EVENT_TRACE_PULSE_EVENT: u8 = 5;
 
 /// Sampled `[event-trace]` decision: first 200 events per `(kind, key)`
 /// pair, then every 10,000th. Counters are only touched when tracing is
@@ -219,6 +258,7 @@ fn insert_waitable_handle(
                 Waitable::Event {
                     manual_reset,
                     signaled,
+                    ..
                 } => format!("Event(manual={manual_reset},signaled={signaled})"),
                 Waitable::Semaphore { count, maximum, .. } => {
                     format!("Semaphore(count={count},max={maximum})")
@@ -642,6 +682,16 @@ pub(super) fn wait_for_objects(
     wait_for_resolved_objects(state, teb, &waitables, all, timeout)
 }
 
+/// `PulseEvent` epochs aligned with `waitables`, taken before the wait
+/// is first evaluated so a pulse landing between the evaluation and the
+/// park is recorded as the waiter's snapshot being advanced, never lost.
+fn pulse_snapshot(waitables: &[&Arc<Mutex<Waitable>>]) -> Vec<u64> {
+    waitables
+        .iter()
+        .map(|object| object.lock().expect("guest waitable state").pulse_epoch())
+        .collect()
+}
+
 fn wait_for_resolved_objects(
     state: &ServicesState,
     teb: u64,
@@ -649,6 +699,10 @@ fn wait_for_resolved_objects(
     all: bool,
     timeout: u32,
 ) -> Result<u64, ExitReason> {
+    // Snapshotted before the fresh evaluation: a pulse with no waiter
+    // parked yet is at or below every snapshot, so it never latches for
+    // this wait; a pulse after this point advances past the snapshot.
+    let pulse_epochs = pulse_snapshot(waitables);
     if let Some(result) = try_satisfy(waitables, all, teb) {
         return result;
     }
@@ -662,13 +716,17 @@ fn wait_for_resolved_objects(
     // handle array does not change a wait already in progress.
     let pending = Pending::Objects(PendingWait {
         objects: waitables.iter().copied().map(Arc::clone).collect(),
+        pulse_epochs,
         all,
         deadline: state.deadline(timeout),
     });
     // Sampled park trace: first 200 parks per TEB, then every 10,000th;
     // the pointer list is only formatted when sampled.
     if event_trace_sampled(EVENT_TRACE_PARK, teb) {
-        let ptrs: Vec<String> = waitables.iter().map(|w| format!("{:p}", Arc::as_ptr(w))).collect();
+        let ptrs: Vec<String> = waitables
+            .iter()
+            .map(|w| format!("{:p}", Arc::as_ptr(w)))
+            .collect();
         eprintln!("[event-trace] park teb={teb:#x} ptrs={ptrs:?} all={all} timeout={timeout}");
     }
     state
@@ -701,7 +759,7 @@ pub(super) fn resume_wait(state: &ServicesState, teb: u64) -> Option<Result<u64,
     // retry runs after it: consume a satisfied wait first, and only
     // report the timeout when nothing is ready.
     let objects: Vec<&Arc<Mutex<Waitable>>> = pending.objects.iter().collect();
-    let satisfied = try_satisfy(&objects, pending.all, teb);
+    let satisfied = try_satisfy_pulsed(&objects, Some(&pending.pulse_epochs), pending.all, teb);
     let result = satisfied.or_else(|| expired.then_some(Ok(WAIT_TIMEOUT)));
     if result.is_some() {
         table.waits.remove(&teb);
@@ -731,15 +789,35 @@ fn try_satisfy(
     all: bool,
     teb: u64,
 ) -> Option<Result<u64, ExitReason>> {
+    try_satisfy_pulsed(waitables, None, all, teb)
+}
+
+/// `try_satisfy` for a parked waiter: `pulse_epochs` is the snapshot the
+/// waiter took when it parked, aligned with `waitables`. An event whose
+/// epoch advanced past its snapshot is ready for this waiter (and only
+/// waiters parked before the pulse, since later waiters snapshot the
+/// newer epoch). A fresh wait passes `None` and pulses never ready it.
+fn try_satisfy_pulsed(
+    waitables: &[&Arc<Mutex<Waitable>>],
+    pulse_epochs: Option<&[u64]>,
+    all: bool,
+    teb: u64,
+) -> Option<Result<u64, ExitReason>> {
     // Distinct objects in stable pointer order (the sort is stable, so a
     // duplicated object keeps its lowest wait index; wait-all callers
     // reject duplicates upstream, wait-any takes the first ready index).
-    let mut order: Vec<(usize, &Arc<Mutex<Waitable>>)> =
-        waitables.iter().enumerate().map(|(index, object)| (index, *object)).collect();
+    let mut order: Vec<(usize, &Arc<Mutex<Waitable>>)> = waitables
+        .iter()
+        .enumerate()
+        .map(|(index, object)| (index, *object))
+        .collect();
     order.sort_by_key(|(_, object)| Arc::as_ptr(*object) as usize);
     let mut distinct: Vec<(usize, &Arc<Mutex<Waitable>>)> = Vec::with_capacity(order.len());
     for entry in order {
-        if !distinct.iter().any(|(_, object)| Arc::ptr_eq(object, entry.1)) {
+        if !distinct
+            .iter()
+            .any(|(_, object)| Arc::ptr_eq(object, entry.1))
+        {
             distinct.push(entry);
         }
     }
@@ -749,10 +827,16 @@ fn try_satisfy(
     for (_, object) in &distinct {
         guards.push(object.lock().expect("guest waitable state"));
     }
+    let snapshot =
+        |position: usize| pulse_epochs.and_then(|epochs| epochs.get(distinct[position].0).copied());
     let mut ready: Vec<usize> = distinct
         .iter()
         .enumerate()
-        .filter_map(|(position, _)| guards[position].is_ready(teb).then_some(position))
+        .filter_map(|(position, _)| {
+            guards[position]
+                .is_ready_with_pulse(teb, snapshot(position))
+                .then_some(position)
+        })
         .collect();
     if ready.is_empty() || (all && ready.len() != distinct.len()) {
         return None;
@@ -772,7 +856,8 @@ fn try_satisfy(
     let first = distinct[ready[0]].0 as u64;
     let mut abandoned = None;
     for &position in &ready {
-        if guards[position].consume(teb) {
+        let via_pulse = guards[position].pulse_advanced(snapshot(position));
+        if guards[position].consume_satisfied(teb, via_pulse) {
             abandoned.get_or_insert(distinct[position].0 as u64);
         }
     }
@@ -1069,6 +1154,7 @@ pub(super) fn create_event_typed(
         Waitable::Event {
             manual_reset: manual_reset as u32 != 0,
             signaled: signaled as u32 != 0,
+            pulse_epoch: 0,
         },
         EVENT_ALL_ACCESS,
     )
@@ -1115,6 +1201,7 @@ fn create_event_ex_inner(
         Waitable::Event {
             manual_reset: flags & CREATE_EVENT_MANUAL_RESET != 0,
             signaled: flags & CREATE_EVENT_INITIAL_SET != 0,
+            pulse_epoch: 0,
         },
         access,
     )
@@ -1156,6 +1243,41 @@ pub(super) fn set_or_reset_event_typed(
     if signaled {
         wake_object_waiters(state);
     }
+    Ok(1)
+}
+
+/// `PulseEvent`: release the threads currently waiting on the event
+/// without signaling it. Only the pulse epoch advances, so waiters
+/// parked before the pulse observe the advance and complete, while the
+/// event keeps its signaled state and later waiters block as before.
+pub(super) fn pulse_event_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+) -> Result<u64, ExitReason> {
+    let objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::Waitable {
+        state: event,
+        access,
+    }) = objects.handles.get(&handle)
+    else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    let event_ptr = Arc::as_ptr(event);
+    let mut event = event.lock().expect("guest waitable state");
+    let Waitable::Event { pulse_epoch, .. } = &mut *event else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    if access & EVENT_MODIFY_STATE == 0 {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    *pulse_epoch = pulse_epoch.wrapping_add(1);
+    if event_trace_sampled(EVENT_TRACE_PULSE_EVENT, 0) {
+        eprintln!(
+            "[event-trace] pulse_event handle={handle:#x} ptr={event_ptr:p} epoch={pulse_epoch} teb={teb:#x}"
+        );
+    }
+    wake_object_waiters(state);
     Ok(1)
 }
 
@@ -1699,6 +1821,7 @@ mod tests {
             let event = Arc::new(Mutex::new(Waitable::Event {
                 manual_reset: false,
                 signaled: true,
+                pulse_epoch: 0,
             }));
             let barrier = Arc::new(std::sync::Barrier::new(2));
             let mut waiters = Vec::new();
@@ -1710,9 +1833,15 @@ mod tests {
                     try_satisfy(&[&event], false, teb)
                 }));
             }
-            let results: Vec<_> = waiters.into_iter().map(|waiter| waiter.join().unwrap()).collect();
+            let results: Vec<_> = waiters
+                .into_iter()
+                .map(|waiter| waiter.join().unwrap())
+                .collect();
             assert_eq!(
-                results.iter().filter(|result| matches!(result, Some(Ok(WAIT_OBJECT_0)))).count(),
+                results
+                    .iter()
+                    .filter(|result| matches!(result, Some(Ok(WAIT_OBJECT_0))))
+                    .count(),
                 1,
                 "{results:?}"
             );
@@ -1735,9 +1864,15 @@ mod tests {
                     try_satisfy(&[&semaphore], false, teb)
                 }));
             }
-            let results: Vec<_> = waiters.into_iter().map(|waiter| waiter.join().unwrap()).collect();
+            let results: Vec<_> = waiters
+                .into_iter()
+                .map(|waiter| waiter.join().unwrap())
+                .collect();
             assert_eq!(
-                results.iter().filter(|result| matches!(result, Some(Ok(WAIT_OBJECT_0)))).count(),
+                results
+                    .iter()
+                    .filter(|result| matches!(result, Some(Ok(WAIT_OBJECT_0))))
+                    .count(),
                 1,
                 "{results:?}"
             );
@@ -1794,10 +1929,12 @@ mod tests {
         let manual = Arc::new(Mutex::new(Waitable::Event {
             manual_reset: true,
             signaled: true,
+            pulse_epoch: 0,
         }));
         let blocker = Arc::new(Mutex::new(Waitable::Event {
             manual_reset: false,
             signaled: false,
+            pulse_epoch: 0,
         }));
         let mut guard = manual.lock().unwrap();
         let waiter_manual = Arc::clone(&manual);
@@ -1813,11 +1950,191 @@ mod tests {
         assert!(
             matches!(
                 &*manual.lock().unwrap(),
-                Waitable::Event { signaled: false, .. }
+                Waitable::Event {
+                    signaled: false,
+                    ..
+                }
             ),
             "reset manual event was resurrected by the failed wait-all"
         );
         assert!(!blocker.lock().unwrap().is_ready(TEST_TEB));
+    }
+
+    fn waitable_arc(state: &Arc<ServicesState>, handle: u64) -> Arc<Mutex<Waitable>> {
+        let objects = state.objects.lock().unwrap();
+        match objects.handles.get(&handle) {
+            Some(GuestObject::Waitable { state, .. }) => Arc::clone(state),
+            _ => panic!("handle {handle:#x} is not a waitable"),
+        }
+    }
+
+    /// Park `teb` on `waitables` exactly as `wait_for_resolved_objects`
+    /// does: pulse epochs snapshotted at park time.
+    fn park_wait(
+        state: &Arc<ServicesState>,
+        teb: u64,
+        waitables: Vec<Arc<Mutex<Waitable>>>,
+        all: bool,
+    ) {
+        let refs: Vec<&Arc<Mutex<Waitable>>> = waitables.iter().collect();
+        let pulse_epochs = pulse_snapshot(&refs);
+        state.threads.lock().unwrap().waits.insert(
+            teb,
+            Pending::Objects(PendingWait {
+                objects: waitables,
+                pulse_epochs,
+                all,
+                deadline: None,
+            }),
+        );
+    }
+
+    #[test]
+    fn pulse_wakes_parked_waiter_and_leaves_event_nonsignaled() {
+        let (state, mut memory) = test_state();
+        let event = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
+        let waitable = waitable_arc(&state, event);
+        park_wait(
+            &state,
+            TEST_TEB + 0x1000,
+            vec![Arc::clone(&waitable)],
+            false,
+        );
+        assert!(matches!(
+            resume_wait(&state, TEST_TEB + 0x1000),
+            Some(Err(ExitReason::GuestBlocked))
+        ));
+        assert_eq!(pulse_event_typed(&state, TEST_TEB, event).unwrap(), 1);
+        assert!(matches!(
+            &*waitable.lock().unwrap(),
+            Waitable::Event {
+                signaled: false,
+                pulse_epoch: 1,
+                ..
+            }
+        ));
+        assert_eq!(
+            resume_wait(&state, TEST_TEB + 0x1000),
+            Some(Ok(WAIT_OBJECT_0))
+        );
+        // The parked wait is consumed; the pulse left no signal behind.
+        assert!(resume_wait(&state, TEST_TEB + 0x1000).is_none());
+        assert_eq!(poll(&state, &mut memory, event), WAIT_TIMEOUT);
+        assert!(!waitable.lock().unwrap().is_ready(TEST_TEB));
+    }
+
+    #[test]
+    fn pulse_with_no_waiters_does_not_latch_for_a_later_waiter() {
+        let (state, mut memory) = test_state();
+        let event = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
+        assert_eq!(pulse_event_typed(&state, TEST_TEB, event).unwrap(), 1);
+        // No waiter was parked: the next wait blocks (times out at 0).
+        assert_eq!(poll(&state, &mut memory, event), WAIT_TIMEOUT);
+        let waitable = waitable_arc(&state, event);
+        park_wait(&state, TEST_TEB + 0x1000, vec![waitable], false);
+        assert!(
+            matches!(
+                resume_wait(&state, TEST_TEB + 0x1000),
+                Some(Err(ExitReason::GuestBlocked))
+            ),
+            "a waiter parked after the pulse must not be readied by it"
+        );
+        // A fresh pulse while parked does wake it.
+        assert_eq!(pulse_event_typed(&state, TEST_TEB, event).unwrap(), 1);
+        assert_eq!(
+            resume_wait(&state, TEST_TEB + 0x1000),
+            Some(Ok(WAIT_OBJECT_0))
+        );
+        assert_eq!(poll(&state, &mut memory, event), WAIT_TIMEOUT);
+    }
+
+    #[test]
+    fn pulse_wakes_all_current_waiters() {
+        let (state, mut memory) = test_state();
+        let event = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
+        let waitable = waitable_arc(&state, event);
+        park_wait(
+            &state,
+            TEST_TEB + 0x1000,
+            vec![Arc::clone(&waitable)],
+            false,
+        );
+        park_wait(
+            &state,
+            TEST_TEB + 0x2000,
+            vec![Arc::clone(&waitable)],
+            false,
+        );
+        assert_eq!(pulse_event_typed(&state, TEST_TEB, event).unwrap(), 1);
+        // One pulse readies every waiter parked at the time: neither
+        // consumption clears the epoch for the other waiter.
+        assert_eq!(
+            resume_wait(&state, TEST_TEB + 0x1000),
+            Some(Ok(WAIT_OBJECT_0))
+        );
+        assert_eq!(
+            resume_wait(&state, TEST_TEB + 0x2000),
+            Some(Ok(WAIT_OBJECT_0))
+        );
+        assert_eq!(poll(&state, &mut memory, event), WAIT_TIMEOUT);
+    }
+
+    #[test]
+    fn wait_all_pulse_satisfies_its_member_for_a_parked_waiter() {
+        let (state, mut memory) = test_state();
+        let pulsed = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
+        let other = create_event_typed(&state, TEST_TEB, 0, 1, 1, 0).unwrap();
+        park_wait(
+            &state,
+            TEST_TEB + 0x1000,
+            vec![waitable_arc(&state, pulsed), waitable_arc(&state, other)],
+            true,
+        );
+        // The manual member is ready but the pulsed member is not.
+        assert!(matches!(
+            resume_wait(&state, TEST_TEB + 0x1000),
+            Some(Err(ExitReason::GuestBlocked))
+        ));
+        assert_eq!(pulse_event_typed(&state, TEST_TEB, pulsed).unwrap(), 1);
+        assert_eq!(
+            resume_wait(&state, TEST_TEB + 0x1000),
+            Some(Ok(WAIT_OBJECT_0))
+        );
+        // The pulse touched only its own epoch: the pulsed event stays
+        // nonsignaled, the manual member keeps its signal.
+        assert_eq!(poll(&state, &mut memory, pulsed), WAIT_TIMEOUT);
+        assert_eq!(poll(&state, &mut memory, other), WAIT_OBJECT_0);
+    }
+
+    #[test]
+    fn pulse_event_validates_handle_and_modify_state() {
+        let (state, _memory) = test_state();
+        let event = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
+        let semaphore =
+            create_semaphore_typed(&state, &GuestMemory::new(), TEST_TEB, 0, 0, 1, 0, true)
+                .unwrap();
+        assert_eq!(pulse_event_typed(&state, TEST_TEB, semaphore).unwrap(), 0);
+        assert_eq!(state.last_error(TEST_TEB), ERROR_INVALID_HANDLE);
+        assert_eq!(pulse_event_typed(&state, TEST_TEB, 0x9999).unwrap(), 0);
+        assert_eq!(state.last_error(TEST_TEB), ERROR_INVALID_HANDLE);
+        // A handle without EVENT_MODIFY_STATE is refused and the epoch
+        // does not advance: a waiter parked on it stays blocked.
+        let restricted =
+            create_event_ex_typed(&state, TEST_TEB, 0, 0, 0, SYNCHRONIZE as u64).unwrap();
+        assert_ne!(restricted, 0);
+        park_wait(
+            &state,
+            TEST_TEB + 0x1000,
+            vec![waitable_arc(&state, restricted)],
+            false,
+        );
+        assert_eq!(pulse_event_typed(&state, TEST_TEB, restricted).unwrap(), 0);
+        assert_eq!(state.last_error(TEST_TEB), ERROR_ACCESS_DENIED);
+        assert!(matches!(
+            resume_wait(&state, TEST_TEB + 0x1000),
+            Some(Err(ExitReason::GuestBlocked))
+        ));
+        assert_eq!(pulse_event_typed(&state, TEST_TEB, event).unwrap(), 1);
     }
 }
 
@@ -1909,6 +2226,7 @@ pub(super) fn create_named_event200(
     let object = Arc::new(Mutex::new(Waitable::Event {
         manual_reset: flags & 1 != 0,
         signaled: flags & 2 != 0,
+        pulse_epoch: 0,
     }));
     let h = insert_waitable_handle(&mut o, s, teb, Arc::clone(&object), access)?;
     if h != 0 {

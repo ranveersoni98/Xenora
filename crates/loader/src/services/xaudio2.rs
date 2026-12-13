@@ -196,7 +196,11 @@ impl XAudio2 {
     pub(crate) fn leave_callback(&mut self, teb: u64, voice: VoiceId) {
         self.leave_callback_thread(teb);
         if let Some(depth) = self.callback_voices.get_mut(&voice) {
-            *depth -= 1;
+            // Saturating: a late or repeated leave (for example a callback
+            // task dropped after `free_objects` purged its entry) must not
+            // underflow to a huge depth that stays "in flight" forever and
+            // permanently blocks voice/engine teardown.
+            *depth = depth.saturating_sub(1);
             if *depth == 0 {
                 self.callback_voices.remove(&voice);
             }
@@ -206,7 +210,7 @@ impl XAudio2 {
     pub(crate) fn leave_engine_callback(&mut self, teb: u64, engine: EngineId) {
         self.leave_callback_thread(teb);
         if let Some(depth) = self.callback_engines.get_mut(&engine) {
-            *depth -= 1;
+            *depth = depth.saturating_sub(1);
             if *depth == 0 {
                 self.callback_engines.remove(&engine);
             }
@@ -215,7 +219,7 @@ impl XAudio2 {
 
     fn leave_callback_thread(&mut self, teb: u64) {
         if let Some(depth) = self.callback_threads.get_mut(&teb) {
-            *depth -= 1;
+            *depth = depth.saturating_sub(1);
             if *depth == 0 {
                 self.callback_threads.remove(&teb);
             }
@@ -323,8 +327,14 @@ impl XAudio2 {
     }
 
     /// Frees the guest objects of one engine.
+    ///
+    /// Also purges the in-flight callback bookkeeping of the freed engine
+    /// and voices. Live callbacks already block engine release, so this
+    /// only retires stale entries; without it they leak across engine
+    /// generations and keep reporting a dead voice/engine as in flight.
     pub(crate) fn free_objects(&mut self, memory: &mut GuestMemory, engine: EngineId) {
         self.engine_callbacks.remove(&engine);
+        self.callback_engines.remove(&engine);
         let addresses: Vec<u64> = self
             .objects
             .iter()
@@ -339,12 +349,21 @@ impl XAudio2 {
                 && let Some(voice) = object.voice
             {
                 self.source_callbacks.remove(&voice);
+                self.callback_voices.remove(&voice);
             }
         }
     }
 
     /// Frees one guest object.
     pub(crate) fn free(&mut self, memory: &mut GuestMemory, address: u64) {
+        // Retire the object's callback registration with its allocation, so
+        // a heap slot reused for a later object cannot inherit a stale
+        // callback or a stale in-flight marking from this one.
+        let voice = self.objects.get(&address).and_then(|object| object.voice);
+        if let Some(voice) = voice {
+            self.source_callbacks.remove(&voice);
+            self.callback_voices.remove(&voice);
+        }
         if let Some(heap) = self.heap {
             memory.release_heap_allocation(heap, address);
         }
@@ -477,4 +496,90 @@ pub(crate) fn create_engine(
         return E_POINTER as u64;
     }
     S_OK as u64
+}
+
+#[cfg(test)]
+mod callback_guard_tests {
+    use super::*;
+
+    const ENGINE_ADDR: u64 = 0x1000;
+    const VOICE_ADDR: u64 = 0x2000;
+    const TEB: u64 = 0xB000;
+
+    /// A live engine with a mastering voice registered as guest objects.
+    fn setup() -> (XAudio2, EngineId, VoiceId) {
+        let mut xaudio2 = XAudio2::default();
+        let engine = xaudio2.runtime.create_engine(0, 1).unwrap();
+        let voice = xaudio2
+            .runtime
+            .create_mastering_voice(engine, 2, 48_000, 0, 0, 0, 0)
+            .unwrap();
+        xaudio2.objects.insert(
+            ENGINE_ADDR,
+            Object {
+                kind: Kind::Engine,
+                engine,
+                voice: None,
+                references: 1,
+                destroyed: false,
+                version: 0,
+            },
+        );
+        xaudio2.objects.insert(
+            VOICE_ADDR,
+            Object {
+                kind: Kind::Mastering,
+                engine,
+                voice: Some(voice),
+                references: 1,
+                destroyed: false,
+                version: 0,
+            },
+        );
+        (xaudio2, engine, voice)
+    }
+
+    #[test]
+    fn unbalanced_callback_leaves_do_not_stick_or_underflow() {
+        let (mut xaudio2, engine, voice) = setup();
+        // Leaves with no matching enter are no-ops, not underflows.
+        xaudio2.leave_callback(TEB, voice);
+        xaudio2.leave_engine_callback(TEB, engine);
+        assert!(!xaudio2.voice_callback_in_flight(voice));
+        assert!(!xaudio2.engine_callback_in_flight(engine));
+        assert!(!xaudio2.callback_from_thread(TEB));
+        // A balanced pair still registers and then clears in-flight state,
+        // and a repeated leave afterwards cannot resurrect it.
+        xaudio2.enter_callback(TEB, voice);
+        xaudio2.enter_engine_callback(TEB, engine);
+        assert!(xaudio2.voice_callback_in_flight(voice));
+        assert!(xaudio2.engine_callback_in_flight(engine));
+        xaudio2.leave_callback(TEB, voice);
+        xaudio2.leave_engine_callback(TEB, engine);
+        xaudio2.leave_callback(TEB, voice);
+        assert!(!xaudio2.voice_callback_in_flight(voice));
+        assert!(!xaudio2.engine_callback_in_flight(engine));
+        assert!(!xaudio2.callback_from_thread(TEB));
+    }
+
+    #[test]
+    fn free_objects_purges_in_flight_callback_entries() {
+        let (mut xaudio2, engine, voice) = setup();
+        xaudio2.enter_callback(TEB, voice);
+        xaudio2.enter_engine_callback(TEB, engine);
+        xaudio2.source_callbacks.insert(voice, 0x9000);
+        xaudio2.engine_callbacks.insert(engine, 0x8000);
+        let mut memory = GuestMemory::new();
+        xaudio2.free_objects(&mut memory, engine);
+        assert!(!xaudio2.voice_callback_in_flight(voice));
+        assert!(!xaudio2.engine_callback_in_flight(engine));
+        assert!(!xaudio2.source_callbacks.contains_key(&voice));
+        assert!(!xaudio2.engine_callbacks.contains_key(&engine));
+        assert!(!xaudio2.objects.contains_key(&ENGINE_ADDR));
+        assert!(!xaudio2.objects.contains_key(&VOICE_ADDR));
+        // A callback task dropped after teardown leaves late, safely.
+        xaudio2.leave_callback(TEB, voice);
+        xaudio2.leave_engine_callback(TEB, engine);
+        assert!(!xaudio2.callback_from_thread(TEB));
+    }
 }

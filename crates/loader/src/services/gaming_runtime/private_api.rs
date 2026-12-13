@@ -4220,6 +4220,13 @@ impl PrivateRuntimeApi {
                     );
                     Ok(())
                 }
+                // Create-container `(this, provider, name, &out)` and
+                // create-update `(this, container, display, &out)` put the
+                // out-pointer in r9 (victory-bygone `xgamesave.rs`
+                // `create_container`/`create_update` signatures). Writing
+                // to r8 overwrote the guest's name/display string with the
+                // sentinel handle and left `*out` untouched, corrupting
+                // the container the title then enumerated/wrote by name.
                 16 => {
                     registry.register_with_status(
                         GAMESAVE_SLOTS,
@@ -4231,7 +4238,7 @@ impl PrivateRuntimeApi {
                                 args,
                                 memory,
                                 GAMESAVE_CONTAINER_HANDLE,
-                                args.r8,
+                                args.r9,
                             )
                         },
                     );
@@ -4248,7 +4255,7 @@ impl PrivateRuntimeApi {
                                 args,
                                 memory,
                                 GAMESAVE_UPDATE_HANDLE,
-                                args.r8,
+                                args.r9,
                             )
                         },
                     );
@@ -6043,6 +6050,45 @@ mod tests {
             S_OK
         );
         assert_eq!(memory.read_u64(0x10198).unwrap(), GAMESAVE_QUOTA_BYTES);
+        // Slots 16/23: the handle goes through the r9 out-pointer, never
+        // over the r8 name/display string (victory-bygone
+        // `create_container`/`create_update` signatures).
+        memory.write_bytes(0x101a0, b"Slot_1\0").unwrap();
+        assert_eq!(
+            dispatch_slot(
+                &registry,
+                &mut memory,
+                object,
+                16,
+                GAMESAVE_PROVIDER_HANDLE,
+                0x101a0,
+                0x101b0,
+                0
+            ),
+            S_OK
+        );
+        assert_eq!(memory.read_u64(0x101b0).unwrap(), GAMESAVE_CONTAINER_HANDLE);
+        let mut name = [0u8; 7];
+        memory.read_bytes(0x101a0, &mut name).unwrap();
+        assert_eq!(&name, b"Slot_1\0");
+        memory.write_bytes(0x101a8, b"Chapter 1\0").unwrap();
+        assert_eq!(
+            dispatch_slot(
+                &registry,
+                &mut memory,
+                object,
+                23,
+                GAMESAVE_CONTAINER_HANDLE,
+                0x101a8,
+                0x101b8,
+                0
+            ),
+            S_OK
+        );
+        assert_eq!(memory.read_u64(0x101b8).unwrap(), GAMESAVE_UPDATE_HANDLE);
+        let mut display = [0u8; 10];
+        memory.read_bytes(0x101a8, &mut display).unwrap();
+        assert_eq!(&display, b"Chapter 1\0");
     }
 
     #[test]

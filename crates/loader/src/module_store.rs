@@ -49,8 +49,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::export_table::{ExportTable, ExportTableError, ExportTarget};
 use crate::import_table::ImportTableError;
@@ -339,6 +339,22 @@ impl std::error::Error for ModuleStoreError {
     }
 }
 
+/// Bounded cap on entries held in one beside-executable listing snapshot
+/// (see `beside_exe_listing`). A directory larger than this is rescanned
+/// per probe instead of cached, so the snapshot stays bounded.
+const BESIDE_EXE_LISTING_MAX_ENTRIES: usize = 4096;
+
+/// One scan of the recorded beside-executable directory: its canonical
+/// form plus every entry keyed by ASCII-lowercase file name, in directory
+/// order. Containment is still re-checked per candidate at lookup time.
+#[derive(Clone, Debug)]
+struct BesideExeListing {
+    /// The recorded directory this snapshot was taken from.
+    dir: PathBuf,
+    canonical_dir: PathBuf,
+    entries: BTreeMap<String, Vec<PathBuf>>,
+}
+
 /// A bounded map from logical module names to authorized image snapshots.
 #[derive(Clone, Debug, Default)]
 pub struct ProvisionedModuleStore {
@@ -358,6 +374,40 @@ pub struct ProvisionedModuleStore {
     /// `ServicesState`, which counts invocations of the fallback host
     /// fixture and never sees guest code run from the real DLL.
     bink_real_admissions: Arc<AtomicU64>,
+    /// Canonical beside-executable names already checked this run and
+    /// found absent (or present but not an admissible DLL; see
+    /// `admit_beside_file`). Post-opening guest code repeatedly probes
+    /// optional modules with `LoadLibrary`; without this memo every
+    /// probe re-canonicalizes and re-lists the beside-executable
+    /// directory (and re-parses a present non-DLL). Shared across
+    /// clones, like `bink_real_admissions`, because the `LoadLibrary`
+    /// path admits on a fresh clone of the provisioned store each
+    /// time. Mirrors the Mandy loader's list-the-folder-once rule: a
+    /// file that appears after its name was memoized is not seen
+    /// until the recorded beside-executable directory changes
+    /// ([`Self::set_beside_exe_dir`]), which clears the memo. Only
+    /// checked absences are recorded: unreadable, invalid and
+    /// over-budget candidates stay errors and remain retryable.
+    /// Bounded by [`MAX_PROVISIONED_MODULES`] entries.
+    beside_exe_misses: Arc<Mutex<BTreeSet<String>>>,
+    /// Lazily built snapshot of the recorded beside-executable directory
+    /// listing (see [`BesideExeListing`]), shared across clones like
+    /// `beside_exe_misses`. Post-opening guest code probes many *distinct*
+    /// optional module names; the miss memo only helps repeats of one
+    /// name, so without this every new probe re-canonicalized the
+    /// directory and re-listed it. The first probe for a recorded
+    /// directory scans it once (bounded by
+    /// [`BESIDE_EXE_LISTING_MAX_ENTRIES`]) and later probes answer from
+    /// the snapshot, re-checking containment per candidate. This mirrors
+    /// upstream/guestpackage `an upstream RPF toolkit/src/archive.rs`: `Archive::open` scans a
+    /// bounded prefix once (`MAGIC_PROBE_BYTES`) for the RPF9 bases and
+    /// shares the resulting map via `Arc` instead of rescanning per use.
+    /// A file appearing after the snapshot is not seen until the recorded
+    /// directory changes ([`Self::set_beside_exe_dir`]), which clears the
+    /// snapshot — the same window the miss memo already documents. If the
+    /// directory cannot be listed or exceeds the bound, no snapshot is
+    /// kept and lookups fall back to a fresh scan per probe.
+    beside_exe_listing: Arc<Mutex<Option<BesideExeListing>>>,
 }
 
 impl ProvisionedModuleStore {
@@ -428,6 +478,8 @@ impl ProvisionedModuleStore {
         }
         selected.beside_exe_dir.clone_from(&self.beside_exe_dir);
         selected.bink_real_admissions = Arc::clone(&self.bink_real_admissions);
+        selected.beside_exe_misses = Arc::clone(&self.beside_exe_misses);
+        selected.beside_exe_listing = Arc::clone(&self.beside_exe_listing);
         selected
     }
 
@@ -437,7 +489,93 @@ impl ProvisionedModuleStore {
     /// [`Self::admit_beside_exe`]. The directory is not canonicalized here:
     /// containment is re-checked at admission time.
     pub fn set_beside_exe_dir(&mut self, dir: impl Into<PathBuf>) {
-        self.beside_exe_dir = Some(dir.into());
+        let dir = dir.into();
+        // A different directory may contain a name memoized as absent
+        // from the previous one. Re-setting the same directory (the
+        // `LoadLibrary` path does this on each clone when the host did
+        // not record one) must not defeat the memo.
+        if self.beside_exe_dir.as_deref() != Some(dir.as_path()) {
+            self.beside_exe_misses_lock().clear();
+            self.beside_exe_listing_lock().take();
+        }
+        self.beside_exe_dir = Some(dir);
+    }
+
+    fn beside_exe_misses_lock(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
+        match self.beside_exe_misses.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Whether `canonical_name` was already checked beside the
+    /// executable this run and found absent (see the field docs on
+    /// `beside_exe_misses`).
+    fn beside_exe_miss_known(&self, canonical_name: &str) -> bool {
+        self.beside_exe_misses_lock()
+            .contains(&canonical_name.to_ascii_lowercase())
+    }
+
+    fn note_beside_exe_miss(&self, canonical_name: &str) {
+        let mut misses = self.beside_exe_misses_lock();
+        if misses.len() < MAX_PROVISIONED_MODULES {
+            misses.insert(canonical_name.to_ascii_lowercase());
+        }
+    }
+
+    fn forget_beside_exe_miss(&self, canonical_name: &str) {
+        self.beside_exe_misses_lock()
+            .remove(&canonical_name.to_ascii_lowercase());
+    }
+
+    fn beside_exe_listing_lock(&self) -> std::sync::MutexGuard<'_, Option<BesideExeListing>> {
+        match self.beside_exe_listing.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// The contained regular file carrying flat `canonical_name` beside
+    /// the executable, answered from the shared listing snapshot when one
+    /// is available (see the `beside_exe_listing` field docs). Containment
+    /// and regular-file checks run per candidate at lookup, exactly as in
+    /// the fresh-scan fallback ([`beside_exe_candidate`]), which is used
+    /// when the directory cannot be snapshotted within its bound.
+    fn beside_exe_candidate(&self, dir: &Path, canonical_name: &str) -> Option<PathBuf> {
+        let lower = canonical_name.to_ascii_lowercase();
+        let cached = {
+            let slot = self.beside_exe_listing_lock();
+            match slot.as_ref() {
+                Some(listing) if listing.dir == dir => Some((
+                    listing.canonical_dir.clone(),
+                    listing.entries.get(&lower).cloned().unwrap_or_default(),
+                )),
+                _ => None,
+            }
+        };
+        let (canonical_dir, candidates) = match cached {
+            Some(hit) => hit,
+            None => {
+                let Some(listing) = scan_beside_exe_listing(dir) else {
+                    return beside_exe_candidate(dir, canonical_name);
+                };
+                let hit = (
+                    listing.canonical_dir.clone(),
+                    listing.entries.get(&lower).cloned().unwrap_or_default(),
+                );
+                *self.beside_exe_listing_lock() = Some(listing);
+                hit
+            }
+        };
+        for candidate in candidates {
+            if let Ok(canonical) = std::fs::canonicalize(&candidate)
+                && canonical.starts_with(&canonical_dir)
+                && canonical.is_file()
+            {
+                return Some(candidate);
+            }
+        }
+        None
     }
 
     /// The recorded beside-executable directory, when the host set one.
@@ -634,6 +772,7 @@ impl ProvisionedModuleStore {
 
         let index = self.modules.len();
         self.index.insert(canonical_name.clone(), index);
+        self.forget_beside_exe_miss(&canonical_name);
         self.modules.push(ProvisionedModule {
             name,
             canonical_name,
@@ -671,6 +810,11 @@ impl ProvisionedModuleStore {
     /// canonical recorded directory (for example through a symlink) is
     /// treated as absent. Invalid or over-budget contained images are
     /// errors, not silent absences.
+    ///
+    /// Checked absences are memoized across calls on this store family
+    /// (see `beside_exe_misses`): a repeated probe is answered without
+    /// touching the directory again, and a file appearing later is
+    /// seen only after the recorded directory changes.
     ///
     /// `host_provided` is consulted with the canonical name for the root
     /// and every transitive candidate; the caller owns the live registry
@@ -751,13 +895,21 @@ impl ProvisionedModuleStore {
     }
 
     /// Read and admit one contained beside-executable file. `false` means
-    /// no contained regular DLL file carries the flat name.
+    /// no contained regular DLL file carries the flat name. A checked
+    /// absence is memoized (see `beside_exe_misses`) so repeated
+    /// post-opening probes and later transitive-dependency passes of
+    /// this same admission do not re-scan the directory; errors are
+    /// never memoized.
     fn admit_beside_file(
         &mut self,
         dir: &Path,
         canonical_name: &str,
     ) -> Result<bool, ModuleStoreError> {
-        let Some(path) = beside_exe_candidate(dir, canonical_name) else {
+        if self.beside_exe_miss_known(canonical_name) {
+            return Ok(false);
+        }
+        let Some(path) = self.beside_exe_candidate(dir, canonical_name) else {
+            self.note_beside_exe_miss(canonical_name);
             return Ok(false);
         };
         let remaining = self.remaining_budget();
@@ -794,6 +946,7 @@ impl ProvisionedModuleStore {
                 source,
             })?;
         if !graph.modules()[0].is_dll {
+            self.note_beside_exe_miss(canonical_name);
             return Ok(false);
         }
         // A package-preferred title image (the real `Bink2Scarlett.dll`
@@ -813,6 +966,7 @@ impl ProvisionedModuleStore {
                 .as_ref()
                 .is_some_and(|exports| exports.module.eq_ignore_ascii_case(canonical_name))
         {
+            self.note_beside_exe_miss(canonical_name);
             return Ok(false);
         }
         self.insert_at_checked(
@@ -830,7 +984,36 @@ impl ProvisionedModuleStore {
     }
 }
 
-/// The contained regular file carrying flat `canonical_name` beside an
+/// Scan `dir` once into a [`BesideExeListing`]. `None` when the directory
+/// cannot be canonicalized or listed, or holds more than
+/// [`BESIDE_EXE_LISTING_MAX_ENTRIES`] entries; callers then fall back to a
+/// fresh scan per probe and nothing is cached.
+fn scan_beside_exe_listing(dir: &Path) -> Option<BesideExeListing> {
+    let canonical_dir = std::fs::canonicalize(dir).ok()?;
+    let mut entries: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    let mut count = 0usize;
+    for entry in std::fs::read_dir(dir).ok()? {
+        count += 1;
+        if count > BESIDE_EXE_LISTING_MAX_ENTRIES {
+            return None;
+        }
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        entries
+            .entry(name.to_ascii_lowercase())
+            .or_default()
+            .push(entry.path());
+    }
+    Some(BesideExeListing {
+        dir: dir.to_path_buf(),
+        canonical_dir,
+        entries,
+    })
+}
+
+/// Fresh-scan fallback used when no listing snapshot is available: the
+/// contained regular file carrying flat `canonical_name` beside an
 /// executable: an exact join first, then a case-insensitive directory
 /// entry scan (title trees are routinely authored with mixed case). The
 /// canonical candidate must stay inside the canonical directory, so a
@@ -1547,5 +1730,133 @@ mod tests {
         assert_eq!(store.clone().bink_real_admissions(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn beside_exe_absence_is_memoized_until_the_directory_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "xenora-beside-miss-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        let other = dir.with_extension("other");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
+        std::fs::create_dir_all(&dir).expect("fixture directory");
+        std::fs::create_dir_all(&other).expect("other fixture directory");
+
+        let mut store = ProvisionedModuleStore::new();
+        store.set_beside_exe_dir(&dir);
+        // Absent on the first probe: checked once and memoized.
+        assert!(
+            !store
+                .admit_beside_exe("later.dll", |_| false)
+                .expect("absent beside-executable name is not an error")
+        );
+        assert!(store.beside_exe_miss_known("later.dll"));
+
+        // The memo is shared with clones, as the per-`LoadLibrary`
+        // clone in the runtime path relies on.
+        let mut clone = store.clone();
+        assert!(clone.beside_exe_miss_known("LATER.DLL"));
+
+        // A file appearing afterwards is not seen while the same
+        // directory stays recorded, even on the clone.
+        std::fs::write(dir.join("later.dll"), build_image("later.dll", &["Later"]))
+            .expect("fixture image");
+        assert!(
+            !clone
+                .admit_beside_exe("later.dll", |_| false)
+                .expect("memoized absence is not an error")
+        );
+
+        // Re-setting the same directory keeps the memo; changing it
+        // clears it, and the now-checked name is admitted.
+        clone.set_beside_exe_dir(&dir);
+        assert!(clone.beside_exe_miss_known("later.dll"));
+        clone.set_beside_exe_dir(&other);
+        assert!(!clone.beside_exe_miss_known("later.dll"));
+        clone.set_beside_exe_dir(&dir);
+        assert!(
+            clone
+                .admit_beside_exe("later.dll", |_| false)
+                .expect("beside-executable admission succeeds after dir change")
+        );
+        assert!(clone.get("later.dll").is_some());
+        assert!(!clone.beside_exe_miss_known("later.dll"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn beside_exe_listing_snapshot_serves_distinct_probes_until_dir_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "xenora-beside-listing-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        let other = dir.with_extension("other");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
+        std::fs::create_dir_all(&dir).expect("fixture directory");
+        std::fs::create_dir_all(&other).expect("other fixture directory");
+        // Mixed case on disk, probed by distinct lowercase names: the
+        // first probe builds the listing snapshot, later distinct probes
+        // are answered from it without rescanning the directory.
+        std::fs::write(dir.join("Later.DLL"), build_image("Later.DLL", &["Later"]))
+            .expect("fixture image");
+        std::fs::write(dir.join("Other.dll"), build_image("Other.dll", &["Other"]))
+            .expect("fixture image");
+
+        let mut store = ProvisionedModuleStore::new();
+        store.set_beside_exe_dir(&dir);
+        assert!(
+            !store
+                .admit_beside_exe("absent.dll", |_| false)
+                .expect("absent beside-executable name is not an error")
+        );
+        assert!(store.beside_exe_listing_lock().is_some());
+        assert!(
+            store
+                .admit_beside_exe("later.dll", |_| false)
+                .expect("mixed-case beside-executable admission succeeds")
+        );
+        assert!(
+            store
+                .admit_beside_exe("other.dll", |_| false)
+                .expect("distinct-name admission succeeds from the snapshot")
+        );
+        assert!(store.get("later.dll").is_some());
+        assert!(store.get("other.dll").is_some());
+
+        // A file appearing after the snapshot is not seen while the same
+        // directory stays recorded; changing the directory clears the
+        // snapshot (and the miss memo), after which it is admitted.
+        std::fs::write(dir.join("third.dll"), build_image("third.dll", &["Third"]))
+            .expect("fixture image");
+        assert!(
+            !store
+                .admit_beside_exe("third.dll", |_| false)
+                .expect("snapshotted absence is not an error")
+        );
+        store.set_beside_exe_dir(&other);
+        assert!(store.beside_exe_listing_lock().is_none());
+        store.set_beside_exe_dir(&dir);
+        assert!(
+            store
+                .admit_beside_exe("third.dll", |_| false)
+                .expect("beside-executable admission succeeds after dir change")
+        );
+        assert!(store.get("third.dll").is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
     }
 }

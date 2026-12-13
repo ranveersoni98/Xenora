@@ -567,6 +567,7 @@ impl MetalTimeline {
             let result = match result {
                 Ok(result) => result,
                 Err(payload) => {
+                    self.signal_failed_reservation(queue, value);
                     self.state().entries.remove(&id);
                     resume_unwind(payload);
                 }
@@ -592,10 +593,32 @@ impl MetalTimeline {
                 }
                 Err(error) => {
                     state.entries.remove(&id);
+                    drop(state);
+                    self.signal_failed_reservation(queue, value);
                     Err(error)
                 }
             }
         })
+    }
+
+    /// Bump a reserved value whose command buffer was never committed.
+    ///
+    /// `encode_submission` plans the GPU signal for `value` before the
+    /// caller's encode callback runs, so a failed (or panicking) encode
+    /// leaves the chain's last target at `value` with no signal ever
+    /// encoded on the dropped buffer. Every later submission on this
+    /// queue GPU-waits on its predecessor, so without this bump it
+    /// waits on a value that can never signal — the submit-stall wedge
+    /// behind the GDK reference #254/#94, where one faulted or refused buffer
+    /// held up the queue until an external watchdog fired. No
+    /// submission token was returned for `value`, so no explicit
+    /// dependency can name it; the bump only releases the implicit
+    /// predecessor wait and never masks the original error.
+    fn signal_failed_reservation(&self, queue: MetalTimelineQueue, value: u64) {
+        let mut state = self.state();
+        let _ = state
+            .chain_mut(queue)
+            .cpu_signal(value, || self.device.newSharedEvent());
     }
 
     /// Completed value currently visible on a queue's timeline. Reads the
@@ -1470,5 +1493,41 @@ mod tests {
         gpu_land(&signals);
         assert_eq!(chain.completed(), 7);
         assert!(chain.wait_satisfied(7));
+    }
+
+    #[test]
+    fn failed_reservation_bump_releases_predecessor_wait() {
+        // Simulation only: mirrors a failed encode in
+        // `MetalTimeline::submit`. `encode_signal(1)` plans the signal,
+        // the encode callback then fails and the buffer is dropped
+        // uncommitted, so the planned signal never lands
+        // (`gpu_land` is deliberately not called on it). The CPU bump
+        // for the failed reservation must release the predecessor wait
+        // of the next submission, which then signals normally.
+        let mut chain = fake_chain(0);
+        let planned = chain
+            .encode_signal(1, || panic!("first signal advances in place"))
+            .expect("signal 1 planned before the encode callback fails");
+        assert_eq!(
+            planned[0].0.signaled_value(),
+            0,
+            "planned signal never landed"
+        );
+        assert!(!chain.wait_satisfied(1), "predecessor wait is parked");
+
+        chain
+            .cpu_signal(1, || panic!("in-place bump must not allocate"))
+            .expect("failed reservation is bumped on the CPU");
+        assert_eq!(chain.completed(), 1);
+        assert!(
+            chain.wait_satisfied(1),
+            "bump releases the predecessor wait"
+        );
+
+        let signals = chain
+            .encode_signal(2, || panic!("next signal advances in place"))
+            .expect("next submission signals after the failed reservation");
+        gpu_land(&signals);
+        assert_eq!(chain.completed(), 2);
     }
 }

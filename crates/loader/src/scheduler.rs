@@ -1974,7 +1974,17 @@ impl Scheduler {
             .state
             .bink_open_calls
             .load(std::sync::atomic::Ordering::Relaxed);
-        let steps = self.cix_steps.lock().expect("CIX counters");
+        // Copy-out snapshot, then drop the guard (the the Rust reference port
+        // lock-free-check pattern: judge from an owned view, never
+        // hold the lock across the work). `steps` is only consumed by
+        // the final `table.cix_trace`, so holding the guard would keep
+        // `cix_steps` locked across `observe_deadlock_cycle`, the
+        // thread-table lock below, all memory sampling, and the
+        // `eprintln!` formatting — blocking every `run_thread`
+        // counter update for the whole snapshot. The clone is one
+        // entry per live thread at snapshot cadence; zero scheduling
+        // effect (diagnostic path only).
+        let steps = self.cix_steps.lock().expect("CIX counters").clone();
         // Deadlock-cycle alarm (see `DeadlockCycleState`): observed here,
         // before the thread-table lock below is taken, so the edge
         // builder's own table/synch acquisitions stay sequential. Like
@@ -2985,7 +2995,15 @@ impl Scheduler {
                 // and the deadline gate for every other wait shape.
                 let staggered_ready =
                     !forced && !generation_due && probe_turn && self.probe_wait_ready(memory, id);
-                let event_ready = !forced && !generation_due && self.event_wait_ready(id);
+                // The event probe is unstaggered by design (see
+                // `event_wait_ready`), but bounded per pass (see
+                // `wake_event_probe_due`): post-opening pool-exhaustion
+                // pollers can park many waiters, and probing all of them
+                // every pass steals the turns that free the pool.
+                let event_ready = !forced
+                    && !generation_due
+                    && wake_event_probe_due(index, candidates.len(), report.turns)
+                    && self.event_wait_ready(id);
                 let probe_ready = wake_probe_ready(
                     forced,
                     generation_due,
@@ -3502,6 +3520,42 @@ fn wake_retry_due(last_tried: Option<u64>, generation: u64, forced: bool) -> boo
 /// retried within the same bounded window.
 const WAKE_RETRY_MIN_TURNS: usize = 32;
 
+/// Unstaggered event-probe budget per `wake` pass (see
+/// `wake_event_probe_due`). Mirrors the reference model's bounded
+/// poll-before-block: upstream `larp` (`waits.rs`, inherited by the
+/// larp-xmem fork) caps its wait spin at `MAX_WAIT_SPIN_US = 200` us
+/// because longer polling "can steal time from workers", and its
+/// `framewaits.rs` counts the title's `Sleep(1)` loops "where a pool
+/// has run out (its transient pages, its command lists, its job
+/// slots)" — post-opening, many such waiters park at once, so an
+/// unbounded per-pass probe of every candidate delays the very turns
+/// that free the pool. Sources:
+/// <https://raw.githubusercontent.com/larpcity/larp/main/crates/larp-hle/src/modules/waits.rs>,
+/// <https://raw.githubusercontent.com/larpcity/larp/main/crates/larp-gpu/src/framewaits.rs>.
+const WAKE_EVENT_PROBE_BUDGET: usize = 8;
+
+/// Whether candidate `index` (oldest-first, of `candidates` blocked
+/// waiters) may take the unstaggered event probe on this pass. At most
+/// [`WAKE_EVENT_PROBE_BUDGET`] probes run per pass, in a window that
+/// advances by the budget each turn, so every candidate is probed at
+/// least once every `ceil(candidates / WAKE_EVENT_PROBE_BUDGET)`
+/// wake passes while a ready thread keeps `turns` advancing (the
+/// all-blocked case is a forced pass and never reaches this probe).
+/// Generation-due and forced dispatches, which do not probe, are
+/// unaffected, as is the front-woken pick tier for completed waiters.
+fn wake_event_probe_due(index: usize, candidates: usize, turns: usize) -> bool {
+    if candidates <= WAKE_EVENT_PROBE_BUDGET {
+        return true;
+    }
+    let start = turns.wrapping_mul(WAKE_EVENT_PROBE_BUDGET) % candidates;
+    let offset = if index >= start {
+        index - start
+    } else {
+        index + candidates - start
+    };
+    offset < WAKE_EVENT_PROBE_BUDGET
+}
+
 /// Whether a retry at `turns` is rate-limited given the turn of the last
 /// dispatch (`None` = never dispatched, never limited).
 fn wake_retry_rate_limited(last_dispatch_turn: Option<usize>, turns: usize) -> bool {
@@ -3745,8 +3799,8 @@ mod wake_gate_tests {
     use super::{
         GRAPHICS_PUMP_TURN_INTERVAL, fence_values_changed, front_yield_rotates,
         front_yield_streak_next, graphics_pump_due, pick_ready, ring_head_index,
-        wake_candidate_eligible, wake_may_dispatch, wake_probe_ready, wake_retry_due,
-        wake_retry_rate_limited,
+        wake_candidate_eligible, wake_event_probe_due, wake_may_dispatch, wake_probe_ready,
+        wake_retry_due, wake_retry_rate_limited,
     };
     use std::collections::VecDeque;
 
@@ -3764,6 +3818,34 @@ mod wake_gate_tests {
     fn first_retry_and_forced_pass_are_always_due() {
         assert!(wake_retry_due(None, 0, false));
         assert!(wake_retry_due(Some(7), 7, true));
+    }
+
+    #[test]
+    fn event_probe_is_budgeted_per_pass_but_rotates_to_every_candidate() {
+        // At/below the budget: always due (today's behaviour).
+        for index in 0..8 {
+            assert!(wake_event_probe_due(index, 8, 123));
+        }
+        assert!(wake_event_probe_due(0, 0, 0));
+        // Above it: at most the budget probed per pass, and the window
+        // rotates so every candidate is reached within a bounded
+        // number of passes (20 candidates -> 3 passes).
+        for turns in 0..64 {
+            let due = (0..20)
+                .filter(|&index| wake_event_probe_due(index, 20, turns))
+                .count();
+            assert_eq!(due, 8, "turns={turns}");
+        }
+        for index in 0..20 {
+            assert!(
+                (0..3).any(|turns| wake_event_probe_due(index, 20, turns)),
+                "index={index} never probed"
+            );
+        }
+        // Wrap-around window: 9 candidates at turn 1 starts at index 8.
+        assert!(wake_event_probe_due(8, 9, 1));
+        assert!(wake_event_probe_due(0, 9, 1));
+        assert!(!wake_event_probe_due(7, 9, 1));
     }
 
     #[test]

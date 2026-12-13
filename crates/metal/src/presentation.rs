@@ -381,6 +381,14 @@ pub struct PresentationStats {
     pub staging_buffer_allocations: u64,
     pub total_encode_ns: u64,
     pub max_encode_ns: u64,
+    /// Successfully encoded frames (sampling quad or texture blit) whose
+    /// CPU encode time was at least 1 ms (`>= 1_000_000` ns). Together
+    /// with `total_encode_ns` (the sum) and `max_encode_ns` (the longest
+    /// call) this is the present encode's stopwatch triple, so a snapshot
+    /// distinguishes one long encode from many at-least-1 ms encodes.
+    /// CPU encoder time only: GPU execution and present waits are the
+    /// separate `gpu_*` / `*_present*` fields, never folded in here.
+    pub encode_ns_at_least_1ms_frames: u64,
     pub last_source_extent: (usize, usize),
     pub last_target_extent: (usize, usize),
     /// Host time of the most recent drawable actually presented; 0.0 until then.
@@ -503,6 +511,13 @@ const fn present_delta_bucket(delta_ns: u64) -> usize {
 /// [`PresentationStats::gpu_ns_over_33ms`].
 const GPU_OVER_33MS_NS: u64 = 33_000_000;
 
+/// CPU encode time at or above this counts toward
+/// [`PresentationStats::encode_ns_at_least_1ms_frames`]: the 1 ms cut
+/// Stefan2142's macbox stopwatch series (upstream PR #117) uses to
+/// report its named stopwatches (sum, call count, longest call) on a
+/// long frame.
+const ENCODE_AT_LEAST_1MS_NS: u64 = 1_000_000;
+
 /// Convert a command buffer's `GPUStartTime`/`GPUEndTime` pair (seconds)
 /// to a GPU execution duration in nanoseconds, or `None` when the pair
 /// cannot be trusted. The guard mirrors `render.rs` (which additionally
@@ -537,6 +552,20 @@ fn record_gpu_sample(stats: &mut PresentationStats, duration_ns: u64) {
     stats.gpu_ns_last = duration_ns;
     if duration_ns > GPU_OVER_33MS_NS {
         stats.gpu_ns_over_33ms = stats.gpu_ns_over_33ms.saturating_add(1);
+    }
+}
+
+/// Fold one successfully encoded frame's CPU encode duration into the
+/// encode fields. Pure (apart from `stats`) so the accumulation is
+/// testable without a GPU. Counters saturate rather than wrapping.
+/// Only the two encode endpoints call this (the sampling quad and the
+/// texture blit), so the count covers encodes this layer actually
+/// emitted, never implicit GPU work or waits.
+fn record_encode_sample(stats: &mut PresentationStats, elapsed_ns: u64) {
+    stats.total_encode_ns = stats.total_encode_ns.saturating_add(elapsed_ns);
+    stats.max_encode_ns = stats.max_encode_ns.max(elapsed_ns);
+    if elapsed_ns >= ENCODE_AT_LEAST_1MS_NS {
+        stats.encode_ns_at_least_1ms_frames = stats.encode_ns_at_least_1ms_frames.saturating_add(1);
     }
 }
 
@@ -1333,7 +1362,7 @@ impl NativeCompute {
         let queue = Message::retain(self.queue());
         let queue_residency_set =
             attach_present_queue_residency_set(self.device(), &queue, &target);
-        Ok(MetalPresenter {
+        let mut presenter = MetalPresenter {
             flight_limit,
             device: Message::retain(self.device()),
             queue,
@@ -1366,7 +1395,26 @@ impl NativeCompute {
             live_resize_fallback_logged: false,
             installed_layer_colorspace,
             layer_colorspace_divergence_logged: false,
-        })
+        };
+        // Warm the present quad pipelines now, at construction, instead
+        // of lazily on the first quad encode. A lazy first build lands
+        // mid-frame on the presenting thread — after `nextDrawable`
+        // has taken a drawable and before `finish` presents it — so
+        // the opening (or the first real guest frame after clear/upload
+        // loading frames, which never need the quad) stalls with a
+        // drawable held and the pool starved behind it. Building here
+        // also refuses a presenter whose shader/pipeline creation will
+        // fail at startup, not on the first presented frame. This
+        // mirrors SlaktarnVI's lessons: its issue #9 opening cutscene
+        // ran at 3–8 fps while new pipelines were compiled live
+        // (https://github.com/Slaktarn700/SlaktarnVI/issues/9), its
+        // first start builds pipelines before the menu (README,
+        // "Play"), and release 2026-12-08 (#2761) refuses unsupported
+        // cards at the start instead of crashing later. The lazy check
+        // in `ensure_pipelines` stays as a safety net for any future
+        // construction path that skips this call.
+        presenter.ensure_pipelines()?;
+        Ok(presenter)
     }
 }
 
@@ -2837,12 +2885,7 @@ impl PresentFrame<'_> {
         })?;
 
         let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        self.presenter.stats.total_encode_ns = self
-            .presenter
-            .stats
-            .total_encode_ns
-            .saturating_add(elapsed_ns);
-        self.presenter.stats.max_encode_ns = self.presenter.stats.max_encode_ns.max(elapsed_ns);
+        record_encode_sample(&mut self.presenter.stats, elapsed_ns);
         self.presenter.stats.last_source_extent = source_extent;
         self.presenter.stats.last_target_extent = target_extent;
         Ok(stage)
@@ -2969,12 +3012,7 @@ impl PresentFrame<'_> {
                 .texture_blit_frames_presented
                 .saturating_add(1);
             let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            self.presenter.stats.total_encode_ns = self
-                .presenter
-                .stats
-                .total_encode_ns
-                .saturating_add(elapsed_ns);
-            self.presenter.stats.max_encode_ns = self.presenter.stats.max_encode_ns.max(elapsed_ns);
+            record_encode_sample(&mut self.presenter.stats, elapsed_ns);
             self.presenter.stats.last_source_extent = (src_width, src_height);
             self.presenter.stats.last_target_extent = (dst_width, dst_height);
             return Ok(stage);
@@ -3658,6 +3696,28 @@ mod tests {
         assert_eq!(stats.gpu_ns_last, u64::MAX);
         assert_eq!(stats.gpu_ns_over_33ms, 2);
         assert_eq!(stats.average_gpu_ns(), u64::MAX / 2);
+    }
+
+    #[test]
+    fn encode_sample_accumulation_tracks_total_max_and_at_least_1ms_count() {
+        let mut stats = PresentationStats::default();
+        assert_eq!(stats.encode_ns_at_least_1ms_frames, 0);
+
+        record_encode_sample(&mut stats, 500_000);
+        // Exactly 1 ms counts: the cut is at-or-above, not strictly over.
+        record_encode_sample(&mut stats, 1_000_000);
+        record_encode_sample(&mut stats, 2_500_000);
+        assert_eq!(stats.total_encode_ns, 4_000_000);
+        assert_eq!(stats.max_encode_ns, 2_500_000);
+        assert_eq!(stats.encode_ns_at_least_1ms_frames, 2);
+
+        // Counters saturate rather than wrapping on absurd durations.
+        let mut stats = PresentationStats::default();
+        record_encode_sample(&mut stats, u64::MAX);
+        record_encode_sample(&mut stats, u64::MAX);
+        assert_eq!(stats.total_encode_ns, u64::MAX);
+        assert_eq!(stats.max_encode_ns, u64::MAX);
+        assert_eq!(stats.encode_ns_at_least_1ms_frames, 2);
     }
 
     #[test]
@@ -4383,6 +4443,26 @@ mod tests {
         // queue contents cannot be inspected back, so this asserts the
         // detach path itself does not crash).
         drop(presenter);
+    }
+
+    #[test]
+    #[ignore = "requires native Metal on Apple Silicon"]
+    fn presenter_warms_present_pipelines_at_construction() {
+        // The quad pipelines must exist before any frame is acquired,
+        // so the first quad encode (often the first real guest frame
+        // after the opening) never compiles a library/PSO while
+        // holding a drawable.
+        let gpu = NativeCompute::new().unwrap();
+        let presenter = gpu.new_headless_presenter(8, 4).unwrap();
+        assert!(
+            presenter.pipelines.is_some(),
+            "present pipelines must be warmed at construction"
+        );
+        let layer_presenter = gpu.new_layer_presenter(8, 4).unwrap();
+        assert!(
+            layer_presenter.pipelines.is_some(),
+            "layer present pipelines must be warmed at construction"
+        );
     }
 
     #[test]

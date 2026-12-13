@@ -139,6 +139,31 @@
 //!   Other formats (sRGB-tagged, 16-bit float) keep the conventional
 //!   fallback. Local probes confirmed BGRA8-in/RGBA8-out encodes with
 //!   correct channel order on the probe machine.
+//!
+//! ## Picture-in-buffer geometry (larp-amd #622/#664 lesson)
+//!
+//! Research note (iceboerg00/larp-amd, inspected 2026-12-13): PR #622
+//! (<https://github.com/iceboerg00/larp-amd/pull/622>) fixed black
+//! flicker where a 3840x2160 swap-chain back buffer fed an FSR frame
+//! generation context made for the 2560x1440 picture (also issue #664,
+//! <https://github.com/iceboerg00/larp-amd/issues/664>): the runtime
+//! expects the colour input to match its `displaySize` and the
+//! generation rectangle to describe the scene within that input.
+//! Sizing the context from the composited back buffer and the
+//! rectangle from the scene viewport took one RX 9070 XT capture from
+//! 714 of 1432 black frames to 0. The Xenora analogue for the spatial
+//! scaler: the descriptor input extent is the presented texture's
+//! extent (the buffer), while
+//! [`MetalFxSpatialConfig::input_content_width`] /
+//! `input_content_height` is the picture region within it (the SDK's
+//! `inputContentWidth/Height`, `MTLFXSpatialScaler.h`: "the region
+//! within the color texture the scaler uses as its input").
+//! [`metalfx_spatial_input_content`] validates that rectangle against
+//! the live texture before every encode; a mismatch falls back to
+//! the conventional quad (logged once) instead of encoding a
+//! stale-size scaler into a black or stretched frame. Frame
+//! generation itself is not adopted: `interpolation` stays refused
+//! above. No larp-amd measurement is claimed for Xenora.
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -464,10 +489,21 @@ fn validate_stage_extents(stage: &PresentationStageDesc) -> Result<(), MetalErro
 /// output extent is the destination rectangle the quad pass draws into —
 /// the full target texture, or the letterboxed viewport when aspect-fit
 /// is active — exactly as the Swift guest surface configures its stage.
+///
+/// `input_width`/`input_height` are the descriptor extent: the size of
+/// the presented texture the scaler is created for. The
+/// `input_content_*` pair is the picture region within that texture
+/// (the SDK's `inputContentWidth/Height`); it defaults to the whole
+/// texture via [`MetalFxSpatialConfig::new`] and is set explicitly via
+/// [`MetalFxSpatialConfig::new_with_input_content`] when the picture
+/// occupies only part of the presented buffer (the larp-amd #622
+/// geometry; see module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MetalFxSpatialConfig {
     pub input_width: usize,
     pub input_height: usize,
+    pub input_content_width: usize,
+    pub input_content_height: usize,
     pub output_width: usize,
     pub output_height: usize,
     pub input_format: MTLPixelFormat,
@@ -476,11 +512,38 @@ pub struct MetalFxSpatialConfig {
 
 impl MetalFxSpatialConfig {
     /// RGBA8-in/RGBA8-out configuration for one present (source, destination).
+    /// The input content is the whole source texture.
     #[must_use]
     pub const fn new(input: (usize, usize), output: (usize, usize)) -> Self {
         Self {
             input_width: input.0,
             input_height: input.1,
+            input_content_width: input.0,
+            input_content_height: input.1,
+            output_width: output.0,
+            output_height: output.1,
+            input_format: MTLPixelFormat::RGBA8Unorm,
+            output_format: MTLPixelFormat::RGBA8Unorm,
+        }
+    }
+
+    /// Configuration whose picture (`picture`) sits inside a larger
+    /// presented buffer (`texture`): the descriptor input extent is
+    /// the buffer, the input-content extent is the picture. Clamping
+    /// and range validation happen in
+    /// [`metalfx_spatial_config_rejection`] /
+    /// [`metalfx_spatial_input_content`], not here.
+    #[must_use]
+    pub const fn new_with_input_content(
+        texture: (usize, usize),
+        picture: (usize, usize),
+        output: (usize, usize),
+    ) -> Self {
+        Self {
+            input_width: texture.0,
+            input_height: texture.1,
+            input_content_width: picture.0,
+            input_content_height: picture.1,
             output_width: output.0,
             output_height: output.1,
             input_format: MTLPixelFormat::RGBA8Unorm,
@@ -505,21 +568,64 @@ pub fn metalfx_spatial_config_rejection(config: &MetalFxSpatialConfig) -> Option
             return Some("invalid-extent");
         }
     }
+    // The input-content (picture) rectangle must be a nonzero region
+    // inside the descriptor input (presented buffer) extent. A
+    // picture larger than its buffer, or an empty one, can never
+    // encode correctly — fall back (see module docs, larp-amd #622).
+    if config.input_content_width == 0
+        || config.input_content_height == 0
+        || config.input_content_width > config.input_width
+        || config.input_content_height > config.input_height
+    {
+        return Some("input-content-out-of-range");
+    }
     // The SDK header documents the spatial scaler as upscaling to a
     // *larger* output texture, and the Swift stage refuses anything
     // that is not a strict enlargement (`output != input` with both
-    // axes at least the input). Equal extents refuse too: a same-size
-    // scaler pass is pure overhead next to the conventional quad, so
-    // the default-preset same-size case takes the quad. Downscales
+    // axes at least the input). Here the enlargement that matters is
+    // picture-content -> output: a 2560x1440 picture inside a
+    // 3840x2160 buffer upscaled to a 3840x2160 destination is a real
+    // upscale even though output equals the buffer extent. Equal
+    // content/output extents refuse too: a same-size scaler pass is
+    // pure overhead next to the conventional quad, so the
+    // default-preset same-size case takes the quad. Downscales
     // route to the Lanczos stage instead (see `metalfx_route`).
-    if config.output_width < config.input_width
-        || config.output_height < config.input_height
-        || (config.output_width == config.input_width
-            && config.output_height == config.input_height)
+    if config.output_width < config.input_content_width
+        || config.output_height < config.input_content_height
+        || (config.output_width == config.input_content_width
+            && config.output_height == config.input_content_height)
     {
         return Some("not-an-upscale");
     }
     None
+}
+
+/// The validated input-content rectangle to encode for `config` when
+/// the presented texture is `texture_extent`, or `None` when the
+/// picture does not lie inside that texture. The texture extent must
+/// equal the descriptor input extent the scaler was created for
+/// (`MTLFXSpatialScaler.h`: assigned textures must match the
+/// descriptor dimensions); the content rectangle must be nonzero
+/// and fit inside it. `None` means the caller falls back to the
+/// conventional quad for this frame (logged once there) rather than
+/// encoding a stale-geometry scaler — the black-frame failure mode
+/// of larp-amd #622/#664 when picture and buffer sizes diverge.
+#[must_use]
+pub const fn metalfx_spatial_input_content(
+    config: &MetalFxSpatialConfig,
+    texture_extent: (usize, usize),
+) -> Option<(usize, usize)> {
+    if texture_extent.0 != config.input_width || texture_extent.1 != config.input_height {
+        return None;
+    }
+    if config.input_content_width == 0
+        || config.input_content_height == 0
+        || config.input_content_width > texture_extent.0
+        || config.input_content_height > texture_extent.1
+    {
+        return None;
+    }
+    Some((config.input_content_width, config.input_content_height))
 }
 
 /// Whether an 8-bit source texture format can drive this present path's
@@ -909,14 +1015,37 @@ impl MetalFxSpatialStage {
             self.log_fallback_once("input-usage", detail);
             return false;
         }
+        // Geometry guard (module docs, larp-amd #622): the presented
+        // texture must match the descriptor extent the live scaler
+        // was created for, and the picture must lie inside it. On
+        // mismatch, fall back conventionally for this frame instead
+        // of encoding a stale-size scaler.
+        let Some((content_width, content_height)) =
+            metalfx_spatial_input_content(config, (color_texture.width(), color_texture.height()))
+        else {
+            let detail = format!(
+                "picture {}x{} does not lie inside presented texture {}x{} \
+                 (scaler descriptor {}x{})",
+                config.input_content_width,
+                config.input_content_height,
+                color_texture.width(),
+                color_texture.height(),
+                config.input_width,
+                config.input_height,
+            );
+            self.log_fallback_once("input-content", detail);
+            return false;
+        };
         // SAFETY: the caller uploaded `color_texture` into this command
         // buffer's timeline and no encoder is open; both textures outlive
         // the encode (the presenter retains them). `output_texture` is the
         // stage's private RGBA8 texture with the scaler's required usage.
+        // `content_width`/`content_height` were validated above to lie
+        // inside `color_texture`, matching the descriptor extent.
         unsafe {
             scaler.setColorTexture(Some(color_texture));
-            scaler.setInputContentWidth(config.input_width);
-            scaler.setInputContentHeight(config.input_height);
+            scaler.setInputContentWidth(content_width);
+            scaler.setInputContentHeight(content_height);
             scaler.setOutputTexture(Some(output_texture));
             scaler.encodeToCommandBuffer(command_buffer);
         }
@@ -1014,6 +1143,8 @@ impl MetalFxLanczosConfig {
         MetalFxSpatialConfig {
             input_width: self.input_width,
             input_height: self.input_height,
+            input_content_width: self.input_width,
+            input_content_height: self.input_height,
             output_width: self.output_width,
             output_height: self.output_height,
             input_format: self.input_format,
@@ -1592,6 +1723,63 @@ mod tests {
         );
         assert_eq!(upscale.input_format, MTLPixelFormat::RGBA8Unorm);
         assert_eq!(upscale.output_format, MTLPixelFormat::RGBA8Unorm);
+    }
+
+    #[test]
+    fn metalfx_spatial_picture_in_buffer_geometry_validates_content_rect() {
+        // larp-amd #622 geometry: a 2560x1440 picture inside a
+        // 3840x2160 presented buffer, upscaled to the 3840x2160
+        // destination, is a real upscale (judged content -> output),
+        // even though output equals the buffer extent.
+        let in_buffer =
+            MetalFxSpatialConfig::new_with_input_content((3840, 2160), (2560, 1440), (3840, 2160));
+        assert_eq!(metalfx_spatial_config_rejection(&in_buffer), None);
+        // The validated content for the matching presented texture
+        // is the picture rect, not the whole buffer.
+        assert_eq!(
+            metalfx_spatial_input_content(&in_buffer, (3840, 2160)),
+            Some((2560, 1440))
+        );
+        // A presented texture that is not the descriptor buffer
+        // extent (stale-size scaler) never validates.
+        assert_eq!(
+            metalfx_spatial_input_content(&in_buffer, (2560, 1440)),
+            None
+        );
+        assert_eq!(
+            metalfx_spatial_input_content(&in_buffer, (1920, 1080)),
+            None
+        );
+        // Picture larger than its buffer, empty picture, and
+        // picture == output all refuse with stable reasons.
+        let too_big =
+            MetalFxSpatialConfig::new_with_input_content((2560, 1440), (3840, 2160), (3840, 2160));
+        assert_eq!(
+            metalfx_spatial_config_rejection(&too_big),
+            Some("input-content-out-of-range")
+        );
+        assert_eq!(metalfx_spatial_input_content(&too_big, (2560, 1440)), None);
+        let empty =
+            MetalFxSpatialConfig::new_with_input_content((3840, 2160), (0, 1440), (3840, 2160));
+        assert_eq!(
+            metalfx_spatial_config_rejection(&empty),
+            Some("input-content-out-of-range")
+        );
+        let same_size_picture =
+            MetalFxSpatialConfig::new_with_input_content((3840, 2160), (2560, 1440), (2560, 1440));
+        assert_eq!(
+            metalfx_spatial_config_rejection(&same_size_picture),
+            Some("not-an-upscale")
+        );
+        // `new` defaults the content to the whole input texture, so
+        // every existing caller keeps its previous geometry.
+        let whole = MetalFxSpatialConfig::new((1280, 720), (1920, 1080));
+        assert_eq!(whole.input_content_width, 1280);
+        assert_eq!(whole.input_content_height, 720);
+        assert_eq!(
+            metalfx_spatial_input_content(&whole, (1280, 720)),
+            Some((1280, 720))
+        );
     }
 
     #[test]

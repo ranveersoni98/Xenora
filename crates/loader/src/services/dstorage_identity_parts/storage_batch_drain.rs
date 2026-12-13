@@ -128,8 +128,28 @@ impl DrainStats {
 /// finally succeeds. An abort drain never replays: its copies are
 /// cancelled unlanded, the segment is empty/`discard`ed, and the
 /// marker is written `ABORT` as before.
+///
+/// Post-opening streaming segments can run for thousands of copies
+/// before the next marker/fence/event. Retaining the whole segment
+/// until that publication meant (a) replay clones pinning their file
+/// sources (and `ranges`/`replay` Vecs growing) without bound, and
+/// (b) one `publish` holding the graphics lock for O(segment) epoch
+/// bumps — past its bounded wait, the whole segment deferred and was
+/// replayed (re-read, re-landed, re-recorded) on the next drain, the
+/// re-read/re-land loop shape behind multi-second streaming stalls.
+/// Bound the segment instead: at either cap an intermediate
+/// `publish` bumps epochs and drops the replay clones mid-segment.
+/// That is visibility-only (never a marker/fence/event completion),
+/// so publication order and exactly-once epoch bumping are unchanged;
+/// a contended intermediate publish defers exactly like a contended
+/// marker publish, replaying at most one bounded segment.
+const MAX_LANDING_SEGMENT_LANDINGS: usize = 256;
+const MAX_LANDING_SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
 struct LandingSegment {
     ranges: Vec<(u64, u64)>,
+    /// Sum of declared outputs in `ranges` (zero-output landings are
+    /// not recorded), for `MAX_LANDING_SEGMENT_BYTES`.
+    bytes: u64,
     /// Clones of this segment's landed copies, in landing order, with
     /// the per-copy drain-stat contributions to roll back on deferral.
     replay: Vec<LandedCopy>,
@@ -149,6 +169,7 @@ impl LandingSegment {
     fn new() -> Self {
         Self {
             ranges: Vec::new(),
+            bytes: 0,
             replay: Vec::new(),
             sampled_checks_at_start: crate::graphics::sampled_hash_check_count(),
         }
@@ -162,6 +183,7 @@ impl LandingSegment {
     /// nothing and need no replay: their completion stays counted.
     fn record(&mut self, transfer: &Transfer, worker_jobs: usize, io: IoStats) {
         if transfer.output > 0 {
+            self.bytes = self.bytes.saturating_add(transfer.output as u64);
             self.ranges
                 .push((transfer.destination, transfer.output as u64));
             self.replay.push(LandedCopy {
@@ -172,11 +194,27 @@ impl LandingSegment {
         }
     }
 
+    /// True once this segment reaches either retention bound (see
+    /// `MAX_LANDING_SEGMENT_LANDINGS`/`_BYTES`).
+    fn over_publish_bound(&self) -> bool {
+        self.replay.len() >= MAX_LANDING_SEGMENT_LANDINGS
+            || self.bytes >= MAX_LANDING_SEGMENT_BYTES
+    }
+
+    /// Publish now iff over the bound, otherwise keep recording.
+    /// `false` is `publish`'s contended-lock result: nothing was
+    /// applied or cleared, and the caller must stop the drain with
+    /// the existing publish-deferral replay (bounded to this segment).
+    fn auto_publish(&mut self, stats: &mut DrainStats, service: &ServicesState) -> bool {
+        !self.over_publish_bound() || self.publish(stats, service)
+    }
+
     /// Drop this segment without publishing (abort path): no epoch
     /// bump, no replay, no stat rollback (an abort drain landed
     /// nothing, so the replay log is empty by construction).
     fn discard(&mut self) {
         self.ranges.clear();
+        self.bytes = 0;
         self.replay.clear();
         self.sampled_checks_at_start = crate::graphics::sampled_hash_check_count();
     }
@@ -191,6 +229,7 @@ impl LandingSegment {
     fn take_replay_for_deferral(&mut self, stats: &mut DrainStats) -> Vec<Transfer> {
         let replay = std::mem::take(&mut self.replay);
         self.ranges.clear();
+        self.bytes = 0;
         for landed in &replay {
             stats.completed = stats.completed.saturating_sub(1);
             stats.output_bytes = stats
@@ -235,7 +274,7 @@ impl LandingSegment {
     fn publish(&mut self, stats: &mut DrainStats, service: &ServicesState) -> bool {
         if self.ranges.is_empty() {
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-            debug_assert!(self.replay.is_empty());
+            debug_assert!(self.replay.is_empty() && self.bytes == 0);
             self.sampled_checks_at_start = crate::graphics::sampled_hash_check_count();
             return true;
         }
@@ -261,6 +300,7 @@ impl LandingSegment {
             }
         };
         let ranges = std::mem::take(&mut self.ranges);
+        self.bytes = 0;
         // Published: the replay clones are spent; keeping them would
         // re-land (and re-bump) copies a later publication already saw.
         self.replay.clear();
@@ -1418,6 +1458,10 @@ fn drain_lane_scoped(
                             )
                         {
                             hol_bypasses += 1;
+                            if !landings.auto_publish(&mut stats, service) {
+                                publish_deferred = true;
+                                break 'drain;
+                            }
                             continue 'drain;
                         }
                         staging_deferred = true;
@@ -1476,6 +1520,15 @@ fn drain_lane_scoped(
                         pipe.inputs[worker_slot] = buf;
                     }
                     f.storage_batch.release_staging(p, staged);
+                    // Bound segment retention (see `LandingSegment`):
+                    // an over-bound segment publishes its epochs and
+                    // drops its replay clones now; contention defers
+                    // this bounded segment whole, before priming more
+                    // read-ahead behind it.
+                    if !landings.auto_publish(&mut stats, service) {
+                        publish_deferred = true;
+                        break 'drain;
+                    }
                     // The freed charge and collected slot may admit
                     // the next fresh copies — behind whatever barriers
                     // queued next — while this drain proceeds to them.
@@ -1510,6 +1563,10 @@ fn drain_lane_scoped(
                             )
                         {
                             hol_bypasses += 1;
+                            if !landings.auto_publish(&mut stats, service) {
+                                publish_deferred = true;
+                                break 'drain;
+                            }
                             continue 'drain;
                         }
                         staging_deferred = true;
@@ -1538,6 +1595,10 @@ fn drain_lane_scoped(
                         landings.record(&transfer, 0, IoStats::default());
                     }
                     f.storage_batch.release_staging(p, staged_bytes);
+                    if !landings.auto_publish(&mut stats, service) {
+                        publish_deferred = true;
+                        break 'drain;
+                    }
                 }
             }
             PipeItem::Marker(a, i) => {
@@ -2220,6 +2281,42 @@ fn landing_segment_publishes_each_landing_once_in_order() {
     // only counts texture-overlapping landings) stays zero here.
     assert_eq!(stats.texture_landings_published, 0);
     assert_eq!(stats.same_frame_texture_landings, 0);
+}
+
+#[test]
+fn landing_segment_auto_publish_bounds_retention() {
+    let service = ServicesState::new(Arc::new(super::super::MockClock::new(0)));
+    let mut stats = DrainStats::default();
+    let mut segment = LandingSegment::new();
+    // Below both bounds: retained, nothing published.
+    for _ in 0..MAX_LANDING_SEGMENT_LANDINGS - 1 {
+        segment.record(&landing_test_transfer(0x1000, 4), 0, IoStats::default());
+    }
+    assert!(segment.auto_publish(&mut stats, &service));
+    assert_eq!(stats.landings_published, 0);
+    assert_eq!(segment.replay.len(), MAX_LANDING_SEGMENT_LANDINGS - 1);
+    // At the count bound: publishes once, dropping ranges/replay.
+    segment.record(&landing_test_transfer(0x2000, 4), 0, IoStats::default());
+    assert!(segment.over_publish_bound());
+    assert!(segment.auto_publish(&mut stats, &service));
+    assert_eq!(stats.landings_published, MAX_LANDING_SEGMENT_LANDINGS);
+    assert!(segment.ranges.is_empty() && segment.bytes == 0 && segment.replay.is_empty());
+    // At the byte bound alone (metadata only, no allocation):
+    // contended publish retains the bounded segment for deferral.
+    segment.record(
+        &landing_test_transfer(0x3000, MAX_LANDING_SEGMENT_BYTES as usize),
+        0,
+        IoStats::default(),
+    );
+    assert_eq!(segment.replay.len(), 1);
+    let held = service.graphics.lock().unwrap();
+    assert!(!segment.auto_publish(&mut stats, &service));
+    assert_eq!(stats.landings_published, MAX_LANDING_SEGMENT_LANDINGS);
+    assert_eq!(segment.replay.len(), 1);
+    drop(held);
+    assert!(segment.auto_publish(&mut stats, &service));
+    assert_eq!(stats.landings_published, MAX_LANDING_SEGMENT_LANDINGS + 1);
+    assert!(segment.replay.is_empty());
 }
 
 #[test]

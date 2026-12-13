@@ -48,6 +48,25 @@ impl Emitter<'_> {
 
     /// Execute through the shared semantics.
     fn call_semantics(&mut self, insn: &Insn, completed: usize) {
+        // CLWB fast path (an earlier emulator #899 patches CLWB to NOP on the first
+        // VEH trap, cutting 2M+ traps to 4): the shared semantics only
+        // reads one byte at the effective address, SeqCst-fences, and
+        // discards it — a cache writeback moves no guest-visible state on
+        // coherent host memory, and guest fences still lower to DMB. So
+        // emit the inline dense-span load with the byte thrown away: a
+        // cache hit is one LDRB with no helper call, and a miss runs the
+        // checked probe, so an unmapped address faults exactly as the
+        // shared read does. A polling-body or LOCK-prefixed form keeps
+        // the shared path below.
+        if insn.op == Op::Clwb
+            && !insn.lock
+            && !self.spin_backedge.is_some_and(|head| insn.rip >= head)
+            && let Some(RmOperand::Mem(operand)) = insn.rm
+        {
+            self.effective_address(&operand, true);
+            self.emit_inline_load(X9, insn, completed, 1);
+            return;
+        }
         self.asm.mov_reg_64(X1, X19);
         self.asm
             .load_imm_64(X2, std::ptr::from_ref(insn) as usize as u64);
@@ -182,17 +201,29 @@ impl Emitter<'_> {
                 // iteration, never through the cached dense-span proof.
                 // Dispatch already forces such loads to the shared
                 // semantics; this guard keeps the invariant if one ever
-                // reaches `lower` again.
-                let polling_body_load = self.spin_backedge.is_some_and(|head| insn.rip >= head);
+                // reaches `lower` again. The same refusal covers a
+                // memory-indirect dispatch (`call [rcx]`, `jmp [rip+…]`):
+                // its target word is control flow, and serving it from
+                // the cache would send post-opening indirect dispatches
+                // to a stale address (the DispatchX shape documented on
+                // `is_memory_indirect_dispatch` in translate.rs). Pattern
+                // after SixNG `crates/sixng-core/src/bounds.rs`
+                // (`walk`/`geometry` re-resolve every embedded pointer
+                // through `sys_off` and pre-check each span before any
+                // dereference) and `gfx10.rs` (`untile_slice` fetches
+                // only through a guarded `src.get(..)`): a cached or
+                // embedded address is never trusted for a fresh read.
+                let must_reread = self.spin_backedge.is_some_and(|head| insn.rip >= head)
+                    || is_memory_indirect_dispatch(insn);
                 match inline_load_size(insn) {
                     // The effective address is already in X1, segment base
                     // included, so the inline guard compares the address the
                     // helper would have received.
-                    Some(size) if !polling_body_load => {
+                    Some(size) if !must_reread => {
                         self.emit_inline_load(xd, insn, completed, size)
                     }
-                    // No inline form, or a polling-body load refused above:
-                    // the checked load helper reads current guest memory.
+                    // No inline form, or a load refused above: the checked
+                    // load helper reads current guest memory.
                     _ => {
                         self.call_helper(load_helper(insn.rm_size));
                         self.guard(insn, completed);
@@ -2011,5 +2042,40 @@ mod inline_load_tests {
         let (words, shared) = emit_block(&[0xF0, 0x0F, 0xB1, 0x11, 0x75, 0xFA]);
         assert!(shared, "{words:08x?}");
         assert!(!words.contains(&fast_epoch_load_word()), "{words:08x?}");
+    }
+
+    #[test]
+    fn indirect_dispatch_target_bypasses_inline_cache_in_load_rm() {
+        // call [rax] — if a memory-indirect dispatch ever reaches `lower`
+        // again, its target word must come from the checked load helper,
+        // never from the inline dense-span cache: no epoch-cache check is
+        // emitted and the helper call (BLR) is present.
+        let insn = decode_one(&[0xFF, 0x10]);
+        assert!(is_memory_indirect_dispatch(&insn));
+        let mut asm = Arm64Assembler::new();
+        {
+            let mut emitter = Emitter {
+                asm: &mut asm,
+                fault_guards: Vec::new(),
+                portable: true,
+                spin_backedge: None,
+            };
+            emitter.load_rm(X9, &insn, 0);
+        }
+        let words = asm.instructions();
+        assert!(!words.contains(&fast_epoch_load_word()), "{words:08x?}");
+        assert!(words.iter().any(|word| word & 0xffff_fc1f == 0xd63f_0000));
+    }
+
+    #[test]
+    fn clwb_takes_the_inline_load_fast_path_without_shared_semantics() {
+        // clwb [rax] — the discarded one-byte read goes through the inline
+        // dense-span cache (epoch check present) and embeds no helper call,
+        // so no shared-semantics instruction is emitted for it.
+        // Trailing jmp self terminates the block inside the mapped code
+        // page; clwb alone is not a terminator, so decode would run off.
+        let (words, shared) = emit_block(&[0x66, 0x0F, 0xAE, 0x30, 0xEB, 0xFE]);
+        assert!(!shared, "{words:08x?}");
+        assert!(words.contains(&fast_epoch_load_word()), "{words:08x?}");
     }
 }

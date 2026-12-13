@@ -2525,6 +2525,22 @@ impl Scheduler {
         if !self.stall_breaker_enabled {
             return;
         }
+        // Post-first-present gate: during pipeline enumeration many
+        // futex waiters are legitimately parked for millions of turns
+        // while their holder enumerates; forcing tokens there only
+        // churns CAS-fail/re-park cycles and stalls the tail (wr15
+        // evidence: semaphore waiter cycling resume/park on forced
+        // tokens while enumeration froze at 50124 pipelines with
+        // presents=0). The graph-freeze waiters this breaker exists
+        // for park only after the first present.
+        if self
+            .milestone_first_present_pipelines
+            .lock()
+            .expect("first-present pipelines")
+            .is_none()
+        {
+            return;
+        }
         let parked: Vec<u32> = {
             let parked = self.blocked_since_turn.lock().expect("blocked-since turns");
             parked

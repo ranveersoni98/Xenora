@@ -11,7 +11,8 @@ use super::{
 };
 use crate::cpu::ExitReason;
 use crate::memory::{GuestMemory, MemoryError};
-use std::sync::{Arc, Mutex, Weak};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 const CREATE_EVENT_MANUAL_RESET: u32 = 0x0001;
 const CREATE_EVENT_INITIAL_SET: u32 = 0x0002;
@@ -125,6 +126,35 @@ impl Waitable {
     }
 }
 
+/// Cached `XENORA_EVENT_TRACE=1` gate, so event paths pay one OnceLock
+/// load instead of an environment lookup per call.
+fn event_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("XENORA_EVENT_TRACE").is_some_and(|v| v == "1"))
+}
+
+/// `[event-trace]` site tags for [`event_trace_sampled`].
+const EVENT_TRACE_INSERT: u8 = 0;
+const EVENT_TRACE_PARK: u8 = 1;
+const EVENT_TRACE_RELEASE_SEMAPHORE: u8 = 2;
+const EVENT_TRACE_SET_OR_RESET: u8 = 3;
+const EVENT_TRACE_SIGNAL_HANDLE: u8 = 4;
+
+/// Sampled `[event-trace]` decision: first 200 events per `(kind, key)`
+/// pair, then every 10,000th. Counters are only touched when tracing is
+/// on, keeping the tracing-off path allocation-free apart from the gate.
+fn event_trace_sampled(kind: u8, key: u64) -> bool {
+    if !event_trace_enabled() {
+        return false;
+    }
+    static COUNTS: OnceLock<Mutex<BTreeMap<(u8, u64), u64>>> = OnceLock::new();
+    let counts = COUNTS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut counts = counts.lock().expect("event trace counters");
+    let count = counts.entry((kind, key)).or_default();
+    *count = count.saturating_add(1);
+    *count <= 200 || *count % 10_000 == 0
+}
+
 fn insert_waitable(
     state: &ServicesState,
     teb: u64,
@@ -158,21 +188,31 @@ fn insert_waitable_handle(
             access,
         },
     );
-    if std::env::var_os("XENORA_EVENT_TRACE").is_some_and(|v| v == "1") {
-        let kind = match &*object.lock().expect("guest waitable state") {
-            Waitable::Event {
-                manual_reset,
-                signaled,
-            } => format!("Event(manual={manual_reset},signaled={signaled})"),
-            Waitable::Semaphore { count, maximum, .. } => {
-                format!("Semaphore(count={count},max={maximum})")
-            }
-            Waitable::Mutex { .. } => "Mutex".to_string(),
-            Waitable::Thread { id, .. } => format!("Thread(id={id})"),
+    if event_trace_enabled() {
+        // Sampled insert trace: first 200 inserts per waitable kind, then
+        // every 10,000th; the kind string is only formatted when sampled.
+        let variant = match &*object.lock().expect("guest waitable state") {
+            Waitable::Event { .. } => 0,
+            Waitable::Semaphore { .. } => 1,
+            Waitable::Mutex { .. } => 2,
+            Waitable::Thread { .. } => 3,
         };
-        eprintln!(
-            "[event-trace] insert_waitable handle={handle:#x} ptr={object:p} kind={kind} teb={teb:#x}"
-        );
+        if event_trace_sampled(EVENT_TRACE_INSERT, variant) {
+            let kind = match &*object.lock().expect("guest waitable state") {
+                Waitable::Event {
+                    manual_reset,
+                    signaled,
+                } => format!("Event(manual={manual_reset},signaled={signaled})"),
+                Waitable::Semaphore { count, maximum, .. } => {
+                    format!("Semaphore(count={count},max={maximum})")
+                }
+                Waitable::Mutex { .. } => "Mutex".to_string(),
+                Waitable::Thread { id, .. } => format!("Thread(id={id})"),
+            };
+            eprintln!(
+                "[event-trace] insert_waitable handle={handle:#x} ptr={object:p} kind={kind} teb={teb:#x}"
+            );
+        }
     }
     Ok(handle)
 }
@@ -597,7 +637,9 @@ fn wait_for_resolved_objects(
         all,
         deadline: state.deadline(timeout),
     });
-    if std::env::var_os("XENORA_EVENT_TRACE").is_some_and(|v| v == "1") {
+    // Sampled park trace: first 200 parks per TEB, then every 10,000th;
+    // the pointer list is only formatted when sampled.
+    if event_trace_sampled(EVENT_TRACE_PARK, teb) {
         let ptrs: Vec<String> = waitables.iter().map(|w| format!("{:p}", Arc::as_ptr(w))).collect();
         eprintln!("[event-trace] park teb={teb:#x} ptrs={ptrs:?} all={all} timeout={timeout}");
     }
@@ -930,7 +972,8 @@ pub(super) fn release_semaphore_typed(
         return state.fail(teb, ERROR_NOACCESS, 0);
     }
     *count += amount;
-    if std::env::var_os("XENORA_EVENT_TRACE").is_some_and(|v| v == "1") {
+    // Sampled release trace: first 200 per kind, then every 10,000th.
+    if event_trace_sampled(EVENT_TRACE_RELEASE_SEMAPHORE, 0) {
         eprintln!(
             "[event-trace] ReleaseSemaphore handle={handle:#x} teb={teb:#x} amount={amount} count_now={count}"
         );
@@ -1038,7 +1081,9 @@ pub(super) fn set_or_reset_event_typed(
         return state.fail(teb, ERROR_ACCESS_DENIED, 0);
     }
     *current = signaled;
-    if std::env::var_os("XENORA_EVENT_TRACE").is_some_and(|v| v == "1") {
+    // Sampled set/reset trace: first 200 per kind (set vs reset), then
+    // every 10,000th.
+    if event_trace_sampled(EVENT_TRACE_SET_OR_RESET, u64::from(signaled)) {
         eprintln!(
             "[event-trace] set_or_reset handle={handle:#x} ptr={event_ptr:p} signaled={signaled} teb={teb:#x}"
         );
@@ -1088,7 +1133,8 @@ pub(super) fn signal_event_handle(state: &ServicesState, handle: u64) -> bool {
         return false;
     };
     *current = true;
-    if std::env::var_os("XENORA_EVENT_TRACE").is_some_and(|v| v == "1") {
+    // Sampled signal trace: first 200 per kind, then every 10,000th.
+    if event_trace_sampled(EVENT_TRACE_SIGNAL_HANDLE, 0) {
         eprintln!("[event-trace] signal_handle handle={handle:#x} ptr={event_ptr:p}");
     }
     state.hooks.signal();

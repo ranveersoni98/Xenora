@@ -106,6 +106,7 @@ fn emit_translation_words(
 
     let guards = std::mem::take(fault_guards);
     let polling_head = polling_loop_head(insns);
+    let backedge_read_head = backedge_memory_read_head(insns);
     let mut emitter = Emitter {
         asm,
         fault_guards: guards,
@@ -121,10 +122,30 @@ fn emit_translation_words(
         // body (a load, or a compare/test of the polled word) is forced
         // there even when a native lowering exists, so no iteration can
         // be served from the inline dense-span load cache. Instructions
-        // before the loop head keep their ordinary lowering.
-        let force_shared =
-            polling_head.is_some_and(|head| index >= head) && insn.memory().is_some();
-        if is_native(insn) && !force_shared {
+        // before the loop head keep their ordinary lowering. The same
+        // forcing applies to an indirect dispatch through guest memory
+        // ([`is_memory_indirect_dispatch`]): its target word is read
+        // through the shared semantics at dispatch time, never served
+        // from that cache. The same freshness rule applies, without the
+        // slice break, to a memory read in any self-backedge body (see
+        // [`backedge_memory_read_head`]): a PAUSE-bearing or arithmetic
+        // poll is not a classified polling loop, but its read is still
+        // re-executed every chained iteration and must not be served
+        // from that cache either.
+        let force_shared = (polling_head.is_some_and(|head| index >= head)
+            && insn.memory().is_some())
+            || is_memory_indirect_dispatch(insn)
+            || (backedge_read_head.is_some_and(|head| index >= head) && is_memory_read(insn));
+        // CLWB fast path: emit the inline discarded byte read directly
+        // (see `Emitter::call_semantics`), without embedding the shared
+        // helper for this instruction. Polling-body forms stay shared.
+        let clwb_fast_path = insn.op == Op::Clwb
+            && !insn.lock
+            && matches!(insn.rm, Some(RmOperand::Mem(_)))
+            && !polling_head.is_some_and(|head| index >= head);
+        if clwb_fast_path {
+            emitter.call_semantics(insn, index);
+        } else if is_native(insn) && !force_shared {
             emitter.lower(insn, index, live[index]);
         } else {
             // Only a shared helper embeds an instruction address. Give it
@@ -244,6 +265,32 @@ fn polling_loop_backedge(insns: &[Insn]) -> Option<u64> {
     polling_loop_head(insns).map(|head| insns[head].rip)
 }
 
+/// Whether this instruction dispatches indirectly through guest memory:
+/// a `CALL`/`JMP` (`FF /2`, `FF /4`) whose target is a memory operand
+/// (`call [rcx]`, `jmp [rip+disp]`, …), as opposed to a direct relative
+/// branch or a register target.
+///
+/// This is the CPU-side shape of the `DispatchX` block reported against
+/// xcl-mac, where an indirect dispatch reads its arguments through
+/// guest memory and a stale or out-of-view word sends the work nowhere
+/// sane (there, a GPU hang before the main menu). Here the equivalent
+/// hazard is the target word itself: a native lowering could serve it
+/// from the inline dense-span load cache instead of re-reading current
+/// guest memory. Emission therefore forces such a terminator to the
+/// shared semantics (see `emit_translation_words`), which reads the
+/// target through checked guest memory at dispatch time and leaves the
+/// guest stack unchanged if that read faults. The classification is
+/// per translation, so it covers blocks emitted at any point in a run,
+/// including the post-opening code that issues indirect dispatches.
+/// Register-indirect and direct branches keep their native lowering,
+/// and [`static_successors`] already routes every non-relative
+/// terminator through the dispatcher.
+fn is_memory_indirect_dispatch(insn: &Insn) -> bool {
+    matches!(insn.op, Op::Call | Op::Jmp)
+        && insn.encoding != Encoding::Rel
+        && matches!(insn.rm, Some(RmOperand::Mem(_)))
+}
+
 /// Index of the loop head when this block is one iteration of a polling
 /// loop (see [`polling_loop_backedge`]), else `None`.
 fn polling_loop_head(insns: &[Insn]) -> Option<usize> {
@@ -278,6 +325,55 @@ fn polling_loop_head(insns: &[Insn]) -> Option<usize> {
         }
     }
     (reads > 0).then_some(head)
+}
+
+/// Whether this instruction only reads guest memory into a register or
+/// compares/tests a memory word (the read shapes [`polling_loop_head`]
+/// counts, plus the byte-swapping load `MOVBE` in its load direction).
+fn is_memory_read(insn: &Insn) -> bool {
+    matches!(
+        insn.op,
+        Op::Mov | Op::Movbe | Op::Movzx | Op::Movsx | Op::Movsxd
+    ) && insn.encoding == Encoding::RegRm
+        && matches!(insn.rm, Some(RmOperand::Mem(_)))
+        || matches!(insn.op, Op::Cmp | Op::Test) && insn.memory().is_some()
+}
+
+/// Head of a self-backedge body that contains a memory read, else `None`.
+///
+/// This is the freshness half of [`polling_loop_head`] without its
+/// slice-break half: the same relative-backedge shape, but no restriction
+/// on the rest of the body, so a poll carrying `PAUSE`, arithmetic, or a
+/// store between the read and the backedge still qualifies. Such a loop
+/// keeps its ordinary linking and scheduling (in particular a
+/// `PAUSE` loop is not reclassified, and locked bodies keep their
+/// exemption); only its reads are forced to the shared semantics in
+/// `emit_translation_words`, because a chained block re-executes them
+/// every iteration and the inline dense-span load cache cannot prove
+/// the word still holds its current value. The transferable pattern is
+/// Percy6Stars' (gitlab.com/Ahmet-Dedeler/Percy6Stars, PortWatch scout
+/// substance 44): where a decode cannot be proven, fall back to the
+/// checked path and label it, rather than serving the wrong bytes
+/// silently — its `docs/format-coverage.md` shows the largest smaller
+/// decodable mip and says which variant blocked the full-size one. Here
+/// the checked path is the shared semantics, and the read is never
+/// native-cached.
+fn backedge_memory_read_head(insns: &[Insn]) -> Option<usize> {
+    // A trailing halt (test fixtures append 0xF4 after the backedge)
+    // does not disqualify the loop: the backedge is the last terminator.
+    let last = insns
+        .iter()
+        .rev()
+        .find(|insn| !matches!(insn.op, Op::Hlt))?;
+    if !matches!(last.op, Op::Jmp | Op::Jcc) || last.encoding != Encoding::Rel {
+        return None;
+    }
+    if last.imm > last.rip {
+        return None;
+    }
+    let head = insns.iter().position(|insn| insn.rip == last.imm)?;
+    let body = &insns[head..];
+    (body[..body.len() - 1].iter().any(is_memory_read)).then_some(head)
 }
 
 /// Guest addresses a block's last instruction passes control to that are
@@ -891,5 +987,91 @@ mod lock_spin_polling_tests {
         }
         let register = decoded(&[0x0F, 0xB1, 0xD1, 0xF4]);
         assert!(is_native(&register[0]));
+    }
+
+    #[test]
+    fn memory_indirect_call_and_jmp_are_indirect_dispatches() {
+        // call qword [rcx] (FF /2) and jmp qword [rcx] (FF /4): the
+        // DispatchX shape, target read through guest memory.
+        let call_mem = decoded(&[0xFF, 0x11, 0xF4]);
+        assert_eq!(call_mem[0].op, Op::Call);
+        assert!(is_memory_indirect_dispatch(&call_mem[0]));
+        let jmp_mem = decoded(&[0xFF, 0x21, 0xF4]);
+        assert_eq!(jmp_mem[0].op, Op::Jmp);
+        assert!(is_memory_indirect_dispatch(&jmp_mem[0]));
+        // call rax (FF /2, register): target is not in guest memory.
+        let call_reg = decoded(&[0xFF, 0xD0, 0xF4]);
+        assert_eq!(call_reg[0].op, Op::Call);
+        assert!(!is_memory_indirect_dispatch(&call_reg[0]));
+        // Direct relative call/jmp carry their target in the encoding.
+        let call_rel = decoded(&[0xE8, 0x00, 0x00, 0x00, 0x00, 0xF4]);
+        assert!(!is_memory_indirect_dispatch(&call_rel[0]));
+        let jmp_rel = decoded(&[0xEB, 0x00, 0xF4]);
+        assert!(!is_memory_indirect_dispatch(&jmp_rel[0]));
+        // The lock-spin classifier is preserved: a plain load spin on a
+        // lock word still classifies, and a locked atomic loop still
+        // does not.
+        assert_eq!(
+            classified(&[0x8B, 0x01, 0x84, 0xC0, 0x75, 0xFA, 0xF4]),
+            Some(BASE)
+        );
+        assert_eq!(
+            classified(&[0xF0, 0x0F, 0xB1, 0x11, 0x75, 0xFA, 0xF4]),
+            None
+        );
+    }
+
+    #[test]
+    fn backedge_memory_reads_force_shared_without_reclassifying_the_loop() {
+        fn read_head(code: &[u8]) -> Option<usize> {
+            backedge_memory_read_head(&decoded(code))
+        }
+        // PAUSE poll: mov eax, [rcx]; pause; cmp eax, 8; jne L — still not
+        // a classified polling loop (PAUSE ends its slice natively), but
+        // the load's freshness is forced on every chained iteration.
+        let pause_poll = decoded(&[0x8B, 0x01, 0xF3, 0x90, 0x83, 0xF8, 0x08, 0x75, 0xF7, 0xF4]);
+        assert_eq!(polling_loop_backedge(&pause_poll), None);
+        assert!(is_memory_read(&pause_poll[0]));
+        assert!(!is_memory_read(&pause_poll[1]));
+        // The block ends at the pause (its slice break), so the jne
+        // backedge is in the next linked block: no backedge head here,
+        // and the load re-executes through the dispatcher each
+        // iteration where the epoch check guards the inline cache.
+        assert_eq!(backedge_memory_read_head(&pause_poll), None);
+        // Arithmetic poll: mov eax, [rcx]; inc eax; cmp eax, 8; jne L —
+        // arithmetic carries loop state, so no slice break, but the
+        // load is still re-read through the shared semantics.
+        let arithmetic_poll =
+            decoded(&[0x8B, 0x01, 0xFF, 0xC0, 0x83, 0xF8, 0x08, 0x75, 0xF7, 0xF4]);
+        assert_eq!(polling_loop_backedge(&arithmetic_poll), None);
+        assert_eq!(
+            read_head(&[0x8B, 0x01, 0xFF, 0xC0, 0x83, 0xF8, 0x08, 0x75, 0xF7, 0xF4]),
+            Some(0)
+        );
+        // A forward exit branch is not a backedge.
+        assert_eq!(
+            read_head(&[0x8B, 0x01, 0x83, 0xF8, 0x08, 0x74, 0x02, 0xF4]),
+            None
+        );
+        // A store-only loop reads no external word.
+        assert_eq!(
+            read_head(&[0x89, 0x01, 0x83, 0xF8, 0x08, 0x75, 0xF7, 0xF4]),
+            None
+        );
+        // A register-only loop reads no guest memory.
+        assert_eq!(read_head(&[0x8B, 0xC1, 0x84, 0xC0, 0x75, 0xFA, 0xF4]), None);
+        // The preserved guards are untouched: a plain load spin still
+        // classifies, a locked atomic loop still does not, and a memory
+        // indirect dispatch is still forced shared.
+        assert_eq!(
+            classified(&[0x8B, 0x01, 0x84, 0xC0, 0x75, 0xFA, 0xF4]),
+            Some(BASE)
+        );
+        assert_eq!(
+            classified(&[0xF0, 0x0F, 0xB1, 0x11, 0x75, 0xFA, 0xF4]),
+            None
+        );
+        let call_mem = decoded(&[0xFF, 0x11, 0xF4]);
+        assert!(is_memory_indirect_dispatch(&call_mem[0]));
     }
 }

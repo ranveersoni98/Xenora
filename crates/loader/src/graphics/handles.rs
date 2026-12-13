@@ -1628,6 +1628,75 @@ impl SrvDimension {
     pub const fn supports_texture2d_sample(self) -> bool {
         matches!(self, Self::Texture2D)
     }
+
+    /// Refuse a raytracing-acceleration-structure descriptor before any
+    /// BVH decode or builder dispatch is attempted. Lesson mined from
+    /// saltignefer/MetalX's intro cutscene (external observation, not a
+    /// Xenora measurement): `VICTORY_RT_XBOX_DECODE=0` (no full BVH
+    /// decode) ran at 13.5 fps versus 9.3 fps with full decode, even
+    /// though the decoded BVH work sat post-opening on the critical path.
+    /// Xenora has no RT execution, so the desktop cost to avoid here is
+    /// the repeated attempt itself: refuse at the descriptor/handle
+    /// boundary, count every refusal, and emit a sampled log line
+    /// (first refusal and every 120th, the `submit_sync.rs` cadence)
+    /// instead of paying decode/dispatch entry per cutscene frame.
+    /// Every other dimension passes unchanged.
+    #[allow(dead_code)] // wired by descriptor-creation callers outside this file
+    pub(crate) fn refuse_raytracing_acceleration_structure(
+        self,
+    ) -> Result<(), GraphicsError> {
+        if !matches!(self, Self::RaytracingAccelerationStructure) {
+            return Ok(());
+        }
+        let n = BVH_BUILDER_REFUSALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n == 1 || n % 120 == 0 {
+            eprintln!(
+                "[bvh-builder-refused] count={n} dimension=RAYTRACING_ACCELERATION_STRUCTURE \
+                 action=refuse-before-decode-or-dispatch \
+                 reason=MetalX post-opening: no-decode 13.5fps vs full-decode 9.3fps"
+            );
+        }
+        Err(GraphicsError::Unsupported(
+            "raytracing acceleration structure (BVH builder) descriptor; refused before any BVH decode or builder dispatch",
+        ))
+    }
+}
+
+/// RT acceleration-structure descriptors refused by
+/// [`SrvDimension::refuse_raytracing_acceleration_structure`], process-wide.
+static BVH_BUILDER_REFUSALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// BVH-builder refusals so far in this process (reporting/test API).
+#[allow(dead_code)]
+pub(crate) fn bvh_builder_refusal_count() -> u64 {
+    BVH_BUILDER_REFUSALS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[test]
+fn handles_bvh_builder_refusal_is_counted_and_non_rt_passes() {
+    let before = bvh_builder_refusal_count();
+    // Non-RT dimensions are untouched by the guard.
+    for dimension in [
+        SrvDimension::Buffer,
+        SrvDimension::Texture2D,
+        SrvDimension::TextureCube,
+    ] {
+        assert_eq!(dimension.refuse_raytracing_acceleration_structure(), Ok(()));
+    }
+    assert_eq!(bvh_builder_refusal_count(), before);
+    // The RT dimension is refused by name before decode/dispatch, and
+    // every refusal advances the counter (the log line is sampled, the
+    // refusal and the count are not).
+    let err = SrvDimension::RaytracingAccelerationStructure
+        .refuse_raytracing_acceleration_structure()
+        .unwrap_err();
+    assert!(matches!(err, GraphicsError::Unsupported(_)), "{err}");
+    assert!(format!("{err}").contains("BVH builder"), "{err}");
+    assert_eq!(bvh_builder_refusal_count(), before + 1);
+    assert!(SrvDimension::RaytracingAccelerationStructure
+        .refuse_raytracing_acceleration_structure()
+        .is_err());
+    assert_eq!(bvh_builder_refusal_count(), before + 2);
 }
 
 /// Whether an SRV format can feed the executing float `Texture2D.Sample`

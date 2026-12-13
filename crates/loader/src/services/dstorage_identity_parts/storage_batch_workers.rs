@@ -264,22 +264,26 @@ struct FileResult {
 }
 
 impl FileJob {
-    fn run(mut self) -> FileResult {
+    /// Run the read/decode stages into `scratch` (taken out of the job
+    /// by the worker loop so a panic can still recover it; see
+    /// `run_job_guarded`). On success the returned `FileResult` owns
+    /// the scratch buffer via `take`, leaving `scratch` empty.
+    fn run(&mut self, scratch: &mut Vec<u8>) -> FileResult {
         let mut io = IoStats::default();
         let data = (|| {
-            let previous_capacity = self.scratch.capacity();
+            let previous_capacity = scratch.capacity();
             let start = Instant::now();
             // `read_at` fills every byte or errors (host_read.rs), so the
             // scratch needs no zero-fill before the read; see `fill_input`.
             let result = {
                 let source = &self.source;
                 let offset = self.offset;
-                fill_input(&mut self.scratch, self.input, |buf| {
+                fill_input(scratch, self.input, |buf| {
                     source.read_at(offset, buf).map_err(|_| ())
                 })
             };
             io.read_time = start.elapsed();
-            io.input_growths = u64::from(self.scratch.capacity() > previous_capacity);
+            io.input_growths = u64::from(scratch.capacity() > previous_capacity);
             result?;
             io.read_bytes = self.input as u64;
             if !self.zlib && self.bcpack == 0 {
@@ -287,7 +291,7 @@ impl FileJob {
             }
             let start = Instant::now();
             let result = decode_worker_pooled(
-                &self.scratch,
+                scratch,
                 self.output,
                 self.zlib,
                 self.bcpack,
@@ -303,11 +307,39 @@ impl FileJob {
             })
         })();
         FileResult {
-            scratch: self.scratch,
+            scratch: std::mem::take(scratch),
             data,
             io,
         }
     }
+}
+
+/// Run one job under an unwind guard, mirroring larpcity/larp#4370 /
+/// #4371 ("fail a panicking request instead of losing its worker"):
+/// the drain waits for exactly one result per submitted slot before
+/// publishing later markers, so a job whose read/decode panics must
+/// still produce its `Err` result and the worker thread must survive
+/// for the next job. `scratch` is borrowed across the guard (the
+/// caller took it out of the job), so on panic its allocation is
+/// recovered into the failure result instead of being dropped with
+/// the unwound job — the drain retains the buffer even on failure,
+/// and discarding a warm multi-MB scratch here would force a fresh
+/// allocation for the next job on this slot. The recovered buffer's
+/// contents are never read as output: the failure result carries
+/// `Err`, and the next job's `fill_input` overwrites before any read.
+fn run_job_guarded(
+    scratch: &mut Vec<u8>,
+    run: impl FnOnce(&mut Vec<u8>) -> FileResult,
+) -> FileResult {
+    // Return exactly one result even when a decoder unwinds. The
+    // drain waits for this slot before publishing later markers.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(scratch))).unwrap_or_else(|_| {
+        FileResult {
+            scratch: std::mem::take(scratch),
+            data: Err(()),
+            io: IoStats::default(),
+        }
+    })
 }
 
 struct FileWorker {
@@ -326,16 +358,13 @@ impl FileWorker {
             .name(format!("xenora-storage-{index}"))
             .spawn(move || {
                 apply_host_qos(QOS_CLASS_UTILITY);
-                while let Ok(job) = jobs.recv() {
-                    // Return exactly one result even when a decoder unwinds. The
-                    // drain waits for this slot before publishing later markers.
-                    let result =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run()))
-                            .unwrap_or_else(|_| FileResult {
-                                scratch: Vec::new(),
-                                data: Err(()),
-                                io: IoStats::default(),
-                            });
+                while let Ok(mut job) = jobs.recv() {
+                    // Take the scratch out of the job so the unwind
+                    // guard can recover its allocation on panic (see
+                    // `run_job_guarded`); a successful run takes it
+                    // into the result, leaving both buffers empty here.
+                    let mut scratch = std::mem::take(&mut job.scratch);
+                    let result = run_job_guarded(&mut scratch, |scratch| job.run(scratch));
                     if send_results.send(result).is_err() {
                         break;
                     }
@@ -829,5 +858,39 @@ mod worker_copy_tests {
         assert_eq!(got, from_hex(EXPECTED));
         // The retained buffer was consumed by the decode.
         assert_eq!(pool_accounting(&pool), (0, 0));
+    }
+
+    #[test]
+    fn panicked_job_recovers_scratch_and_fails_result() {
+        // A read/decode panic must still yield exactly one failure
+        // result (larpcity/larp#4370/#4371), and the slot's warm
+        // scratch allocation must survive for the next job instead
+        // of being dropped with the unwound job.
+        let mut scratch = sized_buffer(64);
+        let result = run_job_guarded(&mut scratch, |scratch| {
+            scratch.clear();
+            scratch.extend_from_slice(&[1, 2, 3]);
+            panic!("simulated decoder panic");
+        });
+        assert!(matches!(result.data, Err(())));
+        assert_eq!(result.scratch.capacity(), 64);
+        // The guard took the buffer out of the caller's slot.
+        assert_eq!(scratch.capacity(), 0);
+    }
+
+    #[test]
+    fn successful_job_result_passes_through_guard() {
+        let mut scratch = sized_buffer(32);
+        let result = run_job_guarded(&mut scratch, |scratch| FileResult {
+            scratch: std::mem::take(scratch),
+            data: Ok(FileData::Plain),
+            io: IoStats {
+                read_bytes: 32,
+                ..IoStats::default()
+            },
+        });
+        assert!(matches!(result.data, Ok(FileData::Plain)));
+        assert_eq!(result.scratch.capacity(), 32);
+        assert_eq!(result.io.read_bytes, 32);
     }
 }

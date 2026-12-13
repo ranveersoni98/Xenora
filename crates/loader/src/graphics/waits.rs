@@ -82,6 +82,22 @@ impl GraphicsContext {
     /// Inspect tracked fences and drain all pending Win32 event handles whose
     /// target fence values have been reached on the GPU or CPU.
     pub fn poll_ready_fence_events(&mut self) -> Result<Vec<u64>, GraphicsError> {
+        // Drain held signals before evaluating events: a producer can
+        // advance a fence without a drain trigger here — async submission
+        // collection (`signal_completed`, frame/execute.rs) sets
+        // `last_signal` directly — leaving signals behind it
+        // satisfied-but-undrained until an unrelated signal, an execute
+        // on the consumer queue, or a present, so a guest parked on the
+        // held signal's event stalls on work already done. Same shape as
+        // skuza-oss/vodka#641 ("a later signal then skipped the drain
+        // even after the fence reached its target"; regression test
+        // `fence_wait_releases_the_following_signal_without_a_present`).
+        // Best-effort and peek-not-pop: a failed native signal stays at
+        // the front for the next poll.
+        let queues: Vec<GraphicsHandle> = self.queues.keys().copied().collect();
+        for queue in queues {
+            let _ = self.drain_pending_signals(queue);
+        }
         let mut ready = Vec::new();
         let mut remaining = Vec::with_capacity(self.fence_events.len());
         let now = monotonic_nanos();
@@ -950,5 +966,36 @@ mod wait_promptness_tests {
         assert_eq!(g.fence_completed_value(out).unwrap(), 5);
         assert_eq!(g.fence_completed_value(out2).unwrap(), 7);
         assert!(g.queues[&queue].pending_signals.is_empty());
+    }
+
+    /// Vodka#641 analogue
+    /// (`fence_wait_releases_the_following_signal_without_a_present`):
+    /// a producer that advances `last_signal` without going through
+    /// `fence_signal`/`queue_signal` — the residual state async
+    /// submission collection (`signal_completed`) leaves — must still
+    /// release the following held signal when parked guests poll fence
+    /// events, with no present.
+    #[test]
+    fn event_poll_releases_held_signal_after_undrained_producer_advance() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let queue = g
+            .create_command_queue(device, CommandListType::Direct)
+            .unwrap();
+        let gate = g.create_fence(device, 0).unwrap();
+        let out = g.create_fence(device, 0).unwrap();
+        g.queue_wait(queue, gate, 3).unwrap();
+        g.queue_signal(queue, out, 5).unwrap();
+        assert!(!g.set_fence_event_on_completion(out, 5, 0x777).unwrap());
+
+        // Producer advance with no drain trigger.
+        g.fences.get_mut(&gate).unwrap().last_signal = 3;
+        assert_eq!(g.fence_completed_value(out).unwrap(), 0);
+
+        assert_eq!(g.poll_ready_fence_events().unwrap(), vec![0x777]);
+        assert_eq!(g.fence_completed_value(out).unwrap(), 5);
+        assert!(g.queues[&queue].pending_signals.is_empty());
+        g.destroy_fence(out).unwrap();
+        g.destroy_fence(gate).unwrap();
     }
 }

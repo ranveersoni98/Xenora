@@ -1301,14 +1301,13 @@ fn start_timer_wait(
         return Ok(CallbackStart::Return(0));
     }
     if cancel {
+        // Cancel pending callbacks, but do not return yet: with
+        // `fCancelPendingCallbacks`, Windows still waits until every
+        // already-associated callback completes (a disassociated one
+        // no longer counts). Fall through to the associated check
+        // below, which blocks and retries; the retry re-runs this
+        // idempotent cancellation, then returns once drained.
         tp.cancel_timer_pending(timer);
-        state
-            .threads
-            .lock()
-            .expect("guest thread table")
-            .waits
-            .remove(&teb);
-        return Ok(CallbackStart::Return(0));
     }
     if tp
         .timers
@@ -1478,14 +1477,12 @@ fn start_wait_wait(
         return Ok(CallbackStart::Return(0));
     }
     if cancel {
+        // As for timers: cancel pending registrations, but still wait
+        // for already-associated callbacks to complete (disassociated
+        // callbacks do not count). Fall through to the associated
+        // check below; on retry the idempotent cancellation runs
+        // again and the wait returns once the associated count is 0.
         tp.cancel_wait_pending(wait);
-        state
-            .threads
-            .lock()
-            .expect("guest thread table")
-            .waits
-            .remove(&teb);
-        return Ok(CallbackStart::Return(0));
     }
     if tp.waits.get(&wait).is_some_and(|wait| wait.associated > 0) {
         let now = state.clock.performance_count();
@@ -3564,6 +3561,109 @@ mod tests {
         disassociate_via_handler(&state, &mut memory, worker_teb, worker_token);
         assert!(matches!(
             start_wait_wait(&state, &work_args(wait, false), MAIN_TEB),
+            Ok(CallbackStart::Return(0))
+        ));
+        {
+            let tp = state.threadpool().lock().unwrap();
+            let object = tp.waits.get(&wait).unwrap();
+            assert_eq!((object.running, object.associated), (1, 0));
+        }
+        finish_pool_worker(&state, &mut memory, 0);
+        {
+            let tp = state.threadpool().lock().unwrap();
+            let timer = tp.timers.get(&timer).unwrap();
+            assert_eq!((timer.running, timer.associated), (0, 0));
+            let wait_object = tp.waits.get(&wait).unwrap();
+            assert_eq!((wait_object.running, wait_object.associated), (0, 0));
+            assert!(tp.pool_workers.is_empty());
+        }
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    /// `fCancelPendingCallbacks = TRUE` cancels pending timer/wait
+    /// callbacks but must still wait for already-associated callbacks
+    /// to finish; a disassociated callback releases the cancel-wait
+    /// while still physically running (same rule as work objects).
+    #[test]
+    fn cancelling_timer_and_wait_waits_for_associated_callbacks() {
+        let (state, mut memory, _main_id) = attached_state();
+
+        let timer = {
+            let mut tp = state.threadpool().lock().unwrap();
+            let timer = tp.create_timer(CALLBACK, CONTEXT).unwrap();
+            assert!(tp.set_timer(timer, Some(0), 0));
+            timer
+        };
+        pump_legacy(&state, MAIN_TEB, &mut memory).unwrap();
+        let (worker_teb, worker_token) = {
+            let tp = state.threadpool().lock().unwrap();
+            assert_eq!(tp.pool_workers.len(), 1);
+            assert_eq!(tp.pool_workers[0].kind, CallbackObject::Timer(timer));
+            (tp.pool_workers[0].teb, tp.pool_workers[0].token)
+        };
+        assert!(matches!(
+            start_timer_wait(&state, &work_args(timer, true), MAIN_TEB),
+            Err(ExitReason::GuestBlocked)
+        ));
+        {
+            let tp = state.threadpool().lock().unwrap();
+            let object = tp.timers.get(&timer).unwrap();
+            assert_eq!(
+                (
+                    object.pending,
+                    object.due,
+                    object.running,
+                    object.associated
+                ),
+                (0, None, 1, 1)
+            );
+        }
+        disassociate_via_handler(&state, &mut memory, worker_teb, worker_token);
+        assert!(matches!(
+            start_timer_wait(&state, &work_args(timer, true), MAIN_TEB),
+            Ok(CallbackStart::Return(0))
+        ));
+        {
+            let tp = state.threadpool().lock().unwrap();
+            let object = tp.timers.get(&timer).unwrap();
+            assert_eq!((object.running, object.associated), (1, 0));
+        }
+        finish_pool_worker(&state, &mut memory, 0);
+
+        let event = super::super::events::create_event_typed(&state, MAIN_TEB, 0, 1, 1, 0).unwrap();
+        let wait = {
+            let mut tp = state.threadpool().lock().unwrap();
+            let wait = tp.create_wait(CALLBACK, CONTEXT).unwrap();
+            assert!(tp.set_wait(wait, event, None, 0));
+            wait
+        };
+        pump_legacy(&state, MAIN_TEB, &mut memory).unwrap();
+        let (worker_teb, worker_token) = {
+            let tp = state.threadpool().lock().unwrap();
+            assert_eq!(tp.pool_workers.len(), 1);
+            assert_eq!(tp.pool_workers[0].kind, CallbackObject::Wait(wait));
+            (tp.pool_workers[0].teb, tp.pool_workers[0].token)
+        };
+        assert!(matches!(
+            start_wait_wait(&state, &work_args(wait, true), MAIN_TEB),
+            Err(ExitReason::GuestBlocked)
+        ));
+        {
+            let tp = state.threadpool().lock().unwrap();
+            let object = tp.waits.get(&wait).unwrap();
+            assert_eq!(
+                (
+                    object.pending,
+                    object.wait_handle,
+                    object.running,
+                    object.associated
+                ),
+                (0, None, 1, 1)
+            );
+        }
+        disassociate_via_handler(&state, &mut memory, worker_teb, worker_token);
+        assert!(matches!(
+            start_wait_wait(&state, &work_args(wait, true), MAIN_TEB),
             Ok(CallbackStart::Return(0))
         ));
         {

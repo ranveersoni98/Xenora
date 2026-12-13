@@ -1640,6 +1640,11 @@ impl GraphicsContext {
         dest: CpuDescriptorHandle,
         allow_large: bool,
     ) -> Result<(), GraphicsError> {
+        // BVH guard (MetalX lesson): an RT acceleration-structure SRV is
+        // refused by name before any decode/dispatch attempt; counted
+        // and sampled-logged in handles.rs.
+        desc.view_dimension
+            .refuse_raytracing_acceleration_structure()?;
         // PHOENIX_V70_PLACED_SRV: placed resources retained by the V16/V36.8
         // placement path live in phoenix_v16_msaa, not resources. Admit the
         // single-sample Texture2D view directly (MSAA views use the

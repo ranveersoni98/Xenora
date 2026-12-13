@@ -6,8 +6,12 @@
 //! about 125 Hz (8 ms polls) without blocking the guest or window threads.
 //! Short physical taps are kept published for a bounded window (see
 //! [`TapRetention`]) and, in `auto` mode with no pad connected, guest
-//! slot 0 is published as a neutral pad rather than disconnected. In `auto`
-//! mode (the bare `--controller` flag, also spelled `gamepad`) each pad is
+//! slot 0 is published as a neutral pad rather than disconnected —
+//! except that a latched physical Enter/Space/KP-Enter still presses
+//! A there (see `auto_fallback_keyboard_a`), so a title/profile
+//! picker that waits for an accept press stays passable on a machine
+//! with no pad. In `auto` mode (the bare `--controller` flag, also
+//! spelled `gamepad`) each pad is
 //! pushed into the guest's XInput slots through the loader's public
 //! `ServicesState::set_xinput_controller`, which is the same state the
 //! guest-facing `XInputGetState` and GameInput v0 services serialize. In
@@ -460,6 +464,27 @@ fn retained_snapshot(
 ) -> XInputControllerState {
     state.buttons = retention.apply(state.buttons, now_ms);
     state
+}
+
+/// Keyboard accept (A) for `auto` slot 0 when no physical pad is
+/// present, consuming the latched-keys snapshot exactly once per call.
+///
+/// The present-window loop already records physical keys whenever a
+/// controller was requested, but only `keyboard` mode consumed them,
+/// so in the default `auto` mode Enter/Space never reached the guest
+/// and a picker waiting for an accept press was stuck on a pad-less
+/// machine. This is the narrow fallback, at parity with scheduled
+/// keys: only the A bit of the latched snapshot (Enter/Space/KP-Enter
+/// per [`pressed_keys_to_xinput`]; WASD/sticks stay `keyboard`-mode
+/// only), OR-ed into slot 0 before tap retention, so a tap released
+/// between polls publishes one down sample and retention holds it
+/// like any other tap. The latch is drained on every call even when
+/// a pad is present (returning 0 then), so a tap made while a pad was
+/// connected cannot leak onto slot 0 later when the pad unplugs; a
+/// still-held Enter keeps publishing via the held set.
+fn auto_fallback_keyboard_a(shared: &SharedState, pad_present: bool) -> u16 {
+    let a = shared.keyboard_xinput_state_latched().buttons & xenora_input::buttons::A;
+    if pad_present { 0 } else { a }
 }
 
 /// Snapshot `auto` mode publishes for one slot. Slot 0 with no physical
@@ -1047,7 +1072,12 @@ fn poll_loop(
                         let mut physical = pads
                             .get(0)
                             .map_or_else(XInputControllerState::default, raw_to_xinput);
-                        physical.buttons |= scheduled_buttons;
+                        // Pad-less accept fallback (see
+                        // `auto_fallback_keyboard_a`): latched
+                        // Enter/Space, drained every tick, published
+                        // only while no pad is present.
+                        let keyboard_a = auto_fallback_keyboard_a(&shared, !pads.is_empty());
+                        physical.buttons |= scheduled_buttons | keyboard_a;
                         if synth_press && pads.is_empty() {
                             synth_tick = synth_tick.wrapping_add(1);
                             physical.buttons |= synth_pulse_buttons(synth_tick);
@@ -1322,8 +1352,9 @@ fn poll_native() -> Vec<RawPad> {
 mod tests {
     use super::{
         ControllerMode, KeyEdge, KeyScheduleEntry, RawPad, ScheduledKeys, SharedState,
-        TapRetention, auto_slot_snapshot, key_edges, mode_from_env_value, parse_key_schedule,
-        pressed_keys_to_xinput, raw_to_xinput, synth_pulse_buttons, synth_pulse_started,
+        TapRetention, auto_fallback_keyboard_a, auto_slot_snapshot, key_edges, mode_from_env_value,
+        parse_key_schedule, pressed_keys_to_xinput, raw_to_xinput, synth_pulse_buttons,
+        synth_pulse_started,
     };
     use xenora_input::controller::element;
     use xenora_loader::services::XInputControllerState;
@@ -1609,6 +1640,39 @@ mod tests {
             vec![keycode::RETURN, keycode::SPACE]
         );
         assert_eq!(shared.pressed_keys_latched(), vec![keycode::SPACE]);
+    }
+
+    #[test]
+    fn auto_without_pad_publishes_a_latched_enter_tap_once() {
+        use xenora_input::buttons;
+        use xenora_input::keyboard::keycode;
+
+        // Pad-less `auto`: an Enter tap entirely between polls reaches
+        // slot 0 as A exactly once (the scheduled-key parity path),
+        // and is not A-only leakage from other keys.
+        let shared = SharedState::new();
+        shared.record_key(keycode::RETURN, true);
+        shared.record_key(keycode::RETURN, false);
+        assert_eq!(auto_fallback_keyboard_a(&shared, false), buttons::A);
+        assert_eq!(auto_fallback_keyboard_a(&shared, false), 0);
+
+        // A held Enter keeps publishing through the held set, and a
+        // WASD key (left stick in keyboard mode) never becomes A here.
+        shared.record_key(keycode::KP_ENTER, true);
+        shared.record_key(keycode::ANSI_W, true);
+        assert_eq!(auto_fallback_keyboard_a(&shared, false), buttons::A);
+        assert_eq!(auto_fallback_keyboard_a(&shared, false), buttons::A);
+        shared.record_key(keycode::KP_ENTER, false);
+        shared.record_key(keycode::ANSI_W, false);
+        // Latch already consumed above and nothing held: no stale A.
+        assert_eq!(auto_fallback_keyboard_a(&shared, false), 0);
+
+        // Pad present: the latch is drained and discarded, so the tap
+        // cannot fire later when the pad unplugs.
+        shared.record_key(keycode::SPACE, true);
+        shared.record_key(keycode::SPACE, false);
+        assert_eq!(auto_fallback_keyboard_a(&shared, true), 0);
+        assert_eq!(auto_fallback_keyboard_a(&shared, false), 0);
     }
 
     #[test]

@@ -2567,7 +2567,11 @@ impl Scheduler {
     /// Bink-ring audit: a forced token fabricates a completion no producer
     /// posted, so default runs never inject one (see
     /// `stall_breaker_enabled_from`); `XENORA_STALL_BREAKER=1` re-enables
-    /// this lost-post recovery for diagnosis.
+    /// this lost-post recovery for diagnosis. Object (handle) waits are
+    /// excluded outright (wr35 queue-pop AV, same class as the wr26 ring
+    /// ticket): the only remaining eligible shapes are non-Objects waits,
+    /// which `force_semaphore_token_for_id` does not inject into, so the
+    /// breaker is currently inert by design pending a lost-post root fix.
     fn force_longparked_semaphore_tokens(&self, turns: usize, memory: &GuestMemory) {
         const MIN_AGE_TURNS: usize = 50_000;
         const MIN_INTERVAL_TURNS: usize = 4_096;
@@ -2628,6 +2632,24 @@ impl Scheduler {
             // Futex-lock waiters re-CAS their lock word and arbitrate
             // safely; ticket waiters must only wake on a real producer
             // post, which increments the ticket they park on.
+            // Object-wait exclusion (wr35 proof): handle waits proceed
+            // on wake without rechecking any guest lock word, so a
+            // fabricated token manufactures an empty-queue pop (thread
+            // 16816: token on its semaphore, resume 2 generations
+            // later, NULL head deref). Same unsafe class as the ring
+            // ticket below, generalised: no Objects waiter is ever
+            // force-tokened.
+            if table.wait_is_object_wait(id) {
+                static SKIPPED_OBJ: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let n = SKIPPED_OBJ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n == 1 || n % 1024 == 0 {
+                    eprintln!(
+                        "[stall-breaker] skipped forced token for object-wait thread={id} occurrence={n} (handle waits proceed on wake without recheck; wr35 queue-pop AV)"
+                    );
+                }
+                continue;
+            }
             if table.wait_stack_references_ring_ticket(memory, id) {
                 static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let n = SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;

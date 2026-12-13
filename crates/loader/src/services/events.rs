@@ -1589,7 +1589,7 @@ pub(super) fn force_semaphore_token(
     static FORCED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = FORCED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     eprintln!(
-        "[stall-breaker] forced semaphore token ptr={waitable_ptr:#x} occurrence={n} count=0->1 maximum={maximum} gen={} (futex waiter parked past stall bound; lock-word CAS recheck arbitrates, ticket/count recheck unverified)",
+        "[stall-breaker] forced semaphore token ptr={waitable_ptr:#x} occurrence={n} count=0->1 maximum={maximum} gen={} (waiter recheck unverified; object waits excluded by caller)",
         state.hooks.wake_generation()
     );
     wake_object_waiters(state);

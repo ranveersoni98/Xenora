@@ -54,9 +54,21 @@ impl CallbackTask for DispatchTask {
             self.state.gdk_queue_changed.notify_all();
             self.state.hooks.signal();
         }
-        if let CallbackKind::XAsyncRunWork { block } = self.kind {
+        let run_block = match self.kind {
+            CallbackKind::XAsyncRunWork { block } => Some((block, None)),
+            CallbackKind::XAsyncScheduleWork { block, generation } => {
+                Some((block, Some(generation)))
+            }
+            _ => None,
+        };
+        if let Some((block, generation)) = run_block {
             let hr = result & 0xffff_ffff;
-            if hr != 0x8000_000A {
+            // Scheduled DoWork auto-completes on any terminal return
+            // (reference model), generation-guarded like the pump paths.
+            let applicable = generation.is_none_or(|generation| {
+                super::xasync::scheduled_work_is_current(&self.state, block, generation)
+            });
+            if applicable && hr != 0x8000_000A {
                 if let Some(outcome) =
                     super::xasync::complete_from_run(&self.state, teb, memory, block, hr)?
                 {

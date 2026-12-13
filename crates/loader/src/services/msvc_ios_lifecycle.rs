@@ -586,21 +586,49 @@ pub(super) fn basic_istream_vbase_dtor_typed(
     destroy_basic_istream_vbase(memory, &state.msvc_ios_storage, object)
 }
 
-/// basic_iostream constructor, narrow spelling.
+/// basic_iostream constructor, narrow spelling. The hidden MS x64
+/// most-derived argument mirrors the wide spelling: nonzero retains
+/// the complete-object contract (ios subobject at +32); zero is a
+/// base-subobject construction whose shared ios offset the caller-
+/// owned vbtables resolve (a live title's derived stream object
+/// carries its ios subobject at +0x98, not +32 — writing +32 leaves
+/// the guest's rdbuf/locale fields zero and it faults on first use).
 pub(super) fn basic_iostream_ctor_typed(
     state: &ServicesState,
     memory: &mut GuestMemory,
     object: u64,
     buffer: u64,
+    most_derived: u64,
 ) -> Result<u64, ExitReason> {
-    construct_basic_iostream(memory, object, buffer, false, &state.msvc_locale_shared)
+    if most_derived as u32 != 0 {
+        return construct_basic_iostream(memory, object, buffer, false, &state.msvc_locale_shared);
+    }
+    // Hidden-arg zero is ambiguous: genuine base constructions carry
+    // sane agreeing vbtable displacements, while complete-object
+    // callers that declare only (this, buffer) leave the register
+    // unset. Resolution success (both displacements sane and
+    // agreeing) is strong evidence of the base shape; on any
+    // resolution failure fall back to the complete-object layout
+    // instead of faulting on a pattern-filled vbtable word.
+    let Ok(ios) = iostream_base(memory, object) else {
+        return construct_basic_iostream(memory, object, buffer, false, &state.msvc_locale_shared);
+    };
+    memory
+        .read_u64(field(object, IOSTREAM_GCOUNT)?)
+        .map_err(ExitReason::MemoryFault)?;
+    initialize(memory, ios, buffer, false, false, &state.msvc_locale_shared)?;
+    memory
+        .write_u64(field(object, IOSTREAM_GCOUNT)?, 0)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(object)
 }
 
 /// basic_iostream constructor, wide spelling.
-// PHOENIX XCIV: resolve the caller-owned wide iostream virtual base.
+// PHOENIX XCIV: resolve the caller-owned iostream virtual base (wide
+// spelling first; the narrow spelling shares the same resolution).
 // The hidden MS x64 constructor argument is a 32-bit integer. A zero
 // identifies a base-subobject construction, whose vbtables the caller owns.
-fn wide_iostream_base(memory: &GuestMemory, object: u64) -> Result<u64, ExitReason> {
+fn iostream_base(memory: &GuestMemory, object: u64) -> Result<u64, ExitReason> {
     let first = memory.read_u64(object).map_err(ExitReason::MemoryFault)?;
     let second_base = field(object, 16)?;
     let second = memory
@@ -637,7 +665,7 @@ pub(super) fn wide_basic_iostream_ctor_typed(
         // Retain the existing bounded complete-object contract.
         return construct_basic_iostream(memory, object, buffer, true, &state.msvc_locale_shared);
     }
-    let ios = wide_iostream_base(memory, object)?;
+    let ios = iostream_base(memory, object)?;
     // Validate the gcount location before allocating/initializing the base.
     memory
         .read_u64(field(object, IOSTREAM_GCOUNT)?)
@@ -666,7 +694,7 @@ pub(super) fn basic_iostream_dtor_typed(
 // Keep the historical complete-object synthetic fixture contract by default.
 fn wide_iostream_base_dtor(memory: &GuestMemory, adjusted: u64) -> Result<u64, ExitReason> {
     let object = adjusted.checked_sub(IOSTREAM_IOS).ok_or(LIMIT)?;
-    let ios = wide_iostream_base(memory, object)?;
+    let ios = iostream_base(memory, object)?;
     // Refuse unrelated/unreadable objects instead of falling back to cleanup
     // at an invented offset. The separate basic_ios dtor owns the locale.
     memory

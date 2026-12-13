@@ -1,3 +1,28 @@
+/// Cached `XENORA_EVENT_TRACE=1` gate (same env check the raise trace used
+/// inline), so the raise path pays one OnceLock load, not an env lookup.
+fn event_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("XENORA_EVENT_TRACE").is_some_and(|v| v == "1"))
+}
+
+// Sampled raise tracing: first 100 raises per exception code, then every
+// 10,000th. Counters are only touched when the gate above is on.
+static RAISE_TRACE_COUNTS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::BTreeMap<u32, u64>>,
+> = std::sync::OnceLock::new();
+
+fn raise_trace_sampled(code: u32) -> bool {
+    if !event_trace_enabled() {
+        return false;
+    }
+    let counts =
+        RAISE_TRACE_COUNTS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let mut counts = counts.lock().expect("raise trace counters");
+    let count = counts.entry(code).or_default();
+    *count = count.saturating_add(1);
+    *count <= 100 || *count % 10_000 == 0
+}
+
 /// The unhandled-exception filter returned to [`FILTER_RETURN`] with its
 /// result in EAX.
 pub(crate) fn filter_resume(
@@ -116,6 +141,13 @@ pub(crate) fn raise_record(
         return Err(ExitReason::InvalidUnwind);
     }
     let (origin, scratch) = caller(cpu, memory)?;
+    // Sampled raise trace: first 100 per exception code, then every 10,000th.
+    if raise_trace_sampled(code) {
+        eprintln!(
+            "[event-trace] raise code={code:#x} flags={flags:#x} rip={:#x} teb={:#x}",
+            origin.rip, cpu.gs_base
+        );
+    }
     let record = scratch + RECORD_AT;
     memory
         .write_bytes(record, &[0; RECORD_SIZE as usize])

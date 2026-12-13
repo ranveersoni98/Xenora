@@ -1,3 +1,20 @@
+// Sampled per-call service tracing: first 200 calls per symbol, then every
+// 10,000th. The map/counter is only touched when a trace gate is on
+// (the gates themselves are OnceLock-cached in trace_flags.rs), so the
+// tracing-off hot path stays allocation-free apart from that cached check.
+static SERVICE_TRACE_COUNTS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::BTreeMap<usize, u64>>,
+> = std::sync::OnceLock::new();
+
+fn service_trace_sampled(service_idx: usize) -> bool {
+    let counts = SERVICE_TRACE_COUNTS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let mut counts = counts.lock().expect("service trace counters");
+    let count = counts.entry(service_idx).or_default();
+    *count = count.saturating_add(1);
+    *count <= 200 || *count % 10_000 == 0
+}
+
 impl ImportRegistry {
     /// Enter a guest callback from the task frame whose return slot is `slot`.
     fn enter_task_callback(
@@ -183,7 +200,11 @@ impl ImportRegistry {
             );
 
         if service_trace_enabled() || cxciii_trace {
-            if cxciii_trace {
+            // Sampled trace: one decision per call (first 200 per symbol,
+            // then every 10,000th) gates enter/leave and the nested
+            // CXCIII/phoenix-lv lines together, so pairs stay correlated.
+            let sampled = service_trace_sampled(service_idx);
+            if sampled && cxciii_trace {
                 eprintln!(
                     "[CXCIII] module={} symbol={:?} caller={:x?} rcx={:#x} rdx={:#x} r8={:#x} r9={:#x} context={:x?}",
                     descriptor.module,
@@ -196,11 +217,13 @@ impl ImportRegistry {
                     memory.read_u64(0x1575d59c0).ok(),
                 );
             }
-            eprintln!(
-                "[service-enter] module={} symbol={:?} status={:?}",
-                descriptor.module, descriptor.symbol, descriptor.status,
-            );
-            let phoenix_lv_trace = config_trace_enabled();
+            if sampled {
+                eprintln!(
+                    "[service-enter] module={} symbol={:?} status={:?}",
+                    descriptor.module, descriptor.symbol, descriptor.status,
+                );
+            }
+            let phoenix_lv_trace = sampled && config_trace_enabled();
             let phoenix_lv_rsp = cpu.get(Register::Rsp);
             let phoenix_lv_caller = if phoenix_lv_trace {
                 memory.read_u64(phoenix_lv_rsp).ok()
@@ -216,7 +239,7 @@ impl ImportRegistry {
             }
             let result = self.dispatch_service(service_idx, cpu, memory);
 
-            if cxciii_trace {
+            if sampled && cxciii_trace {
                 eprintln!(
                     "[CXCIII-return] module={} symbol={:?} result={result:?} rax={:#x} context={:x?}",
                     descriptor.module,
@@ -235,10 +258,12 @@ impl ImportRegistry {
                     returned, cpu.rip, cpu.get(Register::Rax),
                 );
             }
-            eprintln!(
-                "[service-leave] result={result:?} rax={:#x}",
-                cpu.get(Register::Rax),
-            );
+            if sampled {
+                eprintln!(
+                    "[service-leave] result={result:?} rax={:#x}",
+                    cpu.get(Register::Rax),
+                );
+            }
             return result;
         }
         let result = self.dispatch_service(service_idx, cpu, memory);

@@ -170,6 +170,12 @@ impl GraphicsContext {
     /// Normalizing here keeps a console-form bind resolvable at the draw
     /// without touching the draw-time decoder.
     fn decode_root_table_base(&self, value: u64) -> Option<(u32, usize, GpuDescriptorHandle)> {
+        // Shared-pool GPU handles carry only the shared slot index; resolve
+        // them through the live heap ranges first (the stateless decode
+        // below cannot map them back to an owning heap).
+        if let Some((handle, index)) = self.decode_gpu_descriptor_handle(value) {
+            return Some((handle.id, index as usize, GpuDescriptorHandle(value)));
+        }
         let (heap_id, index) = match Self::decode_descriptor_handle(value, true) {
             Some(decoded) => decoded,
             None => {

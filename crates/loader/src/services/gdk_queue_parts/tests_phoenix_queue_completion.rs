@@ -760,50 +760,33 @@ mod phoenix_queue_completion_tests {
             0
         );
         assert_ne!(memory.read_u64(0x1200).unwrap(), 0);
+        // Larp semantics: the association callback NEVER fires (the
+        // modeled user/device association never changes); sign-in
+        // queues nothing on the completion port.
         assert_eq!(
             state.gdk_queues.lock().unwrap().port_is_empty(queue, 1),
-            Some(false)
+            Some(true)
         );
 
-        // Dispatching the completion port delivers exactly once with
-        // (context, change) arguments; the record was written into the
-        // registration buffer at submission time.
-        let CallbackStart::Call {
-            mut task,
-            entry,
-            args,
-        } = registry
-            .start_callback_task(
-                MODULE,
-                &ImportName::Name("XTaskQueueDispatch".into()),
-                &Win64Args {
-                    rcx: queue,
-                    rdx: 1,
-                    r8: 0,
-                    r9: 0,
-                    rsp: 0x1800,
-                },
-                0,
-                &mut memory,
-                0,
-            )
-            .unwrap()
-        else {
-            panic!("expected association callback on completion dispatch");
-        };
-        assert_eq!(entry, 0x3000);
-        assert_eq!(args[0], 0xabc);
-        assert_eq!(args[2..], [0, 0]);
-        let change_buffer = args[1];
-        assert_ne!(change_buffer, 0);
-        let mut record = [0u8; 48];
-        memory.read_bytes(change_buffer, &mut record).unwrap();
-        assert_eq!(&record[..32], &[7u8; 32]);
-        assert_eq!(u64::from_le_bytes(record[32..40].try_into().unwrap()), 0);
-        assert_eq!(u64::from_le_bytes(record[40..48].try_into().unwrap()), 1);
+        // Dispatching the completion port therefore delivers nothing.
         assert!(matches!(
-            task.resume(0, 0, &mut memory).unwrap(),
-            CallbackStep::Return(1)
+            registry
+                .start_callback_task(
+                    MODULE,
+                    &ImportName::Name("XTaskQueueDispatch".into()),
+                    &Win64Args {
+                        rcx: queue,
+                        rdx: 1,
+                        r8: 0,
+                        r9: 0,
+                        rsp: 0x1800,
+                    },
+                    0,
+                    &mut memory,
+                    0,
+                )
+                .unwrap(),
+            CallbackStart::Return(0)
         ));
         assert!(matches!(
             registry
@@ -902,9 +885,11 @@ mod phoenix_queue_completion_tests {
                 .unwrap(),
             0
         );
+        // Never-fire semantics: sign-in queues no delivery, so the port
+        // is already empty before unregister.
         assert_eq!(
             state.gdk_queues.lock().unwrap().port_is_empty(queue, 1),
-            Some(false)
+            Some(true)
         );
 
         assert_eq!(

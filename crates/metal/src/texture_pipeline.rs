@@ -12,13 +12,15 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::sel;
 use objc2_metal::{
-    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
-    MTLCommandQueue, MTLDevice, MTLOrigin, MTLPixelFormat, MTLRegion, MTLResource,
-    MTLResourceOptions, MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
+    MTLAllocation, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus,
+    MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLOrigin, MTLPixelFormat, MTLRegion,
+    MTLResidencySet, MTLResidencySetDescriptor, MTLResource, MTLResourceOptions, MTLSize,
+    MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
 use xenora_texture::{SamplerError, TextureMetadata};
 
 use crate::MetalError;
+use crate::metalfx::macos_version;
 use crate::sampler::MetalSampler;
 
 /// Bytes per RGBA8 texel.
@@ -154,6 +156,15 @@ fn compute_rw_usage() -> MTLTextureUsage {
     MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite
 }
 
+/// Minimum macOS major version for `MTLResidencySet` /
+/// `MTLCommandBuffer.useResidencySet:` (`API_AVAILABLE(macos(15.0))` in
+/// `MTLResidencySet.h`). Pure so the staged-upload gate is testable
+/// without a GPU; below it, staged uploads run with no residency set,
+/// exactly as they did before per-submission pairing existed.
+const fn staging_residency_os_supported(major_version: isize) -> bool {
+    major_version >= 15
+}
+
 /// Safe wrapper owning a native Metal sampled 2D texture.
 ///
 /// The historical name says RGBA8: every constructor except
@@ -185,6 +196,14 @@ pub struct MetalRgba8Texture {
     /// buffer from an earlier, larger upload is safe to reuse at a
     /// smaller size. `None` until the first staged upload.
     staging_buffer: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    /// Lazily built residency set pairing this texture with the retained
+    /// staging buffer, attached per command buffer (`useResidencySet:`)
+    /// to every staged submission. `None` before the first staged upload,
+    /// when the OS/device lacks the residency-set selectors, and whenever
+    /// the staging buffer is replaced (the set would hold the old buffer).
+    /// Residency is advisory: with no set, Metal makes the resources
+    /// resident on demand, exactly as before this pairing existed.
+    staging_residency_set: Option<Retained<ProtocolObject<dyn MTLResidencySet>>>,
 }
 
 impl MetalRgba8Texture {
@@ -320,6 +339,7 @@ impl MetalRgba8Texture {
                 cpu_writable: storage == MTLStorageMode::Shared,
                 gpu_optimized: false,
                 staging_buffer: None,
+                staging_residency_set: None,
             })
         })
     }
@@ -755,6 +775,10 @@ impl MetalRgba8Texture {
     /// needs more than the retained capacity) instead of allocating a
     /// fresh Metal buffer per call. `peak_staging_bytes` reports the
     /// plan's peak *used* staging bytes, not the retained capacity.
+    /// Each submission's command buffer also carries the texture+staging
+    /// residency set (see [`Self::staging_residency_set_for`]), so the
+    /// pair is declared resident for exactly the blits that touch it
+    /// instead of relying on on-demand residency faults mid-upload.
     fn execute_staged_plan<'s>(
         &mut self,
         queue: &ProtocolObject<dyn MTLCommandQueue>,
@@ -763,6 +787,13 @@ impl MetalRgba8Texture {
     ) -> Result<StagedUploadReport, MetalError> {
         let staging_len = plan.iter().map(|s| s.staging_bytes).max().unwrap_or(0);
         let staging = self.staging_buffer_for(staging_len)?;
+        // Built (or reused) once per call, after the staging buffer is
+        // final for this call, and attached to every submission below.
+        let residency_set = if plan.is_empty() {
+            None
+        } else {
+            self.staging_residency_set_for(&staging)?
+        };
         let mut copied = 0;
         for submission in plan {
             for copy in &submission.copies {
@@ -783,7 +814,9 @@ impl MetalRgba8Texture {
                 }
                 copied += copy.rows * tight;
             }
-            autoreleasepool(|_| self.encode_staged(queue, &staging, submission))?;
+            autoreleasepool(|_| {
+                self.encode_staged(queue, &staging, residency_set.as_deref(), submission)
+            })?;
         }
         Ok(StagedUploadReport {
             submissions: plan.len(),
@@ -809,13 +842,74 @@ impl MetalRgba8Texture {
             .newBufferWithLength_options(needed, MTLResourceOptions::StorageModeShared)
             .ok_or_else(|| MetalError::new("newBufferWithLength", "staging allocation failed"))?;
         self.staging_buffer = Some(Retained::clone(&buffer));
+        // The retained residency set pairs the texture with the *old*
+        // staging buffer; drop it so the next staged call rebuilds the
+        // pairing against this buffer instead of attaching a stale set.
+        // No in-flight command buffer can still use it: this executor
+        // waits for every submission before returning.
+        self.staging_residency_set = None;
         Ok(buffer)
+    }
+
+    /// The residency set pairing this texture with `staging`, built on
+    /// first use and retained on the texture. Returns `None` (the upload
+    /// then proceeds exactly as before) when the OS is older than
+    /// macOS 15 or the device lacks `newResidencySetWithDescriptor:error:`.
+    /// A set created here is committed and residency requested before any
+    /// command buffer attaches it, so no submission can reference a
+    /// resource the set does not yet hold.
+    fn staging_residency_set_for(
+        &mut self,
+        staging: &ProtocolObject<dyn MTLBuffer>,
+    ) -> Result<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>, MetalError> {
+        if let Some(set) = &self.staging_residency_set {
+            return Ok(Some(Retained::clone(set)));
+        }
+        let (major_version, ..) = macos_version();
+        if !staging_residency_os_supported(major_version) {
+            return Ok(None);
+        }
+        let device = self.texture.device();
+        if !device.respondsToSelector(sel!(newResidencySetWithDescriptor:error:)) {
+            return Ok(None);
+        }
+        let set = autoreleasepool(|_| {
+            let descriptor = MTLResidencySetDescriptor::new();
+            // SAFETY: `initialCapacity` only pre-sizes the set's internal
+            // arrays; 2 is exactly the texture + staging buffer pair.
+            unsafe {
+                descriptor.setInitialCapacity(2);
+            }
+            let set = device
+                .newResidencySetWithDescriptor_error(&descriptor)
+                .map_err(|error| {
+                    MetalError::new(
+                        "newResidencySetWithDescriptor",
+                        error.localizedDescription().to_string(),
+                    )
+                })?;
+            // `MTLTexture`/`MTLBuffer` conform to `MTLAllocation`
+            // through `MTLResource`; both objects outlive the set
+            // (retained on this texture / passed in by the caller).
+            let texture_alloc: &ProtocolObject<dyn MTLAllocation> =
+                ProtocolObject::from_ref(&*self.texture);
+            set.addAllocation(texture_alloc);
+            let staging_alloc: &ProtocolObject<dyn MTLAllocation> =
+                ProtocolObject::from_ref(staging);
+            set.addAllocation(staging_alloc);
+            set.commit();
+            set.requestResidency();
+            Ok::<_, MetalError>(set)
+        })?;
+        self.staging_residency_set = Some(Retained::clone(&set));
+        Ok(Some(set))
     }
 
     fn encode_staged(
         &self,
         queue: &ProtocolObject<dyn MTLCommandQueue>,
         staging: &ProtocolObject<dyn MTLBuffer>,
+        residency_set: Option<&ProtocolObject<dyn MTLResidencySet>>,
         submission: &StagedSubmission,
     ) -> Result<(), MetalError> {
         let command = queue
@@ -844,6 +938,19 @@ impl MetalRgba8Texture {
             }
         }
         blit.endEncoding();
+        // Per-command-buffer residency pairing: attach the pair's set
+        // after encoding, immediately before commit, on every blit path
+        // that touches the texture+staging pair (never queue-wide, so
+        // unrelated work on the caller's queue does not pin it resident).
+        if let Some(set) = residency_set {
+            if !command.respondsToSelector(sel!(useResidencySet:)) {
+                return Err(MetalError::new(
+                    MetalError::RESIDENCY_UNAVAILABLE,
+                    "MTLCommandBuffer lacks useResidencySet:",
+                ));
+            }
+            command.useResidencySet(set);
+        }
         command.commit();
         command.waitUntilCompleted();
         check_completed(&command)
@@ -990,8 +1097,15 @@ pub struct StagedUploadReport {
 /// Every level `0..desc.mips` must appear exactly once, because a Private
 /// texture has no defined contents for a level nobody writes. Each mip is
 /// checked like [`MetalRgba8Texture::upload_mip`] checks it. The budget must hold
-/// at least one row of the widest level. Rows are packed in level order, and a
-/// submission closes when the next row would exceed the budget.
+/// at least one row of the widest level. Rows are packed preferring the
+/// earliest level whose next row fits the submission's remaining budget, so
+/// a leftover smaller than the current level's row is filled with rows of a
+/// later, narrower level instead of closing the submission short (each
+/// submission is one command buffer and one completion wait when executed).
+/// A submission closes only when no remaining level's row fits. Mip levels
+/// are disjoint destinations, so interleaving levels inside one submission
+/// creates no aliasing hazard, and each level's copies still appear in
+/// increasing row order with every row planned exactly once.
 pub fn plan_staged_upload(
     desc: &Rgba8TextureDesc,
     mips: &[Rgba8MipLevel<'_>],
@@ -1022,11 +1136,10 @@ fn plan_staged(
         }
         *slot = Some(mip);
     }
-    let mut plan = Vec::new();
-    let mut current = StagedSubmission {
-        copies: Vec::new(),
-        staging_bytes: 0,
-    };
+    // Present levels in level order, with the next unplanned row of each.
+    // The upfront pitch check keeps every submission able to take at least
+    // one row, so the fill loop below always makes progress.
+    let mut work: Vec<(u32, usize, usize, usize)> = Vec::new();
     for (level, mip) in by_level.iter().enumerate() {
         let Some(mip) = mip else {
             if fill_all {
@@ -1047,41 +1160,51 @@ fn plan_staged(
                 ),
             ));
         }
-        let mut row = 0;
-        while row < mip.height {
-            let fit = (budget.max_bytes - current.staging_bytes) / pitch;
-            if fit == 0 {
-                // Unreachable after the row check above, but an empty submission
-                // that cannot take one row must never loop.
-                if current.copies.is_empty() {
-                    return Err(MetalError::new(
-                        "staging budget",
-                        "a row does not fit an empty staging buffer",
-                    ));
-                }
-                plan.push(std::mem::replace(
-                    &mut current,
-                    StagedSubmission {
-                        copies: Vec::new(),
-                        staging_bytes: 0,
-                    },
-                ));
-                continue;
-            }
-            let rows = fit.min(mip.height - row);
+        work.push((mip.level, mip.width, pitch, mip.height));
+    }
+    let mut next_row = vec![0usize; work.len()];
+    let mut plan = Vec::new();
+    while work
+        .iter()
+        .zip(&next_row)
+        .any(|((_, _, _, height), row)| row < height)
+    {
+        let mut current = StagedSubmission {
+            copies: Vec::new(),
+            staging_bytes: 0,
+        };
+        loop {
+            let remaining = budget.max_bytes - current.staging_bytes;
+            // Earliest level whose next row fits the leftover; later levels
+            // have narrower rows, so this fills space a wide level cannot.
+            let Some(idx) = work
+                .iter()
+                .zip(&next_row)
+                .position(|((_, _, pitch, height), row)| row < height && *pitch <= remaining)
+            else {
+                break;
+            };
+            let (level, width, pitch, height) = work[idx];
+            let rows = (remaining / pitch).min(height - next_row[idx]);
             current.copies.push(StagedCopy {
-                level: mip.level,
+                level,
                 x: 0,
-                first_row: row,
+                first_row: next_row[idx],
                 rows,
-                width: mip.width,
+                width,
                 staging_offset: current.staging_bytes,
             });
             current.staging_bytes += rows * pitch;
-            row += rows;
+            next_row[idx] += rows;
         }
-    }
-    if !current.copies.is_empty() {
+        if current.copies.is_empty() {
+            // Unreachable after the pitch check above, but an empty submission
+            // must never loop.
+            return Err(MetalError::new(
+                "staging budget",
+                "a row does not fit an empty staging buffer",
+            ));
+        }
         plan.push(current);
     }
     Ok(plan)
@@ -1427,6 +1550,15 @@ mod tests {
     }
 
     #[test]
+    fn staging_residency_gate_is_macos_15() {
+        // `MTLResidencySet` is macOS 15+; the gate is pure so both sides
+        // of the boundary are pinned without a GPU.
+        assert!(!staging_residency_os_supported(14));
+        assert!(staging_residency_os_supported(15));
+        assert!(staging_residency_os_supported(26));
+    }
+
+    #[test]
     fn budget_must_be_a_non_zero_texel_multiple() {
         assert!(StagingBudget::new(0).is_err());
         assert!(StagingBudget::new(6).is_err());
@@ -1462,21 +1594,54 @@ mod tests {
     }
 
     #[test]
-    fn a_submission_closes_when_the_next_row_does_not_fit() {
-        // A 40-byte budget holds one 32-byte row of level 0, then two 16-byte rows of
-        // level 1 and the single 8-byte row of level 2 together.
+    fn leftover_is_filled_by_a_narrower_later_level() {
+        // A 40-byte budget holds one 32-byte row of level 0 with 8 bytes
+        // left over: too small for level 1's 16-byte rows, but exactly one
+        // 8-byte row of level 2, which fills the first submission instead
+        // of closing it short. The remaining level-0 rows then stand alone
+        // and level 1's two rows share the last submission.
         let desc = Rgba8TextureDesc::new(8, 4, 3).unwrap();
         let plan = plan(desc, 40);
         assert_eq!(plan.len(), 5);
-        for (row, submission) in plan[..4].iter().enumerate() {
-            assert_eq!(submission.copies, [full_copy(&desc, 0, row, 1, 0)]);
+        assert_eq!(
+            plan[0].copies,
+            [full_copy(&desc, 0, 0, 1, 0), full_copy(&desc, 2, 0, 1, 32)]
+        );
+        assert_eq!(plan[0].staging_bytes, 40);
+        for (row, submission) in plan[1..4].iter().enumerate() {
+            assert_eq!(submission.copies, [full_copy(&desc, 0, row + 1, 1, 0)]);
             assert_eq!(submission.staging_bytes, 32);
         }
+        assert_eq!(plan[4].copies, [full_copy(&desc, 1, 0, 2, 0)]);
+        assert_eq!(plan[4].staging_bytes, 32);
+    }
+
+    #[test]
+    fn lookahead_fill_drops_a_submission() {
+        // A 56-byte budget: level 0 rows are 32 bytes, so closing on the
+        // first row that does not fit wastes 24 bytes per level-0 row and
+        // needs five submissions. Filling each leftover with the narrower
+        // level-1 (16-byte) and level-2 (8-byte) rows packs the first
+        // submission to the full budget and needs only four.
+        let desc = Rgba8TextureDesc::new(8, 4, 3).unwrap();
+        let plan = plan(desc, 56);
+        assert_eq!(plan.len(), 4);
         assert_eq!(
-            plan[4].copies,
-            [full_copy(&desc, 1, 0, 2, 0), full_copy(&desc, 2, 0, 1, 32)]
+            plan[0].copies,
+            [
+                full_copy(&desc, 0, 0, 1, 0),
+                full_copy(&desc, 1, 0, 1, 32),
+                full_copy(&desc, 2, 0, 1, 48),
+            ]
         );
-        assert_eq!(plan[4].staging_bytes, 40);
+        assert_eq!(plan[0].staging_bytes, 56);
+        assert_eq!(
+            plan[1].copies,
+            [full_copy(&desc, 0, 1, 1, 0), full_copy(&desc, 1, 1, 1, 32)]
+        );
+        assert_eq!(plan[1].staging_bytes, 48);
+        assert_eq!(plan[2].copies, [full_copy(&desc, 0, 2, 1, 0)]);
+        assert_eq!(plan[3].copies, [full_copy(&desc, 0, 3, 1, 0)]);
     }
 
     #[test]

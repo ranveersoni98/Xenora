@@ -378,6 +378,17 @@ fn phoenix_xciii_dump(cpu: &CpuState) {
 
 
 fn emit_fault_diagnostics(phase: &str, reason: &ExitReason, cpu: &CpuState, memory: &GuestMemory) {
+    // Sampled guest-`int3` observability, ahead of the env-gated fault
+    // trace below: a deliberate guest `int3` (the title's deadlock-check
+    // tripwire shape) must leave a log line with RIP + thread even when
+    // fault tracing is off, exactly once per (RIP, thread), and alignment
+    // padding must not spam it. This only records the sighting — the
+    // caller still runs `exceptions::dispatch_fault` next, with RIP on
+    // the `int3`, so nothing is silently stepped over. The check is one
+    // enum compare on every fault and a byte fetch only for `0xCC`.
+    if *reason == ExitReason::IllegalInstruction(0xCC) {
+        crate::cpu::observe_guest_int3(cpu, memory);
+    }
     static ALL_FAULTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static NULL_FAULT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let all_faults =
@@ -566,5 +577,88 @@ fn guest_fault_context(cpu: &CpuState, memory: &GuestMemory) -> String {
     }
     report.push(']');
     report
+}
+
+#[cfg(test)]
+mod guest_int3_tests {
+    use super::emit_fault_diagnostics;
+    use crate::cpu::{
+        CpuState, ExitReason, GuestInt3Observation, guest_int3_sightings_for_test,
+        observe_guest_int3,
+    };
+    use crate::memory::{GuestMemory, MemoryPermissions};
+
+    // Unique RIP/TEB keys (the sighting registry is process-global and
+    // parallel tests share it), distinct from the cpu.rs guest-int3 tests.
+    const CODE_BASE: u64 = 0x3_0000;
+    const TEB: u64 = 0x7E57_3001;
+    const TEB_PAD: u64 = 0x7E57_3002;
+
+    fn memory_with(writes: &[(u64, &[u8])]) -> GuestMemory {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(CODE_BASE, 0x2000, MemoryPermissions::READ_WRITE_EXECUTE)
+            .expect("code region");
+        for &(address, bytes) in writes {
+            memory.write_bytes(address, bytes).expect("code bytes");
+        }
+        memory
+    }
+
+    fn cpu_at(rip: u64, teb: u64) -> CpuState {
+        let mut cpu = CpuState::new(rip, 0x8000_0000);
+        cpu.gs_base = teb;
+        cpu
+    }
+
+    /// The DBT decode-fault path reaches `emit_fault_diagnostics` before
+    /// exception dispatch: a non-padding guest `int3` must be recorded
+    /// (logged once) there even with the fault-trace env gates off, and
+    /// a repeat fault at the same RIP/thread must not log again.
+    #[test]
+    fn dbt_int3_fault_logs_once_per_rip_and_thread() {
+        let rip = CODE_BASE + 0x101;
+        let memory = memory_with(&[(rip - 1, &[0x90]), (rip, &[0xCC]), (rip + 1, &[0x90])]);
+        let cpu = cpu_at(rip, TEB);
+
+        emit_fault_diagnostics(
+            "decode",
+            &ExitReason::IllegalInstruction(0xCC),
+            &cpu,
+            &memory,
+        );
+        assert_eq!(guest_int3_sightings_for_test(rip, TEB), Some(1));
+
+        // Second fault at the same RIP/thread: counted as a duplicate
+        // sighting, not a second log line.
+        emit_fault_diagnostics(
+            "decode",
+            &ExitReason::IllegalInstruction(0xCC),
+            &cpu,
+            &memory,
+        );
+        assert_eq!(guest_int3_sightings_for_test(rip, TEB), Some(2));
+        assert_eq!(
+            observe_guest_int3(&cpu, &memory),
+            GuestInt3Observation::SuppressedDuplicate
+        );
+
+        // Alignment padding (a 0xCC run ending on the next 16-byte
+        // boundary) reached through the same path records nothing.
+        let pad_rip = CODE_BASE + 0xFFD;
+        let memory = memory_with(&[(pad_rip, &[0xCC, 0xCC, 0xCC])]);
+        let cpu = cpu_at(pad_rip, TEB_PAD);
+        emit_fault_diagnostics(
+            "decode",
+            &ExitReason::IllegalInstruction(0xCC),
+            &cpu,
+            &memory,
+        );
+        assert_eq!(guest_int3_sightings_for_test(pad_rip, TEB_PAD), None);
+        assert_eq!(
+            observe_guest_int3(&cpu, &memory),
+            GuestInt3Observation::SuppressedPadding
+        );
+    }
 }
 

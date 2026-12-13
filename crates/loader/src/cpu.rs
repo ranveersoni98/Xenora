@@ -531,6 +531,266 @@ mod prefix_tests {
     }
 }
 
+#[cfg(test)]
+mod guest_int3_tests {
+    use super::{
+        CpuState, ExitReason, GuestInt3Observation, Interpreter, guest_int3_log_line,
+        guest_int3_sightings_for_test, observe_guest_int3,
+    };
+    use crate::memory::{GuestMemory, MemoryPermissions};
+
+    // Distinct code bases and TEBs from every other test module: the
+    // sighting registry is process-global and keyed by (RIP, TEB), so
+    // unique keys keep these assertions independent of parallel tests.
+    const CODE_BASE: u64 = 0x1_0000;
+    const PAD_BASE: u64 = 0x2_0000;
+    const TEB_A: u64 = 0x7E57_1001;
+    const TEB_B: u64 = 0x7E57_1002;
+    const TEB_PAD: u64 = 0x7E57_2001;
+    const TEB_PAD_RET: u64 = 0x7E57_2002;
+
+    fn memory_with(base: u64, writes: &[(u64, &[u8])]) -> GuestMemory {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(base, 0x2000, MemoryPermissions::READ_WRITE_EXECUTE)
+            .expect("code region");
+        for &(address, bytes) in writes {
+            memory.write_bytes(address, bytes).expect("code bytes");
+        }
+        memory
+    }
+
+    fn cpu_at(rip: u64, teb: u64) -> CpuState {
+        let mut cpu = CpuState::new(rip, 0x8000_0000);
+        cpu.gs_base = teb;
+        cpu
+    }
+
+    #[test]
+    fn non_padding_int3_logs_once_per_rip_and_thread() {
+        // A lone 0xCC between NOPs, not in a run ending on a 16-byte
+        // boundary: the deliberate-tripwire shape.
+        let rip = CODE_BASE + 0x101;
+        let memory = memory_with(
+            CODE_BASE,
+            &[(rip - 1, &[0x90]), (rip, &[0xCC]), (rip + 1, &[0x90])],
+        );
+        let cpu = cpu_at(rip, TEB_A);
+
+        let line = guest_int3_log_line(&cpu, &memory);
+        assert!(line.contains("[guest-int3]"), "{line}");
+        assert!(line.contains("rip=0x10101"), "{line}");
+        assert!(line.contains("thread=0x7e571001"), "{line}");
+        assert!(line.contains("teb=0x7e571001"), "{line}");
+
+        assert_eq!(
+            observe_guest_int3(&cpu, &memory),
+            GuestInt3Observation::Logged
+        );
+        assert_eq!(guest_int3_sightings_for_test(rip, TEB_A), Some(1));
+
+        // Repeat hits on the same RIP/thread are counted, not re-logged.
+        assert_eq!(
+            observe_guest_int3(&cpu, &memory),
+            GuestInt3Observation::SuppressedDuplicate
+        );
+        assert_eq!(guest_int3_sightings_for_test(rip, TEB_A), Some(2));
+
+        // The same RIP on another guest thread logs separately.
+        let other = cpu_at(rip, TEB_B);
+        assert_eq!(
+            observe_guest_int3(&other, &memory),
+            GuestInt3Observation::Logged
+        );
+        assert_eq!(guest_int3_sightings_for_test(rip, TEB_B), Some(1));
+
+        // A non-int3 RIP records nothing.
+        let nop = cpu_at(rip - 1, TEB_A);
+        assert_eq!(
+            observe_guest_int3(&nop, &memory),
+            GuestInt3Observation::NotInt3
+        );
+        assert_eq!(guest_int3_sightings_for_test(rip - 1, TEB_A), None);
+    }
+
+    #[test]
+    fn alignment_padding_int3_runs_are_not_logged() {
+        // Three 0xCC bytes ending exactly at the next 16-byte boundary.
+        let rip = PAD_BASE + 0xFFD;
+        let memory = memory_with(
+            PAD_BASE,
+            &[
+                (rip, &[0xCC, 0xCC, 0xCC]),
+                // One 0xCC completing a boundary directly after a ret.
+                (PAD_BASE + 0xF0E, &[0xC3]),
+                (PAD_BASE + 0xF0F, &[0xCC]),
+            ],
+        );
+        let cpu = cpu_at(rip, TEB_PAD);
+        assert_eq!(
+            observe_guest_int3(&cpu, &memory),
+            GuestInt3Observation::SuppressedPadding
+        );
+        assert_eq!(
+            observe_guest_int3(&cpu, &memory),
+            GuestInt3Observation::SuppressedPadding
+        );
+        assert_eq!(guest_int3_sightings_for_test(rip, TEB_PAD), None);
+
+        let after_ret = cpu_at(PAD_BASE + 0xF0F, TEB_PAD_RET);
+        assert_eq!(
+            observe_guest_int3(&after_ret, &memory),
+            GuestInt3Observation::SuppressedPadding
+        );
+        assert_eq!(
+            guest_int3_sightings_for_test(PAD_BASE + 0xF0F, TEB_PAD_RET),
+            None
+        );
+    }
+
+    #[test]
+    fn interpreter_faults_at_int3_without_stepping_past_it() {
+        // `int3; hlt`: the interpreter must stop on the int3 (so exception
+        // dispatch / the scheduler sees the tripwire), with the sampled
+        // sighting recorded exactly once and RIP unmoved.
+        let rip = CODE_BASE + 0x201;
+        let teb = 0x7E57_1003;
+        let mut memory = memory_with(CODE_BASE, &[(rip, &[0xCC, 0xF4])]);
+        let mut interp = Interpreter::new(cpu_at(rip, teb), &mut memory, 8);
+        let result = interp.run();
+        assert_eq!(result.exit_reason, ExitReason::IllegalInstruction(0xCC));
+        assert_eq!(result.instructions_executed, 0);
+        assert_eq!(result.final_state.rip, rip);
+        assert_eq!(guest_int3_sightings_for_test(rip, teb), Some(1));
+    }
+}
+
+#[cfg(test)]
+mod guest_null_dispatch_tests {
+    use super::{
+        CpuState, ExitReason, GuestNullDispatchObservation, Interpreter, Register,
+        guest_null_dispatch_sightings_for_test, observe_guest_null_dispatch,
+    };
+    use crate::memory::{GuestMemory, MemoryError, MemoryPermissions};
+
+    // Distinct code base / TEBs from every other test module: the sighting
+    // registry is process-global and keyed by (dispatch RIP, TEB, op).
+    const CODE_BASE: u64 = 0x5_0000;
+    const STACK_BASE: u64 = 0x8000_0000;
+    const STACK_TOP: u64 = STACK_BASE + 0x8000;
+    const TEB: u64 = 0x7E57_3001;
+    const TEB_MAPPED: u64 = 0x7E57_3002;
+
+    fn memory_with(base: u64, writes: &[(u64, &[u8])]) -> GuestMemory {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(base, 0x2000, MemoryPermissions::READ_WRITE_EXECUTE)
+            .expect("code region");
+        memory
+            .map_region(STACK_BASE, 0x10000, MemoryPermissions::READ_WRITE)
+            .expect("stack region");
+        for &(address, bytes) in writes {
+            memory.write_bytes(address, bytes).expect("code bytes");
+        }
+        memory
+    }
+
+    fn cpu_at(rip: u64, teb: u64) -> CpuState {
+        let mut cpu = CpuState::new(rip, STACK_TOP);
+        cpu.gs_base = teb;
+        cpu
+    }
+
+    #[test]
+    fn call_and_jmp_through_a_zero_target_are_refused_at_the_call_site() {
+        // `call rax` (FF D0) with rax == 0: the #120 zeroed-vtable shape.
+        let call_rip = CODE_BASE + 0x301;
+        let mut memory = memory_with(CODE_BASE, &[(call_rip, &[0xFF, 0xD0, 0xF4])]);
+        let mut interp = Interpreter::new(cpu_at(call_rip, TEB), &mut memory, 8);
+        let result = interp.run();
+        assert_eq!(
+            result.exit_reason,
+            ExitReason::MemoryFault(MemoryError::UnmappedAddress(0))
+        );
+        assert_eq!(result.final_state.rip, 0);
+        assert_eq!(result.instructions_executed, 0);
+        // The pushed return address is intact for exception dispatch, as
+        // it would be after the fetch fault at 0 on the next step.
+        assert_eq!(result.final_state.get(Register::Rsp), STACK_TOP - 8);
+        assert_eq!(
+            memory
+                .read_u64(STACK_TOP - 8)
+                .expect("pushed return address"),
+            call_rip + 2
+        );
+        assert_eq!(
+            guest_null_dispatch_sightings_for_test(call_rip, TEB, 0),
+            Some(1)
+        );
+
+        // Repeat hits are still refused, counted but not re-logged.
+        let mut interp = Interpreter::new(cpu_at(call_rip, TEB), &mut memory, 8);
+        assert!(matches!(
+            interp.run().exit_reason,
+            ExitReason::MemoryFault(MemoryError::UnmappedAddress(0))
+        ));
+        assert_eq!(
+            guest_null_dispatch_sightings_for_test(call_rip, TEB, 0),
+            Some(2)
+        );
+
+        // `jmp rax` (FF E0) through 0 is refused the same way, logged
+        // under its own op tag at its own call site.
+        let jmp_rip = CODE_BASE + 0x501;
+        memory
+            .write_bytes(jmp_rip, &[0xFF, 0xE0, 0xF4])
+            .expect("jmp bytes");
+        let mut interp = Interpreter::new(cpu_at(jmp_rip, TEB), &mut memory, 8);
+        let result = interp.run();
+        assert_eq!(
+            result.exit_reason,
+            ExitReason::MemoryFault(MemoryError::UnmappedAddress(0))
+        );
+        assert_eq!(result.final_state.rip, 0);
+        assert_eq!(result.final_state.get(Register::Rsp), STACK_TOP);
+        assert_eq!(
+            guest_null_dispatch_sightings_for_test(jmp_rip, TEB, 1),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn non_null_and_mapped_zero_targets_are_not_refused() {
+        let memory = memory_with(CODE_BASE, &[]);
+        // A committed target other than 0 records nothing.
+        let cpu = cpu_at(CODE_BASE + 0x401, TEB);
+        assert_eq!(
+            observe_guest_null_dispatch(&cpu, &memory, CODE_BASE + 0x3FF, 0, "call"),
+            GuestNullDispatchObservation::NotNullDispatch
+        );
+        assert_eq!(
+            guest_null_dispatch_sightings_for_test(CODE_BASE + 0x3FF, TEB, 0),
+            None
+        );
+
+        // A deliberately mapped, fetchable page 0 is a legal target:
+        // dispatch to 0 there must not be refused or recorded.
+        let mut mapped_zero = GuestMemory::new();
+        mapped_zero
+            .map_region_with_data(0, 0x1000, MemoryPermissions::READ_WRITE_EXECUTE, &[0xF4])
+            .expect("page zero");
+        let cpu = cpu_at(0, TEB_MAPPED);
+        assert_eq!(
+            observe_guest_null_dispatch(&cpu, &mapped_zero, CODE_BASE + 0x401, 0, "call"),
+            GuestNullDispatchObservation::NotNullDispatch
+        );
+        assert_eq!(
+            guest_null_dispatch_sightings_for_test(CODE_BASE + 0x401, TEB_MAPPED, 0),
+            None
+        );
+    }
+}
+
 /// Result returned after running guest execution.
 #[derive(Debug)]
 pub struct ExecutionResult {
@@ -767,6 +1027,19 @@ pub(crate) fn take_bink_writeback_spans() -> Vec<BinkPlaneSpan> {
 /// the per-slice call site pays one thread-local peek in the common
 /// case where no watch return fired.
 ///
+/// Off-lock analogue of the reference model's fence-offlock read
+/// (BareMetalVI beta #1075: poll/wait/signal inspect an `Arc` snapshot
+/// without holding the title lock, and fall back when summary state is
+/// changing or obligations block it): this drain never blocks the
+/// scheduler turn on the graphics lock. It `try_lock`s first; on
+/// contention it returns empty with the spans still queued, so the
+/// next slice's drain retries. The caller discards the return value
+/// and already retries every slice, and the queue is bounded with the
+/// sampled-content hash as the documented fallback for spans dropped
+/// past the bound, so a deferred drain loses no freshness that the
+/// counted-store scope or content hash would not still cover. A
+/// poisoned lock proceeds via `into_inner`, as before.
+///
 /// Wired at the scheduler slice boundary (after
 /// `with_guest_write_epochs` has published that slice's counted
 /// stores): spans queued by the interpreter return watch during the
@@ -792,8 +1065,15 @@ pub(crate) fn drain_bink_writeback_spans(
     if !queued {
         return Vec::new();
     }
+    // Take the lock before draining the queue (the previous order):
+    // on contention the spans stay queued for the next slice instead
+    // of the scheduler turn blocking here behind a lock holder.
+    let mut graphics = match graphics.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::WouldBlock) => return Vec::new(),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+    };
     let spans = take_bink_writeback_spans();
-    let mut graphics = graphics.lock().unwrap_or_else(|e| e.into_inner());
     apply_bink_writeback_spans(&mut graphics, &spans)
 }
 
@@ -931,6 +1211,262 @@ pub(crate) fn bink_writeback_single_step(cpu: &CpuState, memory: &GuestMemory) -
         })
 }
 
+/// Outcome of recording one guest `int3` sighting (see
+/// [`observe_guest_int3`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GuestInt3Observation {
+    /// First non-padding sighting at this RIP on this guest thread: the
+    /// sampled log line was emitted.
+    Logged,
+    /// This RIP/thread already logged once; the sighting was counted in
+    /// the registry but not printed again.
+    SuppressedDuplicate,
+    /// The `int3` belongs to a run of `0xCC` alignment padding (see
+    /// `guest_int3_is_padding`); not logged and not counted.
+    SuppressedPadding,
+    /// The byte at RIP is not `0xCC` (or is unreadable); nothing recorded.
+    NotInt3,
+}
+
+/// Bounded sighting registry for the sampled guest-`int3` log, keyed by
+/// (RIP, guest TEB). The TEB (`gs_base`) is the guest-thread identity the
+/// writeback watch above already keys on. Counting happens only on the
+/// `int3` fault path, never in the per-instruction path, so the lock is
+/// paid once per faulting `int3`, not per executed instruction.
+static GUEST_INT3_SIGHTINGS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(u64, u64), u64>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+/// Cap on distinct (RIP, thread) pairs ever logged; past it, new pairs are
+/// suppressed silently rather than growing the registry without bound.
+const GUEST_INT3_MAX_SIGHTINGS: usize = 1024;
+
+/// Whether the `0xCC` run containing `rip` is alignment padding rather
+/// than a deliberately executed `int3`.
+///
+/// Padding shape (the MSVC/linker idiom): a run of at least two `0xCC`
+/// bytes that ends exactly on a 16-byte boundary (the next function
+/// start), or a single `0xCC` completing a 16-byte boundary immediately
+/// after a `ret` (`0xC3`). A lone `int3` at any other address — notably a
+/// conditional-branch trap target in the middle of code — is not padding
+/// under this heuristic and is reported. The Bink writeback watch has no
+/// alignment heuristic to reuse (it arms on exact entry/return RIPs), so
+/// this run-to-alignment shape is the gate used here.
+fn guest_int3_is_padding(rip: u64, memory: &GuestMemory) -> bool {
+    let byte = |address: u64| memory.fetch_instruction_byte(address).ok();
+    let mut forward = 0u64;
+    while forward < 64 && byte(rip.wrapping_add(forward)) == Some(0xCC) {
+        forward += 1;
+    }
+    let mut backward = 0u64;
+    while backward < 64 && rip > backward && byte(rip - 1 - backward) == Some(0xCC) {
+        backward += 1;
+    }
+    let Some(run_end) = rip.checked_add(forward) else {
+        return false;
+    };
+    if run_end % 16 != 0 {
+        return false;
+    }
+    if forward + backward >= 2 {
+        return true;
+    }
+    backward == 0 && rip > 0 && byte(rip - 1) == Some(0xC3)
+}
+
+/// The sampled log line for a logged guest `int3`: RIP, image-relative
+/// RVA when the main image is known, and the guest thread (TEB).
+fn guest_int3_log_line(cpu: &CpuState, memory: &GuestMemory) -> String {
+    let rip = cpu.rip;
+    let teb = cpu.gs_base;
+    let rva = memory
+        .main_image
+        .and_then(|image| {
+            rip.checked_sub(image.base)
+                .filter(|offset| image.size == 0 || *offset < u64::from(image.size))
+        })
+        .map_or_else(String::new, |offset| format!(" rva={offset:#x}"));
+    let thread = if teb != 0 {
+        format!("{teb:#x}")
+    } else {
+        format!("{:?}", std::thread::current().id())
+    };
+    format!(
+        "[guest-int3] rip={rip:#x}{rva} thread={thread} teb={teb:#x} \
+         action=fault-at-int3-not-stepped-over"
+    )
+}
+
+/// Record one guest `int3` fault sighting and log it the first time a
+/// given (RIP, guest thread) is seen, subject to the padding gate.
+///
+/// This is observability only: it never advances RIP, never converts the
+/// fault into a step, and never changes the exit reason. Both engines
+/// keep their existing stop: the decoder refuses `0xCC`, the fault
+/// becomes `IllegalInstruction(0xCC)` with RIP still on the `int3`, and
+/// `exceptions::dispatch_fault` then either dispatches
+/// `STATUS_BREAKPOINT` to a guest handler or stops the guest — the
+/// `int3` is never silently single-stepped past by either engine.
+/// Callers invoke this on the fault path only (interpreter `step` decode
+/// failure, DBT `emit_fault_diagnostics`), and the (RIP, TEB) registry
+/// keeps repeat hits — including a handler that resumes onto the same
+/// `int3` — to one log line per pair.
+pub(crate) fn observe_guest_int3(cpu: &CpuState, memory: &GuestMemory) -> GuestInt3Observation {
+    let rip = cpu.rip;
+    if memory.fetch_instruction_byte(rip).ok() != Some(0xCC) {
+        return GuestInt3Observation::NotInt3;
+    }
+    if guest_int3_is_padding(rip, memory) {
+        return GuestInt3Observation::SuppressedPadding;
+    }
+    let line = guest_int3_log_line(cpu, memory);
+    let key = (rip, cpu.gs_base);
+    let mut sightings = GUEST_INT3_SIGHTINGS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(count) = sightings.get_mut(&key) {
+        *count += 1;
+        return GuestInt3Observation::SuppressedDuplicate;
+    }
+    if sightings.len() >= GUEST_INT3_MAX_SIGHTINGS {
+        return GuestInt3Observation::SuppressedDuplicate;
+    }
+    sightings.insert(key, 1);
+    drop(sightings);
+    eprintln!("{line}");
+    GuestInt3Observation::Logged
+}
+
+#[cfg(test)]
+pub(crate) fn guest_int3_sightings_for_test(rip: u64, teb: u64) -> Option<u64> {
+    GUEST_INT3_SIGHTINGS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&(rip, teb))
+        .copied()
+}
+
+/// Outcome of checking one executed control transfer for a null target
+/// (see [`observe_guest_null_dispatch`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GuestNullDispatchObservation {
+    /// First null dispatch at this call site on this guest thread: the
+    /// sampled log line was emitted.
+    Logged,
+    /// This call site/thread already logged once; counted, not re-printed.
+    SuppressedDuplicate,
+    /// Not a refused null dispatch (target is not 0, or 0 is mapped and
+    /// therefore fetchable); nothing recorded.
+    NotNullDispatch,
+}
+
+/// Bounded sighting registry for the sampled null-dispatch log, keyed by
+/// (dispatch RIP, guest TEB, op tag), mirroring [`GUEST_INT3_SIGHTINGS`].
+/// Counting happens only on the dispatch-fault path, never per instruction.
+static GUEST_NULL_DISPATCH_SIGHTINGS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(u64, u64, u8), u64>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+/// Cap on distinct (dispatch RIP, thread, op) triples ever logged.
+const GUEST_NULL_DISPATCH_MAX_SIGHTINGS: usize = 1024;
+
+/// The sampled log line for a refused null dispatch: the call site (not the
+/// zero target), its image-relative RVA when known, and the guest thread.
+fn guest_null_dispatch_log_line(
+    cpu: &CpuState,
+    memory: &GuestMemory,
+    dispatch_rip: u64,
+    op_name: &'static str,
+) -> String {
+    let teb = cpu.gs_base;
+    let rva = memory
+        .main_image
+        .and_then(|image| {
+            dispatch_rip
+                .checked_sub(image.base)
+                .filter(|offset| image.size == 0 || *offset < u64::from(image.size))
+        })
+        .map_or_else(String::new, |offset| format!(" rva={offset:#x}"));
+    let thread = if teb != 0 {
+        format!("{teb:#x}")
+    } else {
+        format!("{:?}", std::thread::current().id())
+    };
+    format!(
+        "[guest-null-dispatch] rip={dispatch_rip:#x}{rva} target=0x0 \
+         thread={thread} teb={teb:#x} op={op_name} \
+         action=refuse-fetch-at-null"
+    )
+}
+
+/// Record one null-object dispatch and decide whether the transfer is
+/// refused: `cpu.rip` (the transfer target `x86_exec` just committed) is 0
+/// and address 0 is not fetchable in guest memory.
+///
+/// This is the post-opening crash shape in macbox-gdk #120: the title walks
+/// owned child objects and calls each one's deleting destructor through its
+/// vtable (`mov r8, [rax]; call [r8]`), one object's first qword reads 0,
+/// and the call dispatches to 0. On the interpreter the transfer itself
+/// succeeds (`call` pushes the return address, RIP becomes 0) and only the
+/// next fetch would fault. Refusing here returns exactly that fetch fault
+/// — `MemoryFault(UnmappedAddress(0))`, RIP still 0, the pushed frame
+/// intact for exception dispatch — one step earlier, with the call site
+/// sampled-logged once per (site, thread, op), so a zeroed-vtable call is
+/// distinguishable from a data read/write through a null or garbage
+/// pointer. A transfer to a deliberately mapped page 0 is not refused.
+/// Scope: `Call`/`Jmp`/`Ret` on the interpreter `step` path only; the DBT
+/// dispatcher does not call this yet and keeps its fetch-at-0 fault.
+pub(crate) fn observe_guest_null_dispatch(
+    cpu: &CpuState,
+    memory: &GuestMemory,
+    dispatch_rip: u64,
+    op_tag: u8,
+    op_name: &'static str,
+) -> GuestNullDispatchObservation {
+    if cpu.rip != 0 || memory.fetch_instruction_byte(0).is_ok() {
+        return GuestNullDispatchObservation::NotNullDispatch;
+    }
+    let line = guest_null_dispatch_log_line(cpu, memory, dispatch_rip, op_name);
+    let key = (dispatch_rip, cpu.gs_base, op_tag);
+    let mut sightings = GUEST_NULL_DISPATCH_SIGHTINGS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(count) = sightings.get_mut(&key) {
+        *count += 1;
+        return GuestNullDispatchObservation::SuppressedDuplicate;
+    }
+    if sightings.len() >= GUEST_NULL_DISPATCH_MAX_SIGHTINGS {
+        return GuestNullDispatchObservation::SuppressedDuplicate;
+    }
+    sightings.insert(key, 1);
+    drop(sightings);
+    eprintln!("{line}");
+    GuestNullDispatchObservation::Logged
+}
+
+#[cfg(test)]
+pub(crate) fn guest_null_dispatch_sightings_for_test(
+    dispatch_rip: u64,
+    teb: u64,
+    op_tag: u8,
+) -> Option<u64> {
+    GUEST_NULL_DISPATCH_SIGHTINGS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&(dispatch_rip, teb, op_tag))
+        .copied()
+}
+
+/// Minimum instructions an interpreter slice executes before a
+/// `PAUSE`/`MWAITX` wait hint may end it, mirroring the DBT dispatcher's
+/// `WAIT_HINT_MIN_SLICE_INSTRUCTIONS` coalescing threshold (`dbt.rs`):
+/// a hint below it does not break the slice, so a calibrated guest spin
+/// count is not turned into one scheduler turn per hint. The DBT path
+/// needs a separate constant there because native blocks set a
+/// `wait_hint` word the dispatcher may ignore for exact-budget runs;
+/// this interpreter has no exact/slice distinction of its own — both
+/// `run` and the scheduler's interpreter slice loop charge errors
+/// through `instructions_executed` — so the threshold lives here.
+const INTERPRETER_WAIT_HINT_MIN_INSTRUCTIONS: usize = 64;
+
 /// Bounded software interpreter for x86-64 instructions.
 pub struct Interpreter<'a> {
     pub cpu: CpuState,
@@ -985,6 +1521,35 @@ impl<'a> Interpreter<'a> {
     /// (HLT/SYSCALL). An error leaves the guest state unchanged. The Bink
     /// writeback watch runs before the instruction at RIP executes (see
     /// [`bink_writeback_before_block`]).
+    ///
+    /// `PAUSE`/`MWAITX` parity with the DBT lowering: both engines treat
+    /// `MONITORX` as a plain NOP and give `MWAITX` no host yield word,
+    /// but the DBT blocks for `PAUSE` (ARM64 `yield`) and `MWAITX` also
+    /// set `wait_hint`, ending a scheduled slice at the block boundary
+    /// once the coalescing threshold is met, whereas the interpreter's
+    /// shared semantics (`x86_exec`) are a bare NOP for all three and a
+    /// spin loop here burned its whole slice budget before the scheduler
+    /// could run the writer thread. So after a successful `PAUSE`/
+    /// `MWAITX` step this applies the same split the DBT emitter does:
+    /// `PAUSE` first reaches the host spin hint ([`std::hint::spin_loop`],
+    /// the interpreter-side form of the emitted ARM64 `yield`), then —
+    /// for either hint — a slice that has executed at least
+    /// [`INTERPRETER_WAIT_HINT_MIN_INSTRUCTIONS`] instructions (counting
+    /// this one, as both callers charge it after `step` returns) ends
+    /// with `Ok(Some(StepLimitExceeded))` and RIP already past the hint,
+    /// exactly the resumable shape the DBT slice break returns. Returning
+    /// the budget reason rather than `GuestYield` keeps the scheduler's
+    /// requeue-at-back treatment identical to a `wait_hint` break.
+    /// `MONITORX` never breaks, matching its DBT NOP lowering.
+    ///
+    /// After a successful `Call`/`Jmp`/`Ret`, a transfer whose committed
+    /// target is an unmapped address 0 is refused here instead of being
+    /// handed to the next step's fetch: the same
+    /// `MemoryFault(UnmappedAddress(0))` the fetch would produce, returned
+    /// at the call site and sampled-logged by
+    /// [`observe_guest_null_dispatch`] (the macbox-gdk #120 zeroed-vtable
+    /// call shape). RIP stays 0 and any pushed return address stays
+    /// pushed, exactly as before this check.
     pub fn step(&mut self) -> Result<Option<ExitReason>, ExitReason> {
         if bink_writeback_watch_enabled() {
             bink_writeback_before_block(&self.cpu, self.memory);
@@ -993,7 +1558,7 @@ impl<'a> Interpreter<'a> {
         // When a dense executable region holds a maximum-length instruction
         // at RIP, fetch from its slice instead of rescanning the region
         // table for every byte; the bytewise path is unchanged otherwise.
-        let insn = if let Some(code) = self.memory.instruction_bytes(rip) {
+        let decoded = if let Some(code) = self.memory.instruction_bytes(rip) {
             decode(rip, |address| {
                 let index = address.wrapping_sub(rip) as usize;
                 code.get(index)
@@ -1003,9 +1568,183 @@ impl<'a> Interpreter<'a> {
         } else {
             let memory = &*self.memory;
             decode(rip, |address| memory.fetch_instruction_byte(address))
+        };
+        let insn = match decoded {
+            Ok(insn) => insn,
+            Err(error) => {
+                let reason = ExitReason::from(error);
+                // Observable, never stepped over: a guest `int3` (the
+                // title's deadlock/assert tripwire shape) logs sampled
+                // through `observe_guest_int3`, and the fault still
+                // returns with RIP on the `int3` for exception dispatch.
+                if reason == ExitReason::IllegalInstruction(0xCC) {
+                    observe_guest_int3(&self.cpu, &*self.memory);
+                }
+                return Err(reason);
+            }
+        };
+        let outcome = x86_exec::execute(&mut self.cpu, self.memory, &insn);
+        // Null-object dispatch refusal (see `step` doc and
+        // `observe_guest_null_dispatch`): only after a committed control
+        // transfer to 0, only for Call/Jmp/Ret, and only when 0 is not
+        // fetchable. Returning the fetch fault here means the caller does
+        // not charge this instruction, matching a decode failure at the
+        // target on the next step.
+        if matches!(outcome, Ok(None)) && self.cpu.rip == 0 {
+            let (op_tag, op_name) = match insn.op {
+                crate::x86_table::Op::Call => (0, "call"),
+                crate::x86_table::Op::Jmp => (1, "jmp"),
+                crate::x86_table::Op::Ret => (2, "ret"),
+                _ => (u8::MAX, ""),
+            };
+            if op_tag != u8::MAX
+                && observe_guest_null_dispatch(&self.cpu, &*self.memory, insn.rip, op_tag, op_name)
+                    != GuestNullDispatchObservation::NotNullDispatch
+            {
+                return Err(ExitReason::MemoryFault(MemoryError::UnmappedAddress(0)));
+            }
         }
-        .map_err(ExitReason::from)?;
-        x86_exec::execute(&mut self.cpu, self.memory, &insn)
+        // PAUSE/MWAITX slice-break parity with the DBT emitter (see the
+        // `step` doc): only on a successful, non-stopping step, only for
+        // the two hint opcodes, and only past the coalescing threshold.
+        // Callers charge this instruction after `step` returns, so the
+        // count tested here is `instructions_executed + 1`.
+        if matches!(outcome, Ok(None))
+            && matches!(
+                insn.op,
+                crate::x86_table::Op::Pause | crate::x86_table::Op::Mwaitx
+            )
+        {
+            if insn.op == crate::x86_table::Op::Pause {
+                std::hint::spin_loop();
+            }
+            let executed = self.instructions_executed.saturating_add(1);
+            if executed >= INTERPRETER_WAIT_HINT_MIN_INSTRUCTIONS
+                && executed < self.max_instructions
+            {
+                return Ok(Some(ExitReason::StepLimitExceeded));
+            }
+        }
+        outcome
+    }
+}
+
+#[cfg(test)]
+mod wait_hint_tests {
+    use super::{CpuState, ExitReason, Interpreter};
+    use crate::memory::{GuestMemory, MemoryPermissions};
+
+    const CODE_BASE: u64 = 0x3_0000;
+    const STACK_BASE: u64 = 0x8000_0000;
+
+    fn memory_with_code(code: &[u8]) -> GuestMemory {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(
+                CODE_BASE,
+                0x1000,
+                MemoryPermissions::READ_WRITE_EXECUTE,
+                code,
+            )
+            .expect("code region");
+        memory
+            .map_region(STACK_BASE, 0x10000, MemoryPermissions::READ_WRITE)
+            .expect("stack region");
+        memory
+    }
+
+    fn cpu() -> CpuState {
+        CpuState::new(CODE_BASE, STACK_BASE + 0x8000)
+    }
+
+    /// PAUSE spin (`pause; jmp back`), stepped exactly as the scheduler's
+    /// interpreter slice loop steps it: count after each `step`, stop on
+    /// the first `Ok(Some(..))`. The hint break must land past the
+    /// coalescing threshold (parity with the DBT `wait_hint` break in
+    /// `dbt_parts/tests.rs::pause_spin_loop_slice_breaks_after_minimum_work`)
+    /// and be resumable slice after slice.
+    #[test]
+    fn pause_spin_breaks_the_slice_at_the_hint_once_coalesced() {
+        let mut memory = memory_with_code(&[0xF3, 0x90, 0xEB, 0xFC]);
+        let mut state = cpu();
+        for _ in 0..3 {
+            let mut interp = Interpreter::new(state, &mut memory, 1000);
+            let reason = loop {
+                match interp.step() {
+                    Ok(None) => interp.instructions_executed += 1,
+                    Ok(Some(reason)) => {
+                        interp.instructions_executed += 1;
+                        break reason;
+                    }
+                    Err(reason) => panic!("pause spin faulted: {reason:?}"),
+                }
+            };
+            assert_eq!(reason, ExitReason::StepLimitExceeded);
+            assert!(
+                (super::INTERPRETER_WAIT_HINT_MIN_INSTRUCTIONS..1000)
+                    .contains(&interp.instructions_executed),
+                "{}",
+                interp.instructions_executed
+            );
+            assert_eq!(interp.cpu.rip, CODE_BASE + 2);
+            state = interp.cpu;
+        }
+    }
+
+    /// MWAITX spin through `run`: same slice break as PAUSE, resumable
+    /// at the instruction after the hint.
+    #[test]
+    fn mwaitx_spin_breaks_the_slice_at_the_hint_once_coalesced() {
+        // L: mwaitx; jmp L
+        let mut memory = memory_with_code(&[0x0F, 0x01, 0xFB, 0xEB, 0xFB]);
+        let mut interp = Interpreter::new(cpu(), &mut memory, 1000);
+        let result = interp.run();
+        assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded);
+        assert!(
+            (super::INTERPRETER_WAIT_HINT_MIN_INSTRUCTIONS..1000)
+                .contains(&result.instructions_executed),
+            "{result:?}"
+        );
+        assert_eq!(result.final_state.rip, CODE_BASE + 3);
+    }
+
+    /// MONITORX is a plain NOP in both engines: it must never break the
+    /// slice, so a monitorx spin spends its whole budget.
+    #[test]
+    fn monitorx_spin_never_breaks_the_slice() {
+        // L: monitorx; jmp L
+        let mut memory = memory_with_code(&[0x0F, 0x01, 0xFA, 0xEB, 0xFB]);
+        let mut interp = Interpreter::new(cpu(), &mut memory, 200);
+        let result = interp.run();
+        assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded);
+        assert_eq!(result.instructions_executed, 200);
+        assert_eq!(result.final_state.rip, CODE_BASE);
+    }
+
+    /// Below the coalescing threshold the hints (and MONITORX) do not
+    /// end the slice: `monitorx; pause; mwaitx; hlt` runs to the halt,
+    /// mirroring the DBT shape in `zen_wait_hints_do_not_end_short_slices`.
+    #[test]
+    fn wait_hints_below_the_threshold_do_not_end_the_slice() {
+        let code = [0x0F, 0x01, 0xFA, 0xF3, 0x90, 0x0F, 0x01, 0xFB, 0xF4];
+        let mut memory = memory_with_code(&code);
+        let mut interp = Interpreter::new(cpu(), &mut memory, 32);
+        let result = interp.run();
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.instructions_executed, 4);
+        assert_eq!(result.final_state.rip, CODE_BASE + 9);
+    }
+
+    /// A budget below the threshold is spent in full: the budget, not
+    /// the hint, stops a seven-instruction pause spin.
+    #[test]
+    fn small_budget_pause_spin_is_stopped_by_the_budget() {
+        let mut memory = memory_with_code(&[0xF3, 0x90, 0xEB, 0xFC]);
+        let mut interp = Interpreter::new(cpu(), &mut memory, 7);
+        let result = interp.run();
+        assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded);
+        assert_eq!(result.instructions_executed, 7);
+        assert_eq!(result.final_state.rip, CODE_BASE + 2);
     }
 }
 
@@ -1226,6 +1965,56 @@ mod bink_writeback_tests {
         }
 
         assert!(drain_bink_writeback_spans(&graphics).is_empty());
+        let held = graphics.lock().unwrap();
+        assert_eq!(held.guest_write_epoch(plane0), Some(1));
+        assert_eq!(held.guest_write_epoch(plane3), Some(1));
+    }
+
+    /// Fence-offlock analogue (BareMetalVI beta #1075): while the
+    /// graphics lock is held elsewhere, the drain must not block and
+    /// must not lose the queued spans — it returns empty with both
+    /// epochs untouched, and a later drain (lock free) applies them.
+    #[test]
+    fn drain_defers_queued_spans_while_graphics_lock_is_held() {
+        let mut memory = writeback_memory(9, true);
+        run_caller(&mut memory);
+
+        let mut graphics = crate::graphics::GraphicsContext::new();
+        let device = graphics.create_device().expect("device");
+        let backing = |graphics: &mut crate::graphics::GraphicsContext, base| {
+            graphics
+                .create_committed_texture2d(
+                    device,
+                    2,
+                    2,
+                    28,
+                    crate::graphics::ResourceStates::COMMON,
+                    Some(base),
+                )
+                .expect("guest-backed texture")
+        };
+        let plane0 = backing(&mut graphics, PLANE0_BUFFER);
+        let plane3 = backing(&mut graphics, PLANE3_BUFFER);
+        let graphics = std::sync::Mutex::new(graphics);
+
+        // Same-thread holder: `try_lock` in the drain sees contention
+        // exactly as a long-held lock on another host thread would.
+        // Epochs are checked through the holder itself, with no second
+        // lock acquisition needed.
+        let held = graphics.lock().unwrap();
+        assert!(
+            drain_bink_writeback_spans(&graphics).is_empty(),
+            "contended drain defers instead of blocking"
+        );
+        assert_eq!(held.guest_write_epoch(plane0), Some(0));
+        assert_eq!(held.guest_write_epoch(plane3), Some(0));
+        drop(held);
+
+        let mut bumped = drain_bink_writeback_spans(&graphics);
+        bumped.sort_by_key(|handle| handle.to_u64());
+        let mut want = vec![plane0, plane3];
+        want.sort_by_key(|handle| handle.to_u64());
+        assert_eq!(bumped, want, "deferred spans drain once the lock frees");
         let held = graphics.lock().unwrap();
         assert_eq!(held.guest_write_epoch(plane0), Some(1));
         assert_eq!(held.guest_write_epoch(plane3), Some(1));

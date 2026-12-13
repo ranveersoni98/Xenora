@@ -333,6 +333,130 @@ fn present_route(
     PresentRoute::HeadlessVerify
 }
 
+/// Bytes per `getBytes` call in [`read_present_texture_rgba8_pooled`]:
+/// one 16 KiB page, the chunk bound AeroUp/scarlettmac-native #79 found
+/// for texture-memory reads. Honest scope note: that PR's mechanism
+/// (a large `mach_vm_read_overwrite` into a page-aligned buffer swaps a
+/// copy object into the buffer's address-map place, so later touches
+/// fault page by page) does not arise for `MTLTexture` `getBytes` or
+/// for the resident `&[u8]` guest slices hashed elsewhere in this
+/// file; chunking here only bounds each call to a page-sized region.
+/// The #82 half transfers directly, and is the point of the pool: a
+/// pooled buffer that a read overwrites in full must keep its
+/// capacity and bytes between frames instead of being cleared to
+/// zero-length and re-faulted (fresh allocation) or memset on every
+/// checkout. `getBytes` writes every byte of the extent below, so the
+/// previous frame's bytes left in the pooled allocation are never
+/// observable through the returned slice.
+const PRESENT_READBACK_CHUNK_BYTES: usize = 16 * 1024;
+
+/// Rows in the next readback chunk: the most whole rows that fit in
+/// [`PRESENT_READBACK_CHUNK_BYTES`], at least one (a single row wider
+/// than the bound still reads as one call), never more than remain.
+fn present_readback_chunk_rows(row_bytes: usize, rows_remaining: usize) -> usize {
+    if row_bytes == 0 {
+        return rows_remaining;
+    }
+    (PRESENT_READBACK_CHUNK_BYTES / row_bytes)
+        .max(1)
+        .min(rows_remaining)
+}
+
+/// Check out `byte_len` bytes of spare capacity from a pooled readback
+/// buffer for a read that overwrites every byte. `clear()` resets only
+/// the length — capacity and the previous frame's bytes stay in the
+/// allocation, un-zeroed (#82) — and capacity grows only when the new
+/// extent needs more than any extent seen so far.
+fn prepare_pooled_readback(
+    pool: &mut Vec<u8>,
+    byte_len: usize,
+) -> &mut [std::mem::MaybeUninit<u8>] {
+    pool.clear();
+    if pool.capacity() < byte_len {
+        pool.reserve(byte_len);
+    }
+    &mut pool.spare_capacity_mut()[..byte_len]
+}
+
+/// Read a completed headless-present texture into the pooled buffer,
+/// at most one 16 KiB page of rows per `getBytes` call; on success
+/// `pool` holds exactly `width * height * 4` tightly packed RGBA8
+/// bytes. The validation mirrors `MetalPresenter::read_texture_rgba8`
+/// in xenora-metal (same extent bound via
+/// [`xenora_metal::MAX_PRESENT_DIMENSION`] and the same shared,
+/// single-sample, single-level RGBA8Unorm 2D contract) — keep the two
+/// in sync; this reader exists only so the allocation can be pooled
+/// across frames, which the xenora-metal helper cannot offer.
+///
+/// # Safety
+/// As for `MetalPresenter::read_texture_rgba8`: every GPU write to
+/// `texture` must have completed and no CPU/GPU access may modify it
+/// during the read. `getBytes` initializes every byte of the extent,
+/// which is what makes the pooled buffer's set-length sound.
+unsafe fn read_present_texture_rgba8_pooled(
+    pool: &mut Vec<u8>,
+    texture: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLTexture>,
+    width: usize,
+    height: usize,
+) -> Result<(), GraphicsError> {
+    use objc2_metal::{
+        MTLPixelFormat, MTLResource as _, MTLStorageMode, MTLTexture as _, MTLTextureType,
+    };
+    if width == 0
+        || height == 0
+        || width > xenora_metal::MAX_PRESENT_DIMENSION
+        || height > xenora_metal::MAX_PRESENT_DIMENSION
+        || texture.width() != width
+        || texture.height() != height
+        || texture.pixelFormat() != MTLPixelFormat::RGBA8Unorm
+        || texture.storageMode() != MTLStorageMode::Shared
+        || texture.textureType() != MTLTextureType::Type2D
+        || texture.sampleCount() != 1
+        || texture.arrayLength() != 1
+        || texture.depth() != 1
+        || texture.mipmapLevelCount() != 1
+        || texture.isFramebufferOnly()
+    {
+        return Err(backend_error(
+            "pooled presentation readback: expected a shared, single-sample RGBA8 2D texture of the exact extent",
+        ));
+    }
+    // Bounded by the extent validation above (<= 4096 x 4096).
+    let byte_len = width * height * 4;
+    let row_bytes = width * 4;
+    let base = prepare_pooled_readback(pool, byte_len).as_mut_ptr();
+    let mut start_row = 0;
+    while start_row < height {
+        let rows = present_readback_chunk_rows(row_bytes, height - start_row);
+        let region = objc2_metal::MTLRegion {
+            origin: objc2_metal::MTLOrigin {
+                x: 0,
+                y: start_row,
+                z: 0,
+            },
+            size: objc2_metal::MTLSize {
+                width,
+                height: rows,
+                depth: 1,
+            },
+        };
+        let dest: std::ptr::NonNull<std::ffi::c_void> =
+            std::ptr::NonNull::new(unsafe { base.add(start_row * row_bytes).cast() })
+                .expect("pooled readback allocation is non-null");
+        // SAFETY: `dest` points into the pooled allocation at this
+        // chunk's row offset, which holds `rows * row_bytes` bytes;
+        // rows are tightly packed, so `getBytes` initializes exactly
+        // that chunk, and the chunks tile the whole extent.
+        unsafe {
+            texture.getBytes_bytesPerRow_fromRegion_mipmapLevel(dest, row_bytes, region, 0);
+        }
+        start_row += rows;
+    }
+    // SAFETY: the chunks above wrote every byte of `width * height * 4`.
+    unsafe { pool.set_len(byte_len) };
+    Ok(())
+}
+
 /// Mutex-serialized retained-draw queue slot. The queue's pending
 /// draws hold `Retained<dyn MTLCommandBuffer>` etc., which are not
 /// auto Send/Sync in objc2; every access here is serialized by this
@@ -1019,7 +1143,16 @@ fn install_metal_backend(
     // One content-addressed sampled-texture cache per hosted session,
     // shared by every renderer below that binds sampled RGBA8 textures
     // on this device (see `cached_sampled_rgba8_texture`).
-    let sampled_texture_cache = new_sampled_texture_cache();
+    let sampled_texture_cache = {
+        let probe_gpu = Arc::clone(&gpu);
+        new_sampled_texture_cache_with_memory_probe(Arc::new(move || {
+            let snapshot = probe_gpu.device_memory_snapshot();
+            (
+                snapshot.allocated_bytes,
+                snapshot.recommended_working_set_bytes,
+            )
+        }))
+    };
     let sampled_gpu = Arc::clone(&gpu);
     let sampled_profile = profile.clone();
     let sampled_cache = Arc::clone(&sampled_texture_cache);
@@ -1401,9 +1534,9 @@ fn install_metal_backend(
     let v36_render_scale = render_scale;
     let scaled_alloc_warned = Arc::new(AtomicBool::new(false));
     graphics.set_phoenix_v36_attachment_backend(
-        move |vs, ps, attachments, depth_format| {
+        move |vs, ps, attachments, depth_format, topology| {
             use xenora_shader::phoenix_v36_graphics as v36;
-            let compiled = v36::compile(vs, ps, &v36::Abi::new(0))
+            let compiled = v36::compile_with_topology(vs, ps, &v36::Abi::new(0), topology)
                 .map_err(|e| GraphicsError::BackendError(format!("V36 graphics compile: {e}")))?;
             let mut desc = PreparedPipelineDesc::single_rgba8(
                 compiled.msl.clone(),
@@ -1816,6 +1949,11 @@ fn install_metal_backend(
     // for the periodic uploads-per-frame report below.
     let presenter_upload_report: Arc<Mutex<(u64, u64, u64, u64)>> =
         Arc::new(Mutex::new((0, 0, 0, 0)));
+    // Pooled verification-readback buffer for the headless routes
+    // below: capacity (and bytes) survive between frames; see
+    // `prepare_pooled_readback`. The presenter-slot lock already
+    // serializes the headless route, so this lock is uncontended.
+    let presenter_readback_pool: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
     let presenter_slot: Mutex<Option<HeadlessPresenter>> = Mutex::new(None);
     let scaled_headless = config.explicit_output_resolution && frame_observer.is_none();
     graphics.set_resource_presenter(move |pixels, width, height, sequence, handle| {
@@ -1965,15 +2103,19 @@ fn install_metal_backend(
                 presenter.flush().map_err(backend_error)?;
                 // SAFETY: `flush` completed the GPU render pass writing
                 // to `presented.texture`, and the mutex prevents concurrent reuse.
-                let readback = unsafe {
-                    MetalPresenter::read_texture_rgba8(
+                let mut pool = presenter_readback_pool
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                unsafe {
+                    read_present_texture_rgba8_pooled(
+                        &mut pool,
                         &presented.texture,
                         target_extent.0,
                         target_extent.1,
                     )
                 }
                 .map_err(backend_error)?;
-                if readback.len() != target_extent.0 * target_extent.1 * 4 {
+                if pool.len() != target_extent.0 * target_extent.1 * 4 {
                     return Err(backend_error(
                         "native Metal scaled presentation readback size mismatch",
                     ));
@@ -1989,10 +2131,16 @@ fn install_metal_backend(
             let presented = frame.finish_and_wait().map_err(backend_error)?;
             // SAFETY: `finish_and_wait` completed the Metal command buffer writing to
             // `presented.texture`, and the lock prevents any concurrent reuse.
-            let readback =
-                unsafe { MetalPresenter::read_texture_rgba8(&presented.texture, width, height) }
-                    .map_err(backend_error)?;
-            if readback != pixels {
+            let mut pool = presenter_readback_pool
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            unsafe {
+                read_present_texture_rgba8_pooled(&mut pool, &presented.texture, width, height)
+            }
+            .map_err(backend_error)?;
+            let matches = pool.as_slice() == pixels;
+            drop(pool);
+            if !matches {
                 return Err(backend_error("native Metal presentation readback mismatch"));
             }
         }
@@ -2083,6 +2231,23 @@ fn profile_draw(
 /// evicted for an insert that cannot be retained anyway. Eviction only
 /// ever drops the cache's own reference; guest data is unaffected and a
 /// caller still holding the texture keeps it alive.
+///
+/// Wired-memory guardrail (ScarlettMac post-opening lesson: two native
+/// streaming attempts there hit the macOS memory guard at 231 s / 105 s;
+/// its surviving config also dropped the finest mip and cut draw
+/// distance to stop post-opening texture growth, and this runner's
+/// sampled uploads are single-level level-0 only, so there is no mip
+/// chain here to drop): the byte/entry caps above bound this cache,
+/// but not device-wide wired allocation. When the device probe in
+/// `SampledTextureCache::memory_probe` reports allocated bytes at or
+/// above the recommended working set, a freshly uploaded texture is
+/// used for its draw uncached instead of being retained, and one LRU
+/// batch is evicted down to the low-water byte mark. The draw itself
+/// is never refused or deferred; only retention changes. Apple
+/// describes the recommended working set as an approximation for good
+/// performance, not a quota (see `MetalDeviceMemory` in xenora-metal),
+/// so this is a conservative retention policy, and an unknown (zero)
+/// recommendation never refuses.
 ///
 /// Scheduling: there is deliberately no per-frame time slice or
 /// per-frame byte budget for uploads in this module, and no deferral
@@ -2206,6 +2371,14 @@ struct SampledTextureCache {
     /// Under concurrent same-shape submits this reflects lock
     /// acquisition order; it is a diagnostic, not a gate.
     stale_frame_uploads_prevented: u64,
+    /// `(allocated_bytes, recommended_working_set_bytes)` probe for
+    /// the wired-memory guardrail above; `None` (tests) disables it.
+    /// The probe only queries the device and never touches this
+    /// cache, so it may run under the cache lock.
+    memory_probe: Option<SampledTextureMemoryProbe>,
+    /// Cache-miss uploads whose retention was refused by the
+    /// wired-memory guardrail; diagnostic only.
+    retention_refused_over_working_set: u64,
 }
 
 impl SampledTextureCache {
@@ -2251,8 +2424,22 @@ unsafe impl Send for SampledTextureCache {}
 
 type SampledTextureCacheHandle = Arc<Mutex<SampledTextureCache>>;
 
+/// Device-memory probe returning `(allocated_bytes,
+/// recommended_working_set_bytes)`; see
+/// `SampledTextureCache::memory_probe`.
+type SampledTextureMemoryProbe = Arc<dyn Fn() -> (u64, u64) + Send + Sync>;
+
 fn new_sampled_texture_cache() -> SampledTextureCacheHandle {
     Arc::new(Mutex::new(SampledTextureCache::default()))
+}
+
+fn new_sampled_texture_cache_with_memory_probe(
+    probe: SampledTextureMemoryProbe,
+) -> SampledTextureCacheHandle {
+    Arc::new(Mutex::new(SampledTextureCache {
+        memory_probe: Some(probe),
+        ..SampledTextureCache::default()
+    }))
 }
 
 fn sampled_texture_cache_enabled() -> bool {
@@ -2341,6 +2528,43 @@ fn sampled_texture_bytes(width: u32, height: u32) -> Option<usize> {
 fn sampled_texture_is_pinned(width: u32, height: u32) -> bool {
     (1..=SAMPLED_TEXTURE_PIN_MAX_DIMENSION).contains(&width)
         && (1..=SAMPLED_TEXTURE_PIN_MAX_DIMENSION).contains(&height)
+}
+
+/// Whether retaining a just-uploaded sampled texture is refused by
+/// the wired-memory guardrail: the device already reports allocated
+/// bytes at or above its recommended working set (the upload itself
+/// is already included in that reading, so `>=` is the no-headroom
+/// point). A zero recommendation is unknown and never refuses; see
+/// the advisory-not-a-quota note on `MetalDeviceMemory` in
+/// xenora-metal. Pure so the policy is unit-testable without a GPU.
+fn sampled_texture_retention_refused(
+    allocated_bytes: u64,
+    recommended_working_set_bytes: u64,
+) -> bool {
+    recommended_working_set_bytes > 0 && allocated_bytes >= recommended_working_set_bytes
+}
+
+/// LRU victims shedding the cache to the byte low-water mark after a
+/// wired-memory refusal, skipping non-evictable (pinned /
+/// current-frame) entries; empty when already at or below the mark,
+/// in which case the refusal alone stops further growth. Pure, like
+/// [`plan_sampled_texture_eviction`].
+fn sampled_texture_over_budget_victims(
+    candidates: &[SampledTextureCandidate],
+    current_bytes: usize,
+) -> Vec<SampledTextureKey> {
+    let mut victims = Vec::new();
+    let mut bytes = current_bytes;
+    for candidate in candidates {
+        if bytes <= SAMPLED_TEXTURE_CACHE_LOW_BYTES {
+            break;
+        }
+        if candidate.evictable {
+            victims.push(candidate.key);
+            bytes = bytes.saturating_sub(candidate.bytes);
+        }
+    }
+    victims
 }
 
 /// One cache entry as the eviction planner sees it, in LRU order.
@@ -2483,6 +2707,32 @@ fn cached_sampled_rgba8_texture(
             })
         })
         .collect();
+    // Wired-memory guardrail: over the device's recommended working
+    // set, retain nothing new (this draw still uses its upload) and
+    // shed one LRU batch to the low-water mark. The probe only
+    // queries the device; it never re-enters this cache.
+    let over_working_set = guard.memory_probe.as_ref().is_some_and(|probe| {
+        let (allocated, recommended) = probe();
+        sampled_texture_retention_refused(allocated, recommended)
+    });
+    if over_working_set {
+        guard.retention_refused_over_working_set =
+            guard.retention_refused_over_working_set.saturating_add(1);
+        let victims = sampled_texture_over_budget_victims(&candidates, guard.bytes);
+        if !victims.is_empty() {
+            let victim_set: std::collections::HashSet<&SampledTextureKey> =
+                victims.iter().collect();
+            guard.order.retain(|queued| !victim_set.contains(queued));
+            for victim in victims {
+                if guard.textures.remove(&victim).is_some()
+                    && let Some(evicted_bytes) = sampled_texture_bytes(victim.width, victim.height)
+                {
+                    guard.bytes = guard.bytes.saturating_sub(evicted_bytes);
+                }
+            }
+        }
+        return Ok(texture);
+    }
     let (victims, fits) =
         plan_sampled_texture_eviction(&candidates, guard.textures.len(), guard.bytes, bytes);
     if !fits {
@@ -2917,6 +3167,66 @@ fn present_route_prefers_texture_only_for_matching_pending_frame() {
 
 #[cfg(test)]
 #[test]
+fn present_readback_chunks_tile_every_row_within_16kib() {
+    // Exact planner values, including the wider-than-a-page row and
+    // the degenerate zero row width (unreachable after validation).
+    assert_eq!(present_readback_chunk_rows(1920 * 4, 1080), 2);
+    assert_eq!(present_readback_chunk_rows(4096 * 4, 10), 1);
+    assert_eq!(present_readback_chunk_rows(16 * 4, 1000), 256);
+    assert_eq!(present_readback_chunk_rows(0, 7), 7);
+    for (width, height) in [
+        (1920, 1080),
+        (4096, 4096),
+        (1, 1),
+        (16, 37),
+        (17, 3),
+        (256, 256),
+    ] {
+        let row_bytes = width * 4;
+        let (mut start_row, mut chunks) = (0, 0);
+        while start_row < height {
+            let rows = present_readback_chunk_rows(row_bytes, height - start_row);
+            assert!(rows >= 1 && start_row + rows <= height);
+            // At most one page per call, except a single oversized row.
+            assert!(
+                rows * row_bytes <= 16 * 1024 || rows == 1,
+                "{width}x{height}"
+            );
+            start_row += rows;
+            chunks += 1;
+            assert!(chunks <= height);
+        }
+        assert_eq!(start_row, height, "{width}x{height} fully covered");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pooled_readback_keeps_capacity_and_bytes_without_zeroing() {
+    // A used buffer checked back in full of the previous frame's bytes.
+    let mut pool = vec![0xABu8; 64];
+    let capacity = pool.capacity();
+    {
+        let spare = prepare_pooled_readback(&mut pool, 16);
+        assert_eq!(spare.len(), 16);
+        // Checkout reset the length only: the marker byte is still in
+        // the allocation until the read overwrites it (#82: no zeroing,
+        // no fresh allocation).
+        assert_eq!(unsafe { spare[0].assume_init() }, 0xAB);
+    }
+    assert!(pool.is_empty());
+    assert_eq!(pool.capacity(), capacity);
+    // A larger extent grows capacity exactly once; a smaller one after
+    // that keeps it.
+    assert_eq!(prepare_pooled_readback(&mut pool, 128).len(), 128);
+    let grown = pool.capacity();
+    assert!(grown >= 128);
+    assert_eq!(prepare_pooled_readback(&mut pool, 8).len(), 8);
+    assert_eq!(pool.capacity(), grown);
+}
+
+#[cfg(test)]
+#[test]
 fn render_scale_env_parsing_defaults_off_outside_range() {
     // Unset/empty/invalid and out-of-range values are all off.
     assert_eq!(parse_render_scale_value(None), None);
@@ -3097,6 +3407,62 @@ fn sampled_texture_eviction_hysteresis_pins_and_protects() {
     );
     assert_eq!(victims, vec![key(2, 512, 512)]);
     assert!(!fits);
+}
+
+#[cfg(test)]
+#[test]
+fn sampled_texture_wired_memory_guard_refuses_retention_over_recommendation() {
+    // Unknown (zero) recommendation never refuses, at any allocation.
+    assert!(!sampled_texture_retention_refused(0, 0));
+    assert!(!sampled_texture_retention_refused(u64::MAX, 0));
+    // Headroom left: retain. No headroom left: refuse retention
+    // (the draw still uses its upload uncached; see the caller).
+    assert!(!sampled_texture_retention_refused(9, 10));
+    assert!(sampled_texture_retention_refused(10, 10));
+    assert!(sampled_texture_retention_refused(11, 10));
+
+    let key = |ordinal: u64| SampledTextureKey {
+        hash_lo: ordinal,
+        hash_hi: 0,
+        width: 512,
+        height: 512,
+        format_code: 0,
+    };
+    let candidate = |ordinal: u64, bytes: usize, evictable: bool| SampledTextureCandidate {
+        key: key(ordinal),
+        bytes,
+        evictable,
+    };
+    let mib128 = 128 * 1024 * 1024;
+    let candidates = vec![
+        candidate(0, mib128, false),
+        candidate(1, mib128, true),
+        candidate(2, mib128, true),
+        candidate(3, mib128, true),
+    ];
+    // 512 MiB retained: shed LRU evictable entries (skipping the
+    // protected head) until the 384 MiB low-water mark is reached.
+    assert_eq!(
+        sampled_texture_over_budget_victims(&candidates, SAMPLED_TEXTURE_CACHE_MAX_BYTES),
+        vec![key(1)]
+    );
+    // Already at the low-water mark: refusal alone stops growth.
+    assert!(
+        sampled_texture_over_budget_victims(&candidates, SAMPLED_TEXTURE_CACHE_LOW_BYTES)
+            .is_empty()
+    );
+
+    // The probe-less cache used by the other tests has the guard
+    // disabled; the probed constructor stores its probe.
+    assert!(
+        new_sampled_texture_cache()
+            .lock()
+            .unwrap()
+            .memory_probe
+            .is_none()
+    );
+    let probed = new_sampled_texture_cache_with_memory_probe(Arc::new(|| (10, 10)));
+    assert!(probed.lock().unwrap().memory_probe.is_some());
 }
 
 #[cfg(test)]

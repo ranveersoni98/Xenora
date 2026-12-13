@@ -30,14 +30,29 @@
 //! a name the caller reports as host-provided. Admission happens on the
 //! caller's cloned store for that one load; the shared provisioned store is
 //! unchanged.
+//!
+//! Admission also detects a real guest `Bink2Scarlett.dll` (the
+//! package-preferred module above) exporting `BinkOpen` or
+//! `BinkOpenWithOptions`: the first such admission per store emits one
+//! `[bink-real]` log line and raises
+//! [`ProvisionedModuleStore::bink_real_admissions`], so a run log proves the
+//! real DLL path was taken even though the fixture-only `bink_open_calls`
+//! milestone counter never observes guest `BinkOpen` calls. Detection is
+//! observational only and never changes an admission outcome. Admission
+//! also registers each `BinkOpen`/`BinkOpenWithOptions` entry RIP in the
+//! DBT watch-RIP set (at the image's preferred base; `prepare_runtime_load`
+//! re-registers at the actual mapped base), so real guest entries into
+//! those exports are counted by the same `[watch-rip]` log merged with
+//! `XENORA_WATCH_RIPS`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::export_table::ExportTableError;
+use crate::export_table::{ExportTable, ExportTableError, ExportTarget};
 use crate::import_table::ImportTableError;
 use crate::imports::ImportRegistry;
 use crate::memory::GuestMemory;
@@ -88,6 +103,86 @@ pub(crate) fn is_package_preferred_module(canonical_name: &str) -> bool {
     PACKAGE_PREFERRED_MODULES
         .iter()
         .any(|name| name.eq_ignore_ascii_case(canonical_name))
+}
+
+/// Canonical name of the real, title-provided Bink video DLL. Mocking it is
+/// not the point: when this image is admitted as a guest module its movie
+/// path runs guest code, so the fixture-only `bink_open_calls` milestone
+/// counter (see `ServicesState`) never observes it. Admission therefore
+/// records this image separately — see
+/// [`ProvisionedModuleStore::bink_real_admissions`].
+pub(crate) const BINK_REAL_MODULE: &str = "bink2scarlett.dll";
+
+/// Export names whose presence marks an admitted `Bink2Scarlett.dll` image
+/// as the real movie-opening surface rather than some other DLL that
+/// happens to carry the same file name.
+const BINK_OPEN_EXPORTS: [&str; 2] = ["BinkOpen", "BinkOpenWithOptions"];
+
+/// One scan of the already-parsed export table collecting both
+/// admission outputs: the `BinkOpen`/`BinkOpenWithOptions` names present
+/// (in [`BINK_OPEN_EXPORTS`] order, without duplicates; export names are
+/// case-sensitive in PE, so the match is exact, and a name counts on any
+/// entry whatever its target) and the deduplicated RVAs of those entries
+/// in entry order. Plain `ExportRva` targets only contribute an RVA: a
+/// forwarder or empty slot has no guest entry point in this image whose
+/// entries could be counted. Deriving both from a single pass keeps
+/// admission to one scan of the table the graph already parsed.
+fn bink_open_scan(exports: Option<&ExportTable>) -> (Vec<&'static str>, Vec<u32>) {
+    let Some(exports) = exports else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut present = [false; BINK_OPEN_EXPORTS.len()];
+    let mut rvas = Vec::new();
+    for entry in &exports.entries {
+        let mut is_open = false;
+        for name in &entry.names {
+            for (slot, wanted) in BINK_OPEN_EXPORTS.iter().enumerate() {
+                if name == wanted {
+                    present[slot] = true;
+                    is_open = true;
+                }
+            }
+        }
+        if is_open
+            && let ExportTarget::ExportRva(rva) = entry.target
+            && !rvas.contains(&rva)
+        {
+            rvas.push(rva);
+        }
+    }
+    let names = BINK_OPEN_EXPORTS
+        .iter()
+        .copied()
+        .zip(present)
+        .filter_map(|(name, seen)| seen.then_some(name))
+        .collect();
+    (names, rvas)
+}
+
+/// RVAs of the `BinkOpen`/`BinkOpenWithOptions` exports in `exports`.
+/// Plain `ExportRva` targets only.
+fn bink_open_export_rvas(exports: Option<&ExportTable>) -> Vec<u32> {
+    bink_open_scan(exports).1
+}
+
+/// Register `base + rva` for each RVA in the DBT watch-RIP set, so guest
+/// entries into the real `BinkOpen`/`BinkOpenWithOptions` are counted by
+/// the same `[watch-rip]` counter/log as `XENORA_WATCH_RIPS` entries.
+/// Observational only: an overflowing address registers nothing.
+fn register_bink_open_watch_rips(base: u64, rvas: &[u32]) {
+    for &rva in rvas {
+        if let Some(rip) = base.checked_add(u64::from(rva)) {
+            crate::dbt::register_watch_rip(rip);
+        }
+    }
+}
+
+/// The one-shot run-log line proving the real guest DLL path was taken.
+fn bink_real_log_line(exports: &[&str]) -> String {
+    format!(
+        "[bink-real] guest Bink2Scarlett.dll admitted exports={}",
+        exports.join(",")
+    )
 }
 
 /// Caller-assigned synthetic search location. Provisioning never reads a host
@@ -254,6 +349,15 @@ pub struct ProvisionedModuleStore {
     /// Host directory beside the main executable, consulted only by
     /// [`Self::admit_beside_exe`]. `None` keeps the closed world exact.
     beside_exe_dir: Option<PathBuf>,
+    /// Admissions of a guest `Bink2Scarlett.dll` exporting
+    /// `BinkOpen`/`BinkOpenWithOptions` (see [`BINK_REAL_MODULE`]). Shared
+    /// across clones of this store, so an admission on a cloned store (the
+    /// beside-executable `LoadLibrary` path) is still visible to the holder
+    /// of the original. This counts real-image admissions only; it is
+    /// distinct from the fixture `bink_open_calls` counter in
+    /// `ServicesState`, which counts invocations of the fallback host
+    /// fixture and never sees guest code run from the real DLL.
+    bink_real_admissions: Arc<AtomicU64>,
 }
 
 impl ProvisionedModuleStore {
@@ -271,6 +375,24 @@ impl ProvisionedModuleStore {
 
     pub fn total_bytes(&self) -> u64 {
         self.total_bytes
+    }
+
+    /// Number of guest `Bink2Scarlett.dll` images exporting
+    /// `BinkOpen`/`BinkOpenWithOptions` admitted to this store (including
+    /// admissions made on a clone of it). Zero when only the fallback host
+    /// fixture would serve Bink calls. Unlike the fixture's
+    /// `bink_open_calls`, this rises at admission time, before any guest
+    /// `BinkOpen` runs.
+    pub fn bink_real_admissions(&self) -> u64 {
+        self.bink_real_admissions.load(Ordering::Relaxed)
+    }
+
+    /// Record one admitted real Bink image and emit the one-shot
+    /// `[bink-real]` log line on the first such admission per store family.
+    fn note_bink_real_admission(&self, matched_exports: &[&str]) {
+        if self.bink_real_admissions.fetch_add(1, Ordering::Relaxed) == 0 {
+            eprintln!("{}", bink_real_log_line(matched_exports));
+        }
     }
 
     /// Remaining aggregate budget, for callers admitting files incrementally.
@@ -305,6 +427,7 @@ impl ProvisionedModuleStore {
             selected.modules.push(module.clone());
         }
         selected.beside_exe_dir.clone_from(&self.beside_exe_dir);
+        selected.bink_real_admissions = Arc::clone(&self.bink_real_admissions);
         selected
     }
 
@@ -492,6 +615,23 @@ impl ProvisionedModuleStore {
             return Err(ModuleStoreError::InvalidExportTable { name, source });
         }
 
+        // One scan of the already-parsed export table for the real-Bink
+        // marker before the module is moved into the store. Log/counter
+        // only: admission succeeds or fails exactly as before.
+        // Runtime entry RIPs for the DBT watch set come from that same
+        // scan, based at the image's preferred base (the first base the
+        // layout planner tries). `prepare_runtime_load` re-registers at
+        // the actual mapped base when it places the image.
+        let (bink_exports, bink_open_rvas) =
+            if canonical_name.eq_ignore_ascii_case(BINK_REAL_MODULE) {
+                bink_open_scan(module.exports.as_ref())
+            } else {
+                (Vec::new(), Vec::new())
+            };
+        let bink_preferred_base = (!bink_open_rvas.is_empty())
+            .then(|| ParsedPe::parse(&bytes).ok().map(|pe| pe.image_base))
+            .flatten();
+
         let index = self.modules.len();
         self.index.insert(canonical_name.clone(), index);
         self.modules.push(ProvisionedModule {
@@ -501,6 +641,12 @@ impl ProvisionedModuleStore {
             location,
         });
         self.total_bytes = self.total_bytes.saturating_add(size);
+        if !bink_exports.is_empty() {
+            self.note_bink_real_admission(&bink_exports);
+            if let Some(base) = bink_preferred_base {
+                register_bink_open_watch_rips(base, &bink_open_rvas);
+            }
+        }
         Ok(())
     }
 
@@ -1082,6 +1228,22 @@ pub fn prepare_runtime_load(
             Some(&tls),
         );
 
+        // Placed at `bases` (the same bases this load maps at): register
+        // the actual mapped entry RIPs of a real Bink image, deduplicated
+        // against the admission-time preferred-base watch. Nothing after
+        // this point can fail, so a rolled-back load registers nothing.
+        for (index, node) in graph.modules().iter().enumerate() {
+            if node
+                .canonical_file_name
+                .eq_ignore_ascii_case(BINK_REAL_MODULE)
+            {
+                register_bink_open_watch_rips(
+                    bases[index],
+                    &bink_open_export_rvas(node.exports.as_ref()),
+                );
+            }
+        }
+
         Ok(PreparedModuleLoad {
             roots: roots.iter().map(|root| (*root).to_owned()).collect(),
             graph,
@@ -1100,4 +1262,290 @@ pub fn prepare_runtime_load(
         *memory = before;
     }
     prepared
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Minimal byte-built synthetic PE32+ DLL with named exports, following
+    // the fixture pattern in `services::modules_parts::tests` but reduced
+    // to plain (non-forwarder) exports. No fixture code is executed.
+
+    const OPTIONAL: usize = 0x98;
+    const CODE_RVA: u32 = 0x1000;
+    const DATA_RVA: u32 = 0x2000;
+    const DATA_RAW: usize = 0x400;
+    const DATA_LEN: usize = 0x4000;
+    const EXPORT_RVA: u32 = DATA_RVA;
+    const EXPORT_LEN: u32 = 0x1000;
+    const EXPORT_END: u32 = EXPORT_RVA + EXPORT_LEN;
+    const EAT_RVA: u32 = EXPORT_RVA + 0x100;
+    const NPT_RVA: u32 = EXPORT_RVA + 0x200;
+    const EOT_RVA: u32 = EXPORT_RVA + 0x280;
+    const EXPORT_STRINGS: u32 = EXPORT_RVA + 0x300;
+
+    fn put(pe: &mut [u8], at: usize, bytes: &[u8]) {
+        pe[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+
+    fn put16(pe: &mut [u8], at: usize, value: u16) {
+        put(pe, at, &value.to_le_bytes());
+    }
+
+    fn put32(pe: &mut [u8], at: usize, value: u32) {
+        put(pe, at, &value.to_le_bytes());
+    }
+
+    fn data_offset(rva: u32) -> usize {
+        DATA_RAW + (rva - DATA_RVA) as usize
+    }
+
+    fn put32_rva(pe: &mut [u8], rva: u32, value: u32) {
+        put32(pe, data_offset(rva), value);
+    }
+
+    fn allocate(cursor: &mut u32, len: usize) -> u32 {
+        let start = *cursor;
+        let next = start + u32::try_from(len).unwrap();
+        *cursor = next.next_multiple_of(8);
+        assert!(*cursor <= EXPORT_END);
+        start
+    }
+
+    fn write_string(pe: &mut [u8], cursor: &mut u32, text: &str) -> u32 {
+        let rva = allocate(cursor, text.len() + 1);
+        put(pe, data_offset(rva), text.as_bytes());
+        rva
+    }
+
+    fn build_image(module_name: &str, export_names: &[&str]) -> Vec<u8> {
+        let mut pe = vec![0; DATA_RAW + DATA_LEN];
+        put(&mut pe, 0, b"MZ");
+        put32(&mut pe, 0x3c, 0x80);
+        put(&mut pe, 0x80, b"PE\0\0");
+        put16(&mut pe, 0x84, 0x8664);
+        put16(&mut pe, 0x86, 2);
+        put16(&mut pe, 0x94, 240);
+        put16(&mut pe, 0x96, 0x2000);
+        put16(&mut pe, OPTIONAL, 0x20b);
+        put32(&mut pe, OPTIONAL + 32, 0x1000);
+        put32(&mut pe, OPTIONAL + 36, 0x200);
+        put32(&mut pe, OPTIONAL + 56, DATA_RVA + DATA_LEN as u32);
+        put32(&mut pe, OPTIONAL + 60, 0x200);
+        put32(&mut pe, OPTIONAL + 108, 16);
+        for (index, (name, rva, raw, len, flags)) in [
+            (
+                b".text".as_slice(),
+                CODE_RVA,
+                0x200usize,
+                0x200usize,
+                0x6000_0020u32,
+            ),
+            (
+                b".data".as_slice(),
+                DATA_RVA,
+                DATA_RAW,
+                DATA_LEN,
+                0xc000_0040u32,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let section = OPTIONAL + 240 + 40 * index;
+            put(&mut pe, section, name);
+            put32(&mut pe, section + 8, len as u32);
+            put32(&mut pe, section + 12, rva);
+            put32(&mut pe, section + 16, len as u32);
+            put32(&mut pe, section + 20, raw as u32);
+            put32(&mut pe, section + 36, flags);
+        }
+        put32(&mut pe, OPTIONAL + 112, EXPORT_RVA);
+        put32(&mut pe, OPTIONAL + 116, EXPORT_LEN);
+        let mut cursor = EXPORT_STRINGS;
+        let module = write_string(&mut pe, &mut cursor, module_name);
+        let mut named: Vec<(&str, usize)> = export_names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| (*name, index))
+            .collect();
+        named.sort();
+        for (position, (name, index)) in named.iter().enumerate() {
+            let name_rva = write_string(&mut pe, &mut cursor, name);
+            put32_rva(&mut pe, NPT_RVA + 4 * position as u32, name_rva);
+            put16(
+                &mut pe,
+                data_offset(EOT_RVA) + 2 * position,
+                u16::try_from(*index).unwrap(),
+            );
+        }
+        for index in 0..export_names.len() {
+            put32_rva(
+                &mut pe,
+                EAT_RVA + 4 * index as u32,
+                CODE_RVA + 4 * index as u32,
+            );
+        }
+        put32_rva(&mut pe, EXPORT_RVA + 12, module);
+        put32_rva(&mut pe, EXPORT_RVA + 16, 1);
+        put32_rva(&mut pe, EXPORT_RVA + 20, export_names.len() as u32);
+        put32_rva(&mut pe, EXPORT_RVA + 24, export_names.len() as u32);
+        put32_rva(&mut pe, EXPORT_RVA + 28, EAT_RVA);
+        put32_rva(&mut pe, EXPORT_RVA + 32, NPT_RVA);
+        put32_rva(&mut pe, EXPORT_RVA + 36, EOT_RVA);
+        pe
+    }
+
+    #[test]
+    fn guest_bink_image_counts_once_and_formats_the_real_path_log_line() {
+        let services = ImportRegistry::new();
+        // Names deliberately not in `BINK_OPEN_EXPORTS` order in the image.
+        let image = build_image("Bink2Scarlett.dll", &["BinkOpenWithOptions", "BinkOpen"]);
+        let mut store = ProvisionedModuleStore::new();
+        assert_eq!(store.bink_real_admissions(), 0);
+
+        store
+            .insert_runtime_image("Bink2Scarlett.dll".to_owned(), image.clone(), &services)
+            .expect("identity-checked guest Bink image admission");
+        assert_eq!(store.bink_real_admissions(), 1);
+
+        // The same export scan admission performs identifies both names and
+        // formats the exact one-shot line the run log shows.
+        let graph = ModuleGraph::build(&[PackageModule {
+            file_name: "Bink2Scarlett.dll",
+            bytes: &image,
+        }])
+        .expect("synthetic image parses");
+        let matched = bink_open_scan(graph.modules()[0].exports.as_ref()).0;
+        assert_eq!(matched, ["BinkOpen", "BinkOpenWithOptions"]);
+        assert_eq!(
+            bink_real_log_line(&matched),
+            "[bink-real] guest Bink2Scarlett.dll admitted \
+             exports=BinkOpen,BinkOpenWithOptions"
+        );
+
+        // A refused duplicate neither recounts nor relogs.
+        assert!(
+            store
+                .insert_runtime_image("Bink2Scarlett.dll".to_owned(), image, &services)
+                .is_err()
+        );
+        assert_eq!(store.bink_real_admissions(), 1);
+    }
+
+    #[test]
+    fn bink_open_scan_collects_names_once_and_dedupes_plain_rvas() {
+        use crate::export_table::ExportEntry;
+        let entry = |index: u32, names: &[&str], target: ExportTarget| ExportEntry {
+            ordinal: 1 + index,
+            index,
+            names: names.iter().map(|name| (*name).to_owned()).collect(),
+            target,
+            address_table_rva: EAT_RVA + 4 * index,
+        };
+        let table = ExportTable {
+            time_date_stamp: 0,
+            major_version: 0,
+            minor_version: 0,
+            module: "Bink2Scarlett.dll".to_owned(),
+            ordinal_base: 1,
+            address_table_entries: 5,
+            name_pointers: 5,
+            entries: vec![
+                // Out of `BINK_OPEN_EXPORTS` order in the table.
+                entry(0, &["BinkOpenWithOptions"], ExportTarget::ExportRva(0x2000)),
+                entry(1, &["BinkOpen"], ExportTarget::ExportRva(0x1000)),
+                // Alias of the first entry: same RVA, counted once.
+                entry(2, &["BinkOpenWithOptions"], ExportTarget::ExportRva(0x2000)),
+                // Name counts on a forwarder/empty entry; no RVA does.
+                entry(
+                    3,
+                    &["BinkOpen"],
+                    ExportTarget::Forwarder {
+                        rva: EXPORT_STRINGS,
+                        target: "Other.BinkOpen".to_owned(),
+                    },
+                ),
+                entry(4, &["Unrelated"], ExportTarget::ExportRva(0x3000)),
+            ],
+        };
+        let (names, rvas) = bink_open_scan(Some(&table));
+        assert_eq!(names, ["BinkOpen", "BinkOpenWithOptions"]);
+        assert_eq!(rvas, [0x2000, 0x1000]);
+        assert_eq!(bink_open_scan(None), (Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn admitted_bink_image_registers_bink_open_watch_rip() {
+        let services = ImportRegistry::new();
+        let image = build_image("Bink2Scarlett.dll", &["BinkOpen"]);
+        let graph = ModuleGraph::build(&[PackageModule {
+            file_name: "Bink2Scarlett.dll",
+            bytes: &image,
+        }])
+        .expect("synthetic image parses");
+        assert_eq!(
+            bink_open_export_rvas(graph.modules()[0].exports.as_ref()),
+            [CODE_RVA]
+        );
+
+        let mut store = ProvisionedModuleStore::new();
+        store
+            .insert_runtime_image("Bink2Scarlett.dll".to_owned(), image, &services)
+            .expect("identity-checked guest Bink image admission");
+        // The synthetic builder writes no preferred base, so the sole
+        // `BinkOpen` export (at `CODE_RVA`) is registered at `CODE_RVA`.
+        assert!(crate::dbt::watch_rip_registered(u64::from(CODE_RVA)));
+    }
+
+    #[test]
+    fn non_bink_or_openless_images_do_not_count_as_real_bink() {
+        let services = ImportRegistry::new();
+        let mut store = ProvisionedModuleStore::new();
+
+        // A BinkOpen export under another module name is not the real DLL.
+        store
+            .insert_runtime_image(
+                "Other.dll".to_owned(),
+                build_image("Other.dll", &["BinkOpen"]),
+                &services,
+            )
+            .expect("ordinary runtime image admission");
+        // The real file name without a BinkOpen export is not it either.
+        store
+            .insert_runtime_image(
+                "Bink2Scarlett.dll".to_owned(),
+                build_image("Bink2Scarlett.dll", &["BinkClose"]),
+                &services,
+            )
+            .expect("identity-checked runtime image admission");
+
+        assert_eq!(store.bink_real_admissions(), 0);
+    }
+
+    #[test]
+    fn beside_exe_guest_bink_admission_counts_as_real_bink() {
+        let dir =
+            std::env::temp_dir().join(format!("xenora-bink-real-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("fixture directory");
+        std::fs::write(
+            dir.join("Bink2Scarlett.dll"),
+            build_image("Bink2Scarlett.dll", &["BinkOpenWithOptions"]),
+        )
+        .expect("fixture image");
+
+        let mut store = ProvisionedModuleStore::new();
+        store.set_beside_exe_dir(&dir);
+        let admitted = store
+            .admit_beside_exe(BINK_REAL_MODULE, |_| false)
+            .expect("beside-executable admission succeeds");
+        assert!(admitted);
+        assert_eq!(store.bink_real_admissions(), 1);
+        // Clones share the counter, as the LoadLibrary path clones the store.
+        assert_eq!(store.clone().bink_real_admissions(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

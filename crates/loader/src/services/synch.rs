@@ -29,6 +29,18 @@ const CS_RECURSION: u64 = 12;
 const CS_OWNER: u64 = 16;
 const CS_SPIN: u64 = 32;
 const CS_SPIN_MASK: u64 = 0x00ff_ffff;
+/// Cooperative spins a contended blocking enter spends before it parks.
+/// One spin here is not a guest PAUSE iteration: it ends the waiter's
+/// turn (`GuestYield` after `hooks.yield_turn()`), so the owning guest
+/// thread — which shares this host thread under the cooperative
+/// scheduler — gets whole quanta to reach its release. The guest spin
+/// count (`SetCriticalSectionSpinCount`; the MSVC shape carries 4000)
+/// is therefore capped at this many scheduler turns: past the cap the
+/// waiter parks through `Pending::Section` and the release wakes it,
+/// instead of burning turn after turn on a holder that stays blocked
+/// for reasons of its own. A zero guest spin count keeps the immediate
+/// park exactly as before.
+const CS_MAX_COOPERATIVE_SPINS: u64 = 32;
 const CRITICAL_SECTION_NO_DEBUG_INFO: u32 = 0x0100_0000;
 const MAX_CRITICAL_SECTIONS: usize = 4096;
 
@@ -161,6 +173,10 @@ impl CallbackTask for InitOnceExecution {
 #[derive(Default)]
 pub(super) struct Synch {
     sections: BTreeMap<u64, CriticalSection>,
+    /// Cooperative spins already spent by (TEB, section) in the current
+    /// contended blocking-enter episode. Cleared when the waiter either
+    /// acquires or parks, so the next episode starts a fresh budget.
+    section_spins: BTreeMap<(u64, u64), u32>,
     srw: BTreeMap<u64, SrwLock>,
     init_once_pending: BTreeMap<u64, u64>,
     tls_allocated: BTreeMap<u32, ()>,
@@ -203,6 +219,7 @@ impl Synch {
     /// running FLS callbacks. Locks it held stay held: its TEB address may be
     /// reused, and the next thread there must not own them.
     pub(super) fn retire_thread(&mut self, teb: u64) {
+        self.section_spins.retain(|&(owner, _), _| owner != teb);
         self.tls_values.retain(|&(owner, _), _| owner != teb);
         self.fls_values.retain(|&(owner, _), _| owner != teb);
         for section in self.sections.values_mut() {
@@ -275,6 +292,9 @@ pub(super) fn initialize_section(
     image[CS_LOCK_COUNT as usize..CS_RECURSION as usize].copy_from_slice(&(-1i32).to_le_bytes());
     image[CS_SPIN as usize..].copy_from_slice(&(spin & CS_SPIN_MASK).to_le_bytes());
     memory.write_bytes(address, &image).map_err(fault)?;
+    synch
+        .section_spins
+        .retain(|&(_, section), _| section != address);
     synch.sections.insert(
         address,
         CriticalSection {
@@ -297,7 +317,16 @@ fn preflight_section_mirror(memory: &GuestMemory, address: u64) -> Result<(), Ex
 /// Outcome of one enter attempt under the synch lock.
 enum SectionEnter {
     Acquired,
-    Contended,
+    /// Another guest thread owns the section; carries the section's
+    /// guest spin count so the blocking path can decide between a
+    /// cooperative yield-spin and the park.
+    Contended {
+        spin: u64,
+    },
+    /// Blocking-path decision only (never returned by
+    /// `enter_section_locked`): contention, but spin budget remains, so
+    /// the caller ends its turn and the same call re-runs next turn.
+    YieldTurn,
 }
 
 /// Acquire for `teb` under a synch hold the caller already owns, so a
@@ -315,7 +344,9 @@ fn enter_section_locked(
     }
     let section = synch.section(address)?;
     match section.owner {
-        Some(owner) if owner != teb => return Ok(SectionEnter::Contended),
+        Some(owner) if owner != teb => {
+            return Ok(SectionEnter::Contended { spin: section.spin });
+        }
         Some(_) if section.recursion >= i32::MAX as u32 => return unsupported(),
         _ => {}
     }
@@ -452,6 +483,9 @@ pub(super) fn delete_section(state: &ServicesState, address: u64) -> Result<(), 
     if synch.sections.remove(&address).is_none() {
         return unsupported();
     }
+    synch
+        .section_spins
+        .retain(|&(_, section), _| section != address);
     Ok(())
 }
 
@@ -533,7 +567,9 @@ pub(super) fn release_srw(
 
 /// Acquire a slim lock, or block the calling guest thread until it is available.
 /// A reader waits behind a writer that was waiting first, so a stream of
-/// overlapping readers cannot keep a writer out.
+/// overlapping readers cannot keep a writer out; a writer likewise waits
+/// behind a writer that was waiting first, so a Ready barger on the free
+/// moment cannot strand the oldest parked writer forever (see `take_srw`).
 pub(super) fn acquire_srw(
     state: &ServicesState,
     memory: &mut GuestMemory,
@@ -627,6 +663,25 @@ pub(super) enum LockOutcome {
 
 /// Acquire without blocking, behind any writer that has waited longer. No ticket
 /// means the caller has not waited yet.
+///
+/// The ticket queue binds both modes, not only shared-behind-writer: a
+/// blocking exclusive acquire also waits behind an older parked exclusive
+/// waiter, and a fresh exclusive caller (no ticket yet) waits behind every
+/// parked exclusive waiter. Before this, the exclusive arm ignored every
+/// ticket, so on the one free moment between a holder's release and the
+/// parked writer's probe-dispatched retry, any Ready guest thread running a
+/// blocking exclusive acquire (or a younger parked writer) took the lock
+/// clean out from under the oldest waiter — and a spinner doing so every
+/// 32-turn retry window strands that waiter indefinitely under the
+/// cooperative scheduler, the SRW twin of the critical-section barging the
+/// `Pending::Section` park registration fixed for sections. The reference
+/// native host (`host_posix` sync) keeps the same invariant in the lock word
+/// itself: a waiter marks the WAITERS bit before sleeping
+/// (`srw_wait`, refused on an available lock) and release wakes only a
+/// word that carries waiters, so a registered waiter can never be silently
+/// overtaken by a later arrival that never checked the queue. `TryAcquire`
+/// services keep barging exactly as documented: they call
+/// `try_acquire_srw` directly and never pass through here.
 fn take_srw(
     state: &ServicesState,
     memory: &mut GuestMemory,
@@ -635,13 +690,47 @@ fn take_srw(
     mode: SrwMode,
     ticket: Option<u64>,
 ) -> Result<bool, ExitReason> {
-    let behind = mode == SrwMode::Shared
-        && state
-            .threads
-            .lock()
-            .expect("guest thread table")
-            .writer_waits(address, teb, ticket.unwrap_or(u64::MAX));
+    let behind = state
+        .threads
+        .lock()
+        .expect("guest thread table")
+        .writer_waits(address, teb, ticket.unwrap_or(u64::MAX));
     Ok(!behind && try_acquire_srw(state, memory, address, teb, mode)?)
+}
+
+/// Whether `teb` could acquire the slim lock at `address` in `mode` right
+/// now, without acquiring it: the scheduler's wake probe for a parked SRW
+/// waiter, mirroring `section_owner_is_free` for critical sections. The
+/// fairness rule matches `take_srw` in both modes (a shared acquire waits
+/// behind an older writer, and an exclusive acquire waits behind an older
+/// parked exclusive waiter — see `take_srw`); the retry's own `take_srw`
+/// stays authoritative, so a race here costs one counted instruction,
+/// never a wrong acquisition. The writer check and the lock-state check
+/// are separate acquisitions (thread table, then synch), never nested,
+/// matching `take_srw`'s lock order.
+pub(crate) fn srw_can_acquire(
+    state: &ServicesState,
+    address: u64,
+    teb: u64,
+    mode: SrwMode,
+    ticket: u64,
+) -> bool {
+    if state
+        .threads
+        .lock()
+        .expect("guest thread table")
+        .writer_waits(address, teb, ticket)
+    {
+        return false;
+    }
+    let synch = state.synch.lock().expect("guest synchronization state");
+    match synch.srw.get(&address) {
+        None => true,
+        Some(lock) => match mode {
+            SrwMode::Exclusive => lock.is_free(),
+            SrwMode::Shared => lock.exclusive.is_none(),
+        },
+    }
 }
 
 pub(super) fn holds_srw(state: &ServicesState, address: u64, teb: u64, mode: SrwMode) -> bool {
@@ -725,9 +814,31 @@ pub(super) fn initialize_critical_section_ex(
     Ok(1)
 }
 
-/// `EnterCriticalSection`: enter, or park the caller inside the guest wait
-/// machinery when another thread owns the section.
-pub(super) fn enter_critical_section(
+/// Enter a section, or park the caller inside the guest wait machinery
+/// when another thread owns it. Contention first spends the section's
+/// spin budget (capped at `CS_MAX_COOPERATIVE_SPINS`) as cooperative
+/// turn yields: each spin ends the caller's turn via `GuestYield` after
+/// `hooks.yield_turn()` — the same mechanism `SwitchToThread` and
+/// `Sleep(0)` use — so the owning guest thread, sharing this host
+/// thread under the cooperative scheduler, runs to its release instead
+/// of waiting out the waiter's quantum. Spinning on this host thread
+/// without yielding would be priority inversion by spin: the owner
+/// could not run at all until the waiter's slice ended. Once the
+/// budget is spent (or the guest spin count is zero, the common
+/// `InitializeCriticalSection` shape) the caller parks below exactly
+/// as before. This is the one contended-enter path for
+/// `EnterCriticalSection` and for the MSVC `_Mtxlock`/`_Lockit` services
+/// in `msvc_lockit.rs`, which must not park through the bare
+/// `enter_section` + `blocked` pair: without the registration below the
+/// scheduler's readiness probe (`WaitProbe::Section`, fed by
+/// `section_owner_is_free`) reports the waiter not-ready forever, so the
+/// readiness-confirmed wake bypass never fires and a spinning Ready
+/// third thread can barge the section at every 32-turn retry window —
+/// a deterministic park-forever under the cooperative scheduler. The
+/// reference model has no analogue: its `take` marks the shared lock
+/// word waiters-present before sleeping, so release always wakes a
+/// registered waiter directly.
+pub(super) fn enter_section_blocking(
     state: &ServicesState,
     memory: &mut GuestMemory,
     teb: u64,
@@ -744,16 +855,56 @@ pub(super) fn enter_critical_section(
     let outcome = {
         let mut synch = state.synch.lock().expect("guest synchronization state");
         match enter_section_locked(&mut synch, memory, address, teb, thread_id)? {
-            SectionEnter::Acquired => SectionEnter::Acquired,
-            SectionEnter::Contended => {
-                let mut table = state.threads.lock().expect("guest thread table");
-                table.waits.insert(teb, Pending::Section { lock: address });
-                SectionEnter::Contended
+            SectionEnter::Acquired => {
+                synch.section_spins.remove(&(teb, address));
+                SectionEnter::Acquired
             }
+            SectionEnter::Contended { spin } => {
+                // Spin-then-park, decided under the synch hold for the
+                // same race reason as the park registration: a racing
+                // release cannot free the section between the contention
+                // check and the yield/park decision. Without an attached
+                // scheduler there is no turn to yield to, so the park
+                // below keeps its existing unsupported fault.
+                let budget = spin.min(CS_MAX_COOPERATIVE_SPINS);
+                let spent = synch
+                    .section_spins
+                    .get(&(teb, address))
+                    .copied()
+                    .unwrap_or(0);
+                if state.hooks.is_attached() && u64::from(spent) < budget {
+                    synch.section_spins.insert((teb, address), spent + 1);
+                    SectionEnter::YieldTurn
+                } else {
+                    synch.section_spins.remove(&(teb, address));
+                    // Register the park only when a scheduler is attached
+                    // to consume it: without one, `blocked` below faults
+                    // and a stale Pending::Section would make the thread
+                    // probe as section-parked if a scheduler attaches
+                    // later, with no enter call outstanding to clear it.
+                    if state.hooks.is_attached() {
+                        let mut table = state.threads.lock().expect("guest thread table");
+                        table.waits.insert(teb, Pending::Section { lock: address });
+                    }
+                    SectionEnter::Contended { spin }
+                }
+            }
+            // `enter_section_locked` never yields; only the decision
+            // above constructs this arm's outcome.
+            SectionEnter::YieldTurn => unreachable!("locked enter never yields a turn"),
         }
     };
     match outcome {
-        SectionEnter::Contended => blocked(state),
+        // End the caller's turn with the call uncompleted (RIP stays on
+        // the trampoline, as for `GuestBlocked`): the scheduler requeues
+        // the thread at the back — `take_switch` consumes the yield —
+        // runs the owner, and re-runs this same call on the waiter's
+        // next turn.
+        SectionEnter::YieldTurn => {
+            state.hooks.yield_turn();
+            Err(ExitReason::GuestYield)
+        }
+        SectionEnter::Contended { .. } => blocked(state),
         SectionEnter::Acquired => {
             let mut table = state.threads.lock().expect("guest thread table");
             if matches!(table.waits.get(&teb), Some(Pending::Section { lock }) if *lock == address)
@@ -765,6 +916,17 @@ pub(super) fn enter_critical_section(
     }
 }
 
+/// `EnterCriticalSection`: enter, or park the caller inside the guest wait
+/// machinery when another thread owns the section.
+pub(super) fn enter_critical_section(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    address: u64,
+) -> Result<(), ExitReason> {
+    enter_section_blocking(state, memory, teb, address)
+}
+
 /// Whether `teb` could acquire the section at `address` right now (free, or
 /// already owned by `teb` recursively). Unknown sections report not-ready.
 pub(crate) fn section_owner_is_free(state: &ServicesState, address: u64, teb: u64) -> bool {
@@ -772,6 +934,43 @@ pub(crate) fn section_owner_is_free(state: &ServicesState, address: u64, teb: u6
     match synch.sections.get(&address) {
         Some(section) => section.owner.is_none() || section.owner == Some(teb),
         None => false,
+    }
+}
+
+/// Scheduler-facing accessor: guest thread ID of the thread currently
+/// owning the critical section at `lock_addr`, if any. Returns `None`
+/// when the section is free, unknown, or its owner thread has ended
+/// (the `ENDED_THREAD` sentinel left by `retire_thread` has no live ID).
+/// The owner TEB is read under the synch lock and mapped to an ID via
+/// `ServicesState::thread_id_of` after the lock is dropped.
+pub(crate) fn section_owner_thread(state: &ServicesState, lock_addr: u64) -> Option<u32> {
+    let owner_teb = {
+        let synch = state.synch.lock().expect("guest synchronization state");
+        synch
+            .sections
+            .get(&lock_addr)
+            .and_then(|section| section.owner)
+    };
+    match owner_teb {
+        Some(teb) if teb != ENDED_THREAD => Some(state.thread_id_of(teb)),
+        _ => None,
+    }
+}
+
+/// Scheduler-facing accessor: guest thread ID of the thread performing
+/// the pending one-time initialization at `once_addr`, if any. Returns
+/// `None` when no initialization is pending there, or the performing
+/// thread has ended (`ENDED_THREAD` sentinel). Reads
+/// `init_once_pending` under the synch lock, then maps the owner TEB
+/// via `ServicesState::thread_id_of`.
+pub(crate) fn init_once_owner(state: &ServicesState, once_addr: u64) -> Option<u32> {
+    let owner_teb = {
+        let synch = state.synch.lock().expect("guest synchronization state");
+        synch.init_once_pending.get(&once_addr).copied()
+    };
+    match owner_teb {
+        Some(teb) if teb != ENDED_THREAD => Some(state.thread_id_of(teb)),
+        _ => None,
     }
 }
 
@@ -805,6 +1004,9 @@ pub(super) fn delete_critical_section(
     if synch.sections.remove(&address).is_none() {
         return unsupported();
     }
+    synch
+        .section_spins
+        .retain(|&(_, section), _| section != address);
     Ok(())
 }
 
@@ -1132,10 +1334,41 @@ fn resume_address_wait(
 
 /// Block until another thread's one-time initialization ends. Waiting for the
 /// calling thread's own, or for one the runtime did not begin, is a guest error.
-fn wait_for_once<T>(state: &ServicesState, owner: Option<&u64>, teb: u64) -> Result<T, ExitReason> {
+/// Callers hold the synch lock: the `Pending::InitOnce` registration lands
+/// under that hold (lock order synch -> threads, as in
+/// `enter_section_blocking`), so a racing `InitOnceComplete` cannot publish
+/// completion and fire its wake between the pending check and the park, and
+/// the scheduler's `WaitProbe::InitOnce` probe (fed by `init_once_owner`)
+/// can confirm the waiter once completion lands — the same rescue a
+/// generation bump consumed during the park would otherwise deny an
+/// INFINITE waiter. Without an attached scheduler there is no probe to
+/// register for, and `blocked` keeps its unsupported fault.
+fn wait_for_once<T>(
+    state: &ServicesState,
+    owner: Option<&u64>,
+    teb: u64,
+    once: u64,
+) -> Result<T, ExitReason> {
     match owner {
-        Some(&owner) if owner != teb => blocked(state),
+        Some(&owner) if owner != teb => {
+            if state.hooks.is_attached() {
+                let mut table = state.threads.lock().expect("guest thread table");
+                table.waits.insert(teb, Pending::InitOnce { once });
+            }
+            blocked(state)
+        }
         _ => unsupported(),
+    }
+}
+
+/// Drop a `Pending::InitOnce` park for `once` after the caller observes
+/// completion on its retry, mirroring the section park cleanup in
+/// `enter_section_blocking`.
+fn clear_init_once_park(state: &ServicesState, teb: u64, once: u64) {
+    let mut table = state.threads.lock().expect("guest thread table");
+    if matches!(table.waits.get(&teb), Some(Pending::InitOnce { once: parked }) if *parked == once)
+    {
+        table.waits.remove(&teb);
     }
 }
 
@@ -1169,6 +1402,7 @@ pub(super) fn init_once_begin_initialize(
                     .map_err(fault)?;
             }
             memory.write_u32(pending, 0).map_err(fault)?;
+            clear_init_once_park(state, teb, once);
             Ok(1)
         }
         _ if flags & INIT_ONCE_CHECK_ONLY != 0
@@ -1197,7 +1431,7 @@ pub(super) fn init_once_begin_initialize(
             Ok(1)
         }
         INIT_ONCE_PENDING if value == INIT_ONCE_PENDING => {
-            wait_for_once(state, synch.init_once_pending.get(&once), teb)
+            wait_for_once(state, synch.init_once_pending.get(&once), teb, once)
         }
         _ => unsupported(),
     }
@@ -1260,11 +1494,12 @@ pub(super) fn init_once_execute_once(
                 .write_u64(context, value & !INIT_ONCE_CTX_RESERVED_MASK)
                 .map_err(fault)?;
         }
+        clear_init_once_park(state, teb, once);
         return Ok(CallbackStart::Return(1));
     }
     let mut synch = state.synch.lock().expect("guest synchronization state");
     if value == INIT_ONCE_PENDING {
-        return wait_for_once(state, synch.init_once_pending.get(&once), teb);
+        return wait_for_once(state, synch.init_once_pending.get(&once), teb, once);
     }
     if value != 0 {
         return unsupported();
@@ -1832,15 +2067,19 @@ mod critical_section_wake_tests {
     use crate::memory::MemoryPermissions;
     use crate::services::MockClock;
 
-    const SECTION: u64 = 0x10000;
+    pub(super) const SECTION: u64 = 0x10000;
 
-    fn attached_state() -> (Arc<ServicesState>, GuestMemory) {
+    pub(super) fn attached_state() -> (Arc<ServicesState>, GuestMemory) {
+        attached_state_with_spin(0)
+    }
+
+    fn attached_state_with_spin(spin: u64) -> (Arc<ServicesState>, GuestMemory) {
         let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
         let mut memory = GuestMemory::new();
         memory
             .map_region(SECTION, 4096, MemoryPermissions::READ_WRITE)
             .unwrap();
-        assert!(initialize_section(&state, &mut memory, SECTION, 0).unwrap());
+        assert!(initialize_section(&state, &mut memory, SECTION, spin).unwrap());
         let main = CpuState {
             gs_base: 1,
             ..CpuState::default()
@@ -1892,6 +2131,240 @@ mod critical_section_wake_tests {
         assert_eq!(
             memory.read_u64(SECTION + CS_OWNER),
             Ok(u64::from(state.thread_id_of(2)))
+        );
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn contended_enter_yields_turn_until_owner_releases() {
+        // Spin budget present (the MSVC `_Mtxinit` shape carries 4000):
+        // the waiter must not hold the one host thread spinning while
+        // the owner shares it. Each contended retry ends the waiter's
+        // turn (`GuestYield`, switch requested, no park registered), so
+        // the scheduler runs the owner next; the owner's release then
+        // lets the waiter's re-run take the section with no park/wake
+        // cycle in between.
+        let (state, mut memory) = attached_state_with_spin(4000);
+        assert_eq!(
+            enter_critical_section(&state, &mut memory, 1, SECTION),
+            Ok(())
+        );
+        let generation = state.hooks.wake_generation();
+        for _ in 0..3 {
+            assert_eq!(
+                enter_section_blocking(&state, &mut memory, 2, SECTION),
+                Err(ExitReason::GuestYield),
+                "contended spin must yield the turn, not park or spin in place"
+            );
+            assert!(
+                state.hooks.switch_requested(),
+                "cooperative spin must request the turn switch"
+            );
+            // The scheduler consumes the yield and requeues the waiter
+            // at the back; the owner runs in between (simulated here by
+            // the release below still being required before any acquire).
+            assert!(state.hooks.take_switch());
+            assert!(!section_pending(&state, 2), "spinning waiter is not parked");
+            assert_eq!(memory.read_u32(SECTION + CS_RECURSION), Ok(1));
+            assert_eq!(
+                memory.read_u64(SECTION + CS_OWNER),
+                Ok(u64::from(state.thread_id_of(1)))
+            );
+        }
+        assert_eq!(state.hooks.wake_generation(), generation);
+        // The owner got its turns and releases; the waiter's next retry
+        // of the same call acquires exactly once.
+        assert_eq!(
+            leave_critical_section(&state, &mut memory, 1, SECTION),
+            Ok(())
+        );
+        assert_eq!(
+            enter_section_blocking(&state, &mut memory, 2, SECTION),
+            Ok(())
+        );
+        assert!(!section_pending(&state, 2));
+        assert_eq!(memory.read_u32(SECTION + CS_RECURSION), Ok(1));
+        assert_eq!(
+            memory.read_u64(SECTION + CS_OWNER),
+            Ok(u64::from(state.thread_id_of(2)))
+        );
+        assert_eq!(
+            leave_critical_section(&state, &mut memory, 2, SECTION),
+            Ok(())
+        );
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn contended_enter_parks_once_spin_budget_spent() {
+        // A holder that never releases within the budget must not be
+        // polled forever: after exactly the guest spin count of
+        // cooperative yields (2 here, below the cap), the waiter parks
+        // through `Pending::Section` and the ordinary wake path takes
+        // over — partial release included.
+        let (state, mut memory) = attached_state_with_spin(2);
+        assert_eq!(
+            enter_critical_section(&state, &mut memory, 1, SECTION),
+            Ok(())
+        );
+        assert_eq!(
+            enter_critical_section(&state, &mut memory, 1, SECTION),
+            Ok(())
+        );
+        assert_eq!(memory.read_u32(SECTION + CS_RECURSION), Ok(2));
+        for _ in 0..2 {
+            assert_eq!(
+                enter_section_blocking(&state, &mut memory, 2, SECTION),
+                Err(ExitReason::GuestYield)
+            );
+            assert!(state.hooks.take_switch());
+            assert!(!section_pending(&state, 2));
+        }
+        assert_eq!(
+            enter_section_blocking(&state, &mut memory, 2, SECTION),
+            Err(ExitReason::GuestBlocked)
+        );
+        assert!(section_pending(&state, 2));
+        // Ownership and recursion survived every spin and the park.
+        assert_eq!(memory.read_u32(SECTION + CS_RECURSION), Ok(2));
+        assert_eq!(
+            memory.read_u64(SECTION + CS_OWNER),
+            Ok(u64::from(state.thread_id_of(1)))
+        );
+        // Recursive owner re-entry never spins or parks.
+        assert_eq!(
+            enter_critical_section(&state, &mut memory, 1, SECTION),
+            Ok(())
+        );
+        assert_eq!(memory.read_u32(SECTION + CS_RECURSION), Ok(3));
+        // Partial releases keep the owner and the parked waiter parked;
+        // the waiter's retries may spend a fresh bounded spin episode
+        // but must park again rather than take the section.
+        let generation = state.hooks.wake_generation();
+        assert_eq!(
+            leave_critical_section(&state, &mut memory, 1, SECTION),
+            Ok(())
+        );
+        assert_eq!(
+            leave_critical_section(&state, &mut memory, 1, SECTION),
+            Ok(())
+        );
+        assert_eq!(state.hooks.wake_generation(), generation);
+        for _ in 0..3 {
+            match enter_section_blocking(&state, &mut memory, 2, SECTION) {
+                Err(ExitReason::GuestYield) => assert!(state.hooks.take_switch()),
+                Err(ExitReason::GuestBlocked) => break,
+                other => panic!("waiter must yield-spin or re-park, got {other:?}"),
+            }
+        }
+        assert!(section_pending(&state, 2));
+        // Final release frees the section and wakes the waiter, which
+        // takes it exactly once on its retry.
+        assert_eq!(
+            leave_critical_section(&state, &mut memory, 1, SECTION),
+            Ok(())
+        );
+        assert!(state.hooks.wake_generation() > generation);
+        assert_eq!(
+            enter_section_blocking(&state, &mut memory, 2, SECTION),
+            Ok(())
+        );
+        assert!(!section_pending(&state, 2));
+        assert_eq!(memory.read_u32(SECTION + CS_RECURSION), Ok(1));
+        assert_eq!(
+            memory.read_u64(SECTION + CS_OWNER),
+            Ok(u64::from(state.thread_id_of(2)))
+        );
+        assert_eq!(
+            leave_critical_section(&state, &mut memory, 2, SECTION),
+            Ok(())
+        );
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn blocking_enter_park_wakes_despite_spinning_third_thread() {
+        // The `_Mtxlock`/`_Lockit` shape (owner recursive x2, waiter parked
+        // through the blocking enter, third thread spinning on TryEnter):
+        // the waiter must hold a probeable Pending::Section park, and the
+        // owner's final release must make the scheduler's readiness probe
+        // (`section_owner_is_free`, the `WaitProbe::Section` input) confirm
+        // the waiter before the spinner's next turn can barge the section.
+        // Parking without the registration (the old bare
+        // `enter_section` + `blocked` pair) left the probe not-ready at
+        // every retry window, and the spinner deterministically re-took
+        // the section each time: parked forever.
+        let (state, mut memory) = attached_state();
+        assert_eq!(
+            enter_critical_section(&state, &mut memory, 1, SECTION),
+            Ok(())
+        );
+        assert_eq!(
+            enter_critical_section(&state, &mut memory, 1, SECTION),
+            Ok(())
+        );
+        assert_eq!(memory.read_u32(SECTION + CS_RECURSION), Ok(2));
+        // Waiter parks through the blocking enter the MSVC services use.
+        assert_eq!(
+            enter_section_blocking(&state, &mut memory, 2, SECTION),
+            Err(ExitReason::GuestBlocked)
+        );
+        assert!(
+            section_pending(&state, 2),
+            "contended park must register Pending::Section for the scheduler probe"
+        );
+        assert!(!section_owner_is_free(&state, SECTION, 2));
+        // Third Ready thread spins on TryEnter while the owner holds: the
+        // reference model's capped spin turns into immediate refusals here,
+        // and none of them may disturb the park or the wake generation.
+        let generation = state.hooks.wake_generation();
+        for _ in 0..256 {
+            assert_eq!(
+                try_enter_critical_section(&state, &mut memory, 3, SECTION),
+                Ok(0)
+            );
+        }
+        assert_eq!(state.hooks.wake_generation(), generation);
+        assert!(section_pending(&state, 2));
+        // Partial release (recursion 2 -> 1): still held, probe still
+        // not-ready, spinner still refused, no wake fired for the waiter.
+        assert_eq!(
+            leave_critical_section(&state, &mut memory, 1, SECTION),
+            Ok(())
+        );
+        assert_eq!(state.hooks.wake_generation(), generation);
+        assert!(!section_owner_is_free(&state, SECTION, 2));
+        assert_eq!(
+            try_enter_critical_section(&state, &mut memory, 3, SECTION),
+            Ok(0)
+        );
+        // Final release frees the section and bumps the wake generation;
+        // the probe now confirms the waiter, which is what lets the
+        // scheduler dispatch its retry ahead of the spinner's next turn.
+        assert_eq!(
+            leave_critical_section(&state, &mut memory, 1, SECTION),
+            Ok(())
+        );
+        assert!(state.hooks.wake_generation() > generation);
+        assert!(
+            section_owner_is_free(&state, SECTION, 2),
+            "probe must confirm the parked waiter at release time"
+        );
+        // The woken waiter takes the section on its retry; the spinner's
+        // next TryEnter is refused again instead of barging it away.
+        assert_eq!(
+            enter_section_blocking(&state, &mut memory, 2, SECTION),
+            Ok(())
+        );
+        assert!(!section_pending(&state, 2));
+        assert_eq!(memory.read_u32(SECTION + CS_RECURSION), Ok(1));
+        assert_eq!(
+            try_enter_critical_section(&state, &mut memory, 3, SECTION),
+            Ok(0)
+        );
+        assert_eq!(
+            leave_critical_section(&state, &mut memory, 2, SECTION),
+            Ok(())
         );
         state.detach_scheduler(&mut memory, None);
     }
@@ -2115,5 +2588,233 @@ mod critical_section_wake_tests {
             1
         );
         assert_eq!(memory.read_u64(once2), Ok(0x220 | INIT_ONCE_COMPLETE));
+    }
+}
+
+#[cfg(test)]
+mod srw_fifo_tests {
+    use super::super::threads::ThreadRequest;
+    use super::critical_section_wake_tests::{SECTION, attached_state};
+    use super::*;
+    use crate::cpu::CpuState;
+    use crate::memory::MemoryPermissions;
+    use crate::services::MockClock;
+    use std::collections::BTreeSet;
+
+    const LOCK: u64 = 0x10000;
+
+    fn srw_ticket(state: &ServicesState, teb: u64) -> u64 {
+        match state.threads.lock().unwrap().waits.get(&teb) {
+            Some(Pending::Srw { ticket, .. }) => *ticket,
+            _other => panic!("expected an SRW park for {teb:#x}"),
+        }
+    }
+
+    /// Exclusive SRW waiters queue FIFO by park ticket (see `take_srw`):
+    /// on the free moment after the holder releases, neither a younger
+    /// parked writer nor a fresh Ready barger may take the lock out from
+    /// under the oldest parked writer. The old exclusive arm ignored
+    /// every ticket, so both retries below acquired immediately.
+    #[test]
+    fn exclusive_srw_waiters_are_fifo_and_fresh_callers_cannot_barge() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(LOCK, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(0x3000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let mut main = CpuState::new(0x1000, 0x2000);
+        main.gs_base = 0x3000;
+        let holder = main.gs_base;
+        state.attach_scheduler(&main, &memory).unwrap();
+        // Real guest threads: `writer_waits` reads the thread table, so
+        // the waiters must be registered threads, not bare TEB keys.
+        let mut known = BTreeSet::from([holder]);
+        let mut worker =
+            |state: &ServicesState, memory: &mut GuestMemory, known: &mut BTreeSet<u64>| {
+                assert_ne!(
+                    state
+                        .create_thread(
+                            holder,
+                            memory,
+                            &ThreadRequest {
+                                stack: 0,
+                                start: 0x1000,
+                                parameter: 0,
+                                suspended: false,
+                                reservation: false,
+                                id_output: 0,
+                            },
+                        )
+                        .unwrap(),
+                    0
+                );
+                let teb = state
+                    .threads
+                    .lock()
+                    .unwrap()
+                    .threads
+                    .values()
+                    .map(|thread| thread.teb)
+                    .filter(|teb| !known.contains(teb))
+                    .min()
+                    .expect("the new worker thread");
+                known.insert(teb);
+                teb
+            };
+        let (oldest, younger, barger) = (
+            worker(&state, &mut memory, &mut known),
+            worker(&state, &mut memory, &mut known),
+            worker(&state, &mut memory, &mut known),
+        );
+
+        // Holder owns the lock; two writers park in ticket order.
+        assert_eq!(
+            acquire_srw(&state, &mut memory, LOCK, holder, SrwMode::Exclusive),
+            Ok(0)
+        );
+        for waiter in [oldest, younger] {
+            assert_eq!(
+                acquire_srw(&state, &mut memory, LOCK, waiter, SrwMode::Exclusive),
+                Err(ExitReason::GuestBlocked)
+            );
+        }
+        let (oldest_ticket, younger_ticket) =
+            (srw_ticket(&state, oldest), srw_ticket(&state, younger));
+        assert!(oldest_ticket < younger_ticket);
+
+        // The free moment: the probe admits only the oldest waiter.
+        assert_eq!(
+            release_srw(&state, &mut memory, LOCK, holder, SrwMode::Exclusive),
+            Ok(())
+        );
+        assert!(srw_can_acquire(
+            &state,
+            LOCK,
+            oldest,
+            SrwMode::Exclusive,
+            oldest_ticket
+        ));
+        assert!(!srw_can_acquire(
+            &state,
+            LOCK,
+            younger,
+            SrwMode::Exclusive,
+            younger_ticket
+        ));
+
+        // Neither the younger parked writer's retry nor a fresh Ready
+        // barger's first attempt may take the free lock; both stay parked
+        // behind the oldest ticket.
+        for waiter in [younger, barger] {
+            assert_eq!(
+                acquire_srw(&state, &mut memory, LOCK, waiter, SrwMode::Exclusive),
+                Err(ExitReason::GuestBlocked),
+                "exclusive acquire must queue behind the oldest parked writer"
+            );
+            assert!(!holds_srw(&state, LOCK, waiter, SrwMode::Exclusive));
+        }
+        assert!(younger_ticket < srw_ticket(&state, barger));
+
+        // FIFO handoff: oldest, then younger, then the barger — each
+        // retry acquires exactly once, only on its own turn.
+        for (waiter, next) in [(oldest, younger), (younger, barger)] {
+            assert_eq!(
+                acquire_srw(&state, &mut memory, LOCK, waiter, SrwMode::Exclusive),
+                Ok(0)
+            );
+            assert!(holds_srw(&state, LOCK, waiter, SrwMode::Exclusive));
+            assert_eq!(
+                acquire_srw(&state, &mut memory, LOCK, next, SrwMode::Exclusive),
+                Err(ExitReason::GuestBlocked)
+            );
+            assert_eq!(
+                release_srw(&state, &mut memory, LOCK, waiter, SrwMode::Exclusive),
+                Ok(())
+            );
+        }
+        assert_eq!(
+            acquire_srw(&state, &mut memory, LOCK, barger, SrwMode::Exclusive),
+            Ok(0)
+        );
+        assert_eq!(
+            release_srw(&state, &mut memory, LOCK, barger, SrwMode::Exclusive),
+            Ok(())
+        );
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn contended_enter_without_scheduler_leaves_no_stale_park() {
+        // No scheduler attached: the contended blocking enter keeps its
+        // unsupported fault, and must not leave a Pending::Section park
+        // behind for a scheduler that attaches later to probe against a
+        // call that already faulted out.
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(SECTION, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        assert!(initialize_section(&state, &mut memory, SECTION, 0).unwrap());
+        assert!(enter_section(&state, &mut memory, SECTION, 1).unwrap());
+        assert!(matches!(
+            enter_critical_section(&state, &mut memory, 2, SECTION),
+            Err(ExitReason::IllegalInstruction(_))
+        ));
+        assert!(
+            state.threads.lock().unwrap().waits.get(&2).is_none(),
+            "faulted contended enter must not register a park"
+        );
+        // The holder is undisturbed and still releases normally.
+        leave_section(&state, &mut memory, SECTION, 1).unwrap();
+        assert!(enter_section(&state, &mut memory, SECTION, 2).unwrap());
+    }
+
+    #[test]
+    fn init_once_waiter_parks_probeable_and_clears_on_completion() {
+        // Same deterministic-park class as the section park: a synchronous
+        // InitOnce waiter must register Pending::InitOnce under the synch
+        // hold so the scheduler probe (`init_once_owner` returning None)
+        // confirms it at completion even if the completion generation
+        // bump was already consumed as tried during the park.
+        let (state, mut memory) = attached_state();
+        let once = SECTION + 0x100;
+        let pending_a = SECTION + 0x200;
+        let pending_b = SECTION + 0x208;
+        memory.write_u64(once, 0).unwrap();
+        assert_eq!(
+            init_once_begin_initialize(&state, &mut memory, 1, once, 0, pending_a, 0),
+            Ok(1)
+        );
+        assert_eq!(memory.read_u32(pending_a), Ok(1));
+        assert_eq!(init_once_owner(&state, once), Some(state.thread_id_of(1)));
+        assert_eq!(
+            init_once_begin_initialize(&state, &mut memory, 2, once, 0, pending_b, 0),
+            Err(ExitReason::GuestBlocked)
+        );
+        assert!(matches!(
+            state.threads.lock().unwrap().waits.get(&2),
+            Some(Pending::InitOnce { once: parked }) if *parked == once
+        ));
+        assert_eq!(
+            init_once_complete(&state, &mut memory, 1, once, 0, 0x1230),
+            Ok(1)
+        );
+        assert_eq!(init_once_owner(&state, once), None);
+        // The woken waiter's retry observes completion, publishes the
+        // context, and drops its park.
+        assert_eq!(
+            init_once_begin_initialize(&state, &mut memory, 2, once, 0, pending_b, SECTION + 0x210),
+            Ok(1)
+        );
+        assert_eq!(memory.read_u32(pending_b), Ok(0));
+        assert_eq!(memory.read_u64(SECTION + 0x210), Ok(0x1230));
+        assert!(
+            state.threads.lock().unwrap().waits.get(&2).is_none(),
+            "completion retry must clear the InitOnce park"
+        );
+        state.detach_scheduler(&mut memory, None);
     }
 }

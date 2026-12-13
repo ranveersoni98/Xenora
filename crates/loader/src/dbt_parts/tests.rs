@@ -1610,15 +1610,15 @@
     }
 
     #[test]
-    fn zen_wait_hints_end_only_scheduled_slices() {
+    fn zen_wait_hints_do_not_end_short_slices() {
         let code = [0x0f, 1, 0xfa, 0xf3, 0x90, 0x0f, 1, 0xfb, 0xf4];
         let (mut engine, mut cpu, mut memory) = fixture(&code);
-        for (steps, offset) in [(2, 5), (1, 8)] {
-            let result = engine.run_slice(&mut cpu, &mut memory, 32);
-            assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded);
-            assert_eq!(result.instructions_executed, steps);
-            assert_eq!(cpu.rip, ENTRY + offset);
-        }
+        // MONITORX/PAUSE/MWAITX below the coalescing threshold do not
+        // end the slice: it runs through to the halt (4 instructions).
+        let result = engine.run_slice(&mut cpu, &mut memory, 32);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.instructions_executed, 4);
+        assert_eq!(cpu.rip, ENTRY + 9);
         cpu.rip = ENTRY;
         let result = engine.run(&mut cpu, &mut memory, 32);
         assert_eq!(result.exit_reason, ExitReason::Halt);
@@ -1659,14 +1659,22 @@
     }
 
     #[test]
-    fn pause_spin_loop_ends_each_slice_at_the_pause() {
-        // L: pause; jmp L
+    fn pause_spin_loop_slice_breaks_after_minimum_work() {
+        // L: pause; jmp L. Hints below WAIT_HINT_MIN_SLICE_INSTRUCTIONS
+        // are coalesced, so a slice executes at least that many guest
+        // instructions before the hint break lands it at the pause exit.
         let code = [0xF3, 0x90, 0xEB, 0xFC];
         let (mut engine, mut cpu, mut memory) = fixture(&code);
         for _ in 0..3 {
-            let result = engine.run_slice(&mut cpu, &mut memory, 64);
+            // Budget 65, not 64: at exactly 64 the exact-budget stop
+            // lands on the loop head (ENTRY) after a jmp; the hint
+            // break needs the next pause (65th) to fire at ENTRY + 2.
+            let result = engine.run_slice(&mut cpu, &mut memory, 65);
             assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded);
-            assert!(result.instructions_executed <= 2, "{result:?}");
+            assert!(
+                result.instructions_executed >= WAIT_HINT_MIN_SLICE_INSTRUCTIONS,
+                "{result:?}"
+            );
             assert_eq!(cpu.rip, ENTRY + 2);
         }
         // Exact runs are not scheduler slices: the budget stops them.
@@ -1695,10 +1703,12 @@
         }
 
         let (mut engine, mut cpu, mut memory) = fixture(&[0xF3, 0x90, 0xF4]);
+        // Below the coalescing threshold the hint does not end the
+        // slice; it runs into the halt.
         let result = engine.run_slice(&mut cpu, &mut memory, 32);
-        assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded);
-        assert_eq!(result.instructions_executed, 1);
-        assert_eq!(cpu.rip, ENTRY + 2);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.instructions_executed, 2);
+        assert_eq!(cpu.rip, ENTRY + 3);
         assert_eq!(engine.metrics.interpreter_fallbacks, 0);
         assert!(
             cached_words(&engine).contains(&ARM64_YIELD),
@@ -1707,9 +1717,9 @@
 
         let (mut engine, mut cpu, mut memory) = fixture(&[0x0F, 0x01, 0xFB, 0xF4]);
         let result = engine.run_slice(&mut cpu, &mut memory, 32);
-        assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded);
-        assert_eq!(result.instructions_executed, 1);
-        assert_eq!(cpu.rip, ENTRY + 3);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.instructions_executed, 2);
+        assert_eq!(cpu.rip, ENTRY + 4);
         assert_eq!(engine.metrics.interpreter_fallbacks, 0);
         assert!(
             !cached_words(&engine).contains(&ARM64_YIELD),
@@ -1718,7 +1728,149 @@
     }
 
     #[test]
-    fn plain_load_spin_loop_ends_each_slice_at_the_backedge() {
+    fn lock_spin_phase_shape_counts_down_across_slices() {
+        // The guest critical-section spin phase (0x140004b40 in the title
+        // image): try `lock cmpxchg` against the free word, call a
+        // pause-only stub on failure, decrement the spin count, retry;
+        // fall through to the parking path when the count runs out.
+        //   spin: mov rax, r14
+        //         lock cmpxchg r15, [rsi]
+        //         je done
+        //         call pause_stub
+        //         dec ebp
+        //         jne spin
+        //         mov eax, 0x2A; hlt        ; spin exhausted: park path
+        //   done: mov eax, 0x11; hlt        ; acquired in the spin phase
+        //   pause_stub: pause; ret
+        let code = [
+            0x4C, 0x89, 0xF0, // mov rax, r14
+            0xF0, 0x4C, 0x0F, 0xB1, 0x3E, // lock cmpxchg r15, [rsi]
+            0x74, 0x0F, // je done
+            0xE8, 0x10, 0x00, 0x00, 0x00, // call pause_stub
+            0xFF, 0xCD, // dec ebp
+            0x75, 0xED, // jne spin
+            0xB8, 0x2A, 0x00, 0x00, 0x00, // mov eax, 0x2A
+            0xF4, // hlt
+            0xB8, 0x11, 0x00, 0x00, 0x00, // done: mov eax, 0x11
+            0xF4, // hlt
+            0xF3, 0x90, 0xC3, // pause_stub: pause; ret
+        ];
+        let lock = 0x4000;
+        let expected_free = 0xFFFF_FFFF_0000_0000u64;
+        let desired = 0x0000_002A_0000_0001u64;
+        let contended = 0x0000_0007_0000_0001u64;
+        for (word, want_eax, want_ebp, want_word) in [
+            // Contended: every compare-exchange fails, the spin count
+            // drains across slices, then execution falls through to the
+            // park-path marker with the lock word untouched.
+            (contended, 0x2Au64, 0u64, contended),
+            // Free: the first compare-exchange succeeds and writes the
+            // desired word; the spin count is never decremented.
+            (expected_free, 0x11, 3, desired),
+        ] {
+            let (mut engine, mut cpu, mut memory) = fixture(&code);
+            memory
+                .map_region_with_data(lock, 16, MemoryPermissions::READ_WRITE, &[0u8; 16])
+                .unwrap();
+            memory
+                .map_region_with_data(0x8000, 0x1000, MemoryPermissions::READ_WRITE, &[0u8; 0x1000])
+                .unwrap();
+            memory.write_u64(lock, word).unwrap();
+            cpu.set(Register::Rsi, lock);
+            cpu.set(Register::Rbp, 3);
+            cpu.set(Register::R14, expected_free);
+            cpu.set(Register::R15, desired);
+            cpu.set(Register::Rsp, 0x8800);
+            let mut slices = 0;
+            let result = loop {
+                let result = engine.run_slice(&mut cpu, &mut memory, 1024);
+                slices += 1;
+                assert!(slices < 100, "spin phase did not terminate");
+                if result.exit_reason == ExitReason::Halt {
+                    break result;
+                }
+                assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded);
+            };
+            assert_eq!(cpu.get(Register::Rax), want_eax, "word {word:#x}");
+            assert_eq!(cpu.get(Register::Rbp), want_ebp, "word {word:#x}");
+            assert_eq!(memory.read_u64(lock).unwrap(), want_word, "word {word:#x}");
+            assert!(result.instructions_executed > 0);
+        }
+    }
+
+    #[test]
+    fn park_loop_shape_blocks_then_resumes_at_the_return_site() {
+        // The guest futex-park loop (0x1400569f0 in the title image):
+        //   mov rdi, rcx; mov esi, edx
+        //   loop: mov rcx, rdi; mov edx, -1; call *rbx   ; Wait(INFINITE)
+        //         dec esi; jne loop
+        //         mov eax, 7; hlt
+        // The service blocks the first call and succeeds afterwards;
+        // resumption must land on the `dec esi` after the call (the
+        // return address the call pushed), decrement the count there,
+        // and exit through the fall-through — never re-park at the
+        // call site or skip the decrement.
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        const SERVICE: u64 = 0x1800;
+        let code = [
+            0x48, 0x89, 0xCF, // mov rdi, rcx
+            0x89, 0xD6, // mov esi, edx
+            0x48, 0x89, 0xF9, // loop: mov rcx, rdi
+            0xBA, 0xFF, 0xFF, 0xFF, 0xFF, // mov edx, -1
+            0xFF, 0xD3, // call rbx
+            0xFF, 0xCE, // dec esi
+            0x75, 0xF2, // jne loop
+            0xB8, 0x07, 0x00, 0x00, 0x00, // mov eax, 7
+            0xF4, // hlt
+        ];
+        let (_engine, mut cpu, mut memory) = fixture(&code);
+        let mut engine = _engine;
+        memory
+            .map_region_with_data(0x8000, 0x1000, MemoryPermissions::READ_WRITE, &[0u8; 0x1000])
+            .unwrap();
+        let released = std::sync::Arc::new(AtomicBool::new(false));
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        engine.register_service(SERVICE, {
+            let released = released.clone();
+            let calls = calls.clone();
+            move |cpu, memory| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if !released.load(Ordering::SeqCst) {
+                    // Still parked: leave RIP at the service, as a
+                    // blocking trampoline dispatch does.
+                    return Err(ExitReason::GuestBlocked);
+                }
+                let rsp = cpu.get(Register::Rsp);
+                cpu.rip = memory.read_u64(rsp).map_err(ExitReason::MemoryFault)?;
+                cpu.set(Register::Rsp, rsp + 8);
+                cpu.set(Register::Rax, 0);
+                Ok(())
+            }
+        });
+        cpu.set(Register::Rcx, 0x1234);
+        cpu.set(Register::Rdx, 2);
+        cpu.set(Register::Rbx, SERVICE);
+        cpu.set(Register::Rsp, 0x8800);
+
+        let blocked = engine.run_slice(&mut cpu, &mut memory, 1024);
+        assert_eq!(blocked.exit_reason, ExitReason::GuestBlocked);
+        assert_eq!(cpu.rip, SERVICE);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // The call pushed its return site, the `dec esi` at ENTRY+15.
+        assert_eq!(memory.read_u64(cpu.get(Register::Rsp)).unwrap(), ENTRY + 15);
+
+        released.store(true, Ordering::SeqCst);
+        let done = engine.run_slice(&mut cpu, &mut memory, 1024);
+        assert_eq!(done.exit_reason, ExitReason::Halt);
+        assert_eq!(cpu.get(Register::Rax), 7);
+        // One blocked dispatch plus one successful dispatch per loop
+        // iteration (count 2): the resumed decrement ran the loop exit.
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(cpu.get(Register::Rsi) & 0xFFFF_FFFF, 0);
+    }
+
+    #[test]
+    fn plain_load_spin_loop_slice_breaks_after_minimum_work() {
         // L: mov eax, [rcx]; cmp eax, 8; jne L; hlt
         // No PAUSE: only an external writer can end this loop.
         let code = [0x8B, 0x01, 0x83, 0xF8, 0x08, 0x75, 0xF9, 0xF4];
@@ -1728,14 +1880,21 @@
             .map_region_with_data(data, 16, MemoryPermissions::READ_WRITE, &[0u8; 16])
             .unwrap();
         cpu.gpr[Register::Rcx as usize] = data;
-        // Each scheduled slice runs exactly one poll iteration and ends at
-        // the backedge, so the dispatcher (and with it the scheduler turn
-        // boundary) intervenes instead of the block chaining against itself
-        // until the quantum is spent. The load is re-executed every slice.
+        // Each scheduled slice polls until the coalescing threshold, then
+        // ends at the backedge, so the scheduler turn boundary intervenes
+        // instead of the block chaining against itself until the quantum
+        // is spent. The load is re-executed every iteration.
         for _ in 0..2 {
             let result = engine.run_slice(&mut cpu, &mut memory, 64);
             assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded);
-            assert_eq!(result.instructions_executed, 3, "{result:?}");
+            // Coalesced below the threshold: the slice polls until it
+            // has executed at least WAIT_HINT_MIN_SLICE_INSTRUCTIONS,
+            // re-reading the cell every iteration, then breaks at the
+            // backedge.
+            assert!(
+                result.instructions_executed >= WAIT_HINT_MIN_SLICE_INSTRUCTIONS,
+                "{result:?}"
+            );
             assert_eq!(cpu.rip, ENTRY);
             assert_eq!(cpu.get(Register::Rax), 0);
         }

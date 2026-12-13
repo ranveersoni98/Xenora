@@ -10,6 +10,49 @@ pub(crate) const HDR10_COLOUR_SPACE: u32 = 12;
 /// keeping guest-memory walks and composition bounded and checked.
 pub(crate) const MAX_PRESENT_PLANES: usize = 8;
 
+/// Retention ceilings for the swapchain presented-frame history
+/// (`presented_frames`, read back through `presented_frames_snapshot`):
+/// at most this many frames, and at most this many retained pixel bytes
+/// across them. The entry cap alone left retained host memory
+/// proportional to frame size (256 frames of 4096x4096 RGBA8 would
+/// retain ~8 GiB of pixel clones) with no byte ceiling — the shape
+/// WinMac's UMA work caps with a machine-scaled kept-level ceiling:
+/// sahib453/WinMac PR #11 raised the 16 GB set's kept-mip ceiling from
+/// its 128 MiB floor to 320 MiB (kept levels found 22-38% -> 53-71% at
+/// an unchanged 11.5 GiB peak), while issue #25 warns that the
+/// 16,384 MiB experiment there (about 3 GiB actually retained) must not
+/// be applied to a 16 GB Mac. 320 MiB here is a ceiling, not an
+/// allocation: frames small enough that 256 of them total less keep the
+/// existing entry-cap behaviour untouched, and the single newest frame
+/// is always kept even if it alone exceeds the byte ceiling.
+const PRESENTED_FRAMES_MAX_ENTRIES: usize = 256;
+const PRESENTED_FRAMES_MAX_BYTES: usize = 320 * 1024 * 1024;
+
+/// Evict oldest presented frames until both retention ceilings in
+/// [`trim_presented_frames`] hold or only the newest frame remains.
+fn trim_presented_frames_with_caps(
+    frames: &mut Vec<SwapChainPresentedFrame>,
+    max_entries: usize,
+    max_bytes: usize,
+) {
+    let mut total_bytes = frames
+        .iter()
+        .fold(0usize, |acc, frame| acc.saturating_add(frame.pixels.len()));
+    while frames.len() > 1 && (frames.len() > max_entries || total_bytes > max_bytes) {
+        total_bytes = total_bytes.saturating_sub(frames[0].pixels.len());
+        frames.remove(0);
+    }
+}
+
+/// [`trim_presented_frames_with_caps`] at the production ceilings.
+fn trim_presented_frames(frames: &mut Vec<SwapChainPresentedFrame>) {
+    trim_presented_frames_with_caps(
+        frames,
+        PRESENTED_FRAMES_MAX_ENTRIES,
+        PRESENTED_FRAMES_MAX_BYTES,
+    );
+}
+
 /// Bytes per guest plane record in a `PresentX` planes array: 72-byte
 /// records holding the frame token at +0, the resource count at +8, the
 /// resources pointer at +16, the source pointer at +24, the placement
@@ -771,6 +814,292 @@ fn present_plane_strided_level(pixels: &[u8]) -> u8 {
         index += step;
     }
     level
+}
+
+/// Upper bound on texels sampled for one overlay plane's alpha statistics,
+/// so the walk stays cheap whatever the plane size.
+const PRESENT_PLANE_ALPHA_MAX_SAMPLES: usize = 1024;
+/// Cap on remembered (context, handle) pairs in
+/// [`PresentPlaneAlphaSeen`]: oldest entries evict FIFO past this, so the
+/// once-per-handle set stays bounded over a long run.
+const PRESENT_PLANE_ALPHA_SEEN_CAPACITY: usize = 1024;
+
+/// Sampled alpha statistics for one overlay plane. `premultiplied_hint`
+/// is a heuristic label only (`likely-straight`, `likely-premultiplied`,
+/// or `inconclusive`); it never changes blend behaviour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PresentPlaneAlphaStats {
+    amin: u8,
+    amax: u8,
+    amean: u32,
+    samples: usize,
+    premultiplied_hint: &'static str,
+}
+
+/// Alpha min/max/mean over at most [`PRESENT_PLANE_ALPHA_MAX_SAMPLES`]
+/// texels, strided evenly across the whole RGBA8 plane. The hint counts
+/// only non-opaque sampled texels (alpha 255 is uninformative: every
+/// channel is <= 255 there): texels whose brightest channel exceeds
+/// alpha vote straight, the rest — including transparent black — vote
+/// premultiplied-consistent. A strict majority decides; a tie, or no
+/// non-opaque texel at all, is inconclusive.
+fn present_plane_alpha_stats(pixels: &[u8]) -> Option<PresentPlaneAlphaStats> {
+    let texels = pixels.len() / 4;
+    if texels == 0 {
+        return None;
+    }
+    let stride = texels
+        .div_ceil(PRESENT_PLANE_ALPHA_MAX_SAMPLES)
+        .max(1);
+    let mut amin = u8::MAX;
+    let mut amax = 0u8;
+    let mut sum = 0u64;
+    let mut samples = 0usize;
+    let mut informative = 0usize;
+    let mut rgb_gt_alpha = 0usize;
+    let mut rgb_le_alpha = 0usize;
+    let mut index = 0usize;
+    while index < texels {
+        let base = index * 4;
+        let alpha = pixels[base + 3];
+        amin = amin.min(alpha);
+        amax = amax.max(alpha);
+        sum += u64::from(alpha);
+        samples += 1;
+        if alpha < 255 {
+            informative += 1;
+            let brightest = pixels[base].max(pixels[base + 1]).max(pixels[base + 2]);
+            if brightest > alpha {
+                rgb_gt_alpha += 1;
+            } else {
+                rgb_le_alpha += 1;
+            }
+        }
+        index += stride;
+    }
+    if samples == 0 {
+        return None;
+    }
+    let premultiplied_hint = if informative == 0 {
+        "inconclusive"
+    } else if rgb_gt_alpha * 2 > informative {
+        "likely-straight"
+    } else if rgb_le_alpha * 2 > informative {
+        "likely-premultiplied"
+    } else {
+        "inconclusive"
+    };
+    Some(PresentPlaneAlphaStats {
+        amin,
+        amax,
+        amean: ((sum + samples as u64 / 2) / samples as u64) as u32,
+        samples,
+        premultiplied_hint,
+    })
+}
+
+/// Render one alpha-statistics line (without a trailing newline).
+fn format_present_plane_alpha(handle: GraphicsHandle, stats: &PresentPlaneAlphaStats) -> String {
+    format!(
+        "[PHOENIX-PLANE-ALPHA] handle={handle:?} amin={} amax={} amean={} samples={} premultiplied_hint={}; sampled alpha statistics, hint only, blend behaviour unchanged",
+        stats.amin, stats.amax, stats.amean, stats.samples, stats.premultiplied_hint
+    )
+}
+
+/// Bounded FIFO set of (context, handle word) pairs already logged for
+/// alpha statistics: `claim` returns true exactly once per pair until
+/// evicted past [`PRESENT_PLANE_ALPHA_SEEN_CAPACITY`].
+#[derive(Default)]
+struct PresentPlaneAlphaSeen {
+    set: std::collections::BTreeSet<(u64, u64)>,
+    order: std::collections::VecDeque<(u64, u64)>,
+}
+
+impl PresentPlaneAlphaSeen {
+    fn claim(&mut self, context: u64, handle: GraphicsHandle) -> bool {
+        let key = (context, handle.to_u64());
+        if !self.set.insert(key) {
+            return false;
+        }
+        self.order.push_back(key);
+        while self.set.len() > PRESENT_PLANE_ALPHA_SEEN_CAPACITY {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.set.remove(&oldest);
+        }
+        true
+    }
+}
+
+/// Log `pixels`' alpha statistics once per (context, handle): the claim
+/// is taken before sampling so steady-state presents only pay a set
+/// lookup, and the sampled walk itself is bounded above.
+fn log_present_plane_alpha_once(context: u64, handle: GraphicsHandle, pixels: &[u8]) {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<PresentPlaneAlphaSeen>> =
+        std::sync::OnceLock::new();
+    let seen = SEEN.get_or_init(|| std::sync::Mutex::new(PresentPlaneAlphaSeen::default()));
+    let claimed = seen
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .claim(context, handle);
+    if !claimed {
+        return;
+    }
+    if let Some(stats) = present_plane_alpha_stats(pixels) {
+        eprintln!("{}", format_present_plane_alpha(handle, &stats));
+    }
+}
+
+/// Sampled magenta statistics for one presented plane. The external
+/// M1 Max field report behind this (Animacustoms/ZverDVD_M1_Max #7/#8)
+/// leaves saturated purple/pink foliage open and unisolated: it may be
+/// a purple ambient/sky tint reaching the scene, or a missing-texture
+/// magenta sentinel in the framebuffer. Present cannot tell those
+/// apart by looking at one texel, but their sampled shapes differ —
+/// the sentinel is exactly (255, 0, 255), a tint is not — so both
+/// shares and the magenta mean colour are reported. Diagnostic only:
+/// pixels are never rewritten here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PresentPlaneMagentaStats {
+    samples: usize,
+    magenta_samples: usize,
+    exact_sentinel_samples: usize,
+    mean_magenta_r: u32,
+    mean_magenta_g: u32,
+    mean_magenta_b: u32,
+}
+
+/// Magenta-dominant: red and blue both substantial, green below half
+/// of either. A purple sky tint such as (92, 3, 102) qualifies; the
+/// exact sentinel (255, 0, 255) qualifies too and is counted apart.
+fn present_texel_is_magenta_dominant(px: &[u8]) -> bool {
+    let (r, g, b) = (u32::from(px[0]), u32::from(px[1]), u32::from(px[2]));
+    r >= 80 && b >= 80 && g * 2 < r && g * 2 < b
+}
+
+/// Magenta samples over at most [`PRESENT_PLANE_ALPHA_MAX_SAMPLES`]
+/// texels, strided evenly (the alpha walk's bound and shape).
+fn present_plane_magenta_stats(pixels: &[u8]) -> Option<PresentPlaneMagentaStats> {
+    let texels = pixels.len() / 4;
+    if texels == 0 {
+        return None;
+    }
+    let stride = texels
+        .div_ceil(PRESENT_PLANE_ALPHA_MAX_SAMPLES)
+        .max(1);
+    let mut stats = PresentPlaneMagentaStats {
+        samples: 0,
+        magenta_samples: 0,
+        exact_sentinel_samples: 0,
+        mean_magenta_r: 0,
+        mean_magenta_g: 0,
+        mean_magenta_b: 0,
+    };
+    let (mut sum_r, mut sum_g, mut sum_b) = (0u64, 0u64, 0u64);
+    let mut index = 0usize;
+    while index < texels {
+        let base = index * 4;
+        let px = &pixels[base..base + 4];
+        stats.samples += 1;
+        if present_texel_is_magenta_dominant(px) {
+            stats.magenta_samples += 1;
+            sum_r += u64::from(px[0]);
+            sum_g += u64::from(px[1]);
+            sum_b += u64::from(px[2]);
+            if px[..3] == [255, 0, 255] {
+                stats.exact_sentinel_samples += 1;
+            }
+        }
+        index += stride;
+    }
+    if stats.samples == 0 {
+        return None;
+    }
+    if stats.magenta_samples > 0 {
+        let n = stats.magenta_samples as u64;
+        stats.mean_magenta_r = ((sum_r + n / 2) / n) as u32;
+        stats.mean_magenta_g = ((sum_g + n / 2) / n) as u32;
+        stats.mean_magenta_b = ((sum_b + n / 2) / n) as u32;
+    }
+    Some(stats)
+}
+
+/// Whether the sampled plane reads as magenta-bearing: at least four
+/// magenta-dominant samples and at least 1% of samples.
+fn present_plane_is_magenta(stats: &PresentPlaneMagentaStats) -> bool {
+    stats.magenta_samples >= 4 && stats.magenta_samples * 100 >= stats.samples
+}
+
+/// Render one magenta line (without a trailing newline). Permille
+/// shares keep the line free of float formatting.
+fn format_present_plane_magenta(
+    handle: GraphicsHandle,
+    stats: &PresentPlaneMagentaStats,
+) -> String {
+    let permille = |n: usize| n * 1000 / stats.samples.max(1);
+    format!(
+        "[PHOENIX-PLANE-MAGENTA] handle={handle:?} samples={} magenta_samples={} magenta_permille={} exact_sentinel_samples={} exact_permille={} mean_magenta_rgb=({},{},{}); sampled magenta-dominant texels in presented plane, diagnostic only, pixels unchanged (exact 255,0,255 share distinguishes a missing-texture sentinel from a purple ambient/sky tint at present time)",
+        stats.samples,
+        stats.magenta_samples,
+        permille(stats.magenta_samples),
+        stats.exact_sentinel_samples,
+        permille(stats.exact_sentinel_samples),
+        stats.mean_magenta_r,
+        stats.mean_magenta_g,
+        stats.mean_magenta_b,
+    )
+}
+
+/// Active-magenta set for [`log_present_plane_magenta`]: logging fires
+/// on entering the magenta state and re-arms on leaving it, so a
+/// persistent purple cast logs once per crossing, not per frame.
+/// Bounded FIFO past [`PRESENT_PLANE_ALPHA_SEEN_CAPACITY`].
+#[derive(Default)]
+struct PresentPlaneMagentaSeen {
+    set: std::collections::BTreeSet<(u64, u64)>,
+    order: std::collections::VecDeque<(u64, u64)>,
+}
+
+impl PresentPlaneMagentaSeen {
+    fn observe(&mut self, context: u64, handle: GraphicsHandle, magenta: bool) -> bool {
+        let key = (context, handle.to_u64());
+        if magenta {
+            if !self.set.insert(key) {
+                return false;
+            }
+            self.order.push_back(key);
+            while self.set.len() > PRESENT_PLANE_ALPHA_SEEN_CAPACITY {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.set.remove(&oldest);
+            }
+            true
+        } else {
+            self.order.retain(|queued| *queued != key);
+            self.set.remove(&key);
+            false
+        }
+    }
+}
+
+/// Sample `pixels` (bounded, like the alpha walk) and log once per
+/// entry into the magenta state for this (context, handle).
+fn log_present_plane_magenta(context: u64, handle: GraphicsHandle, pixels: &[u8]) {
+    let Some(stats) = present_plane_magenta_stats(pixels) else {
+        return;
+    };
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<PresentPlaneMagentaSeen>> =
+        std::sync::OnceLock::new();
+    let seen = SEEN.get_or_init(|| std::sync::Mutex::new(PresentPlaneMagentaSeen::default()));
+    let entered = seen
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .observe(context, handle, present_plane_is_magenta(&stats));
+    if entered {
+        eprintln!("{}", format_present_plane_magenta(handle, &stats));
+    }
 }
 
 /// Levels retained per plane for a black-transition report.
@@ -1871,6 +2200,25 @@ impl GraphicsContext {
                 )
             })
             .collect();
+        // One-shot sampled alpha statistics for each non-base plane in a
+        // multi-plane present (hint only; see `present_plane_alpha_stats`).
+        // The filter mirrors the overlay set composed below, including
+        // the fresh-equal-area exclusion of a demoted plane 0.
+        if snapshots.len() > 1 {
+            for (index, snapshot) in snapshots.iter().enumerate().filter(|(index, _)| {
+                *index != base_index && !(selection_rule == "fresh-equal-area" && *index == 0)
+            }) {
+                log_present_plane_alpha_once(context_key, snapshot.handle, &snapshot.pixels);
+            }
+        }
+        // Magenta diagnostic on every admitted plane, base included (the
+        // closed-over alpha walk above only sees overlays, while a
+        // purple/magenta scene cast sits in the base framebuffer):
+        // sampled and logged once per entry into the magenta state, so
+        // steady-state presents pay only the bounded sample walk.
+        for snapshot in snapshots.iter() {
+            log_present_plane_magenta(context_key, snapshot.handle, &snapshot.pixels);
+        }
         // Single-plane presents skip compose_present_planes' base.to_vec()
         // clone (~33MB/frame at 4K): take the snapshot pixels directly.
         // The snapshot is taken after the opt-in present-resolve above, so
@@ -2144,10 +2492,8 @@ impl GraphicsContext {
             backend: self.backend_id,
         };
         if let Ok(mut list) = self.presented_frames.lock() {
-            if list.len() >= 256 {
-                list.remove(0);
-            }
             list.push(frame_record.clone());
+            trim_presented_frames(&mut list);
         }
         if let Ok(mut latest) = self.last_swapchain_presentation.lock() {
             *latest = Some(frame_record.clone());
@@ -2416,6 +2762,119 @@ mod multiplane_present_tests {
             compose_present_planes(0, 1, &[], &[]),
             Err(GraphicsError::InvalidDescriptor)
         );
+    }
+
+    #[test]
+    fn plane_alpha_stats_hint_matches_synthetic_alpha_styles() {
+        // Straight alpha: bright colour under partial alpha, so RGB
+        // exceeds alpha on every sampled texel.
+        let straight: Vec<u8> = [200, 100, 50, 128].repeat(4);
+        let straight = present_plane_alpha_stats(&straight).unwrap();
+        assert_eq!(
+            (straight.amin, straight.amax, straight.amean, straight.samples),
+            (128, 128, 128, 4)
+        );
+        assert_eq!(straight.premultiplied_hint, "likely-straight");
+        let line = format_present_plane_alpha(GraphicsHandle::NULL, &straight);
+        assert!(line.starts_with("[PHOENIX-PLANE-ALPHA] handle="), "{line}");
+        assert!(line.contains("amin=128 amax=128 amean=128"), "{line}");
+        assert!(
+            line.contains("premultiplied_hint=likely-straight"),
+            "{line}"
+        );
+
+        // Premultiplied alpha: colour already weighted by alpha, so
+        // every channel is at most alpha.
+        let premultiplied: Vec<u8> = [50, 25, 12, 128].repeat(4);
+        let premultiplied = present_plane_alpha_stats(&premultiplied).unwrap();
+        assert_eq!(
+            (premultiplied.amin, premultiplied.amax, premultiplied.amean),
+            (128, 128, 128)
+        );
+        assert_eq!(premultiplied.premultiplied_hint, "likely-premultiplied");
+
+        // Opaque texels carry no hint evidence.
+        let opaque: Vec<u8> = [200, 100, 50, 255].repeat(4);
+        let opaque = present_plane_alpha_stats(&opaque).unwrap();
+        assert_eq!((opaque.amin, opaque.amax, opaque.amean), (255, 255, 255));
+        assert_eq!(opaque.premultiplied_hint, "inconclusive");
+
+        // Mixed alphas still report the sampled range and mean.
+        let mixed = present_plane_alpha_stats(&[255, 255, 255, 128, 0, 0, 0, 0]).unwrap();
+        assert_eq!((mixed.amin, mixed.amax, mixed.amean, mixed.samples), (0, 128, 64, 2));
+        assert_eq!(present_plane_alpha_stats(&[]), None);
+        assert_eq!(present_plane_alpha_stats(&[1, 2, 3]), None);
+
+        // Sampling stays bounded on a large plane.
+        let large: Vec<u8> = [10, 10, 10, 128].repeat(5000);
+        let large = present_plane_alpha_stats(&large).unwrap();
+        assert!(
+            large.samples <= PRESENT_PLANE_ALPHA_MAX_SAMPLES,
+            "samples={}",
+            large.samples
+        );
+
+        // The once-per-handle set claims each pair once and evicts FIFO.
+        let mut seen = PresentPlaneAlphaSeen::default();
+        assert!(seen.claim(7, GraphicsHandle::NULL));
+        assert!(!seen.claim(7, GraphicsHandle::NULL));
+        assert!(seen.claim(8, GraphicsHandle::NULL));
+        for id in 1..=PRESENT_PLANE_ALPHA_SEEN_CAPACITY as u32 {
+            assert!(seen.claim(7, GraphicsHandle::from_u64(u64::from(id))));
+        }
+        // The oldest pair was evicted past capacity, so it claims again.
+        assert!(seen.claim(7, GraphicsHandle::NULL));
+    }
+
+    #[test]
+    fn plane_magenta_stats_separate_sentinel_from_purple_tint() {
+        // Exact missing-texture sentinel: dominant and exact alike.
+        let sentinel: Vec<u8> = [255, 0, 255, 255].repeat(8);
+        let sentinel = present_plane_magenta_stats(&sentinel).unwrap();
+        assert_eq!(
+            (sentinel.magenta_samples, sentinel.exact_sentinel_samples),
+            (8, 8)
+        );
+        assert_eq!(
+            (
+                sentinel.mean_magenta_r,
+                sentinel.mean_magenta_g,
+                sentinel.mean_magenta_b
+            ),
+            (255, 0, 255)
+        );
+        assert!(present_plane_is_magenta(&sentinel));
+        let line = format_present_plane_magenta(GraphicsHandle::NULL, &sentinel);
+        assert!(line.starts_with("[PHOENIX-PLANE-MAGENTA] handle="), "{line}");
+        assert!(line.contains("exact_permille=1000"), "{line}");
+        assert!(line.contains("mean_magenta_rgb=(255,0,255)"), "{line}");
+
+        // Purple ambient-sky tint shape (92, 3, 102): dominant, but no
+        // exact-sentinel texel — the distinction the line exists for.
+        let tint: Vec<u8> = [92, 3, 102, 255].repeat(8);
+        let tint = present_plane_magenta_stats(&tint).unwrap();
+        assert_eq!(
+            (tint.magenta_samples, tint.exact_sentinel_samples),
+            (8, 0)
+        );
+        assert!(present_plane_is_magenta(&tint));
+
+        // Ordinary green foliage and a lone magenta texel do not trip it.
+        let foliage: Vec<u8> = [40, 120, 40, 255].repeat(8);
+        let foliage = present_plane_magenta_stats(&foliage).unwrap();
+        assert_eq!(foliage.magenta_samples, 0);
+        assert!(!present_plane_is_magenta(&foliage));
+        let sparse = present_plane_magenta_stats(&[255, 0, 255, 255, 40, 120, 40, 255])
+            .unwrap();
+        assert!(!present_plane_is_magenta(&sparse));
+        assert_eq!(present_plane_magenta_stats(&[]), None);
+
+        // Entry logging: fires on entering, re-arms on leaving.
+        let mut seen = PresentPlaneMagentaSeen::default();
+        assert!(seen.observe(7, GraphicsHandle::NULL, true));
+        assert!(!seen.observe(7, GraphicsHandle::NULL, true));
+        assert!(!seen.observe(7, GraphicsHandle::NULL, false));
+        assert!(seen.observe(7, GraphicsHandle::NULL, true));
     }
 
     #[test]
@@ -3953,5 +4412,54 @@ mod multiplane_present_tests {
         assert!(line.contains("1280x720 fmt=87 cs=12"), "{line}");
         assert!(line.contains("shown=1"), "{line}");
         assert!(line.contains("composite=true"), "{line}");
+    }
+
+    #[test]
+    fn presented_frame_history_trim_bounds_entries_and_bytes() {
+        let frame = |seq: u64, bytes: usize| SwapChainPresentedFrame {
+            swapchain_id: 1,
+            buffer_index: 0,
+            width: 1,
+            height: 1,
+            pixels: vec![0; bytes],
+            pixel_sha256: [0; 32],
+            present_sequence: seq,
+            draw_count: 0,
+            submitted_ns: 0,
+            gpu_completed_ns: 0,
+            presented_ns: 0,
+            backend: GraphicsBackendId::MetalNative,
+        };
+        let seqs = |frames: &[SwapChainPresentedFrame]| {
+            frames
+                .iter()
+                .map(|frame| frame.present_sequence)
+                .collect::<Vec<_>>()
+        };
+
+        // Entry cap: oldest evict first, newest kept in order.
+        let mut frames: Vec<_> = (1..=4).map(|seq| frame(seq, 4)).collect();
+        trim_presented_frames_with_caps(&mut frames, 2, usize::MAX);
+        assert_eq!(seqs(&frames), vec![3, 4]);
+
+        // Byte cap: evict oldest until the retained total fits.
+        let mut frames: Vec<_> = (1..=4).map(|seq| frame(seq, 4)).collect();
+        trim_presented_frames_with_caps(&mut frames, 256, 8);
+        assert_eq!(seqs(&frames), vec![3, 4]);
+
+        // The single newest frame is kept even when it alone exceeds the
+        // byte ceiling (a ceiling, not a drop rule for the latest frame).
+        let mut frames = vec![frame(1, 4), frame(2, 16)];
+        trim_presented_frames_with_caps(&mut frames, 256, 8);
+        assert_eq!(seqs(&frames), vec![2]);
+
+        // Under both ceilings nothing is evicted, including the empty and
+        // small-frame shapes that must keep the old 256-entry behaviour.
+        let mut frames: Vec<_> = (1..=3).map(|seq| frame(seq, 4)).collect();
+        trim_presented_frames(&mut frames);
+        assert_eq!(seqs(&frames), vec![1, 2, 3]);
+        let mut empty: Vec<SwapChainPresentedFrame> = Vec::new();
+        trim_presented_frames(&mut empty);
+        assert!(empty.is_empty());
     }
 }

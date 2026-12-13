@@ -2239,7 +2239,7 @@ impl Scheduler {
                                     let g64 =
                                         |off: u64| memory.read_u64(node + off).unwrap_or(0);
                                     format!(
-                                        "{i}:{node:#x}:pend={}:typ={:#x}:dep72={}:e0={}:e1={:#x}:e2={:#x}:e4={:#x}:e8={:#x}:f0={:#x}:f7={}",
+                                        "{i}:{node:#x}:pend={}:typ={:#x}:dep72={}:e0={}:e1={:#x}:e2={:#x}:e4={:#x}:e8={:#x}:f0={:#x}:f7={}:own80={:#x}:ca={}:cb={}:cc={}:cd={}:ce={:#x}:f4={}:f5={}:f8={}",
                                         g16(0x8),
                                         g8(0xb),
                                         g8(0x72),
@@ -2250,6 +2250,15 @@ impl Scheduler {
                                         g64(0xe8),
                                         g32(0xf0),
                                         g8(0xf7),
+                                        g64(0x80),
+                                        g8(0xca),
+                                        g8(0xcb),
+                                        g8(0xcc),
+                                        g8(0xcd),
+                                        g16(0xce),
+                                        g8(0xf4),
+                                        g8(0xf5),
+                                        g8(0xf8),
                                     )
                                 })
                                 .collect::<Vec<_>>()
@@ -2280,8 +2289,26 @@ impl Scheduler {
                         };
                         let handle_610 = memory.read_u64(owner + 0x610).unwrap_or(0);
                         let grp_c = memory.read_u32(owner + 0xc).unwrap_or(0);
+                        // Classifier gate byte at +0x70 (vfunc result
+                        // stored by submit body PE 0x14509b469), the
+                        // +0x5b0 qword (candidate latch-word ptr for the
+                        // +0x608 latch release callback shape), the
+                        // wait-helper fields at +0x618/+0x620 (PE
+                        // 0x14258db7a loads), and vtable slot +0x48
+                        // (completion PE 0x144e53a68 compares it against
+                        // the empty default PE 0x144e89130).
+                        let byte_70 = memory.read_u8(owner + 0x70).unwrap_or(0xff);
+                        let qword_5b0 = memory.read_u64(owner + 0x5b0).unwrap_or(0);
+                        let qword_618 = memory.read_u64(owner + 0x618).unwrap_or(0);
+                        let qword_620 = memory.read_u64(owner + 0x620).unwrap_or(0);
+                        let vtable = memory.read_u64(owner).unwrap_or(0);
+                        let vt48 = if vtable != 0 {
+                            memory.read_u64(vtable + 0x48).unwrap_or(0)
+                        } else {
+                            0
+                        };
                         Some(format!(
-                            "owner={owner:#x} words=[{words}] subs={subs} ring={ring:#x} head={ring_head} tail={ring_tail} mod={ring_mod} entry=[{ring_entry}] hash_cap={hash_cap} hash_used={hash_used} hash_base={hash_base:#x} keys=[{hash_keys}] nodes={nodes_ptr:#x} ncount={nodes_count} nodes=[{nodes_dump}] latches={latches_ptr:#x} lcount={latch_count} latch=[{latches_dump}] h610={handle_610:#x} grp_c={grp_c}"
+                            "owner={owner:#x} words=[{words}] subs={subs} ring={ring:#x} head={ring_head} tail={ring_tail} mod={ring_mod} entry=[{ring_entry}] hash_cap={hash_cap} hash_used={hash_used} hash_base={hash_base:#x} keys=[{hash_keys}] nodes={nodes_ptr:#x} ncount={nodes_count} nodes=[{nodes_dump}] latches={latches_ptr:#x} lcount={latch_count} latch=[{latches_dump}] h610={handle_610:#x} grp_c={grp_c} b70={byte_70:#x} q5b0={qword_5b0:#x} q618={qword_618:#x} q620={qword_620:#x} vt48={vt48:#x}"
                         ))
                     })
                 } else {

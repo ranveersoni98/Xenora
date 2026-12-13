@@ -215,12 +215,14 @@ fn phoenix_storage_batch_copy_and_status() {
     // Distinguish unsupported page layouts from invalid lengths.
     // A BCPack request now enqueues and fails at execute when its
     // data is not a BCPack stream (here: 4 output bytes is not a
-    // whole BC1 block), so it reports FAIL, not NOT_IMPL. A plain
+    // whole BC1 block), so it reports INVALID_DATA
+    // (HRESULT_FROM_WIN32(ERROR_INVALID_DATA), the upstream shape),
+    // not NOT_IMPL and not generic FAIL. A plain
     // copy shorter than its destination succeeds, writing only the
     // source bytes, and a stray intermediate_size on a single-stage
     // request is ignored.
     for (at, value, expected) in [
-        (0, (1 << 22) | 2, 0x80004005),
+        (0, (1 << 22) | 2, 0x8007000d),
         (0, (1 << 22) | (1 << 21), 0x80004001),
         (52, 4, 0),
         (24, 5, 0),

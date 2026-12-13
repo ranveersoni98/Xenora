@@ -63,21 +63,27 @@ impl DrainStats {
         &mut self,
         queue: u64,
         transfer: &Transfer,
-        result: Result<(), ()>,
+        result: Result<(), u64>,
         hr: &mut u64,
     ) {
-        if result.is_ok() {
-            self.completed += 1;
-            self.output_bytes += transfer.output as u64;
-            return;
-        }
+        let failure = match result {
+            Ok(()) => {
+                self.completed += 1;
+                self.output_bytes += transfer.output as u64;
+                return;
+            }
+            Err(code) => code,
+        };
         self.failed += 1;
+        // First failure in queue order keeps its own HRESULT shape
+        // (EOF / invalid-data / invalid-arg / out-of-memory / E_FAIL);
+        // later failures in the same segment do not overwrite it.
         if *hr == 0 {
-            *hr = FAIL;
+            *hr = failure;
         }
         if self.failed <= 4 {
             eprintln!(
-                "[DS-TRANSFER-FAIL] queue={queue:#x} output={} input={} zlib={} tag={:#x}",
+                "[DS-TRANSFER-FAIL] queue={queue:#x} output={} input={} zlib={} tag={:#x} hr={failure:#x}",
                 transfer.output, transfer.input, transfer.zlib, transfer.tag
             );
         }
@@ -917,7 +923,7 @@ impl FilePipeline {
 
     /// Collect the outstanding result of `slot`, freeing it for the
     /// next submission.
-    fn wait(&mut self, slot: usize) -> Result<FileResult, ()> {
+    fn wait(&mut self, slot: usize) -> Result<FileResult, u64> {
         self.busy[slot] = false;
         self.in_flight = self.in_flight.saturating_sub(1);
         self.workers.wait(slot)
@@ -1095,10 +1101,10 @@ fn execute_staging_bypass(
         {
             transfer.execute(m, &mut input)
         } else {
-            Err(())
+            Err(CIV_INVALIDARG)
         }
     }))
-    .unwrap_or(Err(()));
+    .unwrap_or(Err(FAIL));
     let landed = result.is_ok();
     stats.completion(queue, &transfer, result, hr);
     if landed {
@@ -1468,7 +1474,7 @@ fn drain_lane_scoped(
                         break;
                     }
                     let waited = if submit_failed {
-                        Err(())
+                        Err(FAIL)
                     } else {
                         debug_assert!(submitted);
                         let worker_slot = slot.expect("submitted copy carries its slot");
@@ -1478,7 +1484,7 @@ fn drain_lane_scoped(
                     let mut landed_io = IoStats::default();
                     let mut landed_worker_jobs = 0;
                     let result = match waited {
-                        Err(()) => Err(()),
+                        Err(code) => Err(code),
                         Ok(prepared) => {
                             stats.worker_jobs += 1;
                             landed_worker_jobs = 1;
@@ -1497,7 +1503,7 @@ fn drain_lane_scoped(
                                             transfer.output as u64,
                                         )
                                     {
-                                        return Err(());
+                                        return Err(CIV_INVALIDARG);
                                     }
                                     let bytes = match &data {
                                         FileData::Plain => scratch.as_slice(),
@@ -1505,7 +1511,7 @@ fn drain_lane_scoped(
                                     };
                                     transfer.land(m, bytes)
                                 }))
-                                .unwrap_or(Err(()));
+                                .unwrap_or(Err(FAIL));
                             returned_scratch = Some(scratch);
                             landing
                         }
@@ -1584,10 +1590,10 @@ fn drain_lane_scoped(
                         {
                             transfer.execute(m, &mut input)
                         } else {
-                            Err(())
+                            Err(CIV_INVALIDARG)
                         }
                     }))
-                    .unwrap_or(Err(()));
+                    .unwrap_or(Err(FAIL));
                     hol_bypasses = 0;
                     let landed = result.is_ok();
                     stats.completion(p, &transfer, result, &mut hr);
@@ -2107,7 +2113,9 @@ fn held_batch_releases_through_polled_marker_in_order() {
         drain_held_through_status(&mut f, &mut memory, 2, 0, &service),
         Ok(true)
     );
-    assert_eq!(f.storage_batch.statuses[&2].values, [FAIL, PENDING]);
+    // Destination 0xdead_0000 is unmapped: the landing faults and the
+    // marker keeps the invalid-argument shape, not generic FAIL.
+    assert_eq!(f.storage_batch.statuses[&2].values, [CIV_INVALIDARG, PENDING]);
     assert_eq!(memory.read_bytes(heap + 0x300, &mut [0u8; 4]), Ok(()));
     assert_eq!(f.storage_batch.queues[&3].commands.len(), 2);
     assert_eq!(f.storage_batch.queues[&3].bytes, PENDING_REQUEST_BYTES);
@@ -2120,7 +2128,7 @@ fn held_batch_releases_through_polled_marker_in_order() {
     let mut written = [0u8; 4];
     memory.read_bytes(heap + 0x300, &mut written).unwrap();
     assert_eq!(&written, b"abcd");
-    assert_eq!(f.storage_batch.statuses[&2].values, [FAIL, 0]);
+    assert_eq!(f.storage_batch.statuses[&2].values, [CIV_INVALIDARG, 0]);
     assert_eq!(f.storage_batch.statuses[&2].refs, 1);
     assert!(f.storage_batch.queues[&3].commands.is_empty());
     assert_eq!(f.storage_batch.queues[&3].bytes, 0);

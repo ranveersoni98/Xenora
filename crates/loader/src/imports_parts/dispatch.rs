@@ -15,6 +15,32 @@ fn service_trace_sampled(service_idx: usize) -> bool {
     *count <= 200 || *count % 10_000 == 0
 }
 
+/// The `[fe-fault]` line naming the Xenora service behind an
+/// `IllegalInstruction(0xFE)` trap, or `None` for any other outcome. Both
+/// dispatch paths (traced and untraced) emit it through
+/// `log_dispatch_faults`, so enabling service tracing never suppresses the
+/// service name on a fault.
+#[allow(clippy::too_many_arguments)]
+fn fe_fault_line(
+    module: &str,
+    symbol: &str,
+    status: ServiceStatus,
+    rip: u64,
+    teb: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    reason: &ExitReason,
+) -> Option<String> {
+    if !matches!(reason, ExitReason::IllegalInstruction(0xFE)) {
+        return None;
+    }
+    Some(format!(
+        "[fe-fault] module={module} symbol={symbol:?} status={status:?} rip={rip:#x} teb={teb:#x} rcx={rcx:#x} rdx={rdx:#x} r8={r8:#x} r9={r9:#x}"
+    ))
+}
+
 impl ImportRegistry {
     /// Enter a guest callback from the task frame whose return slot is `slot`.
     fn enter_task_callback(
@@ -232,7 +258,14 @@ impl ImportRegistry {
                 || descriptor.module.contains("dxgi")
                 || descriptor.module.contains("D3D12")
                 || descriptor.module.contains("DXGI")
-                || descriptor.module.contains("xmem"));
+                || descriptor.module.contains("xmem")
+                // Input/user surfaces boot titles poll before the
+                // opening movie: name them in the same sampled trace
+                // so a stall there is attributable by symbol, not
+                // only by trampoline index.
+                || descriptor.module.contains("xgameruntime")
+                || descriptor.module.contains("gameinput")
+                || descriptor.module.contains("xinput"));
 
         if service_trace_enabled() || cxciii_trace {
             // Sampled trace: one decision per call (first 200 per symbol,
@@ -306,48 +339,65 @@ impl ImportRegistry {
                     cpu.get(Register::Rax),
                 );
             }
+            if let Err(reason) = &result {
+                self.log_dispatch_faults(service_idx, cpu, memory, reason);
+            }
             return result;
         }
         let result = self.dispatch_service(service_idx, cpu, memory);
         if let Err(reason) = &result {
-            if matches!(reason, ExitReason::IllegalInstruction(0xFE)) {
-                let descriptor = &self.handlers[service_idx];
-                eprintln!(
-                    "[fe-fault] module={} symbol={:?} status={:?} rip={:#x} teb={:#x} rcx={:#x} rdx={:#x} r8={:#x} r9={:#x}",
-                    descriptor.module,
-                    descriptor.symbol,
-                    descriptor.status,
-                    cpu.rip,
-                    cpu.gs_base,
-                    cpu.get(Register::Rcx),
-                    cpu.get(Register::Rdx),
-                    cpu.get(Register::R8),
-                    cpu.get(Register::R9)
-                );
-            }
-            if fault_trace_enabled()
-                && !matches!(
-                    reason,
-                    ExitReason::GuestYield | ExitReason::GuestBlocked | ExitReason::ProcessExit(_)
-                )
-            {
-                let descriptor = &self.handlers[service_idx];
-                let rsp = cpu.get(Register::Rsp);
-                eprintln!(
-                    "[xcviii-service-fail] module={} symbol={:?} status={:?} reason={reason:?} rip={:#x} stack_top={:?} rcx={:#x} rdx={:#x} r8={:#x} r9={:#x}",
-                    descriptor.module,
-                    descriptor.symbol,
-                    descriptor.status,
-                    cpu.rip,
-                    memory.read_u64(rsp).ok(),
-                    cpu.get(Register::Rcx),
-                    cpu.get(Register::Rdx),
-                    cpu.get(Register::R8),
-                    cpu.get(Register::R9)
-                );
-            }
+            self.log_dispatch_faults(service_idx, cpu, memory, reason);
         }
         result
+    }
+
+    /// Name the Xenora service behind a failed dispatch: the unconditional
+    /// `[fe-fault]` line for an `IllegalInstruction(0xFE)` trap, plus the
+    /// fault-trace-gated `[xcviii-service-fail]` line for other failures.
+    /// Called on both the traced and untraced dispatch paths so a trap
+    /// cannot lose its service name merely because tracing was enabled.
+    fn log_dispatch_faults(
+        &self,
+        service_idx: usize,
+        cpu: &CpuState,
+        memory: &GuestMemory,
+        reason: &ExitReason,
+    ) {
+        let descriptor = &self.handlers[service_idx];
+        if let Some(line) = fe_fault_line(
+            &descriptor.module,
+            &descriptor.symbol,
+            descriptor.status,
+            cpu.rip,
+            cpu.gs_base,
+            cpu.get(Register::Rcx),
+            cpu.get(Register::Rdx),
+            cpu.get(Register::R8),
+            cpu.get(Register::R9),
+            reason,
+        ) {
+            eprintln!("{line}");
+        }
+        if fault_trace_enabled()
+            && !matches!(
+                reason,
+                ExitReason::GuestYield | ExitReason::GuestBlocked | ExitReason::ProcessExit(_)
+            )
+        {
+            let rsp = cpu.get(Register::Rsp);
+            eprintln!(
+                "[xcviii-service-fail] module={} symbol={:?} status={:?} reason={reason:?} rip={:#x} stack_top={:?} rcx={:#x} rdx={:#x} r8={:#x} r9={:#x}",
+                descriptor.module,
+                descriptor.symbol,
+                descriptor.status,
+                cpu.rip,
+                memory.read_u64(rsp).ok(),
+                cpu.get(Register::Rcx),
+                cpu.get(Register::Rdx),
+                cpu.get(Register::R8),
+                cpu.get(Register::R9)
+            );
+        }
     }
 
     fn dispatch_service(
@@ -466,5 +516,62 @@ impl ImportRegistry {
             return Err(ExitReason::GuestYield);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod dispatch_fault_naming_tests {
+    use super::*;
+
+    #[test]
+    fn fe_fault_line_names_the_service_only_for_an_0xfe_trap() {
+        let line = fe_fault_line(
+            "kernel32.dll",
+            "CreateEventW",
+            ServiceStatus::Stub,
+            0x1000,
+            0x2000,
+            1,
+            2,
+            3,
+            4,
+            &ExitReason::IllegalInstruction(0xFE),
+        )
+        .expect("an 0xFE trap is named");
+        assert!(
+            line.starts_with(
+                "[fe-fault] module=kernel32.dll symbol=\"CreateEventW\" status=Stub"
+            ),
+            "{line}"
+        );
+        assert!(line.contains("rip=0x1000"), "{line}");
+        assert!(line.contains("teb=0x2000"), "{line}");
+        assert!(line.contains("rcx=0x1"), "{line}");
+        // Ordinary outcomes and other traps are not [fe-fault]s: the line
+        // must not fire for a refusal, a park, or the 0xFF sentinel.
+        for reason in [
+            ExitReason::GuestBlocked,
+            ExitReason::GuestYield,
+            ExitReason::ProcessExit(0),
+            ExitReason::ServiceAbiViolation,
+            ExitReason::IllegalInstruction(0xFF),
+        ] {
+            assert!(
+                fe_fault_line(
+                    "kernel32.dll",
+                    "CreateEventW",
+                    ServiceStatus::Stub,
+                    0x1000,
+                    0x2000,
+                    1,
+                    2,
+                    3,
+                    4,
+                    &reason,
+                )
+                .is_none(),
+                "{reason:?} must not produce an [fe-fault] line"
+            );
+        }
     }
 }

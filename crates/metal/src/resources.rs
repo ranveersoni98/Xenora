@@ -229,6 +229,9 @@ unsafe impl<T> Sync for SendSync<T> {}
 
 struct ArenaState {
     device: SendSync<Retained<ProtocolObject<dyn MTLDevice>>>,
+    /// Queue of the `NativeCompute` that created this arena. Retained so
+    /// `Drop` can drain it (see the `Drop` impl) before ending residency.
+    queue: SendSync<Retained<ProtocolObject<dyn MTLCommandQueue>>>,
     heap: SendSync<Retained<ProtocolObject<dyn MTLHeap>>>,
     residency_set: SendSync<Retained<ProtocolObject<dyn MTLResidencySet>>>,
     storage: MTLStorageMode,
@@ -341,26 +344,27 @@ impl ArenaState {
                 .ok_or_else(|| MetalError::new("heap bounds", "aligned offset overflowed"))?;
             let range_end = range.offset + range.len;
             if end <= range_end {
-                self.free_ranges.remove(index);
-                let mut insert_at = index;
-                if aligned > range.offset {
-                    self.free_ranges.insert(
-                        insert_at,
-                        FreeRange {
-                            offset: range.offset,
-                            len: aligned - range.offset,
-                        },
-                    );
-                    insert_at += 1;
-                }
+                // Split the consumed range in place: rewrite its entry as
+                // the tail fragment (or the head fragment when the
+                // allocation reaches the range end) and insert at most the
+                // head fragment, instead of removing the entry and shifting
+                // the tail back in. Sorted order is preserved either way.
+                let head = (aligned > range.offset).then_some(FreeRange {
+                    offset: range.offset,
+                    len: aligned - range.offset,
+                });
                 if end < range_end {
-                    self.free_ranges.insert(
-                        insert_at,
-                        FreeRange {
-                            offset: end,
-                            len: range_end - end,
-                        },
-                    );
+                    self.free_ranges[index] = FreeRange {
+                        offset: end,
+                        len: range_end - end,
+                    };
+                } else if let Some(head) = head {
+                    self.free_ranges[index].len = head.len;
+                } else {
+                    self.free_ranges.remove(index);
+                }
+                if let Some(head) = head {
+                    self.free_ranges.insert(index, head);
                 }
                 self.used_bytes += size;
                 return Ok(aligned);
@@ -427,6 +431,23 @@ impl ArenaState {
 
 impl Drop for ArenaState {
     fn drop(&mut self) {
+        // Drain the creation queue before ending residency: an empty
+        // command buffer committed behind all prior work on this queue
+        // completes only after that work, so once the wait returns no
+        // in-flight command on this queue can still reference the heap
+        // through the residency set. The synchronous paths in this module
+        // already wait for completion before returning, so this is
+        // defence in depth for any asynchronous use of the set on the
+        // creation queue. Work submitted through a *different* queue is
+        // not drained by this wait (queues are not ordered against each
+        // other); such a caller must drain its own queue before dropping
+        // the last handle that keeps this state alive.
+        autoreleasepool(|_| {
+            if let Some(command) = self.queue.0.commandBuffer() {
+                command.commit();
+                command.waitUntilCompleted();
+            }
+        });
         self.residency_set.0.endResidency();
         self.residency_set.0.removeAllAllocations();
         self.residency_set.0.commit();
@@ -442,6 +463,25 @@ impl HeapArena {
     /// Allocate a bounded placement `MTLHeap` and bind it into an `MTLResidencySet`.
     pub fn new(compute: &NativeCompute, config: HeapConfig) -> Result<Self, MetalError> {
         let (storage, resource_options) = config.validate()?;
+        // Clamp against the device's recommended working set: a single
+        // heap larger than the whole recommendation is refused rather
+        // than allocated into a working set the device cannot hold with
+        // good performance. An unknown (zero) recommendation cannot
+        // clamp. With the current 64 MiB per-heap bound this never fires
+        // on Apple Silicon (recommendations are far larger); it closes
+        // the gap if the bound ever rises or a device reports a tiny
+        // recommendation. Cumulative pressure across arenas is not
+        // clamped here; see `MetalDeviceMemory::target_bytes`.
+        let recommended = compute.device_memory_snapshot().budget_bytes(0);
+        if !heap_size_within_budget(config.size_bytes, recommended) {
+            return Err(MetalError::new(
+                "heap size",
+                format!(
+                    "heap size {} exceeds the device recommended working set of {recommended} bytes",
+                    config.size_bytes
+                ),
+            ));
+        }
         let device = compute.device();
         verify_heap_and_residency_capabilities(device)?;
 
@@ -493,6 +533,7 @@ impl HeapArena {
 
             let state = ArenaState {
                 device: SendSync(Retained::from(device)),
+                queue: SendSync(Retained::from(compute.queue())),
                 heap: SendSync(heap),
                 residency_set: SendSync(residency_set),
                 storage,
@@ -1167,6 +1208,14 @@ fn align_up(value: usize, align: usize) -> Result<usize, MetalError> {
         .checked_add(mask)
         .map(|v| v & !mask)
         .ok_or_else(|| MetalError::new("heap bounds", "alignment rounded past usize::MAX"))
+}
+
+/// Whether one heap of `size_bytes` fits within an effective working-set
+/// budget. A zero budget means the recommendation is unknown, so nothing
+/// can be clamped and the size is admitted (the existing `Unknown`
+/// semantics of [`crate::MetalDeviceMemory`]). Pure, for unit tests.
+fn heap_size_within_budget(size_bytes: usize, budget_bytes: u64) -> bool {
+    budget_bytes == 0 || u64::try_from(size_bytes).is_ok_and(|size| size <= budget_bytes)
 }
 
 fn verify_heap_and_residency_capabilities(
@@ -2272,13 +2321,14 @@ impl StaticSamplerDesc {
             5 => Ok(AddressMode::MirrorOnce),
             _ => Err(unsupported("address mode outside 1..=5")),
         };
-        let (address_u, address_v) = (
-            address_mode(self.address[0])?,
-            address_mode(self.address[1])?,
-        );
-        // The W mode is not carried by the 2D descriptor, but an invalid
-        // code is still a malformed record, not a mode to guess at.
-        address_mode(self.address[2])?;
+        // Classify all three axes in one pass. The W mode is not carried
+        // by the 2D descriptor, but an invalid code is still a malformed
+        // record, not a mode to guess at, so it is classified here too.
+        let mut address = [AddressMode::ClampToEdge; 3];
+        for (slot, &code) in address.iter_mut().zip(self.address.iter()) {
+            *slot = address_mode(code)?;
+        }
+        let (address_u, address_v) = (address[0], address[1]);
         let reads_border = [address_u, address_v].contains(&AddressMode::ClampToBorder);
         // A custom border colour (code 3) names a table entry this layer
         // does not have; only an axis that reads the border is affected.
@@ -2497,16 +2547,18 @@ impl<V> SamplerCacheState<V> {
     }
 
     fn insert(&mut self, key: SamplerCacheKey, value: V) {
-        if self.entries.contains_key(&key) {
-            self.entries.insert(key, value);
-            return;
-        }
-        // Hysteresis: only an insert that finds the cache at the bound
-        // evicts, and then down to the low-water mark in one batch, so
-        // the following inserts evict nothing until the bound is
-        // reached again.
-        if self.entries.len() >= MAX_CACHED_METAL_SAMPLERS {
-            while self.entries.len() >= LOW_CACHED_METAL_SAMPLERS {
+        use std::collections::btree_map::Entry;
+        // One entry lookup decides replace-vs-insert on the common paths
+        // (an existing key, or a miss below the bound). Only a miss that
+        // finds the cache at the bound looks up twice, and that path then
+        // evicts a whole hysteresis batch, so the extra walk is amortised.
+        let absent = matches!(self.entries.entry(key), Entry::Vacant(_));
+        if absent && self.entries.len() >= MAX_CACHED_METAL_SAMPLERS {
+            // Hysteresis: only an insert that finds the cache at the bound
+            // evicts, and then down to the low-water mark in one batch, so
+            // the following inserts evict nothing until the bound is
+            // reached again.
+            while self.entries.len() > LOW_CACHED_METAL_SAMPLERS {
                 match self.insertion_order.pop_front() {
                     Some(oldest) => {
                         self.entries.remove(&oldest);
@@ -2515,8 +2567,15 @@ impl<V> SamplerCacheState<V> {
                 }
             }
         }
-        self.insertion_order.push_back(key);
-        self.entries.insert(key, value);
+        match self.entries.entry(key) {
+            Entry::Occupied(mut slot) => {
+                slot.insert(value);
+            }
+            Entry::Vacant(slot) => {
+                self.insertion_order.push_back(key);
+                slot.insert(value);
+            }
+        }
     }
 
     fn len(&self) -> usize {
@@ -2881,6 +2940,51 @@ mod sampler_tests {
     }
 
     #[test]
+    fn sampler_cache_replace_at_bound_evicts_nothing() {
+        // Re-inserting an existing key replaces its value in place: the
+        // entry count does not grow, so no hysteresis batch is evicted
+        // and the replaced key is still served afterwards.
+        let mut state: SamplerCacheState<u32> = SamplerCacheState::new();
+        for ordinal in 0..MAX_CACHED_METAL_SAMPLERS as u32 {
+            let mut key = key_for(&TextureSamplerDesc::nearest_clamp());
+            key.explicit_mip = Some(ordinal);
+            state.insert(key, ordinal);
+        }
+        assert_eq!(state.len(), MAX_CACHED_METAL_SAMPLERS);
+        let mut oldest = key_for(&TextureSamplerDesc::nearest_clamp());
+        oldest.explicit_mip = Some(0);
+        state.insert(oldest, 999);
+        assert_eq!(state.len(), MAX_CACHED_METAL_SAMPLERS);
+        assert_eq!(state.get(&oldest), Some(&999));
+    }
+
+    #[test]
+    fn sampler_static_conversion_classifies_w_axis() {
+        // An invalid W code on a publicly constructed record is a
+        // malformed record even though the 2D descriptor drops W.
+        let mut bad_w =
+            StaticSamplerDesc::from_words(static_words(0)).expect("valid static sampler");
+        bad_w.address[2] = 9;
+        let error = bad_w
+            .to_texture_sampler_desc()
+            .expect_err("invalid W mode converted");
+        assert_eq!(error.operation, "static sampler");
+
+        // A W axis that reads a custom border does not affect the 2D
+        // conversion: no carried axis reads the border, so the colour
+        // becomes transparent black exactly as for clamp U/V.
+        let mut words = static_words(0);
+        words[3] = 4;
+        words[7] = 3;
+        let desc = StaticSamplerDesc::from_words(words)
+            .expect("valid static sampler")
+            .to_texture_sampler_desc()
+            .expect("W-only custom border converts");
+        assert_eq!(desc.border_color, BorderColor::TransparentBlack);
+        assert_eq!(desc.address_v, AddressMode::ClampToEdge);
+    }
+
+    #[test]
     fn staging_pool_hysteresis_and_texture_pinning() {
         // Below the high-water marks: no eviction on return.
         assert_eq!(staging_buffer_eviction_count(&[32 * 1024 * 1024], 1024), 0);
@@ -2936,5 +3040,15 @@ mod sampler_tests {
         let missing =
             find_static_sampler(&samplers, 9, 0, 5).expect_err("unbound register accepted");
         assert_eq!(missing.operation, "static sampler");
+    }
+
+    #[test]
+    fn heap_size_budget_clamp_admits_unknown_and_within_budget_only() {
+        // Unknown recommendation (zero budget): nothing can be clamped.
+        assert!(heap_size_within_budget(64 << 20, 0));
+        // At or under the budget fits; past it does not.
+        assert!(heap_size_within_budget(64 << 20, 64 << 20));
+        assert!(heap_size_within_budget(1, 64 << 20));
+        assert!(!heap_size_within_budget((64 << 20) + 1, 64 << 20));
     }
 }

@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use objc2::Message;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSString, NSURL};
@@ -53,13 +54,80 @@ pub const MAX_ATTACHED_BINARY_ARCHIVES: usize = 64;
 /// The compute caller polls for the finished write on a later build and
 /// only then swaps in the reopened replacement object.
 ///
-/// Prepared *render* pipeline creation no longer autosaves: serializing a
-/// whole shard inline rewrites the entire archive (`serializeToURL` writes
-/// the whole file) under lock, so the render path relies on the finish-time
-/// save (`save_binary_archives`, driven by the runner at session finish) to
-/// persist harvested shards once. This constant now bounds only the
-/// remaining compute-path autosave caller.
+/// This constant bounds only the compute-path autosave caller. The
+/// prepared *render* path autosaves on its own, much larger interval
+/// ([`RENDER_ARCHIVE_AUTOSAVE_EVERY_ADDS`]): serializing a whole shard
+/// inline would rewrite the entire archive (`serializeToURL` writes the
+/// whole file) under lock on the build thread, thousands of times over a
+/// long enumeration, so render saves enqueue onto the same writer thread
+/// and are collected (with the shard reopened) on a later build.
 pub const ARCHIVE_AUTOSAVE_EVERY_ADDS: u64 = 32;
+
+/// Number of render functions harvested into one shard since its last
+/// successful periodic save at which that shard is saved again during
+/// render pipeline creation. This is the crash-loss bound for the render
+/// cache: a process exit (or kill) loses at most one interval of adds per
+/// shard instead of everything harvested since attach, which the
+/// finish-time-only save previously risked (a ~50,000-pipeline enumeration
+/// that never reached a clean finish persisted nothing).
+///
+/// The save is asynchronous and periodic, mirroring the save-during-play
+/// pattern of external compatibility layers that flush their pipeline
+/// creations to disk from a background sweep (at most every few seconds /
+/// tens of seconds) instead of only at shutdown: reaching this interval
+/// *enqueues* a whole-shard save on the shared writer thread; the build
+/// thread never waits on the write. A later build's shard-lock acquisition
+/// collects the finished write and reopens the shard from the file just
+/// written (serialize-once: the replacement object has never been
+/// serialized), after which harvesting resumes on the fresh object. While
+/// the writer holds the shard lock across its serialize, render builds on
+/// that shard skip the archive search (the try-lock rule in
+/// `prepared_prepare.rs`) and compile from source, so the periodic save
+/// never queues a build behind a whole-shard write.
+///
+/// The interval is deliberately far larger than the compute path's 32:
+/// `serializeToURL` rewrites the whole shard file each time, so at 50,000
+/// harvested pipelines over 16 shards a 512-add interval means roughly
+/// six saves per shard per enumeration instead of thousands of inline
+/// rewrites. It is a local Xenora policy bound, not an Apple limit.
+/// Periodic render saves only run on shards explicitly opted in via
+/// [`PipelineBinaryArchive::set_periodic_save_path`] (the
+/// attach-from-paths setup in `compute.rs`); plain attaches never save
+/// periodically. Failures are logged and counted, never fail a build, and
+/// disable further periodic saves for that shard object until reattach.
+pub const RENDER_ARCHIVE_AUTOSAVE_EVERY_ADDS: u64 = 512;
+
+/// Whether one render harvest should enqueue a periodic shard save.
+/// Pure decision table for [`PipelineBinaryArchive::maybe_enqueue_periodic_render_save`]:
+/// not disabled, a save path is registered, the shard has not failed or
+/// been serialized, no save is already pending, and at least
+/// [`RENDER_ARCHIVE_AUTOSAVE_EVERY_ADDS`] functions were recorded since
+/// the last successful save (the counter restarts at zero on the reopened
+/// replacement object, so `recorded_functions` here is always
+/// since-the-last-save by construction).
+fn render_autosave_due(
+    recorded_functions: u64,
+    serialized: bool,
+    save_pending: bool,
+    autosave_failed: bool,
+    has_periodic_save_path: bool,
+    autosave_disabled: bool,
+) -> bool {
+    !autosave_disabled
+        && has_periodic_save_path
+        && !serialized
+        && !save_pending
+        && !autosave_failed
+        && recorded_functions >= RENDER_ARCHIVE_AUTOSAVE_EVERY_ADDS
+}
+
+/// Kill switch for periodic/autosave serialization, latched on first use
+/// (`XENORA_BINARY_ARCHIVE_AUTOSAVE=0` disables; finish-time saves are
+/// unaffected). Mirrors the compute path's switch in `compute.rs`.
+pub(crate) fn binary_archive_autosave_disabled() -> bool {
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DISABLED.get_or_init(|| std::env::var("XENORA_BINARY_ARCHIVE_AUTOSAVE").as_deref() == Ok("0"))
+}
 
 /// Maximum number of not-yet-started asynchronous archive saves held in
 /// the shared writer queue (the job currently being written is not counted
@@ -429,9 +497,174 @@ fn record_completed_save(state: &mut ArchiveState, record: CompletedArchiveSave)
     true
 }
 
+/// Clones the shard's live archive object handle (brief lock; callers drop
+/// the clone's lock before any Metal call on it).
+fn clone_archive_object(inner: &ArchiveInner) -> Retained<ProtocolObject<dyn MTLBinaryArchive>> {
+    inner
+        .archive
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Folds this object's counters into [`ArchiveState::stats_base`] and
+/// resets them for the replacement object installed by a self-replacement
+/// after a periodic save, so [`PipelineBinaryArchive::stats`] totals stay
+/// monotonic. The queued/dropped counters are not folded: they are
+/// cumulative atomics on the inner (see [`ArchiveState::stats_base`]).
+fn fold_stats_for_replacement(state: &mut ArchiveState) {
+    let outgoing = state.stats;
+    state.stats_base.opened_existing |= outgoing.opened_existing;
+    state.stats_base.archive_lookups = state
+        .stats_base
+        .archive_lookups
+        .saturating_add(outgoing.archive_lookups);
+    state.stats_base.render_lookups = state
+        .stats_base
+        .render_lookups
+        .saturating_add(outgoing.render_lookups);
+    state.stats_base.recorded_functions = state
+        .stats_base
+        .recorded_functions
+        .saturating_add(outgoing.recorded_functions);
+    state.stats_base.save_count = state
+        .stats_base
+        .save_count
+        .saturating_add(outgoing.save_count);
+    state.stats = BinaryArchiveStats {
+        opened_existing: true,
+        ..BinaryArchiveStats::default()
+    };
+}
+
+/// Reopens the archive file at `path` on `device`, returning the fresh
+/// (never-serialized) archive object. Same leaf/size validation as
+/// [`PipelineBinaryArchive::open`].
+fn reopen_archive_object(
+    device: &ProtocolObject<dyn MTLDevice>,
+    path: &Path,
+) -> Result<Retained<ProtocolObject<dyn MTLBinaryArchive>>, MetalError> {
+    let meta = inspect_leaf_path(path, "reopen_binary_archive_after_save")?.ok_or_else(|| {
+        MetalError::new(
+            "reopen_binary_archive_after_save",
+            "archive file does not exist",
+        )
+    })?;
+    if meta.len() > MAX_ARCHIVE_BYTES {
+        return Err(MetalError::new(
+            "reopen_binary_archive_after_save",
+            format!(
+                "archive file ({} bytes) exceeds {}-byte bound",
+                meta.len(),
+                MAX_ARCHIVE_BYTES
+            ),
+        ));
+    }
+    autoreleasepool(|_| {
+        let descriptor = MTLBinaryArchiveDescriptor::new();
+        let url = path_to_file_url(path, "reopen_binary_archive_after_save")?;
+        descriptor.setUrl(Some(&url));
+        device
+            .newBinaryArchiveWithDescriptor_error(&descriptor)
+            .map_err(|error| {
+                MetalError::new(
+                    "newBinaryArchiveWithDescriptor",
+                    error.localizedDescription().to_string(),
+                )
+            })
+    })
+}
+
+/// Collects a finished periodic save recorded on this shard, if any,
+/// performing the serialize-once replacement in place: on success the
+/// live archive object is swapped for a reopened copy of the file just
+/// written (or a fresh empty archive if reopening fails, leaving the
+/// harvested functions in the file on disk), counters are folded, and
+/// harvesting resumes on the fresh object. On failure the shard is
+/// latched `autosave_failed` and its (serialized) object stays attached,
+/// exactly as a failed compute autosave behaves.
+///
+/// Must be called with `state` held. Reopening runs under that lock; it
+/// happens at most once per periodic interval ∨ per shard, and builds on
+/// other shards are unaffected while builds on this shard skip via
+/// try-lock. Returns whether a completed save was collected.
+fn apply_completed_periodic_save(inner: &ArchiveInner, state: &mut ArchiveState) -> bool {
+    let Some(record) = state.completed_save.take() else {
+        return false;
+    };
+    match record.outcome {
+        Ok(_) => {
+            let replacement = match reopen_archive_object(&inner.device, &record.path) {
+                Ok(fresh) => Some(fresh),
+                Err(error) => {
+                    eprintln!(
+                        "xenora-metal: reopening just-saved binary archive at {} failed: \
+                         {error}; attaching a fresh empty archive instead",
+                        record.path.display()
+                    );
+                    match PipelineBinaryArchive::create_empty(&inner.device) {
+                        Ok(fresh) => {
+                            let obj = clone_archive_object_from(&fresh.inner);
+                            Some(obj)
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "xenora-metal: creating a fresh binary archive failed too: \
+                                 {error}; keeping the already-serialized archive attached \
+                                 (periodic saves disabled for this shard)"
+                            );
+                            None
+                        }
+                    }
+                }
+            };
+            if let Some(fresh) = replacement {
+                fold_stats_for_replacement(state);
+                state.serialized = false;
+                *inner
+                    .archive
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = fresh;
+            } else {
+                state.autosave_failed = true;
+            }
+        }
+        Err((operation, detail)) => {
+            eprintln!(
+                "xenora-metal: binary archive periodic save failed at {}: {} \
+                 (periodic saves disabled for this shard until reattach)",
+                record.path.display(),
+                MetalError::new(operation, detail)
+            );
+            state.autosave_failed = true;
+        }
+    }
+    true
+}
+
+/// Clone of a just-created archive object's handle (self-replacement
+/// fallback path above).
+fn clone_archive_object_from(
+    inner: &ArchiveInner,
+) -> Retained<ProtocolObject<dyn MTLBinaryArchive>> {
+    clone_archive_object(inner)
+}
+
 /// Mutable per-shard state, guarded by [`ArchiveInner::state`]'s mutex.
 struct ArchiveState {
     stats: BinaryArchiveStats,
+    /// Cumulative telemetry of this shard object before its last
+    /// self-replacement after a periodic save (see
+    /// [`Self::fold_stats_for_replacement`]); merged back by
+    /// [`PipelineBinaryArchive::stats`] so totals stay monotonic across
+    /// replacements that happen inside [`ArchiveInner`]. The queued /
+    /// dropped save counters are *not* folded here: they live in atomics
+    /// on the inner and stay cumulative for its whole life.
+    stats_base: BinaryArchiveStats,
+    /// A periodic (render) autosave of this shard object failed; no
+    /// further periodic saves are attempted for this object. Mirrors the
+    /// compute path's per-shard failed flag in `compute.rs`.
+    autosave_failed: bool,
     /// Serialized-once latch: set immediately before the (single)
     /// `serializeToURL` Metal call in [`PipelineBinaryArchive::save_to_path`]
     /// and never cleared for this object. Callers that save attached archives
@@ -457,7 +690,22 @@ struct ArchiveState {
 /// shards build in parallel. `shader_validation` is immutable after
 /// construction and is read without the lock.
 struct ArchiveInner {
-    archive: Retained<ProtocolObject<dyn MTLBinaryArchive>>,
+    /// The live `MTLBinaryArchive` object. Behind its own mutex because a
+    /// periodic save replaces it in place (with a reopened copy of the
+    /// file just written) when a later shard-lock acquisition collects
+    /// the writer's finished save; every use clones the `Retained` under
+    /// this lock and drops it before calling Metal, so the lock is never
+    /// held across a Metal call. Lock order is always `state` before this
+    /// mutex (the search/serialize paths hold `state` throughout).
+    archive: std::sync::Mutex<Retained<ProtocolObject<dyn MTLBinaryArchive>>>,
+    /// Owning device, retained so a self-replacement can reopen the
+    /// just-written file without the caller threading a device through
+    /// the shard-lock helpers.
+    device: Retained<ProtocolObject<dyn MTLDevice>>,
+    /// Opt-in periodic-save target for render harvests (see
+    /// [`RENDER_ARCHIVE_AUTOSAVE_EVERY_ADDS`]); `None` unless the owner
+    /// explicitly registered one (attach-from-paths in `compute.rs`).
+    periodic_save_path: std::sync::Mutex<Option<PathBuf>>,
     shader_validation: bool,
     state: std::sync::Mutex<ArchiveState>,
     /// An asynchronous save job for this object is queued or running on
@@ -783,12 +1031,29 @@ impl<'a> PipelineArchiveSearchGuard<'a> {
         descriptor: &MTLRenderPipelineDescriptor,
     ) -> Result<(), MetalError> {
         let identity = self.archive.trace_identity();
-        add_render_pipeline_functions_locked(
-            &self.archive.inner.archive,
-            identity,
-            &mut self.state,
-            descriptor,
-        )
+        let archive = clone_archive_object(&self.archive.inner);
+        let result =
+            add_render_pipeline_functions_locked(&archive, identity, &mut self.state, descriptor);
+        // Periodic render save: this guard holds the shard lock across
+        // the enqueue (which never waits on it — its own state check is
+        // try-lock and skips while held, and the writer blocks on the
+        // lock until the build drops the guard). Decision inputs come
+        // from the held state, so no re-lock is attempted. See
+        // `enqueue_periodic_save_if_due`.
+        if result.is_ok() {
+            let (recorded, serialized, failed) = (
+                self.state.stats.recorded_functions,
+                self.state.serialized,
+                self.state.autosave_failed,
+            );
+            if self
+                .archive
+                .enqueue_periodic_save_if_due(recorded, serialized, failed)
+            {
+                self.state.autosave_failed = true;
+            }
+        }
+        result
     }
 }
 
@@ -929,7 +1194,9 @@ impl PipelineBinaryArchive {
 
             Ok(Self {
                 inner: std::sync::Arc::new(ArchiveInner {
-                    archive,
+                    archive: std::sync::Mutex::new(archive),
+                    device: device.retain(),
+                    periodic_save_path: std::sync::Mutex::new(None),
                     shader_validation,
                     state: std::sync::Mutex::new(ArchiveState {
                         stats: BinaryArchiveStats {
@@ -941,6 +1208,8 @@ impl PipelineBinaryArchive {
                             queued_saves: 0,
                             dropped_saves: 0,
                         },
+                        stats_base: BinaryArchiveStats::default(),
+                        autosave_failed: false,
                         serialized: false,
                         completed_save: None,
                     }),
@@ -957,12 +1226,117 @@ impl PipelineBinaryArchive {
         self.inner.shader_validation
     }
 
-    /// Returns accumulated lookup, recording, and save counters.
+    /// Returns accumulated lookup, recording, and save counters,
+    /// including telemetry folded across in-place self-replacements
+    /// after periodic saves (see [`ArchiveState::stats_base`]).
     pub fn stats(&self) -> BinaryArchiveStats {
-        let mut stats = self.lock_state().stats;
+        let state = self.lock_state();
+        let mut stats = state.stats;
+        stats.opened_existing |= state.stats_base.opened_existing;
+        stats.archive_lookups = stats
+            .archive_lookups
+            .saturating_add(state.stats_base.archive_lookups);
+        stats.render_lookups = stats
+            .render_lookups
+            .saturating_add(state.stats_base.render_lookups);
+        stats.recorded_functions = stats
+            .recorded_functions
+            .saturating_add(state.stats_base.recorded_functions);
+        stats.save_count = stats.save_count.saturating_add(state.stats_base.save_count);
+        drop(state);
         stats.queued_saves = self.inner.queued_saves.load(Ordering::Relaxed);
         stats.dropped_saves = self.inner.dropped_saves.load(Ordering::Relaxed);
         stats
+    }
+
+    /// Registers (or clears, with `None`) the periodic-save target for
+    /// render harvests into this shard. Opt-in only: the
+    /// attach-from-paths setup in `compute.rs` registers one path per
+    /// shard; plain attaches clear it. While registered, reaching
+    /// [`RENDER_ARCHIVE_AUTOSAVE_EVERY_ADDS`] recorded render functions
+    /// enqueues an asynchronous whole-shard save (see
+    /// [`Self::maybe_enqueue_periodic_render_save`]).
+    pub(crate) fn set_periodic_save_path(&self, path: Option<PathBuf>) {
+        *self
+            .inner
+            .periodic_save_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = path;
+    }
+
+    /// Enqueues a periodic save of this shard when the render harvest
+    /// interval has been reached (see [`render_autosave_due`]). Called
+    /// after a successful render harvest; never blocks (the enqueue's
+    /// shard-lock check is best-effort try-lock, and the writer queue
+    /// drops instead of blocking when full) and never fails the build:
+    /// enqueue errors latch the shard's `autosave_failed` flag and are
+    /// logged. The finished write is collected and the shard reopened
+    /// by [`apply_completed_periodic_save`] at the next shard-lock
+    /// acquisition ([`Self::lock_for_search`] /
+    /// [`Self::try_lock_for_search`]).
+    pub(crate) fn maybe_enqueue_periodic_render_save(&self) {
+        // Best-effort snapshot: when the shard lock is contended (another
+        // build, or the writer mid-serialize) skip this harvest's check;
+        // the interval is still crossed and the next harvest retries.
+        let Ok(state) = self.inner.state.try_lock() else {
+            return;
+        };
+        let (recorded, serialized, failed) = (
+            state.stats.recorded_functions,
+            state.serialized,
+            state.autosave_failed,
+        );
+        drop(state);
+        self.enqueue_periodic_save_if_due(recorded, serialized, failed);
+    }
+
+    /// [`Self::maybe_enqueue_periodic_render_save`] for callers that
+    /// already hold the shard lock (the search guard across a render
+    /// harvest): the decision inputs are read from the held state, so no
+    /// re-lock is attempted.
+    /// Returns whether an enqueue was attempted and failed validation
+    /// (callers holding the shard lock latch `autosave_failed` from the
+    /// held state; uncontended callers latch it via try-lock here).
+    pub(crate) fn enqueue_periodic_save_if_due(
+        &self,
+        recorded_functions: u64,
+        serialized: bool,
+        autosave_failed: bool,
+    ) -> bool {
+        let path = self
+            .inner
+            .periodic_save_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(path) = path else { return false };
+        let due = render_autosave_due(
+            recorded_functions,
+            serialized,
+            self.save_pending(),
+            autosave_failed,
+            true,
+            binary_archive_autosave_disabled(),
+        );
+        if !due {
+            return false;
+        }
+        match self.enqueue_save_to_path(&path) {
+            Ok(_) => false,
+            Err(error) => {
+                eprintln!(
+                    "xenora-metal: binary archive periodic save enqueue failed at {}: \
+                     {error} (periodic saves disabled for this shard until reattach)",
+                    path.display()
+                );
+                // Best-effort latch; a caller holding the shard lock
+                // latches from its held state instead (returned `true`).
+                if let Ok(mut state) = self.inner.state.try_lock() {
+                    state.autosave_failed = true;
+                }
+                true
+            }
+        }
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, ArchiveState> {
@@ -977,9 +1351,14 @@ impl PipelineBinaryArchive {
     /// successful creation, and building/using an `NSArray` containing this
     /// archive for that search. Other shards' guards are independent.
     pub(crate) fn lock_for_search(&self) -> PipelineArchiveSearchGuard<'_> {
+        let mut state = self.lock_state();
+        // Collect a finished periodic save and reopen this shard before
+        // the search, so the search and any harvest use the fresh,
+        // never-serialized replacement object.
+        apply_completed_periodic_save(&self.inner, &mut state);
         PipelineArchiveSearchGuard {
             archive: self,
-            state: self.lock_state(),
+            state,
         }
     }
 
@@ -990,14 +1369,14 @@ impl PipelineBinaryArchive {
     /// Skipping a contended shard is a search miss for that shard only;
     /// pipeline creation itself still proceeds from source.
     pub(crate) fn try_lock_for_search(&self) -> Option<PipelineArchiveSearchGuard<'_>> {
-        self.inner
-            .state
-            .try_lock()
-            .ok()
-            .map(|state| PipelineArchiveSearchGuard {
-                archive: self,
-                state,
-            })
+        let mut state = self.inner.state.try_lock().ok()?;
+        // Same periodic-save collection as `lock_for_search`: at most one
+        // reopen per interval, under this shard's lock only.
+        apply_completed_periodic_save(&self.inner, &mut state);
+        Some(PipelineArchiveSearchGuard {
+            archive: self,
+            state,
+        })
     }
 
     /// Locks every shard in slice order (the legacy full-search fallback).
@@ -1032,9 +1411,10 @@ impl PipelineBinaryArchive {
     /// object across Rust moves of the wrapper (unlike the wrapper's own
     /// address inside a `Vec`). For binary-archive trace lines only.
     pub(crate) fn trace_identity(&self) -> String {
+        let archive = clone_archive_object(&self.inner);
         format!(
             "{:p}",
-            Retained::as_ptr(&self.inner.archive).cast::<std::ffi::c_void>()
+            Retained::as_ptr(&archive).cast::<std::ffi::c_void>()
         )
     }
 
@@ -1044,7 +1424,8 @@ impl PipelineBinaryArchive {
         function: &ProtocolObject<dyn MTLFunction>,
     ) -> Result<(), MetalError> {
         let mut state = self.lock_state();
-        add_compute_function_locked(&self.inner.archive, &mut state, function)
+        let archive = clone_archive_object(&self.inner);
+        add_compute_function_locked(&archive, &mut state, function)
     }
 
     /// Records the compiled machine code for the render pipeline described by
@@ -1062,7 +1443,14 @@ impl PipelineBinaryArchive {
     ) -> Result<(), MetalError> {
         let identity = self.trace_identity();
         let mut state = self.lock_state();
-        add_render_pipeline_functions_locked(&self.inner.archive, identity, &mut state, descriptor)
+        let archive = clone_archive_object(&self.inner);
+        let result =
+            add_render_pipeline_functions_locked(&archive, identity, &mut state, descriptor);
+        drop(state);
+        if result.is_ok() {
+            self.maybe_enqueue_periodic_render_save();
+        }
+        result
     }
 
     /// Returns an `NSArray` containing only this archive, for use with
@@ -1070,7 +1458,8 @@ impl PipelineBinaryArchive {
     /// for a creation-time search must hold this shard's search lock
     /// ([`Self::lock_for_search`]) across that search.
     pub fn as_archives_array(&self) -> Retained<NSArray<ProtocolObject<dyn MTLBinaryArchive>>> {
-        let archive_ref: &ProtocolObject<dyn MTLBinaryArchive> = &self.inner.archive;
+        let archive = clone_archive_object(&self.inner);
+        let archive_ref: &ProtocolObject<dyn MTLBinaryArchive> = &archive;
         NSArray::from_slice(&[archive_ref])
     }
 
@@ -1083,10 +1472,12 @@ impl PipelineBinaryArchive {
     pub fn archives_array(
         archives: &[Self],
     ) -> Retained<NSArray<ProtocolObject<dyn MTLBinaryArchive>>> {
-        let archive_refs: Vec<&ProtocolObject<dyn MTLBinaryArchive>> = archives
+        let archive_objs: Vec<Retained<ProtocolObject<dyn MTLBinaryArchive>>> = archives
             .iter()
-            .map(|archive| &*archive.inner.archive)
+            .map(|archive| clone_archive_object(&archive.inner))
             .collect();
+        let archive_refs: Vec<&ProtocolObject<dyn MTLBinaryArchive>> =
+            archive_objs.iter().map(|archive| &**archive).collect();
         NSArray::from_slice(&archive_refs)
     }
 
@@ -1125,10 +1516,12 @@ impl PipelineBinaryArchive {
             let ns_archives = if guards.is_empty() {
                 None
             } else {
-                let searched: Vec<&ProtocolObject<dyn MTLBinaryArchive>> = guards
+                let searched_objs: Vec<Retained<ProtocolObject<dyn MTLBinaryArchive>>> = guards
                     .iter()
-                    .map(|(_, guard)| &*guard.archive.inner.archive)
+                    .map(|(_, guard)| clone_archive_object(&guard.archive.inner))
                     .collect();
+                let searched: Vec<&ProtocolObject<dyn MTLBinaryArchive>> =
+                    searched_objs.iter().map(|archive| &**archive).collect();
                 let array = NSArray::from_slice(&searched);
                 descriptor.setBinaryArchives(Some(&array));
                 Some(array)
@@ -1163,9 +1556,11 @@ impl PipelineBinaryArchive {
     ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, MetalError> {
         autoreleasepool(|_| {
             let mut state = self.lock_state();
+            apply_completed_periodic_save(&self.inner, &mut state);
             let descriptor = MTLComputePipelineDescriptor::new();
             descriptor.setComputeFunction(Some(function));
-            let archive_ref: &ProtocolObject<dyn MTLBinaryArchive> = &self.inner.archive;
+            let archive_obj = clone_archive_object(&self.inner);
+            let archive_ref: &ProtocolObject<dyn MTLBinaryArchive> = &archive_obj;
             let archives = NSArray::from_slice(&[archive_ref]);
             descriptor.setBinaryArchives(Some(&archives));
             state.stats.archive_lookups = state.stats.archive_lookups.saturating_add(1);
@@ -1432,11 +1827,12 @@ fn serialize_shard_to_path(inner: &ArchiveInner, path: &Path) -> Result<u64, Met
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let archive_obj = clone_archive_object(inner);
     let mut trace = BinaryArchiveTraceGuard::begin(
         "serialize_to_url",
         format!(
             "{:p}",
-            Retained::as_ptr(&inner.archive).cast::<std::ffi::c_void>()
+            Retained::as_ptr(&archive_obj).cast::<std::ffi::c_void>()
         ),
         format!(
             "path={} already_serialized={}",
@@ -1454,7 +1850,7 @@ fn serialize_shard_to_path(inner: &ArchiveInner, path: &Path) -> Result<u64, Met
     // a later validation/sync/rename step fails.
     state.serialized = true;
     let serialize_result = autoreleasepool(|_| {
-        inner.archive.serializeToURL_error(&url).map_err(|error| {
+        archive_obj.serializeToURL_error(&url).map_err(|error| {
             MetalError::new("serializeToURL", error.localizedDescription().to_string())
         })
     });
@@ -1726,9 +2122,11 @@ mod tests {
     use super::{
         ArchiveSaveEnqueue, ArchiveState, AsyncSaveQueue, BinaryArchiveStats, CompletedArchiveSave,
         HarvestAdmission, MAX_ARCHIVE_BYTES, MAX_ATTACHED_BINARY_ARCHIVES,
-        MAX_HARVESTED_FUNCTIONS_PER_SHARD, binary_archive_identity_dir, ensure_not_serialized,
-        fnv1a_64, harvest_admission, record_completed_save, sanitize_device_slug, shard_file_names,
-        shard_index, validate_attached_archive_count, validate_serialized_archive_len,
+        MAX_HARVESTED_FUNCTIONS_PER_SHARD, RENDER_ARCHIVE_AUTOSAVE_EVERY_ADDS,
+        binary_archive_identity_dir, ensure_not_serialized, fnv1a_64, fold_stats_for_replacement,
+        harvest_admission, record_completed_save, render_autosave_due, sanitize_device_slug,
+        shard_file_names, shard_index, validate_attached_archive_count,
+        validate_serialized_archive_len,
     };
 
     #[test]
@@ -1755,6 +2153,95 @@ mod tests {
             harvest_admission(true, MAX_HARVESTED_FUNCTIONS_PER_SHARD),
             HarvestAdmission::SkipSerialized
         );
+    }
+
+    #[test]
+    fn render_autosave_due_requires_interval_and_clear_gates() {
+        let interval = RENDER_ARCHIVE_AUTOSAVE_EVERY_ADDS;
+        // Due exactly at the interval with every gate clear.
+        assert!(render_autosave_due(
+            interval, false, false, false, true, false
+        ));
+        assert!(render_autosave_due(
+            interval * 4,
+            false,
+            false,
+            false,
+            true,
+            false
+        ));
+        // Below the interval: not due (harvests since last save count up).
+        assert!(!render_autosave_due(0, false, false, false, true, false));
+        assert!(!render_autosave_due(
+            interval - 1,
+            false,
+            false,
+            false,
+            true,
+            false
+        ));
+        // Each gate suppresses the save on its own.
+        assert!(
+            !render_autosave_due(interval, true, false, false, true, false),
+            "serialized"
+        );
+        assert!(
+            !render_autosave_due(interval, false, true, false, true, false),
+            "pending"
+        );
+        assert!(
+            !render_autosave_due(interval, false, false, true, true, false),
+            "failed"
+        );
+        assert!(
+            !render_autosave_due(interval, false, false, false, false, false),
+            "no path"
+        );
+        assert!(
+            !render_autosave_due(interval, false, false, false, true, true),
+            "kill switch"
+        );
+    }
+
+    #[test]
+    fn fold_stats_for_replacement_banks_counters_and_resets() {
+        // Two successive self-replacements: totals accumulate in the base
+        // while the live counters restart (opened_existing latched true).
+        let mut state = ArchiveState {
+            stats: BinaryArchiveStats {
+                opened_existing: false,
+                archive_lookups: 3,
+                render_lookups: 700,
+                recorded_functions: 512,
+                save_count: 1,
+                queued_saves: 9,
+                dropped_saves: 2,
+            },
+            stats_base: BinaryArchiveStats::default(),
+            autosave_failed: false,
+            serialized: true,
+            completed_save: None,
+        };
+        fold_stats_for_replacement(&mut state);
+        assert_eq!(
+            state.stats,
+            BinaryArchiveStats {
+                opened_existing: true,
+                ..BinaryArchiveStats::default()
+            }
+        );
+        assert_eq!(state.stats_base.render_lookups, 700);
+        assert_eq!(state.stats_base.recorded_functions, 512);
+        assert_eq!(state.stats_base.archive_lookups, 3);
+        assert_eq!(state.stats_base.save_count, 1);
+        // Queued/dropped are cumulative atomics, never folded into base.
+        assert_eq!(state.stats_base.queued_saves, 0);
+        assert_eq!(state.stats_base.dropped_saves, 0);
+        state.stats.render_lookups = 5;
+        state.stats.recorded_functions = 512;
+        fold_stats_for_replacement(&mut state);
+        assert_eq!(state.stats_base.render_lookups, 705);
+        assert_eq!(state.stats_base.recorded_functions, 1024);
     }
 
     #[test]
@@ -1835,6 +2322,8 @@ mod tests {
         // collects it sees the bytes that were saved.
         let mut state = ArchiveState {
             stats: BinaryArchiveStats::default(),
+            stats_base: BinaryArchiveStats::default(),
+            autosave_failed: false,
             serialized: false,
             completed_save: None,
         };

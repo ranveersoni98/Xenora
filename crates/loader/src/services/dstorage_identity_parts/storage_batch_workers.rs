@@ -14,6 +14,27 @@ const PENDING: u64 = 0x8000000a;
 const ABORT: u64 = 0x80004004;
 const NOT_IMPL: u64 = 0x80004001;
 const FAIL: u64 = 0x80004005;
+// Transfer-failure HRESULT shapes carried in-order to the next status
+// marker (larpcity/larp dstorage.rs `END_OF_FILE` / `INVALID_DATA`,
+// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)` / `(ERROR_INVALID_DATA)`):
+// a short file read is not a generic failure, and a bad compressed
+// stream is not E_FAIL. Guest-memory access and refused destinations
+// answer `CIV_INVALIDARG`; host allocation failure answers
+// `E_OUTOFMEMORY`; a panicking worker or a lost result channel keeps
+// `FAIL`, exactly as upstream's `WORKER_PANICKED = E_FAIL`.
+const DS_EOF: u64 = 0x8007_0026;
+const DS_INVALID_DATA: u64 = 0x8007_000d;
+
+/// Map a host file-read error to the status HRESULT a transfer reports.
+fn ds_read_hr(error: &std::io::Error) -> u64 {
+    match error.kind() {
+        std::io::ErrorKind::UnexpectedEof => DS_EOF,
+        std::io::ErrorKind::InvalidInput => CIV_INVALIDARG,
+        _ => error
+            .raw_os_error()
+            .map_or(FAIL, |code| 0x8007_0000 | (code as u64 & 0xffff)),
+    }
+}
 const STATUS_SPAN: usize = 48;
 const QUEUE_SPAN: usize = 120;
 const MAX_STATUS: usize = 1024;
@@ -259,7 +280,8 @@ enum FileData {
 
 struct FileResult {
     scratch: Vec<u8>,
-    data: Result<FileData, ()>,
+    /// `Err` is the HRESULT the transfer reports through its marker.
+    data: Result<FileData, u64>,
     io: IoStats,
 }
 
@@ -279,7 +301,7 @@ impl FileJob {
                 let source = &self.source;
                 let offset = self.offset;
                 fill_input(scratch, self.input, |buf| {
-                    source.read_at(offset, buf).map_err(|_| ())
+                    source.read_at(offset, buf).map_err(|e| ds_read_hr(&e))
                 })
             };
             io.read_time = start.elapsed();
@@ -336,7 +358,9 @@ fn run_job_guarded(
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(scratch))).unwrap_or_else(|_| {
         FileResult {
             scratch: std::mem::take(scratch),
-            data: Err(()),
+            // A panic is our fault, not the request's: E_FAIL, as
+            // upstream's `WORKER_PANICKED`.
+            data: Err(FAIL),
             io: IoStats::default(),
         }
     })
@@ -469,20 +493,20 @@ impl FileWorkers {
     /// consumed in any slot order, but at most one is ever
     /// outstanding per slot, so a finished early result simply waits
     /// in its channel until the caller asks for that slot.
-    fn wait(&self, slot: usize) -> Result<FileResult, ()> {
+    fn wait(&self, slot: usize) -> Result<FileResult, u64> {
         self.workers
             .get(slot)
-            .ok_or(())?
+            .ok_or(FAIL)?
             .results
             .recv()
-            .map_err(|_| ())
+            .map_err(|_| FAIL)
     }
 }
 
-fn reserve_input(input: &mut Vec<u8>, size: usize) -> Result<(), ()> {
+fn reserve_input(input: &mut Vec<u8>, size: usize) -> Result<(), u64> {
     input
         .try_reserve_exact(size.saturating_sub(input.len()))
-        .map_err(|_| ())?;
+        .map_err(|_| E_OUTOFMEMORY)?;
     input.resize(size, 0);
     Ok(())
 }
@@ -535,10 +559,10 @@ fn reserve_input(input: &mut Vec<u8>, size: usize) -> Result<(), ()> {
 fn fill_input(
     input: &mut Vec<u8>,
     size: usize,
-    fill: impl FnOnce(&mut [u8]) -> Result<(), ()>,
-) -> Result<(), ()> {
+    fill: impl FnOnce(&mut [u8]) -> Result<(), u64>,
+) -> Result<(), u64> {
     input.clear();
-    input.try_reserve_exact(size).map_err(|_| ())?;
+    input.try_reserve_exact(size).map_err(|_| E_OUTOFMEMORY)?;
     let spare = input.spare_capacity_mut();
     debug_assert!(spare.len() >= size);
     // SAFETY: `try_reserve_exact(size)` on the cleared Vec guarantees at
@@ -569,7 +593,7 @@ fn decode_worker_bytes(
     zlib: bool,
     bcpack: u8,
     intermediate: usize,
-) -> Result<Vec<u8>, ()> {
+) -> Result<Vec<u8>, u64> {
     let mut decoded = Vec::new();
     decode_worker_into(&mut decoded, input, output, zlib, bcpack, intermediate)?;
     Ok(decoded)
@@ -589,9 +613,10 @@ fn decode_worker_pooled(
     bcpack: u8,
     intermediate: usize,
     pool: &DecodedPool,
-) -> Result<Vec<u8>, ()> {
+) -> Result<Vec<u8>, u64> {
     if bcpack == 0 {
-        return crate::zlib::decompress_zlib_at_most(input, output).map_err(|_| ());
+        return crate::zlib::decompress_zlib_at_most(input, output)
+            .map_err(|_| DS_INVALID_DATA);
     }
     let mut decoded = pool.take(output);
     decode_worker_into(&mut decoded, input, output, zlib, bcpack, intermediate)?;
@@ -609,26 +634,28 @@ fn decode_worker_into(
     zlib: bool,
     bcpack: u8,
     intermediate: usize,
-) -> Result<(), ()> {
+) -> Result<(), u64> {
     decoded.clear();
     if bcpack == 0 {
-        *decoded = crate::zlib::decompress_zlib_at_most(input, output).map_err(|_| ())?;
+        *decoded =
+            crate::zlib::decompress_zlib_at_most(input, output).map_err(|_| DS_INVALID_DATA)?;
         return Ok(());
     }
     let inflated;
     let stage_src: &[u8] = if zlib {
-        inflated = crate::zlib::decompress_zlib_at_most(input, intermediate).map_err(|_| ())?;
+        inflated =
+            crate::zlib::decompress_zlib_at_most(input, intermediate).map_err(|_| DS_INVALID_DATA)?;
         &inflated
     } else {
         input
     };
-    decoded.try_reserve_exact(output).map_err(|_| ())?;
+    decoded.try_reserve_exact(output).map_err(|_| E_OUTOFMEMORY)?;
     let spare = decoded.spare_capacity_mut();
     debug_assert!(spare.len() >= output);
     // SAFETY: as in `fill_input`, `decoded` stays at length 0 while the
     // decoder runs; a decode error leaves it at length 0 unread.
     let buf = unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), output) };
-    decode_bcp(bcpack, stage_src, buf)?;
+    decode_bcp(bcpack, stage_src, buf).map_err(|_| DS_INVALID_DATA)?;
     // SAFETY: `decode_bcp` returned `Ok`, which requires every block of
     // the destination to have been rebuilt (see above), so all `output`
     // bytes are initialized.
@@ -691,6 +718,18 @@ mod worker_copy_tests {
     }
 
     #[test]
+    fn read_error_shapes_match_upstream_hresults() {
+        // Short file read: HRESULT_FROM_WIN32(ERROR_HANDLE_EOF).
+        let eof = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(ds_read_hr(&eof), 0x8007_0026);
+        assert_eq!(ds_read_hr(&eof), DS_EOF);
+        // Bad compressed stream shape is a distinct constant.
+        assert_eq!(DS_INVALID_DATA, 0x8007_000d);
+        assert_ne!(DS_EOF, FAIL);
+        assert_ne!(DS_INVALID_DATA, FAIL);
+    }
+
+    #[test]
     fn worker_config_parse_bounds() {
         assert!(matches!(
             FileWorkerConfig::parse("0"),
@@ -743,7 +782,7 @@ mod worker_copy_tests {
         assert_eq!(buf, [7u8; 6]);
         // A failed fill publishes nothing: length drops to 0 rather than
         // exposing partially written or uninitialized bytes.
-        assert_eq!(fill_input(&mut buf, 3, |_| Err(())), Err(()));
+        assert_eq!(fill_input(&mut buf, 3, |_| Err(DS_EOF)), Err(DS_EOF));
         assert_eq!(buf.len(), 0);
         // Reuse after failure still works and keeps the capacity.
         let capacity = buf.capacity();
@@ -844,7 +883,7 @@ mod worker_copy_tests {
         // publishes nothing: length stays 0, bytes stay pooled-side.
         assert_eq!(
             decode_worker_into(&mut reused, &packed[..4], 16, false, 4, 0),
-            Err(())
+            Err(DS_INVALID_DATA)
         );
         assert!(reused.is_empty());
     }
@@ -872,7 +911,7 @@ mod worker_copy_tests {
             scratch.extend_from_slice(&[1, 2, 3]);
             panic!("simulated decoder panic");
         });
-        assert!(matches!(result.data, Err(())));
+        assert!(matches!(result.data, Err(FAIL)));
         assert_eq!(result.scratch.capacity(), 64);
         // The guard took the buffer out of the caller's slot.
         assert_eq!(scratch.capacity(), 0);

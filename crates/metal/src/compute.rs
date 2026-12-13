@@ -1109,6 +1109,13 @@ impl NativeCompute {
                 "binary archive shader validation mode does not match MTL_SHADER_VALIDATION",
             ));
         }
+        // A plain attach carries no save paths (see below): clear any
+        // periodic-save opt-in on the incoming shards so render harvests
+        // into them never save periodically. Attach-from-paths re-enables
+        // it per shard after this call.
+        for archive in &archives {
+            archive.set_periodic_save_path(None);
+        }
         let mut guard = self
             .binary_archives
             .lock()
@@ -1187,6 +1194,21 @@ impl NativeCompute {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) =
             vec![crate::archive::BinaryArchiveStats::default(); paths.len()];
+        // Opt each shard into periodic render saves to its own path
+        // (crash-loss bound during long render enumerations; see
+        // `RENDER_ARCHIVE_AUTOSAVE_EVERY_ADDS` in `archive.rs`). This is
+        // the same path set the compute autosave and the finish-time
+        // save use, so a periodic write never targets a different file
+        // than `save_binary_archives` would flush to.
+        {
+            let guard = self
+                .binary_archives
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (archive, path) in guard.iter().zip(paths.iter()) {
+                archive.set_periodic_save_path(Some(path.clone()));
+            }
+        }
         Ok(())
     }
 

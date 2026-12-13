@@ -2308,13 +2308,20 @@ enum Descriptor {
         _element_count: u32,
     },
     /// Non-owning sparse texture view over a live guest span whose owning
-    /// Xenora resource could not be resolved; admission only, shader
-    /// execution is unsupported and faults by name downstream.
+    /// Xenora resource could not be resolved. `_address` is the guest VA of
+    /// the first texel and `_bytes` its length in bytes. Execution is
+    /// supported only for the DXGI 65 (A8_UNORM) TEXTURE2D shape whose byte
+    /// length is exactly `_width * _height` (see
+    /// `GraphicsContext::read_sparse_texture_srv_level` in
+    /// `textured_execute.rs`); every other shape is rejected by name at
+    /// draw time instead of being silently sampled.
     SparseTextureSrv {
         _address: u64,
         _bytes: u64,
         _format: u32,
         _dimension: u32,
+        _width: u32,
+        _height: u32,
     },
     Cbv {
         resource: GraphicsHandle,

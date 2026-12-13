@@ -824,27 +824,50 @@ fn cxliii_create_raw_srv_x(
                 // No owning Xenora resource resolves, but the guest span
                 // may still be live heap memory (suballocation gap). Admit
                 // a sparse descriptor record ONLY over a verified live
-                // span; execution stays unsupported downstream.
+                // span. Execution supports the fmt65 (A8_UNORM)
+                // TEXTURE2D shape (1 byte/texel) by reading the span live
+                // from guest memory; other shapes keep failing honestly
+                // at draw time (see `read_sparse_texture_srv_level`).
                 let live_span = m.cxxviii_is_physical_span(base, end)
                     || m.clxxvii_sparse_backing(base, end).is_some();
                 if live_span {
                     if let Some(dev) = dev_graphics {
+                        let texture_width = u32::try_from(tex_width)
+                            .map_err(|_| "texture raw SRV description overflow")?;
+                        let texture_height = u32::try_from(tex_height)
+                            .map_err(|_| "texture raw SRV description overflow")?;
+                        let texel_base = base
+                            .checked_add(offset)
+                            .ok_or("texture raw SRV range overflow")?;
                         state
                             .graphics
                             .lock()
                             .unwrap()
                             .create_sparse_texture_srv(
                                 dev,
-                                base,
-                                end,
+                                texel_base,
+                                bytes,
                                 tex_format,
                                 read32(&view_desc, 4),
+                                texture_width,
+                                texture_height,
                                 CpuDescriptorHandle(a.r9),
                             )
                             .map_err(|_| "sparse texture SRV installation rejected")?;
-                        eprintln!(
-                            "[CXLIII-TEXRAW-SPARSE] tex={tex_width}x{tex_height} fmt={tex_format} base={base:#x} bytes={end:#x} slot={slot:?} execution=unsupported"
-                        );
+                        // Sampled: this line fired once per slot per heap
+                        // and flooded the log on titles creating the view
+                        // in a loop. First eight plus every 120th, like
+                        // the other sampled diagnostics in the loader.
+                        static TEXRAW_SPARSE_LOG: std::sync::atomic::AtomicU64 =
+                            std::sync::atomic::AtomicU64::new(0);
+                        let sparse_log = TEXRAW_SPARSE_LOG
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                            + 1;
+                        if sparse_log <= 8 || sparse_log % 120 == 0 {
+                            eprintln!(
+                                "[CXLIII-TEXRAW-SPARSE] #{sparse_log} tex={tex_width}x{tex_height} fmt={tex_format} base={texel_base:#x} bytes={bytes:#x} slot={slot:?} execution=a8-sparse"
+                            );
+                        }
                         return Ok(());
                     }
                 }

@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Extended the env-gated graph-owner dump with the owner's ring buffer (base at `+0x588`, stride `0xa8`, head/tail/modo u16s at `+0x598/+0x59c/+0x59e`, head entry qwords) and its open-addressing hash map (capacity `+0x628`, used keys `+0x62c`, entries base `+0x630` stride `0x10`), identified from guest disassembly of the owner cleanup/submit helpers (PE `0x1421b8bd0` ring walk, `0x141b8e670` hash find/insert with grow at 75% load). Diagnostics only, off by default.
+
 - Added an env-gated guest semaphore-pool dump (`XENORA_POOL_DUMP=1`): guest disassembly of the dequeue helper (PE `0x140006180`) shows the pool pointer loaded from the global cell at PE `0x1471c1390` (runtime `0x1571c1390`) into `r14` before calling the pool acquire at PE `0x144e7f340` (handles at pool+index*8, per-slot state bytes at pool+0x3f8, busy bitmap word at pool+0x478). Heartbeat samples now dereference that cell and print handles, packed state bytes, bitmap, and tail when enabled, to name the stuck slots behind the 123-outstanding graph freeze. Off by default; diagnostics only.
 
 - Extended the env-gated graph-owner dump to the two live dependency sub-objects at owner `+0x30`/`+0x40` (wr40 plateau ptrs `0x1c07c25060`/`0x1c07c22d40`, slots consumed in slot order), dumping their head fields with the same offset set so the frozen 123-node chain's remaining dependencies can be named. Diagnostics only, off by default.

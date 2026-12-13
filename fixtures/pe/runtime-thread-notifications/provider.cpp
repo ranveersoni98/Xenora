@@ -10,14 +10,14 @@ __declspec(dllimport) int FreeLibrary(void *);
 __declspec(dllimport) int SetEnvironmentVariableA(const char *, const char *);
 }
 static thread_local volatile unsigned int value = 7;
-static unsigned int records[64];
+static unsigned int records[128];
 static unsigned int count;
 static void *handle;
 
 static void record(void *module, unsigned int reason, void *reserved, unsigned int kind) {
     if (reason == 1 && kind == 1)
         handle = module;
-    if (module != handle || reserved || count >= 16)
+    if (module != handle || reserved || count >= 32)
         return;
     records[count * 4] = kind;
     records[count * 4 + 1] = reason;
@@ -37,7 +37,7 @@ extern "C" void TlsCallback(void *module, unsigned int reason, void *reserved) {
 extern "C" int DllMain(void *module, unsigned int reason, void *reserved) {
     // Process detach must happen once even if an unstarted worker exists.
     if (reason == 0) {
-        if (count == 15 && records[56] == 1 && records[57] == 0)
+        if (count == 17 && records[64] == 1 && records[65] == 0)
             SetEnvironmentVariableA("XENORA_THREAD_DETACH_WITNESS", "ok");
         return 1;
     }

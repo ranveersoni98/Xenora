@@ -431,7 +431,9 @@ fn validate_msg_wait_handles(
     let objects = state.objects.lock().expect("guest object state");
     let mut seen: Vec<usize> = Vec::with_capacity(handles.len());
     for (index, handle) in handles.iter().enumerate() {
-        if handles[..index].contains(handle) {
+        // Duplicate handles are only an error for wait-all (mirrors
+        // events::wait_for_objects); wait-any resolves to the lowest index.
+        if wait_all && handles[..index].contains(handle) {
             return Err(ERROR_INVALID_PARAMETER);
         }
         let object = waitable_for_handle(objects.handles.get(handle), *handle)?;

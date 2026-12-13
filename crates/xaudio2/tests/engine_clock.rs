@@ -102,6 +102,57 @@ fn changing_the_source_sample_rate_retimes_future_quantums() {
 }
 
 #[test]
+fn engine_processing_events_follow_the_open_pass() {
+    use xenora_xaudio2::clock::EngineProcessingEvent;
+    use xenora_xaudio2::hresult::{XAUDIO2_E_DEVICE_INVALIDATED, XAUDIO2_E_INVALID_CALL};
+
+    let (mut rt, engine, _voice) = engine_with_voice(48_000, 48_000);
+    // No pass is open yet, so neither pass boundary event exists.
+    assert_eq!(
+        rt.engine_processing_pass_start(engine)
+            .unwrap_err()
+            .hresult(),
+        XAUDIO2_E_INVALID_CALL
+    );
+    assert_eq!(
+        rt.engine_processing_pass_end(engine).unwrap_err().hresult(),
+        XAUDIO2_E_INVALID_CALL
+    );
+    // A critical error needs a failure code, and a live engine.
+    assert!(rt.engine_critical_error(engine, 0).is_err());
+    assert_eq!(
+        rt.engine_critical_error(engine, XAUDIO2_E_DEVICE_INVALIDATED)
+            .unwrap(),
+        EngineProcessingEvent::CriticalError(XAUDIO2_E_DEVICE_INVALIDATED)
+    );
+
+    assert!(rt.begin_processing_pass(engine).unwrap());
+    assert_eq!(
+        rt.engine_processing_pass_start(engine).unwrap(),
+        EngineProcessingEvent::PassStart
+    );
+    assert_eq!(
+        rt.engine_processing_pass_end(engine).unwrap(),
+        EngineProcessingEvent::PassEnd
+    );
+    rt.end_processing_pass(engine).unwrap();
+    assert!(rt.engine_processing_pass_start(engine).is_err());
+    // The critical-error event does not need an open pass.
+    assert_eq!(
+        rt.engine_critical_error(engine, XAUDIO2_E_DEVICE_INVALIDATED)
+            .unwrap(),
+        EngineProcessingEvent::CriticalError(XAUDIO2_E_DEVICE_INVALIDATED)
+    );
+
+    rt.release_engine(engine).unwrap();
+    assert!(
+        rt.engine_critical_error(engine, XAUDIO2_E_DEVICE_INVALIDATED)
+            .is_err()
+    );
+    assert!(rt.engine_processing_pass_end(engine).is_err());
+}
+
+#[test]
 fn the_clock_of_an_engine_that_is_gone_is_refused() {
     let (mut rt, engine, _voice) = engine_with_voice(48_000, 48_000);
     rt.release_engine(engine).unwrap();

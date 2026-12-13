@@ -109,6 +109,7 @@ fn emit_translation_words(
         asm,
         fault_guards: guards,
         portable: true,
+        spin_backedge: polling_loop_backedge(insns),
     };
     debug_assert!(emitter.fault_guards.is_empty());
     let mut helper_insns: Option<Box<[Insn]>> = None;
@@ -127,6 +128,7 @@ fn emit_translation_words(
         asm,
         fault_guards: mut guards,
         portable,
+        spin_backedge: _,
     } = emitter;
     let mut portable = portable;
 
@@ -182,10 +184,67 @@ fn emit_translation_words(
     }
 }
 
+/// The loop-head address when this block is one iteration of a polling
+/// loop, else `None`.
+///
+/// The block's last instruction is a relative `JMP`/`Jcc` back to an
+/// instruction inside the block, and the loop body from that head to the
+/// backedge only loads memory into registers (`MOV`/`MOVZX`/`MOVSX`/
+/// `MOVSXD` from memory), compares or tests, and NOPs: no store, call or
+/// arithmetic, so nothing the loop itself does can change its outcome
+/// between iterations. Only another agent writing the polled cell can end
+/// it — the shape the BareMetalVI lifter protects by promoting such reads
+/// to shared accesses so its C compiler cannot hoist them out of the loop.
+/// Xenora emits fixed ARM64 with no optimisation pass over the block, so
+/// a load cannot be hoisted here: every re-entry re-executes it. What a
+/// chained block would still do is iterate inside one native call until
+/// the slice budget is spent, delaying the scheduler turn boundary at
+/// which the writer guest thread (or a host pump) runs. Emission therefore
+/// sets `wait_hint` when the backedge is taken (see the `Jmp`/`Jcc` arms
+/// in the emitter) and [`static_successors`] withholds this block's link
+/// stub, so a scheduled slice ends at the backedge exactly as it does for
+/// `PAUSE`/`MWAITX`. Exact-budget runs ignore `wait_hint` and simply
+/// re-dispatch the block per iteration. A loop spread over several blocks
+/// is not classified; it keeps the existing quantum behaviour.
+fn polling_loop_backedge(insns: &[Insn]) -> Option<u64> {
+    let last = insns.last()?;
+    if !matches!(last.op, Op::Jmp | Op::Jcc) || last.encoding != Encoding::Rel {
+        return None;
+    }
+    let head = insns.iter().position(|insn| insn.rip == last.imm)?;
+    if last.imm > last.rip {
+        return None;
+    }
+    let body = &insns[head..];
+    let mut loads = 0usize;
+    for insn in &body[..body.len() - 1] {
+        if insn.lock || insn.vex.is_some() {
+            return None;
+        }
+        match insn.op {
+            Op::Mov | Op::Movzx | Op::Movsx | Op::Movsxd
+                if insn.encoding == Encoding::RegRm
+                    && matches!(insn.rm, Some(RmOperand::Mem(_))) =>
+            {
+                loads += 1;
+            }
+            Op::Cmp | Op::Test | Op::Nop => {}
+            _ => return None,
+        }
+    }
+    (loads > 0).then_some(last.imm)
+}
+
 /// Guest addresses a block's last instruction passes control to that are
 /// known when it is translated, in the order its exit stub tests them, and
 /// how many there are. `next` is the address after the block.
 fn static_successors(insns: &[Insn], next: u64) -> ([u64; 2], usize) {
+    // A polling loop returns to the dispatcher at its backedge instead of
+    // chaining to itself (see [`polling_loop_backedge`]); its exit edge
+    // goes through the dispatcher too, once per loop exit.
+    if polling_loop_backedge(insns).is_some() {
+        return ([0; 2], 0);
+    }
     let Some(last) = insns.last() else {
         return ([0; 2], 0);
     };

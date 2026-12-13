@@ -2603,6 +2603,15 @@ impl Scheduler {
             memory,
             |memory| engine.run_slice(&mut cpu, memory, limit),
         );
+        // Apply any Bink writeback plane spans the return watch queued
+        // during this slice (interpreter step or DBT block entries):
+        // the counted-store scope above publishes stores against the
+        // range table snapshot from slice entry, so a plane bound
+        // mid-slice (or written through a window alias outside the
+        // effective-backing range) takes its epoch bump from the
+        // drained span instead. Cheap peek when the queue is empty —
+        // see `drain_bink_writeback_spans`.
+        let _ = crate::cpu::drain_bink_writeback_spans(&self.state.graphics);
         // Sample before the exit-reason match consumes the flag: any signal
         // this slice made may complete another thread's wait next turn.
         self.note_signal_if_requested();

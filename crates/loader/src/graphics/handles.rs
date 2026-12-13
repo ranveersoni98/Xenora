@@ -294,8 +294,12 @@ pub struct GraphicsResource {
     /// a bound `guest_backing_addr`, or a proven whole-resource
     /// GPU-address mapping (see `proven_mapped_guest_backing`) for a
     /// CPU-written plane that was never explicitly bound. Keep content
-    /// hashing for unobserved writes (e.g. DBT stores, which bypass
-    /// `GuestMemory`'s counted write entries).
+    /// hashing for unobserved writes (host writes straight into guest
+    /// memory, and stores landing outside any counted scope). DBT
+    /// stores are not in that class: scalar/vector store helpers and
+    /// the shared semantics call the counted `guest_write_*` entries,
+    /// so DBT slices inside `with_guest_write_epochs` publish epochs
+    /// exactly like interpreter slices.
     pub guest_write_epoch: u64,
     pub phoenix_v36_4_clear_epoch: u64,
     /// Last render generation presented explicitly via a swapchain.

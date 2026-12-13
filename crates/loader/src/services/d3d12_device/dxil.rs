@@ -789,7 +789,25 @@ fn dxil_depth_bounds_method(
 ///   for its next bind and the drop is counted loudly
 ///   (`[PHOENIX-SCREEN-DRAW]`); it is never silently dropped. A
 ///   permanently refused screen-shaped pipeline has no retry
-///   snapshot and is not in this class: it drops as before.
+///   snapshot and is not in this class: it drops as before. The
+///   long wait is additionally capped by a shared inter-present
+///   window (`DXIL_SCREEN_WAIT_WINDOW`, 15 s -- the reference
+///   default): the first screen bind after a present establishes
+///   the window end and later screen binds before the next present
+///   share that same end instead of each refilling a fresh 10 s, so
+///   total screen waiting between two presents is bounded rather
+///   than multiplied by the number of screen binds in the frame.
+///   This matters for the measured guest shape (a ~50,000-pipeline
+///   creation run whose screen passes recur at present cadence,
+///   several per frame): per-bind refill let each pending screen
+///   pipeline park the binding thread for another 10 s in turn.
+///   An already-expired window leaves the deadline in the past --
+///   the first poll still attempts promotion or an inline compile,
+///   and a still-pending outcome then drops loudly and re-queues
+///   as above -- and the next present starts a fresh window. The
+///   window is keyed on the same present count snapshot as grace
+///   below, so a contended read (0) keys the window on 0 until an
+///   uncontended snapshot observes a newer present.
 /// - Startup grace: the long wait also applies while the bind-wait
 ///   ordinal is within the first 300 waits entered this process AND
 ///   the graphics present counter (`milestone_counters`, a process-wide
@@ -805,6 +823,23 @@ fn dxil_depth_bounds_method(
 /// - After grace, ordinary graphics binds get 25 ms while quiet
 ///   (at most 8 concurrent bind waiters, snapshot at entry) and 10 ms
 ///   in a burst (more than 8 concurrent waiters).
+/// - Same-present skip for those tightened ordinary binds (larp
+///   `budgeted_wait`'s `SkipInFlight`, there opt-in under
+///   `LARP_PIPELINE_WAIT_MS`): the first tightened wait that expires
+///   still pending-compile records the present count for that
+///   pipeline (`DXIL_INFLIGHT_MISSED` below), and a later bind of the
+///   same pipeline at the same present (`presents <= recorded`, the
+///   `<=` also covering a contended present read falling back to 0,
+///   as larp's `frame <= dropped_frame` covers out-of-order frames)
+///   still gets its first poll -- promotion of a landed prewarm or
+///   the inline claim/fallback in `pso.rs` -- and then returns the
+///   pending outcome at once instead of re-polling a fresh 10/25 ms
+///   for every repeat bind in the burst. The next present waits
+///   normally again. Lasting, screen and grace binds keep the long
+///   wait and never skip (screen binds are already bounded jointly
+///   by the shared inter-present window above, not per pipeline);
+///   a failed inline compile records no miss here, since the
+///   timestamp guard in `pso.rs` already spaces its retry.
 ///
 /// Exhausting the budget preserves the pre-existing semantics exactly:
 /// the loop returns the same `RefusedRecent`/`BudgetExhausted` outcome
@@ -817,6 +852,13 @@ const DXIL_BIND_WAIT_BURST: std::time::Duration = std::time::Duration::from_mill
 const DXIL_BIND_WAIT_GRACE_BINDS: u64 = 300;
 const DXIL_BIND_WAIT_GRACE_PRESENTS: u64 = 300;
 const DXIL_BIND_WAIT_BURST_WAITERS: usize = 8;
+/// Shared screen-wait window between two presents (see the policy
+/// above): establishes once per present count, not once per bind.
+const DXIL_SCREEN_WAIT_WINDOW: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// `(present count the window belongs to, window end)` for the
+/// inter-present screen window; `None` until the first screen bind.
+static DXIL_SCREEN_WINDOW: Mutex<Option<(u64, std::time::Instant)>> = Mutex::new(None);
 
 static DXIL_BIND_WAITS_ENTERED: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -844,6 +886,101 @@ fn dxil_bind_wait_budget(
     } else {
         DXIL_BIND_WAIT_QUIET
     }
+}
+
+/// Cap on per-pipeline present counts recorded after a tightened
+/// ordinary bind wait expired still pending-compile (see the policy
+/// above). At the cap the map is cleared (counters and later
+/// recordings unaffected), following the pending-screen map's shape.
+const DXIL_INFLIGHT_MISS_MAX: usize = 4096;
+
+/// Pipeline -> present count of its last tightened-wait expiry
+/// (monotonic per pipeline: a recording never moves backwards, as
+/// larp's `record_budget_miss` CAS-max publishes).
+static DXIL_INFLIGHT_MISSED: Mutex<BTreeMap<Slot86DeferredRetryKey, u64>> =
+    Mutex::new(BTreeMap::new());
+
+/// Whether a tightened ordinary bind may skip re-waiting because the
+/// same pipeline already missed its budgeted wait at this present
+/// (larp `budgeted_wait` `SkipInFlight`). Pure so the table is
+/// unit-tested without the static. Only the tightened post-grace
+/// budget qualifies: lasting/screen/grace binds hold the long wait
+/// (`budget == DXIL_BIND_WAIT_LONG`) and are never skipped, however
+/// often they missed.
+fn dxil_should_skip_inflight_wait(
+    budget: std::time::Duration,
+    lasting: bool,
+    screen: bool,
+    missed_present: Option<u64>,
+    presents: u64,
+) -> bool {
+    !lasting
+        && !screen
+        && budget < DXIL_BIND_WAIT_LONG
+        && missed_present.is_some_and(|missed| presents <= missed)
+}
+
+/// Records `presents` for `key` in `map`, keeping the largest count
+/// (monotonic, larp `record_budget_miss`); clears the map first when
+/// a new key would pass the cap. Pure over the map for tests.
+fn dxil_note_inflight_miss_in(
+    map: &mut BTreeMap<Slot86DeferredRetryKey, u64>,
+    key: Slot86DeferredRetryKey,
+    presents: u64,
+) {
+    if map.len() >= DXIL_INFLIGHT_MISS_MAX && !map.contains_key(&key) {
+        map.clear();
+    }
+    let entry = map.entry(key).or_insert(presents);
+    *entry = (*entry).max(presents);
+}
+
+fn dxil_inflight_missed_present(key: &Slot86DeferredRetryKey) -> Option<u64> {
+    DXIL_INFLIGHT_MISSED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .copied()
+}
+
+fn dxil_note_inflight_miss(key: &Slot86DeferredRetryKey, presents: u64) {
+    let mut map = DXIL_INFLIGHT_MISSED.lock().unwrap_or_else(|e| e.into_inner());
+    dxil_note_inflight_miss_in(&mut map, *key, presents);
+}
+
+/// Drops `key`'s recorded miss (promotion/permanent refusal): a
+/// later object reusing the guest address must not inherit it.
+fn dxil_clear_inflight_miss(key: &Slot86DeferredRetryKey) {
+    DXIL_INFLIGHT_MISSED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(key);
+}
+
+/// The deadline for one screen bind under the shared inter-present
+/// window: the earlier of the bind's own long-wait deadline and the
+/// window end for `presents`. The first screen bind at a present
+/// count establishes the window end (`now + DXIL_SCREEN_WAIT_WINDOW`);
+/// later binds at the same count reuse it, so a bind arriving near
+/// the end gets only what is left of the window, and a bind after
+/// expiry gets a deadline already in the past (see the policy
+/// above). A different present count starts a new window. Pure over
+/// the window slot so the table is unit-tested without the static.
+fn dxil_screen_wait_deadline(
+    window: &mut Option<(u64, std::time::Instant)>,
+    presents: u64,
+    now: std::time::Instant,
+    per_bind_deadline: std::time::Instant,
+) -> std::time::Instant {
+    let window_end = match *window {
+        Some((p, end)) if p == presents => end,
+        _ => {
+            let end = now + DXIL_SCREEN_WAIT_WINDOW;
+            *window = Some((presents, end));
+            end
+        }
+    };
+    per_bind_deadline.min(window_end)
 }
 
 /// One in-flight bind waiter. Entering snapshots this wait's 1-based
@@ -940,7 +1077,8 @@ impl Drop for DxilBindWaiterGuard {
 /// promoted, a retry attempt runs to a definite outcome, or the
 /// bounded deadline from `dxil_bind_wait_budget` passes (10 s during
 /// startup grace and for lasting/screen pipelines, 25/10 ms for ordinary
-/// binds after grace; see the policy above). The deadline bounds a
+/// binds after grace; a screen bind's deadline is additionally capped
+/// by the shared inter-present window; see the policy above). The deadline bounds a
 /// pathological hang (a compiling thread that never finishes) and,
 /// after grace, keeps one slow compile from parking the binding guest
 /// thread while the frame continues without this draw; permanent
@@ -1011,8 +1149,30 @@ fn dxil_retry_deferred_waiting(
         .try_lock()
         .map(|g| g.milestone_counters().0)
         .unwrap_or(0);
-    let deadline = std::time::Instant::now()
-        + dxil_bind_wait_budget(bind_ordinal, presents, concurrent_waiters, lasting, screen);
+    let entered = std::time::Instant::now();
+    let budget =
+        dxil_bind_wait_budget(bind_ordinal, presents, concurrent_waiters, lasting, screen);
+    let mut deadline = entered + budget;
+    // Same-present skip (see the policy): evaluated once at entry.
+    // It never bypasses the loop's first poll -- promotion of a
+    // landed prewarm and the inline claim/fallback in
+    // `slot86_retry_deferred_on_bind` still run -- it only drops at
+    // the first still-pending outcome instead of sleeping until
+    // this bind's own tightened deadline.
+    let skip_inflight = dxil_should_skip_inflight_wait(
+        budget,
+        lasting,
+        screen,
+        dxil_inflight_missed_present(&retry_key),
+        presents,
+    );
+    if screen {
+        // Cap by the shared inter-present window (see the policy):
+        // the lock is held only to establish/reuse the window end,
+        // never across the poll loop below.
+        let mut window = DXIL_SCREEN_WINDOW.lock().unwrap();
+        deadline = dxil_screen_wait_deadline(&mut window, presents, entered, deadline);
+    }
     // The screen wait/drop lines are counted once per bind: the
     // first poll that decides to keep waiting increments the wait
     // counter; a screen stop after the deadline increments the
@@ -1026,6 +1186,9 @@ fn dxil_retry_deferred_waiting(
     };
     loop {
         if let Some(outcome) = promoted_or_failed(objects) {
+            if matches!(outcome, Slot86RetryOutcome::Promoted(_)) {
+                dxil_clear_inflight_miss(&retry_key);
+            }
             return outcome;
         }
         match slot86_retry_deferred_on_bind(state, objects, pipeline, device) {
@@ -1046,7 +1209,16 @@ fn dxil_retry_deferred_waiting(
                     DxilPendingRetry::RefusedRecent,
                     in_flight,
                     std::time::Instant::now() >= deadline,
-                ) {
+                ) || skip_inflight
+                {
+                    // Record the miss only when a compile was actually
+                    // in flight (a budgeted wait expired, or the
+                    // same-present skip is dropping this repeat bind);
+                    // a timestamp-guard drop with nothing in flight
+                    // spent no wait and records nothing, as in larp.
+                    if in_flight && !screen {
+                        dxil_note_inflight_miss(&retry_key, presents);
+                    }
                     if screen {
                         // Long wait expired still pending-compile:
                         // keep the pipeline queued for its next bind
@@ -1078,7 +1250,11 @@ fn dxil_retry_deferred_waiting(
                     DxilPendingRetry::BudgetExhausted,
                     false,
                     std::time::Instant::now() >= deadline,
-                ) {
+                ) || skip_inflight
+                {
+                    if !screen {
+                        dxil_note_inflight_miss(&retry_key, presents);
+                    }
                     if screen {
                         slot86_requeue_screen_after_pending_drop(state, objects, pipeline);
                         dxil_screen_draw_count(
@@ -1137,11 +1313,18 @@ fn dxil_retry_deferred_waiting(
                 // promoted object when it landed between the check above
                 // and this attempt.
                 if let Some(Slot86RetryOutcome::Promoted(handle)) = promoted_or_failed(objects) {
+                    dxil_clear_inflight_miss(&retry_key);
                     return Slot86RetryOutcome::Promoted(handle);
                 }
+                dxil_clear_inflight_miss(&retry_key);
                 return Slot86RetryOutcome::RefusedPermanent(reason);
             }
-            other => return other,
+            other => {
+                if matches!(other, Slot86RetryOutcome::Promoted(_)) {
+                    dxil_clear_inflight_miss(&retry_key);
+                }
+                return other;
+            }
         }
     }
 }
@@ -1717,6 +1900,142 @@ mod bind_wait_budget_tests {
         assert!(dxil_retry_should_wait(false, BudgetExhausted, false, false));
         assert!(!dxil_retry_should_wait(false, RefusedRecent, true, true));
         assert!(!dxil_retry_should_wait(false, BudgetExhausted, false, true));
+    }
+
+    #[test]
+    fn ordinary_same_present_repeats_skip_the_refilled_wait_only() {
+        // Larp `SkipInFlight`: the first tightened wait spends its
+        // budget; a repeat bind of the same pipeline at the same
+        // present (or a regressed/contended read of it, `<=` as in
+        // larp's `frame <= dropped_frame`) drops at once.
+        assert!(dxil_should_skip_inflight_wait(
+            DXIL_BIND_WAIT_BURST,
+            false,
+            false,
+            Some(42),
+            42
+        ));
+        assert!(dxil_should_skip_inflight_wait(
+            DXIL_BIND_WAIT_QUIET,
+            false,
+            false,
+            Some(42),
+            0
+        ));
+        // The next present waits normally again; no recorded miss
+        // never skips.
+        assert!(!dxil_should_skip_inflight_wait(
+            DXIL_BIND_WAIT_BURST,
+            false,
+            false,
+            Some(42),
+            43
+        ));
+        assert!(!dxil_should_skip_inflight_wait(
+            DXIL_BIND_WAIT_BURST,
+            false,
+            false,
+            None,
+            42
+        ));
+        // Long-wait classes never skip, even tightened-shaped
+        // inputs: lasting and screen always hold the long wait,
+        // and a grace bind's budget is the long wait itself.
+        assert!(!dxil_should_skip_inflight_wait(
+            DXIL_BIND_WAIT_LONG,
+            false,
+            false,
+            Some(42),
+            42
+        ));
+        assert!(!dxil_should_skip_inflight_wait(
+            DXIL_BIND_WAIT_BURST,
+            true,
+            false,
+            Some(42),
+            42
+        ));
+        assert!(!dxil_should_skip_inflight_wait(
+            DXIL_BIND_WAIT_BURST,
+            false,
+            true,
+            Some(42),
+            42
+        ));
+    }
+
+    #[test]
+    fn inflight_miss_record_is_monotonic_and_bounded() {
+        let key: Slot86DeferredRetryKey = (0, 0xf000_0021);
+        let mut map = BTreeMap::new();
+        dxil_note_inflight_miss_in(&mut map, key, 10);
+        // Backwards recordings never move the miss backwards
+        // (larp's monotonic `record_budget_miss`).
+        dxil_note_inflight_miss_in(&mut map, key, 9);
+        assert_eq!(map.get(&key), Some(&10));
+        dxil_note_inflight_miss_in(&mut map, key, 11);
+        assert_eq!(map.get(&key), Some(&11));
+        // At the cap, a new key clears the map instead of growing
+        // past it; later recordings repopulate it.
+        let mut map = BTreeMap::new();
+        for i in 0..DXIL_INFLIGHT_MISS_MAX as u64 {
+            dxil_note_inflight_miss_in(&mut map, (0, i), i);
+        }
+        assert_eq!(map.len(), DXIL_INFLIGHT_MISS_MAX);
+        dxil_note_inflight_miss_in(&mut map, (0, u64::MAX), 1);
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.get(&(0, u64::MAX)), Some(&1));
+    }
+
+    #[test]
+    fn screen_window_is_shared_between_binds_not_refilled_per_bind() {
+        use std::time::Instant;
+        // Inter-present window: the first screen bind at a present
+        // count establishes the shared end; a later bind in the same
+        // inter-present interval gets only what is left of it, not a
+        // fresh per-bind long wait.
+        let t = Instant::now();
+        let s = Duration::from_secs;
+        let mut window = None;
+        // First bind: its own 10 s deadline binds (window is 15 s).
+        assert_eq!(
+            dxil_screen_wait_deadline(&mut window, 7, t, t + DXIL_BIND_WAIT_LONG),
+            t + s(10)
+        );
+        // Second bind 14 s later, same present: 1 s of the shared
+        // 15 s window left, not 10 s more.
+        assert_eq!(
+            dxil_screen_wait_deadline(&mut window, 7, t + s(14), t + s(24)),
+            t + s(15)
+        );
+    }
+
+    #[test]
+    fn screen_window_expiry_keeps_the_past_end_until_the_next_present() {
+        use std::time::Instant;
+        // After the shared window ends, further binds at the same
+        // present count get a deadline already in the past (the
+        // caller still makes its first promotion/compile attempt,
+        // then a pending outcome drops loudly); the next present
+        // establishes a fresh window.
+        let t = Instant::now();
+        let s = Duration::from_secs;
+        let mut window = None;
+        assert_eq!(
+            dxil_screen_wait_deadline(&mut window, 7, t, t + DXIL_BIND_WAIT_LONG),
+            t + s(10)
+        );
+        assert_eq!(
+            dxil_screen_wait_deadline(&mut window, 7, t + s(40), t + s(50)),
+            t + s(15)
+        );
+        // Next present, 40 s in: a fresh window, so this bind's own
+        // 10 s deadline governs again.
+        assert_eq!(
+            dxil_screen_wait_deadline(&mut window, 8, t + s(40), t + s(50)),
+            t + s(50)
+        );
+        assert_eq!(DXIL_SCREEN_WAIT_WINDOW, s(15));
     }
 
     #[test]

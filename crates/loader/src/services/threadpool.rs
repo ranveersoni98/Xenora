@@ -21,6 +21,29 @@
 //! queued and running counts reach zero for the object. No host worker
 //! thread is created and `PTP_CALLBACK_ENVIRON` is ignored.
 //!
+//! That exclusion has one escape hatch, for the inline-drain self-wait:
+//! a callback drained inline (`A`) submits `B` to the same object and
+//! then blocks on synchronization `B` will signal (or spins on a flag
+//! `B` will set). On Windows — and in the reference model's pool, which
+//! starts a worker per submission or grows one whenever queued work
+//! exceeds idle workers — `B` runs concurrently and releases `A`; here
+//! the pump never spawning `B` would deadlock the drain. So each pump
+//! turn records, per draining object, whether every inline drainer
+//! thread is parked (`RunState::Blocked`) and how many consecutive pump
+//! turns passed with same-object work pending and no drainer callback
+//! completing. When either signal fires, the pump may temporarily spawn
+//! same-object workers in parallel with the drainer, bounded to
+//! [`MAX_DRAIN_ESCAPE_SPAWNS`] live escape workers per object (the
+//! per-turn [`MAX_PUMP_SPAWNS`] bound still applies across queues).
+//! The waiter then waits for those workers before returning: when the
+//! drained callback finishes and the queue is empty but escape workers
+//! still run, the drain task parks (`GuestBlocked`, frame restored by
+//! the import dispatcher) and retries instead of returning early. The
+//! hatch does not rescue a callback that waits on its own object's
+//! callback completion (`WaitForThreadpool*Callbacks` from inside a
+//! callback of the same object waits for itself on any pool), nor a
+//! chain needing more concurrent escape workers than the bound.
+//!
 //! Timers use the guest clock. Absolute FILETIME due values are converted
 //! relative to `Clock::now_filetime()`; relative negative due values and periods
 //! use 100-nanosecond/ millisecond ticks. `msWindowLength` is ignored. Wait
@@ -40,7 +63,7 @@
 //! `DisassociateCurrentThreadFromCallback` key on.
 
 use super::events::{TICKS_PER_MILLI, WAIT_TIMEOUT, Waitable};
-use super::threads::ThreadRequest;
+use super::threads::{RunState, ThreadRequest};
 use super::{
     ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, KERNEL32, ServicesState,
 };
@@ -49,7 +72,7 @@ use crate::imports::{
     CallbackStart, CallbackStep, CallbackTask, ImportRegistry, ServiceStatus, Win64Args,
 };
 use crate::memory::GuestMemory;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 const THREADPOOL_API: &str = "api-ms-win-core-threadpool-l1-1-0.dll";
@@ -92,6 +115,10 @@ struct CallbackInstance {
     object: CallbackObject,
     associated: bool,
     long: bool,
+    /// This instance is a pool worker the pump spawned in parallel with
+    /// an inline drainer under the escape hatch; finishing it releases
+    /// one of the object's bounded escape slots.
+    escape_parallel: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -106,6 +133,15 @@ struct WorkObject {
     /// nonzero, or a waiter and a worker would run its callbacks at once
     /// and the waiter could return before the worker finished.
     inline_drainers: u32,
+    /// Consecutive pump turns with same-object work pending behind an
+    /// inline drain and no drainer callback completing. Reset by drainer
+    /// progress ([`ThreadpoolState::note_drain_progress`]).
+    stall_turns: u32,
+    /// Every inline drainer thread was parked at the last pump turn.
+    drain_blocked: bool,
+    /// Live pool workers spawned in parallel with an inline drainer under
+    /// the escape hatch (plus any in flight between pop and spawn).
+    escape_spawns: u32,
     closed: bool,
 }
 
@@ -131,6 +167,9 @@ struct TimerObject {
     running: u32,
     associated: u32,
     inline_drainers: u32,
+    stall_turns: u32,
+    drain_blocked: bool,
+    escape_spawns: u32,
     closed: bool,
 }
 
@@ -146,6 +185,9 @@ struct WaitObject {
     running: u32,
     associated: u32,
     inline_drainers: u32,
+    stall_turns: u32,
+    drain_blocked: bool,
+    escape_spawns: u32,
     closed: bool,
 }
 
@@ -172,6 +214,15 @@ pub(crate) struct ThreadpoolState {
 
 impl ThreadpoolState {
     fn begin_instance(&mut self, teb: u64, object: CallbackObject) -> Option<u64> {
+        self.begin_instance_inner(teb, object, false)
+    }
+
+    fn begin_instance_inner(
+        &mut self,
+        teb: u64,
+        object: CallbackObject,
+        escape_parallel: bool,
+    ) -> Option<u64> {
         let token = self.next_id.checked_add(1)?;
         self.next_id = token;
         self.callback_instances
@@ -182,6 +233,7 @@ impl ThreadpoolState {
                 object,
                 associated: true,
                 long: false,
+                escape_parallel,
             });
         Some(token)
     }
@@ -241,10 +293,148 @@ impl ThreadpoolState {
         if instance.associated {
             self.release_association(instance.object);
         }
+        if instance.escape_parallel {
+            match instance.object {
+                CallbackObject::Work(id) => {
+                    if let Some(work) = self.works.get_mut(&id) {
+                        work.escape_spawns = work.escape_spawns.saturating_sub(1);
+                    }
+                }
+                CallbackObject::Timer(id) => {
+                    if let Some(timer) = self.timers.get_mut(&id) {
+                        timer.escape_spawns = timer.escape_spawns.saturating_sub(1);
+                    }
+                }
+                CallbackObject::Wait(id) => {
+                    if let Some(wait) = self.waits.get_mut(&id) {
+                        wait.escape_spawns = wait.escape_spawns.saturating_sub(1);
+                    }
+                }
+            }
+        }
         match instance.object {
             CallbackObject::Work(id) => self.finish_work(id),
             CallbackObject::Timer(id) => self.finish_timer(id, now),
             CallbackObject::Wait(id) => self.finish_wait(id),
+        }
+    }
+
+    /// TEBs of threads currently draining `object` inline: threads with a
+    /// live instance for the object that are not pool workers of that
+    /// same object. A pool worker nested inside its own callback that
+    /// drains another object inline still counts for that other object,
+    /// because the exclusion set is built per object.
+    fn drainer_tebs(&self, object: CallbackObject) -> Vec<u64> {
+        let pool_tebs: BTreeSet<u64> = self
+            .pool_workers
+            .iter()
+            .filter(|worker| worker.kind == object)
+            .map(|worker| worker.teb)
+            .collect();
+        self.callback_instances
+            .iter()
+            .filter(|(teb, stack)| {
+                !pool_tebs.contains(*teb) && stack.iter().any(|instance| instance.object == object)
+            })
+            .map(|(teb, _)| *teb)
+            .collect()
+    }
+
+    /// One pump turn of inline-drain stall accounting. For every object
+    /// an inline waiter is draining with same-object work still pending,
+    /// record whether all its drainer threads are parked right now
+    /// (`blocked_tebs`, snapshotted from the thread table before this
+    /// lock was taken) and count the turn as stalled unless a drainer
+    /// completed a callback since the last turn (`note_drain_progress`
+    /// resets the count). Objects nobody drains are cleared so a later
+    /// drain episode starts unstalled.
+    fn note_pump_turn(&mut self, blocked_tebs: &BTreeSet<u64>) {
+        let mut updates: Vec<(CallbackObject, bool, bool)> = Vec::new();
+        for (id, work) in &self.works {
+            updates.push((
+                CallbackObject::Work(*id),
+                work.inline_drainers > 0 && work.pending > 0,
+                {
+                    let drainers = self.drainer_tebs(CallbackObject::Work(*id));
+                    !drainers.is_empty() && drainers.iter().all(|teb| blocked_tebs.contains(teb))
+                },
+            ));
+        }
+        for (id, timer) in &self.timers {
+            updates.push((
+                CallbackObject::Timer(*id),
+                timer.inline_drainers > 0 && timer.pending > 0,
+                {
+                    let drainers = self.drainer_tebs(CallbackObject::Timer(*id));
+                    !drainers.is_empty() && drainers.iter().all(|teb| blocked_tebs.contains(teb))
+                },
+            ));
+        }
+        for (id, wait) in &self.waits {
+            updates.push((
+                CallbackObject::Wait(*id),
+                wait.inline_drainers > 0 && wait.pending > 0,
+                {
+                    let drainers = self.drainer_tebs(CallbackObject::Wait(*id));
+                    !drainers.is_empty() && drainers.iter().all(|teb| blocked_tebs.contains(teb))
+                },
+            ));
+        }
+        for (object, stalled_candidate, all_blocked) in updates {
+            let apply = |stall_turns: &mut u32, drain_blocked: &mut bool| {
+                if stalled_candidate {
+                    *drain_blocked = all_blocked;
+                    if !all_blocked {
+                        *stall_turns = stall_turns.saturating_add(1).min(MAX_DRAIN_STALL_TURNS);
+                    }
+                } else {
+                    *stall_turns = 0;
+                    *drain_blocked = false;
+                }
+            };
+            match object {
+                CallbackObject::Work(id) => {
+                    if let Some(work) = self.works.get_mut(&id) {
+                        apply(&mut work.stall_turns, &mut work.drain_blocked);
+                    }
+                }
+                CallbackObject::Timer(id) => {
+                    if let Some(timer) = self.timers.get_mut(&id) {
+                        apply(&mut timer.stall_turns, &mut timer.drain_blocked);
+                    }
+                }
+                CallbackObject::Wait(id) => {
+                    if let Some(wait) = self.waits.get_mut(&id) {
+                        apply(&mut wait.stall_turns, &mut wait.drain_blocked);
+                    }
+                }
+            }
+        }
+    }
+
+    /// An inline drainer just completed a callback: the drain is making
+    /// progress, so the stall escape must not fire for work submitted
+    /// next until it stalls again.
+    fn note_drain_progress(&mut self, object: CallbackObject) {
+        match object {
+            CallbackObject::Work(id) => {
+                if let Some(work) = self.works.get_mut(&id) {
+                    work.stall_turns = 0;
+                    work.drain_blocked = false;
+                }
+            }
+            CallbackObject::Timer(id) => {
+                if let Some(timer) = self.timers.get_mut(&id) {
+                    timer.stall_turns = 0;
+                    timer.drain_blocked = false;
+                }
+            }
+            CallbackObject::Wait(id) => {
+                if let Some(wait) = self.waits.get_mut(&id) {
+                    wait.stall_turns = 0;
+                    wait.drain_blocked = false;
+                }
+            }
         }
     }
 
@@ -376,6 +566,9 @@ impl ThreadpoolState {
                 running: 0,
                 associated: 0,
                 inline_drainers: 0,
+                stall_turns: 0,
+                drain_blocked: false,
+                escape_spawns: 0,
                 closed: false,
             },
         );
@@ -432,21 +625,34 @@ impl ThreadpoolState {
     }
 
     /// Pop the oldest queued work item the pump may spawn a worker for:
-    /// any object no waiter is draining inline. Different objects have no
+    /// any object no waiter is draining inline, plus — under the escape
+    /// hatch — an inline-draining object whose drainer is parked or has
+    /// stalled (see `drain_escape_permitted`). Different objects have no
     /// ordering requirement, so an inline-draining object at the front of
-    /// the queue does not block later objects.
-    fn pop_work_for_pool(&mut self) -> Option<(u64, u64, u64)> {
+    /// the queue does not block later objects. The returned flag marks
+    /// an escape-parallel pop so its instance releases the escape slot
+    /// on completion and a failed spawn can hand the slot back.
+    fn pop_work_for_pool(&mut self) -> Option<(u64, u64, u64, bool)> {
         let index = self.queue.iter().position(|id| {
-            self.works
-                .get(id)
-                .is_some_and(|work| work.inline_drainers == 0)
+            self.works.get(id).is_some_and(|work| {
+                drain_escape_permitted(
+                    work.inline_drainers,
+                    work.drain_blocked,
+                    work.stall_turns,
+                    work.escape_spawns,
+                )
+            })
         })?;
         let id = self.queue.remove(index)?;
         let work = self.works.get_mut(&id)?;
+        let escape_parallel = work.inline_drainers > 0;
+        if escape_parallel {
+            work.escape_spawns = work.escape_spawns.saturating_add(1);
+        }
         work.pending = work.pending.saturating_sub(1);
         work.running = work.running.saturating_add(1);
         work.associated = work.associated.saturating_add(1);
-        Some((id, work.callback, work.context))
+        Some((id, work.callback, work.context, escape_parallel))
     }
 
     /// Undo [`Self::pop_work_for_pool`] when no guest thread could be
@@ -454,6 +660,9 @@ impl ThreadpoolState {
     /// pump turn or for a waiter's inline drain.
     fn requeue_work(&mut self, id: u64) {
         if let Some(work) = self.works.get_mut(&id) {
+            if work.inline_drainers > 0 {
+                work.escape_spawns = work.escape_spawns.saturating_sub(1);
+            }
             work.running = work.running.saturating_sub(1);
             work.associated = work.associated.saturating_sub(1);
             work.pending = work.pending.saturating_add(1);
@@ -466,16 +675,31 @@ impl ThreadpoolState {
             CallbackObject::Work(id) => {
                 if let Some(work) = self.works.get_mut(&id) {
                     work.inline_drainers = work.inline_drainers.saturating_sub(1);
+                    if work.inline_drainers == 0 {
+                        work.stall_turns = 0;
+                        work.drain_blocked = false;
+                        work.escape_spawns = 0;
+                    }
                 }
             }
             CallbackObject::Timer(id) => {
                 if let Some(timer) = self.timers.get_mut(&id) {
                     timer.inline_drainers = timer.inline_drainers.saturating_sub(1);
+                    if timer.inline_drainers == 0 {
+                        timer.stall_turns = 0;
+                        timer.drain_blocked = false;
+                        timer.escape_spawns = 0;
+                    }
                 }
             }
             CallbackObject::Wait(id) => {
                 if let Some(wait) = self.waits.get_mut(&id) {
                     wait.inline_drainers = wait.inline_drainers.saturating_sub(1);
+                    if wait.inline_drainers == 0 {
+                        wait.stall_turns = 0;
+                        wait.drain_blocked = false;
+                        wait.escape_spawns = 0;
+                    }
                 }
             }
         }
@@ -503,6 +727,9 @@ impl ThreadpoolState {
                 running: 0,
                 associated: 0,
                 inline_drainers: 0,
+                stall_turns: 0,
+                drain_blocked: false,
+                escape_spawns: 0,
                 closed: false,
             },
         );
@@ -579,25 +806,37 @@ impl ThreadpoolState {
         Some((id, timer.callback, timer.context))
     }
 
-    /// Oldest due timer no waiter is draining inline.
-    fn pop_timer_for_pool(&mut self, now: u64) -> Option<(u64, u64, u64)> {
+    /// Oldest due timer no waiter is draining inline, or one whose
+    /// drainer is parked/stalled under the escape hatch.
+    fn pop_timer_for_pool(&mut self, now: u64) -> Option<(u64, u64, u64, bool)> {
         let index = self.timer_queue.iter().position(|id| {
             self.timers.get(id).is_some_and(|timer| {
-                timer.inline_drainers == 0
-                    && timer.pending > 0
+                drain_escape_permitted(
+                    timer.inline_drainers,
+                    timer.drain_blocked,
+                    timer.stall_turns,
+                    timer.escape_spawns,
+                ) && timer.pending > 0
                     && timer.due.is_some_and(|due| due <= now)
             })
         })?;
         let id = self.timer_queue.remove(index)?;
         let timer = self.timers.get_mut(&id)?;
+        let escape_parallel = timer.inline_drainers > 0;
+        if escape_parallel {
+            timer.escape_spawns = timer.escape_spawns.saturating_add(1);
+        }
         timer.pending = 0;
         timer.running = timer.running.saturating_add(1);
         timer.associated = timer.associated.saturating_add(1);
-        Some((id, timer.callback, timer.context))
+        Some((id, timer.callback, timer.context, escape_parallel))
     }
 
     fn requeue_timer(&mut self, id: u64) {
         if let Some(timer) = self.timers.get_mut(&id) {
+            if timer.inline_drainers > 0 {
+                timer.escape_spawns = timer.escape_spawns.saturating_sub(1);
+            }
             timer.running = timer.running.saturating_sub(1);
             timer.associated = timer.associated.saturating_sub(1);
             timer.pending = 1;
@@ -644,6 +883,9 @@ impl ThreadpoolState {
                 running: 0,
                 associated: 0,
                 inline_drainers: 0,
+                stall_turns: 0,
+                drain_blocked: false,
+                escape_spawns: 0,
                 closed: false,
             },
         );
@@ -746,29 +988,45 @@ impl ThreadpoolState {
         Some((target, wait_mut.callback, wait_mut.context, wait_result))
     }
 
-    /// Oldest ready wait no waiter is draining inline.
+    /// Oldest ready wait no waiter is draining inline, or one whose
+    /// drainer is parked/stalled under the escape hatch.
     fn pop_wait_for_pool(
         &mut self,
         state: &ServicesState,
         teb: u64,
-    ) -> Option<(u64, u64, u64, u32)> {
+    ) -> Option<(u64, u64, u64, u32, bool)> {
         let candidates = self.wait_queue.clone();
         for id in candidates {
-            if self
-                .waits
-                .get(&id)
-                .is_some_and(|wait| wait.inline_drainers != 0)
-            {
-                continue;
-            }
+            let escape_parallel = match self.waits.get(&id) {
+                Some(wait)
+                    if drain_escape_permitted(
+                        wait.inline_drainers,
+                        wait.drain_blocked,
+                        wait.stall_turns,
+                        wait.escape_spawns,
+                    ) =>
+                {
+                    wait.inline_drainers > 0
+                }
+                _ => continue,
+            };
             if let Some(wait_result) = self.wait_ready_result(id, state, teb) {
                 let index = self.wait_queue.iter().position(|queued| *queued == id)?;
                 self.wait_queue.remove(index);
                 let wait_mut = self.waits.get_mut(&id)?;
+                if escape_parallel {
+                    wait_mut.escape_spawns = wait_mut.escape_spawns.saturating_add(1);
+                }
                 wait_mut.pending = 0;
                 wait_mut.running = wait_mut.running.saturating_add(1);
                 wait_mut.associated = wait_mut.associated.saturating_add(1);
-                return Some((id, wait_mut.callback, wait_mut.context, wait_result));
+                return Some((
+                    id,
+                    wait_mut.callback,
+                    wait_mut.context,
+                    wait_result,
+                    escape_parallel,
+                ));
             }
         }
         None
@@ -776,6 +1034,9 @@ impl ThreadpoolState {
 
     fn requeue_wait(&mut self, id: u64) {
         if let Some(wait) = self.waits.get_mut(&id) {
+            if wait.inline_drainers > 0 {
+                wait.escape_spawns = wait.escape_spawns.saturating_sub(1);
+            }
             wait.running = wait.running.saturating_sub(1);
             wait.associated = wait.associated.saturating_sub(1);
             wait.pending = 1;
@@ -845,6 +1106,11 @@ fn read_filetime_due(
 struct WorkWait {
     state: Arc<ServicesState>,
     work: u64,
+    /// The current callback was already ended by an earlier `resume`
+    /// that parked waiting for escape-parallel workers. The dispatcher
+    /// restores the callback frame on `GuestBlocked`, so `resume` runs
+    /// again for the same callback return; the instance must end once.
+    ended: bool,
 }
 
 fn start_work_wait(
@@ -932,6 +1198,7 @@ fn start_work_wait(
         task: Box::new(WorkWait {
             state: Arc::clone(state),
             work: id,
+            ended: false,
         }),
         entry: callback,
         args: [token, context, work, 0],
@@ -945,35 +1212,60 @@ impl CallbackTask for WorkWait {
         teb: u64,
         _memory: &mut GuestMemory,
     ) -> Result<CallbackStep, ExitReason> {
+        let now = self.state.clock.performance_count();
         let mut tp = self.state.threadpool().lock().expect("threadpool state");
-        tp.end_instance(teb, self.state.clock.performance_count());
-        let Some((id, callback, context)) = tp.pop_work(self.work) else {
-            // The inline drain is over. The pump spawned no workers for
-            // this object while `inline_drainers` was nonzero and entry
-            // required `running == 0`, so no callback can still be
-            // running here; release the pump exclusion and return.
-            tp.end_inline_drainer(CallbackObject::Work(self.work));
-            return Ok(CallbackStep::Return(0));
-        };
-        let token = match tp.begin_instance(teb, CallbackObject::Work(id)) {
-            Some(token) => token,
-            None => {
-                tp.end_inline_drainer(CallbackObject::Work(self.work));
-                return Err(ExitReason::ServiceAbiViolation);
-            }
-        };
-        drop(tp);
-        self.work = id;
-        Ok(CallbackStep::Call {
-            entry: callback,
-            args: [token, context, self.work, 0],
-        })
+        tp.refresh_pool_workers(now);
+        if !self.ended {
+            tp.end_instance(teb, now);
+            self.ended = true;
+            tp.note_drain_progress(CallbackObject::Work(self.work));
+        }
+        if let Some((id, callback, context)) = tp.pop_work(self.work) {
+            let token = match tp.begin_instance(teb, CallbackObject::Work(id)) {
+                Some(token) => token,
+                None => {
+                    tp.end_inline_drainer(CallbackObject::Work(self.work));
+                    return Err(ExitReason::ServiceAbiViolation);
+                }
+            };
+            drop(tp);
+            self.work = id;
+            self.ended = false;
+            return Ok(CallbackStep::Call {
+                entry: callback,
+                args: [token, context, self.work, 0],
+            });
+        }
+        // No queued item remains for this drain. Escape-parallel pool
+        // workers may still be running the object's callbacks; the wait
+        // must not return before them, so park and retry (the dispatcher
+        // restores this task's frame on `GuestBlocked`, and `ended`
+        // above keeps the finished callback from ending twice).
+        let running = tp.works.get(&self.work).map_or(0, |work| work.running);
+        if running > 0 {
+            drop(tp);
+            self.state
+                .threads
+                .lock()
+                .expect("guest thread table")
+                .waits
+                .insert(
+                    teb,
+                    super::threads::Pending::Threadpool {
+                        deadline: Some(now.saturating_add(TICKS_PER_MILLI)),
+                    },
+                );
+            return Err(ExitReason::GuestBlocked);
+        }
+        tp.end_inline_drainer(CallbackObject::Work(self.work));
+        Ok(CallbackStep::Return(0))
     }
 }
 
 struct TimerWait {
     state: Arc<ServicesState>,
     timer: u64,
+    ended: bool,
 }
 
 fn start_timer_wait(
@@ -1050,6 +1342,7 @@ fn start_timer_wait(
             task: Box::new(TimerWait {
                 state: Arc::clone(state),
                 timer: id,
+                ended: false,
             }),
             entry: callback,
             args: [token, context, timer, 0],
@@ -1094,30 +1387,55 @@ impl CallbackTask for TimerWait {
     ) -> Result<CallbackStep, ExitReason> {
         let now = self.state.clock.performance_count();
         let mut tp = self.state.threadpool().lock().expect("threadpool state");
-        tp.end_instance(teb, now);
-        let Some((id, callback, context)) = tp.pop_timer(self.timer, now) else {
-            tp.end_inline_drainer(CallbackObject::Timer(self.timer));
-            return Ok(CallbackStep::Return(0));
-        };
-        let token = match tp.begin_instance(teb, CallbackObject::Timer(id)) {
-            Some(token) => token,
-            None => {
-                tp.end_inline_drainer(CallbackObject::Timer(self.timer));
-                return Err(ExitReason::ServiceAbiViolation);
-            }
-        };
-        drop(tp);
-        self.timer = id;
-        Ok(CallbackStep::Call {
-            entry: callback,
-            args: [token, context, self.timer, 0],
-        })
+        tp.refresh_pool_workers(now);
+        if !self.ended {
+            tp.end_instance(teb, now);
+            self.ended = true;
+            tp.note_drain_progress(CallbackObject::Timer(self.timer));
+        }
+        if let Some((id, callback, context)) = tp.pop_timer(self.timer, now) {
+            let token = match tp.begin_instance(teb, CallbackObject::Timer(id)) {
+                Some(token) => token,
+                None => {
+                    tp.end_inline_drainer(CallbackObject::Timer(self.timer));
+                    return Err(ExitReason::ServiceAbiViolation);
+                }
+            };
+            drop(tp);
+            self.timer = id;
+            self.ended = false;
+            return Ok(CallbackStep::Call {
+                entry: callback,
+                args: [token, context, self.timer, 0],
+            });
+        }
+        // Escape-parallel timer workers may still be running; park and
+        // retry instead of returning before them (see WorkWait).
+        let running = tp.timers.get(&self.timer).map_or(0, |timer| timer.running);
+        if running > 0 {
+            drop(tp);
+            self.state
+                .threads
+                .lock()
+                .expect("guest thread table")
+                .waits
+                .insert(
+                    teb,
+                    super::threads::Pending::Threadpool {
+                        deadline: Some(now.saturating_add(TICKS_PER_MILLI)),
+                    },
+                );
+            return Err(ExitReason::GuestBlocked);
+        }
+        tp.end_inline_drainer(CallbackObject::Timer(self.timer));
+        Ok(CallbackStep::Return(0))
     }
 }
 
 struct WaitWait {
     state: Arc<ServicesState>,
     wait: u64,
+    ended: bool,
 }
 
 fn start_wait_wait(
@@ -1192,6 +1510,7 @@ fn start_wait_wait(
             task: Box::new(WaitWait {
                 state: Arc::clone(state),
                 wait: id,
+                ended: false,
             }),
             entry: callback,
             args: [token, context, wait, wait_result as u64],
@@ -1233,27 +1552,52 @@ impl CallbackTask for WaitWait {
         teb: u64,
         _memory: &mut GuestMemory,
     ) -> Result<CallbackStep, ExitReason> {
+        let now = self.state.clock.performance_count();
         let mut tp = self.state.threadpool().lock().expect("threadpool state");
-        tp.end_instance(teb, self.state.clock.performance_count());
-        let Some((id, callback, context, wait_result)) =
+        tp.refresh_pool_workers(now);
+        if !self.ended {
+            tp.end_instance(teb, now);
+            self.ended = true;
+            tp.note_drain_progress(CallbackObject::Wait(self.wait));
+        }
+        if let Some((id, callback, context, wait_result)) =
             tp.pop_wait_ready(self.wait, &self.state, teb)
-        else {
-            tp.end_inline_drainer(CallbackObject::Wait(self.wait));
-            return Ok(CallbackStep::Return(0));
-        };
-        let token = match tp.begin_instance(teb, CallbackObject::Wait(id)) {
-            Some(token) => token,
-            None => {
-                tp.end_inline_drainer(CallbackObject::Wait(self.wait));
-                return Err(ExitReason::ServiceAbiViolation);
-            }
-        };
-        drop(tp);
-        self.wait = id;
-        Ok(CallbackStep::Call {
-            entry: callback,
-            args: [token, context, self.wait, wait_result as u64],
-        })
+        {
+            let token = match tp.begin_instance(teb, CallbackObject::Wait(id)) {
+                Some(token) => token,
+                None => {
+                    tp.end_inline_drainer(CallbackObject::Wait(self.wait));
+                    return Err(ExitReason::ServiceAbiViolation);
+                }
+            };
+            drop(tp);
+            self.wait = id;
+            self.ended = false;
+            return Ok(CallbackStep::Call {
+                entry: callback,
+                args: [token, context, self.wait, wait_result as u64],
+            });
+        }
+        // Escape-parallel wait workers may still be running; park and
+        // retry instead of returning before them (see WorkWait).
+        let running = tp.waits.get(&self.wait).map_or(0, |wait| wait.running);
+        if running > 0 {
+            drop(tp);
+            self.state
+                .threads
+                .lock()
+                .expect("guest thread table")
+                .waits
+                .insert(
+                    teb,
+                    super::threads::Pending::Threadpool {
+                        deadline: Some(now.saturating_add(TICKS_PER_MILLI)),
+                    },
+                );
+            return Err(ExitReason::GuestBlocked);
+        }
+        tp.end_inline_drainer(CallbackObject::Wait(self.wait));
+        Ok(CallbackStep::Return(0))
     }
 }
 
@@ -1300,6 +1644,51 @@ pub(crate) fn legacy_deadline(state: &ServicesState) -> Option<u64> {
 /// queues. Ready items beyond the bound wait for the next turn.
 const MAX_PUMP_SPAWNS: usize = 8;
 
+/// Pump turns with same-object work pending behind an inline drain and
+/// no drainer callback completing after which the pump may spawn
+/// same-object work in parallel with a still-runnable (spinning)
+/// drainer. A drainer whose thread is parked escapes on the first such
+/// turn instead (see `drain_blocked`).
+const MAX_DRAIN_STALL_TURNS: u32 = 16;
+
+/// Live escape-parallel workers per inline-drained object. Bounds how
+/// far a self-waiting callback chain can be unrolled by the hatch;
+/// chains needing more concurrent escapes than this stay serialized on
+/// the drainer.
+const MAX_DRAIN_ESCAPE_SPAWNS: u32 = 8;
+
+/// Whether the pump may spawn a worker for this object on this turn:
+/// always when nobody drains it inline; while a waiter drains it, only
+/// under the escape hatch — every drainer thread parked, or the drain
+/// stalled for [`MAX_DRAIN_STALL_TURNS`] pump turns — and only while
+/// fewer than [`MAX_DRAIN_ESCAPE_SPAWNS`] escape workers are live.
+fn drain_escape_permitted(
+    inline_drainers: u32,
+    drain_blocked: bool,
+    stall_turns: u32,
+    escape_spawns: u32,
+) -> bool {
+    inline_drainers == 0
+        || ((drain_blocked || stall_turns >= MAX_DRAIN_STALL_TURNS)
+            && escape_spawns < MAX_DRAIN_ESCAPE_SPAWNS)
+}
+
+/// TEBs of guest threads parked in a service wait right now, snapshotted
+/// under the thread-table lock alone (never nested inside the threadpool
+/// lock) for `note_pump_turn`. A thread with no saved CPU state — the
+/// scheduler holds it only while the thread runs, and the pump runs
+/// between slices — reads as not blocked, the conservative answer.
+fn blocked_tebs(state: &ServicesState) -> BTreeSet<u64> {
+    let table = state.threads.lock().expect("guest thread table");
+    table
+        .threads
+        .values()
+        .filter(|thread| matches!(thread.run, RunState::Blocked(_)))
+        .filter_map(|thread| thread.cpu.as_ref().map(|cpu| cpu.gs_base))
+        .filter(|teb| *teb != 0)
+        .collect()
+}
+
 /// Scheduler pump, called once per turn. Spawns guest workers for ready
 /// queued items — legacy jobs, work submissions, due timers and ready
 /// waits — up to [`MAX_PUMP_SPAWNS`] per turn, so queued threadpool work
@@ -1310,12 +1699,14 @@ pub(crate) fn pump_legacy(
     parent_teb: u64,
     memory: &mut GuestMemory,
 ) -> Result<(), ExitReason> {
+    let blocked = blocked_tebs(state);
     {
         let mut tp = state.threadpool().lock().expect("threadpool state");
         let now = state.clock.performance_count();
         tp.refresh_legacy_workers();
         tp.refresh_pool_workers(now);
         tp.queue_due_legacy_timers(now);
+        tp.note_pump_turn(&blocked);
     }
     let mut spawned = 0;
     while spawned < MAX_PUMP_SPAWNS {
@@ -1438,6 +1829,7 @@ fn spawn_pool_callback(
     context: u64,
     arg2: u64,
     arg3: u64,
+    escape_parallel: bool,
 ) -> Result<bool, ExitReason> {
     let request = ThreadRequest {
         stack: 0,
@@ -1476,7 +1868,7 @@ fn spawn_pool_callback(
     }
     let token = {
         let mut tp = state.threadpool().lock().expect("threadpool state");
-        tp.begin_instance(worker_teb, kind)
+        tp.begin_instance_inner(worker_teb, kind, escape_parallel)
             .ok_or(ExitReason::ServiceAbiViolation)?
     };
     {
@@ -1520,7 +1912,7 @@ fn spawn_one_pool_work(
         tp.refresh_pool_workers(state.clock.performance_count());
         tp.pop_work_for_pool()
     };
-    let Some((work, callback, context)) = queued else {
+    let Some((work, callback, context, escape_parallel)) = queued else {
         return Ok(false);
     };
     let spawned = spawn_pool_callback(
@@ -1532,6 +1924,7 @@ fn spawn_one_pool_work(
         context,
         work,
         0,
+        escape_parallel,
     )?;
     if !spawned {
         state
@@ -1554,7 +1947,7 @@ fn spawn_one_pool_timer(
         tp.refresh_pool_workers(now);
         tp.pop_timer_for_pool(now)
     };
-    let Some((timer, callback, context)) = queued else {
+    let Some((timer, callback, context, escape_parallel)) = queued else {
         return Ok(false);
     };
     let spawned = spawn_pool_callback(
@@ -1566,6 +1959,7 @@ fn spawn_one_pool_timer(
         context,
         timer,
         0,
+        escape_parallel,
     )?;
     if !spawned {
         state
@@ -1587,7 +1981,7 @@ fn spawn_one_pool_wait(
         tp.refresh_pool_workers(state.clock.performance_count());
         tp.pop_wait_for_pool(state, parent_teb)
     };
-    let Some((wait, callback, context, wait_result)) = queued else {
+    let Some((wait, callback, context, wait_result, escape_parallel)) = queued else {
         return Ok(false);
     };
     let spawned = spawn_pool_callback(
@@ -1599,6 +1993,7 @@ fn spawn_one_pool_wait(
         context,
         wait,
         u64::from(wait_result),
+        escape_parallel,
     )?;
     if !spawned {
         state
@@ -2279,6 +2674,276 @@ mod tests {
         state.detach_scheduler(&mut memory, None);
     }
 
+    /// The same-object self-wait this hatch exists for: the inline
+    /// drainer's callback `A` is parked (on synchronization submission
+    /// `B` of the same object will signal). While `A` was runnable the
+    /// pump kept `B` inline-only; once the drainer thread is blocked,
+    /// the pump spawns `B` in parallel, and the waiter does not return
+    /// until that escape worker finishes.
+    #[test]
+    fn blocked_inline_drainer_escapes_to_parallel_worker_and_waiter_waits_for_it() {
+        let (state, mut memory, main_id) = attached_state();
+        let work = create_and_submit(&state, 2);
+        let CallbackStart::Call { mut task, .. } =
+            start_work_wait(&state, &work_args(work, false), MAIN_TEB).unwrap()
+        else {
+            panic!("waiter should begin the first callback inline");
+        };
+
+        // Runnable drainer: the pump still spawns nothing for this object.
+        pump_legacy(&state, MAIN_TEB, &mut memory).unwrap();
+        assert!(state.threadpool().lock().unwrap().pool_workers.is_empty());
+
+        // Callback A blocks waiting on B. The next pump turn sees the
+        // drainer parked and spawns B in parallel instead of deadlocking.
+        set_main_blocked(&state, main_id);
+        pump_legacy(&state, MAIN_TEB, &mut memory).unwrap();
+        {
+            let tp = state.threadpool().lock().unwrap();
+            assert_eq!(tp.pool_workers.len(), 1);
+            assert_eq!(tp.pool_workers[0].kind, CallbackObject::Work(work));
+            let object = tp.works.get(&work).unwrap();
+            assert_eq!(
+                (object.pending, object.running, object.escape_spawns),
+                (0, 2, 1)
+            );
+            assert!(object.drain_blocked);
+        }
+
+        // A returns while B still runs: the wait parks instead of
+        // returning early, and re-resume must not end A's instance twice.
+        assert!(matches!(
+            task.resume(0, MAIN_TEB, &mut memory),
+            Err(ExitReason::GuestBlocked)
+        ));
+        assert!(state.threads.lock().unwrap().waits.contains_key(&MAIN_TEB));
+        assert!(matches!(
+            task.resume(0, MAIN_TEB, &mut memory),
+            Err(ExitReason::GuestBlocked)
+        ));
+        {
+            let tp = state.threadpool().lock().unwrap();
+            let object = tp.works.get(&work).unwrap();
+            assert_eq!(
+                (
+                    object.pending,
+                    object.running,
+                    object.associated,
+                    object.inline_drainers
+                ),
+                (0, 1, 1, 1)
+            );
+            assert!(!tp.callback_instances.contains_key(&MAIN_TEB));
+        }
+
+        // B exits; the drain re-resume now returns with counts drained.
+        finish_pool_worker(&state, &mut memory, 0);
+        assert!(matches!(
+            task.resume(0, MAIN_TEB, &mut memory).unwrap(),
+            CallbackStep::Return(0)
+        ));
+        let tp = state.threadpool().lock().unwrap();
+        let object = tp.works.get(&work).unwrap();
+        assert_eq!(
+            (
+                object.pending,
+                object.running,
+                object.associated,
+                object.inline_drainers,
+                object.escape_spawns,
+            ),
+            (0, 0, 0, 0, 0)
+        );
+        drop(tp);
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    /// A drainer that stays runnable but never completes a callback
+    /// (spinning on a flag `B` will set) escapes after
+    /// `MAX_DRAIN_STALL_TURNS` pump turns with `B` pending, not before.
+    #[test]
+    fn stalled_inline_drainer_escapes_after_bounded_stall_turns() {
+        let (state, mut memory, _main_id) = attached_state();
+        let work = create_and_submit(&state, 2);
+        let CallbackStart::Call { task, .. } =
+            start_work_wait(&state, &work_args(work, false), MAIN_TEB).unwrap()
+        else {
+            panic!("waiter should begin the first callback inline");
+        };
+
+        for _ in 0..MAX_DRAIN_STALL_TURNS - 1 {
+            pump_legacy(&state, MAIN_TEB, &mut memory).unwrap();
+            assert!(state.threadpool().lock().unwrap().pool_workers.is_empty());
+        }
+        pump_legacy(&state, MAIN_TEB, &mut memory).unwrap();
+        {
+            let tp = state.threadpool().lock().unwrap();
+            assert_eq!(tp.pool_workers.len(), 1);
+            let object = tp.works.get(&work).unwrap();
+            assert_eq!(
+                (object.pending, object.running, object.escape_spawns),
+                (0, 2, 1)
+            );
+        }
+        drop(task);
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    /// Completing an inline callback resets the stall count, so a drain
+    /// that keeps making progress never escapes to parallel workers.
+    #[test]
+    fn drain_progress_resets_the_stall_escape() {
+        let (state, mut memory, _main_id) = attached_state();
+        let work = create_and_submit(&state, 3);
+        let CallbackStart::Call { mut task, .. } =
+            start_work_wait(&state, &work_args(work, false), MAIN_TEB).unwrap()
+        else {
+            panic!("waiter should begin the first callback inline");
+        };
+
+        for _ in 0..MAX_DRAIN_STALL_TURNS - 1 {
+            pump_legacy(&state, MAIN_TEB, &mut memory).unwrap();
+        }
+        assert!(state.threadpool().lock().unwrap().pool_workers.is_empty());
+
+        // A completes and the drain moves to B inline: progress.
+        assert!(matches!(
+            task.resume(0, MAIN_TEB, &mut memory).unwrap(),
+            CallbackStep::Call { .. }
+        ));
+        assert_eq!(
+            state
+                .threadpool()
+                .lock()
+                .unwrap()
+                .works
+                .get(&work)
+                .unwrap()
+                .stall_turns,
+            0
+        );
+        for _ in 0..MAX_DRAIN_STALL_TURNS - 1 {
+            pump_legacy(&state, MAIN_TEB, &mut memory).unwrap();
+        }
+        assert!(state.threadpool().lock().unwrap().pool_workers.is_empty());
+
+        assert!(matches!(
+            task.resume(0, MAIN_TEB, &mut memory).unwrap(),
+            CallbackStep::Call { .. }
+        ));
+        assert!(matches!(
+            task.resume(0, MAIN_TEB, &mut memory).unwrap(),
+            CallbackStep::Return(0)
+        ));
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    /// The hatch is bounded: a blocked drainer with many same-object
+    /// submissions pending gets at most `MAX_DRAIN_ESCAPE_SPAWNS` live
+    /// parallel workers; a freed escape slot is reused on a later turn.
+    #[test]
+    fn drain_escape_is_bounded_per_object() {
+        let (state, mut memory, main_id) = attached_state();
+        let work = create_and_submit(&state, 10);
+        let CallbackStart::Call { task, .. } =
+            start_work_wait(&state, &work_args(work, false), MAIN_TEB).unwrap()
+        else {
+            panic!("waiter should begin the first callback inline");
+        };
+        set_main_blocked(&state, main_id);
+
+        pump_legacy(&state, MAIN_TEB, &mut memory).unwrap();
+        {
+            let tp = state.threadpool().lock().unwrap();
+            let bound = MAX_DRAIN_ESCAPE_SPAWNS as usize;
+            assert_eq!(tp.pool_workers.len(), bound);
+            let object = tp.works.get(&work).unwrap();
+            assert_eq!(
+                (object.pending, object.escape_spawns),
+                (10 - 1 - bound as u32, MAX_DRAIN_ESCAPE_SPAWNS)
+            );
+        }
+        // No slot freed: another blocked turn spawns nothing more.
+        pump_legacy(&state, MAIN_TEB, &mut memory).unwrap();
+        assert_eq!(
+            state.threadpool().lock().unwrap().pool_workers.len(),
+            MAX_DRAIN_ESCAPE_SPAWNS as usize
+        );
+
+        // One escape worker exits: its slot is reused for the next
+        // pending submission in the same pump turn.
+        finish_pool_worker(&state, &mut memory, 0);
+        {
+            let tp = state.threadpool().lock().unwrap();
+            assert_eq!(tp.pool_workers.len(), MAX_DRAIN_ESCAPE_SPAWNS as usize);
+            let object = tp.works.get(&work).unwrap();
+            assert_eq!(object.escape_spawns, MAX_DRAIN_ESCAPE_SPAWNS);
+            // The freed slot consumed the last pending submission.
+            assert_eq!(object.pending, 0);
+        }
+        drop(task);
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    /// The timer shape of the same hatch: a re-armed timer whose inline
+    /// drainer blocks before returning spawns its next fire in parallel,
+    /// and the timer wait parks until that worker finishes.
+    #[test]
+    fn blocked_timer_drainer_escapes_and_wait_parks_for_the_worker() {
+        let (state, mut memory, main_id) = attached_state();
+        let timer = {
+            let mut tp = state.threadpool().lock().unwrap();
+            let timer = tp.create_timer(CALLBACK, CONTEXT).unwrap();
+            assert!(tp.set_timer(timer, Some(0), 0));
+            timer
+        };
+        let CallbackStart::Call { mut task, .. } =
+            start_timer_wait(&state, &work_args(timer, false), MAIN_TEB).unwrap()
+        else {
+            panic!("due timer should begin its callback inline");
+        };
+        // The callback re-arms the timer, then blocks on its next fire.
+        {
+            let mut tp = state.threadpool().lock().unwrap();
+            assert!(tp.set_timer(timer, Some(0), 0));
+        }
+        set_main_blocked(&state, main_id);
+        pump_legacy(&state, MAIN_TEB, &mut memory).unwrap();
+        {
+            let tp = state.threadpool().lock().unwrap();
+            assert_eq!(tp.pool_workers.len(), 1);
+            assert_eq!(tp.pool_workers[0].kind, CallbackObject::Timer(timer));
+            let object = tp.timers.get(&timer).unwrap();
+            assert_eq!(
+                (object.pending, object.running, object.escape_spawns),
+                (0, 2, 1)
+            );
+        }
+
+        assert!(matches!(
+            task.resume(0, MAIN_TEB, &mut memory),
+            Err(ExitReason::GuestBlocked)
+        ));
+        finish_pool_worker(&state, &mut memory, 0);
+        assert!(matches!(
+            task.resume(0, MAIN_TEB, &mut memory).unwrap(),
+            CallbackStep::Return(0)
+        ));
+        let tp = state.threadpool().lock().unwrap();
+        let object = tp.timers.get(&timer).unwrap();
+        assert_eq!(
+            (
+                object.pending,
+                object.running,
+                object.inline_drainers,
+                object.escape_spawns
+            ),
+            (0, 0, 0, 0)
+        );
+        drop(tp);
+        state.detach_scheduler(&mut memory, None);
+    }
+
     #[test]
     fn cancel_pending_still_skips_queued_callbacks_and_object_stays_usable() {
         let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
@@ -2313,6 +2978,11 @@ mod tests {
             task.resume(0, MAIN_TEB, &mut memory).unwrap(),
             CallbackStep::Return(0)
         ));
+    }
+
+    fn set_main_blocked(state: &Arc<ServicesState>, main_id: u32) {
+        let mut table = state.threads.lock().unwrap();
+        table.threads.get_mut(&main_id).unwrap().run = RunState::Blocked(1);
     }
 
     fn finish_pool_worker(state: &Arc<ServicesState>, memory: &mut GuestMemory, index: usize) {

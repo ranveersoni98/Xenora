@@ -551,16 +551,19 @@ pub struct ExecutionResult {
 /// larp detour's "original first" ordering — the watch snapshots the
 /// player's present planes from guest memory and queues their spans.
 ///
-/// Why not the DBT predicate witness in `dbt_parts/diagnostics.rs`
-/// (`phoenix_predicate_witness`/`phoenix_predicate_watch`): that hook only
-/// runs at DBT dispatcher block entries, and forcing one-instruction
-/// blocks in its range requires editing the block-limit logic in `dbt.rs`
-/// (outside the allowed `cpu.rs` / `dbt_parts` file scope), while direct
-/// block linking could otherwise skip both the entry and the return RIP.
-/// The interpreter observes every instruction, so the return watch is
-/// exact *on the interpreter path*. The DBT path is therefore **not**
-/// covered by this slice — see the limit note on
-/// [`apply_bink_writeback_spans`].
+/// The same watch now also runs at DBT dispatcher block entries
+/// (`DbtEngine::execute` calls [`bink_writeback_before_block`], and
+/// [`bink_writeback_single_step`] forces one-instruction blocks at the
+/// entry and armed-return RIPs, mirroring the predicate witness in
+/// `dbt_parts/diagnostics.rs`). Only full blocks carry link stubs, so a
+/// one-instruction block at the entry can never become a link target a
+/// predecessor jumps into unobserved, and `ret` has no static successor
+/// link, so the return lands back at the dispatcher loop top. Residual
+/// limit, on the DBT path only: observation is at block entries, so an
+/// entry reached by straight-line fall-through from the middle of a
+/// longer block (never a call target, which starts a block) is not
+/// armed. The interpreter observes every instruction, so its return
+/// watch remains exact.
 ///
 /// Layout/gates, from the larp evidence supplied with the task (struct
 /// field widths are the natural reading of that shorthand and every check
@@ -640,7 +643,7 @@ static BINK_WATCH_PROBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new()
 
 /// The intercept is opt-in via `XENORA_BINK_WRITEBACK_WATCH` (presence) and
 /// dormant otherwise, so the per-instruction check is one atomic load.
-fn bink_writeback_watch_enabled() -> bool {
+pub(crate) fn bink_writeback_watch_enabled() -> bool {
     if BINK_WATCH_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
@@ -750,14 +753,48 @@ pub(crate) fn snapshot_bink_writeback_planes(
     spans
 }
 
-/// Drain spans queued by the interpreter return watch. The caller (a
-/// runner/services site that owns the `GraphicsContext`) is expected to
-/// pass them to [`apply_bink_writeback_spans`]; until such a call site is
-/// wired, queued spans have no graphics effect and the sampled-content
-/// hash remains authoritative for Bink plane freshness.
-#[allow(dead_code)] // drain API for the future runner/graphics call site
+/// Drain spans queued by the interpreter return watch. The scheduler
+/// turn drain ([`drain_bink_writeback_spans`]) is the production caller;
+/// tests may also take spans directly.
 pub(crate) fn take_bink_writeback_spans() -> Vec<BinkPlaneSpan> {
     BINK_WRITEBACK_SPANS.with(|queue| queue.borrow_mut().drain(..).collect())
+}
+
+/// Drain every queued writeback span into `graphics`, bumping the
+/// guest-write epoch of each overlapping guest-backed resource via
+/// [`apply_bink_writeback_spans`]. Returns the bumped handles. An empty
+/// queue returns immediately without locking the graphics context, so
+/// the per-slice call site pays one thread-local peek in the common
+/// case where no watch return fired.
+///
+/// Wired at the scheduler slice boundary (after
+/// `with_guest_write_epochs` has published that slice's counted
+/// stores): spans queued by the interpreter return watch during the
+/// slice now take effect instead of expiring in the queue, which
+/// covers plane writes the counted-store scope snapshot at slice
+/// entry could not see (a backing bound mid-slice, or decode stores
+/// landing through a window alias whose address lies outside the
+/// effective-backing range the scope keyed on).
+///
+/// DBT-executed writeback calls queue spans too: the DBT dispatcher runs
+/// the same watch at block entries ([`bink_writeback_before_block`]),
+/// with one-instruction blocks forced at the entry/armed-return RIPs so
+/// block linking cannot skip them (see the module note above). DBT
+/// stores additionally route through the counted `GuestMemory` write
+/// entries (store helpers call `guest_write_*`, which count via
+/// `note_cpu_store`), so the counted-store scope and this span drain
+/// are complementary freshness channels, with the sampled-content hash
+/// covering anything neither can key.
+pub(crate) fn drain_bink_writeback_spans(
+    graphics: &std::sync::Mutex<crate::graphics::GraphicsContext>,
+) -> Vec<crate::graphics::GraphicsHandle> {
+    let queued = BINK_WRITEBACK_SPANS.with(|queue| !queue.borrow().is_empty());
+    if !queued {
+        return Vec::new();
+    }
+    let spans = take_bink_writeback_spans();
+    let mut graphics = graphics.lock().unwrap_or_else(|e| e.into_inner());
+    apply_bink_writeback_spans(&mut graphics, &spans)
 }
 
 /// Apply queued/fresh Bink plane spans to a graphics context: each span
@@ -769,10 +806,10 @@ pub(crate) fn take_bink_writeback_spans() -> Vec<BinkPlaneSpan> {
 ///
 /// Limit: neither the interpreter step nor the DBT dispatcher owns a
 /// `GraphicsContext` (it lives behind the services layer), so this cannot
-/// be invoked synchronously at the return watch within the allowed file
-/// scope. The watch therefore queues spans for a future drain call site;
-/// DBT-executed returns are not observed at all by this slice.
-#[allow(dead_code)] // for the future runner/graphics call site; see above
+/// be invoked synchronously at the return watch. The watch therefore
+/// queues spans for the scheduler-turn drain
+/// ([`drain_bink_writeback_spans`]), from both the interpreter step and
+/// DBT dispatcher block entries.
 pub(crate) fn apply_bink_writeback_spans(
     graphics: &mut crate::graphics::GraphicsContext,
     spans: &[BinkPlaneSpan],
@@ -782,6 +819,116 @@ pub(crate) fn apply_bink_writeback_spans(
         bumped.extend(graphics.note_guest_write(span.address, span.len));
     }
     bumped
+}
+
+/// Bink writeback watch at one instruction/block-entry boundary: arms on
+/// entry (trap bytes checked, return address read from `[rsp]`, player
+/// taken from `rcx`) and snapshots on arrival at the armed return address
+/// with `rsp` restored to entry `rsp + 8`, i.e. strictly after the
+/// original guest function returned. Never faults the guest: every read
+/// is checked and a failure is a no-op. Shared by the interpreter step
+/// (every instruction) and the DBT dispatcher (every block entry); the
+/// caller gates on [`bink_writeback_watch_enabled`].
+pub(crate) fn bink_writeback_before_block(cpu: &CpuState, memory: &GuestMemory) {
+    let Some(func_va) = bink_writeback_func_va(memory) else {
+        return;
+    };
+    let rip = cpu.rip;
+    if rip == func_va {
+        if !bink_writeback_traps_match(memory, func_va) {
+            return;
+        }
+        let rsp = cpu.get(Register::Rsp);
+        let Ok(return_address) = memory.read_u64(rsp) else {
+            return;
+        };
+        if return_address == 0 {
+            return;
+        }
+        let pending = BinkPending {
+            teb: cpu.gs_base,
+            player: cpu.get(Register::Rcx),
+            return_address,
+            entry_rsp: rsp,
+        };
+        eprintln!(
+            "[bink-writeback] entry player={:#x} ret={return_address:#x}",
+            pending.player
+        );
+        BINK_WRITEBACK_PENDING.with(|slot| {
+            let mut pending_stack = slot.borrow_mut();
+            if pending_stack.len() >= BINK_MAX_PENDING {
+                pending_stack.remove(0);
+            }
+            pending_stack.push(pending);
+        });
+        BINK_WRITEBACK_PENDING_NONEMPTY.with(|flag| flag.set(true));
+        return;
+    }
+    if !BINK_WRITEBACK_PENDING_NONEMPTY.with(std::cell::Cell::get) {
+        return;
+    }
+    let rsp = cpu.get(Register::Rsp);
+    let teb = cpu.gs_base;
+    let matched = BINK_WRITEBACK_PENDING.with(|slot| {
+        let mut pending_stack = slot.borrow_mut();
+        let position = pending_stack.iter().rposition(|pending| {
+            pending.return_address == rip
+                && pending.teb == teb
+                && pending.entry_rsp.checked_add(8) == Some(rsp)
+        });
+        let matched = position.map(|index| pending_stack.remove(index));
+        BINK_WRITEBACK_PENDING_NONEMPTY.with(|flag| flag.set(!pending_stack.is_empty()));
+        matched
+    });
+    let Some(matched) = matched else {
+        return;
+    };
+    // Re-check the build gate at return: a self-modifying guest that
+    // rewrote the entry during the call must not snapshot.
+    if !bink_writeback_traps_match(memory, func_va) {
+        return;
+    }
+    let spans = snapshot_bink_writeback_planes(memory, matched.player);
+    eprintln!(
+        "[bink-writeback] return player={:#x} present_planes={}",
+        matched.player,
+        spans.len()
+    );
+    if spans.is_empty() {
+        return;
+    }
+    BINK_WRITEBACK_SPANS.with(|queue| {
+        let mut queue = queue.borrow_mut();
+        for span in spans {
+            if queue.len() >= BINK_MAX_QUEUED_SPANS {
+                queue.pop_front();
+            }
+            queue.push_back(span);
+        }
+    });
+}
+
+/// Whether the DBT dispatcher must single-step the block at `cpu.rip` for
+/// the Bink watch: the writeback entry itself, or an armed pending
+/// return address for this thread. Disabled watch costs one atomic load.
+/// Only full blocks carry link stubs, so forcing one instruction here
+/// keeps the entry (and the return) from ever becoming a link target a
+/// predecessor block jumps into without the dispatcher loop top — where
+/// [`bink_writeback_before_block`] runs — observing it.
+pub(crate) fn bink_writeback_single_step(cpu: &CpuState, memory: &GuestMemory) -> bool {
+    if !bink_writeback_watch_enabled() {
+        return false;
+    }
+    if bink_writeback_func_va(memory).is_some_and(|func_va| cpu.rip == func_va) {
+        return true;
+    }
+    BINK_WRITEBACK_PENDING_NONEMPTY.with(|flag| flag.get())
+        && BINK_WRITEBACK_PENDING.with(|slot| {
+            slot.borrow()
+                .iter()
+                .any(|pending| pending.return_address == cpu.rip)
+        })
 }
 
 /// Bounded software interpreter for x86-64 instructions.
@@ -835,97 +982,12 @@ impl<'a> Interpreter<'a> {
     }
 
     /// Single-step execution. Returns Ok(Some(ExitReason)) on clean exit
-    /// (HLT/SYSCALL). An error leaves the guest state unchanged.
-    /// Bink writeback watch, run before the instruction at RIP executes:
-    /// arms on entry (trap bytes checked, return address read from
-    /// `[rsp]`, player taken from `rcx`) and snapshots on arrival at the
-    /// armed return address with `rsp` restored to entry `rsp + 8`, i.e.
-    /// strictly after the original guest function returned. Never faults
-    /// the guest: every read is checked and a failure is a no-op.
-    fn bink_writeback_before_step(&mut self) {
-        let Some(func_va) = bink_writeback_func_va(self.memory) else {
-            return;
-        };
-        let rip = self.cpu.rip;
-        if rip == func_va {
-            if !bink_writeback_traps_match(self.memory, func_va) {
-                return;
-            }
-            let rsp = self.cpu.get(Register::Rsp);
-            let Ok(return_address) = self.memory.read_u64(rsp) else {
-                return;
-            };
-            if return_address == 0 {
-                return;
-            }
-            let pending = BinkPending {
-                teb: self.cpu.gs_base,
-                player: self.cpu.get(Register::Rcx),
-                return_address,
-                entry_rsp: rsp,
-            };
-            eprintln!(
-                "[bink-writeback] entry player={:#x} ret={return_address:#x}",
-                pending.player
-            );
-            BINK_WRITEBACK_PENDING.with(|slot| {
-                let mut pending_stack = slot.borrow_mut();
-                if pending_stack.len() >= BINK_MAX_PENDING {
-                    pending_stack.remove(0);
-                }
-                pending_stack.push(pending);
-            });
-            BINK_WRITEBACK_PENDING_NONEMPTY.with(|flag| flag.set(true));
-            return;
-        }
-        if !BINK_WRITEBACK_PENDING_NONEMPTY.with(std::cell::Cell::get) {
-            return;
-        }
-        let rsp = self.cpu.get(Register::Rsp);
-        let teb = self.cpu.gs_base;
-        let matched = BINK_WRITEBACK_PENDING.with(|slot| {
-            let mut pending_stack = slot.borrow_mut();
-            let position = pending_stack.iter().rposition(|pending| {
-                pending.return_address == rip
-                    && pending.teb == teb
-                    && pending.entry_rsp.checked_add(8) == Some(rsp)
-            });
-            let matched = position.map(|index| pending_stack.remove(index));
-            BINK_WRITEBACK_PENDING_NONEMPTY
-                .with(|flag| flag.set(!pending_stack.is_empty()));
-            matched
-        });
-        let Some(matched) = matched else {
-            return;
-        };
-        // Re-check the build gate at return: a self-modifying guest that
-        // rewrote the entry during the call must not snapshot.
-        if !bink_writeback_traps_match(self.memory, func_va) {
-            return;
-        }
-        let spans = snapshot_bink_writeback_planes(self.memory, matched.player);
-        eprintln!(
-            "[bink-writeback] return player={:#x} present_planes={}",
-            matched.player,
-            spans.len()
-        );
-        if spans.is_empty() {
-            return;
-        }
-        BINK_WRITEBACK_SPANS.with(|queue| {
-            let mut queue = queue.borrow_mut();
-            for span in spans {
-                if queue.len() >= BINK_MAX_QUEUED_SPANS {
-                    queue.pop_front();
-                }
-                queue.push_back(span);
-            }
-        });
-    }
-
+    /// (HLT/SYSCALL). An error leaves the guest state unchanged. The Bink
+    /// writeback watch runs before the instruction at RIP executes (see
+    /// [`bink_writeback_before_block`]).
     pub fn step(&mut self) -> Result<Option<ExitReason>, ExitReason> {
         if bink_writeback_watch_enabled() {
-            self.bink_writeback_before_step();
+            bink_writeback_before_block(&self.cpu, self.memory);
         }
         let rip = self.cpu.rip;
         // When a dense executable region holds a maximum-length instruction
@@ -950,7 +1012,7 @@ impl<'a> Interpreter<'a> {
 #[cfg(test)]
 mod bink_writeback_tests {
     use super::{
-        BinkPlaneSpan, Interpreter, apply_bink_writeback_spans,
+        BinkPlaneSpan, Interpreter, apply_bink_writeback_spans, drain_bink_writeback_spans,
         force_bink_writeback_watch_enabled_for_test, snapshot_bink_writeback_planes,
         take_bink_writeback_spans,
     };
@@ -1123,6 +1185,50 @@ mod bink_writeback_tests {
         );
         assert_eq!(bumped, vec![handle]);
         assert_eq!(graphics.guest_write_epoch(handle), Some(1));
+    }
+
+    /// The scheduler-turn drain wiring: spans queued by the interpreter
+    /// return watch during a slice are applied to the graphics context
+    /// (bumping both present planes' epochs), and a second drain with an
+    /// empty queue bumps nothing.
+    #[test]
+    fn drain_applies_queued_interpreter_spans_to_graphics() {
+        let mut memory = writeback_memory(9, true);
+        run_caller(&mut memory);
+
+        let mut graphics = crate::graphics::GraphicsContext::new();
+        let device = graphics.create_device().expect("device");
+        let backing = |graphics: &mut crate::graphics::GraphicsContext, base| {
+            graphics
+                .create_committed_texture2d(
+                    device,
+                    2,
+                    2,
+                    28,
+                    crate::graphics::ResourceStates::COMMON,
+                    Some(base),
+                )
+                .expect("guest-backed texture")
+        };
+        let plane0 = backing(&mut graphics, PLANE0_BUFFER);
+        let plane3 = backing(&mut graphics, PLANE3_BUFFER);
+        let graphics = std::sync::Mutex::new(graphics);
+
+        let mut bumped = drain_bink_writeback_spans(&graphics);
+        bumped.sort_by_key(|handle| handle.to_u64());
+        let mut want = vec![plane0, plane3];
+        want.sort_by_key(|handle| handle.to_u64());
+        assert_eq!(bumped, want);
+        {
+            let held = graphics.lock().unwrap();
+            assert_eq!(held.guest_write_epoch(plane0), Some(1));
+            assert_eq!(held.guest_write_epoch(plane3), Some(1));
+        }
+
+        assert!(drain_bink_writeback_spans(&graphics).is_empty());
+        let held = graphics.lock().unwrap();
+        assert_eq!(held.guest_write_epoch(plane0), Some(1));
+        assert_eq!(held.guest_write_epoch(plane3), Some(1));
     }
 }
 

@@ -113,6 +113,25 @@ The interface is ARM64-native only. It does not validate Microsoft binaries,
 Xbox hardware behavior, commercial-title compatibility or guest execution, and
 it has not received independent acceptance.
 
+## DBT polling loops
+
+A translated block that is one iteration of a polling loop — its last
+instruction branches relatively back to a head inside the block, and the
+loop body only loads memory into registers, compares or tests, and NOPs —
+carries no link stub. When its backedge is taken, the emitted code sets
+`wait_hint`, so `run_slice` ends the slice there, as it already did for
+`PAUSE` and `MWAITX`, and the scheduler's turn boundary intervenes before
+the next poll. Exact-budget `run` ignores the hint and re-dispatches the
+block. The loads themselves are ordinary translated loads (the inline
+dense-span fast path or a checked helper), re-executed on every entry:
+the emitter runs no optimisation pass over emitted ARM64, and the fast
+path caches a region proof for the current epoch, never loaded bytes.
+Polling loops spread over several blocks, and loops whose bodies store
+or do arithmetic, keep the existing chained-block and quantum behaviour.
+Synthetic DBT tests cover the per-slice yield, re-reading a cell flipped
+between slices, and the classifier's accepted and rejected shapes; this
+is local synthetic evidence only.
+
 ## PE32+ fixture startup and static import reports
 
 `xenora_loader::startup::run_synthetic_startup` takes an original, trusted
@@ -3912,7 +3931,14 @@ claimed.
 
 `NativeCompute::new_timeline_scheduler` creates an original `MetalTimeline`
 with separate compute, render and copy/upload command queues on the same native
-Metal device. Each queue owns one `MTLSharedEvent`. Successful submissions
+Metal device. Each queue's waits, signals and completed-value reads go
+through an epoch chain (`FenceEpochChain`) over `MTLSharedEvent`s, starting
+from one event per queue; a value that rewinds or repeats an active epoch
+starts a fresh epoch event, waiters on a superseded epoch are carried and
+paid by the next sufficient signal, and a pending rewind/repeat epoch
+blocks the satisfied fast path so a previous cycle's value cannot release
+a new cycle's wait. Epoch allocation happens before chain state is
+mutated, so an allocation failure leaves the fence unchanged. Successful submissions
 signal monotonically increasing nonzero values beginning at one; a submission
 may wait on as many as eight dependency values already issued by the same
 scheduler. The scheduler serializes reservation and commit order within each
@@ -3939,7 +3965,7 @@ timeout, and collects a terminal result exactly once. Collected results include
 queue, value, host round-trip time, wait time and an optional Metal GPU timestamp
 span when the runtime publishes usable timestamps. These are correctness-gated
 hooks for controlled benchmarks, not benchmark results or evidence of display
-presentation. Completed-value queries read the shared events directly. Dropping
+presentation. Completed-value queries read the landed epoch value. Dropping
 a token before completion does not cancel GPU work; the entry is abandoned and
 retired when terminal, bounding resource lifetime without hiding errors from a
 caller that still owns a token.

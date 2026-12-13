@@ -146,15 +146,19 @@ fn release(
 /// previously recorded for this engine, as the real registration does
 /// by replacing the current callback set.
 ///
-/// Delivery is record-only today: the core clock
-/// (`crates/xaudio2/src/clock.rs`) emits per-voice `ProcessingEvent`s
-/// which the loader delivers to *source-voice* callbacks
-/// (`OnBufferEnd` is a source-voice slot, already delivered there),
-/// and there is no engine-keyed dispatch path for
-/// `IXAudio2EngineCallback` slots (`OnProcessingPassStart/End`,
-/// `OnCriticalError`, `OnDeviceInvalidated`), nor a core
-/// `OnCriticalError` event. Wiring that dispatch is a separate task;
-/// the recorded pointer is retained so it can be delivered then.
+/// The recorded pointer is delivered by the audio worker through the
+/// callback-task machinery (`xaudio2_source`): the core clock emits
+/// engine-level `EngineProcessingEvent`s (`crates/xaudio2/src/clock.rs`)
+/// once per rendered pass and per-voice `ProcessingEvent`s for source
+/// callbacks (`OnBufferEnd` is a source-voice slot). The engine slots
+/// delivered are `OnProcessingPassStart` and `OnProcessingPassEnd` for
+/// every pass the worker renders, bracketing that pass's voice events,
+/// and `OnCriticalError` when an output/render failure requires the
+/// engine to be shut down and restarted. Passes are not manufactured
+/// for an idle engine with no started voice and no WASAPI stream, so an
+/// engine with nothing to render stays silent, matching the worker's
+/// existing no-manufactured-callbacks rule. A slot the guest vtable
+/// leaves empty is skipped at dispatch.
 fn register_for_callbacks(
     state: &ServicesState,
     _memory: &mut GuestMemory,

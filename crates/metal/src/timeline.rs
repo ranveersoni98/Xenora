@@ -10,11 +10,12 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
+use objc2_foundation::NSString;
 use objc2_metal::{MTLCommandBuffer, MTLCommandQueue, MTLDevice, MTLSharedEvent};
 
 use crate::compute::{MetalError, NativeCompute, check_command_status, is_terminal};
@@ -30,6 +31,123 @@ const DEPENDENCY_POLL_MS: u64 = 10;
 
 static SCHEDULER_IDS: AtomicU64 = AtomicU64::new(1);
 
+/// Apple `QOS_CLASS_USER_INTERACTIVE` raw value (`<sys/qos.h>`).
+const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+/// Apple `QOS_CLASS_USER_INITIATED` raw value (`<sys/qos.h>`).
+const QOS_CLASS_USER_INITIATED: u32 = 0x19;
+/// Apple `QOS_CLASS_DEFAULT` raw value (`<sys/qos.h>`).
+const QOS_CLASS_DEFAULT: u32 = 0x15;
+/// Apple `QOS_CLASS_UTILITY` raw value (`<sys/qos.h>`).
+const QOS_CLASS_UTILITY: u32 = 0x11;
+/// Apple `QOS_CLASS_BACKGROUND` raw value (`<sys/qos.h>`).
+const QOS_CLASS_BACKGROUND: u32 = 0x09;
+/// Apple `QOS_CLASS_UNSPECIFIED` raw value (`<sys/qos.h>`).
+const QOS_CLASS_UNSPECIFIED: u32 = 0x00;
+
+/// Environment opt-out shared with the loader host-QoS helper
+/// (`crates/loader/src/tasks.rs`) and the guest-window worker
+/// (`crates/cli/src/present_window.rs`): `XENORA_HOST_QOS=0` disables
+/// the timeline submit-thread QoS floor below.
+const TIMELINE_QOS_ENV_VAR: &str = "XENORA_HOST_QOS";
+
+/// The QoS floor target for a timeline submit thread that currently
+/// sits below user-initiated, or `None` when the thread must be left
+/// untouched: opt-out requested, thread already user-initiated or
+/// user-interactive (never downgrade the presenter thread that
+/// `crates/metal/src/metalfx.rs` promoted to interactive), or the
+/// reported class is not one of the SDK values above. Pure so the
+/// table is testable without touching any real thread.
+fn timeline_submit_qos_promotion(current: u32, disabled: bool) -> Option<u32> {
+    if disabled {
+        return None;
+    }
+    match current {
+        QOS_CLASS_UNSPECIFIED | QOS_CLASS_BACKGROUND | QOS_CLASS_UTILITY | QOS_CLASS_DEFAULT => {
+            Some(QOS_CLASS_USER_INITIATED)
+        }
+        _ => None,
+    }
+}
+
+unsafe extern "C" {
+    /// `pthread_set_qos_class_self_np(qos_class_t, relative_priority)`
+    /// from libSystem (`<pthread/qos.h>`, macOS 10.10+).
+    fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+    /// `pthread_get_qos_class_np(pthread_t, qos_class_t*, int*)` from
+    /// libSystem (`<pthread/qos.h>`, macOS 10.10+).
+    fn pthread_get_qos_class_np(
+        thread: *mut std::ffi::c_void,
+        qos_class: *mut u32,
+        relative_priority: *mut i32,
+    ) -> i32;
+    /// `pthread_self()` from libSystem.
+    fn pthread_self() -> *mut std::ffi::c_void;
+}
+
+thread_local! {
+    /// Whether this thread already took its one timeline-QoS-floor
+    /// attempt. Promotion is at most once per thread, mirroring
+    /// `apply_metalfx_present_thread_qos` in `metalfx.rs`, so repeat
+    /// submissions pay only a thread-local check.
+    static TIMELINE_QOS_ATTEMPTED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn timeline_qos_disabled() -> bool {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    *DISABLED.get_or_init(|| std::env::var(TIMELINE_QOS_ENV_VAR).is_ok_and(|value| value == "0"))
+}
+
+/// Raise the calling submit thread to at most user-initiated QoS,
+/// once per thread, before `submit` may block it in the unbounded
+/// CPU dependency hold.
+///
+/// Transferable lesson from MetalX's disclosed thread-QoS work
+/// (saltignefer/MetalX issues #18/#19 as reported to this audit; the
+/// issues are not publicly readable, and the 83.6 ms -> 74.1 ms
+/// cutscene figure is MetalX's self-report, not a Xenora
+/// measurement): Metal work submitted or waited on by a low-QoS
+/// thread competes poorly with foreground work. MetalX promoted its
+/// Metal and title threads to user-interactive. Xenora's presenter
+/// is already covered (user-initiated guest-window worker in
+/// `crates/cli/src/present_window.rs`, user-interactive MetalFX
+/// encode thread in `metalfx.rs`), but a timeline submitter may run
+/// on default or utility threads (for example background prewarm or
+/// generic trusted callers), and the CPU hold in `submit` blocks
+/// exactly that thread on producer events. This floor promotes only
+/// threads below user-initiated and never lowers a higher class;
+/// `XENORA_HOST_QOS=0` opts out. It sets no affinity and pins no
+/// core. Whether Metal GPU scheduling observes submitter QoS on
+/// this host is unmeasured here; no frame-time claim is made.
+fn ensure_timeline_submit_thread_qos() {
+    if timeline_qos_disabled() {
+        return;
+    }
+    if TIMELINE_QOS_ATTEMPTED.with(|attempted| attempted.replace(true)) {
+        return;
+    }
+    let mut current = QOS_CLASS_UNSPECIFIED;
+    // SAFETY: `pthread_self` returns the calling thread handle; the
+    // output pointers refer to live stack variables for the call.
+    let error =
+        unsafe { pthread_get_qos_class_np(pthread_self(), &mut current, std::ptr::null_mut()) };
+    if error != 0 {
+        eprintln!(
+            "[timeline] reading submit-thread QoS failed (errno {error}); leaving it unchanged"
+        );
+        return;
+    }
+    let Some(target) = timeline_submit_qos_promotion(current, false) else {
+        return;
+    };
+    // SAFETY: `target` is a valid `qos_class_t` from the closed SDK
+    // set above; relative priority 0 is in range; the `_self_np`
+    // form applies to the calling thread only.
+    let error = unsafe { pthread_set_qos_class_self_np(target, 0) };
+    if error != 0 {
+        eprintln!("[timeline] setting submit-thread QoS failed (errno {error})");
+    }
+}
+
 /// A named timeline queue. The labels describe the caller's intended work;
 /// dependencies, values and accounting are enforced identically for each.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -37,6 +155,22 @@ pub enum MetalTimelineQueue {
     Compute,
     Render,
     Copy,
+}
+
+impl MetalTimelineQueue {
+    /// Stable Metal label for this queue, set at creation so
+    /// Instruments/Metal traces can attribute GPU time per timeline
+    /// lane instead of three anonymous queues. Labels carry no
+    /// scheduling semantics: the installed SDK's
+    /// `MTLCommandQueueDescriptor` has no quality-of-service
+    /// property, so queue priority is not a descriptor knob here.
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::Compute => "xenora.timeline.compute",
+            Self::Render => "xenora.timeline.render",
+            Self::Copy => "xenora.timeline.copy",
+        }
+    }
 }
 
 /// A dependency on a value already submitted to this scheduler. Values are
@@ -444,10 +578,16 @@ impl NativeCompute {
                 events.push(event);
             }
             let mut queues = Vec::new();
-            for operation in ["compute", "render", "copy"] {
-                queues.push(self.device().newCommandQueue().ok_or_else(|| {
-                    MetalError::new("newCommandQueue", format!("{operation} queue unavailable"))
-                })?);
+            for queue in [
+                MetalTimelineQueue::Compute,
+                MetalTimelineQueue::Render,
+                MetalTimelineQueue::Copy,
+            ] {
+                let created = self.device().newCommandQueue().ok_or_else(|| {
+                    MetalError::new("newCommandQueue", format!("{:?} queue unavailable", queue))
+                })?;
+                created.setLabel(Some(&NSString::from_str(queue.label())));
+                queues.push(created);
             }
             let mut events = events.into_iter();
             let chains = [
@@ -496,6 +636,13 @@ impl MetalTimeline {
     /// than a hang. The same-queue predecessor wait stays GPU-encoded: the
     /// predecessor is committed ahead on the same FIFO queue, and CPU-holding
     /// it would serialize every pipelined submission.
+    ///
+    /// Before any hold, the calling thread takes a once-per-thread
+    /// user-initiated QoS floor (never lowering user-initiated or
+    /// user-interactive threads; `XENORA_HOST_QOS=0` opts out) so the
+    /// potentially unbounded CPU hold does not sit at background
+    /// priority on a default/utility submitter. See
+    /// `ensure_timeline_submit_thread_qos` for provenance and limits.
     pub fn submit<F>(
         &self,
         queue: MetalTimelineQueue,
@@ -506,6 +653,12 @@ impl MetalTimeline {
         F: FnOnce(&ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), MetalError>,
     {
         validate_timeline_dependencies(self.scheduler, waits)?;
+        // The CPU hold below can block this thread on producer events
+        // without a total deadline; apply the once-per-thread QoS
+        // floor first so a default/utility submitter does not sit in
+        // that hold at background priority. See
+        // `ensure_timeline_submit_thread_qos`.
+        ensure_timeline_submit_thread_qos();
         // Hold unsatisfied cross-queue dependencies on the CPU before taking
         // the ordering mutex or reserving a value. Producer completion needs
         // no scheduler lock (the producer buffer is already committed), and a
@@ -1092,8 +1245,10 @@ mod tests {
 
     use super::{
         DEPENDENCY_POLL_MS, FenceEpochChain, MAX_TIMELINE_DEPENDENCIES, MetalError,
-        MetalTimelineDependency, MetalTimelineQueue, TimelineSharedEvent, first_not_satisfied,
-        hold_dependencies_on_cpu, validate_timeline_dependencies,
+        MetalTimelineDependency, MetalTimelineQueue, QOS_CLASS_BACKGROUND, QOS_CLASS_DEFAULT,
+        QOS_CLASS_UNSPECIFIED, QOS_CLASS_USER_INITIATED, QOS_CLASS_USER_INTERACTIVE,
+        QOS_CLASS_UTILITY, TimelineSharedEvent, first_not_satisfied, hold_dependencies_on_cpu,
+        timeline_submit_qos_promotion, validate_timeline_dependencies,
     };
 
     fn dependency(scheduler: u64, value: u64) -> MetalTimelineDependency {
@@ -1120,6 +1275,53 @@ mod tests {
     fn dependency_validation_accepts_same_scheduler_nonzero_values() {
         validate_timeline_dependencies(7, &[dependency(7, 1), dependency(7, u64::MAX - 1)])
             .expect("valid same-scheduler dependencies");
+    }
+
+    #[test]
+    fn timeline_submit_qos_floor_promotes_only_below_user_initiated() {
+        // SDK raw values (`<sys/qos.h>`), pinned so a transcription
+        // slip fails here instead of silently setting a wrong class.
+        assert_eq!(QOS_CLASS_USER_INTERACTIVE, 0x21);
+        assert_eq!(QOS_CLASS_USER_INITIATED, 0x19);
+        assert_eq!(QOS_CLASS_DEFAULT, 0x15);
+        assert_eq!(QOS_CLASS_UTILITY, 0x11);
+        assert_eq!(QOS_CLASS_BACKGROUND, 0x09);
+        assert_eq!(QOS_CLASS_UNSPECIFIED, 0x00);
+        for below in [
+            QOS_CLASS_UNSPECIFIED,
+            QOS_CLASS_BACKGROUND,
+            QOS_CLASS_UTILITY,
+            QOS_CLASS_DEFAULT,
+        ] {
+            assert_eq!(
+                timeline_submit_qos_promotion(below, false),
+                Some(QOS_CLASS_USER_INITIATED),
+                "class {below:#x} must be floored to user-initiated"
+            );
+            assert_eq!(
+                timeline_submit_qos_promotion(below, true),
+                None,
+                "XENORA_HOST_QOS=0 opt-out must promote nothing"
+            );
+        }
+        // Already at or above the floor: untouched, so a presenter
+        // thread promoted to user-interactive by the MetalFX path is
+        // never downgraded by a later timeline submission.
+        for at_or_above in [QOS_CLASS_USER_INITIATED, QOS_CLASS_USER_INTERACTIVE] {
+            assert_eq!(timeline_submit_qos_promotion(at_or_above, false), None);
+        }
+        // Unknown/non-SDK values are left alone rather than guessed.
+        assert_eq!(timeline_submit_qos_promotion(0x99, false), None);
+    }
+
+    #[test]
+    fn timeline_queue_labels_are_stable_and_distinct() {
+        assert_eq!(
+            MetalTimelineQueue::Compute.label(),
+            "xenora.timeline.compute"
+        );
+        assert_eq!(MetalTimelineQueue::Render.label(), "xenora.timeline.render");
+        assert_eq!(MetalTimelineQueue::Copy.label(), "xenora.timeline.copy");
     }
 
     #[test]

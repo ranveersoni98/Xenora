@@ -300,7 +300,11 @@ fn check_file_batch(config: phoenix_storage_batch::FileWorkerConfig) {
         &*event.lock().unwrap(),
         super::super::events::Waitable::Event { signaled: true, .. }
     ));
-    for (index, expected) in [(0, 0x80004005), (1, 0)] {
+    // First failure in queue order is the truncated file read above
+    // (host shortened after enqueue): ERROR_HANDLE_EOF shape, not
+    // generic FAIL. The released-handle copy behind it must not
+    // overwrite it, and the clean marker reports success.
+    for (index, expected) in [(0, 0x80070026), (1, 0)] {
         assert_eq!(
             run(&mut m, PRIVATE, "StatusIsComplete", [status, index, 0, 0]),
             Ok(1)

@@ -904,6 +904,81 @@ impl GraphicsContext {
             .is_some_and(|layout| layout.srv.is_some() && layout.sampler.is_some())
     }
 
+    /// Shape gate for the executable sparse-texture form: DXGI 65
+    /// (A8_UNORM), srv dimension 2 (TEXTURE2D), nonzero extent within the
+    /// sampled-texture limits, and a byte length of exactly one byte per
+    /// texel. Anything else is honestly unsupported, never zero-filled.
+    fn sparse_a8_texture_shape(
+        bytes: u64,
+        format: u32,
+        dimension: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<(), GraphicsError> {
+        if format != 65 || dimension != 2 {
+            return Err(GraphicsError::Unsupported(
+                "sparse texture SRV execution supports only DXGI 65 (A8_UNORM) TEXTURE2D views",
+            ));
+        }
+        // Bound by the DXGI maximum texture dimension, not the loader's
+        // 64-wide software-fixture cap: the measured sparse shape is
+        // 128x1, and `bytes == width*height` over a verified live span
+        // already bounds the expansion allocation below.
+        const MAX_SPARSE_A8_DIMENSION: u32 = 16384;
+        if !(1..=MAX_SPARSE_A8_DIMENSION).contains(&width)
+            || !(1..=MAX_SPARSE_A8_DIMENSION).contains(&height)
+        {
+            return Err(GraphicsError::Unsupported(
+                "sparse A8 texture extent outside the sampled-texture limits",
+            ));
+        }
+        let texels = u64::from(width) * u64::from(height);
+        if bytes != texels {
+            return Err(GraphicsError::Unsupported(
+                "sparse A8 texture byte extent does not match width*height at 1 byte per texel",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Read the executable sparse A8 strip live from guest memory and
+    /// expand it to RGBA8 exactly like the Phoenix V36.9 alpha sample
+    /// (`phoenix_v369_sample_alpha`): alpha is preserved, RGB stays zero.
+    /// The span was proven live at view creation; a span that no longer
+    /// reads back fails `InvalidDescriptor` here instead of sampling
+    /// fabricated texels. This is the measured wave-29/30 shape admitted
+    /// by the TEXRAW-SPARSE arm in the loader views (fmt65, 128x1).
+    fn read_sparse_texture_srv_level(
+        memory: &GuestMemory,
+        address: u64,
+        bytes: u64,
+        format: u32,
+        dimension: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<(TextureFormat, u32, u32, Vec<u8>), GraphicsError> {
+        Self::sparse_a8_texture_shape(bytes, format, dimension, width, height)?;
+        if address == 0 {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let size = usize::try_from(bytes).map_err(|_| GraphicsError::InvalidDescriptor)?;
+        let raw = Self::fill_uninit_buffer(
+            size,
+            GraphicsError::Unsupported("sparse A8 sample allocation"),
+            |buf| {
+                memory
+                    .read_bytes(address, buf)
+                    .map_err(|_| GraphicsError::InvalidDescriptor)
+            },
+        )?;
+        Ok((
+            TextureFormat::Rgba8Unorm,
+            width,
+            height,
+            phoenix_v369_expand_alpha(&raw),
+        ))
+    }
+
     /// Resolve a sampled 2D texture and sampler when an explicit-ABI pipeline
     /// declares `texture_bindings`, detiling tiled resources when recorded.
     fn resolve_explicit_abi_sampled(
@@ -1004,6 +1079,25 @@ impl GraphicsContext {
                     return Err(GraphicsError::ResourceLifetimeViolation);
                 }
                 self.read_sampled_texture_level_with_hash(resource, memory, format, level)?
+            }
+            Descriptor::SparseTextureSrv {
+                _address: address,
+                _bytes: bytes_len,
+                _format: tex_format,
+                _dimension: dimension,
+                _width: width,
+                _height: height,
+            } => {
+                let (format, width, height, bytes) = Self::read_sparse_texture_srv_level(
+                    memory,
+                    address,
+                    bytes_len,
+                    tex_format,
+                    dimension,
+                    width,
+                    height,
+                )?;
+                (format, width, height, bytes, None)
             }
             _ => return Err(GraphicsError::InvalidDescriptor),
         };
@@ -1238,6 +1332,30 @@ impl GraphicsContext {
             }
             return Ok(());
         }
+        if let Descriptor::SparseTextureSrv {
+            _bytes,
+            _format,
+            _dimension,
+            _width,
+            _height,
+            ..
+        } = srv
+        {
+            // No owning resource exists to check a device against, so the
+            // bound SRV heap's device is the provenance check available:
+            // a sparse view written for one device must not sample on
+            // another. The shape gate itself runs without guest memory
+            // here (preflight); the live read revalidates it at draw.
+            Self::sparse_a8_texture_shape(_bytes, _format, _dimension, _width, _height)?;
+            let heap_ok = bindings
+                .srv_heap
+                .and_then(|heap| self.descriptor_heaps.get(&heap))
+                .is_some_and(|heap| heap.device == device);
+            if !heap_ok {
+                return Err(GraphicsError::InvalidDescriptor);
+            }
+            return Ok(());
+        }
         let Descriptor::Srv { resource, .. } = srv else {
             return Err(GraphicsError::InvalidDescriptor);
         };
@@ -1398,6 +1516,25 @@ impl GraphicsContext {
                     return Err(GraphicsError::ResourceLifetimeViolation);
                 }
                 self.read_sampled_texture_level_with_hash(resource, memory, format, level)?
+            }
+            Descriptor::SparseTextureSrv {
+                _address: address,
+                _bytes: bytes_len,
+                _format: tex_format,
+                _dimension: dimension,
+                _width: width,
+                _height: height,
+            } => {
+                let (format, width, height, bytes) = Self::read_sparse_texture_srv_level(
+                    memory,
+                    address,
+                    bytes_len,
+                    tex_format,
+                    dimension,
+                    width,
+                    height,
+                )?;
+                (format, width, height, bytes, None)
             }
             _ => return Err(GraphicsError::InvalidDescriptor),
         };
@@ -2330,6 +2467,193 @@ mod proven_guest_backing_tests {
         assert!(
             g.read_sampled_texture_level(h, &m, TextureFormat::Bc1Unorm, 1)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn sparse_a8_strip_reads_live_and_expands_alpha() {
+        // The measured wave-29/30 shape: fmt65 (A8_UNORM), 128x1, one byte
+        // per texel over a live guest span with no owning Xenora resource.
+        let mut m = GuestMemory::new();
+        m.map_region(0x100000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let strip: Vec<u8> = (0..128u8).collect();
+        m.write_bytes(0x100000, &strip).unwrap();
+
+        let (format, width, height, bytes) = GraphicsContext::read_sparse_texture_srv_level(
+            &m, 0x100000, 128, 65, 2, 128, 1,
+        )
+        .unwrap();
+        assert_eq!(
+            (format, width, height),
+            (TextureFormat::Rgba8Unorm, 128, 1)
+        );
+        assert_eq!(bytes.len(), 128 * 4);
+        // A8 expansion preserves alpha and keeps RGB zero (the V36.9 rule).
+        assert_eq!(&bytes[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&bytes[17 * 4..17 * 4 + 4], &[0, 0, 0, 17]);
+        assert_eq!(&bytes[127 * 4..127 * 4 + 4], &[0, 0, 0, 127]);
+
+        // Live read: a guest rewrite is observed on the next sample.
+        m.write_bytes(0x100000 + 17, &[200]).unwrap();
+        let (_, _, _, bytes) =
+            GraphicsContext::read_sparse_texture_srv_level(&m, 0x100000, 128, 65, 2, 128, 1)
+                .unwrap();
+        assert_eq!(&bytes[17 * 4..17 * 4 + 4], &[0, 0, 0, 200]);
+
+        // Honest refusals, no fabricated texels: wrong format, wrong
+        // dimension, byte extent that is not width*height at 1 byte/texel,
+        // a null address, and a span that no longer reads back.
+        for args in [
+            (128u64, 61u32, 2u32, 128u32, 1u32),
+            (128, 65, 1, 128, 1),
+            (64, 65, 2, 128, 1),
+            (128, 65, 2, 0, 1),
+        ] {
+            let error = GraphicsContext::read_sparse_texture_srv_level(
+                &m, 0x100000, args.0, args.1, args.2, args.3, args.4,
+            )
+            .expect_err("unsupported sparse shape must be refused");
+            assert!(
+                matches!(error, GraphicsError::Unsupported(_)),
+                "shape refusal must be Unsupported, got {error:?}"
+            );
+        }
+        assert_eq!(
+            GraphicsContext::read_sparse_texture_srv_level(&m, 0, 128, 65, 2, 128, 1),
+            Err(GraphicsError::InvalidDescriptor)
+        );
+        assert_eq!(
+            GraphicsContext::read_sparse_texture_srv_level(&m, 0x200000, 128, 65, 2, 128, 1),
+            Err(GraphicsError::InvalidDescriptor)
+        );
+    }
+
+    #[test]
+    fn sparse_a8_strip_sampled_draw_executes() {
+        // End to end through the two arms that used to answer
+        // InvalidDescriptor for every SparseTextureSrv:
+        // validate_sampled_texture_binding and textured_draw_with_pipeline
+        // (software reference backend).
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let srv_heap = g.create_descriptor_heap(device, 0, 4, true).unwrap();
+        let sampler_heap = g.create_descriptor_heap(device, 1, 1, true).unwrap();
+
+        let mut m = GuestMemory::new();
+        m.map_region(0x100000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        // 64x1 here (the measured 128x1 shape is covered by the read-level
+        // test above): the software textured-draw path caps decoded
+        // texture extents at the loader's 64-wide fixture limit.
+        let strip: Vec<u8> = (0..64u8).collect();
+        m.write_bytes(0x100000, &strip).unwrap();
+
+        let srv_dest = g.cpu_descriptor_handle_for_heap_start(srv_heap).unwrap();
+        g.create_sparse_texture_srv(device, 0x100000, 64, 65, 2, 64, 1, srv_dest)
+            .unwrap();
+        let sampler_dest = g
+            .cpu_descriptor_handle_for_heap_start(sampler_heap)
+            .unwrap();
+        g.create_sampler(&SamplerDesc::point_clamp(), sampler_dest)
+            .unwrap();
+
+        // One textured triangle (position float4 + uv float4 per vertex,
+        // stride 32) covering a 4x1 viewport; u runs 0..1 across it.
+        let vertices = g
+            .create_committed_resource(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Buffer,
+                    width: 96,
+                    height: 1,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: false,
+                },
+                ResourceStates::COMMON,
+                None,
+            )
+            .unwrap();
+        let positions: [[f32; 4]; 3] = [
+            [-1.0, 1.0, 0.5, 1.0],
+            [3.0, 1.0, 0.5, 1.0],
+            [-1.0, -3.0, 0.5, 1.0],
+        ];
+        let texcoords: [[f32; 4]; 3] = [
+            [0.0, 0.5, 0.0, 0.0],
+            [1.0, 0.5, 0.0, 0.0],
+            [0.0, 0.5, 0.0, 0.0],
+        ];
+        {
+            let data = &mut g.resources.get_mut(&vertices).unwrap().data;
+            for (slot, (position, texcoord)) in
+                positions.iter().zip(&texcoords).enumerate()
+            {
+                for (word, value) in position
+                    .iter()
+                    .chain(texcoord.iter())
+                    .enumerate()
+                {
+                    let at = slot * 32 + word * 4;
+                    data[at..at + 4].copy_from_slice(&value.to_le_bytes());
+                }
+            }
+        }
+
+        let signature = RootSignature {
+            preserve_equal_com_layout: false,
+            device,
+            model: Rts0RootSignature {
+                version: 0,
+                flags: 0,
+                parameters: Vec::new(),
+                static_samplers: Vec::new(),
+            },
+            srv: Some(RequiredTableBinding {
+                parameter: 0,
+                descriptor_offset: 0,
+            }),
+            sampler: Some(RequiredTableBinding {
+                parameter: 1,
+                descriptor_offset: 0,
+            }),
+        };
+        let mut bindings = TableBindings::default();
+        bindings.srv_heap = Some(srv_heap.id);
+        bindings.sampler_heap = Some(sampler_heap.id);
+        bindings.tables[0] = Some(g.gpu_descriptor_handle_for_heap_start(srv_heap).unwrap());
+        bindings.tables[1] =
+            Some(g.gpu_descriptor_handle_for_heap_start(sampler_heap).unwrap());
+        bindings.table_revisions[0] = Some(g.descriptor_heap_revision(srv_heap).unwrap());
+        bindings.table_revisions[1] =
+            Some(g.descriptor_heap_revision(sampler_heap).unwrap());
+
+        g.validate_sampled_texture_binding(&bindings, &signature, device, None)
+            .unwrap();
+        let (pixels, coverage) = g
+            .textured_draw_with_pipeline(
+                &m,
+                &bindings,
+                &signature,
+                (Some(vertices), 0, 32),
+                [0, 1, 2],
+                ((4, 1), [9, 9, 9, 9]),
+                (None, GraphicsBackendId::SoftwareReference),
+                None,
+            )
+            .unwrap();
+        assert_eq!(coverage, vec![true; 4]);
+        // Barycentric u at pixel centres (x+0.5)/8 over the 64-wide strip:
+        // texel indexes 4, 12, 20, 28; strip[i] == i, expanded as A8.
+        assert_eq!(
+            pixels,
+            vec![
+                0, 0, 0, 4, //
+                0, 0, 0, 12, //
+                0, 0, 0, 20, //
+                0, 0, 0, 28,
+            ]
         );
     }
 }

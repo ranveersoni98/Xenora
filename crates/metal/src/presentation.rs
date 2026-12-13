@@ -2731,23 +2731,28 @@ impl PresentFrame<'_> {
         // the upload below. The destination extent is the viewport
         // rectangle the quad draws into (the full target for the 16:9
         // presets), matching the Swift stage's aspect-fitted output.
-        let spatial_prepared = if self.presenter.metalfx_mode == MetalFxMode::Spatial {
-            self.spatial_requested = true;
-            let config = MetalFxSpatialConfig::new(
-                (src_width, src_height),
-                (viewport_rect.2, viewport_rect.3),
-            );
-            self.presenter
-                .spatial_stage
-                .ensure(&self.presenter.device, config)
-        } else {
-            None
-        };
-        let required_usage = spatial_prepared
-            .as_ref()
-            .map_or(MTLTextureUsage::ShaderRead, |prepared| {
+        let metalfx_prepared =
+            if self.presenter.metalfx_mode == MetalFxMode::Spatial {
+                self.spatial_requested = true;
+                Some(self.presenter.prepare_metalfx_stage(
+                    (src_width, src_height),
+                    (viewport_rect.2, viewport_rect.3),
+                ))
+            } else {
+                None
+            };
+        let required_usage = match &metalfx_prepared {
+            Some(PreparedMetalFxStage::Spatial(prepared)) => {
                 MTLTextureUsage::ShaderRead | prepared.required_color_usage
-            });
+            }
+            Some(PreparedMetalFxStage::Lanczos(prepared)) => {
+                MTLTextureUsage::ShaderRead | prepared.required_usage
+            }
+            _ => MTLTextureUsage::ShaderRead,
+        };
+        if let Some(PreparedMetalFxStage::Conventional { lanczos_requested }) = &metalfx_prepared {
+            self.lanczos_requested = *lanczos_requested;
+        }
 
         let src_texture = self.presenter.acquire_reusable_source_texture(
             sequence,
@@ -2782,14 +2787,28 @@ impl PresentFrame<'_> {
         // covers the headless ring: the quad still writes the ring
         // texture, it just samples the intermediate first.
         let mut sampled_texture = src_texture.clone();
-        if let Some(prepared) = &spatial_prepared
-            && self
-                .presenter
-                .spatial_stage
-                .encode(&self.command, &src_texture)
-        {
-            self.spatial_encoded = true;
-            sampled_texture = prepared.output_texture.clone();
+        match &metalfx_prepared {
+            Some(PreparedMetalFxStage::Spatial(prepared))
+                if self
+                    .presenter
+                    .spatial_stage
+                    .encode(&self.command, &src_texture) =>
+            {
+                self.spatial_encoded = true;
+                sampled_texture = prepared.output_texture.clone();
+            }
+            Some(PreparedMetalFxStage::Lanczos(prepared)) => {
+                self.lanczos_requested = true;
+                if self
+                    .presenter
+                    .lanczos_stage
+                    .encode(&self.command, &src_texture)
+                {
+                    self.lanczos_encoded = true;
+                    sampled_texture = prepared.output_texture.clone();
+                }
+            }
+            _ => {}
         }
 
         self.encode_present_quad(
@@ -2974,19 +2993,30 @@ impl PresentFrame<'_> {
         let mut sampled_texture: Retained<ProtocolObject<dyn MTLTexture>> = Message::retain(source);
         if self.presenter.metalfx_mode == MetalFxMode::Spatial {
             self.spatial_requested = true;
-            let config = MetalFxSpatialConfig::new(
-                (src_width, src_height),
-                (viewport_rect.2, viewport_rect.3),
-            );
-            if let Some(prepared) = self
+            match self
                 .presenter
-                .spatial_stage
-                .ensure(&self.presenter.device, config)
-                && source.usage().contains(prepared.required_color_usage)
-                && self.presenter.spatial_stage.encode(&self.command, source)
+                .prepare_metalfx_stage((src_width, src_height), (viewport_rect.2, viewport_rect.3))
             {
-                self.spatial_encoded = true;
-                sampled_texture = prepared.output_texture.clone();
+                PreparedMetalFxStage::Spatial(prepared)
+                    if source.usage().contains(prepared.required_color_usage)
+                        && self.presenter.spatial_stage.encode(&self.command, source) =>
+                {
+                    self.spatial_encoded = true;
+                    sampled_texture = prepared.output_texture.clone();
+                }
+                PreparedMetalFxStage::Lanczos(prepared) => {
+                    self.lanczos_requested = true;
+                    if self.presenter.lanczos_stage.encode(&self.command, source) {
+                        self.lanczos_encoded = true;
+                        sampled_texture = prepared.output_texture.clone();
+                    }
+                }
+                PreparedMetalFxStage::Conventional { lanczos_requested } => {
+                    self.lanczos_requested = lanczos_requested;
+                }
+                // Spatial prepared but the usage guard or the encode
+                // refused: the source texture is sampled directly.
+                PreparedMetalFxStage::Spatial(_) => {}
             }
         }
 
@@ -3155,6 +3185,11 @@ impl PresentFrame<'_> {
                 self.presenter.stats.spatial_encoded_frames += 1;
             } else if self.spatial_requested {
                 self.presenter.stats.spatial_bypassed_frames += 1;
+            }
+            if self.lanczos_encoded {
+                self.presenter.stats.lanczos_encoded_frames += 1;
+            } else if self.lanczos_requested {
+                self.presenter.stats.lanczos_bypassed_frames += 1;
             }
             if wait {
                 self.presenter.retire_through(self.sequence)?;

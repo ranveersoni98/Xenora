@@ -1694,4 +1694,114 @@ fn lock_cmpxchg_spin_progresses_across_coalesced_slices() {
     assert!(cpu.get(Register::Rbp) & 0xFFFF_FFFF > 0);
 }
 
+/// BareMetalVI #1067 shape: a `SAR`/`SHL` by CL whose masked count is
+/// zero must leave the destination and every flag exactly as the
+/// preceding `CMP` left them (Intel SDM: the count is masked first, and
+/// a zero masked count changes nothing). #1067 was a lifted-code bug
+/// where the zero-count path still wrote flags (PF flipped). Xenora
+/// lowers ordinary shifts through the shared semantics, whose
+/// `shift()` returns `None` on a masked-zero count; this pins that at
+/// the DBT level against hand-derived SDM expectations, plus the
+/// CL=200 cases (masked to 8) the #1067 report called out.
+#[cfg(test)]
+#[test]
+fn shift_by_cl_masked_zero_preserves_flags_in_dbt() {
+    use crate::cpu::Interpreter;
+    // mov edx, 0x8d; cmp edx, 0   -> CF=0 ZF=0 SF=0 PF=1 OF=0 (0x8d: four bits)
+    const CMP_PF: [u8; 8] = [0xBA, 0x8D, 0x00, 0x00, 0x00, 0x83, 0xFA, 0x00];
+    fn run_both(code_parts: &[&[u8]]) -> (CpuState, CpuState) {
+        let mut code: Vec<u8> = Vec::new();
+        for part in code_parts {
+            code.extend_from_slice(part);
+        }
+        code.push(0xF4); // hlt
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(
+                0x1000,
+                code.len(),
+                MemoryPermissions::READ_WRITE_EXECUTE,
+                &code,
+            )
+            .unwrap();
+        let mut dbt_cpu = CpuState::new(0x1000, 0);
+        let mut engine = DbtEngine::new(64 * 1024).unwrap();
+        let dbt = engine.run(&mut dbt_cpu, &mut memory, 64);
+        assert_eq!(dbt.exit_reason, ExitReason::Halt);
+        let mut interp_cpu = CpuState::new(0x1000, 0);
+        let mut interp_memory = GuestMemory::new();
+        interp_memory
+            .map_region_with_data(
+                0x1000,
+                code.len(),
+                MemoryPermissions::READ_WRITE_EXECUTE,
+                &code,
+            )
+            .unwrap();
+        let interp = Interpreter::new(interp_cpu.clone(), &mut interp_memory, 64).run();
+        assert_eq!(interp.exit_reason, ExitReason::Halt);
+        interp_cpu = interp.final_state;
+        assert_eq!(dbt_cpu, interp_cpu, "DBT and interpreter diverged");
+        (dbt_cpu, interp_cpu)
+    }
+    let mov_ecx = |cl: u8| [0xB9, cl, 0x00, 0x00, 0x00];
+    // sar eax, cl with CL=64: masked count 0 on a 32-bit operand.
+    let (cpu, _) = run_both(&[
+        &mov_ecx(64),
+        &[0xB8, 0x00, 0x00, 0x00, 0x80], // mov eax, 0x80000000
+        &CMP_PF,
+        &[0xD3, 0xF8], // sar eax, cl
+    ]);
+    assert_eq!(cpu.get(Register::Rax), 0x8000_0000);
+    assert!(cpu.flags.pf, "masked-zero sar clobbered PF");
+    assert!(!cpu.flags.cf && !cpu.flags.zf && !cpu.flags.sf && !cpu.flags.of);
+    // shl eax, cl with CL=0.
+    let (cpu, _) = run_both(&[
+        &mov_ecx(0),
+        &[0xB8, 0x00, 0x00, 0x00, 0x80],
+        &CMP_PF,
+        &[0xD3, 0xE0], // shl eax, cl
+    ]);
+    assert_eq!(cpu.get(Register::Rax), 0x8000_0000);
+    assert!(cpu.flags.pf, "zero-count shl clobbered PF");
+    assert!(!cpu.flags.cf && !cpu.flags.zf && !cpu.flags.sf && !cpu.flags.of);
+    // shr eax, cl with CL=128: masked count 0 on a 32-bit operand.
+    let (cpu, _) = run_both(&[
+        &mov_ecx(128),
+        &[0xB8, 0x34, 0x12, 0x00, 0x80],
+        &CMP_PF,
+        &[0xD3, 0xE8], // shr eax, cl
+    ]);
+    assert_eq!(cpu.get(Register::Rax), 0x8000_1234_u64 & 0xFFFF_FFFF);
+    assert!(cpu.flags.pf, "masked-zero shr clobbered PF");
+    // sar eax, cl with CL=200: masked to 8. 0x80000000 sar 8 = 0xFF800000,
+    // CF = bit 7 of the source = 0, SF=1, PF=1 (low byte 0x00), ZF=0.
+    let (cpu, _) = run_both(&[
+        &mov_ecx(200),
+        &[0xB8, 0x00, 0x00, 0x00, 0x80],
+        &CMP_PF,
+        &[0xD3, 0xF8],
+    ]);
+    assert_eq!(cpu.get(Register::Rax), 0xFF80_0000);
+    assert!(!cpu.flags.cf && cpu.flags.sf && cpu.flags.pf && !cpu.flags.zf);
+    // shl rax, cl (64-bit) with CL=64: masked count 0.
+    let (cpu, _) = run_both(&[
+        &mov_ecx(64),
+        &[0x48, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80], // mov rax, 0x8000000000000001
+        &CMP_PF,
+        &[0x48, 0xD3, 0xE0], // shl rax, cl
+    ]);
+    assert_eq!(cpu.get(Register::Rax), 0x8000_0000_0000_0001);
+    assert!(cpu.flags.pf && !cpu.flags.cf && !cpu.flags.zf && !cpu.flags.sf);
+    // sar rax, cl (64-bit) with CL=200: masked to 8.
+    let (cpu, _) = run_both(&[
+        &mov_ecx(200),
+        &[0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80], // mov rax, i64::MIN
+        &CMP_PF,
+        &[0x48, 0xD3, 0xF8], // sar rax, cl
+    ]);
+    assert_eq!(cpu.get(Register::Rax), 0xFF80_0000_0000_0000);
+    assert!(!cpu.flags.cf && cpu.flags.sf && !cpu.flags.zf);
+}
+
 // PHOENIX_FIRST_LIGHT_V26

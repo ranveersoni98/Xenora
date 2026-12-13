@@ -747,9 +747,11 @@ impl Inner {
         };
         if state.address.is_none() {
             let size = state.vtable.len() * 8;
-            let address = memory
-                .map_heap_allocation(heap, size)
-                .map_err(|_| ExitReason::IllegalInstruction(0xfe))?;
+            // A heap-map failure is a refusal (`None` above), not a guest
+            // trap: the reference objects are static and never fail here.
+            let Ok(address) = memory.map_heap_allocation(heap, size) else {
+                return Ok(None);
+            };
             let mut data = Vec::with_capacity(size);
             for method in &state.vtable {
                 data.extend_from_slice(&method.to_le_bytes());
@@ -763,9 +765,9 @@ impl Inner {
         let Some(vtable) = state.address else {
             return Ok(None);
         };
-        let address = memory
-            .map_heap_allocation(heap, OBJECT_HEADER)
-            .map_err(|_| ExitReason::IllegalInstruction(0xfe))?;
+        let Ok(address) = memory.map_heap_allocation(heap, OBJECT_HEADER) else {
+            return Ok(None);
+        };
         let mut data = vec![0_u8; OBJECT_HEADER];
         data[..8].copy_from_slice(&vtable.to_le_bytes());
         data[8..12].copy_from_slice(&1_u32.to_le_bytes());
@@ -5264,6 +5266,48 @@ mod tests {
             call(&registry, &mut memory, "UninitializeApiImpl", [0; 4]),
             S_OK
         );
+    }
+
+    #[test]
+    fn query_api_impl_at_the_threading_object_limit_refuses_instead_of_trapping() {
+        let (_state, registry, _private, mut memory) = setup();
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                "InitializeApiImplEx2",
+                [10002, 7901, 2, 0]
+            ),
+            S_OK
+        );
+        memory.write_bytes(0x10000, &THREADING_CLASS).unwrap();
+        memory.write_bytes(0x10010, &THREADING_CLASS).unwrap();
+        for _ in 0..OBJECT_LIMIT {
+            memory.write_u64(0x10020, u64::MAX).unwrap();
+            assert_eq!(
+                call(
+                    &registry,
+                    &mut memory,
+                    "QueryApiImpl",
+                    [0x10000, 0x10010, 0x10020, 0]
+                ),
+                S_OK
+            );
+            assert_ne!(memory.read_u64(0x10020).unwrap(), 0);
+        }
+        // The next query is a plain refusal with a zeroed output, never
+        // a guest trap (the heap-map failures take the same `None` path).
+        memory.write_u64(0x10020, u64::MAX).unwrap();
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                "QueryApiImpl",
+                [0x10000, 0x10010, 0x10020, 0]
+            ),
+            ERROR_NOT_SUPPORTED
+        );
+        assert_eq!(memory.read_u64(0x10020).unwrap(), 0);
     }
 
     #[test]

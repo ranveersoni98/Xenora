@@ -125,7 +125,9 @@ impl GraphicsContext {
                         }
                     }
                     match srv {
-                        Descriptor::Srv { .. } | Descriptor::PhoenixV17MsaaSrv { .. } => srv,
+                        Descriptor::Srv { .. }
+                        | Descriptor::PhoenixV17MsaaSrv { .. }
+                        | Descriptor::SparseTextureSrv { .. } => srv,
                         _ => return Err(GraphicsError::InvalidDescriptor),
                     }
                 }
@@ -260,6 +262,31 @@ impl GraphicsContext {
                         return Err(GraphicsError::ResourceLifetimeViolation);
                     }
                     let (f, w, h, b) = self.phoenix_v369_sample_alpha(resource, device, memory)?;
+                    (f, w, h, b, None)
+                }
+                Descriptor::SparseTextureSrv {
+                    _address: address,
+                    _bytes: bytes_len,
+                    _format: tex_format,
+                    _dimension: dimension,
+                    _width: width,
+                    _height: height,
+                } => {
+                    // Sparse A8 strip over a live guest span with no
+                    // owning Xenora resource: same live-read expansion
+                    // as the textured paths. No target aliasing check is
+                    // possible or needed (there is no resource handle);
+                    // the shape gate and the live guest read are the
+                    // provenance checks.
+                    let (f, w, h, b) = Self::read_sparse_texture_srv_level(
+                        memory,
+                        address,
+                        bytes_len,
+                        tex_format,
+                        dimension,
+                        width,
+                        height,
+                    )?;
                     (f, w, h, b, None)
                 }
                 // A real null SRV has specific per-format behavior. No fake

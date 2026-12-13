@@ -912,6 +912,23 @@ fn parse_stall_threshold_s(cix_trace: bool, raw: Option<&str>) -> u64 {
         .unwrap_or(20)
 }
 
+/// Whether the stall-breaker (`force_longparked_semaphore_tokens`) is on:
+/// opt-in only (`XENORA_STALL_BREAKER=1`/`on`/`true`), default off. A forced
+/// token is a guest-visible semaphore completion fabricated with no matching
+/// `ReleaseSemaphore` post, so any waiter that trusts count==items (a
+/// producer/consumer ring: wake means a slot was pushed) can consume an
+/// empty slot — the Bink-ring NULL-this shape (case ii). Windows never
+/// fabricates such a completion, and every other wake path here retries
+/// without completing (the resume predicate stays authoritative), so the
+/// breaker is kept only as an explicit diagnostic for the lost-post graph
+/// freeze it was written for, never as a default. The previous default-on
+/// (`!= "0"`) inverted that: a live run needed the env var to stop it.
+fn stall_breaker_enabled_from(raw: Option<&str>) -> bool {
+    let Some(raw) = raw else { return false };
+    let raw = raw.trim();
+    raw == "1" || raw.eq_ignore_ascii_case("on") || raw.eq_ignore_ascii_case("true")
+}
+
 // `os_signpost` (Instruments) intervals for `turn` and the nested
 // `pump_graphics` call, gated by the existing scheduler trace flag
 // (`cix_trace`, `XENORA_CIX_SCHED_TRACE`, latched in `Scheduler::new`):
@@ -1387,8 +1404,9 @@ impl Scheduler {
             wake_front_inserted: Mutex::new(Vec::new()),
             blocked_since_turn: Mutex::new(std::collections::BTreeMap::new()),
             forced_semaphore_turn: Mutex::new(std::collections::BTreeMap::new()),
-            stall_breaker_enabled: std::env::var("XENORA_STALL_BREAKER").ok().as_deref()
-                != Some("0"),
+            stall_breaker_enabled: stall_breaker_enabled_from(
+                std::env::var("XENORA_STALL_BREAKER").ok().as_deref(),
+            ),
             latch_stall: Mutex::new(LatchStallState::default()),
             deadlock_cycle: Mutex::new(DeadlockCycleState::default()),
             watchdog_feeding: std::env::var("XENORA_WATCHDOG_FEED").ok().as_deref() != Some("0"),
@@ -2517,8 +2535,11 @@ impl Scheduler {
     /// (the wr13 graph freeze shape: registry/guest lock words sampled
     /// free while semaphore waiters stayed parked) — is recovered on
     /// the forced wake. Token-as-lock semaphores (`maximum == 1`) are
-    /// excluded inside `force_semaphore_token`. Disabled by
-    /// `XENORA_STALL_BREAKER=0`.
+    /// excluded inside `force_semaphore_token`. Opt-in only since the
+    /// Bink-ring audit: a forced token fabricates a completion no producer
+    /// posted, so default runs never inject one (see
+    /// `stall_breaker_enabled_from`); `XENORA_STALL_BREAKER=1` re-enables
+    /// this lost-post recovery for diagnosis.
     fn force_longparked_semaphore_tokens(&self, turns: usize) {
         const MIN_AGE_TURNS: usize = 50_000;
         const MIN_INTERVAL_TURNS: usize = 4_096;
@@ -4203,7 +4224,7 @@ mod wake_gate_tests {
 mod stall_tests {
     use super::{
         SpinSample, SpinTrack, StallState, parse_stall_threshold_s, spin_count_next,
-        top_spin_sample,
+        stall_breaker_enabled_from, top_spin_sample,
     };
     use std::collections::BTreeMap;
     use std::time::{Duration, Instant};
@@ -4230,6 +4251,20 @@ mod stall_tests {
             None,
             threshold_s,
         )
+    }
+
+    #[test]
+    fn stall_breaker_is_opt_in_only() {
+        // Default off (unset, "0", junk): no fabricated semaphore completions
+        // in a normal run, so a ring consumer can never be woken past an
+        // empty slot by the breaker. Explicit opt-ins turn it on.
+        assert!(!stall_breaker_enabled_from(None));
+        assert!(!stall_breaker_enabled_from(Some("0")));
+        assert!(!stall_breaker_enabled_from(Some("off")));
+        assert!(!stall_breaker_enabled_from(Some("junk")));
+        assert!(stall_breaker_enabled_from(Some("1")));
+        assert!(stall_breaker_enabled_from(Some(" on ")));
+        assert!(stall_breaker_enabled_from(Some("TRUE")));
     }
 
     #[test]

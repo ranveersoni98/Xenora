@@ -2528,12 +2528,14 @@ impl GraphicsContext {
         bytes: u64,
         format: u32,
         dimension: u32,
+        width: u32,
+        height: u32,
         dest: CpuDescriptorHandle,
     ) -> Result<(), GraphicsError> {
         if !self.devices.contains_key(&device) {
             return Err(GraphicsError::InvalidDeviceHandle);
         }
-        if bytes == 0 || base.checked_add(bytes).is_none() {
+        if bytes == 0 || width == 0 || height == 0 || base.checked_add(bytes).is_none() {
             return Err(GraphicsError::InvalidDescriptor);
         }
         self.write_descriptor(
@@ -2544,6 +2546,8 @@ impl GraphicsContext {
                 _bytes: bytes,
                 _format: format,
                 _dimension: dimension,
+                _width: width,
+                _height: height,
             },
             Some(device),
         )

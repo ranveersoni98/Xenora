@@ -16,7 +16,7 @@ use crate::cpu::ExitReason;
 use crate::imports::{CallbackStart, CallbackStep, CallbackTask, ImportRegistry};
 use crate::memory::{GuestMemory, MemoryError};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 const ERROR_GEN_FAILURE: u32 = 31;
 const ERROR_TIMEOUT: u32 = 1460;
@@ -1225,6 +1225,52 @@ pub(super) fn resume_sleep(
     })
 }
 
+/// Opt-in address-wait trace (`XENORA_FUTEX_TRACE=1`), for discriminating
+/// a guest futex wait that completed on a genuine value change from one
+/// that completed on timeout, or a wake that was correctly re-blocked
+/// because the watched word never moved. Sampled like the event trace:
+/// the first 200 transitions per `(kind, address)`, then every 10,000th,
+/// so a churny lock futex cannot flood the log. Off by default; the
+/// gate is read once and the off path allocates nothing.
+fn futex_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("XENORA_FUTEX_TRACE").is_some_and(|v| v == "1"))
+}
+
+const FUTEX_TRACE_PARK: u8 = 0;
+const FUTEX_TRACE_IMMEDIATE: u8 = 1;
+const FUTEX_TRACE_VALUE_CHANGED: u8 = 2;
+const FUTEX_TRACE_WOKEN_UNCHANGED: u8 = 3;
+const FUTEX_TRACE_TIMEOUT: u8 = 4;
+const FUTEX_TRACE_WAKE: u8 = 5;
+
+/// Whether the `count`-th transition (1-based) for one `(kind, address)`
+/// pair is logged: the first 200, then every 10,000th.
+fn futex_trace_due(count: u64) -> bool {
+    count <= 200 || count % 10_000 == 0
+}
+
+fn futex_trace_wanted(kind: u8, address: u64) -> bool {
+    if !futex_trace_enabled() {
+        return false;
+    }
+    static COUNTS: OnceLock<Mutex<BTreeMap<(u8, u64), u64>>> = OnceLock::new();
+    let counts = COUNTS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut counts = counts.lock().expect("futex trace counters");
+    let count = counts.entry((kind, address)).or_default();
+    *count = count.saturating_add(1);
+    futex_trace_due(*count)
+}
+
+/// Little-endian word formed by the first `width` bytes (width 1, 2, 4 or 8).
+fn futex_word(bytes: &[u8; 8], width: usize) -> u64 {
+    let mut word = 0u64;
+    for (index, byte) in bytes[..width].iter().enumerate() {
+        word |= u64::from(*byte) << (index * 8);
+    }
+    word
+}
+
 /// `WaitOnAddress`: TRUE when the address no longer holds the compared value,
 /// FALSE with the last error when the wait expires or never starts. The first
 /// entry of a resumed thread only completes the wait it parked in.
@@ -1254,6 +1300,14 @@ pub(super) fn wait_on_address(
         .read_bytes(compare, &mut comparing[..width])
         .map_err(fault)?;
     if value != comparing {
+        if futex_trace_wanted(FUTEX_TRACE_IMMEDIATE, address) {
+            eprintln!(
+                "[futex-trace] immediate teb={teb:#x} addr={address:#x} width={width} compare={:#x} current={:#x} gen={}",
+                futex_word(&comparing, width),
+                futex_word(&value, width),
+                state.hooks.wake_generation()
+            );
+        }
         return Ok(true);
     }
 
@@ -1274,12 +1328,26 @@ pub(super) fn wait_on_address(
         size: width as u8,
     };
     table.waits.insert(teb, Pending::Address(pending));
+    drop(table);
+    if futex_trace_wanted(FUTEX_TRACE_PARK, address) {
+        eprintln!(
+            "[futex-trace] park teb={teb:#x} addr={address:#x} width={width} compare={:#x} timeout={timeout} gen={}",
+            futex_word(&comparing, width),
+            state.hooks.wake_generation()
+        );
+    }
     Err(ExitReason::GuestBlocked)
 }
 
 /// `WakeByAddressSingle` and `WakeByAddressAll`: wake one or every wait parked
 /// on the address. Waking never fails, as the contract documents.
 pub(super) fn wake_by_address(state: &ServicesState, address: u64, all: bool) {
+    if futex_trace_wanted(FUTEX_TRACE_WAKE, address) {
+        eprintln!(
+            "[futex-trace] wake addr={address:#x} all={all} gen={}",
+            state.hooks.wake_generation()
+        );
+    }
     state.wake_address(address, all);
 }
 
@@ -1308,6 +1376,16 @@ fn resume_address_wait(
         let mut table = state.threads.lock().expect("guest thread table");
         table.waits.remove(&teb);
         drop(table);
+        if futex_trace_wanted(FUTEX_TRACE_VALUE_CHANGED, wait.address) {
+            eprintln!(
+                "[futex-trace] value-changed teb={teb:#x} addr={:#x} width={width} compare={:#x} current={:#x} woken={} gen={}",
+                wait.address,
+                futex_word(&wait.compare, width),
+                futex_word(&current, width),
+                wait.woken,
+                state.hooks.wake_generation()
+            );
+        }
         return Some(Ok(1));
     }
     if wait.woken {
@@ -1318,6 +1396,14 @@ fn resume_address_wait(
             pending.woken = false;
         }
         drop(table);
+        if futex_trace_wanted(FUTEX_TRACE_WOKEN_UNCHANGED, wait.address) {
+            eprintln!(
+                "[futex-trace] woken-unchanged-reblock teb={teb:#x} addr={:#x} width={width} value={:#x} gen={}",
+                wait.address,
+                futex_word(&current, width),
+                state.hooks.wake_generation()
+            );
+        }
         return Some(Err(ExitReason::GuestBlocked));
     }
     if wait
@@ -1329,6 +1415,14 @@ fn resume_address_wait(
     let mut table = state.threads.lock().expect("guest thread table");
     table.waits.remove(&teb);
     drop(table);
+    if futex_trace_wanted(FUTEX_TRACE_TIMEOUT, wait.address) {
+        eprintln!(
+            "[futex-trace] timeout-complete teb={teb:#x} addr={:#x} width={width} value={:#x} gen={}",
+            wait.address,
+            futex_word(&current, width),
+            state.hooks.wake_generation()
+        );
+    }
     Some(state.fail(teb, ERROR_TIMEOUT, 0))
 }
 
@@ -2057,6 +2151,42 @@ mod phoenix_xvii_batch04_sync_tests {
             Ok(7)
         );
         assert_eq!(memory.read_u64(0x10000 + CS_SPIN), Ok(23));
+    }
+}
+
+#[cfg(test)]
+mod futex_trace_tests {
+    use super::*;
+
+    #[test]
+    fn futex_trace_due_logs_first_200_then_every_10000th() {
+        assert!(futex_trace_due(1));
+        assert!(futex_trace_due(200));
+        assert!(!futex_trace_due(201));
+        assert!(!futex_trace_due(9_999));
+        assert!(futex_trace_due(10_000));
+        assert!(!futex_trace_due(10_001));
+        assert!(futex_trace_due(20_000));
+    }
+
+    #[test]
+    fn futex_word_reads_only_the_watched_width() {
+        let bytes = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+        assert_eq!(futex_word(&bytes, 1), 0x01);
+        assert_eq!(futex_word(&bytes, 2), 0x0201);
+        assert_eq!(futex_word(&bytes, 4), 0x0403_0201);
+        assert_eq!(futex_word(&bytes, 8), 0x0807_0605_0403_0201);
+    }
+
+    #[test]
+    fn futex_trace_is_off_unless_the_environment_asks_for_it() {
+        // The shared test process must not have opted in; when it has,
+        // this assertion is not meaningful and the gate itself (read
+        // once into a OnceLock) is the mechanism under test elsewhere.
+        if std::env::var_os("XENORA_FUTEX_TRACE").is_none() {
+            assert!(!futex_trace_enabled());
+            assert!(!futex_trace_wanted(FUTEX_TRACE_PARK, 0x1000));
+        }
     }
 }
 

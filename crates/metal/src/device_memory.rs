@@ -6,6 +6,10 @@ use objc2_metal::{MTLArgumentBuffersTier, MTLDevice, MTLGPUFamily};
 
 use crate::NativeCompute;
 
+/// Least margin between the effective working-set budget and the target
+/// derived from it (see [`MetalDeviceMemory::target_bytes`]).
+const MIN_WORKING_SET_MARGIN_BYTES: u64 = 256 << 20;
+
 /// Separate device readings. Allocated bytes may also appear in process memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MetalDeviceMemory {
@@ -73,6 +77,63 @@ impl MetalDeviceMemory {
     pub fn over_working_set(&self) -> bool {
         self.recommended_working_set_bytes > 0
             && self.allocated_bytes > self.recommended_working_set_bytes
+    }
+
+    /// Effective working-set budget in bytes: the recommended working set,
+    /// lowered to `asked_bytes` when the caller names a smaller cap
+    /// (`asked_bytes == 0` names none). Returns 0 when the recommendation
+    /// is unknown (zero), in which case no clamp can be derived from this
+    /// snapshot. This is the one place the advisory recommendation becomes
+    /// a concrete budget; callers that allocate against it should compare
+    /// a single allocation (or their own cumulative total) against this
+    /// value instead of ignoring the recommendation entirely.
+    #[must_use]
+    pub fn budget_bytes(&self, asked_bytes: u64) -> u64 {
+        if self.recommended_working_set_bytes == 0 {
+            return 0;
+        }
+        if asked_bytes == 0 {
+            self.recommended_working_set_bytes
+        } else {
+            self.recommended_working_set_bytes.min(asked_bytes)
+        }
+    }
+
+    /// Target the device should stay under: the effective budget less a
+    /// sixteenth of it, with a least margin of
+    /// [`MIN_WORKING_SET_MARGIN_BYTES`]. Saturates at 0 for budgets at or
+    /// below the margin. The target is an eviction/pressure signal for
+    /// callers that can shed cached resources, not an allocation refusal:
+    /// exceeding the budget itself does not fault by contract, but a
+    /// device driven to its recommendation has been observed to fault, so
+    /// new work should be refused well before the target is reached by
+    /// callers that enforce one.
+    #[must_use]
+    pub fn target_bytes(&self, asked_bytes: u64) -> u64 {
+        let budget = self.budget_bytes(asked_bytes);
+        budget.saturating_sub((budget / 16).max(MIN_WORKING_SET_MARGIN_BYTES))
+    }
+
+    /// Bytes between the allocated total (plus `grown_bytes` allocated
+    /// since this snapshot) and [`Self::target_bytes`]; 0 at or past the
+    /// target, and 0 when the recommendation is unknown.
+    #[must_use]
+    pub fn room_to_target_bytes(&self, asked_bytes: u64, grown_bytes: u64) -> u64 {
+        self.target_bytes(asked_bytes)
+            .saturating_sub(self.allocated_bytes.saturating_add(grown_bytes))
+    }
+
+    /// Bytes the allocated total (plus `grown_bytes` since this snapshot)
+    /// is past [`Self::target_bytes`]; 0 at or under the target, and 0
+    /// when the recommendation is unknown (no comparison is possible).
+    #[must_use]
+    pub fn bytes_over_target(&self, asked_bytes: u64, grown_bytes: u64) -> u64 {
+        if self.recommended_working_set_bytes == 0 {
+            return 0;
+        }
+        self.allocated_bytes
+            .saturating_add(grown_bytes)
+            .saturating_sub(self.target_bytes(asked_bytes))
     }
 
     /// Advisory classification of this snapshot; see [`ResidencyAdvice`].
@@ -191,6 +252,52 @@ mod tests {
     fn headroom_saturates_rather_than_wrapping() {
         assert_eq!(snapshot(0, u64::MAX).working_set_headroom(), Some(i64::MAX));
         assert_eq!(snapshot(u64::MAX, 1).working_set_headroom(), Some(i64::MIN));
+    }
+
+    #[test]
+    fn budget_is_recommendation_lowered_by_asked_cap() {
+        let reading = snapshot(0, 1600);
+        assert_eq!(reading.budget_bytes(0), 1600);
+        assert_eq!(reading.budget_bytes(2000), 1600);
+        assert_eq!(reading.budget_bytes(800), 800);
+        // Unknown recommendation: no budget is derivable at any ask.
+        let unknown = snapshot(0, 0);
+        assert_eq!(unknown.budget_bytes(0), 0);
+        assert_eq!(unknown.budget_bytes(800), 0);
+    }
+
+    #[test]
+    fn target_leaves_a_sixteenth_margin_with_a_least_floor() {
+        // 16 GiB budget: margin is a sixteenth (1 GiB), above the floor.
+        let gib = 1u64 << 30;
+        let reading = snapshot(0, 16 * gib);
+        assert_eq!(reading.target_bytes(0), 15 * gib);
+        // An asked cap lowers the budget the target derives from.
+        assert_eq!(reading.target_bytes(8 * gib), 8 * gib - gib / 2);
+        // Small budget: the 256 MiB least margin saturates the target.
+        let small = snapshot(0, 128 << 20);
+        assert_eq!(small.target_bytes(0), 0);
+        assert_eq!(snapshot(0, 0).target_bytes(0), 0);
+    }
+
+    #[test]
+    fn room_and_over_target_account_for_grown_bytes_and_saturate() {
+        let gib = 1u64 << 30;
+        // Target is 15 GiB on a 16 GiB recommendation.
+        let reading = snapshot(14 * gib, 16 * gib);
+        assert_eq!(reading.room_to_target_bytes(0, 0), gib);
+        assert_eq!(reading.bytes_over_target(0, 0), 0);
+        // Growth since the snapshot counts toward the target.
+        assert_eq!(reading.room_to_target_bytes(0, gib / 2), gib / 2);
+        assert_eq!(reading.bytes_over_target(0, 2 * gib), gib);
+        // Overflow of allocated + grown saturates instead of wrapping.
+        let full = snapshot(u64::MAX, 16 * gib);
+        assert_eq!(full.room_to_target_bytes(0, u64::MAX), 0);
+        assert_eq!(full.bytes_over_target(0, u64::MAX), u64::MAX - 15 * gib);
+        // Unknown recommendation never claims room or excess.
+        let unknown = snapshot(u64::MAX, 0);
+        assert_eq!(unknown.room_to_target_bytes(0, 0), 0);
+        assert_eq!(unknown.bytes_over_target(0, 0), 0);
     }
 
     #[test]

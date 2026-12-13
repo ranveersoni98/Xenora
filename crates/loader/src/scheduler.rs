@@ -2210,8 +2210,78 @@ impl Scheduler {
                         } else {
                             String::new()
                         };
+                        // Node list (submit body PE 0x14509b3e0 walks
+                        // ptrs at +0x88, count u16 at +0x90, classifying
+                        // each via PE 0x14509b890: state +0xe0, class
+                        // bytes +0xe1/+0xe2, mask +0xe4, dep obj +0xe8,
+                        // bucket state +0xf0, tried flag +0xf7; pending
+                        // u16 at +0x8 (decremented by completion PE
+                        // 0x144e53c30), type byte +0xb, dependent count
+                        // byte at +0x72) and the latch-word array
+                        // (completion PE 0x144e53a50 releases latches at
+                        // ptrs in +0x98, count i32 at +0xa8, when +0xb0
+                        // hits zero: xadd -1 at word, SetEvent at +8).
+                        let nodes_ptr = memory.read_u64(owner + 0x88).unwrap_or(0);
+                        let nodes_count = memory.read_u16(owner + 0x90).unwrap_or(0);
+                        let nodes_dump = if nodes_ptr != 0 {
+                            (0..u64::from(nodes_count.min(8)))
+                                .map(|i| {
+                                    let node =
+                                        memory.read_u64(nodes_ptr + i * 8).unwrap_or(0);
+                                    if node == 0 {
+                                        return format!("{i}:null");
+                                    }
+                                    let g8 = |off: u64| memory.read_u8(node + off).unwrap_or(0xff);
+                                    let g16 =
+                                        |off: u64| memory.read_u16(node + off).unwrap_or(0xffff);
+                                    let g32 =
+                                        |off: u64| memory.read_u32(node + off).unwrap_or(u32::MAX);
+                                    let g64 =
+                                        |off: u64| memory.read_u64(node + off).unwrap_or(0);
+                                    format!(
+                                        "{i}:{node:#x}:pend={}:typ={:#x}:dep72={}:e0={}:e1={:#x}:e2={:#x}:e4={:#x}:e8={:#x}:f0={:#x}:f7={}",
+                                        g16(0x8),
+                                        g8(0xb),
+                                        g8(0x72),
+                                        g8(0xe0),
+                                        g8(0xe1),
+                                        g8(0xe2),
+                                        g16(0xe4),
+                                        g64(0xe8),
+                                        g32(0xf0),
+                                        g8(0xf7),
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        } else {
+                            String::new()
+                        };
+                        let latches_ptr = memory.read_u64(owner + 0x98).unwrap_or(0);
+                        let latch_count = memory.read_u32(owner + 0xa8).unwrap_or(0);
+                        let latches_dump = if latches_ptr != 0 {
+                            (0..u64::from(latch_count.min(8)))
+                                .map(|i| {
+                                    let word_at =
+                                        memory.read_u64(latches_ptr + i * 8).unwrap_or(0);
+                                    if word_at == 0 {
+                                        return format!("{i}:null");
+                                    }
+                                    let word =
+                                        memory.read_u32(word_at).unwrap_or(u32::MAX);
+                                    let handle =
+                                        memory.read_u64(word_at + 8).unwrap_or(0);
+                                    format!("{i}:{word_at:#x}={word:#010x}/h{handle:#x}")
+                                })
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        } else {
+                            String::new()
+                        };
+                        let handle_610 = memory.read_u64(owner + 0x610).unwrap_or(0);
+                        let grp_c = memory.read_u32(owner + 0xc).unwrap_or(0);
                         Some(format!(
-                            "owner={owner:#x} words=[{words}] subs={subs} ring={ring:#x} head={ring_head} tail={ring_tail} mod={ring_mod} entry=[{ring_entry}] hash_cap={hash_cap} hash_used={hash_used} hash_base={hash_base:#x} keys=[{hash_keys}]"
+                            "owner={owner:#x} words=[{words}] subs={subs} ring={ring:#x} head={ring_head} tail={ring_tail} mod={ring_mod} entry=[{ring_entry}] hash_cap={hash_cap} hash_used={hash_used} hash_base={hash_base:#x} keys=[{hash_keys}] nodes={nodes_ptr:#x} ncount={nodes_count} nodes=[{nodes_dump}] latches={latches_ptr:#x} lcount={latch_count} latch=[{latches_dump}] h610={handle_610:#x} grp_c={grp_c}"
                         ))
                     })
                 } else {

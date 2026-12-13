@@ -136,6 +136,18 @@ pub(crate) struct Packets<'a> {
 }
 
 impl Movie {
+    /// BINKHDR.Size at +4 excludes the first eight bytes. Bound the guest
+    /// copy before allocating it, including when only the header is mapped.
+    pub(crate) fn declared_size(header: &[u8]) -> Result<usize> {
+        let size = (u32_at(header, 4)? as usize)
+            .checked_add(8)
+            .ok_or(Error::Size)?;
+        if !(44..=MAX_FILE).contains(&size) {
+            return Err(Error::Size);
+        }
+        Ok(size)
+    }
+
     pub(crate) fn parse(data: &[u8]) -> Result<Self> {
         if data.len() < 44 {
             return Err(Error::Truncated);
@@ -156,9 +168,7 @@ impl Movie {
             (Family::Bink2, b'i' | b'j' | b'k') => true,
             _ => return Err(Error::UnsupportedRevision),
         };
-        let declared = (u32_at(data, 4)? as usize)
-            .checked_add(8)
-            .ok_or(Error::Size)?;
+        let declared = Self::declared_size(data)?;
         // Standalone, exact-size files only; no embedded/executable containers.
         if declared != data.len() {
             return Err(Error::Size);

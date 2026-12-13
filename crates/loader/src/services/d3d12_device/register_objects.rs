@@ -2415,6 +2415,42 @@ pub(super) fn register_objects(
         let present_x_trampoline = trampoline(registry, "PhoenixV364PresentX");
         queue[30] = present_x_trampoline;
         queue[32] = present_x_trampoline;
+        // CopyPageMappingsBatchX: newer-layout slot 31 (older-layout
+        // slot 29; larp `queue.rs` METHODS comment). The title's
+        // streaming pager calls it on its copy queue right after the
+        // scatter/contiguous physical-map services establish the
+        // bindings in Xenora's shared GuestMemory model, so the
+        // mapping-copy effect is already in place when this runs; the
+        // handler validates the queue and count shape and answers
+        // success without submitting work (same metadata-only shape
+        // as the marker slots below). Descriptor layout is not parsed:
+        // no primary layout evidence exists in-tree (larp hooks its
+        // pager's entry points whole instead), so none is invented.
+        let obs = Arc::clone(&objects);
+        registry.register_with_status(
+            PRIVATE,
+            "QueueCopyPageMappingsX",
+            ServiceStatus::Partial,
+            move |a, _, _| {
+                let o = obs.lock().map_err(|_| FAULT)?;
+                if !o.0.get(&a.rcx).is_some_and(|v| v.kind == Kind::Queue) {
+                    return Err(FAULT);
+                }
+                if a.rdx > 0x10_0000 {
+                    return Err(FAULT);
+                }
+                static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n <= 8 || n % 120 == 0 {
+                    eprintln!(
+                        "[QueueCopyPageMappingsX] count={} mappings={:#x} arg3={:#x} (bindings established by preceding physical-map services)",
+                        a.rdx, a.r8, a.r9
+                    );
+                }
+                Ok(0)
+            },
+        );
+        queue[31] = trampoline(registry, "QueueCopyPageMappingsX");
     }
     if queue.len() == 44
         && std::env::var_os("XENORA_PHOENIX_V36_5_QUEUE_METADATA").is_some_and(|v| v == "1")

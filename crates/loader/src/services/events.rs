@@ -571,12 +571,6 @@ pub(super) fn wait_for_objects(
         }
         waitables.push(event);
     }
-    if std::env::var_os("XENORA_EVENT_TRACE").is_some_and(|v| v == "1") {
-        let ptrs: Vec<String> = waitables.iter().map(|w| format!("{w:p}")).collect();
-        eprintln!(
-            "[event-trace] wait teb={teb:#x} handles={handles:x?} ptrs={ptrs:?} all={all} timeout={timeout}"
-        );
-    }
     wait_for_resolved_objects(state, teb, &waitables, all, timeout)
 }
 
@@ -603,6 +597,10 @@ fn wait_for_resolved_objects(
         all,
         deadline: state.deadline(timeout),
     });
+    if std::env::var_os("XENORA_EVENT_TRACE").is_some_and(|v| v == "1") {
+        let ptrs: Vec<String> = waitables.iter().map(|w| format!("{:p}", Arc::as_ptr(w))).collect();
+        eprintln!("[event-trace] park teb={teb:#x} ptrs={ptrs:?} all={all} timeout={timeout}");
+    }
     state
         .threads
         .lock()

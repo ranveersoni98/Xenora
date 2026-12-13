@@ -505,19 +505,22 @@ impl ThreadTable {
                         .map(|object| match object.try_lock() {
                             Ok(guard) => match &*guard {
                                 super::events::Waitable::Event { signaled, .. } => {
-                                    format!("event@{object:p}(sig={signaled})")
+                                    format!("event@{:p}(sig={signaled})", Arc::as_ptr(object))
                                 }
                                 super::events::Waitable::Semaphore { count, maximum, .. } => {
-                                    format!("sem@{object:p}({count}/{maximum})")
+                                    format!("sem@{:p}({count}/{maximum})", Arc::as_ptr(object))
                                 }
                                 super::events::Waitable::Mutex { owner, .. } => {
-                                    format!("mutex@{object:p}(owner={owner:?})")
+                                    format!("mutex@{:p}(owner={owner:?})", Arc::as_ptr(object))
                                 }
                                 super::events::Waitable::Thread { id, exit_code } => {
-                                    format!("thread@{object:p}({id},exit={exit_code:?})")
+                                    format!(
+                                        "thread@{:p}({id},exit={exit_code:?})",
+                                        Arc::as_ptr(object)
+                                    )
                                 }
                             },
-                            Err(_) => format!("locked@{object:p}"),
+                            Err(_) => format!("locked@{:p}", Arc::as_ptr(object)),
                         })
                         .collect();
                     format!(

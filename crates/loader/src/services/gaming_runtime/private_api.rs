@@ -1275,20 +1275,24 @@ fn speech_enumerate_voices(inner: &Arc<Mutex<Inner>>, args: &Win64Args) -> u64 {
 }
 
 /// Speech create-synthesizer / create-stream: write the opaque handle.
+/// Synthesizer creation takes `(this, &out)`; stream creation takes
+/// `(this, synthesizer, text, &out)` — the out argument position differs.
 fn speech_write_handle(
     inner: &Arc<Mutex<Inner>>,
     args: &Win64Args,
     memory: &mut GuestMemory,
     handle: u64,
+    out_in_r9: bool,
 ) -> Result<u64, ExitReason> {
     if !owned(inner, args.rcx) {
         return Ok(E_INVALIDARG);
     }
-    if args.r9 == 0 {
+    let output = if out_in_r9 { args.r9 } else { args.rdx };
+    if output == 0 {
         return Ok(E_POINTER);
     }
-    memory.check_write(args.r9, 8).map_err(fault)?;
-    memory.write_u64(args.r9, handle).map_err(fault)?;
+    memory.check_write(output, 8).map_err(fault)?;
+    memory.write_u64(output, handle).map_err(fault)?;
     Ok(S_OK)
 }
 
@@ -2555,7 +2559,7 @@ impl PrivateRuntimeApi {
                     name,
                     ServiceStatus::Partial,
                     move |args, _, memory| {
-                        speech_write_handle(&shared, args, memory, SPEECH_SYNTHESIZER)
+                        speech_write_handle(&shared, args, memory, SPEECH_SYNTHESIZER, false)
                     },
                 ),
                 "XSpeechCreateStream" | "XSpeechCreateStreamSsml" => {
@@ -2564,7 +2568,7 @@ impl PrivateRuntimeApi {
                         name,
                         ServiceStatus::Partial,
                         move |args, _, memory| {
-                            speech_write_handle(&shared, args, memory, SPEECH_STREAM)
+                            speech_write_handle(&shared, args, memory, SPEECH_STREAM, true)
                         },
                     )
                 }
@@ -3411,11 +3415,11 @@ mod tests {
         cpu.set(Register::R9, 0);
         assert_eq!(slot_call(&mut cpu, &mut memory, 8), S_OK);
 
-        // Slot 9 (0x48) create synthesizer: opaque non-null handle.
+        // Slot 9 (0x48) create synthesizer: opaque non-null handle in rdx out.
         cpu.set(Register::Rcx, object);
-        cpu.set(Register::Rdx, 0);
+        cpu.set(Register::Rdx, 0x10120);
         cpu.set(Register::R8, 0);
-        cpu.set(Register::R9, 0x10120);
+        cpu.set(Register::R9, 0);
         assert_eq!(slot_call(&mut cpu, &mut memory, 9), S_OK);
         assert_eq!(memory.read_u64(0x10120).unwrap(), SPEECH_SYNTHESIZER);
 

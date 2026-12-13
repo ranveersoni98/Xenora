@@ -898,6 +898,19 @@ impl DbtEngine {
                         if n == 0 || n % 1000 == 999 {
                             eprintln!("[watch-rip] rip={rip:#x} hits={}", n + 1);
                         }
+                        if n < 8 {
+                            eprintln!(
+                                "[watch-rip-regs] rip={rip:#x} hits={} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} r8={:#x} r9={:#x} rsp={:#x}",
+                                n + 1,
+                                cpu.get(crate::cpu::Register::Rcx),
+                                cpu.get(crate::cpu::Register::Rdx),
+                                cpu.get(crate::cpu::Register::Rsi),
+                                cpu.get(crate::cpu::Register::Rdi),
+                                cpu.get(crate::cpu::Register::R8),
+                                cpu.get(crate::cpu::Register::R9),
+                                cpu.get(crate::cpu::Register::Rsp),
+                            );
+                        }
                     }
                 }
             }

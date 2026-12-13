@@ -78,6 +78,30 @@
 //! that intermediate into the drawable (or the headless ring texture).
 //! Any failure logs once per reason and falls back to sampling the source
 //! texture directly, leaving the conventional path byte-identical.
+//!
+//! Engagement notes (verified against `MTLFXSpatialScaler.h` in the macOS
+//! SDK and by local GPU probes on an Apple M5, Class-A local evidence):
+//!
+//! - The header documents an *upscaling* scaler ("increases the size of
+//!   your input texture to a larger output texture"). True downscaling
+//!   (`output < input` on either axis) therefore stays refused here. The
+//!   steady-30 lever is the documented shape: render at a lower internal
+//!   resolution and let the scaler upscale to the present size (e.g.
+//!   render 1080p, present at the 1440p preset).
+//! - Equal input/output extents are admitted: the common configured case
+//!   (spatial requested, default 1080p preset, 1080p source) previously
+//!   bypassed forever as `not-an-upscale`. On the probe machine the SDK
+//!   creates an equal-size scaler and encodes it with pixel-sane output;
+//!   where creation returns nil the existing one-time fallback applies.
+//! - The descriptor input format from `presentation.rs` is an initial
+//!   guess (RGBA8Unorm). At encode time the stage adapts the scaler to the
+//!   source texture's actual format when it is one of the supported 8-bit
+//!   formats ([`spatial_supported_input_format`]: RGBA8Unorm, BGRA8Unorm),
+//!   keeping the same private RGBA8 output texture; this is what lets
+//!   BGRA8 texture-path sources engage instead of bypassing permanently.
+//!   Other formats (sRGB-tagged, 16-bit float) keep the conventional
+//!   fallback. Local probes confirmed BGRA8-in/RGBA8-out encodes with
+//!   correct channel order on the probe machine.
 
 use std::collections::HashSet;
 
@@ -85,8 +109,8 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSOperatingSystemVersion, NSProcessInfo};
 use objc2_metal::{
-    MTLCommandBuffer, MTLDevice, MTLPixelFormat, MTLStorageMode, MTLTexture, MTLTextureDescriptor,
-    MTLTextureUsage,
+    MTLCommandBuffer, MTLDevice, MTLPixelFormat, MTLResource, MTLStorageMode, MTLTexture,
+    MTLTextureDescriptor, MTLTextureUsage,
 };
 use objc2_metal_fx::{
     MTLFXSpatialScaler, MTLFXSpatialScalerBase, MTLFXSpatialScalerColorProcessingMode,
@@ -300,15 +324,46 @@ pub fn metalfx_spatial_config_rejection(config: &MetalFxSpatialConfig) -> Option
             return Some("invalid-extent");
         }
     }
-    // Mirrors the Swift stage's upscale-only validation.
-    if config.output_width < config.input_width
-        || config.output_height < config.input_height
-        || (config.output_width == config.input_width
-            && config.output_height == config.input_height)
-    {
+    // The SDK header documents the spatial scaler as upscaling to a
+    // *larger* output texture, so a destination smaller than the source
+    // on either axis stays refused (this mirrors the Swift stage's
+    // enlargement-only validation for the downscale case). Equal extents
+    // are admitted: they are the configured default-preset case (spatial
+    // requested with a same-size source), the SDK accepts an equal-size
+    // descriptor on the locally probed machine, and scaler creation
+    // returning nil still falls back one-time in `ensure`.
+    if config.output_width < config.input_width || config.output_height < config.input_height {
         return Some("not-an-upscale");
     }
     None
+}
+
+/// Whether an 8-bit source texture format can drive this present path's
+/// spatial scaler (RGBA8 output, perceptual mode). Mirrors the Swift
+/// stage's supported-format set, narrowed to the 8-bit formats the
+/// present stream carries: RGBA8Unorm (bytes path, DXGI 28 textures) and
+/// BGRA8Unorm (retained BGRA targets). sRGB-tagged and 16-bit-float
+/// sources keep the conventional fallback instead of being tried.
+#[must_use]
+pub const fn spatial_supported_input_format(format: MTLPixelFormat) -> bool {
+    matches!(
+        format,
+        MTLPixelFormat::RGBA8Unorm | MTLPixelFormat::BGRA8Unorm
+    )
+}
+
+/// Whether `live` already describes the scaler `requested` asks for.
+/// Extents and output format must match; the input format deliberately
+/// does not, because it is only the initial guess from
+/// `MetalFxSpatialConfig::new` — `encode` adapts the live scaler to the
+/// actual source texture format (see module docs).
+#[must_use]
+fn same_scaler_shape(live: MetalFxSpatialConfig, requested: MetalFxSpatialConfig) -> bool {
+    live.input_width == requested.input_width
+        && live.input_height == requested.input_height
+        && live.output_width == requested.output_width
+        && live.output_height == requested.output_height
+        && live.output_format == requested.output_format
 }
 
 /// A prepared spatial scaler ready to encode: the private RGBA8 output
@@ -318,6 +373,31 @@ pub fn metalfx_spatial_config_rejection(config: &MetalFxSpatialConfig) -> Option
 pub struct MetalFxSpatialPrepared {
     pub required_color_usage: MTLTextureUsage,
     pub output_texture: Retained<ProtocolObject<dyn MTLTexture>>,
+}
+
+/// Build one `MTLFXSpatialScaler` for `config` (descriptor fully
+/// configured, perceptual mode for the display-encoded 8-bit stream).
+/// Returns `None` exactly when `newSpatialScalerWithDevice:` returns nil;
+/// OS/device support checks are the caller's (`ensure` logs them with
+/// distinct reasons).
+fn build_spatial_scaler(
+    device: &ProtocolObject<dyn MTLDevice>,
+    config: MetalFxSpatialConfig,
+) -> Option<Retained<ProtocolObject<dyn MTLFXSpatialScaler>>> {
+    // SAFETY: the descriptor is fully configured below before use; the
+    // pixel formats come from the validated configuration.
+    let descriptor = unsafe { MTLFXSpatialScalerDescriptor::new() };
+    unsafe {
+        descriptor.setInputWidth(config.input_width);
+        descriptor.setInputHeight(config.input_height);
+        descriptor.setOutputWidth(config.output_width);
+        descriptor.setOutputHeight(config.output_height);
+        descriptor.setColorTextureFormat(config.input_format);
+        descriptor.setOutputTextureFormat(config.output_format);
+        descriptor.setColorProcessingMode(MTLFXSpatialScalerColorProcessingMode::Perceptual);
+    }
+    // SAFETY: `device` is the presenter's (or source texture's) live device.
+    unsafe { descriptor.newSpatialScalerWithDevice(device) }
 }
 
 /// Reusable spatial-scaling stage: one `MTLFXSpatialScaler` plus its
@@ -332,6 +412,11 @@ pub struct MetalFxSpatialStage {
     output_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     failed_config: Option<MetalFxSpatialConfig>,
     logged_reasons: HashSet<&'static str>,
+    /// Input format whose encode-time adaptation already returned nil;
+    /// remembered so an unsupported format does not retry scaler creation
+    /// every frame. Cleared with the stage on configuration change.
+    unsupported_adapted_format: Option<MTLPixelFormat>,
+    adaptation_logged: bool,
 }
 
 impl Default for MetalFxSpatialStage {
@@ -349,6 +434,8 @@ impl MetalFxSpatialStage {
             output_texture: None,
             failed_config: None,
             logged_reasons: HashSet::new(),
+            unsupported_adapted_format: None,
+            adaptation_logged: false,
         }
     }
 
@@ -371,6 +458,7 @@ impl MetalFxSpatialStage {
         self.scaler = None;
         self.output_texture = None;
         self.failed_config = Some(config);
+        self.unsupported_adapted_format = None;
         self.log_fallback_once(reason, detail);
     }
 
@@ -386,13 +474,17 @@ impl MetalFxSpatialStage {
     ) -> Option<MetalFxSpatialPrepared> {
         if let Some(rejection) = metalfx_spatial_config_rejection(&config) {
             let detail = format!(
-                "spatial scaling needs an enlarged destination, got {}x{} -> {}x{}",
+                "spatial scaling needs a destination at least the source size, \
+                 got {}x{} -> {}x{}",
                 config.input_width, config.input_height, config.output_width, config.output_height,
             );
             self.fail(config, rejection, detail);
             return None;
         }
-        if self.config == Some(config)
+        // Cache hit ignores the requested input format (see
+        // `same_scaler_shape`): the live scaler may already have adapted
+        // to the actual source format at encode time.
+        if matches!(self.config, Some(live) if same_scaler_shape(live, config))
             && let (Some(scaler), Some(output_texture)) = (&self.scaler, &self.output_texture)
         {
             // SAFETY: `scaler` was created by this stage for this device.
@@ -430,20 +522,7 @@ impl MetalFxSpatialStage {
             return None;
         }
 
-        // SAFETY: the descriptor is fully configured below before use; the
-        // pixel formats are the RGBA8Unorm formats the present path uses.
-        let descriptor = unsafe { MTLFXSpatialScalerDescriptor::new() };
-        unsafe {
-            descriptor.setInputWidth(config.input_width);
-            descriptor.setInputHeight(config.input_height);
-            descriptor.setOutputWidth(config.output_width);
-            descriptor.setOutputHeight(config.output_height);
-            descriptor.setColorTextureFormat(config.input_format);
-            descriptor.setOutputTextureFormat(config.output_format);
-            descriptor.setColorProcessingMode(MTLFXSpatialScalerColorProcessingMode::Perceptual);
-        }
-        // SAFETY: `device` is the presenter's live Metal device.
-        let Some(scaler) = (unsafe { descriptor.newSpatialScalerWithDevice(device) }) else {
+        let Some(scaler) = build_spatial_scaler(device, config) else {
             self.fail(
                 config,
                 "scaler-creation-failed",
@@ -485,8 +564,13 @@ impl MetalFxSpatialStage {
         // SAFETY: `scaler` was just created above for this configuration.
         let required_color_usage = unsafe { scaler.colorTextureUsage() };
         eprintln!(
-            "[metalfx] spatial scaling active ({}x{} -> {}x{}, private RGBA8 intermediate)",
-            config.input_width, config.input_height, config.output_width, config.output_height,
+            "[metalfx] spatial scaling active ({}x{} {:?} -> {}x{} {:?}, private intermediate)",
+            config.input_width,
+            config.input_height,
+            config.input_format,
+            config.output_width,
+            config.output_height,
+            config.output_format,
         );
         self.config = Some(config);
         self.scaler = Some(scaler);
@@ -509,26 +593,88 @@ impl MetalFxSpatialStage {
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
         color_texture: &ProtocolObject<dyn MTLTexture>,
     ) -> bool {
+        let Some(config) = self.config else {
+            return false;
+        };
+        if self.scaler.is_none() || self.output_texture.is_none() {
+            return false;
+        }
+        if color_texture.width() != config.input_width
+            || color_texture.height() != config.input_height
+        {
+            let detail = format!(
+                "source texture is {}x{} format {:?}, expected {}x{} {:?}",
+                color_texture.width(),
+                color_texture.height(),
+                color_texture.pixelFormat(),
+                config.input_width,
+                config.input_height,
+                config.input_format,
+            );
+            self.log_fallback_once("input-mismatch", detail);
+            return false;
+        }
+        // The configuration's input format is only the presenter's initial
+        // guess; the texture in hand is authoritative. Adapt the scaler
+        // to a supported source format (same extents, same private output
+        // texture) so e.g. BGRA8 texture-path sources engage instead of
+        // bypassing on every frame. Unsupported formats fall back exactly
+        // as an input mismatch did before.
+        if color_texture.pixelFormat() != config.input_format {
+            let source_format = color_texture.pixelFormat();
+            if !spatial_supported_input_format(source_format) {
+                let detail = format!(
+                    "source texture format {source_format:?} is not a supported \
+                     spatial input format ({}x{} {:?} scaler)",
+                    config.input_width, config.input_height, config.input_format,
+                );
+                self.log_fallback_once("input-format", detail);
+                return false;
+            }
+            if self.unsupported_adapted_format == Some(source_format) {
+                return false;
+            }
+            let adapted = MetalFxSpatialConfig {
+                input_format: source_format,
+                ..config
+            };
+            let device = color_texture.device();
+            match build_spatial_scaler(&device, adapted) {
+                Some(scaler) => {
+                    self.scaler = Some(scaler);
+                    self.config = Some(adapted);
+                    if !self.adaptation_logged {
+                        self.adaptation_logged = true;
+                        eprintln!(
+                            "[metalfx] spatial scaling adapted to {source_format:?} input \
+                             ({}x{} -> {}x{})",
+                            adapted.input_width,
+                            adapted.input_height,
+                            adapted.output_width,
+                            adapted.output_height,
+                        );
+                    }
+                }
+                None => {
+                    self.unsupported_adapted_format = Some(source_format);
+                    let detail = format!(
+                        "newSpatialScalerWithDevice returned nil for {source_format:?} \
+                         input ({}x{} -> {}x{})",
+                        adapted.input_width,
+                        adapted.input_height,
+                        adapted.output_width,
+                        adapted.output_height,
+                    );
+                    self.log_fallback_once("input-format", detail);
+                    return false;
+                }
+            }
+        }
         let (Some(scaler), Some(output_texture), Some(config)) =
             (&self.scaler, &self.output_texture, &self.config)
         else {
             return false;
         };
-        if color_texture.pixelFormat() != config.input_format
-            || color_texture.width() != config.input_width
-            || color_texture.height() != config.input_height
-        {
-            let detail = format!(
-                "source texture is {}x{} format {:?}, expected {}x{} RGBA8Unorm",
-                color_texture.width(),
-                color_texture.height(),
-                color_texture.pixelFormat(),
-                config.input_width,
-                config.input_height
-            );
-            self.log_fallback_once("input-mismatch", detail);
-            return false;
-        }
         // SAFETY: `scaler` is this stage's live scaler.
         let required = unsafe { scaler.colorTextureUsage() };
         if !color_texture.usage().contains(required) {
@@ -731,14 +877,18 @@ mod tests {
     }
 
     #[test]
-    fn metalfx_spatial_config_rejects_non_upscales_and_bad_extents() {
+    fn metalfx_spatial_config_rejects_downscales_and_bad_extents() {
         let upscale = MetalFxSpatialConfig::new((1280, 720), (1920, 1080));
         assert_eq!(metalfx_spatial_config_rejection(&upscale), None);
+        // Equal extents engage: this is the configured default-preset case
+        // (spatial requested, same-size source). The SDK documents
+        // upscaling, but accepts an equal-size descriptor (locally probed
+        // on an Apple M5); creation returning nil still falls back.
         let same = MetalFxSpatialConfig::new((1280, 720), (1280, 720));
-        assert_eq!(
-            metalfx_spatial_config_rejection(&same),
-            Some("not-an-upscale")
-        );
+        assert_eq!(metalfx_spatial_config_rejection(&same), None);
+        // One axis equal, the other enlarged also engages.
+        let mixed = MetalFxSpatialConfig::new((1280, 720), (1280, 1080));
+        assert_eq!(metalfx_spatial_config_rejection(&mixed), None);
         let downscale = MetalFxSpatialConfig::new((1920, 1080), (1280, 720));
         assert_eq!(
             metalfx_spatial_config_rejection(&downscale),
@@ -756,6 +906,40 @@ mod tests {
         );
         assert_eq!(upscale.input_format, MTLPixelFormat::RGBA8Unorm);
         assert_eq!(upscale.output_format, MTLPixelFormat::RGBA8Unorm);
+    }
+
+    #[test]
+    fn metalfx_spatial_supported_input_formats_are_the_8bit_present_formats() {
+        assert!(spatial_supported_input_format(MTLPixelFormat::RGBA8Unorm));
+        assert!(spatial_supported_input_format(MTLPixelFormat::BGRA8Unorm));
+        assert!(!spatial_supported_input_format(
+            MTLPixelFormat::RGBA8Unorm_sRGB
+        ));
+        assert!(!spatial_supported_input_format(
+            MTLPixelFormat::BGRA8Unorm_sRGB
+        ));
+        assert!(!spatial_supported_input_format(MTLPixelFormat::RGBA16Float));
+    }
+
+    #[test]
+    fn metalfx_spatial_same_shape_ignores_advisory_input_format() {
+        let rgba = MetalFxSpatialConfig::new((1920, 1080), (2560, 1440));
+        let bgra = MetalFxSpatialConfig {
+            input_format: MTLPixelFormat::BGRA8Unorm,
+            ..rgba
+        };
+        // Same extents/output: the live (adapted) scaler is reused even
+        // though the presenter keeps requesting its RGBA8 guess.
+        assert!(same_scaler_shape(bgra, rgba));
+        assert!(same_scaler_shape(rgba, bgra));
+        // Any extent or output-format change is a real reconfiguration.
+        let other_out = MetalFxSpatialConfig::new((1920, 1080), (1920, 1080));
+        assert!(!same_scaler_shape(rgba, other_out));
+        let other_out_format = MetalFxSpatialConfig {
+            output_format: MTLPixelFormat::BGRA8Unorm,
+            ..rgba
+        };
+        assert!(!same_scaler_shape(rgba, other_out_format));
     }
 
     #[test]

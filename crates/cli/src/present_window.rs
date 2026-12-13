@@ -571,6 +571,96 @@ fn display_link_preferred_frame_latency() -> f32 {
     }
 }
 
+/// Warmup input-hold drain window: release this long after the first
+/// guest packet once the mailbox is empty (see [`WarmupInputHold`]).
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+const WARMUP_HOLD_DRAIN: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Warmup input-hold stuck-tail cap: release at this point even if the
+/// drain condition never fires (mirrors the reference emulator's 90 s
+/// tail rule for a nearly drained compile queue).
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+const WARMUP_HOLD_CAP: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// Pipeline-warmup input hold for the window loop's keyboard path.
+///
+/// Xenora compiles pipelines synchronously at creation, so the guest
+/// thread blocks inside create instead of filling an async compile
+/// queue; there is no PSO-creation counter reachable from this loop.
+/// The observable proxies are the guest worker spawn (engagement, just
+/// before the worker starts creating pipelines) and the first guest
+/// packet (the batch that produced it has been created). The hold
+/// releases at the first empty-mailbox check at least
+/// [`WARMUP_HOLD_DRAIN`] after that packet, or at [`WARMUP_HOLD_CAP`]
+/// regardless. While active the loop records no keys for the guest pad
+/// and drops synthetic key edges; keys pressed during the hold stay
+/// swallowed in the loop until their key-up (see `hold_swallowed_keys`
+/// in the window loop), so a key still down at release cannot leak in
+/// as a late press. This file owns only the keyboard recording path:
+/// physical-pad snapshots and synthetic pulses are published by the
+/// controller poll thread, which bypasses the window loop entirely.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+struct WarmupInputHold {
+    engaged_at: std::time::Instant,
+    first_packet_at: Option<std::time::Instant>,
+    released: bool,
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+impl WarmupInputHold {
+    fn new(now: std::time::Instant, enabled: bool) -> Self {
+        Self {
+            engaged_at: now,
+            first_packet_at: None,
+            released: !enabled,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        !self.released
+    }
+
+    fn observe_packet(&mut self, now: std::time::Instant) {
+        if self.first_packet_at.is_none() {
+            self.first_packet_at = Some(now);
+        }
+    }
+
+    /// True when a time condition alone could release the hold, so the
+    /// caller only takes the mailbox lock past this point.
+    fn time_due(&self, now: std::time::Instant) -> bool {
+        if self.released {
+            return false;
+        }
+        if now.duration_since(self.engaged_at) >= WARMUP_HOLD_CAP {
+            return true;
+        }
+        self.first_packet_at
+            .is_some_and(|first| now.duration_since(first) >= WARMUP_HOLD_DRAIN)
+    }
+
+    fn should_release(&self, now: std::time::Instant, mailbox_empty: bool) -> bool {
+        if self.released {
+            return false;
+        }
+        if now.duration_since(self.engaged_at) >= WARMUP_HOLD_CAP {
+            return true;
+        }
+        mailbox_empty
+            && self
+                .first_packet_at
+                .is_some_and(|first| now.duration_since(first) >= WARMUP_HOLD_DRAIN)
+    }
+
+    fn release(&mut self) {
+        self.released = true;
+    }
+
+    fn elapsed(&self, now: std::time::Instant) -> std::time::Duration {
+        now.duration_since(self.engaged_at)
+    }
+}
+
 /// Begin an `NSActivityUserInitiated` App Nap assertion for the
 /// present-window session and return the retained token (plus the
 /// `NSProcessInfo` singleton it must be ended on), or `None` when the
@@ -1029,6 +1119,26 @@ where
             })
         };
 
+        // Warmup input hold (see WarmupInputHold): engage before the
+        // worker spawns so no key recorded from here on can reach the
+        // guest pad during pipeline warmup. Clearing goes through the
+        // existing SharedState accessors (pressed_keys + record_key);
+        // at this point the window loop is the only key recorder, so
+        // the set is normally empty already.
+        let warmup_hold_enabled = controller.is_some()
+            && std::env::var_os("XENORA_INPUT_HOLD_WARMUP").is_none_or(|value| value != "0");
+        let mut warmup_hold = WarmupInputHold::new(Instant::now(), warmup_hold_enabled);
+        if warmup_hold.is_active() {
+            if let Some(shared) = &controller {
+                for keycode in shared.pressed_keys() {
+                    shared.record_key(keycode, false);
+                }
+            }
+            eprintln!(
+                "[input-hold] warmup hold engaged (release at first guest packet +3s with mailbox drained, 90s cap; XENORA_INPUT_HOLD_WARMUP=0 disables)"
+            );
+        }
+
         let worker_stop = Arc::clone(&window_closed);
         let worker = thread::Builder::new()
             .name("xenora-guest-window-worker".into())
@@ -1046,9 +1156,24 @@ where
         let mut first_seq: Option<u64> = None;
         let mut last_source_extent = (0usize, 0usize);
         let mut worker_finished = false;
-        // Guest frame grid (~30 fps): the loop wait below expires on this
-        // period anchored at the last drained frame instead of polling.
-        const FRAME_PERIOD: Duration = Duration::from_micros(33_333);
+        // Key codes pressed while the warmup hold is active (or still
+        // down from it after release). Their repeats are not recorded
+        // and their key-up does not touch the shared state; removal
+        // happens only on that key-up.
+        let mut hold_swallowed_keys = std::collections::BTreeSet::<u16>::new();
+        // Guest frame grid: the loop wait below expires on this period
+        // anchored at the last drained frame instead of polling. Single
+        // source of truth is `xenora_loader::scheduler::GUEST_FRAME_INTERVAL`
+        // (30 Hz -> 33,333 us, the title's display-rate table entry; see
+        // the oracle rule in `crates/loader/src/scheduler.rs`). Never a
+        // local literal here: present pacing must not diverge from the
+        // scheduler's injected-clock frame interval, or the guest sim
+        // (whose shortest step is 1/rate) runs at a multiple of its speed.
+        const FRAME_PERIOD: Duration = xenora_loader::scheduler::GUEST_FRAME_INTERVAL;
+        debug_assert_eq!(
+            FRAME_PERIOD.as_micros(),
+            u128::from(xenora_loader::scheduler::GUEST_FRAME_INTERVAL_US)
+        );
         let mut last_drained_at: Option<Instant> = None;
         let lock_mailbox = || {
             mailbox
@@ -1226,10 +1351,17 @@ where
             let link = CAMetalDisplayLink::initWithMetalLayer(mtm.alloc(), &layer);
             link.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
             link.setPreferredFrameLatency(display_link_preferred_frame_latency());
+            // Pin the display link to the same 30 Hz guest interval as
+            // the legacy `FRAME_PERIOD` grid above (single source:
+            // `xenora_loader::scheduler::GUEST_FRAME_RATE_HZ`). Raising
+            // this to the display's 60/120 Hz without the guest sim's
+            // own rate site would double/quadruple game speed — the
+            // longroad oracle's `Kind::SimRate` rule.
+            let guest_frame_rate_hz = xenora_loader::scheduler::GUEST_FRAME_RATE_HZ as f32;
             link.setPreferredFrameRateRange(CAFrameRateRange {
-                minimum: 30.0,
-                maximum: 30.0,
-                preferred: 30.0,
+                minimum: guest_frame_rate_hz,
+                maximum: guest_frame_rate_hz,
+                preferred: guest_frame_rate_hz,
             });
             link.setPaused(false);
             let run_loop = NSRunLoop::currentRunLoop();
@@ -1245,6 +1377,12 @@ where
             // run loop, i.e. inside the loop.
             presenter.borrow_mut().set_display_link_active(true);
             let range = link.preferredFrameRateRange();
+            if range.preferred != guest_frame_rate_hz {
+                eprintln!(
+                    "[display-link] WARNING: preferred frame rate readback {} Hz diverged from the guest frame-interval rate {} Hz (xenora_loader::scheduler::GUEST_FRAME_RATE_HZ); present pacing and guest sim interval disagree, so guest speed may be wrong",
+                    range.preferred, guest_frame_rate_hz
+                );
+            }
             let maximum_frames_per_second = match window.screen() {
                 Some(screen) => screen.maximumFramesPerSecond().to_string(),
                 None => "unavailable".to_string(),
@@ -1381,11 +1519,23 @@ where
                 if let Some(shared) = &controller {
                     match event.r#type() {
                         NSEventType::KeyDown => {
-                            shared.record_key(event.keyCode(), true);
+                            // Warmup hold: record nothing for the guest
+                            // pad, and swallow the key until its key-up
+                            // so a repeat after release cannot leak it.
+                            if warmup_hold.is_active()
+                                || hold_swallowed_keys.contains(&event.keyCode())
+                            {
+                                hold_swallowed_keys.insert(event.keyCode());
+                            } else {
+                                shared.record_key(event.keyCode(), true);
+                            }
                             consumed = true;
                         }
                         NSEventType::KeyUp => {
-                            shared.record_key(event.keyCode(), false);
+                            let swallowed = hold_swallowed_keys.remove(&event.keyCode());
+                            if !swallowed {
+                                shared.record_key(event.keyCode(), false);
+                            }
                             consumed = true;
                         }
                         _ => {}
@@ -1400,9 +1550,17 @@ where
             // post each as a synthetic key event to this application.
             // This is the loop's only controller input region; `auto`
             // mode never reaches here because its edges stay empty.
+            // While the warmup hold is active the edges are drained and
+            // dropped instead: posting them would re-enter through the
+            // gated KeyDown path as synthetic events, and the poll
+            // thread's edge diff does not re-emit a still-held button.
             if let Some(shared) = &controller {
-                for edge in shared.take_key_edges() {
-                    post_synthetic_key(&app, &edge);
+                if warmup_hold.is_active() {
+                    let _ = shared.take_key_edges();
+                } else {
+                    for edge in shared.take_key_edges() {
+                        post_synthetic_key(&app, &edge);
+                    }
                 }
             }
 
@@ -1487,7 +1645,9 @@ where
                 let state = lock_mailbox();
                 if state.packet.is_some() {
                     drained_any = true;
-                    last_drained_at = Some(Instant::now());
+                    let now = Instant::now();
+                    last_drained_at = Some(now);
+                    warmup_hold.observe_packet(now);
                 }
                 None
             } else {
@@ -1497,7 +1657,9 @@ where
                 let latest = state.packet.take();
                 if latest.is_some() {
                     drained_any = true;
-                    last_drained_at = Some(Instant::now());
+                    let now = Instant::now();
+                    last_drained_at = Some(now);
+                    warmup_hold.observe_packet(now);
                 }
                 latest
             };
@@ -1595,6 +1757,30 @@ where
                 if let Some(buffer) = packet.into_pixel_buffer() {
                     let mut state = lock_mailbox();
                     stash_spare_pixel_buffer(&mut state, buffer);
+                }
+            }
+
+            // Warmup hold release (see WarmupInputHold): the mailbox
+            // lock is taken only once a time condition is due. The
+            // swallowed-key set deliberately survives release; each
+            // entry clears on its key-up in the event drain above.
+            if warmup_hold.is_active() {
+                let now = Instant::now();
+                if warmup_hold.time_due(now) {
+                    let mailbox_empty = lock_mailbox().packet.is_none();
+                    if warmup_hold.should_release(now, mailbox_empty) {
+                        let elapsed = warmup_hold.elapsed(now);
+                        warmup_hold.release();
+                        eprintln!(
+                            "[input-hold] warmup hold released after {:.1}s{}",
+                            elapsed.as_secs_f64(),
+                            if elapsed >= WARMUP_HOLD_CAP {
+                                " (90s stuck-tail cap)"
+                            } else {
+                                " (first guest packet +3s drain)"
+                            }
+                        );
+                    }
                 }
             }
 
@@ -1748,4 +1934,38 @@ where
 #[test]
 fn guest_worker_qos_class_constant_matches_apple_sys_qos_h() {
     assert_eq!(QOS_CLASS_USER_INITIATED, 0x19);
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn warmup_hold_releases_three_seconds_after_first_packet_when_drained() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let mut hold = WarmupInputHold::new(start, true);
+    assert!(hold.is_active());
+    // No packet yet: the drain condition cannot fire.
+    assert!(!hold.should_release(start + Duration::from_secs(10), true));
+    hold.observe_packet(start + Duration::from_secs(1));
+    // Before the 3 s drain window, and while the mailbox is not empty.
+    assert!(!hold.should_release(start + Duration::from_secs(3), true));
+    assert!(!hold.should_release(start + Duration::from_secs(4), false));
+    assert!(hold.should_release(start + Duration::from_secs(4), true));
+    hold.release();
+    assert!(!hold.is_active());
+    assert!(!hold.should_release(start + Duration::from_secs(5), true));
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn warmup_hold_releases_at_the_ninety_second_cap_without_a_drain() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let mut hold = WarmupInputHold::new(start, true);
+    hold.observe_packet(start);
+    assert!(hold.time_due(start + WARMUP_HOLD_CAP));
+    assert!(hold.should_release(start + WARMUP_HOLD_CAP, false));
+    // A disabled hold never engages.
+    let disabled = WarmupInputHold::new(start, false);
+    assert!(!disabled.is_active());
+    assert!(!disabled.should_release(start + WARMUP_HOLD_CAP, true));
 }

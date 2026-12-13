@@ -305,6 +305,145 @@ pub struct GraphicsResource {
     pub dxgi_format: u32,
 }
 
+/// Sampled-texture hash check at use (diagnostics only; adapted from
+/// larp's `texevents::fed_check`/`check` cadence, which re-hashes at most
+/// 64 MiB per frame round-robin and at most once per frame per address at
+/// a use, then follows a mismatch for 120 frames). Purpose is
+/// diagnosability of stale planes, never behavior: the check never
+/// alters the bytes a sampled read returns, so guest-backed planes keep
+/// their live-read semantics exactly (a Bink plane's bytes are whatever
+/// guest memory holds at the read, as before).
+///
+/// Per-resource state lives in a bounded side registry rather than as
+/// fields on [`GraphicsResource`]/`GraphicsContext`: the sampled-read
+/// paths borrow `&self`, so plain fields could not be updated at the use
+/// site without re-signaturing every caller, and literal constructors in
+/// `resources.rs`/`recording.rs`/`pipelines.rs` would all have to change
+/// in lockstep. Entries are keyed by (context address, handle); a key
+/// miss only re-runs the check as a first sight, it can never make
+/// matching bytes look changed within one context lifetime. The frame
+/// is the context's present sequence.
+pub(crate) const TEX_HASH_FRAME_BYTE_BUDGET: u64 = 64 << 20;
+/// Frames a mismatch is followed (its `doubt_until_frame` stays ahead)
+/// before it stops being current evidence.
+pub(crate) const TEX_HASH_DOUBT_FRAMES: u64 = 120;
+/// Mismatch log lines emitted process-wide; the counter always advances.
+pub(crate) const TEX_HASH_SAID_BOUND: u64 = 16;
+/// Registry entries kept at once; on overflow the (diagnostics-only)
+/// states are dropped and rebuilt, counters survive.
+const TEX_HASH_MAX_STATES: usize = 8192;
+
+/// One resource's last sampled-read hash and check cadence.
+pub(crate) struct SampledHashCheckState {
+    /// Hash of the level bytes at the last completed check (`None`
+    /// before the first completed check).
+    pub last_hash: Option<(u64, u64)>,
+    /// Present-sequence frame of the last check attempt for this
+    /// resource (recorded even when the byte budget skipped the stored
+    /// hash, so a same-frame repeat use does not recompute it).
+    pub last_check_frame: u64,
+    /// Frame through which the last mismatch is followed.
+    pub doubt_until_frame: u64,
+}
+
+/// Outcome of recording one at-use check.
+pub(crate) enum TexHashOutcome {
+    FirstSight,
+    Match,
+    Mismatch { doubt_until_frame: u64 },
+    BudgetSkipped,
+}
+
+struct TexHashRegistry {
+    states: BTreeMap<(usize, u64), SampledHashCheckState>,
+    budget_frame: u64,
+    budget_spent: u64,
+}
+
+impl TexHashRegistry {
+    fn wants_check(&self, key: (usize, u64), frame: u64) -> bool {
+        !self
+            .states
+            .get(&key)
+            .is_some_and(|state| state.last_check_frame == frame)
+    }
+
+    fn record(
+        &mut self,
+        key: (usize, u64),
+        frame: u64,
+        len: u64,
+        hash: (u64, u64),
+    ) -> TexHashOutcome {
+        if self.budget_frame != frame {
+            self.budget_frame = frame;
+            self.budget_spent = 0;
+        }
+        if self.states.len() >= TEX_HASH_MAX_STATES && !self.states.contains_key(&key) {
+            self.states.clear();
+        }
+        let state = self.states.entry(key).or_insert(SampledHashCheckState {
+            last_hash: None,
+            last_check_frame: frame,
+            doubt_until_frame: 0,
+        });
+        state.last_check_frame = frame;
+        if self.budget_spent.saturating_add(len) > TEX_HASH_FRAME_BYTE_BUDGET {
+            TEX_HASH_SKIPPED_BUDGET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return TexHashOutcome::BudgetSkipped;
+        }
+        self.budget_spent = self.budget_spent.saturating_add(len);
+        TEX_HASH_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match state.last_hash {
+            None => {
+                state.last_hash = Some(hash);
+                TexHashOutcome::FirstSight
+            }
+            Some(previous) if previous == hash => TexHashOutcome::Match,
+            Some(_) => {
+                state.last_hash = Some(hash);
+                state.doubt_until_frame = frame.saturating_add(TEX_HASH_DOUBT_FRAMES);
+                TEX_HASH_MISMATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                TexHashOutcome::Mismatch {
+                    doubt_until_frame: state.doubt_until_frame,
+                }
+            }
+        }
+    }
+}
+
+static TEX_HASH_REGISTRY: Mutex<TexHashRegistry> = Mutex::new(TexHashRegistry {
+    states: BTreeMap::new(),
+    budget_frame: u64::MAX,
+    budget_spent: 0,
+});
+/// At-use checks completed (budget-admitted), process-wide.
+static TEX_HASH_CHECKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Completed checks whose hash differed from the stored one.
+static TEX_HASH_MISMATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// First reads/frame turned away by the per-frame byte budget.
+static TEX_HASH_SKIPPED_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Mismatch lines emitted so far (bounded by [`TEX_HASH_SAID_BOUND`]).
+static TEX_HASH_SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Completed at-use hash checks so far in this process.
+#[allow(dead_code)] // reporting/test API; counters advance regardless
+pub(crate) fn sampled_hash_check_count() -> u64 {
+    TEX_HASH_CHECKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// At-use checks that found changed sampled bytes so far.
+#[allow(dead_code)] // reporting/test API; counters advance regardless
+pub(crate) fn sampled_hash_mismatch_count() -> u64 {
+    TEX_HASH_MISMATCHES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// First reads per frame turned away by the hash byte budget so far.
+#[allow(dead_code)] // reporting/test API; counters advance regardless
+pub(crate) fn sampled_hash_budget_skipped_count() -> u64 {
+    TEX_HASH_SKIPPED_BUDGET.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 impl GraphicsResource {
     /// Advance the guest-write epoch by one (saturating at `u64::MAX`, so
     /// equality checks against a previously sampled epoch stay sound) and
@@ -671,6 +810,17 @@ const READ_STATES: u32 = 0x1 | 0x2 | 0x20 | 0x40 | 0x80 | 0x200 | 0x800;
 
 /// Bit that separates GPU descriptor handles from CPU ones.
 const GPU_DESCRIPTOR_SPACE: u64 = 1 << 63;
+
+/// Slot capacity of the shared shader-visible descriptor pool: every
+/// pooled heap owns one contiguous range of this single slot space, so a
+/// GPU handle is `GPU_DESCRIPTOR_SPACE | (range_base + slot) * increment`
+/// and bind-side resolution goes through the shared index rather than a
+/// heap ID embedded in the handle. 2^21 slots is also the largest single
+/// COM heap, so one maximal heap exactly fills the pool. Heaps that find
+/// no room (pool exhausted, or their pooled CPU-synthetic range would
+/// collide with an explicitly addressed guest range) keep their own
+/// `id << 32` space instead; see `DescriptorHeap::range_base`.
+pub(crate) const SHARED_DESCRIPTOR_POOL_SLOTS: u32 = 1 << 21;
 
 /// `D3D12_DESCRIPTOR_HEAP_TYPE`; only the two shader-visible types exist here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1937,11 +2087,49 @@ struct DescriptorHeap {
     shader_visible: bool,
     /// A validated guest range used as CPU descriptor handles, when requested.
     cpu_base: Option<u64>,
+    /// First slot index of this heap's contiguous range in the shared
+    /// shader-visible descriptor pool (capacity
+    /// [`SHARED_DESCRIPTOR_POOL_SLOTS`]), assigned at creation by bump
+    /// over the live ranges. `Some(base)` heaps mint GPU handles as
+    /// `GPU_DESCRIPTOR_SPACE | (base + slot) * DESCRIPTOR_HANDLE_INCREMENT`
+    /// and, unless `cpu_base` addresses them explicitly, CPU-synthetic
+    /// handles as `(base + slot) * increment` — the shared index, with no
+    /// heap ID in the handle, so a handle computed by arithmetic across
+    /// heap ranges resolves through the shared space at bind. `None`
+    /// keeps the heap's own `id << 32` space in both handle spaces
+    /// (pool exhausted or CPU-range collision at creation; logged there).
+    ///
+    /// The bump is derived from live heaps only (no stored cursor on
+    /// `GraphicsContext`): destroying a non-maximal heap leaves a hole
+    /// that is never reused, while destroying the maximal heap lets the
+    /// next heap reuse its range. A stale GPU handle naming the destroyed
+    /// maximal heap could then alias the new heap's slot; recorded binds
+    /// are additionally guarded by heap revision checks at the draw.
+    range_base: Option<u32>,
     slots: DescriptorSlots,
     /// Monotonic count of descriptor writes and copies. A binding cache can
     /// compare this value with the revision it observed to detect a rewritten
     /// descriptor instead of reusing a stale host resource.
     revision: u64,
+}
+
+impl DescriptorHeap {
+    /// Byte offset of this heap's pooled range in the shared descriptor
+    /// space, or `None` for an own-space (fallback) heap.
+    fn shared_byte_base(&self) -> Option<u64> {
+        self.range_base
+            .map(|base| u64::from(base) * u64::from(DESCRIPTOR_HANDLE_INCREMENT))
+    }
+
+    /// The CPU-space base this heap's handles are minted from: its
+    /// explicit guest `cpu_base` if it has one, else its pooled byte
+    /// base, else its own `id << 32` synthetic space. Creation-time
+    /// overlap checks compare these effective ranges in both directions.
+    fn effective_cpu_base(&self) -> u64 {
+        self.cpu_base
+            .or_else(|| self.shared_byte_base())
+            .unwrap_or(u64::from(self.handle.id) << 32)
+    }
 }
 
 /// The texture a textured draw samples, as bound through its SRV table.
@@ -2074,6 +2262,73 @@ fn phoenix_v36_2_root_identity() {
     assert_eq!(phoenix_v36_2_root_space(&mk(3, 1, 3), 0), None);
     assert_eq!(phoenix_v36_2_root_space(&mk(2, 0, 3), 0), None);
     assert_eq!(phoenix_v36_2_root_space(&mk(3, 0, 7), 0), None);
+}
+
+#[test]
+fn guest_write_epoch_bumps_only_on_backing_overlap() {
+    fn resource(backing: Option<u64>, len: usize) -> GraphicsResource {
+        GraphicsResource {
+            handle: GraphicsHandle { id: 7, generation: 1 },
+            device: GraphicsHandle { id: 1, generation: 1 },
+            desc: ResourceDesc {
+                dimension: ResourceDimension::Texture2D,
+                width: 4,
+                height: 4,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format_rgba8: true,
+            },
+            state: ResourceStates::COMMON,
+            guest_backing_addr: backing,
+            data: vec![0; len],
+            texture_format: Some(TextureFormat::Rgba8Unorm),
+            rendered_epoch: 0,
+            guest_write_epoch: 0,
+            phoenix_v36_4_clear_epoch: 0,
+            presented_epoch: 0,
+            draw_count_since_present: 0,
+            explicit_clear_since_present: false,
+            last_submitted_ns: 0,
+            last_gpu_completed_ns: 0,
+            dxgi_format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        }
+    }
+    // Fully inside, and straddling each edge of, the span [0x1000, 0x1010).
+    let mut r = resource(Some(0x1000), 16);
+    assert!(r.note_guest_write(0x1004, 4));
+    assert!(r.note_guest_write(0x0ff8, 16));
+    assert!(r.note_guest_write(0x1008, 16));
+    assert_eq!(r.guest_write_epoch, 3);
+    // Adjacent/disjoint, zero-length, and overflowing writes do not bump.
+    assert!(!r.note_guest_write(0x1010, 4));
+    assert!(!r.note_guest_write(0x0ff0, 16));
+    assert!(!r.note_guest_write(0x1000, 0));
+    assert!(!r.note_guest_write(u64::MAX - 2, 16));
+    assert_eq!(r.guest_write_epoch, 3);
+    // Unbacked and empty resources never bump.
+    assert!(!resource(None, 16).note_guest_write(0x1000, 16));
+    assert!(!resource(Some(0x1000), 0).note_guest_write(0x0ff8, 16));
+    // A saturated epoch stays put under further bumps.
+    let mut saturated = resource(Some(0x1000), 16);
+    saturated.guest_write_epoch = u64::MAX;
+    assert!(saturated.note_guest_write(0x1000, 4));
+    assert_eq!(saturated.bump_guest_write_epoch(), u64::MAX);
+
+    // The context hook bumps only overlapping live resources.
+    let mut g = GraphicsContext::new();
+    g.resources.insert(
+        GraphicsHandle { id: 11, generation: 1 },
+        resource(Some(0x1000), 16),
+    );
+    g.resources.insert(
+        GraphicsHandle { id: 12, generation: 1 },
+        resource(Some(0x2000), 16),
+    );
+    let bumped = g.note_guest_write(0x1008, 4);
+    assert_eq!(bumped, vec![GraphicsHandle { id: 11, generation: 1 }]);
+    assert_eq!(g.guest_write_epoch(GraphicsHandle { id: 11, generation: 1 }), Some(1));
+    assert_eq!(g.guest_write_epoch(GraphicsHandle { id: 12, generation: 1 }), Some(0));
+    assert_eq!(g.guest_write_epoch(GraphicsHandle::NULL), None);
 }
 
 #[derive(Clone, Debug)]
@@ -2942,6 +3197,11 @@ pub struct GraphicsContext {
     swapchains: HashMap<u32, SwapChainInstance>,
     next_swapchain_id: u32,
     present_sequence: u64,
+    /// Startup-milestone diagnostics (see `milestone_counters`): pipelines
+    /// admitted into this context's registries, cumulative.
+    milestone_pipelines_created: u64,
+    /// Draws finalized by `phoenix_v36_finish_list`, cumulative.
+    milestone_draws_total: u64,
     phoenix_v36_5_presented_draw: bool,
     native_presenter: Option<ResourcePresenter>,
     /// Optional active backend renderer (e.g. Native Metal).

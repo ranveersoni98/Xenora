@@ -721,20 +721,22 @@ fn submit_source_buffer(
         xaudio2.diagnostics.invalid_call += 1;
         return Ok(XAUDIO2_E_INVALID_CALL as u64);
     };
-    if wma != 0 {
-        xaudio2.diagnostics.not_implemented += 1;
-        return Ok(E_NOTIMPL as u64);
-    }
     let Some(bytes) = read_struct::<{ BufferDesc::SIZE }>(memory, buffer) else {
         xaudio2.diagnostics.pointer += 1;
         return Ok(E_POINTER as u64);
     };
     let desc = BufferDesc::parse(&bytes);
     // The audio range must be mapped and readable when the buffer is
-    // submitted. The bytes themselves are named, never copied.
+    // submitted. The bytes themselves are named, never copied. These
+    // pointer checks precede the WMA refusal so an unreadable buffer is
+    // reported as the pointer error it is, not as an unmodelled codec.
     if desc.audio_data == 0 || !memory.can_read(desc.audio_data, desc.audio_bytes as usize) {
         xaudio2.diagnostics.pointer += 1;
         return Ok(E_POINTER as u64);
+    }
+    if wma != 0 {
+        xaudio2.diagnostics.not_implemented += 1;
+        return Ok(E_NOTIMPL as u64);
     }
     match xaudio2.runtime.submit_source_buffer(voice, &desc, wma) {
         Ok(()) => Ok(S_OK as u64),
@@ -766,13 +768,23 @@ fn flush_source_buffers(
 }
 
 /// IXAudio2SourceVoice::Discontinuity.
+///
+/// Applying XAUDIO2_END_OF_STREAM retroactively to the last queued buffer
+/// needs queue access the core model does not expose to the loader, so a
+/// well-formed call on a live source voice reports the honest E_NOTIMPL;
+/// a stale or non-source voice is XAUDIO2_E_INVALID_CALL first.
 fn discontinuity(
     state: &ServicesState,
     _memory: &mut GuestMemory,
-    _args: &Win64Args,
+    args: &Win64Args,
     _cpu: &CpuState,
 ) -> Result<u64, ExitReason> {
-    state.xaudio2().diagnostics.not_implemented += 1;
+    let mut xaudio2 = state.xaudio2();
+    if xaudio2.voice_of(args.rcx, Kind::Source).is_none() {
+        xaudio2.diagnostics.invalid_call += 1;
+        return Ok(XAUDIO2_E_INVALID_CALL as u64);
+    }
+    xaudio2.diagnostics.not_implemented += 1;
     Ok(E_NOTIMPL as u64)
 }
 
@@ -980,5 +992,123 @@ mod deadline_tests {
         assert_eq!(next_audio_deadline(100_000, 199_999), (200_000, 0));
         assert_eq!(next_audio_deadline(100_000, 200_000), (300_000, 1));
         assert_eq!(next_audio_deadline(100_000, 470_000), (500_000, 3));
+    }
+}
+
+#[cfg(test)]
+mod discontinuity_submit_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+    use crate::services::MockClock;
+    use crate::services::xaudio2::Object;
+
+    const ENGINE: u64 = 0x1000;
+    const VOICE: u64 = 0x2000;
+    const SCRATCH: u64 = 0x5000;
+    const AUDIO: u64 = 0x9000;
+
+    fn setup() -> (Arc<ServicesState>, GuestMemory, CpuState) {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut memory = GuestMemory::new();
+        for (address, size) in [(SCRATCH, 0x1000), (AUDIO, 0x1000)] {
+            memory
+                .map_region(address, size, MemoryPermissions::READ_WRITE)
+                .unwrap();
+        }
+        {
+            let mut audio = state.xaudio2();
+            let engine = audio.runtime.create_engine(0, 1).unwrap();
+            let mastering = audio
+                .runtime
+                .create_mastering_voice(engine, 2, 48_000, 0, 0, 0, 0)
+                .unwrap();
+            audio.objects.insert(
+                ENGINE,
+                Object {
+                    kind: Kind::Engine,
+                    engine,
+                    voice: None,
+                    references: 1,
+                    destroyed: false,
+                    version: 0,
+                },
+            );
+            // A stereo PCM16 format at 48000 hertz.
+            let mut bytes = [0u8; 18];
+            bytes[0..2].copy_from_slice(&1u16.to_le_bytes());
+            bytes[2..4].copy_from_slice(&2u16.to_le_bytes());
+            bytes[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+            bytes[8..12].copy_from_slice(&192_000u32.to_le_bytes());
+            bytes[12..14].copy_from_slice(&4u16.to_le_bytes());
+            bytes[14..16].copy_from_slice(&16u16.to_le_bytes());
+            let format = xenora_xaudio2::WaveFormat::parse(&bytes).unwrap();
+            let source = audio
+                .runtime
+                .create_source_voice(engine, &format, 0, 2.0, 0, 0, 0)
+                .unwrap();
+            let _ = mastering;
+            audio.objects.insert(
+                VOICE,
+                Object {
+                    kind: Kind::Source,
+                    engine,
+                    voice: Some(source),
+                    references: 1,
+                    destroyed: false,
+                    version: 0,
+                },
+            );
+        }
+        (state, memory, CpuState::new(0, SCRATCH + 0xF00))
+    }
+
+    fn args(rcx: u64, rdx: u64, r8: u64) -> Win64Args {
+        Win64Args {
+            rcx,
+            rdx,
+            r8,
+            r9: 0,
+            rsp: SCRATCH + 0xF00,
+        }
+    }
+
+    #[test]
+    fn discontinuity_refuses_stale_voices_and_honestly_refuses_live_ones() {
+        let (state, mut memory, cpu) = setup();
+        assert_eq!(
+            discontinuity(&state, &mut memory, &args(0x9999, 0, 0), &cpu).unwrap(),
+            XAUDIO2_E_INVALID_CALL as u64
+        );
+        assert_eq!(
+            discontinuity(&state, &mut memory, &args(ENGINE, 0, 0), &cpu).unwrap(),
+            XAUDIO2_E_INVALID_CALL as u64
+        );
+        assert_eq!(
+            discontinuity(&state, &mut memory, &args(VOICE, 0, 0), &cpu).unwrap(),
+            E_NOTIMPL as u64
+        );
+    }
+
+    #[test]
+    fn submit_checks_the_buffer_before_refusing_wma() {
+        let (state, mut memory, cpu) = setup();
+        // An unreadable buffer record wins over the WMA refusal.
+        assert_eq!(
+            submit_source_buffer(&state, &mut memory, &args(VOICE, 0x10, 0x1234), &cpu).unwrap(),
+            E_POINTER as u64
+        );
+        // A readable record naming readable audio reaches the WMA refusal.
+        let mut buffer = [0u8; 44];
+        buffer[4..8].copy_from_slice(&64u32.to_le_bytes());
+        buffer[8..16].copy_from_slice(&AUDIO.to_le_bytes());
+        memory.write_bytes(SCRATCH, &buffer).unwrap();
+        assert_eq!(
+            submit_source_buffer(&state, &mut memory, &args(VOICE, SCRATCH, 0x1234), &cpu).unwrap(),
+            E_NOTIMPL as u64
+        );
+        assert_eq!(
+            submit_source_buffer(&state, &mut memory, &args(VOICE, SCRATCH, 0), &cpu).unwrap(),
+            S_OK as u64
+        );
     }
 }

@@ -1,3 +1,50 @@
+/// Pieces of a resolved span, held on the stack for the overwhelmingly
+/// common spans that touch at most [`RESOLVED_PIECES_INLINE`] regions and
+/// spilling to a heap vector only beyond that. Replaces the per-access
+/// `Vec` the resolver built on every read, write and validation.
+enum ResolvedPieces {
+    Inline {
+        buf: [(usize, usize, usize); RESOLVED_PIECES_INLINE],
+        len: usize,
+    },
+    Heap(Vec<(usize, usize, usize)>),
+}
+
+const RESOLVED_PIECES_INLINE: usize = 8;
+
+impl ResolvedPieces {
+    fn new() -> Self {
+        Self::Inline {
+            buf: [(0, 0, 0); RESOLVED_PIECES_INLINE],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, piece: (usize, usize, usize)) {
+        match self {
+            Self::Inline { buf, len } if *len < buf.len() => {
+                buf[*len] = piece;
+                *len += 1;
+            }
+            Self::Inline { buf, len } => {
+                let mut pieces = Vec::with_capacity(*len + 1);
+                pieces.extend_from_slice(&buf[..*len]);
+                pieces.push(piece);
+                *self = Self::Heap(pieces);
+            }
+            Self::Heap(pieces) => pieces.push(piece),
+        }
+    }
+
+    fn as_slice(&self) -> &[(usize, usize, usize)] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(pieces) => pieces,
+        }
+    }
+
+}
+
 impl GuestMemory {
     /// The first region, in table order, that ends after `address`: where
     /// every data access and the resolver start (#102). It is the region a
@@ -57,7 +104,7 @@ impl GuestMemory {
     }
 
     pub(crate) fn check_write(&self, address: u64, size: usize) -> Result<(), MemoryError> {
-        self.resolve(address, size, Some("write")).map(|_| ())
+        self.resolve_validated(address, size, Some("write"))
     }
 
     /// Resolve `[address, address + len)` to `(region index, offset, length)` pieces.
@@ -80,23 +127,34 @@ impl GuestMemory {
     /// address lands on the same bytes. The mapping that creates the
     /// second region is what makes the alias exist; an address with no
     /// such region faults instead of being rebased by a window delta.
-    fn resolve(
+    ///
+    /// Walk the pieces of `[address, address + len)` in resolver order,
+    /// invoking `on_piece(index, offset, take)` for each. This is the sole
+    /// implementation of the resolution and fault rules documented on
+    /// [`Self::resolve`]: validation-only callers pass a no-op visitor and
+    /// materialize nothing, while copying callers collect the pieces into
+    /// [`ResolvedPieces`] so the whole span is still checked before any
+    /// byte is copied.
+    fn walk_pieces<F>(
         &self,
         address: u64,
         len: usize,
         required: Option<&'static str>,
-    ) -> Result<Vec<(usize, usize, usize)>, MemoryError> {
+        mut on_piece: F,
+    ) -> Result<(), MemoryError>
+    where
+        F: FnMut(usize, usize, usize),
+    {
         let end = address
             .checked_add(len as u64)
             .ok_or(MemoryError::Overflow)?;
         if len == 0 {
             return if self.regions.iter().any(|r| r.contains(address, 0)) {
-                Ok(Vec::new())
+                Ok(())
             } else {
                 Err(MemoryError::UnmappedAddress(address))
             };
         }
-        let mut pieces = Vec::new();
         let mut cursor = address;
         // Every region before this one ends at or before `address`, so the
         // loop below would skip it.
@@ -134,13 +192,58 @@ impl GuestMemory {
                 });
             }
             let take = (end.min(region_end) - cursor) as usize;
-            pieces.push((index, (cursor - region.base) as usize, take));
+            on_piece(index, (cursor - region.base) as usize, take);
             cursor += take as u64;
             if cursor == end {
-                return Ok(pieces);
+                return Ok(());
             }
         }
         Err(MemoryError::UnmappedAddress(cursor))
+    }
+
+    /// [`Self::walk_pieces`] collecting into a heap piece list. Retained
+    /// for the callers outside this file (heap protection ranges and the
+    /// resolver-equivalence test) whose `Vec` result type is part of
+    /// their contract; the hot access paths below use
+    /// [`Self::resolve_stacked`] instead.
+    fn resolve(
+        &self,
+        address: u64,
+        len: usize,
+        required: Option<&'static str>,
+    ) -> Result<Vec<(usize, usize, usize)>, MemoryError> {
+        let mut pieces = Vec::new();
+        self.walk_pieces(address, len, required, |index, offset, take| {
+            pieces.push((index, offset, take));
+        })?;
+        Ok(pieces)
+    }
+
+    /// [`Self::walk_pieces`] collecting into a stack-backed piece list:
+    /// no heap allocation unless the span crosses more than
+    /// [`RESOLVED_PIECES_INLINE`] regions.
+    fn resolve_stacked(
+        &self,
+        address: u64,
+        len: usize,
+        required: Option<&'static str>,
+    ) -> Result<ResolvedPieces, MemoryError> {
+        let mut pieces = ResolvedPieces::new();
+        self.walk_pieces(address, len, required, |index, offset, take| {
+            pieces.push((index, offset, take));
+        })?;
+        Ok(pieces)
+    }
+
+    /// Validate a span with the resolver's exact rules and faults without
+    /// materializing its piece list.
+    fn resolve_validated(
+        &self,
+        address: u64,
+        len: usize,
+        required: Option<&'static str>,
+    ) -> Result<(), MemoryError> {
+        self.walk_pieces(address, len, required, |_, _, _| {})
     }
 
     fn read_checked(
@@ -149,8 +252,9 @@ impl GuestMemory {
         dst: &mut [u8],
         required: Option<&'static str>,
     ) -> Result<(), MemoryError> {
+        let pieces = self.resolve_stacked(address, dst.len(), required)?;
         let mut done = 0;
-        for (index, offset, take) in self.resolve(address, dst.len(), required)? {
+        for &(index, offset, take) in pieces.as_slice() {
             self.regions[index]
                 .data
                 .read(offset, &mut dst[done..done + take]);
@@ -165,10 +269,10 @@ impl GuestMemory {
         src: &[u8],
         required: Option<&'static str>,
     ) -> Result<(), MemoryError> {
-        let pieces = self.resolve(address, src.len(), required)?;
+        let pieces = self.resolve_stacked(address, src.len(), required)?;
         let mut done = 0;
         let mut new_pages = 0u64;
-        for &(index, offset, take) in &pieces {
+        for &(index, offset, take) in pieces.as_slice() {
             new_pages = new_pages
                 .checked_add(
                     self.regions[index]
@@ -180,7 +284,7 @@ impl GuestMemory {
         }
         self.wave50_check_new_pages(new_pages)?;
         done = 0;
-        for (index, offset, take) in pieces {
+        for &(index, offset, take) in pieces.as_slice() {
             self.regions[index]
                 .data
                 .write(offset, &src[done..done + take]);
@@ -196,15 +300,21 @@ impl GuestMemory {
         let Ok(len) = usize::try_from(len) else {
             return false;
         };
-        len != 0
-            && self
-                .resolve(address, len, Some("write"))
-                .is_ok_and(|pieces| {
-                    !pieces.is_empty()
-                        && pieces.iter().all(|&(index, _, _)| {
-                            self.regions[index].allocation == AllocationKind::Wave49Committed
-                        })
-                })
+        if len == 0 {
+            return false;
+        }
+        // Materialize nothing: stream the pieces, requiring a nonempty
+        // writable span (a successful nonzero walk always visits at
+        // least one piece) whose every region is sparse committed.
+        let mut seen = false;
+        let mut all_sparse = true;
+        self.walk_pieces(address, len, Some("write"), |index, _, _| {
+            seen = true;
+            all_sparse &= self.regions[index].allocation == AllocationKind::Wave49Committed;
+        })
+        .is_ok()
+            && seen
+            && all_sparse
     }
 
     /// Fill guest memory without allocating a temporary buffer of guest-selected size.
@@ -220,7 +330,7 @@ impl GuestMemory {
             return Ok(());
         }
         let len = usize::try_from(len).map_err(|_| MemoryError::Overflow)?;
-        let pieces = match self.resolve(address, len, Some("write")) {
+        let pieces = match self.resolve_stacked(address, len, Some("write")) {
             Ok(pieces) => pieces,
             Err(error) => {
                 if let MemoryError::UnmappedAddress(at) = error {
@@ -230,7 +340,7 @@ impl GuestMemory {
             }
         };
         let mut needed = 0u64;
-        for &(index, offset, take) in &pieces {
+        for &(index, offset, take) in pieces.as_slice() {
             needed = needed
                 .checked_add(
                     self.regions[index]
@@ -240,7 +350,7 @@ impl GuestMemory {
                 .ok_or(MemoryError::Overflow)?;
         }
         self.wave50_check_new_pages(needed)?;
-        for (index, offset, take) in pieces {
+        for &(index, offset, take) in pieces.as_slice() {
             self.regions[index].data.wave51_fill(offset, take, byte);
         }
         crate::graphics::note_cpu_store(self, address, len);
@@ -268,12 +378,12 @@ impl GuestMemory {
 
     /// Return whether the complete span is writable without mutating it.
     pub(crate) fn can_write(&self, address: u64, len: usize) -> bool {
-        self.resolve(address, len, Some("write")).is_ok()
+        self.resolve_validated(address, len, Some("write")).is_ok()
     }
 
     /// Return whether the complete span is readable without mutating it.
     pub(crate) fn can_read(&self, address: u64, len: usize) -> bool {
-        self.resolve(address, len, Some("read")).is_ok()
+        self.resolve_validated(address, len, Some("read")).is_ok()
     }
 
     /// Validate a complete guest span without mutating it, preserving the
@@ -284,7 +394,7 @@ impl GuestMemory {
         len: usize,
         required: &'static str,
     ) -> Result<(), MemoryError> {
-        self.resolve(address, len, Some(required)).map(|_| ())
+        self.resolve_validated(address, len, Some(required))
     }
 
     /// Read raw bytes from guest memory at the specified address, checking permissions.

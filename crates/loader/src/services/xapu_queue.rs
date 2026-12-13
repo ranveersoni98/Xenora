@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Synchronous XApu results with packed, little-endian guest records.
+//! PCM conversion (kind 3) is implemented; the Opus kinds (1 and 2) are
+//! refused with `UNSUPPORTED` in their result records, never silenced.
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus, Win64Args};
 use crate::memory::{GuestMemory, PROCESS_HEAP};
@@ -156,24 +158,19 @@ impl Stream {
         }
         let frames = if cfg.process == 3 {
             len / (4 * n)
-        } else if len == 0 {
-            0
         } else {
-            // No Opus codec yet. Substitute silence for the requested packet window.
+            // Opus kinds (1 decode, 2 decode+convert) have no codec in
+            // Xenora. Refuse them in the result record instead of
+            // substituting silence for the requested packet window and
+            // reporting success: emitted silence is indistinguishable
+            // from a working decode to the guest, so the failure must be
+            // visible. (Decode with no packet was rejected above.)
             let first = word(b, 32) as usize;
             if first > 5760 {
                 return Err(BAD_PACKET);
             }
-            (word(b, 36) as usize).min(5760 - first)
+            return Err(UNSUPPORTED);
         };
-        if cfg.process == 1 {
-            let give = frames.min(room / n);
-            let size = give * n * 4;
-            m.write_bytes(dst, &vec![0; size]).map_err(|_| INVALID)?;
-            put(r, 48, give as u32);
-            put(r, 52, size as u32);
-            return Ok(());
-        }
         let planar = n == 2 && cfg.options & 4 != 0;
         let chunk = cfg.chunk;
         let limit = if planar {
@@ -207,8 +204,6 @@ impl Stream {
                 };
                 self.input.push(f32::from_bits(word(&bytes, index * 4)));
             }
-        } else {
-            self.input.resize(self.input.len() + frames * n, 0.);
         }
         let used = self.convert(f32::from_bits(word(b, 28)), f32::from_bits(word(b, 24)));
         let available = self.ready.len() / n;
@@ -516,7 +511,7 @@ mod tests {
     }
 
     #[test]
-    fn opus_silence_and_converted_state() {
+    fn opus_kinds_are_refused_not_silenced() {
         let mut m = GuestMemory::new();
         let p = m.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
         let mut cmd = [0; 64];
@@ -537,12 +532,44 @@ mod tests {
                 chunk: if process == 1 { 0 } else { 256 },
                 options: 0,
             };
-            Stream::new(1, 1.)
-                .process(&cfg, &cmd, &mut r, &mut m)
-                .unwrap();
-            assert_eq!(word(&r, 48), if process == 1 { 257 } else { 256 });
-            assert_eq!(word(&r, 24), if process == 1 { 0 } else { 3 });
-            assert_eq!(m.read_u32(p + 64).unwrap(), 0);
+            // The error reaches the result record at offset 44 via
+            // enqueue; the output buffer and the frame count stay untouched.
+            assert_eq!(
+                Stream::new(1, 1.).process(&cfg, &cmd, &mut r, &mut m),
+                Err(UNSUPPORTED)
+            );
+            assert_eq!(word(&r, 48), 0);
+            assert_eq!(m.read_u32(p + 64).unwrap(), u32::MAX);
         }
+        // An out-of-range first frame is still the more specific refusal.
+        cmd[32..36].copy_from_slice(&5761u32.to_le_bytes());
+        let cfg = Config {
+            process: 1,
+            streams: 1,
+            capacity: 1,
+            bytes: 4096,
+            chunk: 0,
+            options: 0,
+        };
+        let mut r = [0; 80];
+        assert_eq!(
+            Stream::new(1, 1.).process(&cfg, &cmd, &mut r, &mut m),
+            Err(BAD_PACKET)
+        );
+    }
+
+    #[test]
+    fn unknown_process_kind_is_unsupported_at_connect() {
+        let mut b = [0u8; 24];
+        b[4..8].copy_from_slice(&1u32.to_le_bytes());
+        b[8..12].copy_from_slice(&1u32.to_le_bytes());
+        b[12..16].copy_from_slice(&4096u32.to_le_bytes());
+        b[0..4].copy_from_slice(&99u32.to_le_bytes());
+        assert_eq!(config(&b), Err(UNSUPPORTED));
+        // A known kind with an unusable output chunk is invalid, not
+        // unsupported, matching the connect contract.
+        b[0..4].copy_from_slice(&2u32.to_le_bytes());
+        b[16..20].copy_from_slice(&300u32.to_le_bytes());
+        assert_eq!(config(&b), Err(INVALID));
     }
 }

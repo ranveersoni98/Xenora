@@ -36,15 +36,15 @@ fn wave24_fidelityfx_public_queries_and_unavailable_provider() {
     g.memory.write_u64(d + 16, 0x1_0000).unwrap();
     g.memory.write_u64(d + 32, 0).unwrap();
     assert_eq!(g.call("ffxQuery", &[0, d]), 0);
-    // Pure upscale queries decline NO_PROVIDER (4) with zero-filled outputs
-    // (the SDK loader's null-context fallback defaults), never computed
-    // provider values.
+    // Ratio has no local answer (UNKNOWN, output untouched); phase count
+    // and jitter are computed locally per the reference implementation's
+    // pure-math answers (no provider fabrication).
     g.memory.write_u64(d, 0x10002).unwrap();
     g.memory.write_u32(d + 16, 1).unwrap();
     g.memory.write_u64(d + 24, out).unwrap();
     g.memory.write_u32(out, 1.5f32.to_bits()).unwrap();
-    assert_eq!(g.call("ffxQuery", &[0, d]), 4);
-    assert_eq!(g.u32_at(out), 0);
+    assert_eq!(g.call("ffxQuery", &[0, d]), 2);
+    assert_eq!(g.u32_at(out), 1.5f32.to_bits());
     g.memory.write_u64(d, 0x10003).unwrap();
     g.memory.write_u32(d + 16, 3840).unwrap();
     g.memory.write_u32(d + 20, 2160).unwrap();
@@ -65,8 +65,8 @@ fn wave24_fidelityfx_public_queries_and_unavailable_provider() {
     g.memory.write_u32(d + 20, 1920).unwrap();
     g.memory.write_u64(d + 24, out).unwrap();
     g.memory.write_u32(out, 77).unwrap();
-    assert_eq!(g.call("ffxQuery", &[0, d]), 4);
-    assert_eq!(g.u32_at(out), 0);
+    assert_eq!(g.call("ffxQuery", &[0, d]), 0);
+    assert_eq!(g.u32_at(out), 32);
     g.memory.write_u64(d, 0x10005).unwrap();
     g.memory.write_u32(d + 16, 0).unwrap();
     g.memory.write_u32(d + 20, 8).unwrap();
@@ -74,16 +74,17 @@ fn wave24_fidelityfx_public_queries_and_unavailable_provider() {
     g.memory.write_u64(d + 32, out + 8).unwrap();
     g.memory.write_u32(out, 1.5f32.to_bits()).unwrap();
     g.memory.write_u32(out + 8, 1.5f32.to_bits()).unwrap();
-    assert_eq!(g.call("ffxQuery", &[0, d]), 4);
-    assert_eq!(g.u32_at(out), 0);
-    assert_eq!(g.u32_at(out + 8), 0);
+    assert_eq!(g.call("ffxQuery", &[0, d]), 0);
+    assert_eq!(g.u32_at(out), 0.0f32.to_bits());
+    let jitter_y = f32::from_bits(g.u32_at(out + 8));
+    assert!((jitter_y - (-1.0f32 / 6.0)).abs() < 1e-6, "jitter Y={jitter_y}");
     // GPU-memory queries zero the usage pair and decline; V2 with a usage
     // pointer present takes the SDK fallback's no-support code (7).
     g.memory.write_u64(d, 0x10008).unwrap();
     g.memory.write_u64(d + 16, usage).unwrap();
     g.memory.write_u64(usage, 9).unwrap();
     g.memory.write_u64(usage + 8, 9).unwrap();
-    assert_eq!(g.call("ffxQuery", &[0, d]), 4);
+    assert_eq!(g.call("ffxQuery", &[0, d]), 0);
     assert_eq!(g.u64_at(usage), 0);
     assert_eq!(g.u64_at(usage + 8), 0);
     g.memory.write_u64(d, 0x10009).unwrap();

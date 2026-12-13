@@ -632,12 +632,20 @@ impl GraphicsContext {
             }
             let index = t
                 .index
-                .bind_entries(|sgpr| {
-                    abi.scalar_constants
-                        .iter()
-                        .find(|c| c.sgpr == sgpr)
-                        .map(|c| (c.slot, c.word))
-                })
+                .bind_entries_loaded(
+                    |sgpr| {
+                        abi.scalar_constants
+                            .iter()
+                            .find(|c| c.sgpr == sgpr)
+                            .map(|c| (c.slot, c.word))
+                    },
+                    |sgpr, _| {
+                        abi.scalar_buffers
+                            .iter()
+                            .find(|b| b.sgpr == sgpr)
+                            .map(|b| b.slot)
+                    },
+                )
                 .map_err(|sgpr| {
                     phoenix_v44_unsupported(&format!(
                         "V66 descriptor index reads s{sgpr}, which is not a bound root constant"
@@ -888,7 +896,7 @@ impl GraphicsContext {
              -> Result<Vec<PhoenixV70DynamicSampler>, GraphicsError> {
                 let mut out = Vec::with_capacity(list.len());
                 for d in list {
-                    let index=d.index.bind_entries(|sgpr|abi.scalar_constants.iter().find(|c|c.sgpr==sgpr).map(|c|(c.slot,c.word)))
+                    let index=d.index.bind_entries_loaded(|sgpr|abi.scalar_constants.iter().find(|c|c.sgpr==sgpr).map(|c|(c.slot,c.word)),|sgpr,_|abi.scalar_buffers.iter().find(|b|b.sgpr==sgpr).map(|b|b.slot))
                     .map_err(|sgpr|phoenix_v44_unsupported(&format!("V70 dynamic sampler index ({stage}) reads s{sgpr}, which is not a bound root constant")))?;
                     out.push(PhoenixV70DynamicSampler { index, ..*d });
                 }
@@ -903,7 +911,7 @@ impl GraphicsContext {
          -> Result<Vec<PhoenixV70DynamicSrv>, GraphicsError> {
             let mut out = Vec::with_capacity(list.len());
             for d in list {
-                let index=d.index.bind_entries(|sgpr|abi.scalar_constants.iter().find(|c|c.sgpr==sgpr).map(|c|(c.slot,c.word)))
+                let index=d.index.bind_entries_loaded(|sgpr|abi.scalar_constants.iter().find(|c|c.sgpr==sgpr).map(|c|(c.slot,c.word)),|sgpr,_|abi.scalar_buffers.iter().find(|b|b.sgpr==sgpr).map(|b|b.slot))
                     .map_err(|sgpr|phoenix_v44_unsupported(&format!("V70 dynamic SRV index ({stage}) reads s{sgpr}, which is not a bound root constant")))?;
                 out.push(PhoenixV70DynamicSrv { index, ..*d });
             }
@@ -1111,7 +1119,7 @@ impl GraphicsContext {
             return Err(GraphicsError::Unsupported("V44 explicit topology"));
         }
         if spec.rasterizer.fill_mode != 3
-            || spec.rasterizer.cull_mode != 1
+            || !matches!(spec.rasterizer.cull_mode, 1 | 3)
             || spec.rasterizer.depth_bias != 0
             || spec.rasterizer.depth_bias_clamp != 0.0
             || spec.rasterizer.slope_scaled_depth_bias != 0.0
@@ -1233,6 +1241,8 @@ impl GraphicsContext {
             },
         );
         self.bump_rdna2_pipelines_version();
+        self.milestone_pipelines_created =
+            self.milestone_pipelines_created.saturating_add(1);
         eprintln!(
             "[PHOENIX-V44-PSO] prepared native explicit pipeline handle={} color={color}",
             handle.to_u64()
@@ -1715,57 +1725,172 @@ impl GraphicsContext {
         if stride == 0 || staged.len() % (3 * stride) != 0 {
             return None;
         }
-        let rect = |r: usize| &staged[r * 3 * stride..(r + 1) * 3 * stride];
         fn v(bytes: &[u8], stride: usize, i: usize) -> &[u8] {
             &bytes[i * stride..(i + 1) * stride]
         }
-        // Corner detection on the first float attribute with >= 2 components.
-        let position = attributes.iter().find(|a| {
-            a.buffer == 0
-                && matches!(
-                    a.format,
-                    VertexFormat::Float32x2 | VertexFormat::Float32x3 | VertexFormat::Float32x4
-                )
-                && (a.offset as usize) + 8 <= stride
-        });
-        let corner_of = |bytes: &[u8]| -> usize {
-            let Some(attr) = position else { return 1 };
-            let at = attr.offset as usize;
-            let xy = |i: usize| {
-                let b = &v(bytes, stride, i)[at..];
-                (
-                    f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-                    f32::from_le_bytes([b[4], b[5], b[6], b[7]]),
-                )
-            };
-            let p = [xy(0), xy(1), xy(2)];
-            // Stack form of the former candidates Vec: same predicate per
-            // vertex, with the other two indices in increasing order.
-            let is_corner = |i: usize| {
-                let (x, y) = p[i];
-                let (a, b) = match i {
-                    0 => (1, 2),
-                    1 => (0, 2),
-                    _ => (0, 1),
-                };
-                (x == p[a].0 && y == p[b].1) || (x == p[b].0 && y == p[a].1)
-            };
-            let mut found = 1usize;
-            let mut count = 0usize;
-            for i in 0..3 {
-                if is_corner(i) {
-                    count += 1;
-                    found = i;
+        fn rd_f32(bytes: &[u8], o: usize) -> f32 {
+            f32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
+        }
+        // Attribute plan, hoisted out of the rectangle loop: the buffer-0
+        // filter, the in-stride check and the format class are invariant
+        // across rectangles, so resolve them once (in attribute order, so
+        // overlapping attributes still overwrite in the same sequence).
+        // The common few attributes live in a stack array; only a longer
+        // list spills to a heap Vec, once per call rather than per rect.
+        #[derive(Clone, Copy)]
+        enum AttrKind {
+            Float,
+            Uint,
+            Unorm8,
+            Snorm8,
+            Wrap8,
+        }
+        fn apply_plan(
+            plan: &[(usize, usize, AttrKind)],
+            p: &[u8],
+            q: &[u8],
+            c: &[u8],
+            fourth: &mut [u8],
+        ) {
+            for &(at, width, kind) in plan {
+                match kind {
+                    AttrKind::Float => {
+                        for (d, ((pb, qb), cb)) in fourth[at..at + width].chunks_exact_mut(4).zip(
+                            p[at..at + width]
+                                .chunks_exact(4)
+                                .zip(q[at..at + width].chunks_exact(4))
+                                .zip(c[at..at + width].chunks_exact(4)),
+                        ) {
+                            let value = f32::from_le_bytes(pb.try_into().unwrap())
+                                + f32::from_le_bytes(qb.try_into().unwrap())
+                                - f32::from_le_bytes(cb.try_into().unwrap());
+                            d.copy_from_slice(&value.to_le_bytes());
+                        }
+                    }
+                    AttrKind::Uint => {
+                        for (d, ((pb, qb), cb)) in fourth[at..at + width].chunks_exact_mut(4).zip(
+                            p[at..at + width]
+                                .chunks_exact(4)
+                                .zip(q[at..at + width].chunks_exact(4))
+                                .zip(c[at..at + width].chunks_exact(4)),
+                        ) {
+                            let value = u32::from_le_bytes(pb.try_into().unwrap())
+                                .wrapping_add(u32::from_le_bytes(qb.try_into().unwrap()))
+                                .wrapping_sub(u32::from_le_bytes(cb.try_into().unwrap()));
+                            d.copy_from_slice(&value.to_le_bytes());
+                        }
+                    }
+                    AttrKind::Unorm8 => {
+                        for (d, ((pb, qb), cb)) in fourth[at..at + 4].iter_mut().zip(
+                            p[at..at + 4]
+                                .iter()
+                                .zip(q[at..at + 4].iter())
+                                .zip(c[at..at + 4].iter()),
+                        ) {
+                            *d = (i32::from(*pb) + i32::from(*qb) - i32::from(*cb)).clamp(0, 255)
+                                as u8;
+                        }
+                    }
+                    AttrKind::Snorm8 => {
+                        for (d, ((pb, qb), cb)) in fourth[at..at + 4].iter_mut().zip(
+                            p[at..at + 4]
+                                .iter()
+                                .zip(q[at..at + 4].iter())
+                                .zip(c[at..at + 4].iter()),
+                        ) {
+                            // `as i8` sign-extends exactly as the former
+                            // `b >= 128 ? b - 256 : b` branch did.
+                            let value = (i32::from(*pb as i8) + i32::from(*qb as i8)
+                                - i32::from(*cb as i8))
+                            .clamp(-128, 127);
+                            *d = value as u8;
+                        }
+                    }
+                    AttrKind::Wrap8 => {
+                        for (d, ((pb, qb), cb)) in fourth[at..at + 4].iter_mut().zip(
+                            p[at..at + 4]
+                                .iter()
+                                .zip(q[at..at + 4].iter())
+                                .zip(c[at..at + 4].iter()),
+                        ) {
+                            *d = pb.wrapping_add(*qb).wrapping_sub(*cb);
+                        }
+                    }
                 }
             }
-            if count == 1 { found } else { 1 }
+        }
+        // Corner detection on the first float attribute with >= 2 components.
+        let position_at = attributes
+            .iter()
+            .find(|a| {
+                a.buffer == 0
+                    && matches!(
+                        a.format,
+                        VertexFormat::Float32x2 | VertexFormat::Float32x3 | VertexFormat::Float32x4
+                    )
+                    && (a.offset as usize) + 8 <= stride
+            })
+            .map(|a| a.offset as usize);
+        const STACK_PLAN: usize = 16;
+        let mut stack_plan = [(0usize, 0usize, AttrKind::Wrap8); STACK_PLAN];
+        let mut stack_len = 0usize;
+        let mut spill_plan: Vec<(usize, usize, AttrKind)> = Vec::new();
+        for attr in attributes.iter().filter(|a| a.buffer == 0) {
+            let at = attr.offset as usize;
+            let width = attr.format.byte_width() as usize;
+            if at + width > stride {
+                continue;
+            }
+            let kind = match attr.format {
+                VertexFormat::Float32
+                | VertexFormat::Float32x2
+                | VertexFormat::Float32x3
+                | VertexFormat::Float32x4 => AttrKind::Float,
+                VertexFormat::Uint32
+                | VertexFormat::Uint32x2
+                | VertexFormat::Uint32x3
+                | VertexFormat::Uint32x4 => AttrKind::Uint,
+                VertexFormat::Unorm8x4 => AttrKind::Unorm8,
+                VertexFormat::Snorm8x4 => AttrKind::Snorm8,
+                VertexFormat::Uint8x4 | VertexFormat::Sint8x4 => AttrKind::Wrap8,
+            };
+            if stack_len < STACK_PLAN {
+                stack_plan[stack_len] = (at, width, kind);
+                stack_len += 1;
+            } else {
+                spill_plan.push((at, width, kind));
+            }
+        }
+        let stack_plan = &stack_plan[..stack_len];
+        // Corner for one rectangle. When v1 satisfies the corner predicate
+        // the result is 1 either way (unique candidate -> v1; any other
+        // count -> the default 1), so the usual rectangle order is decided
+        // by v1's two comparisons alone and the remaining loads and checks
+        // run only when v1 is not the corner. With no float x/y attribute
+        // the corner is v1 by definition and no float is read at all.
+        let corner_of = |bytes: &[u8]| -> usize {
+            let Some(at) = position_at else { return 1 };
+            let (x1, y1) = (rd_f32(bytes, stride + at), rd_f32(bytes, stride + at + 4));
+            let (x0, y2) = (rd_f32(bytes, at), rd_f32(bytes, 2 * stride + at + 4));
+            if x1 == x0 && y1 == y2 {
+                return 1;
+            }
+            let (x2, y0) = (rd_f32(bytes, 2 * stride + at), rd_f32(bytes, at + 4));
+            if x1 == x2 && y1 == y0 {
+                return 1;
+            }
+            let c0 = (x0 == x1 && y0 == y2) || (x0 == x2 && y0 == y1);
+            let c2 = (x2 == x0 && y2 == y1) || (x2 == x1 && y2 == y0);
+            match (c0, c2) {
+                (true, false) => 0,
+                (false, true) => 2,
+                _ => 1,
+            }
         };
         let rect_count = staged.len() / (3 * stride);
         let mut out = Vec::with_capacity(rect_count * 6 * stride);
-        // Reused across rectangles instead of one `to_vec` per rectangle.
-        let mut fourth = Vec::with_capacity(stride);
         for r in 0..rect_count {
-            let bytes = rect(r);
+            let bytes = &staged[r * 3 * stride..(r + 1) * 3 * stride];
             let corner = corner_of(bytes);
             let (pi, qi) = match corner {
                 0 => (1, 2),
@@ -1774,69 +1899,22 @@ impl GraphicsContext {
             };
             let (p, q) = (v(bytes, stride, pi), v(bytes, stride, qi));
             let c = v(bytes, stride, corner);
-            fourth.clear();
-            fourth.extend_from_slice(v(bytes, stride, 0));
-            for attr in attributes.iter().filter(|a| a.buffer == 0) {
-                let at = attr.offset as usize;
-                let width = attr.format.byte_width() as usize;
-                if at + width > stride {
-                    continue;
-                }
-                match attr.format {
-                    VertexFormat::Float32
-                    | VertexFormat::Float32x2
-                    | VertexFormat::Float32x3
-                    | VertexFormat::Float32x4 => {
-                        for comp in 0..attr.format.components() as usize {
-                            let o = at + comp * 4;
-                            let rd = |b: &[u8]| f32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
-                            let value = rd(p) + rd(q) - rd(c);
-                            fourth[o..o + 4].copy_from_slice(&value.to_le_bytes());
-                        }
-                    }
-                    VertexFormat::Uint32
-                    | VertexFormat::Uint32x2
-                    | VertexFormat::Uint32x3
-                    | VertexFormat::Uint32x4 => {
-                        for comp in 0..attr.format.components() as usize {
-                            let o = at + comp * 4;
-                            let rd = |b: &[u8]| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
-                            let value = rd(p).wrapping_add(rd(q)).wrapping_sub(rd(c));
-                            fourth[o..o + 4].copy_from_slice(&value.to_le_bytes());
-                        }
-                    }
-                    VertexFormat::Unorm8x4 | VertexFormat::Uint8x4 | VertexFormat::Snorm8x4 | VertexFormat::Sint8x4 => {
-                        for comp in 0..4 {
-                            let o = at + comp;
-                            let value = match attr.format {
-                                VertexFormat::Unorm8x4 => {
-                                    (i32::from(p[o]) + i32::from(q[o]) - i32::from(c[o]))
-                                        .clamp(0, 255) as u8
-                                }
-                                VertexFormat::Snorm8x4 => {
-                                    let s = |b: u8| if b >= 128 { i32::from(b) - 256 } else { i32::from(b) };
-                                    let r = (s(p[o]) + s(q[o]) - s(c[o])).clamp(-128, 127);
-                                    r as u8
-                                }
-                                _ => p[o].wrapping_add(q[o]).wrapping_sub(c[o]),
-                            };
-                            fourth[o] = value;
-                        }
-                    }
-                }
-            }
-            for slot in 0..6 {
-                let src = match slot {
-                    0 | 3 => 0,
-                    1 => 1,
-                    2 | 4 => 2,
-                    _ => usize::MAX,
-                };
-                if src == usize::MAX {
-                    out.extend_from_slice(&fourth);
-                } else {
-                    out.extend_from_slice(v(bytes, stride, src));
-                }
+            // Emit (v0, v1, v2, v0, v2) and then the fourth corner by
+            // patching the output tail in place: no scratch copy of the
+            // fourth vertex. Degenerate rectangles still emit all six
+            // vertices and still recompute the fourth, because
+            // `x + x - x` is not a byte identity for -0/NaN/infinity,
+            // so there is no early skip for them.
+            out.extend_from_slice(v(bytes, stride, 0));
+            out.extend_from_slice(v(bytes, stride, 1));
+            out.extend_from_slice(v(bytes, stride, 2));
+            out.extend_from_slice(v(bytes, stride, 0));
+            out.extend_from_slice(v(bytes, stride, 2));
+            out.extend_from_slice(v(bytes, stride, 0));
+            let fourth_at = out.len() - stride;
+            apply_plan(stack_plan, p, q, c, &mut out[fourth_at..]);
+            if !spill_plan.is_empty() {
+                apply_plan(&spill_plan, p, q, c, &mut out[fourth_at..]);
             }
         }
         Some(out)

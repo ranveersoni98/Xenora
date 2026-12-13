@@ -1,3 +1,46 @@
+/// Frame tokens a successful present flipped, oldest first, bounded.
+/// Host-side bookkeeping only, with no guest-memory write: larp's
+/// `present` reads the plane records through a `*const Plane` and never
+/// writes a token back (queue.rs `present`, `Plane`), the token-list
+/// submission takes its token by value and ignores it (`execute_x`,
+/// queue.rs), and the title's `frame_post_frame_token`
+/// (title+0x24844d0) carries the token by value to its submit thread
+/// (larp-game `hooks.rs`). The one guest-visible channel for flip state
+/// would be `FrameStatisticsX` records, which larp answers with none
+/// (frame.rs `statistics`: count 0, `S_FALSE`) and Xenora likewise
+/// answers count 0 today; this registry is the host record a future
+/// statistics implementation would consume. Token 0 is the "no token"
+/// sentinel (frame numbers start at 1, larp frame.rs `wait`), and a
+/// token minted by a time-out origin wait is an ordinary frame number,
+/// so both are handled by the same nonzero, deduplicated rule here.
+static PRESENT_FLIPPED_TOKENS: Mutex<std::collections::VecDeque<u64>> =
+    Mutex::new(std::collections::VecDeque::new());
+const PRESENT_FLIPPED_TOKENS_CAP: usize = 1024;
+
+/// Record `tokens` as flipped in `flipped`, oldest first: zero tokens
+/// are skipped, a token already recorded (in an earlier present or
+/// earlier in this one) is not recorded twice, and the list is trimmed
+/// to [`PRESENT_FLIPPED_TOKENS_CAP`] from the front.
+fn push_flipped_tokens(flipped: &mut std::collections::VecDeque<u64>, tokens: &[u64]) {
+    for &token in tokens {
+        if token != 0 && !flipped.contains(&token) {
+            flipped.push_back(token);
+        }
+    }
+    while flipped.len() > PRESENT_FLIPPED_TOKENS_CAP {
+        flipped.pop_front();
+    }
+}
+
+fn mark_present_tokens_flipped(planes: &[crate::graphics::PresentPlane]) {
+    let tokens: Vec<u64> = planes.iter().map(|plane| plane.token).collect();
+    if tokens.iter().all(|&token| token == 0) {
+        return;
+    }
+    let mut flipped = PRESENT_FLIPPED_TOKENS.lock().unwrap_or_else(|e| e.into_inner());
+    push_flipped_tokens(&mut flipped, &tokens);
+}
+
 // Optional diagnostics for bounded 72-byte PresentX records.
 fn phoenix_v36_9_log_planes(m: &GuestMemory, planes: u64, desc: u64) {
     if !std::env::var_os("XENORA_PHOENIX_V36_9_PLANE_LOG").is_some_and(|v| v == "1") {
@@ -117,14 +160,17 @@ fn present_x(
                     .iter()
                     .filter_map(|record| {
                         let obj = objects.0.get(&record.first_resource)?;
-                        let info = obj.resource.as_ref()?;
-                        // Keep admission in sync with the RGBA8 snapshot decoder.
+                        // Identity-only admission: registered resource on
+                        // the queue's device (parent). Format/backing are
+                        // left to the structural gate in
+                        // `present_display_planes`; hard-coding flags/format
+                        // here silently dropped planes and promoted later
+                        // (e.g. UI) planes to base.
                         (obj.kind == Kind::Resource
                             && obj.parent == queue.parent
-                            && obj.clxvi_backing.is_some()
-                            && info.flags == 0x00300005
-                            && info.format == 28)
+                            && obj.resource.is_some())
                             .then_some(crate::graphics::PresentPlane {
+                                token: record.token,
                                 resource: obj.handle,
                                 colour_space: record.colour_space,
                                 count: record.count,
@@ -160,12 +206,22 @@ fn present_x(
     // before waking waiters.
     let changed = graphics.pump_present_fences(memory, &cells);
     drop(objects_guard);
-    if let Some(handle) = queue_handle
+    let presented = if let Some(handle) = queue_handle
         && !planes.is_empty()
-        && let Err(error) = graphics.present_display_planes(handle, &planes)
     {
-        static WARN: std::sync::Once = std::sync::Once::new();
-        WARN.call_once(|| eprintln!("[PresentX] skipped frame: {error:?}"));
+        match graphics.present_display_planes(handle, &planes) {
+            Ok(()) => true,
+            Err(error) => {
+                static WARN: std::sync::Once = std::sync::Once::new();
+                WARN.call_once(|| eprintln!("[PresentX] skipped frame: {error:?}"));
+                false
+            }
+        }
+    } else {
+        false
+    };
+    if presented {
+        mark_present_tokens_flipped(&planes);
     }
     drop(graphics);
     for cell in changed {
@@ -263,4 +319,26 @@ fn present_x_pumps_fence_cells_when_queue_unresolved() {
         7,
         "present pumps and syncs fence cells even with an unregistered queue"
     );
+}
+
+#[test]
+fn flipped_tokens_dedup_skip_zero_and_stay_bounded() {
+    let mut flipped = std::collections::VecDeque::new();
+    // Zero is the no-token sentinel; a repeat within one present and a
+    // repeat in a later present are each recorded once, in order.
+    push_flipped_tokens(&mut flipped, &[0, 7, 7, 9]);
+    push_flipped_tokens(&mut flipped, &[9, 11, 0]);
+    assert_eq!(flipped.iter().copied().collect::<Vec<_>>(), vec![7, 9, 11]);
+    // A token evicted by the bound may be recorded again when presented
+    // anew; the list never exceeds the cap.
+    let burst: Vec<u64> = (100..100 + PRESENT_FLIPPED_TOKENS_CAP as u64 + 5).collect();
+    push_flipped_tokens(&mut flipped, &burst);
+    assert_eq!(flipped.len(), PRESENT_FLIPPED_TOKENS_CAP);
+    // 3 pre-burst tokens + 1029 burst tokens, trimmed to the cap: the
+    // eight oldest (7, 9, 11, 100..=104) are evicted.
+    assert_eq!(flipped.front(), Some(&105));
+    assert_eq!(flipped.back(), Some(&(100 + PRESENT_FLIPPED_TOKENS_CAP as u64 + 4)));
+    push_flipped_tokens(&mut flipped, &[7]);
+    assert_eq!(flipped.back(), Some(&7));
+    assert_eq!(flipped.iter().filter(|&&t| t == 7).count(), 1);
 }

@@ -12,7 +12,8 @@
 //!
 //! Anything that cannot be proven this way is left untouched. It is then
 //! rejected by the existing stages and never guessed: values loaded from
-//! memory, SCC-dependent operations, conflicting reaching definitions, or derived pointers.
+//! memory at an unproven address, SCC-dependent operations, conflicting
+//! reaching definitions, or derived pointers.
 //!
 //! The admitted copy forms match the reference copy propagation: `s_mov_b32`,
 //! `s_mov_b64` pair copies, `s_movk`/`s_addk`/`s_mulk` immediates, the SCC-free
@@ -20,6 +21,16 @@
 //! `v_mov_b32` from a proven scalar read back on lane 0 (`v_readfirstlane_b32`
 //! / lane-0 `v_readlane_b32`). Each is a value identity a host program can
 //! reproduce exactly; nothing else feeds the index.
+//!
+//! One memory form is admitted: a scalar load whose address is an intact
+//! entry SGPR pair (the pair still holds its entry/root value, so the base
+//! is proven) plus a static dword offset, where that pair is not one of the
+//! descriptor-table/sampler roots this pass was asked about. The loaded
+//! dword is recorded as a `Loaded` leaf; at stage planning the loader binds
+//! it to the bound buffer (CBV) stream for that root SGPR, and at draw time
+//! the host reads the dword from the same live snapshot it already binds
+//! for the stage. Loads through table roots (descriptor-heap memory, no
+//! such stream) and loads at unproven addresses stay rejected.
 
 use crate::{phoenix_v47_graphics_extent, phoenix_v65_scalar_op};
 use xenora_decoder::{
@@ -38,6 +49,13 @@ pub enum PhoenixV66Step {
     Uniform {
         slot: u8,
         word: u32,
+    },
+    /// Dword at `byte_offset` of the buffer bound at entry SGPR `root`,
+    /// loaded by the shader through the intact entry pair `(root, root+1)`.
+    /// Bound to `Uniform` at stage planning via the buffer's host slot.
+    Loaded {
+        root: u8,
+        byte_offset: u32,
     },
     Const(u32),
     /// Pops the right then the left operand.
@@ -76,16 +94,38 @@ impl PhoenixV66Index {
     }
 
     /// Replace every `Entry` with the host value source for that SGPR.
-    /// Fails if any entry SGPR has no host source.
-    pub fn bind_entries(
+    /// Fails if any entry SGPR has no host source. A `Loaded` step has no
+    /// source through this entry-only mapping and fails with its root SGPR;
+    /// use [`Self::bind_entries_loaded`] where loaded dwords are admitted.
+    pub fn bind_entries(&self, source: impl FnMut(u8) -> Option<(u8, u32)>) -> Result<Self, u8> {
+        self.bind_entries_loaded(source, |_, _| None)
+    }
+
+    /// Replace every `Entry` via `source` and every `Loaded { root,
+    /// byte_offset }` with `Uniform { slot, word: byte_offset / 4 }`, where
+    /// `loaded_source(root, byte_offset)` returns the host slot of the
+    /// buffer bound at that root SGPR. Fails with the offending SGPR (entry
+    /// SGPR or loaded root) if any leaf has no host source.
+    pub fn bind_entries_loaded(
         &self,
         mut source: impl FnMut(u8) -> Option<(u8, u32)>,
+        mut loaded_source: impl FnMut(u8, u32) -> Option<u8>,
     ) -> Result<Self, u8> {
         let mut out = *self;
         for step in &mut out.steps[..usize::from(self.len)] {
-            if let PhoenixV66Step::Entry(r) = *step {
-                let (slot, word) = source(r).ok_or(r)?;
-                *step = PhoenixV66Step::Uniform { slot, word };
+            match *step {
+                PhoenixV66Step::Entry(r) => {
+                    let (slot, word) = source(r).ok_or(r)?;
+                    *step = PhoenixV66Step::Uniform { slot, word };
+                }
+                PhoenixV66Step::Loaded { root, byte_offset } => {
+                    let slot = loaded_source(root, byte_offset).ok_or(root)?;
+                    *step = PhoenixV66Step::Uniform {
+                        slot,
+                        word: byte_offset / 4,
+                    };
+                }
+                _ => {}
             }
         }
         Ok(out)
@@ -105,6 +145,9 @@ impl PhoenixV66Index {
                     uniform(slot, word).ok_or("V66 index word unavailable")?
                 }
                 PhoenixV66Step::Entry(_) => return Err("V66 index has an unbound entry SGPR"),
+                PhoenixV66Step::Loaded { .. } => {
+                    return Err("V66 index has an unbound loaded dword");
+                }
                 PhoenixV66Step::Alu(op) => {
                     if depth < 2 {
                         return Err("V66 malformed index program");
@@ -160,6 +203,42 @@ fn v66_not(index: &PhoenixV66Index) -> Option<PhoenixV66Index> {
         index,
         &PhoenixV66Index::leaf(PhoenixV66Step::Const(u32::MAX)),
     )
+}
+
+/// The constant value of a leaf-only program, if every step is a constant
+/// or an admitted ALU op over constants (no entry/loaded/uniform leaves).
+fn v66_const_value(index: &PhoenixV66Index) -> Option<u32> {
+    index.eval(|_, _| None).ok()
+}
+
+/// Leaf for the first dword of a scalar load through SGPR pair `base` at
+/// static `byte_offset`, admitted only when the pair still holds its entry
+/// root value (`prior_origin` pair intact) and that root is not one of the
+/// descriptor-table/sampler roots handed to this pass. The loader binds the
+/// resulting `Loaded` leaf to the buffer stream bound at the root SGPR; a
+/// root with no such buffer fails binding there, never silently.
+fn v66_loaded_leaf(
+    base: u8,
+    byte_offset: u32,
+    prior_origin: &[Option<u8>; 256],
+    table_roots: &[u8],
+    compact_roots: &[u8],
+) -> Option<PhoenixV66Index> {
+    if byte_offset % 4 != 0 || base > 104 {
+        return None;
+    }
+    let root = prior_origin[usize::from(base)]?;
+    if root > 104
+        || prior_origin[usize::from(base) + 1] != Some(root + 1)
+        || table_roots.contains(&root)
+        || compact_roots.contains(&root)
+    {
+        return None;
+    }
+    Some(PhoenixV66Index::leaf(PhoenixV66Step::Loaded {
+        root,
+        byte_offset,
+    }))
 }
 
 /// Sign-extension of the low `bits` of a proven value, as a left/right
@@ -323,6 +402,14 @@ pub fn phoenix_v66_dynamic_table_loads(
     // writer, join, or loop merge clears it conservatively: a VGPR proven
     // here holds the same value in every lane by construction.
     let mut vgpr: [Option<PhoenixV66Index>; 256] = [None; 256];
+    // Producer evidence for trace-only diagnostics: for each SOP2 whose
+    // result stayed unproven, the (register, writer) of each unproven
+    // register operand at that point. Recorded only under the trace env.
+    let trace_enabled = std::env::var_os("XENORA_SLOT86_TRACE").is_some();
+    let mut alu_unproven: std::collections::HashMap<
+        usize,
+        (Option<(u8, V66Writer)>, Option<(u8, V66Writer)>),
+    > = std::collections::HashMap::new();
     for item in &decoded {
         if let Some(saved) = incoming.remove(&item.offset) {
             for (r, fact) in saved.into_iter().enumerate() {
@@ -466,8 +553,38 @@ pub fn phoenix_v66_dynamic_table_loads(
                     Some(index) => index,
                     None => {
                         if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                            // Producer evidence: if the soffset writer is a
+                            // SOP2, name its unproven register operands and,
+                            // when one was written by a load, that load.
+                            let mut producer = String::new();
+                            if let V66Writer::ScalarAlu { at, .. } = writer[usize::from(soffset)] {
+                                if let Some((src0, src1)) = alu_unproven.get(&at) {
+                                    producer.push_str(&format!(
+                                        " soff_producer@{at:#x} src0={src0:?} src1={src1:?}"
+                                    ));
+                                    for &(_reg, wtag) in
+                                        [src0, src1].iter().filter_map(|o| o.as_ref())
+                                    {
+                                        let load_at = match wtag {
+                                            V66Writer::LoadScalar { at }
+                                            | V66Writer::LoadBuffer { at } => Some(at),
+                                            _ => None,
+                                        };
+                                        if let Some(load_at) = load_at {
+                                            if let Ok(i) =
+                                                decoded.binary_search_by_key(&load_at, |n| n.offset)
+                                            {
+                                                producer.push_str(&format!(
+                                                    " producer_load@{load_at:#x}={:?}",
+                                                    decoded[i].instruction
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             eprintln!(
-                                "[v66-trace] offset={:#x} dst=s{dst} dwords={dwords} soffset=s{soffset} root=s{root} index_unbound soff_writer={:?} dst_writer={:?}",
+                                "[v66-trace] offset={:#x} dst=s{dst} dwords={dwords} soffset=s{soffset} root=s{root} index_unbound soff_writer={:?} dst_writer={:?}{producer}",
                                 item.offset,
                                 writer[usize::from(soffset)],
                                 writer[usize::from(dst)]
@@ -488,9 +605,13 @@ pub fn phoenix_v66_dynamic_table_loads(
                         && !written[lo + 1]
                         && !written[usize::from(root)]
                         && !written[usize::from(root) + 1]
-                        && !index.steps().iter().any(
-                            |st| matches!(st, PhoenixV66Step::Entry(r) if written[usize::from(*r)]),
-                        )
+                        && !index.steps().iter().any(|st| match st {
+                            PhoenixV66Step::Entry(r) => written[usize::from(*r)],
+                            PhoenixV66Step::Loaded { root, .. } => {
+                                written[usize::from(*root)] || written[usize::from(*root) + 1]
+                            }
+                            _ => false,
+                        })
                 });
                 if loop_invariant {
                     let mut original = [0u8; 8];
@@ -508,7 +629,8 @@ pub fn phoenix_v66_dynamic_table_loads(
             }
         }
         // Apply this instruction's SGPR effect. Capture sources first.
-        let (prior, prior_origin, prior_zero, prior_vgpr) = (value, origin, zero, vgpr);
+        let (prior, prior_origin, prior_zero, prior_vgpr, prior_writer) =
+            (value, origin, zero, vgpr, writer);
         match crate::phoenix_v56_sgpr_effect(item.instruction) {
             Some(Some((dst, n))) => {
                 let tag = v66_writer_tag(item.instruction, item.offset);
@@ -593,10 +715,112 @@ pub fn phoenix_v66_dynamic_table_loads(
                         src0,
                         src1,
                     } if dst <= 105 && phoenix_v65_scalar_op(op) => {
-                        value[usize::from(dst)] = match (read(src0, &prior), read(src1, &prior)) {
-                            (Some(a), Some(b)) => PhoenixV66Index::combine(op, &a, &b),
+                        let a = read(src0, &prior);
+                        let b = read(src1, &prior);
+                        value[usize::from(dst)] = match (&a, &b) {
+                            (Some(a), Some(b)) => PhoenixV66Index::combine(op, a, b),
                             _ => None,
                         };
+                        if trace_enabled && value[usize::from(dst)].is_none() {
+                            let unproven = |src: &ScalarSource, got: &Option<PhoenixV66Index>| {
+                                match (src, got) {
+                                    (ScalarSource::Register(r), None) => {
+                                        Some((*r, prior_writer[usize::from(*r)]))
+                                    }
+                                    _ => None,
+                                }
+                            };
+                            alu_unproven
+                                .insert(item.offset, (unproven(&src0, &a), unproven(&src1, &b)));
+                        }
+                    }
+                    // SMEM buffer load through an intact descriptor quad
+                    // that is not a known table/compact root: first dword
+                    // is a `Loaded` leaf at the effective byte offset.
+                    // This is the producer form behind the observed
+                    // `s_buffer_load_dword s1, s[4:7], 0` → `s_lshl` →
+                    // dynamic-descriptor chain.
+                    Instruction::ScalarBufferLoad {
+                        dst,
+                        resource,
+                        offset,
+                        soffset,
+                        dwords,
+                    } if dst <= 105 && dwords >= 1 => {
+                        let soff_const = match soffset {
+                            None => Some(0),
+                            Some(s) if s <= 105 => {
+                                prior[usize::from(s)].and_then(|p| v66_const_value(&p))
+                            }
+                            Some(_) => None,
+                        };
+                        let quad_ok = (0..4).all(|i| {
+                            prior_origin
+                                .get(usize::from(resource) + i)
+                                .copied()
+                                .flatten()
+                                .is_some()
+                        }) && prior_origin[usize::from(resource)]
+                            .zip(prior_origin[usize::from(resource) + 1])
+                            .is_some_and(|(a, b)| b == a + 1)
+                            && prior_origin[usize::from(resource) + 2]
+                                .zip(prior_origin[usize::from(resource) + 3])
+                                .is_some_and(|(a, b)| b == a + 1)
+                            && prior_origin[usize::from(resource) + 2]
+                                == prior_origin[usize::from(resource)].map(|r| r + 2);
+                        value[usize::from(dst)] = if quad_ok {
+                            soff_const.and_then(|s| offset.checked_add(s)).and_then(|byte_offset| {
+                                v66_loaded_leaf(
+                                    resource,
+                                    byte_offset,
+                                    &prior_origin,
+                                    table_roots,
+                                    compact_roots,
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                    }
+                    // Scalar load through an intact entry pair that is not a
+                    // known table/sampler root: first dword is a `Loaded`
+                    // leaf (see module docs). Any other load stays unproven.
+                    Instruction::ScalarPointerLoad {
+                        dst, base, offset, ..
+                    } if dst <= 105 => {
+                        value[usize::from(dst)] = v66_loaded_leaf(
+                            base,
+                            offset,
+                            &prior_origin,
+                            table_roots,
+                            compact_roots,
+                        );
+                    }
+                    Instruction::NativeScalarPointerLoadReg {
+                        dst,
+                        base,
+                        offset,
+                        soffset,
+                        ..
+                    } if dst <= 105 => {
+                        let soff_const = if soffset == 125 {
+                            Some(0)
+                        } else if soffset <= 105 {
+                            prior[usize::from(soffset)].and_then(|p| v66_const_value(&p))
+                        } else {
+                            None
+                        };
+                        value[usize::from(dst)] = soff_const
+                            .and_then(|s| offset.checked_add(s))
+                            .and_then(|byte_offset| {
+                                v66_loaded_leaf(
+                                    base,
+                                    byte_offset,
+                                    &prior_origin,
+                                    table_roots,
+                                    compact_roots,
+                                )
+                            });
                     }
                     Instruction::ScalarImmediate { op, dst, simm16 } if dst <= 105 => {
                         let imm = PhoenixV66Index::leaf(PhoenixV66Step::Const(i32::from(
@@ -777,23 +1001,51 @@ mod tests {
         let kept = phoenix_v66_apply_dynamic_transfers(&mut code, &t).unwrap();
         assert_eq!(kept.len(), 1);
         assert_eq!(&code[4..12], &raw(&[0xbf808204, 0xbf800008])[..]); // second word: 8 + per-dst seq 0 (dynamic code space)
-                                                                       // A second application sees changed bytes and keeps nothing.
-        assert!(phoenix_v66_apply_dynamic_transfers(&mut code, &t)
-            .unwrap()
-            .is_empty());
+        // A second application sees changed bytes and keeps nothing.
+        assert!(
+            phoenix_v66_apply_dynamic_transfers(&mut code, &t)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
     fn rejects_unproven_indices_and_pointers() {
         // Not a table root: left to the root-pointer path.
-        assert!(phoenix_v66_dynamic_table_loads(&raw(&PROGRAM), &[24], &[])
-            .unwrap()
-            .is_empty());
-        // Index loaded from memory: s_load_dword s14, s[0:1], 0 first.
+        assert!(
+            phoenix_v66_dynamic_table_loads(&raw(&PROGRAM), &[24], &[])
+                .unwrap()
+                .is_empty()
+        );
+        // Index loaded through an intact entry pair: s_load_dword s14, s[0:1], 0
+        // first. The address is proven (entry pair), so the dword is a
+        // `Loaded` leaf; entry-only binding still refuses it (the loader
+        // must bind the buffer stream for root s0, if one exists).
         let loaded = raw(&[
             0xf4000380, 0xfa000000, 0xbf8cc07f, 0xf4080108, 0x1c000020, 0xbf8cc07f, 0xbf810000,
         ]);
-        assert!(phoenix_v66_dynamic_table_loads(&loaded, &[16], &[]).is_err());
+        let t = phoenix_v66_dynamic_table_loads(&loaded, &[16], &[]).unwrap();
+        assert_eq!(
+            t[0].index.steps(),
+            [PhoenixV66Step::Loaded {
+                root: 0,
+                byte_offset: 0
+            }]
+        );
+        assert!(t[0].index.bind_entries(|_| Some((1, 0))).is_err());
+        // Index loaded at an unproven address (pair high word/entry clobbered
+        // by s_mov_b32 s0, 0 before the load) stays rejected.
+        let unproven = raw(&[
+            0xbe80_0380,
+            0xf4000380,
+            0xfa000000,
+            0xbf8cc07f,
+            0xf4080108,
+            0x1c000020,
+            0xbf8cc07f,
+            0xbf81_0000,
+        ]);
+        assert!(phoenix_v66_dynamic_table_loads(&unproven, &[16], &[]).is_err());
         // Compact root needs a reaching zero high word.
         assert!(
             phoenix_v66_dynamic_table_loads(&raw(&PROGRAM), &[16], &[16])
@@ -1048,6 +1300,138 @@ mod tests {
         ]);
         assert_eq!(
             phoenix_v66_dynamic_table_loads(&code, &[16], &[]).unwrap_err(),
+            "V66 descriptor index is not a function of user data"
+        );
+    }
+
+    #[test]
+    fn loaded_dword_from_entry_pair_feeds_the_index() {
+        // s_load_dword s4, s[8:9], 0x40 ; s_lshl_b32 s1, s4, 5 ;
+        // s_load_dwordx8 s[4:11], s[16:17], s1 offset:0
+        let code = raw(&[
+            0xf400_0104,
+            0xfa00_0040,
+            0x8f01_8504,
+            0xf40c_0108,
+            0x0200_0000,
+            0xbf8c_c07f,
+            0xbf81_0000,
+        ]);
+        let t = phoenix_v66_dynamic_table_loads(&code, &[16], &[]).unwrap();
+        assert_eq!(t.len(), 1);
+        assert_eq!(
+            t[0].index.steps(),
+            [
+                PhoenixV66Step::Loaded {
+                    root: 8,
+                    byte_offset: 0x40
+                },
+                PhoenixV66Step::Const(5),
+                PhoenixV66Step::Alu(ScalarAluOp::LshlB32),
+            ]
+        );
+        // Entry-only binding cannot resolve a loaded dword.
+        assert!(t[0].index.bind_entries(|_| Some((1, 0))).is_err());
+        // Buffer-slot binding: root s8 -> slot 9, word = 0x40 / 4 = 16.
+        let bound = t[0]
+            .index
+            .bind_entries_loaded(
+                |_| None,
+                |root, off| (root == 8 && off == 0x40).then_some(9),
+            )
+            .unwrap();
+        assert_eq!(
+            bound.steps()[0],
+            PhoenixV66Step::Uniform { slot: 9, word: 16 }
+        );
+        assert_eq!(
+            bound
+                .eval(|slot, word| (slot == 9 && word == 16).then_some(3))
+                .unwrap(),
+            3 << 5
+        );
+        // Through a table root the same load is heap memory: unproven.
+        assert_eq!(
+            phoenix_v66_dynamic_table_loads(&code, &[8, 16], &[]).unwrap_err(),
+            "V66 descriptor index is not a function of user data"
+        );
+        // With the pair high word zeroed the pair is not intact: unproven.
+        let broken = raw(&[
+            0xbe89_0380,
+            0xf400_0104,
+            0xfa00_0040,
+            0x8f01_8504,
+            0xf40c_0108,
+            0x0200_0000,
+            0xbf8c_c07f,
+            0xbf81_0000,
+        ]);
+        assert_eq!(
+            phoenix_v66_dynamic_table_loads(&broken, &[16], &[]).unwrap_err(),
+            "V66 descriptor index is not a function of user data"
+        );
+        // Register-offset load with a constant soffset: 0x40 + 8.
+        let reg_off = raw(&[
+            0xb01e_0008,
+            0xf400_0104,
+            0x3c00_0040,
+            0x8f01_8504,
+            0xf40c_0108,
+            0x0200_0000,
+            0xbf8c_c07f,
+            0xbf81_0000,
+        ]);
+        let t = phoenix_v66_dynamic_table_loads(&reg_off, &[16], &[]).unwrap();
+        assert_eq!(
+            t[0].index.steps()[0],
+            PhoenixV66Step::Loaded {
+                root: 8,
+                byte_offset: 0x48
+            }
+        );
+    }
+
+    #[test]
+    fn buffer_loaded_dword_from_entry_quad_feeds_the_index() {
+        // s_buffer_load_dword s4, s[8:11], 0x40 ; s_lshl_b32 s1, s4, 5 ;
+        // s_load_dwordx8 s[4:11], s[16:17], s1 offset:0 — the guest's
+        // 0x78 producer shape (SMEM load through an intact descriptor quad).
+        let code = raw(&[
+            0xf420_0104,
+            0xfa00_0040,
+            0x8f01_8504,
+            0xf40c_0108,
+            0x0200_0000,
+            0xbf8c_c07f,
+            0xbf81_0000,
+        ]);
+        let t = phoenix_v66_dynamic_table_loads(&code, &[16], &[]).unwrap();
+        assert_eq!(t.len(), 1);
+        assert_eq!(
+            t[0].index.steps(),
+            [
+                PhoenixV66Step::Loaded {
+                    root: 8,
+                    byte_offset: 0x40
+                },
+                PhoenixV66Step::Const(5),
+                PhoenixV66Step::Alu(ScalarAluOp::LshlB32),
+            ]
+        );
+        let bound = t[0]
+            .index
+            .bind_entries_loaded(
+                |_| None,
+                |root, off| (root == 8 && off == 0x40).then_some(9),
+            )
+            .unwrap();
+        assert_eq!(
+            bound.steps()[0],
+            PhoenixV66Step::Uniform { slot: 9, word: 16 }
+        );
+        // Through a table root the same load is heap memory: unproven.
+        assert_eq!(
+            phoenix_v66_dynamic_table_loads(&code, &[8, 16], &[]).unwrap_err(),
             "V66 descriptor index is not a function of user data"
         );
     }

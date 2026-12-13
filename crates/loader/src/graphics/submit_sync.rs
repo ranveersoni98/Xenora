@@ -10,6 +10,43 @@ static DROPPED_COMPUTE_DISPATCHES: std::sync::atomic::AtomicU64 =
 static DROPPED_COMPUTE_GROUPS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Dropped dispatches *attributable to the guest `XboxBvhBuilder.dll`
+/// builder compute*, counted separately from the generic compute drops
+/// above, with the reason recorded in the `[compute-dispatch-dropped]`
+/// line (`bvh_builder_origin=...`).
+///
+/// Precisely why the generic counted-drop arm in
+/// `phoenix_v36_apply_dispatch` does **not** increment these today: no
+/// dispatch reaching that arm carries builder provenance to attribute.
+/// `GraphicsCommand::Dispatch` records only `(pipeline, groups)` and
+/// `Rdna2PipelineEntry` has no stage or origin field, so a builder
+/// dispatch would be indistinguishable from any other dropped compute
+/// dispatch (e.g. a temporal-resolve dispatch) at execution — counting
+/// it here would misattribute every generic drop to the BVH builder.
+/// Two further facts keep the true value at zero in the current
+/// architecture: `XboxBvhBuilder.dll` is host-provided (the CLI runner
+/// lists it in `host_provided_module`, so it is never auto-packaged as
+/// a guest module), and its host service methods in
+/// `bvh_fixture_bridge` record no `Dispatch` command at all (the
+/// fixture path builds a CPU `XBVH` blob; the CLXIX opaque-constructor
+/// path stores a builder sidecar and its build-family methods reject
+/// that object before any dispatch exists) — while the guest
+/// `ListDispatch` entry point still faults unrecorded
+/// (`[dispatch-unrecorded]` in `register_objects.rs`) instead of
+/// calling `cmd_dispatch`. A reading of 0 therefore means "no
+/// builder-originated dispatch reached execution", not "builder work
+/// ran". The only correct increment site is a future provenance tag
+/// recorded with the dispatch at record time (`cmd_dispatch` in
+/// `recording.rs`); until that exists these counters stay 0 by
+/// construction and the drop log line says so per dispatch.
+static DROPPED_BVH_BUILDER_DISPATCHES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Sum of the requested group counts of those builder-attributable
+/// dropped dispatches, saturating at `u64::MAX`.
+static DROPPED_BVH_BUILDER_GROUPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 impl GraphicsContext {
     /// How many recorded compute dispatches execution has counted-dropped
     /// so far in this process (no compute executor exists yet; see
@@ -24,6 +61,24 @@ impl GraphicsContext {
     #[allow(dead_code)] // reporting/test API; no production caller yet
     pub(crate) fn dropped_compute_group_count() -> u64 {
         DROPPED_COMPUTE_GROUPS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many *builder-attributable* dispatches execution has
+    /// counted-dropped separately from the generic compute drops.
+    /// Zero by construction until a dispatch can carry builder
+    /// provenance at record time (see `DROPPED_BVH_BUILDER_DISPATCHES`):
+    /// the generic arm must not increment this, or every dropped
+    /// compute dispatch would be misreported as BVH-builder work.
+    #[allow(dead_code)] // reporting/test API; no production caller yet
+    pub(crate) fn dropped_bvh_builder_dispatch_count() -> u64 {
+        DROPPED_BVH_BUILDER_DISPATCHES.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Total requested groups across those builder-attributable
+    /// dropped dispatches, saturating at `u64::MAX`.
+    #[allow(dead_code)] // reporting/test API; no production caller yet
+    pub(crate) fn dropped_bvh_builder_group_count() -> u64 {
+        DROPPED_BVH_BUILDER_GROUPS.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Source resource a filled descriptor views, if any. Null, sampler and
@@ -950,6 +1005,15 @@ impl GraphicsContext {
     /// groups in any dimension asks for no work, so it is a true no-op
     /// and is not counted either.
     ///
+    /// Builder attribution: this arm cannot tell a guest
+    /// `XboxBvhBuilder.dll` builder dispatch from any other dropped
+    /// compute dispatch (no provenance is recorded with
+    /// `GraphicsCommand::Dispatch`), so it does not increment the
+    /// separate `dropped_bvh_builder_*` counters; the log line carries
+    /// `bvh_builder_origin=unattributable-at-this-layer` with the
+    /// builder counter's current value instead of guessing. See
+    /// `DROPPED_BVH_BUILDER_DISPATCHES` for the full audit.
+    ///
     /// Contract for the future executor (Apple SDK, `MTLComputeCommandEncoder.h`
     /// / `MTLComputePipeline.h`; recorded here because this arm is where a
     /// dispatch first meets execution, the Metal-side changes themselves
@@ -1005,9 +1069,12 @@ impl GraphicsContext {
             |current| Some(current.saturating_add(groups_added)),
         );
         eprintln!(
-            "[compute-dispatch-dropped] list={:?} pipeline={pipeline:?} groups={group_counts:?} requested_groups={requested_groups} split_parts={runnable_parts} parts={parts:?} total_dropped={total_dropped} total_groups_dropped={} reason={reason}; no compute executor exists yet, work not run",
+            "[compute-dispatch-dropped] list={:?} pipeline={pipeline:?} groups={group_counts:?} requested_groups={requested_groups} split_parts={runnable_parts} parts={parts:?} total_dropped={total_dropped} total_groups_dropped={} reason={reason} bvh_builder_dropped={} bvh_builder_origin=unattributable-at-this-layer; no compute executor exists yet, work not run",
             ctx.list,
             DROPPED_COMPUTE_GROUPS.load(std::sync::atomic::Ordering::Relaxed),
+            // Separate builder counter (see DROPPED_BVH_BUILDER_DISPATCHES):
+            // deliberately not incremented by this generic arm.
+            DROPPED_BVH_BUILDER_DISPATCHES.load(std::sync::atomic::Ordering::Relaxed),
         );
         Ok(())
     }
@@ -2837,6 +2904,9 @@ impl GraphicsContext {
             q.last_completed_ns = completed_ns;
         }
 
+        self.milestone_draws_total = self.milestone_draws_total.saturating_add(
+            u64::try_from(st.draw_count).unwrap_or(u64::MAX),
+        );
         Ok(ExecutionOutcome {
             backend: backend_id,
             pixels: out,
@@ -3049,6 +3119,8 @@ mod dispatch_counted_drop_tests {
         };
         let before = GraphicsContext::dropped_compute_dispatch_count();
         let groups_before = GraphicsContext::dropped_compute_group_count();
+        let builder_before = GraphicsContext::dropped_bvh_builder_dispatch_count();
+        let builder_groups_before = GraphicsContext::dropped_bvh_builder_group_count();
         // Applied (Ok(true)): counted + logged, list continues — not the
         // wildcard "state-bind command reached clone apply path" error.
         assert!(g.phoenix_v36_apply_command(&mut ctx, &mut st, &cmd, 0).unwrap());
@@ -3059,6 +3131,17 @@ mod dispatch_counted_drop_tests {
         assert_eq!(
             GraphicsContext::dropped_compute_group_count(),
             groups_before + 129_600
+        );
+        // A generic counted drop is not builder work: with no builder
+        // provenance recorded on the dispatch, the separate BVH-builder
+        // counters must not move (see DROPPED_BVH_BUILDER_DISPATCHES).
+        assert_eq!(
+            GraphicsContext::dropped_bvh_builder_dispatch_count(),
+            builder_before
+        );
+        assert_eq!(
+            GraphicsContext::dropped_bvh_builder_group_count(),
+            builder_groups_before
         );
 
         // Zero groups in any dimension: no work requested, not a drop.
@@ -3072,6 +3155,10 @@ mod dispatch_counted_drop_tests {
         assert_eq!(
             GraphicsContext::dropped_compute_dispatch_count(),
             before + 1
+        );
+        assert_eq!(
+            GraphicsContext::dropped_bvh_builder_dispatch_count(),
+            builder_before
         );
 
         // Unknown pipeline: fails closed, and is not counted as a drop.

@@ -403,3 +403,120 @@ fn null_srv_of_integer_format_is_rejected_at_execution() {
         "expected an explicit unsupported binding error, got {error:?}"
     );
 }
+
+/// A descriptor materialised from one heap into another keeps its
+/// identity: the draw bound to the destination heap's slot samples the
+/// source heap's texture, not the destination slot's previous (or empty)
+/// contents.
+#[test]
+fn descriptor_copied_across_heaps_keeps_its_identity_at_the_draw() {
+    let mut rig = rig();
+    let staging = rig
+        .ctx
+        .create_descriptor_heap(rig.device, CBV_SRV_UAV, 1, true)
+        .unwrap();
+    let staging_start = rig
+        .ctx
+        .cpu_descriptor_handle_for_heap_start(staging)
+        .unwrap();
+    let green_texture = rig
+        .ctx
+        .create_committed_texture2d(
+            rig.device,
+            2,
+            2,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            ResourceStates::COMMON,
+            Some(TEX_B_ADDRESS),
+        )
+        .unwrap();
+    rig.ctx
+        .create_shader_resource_view(green_texture, &srv_desc(), staging_start)
+        .unwrap();
+    rig.ctx
+        .copy_descriptors_multi(&[(rig.srv_heap, 0, staging, 0)])
+        .unwrap();
+    record(&mut rig).expect("record textured draw");
+    rig.ctx.close_command_list(rig.list).unwrap();
+    let outcome = rig
+        .ctx
+        .execute_command_list(rig.queue, rig.list, &rig.memory)
+        .unwrap();
+    assert_eq!(outcome.pixels, [0u8, 255, 0, 255].repeat(4));
+}
+
+/// An overlapping batch observes the pre-copy snapshot: swapping two
+/// slots through one batch leaves each destination with the other's
+/// original descriptor, never with a partially overwritten copy.
+#[test]
+fn overlapping_multi_copy_observes_the_pre_copy_snapshot() {
+    let mut rig = rig();
+    record(&mut rig).expect("record textured draw");
+    rig.ctx
+        .copy_descriptors_multi(&[
+            (rig.srv_heap, 1, rig.srv_heap, 0),
+            (rig.srv_heap, 0, rig.srv_heap, 1),
+        ])
+        .unwrap();
+    rig.ctx.close_command_list(rig.list).unwrap();
+    let outcome = rig
+        .ctx
+        .execute_command_list(rig.queue, rig.list, &rig.memory)
+        .unwrap();
+    // Slot 0 must hold the green descriptor that slot 1 held before the
+    // batch; a sequential copy would have overwritten it with red first.
+    assert_eq!(outcome.pixels, [0u8, 255, 0, 255].repeat(4));
+}
+
+/// Heap kinds never mix: a sampler record cannot be materialised into a
+/// view heap, and a batch containing such a pair writes nothing at all,
+/// including its valid pairs.
+#[test]
+fn multi_copy_rejects_mixed_kinds_and_writes_nothing() {
+    let mut rig = rig();
+    assert_eq!(
+        rig.ctx
+            .copy_descriptors_multi(&[(rig.srv_heap, 0, rig.sampler_heap, 0)]),
+        Err(GraphicsError::InvalidDescriptor)
+    );
+    assert_eq!(
+        rig.ctx.copy_descriptors_multi(&[
+            (rig.srv_heap, 0, rig.srv_heap, 1),
+            (rig.srv_heap, 0, rig.sampler_heap, 0),
+        ]),
+        Err(GraphicsError::InvalidDescriptor)
+    );
+    record(&mut rig).expect("record textured draw");
+    rig.ctx.close_command_list(rig.list).unwrap();
+    let outcome = rig
+        .ctx
+        .execute_command_list(rig.queue, rig.list, &rig.memory)
+        .unwrap();
+    // Slot 0 still holds the original red view: neither rejected batch
+    // wrote the green view over it.
+    assert_eq!(outcome.pixels, [255u8, 0, 0, 255].repeat(4));
+}
+
+/// One batch advances a touched destination heap's revision exactly
+/// once, however many pairs it writes there.
+#[test]
+fn multi_copy_advances_the_destination_revision_once() {
+    let mut rig = rig();
+    let before = rig.ctx.descriptor_heap_revision(rig.srv_heap).unwrap();
+    rig.ctx
+        .copy_descriptors_multi(&[
+            (rig.srv_heap, 0, rig.srv_heap, 1),
+            (rig.srv_heap, 1, rig.srv_heap, 0),
+        ])
+        .unwrap();
+    assert_eq!(
+        rig.ctx.descriptor_heap_revision(rig.srv_heap).unwrap(),
+        before + 1
+    );
+    // An empty batch is a no-op and does not advance any revision.
+    rig.ctx.copy_descriptors_multi(&[]).unwrap();
+    assert_eq!(
+        rig.ctx.descriptor_heap_revision(rig.srv_heap).unwrap(),
+        before + 1
+    );
+}

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Synchronous guest DSP completion. No convolution engine.
+//! Synchronous guest DSP completion. Mono convolution streams with a
+//! supplied impulse response run partitioned frequency-domain convolution;
+//! other accepted streams pass their input through the command gain ramp.
+//! A null input buffer is the only case that writes silence.
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus, Win64Args};
 use crate::memory::GuestMemory;
@@ -14,6 +17,9 @@ const UNSUPPORTED: u64 = 0x80004001;
 const ACTIVE: u64 = 0x8ac810a4;
 const MAX_CLIENTS: usize = 8;
 const MAX_STREAMS: usize = 256;
+const CONVOLUTION: u32 = 1;
+const IR_SENTINEL: u32 = 0xFFFF_ACE1;
+const MAX_IR_FLOATS: usize = 8_388_608;
 type R<T> = Result<T, u64>;
 fn span(m: &GuestMemory, p: u64, n: usize, mode: &'static str) -> R<()> {
     if p == 0 || p.checked_add(n as u64).is_none() {
@@ -21,12 +27,143 @@ fn span(m: &GuestMemory, p: u64, n: usize, mode: &'static str) -> R<()> {
     }
     m.validate_access(p, n, mode).map_err(|_| INVALID)
 }
+/// Partitioned overlap-save convolution for one mono stream. The guest
+/// supplies the impulse response as frequency-domain partitions: each
+/// partition is `2 * block` floats holding `block` complex bins, and the
+/// second half of the output block of an inverse transform is the result.
+/// A final partition whose first float is [`IR_SENTINEL`] is a terminator,
+/// not response data.
+struct Convolution {
+    block: usize,
+    ir_re: Vec<f32>,
+    ir_im: Vec<f32>,
+    ring_re: Vec<f32>,
+    ring_im: Vec<f32>,
+    ring_head: usize,
+    fft_re: Vec<f32>,
+    fft_im: Vec<f32>,
+}
+fn fft(re: &mut [f32], im: &mut [f32], inverse: bool) {
+    let n = re.len();
+    debug_assert!(n.is_power_of_two() && im.len() == n);
+    if n <= 1 {
+        return;
+    }
+    for i in 0..n {
+        let j = i.reverse_bits() as usize >> (usize::BITS - n.trailing_zeros());
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let sign = if inverse { 1.0f64 } else { -1.0f64 };
+    let mut len = 2usize;
+    while len <= n {
+        let half = len / 2;
+        for k in 0..half {
+            let angle = sign * std::f64::consts::TAU * k as f64 / len as f64;
+            let (s, c) = angle.sin_cos();
+            let (wr, wi) = (c as f32, s as f32);
+            for base in (0..n).step_by(len) {
+                let u = base + k;
+                let v = u + half;
+                let (tr, ti) = (re[v] * wr - im[v] * wi, re[v] * wi + im[v] * wr);
+                re[v] = re[u] - tr;
+                im[v] = im[u] - ti;
+                re[u] += tr;
+                im[u] += ti;
+            }
+        }
+        len <<= 1;
+    }
+}
+impl Convolution {
+    fn new(block: usize, ir: &[f32]) -> Option<Self> {
+        let width = 2 * block;
+        let mut partitions = ir.len() / width;
+        if partitions == 0 {
+            return None;
+        }
+        if ir[(partitions - 1) * width].to_bits() == IR_SENTINEL {
+            partitions -= 1;
+        }
+        if partitions == 0 {
+            return None;
+        }
+        let mut ir_re = Vec::with_capacity(partitions * block);
+        let mut ir_im = Vec::with_capacity(partitions * block);
+        for p in 0..partitions {
+            for b in 0..block {
+                ir_re.push(ir[p * width + 2 * b]);
+                ir_im.push(ir[p * width + 2 * b + 1]);
+            }
+        }
+        Some(Self {
+            block,
+            ir_re,
+            ir_im,
+            ring_re: vec![0.0; partitions * block],
+            ring_im: vec![0.0; partitions * block],
+            ring_head: 0,
+            fft_re: vec![0.0; width],
+            fft_im: vec![0.0; width],
+        })
+    }
+    fn process(&mut self, input: &[f32], gains: [f32; 2], output: &mut [f32]) {
+        let block = self.block;
+        debug_assert_eq!(input.len(), block);
+        debug_assert_eq!(output.len(), block);
+        let partitions = self.ir_re.len() / block;
+        self.fft_re[..block].copy_from_slice(input);
+        self.fft_re[block..].fill(0.0);
+        self.fft_im.fill(0.0);
+        fft(&mut self.fft_re, &mut self.fft_im, false);
+        let head = self.ring_head;
+        self.ring_re[head * block..(head + 1) * block].copy_from_slice(&self.fft_re[..block]);
+        self.ring_im[head * block..(head + 1) * block].copy_from_slice(&self.fft_im[..block]);
+        let mut acc_re = vec![0.0f32; block];
+        let mut acc_im = vec![0.0f32; block];
+        for k in 0..partitions {
+            let slot = if head >= k {
+                head - k
+            } else {
+                head + partitions - k
+            };
+            for b in 0..block {
+                let (xr, xi) = (
+                    self.ring_re[slot * block + b],
+                    self.ring_im[slot * block + b],
+                );
+                let (hr, hi) = (self.ir_re[k * block + b], self.ir_im[k * block + b]);
+                acc_re[b] += xr * hr - xi * hi;
+                acc_im[b] += xr * hi + xi * hr;
+            }
+        }
+        self.ring_head = if head + 1 == partitions { 0 } else { head + 1 };
+        self.fft_re[..block].copy_from_slice(&acc_re);
+        self.fft_im[..block].copy_from_slice(&acc_im);
+        self.fft_re[block] = 0.0;
+        self.fft_im[block] = 0.0;
+        for b in 1..block {
+            self.fft_re[2 * block - b] = acc_re[b];
+            self.fft_im[2 * block - b] = -acc_im[b];
+        }
+        fft(&mut self.fft_re, &mut self.fft_im, true);
+        let step = (gains[1] - gains[0]) / block as f32;
+        // The transform pair above is unnormalized in both directions, so
+        // the second half carries a factor of two over a 1/N inverse FFT.
+        let scale = 2.0 / (2 * block) as f32;
+        for (i, out) in output.iter_mut().enumerate() {
+            *out = self.fft_re[block + i] * scale * (gains[0] + step * i as f32);
+        }
+    }
+}
 struct Stream {
     client: u64,
     status: u64,
     frames: usize,
     channels: usize,
-    dry: bool,
+    convolution: Option<Convolution>,
 }
 #[derive(Default)]
 struct State {
@@ -81,7 +218,34 @@ impl State {
             field(8)? as usize,
             field(12)? as usize,
         );
-        // The packed IR length and pointer at offsets 16 and 20 are unused in dry mode.
+        let ir_floats = field(16)? as usize;
+        let ir_ptr = m.read_u64(p + 20).map_err(|_| INVALID)?;
+        // A convolution stream that supplies an impulse response must be
+        // one this engine can run: mono, a 512- or 1024-frame block, with a
+        // readable, bounded, non-empty set of partitions. Refusing here is
+        // the honest answer; accepting and then emitting silence or dry
+        // audio for a stream the guest asked to be reverberated is not.
+        let convolution = if kind == CONVOLUTION && ir_floats > 0 {
+            if channels != 1 || !matches!(frames, 512 | 1024) {
+                return Err(UNSUPPORTED);
+            }
+            if ir_floats > MAX_IR_FLOATS {
+                return Err(OOM);
+            }
+            let bytes = ir_floats.checked_mul(4).ok_or(UNSUPPORTED)?;
+            span(m, ir_ptr, bytes, "read")?;
+            let mut raw = vec![0u8; bytes];
+            m.read_bytes(ir_ptr, &mut raw).map_err(|_| INVALID)?;
+            let ir: Vec<f32> = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect();
+            Some(Convolution::new(frames, &ir).ok_or(UNSUPPORTED)?)
+        } else {
+            None
+        };
         if !matches!(frames, 512 | 1024 | 2048)
             || !matches!(channels, 1 | 2)
             || (channels == 1 && options & 10 != 0)
@@ -113,14 +277,14 @@ impl State {
                 status,
                 frames,
                 channels,
-                dry: kind == 1,
+                convolution,
             },
         );
         self.next = n;
         Ok(0)
     }
-    fn submit(&self, m: &mut GuestMemory, h: u64, p: u64, ticket: u64) -> R<u64> {
-        let s = self.streams.get(&h).ok_or(INVALID)?;
+    fn submit(&mut self, m: &mut GuestMemory, h: u64, p: u64, ticket: u64) -> R<u64> {
+        let s = self.streams.get_mut(&h).ok_or(INVALID)?;
         span(m, p, 32, "read")?;
         if ticket != 0 {
             span(m, ticket, 4, "write")?;
@@ -131,15 +295,41 @@ impl State {
         let output = m.read_u64(p + 16).map_err(|_| INVALID)?;
         if output != 0 {
             let mut data = vec![0; s.frames * s.channels * 4];
-            if s.dry && input != 0 {
+            // A missing input buffer is the one truthful silence: there is
+            // no signal to transform. Every stream with input produces
+            // output from that input, never a silent success.
+            if input != 0 {
                 m.read_bytes(input, &mut data).map_err(|_| INVALID)?;
-                let start = f32::from_bits(m.read_u32(p).map_err(|_| INVALID)?);
-                let end = f32::from_bits(m.read_u32(p + 4).map_err(|_| INVALID)?);
-                let step = (end - start) / s.frames as f32;
-                for (i, sample) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                    *sample = (f32::from_le_bytes(*sample)
-                        * (start + step * (i / s.channels) as f32))
-                        .to_le_bytes();
+                let gains = [
+                    f32::from_bits(m.read_u32(p).map_err(|_| INVALID)?),
+                    f32::from_bits(m.read_u32(p + 4).map_err(|_| INVALID)?),
+                ];
+                if let Some(conv) = s.convolution.as_mut() {
+                    let samples: Vec<f32> = data
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|b| f32::from_le_bytes(*b))
+                        .collect();
+                    // A non-finite sample would poison the spectra ring for
+                    // as many blocks as the response has partitions; it is
+                    // silence in this block only.
+                    let clean: Vec<f32> = samples
+                        .iter()
+                        .map(|&v| if v.is_finite() { v } else { 0.0 })
+                        .collect();
+                    let mut out = vec![0.0f32; s.frames];
+                    conv.process(&clean, gains, &mut out);
+                    for (dst, v) in data.as_chunks_mut::<4>().0.iter_mut().zip(&out) {
+                        *dst = v.to_le_bytes();
+                    }
+                } else {
+                    let step = (gains[1] - gains[0]) / s.frames as f32;
+                    for (i, sample) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        *sample = (f32::from_le_bytes(*sample)
+                            * (gains[0] + step * (i / s.channels) as f32))
+                            .to_le_bytes();
+                    }
                 }
             }
             m.write_bytes(output, &data).map_err(|_| INVALID)?;
@@ -203,8 +393,11 @@ pub(super) fn register(registry: &mut ImportRegistry) {
 mod tests {
     use super::*;
     use crate::memory::PROCESS_HEAP;
+    fn f32_at(m: &GuestMemory, p: u64) -> f32 {
+        f32::from_bits(m.read_u32(p).unwrap())
+    }
     #[test]
-    fn unsupported_stream_silences_and_wraps_ticket() {
+    fn non_convolution_stream_passes_input_through_and_wraps_ticket() {
         let mut m = GuestMemory::new();
         let p = m.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
         let mut state = State::default();
@@ -219,14 +412,132 @@ mod tests {
         let status = m.read_u64(p + 32).unwrap();
         m.write_u32(status, u32::MAX).unwrap();
         m.write_u32(status + 4, u32::MAX).unwrap();
+        // Command at p+64: gain ramp 0 -> 1, in-place buffer at p+256.
+        m.write_u32(p + 68, 1f32.to_bits()).unwrap();
+        m.write_u64(p + 72, p + 256).unwrap();
         m.write_u64(p + 80, p + 256).unwrap();
-        m.write_bytes(p + 256, &[255; 2048]).unwrap();
+        for i in 0..512 {
+            m.write_u32(p + 256 + i * 4, 2f32.to_bits()).unwrap();
+        }
         state.submit(&mut m, h, p + 64, 0).unwrap();
         assert_eq!(m.read_u64(status).unwrap(), 0);
-        assert_eq!(m.read_u64(p + 256).unwrap(), 0);
-        assert_eq!(m.read_u64(p + 256 + 2040).unwrap(), 0);
+        assert_eq!(f32_at(&m, p + 256), 0.0);
+        assert_eq!(f32_at(&m, p + 256 + 2040), 2.0 * (511.0 / 512.0));
         assert_eq!(state.deactivate(&mut m, h), Ok(0));
         assert_eq!(state.deactivate(&mut m, h), Err(INVALID));
         assert_eq!(state.disconnect(1), Ok(0));
+    }
+    fn conv_setup(m: &mut GuestMemory, ir: &[f32], frames: u32) -> (State, u64, u64) {
+        let p = m.map_heap_allocation(PROCESS_HEAP, 1024).unwrap();
+        let ir_buf = m
+            .map_heap_allocation(PROCESS_HEAP, (ir.len() * 4).max(4))
+            .unwrap();
+        for (i, v) in ir.iter().enumerate() {
+            m.write_u32(ir_buf + i as u64 * 4, v.to_bits()).unwrap();
+        }
+        let mut state = State::default();
+        state.clients.insert(1, 1);
+        m.write_u32(p, CONVOLUTION).unwrap();
+        m.write_u32(p + 8, frames).unwrap();
+        m.write_u32(p + 12, 1).unwrap();
+        m.write_u32(p + 16, ir.len() as u32).unwrap();
+        m.write_u64(p + 20, ir_buf).unwrap();
+        state.activate(m, 1, p, p + 32, p + 40).unwrap();
+        (
+            state,
+            m.read_u64(p + 40).unwrap(),
+            m.read_u64(p + 32).unwrap(),
+        )
+    }
+    // Expected values are the closed form for a single unit bin at k=4 in
+    // the first partition, driven by an impulse: with the 2048-point
+    // transform pair the output is the cosine below times the gain ramp.
+    fn expected_bin4(i: usize, gains: [f32; 2]) -> f32 {
+        let n = (1024 + i) as f32;
+        let gain = gains[0] + (gains[1] - gains[0]) * i as f32 / 1024.0;
+        2.0 * (2.0 * std::f32::consts::PI * 4.0 * n / 2048.0).cos() * (2.0 / 2048.0) * gain
+    }
+    #[test]
+    fn mono_1024_convolution_applies_the_supplied_response() {
+        let mut m = GuestMemory::new();
+        let mut ir = vec![0.0f32; 2048];
+        ir[2 * 4] = 1.0;
+        let (mut state, h, status) = conv_setup(&mut m, &ir, 1024);
+        let input = m.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
+        let output = m.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
+        let cmd = m.map_heap_allocation(PROCESS_HEAP, 64).unwrap();
+        m.write_u32(input, 1f32.to_bits()).unwrap();
+        m.write_u32(cmd, 0.25f32.to_bits()).unwrap();
+        m.write_u32(cmd + 4, 0.75f32.to_bits()).unwrap();
+        m.write_u64(cmd + 8, input).unwrap();
+        m.write_u64(cmd + 16, output).unwrap();
+        state.submit(&mut m, h, cmd, 0).unwrap();
+        assert_eq!(m.read_u64(status).unwrap(), 0x1_0000_0001);
+        for i in 0..1024 {
+            let got = f32_at(&m, output + i as u64 * 4);
+            let want = expected_bin4(i, [0.25, 0.75]);
+            assert!((got - want).abs() < 1e-5, "sample {i}: {got} vs {want}");
+        }
+        assert_eq!(state.deactivate(&mut m, h), Ok(0));
+    }
+    #[test]
+    fn second_partition_delays_the_response_by_one_block() {
+        let mut m = GuestMemory::new();
+        let mut ir = vec![0.0f32; 4096];
+        ir[2048 + 2 * 4] = 1.0;
+        let (mut state, h, _status) = conv_setup(&mut m, &ir, 1024);
+        let input = m.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
+        let output = m.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
+        let cmd = m.map_heap_allocation(PROCESS_HEAP, 64).unwrap();
+        m.write_u32(cmd, 1f32.to_bits()).unwrap();
+        m.write_u32(cmd + 4, 1f32.to_bits()).unwrap();
+        m.write_u32(input, 1f32.to_bits()).unwrap();
+        m.write_u64(cmd + 8, input).unwrap();
+        m.write_u64(cmd + 16, output).unwrap();
+        state.submit(&mut m, h, cmd, 0).unwrap();
+        for i in 0..1024 {
+            assert!(
+                f32_at(&m, output + i as u64 * 4).abs() < 1e-6,
+                "first block sample {i} must be silent before the delay"
+            );
+        }
+        m.write_u32(input, 0).unwrap();
+        state.submit(&mut m, h, cmd, 0).unwrap();
+        for i in 0..1024 {
+            let got = f32_at(&m, output + i as u64 * 4);
+            let want = expected_bin4(i, [1.0, 1.0]);
+            assert!((got - want).abs() < 1e-5, "sample {i}: {got} vs {want}");
+        }
+        assert_eq!(state.deactivate(&mut m, h), Ok(0));
+    }
+    #[test]
+    fn convolution_with_unusable_response_is_refused_at_activation() {
+        let mut m = GuestMemory::new();
+        let p = m.map_heap_allocation(PROCESS_HEAP, 1024).unwrap();
+        let mut state = State::default();
+        state.clients.insert(1, 1);
+        // Sentinel-only response: no usable partition remains.
+        let sentinel = m.map_heap_allocation(PROCESS_HEAP, 8192).unwrap();
+        m.write_u32(sentinel, IR_SENTINEL).unwrap();
+        m.write_u32(p, CONVOLUTION).unwrap();
+        m.write_u32(p + 8, 1024).unwrap();
+        m.write_u32(p + 12, 1).unwrap();
+        m.write_u32(p + 16, 2048).unwrap();
+        m.write_u64(p + 20, sentinel).unwrap();
+        assert_eq!(
+            state.activate(&mut m, 1, p, p + 32, p + 40),
+            Err(UNSUPPORTED)
+        );
+        // Stereo convolution with a supplied response cannot be run here.
+        m.write_u32(sentinel, 1f32.to_bits()).unwrap();
+        m.write_u32(p + 12, 2).unwrap();
+        assert_eq!(
+            state.activate(&mut m, 1, p, p + 32, p + 40),
+            Err(UNSUPPORTED)
+        );
+        // Null response pointer with a nonzero length is invalid.
+        m.write_u32(p + 12, 1).unwrap();
+        m.write_u64(p + 20, 0).unwrap();
+        assert_eq!(state.activate(&mut m, 1, p, p + 32, p + 40), Err(INVALID));
     }
 }

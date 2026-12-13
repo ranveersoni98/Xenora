@@ -763,6 +763,51 @@ fn compiles_exec_compare_masked_region_with_merge() {
 }
 
 #[test]
+fn compiles_exec_compare_scalar_mov_branch_region() {
+    // Logged residual shape (predicate-20261212-191209.log):
+    // v_cmpx_eq_u32_e32; s_mov_b32 s2, 0x3f870a3d; s_cbranch_exec*.
+    // The scalar move writes a non-EXEC SGPR and executes regardless of
+    // EXEC, so the compare predicate must survive it in both the
+    // relocation scan and the lifter; the masked block still merges by
+    // per-lane select. The symmetric nonzero branch inverts the merge.
+    for branch in [0xbf880002u32, 0xbf890002] {
+        let words: Vec<u32> = vec![
+            0xc8080000, // v_interp_p1 v2, v0, attr0.x
+            0xc8090001, // v_interp_p2 v2, v1, attr0.x
+            0xc80c0100, // v_interp_p1 v3, v0, attr0.y
+            0xc80d0101, // v_interp_p2 v3, v1, attr0.y
+            0xc8100200, // v_interp_p1 v4, v0, attr0.z
+            0xc8110201, // v_interp_p2 v4, v1, attr0.z
+            0x7da40704, // v_cmpx_eq_u32_e32 v4, v3 (mixed)
+            0xbe8203ff, // s_mov_b32 s2, <literal>
+            0x3f870a3d, // literal
+            branch,     // s_cbranch_exec{,nz} +2 (skip the next two instructions)
+            0xc8100300, // v_interp_p1 v4, v0, attr0.w
+            0xc8110301, // v_interp_p2 v4, v1, attr0.w
+            0xf800180f, // exp mrt0, v4, v4, v4, v4 done vm (branch target)
+            0x04040404, 0xbf810000,
+        ];
+        let ps: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let compiled = compile_graphics(Gfx1030, VARYING_VS, &ps)
+            .expect("EXEC compare with intervening scalar move compiles");
+        assert!(compiled.ir.contains("cmpx.eq.u32"), "{}", compiled.ir);
+        assert!(compiled.ir.contains("select"), "{}", compiled.ir);
+    }
+    // A scalar move into the EXEC pair itself (s126) between compare
+    // and branch destroys the predicate and must still reject.
+    let words: Vec<u32> = vec![
+        0xc8080000, 0xc8090001, 0xc80c0100, 0xc80d0101, 0xc8100200, 0xc8110201, 0x7da40704,
+        0xbefe0380, // s_mov_b32 s126, 0
+        0xbf880002, 0xc8100300, 0xc8110301, 0xf800180f, 0x04040404, 0xbf810000,
+    ];
+    let ps: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    assert!(
+        compile_graphics(Gfx1030, VARYING_VS, &ps).is_err(),
+        "scalar move into EXEC between compare and branch must reject"
+    );
+}
+
+#[test]
 fn compiles_mixed_cmp_masklogic_branchvcczero_region() {
     // PHOENIX_V70_CMP_MIXED: guest encodings (0xd4010000/0x40002010 cmp,
     // 0x87ea007e masklogic-to-vcc, 0xbf860007 branch_vccz +7). The compare

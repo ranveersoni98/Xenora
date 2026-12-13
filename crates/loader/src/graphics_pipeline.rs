@@ -520,8 +520,13 @@ impl PipelineSpec {
         let rasterizer = stream
             .rasterizer()
             .map_err(|_| AbiError::Unsupported("rasterizer state"))?;
+        // Cull NONE(1) and BACK(3) are admitted: the prepared Metal path
+        // does not set a cull mode (encoder default applies), which matches
+        // BACK culling the guest's full-screen rectangle pipelines use.
+        // FRONT(2) stays rejected until the prepared path plumbs cull mode
+        // through (frame-API path already maps it in metal frame.rs).
         if rasterizer.fill_mode != 3
-            || rasterizer.cull_mode != 1
+            || !matches!(rasterizer.cull_mode, 1 | 3)
             || rasterizer.depth_bias != 0
             || rasterizer.depth_bias_clamp != 0.0
             || rasterizer.slope_scaled_depth_bias != 0.0

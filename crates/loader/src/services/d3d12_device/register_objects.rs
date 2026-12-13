@@ -43,6 +43,27 @@ struct FrameWaitDecision {
     mint_token: bool,
 }
 
+/// A wait's decided outcome, kept from before its park/sleep until that
+/// sleep span ends (larp frame.rs:193-245 decides once, sleeps
+/// `min(wait, limit)`, then acts on the snapshot: consuming its tick only
+/// on `S_OK`, minting a token only for an origin wait that succeeded or
+/// timed out with `TOKEN_ON_TIMEOUT`). A parked call re-enters with no
+/// local state, so the snapshot lives here keyed by the waiting thread;
+/// without it the resumed call would re-decide under a fresh time-out —
+/// a time-out flipping to success, or an over-slept success ending on a
+/// later tick than the one it paced to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FramePendingWait {
+    thread: u64,
+    kind: u32,
+    timeout_ms: u32,
+    flags: u64,
+    token_out: u64,
+    decision: FrameWaitDecision,
+    /// `monotonic_nanos` when the oracle's sleep span ends.
+    deadline_ns: u64,
+}
+
 struct FrameIntervalClock {
     start_ns: u64,
     interval_ns: u64,
@@ -50,6 +71,9 @@ struct FrameIntervalClock {
     first_tick: u64,
     /// Per event kind: the last tick a wait for it ended on.
     last_tick: [u64; 3],
+    /// Snapshots of waits currently inside their sleep span, one per
+    /// waiting guest thread.
+    pending: Vec<FramePendingWait>,
 }
 
 impl FrameIntervalClock {
@@ -59,6 +83,7 @@ impl FrameIntervalClock {
             interval_ns: interval_ns.max(1),
             first_tick: 0,
             last_tick: [0; 3],
+            pending: Vec::new(),
         }
     }
 
@@ -75,6 +100,38 @@ impl FrameIntervalClock {
     fn consume(&mut self, kind: u32, tick: u64) {
         let slot = &mut self.last_tick[frame_kind_slot(kind)];
         *slot = (*slot).max(tick);
+    }
+
+    /// The snapshot `thread` is inside the sleep span of, for the wait
+    /// with these arguments, if it stored one before parking.
+    fn pending_wait(
+        &self,
+        thread: u64,
+        kind: u32,
+        timeout_ms: u32,
+        flags: u64,
+        token_out: u64,
+    ) -> Option<FramePendingWait> {
+        self.pending.iter().copied().find(|pending| {
+            pending.thread == thread
+                && pending.kind == kind
+                && pending.timeout_ms == timeout_ms
+                && pending.flags == flags
+                && pending.token_out == token_out
+        })
+    }
+
+    /// Keep `pending` as `thread`'s snapshot, replacing any older one.
+    /// Storing a snapshot consumes no tick (larp frame.rs:244-247: a
+    /// frame begun on a time-out takes a frame number, not a tick).
+    fn store_pending(&mut self, pending: FramePendingWait) {
+        self.pending.retain(|p| p.thread != pending.thread);
+        self.pending.push(pending);
+    }
+
+    fn take_pending(&mut self, thread: u64) -> Option<FramePendingWait> {
+        let at = self.pending.iter().position(|p| p.thread == thread)?;
+        Some(self.pending.remove(at))
     }
 
     /// The next tick after `now_ns` and after the last one a wait for
@@ -227,6 +284,71 @@ mod frame_interval_clock_tests {
         assert_eq!(frame_interval_ns_from_length_us(0), 16_667_000);
         assert_eq!(frame_interval_ns_from_length_us(16_667), 16_667_000);
         assert_eq!(frame_interval_ns_from_length_us(33_333), 33_333_000);
+    }
+
+    #[test]
+    fn frame_pending_timeout_snapshot_survives_its_sleep_span() {
+        // Origin poll at 5 ms: tick 1 is 11.667 ms away, past the 5 ms
+        // time-out, so the snapshot times out (S_FALSE) but mints the
+        // frame's token (flags bit 2) — and takes no tick (larp
+        // frame.rs:222-247).
+        let mut clock = FrameIntervalClock::started(0, 16_667_000);
+        let decision = clock.decision(0, 5_000_000, 5, FRAME_TOKEN_ON_TIMEOUT);
+        assert!(decision.timed_out && decision.mint_token);
+        assert_eq!(decision.tick, 1);
+        let pending = FramePendingWait {
+            thread: 7,
+            kind: 0,
+            timeout_ms: 5,
+            flags: FRAME_TOKEN_ON_TIMEOUT,
+            token_out: 0x1000,
+            decision,
+            deadline_ns: 10_000_000,
+        };
+        clock.store_pending(pending);
+        // Inside the span the snapshot is still sleeping; a wait with
+        // different arguments is not this snapshot.
+        assert_eq!(clock.pending_wait(7, 0, 5, FRAME_TOKEN_ON_TIMEOUT, 0x1000), Some(pending));
+        assert_eq!(clock.pending_wait(7, 0, 5, 0, 0x1000), None);
+        assert_eq!(clock.pending_wait(9, 0, 5, FRAME_TOKEN_ON_TIMEOUT, 0x1000), None);
+        // Past the span (tick 1 has since passed; at 46 ms a fresh
+        // decision would succeed on tick 2 at once) the snapshot outcome
+        // still stands: no tick consumed, token minted, S_FALSE.
+        let fresh = clock.decision(0, 46_000_000, 5, FRAME_TOKEN_ON_TIMEOUT);
+        assert!(!fresh.timed_out && fresh.tick == 2 && fresh.wait_ns == 0);
+        let taken = clock.take_pending(7).expect("snapshot kept");
+        assert_eq!(taken.decision, decision);
+        assert!(taken.decision.timed_out && taken.decision.mint_token);
+        assert_eq!(clock.last_tick[0], 0, "a time-out takes no tick");
+        assert_eq!(clock.take_pending(7), None, "snapshot cleared on take");
+    }
+
+    #[test]
+    fn frame_pending_success_snapshot_keeps_its_tick_after_oversleep() {
+        // Blocking origin wait at 5 ms paces to tick 1 in 11.667 ms. If
+        // the park overruns by two intervals, a fresh decision would end
+        // on a later tick; the snapshot the guest slept to stands.
+        let mut clock = FrameIntervalClock::started(0, 16_667_000);
+        let decision = clock.decision(0, 5_000_000, 1_000, 0);
+        assert!(!decision.timed_out && decision.mint_token);
+        clock.store_pending(FramePendingWait {
+            thread: 3,
+            kind: 0,
+            timeout_ms: 1_000,
+            flags: 0,
+            token_out: 0x2000,
+            decision,
+            deadline_ns: 16_667_000,
+        });
+        let fresh = clock.decision(0, 55_001_000, 1_000, 0);
+        assert_eq!(fresh.tick, 3, "re-deciding after over-sleep moves ticks");
+        let taken = clock.take_pending(3).expect("snapshot kept");
+        assert_eq!(taken.decision.tick, 1, "snapshot keeps the paced tick");
+        assert!(!taken.decision.timed_out && taken.decision.mint_token);
+        clock.consume(0, taken.decision.tick);
+        assert_eq!(clock.last_tick[0], 1);
+        // The blocked wait's own snapshot does not leak to another thread.
+        assert_eq!(clock.pending_wait(4, 0, 1_000, 0, 0x2000), None);
     }
 }
 
@@ -1710,19 +1832,56 @@ pub(super) fn register_objects(
                     let flags = args.get(4, memory).map_err(ExitReason::MemoryFault)?;
                     let kind = args.rdx as u32;
                     let timeout_ms = args.r8 as u32;
-                    // Evaluate the tick; while it is still ahead but
-                    // inside the time-out, wait for it and evaluate
-                    // again. Attached to the scheduler the wait parks
-                    // this guest thread cooperatively (a host sleep
-                    // would stall every guest thread this executor
-                    // multiplexes); detached it sleeps the host thread,
-                    // as larp's wait does. Parking propagates
-                    // GuestBlocked before anything is consumed or
-                    // minted, so the resumed call re-evaluates cleanly
-                    // (and the missed-tick rule ends it on the tick
-                    // that passed).
+                    // Decide once, then sleep min(wait, time-out) and act
+                    // on that snapshot (larp frame.rs:193-245): a
+                    // time-out sleeps its limit before answering S_FALSE,
+                    // a success consumes the tick it paced to. Attached
+                    // to the scheduler the wait parks this guest thread
+                    // cooperatively (a host sleep would stall every guest
+                    // thread this executor multiplexes); detached it
+                    // sleeps the host thread, as larp's wait does. Parking
+                    // propagates GuestBlocked before anything is consumed
+                    // or minted, and the resumed call finds its snapshot
+                    // in the clock by thread, so a time-out cannot flip
+                    // to success on re-entry nor an over-slept success
+                    // end on a later tick.
+                    let timeout_ns = u64::from(timeout_ms).saturating_mul(1_000_000);
+                    let attached = state.hooks.is_attached();
+                    let park = |state: &ServicesState,
+                                cpu: &crate::CpuState,
+                                span_ns: u64|
+                     -> Result<(), ExitReason> {
+                        if state.hooks.is_attached() {
+                            let millis = (span_ns.saturating_add(999_999) / 1_000_000)
+                                .min(u64::from(u32::MAX)) as u32;
+                            state.sleep_thread(cpu.gs_base, millis)?;
+                        } else {
+                            std::thread::sleep(std::time::Duration::from_nanos(span_ns));
+                        }
+                        Ok(())
+                    };
                     let decision = loop {
                         let now_ns = crate::graphics::monotonic_nanos();
+                        let pending = {
+                            let mut clock =
+                                FRAME_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+                            let clock = clock.get_or_insert_with(|| {
+                                FrameIntervalClock::started(now_ns, FRAME_INTERVAL_DEFAULT_NS)
+                            });
+                            clock.pending_wait(cpu.gs_base, kind, timeout_ms, flags, token_out)
+                        };
+                        if let Some(pending) = pending {
+                            if now_ns < pending.deadline_ns {
+                                park(&state, cpu, pending.deadline_ns - now_ns)?;
+                                continue;
+                            }
+                            let mut clock =
+                                FRAME_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(clock) = clock.as_mut() {
+                                clock.take_pending(cpu.gs_base);
+                            }
+                            break pending.decision;
+                        }
                         let decision = {
                             let mut clock =
                                 FRAME_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1731,18 +1890,43 @@ pub(super) fn register_objects(
                             });
                             clock.decision(kind, now_ns, timeout_ms, flags)
                         };
-                        if decision.timed_out || decision.wait_ns == 0 {
+                        if decision.wait_ns == 0 {
                             break decision;
                         }
-                        if state.hooks.is_attached() {
-                            let millis =
-                                (decision.wait_ns.saturating_add(999_999) / 1_000_000)
-                                    .min(u64::from(u32::MAX)) as u32;
-                            state.sleep_thread(cpu.gs_base, millis)?;
+                        // The oracle sleeps the time-out itself on a
+                        // time-out and the wait on a success — never
+                        // longer than either (frame.rs:221-236).
+                        let span_ns = if decision.timed_out {
+                            timeout_ns
                         } else {
-                            std::thread::sleep(std::time::Duration::from_nanos(
-                                decision.wait_ns,
-                            ));
+                            decision.wait_ns
+                        };
+                        if span_ns == 0 {
+                            break decision;
+                        }
+                        // Only a parked (attached) call re-enters with
+                        // no local state, so only it needs the snapshot
+                        // kept in the clock; a detached call sleeps here
+                        // and breaks with its snapshot directly.
+                        if attached {
+                            let mut clock =
+                                FRAME_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+                            let clock = clock.get_or_insert_with(|| {
+                                FrameIntervalClock::started(now_ns, FRAME_INTERVAL_DEFAULT_NS)
+                            });
+                            clock.store_pending(FramePendingWait {
+                                thread: cpu.gs_base,
+                                kind,
+                                timeout_ms,
+                                flags,
+                                token_out,
+                                decision,
+                                deadline_ns: now_ns.saturating_add(span_ns),
+                            });
+                        }
+                        park(&state, cpu, span_ns)?;
+                        if !attached {
+                            break decision;
                         }
                     };
                     if !decision.timed_out {
@@ -2154,9 +2338,13 @@ pub(super) fn register_objects(
             eprintln!("[PHOENIX-V36.4-LAYOUT] newer queue signal=16 wait=17; timestamp=18/19");
         }
     }
-    if queue.len() == 44
-        && std::env::var_os("XENORA_PHOENIX_V36_4_PRESENT_X").is_some_and(|v| v == "1")
-    {
+    // PresentX: older console layout slot 30, newer slot 32 (two methods
+    // inserted before Signal shift later slots by two; xcl-mac/larp queue
+    // tables). Xenora serves both layouts from this one extended table —
+    // as Signal/Wait are wired at both 14/15 and 16/17 above — so install
+    // the same trampoline at both slots whenever the extended 44-slot
+    // table is in use; no separate env gate, layout is by table form.
+    if queue.len() == 44 {
         let st = Arc::clone(state);
         let obs = Arc::clone(&objects);
         registry.register_with_status(
@@ -2168,7 +2356,9 @@ pub(super) fn register_objects(
                 Ok(0)
             },
         );
-        queue[32] = trampoline(registry, "PhoenixV364PresentX");
+        let present_x_trampoline = trampoline(registry, "PhoenixV364PresentX");
+        queue[30] = present_x_trampoline;
+        queue[32] = present_x_trampoline;
     }
     if queue.len() == 44
         && std::env::var_os("XENORA_PHOENIX_V36_5_QUEUE_METADATA").is_some_and(|v| v == "1")

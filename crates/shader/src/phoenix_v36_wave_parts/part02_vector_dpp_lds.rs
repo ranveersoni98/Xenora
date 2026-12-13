@@ -113,14 +113,16 @@ fn vector_alu_expression(op: VectorAluOp, a: &str, b: &str) -> Result<String, St
             binary(kind, left, right).map_err(str::to_owned)
         }
         VectorLowering::Vcc(kind) => match kind {
+            // An invalid VCC pair is an uninitialized-mask read, never a silent
+            // carry/select fallback (the same rule NativeCndmaskImmediate uses).
             VectorVcc::Select => Ok(format!(
-                "(svalid[106]&&svalid[107])?((((s[106u+(lane>>5u)]>>(lane&31u))&1u)!=0u)?{b}:{a}):({a})"
+                "(svalid[106]&&svalid[107])?((((s[106u+(lane>>5u)]>>(lane&31u))&1u)!=0u)?{b}:{a}):(fault=true,({a}))"
             )),
             VectorVcc::AddCarry => Ok(format!(
-                "(svalid[106]&&svalid[107])?({a}+{b}+(((s[106u+(lane>>5u)]>>(lane&31u))&1u)!=0u?1u:0u)):({a}+{b})"
+                "(svalid[106]&&svalid[107])?({a}+{b}+(((s[106u+(lane>>5u)]>>(lane&31u))&1u)!=0u?1u:0u)):(fault=true,({a}+{b}))"
             )),
             VectorVcc::SubtractBorrow => Ok(format!(
-                "(svalid[106]&&svalid[107])?({a}-{b}-(((s[106u+(lane>>5u)]>>(lane&31u))&1u)!=0u?1u:0u)):({a}-{b})"
+                "(svalid[106]&&svalid[107])?({a}-{b}-(((s[106u+(lane>>5u)]>>(lane&31u))&1u)!=0u?1u:0u)):(fault=true,({a}-{b}))"
             )),
         },
     }
@@ -176,6 +178,19 @@ fn dpp16_lane(control: Dpp16Control) -> (String, String) {
 
 /// Publishes the source VGPR across the wave and returns the expression that
 /// reads the DPP-selected lane.
+///
+/// Exactness contract (docs/shaders/rdna2-preparation.md, DPP8/DPP16):
+/// row/bank masks and (with bound_ctrl clear) an out-of-range source lane
+/// *suppress the destination write*; callers honour the returned
+/// `dpp_suppress_{index}` flag. Fetch-inactive clear reads zero from an
+/// inactive source lane and faults on an active but uninitialized one;
+/// fetch-inactive set reads the inactive lane's VGPR and faults if it is
+/// uninitialized. Bound_ctrl set on a row shift that can go out of range
+/// needs the substituted value the guide does not specify, so admission is
+/// refused with a dropped-with-reason diagnostic instead of approximating
+/// it with zero. The exchange itself is the synchronised 64-lane
+/// threadgroup publish above plus a barrier, so a selected lane in the
+/// other 32-lane half is read exactly.
 fn emit_dpp_read(
     out: &mut String,
     source: &DppSource,
@@ -184,9 +199,10 @@ fn emit_dpp_read(
 ) -> Result<String, String> {
     let reg = source.register;
     let name = format!("dpp_value_{index}");
+    let suppress = format!("dpp_suppress_{index}");
     writeln!(
         out,
-        "uint {name}={old}; dpp[lane]=v[{reg}]; dpp_valid[lane]=vvalid[{reg}]?1u:0u; threadgroup_barrier(mem_flags::mem_threadgroup);"
+        "uint {name}={old}; bool {suppress}=false; dpp[lane]=v[{reg}]; dpp_valid[lane]=vvalid[{reg}]?1u:0u; threadgroup_barrier(mem_flags::mem_threadgroup);"
     )
     .unwrap();
     match source.kind {
@@ -197,11 +213,21 @@ fn emit_dpp_read(
             row_mask,
             bank_mask,
         } => {
+            let out_of_range_possible = match control {
+                Dpp16Control::RowShiftLeft(amount) | Dpp16Control::RowShiftRight(amount) => {
+                    amount > 0
+                }
+                _ => false,
+            };
+            if bound_control && out_of_range_possible {
+                return Err(format!(
+                    "wave64-exactness gate: DPP16 bound_ctrl=1 row-shift source v{reg} at instruction {index}: the substituted value for an out-of-range source lane is unspecified, so this form is dropped-with-reason instead of approximated"
+                ));
+            }
             let (target, in_range) = dpp16_lane(control);
-            let bound = if bound_control { "0u" } else { old };
             writeln!(
                 out,
-                "if((({row_mask}u&(1u<<(lane/16u)))==0u)||(({bank_mask}u&(1u<<(lane&3u)))==0u)) {{ {name}={old}; }} else if(!({in_range})) {{ {name}={bound}; }} else {{ uint sel={target}; if(sel>=64u) {{ {name}={bound}; }} else if({fetch_inactive}) {{ if(dpp_valid[sel]==0u) fault=true; {name}=dpp[sel]; }} else {{ bool on=(((s[126u+(sel>>5u)]>>(sel&31u))&1u)!=0u); {name}=on?(dpp_valid[sel]!=0u?dpp[sel]:0u):0u; }} }} threadgroup_barrier(mem_flags::mem_threadgroup);"
+                "if((({row_mask}u&(1u<<(lane/16u)))==0u)||(({bank_mask}u&(1u<<(lane&3u)))==0u)) {{ {suppress}=true; }} else if(!({in_range})) {{ {suppress}=true; }} else {{ uint sel={target}; if(sel>=64u) {{ {suppress}=true; }} else if({fetch_inactive}) {{ if(dpp_valid[sel]==0u) fault=true; {name}=dpp[sel]; }} else {{ bool on=(((s[126u+(sel>>5u)]>>(sel&31u))&1u)!=0u); if(on&&dpp_valid[sel]==0u) fault=true; {name}=on?dpp[sel]:0u; }} }} threadgroup_barrier(mem_flags::mem_threadgroup);"
             )
             .unwrap();
         }
@@ -220,10 +246,9 @@ fn emit_dpp_read(
                 lane_select[6],
                 lane_select[7]
             );
-            let bound = if fetch_inactive { old } else { "0u" };
             writeln!(
                 out,
-                "uint sel=((lane&~7u)|{choice}); if({fetch_inactive}) {{ if(dpp_valid[sel]==0u) fault=true; {name}=dpp[sel]; }} else {{ bool on=(((s[126u+(sel>>5u)]>>(sel&31u))&1u)!=0u); {name}=on?(dpp_valid[sel]!=0u?dpp[sel]:{bound}):0u; }} threadgroup_barrier(mem_flags::mem_threadgroup);"
+                "uint sel=((lane&~7u)|{choice}); if({fetch_inactive}) {{ if(dpp_valid[sel]==0u) fault=true; {name}=dpp[sel]; }} else {{ bool on=(((s[126u+(sel>>5u)]>>(sel&31u))&1u)!=0u); if(on&&dpp_valid[sel]==0u) fault=true; {name}=on?dpp[sel]:0u; }} threadgroup_barrier(mem_flags::mem_threadgroup);"
             )
             .unwrap();
         }
@@ -303,9 +328,14 @@ fn emit_cross_lane(
     data: u8,
     target: &str,
 ) -> Result<(), String> {
+    // Synchronised 64-lane threadgroup exchange (never a 32-lane hardware
+    // shuffle): the selected lane may sit in either half of the wave. An
+    // EXEC-inactive source lane contributes zero and an active but
+    // uninitialized one faults, matching the independent reference model's
+    // payload rule for ds_swizzle_b32.
     writeln!(
         out,
-        "scratch[lane]=v[{data}]; scratch_valid[lane]=vvalid[{data}]?1u:0u; threadgroup_barrier(mem_flags::mem_threadgroup); if(active) {{ uint sel={target}; if(sel>=64u) fault=true; else {{ if(scratch_valid[sel]==0u) fault=true; v[{dst}]=scratch[sel]; vvalid[{dst}]=true; }} }} threadgroup_barrier(mem_flags::mem_threadgroup);"
+        "scratch[lane]=v[{data}]; scratch_valid[lane]=vvalid[{data}]?1u:0u; threadgroup_barrier(mem_flags::mem_threadgroup); if(active) {{ uint sel={target}; if(sel>=64u) fault=true; else {{ bool on=(((s[126u+(sel>>5u)]>>(sel&31u))&1u)!=0u); if(on&&scratch_valid[sel]==0u) fault=true; v[{dst}]=on?scratch[sel]:0u; vvalid[{dst}]=true; }} }} threadgroup_barrier(mem_flags::mem_threadgroup);"
     )
     .unwrap();
     Ok(())

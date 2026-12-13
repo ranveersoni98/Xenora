@@ -4,16 +4,17 @@
 //! ABI declarations are derived from the public Apple SDK AudioToolbox and
 //! CoreAudioTypes headers. No input device or third-party runtime is involved.
 
-use std::ffi::c_void;
+use std::ffi::{CStr, c_void};
 use std::mem::MaybeUninit;
 use std::ptr;
+use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::{
-    AudioConsumer, AudioDiagnostics, AudioError, AudioProducer, AudioRing, DEFAULT_CAPACITY_FRAMES,
-    SAMPLE_RATE,
+    AudioConsumer, AudioDiagnostics, AudioError, AudioProducer, AudioRing, CHANNELS,
+    DEFAULT_CAPACITY_FRAMES, SAMPLE_RATE, audio_trace_enabled,
 };
 
 type AudioComponent = *mut c_void;
@@ -29,6 +30,7 @@ struct ComponentDescription {
 }
 
 #[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct StreamDescription {
     sample_rate: f64,
     format_id: u32,
@@ -85,6 +87,14 @@ unsafe extern "C" {
         data: *const c_void,
         bytes: u32,
     ) -> i32;
+    fn AudioUnitGetProperty(
+        unit: AudioUnit,
+        property: u32,
+        scope: u32,
+        element: u32,
+        data: *mut c_void,
+        bytes: *mut u32,
+    ) -> i32;
     fn AudioUnitInitialize(unit: AudioUnit) -> i32;
     fn AudioUnitUninitialize(unit: AudioUnit) -> i32;
     fn AudioOutputUnitStart(unit: AudioUnit) -> i32;
@@ -95,7 +105,23 @@ const INPUT_SCOPE: u32 = 1;
 const STREAM_FORMAT: u32 = 8;
 const SET_RENDER_CALLBACK: u32 = 23;
 const OUTPUT_IS_SILENCE: u32 = 1 << 4;
-const PARAM_ERROR: i32 = -50;
+/// `kAudioUnitErr_InvalidParameter` (`AUComponent.h`): returned from the
+/// render callback for a buffer list this file cannot fill safely.
+const PARAM_ERROR: i32 = -10878;
+/// `kAudioUnitErr_FormatNotSupported` (`AUComponent.h`): reported when the
+/// unit negotiates a stream format other than the requested one.
+const FORMAT_NOT_SUPPORTED: i32 = -10868;
+/// `kAudioFormatFlagIsFloat` (`CoreAudioBaseTypes.h`).
+const FORMAT_FLAG_FLOAT: u32 = 1 << 0;
+/// `kAudioFormatFlagIsBigEndian`. Clear means little-endian, which is the
+/// native byte order on Apple Silicon (ARM64).
+const FORMAT_FLAG_BIG_ENDIAN: u32 = 1 << 1;
+/// `kAudioFormatFlagIsPacked`.
+const FORMAT_FLAG_PACKED: u32 = 1 << 3;
+/// `kAudioFormatFlagIsNonInterleaved`. The render callback fills one
+/// interleaved buffer, so a negotiated format with this bit set is refused
+/// at open time instead of failing (or garbling) every callback.
+const FORMAT_FLAG_NON_INTERLEAVED: u32 = 1 << 5;
 // The guest scheduler must not wait indefinitely for a failed native device.
 // Initial device negotiation can be noticeably slower than a running device.
 const DRIVER_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -110,6 +136,211 @@ fn status(operation: &'static str, result: i32) -> Result<(), AudioError> {
             operation,
             status: result,
         })
+    }
+}
+
+/// The one stream format this output requests and its render callback
+/// fills: 48 kHz interleaved stereo IEEE float32. Flags are float|packed
+/// with the big-endian bit clear, i.e. little-endian on Apple Silicon
+/// (`kAudioFormatFlagsNativeFloatPacked`, `CoreAudioBaseTypes.h`).
+fn requested_format() -> StreamDescription {
+    let bytes_per_frame = (CHANNELS * std::mem::size_of::<f32>()) as u32;
+    StreamDescription {
+        sample_rate: f64::from(SAMPLE_RATE),
+        format_id: u32::from_be_bytes(*b"lpcm"),
+        format_flags: FORMAT_FLAG_FLOAT | FORMAT_FLAG_PACKED,
+        bytes_per_packet: bytes_per_frame,
+        frames_per_packet: 1,
+        bytes_per_frame,
+        channels_per_frame: CHANNELS as u32,
+        bits_per_channel: (std::mem::size_of::<f32>() * 8) as u32,
+        reserved: 0,
+    }
+}
+
+/// Whether a negotiated format has exactly the data layout the render
+/// callback writes. The packed bit is not required explicitly: the SDK
+/// documents it as implied when `(mBitsPerChannel / 8) *
+/// mChannelsPerFrame == mBytesPerFrame` (`CoreAudioBaseTypes.h`), which
+/// the byte checks below already pin. Rate, channel count and layout must
+/// match exactly; anything else would be played at the wrong speed or
+/// with garbled channels, so opening fails instead.
+fn negotiated_format_is_usable(format: &StreamDescription) -> bool {
+    let bytes_per_frame = (CHANNELS * std::mem::size_of::<f32>()) as u32;
+    format.sample_rate == f64::from(SAMPLE_RATE)
+        && format.format_id == u32::from_be_bytes(*b"lpcm")
+        && format.channels_per_frame == CHANNELS as u32
+        && format.bits_per_channel == (std::mem::size_of::<f32>() * 8) as u32
+        && format.frames_per_packet == 1
+        && format.bytes_per_frame == bytes_per_frame
+        && format.bytes_per_packet == bytes_per_frame
+        && format.format_flags & FORMAT_FLAG_FLOAT != 0
+        && format.format_flags & FORMAT_FLAG_BIG_ENDIAN == 0
+        && format.format_flags & FORMAT_FLAG_NON_INTERLEAVED == 0
+}
+
+// ---------------------------------------------------------------------------
+// Measurement (additive instrumentation only; no behavior change).
+//
+// Basis in the macOS SDK headers:
+// - `<mach/mach_time.h>`: `mach_absolute_time()` returns a monotonic tick
+//   count; `mach_timebase_info()` gives (numer, denom) converting ticks to
+//   nanoseconds as ticks * numer / denom. This is the clock Core Audio
+//   timestamps (`AudioTimeStamp`) are expressed in, so callback durations
+//   measured with it are directly comparable to the buffer deadline: a
+//   callback must finish before the device needs the next buffer, i.e.
+//   within frames / 48 kHz (about 10.7 ms for 512 frames). The histogram's
+//   10 ms overflow bound is that typical period.
+// - `<os/signpost.h>`: `os_signpost_interval_begin`/`_end` emit an interval
+//   under a generated id; with an `os_log_create` handle in category
+//   `DynamicTracing`, `os_signpost_enabled()` is true only while a
+//   performance tool such as Instruments records. The emit entry point and
+//   the no-argument 2-byte buffer form are copied from the SDK macro
+//   expansion, matching the established pattern in `crates/metal`.
+// - `<sys/qos.h>`: "Threads created by pthread_create() without an
+//   attribute specifying a QOS class will default to QOS_CLASS_DEFAULT."
+//
+// Overhead when measurement is off (the default): `audio_trace_enabled()`
+// is a latched `OnceLock` load. The render callback then takes no
+// `mach_absolute_time()` sample, performs no signpost FFI (not even
+// `os_signpost_enabled` or log creation) and formats no log line; the only
+// always-on addition is the starved-render counter increment in
+// `AudioConsumer::render`, taken only on the underrun branch. When on,
+// timing is two `mach_absolute_time()` calls plus one relaxed bucket
+// increment per callback, and an xrun line is formatted on the (already
+// failing) starved-render path only.
+
+#[repr(C)]
+struct MachTimebaseInfo {
+    numer: u32,
+    denom: u32,
+}
+
+#[used]
+static SIGNPOST_DSO: u8 = 0;
+
+unsafe extern "C" {
+    fn mach_absolute_time() -> u64;
+    fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+    fn _os_log_create(
+        dso: *mut c_void,
+        subsystem: *const std::ffi::c_char,
+        category: *const std::ffi::c_char,
+    ) -> *mut c_void;
+    fn os_signpost_enabled(log: *mut c_void) -> bool;
+    fn os_signpost_id_generate(log: *mut c_void) -> u64;
+    fn _os_signpost_emit_with_name_impl(
+        dso: *mut c_void,
+        log: *mut c_void,
+        signpost_type: u8,
+        signpost_id: u64,
+        name: *const std::ffi::c_char,
+        format: *const std::ffi::c_char,
+        buf: *mut u8,
+        size: u32,
+    );
+}
+
+const SIGNPOST_INTERVAL_BEGIN: u8 = 1;
+const SIGNPOST_INTERVAL_END: u8 = 2;
+
+/// Monotonic nanoseconds from `mach_absolute_time()`. The timebase is
+/// queried once per process; on the (never observed) query failure the
+/// ratio falls back to 1/1 ticks, which keeps durations monotonic even if
+/// their scale would be wrong. Only called while measurement is enabled.
+fn mach_now_ns() -> u64 {
+    static TIMEBASE: OnceLock<(u64, u64)> = OnceLock::new();
+    let &(numer, denom) = TIMEBASE.get_or_init(|| {
+        let mut info = MachTimebaseInfo { numer: 0, denom: 0 };
+        // SAFETY: `info` is writable storage for the returned timebase.
+        let result = unsafe { mach_timebase_info(&mut info) };
+        if result == 0 && info.denom != 0 {
+            (u64::from(info.numer), u64::from(info.denom))
+        } else {
+            (1, 1)
+        }
+    });
+    // SAFETY: `mach_absolute_time` takes no arguments and is callable from
+    // the real-time callback; it advances monotonically.
+    let ticks = unsafe { mach_absolute_time() };
+    let ns = u128::from(ticks) * u128::from(numer) / u128::from(denom);
+    u64::try_from(ns).unwrap_or(u64::MAX)
+}
+
+fn signpost_log() -> *mut c_void {
+    // Stored as an address: raw pointers are neither `Send` nor `Sync` for
+    // the `OnceLock`, while `os_log_t` handles are thread-safe and this one
+    // is process-lifetime (intentionally never released).
+    static LOG: OnceLock<usize> = OnceLock::new();
+    *LOG.get_or_init(|| unsafe {
+        _os_log_create(
+            ptr::from_ref(&SIGNPOST_DSO).cast_mut().cast(),
+            c"org.xenora.app".as_ptr(),
+            c"DynamicTracing".as_ptr(),
+        ) as usize
+    }) as *mut c_void
+}
+
+fn signpost_emit(signpost_type: u8, signpost_id: u64, name: &'static CStr) {
+    // SAFETY: `signpost_log` is process-lifetime and callers check it for
+    // null before generating an id; `name` is a `&'static CStr`; the empty
+    // format carries no arguments and the zeroed 8-byte buffer passed with
+    // size 2 replicates the SDK macro's no-argument form (see the matching
+    // note in `crates/metal/src/archive.rs`).
+    let mut buf = [0u64; 1];
+    unsafe {
+        _os_signpost_emit_with_name_impl(
+            ptr::from_ref(&SIGNPOST_DSO).cast_mut().cast(),
+            signpost_log(),
+            signpost_type,
+            signpost_id,
+            name.as_ptr(),
+            c"".as_ptr(),
+            buf.as_mut_ptr().cast::<u8>(),
+            2,
+        );
+    }
+}
+
+/// One `os_signpost` interval around the render callback. `id == 0`
+/// (`OS_SIGNPOST_ID_NULL`) is the inactive interval: with measurement off,
+/// `begin` returns after the latched-gate load without any FFI call, and
+/// `Drop` is then a no-op. With measurement on but no performance tool
+/// recording, `os_signpost_enabled` is false and the interval stays
+/// inactive, so the only extra cost is that one call per callback. `Drop`
+/// emits END so every exit path (including `PARAM_ERROR` returns) closes
+/// the interval; END does not re-check enablement.
+struct AudioSignpostInterval {
+    id: u64,
+    name: &'static CStr,
+}
+
+impl AudioSignpostInterval {
+    fn begin(name: &'static CStr) -> Self {
+        if !audio_trace_enabled() {
+            return Self { id: 0, name };
+        }
+        let log = signpost_log();
+        // SAFETY: `log` is the process-lifetime handle from `signpost_log`.
+        let id = unsafe {
+            if log.is_null() || !os_signpost_enabled(log) {
+                0
+            } else {
+                os_signpost_id_generate(log)
+            }
+        };
+        if id != 0 {
+            signpost_emit(SIGNPOST_INTERVAL_BEGIN, id, name);
+        }
+        Self { id, name }
+    }
+}
+
+impl Drop for AudioSignpostInterval {
+    fn drop(&mut self) {
+        if self.id != 0 {
+            signpost_emit(SIGNPOST_INTERVAL_END, self.id, self.name);
+        }
     }
 }
 
@@ -150,6 +381,15 @@ impl RealtimeAudio {
         let (commands, receiver) = mpsc::channel::<DriverCommand>();
         let (ready, started) = mpsc::sync_channel(1);
         let (complete, finished) = mpsc::sync_channel(1);
+        // QoS audit: this is the control thread (it blocks on `receiver`
+        // and issues Audio Unit start/stop); the real-time render callback
+        // runs on Core Audio's own HAL thread, not this one. No QoS class
+        // is set here, deliberately: Rust's `thread::Builder` offers no QoS
+        // attribute, so the thread is a plain `pthread_create` and, per
+        // SDK `<sys/qos.h>`, defaults to `QOS_CLASS_DEFAULT` (0x15) — inside
+        // the intended DEFAULT/UTILITY band. Do not "optimize" this to
+        // USER_INTERACTIVE: a mostly-blocked control thread must not sit
+        // above the work it merely starts and stops.
         let driver = thread::Builder::new()
             .name("xenora-audio".into())
             .spawn(move || {
@@ -351,9 +591,18 @@ impl NativeDevice {
         let mut unit = ptr::null_mut();
         // SAFETY: component is the handle returned by the preceding API, and
         // unit is writable storage for the returned opaque instance.
-        status("AudioComponentInstanceNew", unsafe {
+        if let Err(error) = status("AudioComponentInstanceNew", unsafe {
             AudioComponentInstanceNew(component, &mut unit)
-        })?;
+        }) {
+            // A failed creation can still have produced an instance handle;
+            // dispose it rather than leaking it. A null handle (the usual
+            // failure shape) has nothing to dispose.
+            if !unit.is_null() {
+                // SAFETY: `unit` was written by the preceding API call.
+                let _ = unsafe { AudioComponentInstanceDispose(unit) };
+            }
+            return Err(error);
+        }
         if unit.is_null() {
             return Err(AudioError::DeviceUnavailable);
         }
@@ -367,18 +616,7 @@ impl NativeDevice {
     }
 
     fn configure(mut self) -> Result<Self, AudioError> {
-        let format = StreamDescription {
-            sample_rate: f64::from(SAMPLE_RATE),
-            format_id: u32::from_be_bytes(*b"lpcm"),
-            // Native-endian (little-endian ARM64) packed IEEE float.
-            format_flags: 1 | (1 << 3),
-            bytes_per_packet: 8,
-            frames_per_packet: 1,
-            bytes_per_frame: 8,
-            channels_per_frame: 2,
-            bits_per_channel: 32,
-            reserved: 0,
-        };
+        let format = requested_format();
         self.input_property(STREAM_FORMAT, &format)?;
         self.input_property(
             SET_RENDER_CALLBACK,
@@ -392,7 +630,61 @@ impl NativeDevice {
             AudioUnitInitialize(self.unit)
         })?;
         self.initialized = true;
+        // `AudioUnitSetProperty` succeeding does not prove the unit kept
+        // the requested format: `kAudioUnitProperty_StreamFormat` is a
+        // read/write property (`AudioUnitProperties.h`), and negotiation
+        // is only final once the unit is initialized (AUHAL, for example,
+        // finalizes its frame-slice size at initialization). Read the
+        // negotiated format back and refuse anything whose layout is not
+        // the interleaved stereo float32 the render callback fills;
+        // playing ring frames through a different rate or layout would
+        // change pitch/speed or garble channels. `self` is dropped on
+        // this error path, and `initialized` above makes shutdown
+        // uninitialize before disposing.
+        let mut negotiated = StreamDescription {
+            sample_rate: 0.0,
+            format_id: 0,
+            format_flags: 0,
+            bytes_per_packet: 0,
+            frames_per_packet: 0,
+            bytes_per_frame: 0,
+            channels_per_frame: 0,
+            bits_per_channel: 0,
+            reserved: 0,
+        };
+        self.input_property_get(STREAM_FORMAT, &mut negotiated)?;
+        if !negotiated_format_is_usable(&negotiated) {
+            return Err(AudioError::Native {
+                operation: "negotiated StreamFormat",
+                status: FORMAT_NOT_SUPPORTED,
+            });
+        }
         Ok(self)
+    }
+
+    fn input_property_get<T>(&self, property: u32, value: &mut T) -> Result<(), AudioError> {
+        let mut bytes = std::mem::size_of::<T>() as u32;
+        // SAFETY: callers use the SDK's documented repr(C) property types.
+        // AudioUnitGetProperty writes at most `bytes` bytes into `value`
+        // and reports the size it used; a short or long report does not
+        // describe the type the caller asked for and is refused.
+        status("AudioUnitGetProperty", unsafe {
+            AudioUnitGetProperty(
+                self.unit,
+                property,
+                INPUT_SCOPE,
+                0,
+                ptr::from_mut(value).cast(),
+                &mut bytes,
+            )
+        })?;
+        if bytes != std::mem::size_of::<T>() as u32 {
+            return Err(AudioError::Native {
+                operation: "AudioUnitGetProperty",
+                status: FORMAT_NOT_SUPPORTED,
+            });
+        }
+        Ok(())
     }
 
     fn input_property<T>(&self, property: u32, value: &T) -> Result<(), AudioError> {
@@ -497,6 +789,16 @@ unsafe extern "C" fn render(
     frames: u32,
     buffers: *mut AudioBufferList,
 ) -> i32 {
+    // Measurement (additive; see the measurement section above): with
+    // `XENORA_AUDIO_TRACE` off the guard is inactive and no timestamp is
+    // taken, so this costs one latched-gate load and one branch. The guard
+    // is declared first so `Drop` closes the interval on every return path.
+    let _signpost = AudioSignpostInterval::begin(c"audio_render");
+    let callback_start_ns = if audio_trace_enabled() {
+        Some(mach_now_ns())
+    } else {
+        None
+    };
     if context.is_null() || buffers.is_null() {
         return PARAM_ERROR;
     }
@@ -509,8 +811,9 @@ unsafe extern "C" fn render(
     // SAFETY: count confirms that the variable-length list includes its first
     // buffer. It is exclusively borrowed during this callback.
     let buffer = unsafe { &mut *ptr::addr_of_mut!((*buffers).first) };
-    let samples = frames as usize * 2;
-    if buffer.channels != 2
+    let requested_frames = frames as usize;
+    let samples = requested_frames * CHANNELS;
+    if buffer.channels != CHANNELS as u32
         || buffer.data.is_null()
         || !(buffer.data as usize).is_multiple_of(std::mem::align_of::<f32>())
         || (buffer.bytes as usize) < samples * std::mem::size_of::<f32>()
@@ -526,12 +829,34 @@ unsafe extern "C" fn render(
     // A shared reference suffices; the output unit has one render consumer.
     let consumer = unsafe { &*context.cast::<AudioConsumer>() };
     let copied = consumer.render(output, MaybeUninit::new);
+    // Measurement only (never reached with measurement off): bucket the
+    // entry-to-end-of-copy duration, and log starved callbacks as xruns.
+    // The log line formats only when measurement was explicitly enabled;
+    // that opt-in accepts the stdio cost on this already-starved path.
+    if let Some(started_ns) = callback_start_ns {
+        let duration_ns = mach_now_ns().saturating_sub(started_ns);
+        consumer.record_callback_duration_ns(duration_ns);
+        if copied < frames as usize {
+            eprintln!(
+                "[xenora-audio] xrun underrun_events={} requested_frames={} copied_frames={} missing_frames={} duration_ns={duration_ns}",
+                consumer.underrun_events(),
+                frames,
+                copied,
+                frames as usize - copied,
+            );
+        }
+    }
     if !flags.is_null() {
         // SAFETY: the callback's optional flag pointer is writable for this call.
         unsafe {
-            if copied == 0 {
+            // The silence flag is a hint that the buffer just filled holds
+            // only zeroes (`AUComponent.h`), which the ring guarantees
+            // when it copied nothing. A zero-frame callback fills nothing,
+            // so it neither sets nor clears the flag. A partial copy is
+            // real audio followed by silence, so the flag stays clear.
+            if requested_frames > 0 && copied == 0 {
                 *flags |= OUTPUT_IS_SILENCE;
-            } else {
+            } else if copied > 0 {
                 *flags &= !OUTPUT_IS_SILENCE;
             }
         }
@@ -647,5 +972,186 @@ mod tests {
             )
         };
         assert_eq!(result, PARAM_ERROR);
+    }
+
+    #[test]
+    fn mach_now_ns_is_monotonic() {
+        let first = mach_now_ns();
+        let second = mach_now_ns();
+        assert!(first > 0);
+        assert!(second >= first);
+    }
+
+    #[test]
+    fn measured_duration_lands_in_a_bucket() {
+        let (producer, consumer) = AudioRing::new(2).unwrap().split();
+        consumer.record_callback_duration_ns(999);
+        consumer.record_callback_duration_ns(1_000);
+        consumer.record_callback_duration_ns(10_000_000);
+        assert_eq!(consumer.underrun_events(), 0);
+        assert_eq!(
+            producer.diagnostics().callback_duration_buckets,
+            [1, 1, 0, 0, 0, 0, 0, 1]
+        );
+    }
+
+    // With measurement latched off (the default test environment), a render
+    // callback must record no duration bucket; the underrun event counter
+    // is the only always-on measurement. Skipped when the harness itself
+    // was started with XENORA_AUDIO_TRACE=1, where buckets are expected.
+    #[test]
+    fn render_without_measurement_records_no_duration_bucket() {
+        if audio_trace_enabled() {
+            return;
+        }
+        let (producer, mut consumer) = AudioRing::new(2).unwrap().split();
+        let context = ptr::from_mut(&mut consumer).cast::<c_void>();
+        let mut data = [0.0f32; 2];
+        let mut buffers = AudioBufferList {
+            count: 1,
+            first: AudioBuffer {
+                channels: 2,
+                bytes: 8,
+                data: data.as_mut_ptr().cast(),
+            },
+        };
+        // SAFETY: valid synchronous callback inputs, as in the tests above.
+        unsafe {
+            assert_eq!(
+                render(context, ptr::null_mut(), ptr::null(), 0, 1, &mut buffers),
+                0
+            );
+            assert_eq!(
+                render(context, ptr::null_mut(), ptr::null(), 0, 1, &mut buffers),
+                0
+            );
+        }
+        // Both renders starved (the queue was never fed): two underrun
+        // events and frames, but still no recorded duration bucket.
+        let diagnostics = producer.diagnostics();
+        assert_eq!(diagnostics.underrun_events, 2);
+        assert_eq!(diagnostics.underrun_frames, 2);
+        assert_eq!(
+            diagnostics.callback_duration_buckets,
+            [0; super::super::CALLBACK_DURATION_BUCKETS]
+        );
+    }
+
+    #[test]
+    fn negotiated_format_must_match_the_requested_layout() {
+        let requested = requested_format();
+        assert!(negotiated_format_is_usable(&requested));
+        // Packed is implied by the byte layout, so float-only also matches.
+        let float_only = StreamDescription {
+            format_flags: FORMAT_FLAG_FLOAT,
+            ..requested
+        };
+        assert!(negotiated_format_is_usable(&float_only));
+
+        let wrong_rate = StreamDescription {
+            sample_rate: 44_100.0,
+            ..requested
+        };
+        assert!(!negotiated_format_is_usable(&wrong_rate));
+        let planar = StreamDescription {
+            format_flags: requested.format_flags | FORMAT_FLAG_NON_INTERLEAVED,
+            ..requested
+        };
+        assert!(!negotiated_format_is_usable(&planar));
+        let big_endian = StreamDescription {
+            format_flags: requested.format_flags | FORMAT_FLAG_BIG_ENDIAN,
+            ..requested
+        };
+        assert!(!negotiated_format_is_usable(&big_endian));
+        let integer = StreamDescription {
+            format_flags: FORMAT_FLAG_PACKED,
+            ..requested
+        };
+        assert!(!negotiated_format_is_usable(&integer));
+        let mono = StreamDescription {
+            channels_per_frame: 1,
+            bytes_per_frame: 4,
+            bytes_per_packet: 4,
+            ..requested
+        };
+        assert!(!negotiated_format_is_usable(&mono));
+        let short_bits = StreamDescription {
+            bits_per_channel: 16,
+            ..requested
+        };
+        assert!(!negotiated_format_is_usable(&short_bits));
+    }
+
+    #[test]
+    fn zero_frame_callback_leaves_silence_flag_untouched() {
+        let (producer, mut consumer) = AudioRing::new(2).unwrap().split();
+        let context = ptr::from_mut(&mut consumer).cast::<c_void>();
+        let mut data = [0.0f32; 2];
+        let mut buffers = AudioBufferList {
+            count: 1,
+            first: AudioBuffer {
+                channels: 2,
+                bytes: 8,
+                data: data.as_mut_ptr().cast(),
+            },
+        };
+        let mut flags = 0x4;
+        // SAFETY: valid synchronous callback inputs; zero frames are
+        // requested, so nothing may be copied, counted or flagged.
+        unsafe {
+            assert_eq!(
+                render(context, &mut flags, ptr::null(), 0, 0, &mut buffers),
+                0
+            );
+        }
+        assert_eq!(flags, 0x4);
+        assert_eq!(data, [0.0, 0.0]);
+        let diagnostics = producer.diagnostics();
+        assert_eq!(diagnostics.underrun_frames, 0);
+        assert_eq!(diagnostics.underrun_events, 0);
+    }
+
+    #[test]
+    fn render_callback_refuses_a_two_buffer_list_without_touching_it() {
+        #[repr(C)]
+        struct TwoBuffers {
+            count: u32,
+            first: AudioBuffer,
+            second: AudioBuffer,
+        }
+        let (_, mut consumer) = AudioRing::new(1).unwrap().split();
+        let mut left = [9.0f32; 1];
+        let mut right = [9.0f32; 1];
+        let mut list = TwoBuffers {
+            count: 2,
+            first: AudioBuffer {
+                channels: 1,
+                bytes: 4,
+                data: left.as_mut_ptr().cast(),
+            },
+            second: AudioBuffer {
+                channels: 1,
+                bytes: 4,
+                data: right.as_mut_ptr().cast(),
+            },
+        };
+        let context = ptr::from_mut(&mut consumer).cast::<c_void>();
+        // SAFETY: the list holds the two buffers its count declares. The
+        // negotiated format is interleaved (validated at open), so the
+        // callback must refuse a planar list rather than write into a
+        // layout it cannot prove.
+        let result = unsafe {
+            render(
+                context,
+                ptr::null_mut(),
+                ptr::null(),
+                0,
+                1,
+                ptr::from_mut(&mut list).cast(),
+            )
+        };
+        assert_eq!(result, PARAM_ERROR);
+        assert_eq!(left, [9.0]);
+        assert_eq!(right, [9.0]);
     }
 }

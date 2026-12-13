@@ -12,10 +12,13 @@
 //! `prepare_runtime_load` collects a root's transitive package dependencies,
 //! checks their identities against the active registry, lays them out in a
 //! caller-supplied arena and composes the transactional mapping, relocation,
-//! exception, IAT and TLS seams. Service registry keys resolve before package
-//! exports. Every import is inspected before a guest byte is written. Any
+//! exception, IAT and TLS seams. Package exports resolve before service
+//! registry keys. Every import is inspected before a guest byte is written. Any
 //! later failure restores the caller's whole `GuestMemory` snapshot. The
 //! preparation records TLS callbacks for the later lifecycle layer.
+//! Package exports resolve before host services, exactly as in package
+//! startup: a service may only satisfy a slot the graph could not resolve
+//! inside the package (see `package::may_fall_back_to_service`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -43,7 +46,8 @@ use crate::module_memory::{
 };
 use crate::module_tls::{ModuleTlsError, ModuleTlsReport, prepare_module_tls};
 use crate::package::{
-    ImportDisposition, StartupDiagnostics, classify_unresolved, module_diagnostics, resolve_service,
+    ImportDisposition, StartupDiagnostics, classify_unresolved, may_fall_back_to_service,
+    module_diagnostics, resolve_service,
 };
 use crate::pe::{ParsedPe, PeError};
 use crate::reloc::RelocationReport;
@@ -599,10 +603,17 @@ pub fn prepare_runtime_load(
         .iter_resolution_keys()
         .map(|(module, _, _)| module.to_ascii_lowercase())
         .collect();
+    // An identity-checked runtime image may own a service-registry name for
+    // an explicit load, mirroring admission and the live LoadLibrary path:
+    // within that load its own exports are authoritative (see the binding
+    // loop below). Ordinary admissions still refuse the collision.
     if let Some(module) = selected
         .iter()
         .map(|&index| all_modules[index])
-        .find(|module| known_service_modules.contains(module.canonical_name()))
+        .find(|module| {
+            known_service_modules.contains(module.canonical_name())
+                && !store.is_runtime_image(module.canonical_name())
+        })
     {
         return Err(RuntimeLoadPreparationError::ServiceNameCollision {
             name: module.name().to_owned(),
@@ -656,7 +667,13 @@ pub fn prepare_runtime_load(
     let binding_plan = ModuleBindingPlan::build(&graph, &bases)
         .map_err(RuntimeLoadPreparationError::BindingPlan)?;
 
-    // Resolve every import before mapping, checking services first.
+    // Resolve every import before mapping, checking package exports first,
+    // exactly as package startup does: a host service may only satisfy a
+    // slot the graph could not resolve inside the package. A package image
+    // that is present but lacks the export is a packaging error, not a
+    // reason to bind a same-named host service — so a title-provided DLL
+    // (for example the real `Bink2Scarlett.dll` admitted as a runtime
+    // image) always wins over a fallback service registered under its name.
     let mut diagnostics = StartupDiagnostics::default();
     let mut service_bindings = Vec::new();
     let mut unresolved = 0usize;
@@ -668,47 +685,55 @@ pub fn prepare_runtime_load(
                 detail: "IAT slot address overflow".to_owned(),
                 diagnostics: Box::new(diagnostics.clone()),
             })?;
-        let disposition = match resolve_service(
-            services,
-            &resolution.requested_module,
-            &resolution.requested_symbol,
-            &resolution.forwarder_chain,
-            slot_address,
-            resolution.slot_rva,
-        ) {
-            Ok(Some(mut binding)) => {
-                binding.image_index = image_index;
-                service_bindings.push(binding.clone());
-                ImportDisposition::Service {
-                    module: binding.module.clone(),
-                    symbol: binding.symbol.clone(),
-                    status: binding.status,
-                    data: binding.data,
-                    address: 0,
-                }
-            }
-            Ok(None) => match &resolution.outcome {
-                BindingOutcome::Resolved(resolved) => ImportDisposition::Package {
-                    provider_index: resolved.provider.index,
-                    provider: resolved.provider.file_name.clone(),
-                    export: resolved.export.clone(),
-                    target_address: resolved.target_address,
-                },
-                BindingOutcome::Unresolved(reason) => {
-                    unresolved += 1;
-                    ImportDisposition::Unresolved(classify_unresolved(
-                        &graph,
-                        image_index,
+        let disposition = match &resolution.outcome {
+            BindingOutcome::Resolved(resolved) => ImportDisposition::Package {
+                provider_index: resolved.provider.index,
+                provider: resolved.provider.file_name.clone(),
+                export: resolved.export.clone(),
+                target_address: resolved.target_address,
+            },
+            BindingOutcome::Unresolved(reason) => {
+                let fallback = may_fall_back_to_service(reason);
+                let resolved_service = if fallback {
+                    resolve_service(
+                        services,
                         &resolution.requested_module,
                         &resolution.requested_symbol,
-                        reason,
-                        &known_service_modules,
-                    ))
+                        &resolution.forwarder_chain,
+                        slot_address,
+                        resolution.slot_rva,
+                    )
+                } else {
+                    Ok(None)
+                };
+                match resolved_service {
+                    Ok(Some(mut binding)) => {
+                        binding.image_index = image_index;
+                        service_bindings.push(binding.clone());
+                        ImportDisposition::Service {
+                            module: binding.module.clone(),
+                            symbol: binding.symbol.clone(),
+                            status: binding.status,
+                            data: binding.data,
+                            address: 0,
+                        }
+                    }
+                    Ok(None) => {
+                        unresolved += 1;
+                        ImportDisposition::Unresolved(classify_unresolved(
+                            &graph,
+                            image_index,
+                            &resolution.requested_module,
+                            &resolution.requested_symbol,
+                            reason,
+                            &known_service_modules,
+                        ))
+                    }
+                    Err(failure) => {
+                        unresolved += 1;
+                        ImportDisposition::Unresolved(failure)
+                    }
                 }
-            },
-            Err(failure) => {
-                unresolved += 1;
-                ImportDisposition::Unresolved(failure)
             }
         };
         diagnostics.imports.push(crate::package::ImportDiagnostic {

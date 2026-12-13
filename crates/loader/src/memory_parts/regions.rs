@@ -377,6 +377,22 @@ impl GuestMemory {
         Ok(base)
     }
 
+    /// Permissions for one physical-page view, decoded from that view's
+    /// own placeholder protection. The high bits of the admitted shapes
+    /// (`0x1004`/`0x1404`/`0x8404`/`0x2404`/`0x2004`) are Xbox physical
+    /// attributes; the low byte is the PAGE_* base, `0x04` (read/write)
+    /// for every shape admitted today. Decoding per view (rather than
+    /// copying a sibling window's region permissions) keeps a read-only
+    /// second window read-only if a future shape admits one, while the
+    /// aliased bytes stay shared either way.
+    fn phoenix_physical_permissions(protect: u32) -> MemoryPermissions {
+        match protect & 0xff {
+            0x01 => MemoryPermissions::NO_ACCESS,
+            0x02 => MemoryPermissions::READ_ONLY,
+            _ => MemoryPermissions::READ_WRITE,
+        }
+    }
+
     // Called only after ownership, VA and size validation. Reuse the same
     // backing for every view of a token; group fresh tokens in one store.
     fn phoenix_physical_views(&mut self, tokens: &[u64]) -> Vec<PhoenixPhysicalSlice> {
@@ -401,11 +417,18 @@ impl GuestMemory {
         views
     }
 
-    /// Map one complete attributed reservation using uniquely owned logical
-    /// 64 KiB page tokens. Prior CXIV pages have no accessible backing until
-    /// mapped. This initial contiguous operation remains exclusive; the
-    /// resulting backing can be shared by scatter aliases. Unmapping,
-    /// transfer and host GPU coherency are not modeled.
+    /// Map one complete attributed reservation using logical 64 KiB page
+    /// tokens. Prior CXIV pages have no accessible backing until mapped.
+    /// The destination reservation is installed exactly once, but its
+    /// tokens need not be fresh: the guest streaming pager maps the same
+    /// pool pages under two windows (a CPU window by scatter and a GPU
+    /// window by this contiguous call, or the reverse), so a token that
+    /// already has a canonical `phoenix_physical_bindings` slice is
+    /// aliased into this view over that identical host backing, with this
+    /// view's own placeholder protection. A mapped token without a
+    /// canonical binding is rejected rather than given distinct backing
+    /// that would read back as a different page. Unmapping, transfer and
+    /// host GPU coherency are not modeled.
     pub(crate) fn cxxvii_map_physical_pages(
         &mut self,
         base: u64,
@@ -450,12 +473,21 @@ impl GuestMemory {
             let Some(page) = self.cxiv_physical_pages.get(&token) else {
                 return Err(87);
             };
-            if self.cxxvii_mapped_tokens.contains(&token) || !tokens.insert(token) {
+            if !tokens.insert(token) {
                 return Err(87);
             }
-            // No nonzero backing can be silently discarded. This subset
-            // handles fresh CXIV pages only; later aliases need shared backing.
-            if page.len() != PAGE || page.allocated_bytes() != 0 {
+            if self.cxxvii_mapped_tokens.contains(&token) {
+                // A second window over an already-mapped page: alias the
+                // canonical slice `phoenix_physical_views` reuses below.
+                // Without one there is nothing honest to alias, and
+                // inventing fresh backing would split the views.
+                if !self.phoenix_physical_bindings.contains_key(&token) {
+                    return Err(50);
+                }
+            } else if page.len() != PAGE || page.allocated_bytes() != 0 {
+                // Fresh tokens only: no nonzero CXIV backing can be
+                // silently discarded. An aliased token's live bytes are
+                // in its canonical phoenix store, not this descriptor.
                 return Err(50);
             }
             ordered.push(token);
@@ -467,7 +499,7 @@ impl GuestMemory {
             .insert_region(
                 base,
                 len,
-                MemoryPermissions::READ_WRITE,
+                Self::phoenix_physical_permissions(protect),
                 &[],
                 AllocationKind::Wave49Committed,
             )
@@ -488,10 +520,13 @@ impl GuestMemory {
         Ok(base)
     }
 
-    /// Experimental exclusive scatter mapping.
+    /// Experimental scatter mapping.
     /// Validate the entire batch before publishing any mappings.
-    /// Shared aliases into reserved holes are supported; live destination
-    /// replacement and unmapping remain deliberately unsupported.
+    /// Shared aliases into reserved holes are supported: a token already
+    /// mapped contiguously (or by an earlier scatter) resolves to its
+    /// canonical binding, matching the contiguous path's second-window
+    /// aliasing. Live destination replacement and unmapping remain
+    /// deliberately unsupported.
     pub(crate) fn phoenix_scatter_map(
         &mut self,
         addresses: u64,
@@ -697,7 +732,7 @@ impl GuestMemory {
             self.regions.push(MappedRegion {
                 base: run.base,
                 data: RegionData::PhoenixPhysical { views },
-                permissions: MemoryPermissions::READ_WRITE,
+                permissions: Self::phoenix_physical_permissions(run.protect),
                 guard: false,
                 allocation: AllocationKind::Wave49Committed,
                 allocation_base: run.base,
@@ -758,5 +793,142 @@ impl GuestMemory {
         self.wave48_sparse.remove(i);
         self.cxxvi_placeholders.remove(&base);
         true
+    }
+}
+
+#[cfg(test)]
+mod pager_window_alias_tests {
+    use super::{GuestMemory, MemoryPermissions};
+
+    const PAGE: u64 = 65536;
+    const SCRATCH: u64 = 0x100000;
+    const TOKENS: u64 = SCRATCH + 0x100;
+    const ADDRS: u64 = SCRATCH + 0x200;
+    const PAGE_LIST: u64 = SCRATCH + 0x300;
+
+    fn pager_memory(pages: u64) -> (GuestMemory, Vec<u64>) {
+        let mut m = GuestMemory::new();
+        m.wave48_configure_gpu_va(4).unwrap();
+        m.map_region(SCRATCH, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        m.write_u64(SCRATCH, pages).unwrap();
+        assert_eq!(m.cxiv_allocate_pages(0x280, SCRATCH, TOKENS), Ok(pages));
+        let tokens = (0..pages)
+            .map(|i| m.read_u64(TOKENS + i * 8).unwrap())
+            .collect();
+        (m, tokens)
+    }
+
+    fn write_list(m: &mut GuestMemory, at: u64, values: &[u64]) {
+        for (i, value) in values.iter().enumerate() {
+            m.write_u64(at + i as u64 * 8, *value).unwrap();
+        }
+    }
+
+    fn placeholder(m: &mut GuestMemory, pages: u64, protect: u32) -> u64 {
+        let base = m.cxxvi_reserve_placeholder(pages * PAGE).unwrap();
+        m.cxxvi_replace_placeholder(base, pages * PAGE, protect)
+            .unwrap();
+        base
+    }
+
+    /// The pager order: scatter into the CPU window first, then the
+    /// title's direct contiguous map into the GPU window over the same
+    /// tokens. Both views must resolve to the identical host backing.
+    #[test]
+    fn contiguous_gpu_window_aliases_scatter_cpu_window() {
+        let (mut m, tokens) = pager_memory(3);
+
+        let cpu_va = m.wave48_reserve_gpu_va(0, 3 * PAGE).unwrap();
+        let addrs: Vec<u64> = (0..3).map(|i| cpu_va + i * PAGE).collect();
+        write_list(&mut m, ADDRS, &addrs);
+        write_list(&mut m, PAGE_LIST, &tokens);
+        assert_eq!(m.phoenix_scatter_map(ADDRS, 3, PAGE_LIST), Ok(()));
+        m.write_u64(cpu_va + 8, 0x1122_3344_5566_7788).unwrap();
+
+        let gpu_va = placeholder(&mut m, 3, 0x2004);
+        assert_eq!(
+            m.cxxvii_map_physical_pages(gpu_va, 3, PAGE_LIST),
+            Ok(gpu_va)
+        );
+
+        // Reads land on the scatter-written bytes, writes land back.
+        assert_eq!(m.read_u64(gpu_va + 8).unwrap(), 0x1122_3344_5566_7788);
+        m.write_u64(gpu_va + PAGE - 8, 0xaabb_ccdd_eeff_0011)
+            .unwrap();
+        assert_eq!(
+            m.read_u64(cpu_va + PAGE - 8).unwrap(),
+            0xaabb_ccdd_eeff_0011
+        );
+        m.write_bytes(cpu_va + PAGE - 4, &[1, 2, 3, 4, 5, 6, 7, 8])
+            .unwrap();
+        let mut observed = [0u8; 8];
+        m.read_bytes(gpu_va + PAGE - 4, &mut observed).unwrap();
+        assert_eq!(observed, [1, 2, 3, 4, 5, 6, 7, 8]);
+
+        // Per-view records: the GPU view keeps its own placeholder
+        // protection while sharing the tokens' backing with the CPU view.
+        assert_eq!(m.cxxvii_mapped_ranges[&gpu_va].1, 0x2004);
+        assert!(m.cxxviii_is_physical_span(cpu_va, 3 * PAGE));
+        assert!(m.cxxviii_is_physical_span(gpu_va, 3 * PAGE));
+
+        // The destination reservation is still single-install: mapping
+        // the same VA again fails without disturbing the live views.
+        assert_eq!(m.cxxvii_map_physical_pages(gpu_va, 3, PAGE_LIST), Err(487));
+        assert_eq!(m.read_u64(gpu_va + 8).unwrap(), 0x1122_3344_5566_7788);
+
+        // A duplicate token within one contiguous call is still rejected
+        // atomically: the third window's placeholder survives for a
+        // correct retry that then aliases the same backing.
+        let third = placeholder(&mut m, 3, 0x1004);
+        let before = m.wave50_xmem_usage();
+        write_list(&mut m, PAGE_LIST, &[tokens[0], tokens[0], tokens[1]]);
+        assert_eq!(m.cxxvii_map_physical_pages(third, 3, PAGE_LIST), Err(87));
+        assert_eq!(m.wave50_xmem_usage(), before);
+        assert!(!m.can_read(third, 1));
+        write_list(&mut m, PAGE_LIST, &tokens);
+        assert_eq!(m.cxxvii_map_physical_pages(third, 3, PAGE_LIST), Ok(third));
+        assert_eq!(m.read_u64(third + 8).unwrap(), 0x1122_3344_5566_7788);
+    }
+
+    /// Contiguous after contiguous also aliases (no distinct backing is
+    /// minted for the second window), and an unknown-token batch leaves
+    /// the destination placeholder installable.
+    #[test]
+    fn contiguous_second_window_aliases_first_and_rejects_atomically() {
+        let (mut m, tokens) = pager_memory(2);
+        write_list(&mut m, PAGE_LIST, &tokens);
+
+        let window_a = placeholder(&mut m, 2, 0x1004);
+        assert_eq!(
+            m.cxxvii_map_physical_pages(window_a, 2, PAGE_LIST),
+            Ok(window_a)
+        );
+        m.write_u64(window_a, 0xdead_beef_cafe_f00d).unwrap();
+
+        let window_b = placeholder(&mut m, 2, 0x8404);
+        assert_eq!(
+            m.cxxvii_map_physical_pages(window_b, 2, PAGE_LIST),
+            Ok(window_b)
+        );
+        assert_eq!(m.read_u64(window_b).unwrap(), 0xdead_beef_cafe_f00d);
+        m.write_u64(window_b + PAGE, 0x0123_4567_89ab_cdef).unwrap();
+        assert_eq!(m.read_u64(window_a + PAGE).unwrap(), 0x0123_4567_89ab_cdef);
+        assert_eq!(m.cxxvii_mapped_ranges[&window_a].1, 0x1004);
+        assert_eq!(m.cxxvii_mapped_ranges[&window_b].1, 0x8404);
+
+        let window_c = placeholder(&mut m, 2, 0x2404);
+        let before = m.wave50_xmem_usage();
+        write_list(&mut m, PAGE_LIST, &[tokens[0], u64::MAX]);
+        assert_eq!(m.cxxvii_map_physical_pages(window_c, 2, PAGE_LIST), Err(87));
+        assert_eq!(m.wave50_xmem_usage(), before);
+        assert!(m.cxxvi_placeholders.contains_key(&window_c));
+        assert!(!m.can_read(window_c, 1));
+        write_list(&mut m, PAGE_LIST, &tokens);
+        assert_eq!(
+            m.cxxvii_map_physical_pages(window_c, 2, PAGE_LIST),
+            Ok(window_c)
+        );
+        assert_eq!(m.read_u64(window_c).unwrap(), 0xdead_beef_cafe_f00d);
     }
 }

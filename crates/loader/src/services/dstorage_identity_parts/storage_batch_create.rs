@@ -42,7 +42,14 @@
             } else {
                 input
             };
-            let mut decoded = vec![0u8; output];
+            // Every rebuild pack writes its whole block, so a successful
+            // decode fills all `output` bytes; a failed one is dropped
+            // unread. Skips the per-request zero-fill of the old vec!.
+            let mut decoded = Vec::with_capacity(output);
+            // SAFETY: capacity >= output (with_capacity above); the slice
+            // is only read after decode_bcp returns Ok, by which point
+            // every byte has been written by the rebuild packs.
+            unsafe { decoded.set_len(output) };
             decode_bcp(bcpack, stage_src, &mut decoded)?;
             Ok(decoded)
         } else if zlib {
@@ -52,28 +59,126 @@
         }
     }
 
+    // Reused BCPack landing scratch for destinations that are not one
+    // dense region (sparse/mapped/split spans cannot be decoded into
+    // in place). Length/capacity only ever grow to the largest landing
+    // seen on this thread, so repeat landings neither allocate nor
+    // re-zero. `execute` runs on the drain thread; file workers decode
+    // through `decode_transfer_bytes` instead.
+    std::thread_local! {
+        static DS_DECODE_SCRATCH: std::cell::RefCell<Vec<u8>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
     impl Transfer {
         fn cost(&self) -> usize { PENDING_REQUEST_BYTES }
+        /// Identity used only to track, in FIFO order, which queued
+        /// copies are held `PAGE_DESTINATION` reads (see `HeldPages`):
+        /// destination/input/output/tag distinguish requests enough for
+        /// the multiset bookkeeping in the register handlers, without
+        /// adding a field every existing `Transfer` literal must carry.
+        pub(super) fn held_key(&self) -> (u64, usize, usize, u64) {
+            (self.destination, self.input, self.output, self.tag)
+        }
+        /// Staging bytes this transfer holds while it runs, charged
+        /// against the staging budget (`StagingScheduler`): a file read
+        /// holds its input bounce buffer, and a zlib stage feeding
+        /// BCPack also holds the inflated intermediate alongside it.
+        /// Memory-source transfers hold no staging (oracle parity).
+        fn staging_bytes(&self) -> u64 {
+            staging_charge(
+                matches!(self.source, Source::File(..)),
+                self.input,
+                self.zlib,
+                self.bcpack,
+                self.intermediate,
+            )
+        }
+        /// Size counted against the weighted-round-robin clocks when
+        /// this transfer starts: the larger of its input/output sizes,
+        /// at least one, as in the oracle's `start`.
+        fn clock_size(&self) -> u64 {
+            (self.input.max(self.output) as u64).max(1)
+        }
         fn execute(&self, m: &mut GuestMemory, input: &mut Vec<u8>) -> Result<(), ()> {
             reserve_input(input, self.input)?;
             match &self.source {
                 Source::Memory(ptr) => m.read_bytes(*ptr, input).map_err(|_| ())?,
                 Source::File(file, offset) => file.read_at(*offset, input).map_err(|_| ())?,
             }
-            let decoded;
-            let bytes = if self.bcpack != 0 || self.zlib {
-                decoded = decode_transfer_bytes(
-                    input,
-                    self.output,
-                    self.zlib,
-                    self.bcpack,
-                    self.intermediate,
-                )?;
-                decoded.as_slice()
+            if self.bcpack != 0 {
+                return self.execute_bcpack(m, input);
+            }
+            if self.zlib {
+                // zlib-only: the inflate API owns its output buffer; the
+                // copy into the guest below is the only landing copy.
+                let decoded = crate::zlib::decompress_zlib_at_most(input, self.output)
+                    .map_err(|_| ())?;
+                return self.write_output(m, &decoded);
+            }
+            self.write_output(m, input)
+        }
+
+        /// BCPack landing for `execute`: a preceding zlib stage inflates
+        /// into its own bounded buffer first (destination untouched on
+        /// failure, as before), then BCPack unpacks. When the
+        /// destination is one dense writable region, stage 2 writes
+        /// straight into the guest backing — on Apple Silicon the guest
+        /// destination is host memory, so the old staging `Vec`, its
+        /// zero-fill and the copy into guest all disappear. The decode
+        /// source is always the host `input` snapshot (or the inflated
+        /// buffer), never guest memory, so in-place decode cannot alias
+        /// it. Sparse/mapped/split destinations fall back to the reused
+        /// scratch above plus the normal copy.
+        fn execute_bcpack(&self, m: &mut GuestMemory, input: &[u8]) -> Result<(), ()> {
+            // decode_bcp rejects empty outputs before writing anything.
+            if self.output == 0 {
+                return Err(());
+            }
+            let inflated;
+            let stage_src: &[u8] = if self.zlib {
+                inflated = crate::zlib::decompress_zlib_at_most(input, self.intermediate)
+                    .map_err(|_| ())?;
+                &inflated
             } else {
-                input.as_slice()
+                input
             };
-            self.write_output(m, bytes)
+            if let Some((host_base, guest_base, _)) =
+                m.dense_read_span(self.destination, self.output as u64)
+            {
+                // dense_read_span proves one dense region wholly contains
+                // the span and is readable; confirm the whole span is
+                // writable before any decoded byte lands.
+                m.validate_access(self.destination, self.output, "write")
+                    .map_err(|_| ())?;
+                // SAFETY: validate_access proved [destination, +output)
+                // mapped, writable and non-guard, and dense_read_span
+                // proved that span lies wholly inside one dense region's
+                // allocation. No GuestMemory call runs while `dst` is
+                // live, so the region cannot move or resize under it.
+                // `stage_src` is a host buffer disjoint from guest backing.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        host_base
+                            .cast_mut()
+                            .add((self.destination - guest_base) as usize),
+                        self.output,
+                    )
+                };
+                return decode_bcp(self.bcpack, stage_src, dst);
+            }
+            DS_DECODE_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                if scratch.capacity() < self.output {
+                    let missing = self.output - scratch.capacity();
+                    scratch.try_reserve_exact(missing).map_err(|_| ())?;
+                }
+                if scratch.len() < self.output {
+                    scratch.resize(self.output, 0);
+                }
+                decode_bcp(self.bcpack, stage_src, &mut scratch[..self.output])?;
+                self.write_output(m, &scratch[..self.output])
+            })
         }
 
         fn write_output(&self, memory: &mut GuestMemory, bytes: &[u8]) -> Result<(), ()> {
@@ -86,9 +191,9 @@
             if bytes.is_empty() {
                 return Ok(());
             }
-            memory
-                .validate_access(self.destination, bytes.len(), "write")
-                .map_err(|_| ())?;
+            // write_bytes re-resolves the whole span and copies only
+            // after every piece checks out (all-or-nothing), so the
+            // separate validate_access walk here was a pure rescan.
             memory.write_bytes(self.destination, bytes).map_err(|_| ())
         }
     }
@@ -133,12 +238,439 @@
         }
     }
 
+    // --- Staging-budget scheduler (larp model) -------------------------
+    // Weighted round robin over the four priority classes (low, normal,
+    // high, real-time; about 10x per level, counted in bytes started),
+    // gated by one staging byte budget shared by every lane: at most
+    // `budget` staging bytes in flight in total, tracked per lane.
+    // When the minimum-virtual-time winner's front request does not
+    // fit, up to `MAX_HOL_BYPASS` smaller front requests from other
+    // lanes may bypass it; after that, starts pause (the request stays
+    // queued, its status entry stays PENDING) until in-flight staging
+    // drains. A request larger than the whole budget still starts
+    // when nothing is staged, so it can never deadlock.
+    //
+    // Integration contract for the drain/workers path, which owns
+    // execution: before executing a `Copy`, either pick its lane with
+    // `State::start_next_staging` over the lanes whose front command
+    // is a `Copy`, or, for a lane-local drain, call
+    // `State::try_reserve_staging(queue, priority,
+    // transfer.staging_bytes(), transfer.clock_size())`; on `false`
+    // leave the command queued for the next submit/poll instead of
+    // allocating staging for it. Call `State::release_staging(queue,
+    // bytes)` exactly once when the transfer finishes, on every path.
+    // `take_starved` mirrors the oracle worker wakeup (a start waited
+    // for staging since the last release); `starved_count` is the
+    // monotonic diagnostic counter. The drain wires this up as a
+    // reserve/execute/release loop: a refused `Copy` stays queued in
+    // its lane (never dropped, marker never reached past it), and
+    // once the in-flight holders release, the drain retries that
+    // front request — counted in `starved_retries`, the successful
+    // retry-start count paired with `starved_count`. Because every
+    // holder is released synchronously by the drain that charged it,
+    // budget always returns to `staged == 0` at drain boundaries in
+    // production, where the oversized-first-request rule above
+    // guarantees the retried front eventually starts; a refusal can
+    // therefore never strand the guest pager permanently. Xenora divergences from the
+    // oracle, kept deliberate: commands carry no submission sequence,
+    // so a blocked front is identified by (lane, front staging bytes);
+    // clocks saturate instead of wrapping; a zero-staging reservation
+    // always fits in `try_reserve_staging` because it allocates no
+    // staging (in `start_next_staging` the oracle fit rule is kept
+    // exact).
+
+    /// Default staging budget: the console's 32 MiB, matching
+    /// `CIV_DEFAULT` in the parent module.
+    pub(super) const STAGING_BUDGET_DEFAULT: u64 = 32 << 20;
+    /// Priority weights per class (low, normal, high, real-time).
+    pub(super) const PRIORITY_COST: [u64; 4] = [1000, 100, 10, 1];
+    /// Maximum smaller requests that may bypass a blocked winner.
+    pub(super) const MAX_HOL_BYPASS: usize = 4;
+
+    fn staging_budget_from_env() -> u64 {
+        match std::env::var("XENORA_DS_STAGING_BUDGET_MB") {
+            Ok(value) => value
+                .trim()
+                .parse::<u64>()
+                .map_or(STAGING_BUDGET_DEFAULT, |mb| mb.clamp(16, 512) << 20),
+            Err(_) => STAGING_BUDGET_DEFAULT,
+        }
+    }
+
+    /// Staging bytes a transfer holds while running: the file input
+    /// bounce buffer, plus the inflated intermediate when zlib feeds
+    /// BCPack. Factored out of `Transfer::staging_bytes` so the formula
+    /// is testable without constructing a file backing.
+    pub(super) fn staging_charge(
+        file: bool,
+        input: usize,
+        zlib: bool,
+        bcpack: u8,
+        intermediate: usize,
+    ) -> u64 {
+        let two_stages = zlib && bcpack != 0;
+        u64::from(file) * input as u64 + u64::from(two_stages) * intermediate as u64
+    }
+
+    fn priority_class(priority: i8) -> usize {
+        priority.clamp(-1, 2).wrapping_add(1) as usize
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(super) struct LaneBudget {
+        /// Staging bytes charged to this lane and still in flight.
+        pub(super) staged: u64,
+        /// Bytes started on this lane, for round robin within its class.
+        pub(super) clock: u64,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct BlockedWinner {
+        lane: u64,
+        front_bytes: u64,
+        bypasses: usize,
+    }
+
+    /// One lane's front `Copy`, offered to `start_next_staging`.
+    /// `size` is the clock size (`Transfer::clock_size`); slice order
+    /// is the submission-order tiebreak.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct FrontRequest {
+        pub(super) queue: u64,
+        pub(super) priority: i8,
+        pub(super) staging_bytes: u64,
+        pub(super) size: u64,
+    }
+
+    /// A started front request: the lane whose front `Copy` may run,
+    /// and the staging bytes charged for it (`release_staging`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct StartedRequest {
+        pub(super) queue: u64,
+        pub(super) staging_bytes: u64,
+    }
+
+    pub(super) struct StagingScheduler {
+        /// Total in-flight staging limit (guest staging size, else the
+        /// 32 MiB default or the env override).
+        budget: u64,
+        /// Bytes of staging held by running requests, all lanes.
+        staged: u64,
+        /// A start waited for staging space since the last release.
+        starved: bool,
+        /// Refused starts (budget gate), monotonic diagnostic.
+        starved_count: u64,
+        /// Starts admitted after a refusal (a queued read retried
+        /// once staging freed), monotonic diagnostic.
+        starved_retries: u64,
+        /// Bypass starts granted past a blocked winner, diagnostic.
+        bypass_count: u64,
+        blocked: Option<BlockedWinner>,
+        /// Per-class virtual time (bytes started x cost).
+        clock: [u64; 4],
+        /// Class clock at the last start, for idle-class catch-up.
+        now: u64,
+        /// Per-class lane clock at the last start in that class.
+        lane_now: [u64; 4],
+        lanes: BTreeMap<u64, LaneBudget>,
+    }
+
+    impl Default for StagingScheduler {
+        fn default() -> Self {
+            Self {
+                budget: staging_budget_from_env(),
+                staged: 0,
+                starved: false,
+                starved_count: 0,
+                starved_retries: 0,
+                bypass_count: 0,
+                blocked: None,
+                clock: [0; 4],
+                now: 0,
+                lane_now: [0; 4],
+                lanes: BTreeMap::new(),
+            }
+        }
+    }
+
+    // Consumed by the drain's lane-local reserve/release gate and the
+    // tests below; the cross-lane `start_next` pick is not wired yet.
+    #[allow(dead_code)]
+    impl StagingScheduler {
+        pub(super) fn budget(&self) -> u64 {
+            self.budget
+        }
+        pub(super) fn staged(&self) -> u64 {
+            self.staged
+        }
+        pub(super) fn lane_staged(&self, queue: u64) -> u64 {
+            self.lanes.get(&queue).map_or(0, |lane| lane.staged)
+        }
+        pub(super) fn starved_count(&self) -> u64 {
+            self.starved_count
+        }
+        pub(super) fn starved_retries(&self) -> u64 {
+            self.starved_retries
+        }
+        pub(super) fn bypass_count(&self) -> u64 {
+            self.bypass_count
+        }
+        pub(super) fn is_starved(&self) -> bool {
+            self.starved
+        }
+        /// Takes the starved flag, as the oracle workers do before
+        /// notifying that staging space freed.
+        pub(super) fn take_starved(&mut self) -> bool {
+            std::mem::take(&mut self.starved)
+        }
+        pub(super) fn set_budget(&mut self, budget: u64) {
+            self.budget = budget;
+        }
+        fn fits(&self, bytes: u64) -> bool {
+            self.staged == 0 || self.staged.saturating_add(bytes) <= self.budget
+        }
+        fn lane_clock(&self, queue: u64) -> u64 {
+            self.lanes.get(&queue).map_or(0, |lane| lane.clock)
+        }
+        fn key(&self, front: &FrontRequest, order: usize) -> (u64, usize, u64, usize) {
+            let class = priority_class(front.priority);
+            (
+                self.clock[class],
+                class,
+                self.lane_clock(front.queue),
+                order,
+            )
+        }
+        fn charge(&mut self, queue: u64, priority: i8, staging_bytes: u64, size: u64) {
+            // A staging-bearing start admitted while a refusal is
+            // outstanding is the queued read's successful retry after
+            // staging freed; count it and clear the starved flag, so
+            // `starved_retries` pairs with `starved_count` as the
+            // "guest pager never stranded" diagnostic. Zero-staging
+            // starts need no freed budget and do not count.
+            if staging_bytes != 0 && self.starved {
+                self.starved_retries = self.starved_retries.saturating_add(1);
+                self.starved = false;
+            }
+            let class = priority_class(priority);
+            let lane = self.lanes.entry(queue).or_default();
+            self.staged = self.staged.saturating_add(staging_bytes);
+            lane.staged = lane.staged.saturating_add(staging_bytes);
+            self.now = self.clock[class];
+            self.clock[class] = self
+                .clock[class]
+                .saturating_add(size.max(1).saturating_mul(PRIORITY_COST[class]));
+            self.lane_now[class] = lane.clock;
+            lane.clock = lane.clock.saturating_add(size.max(1));
+        }
+        fn refuse(&mut self) {
+            self.starved = true;
+            self.starved_count = self.starved_count.saturating_add(1);
+        }
+        /// Reserves staging for one lane-local start. Zero-staging
+        /// requests allocate nothing and always fit (their clocks
+        /// still advance). On refusal nothing is charged and the
+        /// starved diagnostic advances; the caller leaves the request
+        /// queued.
+        pub(super) fn reserve(
+            &mut self,
+            queue: u64,
+            priority: i8,
+            staging_bytes: u64,
+            size: u64,
+        ) -> bool {
+            if staging_bytes != 0 && !self.fits(staging_bytes) {
+                self.refuse();
+                return false;
+            }
+            self.charge(queue, priority, staging_bytes, size);
+            true
+        }
+        /// Releases one started request's staging charge. Saturating:
+        /// a double release floors at zero rather than wrapping.
+        pub(super) fn release(&mut self, queue: u64, staging_bytes: u64) {
+            self.staged = self.staged.saturating_sub(staging_bytes);
+            if let Some(lane) = self.lanes.get_mut(&queue) {
+                lane.staged = lane.staged.saturating_sub(staging_bytes);
+            }
+        }
+        /// Oracle `Lanes::start` over the offered fronts: picks the
+        /// least-virtual-time front whose staging fits, or a fitting
+        /// smaller front past a blocked winner (at most
+        /// `MAX_HOL_BYPASS` bypasses). Charges the winner and advances
+        /// its clocks; the caller pops and runs that lane's front
+        /// `Copy` and releases on finish. `None` with no fronts is not
+        /// starvation; `None` because of the budget sets the starved
+        /// flag and counter.
+        pub(super) fn start_next(
+            &mut self,
+            fronts: &[FrontRequest],
+        ) -> Option<StartedRequest> {
+            if let Some(blocked) = self.blocked {
+                let still_front = fronts.iter().any(|front| {
+                    front.queue == blocked.lane
+                        && front.staging_bytes == blocked.front_bytes
+                });
+                if !still_front {
+                    self.blocked = None;
+                }
+            }
+            let (winner_order, winner) = fronts
+                .iter()
+                .enumerate()
+                .min_by_key(|&(order, front)| self.key(front, order))?;
+            if self.fits(winner.staging_bytes) {
+                if self.blocked.is_some_and(|blocked| {
+                    blocked.lane == winner.queue
+                        && blocked.front_bytes == winner.staging_bytes
+                }) {
+                    self.blocked = None;
+                }
+                let started = StartedRequest {
+                    queue: winner.queue,
+                    staging_bytes: winner.staging_bytes,
+                };
+                self.charge(
+                    winner.queue,
+                    winner.priority,
+                    winner.staging_bytes,
+                    winner.size,
+                );
+                return Some(started);
+            }
+            // Preserve accumulated bypasses if another blocked leader
+            // takes over while staging is held, so alternating leaders
+            // cannot starve each other.
+            let bypasses = self.blocked.map_or(0, |blocked| blocked.bypasses);
+            if !self.blocked.is_some_and(|blocked| {
+                blocked.lane == winner.queue
+                    && blocked.front_bytes == winner.staging_bytes
+            }) {
+                self.blocked = Some(BlockedWinner {
+                    lane: winner.queue,
+                    front_bytes: winner.staging_bytes,
+                    bypasses,
+                });
+            }
+            if bypasses >= MAX_HOL_BYPASS {
+                self.refuse();
+                return None;
+            }
+            let (candidate_order, candidate) = fronts
+                .iter()
+                .enumerate()
+                .filter(|(_, front)| self.fits(front.staging_bytes))
+                .min_by_key(|&(order, front)| self.key(front, order))?;
+            if let Some(blocked) = &mut self.blocked {
+                blocked.bypasses += 1;
+            }
+            self.bypass_count = self.bypass_count.saturating_add(1);
+            let started = StartedRequest {
+                queue: candidate.queue,
+                staging_bytes: candidate.staging_bytes,
+            };
+            self.charge(
+                candidate.queue,
+                candidate.priority,
+                candidate.staging_bytes,
+                candidate.size,
+            );
+            let _ = candidate_order;
+            Some(started)
+        }
+        /// Idle catch-up on submit: a class or lane that had nothing
+        /// waiting starts from the last start's clock, not from credit
+        /// it left behind (oracle `submit`).
+        pub(super) fn note_submit(
+            &mut self,
+            queue: u64,
+            priority: i8,
+            class_had_waiting: bool,
+            lane_had_waiting: bool,
+        ) {
+            let class = priority_class(priority);
+            if !class_had_waiting {
+                self.clock[class] = self.clock[class].max(self.now);
+            }
+            if !lane_had_waiting {
+                let lane_now = self.lane_now[class];
+                let lane = self.lanes.entry(queue).or_default();
+                lane.clock = lane.clock.max(lane_now);
+            }
+        }
+        /// Fresh budget entry for a newly created lane (guest heap
+        /// addresses are reused, so stale clocks/charges go).
+        pub(super) fn register_lane(&mut self, queue: u64) {
+            if let Some(old) = self.lanes.insert(queue, LaneBudget::default()) {
+                self.staged = self.staged.saturating_sub(old.staged);
+            }
+        }
+        /// Drops a lane's budget entry, returning its in-flight charge
+        /// to the total. Call when the lane is destroyed.
+        pub(super) fn forget_lane(&mut self, queue: u64) {
+            if let Some(old) = self.lanes.remove(&queue) {
+                self.staged = self.staged.saturating_sub(old.staged);
+            }
+        }
+    }
+
+    /// Held `PAGE_DESTINATION` reads on one lane: auto-submitted page
+    /// reads are held because the guest fills its page lists (and maps
+    /// destinations) in its own Submit path, after enqueueing. `since`
+    /// is when the first read of the current held batch was enqueued;
+    /// `keys` is a multiset of `Transfer::held_key` values for the
+    /// held copies still queued on the lane, in enqueue order of first
+    /// appearance, so a through-marker release can tell which prefix
+    /// copies it actually ran.
+    #[derive(Debug)]
+    pub(super) struct HeldPages {
+        pub(super) since: Instant,
+        pub(super) keys: BTreeMap<(u64, usize, usize, u64), usize>,
+    }
+
+    impl HeldPages {
+        fn count(&self) -> usize {
+            self.keys.values().sum()
+        }
+    }
+
+    /// One status entry's continuous pending-poll episode: first seen
+    /// pending at `since`, polled `polls` times in this episode, and
+    /// whether the lane-state line was already said for it.
+    #[derive(Debug)]
+    pub(super) struct PollEpisode {
+        pub(super) since: Instant,
+        pub(super) polls: u64,
+        pub(super) reported: bool,
+    }
+
+    /// How long held page reads wait for the guest's Submit before they
+    /// start anyway (`VICTORY_DSTORAGE_HOLD_MS`, default 2 s; an
+    /// unparsable value also yields the default). Cached per process.
+    pub(super) fn held_page_hold_delay() -> Duration {
+        static DELAY: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+        *DELAY.get_or_init(|| {
+            std::env::var("VICTORY_DSTORAGE_HOLD_MS")
+                .ok()
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .map_or(Duration::from_secs(2), Duration::from_millis)
+        })
+    }
+
     #[derive(Default)]
     pub(super) struct State {
         statuses: BTreeMap<u64, Status>,
         pub(super) queues: BTreeMap<u64, Lane>,
         file_workers: FileWorkerConfig,
         workers: Option<FileWorkers>,
+        staging_scheduler: StagingScheduler,
+        /// Held page reads per queue object address (removed on
+        /// Submit/timed/poll release, cancel, close or final release).
+        held_pages: BTreeMap<u64, HeldPages>,
+        /// Continuous pending polls per `(status array, index)`; an
+        /// episode starts at the first pending poll and is cleared
+        /// when the entry completes, is re-enqueued, or is released.
+        status_polls: BTreeMap<(u64, usize), PollEpisode>,
     }
 
     impl State {
@@ -166,6 +698,239 @@
                     Ok(())
                 }
             }
+        }
+
+        /// Staging budget in bytes: the guest's staging size once it
+        /// sets one, else the env override or the 32 MiB default.
+        pub(super) fn staging_budget(&self) -> u64 {
+            self.staging_scheduler.budget()
+        }
+
+        pub(super) fn set_staging_budget(&mut self, budget: u64) {
+            self.staging_scheduler.set_budget(budget);
+        }
+
+        /// Total staging bytes in flight across all lanes.
+        pub(super) fn staging_staged(&self) -> u64 {
+            self.staging_scheduler.staged()
+        }
+
+        /// Staging bytes in flight on one lane (0 if untracked).
+        pub(super) fn lane_staged(&self, queue: u64) -> u64 {
+            self.staging_scheduler.lane_staged(queue)
+        }
+
+        /// Diagnostic: starts refused by the staging budget so far.
+        pub(super) fn staging_starved_count(&self) -> u64 {
+            self.staging_scheduler.starved_count()
+        }
+
+        /// Diagnostic: refused starts later admitted after staging
+        /// freed (the starved-retry count; see `StagingScheduler`).
+        pub(super) fn staging_starved_retry_count(&self) -> u64 {
+            self.staging_scheduler.starved_retries()
+        }
+
+        /// Whether a start is currently waiting on staging budget.
+        pub(super) fn staging_is_starved(&self) -> bool {
+            self.staging_scheduler.is_starved()
+        }
+
+        /// Diagnostic: bypass starts granted past a blocked winner.
+        pub(super) fn staging_bypass_count(&self) -> u64 {
+            self.staging_scheduler.bypass_count()
+        }
+
+        /// Takes the starved flag (a start waited for staging since
+        /// the last release); the drain/workers path uses it as its
+        /// wakeup-to-retry signal.
+        pub(super) fn take_staging_starved(&mut self) -> bool {
+            self.staging_scheduler.take_starved()
+        }
+
+        /// Lane-local gate: charge `staging_bytes` for `queue` if the
+        /// budget admits it. On `false` the caller must leave the
+        /// request queued (status stays PENDING) and release nothing.
+        pub(super) fn try_reserve_staging(
+            &mut self,
+            queue: u64,
+            priority: i8,
+            staging_bytes: u64,
+            size: u64,
+        ) -> bool {
+            self.staging_scheduler
+                .reserve(queue, priority, staging_bytes, size)
+        }
+
+        /// Releases one started request's charge; pair every
+        /// successful reserve/start with exactly one release.
+        pub(super) fn release_staging(&mut self, queue: u64, staging_bytes: u64) {
+            self.staging_scheduler.release(queue, staging_bytes);
+        }
+
+        /// Cross-lane weighted-round-robin pick; see
+        /// `StagingScheduler::start_next`.
+        pub(super) fn start_next_staging(
+            &mut self,
+            fronts: &[FrontRequest],
+        ) -> Option<StartedRequest> {
+            self.staging_scheduler.start_next(fronts)
+        }
+
+        /// Submit-time idle catch-up for `queue`, reading its stored
+        /// priority. `class_had_waiting`/`lane_had_waiting` report
+        /// whether any lane of the class / this lane already had
+        /// submitted work waiting when this submit arrived.
+        pub(super) fn note_staging_submit(
+            &mut self,
+            queue: u64,
+            class_had_waiting: bool,
+            lane_had_waiting: bool,
+        ) {
+            let Some(priority) = self.queues.get(&queue).map(|lane| lane.priority) else {
+                return;
+            };
+            self.staging_scheduler
+                .note_submit(queue, priority, class_had_waiting, lane_had_waiting);
+        }
+
+        pub(super) fn forget_staging_lane(&mut self, queue: u64) {
+            self.staging_scheduler.forget_lane(queue);
+        }
+    }
+
+    impl State {
+        /// Records one newly enqueued held page read on `queue`.
+        pub(super) fn note_held_page_key(
+            &mut self,
+            queue: u64,
+            key: (u64, usize, usize, u64),
+            now: Instant,
+        ) {
+            let held = self.held_pages.entry(queue).or_insert_with(|| HeldPages {
+                since: now,
+                keys: BTreeMap::new(),
+            });
+            *held.keys.entry(key).or_insert(0) += 1;
+        }
+
+        /// Number of held page reads currently queued on `queue`.
+        pub(super) fn held_page_count(&self, queue: u64) -> usize {
+            self.held_pages.get(&queue).map_or(0, HeldPages::count)
+        }
+
+        /// Clone of one lane's held-key multiset (empty if untracked),
+        /// for prefix/cancel bookkeeping in the register handlers.
+        pub(super) fn held_page_keys(
+            &self,
+            queue: u64,
+        ) -> BTreeMap<(u64, usize, usize, u64), usize> {
+            self.held_pages
+                .get(&queue)
+                .map_or_else(BTreeMap::new, |held| held.keys.clone())
+        }
+
+        /// Whether `queue` has held page reads whose hold has expired
+        /// by `now` under `hold` (the timed release).
+        pub(super) fn held_page_expired(&self, queue: u64, hold: Duration, now: Instant) -> bool {
+            self.held_pages.get(&queue).is_some_and(|held| {
+                held.count() > 0
+                    && now
+                        .checked_duration_since(held.since)
+                        .unwrap_or_default()
+                        >= hold
+            })
+        }
+
+        /// Forgets one held page read (a copy that ran or was
+        /// cancelled); drops the lane's entry when none remain, so a
+        /// later batch starts a fresh hold window.
+        pub(super) fn forget_held_page_key(&mut self, queue: u64, key: &(u64, usize, usize, u64)) {
+            let Some(held) = self.held_pages.get_mut(&queue) else {
+                return;
+            };
+            if let Some(count) = held.keys.get_mut(key) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    held.keys.remove(key);
+                }
+            }
+            if held.keys.is_empty() {
+                self.held_pages.remove(&queue);
+            }
+        }
+
+        /// Forgets every held page read on `queue` (Submit, timed
+        /// release, close, or final release ran/removed them all).
+        pub(super) fn clear_held_pages(&mut self, queue: u64) {
+            self.held_pages.remove(&queue);
+        }
+
+        /// Counts one pending poll of `(status, index)` in the current
+        /// continuous episode, starting at `now` if none is open.
+        /// Returns `(elapsed since the episode started, poll count,
+        /// already reported)`.
+        pub(super) fn note_status_poll(
+            &mut self,
+            status: u64,
+            index: usize,
+            now: Instant,
+        ) -> (Duration, u64, bool) {
+            let episode = self
+                .status_polls
+                .entry((status, index))
+                .or_insert_with(|| PollEpisode {
+                    since: now,
+                    polls: 0,
+                    reported: false,
+                });
+            episode.polls = episode.polls.saturating_add(1);
+            let elapsed = now
+                .checked_duration_since(episode.since)
+                .unwrap_or_default();
+            (elapsed, episode.polls, episode.reported)
+        }
+
+        /// Marks `(status, index)`'s poll episode as already reported,
+        /// so the lane-state line is said once per episode.
+        pub(super) fn mark_status_poll_reported(&mut self, status: u64, index: usize) {
+            if let Some(episode) = self.status_polls.get_mut(&(status, index)) {
+                episode.reported = true;
+            }
+        }
+
+        /// Clears `(status, index)`'s poll episode: the entry
+        /// completed, was re-enqueued, or its held reads were released.
+        pub(super) fn clear_status_poll(&mut self, status: u64, index: usize) {
+            self.status_polls.remove(&(status, index));
+        }
+    }
+
+    /// Log lane state for lanes a held release touches: one
+    /// `[DS-HELD]` line per queue holding work, with the held count
+    /// and its age. Mirrors the oracle's `say_lanes` at its
+    /// poll-triggered release.
+    pub(super) fn log_held_lanes(f: &Factory, why: &str) {
+        for (queue, lane) in &f.storage_batch.queues {
+            let held = f.storage_batch.held_page_count(*queue);
+            if held == 0 && lane.commands.is_empty() {
+                continue;
+            }
+            let held_ms = f
+                .storage_batch
+                .held_pages
+                .get(queue)
+                .and_then(|pages| Instant::now().checked_duration_since(pages.since))
+                .map_or(0, |elapsed| elapsed.as_millis());
+            eprintln!(
+                "[DS-HELD] queue={queue:#x} why={why} held_pages={held} held_ms={held_ms} \
+                 queued={} bytes={} capacity={} closed={} first_failure={:#x}",
+                lane.commands.len(),
+                lane.bytes,
+                lane.capacity,
+                lane.closed,
+                lane.first_failure,
+            );
         }
     }
 
@@ -269,6 +1034,277 @@
         eprintln!("[DS-LIMIT] queue guest heap allocation failed");
         return Ok(E_OUTOFMEMORY);
     };
+        f.storage_batch.staging_scheduler.register_lane(p);
         f.storage_batch.queues.insert(p,Lane{refs:1,identity,capacity:cap,memory_source:q(&b,0)==1,priority,name:q(&b,16),options,closed:false,commands:VecDeque::new(),bytes:0,first_failure:0});
         eprintln!("[DS-BATCH] queue={p:#x} source={} cap={cap} priority={priority} options={options:#x}",q(&b,0));Ok(0)
+    }
+
+    #[cfg(test)]
+    mod staging_budget_tests {
+        use super::*;
+
+        fn front(queue: u64, priority: i8, staging_bytes: u64, size: u64) -> FrontRequest {
+            FrontRequest {
+                queue,
+                priority,
+                staging_bytes,
+                size,
+            }
+        }
+
+        fn scheduler(budget: u64) -> StagingScheduler {
+            let mut scheduler = StagingScheduler::default();
+            scheduler.set_budget(budget);
+            scheduler
+        }
+
+        #[test]
+        fn staging_charge_matches_oracle_formula() {
+            // Plain file read: the input bounce buffer only.
+            assert_eq!(staging_charge(true, 100, false, 0, 0), 100);
+            // zlib+BCPack from a file: input plus the intermediate.
+            assert_eq!(staging_charge(true, 100, true, 4, 40), 140);
+            // zlib alone or BCPack alone: no second stage held.
+            assert_eq!(staging_charge(true, 100, true, 0, 40), 100);
+            assert_eq!(staging_charge(true, 100, false, 4, 40), 100);
+            // Memory source: no staging, unless the two-stage term applies.
+            assert_eq!(staging_charge(false, 100, false, 0, 0), 0);
+            assert_eq!(staging_charge(false, 100, true, 4, 40), 40);
+        }
+
+        #[test]
+        fn default_budget_is_the_console_32_mib() {
+            assert_eq!(STAGING_BUDGET_DEFAULT, 32 << 20);
+            assert_eq!(State::default().staging_budget(), STAGING_BUDGET_DEFAULT);
+            assert_eq!(priority_class(-1), 0);
+            assert_eq!(priority_class(0), 1);
+            assert_eq!(priority_class(1), 2);
+            assert_eq!(priority_class(2), 3);
+            assert_eq!(priority_class(i8::MIN), 0);
+            assert_eq!(priority_class(i8::MAX), 3);
+        }
+
+        #[test]
+        fn reserve_gates_on_budget_and_release_readmits() {
+            let mut scheduler = scheduler(16 << 20);
+            assert!(scheduler.reserve(1, 0, 10 << 20, 10 << 20));
+            assert_eq!(scheduler.staged(), 10 << 20);
+            assert_eq!(scheduler.lane_staged(1), 10 << 20);
+            assert_eq!(scheduler.lane_staged(2), 0);
+            // 12 MiB on top of 10 MiB exceeds the 16 MiB budget: refused,
+            // nothing charged, starved flag and counter advance.
+            assert!(!scheduler.reserve(1, 0, 12 << 20, 12 << 20));
+            assert_eq!(scheduler.staged(), 10 << 20);
+            assert!(scheduler.is_starved());
+            assert_eq!(scheduler.starved_count(), 1);
+            assert!(scheduler.take_starved());
+            assert!(!scheduler.take_starved());
+            // A smaller request on another lane still fits.
+            assert!(scheduler.reserve(2, 0, 4 << 20, 4 << 20));
+            assert_eq!(scheduler.lane_staged(2), 4 << 20);
+            scheduler.release(1, 10 << 20);
+            assert_eq!(scheduler.staged(), 4 << 20);
+            assert!(scheduler.reserve(1, 0, 12 << 20, 12 << 20));
+            // Releases floor at zero instead of wrapping.
+            scheduler.release(1, 99 << 20);
+            scheduler.release(2, 4 << 20);
+            assert_eq!(scheduler.staged(), 0);
+            assert_eq!(scheduler.lane_staged(1), 0);
+        }
+
+        #[test]
+        fn refused_start_counts_as_retry_only_when_readmitted_after_release() {
+            let mut scheduler = scheduler(16 << 20);
+            assert!(scheduler.reserve(1, 0, 10 << 20, 10 << 20));
+            assert_eq!(scheduler.starved_retries(), 0);
+            // Refused while the hold stands: starved, no retry yet.
+            assert!(!scheduler.reserve(1, 0, 12 << 20, 12 << 20));
+            assert!(scheduler.is_starved());
+            assert_eq!(scheduler.starved_count(), 1);
+            assert_eq!(scheduler.starved_retries(), 0);
+            // The holder releases; the same queued read is retried and
+            // admitted, which counts exactly one starved retry and
+            // clears the flag.
+            scheduler.release(1, 10 << 20);
+            assert!(scheduler.reserve(1, 0, 12 << 20, 12 << 20));
+            assert_eq!(scheduler.starved_retries(), 1);
+            assert!(!scheduler.is_starved());
+            // A zero-staging start while starved needs no freed budget
+            // and must not count as the queued read's retry.
+            assert!(!scheduler.reserve(2, 0, 8 << 20, 8 << 20));
+            assert!(scheduler.is_starved());
+            assert!(scheduler.reserve(2, 0, 0, 4096));
+            assert_eq!(scheduler.starved_retries(), 1);
+            assert!(scheduler.is_starved());
+            scheduler.release(1, 12 << 20);
+            assert!(scheduler.reserve(2, 0, 8 << 20, 8 << 20));
+            assert_eq!(scheduler.starved_retries(), 2);
+            assert_eq!(scheduler.starved_count(), 2);
+        }
+
+        #[test]
+        fn reserve_allows_oversized_first_request_and_zero_staging() {
+            let mut scheduler = scheduler(16 << 20);
+            // Larger than the whole budget, but nothing staged yet.
+            assert!(scheduler.reserve(1, 1, 20 << 20, 20 << 20));
+            assert_eq!(scheduler.staged(), 20 << 20);
+            // While oversized staging is held, positive charges refuse...
+            assert!(!scheduler.reserve(2, 0, 1, 1));
+            assert_eq!(scheduler.starved_count(), 1);
+            // ...but a zero-staging (memory-source) request allocates
+            // nothing and always fits.
+            assert!(scheduler.reserve(2, 0, 0, 4096));
+            assert_eq!(scheduler.staged(), 20 << 20);
+            scheduler.release(1, 20 << 20);
+            assert_eq!(scheduler.staged(), 0);
+        }
+
+        #[test]
+        fn start_next_bypasses_head_of_line_up_to_four_then_starves() {
+            let mut scheduler = scheduler(16 << 20);
+            let hold = front(2, 0, 10 << 20, 10 << 20);
+            assert_eq!(
+                scheduler.start_next(&[hold]),
+                Some(StartedRequest {
+                    queue: 2,
+                    staging_bytes: 10 << 20
+                })
+            );
+            let large = front(1, 1, 12 << 20, 12 << 20);
+            let mut bypasses = 0;
+            for _ in 0..(MAX_HOL_BYPASS + 4) {
+                let small = front(2, 0, 2 << 20, 2 << 20);
+                match scheduler.start_next(&[large, small]) {
+                    Some(started) => {
+                        assert_eq!(started.queue, 2, "only fitting small fronts bypass");
+                        bypasses += 1;
+                        scheduler.release(started.queue, started.staging_bytes);
+                    }
+                    None => break,
+                }
+            }
+            assert_eq!(bypasses, MAX_HOL_BYPASS);
+            assert!(scheduler.is_starved());
+            assert!(scheduler.starved_count() >= 1);
+            assert_eq!(scheduler.bypass_count(), MAX_HOL_BYPASS as u64);
+            // The blocked winner does not fit until the hold drains.
+            assert_eq!(scheduler.start_next(&[large, front(2, 0, 2 << 20, 2 << 20)]), None);
+            scheduler.release(2, 10 << 20);
+            assert_eq!(
+                scheduler.start_next(&[large, front(2, 0, 2 << 20, 2 << 20)]),
+                Some(StartedRequest {
+                    queue: 1,
+                    staging_bytes: 12 << 20
+                })
+            );
+            assert_eq!(scheduler.staged(), 12 << 20);
+        }
+
+        #[test]
+        fn start_next_allows_first_oversized_request() {
+            let mut scheduler = scheduler(16 << 20);
+            let oversized = front(1, 1, 20 << 20, 20 << 20);
+            let started = scheduler
+                .start_next(&[oversized])
+                .expect("first oversized request starts at staged == 0");
+            assert_eq!(started.queue, 1);
+            assert_eq!(scheduler.staged(), 20 << 20);
+            // No fronts is empty, not starved.
+            assert_eq!(scheduler.start_next(&[]), None);
+            assert!(!scheduler.is_starved());
+            assert_eq!(scheduler.starved_count(), 0);
+        }
+
+        #[test]
+        fn start_next_realtime_wins_after_high_advances_its_clock() {
+            let mut scheduler = scheduler(32 << 20);
+            let high1 = front(1, 1, 1 << 20, 1 << 20);
+            let high2 = front(2, 1, 1 << 20, 1 << 20);
+            let realtime = front(3, 2, 1 << 20, 1 << 20);
+            // Tie at zero virtual time: the lower class index (high)
+            // starts first, as in the oracle; its class clock then
+            // advances past real-time's untouched clock.
+            let first = scheduler
+                .start_next(&[high1, high2, realtime])
+                .expect("high starts first");
+            assert_eq!(first.queue, 1);
+            scheduler.release(first.queue, first.staging_bytes);
+            let second = scheduler
+                .start_next(&[high2, realtime])
+                .expect("real-time starts next");
+            assert_eq!(second.queue, 3);
+        }
+
+        #[test]
+        fn start_next_round_robins_lanes_within_a_class_by_bytes_started() {
+            let mut scheduler = scheduler(32 << 20);
+            let a = front(1, 0, 4 << 20, 4 << 20);
+            let b = front(2, 0, 4 << 20, 4 << 20);
+            let first = scheduler.start_next(&[a, b]).expect("first lane starts");
+            assert_eq!(first.queue, 1);
+            scheduler.release(first.queue, first.staging_bytes);
+            // Lane 2 has started fewer bytes, so it goes next even
+            // though the class clock is shared.
+            let second = scheduler.start_next(&[a, b]).expect("second lane starts");
+            assert_eq!(second.queue, 2);
+            scheduler.release(second.queue, second.staging_bytes);
+        }
+
+        #[test]
+        fn note_submit_lifts_idle_lane_clock_to_last_start() {
+            let mut scheduler = scheduler(32 << 20);
+            let a = front(1, 0, 4 << 20, 4 << 20);
+            let started = scheduler.start_next(&[a]).expect("lane 1 starts");
+            scheduler.release(started.queue, started.staging_bytes);
+            // A different lane of a busy class keeps its own clock.
+            scheduler.note_submit(2, 0, true, false);
+            assert_eq!(scheduler.lane_clock(2), 0);
+            // After lane 1 starts again, a fresh lane 2 submit with
+            // nothing waiting catches up to lane 1's last-start clock
+            // instead of restarting from zero credit.
+            let started = scheduler.start_next(&[a]).expect("lane 1 starts again");
+            scheduler.release(started.queue, started.staging_bytes);
+            scheduler.note_submit(2, 0, true, false);
+            assert_eq!(scheduler.lane_clock(2), 4 << 20);
+            // A lane that already had work waiting is not lifted.
+            scheduler.note_submit(2, 0, true, true);
+            assert_eq!(scheduler.lane_clock(2), 4 << 20);
+        }
+
+        #[test]
+        fn forget_lane_returns_its_charge_and_register_resets_stale_entry() {
+            let mut scheduler = scheduler(32 << 20);
+            assert!(scheduler.reserve(7, 0, 8 << 20, 8 << 20));
+            scheduler.forget_lane(7);
+            assert_eq!(scheduler.staged(), 0);
+            assert_eq!(scheduler.lane_staged(7), 0);
+            assert!(scheduler.reserve(7, 0, 8 << 20, 8 << 20));
+            // A reused guest address registers fresh: the stale charge
+            // returns to the total and the clock resets.
+            scheduler.register_lane(7);
+            assert_eq!(scheduler.staged(), 0);
+            assert_eq!(scheduler.lane_clock(7), 0);
+        }
+
+        #[test]
+        fn state_wrappers_gate_and_report_starvation() {
+            let mut state = State::default();
+            state.set_staging_budget(16 << 20);
+            assert_eq!(state.staging_budget(), 16 << 20);
+            assert!(state.try_reserve_staging(1, 0, 10 << 20, 10 << 20));
+            assert!(!state.try_reserve_staging(1, 0, 12 << 20, 12 << 20));
+            assert_eq!(state.staging_starved_count(), 1);
+            assert!(state.staging_is_starved());
+            assert_eq!(state.staging_starved_retry_count(), 0);
+            state.release_staging(1, 10 << 20);
+            // The refused start, retried after the release, is admitted
+            // and counted; the starved flag clears with it.
+            assert!(state.try_reserve_staging(1, 0, 12 << 20, 12 << 20));
+            assert_eq!(state.staging_starved_retry_count(), 1);
+            assert!(!state.staging_is_starved());
+            state.release_staging(1, 12 << 20);
+            assert_eq!(state.staging_staged(), 0);
+            assert_eq!(state.lane_staged(1), 0);
+            state.forget_staging_lane(1);
+        }
     }

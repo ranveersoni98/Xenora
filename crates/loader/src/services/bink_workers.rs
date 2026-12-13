@@ -1,10 +1,32 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Bink worker lifecycle, independent of compressed-packet playback.
 //! Native-name experimental subset; no decoder or custom affinity contract.
+//!
+//! Plane-write freshness: these host threads are parked lifecycle
+//! threads and write no texture planes. The guest Bink decode runs as
+//! guest code in-process, so its plane writes land as ordinary
+//! `GuestMemory` stores — there is no Xenora detour at the write site
+//! (the reference emulator's `texevents` `video_written` fires after
+//! the decode wait via a `tex_bink_writeback_frame_planes` detour).
+//! The closest equivalent observable in this file is wait completion:
+//! `Pool::wait` advancing `plane_write_epoch` (and logging it) marks
+//! "a decode wait finished" in the same happens-after position. The
+//! per-resource epoch itself lives on `GraphicsResource`
+//! (`guest_write_epoch`, bumped by `GraphicsContext::note_guest_write`
+//! when Xenora's own write paths land bytes in a backed span); wiring
+//! that hook into DirectStorage landings, copy commands, CPU map
+//! writeback, and a guest-memory write bridge is the remaining work
+//! documented there. Until then this counter is a diagnostic only and
+//! must not be used as a freshness key for guest-CPU-written planes.
+//! Successful `start`/`request` calls log `[bink]` lines on the same
+//! cadence as the wait/clear lines below, so a run log can distinguish
+//! "the guest never called the async-thread lifecycle" from "called
+//! but never waited" -- previously only wait/clear were observable.
+//! Return values are unchanged (pinned by the wave35/wave36 tests).
 use crate::imports::{ImportRegistry, ServiceStatus};
 use crate::tasks::{QOS_CLASS_BACKGROUND, apply_host_qos};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
 
 const DLL: &str = "Bink2Scarlett.dll";
@@ -32,6 +54,20 @@ impl Drop for Worker {
 #[derive(Default)]
 struct Pool {
     workers: BTreeMap<u32, Worker>,
+    /// Diagnostic freshness marker: advanced once per successful
+    /// `wait` (thread joined), never reset (`clear` keeps it monotonic
+    /// across `BinkFreeGlobals` cycles). Saturates at `u64::MAX`.
+    plane_write_epoch: u64,
+    /// Diagnostic counter: workers torn down by `clear` (the
+    /// `BinkFreeGlobals`/drop path) without a prior successful explicit
+    /// `wait`, i.e. lifecycle entries leaked across a movie/global
+    /// boundary. `clear` still joins their threads explicitly, so this
+    /// counts abnormal teardown, not threads left running. Saturates.
+    leaked_on_close_total: u64,
+    /// Diagnostic counter: worker threads whose `join` failed
+    /// (panicked thread) in `wait`/`clear`; the handle is consumed, so
+    /// the join cannot be retried. Saturates.
+    join_failures_total: u64,
 }
 impl Pool {
     fn start(&mut self, id: u32, param: u64) -> bool {
@@ -61,6 +97,10 @@ impl Pool {
                 thread: Some(thread),
             },
         );
+        eprintln!(
+            "[bink] BinkStartAsyncThread worker={id} workers={} (parked lifecycle thread; guest decode runs in-process)",
+            self.workers.len()
+        );
         true
     }
     fn request(&mut self, id: u32) -> bool {
@@ -68,19 +108,55 @@ impl Pool {
             return false;
         };
         w.request_stop();
+        eprintln!("[bink] BinkRequestStopAsyncThread worker={id}");
         true
     }
     fn wait(&mut self, id: u32) -> bool {
         if self.workers.get(&id).is_none_or(|w| w.stop.is_some()) {
             return false;
         }
-        self.workers.remove(&id).is_some_and(|mut w| w.join())
+        let joined = self.workers.remove(&id).is_some_and(|mut w| w.join());
+        if !joined {
+            // `wait` only reaches here for a present, stop-requested
+            // worker, so a false join means the thread panicked.
+            self.join_failures_total = self.join_failures_total.saturating_add(1);
+        }
+        if joined {
+            self.plane_write_epoch = self.plane_write_epoch.saturating_add(1);
+            eprintln!(
+                "[bink] BinkWaitStopAsyncThread worker={id} plane_write_epoch={} (wait-completion freshness marker; guest plane bytes land via in-process GuestMemory writes, not this parked lifecycle thread)",
+                self.plane_write_epoch
+            );
+        }
+        joined
     }
     fn clear(&mut self) {
+        if self.workers.is_empty() {
+            return;
+        }
+        // Signal every worker first (parallel stop), then drain and
+        // join explicitly. Previously the joins happened only as a
+        // side effect of `BTreeMap::clear` dropping each `Worker`
+        // (`Worker::drop` joins), so discarded-without-wait workers
+        // and failed joins were silent. Count both: every worker
+        // still present here never completed an explicit `wait`.
         for w in self.workers.values_mut() {
             w.request_stop();
         }
-        self.workers.clear();
+        let drained = std::mem::take(&mut self.workers);
+        let discarded = drained.len() as u64;
+        let mut join_failures = 0u64;
+        for (_, mut w) in drained {
+            if !w.join() {
+                join_failures = join_failures.saturating_add(1);
+            }
+        }
+        self.leaked_on_close_total = self.leaked_on_close_total.saturating_add(discarded);
+        self.join_failures_total = self.join_failures_total.saturating_add(join_failures);
+        eprintln!(
+            "[bink] clear (BinkFreeGlobals/teardown) discarded_workers={discarded} leaked_on_close_total={} join_failures_total={}",
+            self.leaked_on_close_total, self.join_failures_total
+        );
     }
 }
 impl Drop for Pool {
@@ -137,6 +213,18 @@ impl Pool {
     }
 }
 
+/// Lock the pool, recovering a poisoned mutex instead of panicking:
+/// a panic while holding the pool lock previously bricked every later
+/// Bink worker call via `.expect` (the lock was released by unwinding
+/// but the pool stayed poisoned forever). Recovery keeps the lock
+/// usable; the guard still drops (RAII release) on every return path.
+fn lock_pool(pool: &Mutex<Pool>) -> MutexGuard<'_, Pool> {
+    pool.lock().unwrap_or_else(|poisoned| {
+        eprintln!("[bink] workers lock poisoned; recovering pool lock instead of failing teardown");
+        poisoned.into_inner()
+    })
+}
+
 pub(super) fn register(registry: &mut ImportRegistry) {
     let allocator = super::bink_allocator::register(registry);
     let pool = Arc::new(Mutex::new(Pool::default()));
@@ -145,33 +233,21 @@ pub(super) fn register(registry: &mut ImportRegistry) {
         DLL,
         "BinkStartAsyncThread",
         ServiceStatus::Partial,
-        move |a, _, _| {
-            Ok(u64::from(
-                p.lock().expect("Bink workers").start(a.rcx as u32, a.rdx),
-            ))
-        },
+        move |a, _, _| Ok(u64::from(lock_pool(&p).start(a.rcx as u32, a.rdx))),
     );
     let p = Arc::clone(&pool);
     registry.register_with_status(
         DLL,
         "BinkRequestStopAsyncThread",
         ServiceStatus::Partial,
-        move |a, _, _| {
-            Ok(u64::from(
-                p.lock().expect("Bink workers").request(a.rcx as u32),
-            ))
-        },
+        move |a, _, _| Ok(u64::from(lock_pool(&p).request(a.rcx as u32))),
     );
     let p = Arc::clone(&pool);
     registry.register_with_status(
         DLL,
         "BinkWaitStopAsyncThread",
         ServiceStatus::Partial,
-        move |a, _, _| {
-            Ok(u64::from(
-                p.lock().expect("Bink workers").wait(a.rcx as u32),
-            ))
-        },
+        move |a, _, _| Ok(u64::from(lock_pool(&p).wait(a.rcx as u32))),
     );
 
     for (name, wait) in [
@@ -183,7 +259,7 @@ pub(super) fn register(registry: &mut ImportRegistry) {
             let Some(ids) = worker_ids(m, a.rcx, a.rdx) else {
                 return Ok(0);
             };
-            Ok(u64::from(p.lock().expect("Bink workers").batch(&ids, wait)))
+            Ok(u64::from(lock_pool(&p).batch(&ids, wait)))
         });
     }
     registry.register_with_status(
@@ -191,8 +267,14 @@ pub(super) fn register(registry: &mut ImportRegistry) {
         "BinkFreeGlobals",
         ServiceStatus::Partial,
         move |_, _, _| {
+            // Clear workers unconditionally first: previously
+            // `allocator.reset()?` ran first, so a reset failure
+            // (busy / live allocations) skipped the pool teardown
+            // entirely and retained every worker across the global
+            // teardown. The allocator error still propagates after
+            // the workers are released, and a retry is a no-op here.
+            lock_pool(&pool).clear();
             allocator.reset()?;
-            pool.lock().expect("Bink workers").clear();
             Ok(0)
         },
     );
@@ -222,6 +304,51 @@ mod tests {
         assert!(!p.start(MAX_WORKERS as u32, 0));
         p.clear();
         assert!(p.workers.is_empty());
+    }
+    #[test]
+    fn wait_completion_advances_plane_write_epoch() {
+        let mut p = Pool::default();
+        assert_eq!(p.plane_write_epoch, 0);
+        assert!(p.start(1, 0));
+        // A wait that has not been requested fails and does not advance.
+        assert!(!p.wait(1));
+        assert_eq!(p.plane_write_epoch, 0);
+        assert!(p.request(1));
+        assert!(p.wait(1));
+        assert_eq!(p.plane_write_epoch, 1);
+        // A repeated wait on the consumed worker does not advance.
+        assert!(!p.wait(1));
+        assert_eq!(p.plane_write_epoch, 1);
+        assert!(p.start(2, 0));
+        assert!(p.request(2));
+        assert!(p.wait(2));
+        assert_eq!(p.plane_write_epoch, 2);
+        // `clear` (the `BinkFreeGlobals` path) keeps the marker monotonic.
+        p.clear();
+        assert_eq!(p.plane_write_epoch, 2);
+    }
+    #[test]
+    fn clear_counts_workers_discarded_without_wait_as_leaked_on_close() {
+        let mut p = Pool::default();
+        assert!(p.start(1, 0));
+        assert!(p.start(2, 0));
+        // Worker 1 is stop-requested but never waited; worker 2 is
+        // neither. Both are torn down by clear (BinkFreeGlobals).
+        assert!(p.request(1));
+        p.clear();
+        assert!(p.workers.is_empty());
+        assert_eq!(p.leaked_on_close_total, 2);
+        assert_eq!(p.join_failures_total, 0);
+        // Idempotent: clearing an empty pool counts nothing more.
+        p.clear();
+        assert_eq!(p.leaked_on_close_total, 2);
+        // A worker completed via explicit wait is not a leak, and the
+        // pool stays usable after clear.
+        assert!(p.start(3, 0));
+        assert!(p.request(3));
+        assert!(p.wait(3));
+        assert_eq!(p.leaked_on_close_total, 2);
+        assert_eq!(p.join_failures_total, 0);
     }
     #[test]
     fn wave35_reset() {

@@ -85,6 +85,8 @@ impl GraphicsContext {
             swapchains: HashMap::new(),
             next_swapchain_id: 1,
             present_sequence: 0,
+            milestone_pipelines_created: 0,
+            milestone_draws_total: 0,
             phoenix_v36_5_presented_draw: false,
             native_presenter: None,
             backend: None,
@@ -815,6 +817,28 @@ impl GraphicsContext {
         target: GraphicsHandle, first_format: u32, additional_formats: &[u32],
         render: impl FnOnce(&[&[u8]]) -> Result<Vec<Vec<u8>>, GraphicsError>,
     ) -> Result<(), GraphicsError> {
+        // Callers on the shared-memory submit path hold only `&GuestMemory`
+        // and cannot supply mutable guest memory; backed targets then seed
+        // from and commit to the host shadow only. Callers with live memory
+        // use `render_color_set_with_guest_memory` so backed targets seed
+        // from and write back to guest memory as well.
+        self.render_color_set_with_guest_memory(
+            st, device, target, first_format, additional_formats, None, render,
+        )
+    }
+
+    /// As `render_color_set`, with live guest memory for backed targets.
+    /// A guest-backed target seeds from its backing (the guest may have
+    /// rewritten the shadow's contents there), and successful outputs are
+    /// written to both the shadow and the backing so later guest reads of
+    /// the G-buffer observe the draw. Every target and every guest span
+    /// is validated before anything is mutated.
+    fn render_color_set_with_guest_memory(
+        &mut self, st: &mut PhoenixV36ExecState, device: GraphicsHandle,
+        target: GraphicsHandle, first_format: u32, additional_formats: &[u32],
+        mut memory: Option<&mut GuestMemory>,
+        render: impl FnOnce(&[&[u8]]) -> Result<Vec<Vec<u8>>, GraphicsError>,
+    ) -> Result<(), GraphicsError> {
         let (w,h) = st.viewport;
         if st.scissor.is_some_and(|r| r != (0, 0, w as i32, h as i32)) {
             return Err(GraphicsError::Unsupported("multi-target partial scissor"));
@@ -828,7 +852,8 @@ impl GraphicsContext {
             // OM binding does not clear. Preserve each attachment's contents
             // for blending, partial masks and pixels outside the primitive.
             let formats = std::iter::once(&first_format).chain(additional_formats);
-            let mut seeds = Vec::with_capacity(handles.len());
+            let mut seeds: Vec<Vec<u8>> = Vec::with_capacity(handles.len());
+            let mut backings: Vec<Option<u64>> = Vec::with_capacity(handles.len());
             for (i, (&handle, &fmt)) in handles.iter().zip(formats).enumerate() {
                 let r = self.resources.get(&handle).ok_or(GraphicsError::InvalidResourceHandle)?;
                 let size = crate::graphics_pipeline::phoenix_v36_6_color_bpp(fmt)
@@ -840,23 +865,57 @@ impl GraphicsContext {
                     || r.desc.dimension != ResourceDimension::Texture2D
                     || r.desc.depth_or_array_size != 1 || r.desc.mip_levels != 1
                     || r.desc.width != w as u64 || r.desc.height as usize != h
-                    || r.data.len() != size || r.guest_backing_addr.is_some()
+                    || r.data.len() != size
                     || self.swizzle_modes.contains_key(&handle) {
                     return Err(GraphicsError::InvalidDescriptor);
                 }
-                seeds.push(r.data.as_slice());
+                let mut seed = vec![0u8; size];
+                match (r.guest_backing_addr, memory.as_deref()) {
+                    (Some(base), Some(mem)) => {
+                        Self::read_resource_with_backing(r, mem, 0, &mut seed, Some(base))?;
+                    }
+                    _ => seed.copy_from_slice(&r.data),
+                }
+                backings.push(r.guest_backing_addr);
+                seeds.push(seed);
             }
-            let outputs = render(&seeds)?;
+            let seed_refs: Vec<&[u8]> = seeds.iter().map(Vec::as_slice).collect();
+            let outputs = render(&seed_refs)?;
             if outputs.len() != handles.len()
                 || outputs.iter().zip(&seeds).any(|(out, seed)| out.len() != seed.len()) {
                 return Err(GraphicsError::InvalidDescriptor);
             }
+            // Pre-check every guest span before mutating anything, so a
+            // bad backing cannot leave a half-committed target set.
+            if let Some(mem) = memory.as_deref() {
+                for (backing, seed) in backings.iter().zip(&seeds) {
+                    if let Some(base) = backing {
+                        base.checked_add(seed.len() as u64)
+                            .ok_or(GraphicsError::InvalidDescriptor)?;
+                        mem.check_write(*base, seed.len())?;
+                    }
+                }
+            }
             if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
                 eprintln!("[PHOENIX-MRT-COMMIT] targets={handles:?} extent={w}x{h}");
             }
-            for (handle, pixels) in handles.into_iter().zip(outputs) {
-                self.resources.get_mut(&handle).unwrap().data = pixels;
-                *st.color_draws.entry(handle).or_default() += 1;
+            if let Some(mem) = memory.as_deref_mut() {
+                for (backing, pixels) in backings.iter().zip(&outputs) {
+                    if let Some(base) = backing {
+                        mem.write_bytes(*base, pixels)?;
+                    }
+                }
+            }
+            for (handle, pixels) in handles.iter().zip(outputs) {
+                self.resources.get_mut(handle).unwrap().data = pixels;
+                *st.color_draws.entry(*handle).or_default() += 1;
+            }
+            if memory.is_some() {
+                for (backing, seed) in backings.iter().zip(&seeds) {
+                    if let Some(base) = backing {
+                        self.note_guest_write(*base, seed.len() as u64);
+                    }
+                }
             }
             st.draw_count += 1;
             st.multi_draw_count += 1;
@@ -879,9 +938,12 @@ impl GraphicsContext {
         let mut additional = [None; 7];
         for (index, &handle) in colors.iter().enumerate() {
             let r = self.resources.get(&handle).ok_or(GraphicsError::InvalidResourceHandle)?;
+            // Guest-backed targets are accepted: placed-pool G-buffer
+            // textures carry proven guest backing, and execution seeds
+            // and writes them back through that backing.
             if r.device != cl.device || r.desc.dimension != ResourceDimension::Texture2D
                 || self.swizzle_modes.contains_key(&handle) || colors[..index].contains(&handle)
-                || depth == Some(handle) || r.guest_backing_addr.is_some() {
+                || depth == Some(handle) {
                 return Err(GraphicsError::InvalidDescriptor);
             }
             if index != 0 {
@@ -1867,6 +1929,8 @@ impl GraphicsContext {
             },
         );
         self.bump_rdna2_pipelines_version();
+        self.milestone_pipelines_created =
+            self.milestone_pipelines_created.saturating_add(1);
         eprintln!(
             "[PHOENIX-V36-GRAPHICS-PSO] native Metal pipeline prepared; handle={} root_slot={}",
             handle.to_u64(),
@@ -2573,6 +2637,8 @@ impl GraphicsContext {
             },
         );
         self.bump_rdna2_pipelines_version();
+        self.milestone_pipelines_created =
+            self.milestone_pipelines_created.saturating_add(1);
         Ok(handle)
     }
 
@@ -2623,6 +2689,8 @@ impl GraphicsContext {
             },
         );
         self.bump_rdna2_pipelines_version();
+        self.milestone_pipelines_created =
+            self.milestone_pipelines_created.saturating_add(1);
         Ok(handle)
     }
 
@@ -2868,6 +2936,8 @@ impl GraphicsContext {
             },
         );
         self.bump_rdna2_pipelines_version();
+        self.milestone_pipelines_created =
+            self.milestone_pipelines_created.saturating_add(1);
         if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
             eprintln!(
                 "[PHOENIX-V43-STAGE-PSO] prepared handle={}",
@@ -3156,5 +3226,82 @@ mod pipeline_snapshot_tests {
         let second = ctx.rdna2_pipelines_snapshot_arc();
         assert_eq!(Arc::as_ptr(&second), first_arc);
         assert!(second[&a].abi.is_some());
+    }
+}
+
+#[cfg(test)]
+mod mrt_guest_backing_tests {
+    use super::*;
+
+    #[test]
+    fn backed_targets_bind_and_commit_to_guest_and_shadow() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let allocator = g.create_command_allocator(device, CommandListType::Direct).unwrap();
+        let list = g.create_command_list(device, allocator, CommandListType::Direct).unwrap();
+        let formats = [29u32, 28u32];
+        let backings = [0x10000u64, 0x11000u64];
+        let mut colors = Vec::new();
+        for (i, format) in formats.into_iter().enumerate() {
+            let h = g.create_committed_resource(device, ResourceDesc {
+                dimension: ResourceDimension::Texture2D, width: 2, height: 2,
+                depth_or_array_size: 1, mip_levels: 1, format_rgba8: true,
+            }, ResourceStates::RENDER_TARGET, None).unwrap();
+            let r = g.resources.get_mut(&h).unwrap();
+            r.dxgi_format = format;
+            r.data.fill(i as u8);
+            colors.push(h);
+        }
+        // Guest G-buffer targets live in placed/guest memory: the proven
+        // binder gives them guest backing, and the multi-target bind must
+        // accept them. Regression: the bind rejected every backed target,
+        // so the DXIL path suppressed all multi-target draws and no MRT
+        // commit ever happened.
+        for (i, &h) in colors.iter().enumerate() {
+            g.bind_proven_guest_backing(h, backings[i], 4096).unwrap();
+        }
+        g.bind_color_targets(list, &colors, None).unwrap();
+        let cmd = &g.command_lists[&list].commands[0];
+        let GraphicsCommand::SetRenderTargets { additional, .. } = cmd else { panic!() };
+        let mut st = PhoenixV36ExecState::new();
+        st.viewport = (2, 2);
+        st.additional = *additional;
+
+        let mut m = GuestMemory::new();
+        for &base in &backings {
+            m.map_region(base, 4096, crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+        }
+        m.write_bytes(backings[0], &[0xA0; 16]).unwrap();
+        m.write_bytes(backings[1], &[0xB0; 16]).unwrap();
+
+        // A bad output length commits nothing, guest or shadow.
+        assert!(g.render_color_set_with_guest_memory(
+            &mut st, device, colors[0], 29, &formats[1..], Some(&mut m),
+            |_| Ok(vec![vec![99; 16]]),
+        ).is_err());
+        let mut probe = [0u8; 16];
+        m.read_bytes(backings[1], &mut probe).unwrap();
+        assert_eq!(probe, [0xB0; 16]);
+        assert_eq!(g.resources[&colors[1]].data.as_slice(), &[1u8; 16][..]);
+
+        g.render_color_set_with_guest_memory(
+            &mut st, device, colors[0], 29, &formats[1..], Some(&mut m),
+            |seeds| {
+                // Seeds come from live guest backing, not the stale
+                // shadows (filled 0 and 1 above).
+                assert_eq!(seeds[0], &[0xA0; 16][..]);
+                assert_eq!(seeds[1], &[0xB0; 16][..]);
+                Ok(vec![vec![0xC0; 16], vec![0xD0; 16]])
+            },
+        ).unwrap();
+        assert_eq!(st.draw_count, 1);
+        assert_eq!(st.multi_draw_count, 1);
+        for (i, &h) in colors.iter().enumerate() {
+            assert_eq!(st.color_draws[&h], 1);
+            let expected = [0xC0u8, 0xD0u8][i];
+            assert_eq!(g.resources[&h].data.as_slice(), &[expected; 16][..]);
+            m.read_bytes(backings[i], &mut probe).unwrap();
+            assert_eq!(probe, [expected; 16]);
+        }
     }
 }

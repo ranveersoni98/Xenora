@@ -310,6 +310,21 @@ impl ImportRegistry {
         }
         let result = self.dispatch_service(service_idx, cpu, memory);
         if let Err(reason) = &result {
+            if matches!(reason, ExitReason::IllegalInstruction(0xFE)) {
+                let descriptor = &self.handlers[service_idx];
+                eprintln!(
+                    "[fe-fault] module={} symbol={:?} status={:?} rip={:#x} teb={:#x} rcx={:#x} rdx={:#x} r8={:#x} r9={:#x}",
+                    descriptor.module,
+                    descriptor.symbol,
+                    descriptor.status,
+                    cpu.rip,
+                    cpu.gs_base,
+                    cpu.get(Register::Rcx),
+                    cpu.get(Register::Rdx),
+                    cpu.get(Register::R8),
+                    cpu.get(Register::R9)
+                );
+            }
             if fault_trace_enabled()
                 && !matches!(
                     reason,

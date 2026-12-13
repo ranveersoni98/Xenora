@@ -668,22 +668,27 @@ fn dxil_depth_bounds_method(
 /// Bind-time wait for a deferred pipeline (larp `pipeline/make.rs`
 /// `ready`, called from `draw.rs` `host_pipeline` at draw prepare): a
 /// pipeline that is merely being made is waited for, never dropped
-/// sight unseen. Xenora compiles synchronously on a binding thread, so
-/// "being made" here means another binding thread holds the retry
-/// in flight (`RefusedRecent`) or the shared retry window/bank is
-/// spent (`BudgetExhausted` -- the reservation takes the whole window
-/// up front, so concurrent first binds routinely lose that race).
-/// Poll briefly (no locks held while sleeping; the compiling thread
-/// needs only brief Objects/graphics locks to promote) until the
-/// object is promoted, a retry attempt runs to a definite outcome,
-/// or a generous deadline passes. The deadline bounds a pathological
-/// hang (a compiling thread that never finishes); permanent refusals
-/// and failed compilations return immediately as before, exactly as
-/// larp drops only pipelines that cannot be made. The one refusal
-/// not waited out is the timestamp guard after a failed retry with
-/// nothing in flight: that bind drops exactly as before (the next
-/// bind after the guard retries), preserving the guard contract the
-/// pso retry tests assert.
+/// sight unseen. "Being made" here means the retry entry's `in_flight`
+/// claim is held -- by a background prewarm worker compiling the
+/// creation-time snapshot off the guest thread (`SLOT86_PREWARM_POOL`
+/// in `pso.rs`, the common case: the compile normally landed long
+/// before the first bind) or by another binding thread's inline retry
+/// -- or the shared retry window/bank is spent (`BudgetExhausted` --
+/// the reservation takes the whole window up front, so concurrent
+/// first binds routinely lose that race). Poll briefly (no locks held
+/// while sleeping; the worker needs only the retry registry and the
+/// graphics lock to compile and park its result, a binding thread
+/// needs brief Objects/graphics locks to promote) until the object is
+/// promoted, a retry attempt runs to a definite outcome, or a generous
+/// deadline passes. The deadline bounds a pathological hang (a
+/// compiling thread that never finishes); permanent refusals and
+/// failed compilations return immediately as before, exactly as larp
+/// drops only pipelines that cannot be made. The one refusal not
+/// waited out is the timestamp guard after a failed compilation with
+/// nothing in flight (a failed prewarm records the same guard
+/// timestamp as a failed inline retry): that bind drops exactly as
+/// before (the next bind after the guard retries), preserving the
+/// guard contract the pso retry tests assert.
 fn dxil_retry_deferred_waiting(
     state: &ServicesState,
     objects: &Mutex<Objects>,
@@ -719,10 +724,11 @@ fn dxil_retry_deferred_waiting(
         }
         match slot86_retry_deferred_on_bind(state, objects, pipeline, device) {
             Slot86RetryOutcome::RefusedRecent => {
-                // Distinguish being-made (another binding thread is
-                // compiling: wait for its promotion) from the timestamp
-                // guard after a failed retry (nothing in flight: drop
-                // this bind as before; a later bind retries).
+                // Distinguish being-made (a prewarm worker or another
+                // binding thread is compiling: wait for its result) from
+                // the timestamp guard after a failed compilation
+                // (nothing in flight: drop this bind as before; a later
+                // bind retries).
                 let in_flight = SLOT86_DEFERRED_RETRIES
                     .lock()
                     .map(|retries| {
@@ -804,8 +810,11 @@ fn dxil_method(
                 return Ok(0);
             }
             // Deferred (recorded, uncompiled) pipeline: SLOT86_RETRY_ON_BIND
-            // (pso.rs, from larp `pipeline/make.rs` `ready`) -- retry its
-            // native compilation once on this binding thread instead of
+            // (pso.rs, from larp `pipeline/make.rs` `ready`) -- promote the
+            // background prewarm compile queued at creation when it has
+            // landed, wait boundedly for it while it is still running, or
+            // retry the native compilation once on this binding thread
+            // within the shared budget as the fallback, instead of
             // dropping the draw sight unseen. The Objects lock is dropped
             // first: compilation must not run under it (SLOT86_HOLD), and
             // the retry helper re-validates the object and device under

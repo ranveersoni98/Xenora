@@ -26,6 +26,16 @@ std::thread_local! {
 
 fn phoenix_cv_string(memory: &GuestMemory, ptr: u64) -> String {
     if ptr == 0 { return "<null>".into(); }
+    // Bulk-read fast path (one guest read instead of up to 256
+    // one-byte reads). On any bulk failure fall back to the original
+    // byte loop so the reported unreadable address is unchanged.
+    let mut bulk = [0u8; 256];
+    if memory.read_bytes(ptr, &mut bulk).is_ok() {
+        return match bulk.iter().position(|&byte| byte == 0) {
+            Some(end) => String::from_utf8_lossy(&bulk[..end]).into_owned(),
+            None => format!("{} <bounded>", String::from_utf8_lossy(&bulk)),
+        };
+    }
     let mut data = Vec::new();
     for i in 0..256u64 {
         let Some(address) = ptr.checked_add(i) else { break; };
@@ -48,6 +58,25 @@ fn phoenix_predicate_trace_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("XENORA_PREDICATE_TRACE").is_some())
 }
 
+// Remaining env gates in this file, latched the same way (the previous
+// per-call `env::var_os` reads allocated an `OsString` and locked the
+// environment on every call; `phoenix_xciii_record` runs per
+// instruction inside the trace range).
+fn phoenix_cxcii_global_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("XENORA_CXCII_GLOBAL_TRACE").is_some())
+}
+
+fn phoenix_clviii_callback_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("XENORA_CLVIII_CALLBACK_TRACE").is_some())
+}
+
+fn phoenix_clv_accounting_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("XENORA_CLV_ACCOUNTING_TRACE").is_some())
+}
+
 /// True when RIP is inside the GameInput device-callback acceptance
 /// window (guest VAs at the measured 0x150000000 load base): the
 /// zero-sentinel gate at 0x1506aec10 and the callback/dispatcher at
@@ -55,9 +84,12 @@ fn phoenix_predicate_trace_enabled() -> bool {
 /// blocks there so the witness below actually observes these RIPs
 /// instead of only block entries.
 fn phoenix_predicate_watch(rip: u64) -> bool {
-    phoenix_predicate_trace_enabled()
-        && ((0x1506_aec00..0x1506_aed20).contains(&rip)
-            || (0x1522_11c80..0x1522_12170).contains(&rip))
+    // Range compares first: for the overwhelming majority of block
+    // entries RIP is outside both windows, so neither the OnceLock
+    // load nor anything downstream is touched.
+    ((0x1506_aec00..0x1506_aed20).contains(&rip)
+        || (0x1522_11c80..0x1522_12170).contains(&rip))
+        && phoenix_predicate_trace_enabled()
 }
 
 /// Witness for the GameInput device-callback acceptance path.
@@ -68,10 +100,19 @@ fn phoenix_predicate_watch(rip: u64) -> bool {
 /// sub-objects at context+0x28/0xc8/0x168/0x208, vtable+0x18) is
 /// logged as well when reached.
 fn phoenix_predicate_witness(cpu: &CpuState, memory: &GuestMemory) {
+    let rip = cpu.rip;
+    // Prefilter on RIP before the env gate, register reads, or the
+    // thread-local context slot: this runs at every DBT block entry,
+    // and every witnessed RIP lies in the manager window
+    // 0x1506aec10..=0x1506aecd2 or is the single dispatcher address.
+    // (The former two-match structure had disjoint arm sets, so one
+    // match emits identical lines.)
+    if !(0x1506_aec10..=0x1506_aecd2).contains(&rip) && rip != 0x1522_11dc8 {
+        return;
+    }
     if !phoenix_predicate_trace_enabled() {
         return;
     }
-    let rip = cpu.rip;
     let rcx = cpu.get(Register::Rcx);
     let rax = cpu.get(Register::Rax);
     let teb = cpu.gs_base;
@@ -91,39 +132,44 @@ fn phoenix_predicate_witness(cpu: &CpuState, memory: &GuestMemory) {
         0x152211dc8 => {
             eprintln!("[predicate] dispatcher gate-result={}", rax as u8);
         }
+        0x1506aec70 => {
+            PHOENIX_PREDICATE_CTX.with(|slot| slot.set(Some(rcx)));
+            eprintln!("[predicate] enter teb={teb:#x} ctx={rcx:#x}");
+        }
+        0x1506aec84 | 0x1506aeca5 | 0x1506aecba | 0x1506aecd2 => {
+            let Some(ctx) = PHOENIX_PREDICATE_CTX.with(|slot| slot.get()) else {
+                return;
+            };
+            let offset = match rip {
+                0x1506aec84 => 0x28,
+                0x1506aeca5 => 0xc8,
+                0x1506aecba => 0x168,
+                _ => 0x208,
+            };
+            let mgr = word(ctx + offset).unwrap_or(0);
+            let vtable = word(mgr).unwrap_or(0);
+            let method = word(vtable + 0x18).unwrap_or(0);
+            eprintln!(
+                "[predicate] mgr+{offset:#x} ptr={mgr:#x} vtable={vtable:#x} method={method:#x} result={}",
+                rax as u8
+            );
+            if rip == 0x1506aecd2 {
+                PHOENIX_PREDICATE_CTX.with(|slot| slot.set(None));
+            }
+        }
         _ => {}
     }
-    PHOENIX_PREDICATE_CTX.with(|slot| {
-        match rip {
-            0x1506aec70 => {
-                slot.set(Some(rcx));
-                eprintln!("[predicate] enter teb={teb:#x} ctx={rcx:#x}");
-            }
-            0x1506aec84 | 0x1506aeca5 | 0x1506aecba | 0x1506aecd2 => {
-                let Some(ctx) = slot.get() else { return };
-                let offset = match rip {
-                    0x1506aec84 => 0x28,
-                    0x1506aeca5 => 0xc8,
-                    0x1506aecba => 0x168,
-                    _ => 0x208,
-                };
-                let mgr = word(ctx + offset).unwrap_or(0);
-                let vtable = word(mgr).unwrap_or(0);
-                let method = word(vtable + 0x18).unwrap_or(0);
-                eprintln!(
-                    "[predicate] mgr+{offset:#x} ptr={mgr:#x} vtable={vtable:#x} method={method:#x} result={}",
-                    rax as u8
-                );
-                if rip == 0x1506aecd2 {
-                    slot.set(None);
-                }
-            }
-            _ => {}
-        }
-    });
 }
 
 fn phoenix_cv_lookup(cpu: &CpuState, memory: &GuestMemory) {
+    // Every witnessed RIP (entry, owner-gated arms, returns) lies in
+    // 0x15056eb30..=0x15056ebf0; outside it the body below is a no-op,
+    // so skip the env gate, register reads, and thread-local owner
+    // access entirely. Called at every block entry via
+    // `phoenix_xciii_record`.
+    if !(0x1505_6eb30..=0x1505_6ebf0).contains(&cpu.rip) {
+        return;
+    }
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ENABLED.get_or_init(|| std::env::var_os("XENORA_CV_LOOKUP_TRACE").is_some()) { return; }
     let rip = cpu.rip;
@@ -171,6 +217,15 @@ fn phoenix_cv_lookup(cpu: &CpuState, memory: &GuestMemory) {
 }
 
 fn phoenix_v77d_int3_witness(cpu: &CpuState, memory: &GuestMemory) {
+    // The witnessed RIPs form two clusters (0x15034bed4..=0x15034c001
+    // and 0x15193e1c5..=0x15193e310); outside them the match below is
+    // a no-op, so skip the env gate for unrelated block entries.
+    let rip = cpu.rip;
+    if !(0x1503_4bed4..=0x1503_4c001).contains(&rip)
+        && !(0x1519_3e1c5..=0x1519_3e310).contains(&rip)
+    {
+        return;
+    }
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ENABLED.get_or_init(|| std::env::var_os("XENORA_V77D_INT3_TRACE").is_some()) {
         return;
@@ -258,41 +313,52 @@ fn phoenix_xciii_record(cpu: &CpuState, memory: &GuestMemory) {
     let rip = cpu.rip;
     let insn = decode(rip, |address| memory.fetch_instruction_byte(address));
     let registers = guest_fault_context(cpu, memory);
+    // Build the ring entry in one allocation: the former per-register
+    // `format!` into a `Vec<String>` plus a join allocated up to
+    // eight strings per record (this runs per instruction inside the
+    // trace range). The trailing space and space-separated words are
+    // byte-identical to `format!("... decoded={insn:?} {}", joined)`.
+    use std::fmt::Write as _;
+    let mut entry = format!("[xciii-before] {registers} decoded={insn:?} ");
+    let mut first = true;
+    let mut push_word = |entry: &mut String, first: &mut bool, text: std::fmt::Arguments<'_>| {
+        if !*first {
+            entry.push(' ');
+        }
+        *first = false;
+        let _ = entry.write_fmt(text);
+    };
     // Read a bounded set of possible object/stack sources, without changing memory.
-    let mut words = Vec::new();
     for (label, reg) in [("rcx", Register::Rcx), ("rdx", Register::Rdx),
         ("rsi", Register::Rsi), ("rdi", Register::Rdi), ("rbx", Register::Rbx),
         ("rax", Register::Rax)] {
         let ptr = cpu.get(reg);
         if let Ok(word) = memory.read_u64(ptr) {
-            words.push(format!("[{label}]={word:#x}"));
+            push_word(&mut entry, &mut first, format_args!("[{label}]={word:#x}"));
         }
     }
 
-    if std::env::var_os("XENORA_CXCII_GLOBAL_TRACE").is_some() {
+    if phoenix_cxcii_global_trace_enabled() {
         for (label, address) in [
             ("pool", 0x1571bfcc8u64),
             ("queue", 0x1571bfce8u64),
             ("context", 0x1575d59c0u64),
         ] {
-            words.push(format!(
-                "[CXCII-{label}]={:x?}",
-                memory.read_u64(address).ok(),
-            ));
+            let value = memory.read_u64(address).ok();
+            push_word(&mut entry, &mut first, format_args!("[CXCII-{label}]={value:x?}"));
         }
     }
 
     PHOENIX_XCIII_RING.with(|ring| {
         let mut ring = ring.borrow_mut();
         if ring.len() == 192 { ring.pop_front(); }
-        ring.push_back(format!("[xciii-before] {registers} decoded={insn:?} {}", words.join(" ")));
+        ring.push_back(entry);
     });
 }
 
 fn phoenix_xciii_dump(cpu: &CpuState) {
     let clviii_dump =
-        std::env::var_os("XENORA_CLVIII_CALLBACK_TRACE").is_some()
-        && cpu.rip == 0x15247af2d;
+        cpu.rip == 0x15247af2d && phoenix_clviii_callback_trace_enabled();
 
     if phoenix_xciii_range().is_some_and(|(_, _, fault)| cpu.rip == fault)
         || clviii_dump
@@ -312,9 +378,13 @@ fn phoenix_xciii_dump(cpu: &CpuState) {
 
 
 fn emit_fault_diagnostics(phase: &str, reason: &ExitReason, cpu: &CpuState, memory: &GuestMemory) {
-    let all_faults = std::env::var_os("XENORA_FAULT_TRACE").is_some();
-    let null_fault = std::env::var_os("XENORA_NULL_FAULT_TRACE").is_some()
-        && matches!(reason, ExitReason::MemoryFault(MemoryError::UnmappedAddress(0)));
+    static ALL_FAULTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static NULL_FAULT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let all_faults =
+        *ALL_FAULTS.get_or_init(|| std::env::var_os("XENORA_FAULT_TRACE").is_some());
+    let null_fault = *NULL_FAULT.get_or_init(|| {
+        std::env::var_os("XENORA_NULL_FAULT_TRACE").is_some()
+    }) && matches!(reason, ExitReason::MemoryFault(MemoryError::UnmappedAddress(0)));
     if !all_faults && !null_fault {
         return;
     }
@@ -399,9 +469,7 @@ fn emit_fault_diagnostics(phase: &str, reason: &ExitReason, cpu: &CpuState, memo
 fn guest_fault_context(cpu: &CpuState, memory: &GuestMemory) -> String {
     let rsp = cpu.get(Register::Rsp);
 
-    if cpu.rip == 0x15247af2d
-        && std::env::var_os("XENORA_CLV_ACCOUNTING_TRACE").is_some()
-    {
+    if cpu.rip == 0x15247af2d && phoenix_clv_accounting_trace_enabled() {
         let start = rsp.checked_add(0x70)
             .and_then(|at| memory.read_u64(at).ok());
 
@@ -468,19 +536,35 @@ fn guest_fault_context(cpu: &CpuState, memory: &GuestMemory) -> String {
     }
 
 
-    let stack = (0..4u64)
-        .map(|index| rsp.checked_add(index * 8).and_then(|at| memory.read_u64(at).ok()))
-        .map(|value| value.map_or_else(|| "unreadable".to_owned(), |word| format!("{word:#x}")))
-        .collect::<Vec<_>>();
-    format!(
-        "[guest-context] rip={:#x} rsp={rsp:#x} rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rbp={:#x} rsi={:#x} rdi={:#x} r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x} flags={:?} stack=[{}]",
+    // One allocation instead of four per-word strings plus a join:
+    // write the stack slots straight into the result string. The
+    // emitted text is identical (`stack=[0x..,unreadable,...]`).
+    use std::fmt::Write as _;
+    let mut report = format!(
+        "[guest-context] rip={:#x} rsp={rsp:#x} rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rbp={:#x} rsi={:#x} rdi={:#x} r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x} flags={:?} stack=[",
         cpu.rip,
         cpu.get(Register::Rax), cpu.get(Register::Rbx), cpu.get(Register::Rcx),
         cpu.get(Register::Rdx), cpu.get(Register::Rbp), cpu.get(Register::Rsi),
         cpu.get(Register::Rdi), cpu.get(Register::R8), cpu.get(Register::R9),
         cpu.get(Register::R10), cpu.get(Register::R11), cpu.get(Register::R12),
         cpu.get(Register::R13), cpu.get(Register::R14), cpu.get(Register::R15),
-        cpu.flags, stack.join(",")
-    )
+        cpu.flags
+    );
+    for index in 0..4u64 {
+        if index > 0 {
+            report.push(',');
+        }
+        match rsp
+            .checked_add(index * 8)
+            .and_then(|at| memory.read_u64(at).ok())
+        {
+            Some(word) => {
+                let _ = write!(report, "{word:#x}");
+            }
+            None => report.push_str("unreadable"),
+        }
+    }
+    report.push(']');
+    report
 }
 

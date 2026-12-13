@@ -1474,6 +1474,39 @@ pub(super) fn release_semaphore_typed(
     Ok(1)
 }
 
+/// Stall-breaker token injection for a futex-style semaphore waiter
+/// (see `threads::force_semaphore_token_for_id`): adds one count to a
+/// `maximum > 1` semaphore sitting at zero and wakes its waiters. The
+/// guest futex loop re-CASes its lock word after waking, so a spurious
+/// token costs one failed CAS and a re-park; a lost release (releaser
+/// freed the word but its semaphore post never landed) is recovered.
+/// Token-as-lock semaphores (`maximum == 1`) are never forced.
+pub(super) fn force_semaphore_token(
+    state: &ServicesState,
+    waitable: &Arc<Mutex<Waitable>>,
+) -> bool {
+    let waitable_ptr = Arc::as_ptr(waitable) as u64;
+    {
+        let mut guard = waitable.lock().expect("guest waitable state");
+        let Waitable::Semaphore { count, maximum, .. } = &mut *guard else {
+            return false;
+        };
+        if *maximum <= 1 || *count != 0 {
+            return false;
+        }
+        *count += 1;
+    }
+    static FORCED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = FORCED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n == 1 || n % 1024 == 0 {
+        eprintln!(
+            "[stall-breaker] forced semaphore token ptr={waitable_ptr:#x} occurrence={n} (futex waiter parked past stall bound; guest CAS recheck arbitrates)"
+        );
+    }
+    wake_object_waiters(state);
+    true
+}
+
 pub(super) fn create_event_typed(
     state: &ServicesState,
     teb: u64,
@@ -2169,6 +2202,33 @@ mod tests {
         assert_eq!(poll(&state, &mut memory, semaphore), WAIT_OBJECT_0);
         assert_eq!(poll(&state, &mut memory, semaphore), WAIT_OBJECT_0);
         assert_eq!(poll(&state, &mut memory, semaphore), WAIT_TIMEOUT);
+    }
+
+    #[test]
+    fn force_semaphore_token_recovers_only_futex_semaphores_at_zero() {
+        let (state, mut memory) = test_state();
+        let arc_for = |handle: u64| {
+            let objects = state.objects.lock().expect("guest object state");
+            match objects.handles.get(&handle) {
+                Some(GuestObject::Waitable { state, .. }) => Arc::clone(state),
+                _other => panic!("expected waitable {handle:#x}"),
+            }
+        };
+        // Futex-style semaphore at zero: one forced token, consumed once.
+        let futex =
+            create_semaphore_typed(&state, &memory, TEST_TEB, 0, 0, 32767, 0, true).unwrap();
+        assert!(force_semaphore_token(&state, &arc_for(futex)));
+        assert_eq!(poll(&state, &mut memory, futex), WAIT_OBJECT_0);
+        assert_eq!(poll(&state, &mut memory, futex), WAIT_TIMEOUT);
+        // Not forced twice in a row while a token is already posted.
+        assert!(force_semaphore_token(&state, &arc_for(futex)));
+        assert!(!force_semaphore_token(&state, &arc_for(futex)));
+        assert_eq!(poll(&state, &mut memory, futex), WAIT_OBJECT_0);
+        // Token-as-lock semaphore (maximum 1) is never forced.
+        let token_lock =
+            create_semaphore_typed(&state, &memory, TEST_TEB, 0, 0, 1, 0, true).unwrap();
+        assert!(!force_semaphore_token(&state, &arc_for(token_lock)));
+        assert_eq!(poll(&state, &mut memory, token_lock), WAIT_TIMEOUT);
     }
 
     #[test]

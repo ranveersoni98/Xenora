@@ -1,4 +1,4 @@
-const SERVICE_PROVENANCE_CAP: usize = 32;
+const SERVICE_PROVENANCE_CAP: usize = 512;
 
 fn service_provenance_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

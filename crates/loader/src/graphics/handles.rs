@@ -280,6 +280,16 @@ pub struct GraphicsResource {
     pub texture_format: Option<TextureFormat>,
     /// Monotonic render generation incremented on genuine draw completion.
     pub rendered_epoch: u64,
+    /// Monotonic counter bumped when a host-visible guest write lands in
+    /// this resource's guest-backed span through Xenora's own write paths
+    /// (DirectStorage landings, copy commands, CPU map writes; see
+    /// [`GraphicsContext::note_guest_write`]). Distinct from
+    /// `rendered_epoch` (GPU draw completion): sampled-texture cache/hash
+    /// logic can key on `(handle, guest_write_epoch)` instead of
+    /// rehashing the full level whenever the epoch is unchanged.
+    /// CPU stores are counted inside `with_guest_write_epochs` and
+    /// published at scope exit. Keep content hashing for unobserved writes.
+    pub guest_write_epoch: u64,
     pub phoenix_v36_4_clear_epoch: u64,
     /// Last render generation presented explicitly via a swapchain.
     pub presented_epoch: u64,
@@ -293,6 +303,238 @@ pub struct GraphicsResource {
     pub last_gpu_completed_ns: u64,
     /// DXGI format code for swapchain back-buffers or resources (`28` = RGBA8).
     pub dxgi_format: u32,
+}
+
+impl GraphicsResource {
+    /// Advance the guest-write epoch by one (saturating at `u64::MAX`, so
+    /// equality checks against a previously sampled epoch stay sound) and
+    /// return the new value.
+    pub fn bump_guest_write_epoch(&mut self) -> u64 {
+        self.guest_write_epoch = self.guest_write_epoch.saturating_add(1);
+        self.guest_write_epoch
+    }
+
+    /// Record a guest write of `len` bytes at `address`: bump
+    /// `guest_write_epoch` and return `true` iff the written range
+    /// overlaps this resource's guest-backed span
+    /// `[guest_backing_addr, guest_backing_addr + data.len())`.
+    /// Unbacked and empty resources, zero-length writes, and ranges that
+    /// overflow `u64` never bump.
+    pub fn note_guest_write(&mut self, address: u64, len: u64) -> bool {
+        if len == 0 || self.data.is_empty() {
+            return false;
+        }
+        let Some(base) = self.guest_backing_addr else {
+            return false;
+        };
+        let (Some(span_end), Some(write_end)) = (
+            base.checked_add(self.data.len() as u64),
+            address.checked_add(len),
+        ) else {
+            return false;
+        };
+        if address < span_end && base < write_end {
+            self.bump_guest_write_epoch();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+// A slice borrows its GuestMemory exclusively. Use its address only as an
+// identity inside that borrow, never as a dereferenceable pointer. Collect
+// counts rather than one record per decoder store. Holding the graphics
+// mutex during guest execution would deadlock reentrant graphics imports.
+struct CpuWriteRange {
+    base: u64,
+    end: u64,
+    prefix_end: u64,
+    handle: GraphicsHandle,
+    stores: u64,
+}
+
+struct CpuWriteScope {
+    memory: usize,
+    ranges: Vec<CpuWriteRange>,
+    dirty: bool,
+}
+
+thread_local! {
+    static CPU_WRITES: std::cell::RefCell<Option<CpuWriteScope>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[inline]
+pub(crate) fn note_cpu_store(memory: &GuestMemory, address: u64, len: usize) {
+    if len == 0 {
+        return;
+    }
+    CPU_WRITES.with_borrow_mut(|slot| {
+        let Some(scope) = slot else { return };
+        if scope.memory != std::ptr::from_ref(memory) as usize {
+            return;
+        }
+        let ranges = &mut scope.ranges;
+        let Some(last) = ranges.last() else { return };
+        if address >= last.prefix_end {
+            return;
+        }
+        let Some(end) = address.checked_add(len as u64) else { return };
+        if end <= ranges[0].base {
+            return;
+        }
+        // Prefix maxima also reject gaps between disjoint spans. Overlapping
+        // views can begin before the immediate predecessor of this write.
+        let stop = ranges.partition_point(|r| r.base < end);
+        for r in ranges[..stop].iter_mut().rev() {
+            if r.prefix_end <= address {
+                break;
+            }
+            if address < r.end {
+                r.stores = r.stores.saturating_add(1);
+                scope.dirty = true;
+            }
+        }
+    });
+}
+
+struct PublishCpuWrites<'a> {
+    graphics: &'a Mutex<GraphicsContext>,
+    previous: Option<CpuWriteScope>,
+}
+
+impl Drop for PublishCpuWrites<'_> {
+    fn drop(&mut self) {
+        let Some(scope) = CPU_WRITES.replace(self.previous.take()) else { return };
+        if !scope.dirty {
+            return;
+        }
+        let mut graphics = self.graphics.lock().unwrap_or_else(|e| e.into_inner());
+        for range in scope.ranges {
+            if range.stores != 0
+                && let Some(r) = graphics.resources.get_mut(&range.handle)
+                && r.guest_backing_addr == Some(range.base)
+                && r.data.len() as u64 == range.end - range.base
+            {
+                r.guest_write_epoch = r.guest_write_epoch.saturating_add(range.stores);
+            }
+        }
+    }
+}
+
+impl GraphicsContext {
+    /// Count successful writes to guest virtual spans bound at entry. Run on
+    /// the same thread as the stores, outside the graphics lock. Changes are
+    /// published on return (including unwind) only for still-live bindings.
+    /// Bindings created during the closure participate from the next scope.
+    pub fn with_guest_write_epochs<T>(
+        graphics: &Mutex<Self>,
+        memory: &mut GuestMemory,
+        run: impl FnOnce(&mut GuestMemory) -> T,
+    ) -> T {
+        let mut ranges: Vec<_> = graphics.lock().unwrap_or_else(|e| e.into_inner())
+            .resources.iter().filter_map(|(&handle, r)| {
+                let base = r.guest_backing_addr?;
+                let end = base.checked_add(r.data.len() as u64)?;
+                (base < end).then_some(CpuWriteRange {
+                    base, end, prefix_end: 0, handle, stores: 0,
+                })
+            }).collect();
+        ranges.sort_unstable_by_key(|r| r.base);
+        let mut max_end = 0;
+        for range in &mut ranges {
+            max_end = max_end.max(range.end);
+            range.prefix_end = max_end;
+        }
+        let scope = CpuWriteScope {
+            memory: std::ptr::from_ref(memory) as usize,
+            ranges,
+            dirty: false,
+        };
+        let _publish = PublishCpuWrites {
+            graphics,
+            previous: CPU_WRITES.replace(Some(scope)),
+        };
+        run(memory)
+    }
+
+    /// Bump all overlapping live guest-backed resources immediately for
+    /// explicit graphics and DirectStorage publications.
+    pub fn note_guest_write(&mut self, address: u64, len: u64) -> Vec<GraphicsHandle> {
+        let mut bumped = Vec::new();
+        for (&handle, resource) in &mut self.resources {
+            if resource.note_guest_write(address, len) {
+                bumped.push(handle);
+            }
+        }
+        bumped
+    }
+
+    /// Current guest-write epoch of a live resource, for sampled-texture
+    /// cache keying; `None` for an unknown or stale handle.
+    pub fn guest_write_epoch(&self, handle: GraphicsHandle) -> Option<u64> {
+        self.resources.get(&handle).map(|r| r.guest_write_epoch)
+    }
+}
+
+#[test]
+fn guest_write_epoch_cpu_stores_publish_once_per_overlap() {
+    use crate::memory::MemoryPermissions;
+    let mut memory = GuestMemory::new();
+    for base in [0x10000, 0x11000] {
+        memory.map_region(base, 4096, MemoryPermissions::READ_WRITE).unwrap();
+    }
+    let mut other = memory.clone();
+    let mut g = GraphicsContext::new();
+    let device = g.create_device().unwrap();
+    let mut texture = |base| g.create_committed_texture2d(
+        device, 2, 2, 28, ResourceStates::COMMON, Some(base),
+    ).unwrap();
+    let a = texture(0x10ff8);
+    let b = texture(0x11000);
+    let c = texture(0x11ff8);
+    let graphics = Mutex::new(g);
+    GraphicsContext::with_guest_write_epochs(&graphics, &mut memory, |m| {
+        other.write_u32(0x11000, 99).unwrap();
+        m.guest_write_u32(0x10ff8, 1).unwrap();
+        m.write_u32(0x11008, 2).unwrap();
+        m.guest_write_bytes(0x10ffe, &[3; 4]).unwrap();
+        m.write_u32_bypass(0x11000, 4).unwrap();
+        m.wave51_fill_bytes(0x11000, 4, 5).unwrap();
+        m.write_bytes(0x11000, &[]).unwrap();
+        m.write_u8(0x11010, 6).unwrap();
+        m.write_u8(0x10ff7, 7).unwrap();
+        assert!(m.guest_write_bytes(0x11fff, &[8; 2]).is_err());
+        assert_eq!(m.read_u8(0x11fff).unwrap(), 0);
+        assert_eq!(m.read_u32(0x11000).unwrap(), 0x05050505);
+    });
+    let g = graphics.lock().unwrap();
+    assert_eq!(g.guest_write_epoch(a), Some(4));
+    assert_eq!(g.guest_write_epoch(b), Some(4));
+    assert_eq!(g.guest_write_epoch(c), Some(0));
+}
+
+#[test]
+fn note_guest_write_cpu_misses_do_not_publish() {
+    let mut m = GuestMemory::new();
+    m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+    let mut g = GraphicsContext::new();
+    let device = g.create_device().unwrap();
+    for base in [0x10100, 0x10e00] {
+        g.create_committed_texture2d(device, 2, 2, 28, ResourceStates::COMMON, Some(base)).unwrap();
+    }
+    let graphics = Mutex::new(g);
+    GraphicsContext::with_guest_write_epochs(&graphics, &mut m, |m| {
+        // The lock is deliberately held while stores miss below, between
+        // and above the two bindings. No store may take it recursively.
+        let _held = graphics.lock().unwrap();
+        for addr in [0x100fc, 0x10110, 0x10800, 0x10dfc, 0x10e10] {
+            m.guest_write_u32(addr, 42).unwrap();
+        }
+        CPU_WRITES.with_borrow(|slot| assert!(!slot.as_ref().unwrap().dirty));
+    });
+    CPU_WRITES.with_borrow(|slot| assert!(slot.is_none()));
 }
 
 /// Index size of an index buffer view, as `D3D12_INDEX_BUFFER_VIEW::Format`.

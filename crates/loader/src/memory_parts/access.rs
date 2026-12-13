@@ -186,6 +186,7 @@ impl GuestMemory {
                 .write(offset, &src[done..done + take]);
             done += take;
         }
+        crate::graphics::note_cpu_store(self, address, src.len());
         Ok(())
     }
 
@@ -242,6 +243,7 @@ impl GuestMemory {
         for (index, offset, take) in pieces {
             self.regions[index].data.wave51_fill(offset, take, byte);
         }
+        crate::graphics::note_cpu_store(self, address, len);
         Ok(())
     }
 
@@ -254,6 +256,7 @@ impl GuestMemory {
             let new_pages = self.regions[index].data.wave50_new_pages(range.start, src);
             self.wave50_check_new_pages(new_pages)?;
             self.regions[index].data.write(range.start, src);
+            crate::graphics::note_cpu_store(self, address, src.len());
             return Ok(());
         }
         let result = self.write_checked(address, src, Some("write"));
@@ -514,6 +517,7 @@ impl GuestMemory {
                 && let RegionData::Dense(bytes) = &mut region.data
             {
                 bytes[range].copy_from_slice(src);
+                crate::graphics::note_cpu_store(self, address, src.len());
                 return Ok(());
             }
         }

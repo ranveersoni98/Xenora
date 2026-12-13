@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Extended the env-gated graph-owner dump with the submit node's list (ptrs at `+0x88`, count at `+0x90`; per-node pending u16 `+0x8`, type `+0xb`, dependent count `+0x72`, classifier fields `+0xe0/+0xe1/+0xe2/+0xe4/+0xe8/+0xf0/+0xf7` from guest disassembly of the submit body PE `0x14509b3e0` and classifier PE `0x14509b890`), the latch-word array released by the completion path PE `0x144e53a50` (ptrs at `+0x98`, count at `+0xa8`; word value and handle at `+8` per entry), the latch handle at `+0x610`, and the group count at `+0xc`, to name which nodes keep the outstanding count (`+0xb0`, decremented only at PE `0x144e53a58`) at 123. Diagnostics only, off by default.
+
 - Extended the env-gated graph-owner dump's hash section from the first 16 keys to every occupied entry (index, key, and payload qword at entry+8; insert path at PE `0x141b8ea94` writes the key and increments used at `+0x62c`, find path probes by masked key), so the frozen registry's live entries can be named against the 123 outstanding count. Diagnostics only, off by default.
 
 - Extended the env-gated graph-owner dump with the owner's ring buffer (base at `+0x588`, stride `0xa8`, head/tail/modo u16s at `+0x598/+0x59c/+0x59e`, head entry qwords) and its open-addressing hash map (capacity `+0x628`, used keys `+0x62c`, entries base `+0x630` stride `0x10`), identified from guest disassembly of the owner cleanup/submit helpers (PE `0x1421b8bd0` ring walk, `0x141b8e670` hash find/insert with grow at 75% load). Diagnostics only, off by default.

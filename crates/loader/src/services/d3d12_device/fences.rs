@@ -222,6 +222,11 @@ fn null_event_wait_registration(
         );
         handle
     };
+    if std::env::var_os("XENORA_EVENT_TRACE").is_some_and(|v| v == "1") {
+        eprintln!(
+            "[event-trace] fence_null_event_registered handle={event:#x} ptr={waitable:p} fence={fence:?} value={value}"
+        );
+    }
     waits.push(NullEventFenceWait {
         graphics,
         fence,
@@ -339,6 +344,11 @@ fn park_null_event_fence_wait(
 ) -> Result<u64, ExitReason> {
     sweep_null_event_waits(state);
     let caller = null_event_caller_teb(state);
+    if std::env::var_os("XENORA_EVENT_TRACE").is_some_and(|v| v == "1") {
+        eprintln!(
+            "[event-trace] fence_null_event_park fence={fence:?} value={value} caller={caller:x?}"
+        );
+    }
     let Some((event, waitable)) = null_event_wait_registration(state, fence, value) else {
         // Handle table full: no wakeable entry can be recorded, so
         // keep the previous plain park (release then rides the

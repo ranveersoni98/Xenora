@@ -157,10 +157,23 @@ const DISPLAY_HDR_IID: [u8; 16] = [
 ];
 const DISPLAY_VTABLE_SLOTS: usize = 5;
 
+/// Accessibility/speech provider class and its interface id (probe measured
+/// in the 2026-12-13 title run; larp serves the same class). No voice is
+/// installed in Xenora's model, so enumeration never calls back and streams
+/// are silent.
+const SPEECH_CLASS: [u8; 16] = [
+    0x77, 0x19, 0x24, 0x3e, 0x37, 0x62, 0xe9, 0x41, 0x85, 0x59, 0x10, 0x2c, 0x2d, 0x99, 0x83, 0xf1,
+];
+const SPEECH_IID: [u8; 16] = [
+    0x73, 0xb3, 0x22, 0xd7, 0x4d, 0x8c, 0x92, 0x46, 0x9e, 0x51, 0xd6, 0xad, 0x9b, 0x37, 0xaa, 0x7d,
+];
+const SPEECH_VTABLE_SLOTS: usize = 22;
+
 /// Registration keys for the networking/display slot services; same rule
 /// as `SLOTS`: internal only, never a loadable guest module.
 const NETWORKING_SLOTS: &str = "xenora-gdk-networking-interface-slots.dll";
 const DISPLAY_SLOTS: &str = "xenora-gdk-display-interface-slots.dll";
+const SPEECH_SLOTS: &str = "xenora-gdk-speech-interface-slots.dll";
 
 /// The user provider's class id and its main interface id. The thunks pass
 /// the class id as the interface id too (as with `XThreadingImpl`); the main
@@ -358,6 +371,7 @@ enum InterfaceClass {
     Package,
     Networking,
     Display,
+    Speech,
 }
 
 #[derive(Default)]
@@ -370,6 +384,7 @@ struct Inner {
     package_objects: BTreeSet<u64>,
     networking_objects: BTreeSet<u64>,
     display_objects: BTreeSet<u64>,
+    speech_objects: BTreeSet<u64>,
     heap: Option<u64>,
     next_serial: u32,
     threading: VtableState,
@@ -378,6 +393,7 @@ struct Inner {
     package: VtableState,
     networking: VtableState,
     display: VtableState,
+    speech: VtableState,
     reports: VecDeque<ErrorRecord>,
     // Weak so a state-validated user slot (XUserGetState) can read the live
     // user table without a strong cycle back into this provider.
@@ -410,6 +426,7 @@ impl Inner {
             InterfaceClass::Package => self.package_objects.len(),
             InterfaceClass::Networking => self.networking_objects.len(),
             InterfaceClass::Display => self.display_objects.len(),
+            InterfaceClass::Speech => self.speech_objects.len(),
         };
         let bound = match class {
             InterfaceClass::Threading => self.threading.vtable.len() == THREADING_VTABLE_SLOTS,
@@ -418,6 +435,7 @@ impl Inner {
             InterfaceClass::Package => self.package.vtable.len() == PACKAGE_VTABLE_SLOTS,
             InterfaceClass::Networking => self.networking.vtable.len() == NETWORKING_VTABLE_SLOTS,
             InterfaceClass::Display => self.display.vtable.len() == DISPLAY_VTABLE_SLOTS,
+            InterfaceClass::Speech => self.speech.vtable.len() == SPEECH_VTABLE_SLOTS,
         };
         if live >= OBJECT_LIMIT || !bound {
             return Ok(None);
@@ -432,6 +450,7 @@ impl Inner {
             InterfaceClass::Package => &mut self.package,
             InterfaceClass::Networking => &mut self.networking,
             InterfaceClass::Display => &mut self.display,
+            InterfaceClass::Speech => &mut self.speech,
         };
         if state.address.is_none() {
             let size = state.vtable.len() * 8;
@@ -481,6 +500,9 @@ impl Inner {
             }
             InterfaceClass::Display => {
                 self.display_objects.insert(address);
+            }
+            InterfaceClass::Speech => {
+                self.speech_objects.insert(address);
             }
         }
         Ok(Some(address))
@@ -539,6 +561,8 @@ fn class_of(inner: &Arc<Mutex<Inner>>, object: u64) -> Option<InterfaceClass> {
         Some(InterfaceClass::Networking)
     } else if inner.display_objects.contains(&object) {
         Some(InterfaceClass::Display)
+    } else if inner.speech_objects.contains(&object) {
+        Some(InterfaceClass::Speech)
     } else {
         None
     }
@@ -672,6 +696,7 @@ fn dll_can_unload(inner: &Arc<Mutex<Inner>>) -> u64 {
         && inner.package_objects.is_empty()
         && inner.networking_objects.is_empty()
         && inner.display_objects.is_empty()
+        && inner.speech_objects.is_empty()
     {
         S_OK
     } else {
@@ -756,6 +781,8 @@ fn query_api_impl(
         (InterfaceClass::Networking, "XNetworkingImpl")
     } else if class == DISPLAY_HDR_CLASS {
         (InterfaceClass::Display, "XDisplayHdrImpl")
+    } else if class == SPEECH_CLASS {
+        (InterfaceClass::Speech, "XAccessibilityImpl")
     } else {
         trace(format_args!(
             "api=QueryApiImpl class={class:02x?} iid={iid:02x?} result=not-supported"
@@ -777,6 +804,9 @@ fn query_api_impl(
         }
         InterfaceClass::Display => {
             iid == DISPLAY_HDR_CLASS || iid == DISPLAY_HDR_IID || iid == IID_UNKNOWN
+        }
+        InterfaceClass::Speech => {
+            iid == SPEECH_CLASS || iid == SPEECH_IID || iid == IID_UNKNOWN
         }
     };
     if !known_iid {
@@ -836,6 +866,9 @@ fn query_interface(
         Some(InterfaceClass::Display) => {
             iid == DISPLAY_HDR_CLASS || iid == DISPLAY_HDR_IID || iid == IID_UNKNOWN
         }
+        Some(InterfaceClass::Speech) => {
+            iid == SPEECH_CLASS || iid == SPEECH_IID || iid == IID_UNKNOWN
+        }
         _ => iid == THREADING_CLASS || iid == IID_UNKNOWN,
     };
     if !known_iid {
@@ -880,6 +913,7 @@ fn release(
         && !inner.package_objects.contains(&object)
         && !inner.networking_objects.contains(&object)
         && !inner.display_objects.contains(&object)
+        && !inner.speech_objects.contains(&object)
     {
         return Ok(E_INVALIDARG);
     }
@@ -896,6 +930,7 @@ fn release(
         inner.package_objects.remove(&object);
         inner.networking_objects.remove(&object);
         inner.display_objects.remove(&object);
+        inner.speech_objects.remove(&object);
         if let Some(heap) = inner.heap.filter(|heap| memory.has_heap(*heap)) {
             memory.release_heap_allocation(heap, object);
         }
@@ -1220,6 +1255,93 @@ fn display_try_enable_hdr(inner: &Arc<Mutex<Inner>>, args: &Win64Args) -> u64 {
         return E_INVALIDARG;
     }
     2
+}
+
+/// Opaque synthesizer/stream handle values. They are never dereferenced by
+/// Xenora; every later speech call accepts and ignores them.
+const SPEECH_SYNTHESIZER: u64 = 0x51_0001;
+const SPEECH_STREAM: u64 = 0x51_0002;
+/// The one silent stream: a 16 kHz mono 16-bit WAVE header with no samples.
+const SPEECH_SILENCE: [u8; 44] = [
+    b'R', b'I', b'F', b'F', 0x24, 0, 0, 0, b'W', b'A', b'V', b'E', b'f', b'm', b't', b' ', 0x10, 0,
+    0, 0, 1, 0, 1, 0, 0x80, 0x3e, 0, 0, 0x00, 0x7d, 0, 0, 2, 0, 16, 0, b'd', b'a', b't', b'a', 0,
+    0, 0, 0,
+];
+
+/// Speech enumerate-voices: no voice is installed, so the callback never
+/// runs (reference offline model); the call itself answers `S_OK`.
+fn speech_enumerate_voices(inner: &Arc<Mutex<Inner>>, args: &Win64Args) -> u64 {
+    if owned(inner, args.rcx) { S_OK } else { E_INVALIDARG }
+}
+
+/// Speech create-synthesizer / create-stream: write the opaque handle.
+fn speech_write_handle(
+    inner: &Arc<Mutex<Inner>>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+    handle: u64,
+) -> Result<u64, ExitReason> {
+    if !owned(inner, args.rcx) {
+        return Ok(E_INVALIDARG);
+    }
+    if args.r9 == 0 {
+        return Ok(E_POINTER);
+    }
+    memory.check_write(args.r9, 8).map_err(fault)?;
+    memory.write_u64(args.r9, handle).map_err(fault)?;
+    Ok(S_OK)
+}
+
+/// Speech close / set-voice calls: accepted and ignored.
+fn speech_accept(inner: &Arc<Mutex<Inner>>, args: &Win64Args) -> u64 {
+    if owned(inner, args.rcx) { S_OK } else { E_INVALIDARG }
+}
+
+/// Speech stream size: the silent WAVE length.
+fn speech_stream_size(
+    inner: &Arc<Mutex<Inner>>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    if !owned(inner, args.rcx) {
+        return Ok(E_INVALIDARG);
+    }
+    if args.r8 == 0 {
+        return Ok(E_POINTER);
+    }
+    memory.check_write(args.r8, 8).map_err(fault)?;
+    memory
+        .write_u64(args.r8, SPEECH_SILENCE.len() as u64)
+        .map_err(fault)?;
+    Ok(S_OK)
+}
+
+/// Speech stream data: copy the silent WAVE when the buffer fits, else the
+/// insufficient-buffer error. `used` (5th arg) receives the byte count.
+fn speech_stream_data(
+    inner: &Arc<Mutex<Inner>>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    if !owned(inner, args.rcx) {
+        return Ok(E_INVALIDARG);
+    }
+    let size = args.r8 as usize;
+    let buffer = args.r9;
+    if buffer == 0 || size < SPEECH_SILENCE.len() {
+        return Ok(E_NOT_SUFFICIENT_BUFFER);
+    }
+    memory
+        .write_bytes(buffer, &SPEECH_SILENCE)
+        .map_err(fault)?;
+    let used = args.get(4, memory).map_err(fault)?;
+    if used != 0 {
+        memory.check_write(used, 8).map_err(fault)?;
+        memory
+            .write_u64(used, SPEECH_SILENCE.len() as u64)
+            .map_err(fault)?;
+    }
+    Ok(S_OK)
 }
 
 /// `XPersistentLocalStorageGetPathSize(&size)`.
@@ -1665,6 +1787,16 @@ impl PrivateRuntimeApi {
             .is_empty()
         {
             self.bind_display_slots(registry)?;
+        }
+        if self
+            .inner
+            .lock()
+            .map_err(|_| "private runtime state poisoned")?
+            .speech
+            .vtable
+            .is_empty()
+        {
+            self.bind_speech_slots(registry)?;
         }
         Ok(())
     }
@@ -2365,6 +2497,112 @@ impl PrivateRuntimeApi {
             .lock()
             .map_err(|_| "private runtime state poisoned")?;
         inner.display.vtable = vtable;
+        Ok(())
+    }
+
+    /// Bind the accessibility/speech class's 22 slots. No voice is installed
+    /// in Xenora's model: enumeration answers `S_OK` and never invokes its
+    /// callback, synthesizer/stream handles are opaque sentinels that every
+    /// later call accepts and ignores, and streams report one silent 44-byte
+    /// WAVE. Closed-captions/high-contrast/speech-to-text slots stay
+    /// `E_NOTIMPL` stubs, as in the reference model.
+    fn bind_speech_slots(&self, registry: &mut ImportRegistry) -> Result<(), &'static str> {
+        const NAMES: [&str; 19] = [
+            "XSpeechSlot3",
+            "XSpeechSlot4",
+            "XSpeechSlot5",
+            "XSpeechSlot6",
+            "XSpeechSlot7",
+            "XSpeechEnumerateVoices",
+            "XSpeechCreateSynthesizer",
+            "XSpeechCloseSynthesizer",
+            "XSpeechSetDefaultVoice",
+            "XSpeechSetCustomVoice",
+            "XSpeechCreateStream",
+            "XSpeechCloseStream",
+            "XSpeechGetStreamSize",
+            "XSpeechGetStreamData",
+            "XSpeechSlot17",
+            "XSpeechSlot18",
+            "XSpeechSlot19",
+            "XSpeechSlot20",
+            "XSpeechCreateStreamSsml",
+        ];
+        if registry.is_image_provider(SPEECH_SLOTS) {
+            return Err("interface slot ownership conflict");
+        }
+        for name in ["QueryInterface", "AddRef", "Release"]
+            .into_iter()
+            .chain(NAMES)
+        {
+            if registry.has_binding(SPEECH_SLOTS, name) {
+                return Err("interface slot ownership conflict");
+            }
+        }
+        let mut vtable = Vec::with_capacity(SPEECH_VTABLE_SLOTS);
+        self.register_iunknown_slots(registry, SPEECH_SLOTS, &mut vtable)?;
+        for name in NAMES {
+            let shared = Arc::clone(&self.inner);
+            match name {
+                "XSpeechEnumerateVoices" => registry.register_with_status(
+                    SPEECH_SLOTS,
+                    name,
+                    ServiceStatus::Partial,
+                    move |args, _, _| Ok(speech_enumerate_voices(&shared, args)),
+                ),
+                "XSpeechCreateSynthesizer" => registry.register_with_status(
+                    SPEECH_SLOTS,
+                    name,
+                    ServiceStatus::Partial,
+                    move |args, _, memory| {
+                        speech_write_handle(&shared, args, memory, SPEECH_SYNTHESIZER)
+                    },
+                ),
+                "XSpeechCreateStream" | "XSpeechCreateStreamSsml" => {
+                    registry.register_with_status(
+                        SPEECH_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, memory| {
+                            speech_write_handle(&shared, args, memory, SPEECH_STREAM)
+                        },
+                    )
+                }
+                "XSpeechCloseSynthesizer"
+                | "XSpeechCloseStream"
+                | "XSpeechSetDefaultVoice"
+                | "XSpeechSetCustomVoice" => registry.register_with_status(
+                    SPEECH_SLOTS,
+                    name,
+                    ServiceStatus::Partial,
+                    move |args, _, _| Ok(speech_accept(&shared, args)),
+                ),
+                "XSpeechGetStreamSize" => registry.register_with_status(
+                    SPEECH_SLOTS,
+                    name,
+                    ServiceStatus::Partial,
+                    move |args, _, memory| speech_stream_size(&shared, args, memory),
+                ),
+                "XSpeechGetStreamData" => registry.register_with_status(
+                    SPEECH_SLOTS,
+                    name,
+                    ServiceStatus::Partial,
+                    move |args, _, memory| speech_stream_data(&shared, args, memory),
+                ),
+                _ => registry.register_with_status(
+                    SPEECH_SLOTS,
+                    name,
+                    ServiceStatus::Stub,
+                    move |args, _, _| Ok(not_implemented(&shared, args)),
+                ),
+            };
+            vtable.push(expose(registry, SPEECH_SLOTS, name)?);
+        }
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "private runtime state poisoned")?;
+        inner.speech.vtable = vtable;
         Ok(())
     }
 
@@ -3118,5 +3356,103 @@ mod tests {
         cpu.set(Register::R9, 0);
         assert_eq!(slot_call(&mut cpu, &mut memory, 2), 0);
         assert_eq!(private.inner.lock().unwrap().user_objects.len(), 0);
+    }
+
+    #[test]
+    fn speech_class_is_served_and_answers_offline() {
+        let (_state, registry, private, mut memory) = setup();
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                "InitializeApiImplEx2",
+                [10002, 7901, 2, 0]
+            ),
+            S_OK
+        );
+        // The exact class/IID byte pair the title probed in the measured run.
+        memory.write_bytes(0x10000, &SPEECH_CLASS).unwrap();
+        memory.write_bytes(0x10010, &SPEECH_IID).unwrap();
+        memory.write_u64(0x10020, u64::MAX).unwrap();
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                "QueryApiImpl",
+                [0x10000, 0x10010, 0x10020, 0]
+            ),
+            S_OK
+        );
+        let object = memory.read_u64(0x10020).unwrap();
+        assert_ne!(object, 0);
+        let vtable = memory.read_u64(object).unwrap();
+        for slot in 0..SPEECH_VTABLE_SLOTS {
+            assert_ne!(
+                memory.read_u64(vtable + slot as u64 * 8).unwrap(),
+                0,
+                "slot {slot}"
+            );
+        }
+
+        let mut cpu = CpuState::new(0x1000, 0x8000);
+        let slot_call = |cpu: &mut CpuState, memory: &mut GuestMemory, slot: usize| {
+            let method = memory.read_u64(vtable + slot as u64 * 8).unwrap();
+            cpu.set(Register::Rsp, 0x10100);
+            memory.write_u64(0x10100, RETURN).unwrap();
+            registry.dispatch(method, cpu, memory).unwrap();
+            assert_eq!(cpu.rip, RETURN);
+            cpu.get(Register::Rax)
+        };
+
+        // Slot 8 (0x40) enumerate voices: S_OK, callback never invoked.
+        cpu.set(Register::Rcx, object);
+        cpu.set(Register::Rdx, 0x10110);
+        cpu.set(Register::R8, 0x10118);
+        cpu.set(Register::R9, 0);
+        assert_eq!(slot_call(&mut cpu, &mut memory, 8), S_OK);
+
+        // Slot 9 (0x48) create synthesizer: opaque non-null handle.
+        cpu.set(Register::Rcx, object);
+        cpu.set(Register::Rdx, 0);
+        cpu.set(Register::R8, 0);
+        cpu.set(Register::R9, 0x10120);
+        assert_eq!(slot_call(&mut cpu, &mut memory, 9), S_OK);
+        assert_eq!(memory.read_u64(0x10120).unwrap(), SPEECH_SYNTHESIZER);
+
+        // Slot 13 (0x68) create stream from text: opaque handle, words unread.
+        cpu.set(Register::Rcx, object);
+        cpu.set(Register::Rdx, SPEECH_SYNTHESIZER);
+        cpu.set(Register::R8, 0x10130);
+        cpu.set(Register::R9, 0x10128);
+        assert_eq!(slot_call(&mut cpu, &mut memory, 13), S_OK);
+        assert_eq!(memory.read_u64(0x10128).unwrap(), SPEECH_STREAM);
+
+        // Slot 15 (0x78) stream size: the silent WAVE length.
+        cpu.set(Register::Rcx, object);
+        cpu.set(Register::Rdx, SPEECH_STREAM);
+        cpu.set(Register::R8, 0x10138);
+        cpu.set(Register::R9, 0);
+        assert_eq!(slot_call(&mut cpu, &mut memory, 15), S_OK);
+        assert_eq!(memory.read_u64(0x10138).unwrap(), 44);
+
+        // Slot 16 (0x80) stream data: copies the silent WAVE, reports used.
+        cpu.set(Register::Rcx, object);
+        cpu.set(Register::Rdx, SPEECH_STREAM);
+        cpu.set(Register::R8, 44);
+        cpu.set(Register::R9, 0x10140);
+        memory.write_u64(0x10100 + 40, 0x10170).unwrap();
+        assert_eq!(slot_call(&mut cpu, &mut memory, 16), S_OK);
+        let mut wave = [0u8; 44];
+        memory.read_bytes(0x10140, &mut wave).unwrap();
+        assert_eq!(&wave, &SPEECH_SILENCE);
+        assert_eq!(memory.read_u64(0x10170).unwrap(), 44);
+
+        // Slot 2 Release frees the speech object.
+        cpu.set(Register::Rcx, object);
+        cpu.set(Register::Rdx, 0);
+        cpu.set(Register::R8, 0);
+        cpu.set(Register::R9, 0);
+        assert_eq!(slot_call(&mut cpu, &mut memory, 2), 0);
+        assert_eq!(private.inner.lock().unwrap().speech_objects.len(), 0);
     }
 }

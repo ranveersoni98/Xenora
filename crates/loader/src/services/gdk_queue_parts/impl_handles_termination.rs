@@ -11,8 +11,14 @@ impl QueueHandles {
             {
                 worker.finished = true;
                 finished.push((worker.owner, worker.port, worker.kind));
-                if let CallbackKind::XAsyncRunWork { block } = worker.kind {
-                    completed_runs.push((block, exit_code));
+                match worker.kind {
+                    CallbackKind::XAsyncRunWork { block } => {
+                        completed_runs.push((block, None, exit_code));
+                    }
+                    CallbackKind::XAsyncScheduleWork { block, generation } => {
+                        completed_runs.push((block, Some(generation), exit_code));
+                    }
+                    _ => {}
                 }
             }
         }

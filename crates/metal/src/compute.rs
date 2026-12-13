@@ -823,7 +823,10 @@ impl NativeCompute {
     /// Creates an `MTL4Compiler` for this device when the runtime supports it.
     ///
     /// Returns `None` below macOS 26, when the device does not respond to
-    /// `newCompilerWithDescriptor:error:`, or when creation fails.
+    /// `newCompilerWithDescriptor:error:`, when creation fails (the
+    /// `NSError` is logged, not discarded), or when the returned compiler
+    /// belongs to a different device and is rejected instead of being
+    /// handed to later pipeline creation.
     // used by MTL4 spike step
     #[allow(dead_code)]
     pub(crate) fn new_metal4_compiler(&self) -> Option<Retained<ProtocolObject<dyn MTL4Compiler>>> {
@@ -839,9 +842,23 @@ impl NativeCompute {
         }
         autoreleasepool(|_| {
             let descriptor = MTL4CompilerDescriptor::new();
-            self.device
-                .newCompilerWithDescriptor_error(&descriptor)
-                .ok()
+            descriptor.setLabel(Some(&NSString::from_str("xenora.mtl4.compiler")));
+            let compiler = match self.device.newCompilerWithDescriptor_error(&descriptor) {
+                Ok(compiler) => compiler,
+                Err(error) => {
+                    eprintln!(
+                        "xenora-metal: MTL4Compiler creation failed: {}",
+                        error.localizedDescription()
+                    );
+                    return None;
+                }
+            };
+            let compiler_device = compiler.device();
+            if !std::ptr::eq(Retained::as_ptr(&compiler_device), &*self.device) {
+                eprintln!("xenora-metal: MTL4Compiler belongs to a different device; rejecting it");
+                return None;
+            }
+            Some(compiler)
         })
     }
 

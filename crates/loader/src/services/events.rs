@@ -825,11 +825,44 @@ fn consumable_latch_present(waitable: &Waitable) -> bool {
 /// `PulseEvent` epochs aligned with `waitables`, taken before the wait
 /// is first evaluated so a pulse landing between the evaluation and the
 /// park is recorded as the waiter's snapshot being advanced, never lost.
+/// Every epoch is read under one hold of all distinct waitables, in
+/// pointer order like `try_satisfy_pulsed`, so the snapshot is a single
+/// cut: a pulse landing while the waiter is inside its wait call counts
+/// for every member, or for none. Reading one lock at a time gave each
+/// member its own cut — a pulse arriving between two reads was
+/// already-seen for the later member, hanging a wait-all
+/// movie-to-gameplay transition whose pulses land back to back.
+/// Duplicated handles share the epoch read at their lowest index.
 fn pulse_snapshot(waitables: &[&Arc<Mutex<Waitable>>]) -> Vec<u64> {
-    waitables
+    let mut order: Vec<(usize, &Arc<Mutex<Waitable>>)> = waitables
         .iter()
-        .map(|object| object.lock().expect("guest waitable state").pulse_epoch())
-        .collect()
+        .enumerate()
+        .map(|(index, object)| (index, *object))
+        .collect();
+    order.sort_by_key(|(_, object)| Arc::as_ptr(*object) as usize);
+    let mut distinct: Vec<(usize, &Arc<Mutex<Waitable>>)> = Vec::with_capacity(order.len());
+    for entry in order {
+        if !distinct
+            .iter()
+            .any(|(_, object)| Arc::ptr_eq(object, entry.1))
+        {
+            distinct.push(entry);
+        }
+    }
+    let mut guards = Vec::with_capacity(distinct.len());
+    for (_, object) in &distinct {
+        guards.push(object.lock().expect("guest waitable state"));
+    }
+    let mut epochs = vec![0; waitables.len()];
+    for (index, object) in waitables.iter().enumerate() {
+        if let Some(position) = distinct
+            .iter()
+            .position(|(_, other)| Arc::ptr_eq(other, object))
+        {
+            epochs[index] = guards[position].pulse_epoch();
+        }
+    }
+    epochs
 }
 
 fn wait_for_resolved_objects(
@@ -2517,6 +2550,28 @@ mod tests {
         );
         assert_eq!(
             resume_wait(&state, TEST_TEB + 0x2000),
+            Some(Ok(WAIT_OBJECT_0))
+        );
+        assert_eq!(poll(&state, &mut memory, event), WAIT_TIMEOUT);
+    }
+
+    #[test]
+    fn pulse_snapshot_one_cut_shared_by_duplicate_handles() {
+        // A duplicated handle shares the single epoch read for its
+        // waitable: one pulse while parked on the duplicate wait-any
+        // satisfies it once at the lowest index and latches nothing.
+        let (state, mut memory) = test_state();
+        let event = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
+        let waitable = waitable_arc(&state, event);
+        park_wait(
+            &state,
+            TEST_TEB + 0x1000,
+            vec![Arc::clone(&waitable), waitable],
+            false,
+        );
+        assert_eq!(pulse_event_typed(&state, TEST_TEB, event).unwrap(), 1);
+        assert_eq!(
+            resume_wait(&state, TEST_TEB + 0x1000),
             Some(Ok(WAIT_OBJECT_0))
         );
         assert_eq!(poll(&state, &mut memory, event), WAIT_TIMEOUT);

@@ -662,12 +662,58 @@ fn record_load(
     Ok(())
 }
 
+/// LEGACY_NEUTRAL guard for a pixel-stage `v_mul_legacy_f32` whose constant
+/// factor is `src0` (the only immediate-capable operand of `VectorAlu`).
+/// ForjaVI #13 measured the unguarded plain-product patch at ~5% on M1 Max,
+/// with `0 * inf/NaN` as its sole deviation from legacy semantics: that
+/// deviation is unreachable when the constant is finite and non-zero, i.e.
+/// its exponent (bits 23..30) is in `1..=254`. Exponent `0` (zero or
+/// subnormal; Apple7-10 flush FP32 subnormals) and `0xff` (inf/NaN, where
+/// the legacy rule must keep `0 * inf == 0`) keep the rejection.
+/// <https://github.com/devkingsos/ForjaVI/issues/13>
+fn legacy_mul_constant_is_plain_exact(src0: VectorSource) -> bool {
+    matches!(
+        src0,
+        VectorSource::Immediate(bits) if (1..=254).contains(&((bits >> 23) & 0xff))
+    )
+}
+
+/// Refuse a pixel vector-ALU read of a VGPR no earlier pixel instruction
+/// wrote. The vertex stage already refuses this at compile time; the pixel
+/// stage previously emitted MSL whose `phoenix_vread` validity check could
+/// only fault (and discard the fragment) at run time, i.e. the pipeline was
+/// accepted but belonged to a class that can never produce a color.
+///
+/// Lesson from ViceViewerVI's fxdb viewer: a pass stage slot naming a
+/// missing program is refused as "none" (`-1`) rather than aliased to
+/// whatever happens to be there, and out-of-range technique bounds throw
+/// instead of opening (`Fxdb.Parse` in `src/Core/Fxdb.cs`).
+/// <https://github.com/rpfexplorer/ViceViewerVI/blob/main/src/Core/Fxdb.cs>
+fn pixel_reads_written(written: &[bool; 256], src0: VectorSource, src1: u8) -> Result<(), String> {
+    if matches!(src0, VectorSource::Dpp(_)) {
+        return Err("graphics does not admit DPP sources".into());
+    }
+    use_vgpr(written, src0)?;
+    if !written[usize::from(src1)] {
+        return Err("pixel vector ALU reads an uninitialized VGPR".into());
+    }
+    Ok(())
+}
+
+fn pixel_export_reads_written(written: &[bool; 256], source: u8) -> Result<(), String> {
+    if !written[usize::from(source)] {
+        return Err("pixel export reads an uninitialized VGPR".into());
+    }
+    Ok(())
+}
+
 fn analyse_pixel(nodes: &[DecodedInstruction]) -> Result<Stage, String> {
     let mut parameters = 0u16;
     let mut color_targets = 0u8;
     let mut compressed_targets = 0u8;
     let mut done_seen = false;
     let mut components = [false; 4];
+    let mut written = [false; 256];
     for d in nodes {
         match d.instruction {
             Instruction::VectorNop
@@ -679,6 +725,7 @@ fn analyse_pixel(nodes: &[DecodedInstruction]) -> Result<Stage, String> {
                 ..
             } => {}
             Instruction::InterpolateMove {
+                dst,
                 parameter,
                 attribute,
                 component,
@@ -692,11 +739,31 @@ fn analyse_pixel(nodes: &[DecodedInstruction]) -> Result<Stage, String> {
                 }
                 parameters |= 1u16 << attribute;
                 components[usize::from(component)] = true;
+                written[usize::from(dst)] = true;
             }
             Instruction::VectorAlu {
                 op: VectorAluOp::CvtPkrtzF16F32,
-                ..
-            } => {}
+                dst,
+                src0,
+                src1,
+            } => {
+                pixel_reads_written(&written, src0, src1)?;
+                written[usize::from(dst)] = true;
+            }
+            Instruction::VectorAlu {
+                op: VectorAluOp::MulLegacyF32,
+                dst,
+                src0,
+                src1,
+            } => {
+                if !legacy_mul_constant_is_plain_exact(src0) {
+                    return Err("legacy multiply without a finite non-zero constant factor \
+                         is not admitted (LEGACY_NEUTRAL guard)"
+                        .into());
+                }
+                pixel_reads_written(&written, src0, src1)?;
+                written[usize::from(dst)] = true;
+            }
             Instruction::NativeCompressedExport {
                 target,
                 sources,
@@ -706,13 +773,19 @@ fn analyse_pixel(nodes: &[DecodedInstruction]) -> Result<Stage, String> {
                 if sources.iter().any(|&src| src > 250) {
                     return Err("compressed export source exceeds the VGPR bank".into());
                 }
+                for &source in &sources {
+                    pixel_export_reads_written(&written, source)?;
+                }
                 record_color(&mut color_targets, &mut done_seen, target, done)?;
                 compressed_targets |= 1 << target;
             }
             Instruction::Export {
                 target: ExportTarget::RenderTarget { index, done },
-                ..
+                sources,
             } => {
+                for &source in &sources {
+                    pixel_export_reads_written(&written, source)?;
+                }
                 record_color(&mut color_targets, &mut done_seen, index, done)?;
             }
             Instruction::EndProgram if done_seen => {}
@@ -1012,6 +1085,7 @@ fn emit_vertex(nodes: &[DecodedInstruction]) -> Result<String, String> {
 }
 
 fn emit_pixel(nodes: &[DecodedInstruction]) -> Result<String, String> {
+    let mut written = [false; 256];
     let mut body = String::new();
     for (index, d) in nodes.iter().enumerate() {
         let next = next_offset(nodes, index);
@@ -1031,6 +1105,7 @@ fn emit_pixel(nodes: &[DecodedInstruction]) -> Result<String, String> {
                     body,
                     "v[{dst}]=as_type<uint>(in.param{attribute}[{component}]); vvalid[{dst}]=true;"
                 );
+                written[usize::from(dst)] = true;
             }
             Instruction::VectorAlu {
                 op: VectorAluOp::CvtPkrtzF16F32,
@@ -1038,11 +1113,32 @@ fn emit_pixel(nodes: &[DecodedInstruction]) -> Result<String, String> {
                 src0,
                 src1,
             } => {
+                pixel_reads_written(&written, src0, src1)?;
                 let _ = writeln!(
                     body,
                     "v[{dst}]=xenora_pkrtz_f16({}, phoenix_vread(v,vvalid,{src1}u,fault)); vvalid[{dst}]=true;",
                     vector_source(src0)?
                 );
+                written[usize::from(dst)] = true;
+            }
+            Instruction::VectorAlu {
+                op: VectorAluOp::MulLegacyF32,
+                dst,
+                src0,
+                src1,
+            } => {
+                if !legacy_mul_constant_is_plain_exact(src0) {
+                    return Err("legacy multiply without a finite non-zero constant factor \
+                         is not admitted (LEGACY_NEUTRAL guard)"
+                        .into());
+                }
+                pixel_reads_written(&written, src0, src1)?;
+                let _ = writeln!(
+                    body,
+                    "v[{dst}]=as_type<uint>(as_type<float>({})*as_type<float>(phoenix_vread(v,vvalid,{src1}u,fault))); vvalid[{dst}]=true;",
+                    vector_source(src0)?
+                );
+                written[usize::from(dst)] = true;
             }
             Instruction::NativeCompressedExport {
                 target,
@@ -1050,6 +1146,9 @@ fn emit_pixel(nodes: &[DecodedInstruction]) -> Result<String, String> {
                 done: _,
                 valid_mask: true,
             } => {
+                for &source in &sources {
+                    pixel_export_reads_written(&written, source)?;
+                }
                 let _ = writeln!(
                     body,
                     "{{ uint p0=phoenix_vread(v,vvalid,{}u,fault); uint p1=phoenix_vread(v,vvalid,{}u,fault); out.color{target}=half4(as_type<half>(ushort(p0&0xffffu)), as_type<half>(ushort(p0>>16u)), as_type<half>(ushort(p1&0xffffu)), as_type<half>(ushort(p1>>16u))); color_written|=(1u<<{target}u); }}",
@@ -1060,6 +1159,9 @@ fn emit_pixel(nodes: &[DecodedInstruction]) -> Result<String, String> {
                 target: ExportTarget::RenderTarget { index, .. },
                 sources: [r, g, b, a],
             } => {
+                for source in [r, g, b, a] {
+                    pixel_export_reads_written(&written, source)?;
+                }
                 let _ = writeln!(
                     body,
                     "out.color{index}=as_type<float4>(uint4(phoenix_vread(v,vvalid,{r}u,fault),phoenix_vread(v,vvalid,{g}u,fault),phoenix_vread(v,vvalid,{b}u,fault),phoenix_vread(v,vvalid,{a}u,fault))); color_written|=(1u<<{index}u);"
@@ -1835,6 +1937,173 @@ mod tests {
         assert_eq!(rect_source_vertex_count(6), Some(3));
         assert_eq!(rect_source_vertex_count(12), Some(6));
         assert_eq!(rect_source_vertex_count(3), None);
+    }
+
+    #[test]
+    fn legacy_mul_plain_only_with_finite_nonzero_constant() {
+        // Guard truth table: exponent 1..=254 is plain-exact; 0 (zero or
+        // subnormal) and 0xff (inf/NaN) are not.
+        for (bits, plain) in [
+            (0x3f80_0000u32, true), // 1.0
+            (0xbf80_0000, true),    // -1.0
+            (0x0080_0000, true),    // smallest normal, exponent 1
+            (0x7f7f_ffff, true),    // largest finite, exponent 254
+            (0x0000_0000, false),   // 0.0: legacy zero rule decides 0 * inf
+            (0x8000_0000, false),   // -0.0
+            (0x0000_0001, false),   // subnormal, exponent 0
+            (0x7f80_0000, false),   // +inf, exponent 0xff
+            (0x7fc0_0000, false),   // NaN
+        ] {
+            assert_eq!(
+                legacy_mul_constant_is_plain_exact(VectorSource::Immediate(bits)),
+                plain,
+                "{bits:#010x}"
+            );
+        }
+        assert!(!legacy_mul_constant_is_plain_exact(VectorSource::Register(
+            0
+        )));
+
+        let pixel = |factor: VectorSource| {
+            vec![
+                Instruction::InterpolateMove {
+                    dst: 0,
+                    parameter: 2,
+                    attribute: 0,
+                    component: 0,
+                },
+                Instruction::VectorAlu {
+                    op: VectorAluOp::MulLegacyF32,
+                    dst: 1,
+                    src0: factor,
+                    src1: 0,
+                },
+                Instruction::Export {
+                    target: ExportTarget::RenderTarget {
+                        index: 0,
+                        done: true,
+                    },
+                    sources: [1, 1, 1, 1],
+                },
+                Instruction::EndProgram,
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, instruction)| DecodedInstruction {
+                offset: i * 4,
+                byte_len: 4,
+                instruction,
+            })
+            .collect::<Vec<_>>()
+        };
+        let accepted = pixel(VectorSource::Immediate(0x3f80_0000));
+        analyse_pixel(&accepted).expect("guarded legacy multiply is admitted");
+        let body = emit_pixel(&accepted).expect("guarded legacy multiply emits");
+        assert!(
+            body.contains("as_type<float>(0x3f800000u)*as_type<float>"),
+            "{body}"
+        );
+        for factor in [
+            VectorSource::Immediate(0x7f80_0000),
+            VectorSource::Immediate(0),
+            VectorSource::Register(0),
+        ] {
+            let rejected = pixel(factor);
+            assert!(analyse_pixel(&rejected).is_err(), "{factor:?}");
+            assert!(emit_pixel(&rejected).is_err(), "{factor:?}");
+        }
+    }
+
+    #[test]
+    fn pixel_read_of_unwritten_vgpr_is_refused() {
+        // ViceViewerVI fxdb lesson (Fxdb.Parse): a slot naming a missing
+        // program is refused as none, never aliased to unrelated state.
+        // The pixel analogue: reading a VGPR no earlier instruction wrote
+        // must be refused at compile time, not emitted as a fragment that
+        // only faults/discards at run time.
+        let nodes = |program: Vec<Instruction>| {
+            program
+                .into_iter()
+                .enumerate()
+                .map(|(i, instruction)| DecodedInstruction {
+                    offset: i * 4,
+                    byte_len: 4,
+                    instruction,
+                })
+                .collect::<Vec<_>>()
+        };
+        let interp = Instruction::InterpolateMove {
+            dst: 0,
+            parameter: 2,
+            attribute: 0,
+            component: 0,
+        };
+        let export = |sources: [u8; 4]| Instruction::Export {
+            target: ExportTarget::RenderTarget {
+                index: 0,
+                done: true,
+            },
+            sources,
+        };
+        // Accepted chain: interp writes v0, cvt reads v0/v0 and writes v1,
+        // the plain export reads only v1.
+        let accepted = nodes(vec![
+            interp,
+            Instruction::VectorAlu {
+                op: VectorAluOp::CvtPkrtzF16F32,
+                dst: 1,
+                src0: VectorSource::Register(0),
+                src1: 0,
+            },
+            export([1, 1, 1, 1]),
+            Instruction::EndProgram,
+        ]);
+        analyse_pixel(&accepted).expect("written pixel chain is admitted");
+        emit_pixel(&accepted).expect("written pixel chain emits");
+
+        for rejected in [
+            // cvt reads unwritten v9 as src1.
+            nodes(vec![
+                interp,
+                Instruction::VectorAlu {
+                    op: VectorAluOp::CvtPkrtzF16F32,
+                    dst: 1,
+                    src0: VectorSource::Register(0),
+                    src1: 9,
+                },
+                export([1, 1, 1, 1]),
+                Instruction::EndProgram,
+            ]),
+            // Legacy multiply with a plain-exact constant (guard passes)
+            // still refuses an unwritten src1.
+            nodes(vec![
+                interp,
+                Instruction::VectorAlu {
+                    op: VectorAluOp::MulLegacyF32,
+                    dst: 1,
+                    src0: VectorSource::Immediate(0x3f80_0000),
+                    src1: 9,
+                },
+                export([1, 1, 1, 1]),
+                Instruction::EndProgram,
+            ]),
+            // Plain export reads unwritten v9.
+            nodes(vec![interp, export([9, 0, 0, 0]), Instruction::EndProgram]),
+            // Compressed export reads unwritten v9.
+            nodes(vec![
+                interp,
+                Instruction::NativeCompressedExport {
+                    target: 0,
+                    sources: [0, 9],
+                    done: true,
+                    valid_mask: true,
+                },
+                Instruction::EndProgram,
+            ]),
+        ] {
+            assert!(analyse_pixel(&rejected).is_err(), "{rejected:?}");
+            assert!(emit_pixel(&rejected).is_err(), "{rejected:?}");
+        }
     }
 
     #[test]

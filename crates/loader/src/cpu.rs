@@ -649,6 +649,33 @@ mod guest_int3_tests {
     }
 
     #[test]
+    fn xmem_hook_pool_exhaustion_shape_is_named_in_the_int3_line() {
+        // VIctory-xmem #66 register shape at its allocator int3: end in
+        // rax, base in rdx, 15 MiB request in rdi, attrs in rsi.
+        let rip = CODE_BASE + 0x301;
+        let memory = memory_with(CODE_BASE, &[(rip, &[0xCC])]);
+        let mut cpu = cpu_at(rip, TEB_A);
+        cpu.set(super::Register::Rax, 0x126a_10000);
+        cpu.set(super::Register::Rdx, 0x1266_d0000);
+        cpu.set(super::Register::Rdi, 0xf00000);
+        cpu.set(super::Register::Rsi, 0x3080_8000);
+        let line = guest_int3_log_line(&cpu, &memory);
+        assert!(line.contains("xmem_hint=pool-exhausted"), "{line}");
+        assert!(line.contains("remaining=0x340000"), "{line}");
+        assert!(line.contains("requested=0xf00000"), "{line}");
+        assert!(line.contains("attrs=0x30808000"), "{line}");
+        assert!(
+            line.contains("action=fault-at-int3-not-stepped-over"),
+            "{line}"
+        );
+
+        // A request that fits the remaining pool is not named.
+        cpu.set(super::Register::Rdi, 0x1000);
+        let line = guest_int3_log_line(&cpu, &memory);
+        assert!(!line.contains("xmem_hint"), "{line}");
+    }
+
+    #[test]
     fn interpreter_faults_at_int3_without_stepping_past_it() {
         // `int3; hlt`: the interpreter must stop on the int3 (so exception
         // dispatch / the scheduler sees the tripwire), with the sampled
@@ -1273,6 +1300,43 @@ fn guest_int3_is_padding(rip: u64, memory: &GuestMemory) -> bool {
     backward == 0 && rip > 0 && byte(rip - 1) == Some(0xC3)
 }
 
+/// VIctory-xmem #66 shape: the title's `__XMemAllocationHooks__` bump
+/// allocator `int3`s when `base + align_up(size) > end`, with the pool end
+/// in rax, the base in rdx, the request size in rdi and its XMemAlloc
+/// attributes in rsi (15 MiB requested, `0x30808000`, against 3.25 MiB
+/// remaining). Alignment is the log2 field at attribute bits 24-28 with a
+/// 16-byte floor, as in that project's `xmem.rs::layout`
+/// (`ALIGNMENT_SHIFT = 24`). This only names the shape in the log line;
+/// it never changes the fault, and a request that fits the remaining
+/// pool is not named.
+fn guest_int3_xmem_pool_hint(cpu: &CpuState) -> String {
+    let (end, base, size, attrs) = (
+        cpu.get(Register::Rax),
+        cpu.get(Register::Rdx),
+        cpu.get(Register::Rdi),
+        cpu.get(Register::Rsi),
+    );
+    if end <= base || size == 0 {
+        return String::new();
+    }
+    let align = 1u64 << ((attrs >> 24) & 0x1f).max(4);
+    let Some(aligned) = size
+        .checked_add(align - 1)
+        .map(|value| value & !(align - 1))
+        .filter(|value| *value >= size)
+    else {
+        return String::new();
+    };
+    if base.checked_add(aligned).is_some_and(|p| p <= end) {
+        return String::new();
+    }
+    format!(
+        " xmem_hint=pool-exhausted remaining={:#x} requested={size:#x} \
+         aligned={aligned:#x} attrs={attrs:#x} base={base:#x} end={end:#x}",
+        end - base
+    )
+}
+
 /// The sampled log line for a logged guest `int3`: RIP, image-relative
 /// RVA when the main image is known, and the guest thread (TEB).
 fn guest_int3_log_line(cpu: &CpuState, memory: &GuestMemory) -> String {
@@ -1290,8 +1354,9 @@ fn guest_int3_log_line(cpu: &CpuState, memory: &GuestMemory) -> String {
     } else {
         format!("{:?}", std::thread::current().id())
     };
+    let xmem_hint = guest_int3_xmem_pool_hint(cpu);
     format!(
-        "[guest-int3] rip={rip:#x}{rva} thread={thread} teb={teb:#x} \
+        "[guest-int3] rip={rip:#x}{rva} thread={thread} teb={teb:#x}{xmem_hint} \
          action=fault-at-int3-not-stepped-over"
     )
 }

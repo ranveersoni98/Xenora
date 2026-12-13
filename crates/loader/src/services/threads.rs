@@ -636,6 +636,23 @@ impl ThreadTable {
         let teb = thread.teb;
         match self.waits.get(&teb) {
             Some(Pending::Objects(wait)) => {
+                // An expired finite deadline is itself completion
+                // (WAIT_TIMEOUT) regardless of object state: the retry
+                // re-evaluates authoritatively and completes timed out.
+                // Without this, an expired timed wait probed conclusively
+                // not-ready and could not use the scheduler's
+                // probe-confirmed rate-limit bypass (scheduler.rs
+                // `probe_wait_ready`/`wake_may_dispatch`), leaving it to
+                // the bounded deadline window behind any ready spinner.
+                // SentinelVI's server applies the same age-based rule
+                // host-side: bounded work runs under `spawn_blocking`
+                // (`map_density`/`map_terrain`/`audio_stream`) and the
+                // `health` probe is answered before any index is opened,
+                // so a waiter completes by age/completion, never by
+                // executor availability.
+                if wait.deadline.is_some_and(|deadline| now >= deadline) {
+                    return WaitProbe::Ready;
+                }
                 // A contended object lock is unknown readiness, not a
                 // conclusive not-ready: `is_ok_and` would report false
                 // for a signaled auto-reset event behind the lock, and
@@ -713,11 +730,37 @@ impl ThreadTable {
                 }
             }
             Some(Pending::InitOnce { once }) => WaitProbe::InitOnce { once: *once },
-            Some(Pending::Address(wait)) => WaitProbe::Address {
-                address: wait.address,
-                compare: wait.compare,
-                size: wait.size,
-            },
+            Some(Pending::Address(wait)) => {
+                // Already woken by WakeByAddress, or past its finite
+                // deadline: ready by age alone. Reporting the compare
+                // snapshot here made the scheduler re-read guest memory
+                // and answer not-ready for a woken waiter whose word
+                // never changed, discarding the wake.
+                if wait.woken || wait.deadline.is_some_and(|deadline| now >= deadline) {
+                    WaitProbe::Ready
+                } else {
+                    WaitProbe::Address {
+                        address: wait.address,
+                        compare: wait.compare,
+                        size: wait.size,
+                    }
+                }
+            }
+            // Sleep / TaskQueue / Threadpool (the catch-all kinds): an
+            // expired finite deadline completes the wait by age alone
+            // (Sleep returns, a task-queue dispatch times out or its
+            // delayed callback falls due, a threadpool wait re-polls).
+            // `Pending::deadline` is the same min(timeout, callback-due)
+            // value those resume paths key on. INFINITE timed kinds
+            // (`None`) stay not-ready; the retry stays authoritative.
+            _ if self
+                .waits
+                .get(&teb)
+                .and_then(Pending::deadline)
+                .is_some_and(|deadline| now >= deadline) =>
+            {
+                WaitProbe::Ready
+            }
             _ => WaitProbe::NotReady,
         }
     }
@@ -2367,6 +2410,97 @@ mod tests {
             state.threads.lock().unwrap().waits.get(&teb),
             Some(Pending::InitOnce { once: 0x7000 })
         ));
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn expired_timed_waits_probe_ready_in_objects_address_and_catchall_kinds() {
+        // A finite deadline expiring is completion by age alone
+        // (WAIT_TIMEOUT / timed-out dispatch / due delayed callback /
+        // threadpool re-poll), and a WakeByAddress-woken address wait is
+        // ready even when its word never changed. Before this fix those
+        // shapes probed conclusively NotReady (Objects arm read only
+        // object state; Address arm reported only the compare snapshot,
+        // discarding `woken`; Sleep/TaskQueue/Threadpool fell in the
+        // catch-all), so the scheduler's probe-confirmed bypass could
+        // not dispatch them behind a ready spinner.
+        let state = ServicesState::new(Arc::new(super::super::MockClock::new(0)));
+        let mut memory = GuestMemory::new();
+        let mut main = CpuState::new(0x1000, 0x2000);
+        main.gs_base = 0x3000;
+        let id = state.attach_scheduler(&main, &memory).unwrap();
+        let teb = main.gs_base;
+        let park = |pending: Pending| {
+            state.threads.lock().unwrap().waits.insert(teb, pending);
+        };
+        let probe = |now: u64| state.threads.lock().unwrap().wait_probe_snapshot(id, now);
+
+        // Finite object wait, object unsignaled: not ready before the
+        // deadline, ready at it (the retry completes WAIT_TIMEOUT).
+        let event = Arc::new(Mutex::new(Waitable::Event {
+            manual_reset: false,
+            signaled: false,
+            pulse_epoch: 0,
+        }));
+        park(Pending::Objects(PendingWait {
+            objects: vec![Arc::clone(&event)],
+            pulse_epochs: vec![0],
+            all: false,
+            deadline: Some(1_000),
+        }));
+        assert_eq!(probe(999), WaitProbe::NotReady);
+        assert_eq!(probe(1_000), WaitProbe::Ready);
+
+        // Address wait: woken is ready even at now=0 with an unchanged
+        // word; an unwoken wait is ready once its deadline passes and
+        // reports its compare snapshot before that.
+        park(Pending::Address(AddressWait {
+            address: 0x4000,
+            deadline: Some(1_000),
+            ticket: 1,
+            woken: true,
+            compare: [0; 8],
+            size: 8,
+        }));
+        assert_eq!(probe(0), WaitProbe::Ready);
+        park(Pending::Address(AddressWait {
+            woken: false,
+            ..AddressWait {
+                address: 0x4000,
+                deadline: Some(1_000),
+                ticket: 2,
+                woken: true,
+                compare: [1, 0, 0, 0, 0, 0, 0, 0],
+                size: 8,
+            }
+        }));
+        assert_eq!(
+            probe(999),
+            WaitProbe::Address {
+                address: 0x4000,
+                compare: [1, 0, 0, 0, 0, 0, 0, 0],
+                size: 8,
+            }
+        );
+        assert_eq!(probe(1_000), WaitProbe::Ready);
+
+        // Catch-all timed kinds.
+        park(Pending::Sleep(Some(1_000)));
+        assert_eq!(probe(999), WaitProbe::NotReady);
+        assert_eq!(probe(1_000), WaitProbe::Ready);
+        park(Pending::Sleep(None));
+        assert_eq!(probe(u64::MAX), WaitProbe::NotReady);
+        // TaskQueue deadline is min(timeout, callback-due): the callback
+        // falling due at 1_000 re-dispatches even with timeout at 5_000.
+        park(Pending::TaskQueue {
+            timeout_deadline: Some(5_000),
+            deadline: Some(1_000),
+        });
+        assert_eq!(probe(999), WaitProbe::NotReady);
+        assert_eq!(probe(1_000), WaitProbe::Ready);
+        park(Pending::Threadpool { deadline: Some(10) });
+        assert_eq!(probe(9), WaitProbe::NotReady);
+        assert_eq!(probe(10), WaitProbe::Ready);
         state.detach_scheduler(&mut memory, None);
     }
 

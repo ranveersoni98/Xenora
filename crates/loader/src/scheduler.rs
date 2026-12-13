@@ -2141,7 +2141,27 @@ impl Scheduler {
                             })
                             .collect::<Vec<_>>()
                             .join(",");
-                        Some(format!("owner={owner:#x} words=[{words}]"))
+                        // Live dependency slots at +0x30/+0x40 (wr40
+                        // plateau: ptrs 0x1c07c25060 / 0x1c07c22d40 with
+                        // packed meta 0xf90000013c): dump the pointed-to
+                        // sub-objects' head fields the same way.
+                        let sub_dump = |slot_off: u64| -> String {
+                            let ptr = memory.read_u64(owner + slot_off).unwrap_or(0);
+                            if ptr == 0 {
+                                return format!("+{slot_off:#x}:null");
+                            }
+                            let sub_words = OFFSETS
+                                .iter()
+                                .map(|&off| match memory.read_u64(ptr + off) {
+                                    Ok(word) => format!("{word:#x}"),
+                                    Err(_) => "?".to_owned(),
+                                })
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            format!("+{slot_off:#x}@{ptr:#x}=[{sub_words}]")
+                        };
+                        let subs = format!("{} {}", sub_dump(0x30), sub_dump(0x40));
+                        Some(format!("owner={owner:#x} words=[{words}] subs={subs}"))
                     })
                 } else {
                     None

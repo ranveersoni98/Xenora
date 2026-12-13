@@ -145,7 +145,14 @@ fn emit_translation_words(
         let (successors, count) = static_successors(insns, rip);
         if count > 0 {
             portable = false;
-            emit_link_exit(asm, links, &successors[..count], insns.len() as u64);
+            let block_start = insns.first().map_or(0, |insn| insn.rip);
+            emit_link_exit(
+                asm,
+                links,
+                &successors[..count],
+                insns.len() as u64,
+                block_start,
+            );
         }
     }
 
@@ -203,7 +210,27 @@ fn static_successors(insns: &[Insn], next: u64) -> ([u64; 2], usize) {
 /// link of the successor that the guest RIP names when the conditions in the
 /// [`DbtEngine`] documentation hold. Otherwise it records that slot for the
 /// dispatcher and falls through to the block's ordinary return of `len`.
-fn emit_link_exit(asm: &mut Arm64Assembler, links: &mut BlockLinks, successors: &[u64], len: u64) {
+///
+/// A block with a backedge successor (a successor at or before
+/// `block_start`: a loop head branching to itself, or a loop body jumping
+/// back) additionally refuses the link once this native call has followed
+/// [`MAX_CHAINED_BACKEDGES_PER_DISPATCH`] links. Instruction headroom
+/// already bounds a chain by the caller's budget; this bound guarantees a
+/// long self-looping chain still returns to the dispatcher periodically,
+/// so block-entry checks (services, pressure polls, witnesses) and the
+/// dispatcher's missed-slot installation run between slices of the loop
+/// even when the budget is far larger than a scheduler quantum. Refusing
+/// charges no headroom and records the missed slot like every other
+/// refusal, so the return of `len` plus the headroom already spent still
+/// accounts every executed instruction, with guest RIP, registers and
+/// flags already holding the successor state the dispatcher resumes from.
+fn emit_link_exit(
+    asm: &mut Arm64Assembler,
+    links: &mut BlockLinks,
+    successors: &[u64],
+    len: u64,
+    block_start: u64,
+) {
     let slots = &mut links.slots;
     asm.ldr_uoff_64(X9, X19, RIP_OFFSET);
     // With two successors, the first (a Jcc's target) is tested and the
@@ -245,6 +272,16 @@ fn emit_link_exit(asm: &mut Arm64Assembler, links: &mut BlockLinks, successors: 
     asm.cmp_reg_64(X13, X9);
     let elsewhere = asm.current_offset();
     asm.b_cond(Condition::Ne, 0);
+    // Backedge bound (see the fn doc): only blocks that can branch
+    // backward pay for this check.
+    let mut backedge_exit = None;
+    if successors.iter().any(|&rip| rip <= block_start) {
+        asm.ldr_uoff_64(X13, X20, BLOCK_CTX_LINKS_FOLLOWED_OFFSET);
+        asm.load_imm_64(X14, MAX_CHAINED_BACKEDGES_PER_DISPATCH);
+        asm.cmp_reg_64(X13, X14);
+        backedge_exit = Some(asm.current_offset());
+        asm.b_cond(Condition::Cs, 0);
+    }
     // headroom - len, refusing to wrap.
     asm.ldr_uoff_64(X13, X20, BLOCK_CTX_HEADROOM_OFFSET);
     asm.load_imm_64(X14, len);
@@ -295,8 +332,15 @@ fn emit_link_exit(asm: &mut Arm64Assembler, links: &mut BlockLinks, successors: 
     ] {
         asm.patch_b_cond(branch, condition, exit as i32 - branch as i32);
     }
+    if let Some(site) = backedge_exit {
+        asm.patch_b_cond(site, Condition::Cs, exit as i32 - site as i32);
+    }
     asm.str_uoff_64(X11, X20, BLOCK_CTX_MISSED_SLOT_OFFSET);
 }
+
+/// Links one native call may follow before a backedge-having block's exit
+/// stub returns the chain to the dispatcher (see [`emit_link_exit`]).
+const MAX_CHAINED_BACKEDGES_PER_DISPATCH: u64 = 4096;
 
 const RIP_OFFSET: u32 = std::mem::offset_of!(CpuState, rip) as u32;
 const FS_BASE_OFFSET: u32 = std::mem::offset_of!(CpuState, fs_base) as u32;

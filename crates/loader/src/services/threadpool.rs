@@ -3,10 +3,23 @@
 //! Partial Win32 thread-pool work, timer and wait objects.
 //!
 //! The documented surface is the work/timer/wait create, submit/set, wait and
-//! close functions. Xenora models this as a synthetic single-guest-thread queue:
-//! callbacks run on the scheduler's guest thread when the caller waits, in FIFO
-//! order for each object. No host worker thread is created, callbacks do not run
-//! in parallel, and `PTP_CALLBACK_ENVIRON` is ignored.
+//! close functions. Queued work callbacks must run even when nobody calls
+//! the wait function: the scheduler calls [`pump_legacy`] every turn, and
+//! the pump spawns guest worker threads for ready queued items (work
+//! submissions, due timers, ready waits and legacy jobs), bounded per
+//! turn, mirroring the GDK task-queue pool workers. A spawned worker
+//! carries its `PTP_CALLBACK_INSTANCE`
+//! token, context and work handle in RCX/RDX/R8, is tracked until its
+//! thread object reports an exit code, and only then releases its
+//! running/association counts. When no scheduler pump runs (direct
+//! service calls in tests), the wait functions keep the older synthetic
+//! behaviour: the waiting guest thread runs the queued callbacks inline
+//! itself, in FIFO order for each object. While a waiter drains a work
+//! object inline the pump does not spawn workers for that same object,
+//! and while pool workers run it a waiter blocks instead of draining
+//! inline, so `WaitForThreadpoolWorkCallbacks` still returns only when
+//! queued and running counts reach zero for the object. No host worker
+//! thread is created and `PTP_CALLBACK_ENVIRON` is ignored.
 //!
 //! Timers use the guest clock. Absolute FILETIME due values are converted
 //! relative to `Clock::now_filetime()`; relative negative due values and periods
@@ -56,7 +69,7 @@ struct LegacyTimer {
     deleted: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CallbackObject {
     Work(u64),
     Timer(u64),
@@ -78,7 +91,24 @@ struct WorkObject {
     pending: u32,
     running: u32,
     associated: u32,
+    /// Waiters draining this object inline on their own guest thread. The
+    /// scheduler pump must not spawn workers for the object while this is
+    /// nonzero, or a waiter and a worker would run its callbacks at once
+    /// and the waiter could return before the worker finished.
+    inline_drainers: u32,
     closed: bool,
+}
+
+/// A guest worker thread spawned by the pump for one queued callback
+/// (work, timer or wait). Tracked until its thread object reports an
+/// exit code, mirroring `LegacyWorker`; `token` guards the callback
+/// instance against a TEB address reused by a later thread before the
+/// exit was observed.
+struct PoolWorker {
+    kind: CallbackObject,
+    token: u64,
+    teb: u64,
+    thread_object: Arc<Mutex<Waitable>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -90,6 +120,7 @@ struct TimerObject {
     pending: u32,
     running: u32,
     associated: u32,
+    inline_drainers: u32,
     closed: bool,
 }
 
@@ -99,9 +130,12 @@ struct WaitObject {
     context: u64,
     wait_handle: Option<u64>,
     timeout_ms: Option<u32>,
+    /// Performance-counter time the wait was armed, for timeout expiry.
+    armed_at: Option<u64>,
     pending: u32,
     running: u32,
     associated: u32,
+    inline_drainers: u32,
     closed: bool,
 }
 
@@ -114,6 +148,7 @@ pub(crate) struct ThreadpoolState {
     timer_queue: VecDeque<u64>,
     waits: BTreeMap<u64, WaitObject>,
     wait_queue: VecDeque<u64>,
+    pool_workers: Vec<PoolWorker>,
     legacy_jobs: VecDeque<LegacyJob>,
     legacy_timers: BTreeMap<u64, LegacyTimer>,
     legacy_workers: Vec<LegacyWorker>,
@@ -193,6 +228,37 @@ impl ThreadpoolState {
         }
     }
 
+    /// Release the running/association counts of spawned pool workers
+    /// whose guest thread object now reports an exit code. The instance
+    /// is ended only when its token and object still match the worker's,
+    /// so a TEB slot reused before this refresh cannot end a newer
+    /// thread's instance (or double-release this worker's counts).
+    fn refresh_pool_workers(&mut self, now: u64) {
+        let mut finished = Vec::new();
+        self.pool_workers.retain(|worker| {
+            let ended = matches!(
+                *worker.thread_object.lock().expect("guest thread object"),
+                Waitable::Thread {
+                    exit_code: Some(_),
+                    ..
+                }
+            );
+            if ended {
+                finished.push((worker.teb, worker.token, worker.kind));
+            }
+            !ended
+        });
+        for (teb, token, kind) in finished {
+            let current = self
+                .callback_instances
+                .get(&teb)
+                .is_some_and(|instance| instance.token == token && instance.object == kind);
+            if current {
+                self.end_instance(teb, now);
+            }
+        }
+    }
+
     fn remove_legacy_timer_if_finished(&mut self, id: u64) {
         if self
             .legacy_timers
@@ -242,6 +308,7 @@ impl ThreadpoolState {
                 pending: 0,
                 running: 0,
                 associated: 0,
+                inline_drainers: 0,
                 closed: false,
             },
         );
@@ -297,6 +364,56 @@ impl ThreadpoolState {
         Some((id, work.callback, work.context))
     }
 
+    /// Pop the oldest queued work item the pump may spawn a worker for:
+    /// any object no waiter is draining inline. Different objects have no
+    /// ordering requirement, so an inline-draining object at the front of
+    /// the queue does not block later objects.
+    fn pop_work_for_pool(&mut self) -> Option<(u64, u64, u64)> {
+        let index = self.queue.iter().position(|id| {
+            self.works
+                .get(id)
+                .is_some_and(|work| work.inline_drainers == 0)
+        })?;
+        let id = self.queue.remove(index)?;
+        let work = self.works.get_mut(&id)?;
+        work.pending = work.pending.saturating_sub(1);
+        work.running = work.running.saturating_add(1);
+        work.associated = work.associated.saturating_add(1);
+        Some((id, work.callback, work.context))
+    }
+
+    /// Undo [`Self::pop_work_for_pool`] when no guest thread could be
+    /// created for the item, so it stays queued (at the front) for a later
+    /// pump turn or for a waiter's inline drain.
+    fn requeue_work(&mut self, id: u64) {
+        if let Some(work) = self.works.get_mut(&id) {
+            work.running = work.running.saturating_sub(1);
+            work.associated = work.associated.saturating_sub(1);
+            work.pending = work.pending.saturating_add(1);
+        }
+        self.queue.push_front(id);
+    }
+
+    fn end_inline_drainer(&mut self, object: CallbackObject) {
+        match object {
+            CallbackObject::Work(id) => {
+                if let Some(work) = self.works.get_mut(&id) {
+                    work.inline_drainers = work.inline_drainers.saturating_sub(1);
+                }
+            }
+            CallbackObject::Timer(id) => {
+                if let Some(timer) = self.timers.get_mut(&id) {
+                    timer.inline_drainers = timer.inline_drainers.saturating_sub(1);
+                }
+            }
+            CallbackObject::Wait(id) => {
+                if let Some(wait) = self.waits.get_mut(&id) {
+                    wait.inline_drainers = wait.inline_drainers.saturating_sub(1);
+                }
+            }
+        }
+    }
+
     fn finish_work(&mut self, id: u64) {
         let Some(work) = self.works.get_mut(&id) else {
             return;
@@ -318,6 +435,7 @@ impl ThreadpoolState {
                 pending: 0,
                 running: 0,
                 associated: 0,
+                inline_drainers: 0,
                 closed: false,
             },
         );
@@ -394,6 +512,32 @@ impl ThreadpoolState {
         Some((id, timer.callback, timer.context))
     }
 
+    /// Oldest due timer no waiter is draining inline.
+    fn pop_timer_for_pool(&mut self, now: u64) -> Option<(u64, u64, u64)> {
+        let index = self.timer_queue.iter().position(|id| {
+            self.timers.get(id).is_some_and(|timer| {
+                timer.inline_drainers == 0
+                    && timer.pending > 0
+                    && timer.due.is_some_and(|due| due <= now)
+            })
+        })?;
+        let id = self.timer_queue.remove(index)?;
+        let timer = self.timers.get_mut(&id)?;
+        timer.pending = 0;
+        timer.running = timer.running.saturating_add(1);
+        timer.associated = timer.associated.saturating_add(1);
+        Some((id, timer.callback, timer.context))
+    }
+
+    fn requeue_timer(&mut self, id: u64) {
+        if let Some(timer) = self.timers.get_mut(&id) {
+            timer.running = timer.running.saturating_sub(1);
+            timer.associated = timer.associated.saturating_sub(1);
+            timer.pending = 1;
+        }
+        self.timer_queue.push_front(id);
+    }
+
     fn finish_timer(&mut self, id: u64, now: u64) {
         let Some(timer) = self.timers.get_mut(&id) else {
             return;
@@ -421,21 +565,24 @@ impl ThreadpoolState {
                 context,
                 wait_handle: None,
                 timeout_ms: None,
+                armed_at: None,
                 pending: 0,
                 running: 0,
                 associated: 0,
+                inline_drainers: 0,
                 closed: false,
             },
         );
         Some(id)
     }
 
-    fn set_wait(&mut self, id: u64, handle: u64, timeout_ms: Option<u32>) -> bool {
+    fn set_wait(&mut self, id: u64, handle: u64, timeout_ms: Option<u32>, now: u64) -> bool {
         let Some(wait) = self.waits.get_mut(&id) else {
             return false;
         };
         wait.wait_handle = if handle == 0 { None } else { Some(handle) };
         wait.timeout_ms = timeout_ms;
+        wait.armed_at = if handle == 0 { None } else { Some(now) };
         wait.pending = 0;
         self.wait_queue.retain(|queued| *queued != id);
         if handle != 0 {
@@ -452,6 +599,7 @@ impl ThreadpoolState {
         };
         wait.pending = 0;
         wait.wait_handle = None;
+        wait.armed_at = None;
         self.wait_queue.retain(|queued| *queued != id);
         self.maybe_remove_wait(id);
     }
@@ -463,6 +611,7 @@ impl ThreadpoolState {
         wait.closed = true;
         wait.pending = 0;
         wait.wait_handle = None;
+        wait.armed_at = None;
         self.wait_queue.retain(|queued| *queued != id);
         self.maybe_remove_wait(id);
     }
@@ -477,39 +626,87 @@ impl ThreadpoolState {
         }
     }
 
+    /// Poll one armed wait: `Some(0)` when its handle is signaled,
+    /// `Some(WAIT_TIMEOUT)` when its timeout has expired (a zero timeout
+    /// expires at once), `None` while still waiting.
+    fn wait_ready_result(&self, id: u64, state: &ServicesState, teb: u64) -> Option<u32> {
+        let wait = self.waits.get(&id)?;
+        if wait.pending == 0 {
+            return None;
+        }
+        let handle = wait.wait_handle?;
+        let result = super::events::wait_for_objects(state, teb, &[handle], false, 0).ok()?;
+        if result == 0 {
+            return Some(0);
+        }
+        if result != WAIT_TIMEOUT {
+            return None;
+        }
+        match wait.timeout_ms.unwrap_or(super::events::INFINITE) {
+            0 => Some(WAIT_TIMEOUT as u32),
+            super::events::INFINITE => None,
+            ms => {
+                let now = state.clock.performance_count();
+                let deadline = wait
+                    .armed_at
+                    .unwrap_or(now)
+                    .saturating_add(u64::from(ms).saturating_mul(TICKS_PER_MILLI));
+                (now >= deadline).then_some(WAIT_TIMEOUT as u32)
+            }
+        }
+    }
+
     fn pop_wait_ready(
         &mut self,
         target: u64,
         state: &ServicesState,
         teb: u64,
     ) -> Option<(u64, u64, u64, u32)> {
+        let wait_result = self.wait_ready_result(target, state, teb)?;
         let index = self.wait_queue.iter().position(|id| *id == target)?;
-        let id = *self.wait_queue.get(index)?;
-        let wait = *self.waits.get(&id)?;
-        if wait.pending == 0 {
-            return None;
-        }
-        let handle = wait.wait_handle?;
-        let timeout_ms = wait.timeout_ms.unwrap_or(super::events::INFINITE);
-        let result = super::events::wait_for_objects(state, teb, &[handle], false, 0).ok()?;
-        let wait_result = if result == 0 {
-            0
-        } else if result == WAIT_TIMEOUT {
-            if timeout_ms == 0 {
-                WAIT_TIMEOUT
-            } else {
-                // Leave queued; caller will block/retry with deadline.
-                return None;
-            }
-        } else {
-            return None;
-        };
         self.wait_queue.remove(index);
-        let wait_mut = self.waits.get_mut(&id)?;
+        let wait_mut = self.waits.get_mut(&target)?;
         wait_mut.pending = 0;
         wait_mut.running = wait_mut.running.saturating_add(1);
         wait_mut.associated = wait_mut.associated.saturating_add(1);
-        Some((id, wait_mut.callback, wait_mut.context, wait_result as u32))
+        Some((target, wait_mut.callback, wait_mut.context, wait_result))
+    }
+
+    /// Oldest ready wait no waiter is draining inline.
+    fn pop_wait_for_pool(
+        &mut self,
+        state: &ServicesState,
+        teb: u64,
+    ) -> Option<(u64, u64, u64, u32)> {
+        let candidates = self.wait_queue.clone();
+        for id in candidates {
+            if self
+                .waits
+                .get(&id)
+                .is_some_and(|wait| wait.inline_drainers != 0)
+            {
+                continue;
+            }
+            if let Some(wait_result) = self.wait_ready_result(id, state, teb) {
+                let index = self.wait_queue.iter().position(|queued| *queued == id)?;
+                self.wait_queue.remove(index);
+                let wait_mut = self.waits.get_mut(&id)?;
+                wait_mut.pending = 0;
+                wait_mut.running = wait_mut.running.saturating_add(1);
+                wait_mut.associated = wait_mut.associated.saturating_add(1);
+                return Some((id, wait_mut.callback, wait_mut.context, wait_result));
+            }
+        }
+        None
+    }
+
+    fn requeue_wait(&mut self, id: u64) {
+        if let Some(wait) = self.waits.get_mut(&id) {
+            wait.running = wait.running.saturating_sub(1);
+            wait.associated = wait.associated.saturating_sub(1);
+            wait.pending = 1;
+        }
+        self.wait_queue.push_front(id);
     }
 
     fn wait_deadline(&self, target: u64, now: u64) -> Option<u64> {
@@ -520,7 +717,11 @@ impl ThreadpoolState {
         match wait.timeout_ms.unwrap_or(super::events::INFINITE) {
             super::events::INFINITE => None,
             0 => Some(now),
-            ms => Some(now.saturating_add(u64::from(ms).saturating_mul(TICKS_PER_MILLI))),
+            ms => Some(
+                wait.armed_at
+                    .unwrap_or(now)
+                    .saturating_add(u64::from(ms).saturating_mul(TICKS_PER_MILLI)),
+            ),
         }
     }
 
@@ -531,6 +732,7 @@ impl ThreadpoolState {
         wait.running = wait.running.saturating_sub(1);
         wait.wait_handle = None;
         wait.timeout_ms = None;
+        wait.armed_at = None;
         self.maybe_remove_wait(id);
     }
 }
@@ -572,35 +774,52 @@ fn start_work_wait(
     if work == 0 {
         return Ok(CallbackStart::Return(0));
     }
+    let now = state.clock.performance_count();
     let mut tp = state.threadpool().lock().expect("threadpool state");
+    tp.refresh_pool_workers(now);
     if !tp.works.contains_key(&work) {
         return Ok(CallbackStart::Return(0));
     }
     if cancel {
         tp.cancel_work_pending(work);
     }
-    let Some((id, callback, context)) = tp.pop_work(work) else {
-        let associated = tp.works.get(&work).is_some_and(|work| work.associated != 0);
+    let (pending, running) = tp
+        .works
+        .get(&work)
+        .map_or((0, 0), |work| (work.pending, work.running));
+    if running > 0 {
+        // Pool workers spawned by the pump (or another waiter draining
+        // inline) own this object's callbacks now. Block and retry on a
+        // short deadline instead of draining inline beside them, so this
+        // wait returns only once queued and running counts reach zero.
+        // With `cancel`, the retry re-runs the (idempotent) cancellation
+        // above and then observes the drained object.
         drop(tp);
-        if associated {
-            state
-                .threads
-                .lock()
-                .expect("guest thread table")
-                .waits
-                .insert(
-                    teb,
-                    super::threads::Pending::Threadpool {
-                        deadline: Some(
-                            state
-                                .clock
-                                .performance_count()
-                                .saturating_add(TICKS_PER_MILLI),
-                        ),
-                    },
-                );
-            return Err(ExitReason::GuestBlocked);
-        }
+        state
+            .threads
+            .lock()
+            .expect("guest thread table")
+            .waits
+            .insert(
+                teb,
+                super::threads::Pending::Threadpool {
+                    deadline: Some(now.saturating_add(TICKS_PER_MILLI)),
+                },
+            );
+        return Err(ExitReason::GuestBlocked);
+    }
+    if pending == 0 {
+        drop(tp);
+        state
+            .threads
+            .lock()
+            .expect("guest thread table")
+            .waits
+            .remove(&teb);
+        return Ok(CallbackStart::Return(0));
+    }
+    let Some((id, callback, context)) = tp.pop_work(work) else {
+        drop(tp);
         state
             .threads
             .lock()
@@ -609,16 +828,23 @@ fn start_work_wait(
             .remove(&teb);
         return Ok(CallbackStart::Return(0));
     };
+    if let Some(work) = tp.works.get_mut(&id) {
+        work.inline_drainers = work.inline_drainers.saturating_add(1);
+    }
+    let token = match tp.begin_instance(teb, CallbackObject::Work(id)) {
+        Some(token) => token,
+        None => {
+            tp.end_inline_drainer(CallbackObject::Work(id));
+            return Err(ExitReason::ServiceAbiViolation);
+        }
+    };
+    drop(tp);
     state
         .threads
         .lock()
         .expect("guest thread table")
         .waits
         .remove(&teb);
-    let token = tp
-        .begin_instance(teb, CallbackObject::Work(id))
-        .ok_or(ExitReason::ServiceAbiViolation)?;
-    drop(tp);
     Ok(CallbackStart::Call {
         task: Box::new(WorkWait {
             state: Arc::clone(state),
@@ -639,11 +865,20 @@ impl CallbackTask for WorkWait {
         let mut tp = self.state.threadpool().lock().expect("threadpool state");
         tp.end_instance(teb, self.state.clock.performance_count());
         let Some((id, callback, context)) = tp.pop_work(self.work) else {
+            // The inline drain is over. The pump spawned no workers for
+            // this object while `inline_drainers` was nonzero and entry
+            // required `running == 0`, so no callback can still be
+            // running here; release the pump exclusion and return.
+            tp.end_inline_drainer(CallbackObject::Work(self.work));
             return Ok(CallbackStep::Return(0));
         };
-        let token = tp
-            .begin_instance(teb, CallbackObject::Work(id))
-            .ok_or(ExitReason::ServiceAbiViolation)?;
+        let token = match tp.begin_instance(teb, CallbackObject::Work(id)) {
+            Some(token) => token,
+            None => {
+                tp.end_inline_drainer(CallbackObject::Work(self.work));
+                return Err(ExitReason::ServiceAbiViolation);
+            }
+        };
         drop(tp);
         self.work = id;
         Ok(CallbackStep::Call {
@@ -670,6 +905,7 @@ fn start_timer_wait(
     }
     let now = state.clock.performance_count();
     let mut tp = state.threadpool().lock().expect("threadpool state");
+    tp.refresh_pool_workers(now);
     if !tp.timers.contains_key(&timer) {
         state
             .threads
@@ -689,10 +925,37 @@ fn start_timer_wait(
             .remove(&teb);
         return Ok(CallbackStart::Return(0));
     }
+    if tp.timers.get(&timer).is_some_and(|timer| timer.running > 0) {
+        // A pool worker (or another waiter) owns the callbacks; block
+        // and retry instead of draining inline beside them.
+        let deadline = tp
+            .any_timer_due(timer, now)
+            .unwrap_or_else(|| now.saturating_add(TICKS_PER_MILLI));
+        drop(tp);
+        state
+            .threads
+            .lock()
+            .expect("guest thread table")
+            .waits
+            .insert(
+                teb,
+                super::threads::Pending::Threadpool {
+                    deadline: Some(deadline),
+                },
+            );
+        return Err(ExitReason::GuestBlocked);
+    }
     if let Some((id, callback, context)) = tp.pop_timer(timer, now) {
-        let token = tp
-            .begin_instance(teb, CallbackObject::Timer(id))
-            .ok_or(ExitReason::ServiceAbiViolation)?;
+        if let Some(timer) = tp.timers.get_mut(&id) {
+            timer.inline_drainers = timer.inline_drainers.saturating_add(1);
+        }
+        let token = match tp.begin_instance(teb, CallbackObject::Timer(id)) {
+            Some(token) => token,
+            None => {
+                tp.end_inline_drainer(CallbackObject::Timer(id));
+                return Err(ExitReason::ServiceAbiViolation);
+            }
+        };
         drop(tp);
         state
             .threads
@@ -750,11 +1013,16 @@ impl CallbackTask for TimerWait {
         let mut tp = self.state.threadpool().lock().expect("threadpool state");
         tp.end_instance(teb, now);
         let Some((id, callback, context)) = tp.pop_timer(self.timer, now) else {
+            tp.end_inline_drainer(CallbackObject::Timer(self.timer));
             return Ok(CallbackStep::Return(0));
         };
-        let token = tp
-            .begin_instance(teb, CallbackObject::Timer(id))
-            .ok_or(ExitReason::ServiceAbiViolation)?;
+        let token = match tp.begin_instance(teb, CallbackObject::Timer(id)) {
+            Some(token) => token,
+            None => {
+                tp.end_inline_drainer(CallbackObject::Timer(self.timer));
+                return Err(ExitReason::ServiceAbiViolation);
+            }
+        };
         drop(tp);
         self.timer = id;
         Ok(CallbackStep::Call {
@@ -780,6 +1048,7 @@ fn start_wait_wait(
         return Ok(CallbackStart::Return(0));
     }
     let mut tp = state.threadpool().lock().expect("threadpool state");
+    tp.refresh_pool_workers(state.clock.performance_count());
     if !tp.waits.contains_key(&wait) {
         state
             .threads
@@ -799,10 +1068,36 @@ fn start_wait_wait(
             .remove(&teb);
         return Ok(CallbackStart::Return(0));
     }
+    if tp.waits.get(&wait).is_some_and(|wait| wait.running > 0) {
+        let now = state.clock.performance_count();
+        let poll_deadline = tp
+            .wait_deadline(wait, now)
+            .unwrap_or_else(|| now.saturating_add(TICKS_PER_MILLI));
+        drop(tp);
+        state
+            .threads
+            .lock()
+            .expect("guest thread table")
+            .waits
+            .insert(
+                teb,
+                super::threads::Pending::Threadpool {
+                    deadline: Some(poll_deadline),
+                },
+            );
+        return Err(ExitReason::GuestBlocked);
+    }
     if let Some((id, callback, context, wait_result)) = tp.pop_wait_ready(wait, state, teb) {
-        let token = tp
-            .begin_instance(teb, CallbackObject::Wait(id))
-            .ok_or(ExitReason::ServiceAbiViolation)?;
+        if let Some(wait) = tp.waits.get_mut(&id) {
+            wait.inline_drainers = wait.inline_drainers.saturating_add(1);
+        }
+        let token = match tp.begin_instance(teb, CallbackObject::Wait(id)) {
+            Some(token) => token,
+            None => {
+                tp.end_inline_drainer(CallbackObject::Wait(id));
+                return Err(ExitReason::ServiceAbiViolation);
+            }
+        };
         drop(tp);
         state
             .threads
@@ -860,11 +1155,16 @@ impl CallbackTask for WaitWait {
         let Some((id, callback, context, wait_result)) =
             tp.pop_wait_ready(self.wait, &self.state, teb)
         else {
+            tp.end_inline_drainer(CallbackObject::Wait(self.wait));
             return Ok(CallbackStep::Return(0));
         };
-        let token = tp
-            .begin_instance(teb, CallbackObject::Wait(id))
-            .ok_or(ExitReason::ServiceAbiViolation)?;
+        let token = match tp.begin_instance(teb, CallbackObject::Wait(id)) {
+            Some(token) => token,
+            None => {
+                tp.end_inline_drainer(CallbackObject::Wait(self.wait));
+                return Err(ExitReason::ServiceAbiViolation);
+            }
+        };
         drop(tp);
         self.wait = id;
         Ok(CallbackStep::Call {
@@ -874,29 +1174,114 @@ impl CallbackTask for WaitWait {
     }
 }
 
+/// Next time pooled threadpool state can make progress on its own:
+/// legacy timer queues, modern timer due times, and armed wait timeouts.
+/// The scheduler's idle path sleeps until this deadline so due timers
+/// and expired wait timeouts are delivered by the pump even when every
+/// guest thread is blocked.
 pub(crate) fn legacy_deadline(state: &ServicesState) -> Option<u64> {
-    state
-        .threadpool()
-        .lock()
-        .expect("threadpool state")
-        .legacy_deadline()
+    let now = state.clock.performance_count();
+    let tp = state.threadpool().lock().expect("threadpool state");
+    let timer_due = tp
+        .timers
+        .values()
+        .filter(|timer| !timer.closed && timer.pending > 0)
+        .filter_map(|timer| timer.due)
+        .min();
+    let wait_due = tp
+        .waits
+        .values()
+        .filter_map(|wait| {
+            if wait.pending == 0 || wait.wait_handle.is_none() {
+                return None;
+            }
+            match wait.timeout_ms.unwrap_or(super::events::INFINITE) {
+                super::events::INFINITE => None,
+                0 => Some(now),
+                ms => Some(
+                    wait.armed_at
+                        .unwrap_or(now)
+                        .saturating_add(u64::from(ms).saturating_mul(TICKS_PER_MILLI)),
+                ),
+            }
+        })
+        .min();
+    tp.legacy_deadline()
+        .into_iter()
+        .chain(timer_due)
+        .chain(wait_due)
+        .min()
 }
 
+/// Maximum guest workers one pump turn may spawn across all threadpool
+/// queues. Ready items beyond the bound wait for the next turn.
+const MAX_PUMP_SPAWNS: usize = 8;
+
+/// Scheduler pump, called once per turn. Spawns guest workers for ready
+/// queued items — legacy jobs, work submissions, due timers and ready
+/// waits — up to [`MAX_PUMP_SPAWNS`] per turn, so queued threadpool work
+/// eventually runs on its own guest thread even when every other guest
+/// thread is blocked and no thread ever calls a threadpool wait.
 pub(crate) fn pump_legacy(
     state: &ServicesState,
     parent_teb: u64,
     memory: &mut GuestMemory,
 ) -> Result<(), ExitReason> {
-    let job = {
+    {
         let mut tp = state.threadpool().lock().expect("threadpool state");
+        let now = state.clock.performance_count();
         tp.refresh_legacy_workers();
-        tp.queue_due_legacy_timers(state.clock.performance_count());
-        tp.legacy_jobs.pop_front()
+        tp.refresh_pool_workers(now);
+        tp.queue_due_legacy_timers(now);
+    }
+    let mut spawned = 0;
+    while spawned < MAX_PUMP_SPAWNS {
+        let mut progress = false;
+        if spawn_legacy_job(state, parent_teb, memory)? {
+            progress = true;
+            spawned += 1;
+        }
+        if spawned < MAX_PUMP_SPAWNS && spawn_one_pool_work(state, parent_teb, memory)? {
+            progress = true;
+            spawned += 1;
+        }
+        if spawned < MAX_PUMP_SPAWNS && spawn_one_pool_timer(state, parent_teb, memory)? {
+            progress = true;
+            spawned += 1;
+        }
+        if spawned < MAX_PUMP_SPAWNS && spawn_one_pool_wait(state, parent_teb, memory)? {
+            progress = true;
+            spawned += 1;
+        }
+        if !progress {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Spawn a worker for the oldest legacy job. The job is only peeked
+/// until its thread exists, so a failed `create_thread` (thread table
+/// full, out of memory) leaves it queued for a later turn and returns
+/// `Ok(false)` instead of faulting the run or losing the job. Failures
+/// after the thread was created keep faulting, as the worker is already
+/// queued to run.
+fn spawn_legacy_job(
+    state: &ServicesState,
+    parent_teb: u64,
+    memory: &mut GuestMemory,
+) -> Result<bool, ExitReason> {
+    let Some(job) = state
+        .threadpool()
+        .lock()
+        .expect("threadpool state")
+        .legacy_jobs
+        .front()
+        .copied()
+    else {
+        return Ok(false);
     };
-    let Some(job) = job else {
-        return Ok(());
-    };
-    let handle = state.create_thread(
+    let handle = match state.create_thread(
         parent_teb,
         memory,
         &ThreadRequest {
@@ -907,10 +1292,19 @@ pub(crate) fn pump_legacy(
             reservation: false,
             id_output: 0,
         },
-    )?;
+    ) {
+        Ok(handle) => handle,
+        Err(_) => return Ok(false),
+    };
     if handle == 0 {
-        return Err(ExitReason::ServiceAbiViolation);
+        return Ok(false);
     }
+    state
+        .threadpool()
+        .lock()
+        .expect("threadpool state")
+        .legacy_jobs
+        .pop_front();
     let (object, _) = state
         .thread_handle(parent_teb, handle)
         .map_err(|_| ExitReason::ServiceAbiViolation)?;
@@ -941,7 +1335,196 @@ pub(crate) fn pump_legacy(
             object,
         });
     state.hooks.signal();
-    Ok(())
+    state.hooks.bump_wake_generation();
+    Ok(true)
+}
+
+/// Create the guest worker for one popped pool callback, mirroring
+/// `spawn_pool_worker` for GDK task queues: the worker starts at the
+/// callback with the instance token, context and `arg2`/`arg3` for the
+/// object handle and object-specific fourth argument in RCX/RDX/R8/R9.
+/// A failed `create_thread` returns `Ok(false)` and the caller requeues
+/// its item for a later turn; failures after the thread was created keep
+/// faulting the run, because the worker is already queued to run.
+fn spawn_pool_callback(
+    state: &ServicesState,
+    parent_teb: u64,
+    memory: &mut GuestMemory,
+    kind: CallbackObject,
+    entry: u64,
+    context: u64,
+    arg2: u64,
+    arg3: u64,
+) -> Result<bool, ExitReason> {
+    let request = ThreadRequest {
+        stack: 0,
+        start: entry,
+        parameter: context,
+        suspended: false,
+        reservation: false,
+        id_output: 0,
+    };
+    let handle = match state.create_thread(parent_teb, memory, &request) {
+        Ok(handle) => handle,
+        Err(_) => return Ok(false),
+    };
+    if handle == 0 {
+        return Ok(false);
+    }
+    let (object, _) = state
+        .thread_handle(parent_teb, handle)
+        .map_err(|_| ExitReason::ServiceAbiViolation)?;
+    let worker_id = match *object.lock().expect("guest thread object") {
+        Waitable::Thread { id, .. } => id,
+        _ => return Err(ExitReason::ServiceAbiViolation),
+    };
+    // No guest thread runs while the pump executes, so the worker cannot
+    // observe its registers before they are rewritten here.
+    let worker_teb = {
+        let table = state.threads.lock().expect("guest thread table");
+        table
+            .threads
+            .get(&worker_id)
+            .and_then(|thread| thread.cpu.as_ref())
+            .map_or(0, |cpu| cpu.gs_base)
+    };
+    if worker_teb == 0 {
+        return Err(ExitReason::ServiceAbiViolation);
+    }
+    let token = {
+        let mut tp = state.threadpool().lock().expect("threadpool state");
+        tp.begin_instance(worker_teb, kind)
+            .ok_or(ExitReason::ServiceAbiViolation)?
+    };
+    {
+        let mut table = state.threads.lock().expect("guest thread table");
+        let cpu = table
+            .threads
+            .get_mut(&worker_id)
+            .and_then(|thread| thread.cpu.as_mut())
+            .ok_or(ExitReason::ServiceAbiViolation)?;
+        cpu.set(crate::cpu::Register::Rcx, token);
+        cpu.set(crate::cpu::Register::Rdx, context);
+        cpu.set(crate::cpu::Register::R8, arg2);
+        cpu.set(crate::cpu::Register::R9, arg3);
+    }
+    if !state.close_thread_waitable(handle) {
+        return Err(ExitReason::ServiceAbiViolation);
+    }
+    state
+        .threadpool()
+        .lock()
+        .expect("threadpool state")
+        .pool_workers
+        .push(PoolWorker {
+            kind,
+            token,
+            teb: worker_teb,
+            thread_object: object,
+        });
+    state.hooks.signal();
+    state.hooks.bump_wake_generation();
+    Ok(true)
+}
+
+fn spawn_one_pool_work(
+    state: &ServicesState,
+    parent_teb: u64,
+    memory: &mut GuestMemory,
+) -> Result<bool, ExitReason> {
+    let queued = {
+        let mut tp = state.threadpool().lock().expect("threadpool state");
+        tp.refresh_pool_workers(state.clock.performance_count());
+        tp.pop_work_for_pool()
+    };
+    let Some((work, callback, context)) = queued else {
+        return Ok(false);
+    };
+    let spawned = spawn_pool_callback(
+        state,
+        parent_teb,
+        memory,
+        CallbackObject::Work(work),
+        callback,
+        context,
+        work,
+        0,
+    )?;
+    if !spawned {
+        state
+            .threadpool()
+            .lock()
+            .expect("threadpool state")
+            .requeue_work(work);
+    }
+    Ok(spawned)
+}
+
+fn spawn_one_pool_timer(
+    state: &ServicesState,
+    parent_teb: u64,
+    memory: &mut GuestMemory,
+) -> Result<bool, ExitReason> {
+    let queued = {
+        let mut tp = state.threadpool().lock().expect("threadpool state");
+        let now = state.clock.performance_count();
+        tp.refresh_pool_workers(now);
+        tp.pop_timer_for_pool(now)
+    };
+    let Some((timer, callback, context)) = queued else {
+        return Ok(false);
+    };
+    let spawned = spawn_pool_callback(
+        state,
+        parent_teb,
+        memory,
+        CallbackObject::Timer(timer),
+        callback,
+        context,
+        timer,
+        0,
+    )?;
+    if !spawned {
+        state
+            .threadpool()
+            .lock()
+            .expect("threadpool state")
+            .requeue_timer(timer);
+    }
+    Ok(spawned)
+}
+
+fn spawn_one_pool_wait(
+    state: &ServicesState,
+    parent_teb: u64,
+    memory: &mut GuestMemory,
+) -> Result<bool, ExitReason> {
+    let queued = {
+        let mut tp = state.threadpool().lock().expect("threadpool state");
+        tp.refresh_pool_workers(state.clock.performance_count());
+        tp.pop_wait_for_pool(state, parent_teb)
+    };
+    let Some((wait, callback, context, wait_result)) = queued else {
+        return Ok(false);
+    };
+    let spawned = spawn_pool_callback(
+        state,
+        parent_teb,
+        memory,
+        CallbackObject::Wait(wait),
+        callback,
+        context,
+        wait,
+        u64::from(wait_result),
+    )?;
+    if !spawned {
+        state
+            .threadpool()
+            .lock()
+            .expect("threadpool state")
+            .requeue_wait(wait);
+    }
+    Ok(spawned)
 }
 
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
@@ -1027,6 +1610,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     timer: None,
                 });
             s.hooks.signal();
+            s.hooks.bump_wake_generation();
             Ok(1)
         },
     );
@@ -1079,6 +1663,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 .write_u64(args.rcx, id)
                 .map_err(ExitReason::MemoryFault)?;
             s.hooks.signal();
+            s.hooks.bump_wake_generation();
             Ok(1)
         },
     );
@@ -1184,7 +1769,14 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             if !tp.submit_work(work) {
                 return s.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
             }
-            Ok(cpu.get(crate::cpu::Register::Rax))
+            let result = cpu.get(crate::cpu::Register::Rax);
+            drop(tp);
+            // Ask the scheduler for a turn boundary so the pump can spawn
+            // a worker for this submission without waiting for a caller
+            // to block or wait on the work object.
+            s.hooks.signal();
+            s.hooks.bump_wake_generation();
+            Ok(result)
         },
     );
 
@@ -1254,7 +1846,11 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 return s.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
             }
             tp.set_timer(timer, due, period_ms);
-            Ok(cpu.get(crate::cpu::Register::Rax))
+            let result = cpu.get(crate::cpu::Register::Rax);
+            drop(tp);
+            s.hooks.signal();
+            s.hooks.bump_wake_generation();
+            Ok(result)
         },
     );
 
@@ -1335,8 +1931,12 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             if !tp.waits.contains_key(&wait) {
                 return s.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
             }
-            tp.set_wait(wait, handle, timeout_ms);
-            Ok(cpu.get(crate::cpu::Register::Rax))
+            tp.set_wait(wait, handle, timeout_ms, s.clock.performance_count());
+            let result = cpu.get(crate::cpu::Register::Rax);
+            drop(tp);
+            s.hooks.signal();
+            s.hooks.bump_wake_generation();
+            Ok(result)
         },
     );
 
@@ -1385,5 +1985,347 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             registry.alias(api, KERNEL32, symbol);
         }
         registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpu::{CpuState, Register};
+    use crate::services::MockClock;
+    use crate::services::threads::RunState;
+
+    const MAIN_TEB: u64 = 0x3000;
+    const CALLBACK: u64 = 0x1_0000;
+    const CONTEXT: u64 = 0xCAFE_1234;
+
+    fn attached_state() -> (Arc<ServicesState>, GuestMemory, u32) {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let memory = GuestMemory::new();
+        let mut main = CpuState::new(0x1000, 0x2000);
+        main.gs_base = MAIN_TEB;
+        let main_id = state.attach_scheduler(&main, &memory).unwrap();
+        (state, memory, main_id)
+    }
+
+    fn create_and_submit(state: &Arc<ServicesState>, submissions: u32) -> u64 {
+        let mut tp = state.threadpool().lock().unwrap();
+        let work = tp.create_work(CALLBACK, CONTEXT).unwrap();
+        for _ in 0..submissions {
+            assert!(tp.submit_work(work));
+        }
+        work
+    }
+
+    fn work_args(work: u64, cancel: bool) -> Win64Args {
+        Win64Args {
+            rcx: work,
+            rdx: u64::from(cancel),
+            r8: 0,
+            r9: 0,
+            rsp: 0,
+        }
+    }
+
+    /// The live bug this fixes: submission alone (no waiter anywhere)
+    /// must leave a runnable guest worker behind. The scheduler pump
+    /// spawns one worker per turn with the callback's instance arguments.
+    #[test]
+    fn submitted_work_spawns_guest_worker_without_any_waiter() {
+        let (state, mut memory, main_id) = attached_state();
+        let work = create_and_submit(&state, 2);
+
+        pump_legacy(&state, MAIN_TEB, &mut memory).unwrap();
+        let (token, worker_teb, worker_id) = {
+            let tp = state.threadpool().lock().unwrap();
+            let object = tp.works.get(&work).unwrap();
+            // The pump spawns multiple ready items per turn (bounded).
+            assert_eq!((object.pending, object.running), (0, 2));
+            assert_eq!(tp.pool_workers.len(), 2);
+            let worker = &tp.pool_workers[0];
+            assert_eq!(worker.kind, CallbackObject::Work(work));
+            assert_ne!(worker.token, 0);
+            assert_ne!(worker.teb, MAIN_TEB);
+            let instance = tp.callback_instances.get(&worker.teb).unwrap();
+            assert_eq!(instance.token, worker.token);
+            assert_eq!(instance.object, CallbackObject::Work(work));
+            let worker_id = match *worker.thread_object.lock().unwrap() {
+                Waitable::Thread { id, .. } => id,
+                _ => panic!("pool worker object is not a thread"),
+            };
+            (worker.token, worker.teb, worker_id)
+        };
+        {
+            let table = state.threads.lock().unwrap();
+            assert_eq!(table.threads.len(), 3);
+            let worker = table.threads.get(&worker_id).unwrap();
+            assert_ne!(worker_id, main_id);
+            assert!(matches!(worker.run, RunState::Ready));
+            let cpu = worker.cpu.as_ref().unwrap();
+            assert_eq!(cpu.rip, CALLBACK);
+            assert_eq!(cpu.gs_base, worker_teb);
+            assert_eq!(cpu.get(Register::Rcx), token);
+            assert_eq!(cpu.get(Register::Rdx), CONTEXT);
+            assert_eq!(cpu.get(Register::R8), work);
+            assert_eq!(cpu.get(Register::R9), 0);
+        }
+
+        // A further pump turn has nothing left to spawn.
+        pump_legacy(&state, MAIN_TEB, &mut memory).unwrap();
+        let tp = state.threadpool().lock().unwrap();
+        let object = tp.works.get(&work).unwrap();
+        assert_eq!((object.pending, object.running), (0, 2));
+        assert_eq!(tp.pool_workers.len(), 2);
+        let worker_ids: Vec<u32> = tp
+            .pool_workers
+            .iter()
+            .map(|worker| match *worker.thread_object.lock().unwrap() {
+                Waitable::Thread { id, .. } => id,
+                _ => panic!("pool worker object is not a thread"),
+            })
+            .collect();
+        assert_ne!(worker_ids[0], worker_ids[1]);
+        drop(tp);
+        assert_eq!(state.threads.lock().unwrap().threads.len(), 3);
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn wait_blocks_while_pumped_worker_runs_and_returns_after_it_finishes() {
+        let (state, mut memory, _main_id) = attached_state();
+        let work = create_and_submit(&state, 1);
+        pump_legacy(&state, MAIN_TEB, &mut memory).unwrap();
+
+        // While the spawned worker owns the callback, a waiter must not
+        // drain inline beside it: it blocks for a later retry.
+        assert!(matches!(
+            start_work_wait(&state, &work_args(work, false), MAIN_TEB),
+            Err(ExitReason::GuestBlocked)
+        ));
+        assert!(state.threads.lock().unwrap().waits.contains_key(&MAIN_TEB));
+
+        // The worker exits; the next pump observes the exit code and
+        // releases the running/association counts.
+        let (object, worker_id, worker_teb) = {
+            let tp = state.threadpool().lock().unwrap();
+            let worker = &tp.pool_workers[0];
+            let worker_id = match *worker.thread_object.lock().unwrap() {
+                Waitable::Thread { id, .. } => id,
+                _ => panic!("pool worker object is not a thread"),
+            };
+            (Arc::clone(&worker.thread_object), worker_id, worker.teb)
+        };
+        *object.lock().unwrap() = Waitable::Thread {
+            id: worker_id,
+            exit_code: Some(0),
+        };
+        pump_legacy(&state, MAIN_TEB, &mut memory).unwrap();
+        {
+            let tp = state.threadpool().lock().unwrap();
+            let object = tp.works.get(&work).unwrap();
+            assert_eq!(
+                (object.pending, object.running, object.associated),
+                (0, 0, 0)
+            );
+            assert!(tp.pool_workers.is_empty());
+            assert!(!tp.callback_instances.contains_key(&worker_teb));
+        }
+
+        // The wait now returns at once and clears its pending entry.
+        assert!(matches!(
+            start_work_wait(&state, &work_args(work, false), MAIN_TEB),
+            Ok(CallbackStart::Return(0))
+        ));
+        assert!(!state.threads.lock().unwrap().waits.contains_key(&MAIN_TEB));
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn pump_does_not_spawn_work_a_waiter_is_draining_inline() {
+        let (state, mut memory, _main_id) = attached_state();
+        let work = create_and_submit(&state, 2);
+
+        let CallbackStart::Call {
+            mut task,
+            entry,
+            args,
+        } = start_work_wait(&state, &work_args(work, false), MAIN_TEB).unwrap()
+        else {
+            panic!("waiter should begin the first callback inline");
+        };
+        assert_eq!(entry, CALLBACK);
+        assert_eq!(args[1], CONTEXT);
+        assert_eq!(args[2], work);
+        {
+            let tp = state.threadpool().lock().unwrap();
+            let object = tp.works.get(&work).unwrap();
+            assert_eq!(
+                (object.pending, object.running, object.inline_drainers),
+                (1, 1, 1)
+            );
+        }
+
+        pump_legacy(&state, MAIN_TEB, &mut memory).unwrap();
+        {
+            let tp = state.threadpool().lock().unwrap();
+            assert!(tp.pool_workers.is_empty());
+            let object = tp.works.get(&work).unwrap();
+            assert_eq!((object.pending, object.running), (1, 1));
+        }
+        assert_eq!(state.threads.lock().unwrap().threads.len(), 1);
+
+        // The waiter drains the second submission inline and returns
+        // only after both have run.
+        match task.resume(0, MAIN_TEB, &mut memory).unwrap() {
+            CallbackStep::Call { entry, args } => {
+                assert_eq!(entry, CALLBACK);
+                assert_eq!((args[1], args[2]), (CONTEXT, work));
+            }
+            CallbackStep::Return(_) => panic!("second callback should run inline"),
+        }
+        assert!(matches!(
+            task.resume(0, MAIN_TEB, &mut memory).unwrap(),
+            CallbackStep::Return(0)
+        ));
+        let tp = state.threadpool().lock().unwrap();
+        let object = tp.works.get(&work).unwrap();
+        assert_eq!(
+            (object.pending, object.running, object.inline_drainers),
+            (0, 0, 0)
+        );
+        drop(tp);
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn cancel_pending_still_skips_queued_callbacks_and_object_stays_usable() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut memory = GuestMemory::new();
+        let work = create_and_submit(&state, 2);
+
+        assert!(matches!(
+            start_work_wait(&state, &work_args(work, true), MAIN_TEB).unwrap(),
+            CallbackStart::Return(0)
+        ));
+        {
+            let tp = state.threadpool().lock().unwrap();
+            let object = tp.works.get(&work).unwrap();
+            assert_eq!((object.pending, object.running), (0, 0));
+            assert!(tp.queue.is_empty());
+        }
+
+        // A later submission still runs through the inline wait path when
+        // no scheduler pump is driving.
+        {
+            let mut tp = state.threadpool().lock().unwrap();
+            assert!(tp.submit_work(work));
+        }
+        let CallbackStart::Call {
+            mut task, entry, ..
+        } = start_work_wait(&state, &work_args(work, false), MAIN_TEB).unwrap()
+        else {
+            panic!("resubmitted callback should run inline");
+        };
+        assert_eq!(entry, CALLBACK);
+        assert!(matches!(
+            task.resume(0, MAIN_TEB, &mut memory).unwrap(),
+            CallbackStep::Return(0)
+        ));
+    }
+
+    fn finish_pool_worker(state: &Arc<ServicesState>, memory: &mut GuestMemory, index: usize) {
+        let (object, worker_id) = {
+            let tp = state.threadpool().lock().unwrap();
+            let worker = &tp.pool_workers[index];
+            let worker_id = match *worker.thread_object.lock().unwrap() {
+                Waitable::Thread { id, .. } => id,
+                _ => panic!("pool worker object is not a thread"),
+            };
+            (Arc::clone(&worker.thread_object), worker_id)
+        };
+        *object.lock().unwrap() = Waitable::Thread {
+            id: worker_id,
+            exit_code: Some(0),
+        };
+        pump_legacy(state, MAIN_TEB, memory).unwrap();
+    }
+
+    #[test]
+    fn due_timer_spawns_worker_without_any_waiter() {
+        let (state, mut memory, _main_id) = attached_state();
+        let timer = {
+            let mut tp = state.threadpool().lock().unwrap();
+            let timer = tp.create_timer(CALLBACK, CONTEXT).unwrap();
+            assert!(tp.set_timer(timer, Some(0), 0));
+            timer
+        };
+
+        pump_legacy(&state, MAIN_TEB, &mut memory).unwrap();
+        {
+            let tp = state.threadpool().lock().unwrap();
+            let object = tp.timers.get(&timer).unwrap();
+            assert_eq!((object.pending, object.running), (0, 1));
+            assert_eq!(tp.pool_workers.len(), 1);
+            assert_eq!(tp.pool_workers[0].kind, CallbackObject::Timer(timer));
+        }
+
+        finish_pool_worker(&state, &mut memory, 0);
+        let tp = state.threadpool().lock().unwrap();
+        let object = tp.timers.get(&timer).unwrap();
+        assert_eq!((object.pending, object.running), (0, 0));
+        assert!(tp.pool_workers.is_empty());
+        drop(tp);
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn ready_wait_spawns_worker_without_any_waiter() {
+        let (state, mut memory, _main_id) = attached_state();
+        let event = super::super::events::create_event_typed(&state, MAIN_TEB, 0, 1, 1, 0).unwrap();
+        assert_ne!(event, 0);
+        let wait = {
+            let mut tp = state.threadpool().lock().unwrap();
+            let wait = tp.create_wait(CALLBACK, CONTEXT).unwrap();
+            assert!(tp.set_wait(wait, event, None, 0));
+            wait
+        };
+
+        pump_legacy(&state, MAIN_TEB, &mut memory).unwrap();
+        {
+            let tp = state.threadpool().lock().unwrap();
+            let object = tp.waits.get(&wait).unwrap();
+            assert_eq!((object.pending, object.running), (0, 1));
+            assert_eq!(tp.pool_workers.len(), 1);
+            assert_eq!(tp.pool_workers[0].kind, CallbackObject::Wait(wait));
+        }
+
+        finish_pool_worker(&state, &mut memory, 0);
+        let tp = state.threadpool().lock().unwrap();
+        let object = tp.waits.get(&wait).unwrap();
+        assert_eq!((object.pending, object.running), (0, 0));
+        assert!(tp.pool_workers.is_empty());
+        drop(tp);
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn pump_spawns_at_most_eight_workers_per_turn() {
+        let (state, mut memory, _main_id) = attached_state();
+        let work = create_and_submit(&state, 10);
+
+        pump_legacy(&state, MAIN_TEB, &mut memory).unwrap();
+        {
+            let tp = state.threadpool().lock().unwrap();
+            let object = tp.works.get(&work).unwrap();
+            assert_eq!((object.pending, object.running), (2, 8));
+            assert_eq!(tp.pool_workers.len(), 8);
+        }
+
+        pump_legacy(&state, MAIN_TEB, &mut memory).unwrap();
+        let tp = state.threadpool().lock().unwrap();
+        let object = tp.works.get(&work).unwrap();
+        assert_eq!((object.pending, object.running), (0, 10));
+        drop(tp);
+        state.detach_scheduler(&mut memory, None);
     }
 }

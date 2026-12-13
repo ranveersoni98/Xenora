@@ -34,6 +34,49 @@ const PM_QS_INPUT: u32 = 0x1c07_0000;
 const PM_QS_PAINT: u32 = 0x0020_0000;
 const PM_QS_SENDMESSAGE: u32 = 0x0040_0000;
 const PM_QUEUE_CATEGORIES: u32 = PM_QS_POSTMESSAGE | PM_QS_INPUT | PM_QS_PAINT | PM_QS_SENDMESSAGE;
+// Documented QS_* wake-mask bits (WinUser.h) for MsgWaitForMultipleObjects:
+// QS_POSTMESSAGE/QS_TIMER/QS_HOTKEY above are the same low-word values.
+const QS_KEY: u32 = 0x0001;
+const QS_MOUSEMOVE: u32 = 0x0002;
+const QS_MOUSEBUTTON: u32 = 0x0004;
+const QS_PAINT: u32 = 0x0020;
+const QS_SENDMESSAGE: u32 = 0x0040;
+const QS_ALLPOSTMESSAGE: u32 = 0x0100;
+const QS_RAWINPUT: u32 = 0x0400;
+const QS_TOUCH: u32 = 0x0800;
+const QS_POINTER: u32 = 0x1000;
+const QS_VALID_MASK: u32 = QS_KEY
+    | QS_MOUSEMOVE
+    | QS_MOUSEBUTTON
+    | QS_POSTMESSAGE
+    | QS_TIMER
+    | QS_PAINT
+    | QS_SENDMESSAGE
+    | QS_HOTKEY
+    | QS_ALLPOSTMESSAGE
+    | QS_RAWINPUT
+    | QS_TOUCH
+    | QS_POINTER;
+// Categories MsgWait wakes for when the synthetic posted queue is non-empty.
+// QS_TIMER/QS_PAINT/QS_HOTKEY have no producers in this model (no timers,
+// paint generation or hotkeys are synthesized), so they never wake it.
+// QS_SENDMESSAGE is included for lack of sent-message tracking anywhere in
+// the services: there is no SendMessage queue to test, so a pending post is
+// the only wake source and QS_SENDMESSAGE wakes on that alone.
+const QS_WAKE_ON_POSTS: u32 = QS_KEY
+    | QS_MOUSEMOVE
+    | QS_MOUSEBUTTON
+    | QS_POSTMESSAGE
+    | QS_SENDMESSAGE
+    | QS_ALLPOSTMESSAGE
+    | QS_RAWINPUT
+    | QS_TOUCH
+    | QS_POINTER;
+// MsgWaitForMultipleObjectsEx dwFlags.
+const MWMO_WAITALL: u32 = 1;
+const MWMO_ALERTABLE: u32 = 2;
+const MWMO_INPUTAVAILABLE: u32 = 4;
+const MWMO_ALL_FLAGS: u32 = MWMO_WAITALL | MWMO_ALERTABLE | MWMO_INPUTAVAILABLE;
 
 struct PostedMessage {
     hwnd: u64,
@@ -220,6 +263,11 @@ fn register_message_queues(
                     lparam: args.r9,
                     time: state.uptime_millis() as u32,
                 });
+                drop(queues);
+                // Let a thread parked in MsgWaitForMultipleObjects retry:
+                // its resume path re-checks this queue against its wake mask.
+                state.hooks.signal();
+                state.hooks.bump_wake_generation();
                 Ok(1)
             },
         );
@@ -268,9 +316,202 @@ fn register_message_queues(
                 lparam: args.r9,
                 time: state.uptime_millis() as u32,
             });
+            drop(queues);
+            // As in PostThreadMessage: a parked MsgWait must retry so it
+            // can wake on the message its wake mask asked about.
+            state.hooks.signal();
+            state.hooks.bump_wake_generation();
             Ok(1)
         },
     );
+}
+
+struct DecodedMsgWait {
+    wait_all: bool,
+    timeout: u32,
+    wake_mask: u32,
+}
+
+enum MsgWaitDecodeError {
+    InvalidParameter,
+    Fault(ExitReason),
+}
+
+/// Decode the two MsgWait layouts.
+///
+/// `MsgWaitForMultipleObjectsEx` is `(count, handles, timeout, wakeMask,
+/// dwFlags)`. The non-Ex form is documented as `(count, handles, bWaitAll,
+/// timeout, wakeMask)`, but this service originally decoded the non-Ex form
+/// with the Ex layout (timeout in R8, wake mask in R9, flags on the stack),
+/// and existing guests/tests were written against that shape. Accept both:
+/// the stack argument decides when it can only be one thing (a wake mask
+/// with bits outside the MWMO flags, or flags with bits outside the QS
+/// mask); when it could be either, a large R9 reads as a timeout (the
+/// documented layout) and a small one as a wake mask (the original layout).
+///
+/// MWMO_ALERTABLE is accepted but APCs are not delivered: Xenora's only APC
+/// queue is the private main-thread SleepEx queue in
+/// `phoenix_final_services`, unreachable from here and not per-thread, so
+/// there is no WAIT_IO_COMPLETION (0xC0) return. Alertable waits take the
+/// ordinary object/message path, as in `events::wait_for_single`.
+fn decode_msg_wait(
+    args: &crate::imports::Win64Args,
+    memory: &crate::memory::GuestMemory,
+    extended: bool,
+) -> Result<DecodedMsgWait, MsgWaitDecodeError> {
+    let stack_arg = args
+        .get(4, memory)
+        .map_err(ExitReason::MemoryFault)
+        .map_err(MsgWaitDecodeError::Fault)? as u32;
+    let r8 = args.r8 as u32;
+    let r9 = args.r9 as u32;
+    if extended {
+        if stack_arg & !MWMO_ALL_FLAGS != 0 || r9 & !QS_VALID_MASK != 0 {
+            return Err(MsgWaitDecodeError::InvalidParameter);
+        }
+        return Ok(DecodedMsgWait {
+            wait_all: stack_arg & MWMO_WAITALL != 0,
+            timeout: r8,
+            wake_mask: r9,
+        });
+    }
+    let real_layout = r8 <= 1 && stack_arg & !QS_VALID_MASK == 0;
+    let legacy_layout = stack_arg & !MWMO_ALL_FLAGS == 0;
+    let use_real_layout = match (real_layout, legacy_layout) {
+        (true, false) => true,
+        (false, true) => false,
+        (true, true) => r9 > QS_VALID_MASK,
+        (false, false) => return Err(MsgWaitDecodeError::InvalidParameter),
+    };
+    if use_real_layout {
+        Ok(DecodedMsgWait {
+            wait_all: r8 != 0,
+            timeout: r9,
+            wake_mask: stack_arg,
+        })
+    } else {
+        if r9 & !QS_VALID_MASK != 0 {
+            return Err(MsgWaitDecodeError::InvalidParameter);
+        }
+        Ok(DecodedMsgWait {
+            wait_all: stack_arg & MWMO_WAITALL != 0,
+            timeout: r8,
+            wake_mask: r9,
+        })
+    }
+}
+
+/// Whether the calling thread's posted queue holds a message the wake mask
+/// asks to be woken for. The queue holds only posts (see `phoenix_peek_message`),
+/// so any entry counts for the QS_WAKE_ON_POSTS categories.
+fn message_wake_pending(
+    state: &ServicesState,
+    queues: &Arc<Mutex<MessageQueues>>,
+    teb: u64,
+    wake_mask: u32,
+) -> bool {
+    if wake_mask & QS_WAKE_ON_POSTS == 0 {
+        return false;
+    }
+    let id = state.thread_id_of(teb);
+    let mut queues = queues.lock().expect("guest message queues");
+    prune_message_queues(state, &mut queues);
+    queues.get(&id).is_some_and(|queue| !queue.is_empty())
+}
+
+/// Reject unknown, duplicated or access-denied handles before the message
+/// check, so a pending post cannot mask a WAIT_FAILED the object wait would
+/// have reported. Mirrors the validation in `events::wait_for_objects`.
+fn validate_msg_wait_handles(
+    state: &ServicesState,
+    handles: &[u64],
+    wait_all: bool,
+) -> Result<(), u32> {
+    use super::events::waitable_for_handle;
+    let objects = state.objects.lock().expect("guest object state");
+    let mut seen: Vec<usize> = Vec::with_capacity(handles.len());
+    for (index, handle) in handles.iter().enumerate() {
+        if handles[..index].contains(handle) {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        let object = waitable_for_handle(objects.handles.get(handle), *handle)?;
+        if wait_all {
+            let pointer = Arc::as_ptr(object) as usize;
+            if seen.contains(&pointer) {
+                return Err(ERROR_INVALID_PARAMETER);
+            }
+            seen.push(pointer);
+        }
+    }
+    Ok(())
+}
+
+fn msg_wait_for_multiple_objects(
+    state: &ServicesState,
+    queues: &Arc<Mutex<MessageQueues>>,
+    args: &crate::imports::Win64Args,
+    teb: u64,
+    memory: &mut crate::memory::GuestMemory,
+    extended: bool,
+) -> Result<u64, ExitReason> {
+    use super::events::{WAIT_FAILED, resume_wait, wait_for_objects};
+    let count = args.rcx as u32;
+    if let Some(result) = resume_wait(state, teb) {
+        return match result {
+            Ok(value) => Ok(value),
+            Err(ExitReason::GuestBlocked) => {
+                // Parked on the objects alone; a post that arrived since
+                // (the post services signal a retry) wakes the wait when
+                // the wake mask covers it. Clear the parked wait so the
+                // next call starts fresh.
+                if (1..=64).contains(&count)
+                    && let Ok(decoded) = decode_msg_wait(args, memory, extended)
+                    && message_wake_pending(state, queues, teb, decoded.wake_mask)
+                {
+                    state
+                        .threads
+                        .lock()
+                        .expect("guest thread table")
+                        .waits
+                        .remove(&teb);
+                    return Ok(u64::from(count));
+                }
+                Err(ExitReason::GuestBlocked)
+            }
+            Err(error) => Err(error),
+        };
+    }
+    let decoded = match decode_msg_wait(args, memory, extended) {
+        Ok(decoded) => decoded,
+        Err(MsgWaitDecodeError::InvalidParameter) => {
+            return state.fail(teb, ERROR_INVALID_PARAMETER, WAIT_FAILED);
+        }
+        Err(MsgWaitDecodeError::Fault(error)) => return Err(error),
+    };
+    if !(1..=64).contains(&count) || args.rdx == 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, WAIT_FAILED);
+    }
+    let mut handles = [0; 64];
+    let handles = &mut handles[..count as usize];
+    for (index, handle) in handles.iter_mut().enumerate() {
+        let slot = args
+            .rdx
+            .checked_add(index as u64 * 8)
+            .ok_or(ExitReason::MemoryFault(
+                crate::memory::MemoryError::Overflow,
+            ))?;
+        *handle = memory.read_u64(slot).map_err(ExitReason::MemoryFault)?;
+    }
+    if let Err(error) = validate_msg_wait_handles(state, handles, decoded.wait_all) {
+        return state.fail(teb, error, WAIT_FAILED);
+    }
+    // Message wake: WAIT_OBJECT_0 + count signals "a message is available"
+    // without consuming any object, so a signaled auto-reset object stays
+    // signaled for the next wait and the message stays queued for PeekMessage.
+    if message_wake_pending(state, queues, teb, decoded.wake_mask) {
+        return Ok(u64::from(count));
+    }
+    wait_for_objects(state, teb, handles, decoded.wait_all, decoded.timeout)
 }
 
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
@@ -300,56 +541,32 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         },
     );
 
-    // This subset of MsgWaitForMultipleObjects observes kernel objects only.
-    // It does not wake for posted thread messages; guests poll them with PeekMessage.
-    let wait_state = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "MsgWaitForMultipleObjects",
-        ServiceStatus::Partial,
-        move |args, cpu, memory| {
-            use super::events::{WAIT_FAILED, resume_wait, wait_for_objects};
-            use super::{ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED};
-            use crate::cpu::ExitReason;
-            if let Some(result) = resume_wait(&wait_state, cpu.gs_base) {
-                return result;
-            }
-            let count = args.rcx as u32;
-            let address = args.rdx;
-            let timeout = args.r8 as u32;
-            let _wake_mask = args.r9 as u32;
-            let flags = args.get(4, memory).map_err(ExitReason::MemoryFault)? as u32;
-            const MWMO_WAITALL: u32 = 1;
-            const MWMO_ALERTABLE: u32 = 2;
-            const MWMO_INPUTAVAILABLE: u32 = 4;
-            if flags & !(MWMO_WAITALL | MWMO_ALERTABLE | MWMO_INPUTAVAILABLE) != 0 {
-                return wait_state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, WAIT_FAILED);
-            }
-            if flags & MWMO_ALERTABLE != 0 {
-                return wait_state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, WAIT_FAILED);
-            }
-            if !(1..=64).contains(&count) || address == 0 {
-                return wait_state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, WAIT_FAILED);
-            }
-            let mut handles = [0; 64];
-            let handles = &mut handles[..count as usize];
-            for (index, handle) in handles.iter_mut().enumerate() {
-                let slot = address
-                    .checked_add(index as u64 * 8)
-                    .ok_or(ExitReason::MemoryFault(
-                        crate::memory::MemoryError::Overflow,
-                    ))?;
-                *handle = memory.read_u64(slot).map_err(ExitReason::MemoryFault)?;
-            }
-            wait_for_objects(
-                &wait_state,
-                cpu.gs_base,
-                handles,
-                flags & MWMO_WAITALL != 0,
-                timeout,
-            )
-        },
-    );
+    // MsgWaitForMultipleObjects[/Ex]: wait on kernel objects and, when the
+    // wake mask covers posted/input categories, on the calling thread's
+    // posted-message queue (WAIT_OBJECT_0 + count). See decode_msg_wait for
+    // the two argument layouts and the alertable/APC limitation.
+    for (symbol, extended) in [
+        ("MsgWaitForMultipleObjects", false),
+        ("MsgWaitForMultipleObjectsEx", true),
+    ] {
+        let wait_state = Arc::clone(state);
+        let wait_queues = Arc::clone(&queues);
+        registry.register_with_status(
+            MODULE,
+            symbol,
+            ServiceStatus::Partial,
+            move |args, cpu, memory| {
+                msg_wait_for_multiple_objects(
+                    &wait_state,
+                    &wait_queues,
+                    args,
+                    cpu.gs_base,
+                    memory,
+                    extended,
+                )
+            },
+        );
+    }
 
     for (module, symbols) in [
         (
@@ -467,7 +684,9 @@ fn a_new_thread_message_queue_is_empty() {
             call_wait(&mut memory, &[1, 0x1300, 0, 0, 0]),
             u32::MAX as u64
         );
-        // Unknown flags are invalid; the alertable form is honestly refused.
+        // Unknown flags are invalid. The alertable flag is accepted now
+        // (APCs are not delivered; see decode_msg_wait), but this handle is
+        // still unknown, so the wait fails before any message check.
         assert_eq!(
             call_wait(&mut memory, &[1, 0x1300, 0, 0, 8]),
             u32::MAX as u64
@@ -477,6 +696,181 @@ fn a_new_thread_message_queue_is_empty() {
             u32::MAX as u64
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn msg_wait_wakes_on_posted_message_only_when_mask_allows() {
+    use crate::cpu::{CpuState, Register};
+    use crate::import_table::ImportName;
+    use crate::imports::Win64Args;
+    use crate::memory::{GuestMemory, MemoryPermissions};
+    use crate::services::MockClock;
+
+    let mut registry = ImportRegistry::new();
+    let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+    register(&mut registry, &state);
+    let mut memory = GuestMemory::new();
+    memory
+        .map_region(0x1000, 8192, MemoryPermissions::READ_WRITE)
+        .unwrap();
+
+    // A real, unsignaled event handle so handle validation passes; the
+    // second slot holds an unknown handle.
+    let event = crate::services::events::create_event_typed(&state, 0, 0, 0, 0, 0).unwrap();
+    assert_ne!(event, 0);
+    memory.write_u64(0x1300, event).unwrap();
+    memory.write_u64(0x1308, 0xDEAD).unwrap();
+
+    // An empty PeekMessage creates the thread queue, then post one message.
+    {
+        let mut cpu = CpuState::default();
+        cpu.set(Register::Rcx, 0x1400);
+        cpu.set(Register::Rsp, 0x2000);
+        memory.write_u64(0x2028, u64::from(PM_QS_INPUT)).unwrap();
+        let peek = registry
+            .resolve(MODULE, &ImportName::Name("PeekMessageW".to_owned()))
+            .unwrap();
+        assert_eq!(
+            (peek.handler)(&Win64Args::new(&cpu), &mut cpu, &mut memory).unwrap(),
+            0
+        );
+        let mut cpu = CpuState::default();
+        cpu.set(Register::Rcx, u64::from(state.thread_id));
+        cpu.set(Register::Rdx, u64::from(WM_USER));
+        let post = registry
+            .resolve(MODULE, &ImportName::Name("PostThreadMessageA".to_owned()))
+            .unwrap();
+        assert_eq!(
+            (post.handler)(&Win64Args::new(&cpu), &mut cpu, &mut memory).unwrap(),
+            1
+        );
+    }
+
+    let call_wait = |memory: &mut GuestMemory, symbol: &str, args: &[u64]| {
+        let descriptor = registry
+            .resolve(MODULE, &ImportName::Name(symbol.to_owned()))
+            .unwrap();
+        let mut cpu = CpuState::default();
+        for (reg, &value) in [Register::Rcx, Register::Rdx, Register::R8, Register::R9]
+            .into_iter()
+            .zip(args)
+        {
+            cpu.set(reg, value);
+        }
+        cpu.set(Register::Rsp, 0x2000);
+        for (index, &value) in args.iter().enumerate().skip(4) {
+            memory
+                .write_u64(0x2000 + 0x28 + (index as u64 - 4) * 8, value)
+                .unwrap();
+        }
+        (descriptor.handler)(&Win64Args::new(&cpu), &mut cpu, memory).unwrap()
+    };
+    const WAIT_TIMEOUT: u64 = 258;
+    // WAIT_OBJECT_0 + count (1) is the documented "message available" result.
+    // mask = 0: the pending post does not wake the wait; the unsignaled
+    // event times out the zero-length poll instead.
+    assert_eq!(
+        call_wait(
+            &mut memory,
+            "MsgWaitForMultipleObjects",
+            &[1, 0x1300, 0, 0, 0]
+        ),
+        WAIT_TIMEOUT
+    );
+    // QS_POSTMESSAGE in the wake mask wakes on the posted message.
+    assert_eq!(
+        call_wait(
+            &mut memory,
+            "MsgWaitForMultipleObjects",
+            &[1, 0x1300, 0, u64::from(QS_POSTMESSAGE), 0],
+        ),
+        1
+    );
+    // Input categories wake on the same queue presence.
+    assert_eq!(
+        call_wait(
+            &mut memory,
+            "MsgWaitForMultipleObjects",
+            &[
+                1,
+                0x1300,
+                0,
+                u64::from(QS_KEY | QS_MOUSEMOVE | QS_POSTMESSAGE),
+                0,
+            ],
+        ),
+        1
+    );
+    // QS_TIMER has no producer in the synthetic model, so it does not wake.
+    assert_eq!(
+        call_wait(
+            &mut memory,
+            "MsgWaitForMultipleObjects",
+            &[1, 0x1300, 0, u64::from(QS_TIMER), 0],
+        ),
+        WAIT_TIMEOUT
+    );
+    // The documented non-Ex layout: bWaitAll in R8, timeout in R9, wake
+    // mask on the stack.
+    assert_eq!(
+        call_wait(
+            &mut memory,
+            "MsgWaitForMultipleObjects",
+            &[1, 0x1300, 0, 0, u64::from(QS_POSTMESSAGE)],
+        ),
+        1
+    );
+    // The Ex form wakes the same way, and MWMO_ALERTABLE is accepted
+    // (APC delivery is not modeled; see decode_msg_wait).
+    assert_eq!(
+        call_wait(
+            &mut memory,
+            "MsgWaitForMultipleObjectsEx",
+            &[1, 0x1300, 0, u64::from(QS_POSTMESSAGE), 0],
+        ),
+        1
+    );
+    assert_eq!(
+        call_wait(
+            &mut memory,
+            "MsgWaitForMultipleObjectsEx",
+            &[
+                1,
+                0x1300,
+                0,
+                u64::from(QS_POSTMESSAGE),
+                u64::from(MWMO_ALERTABLE)
+            ],
+        ),
+        1
+    );
+    assert_eq!(
+        call_wait(
+            &mut memory,
+            "MsgWaitForMultipleObjectsEx",
+            &[1, 0x1300, 0, 0, u64::from(MWMO_ALERTABLE)],
+        ),
+        WAIT_TIMEOUT
+    );
+    // Unknown Ex flags are invalid.
+    assert_eq!(
+        call_wait(
+            &mut memory,
+            "MsgWaitForMultipleObjectsEx",
+            &[1, 0x1300, 0, 0, 8]
+        ),
+        u32::MAX as u64
+    );
+    // An unknown handle fails even when a message would wake the wait.
+    assert_eq!(
+        call_wait(
+            &mut memory,
+            "MsgWaitForMultipleObjects",
+            &[1, 0x1308, 0, u64::from(QS_POSTMESSAGE), 0],
+        ),
+        u32::MAX as u64
+    );
 }
 
 #[cfg(test)]

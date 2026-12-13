@@ -24,7 +24,10 @@ const PENDING_REQUEST_BYTES: usize = 256;
 const MAX_BYTES: usize = MAX_QUEUE * PENDING_REQUEST_BYTES;
 const MAX_COPY: usize = 16 * 1024 * 1024;
 
-const MAX_FILE_WORKERS: usize = 4;
+/// Upper bound on file workers, env-configured or default. The drain's
+/// per-slot arrays are sized by this constant, so the default count
+/// below must never exceed it.
+const MAX_FILE_WORKERS: usize = 6;
 type ReadSource = super::super::files::PhoenixReadSource;
 
 #[derive(Clone, Copy, Default)]
@@ -39,8 +42,22 @@ impl FileWorkerConfig {
     pub(super) fn from_env() -> Self {
         match std::env::var("XENORA_DS_FILE_WORKERS") {
             Ok(value) => Self::parse(&value),
-            Err(std::env::VarError::NotPresent) => Self::Inline,
+            Err(std::env::VarError::NotPresent) => Self::default_config(),
             Err(_) => Self::Invalid,
+        }
+    }
+
+    /// Default when the env var is unset: parallel workers past inline,
+    /// capped at `min(parallelism - 2, MAX_FILE_WORKERS)` so two cores
+    /// stay free for the guest/drain thread, inline when that leaves
+    /// no worker or parallelism is unavailable.
+    fn default_config() -> Self {
+        match std::thread::available_parallelism() {
+            Ok(parallelism) => match parallelism.get().saturating_sub(2).min(MAX_FILE_WORKERS) {
+                0 => Self::Inline,
+                count => Self::Parallel(count),
+            },
+            Err(_) => Self::Inline,
         }
     }
 
@@ -212,10 +229,23 @@ struct FileWorkers(Vec<FileWorker>);
 
 impl FileWorkers {
     fn new(count: usize) -> std::io::Result<Self> {
-        (0..count)
-            .map(FileWorker::start)
-            .collect::<Result<Vec<_>, _>>()
-            .map(Self)
+        // A spawn failure after at least one worker started degrades
+        // to the smaller pool (the drain sizes its slots from `len()`)
+        // instead of failing queue creation; only a pool that could
+        // not start at all is an error.
+        let mut workers = Vec::with_capacity(count);
+        for index in 0..count {
+            match FileWorker::start(index) {
+                Ok(worker) => workers.push(worker),
+                Err(error) => {
+                    if workers.is_empty() {
+                        return Err(error);
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(Self(workers))
     }
 
     fn len(&self) -> usize {
@@ -231,12 +261,7 @@ impl FileWorkers {
     /// consumes its result) before submitting to it again, matching
     /// the capacity-1 job/result channels in `FileWorker::start`.
     /// On failure the scratch buffer is returned for reuse.
-    fn submit(
-        &self,
-        slot: usize,
-        transfer: &Transfer,
-        scratch: Vec<u8>,
-    ) -> Result<(), Vec<u8>> {
+    fn submit(&self, slot: usize, transfer: &Transfer, scratch: Vec<u8>) -> Result<(), Vec<u8>> {
         match self.0.get(slot) {
             Some(worker) => worker.submit(transfer, scratch),
             None => Err(scratch),
@@ -249,12 +274,7 @@ impl FileWorkers {
     /// outstanding per slot, so a finished early result simply waits
     /// in its channel until the caller asks for that slot.
     fn wait(&self, slot: usize) -> Result<FileResult, ()> {
-        self.0
-            .get(slot)
-            .ok_or(())?
-            .results
-            .recv()
-            .map_err(|_| ())
+        self.0.get(slot).ok_or(())?.results.recv().map_err(|_| ())
     }
 }
 
@@ -395,7 +415,10 @@ mod worker_copy_tests {
         let expected = from_hex(EXPECTED);
         let got = decode_worker_bytes(&packed, 16, false, 4, 0).unwrap();
         assert_eq!(got, expected);
-        assert_eq!(got, decode_transfer_bytes(&packed, 16, false, 4, 0).unwrap());
+        assert_eq!(
+            got,
+            decode_transfer_bytes(&packed, 16, false, 4, 0).unwrap()
+        );
     }
 
     #[test]
@@ -421,6 +444,48 @@ mod worker_copy_tests {
             got,
             decode_transfer_bytes(&chained, packed.len(), true, 0, 0).unwrap()
         );
+    }
+
+    #[test]
+    fn worker_config_parse_bounds() {
+        assert!(matches!(
+            FileWorkerConfig::parse("0"),
+            FileWorkerConfig::Inline
+        ));
+        assert!(matches!(
+            FileWorkerConfig::parse("1"),
+            FileWorkerConfig::Parallel(1)
+        ));
+        assert!(matches!(
+            FileWorkerConfig::parse("6"),
+            FileWorkerConfig::Parallel(6)
+        ));
+        assert!(matches!(
+            FileWorkerConfig::parse("7"),
+            FileWorkerConfig::Invalid
+        ));
+        assert!(matches!(
+            FileWorkerConfig::parse("workers"),
+            FileWorkerConfig::Invalid
+        ));
+    }
+
+    #[test]
+    fn default_worker_config_caps_at_parallelism_minus_two() {
+        let shape = |config: FileWorkerConfig| match config {
+            FileWorkerConfig::Inline => (false, 0),
+            FileWorkerConfig::Parallel(count) => (true, count),
+            FileWorkerConfig::Invalid => (true, usize::MAX),
+        };
+        let expected =
+            std::thread::available_parallelism().map_or(
+                (false, 0),
+                |parallelism| match parallelism.get().saturating_sub(2).min(MAX_FILE_WORKERS) {
+                    0 => (false, 0),
+                    count => (true, count),
+                },
+            );
+        assert_eq!(shape(FileWorkerConfig::default_config()), expected);
     }
 
     #[test]

@@ -24,6 +24,9 @@ pub const MAX_TIMELINE_DEPENDENCIES: usize = 8;
 /// Maximum number of committed timeline command buffers not yet complete.
 pub const MAX_TIMELINE_IN_FLIGHT: usize = 16;
 const TIMELINE_WAIT_LIMIT: Duration = Duration::from_secs(1);
+/// Slice for one CPU dependency wait. The wait repeats until the producer
+/// signals, so its length bounds failure-detection latency, not total wait.
+const DEPENDENCY_POLL_MS: u64 = 10;
 
 static SCHEDULER_IDS: AtomicU64 = AtomicU64::new(1);
 
@@ -181,6 +184,18 @@ impl MetalTimeline {
     /// The scheduler uses a normal retained-reference Metal command buffer.
     /// Dependencies copied from another scheduler, reserved values, too many
     /// dependencies and a full in-flight table are explicit errors.
+    ///
+    /// Cross-queue dependencies are observed on the CPU before anything is
+    /// encoded: while a producer value is unsignaled this call waits in short
+    /// slices instead of encoding a GPU event wait, so a producer delayed
+    /// past Metal's event-wait timeout window cannot fail this command
+    /// buffer (and, through its signal, every buffer chained behind it).
+    /// Already-signaled dependencies take the previous path unchanged. The
+    /// wait ends early only when the producer has terminally failed or is no
+    /// longer tracked without signaling, which is an explicit error rather
+    /// than a hang. The same-queue predecessor wait stays GPU-encoded: the
+    /// predecessor is committed ahead on the same FIFO queue, and CPU-holding
+    /// it would serialize every pipelined submission.
     pub fn submit<F>(
         &self,
         queue: MetalTimelineQueue,
@@ -191,6 +206,13 @@ impl MetalTimeline {
         F: FnOnce(&ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), MetalError>,
     {
         validate_timeline_dependencies(self.scheduler, waits)?;
+        // Hold unsatisfied cross-queue dependencies on the CPU before taking
+        // the ordering mutex or reserving a value. Producer completion needs
+        // no scheduler lock (the producer buffer is already committed), and a
+        // dependency can only name an already-returned submission, so this
+        // wait cannot form a cycle. Signaled values are monotonic, so a
+        // dependency observed satisfied here stays satisfied at encode time.
+        self.wait_for_dependencies_on_cpu(waits)?;
 
         // Hold the selected queue's ordering mutex until commit. Values are
         // scalar and monotonic, so same-queue reservation order must also be
@@ -415,6 +437,66 @@ impl MetalTimeline {
         }
     }
 
+    /// Wait on the CPU until every dependency's shared event has signaled.
+    /// No command buffer exists yet, so no GPU event wait ages during a long
+    /// producer delay. Already-signaled dependencies return immediately.
+    fn wait_for_dependencies_on_cpu(
+        &self,
+        waits: &[MetalTimelineDependency],
+    ) -> Result<(), MetalError> {
+        hold_dependencies_on_cpu(
+            waits,
+            |queue| self.event(queue).signaledValue(),
+            |wait| {
+                self.event(wait.queue)
+                    .waitUntilSignaledValue_timeoutMS(wait.value, DEPENDENCY_POLL_MS);
+            },
+            |wait| self.check_dependency_blocker(wait),
+        )
+    }
+
+    /// Fail a CPU-held wait whose producer can never signal: it completed
+    /// with an error, or was retired after collection without its value ever
+    /// being signaled. A still-pending producer (its command retained in its
+    /// entry until terminal) is not a blocker, and neither is a completed
+    /// producer whose signal has not been observed yet. The signaled value
+    /// is re-checked first because a producer may complete and be collected
+    /// between the caller's check and this one.
+    fn check_dependency_blocker(&self, wait: &MetalTimelineDependency) -> Result<(), MetalError> {
+        if self.event(wait.queue).signaledValue() >= wait.value {
+            return Ok(());
+        }
+        let mut state = self.state();
+        self.retire_locked(&mut state);
+        let blocked = |detail: String| {
+            Err(MetalError::new(
+                "timeline dependency",
+                format!(
+                    "producer on {:?} at value {}: {detail}",
+                    wait.queue, wait.value
+                ),
+            ))
+        };
+        match state
+            .entries
+            .values()
+            .find(|entry| entry.queue == wait.queue && entry.value == wait.value)
+        {
+            Some(entry) => match &entry.result {
+                Some(Ok(_)) => Ok(()),
+                Some(Err(error)) => blocked(format!(
+                    "failed with {}: {}",
+                    error.operation, error.detail
+                )),
+                None => Ok(()),
+            },
+            None => blocked(
+                "is no longer tracked and its value was never signaled; the wait can never be satisfied"
+                    .into(),
+            ),
+        }
+    }
+
     fn encode_submission<F>(
         &self,
         queue: MetalTimelineQueue,
@@ -435,6 +517,11 @@ impl MetalTimeline {
         // command to the previous value on its own event before applying the
         // caller's cross-queue dependencies. Value zero is the shared event's
         // initial state, so the first submission proceeds immediately.
+        // Cross-queue waits passed the CPU hold in `submit` before this
+        // buffer existed, and signaled values are monotonic, so the waits
+        // encoded below are already satisfied and cannot age into Metal's
+        // event-wait timeout; they are retained so the satisfied fast path
+        // encodes exactly as before.
         command.encodeWaitForEvent_value((*self.event(queue)).as_ref(), value - 1);
         for wait in waits {
             command.encodeWaitForEvent_value((*self.event(wait.queue)).as_ref(), wait.value);
@@ -512,6 +599,42 @@ impl MetalTimeline {
     fn state(&self) -> MutexGuard<'_, TimelineState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// First dependency whose queue event has not yet signaled the waited
+/// value, in list order. `None` is the satisfied fast path: every waited
+/// value is at or below its queue's signaled value.
+fn first_unsatisfied<'a>(
+    waits: &'a [MetalTimelineDependency],
+    signaled_of: &dyn Fn(MetalTimelineQueue) -> u64,
+) -> Option<&'a MetalTimelineDependency> {
+    waits
+        .iter()
+        .find(|wait| signaled_of(wait.queue) < wait.value)
+}
+
+/// Hold dependencies on the CPU until all are signaled. Each round checks
+/// the blocker for the first unsatisfied dependency, then waits one slice
+/// on that dependency's event (which returns early when it signals). There
+/// is deliberately no total deadline: a producer that legitimately takes
+/// longer than Metal's GPU event-wait window must still release the hold,
+/// while a producer that can never signal fails via `check_blocker`.
+fn hold_dependencies_on_cpu<F, W, B>(
+    waits: &[MetalTimelineDependency],
+    signaled_of: F,
+    wait_slice: W,
+    check_blocker: B,
+) -> Result<(), MetalError>
+where
+    F: Fn(MetalTimelineQueue) -> u64,
+    W: Fn(&MetalTimelineDependency),
+    B: Fn(&MetalTimelineDependency) -> Result<(), MetalError>,
+{
+    while let Some(wait) = first_unsatisfied(waits, &signaled_of) {
+        check_blocker(wait)?;
+        wait_slice(wait);
+    }
+    Ok(())
 }
 
 fn validate_timeline_dependencies(
@@ -607,8 +730,11 @@ impl Drop for MetalTimelineSubmission<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::{
-        MAX_TIMELINE_DEPENDENCIES, MetalTimelineDependency, MetalTimelineQueue,
+        DEPENDENCY_POLL_MS, MAX_TIMELINE_DEPENDENCIES, MetalError, MetalTimelineDependency,
+        MetalTimelineQueue, first_unsatisfied, hold_dependencies_on_cpu,
         validate_timeline_dependencies,
     };
 
@@ -616,6 +742,18 @@ mod tests {
         MetalTimelineDependency {
             scheduler,
             queue: MetalTimelineQueue::Compute,
+            value,
+        }
+    }
+
+    fn dependency_on(
+        queue: MetalTimelineQueue,
+        scheduler: u64,
+        value: u64,
+    ) -> MetalTimelineDependency {
+        MetalTimelineDependency {
+            scheduler,
+            queue,
             value,
         }
     }
@@ -633,6 +771,103 @@ mod tests {
                 .expect_err("invalid dependency accepted");
             assert_eq!(error.operation, "timeline dependencies");
         }
+    }
+
+    #[test]
+    fn cpu_hold_fast_path_when_every_value_is_signaled() {
+        let waits = [
+            dependency_on(MetalTimelineQueue::Compute, 7, 3),
+            dependency_on(MetalTimelineQueue::Render, 7, 1),
+            dependency_on(MetalTimelineQueue::Copy, 7, 9),
+        ];
+        // Boundary included: signaled == waited is satisfied.
+        let signaled_of = |queue: MetalTimelineQueue| match queue {
+            MetalTimelineQueue::Compute => 3,
+            MetalTimelineQueue::Render => 12,
+            MetalTimelineQueue::Copy => 9,
+        };
+        assert!(first_unsatisfied(&waits, &signaled_of).is_none());
+        let waits_taken = Cell::new(0_u64);
+        hold_dependencies_on_cpu(
+            &waits,
+            signaled_of,
+            |_| waits_taken.set(waits_taken.get() + 1),
+            |_| Ok(()),
+        )
+        .expect("signaled dependencies hold for zero slices");
+        assert_eq!(waits_taken.get(), 0, "fast path must not wait at all");
+        assert!(first_unsatisfied(&[], &signaled_of).is_none());
+    }
+
+    #[test]
+    fn cpu_hold_reports_first_unsatisfied_in_list_order() {
+        let waits = [
+            dependency_on(MetalTimelineQueue::Compute, 7, 3),
+            dependency_on(MetalTimelineQueue::Render, 7, 2),
+            dependency_on(MetalTimelineQueue::Copy, 7, 9),
+        ];
+        let signaled_of = |queue: MetalTimelineQueue| match queue {
+            MetalTimelineQueue::Compute => 3,
+            MetalTimelineQueue::Render => 1,
+            MetalTimelineQueue::Copy => 0,
+        };
+        let blocked = first_unsatisfied(&waits, &signaled_of).expect("render dep unsatisfied");
+        assert_eq!(blocked.queue, MetalTimelineQueue::Render);
+        assert_eq!(blocked.value, 2);
+    }
+
+    #[test]
+    fn cpu_hold_releases_after_producer_delay_beyond_gpu_event_window() {
+        // Simulation only: each slice stands for one real 10 ms poll, and
+        // the producer signals after 501 slices (~5.01 s of polling) -- past
+        // the window in which an encoded GPU event wait would have timed
+        // out the dependent buffer. The CPU hold has no total deadline, so
+        // encoding is reached with the dependency already signaled.
+        let signaled = Cell::new(0_u64);
+        let slices = Cell::new(0_u64);
+        let waits = [dependency_on(MetalTimelineQueue::Render, 7, 4)];
+        hold_dependencies_on_cpu(
+            &waits,
+            |_| signaled.get(),
+            |_| {
+                let elapsed = slices.get() + 1;
+                slices.set(elapsed);
+                if elapsed * u64::from(DEPENDENCY_POLL_MS) > 5_000 {
+                    signaled.set(4);
+                }
+            },
+            |_| Ok(()),
+        )
+        .expect("long-delayed producer releases the CPU hold");
+        assert!(
+            slices.get() * u64::from(DEPENDENCY_POLL_MS) > 5_000,
+            "hold released before the simulated long delay elapsed"
+        );
+        assert!(first_unsatisfied(&waits, &|_| signaled.get()).is_none());
+    }
+
+    #[test]
+    fn cpu_hold_stops_when_producer_can_never_signal() {
+        let slices = Cell::new(0_u64);
+        let checks = Cell::new(0_u64);
+        let waits = [dependency_on(MetalTimelineQueue::Compute, 7, 2)];
+        let error = hold_dependencies_on_cpu(
+            &waits,
+            |_| 0,
+            |_| slices.set(slices.get() + 1),
+            |_| {
+                let check = checks.get() + 1;
+                checks.set(check);
+                if check == 1 {
+                    Ok(())
+                } else {
+                    Err(MetalError::new("timeline dependency", "producer failed"))
+                }
+            },
+        )
+        .expect_err("failed producer must stop the CPU hold");
+        assert_eq!(error.operation, "timeline dependency");
+        assert_eq!(slices.get(), 1, "hold must not wait again after failure");
     }
 
     #[test]

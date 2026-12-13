@@ -16,6 +16,15 @@ pub(crate) const MAX_PRESENT_PLANES: usize = 8;
 /// pointer at +32, and the colour space at +0x28 (larp's `queue::Plane`).
 const PRESENT_PLANE_RECORD_BYTES: u64 = 72;
 
+/// Stride-sniff fallback bounds (see [`sniff_guest_present_planes`]): only
+/// used when the fixed 72-byte parse yields fewer valid planes than the
+/// guest claimed, capped at four planes so a wrong-stride array wider than
+/// that never walks guest memory further than the primary parse would.
+const PRESENT_SNIFF_MAX_PLANES: u64 = 4;
+const PRESENT_SNIFF_MIN_STRIDE_BYTES: u64 = 24;
+const PRESENT_SNIFF_MAX_STRIDE_BYTES: u64 = 256;
+const PRESENT_SNIFF_STRIDE_STEP_BYTES: u64 = 8;
+
 /// One resolved display plane for
 /// [`GraphicsContext::present_display_planes`]: a validated texture handle
 /// plus the colour space from its guest plane record. Only the plane's
@@ -46,16 +55,214 @@ pub(crate) struct GuestPresentPlane {
     pub colour_space: u32,
 }
 
-/// Index of the base plane: the first HDR10 plane, or the first plane. Under an HDR10
-/// output the guest gives the interface plane first (sRGB) and the scene
-/// second (HDR10 colour space), and the scene is the base the interface is
-/// laid over; otherwise the caller keeps plane 0 as the base. Mirrors
-/// larp's `queue::base_plane`.
+/// Parse a `XENORA_PRESENT_PLANE` value: a plain decimal index, or
+/// nothing (unset, empty, negative, or non-numeric values are ignored).
+fn parse_present_plane_override(value: Option<&str>) -> Option<usize> {
+    value.and_then(|value| value.trim().parse::<usize>().ok())
+}
+
+/// The `XENORA_PRESENT_PLANE` override, read once per process and cached:
+/// the value is operator diagnostics set before launch, and re-reading it
+/// on every present would also let a mid-run environment mutation change
+/// which plane is the base between frames. An out-of-range index is
+/// ignored at selection time (see [`select_present_base_plane`]).
+fn present_plane_env_override() -> Option<usize> {
+    static OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        parse_present_plane_override(
+            std::env::var_os("XENORA_PRESENT_PLANE")
+                .as_deref()
+                .and_then(|value| value.to_str()),
+        )
+    })
+}
+
+/// Select the base plane index over `planes`, in rule order:
+///
+/// 1. the `XENORA_PRESENT_PLANE` override, when in range for this slice
+///    (an out-of-range index is ignored and selection falls through);
+/// 2. the first HDR10 plane with a nonempty, non-null resource list —
+///    under an HDR10 output the guest gives the interface plane first
+///    (sRGB) and the scene second (HDR10 colour space), and the scene is
+///    the base the interface is laid over (larp's `queue::base_plane`);
+/// 3. the largest drawn plane, but only when its first-resource area is
+///    strictly greater than plane 0's area (Series X largest-area shape:
+///    a small UI/clear plane first, the full-size scene second). Ties
+///    keep the earliest plane, so an equal-area later plane never
+///    displaces plane 0 — the Series S shape where plane 0 is the scene
+///    even when it was never drawn on this path, and the clear-only
+///    transparent-base shape where the drawn HUD blends over plane 0;
+/// 4. plane 0.
+///
+/// `areas` and `drawn` are parallel to `planes` when the caller knows the
+/// snapshots' geometry and epoch evidence ([`GraphicsContext::present_display_planes`]
+/// supplies both); missing entries read as area 0 / not drawn, so step 3
+/// yields nothing and selection falls back to plane 0. `PresentPlane`
+/// itself carries no geometry, so step 3 can only run where snapshots do.
+fn select_present_base_plane(
+    planes: &[PresentPlane],
+    areas: &[usize],
+    drawn: &[bool],
+    env_override: Option<usize>,
+) -> Option<usize> {
+    select_present_base_plane_with_rule(planes, areas, drawn, env_override).map(|(index, _)| index)
+}
+
+/// [`select_present_base_plane`] plus a short tag naming the rule that
+/// fired (`env-override`, `hdr10`, `largest-drawn`, or `plane0`), carried
+/// on the MULTIPLANE-PRESENTED line so a present log shows which rule
+/// chose the base without re-deriving it from the plane list.
+fn select_present_base_plane_with_rule(
+    planes: &[PresentPlane],
+    areas: &[usize],
+    drawn: &[bool],
+    env_override: Option<usize>,
+) -> Option<(usize, &'static str)> {
+    if planes.is_empty() {
+        return None;
+    }
+    if let Some(index) = env_override.filter(|index| *index < planes.len()) {
+        return Some((index, "env-override"));
+    }
+    if let Some(index) = planes.iter().position(|plane| {
+        plane.colour_space == HDR10_COLOUR_SPACE && plane.count > 0 && !plane.resources_null
+    }) {
+        return Some((index, "hdr10"));
+    }
+    let plane0_area = areas.first().copied().unwrap_or(0);
+    let mut best: Option<usize> = None;
+    let mut best_area = plane0_area;
+    for index in 1..planes.len() {
+        let area = areas.get(index).copied().unwrap_or(0);
+        if drawn.get(index).copied().unwrap_or(false) && area > best_area {
+            best = Some(index);
+            best_area = area;
+        }
+    }
+    Some(match best {
+        Some(index) => (index, "largest-drawn"),
+        None => (0, "plane0"),
+    })
+}
+
+/// Index of the base plane over guest planes alone: env override, then
+/// the first HDR10 plane with a resource list, else plane 0. Area and
+/// drawn evidence are unknown at this level (see
+/// [`select_present_base_plane`]), so the largest-drawn step contributes
+/// nothing here; `present_display_planes` re-runs selection over its
+/// admitted snapshots with that evidence supplied.
 pub(crate) fn present_base_plane_index(planes: &[PresentPlane]) -> Option<usize> {
-    planes
-        .iter()
-        .position(|plane| plane.colour_space == HDR10_COLOUR_SPACE && plane.count > 0 && !plane.resources_null)
-        .or_else(|| (!planes.is_empty()).then_some(0))
+    select_present_base_plane(planes, &[], &[], present_plane_env_override())
+}
+
+/// Record `key` in a process-wide once-log set; true the first time a key
+/// is seen. Bounds diagnostics that would otherwise repeat every present
+/// (a permanently rejected plane, a permanently sniffed stride) to one
+/// line per distinct key. Handles are never reused, so keys never collide
+/// across distinct resources in one process.
+type PresentLogOnceKey = (u64, u64, &'static str);
+
+fn present_log_once_new(key: PresentLogOnceKey) -> bool {
+    static SEEN: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeSet<PresentLogOnceKey>>,
+    > = std::sync::OnceLock::new();
+    let seen = SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeSet::new()));
+    seen.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key)
+}
+
+/// Stride-sniff fallback for a `PresentX` planes array whose record size
+/// is not the assumed 72 bytes (the macbox `queue.rs` sniff shape): try
+/// strides 24..=256 step 8 (72 excepted, the primary parse) and accept the
+/// first stride where every record (capped at
+/// [`PRESENT_SNIFF_MAX_PLANES`]) carries the same nonzero frame token as
+/// record 0 and a valid, readable resource list whose first resource is a
+/// nonzero 8-aligned pointer. Records keep the primary field offsets
+/// (token +0, count +8, resources +16); only spacing is sniffed, so
+/// colour space is not known at any sniffed offset and sniffed planes
+/// report `colour_space: 0` (unknown). A fully consistent array is
+/// required, so a legitimately empty plane in a correct 72-byte array
+/// (count 0 on one record) can never be replaced by a sniffed guess:
+/// record 0 itself must validate.
+fn sniff_guest_present_planes(
+    memory: &GuestMemory,
+    planes: u64,
+    desc: u64,
+) -> Option<(u64, Vec<GuestPresentPlane>)> {
+    let count = planes.min(PRESENT_SNIFF_MAX_PLANES);
+    if count < 2 {
+        return None;
+    }
+    let token0 = memory.read_u64(desc).ok()?;
+    if token0 == 0 {
+        return None;
+    }
+    let mut stride = PRESENT_SNIFF_MIN_STRIDE_BYTES;
+    while stride <= PRESENT_SNIFF_MAX_STRIDE_BYTES {
+        if stride != PRESENT_PLANE_RECORD_BYTES {
+            let mut sniffed = Vec::with_capacity(count as usize);
+            let mut valid = true;
+            for index in 0..count {
+                let Some(base) = desc.checked_add(index.checked_mul(stride)?) else {
+                    valid = false;
+                    break;
+                };
+                let token = memory.read_u64(base).ok();
+                let resource_count = base
+                    .checked_add(8)
+                    .and_then(|addr| memory.read_u32(addr).ok());
+                let resources = base
+                    .checked_add(16)
+                    .and_then(|addr| memory.read_u64(addr).ok());
+                let (Some(token), Some(resource_count), Some(resources)) =
+                    (token, resource_count, resources)
+                else {
+                    valid = false;
+                    break;
+                };
+                if token != token0
+                    || resource_count == 0
+                    || resources == 0
+                    || !resources.is_multiple_of(8)
+                {
+                    valid = false;
+                    break;
+                }
+                let Some(list_bytes) = usize::try_from(u64::from(resource_count))
+                    .ok()
+                    .and_then(|n| n.checked_mul(8))
+                else {
+                    valid = false;
+                    break;
+                };
+                if !memory.can_read(resources, list_bytes) {
+                    valid = false;
+                    break;
+                }
+                let Ok(first_resource) = memory.read_u64(resources) else {
+                    valid = false;
+                    break;
+                };
+                if first_resource == 0 || !first_resource.is_multiple_of(8) {
+                    valid = false;
+                    break;
+                }
+                sniffed.push(GuestPresentPlane {
+                    token,
+                    count: resource_count,
+                    resources_null: false,
+                    first_resource,
+                    colour_space: 0,
+                });
+            }
+            if valid && sniffed.len() == count as usize {
+                return Some((stride, sniffed));
+            }
+        }
+        stride += PRESENT_SNIFF_STRIDE_STEP_BYTES;
+    }
+    None
 }
 
 /// Parse and validate every record of a guest `PresentX` planes array.
@@ -127,6 +334,22 @@ pub(crate) fn parse_guest_present_planes(
             first_resource,
             colour_space,
         });
+    }
+    // 72 bytes stays primary (correct for the measured title): sniff only
+    // when it yields fewer valid planes than claimed, and only replace its
+    // result with a strictly fuller sniffed parse.
+    if (parsed.len() as u64) < planes
+        && let Some((stride, sniffed)) = sniff_guest_present_planes(memory, planes, desc)
+        && sniffed.len() > parsed.len()
+    {
+        if present_log_once_new((desc, stride, "stride-sniff")) {
+            eprintln!(
+                "[PHOENIX-MULTIPLANE-STRIDE-SNIFF] desc={desc:#x} claimed={planes} primary_valid={} sniffed_stride={stride} sniffed_valid={}; using sniffed planes (colour_space unknown/0)",
+                parsed.len(),
+                sniffed.len()
+            );
+        }
+        return Ok(sniffed);
     }
     Ok(parsed)
 }
@@ -206,6 +429,318 @@ fn present_plane_content_hash(pixels: &[u8]) -> (u64, bool) {
         }
     }
     (hash, varied)
+}
+
+/// Pixel conversion a present snapshot needs to reach the presenter's
+/// CPU RGBA8 contract. Determined at admission from the resource's
+/// recorded formats (see [`present_pixel_conversion`]); identity for the
+/// ordinary RGBA8 shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PresentPixelConversion {
+    Rgba8,
+    Bgra8,
+    Rgb10A2,
+    Rgba16Float,
+}
+
+impl PresentPixelConversion {
+    const fn bytes_per_texel(self) -> usize {
+        match self {
+            Self::Rgba8 | Self::Bgra8 | Self::Rgb10A2 => 4,
+            Self::Rgba16Float => 8,
+        }
+    }
+}
+
+/// Decide the present conversion for a resource from its recorded format
+/// metadata. Snapshot bytes (`GraphicsResource::data`) are native-format
+/// bytes for every shape admitted here: RGBA8 resources carry the RGBA8
+/// shadow draws write, raw-attachment resources (`phoenix_v36_6` formats,
+/// `texture_format: None`, `dxgi_format` stamped) carry native readback or
+/// clear bytes at the format's texel width, and typed resources carry
+/// `level_size`-sized native bytes. Nothing upstream normalizes BGRA8,
+/// R10G10B10A2, or RGBA16F into RGBA8, so converting here is decoding the
+/// bytes as stored, not guessing at already-converted ones.
+///
+/// Identity is by channel order: DXGI 28 and 29 (RGBA8, including the sRGB
+/// variant) share RGBA byte order, so 29 passes through as RGBA8. BGRA8 is
+/// DXGI 87/91 only — the codes this codebase maps (`supported_swapchain_format`,
+/// the Metal prepared-format table); no mapping for 90 exists here, so 90
+/// rejects loudly below instead of swizzling on a guess. Swapchain buffers
+/// are the one shape where the two metadata fields disagree on purpose:
+/// creation stamps `texture_format: Rgba8Unorm` (the legacy RGBA8 shadow)
+/// and then overwrites `dxgi_format` with the swapchain format, and
+/// format-checked draws against a BGRA swapchain commit native BGRA bytes
+/// (`r.dxgi_format != fmt` gates those paths), so a BGRA `dxgi_format`
+/// over an RGBA8 texture format means BGRA bytes. R10G10B10A2 is 24/25
+/// (10-bit channels, 2-bit alpha; typeless 23 has no typed resource here).
+/// RGBA16F is DXGI 10 only: 11..=14 are integer/UNORM16 formats whose
+/// bytes are not half floats, so they reject instead of half-decoding.
+fn present_pixel_conversion(
+    texture_format: Option<TextureFormat>,
+    dxgi_format: u32,
+) -> Result<PresentPixelConversion, &'static str> {
+    use PresentPixelConversion as C;
+    match (texture_format, dxgi_format) {
+        // Swapchain BGRA over the RGBA8 shadow metadata (see above).
+        (Some(TextureFormat::Rgba8Unorm), 87 | 91) => Ok(C::Bgra8),
+        (Some(TextureFormat::Rgba8Unorm), 0 | 28 | 29)
+        | (Some(TextureFormat::Rgba8UnormSrgb), 0 | 29) => Ok(C::Rgba8),
+        (Some(TextureFormat::Rgb10A2Unorm | TextureFormat::Rgb10A2Uint), 0 | 24 | 25) => {
+            Ok(C::Rgb10A2)
+        }
+        (Some(TextureFormat::Rgba16Float), 0 | 10) => Ok(C::Rgba16Float),
+        (Some(_), _) => Err("texture format unsupported at present (or dxgi_format disagrees)"),
+        (None, 28 | 29) => Ok(C::Rgba8),
+        (None, 87 | 91) => Ok(C::Bgra8),
+        (None, 24 | 25) => Ok(C::Rgb10A2),
+        (None, 10) => Ok(C::Rgba16Float),
+        (None, 0) => Err("unknown format: no texture format and dxgi_format is 0"),
+        (None, _) => Err("dxgi format unsupported at present"),
+    }
+}
+
+/// Convert native snapshot bytes to RGBA8 (`width`×`height` texels).
+/// Returns `None` when the byte length is not exactly the format's
+/// texel width times the texel count; admission checks this first, so a
+/// `None` here is a defensive guard, not an expected path.
+fn convert_present_plane_pixels(
+    conversion: PresentPixelConversion,
+    raw: &[u8],
+    width: usize,
+    height: usize,
+) -> Option<Vec<u8>> {
+    let texels = width.checked_mul(height)?;
+    if raw.len() != texels.checked_mul(conversion.bytes_per_texel())? {
+        return None;
+    }
+    let mut out = Vec::with_capacity(texels.checked_mul(4)?);
+    match conversion {
+        PresentPixelConversion::Rgba8 => out.extend_from_slice(raw),
+        PresentPixelConversion::Bgra8 => {
+            for px in raw.as_chunks::<4>().0 {
+                out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+            }
+        }
+        PresentPixelConversion::Rgb10A2 => {
+            for px in raw.as_chunks::<4>().0 {
+                let v = u32::from_le_bytes(*px);
+                let scale10 = |c: u32| ((c * 255 + 511) / 1023) as u8;
+                out.push(scale10((v >> 20) & 0x3ff));
+                out.push(scale10((v >> 10) & 0x3ff));
+                out.push(scale10(v & 0x3ff));
+                out.push((((v >> 30) & 0x3) * 85) as u8);
+            }
+        }
+        PresentPixelConversion::Rgba16Float => {
+            for px in raw.as_chunks::<8>().0 {
+                for half in px.as_chunks::<2>().0 {
+                    out.push(present_half_channel_to_unorm8(u16::from_le_bytes(*half)));
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Decode one IEEE 754 binary16 value to `f32`.
+fn present_half_to_f32(bits: u16) -> f32 {
+    let sign = if bits >> 15 == 0 { 1.0 } else { -1.0 };
+    let exp = i32::from((bits >> 10) & 0x1f);
+    let frac = f32::from(bits & 0x3ff);
+    if exp == 0 {
+        // Zero or subnormal: value * 2^-14 with the implicit leading 0.
+        sign * (frac / 1024.0) * f32::powi(2.0, -14)
+    } else if exp == 31 {
+        if bits & 0x3ff == 0 {
+            sign * f32::INFINITY
+        } else {
+            f32::NAN
+        }
+    } else {
+        sign * (1.0 + frac / 1024.0) * f32::powi(2.0, exp - 15)
+    }
+}
+
+fn present_half_channel_to_unorm8(bits: u16) -> u8 {
+    let value = present_half_to_f32(bits);
+    if value.is_nan() {
+        0
+    } else {
+        (value.clamp(0.0, 1.0) * 255.0).round() as u8
+    }
+}
+
+/// Log a rejected present plane once per (handle, dxgi_format, reason):
+/// the admission loop used to `continue` silently, which hid exactly the
+/// format/backing shape that made a frame black. Handles are never
+/// reused, so the once-set stays bounded by distinct bad planes.
+fn log_present_plane_rejection(
+    handle: GraphicsHandle,
+    dxgi_format: u32,
+    texture_format: Option<TextureFormat>,
+    reason: &'static str,
+) {
+    if present_log_once_new((handle.to_u64(), u64::from(dxgi_format), reason)) {
+        eprintln!(
+            "[PHOENIX-MULTIPLANE-PLANE-REJECT] handle={handle:?} dxgi_format={dxgi_format} texture_format={texture_format:?} reason={reason}"
+        );
+    }
+}
+
+/// Strided maximum colour channel (R, G, or B; alpha excluded so opaque
+/// black [`0,0,0,255`] is level 0) over RGBA8 pixels. Samples at most
+/// ~4096 texels, so a 4K plane costs the same bounded walk every present;
+/// the early exit at 255 keeps bright frames cheaper still.
+fn present_plane_strided_level(pixels: &[u8]) -> u8 {
+    let texels = pixels.len() / 4;
+    if texels == 0 {
+        return 0;
+    }
+    let step = texels.div_ceil(4096).max(1);
+    let mut level = 0u8;
+    let mut index = 0usize;
+    while index < texels {
+        let base = index * 4;
+        level = level
+            .max(pixels[base])
+            .max(pixels[base + 1])
+            .max(pixels[base + 2]);
+        if level == 255 {
+            break;
+        }
+        index += step;
+    }
+    level
+}
+
+/// Levels retained per plane for a black-transition report.
+const PRESENT_BLACK_RING_CAPACITY: usize = 12;
+/// Frames after a non-black→black transition at which it is reported.
+const PRESENT_BLACK_REPORT_DELAY: u64 = 6;
+
+#[derive(Clone, Debug)]
+struct PresentBlackLevelFrame {
+    seq: u64,
+    levels: Vec<(u64, GraphicsHandle, u8)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingBlackTransition {
+    context: u64,
+    handle: GraphicsHandle,
+    transition_seq: u64,
+    due_seq: u64,
+    level_before: u8,
+}
+
+#[derive(Clone, Debug)]
+struct BlackTransitionReport {
+    handle: GraphicsHandle,
+    transition_seq: u64,
+    due_seq: u64,
+    level_before: u8,
+    current_level: Option<u8>,
+    ring: Vec<(u64, u8)>,
+}
+
+/// Per-plane level history: a 12-entry ring of recent present frames plus
+/// transitions (a plane present at a positive level, then present black
+/// in the next frame naming it) reported [`PRESENT_BLACK_REPORT_DELAY`]
+/// frames after they occur, so the log line carries the ring around the
+/// transition instead of only the black frame itself. Keyed by
+/// (context, handle): the context word keeps same-numbered handles from
+/// different contexts (including test contexts) from aliasing.
+#[derive(Default)]
+struct BlackTransitionTracker {
+    ring: std::collections::VecDeque<PresentBlackLevelFrame>,
+    pending: Vec<PendingBlackTransition>,
+}
+
+impl BlackTransitionTracker {
+    fn observe(
+        &mut self,
+        seq: u64,
+        levels: &[(u64, GraphicsHandle, u8)],
+    ) -> Vec<BlackTransitionReport> {
+        if let Some(prev) = self.ring.back() {
+            for &(context, handle, level) in levels {
+                let before = prev
+                    .levels
+                    .iter()
+                    .find(|&&(c, h, _)| c == context && h == handle)
+                    .map(|&(_, _, l)| l);
+                if let Some(before) = before.filter(|&l| l > 0)
+                    && level == 0
+                {
+                    self.pending.push(PendingBlackTransition {
+                        context,
+                        handle,
+                        transition_seq: seq,
+                        due_seq: seq.saturating_add(PRESENT_BLACK_REPORT_DELAY),
+                        level_before: before,
+                    });
+                }
+            }
+        }
+        self.ring.push_back(PresentBlackLevelFrame {
+            seq,
+            levels: levels.to_vec(),
+        });
+        while self.ring.len() > PRESENT_BLACK_RING_CAPACITY {
+            self.ring.pop_front();
+        }
+        let pending = std::mem::take(&mut self.pending);
+        let mut reports = Vec::new();
+        for entry in pending {
+            if entry.due_seq <= seq {
+                let ring = self
+                    .ring
+                    .iter()
+                    .filter_map(|frame| {
+                        frame
+                            .levels
+                            .iter()
+                            .find(|&&(c, h, _)| c == entry.context && h == entry.handle)
+                            .map(|&(_, _, l)| (frame.seq, l))
+                    })
+                    .collect();
+                let current_level = levels
+                    .iter()
+                    .find(|&&(c, h, _)| c == entry.context && h == entry.handle)
+                    .map(|&(_, _, l)| l);
+                reports.push(BlackTransitionReport {
+                    handle: entry.handle,
+                    transition_seq: entry.transition_seq,
+                    due_seq: entry.due_seq,
+                    level_before: entry.level_before,
+                    current_level,
+                    ring,
+                });
+            } else {
+                self.pending.push(entry);
+            }
+        }
+        reports
+    }
+}
+
+/// Feed one presented frame's per-plane levels to the process-wide tracker
+/// and return any transition reports due at this frame. Default-on by
+/// design: the tracker costs one bounded strided walk per plane and the
+/// lines fire only on a non-black→black edge, so steady-state presenting
+/// stays quiet without an env gate.
+fn observe_presented_plane_levels(
+    seq: u64,
+    levels: &[(u64, GraphicsHandle, u8)],
+) -> Vec<BlackTransitionReport> {
+    static TRACKER: std::sync::OnceLock<std::sync::Mutex<BlackTransitionTracker>> =
+        std::sync::OnceLock::new();
+    let tracker = TRACKER.get_or_init(|| std::sync::Mutex::new(BlackTransitionTracker::default()));
+    tracker
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .observe(seq, levels)
 }
 
 /// Epoch state of a plane snapshot taken at present time, relative to the
@@ -534,9 +1069,11 @@ impl GraphicsContext {
     /// presenter, composing them into a single frame buffer first.
     ///
     /// Use the latest available guest-backed RGBA8 snapshots even if the
-    /// queue is suspended. Skip unusable planes. The first usable HDR10 plane
-    /// is the base, otherwise use the first usable plane. Remaining planes
-    /// are blended over it in the order given (see
+    /// queue is suspended. Skip unusable planes. Base selection, in rule
+    /// order over the admitted planes (see [`select_present_base_plane`]):
+    /// `XENORA_PRESENT_PLANE` override, first usable HDR10 plane, largest
+    /// drawn plane strictly larger than plane 0, then plane 0. Remaining
+    /// planes are blended over it in the order given (see
     /// [`compose_present_planes`]). The output size is the base plane's
     /// size. Epoch and resource-state bookkeeping are evidence fields
     /// (`genuine_draw` below), not admission gates: a structurally valid
@@ -546,8 +1083,13 @@ impl GraphicsContext {
     /// (e.g. UI-only) plane to base, the black-frame-with-subtitles shape
     /// ScarlettMac PRs #22/#23 traced to showing the wrong plane, while
     /// here the first plane is the scene and the next is the UI. Structural
-    /// gates (device, guest backing, Texture2D, RGBA8, one array/mip,
-    /// bounded extent, exact data length) still apply. Exception: an
+    /// gates (device, guest backing, Texture2D, a presentable pixel format
+    /// — RGBA8 identity, or BGRA8 / R10G10B10A2 / RGBA16F native bytes
+    /// converted to RGBA8 at snapshot time; see
+    /// [`present_pixel_conversion`] — one array/mip, bounded extent, exact
+    /// data length for the format) still apply, and every rejected plane
+    /// is logged once per handle/format/reason instead of dropped
+    /// silently. Exception: an
     /// HDR10-selected base plane that is inadmissible presents nothing
     /// rather than promoting another plane to base (larp computes its
     /// base on every guest plane and shows nothing when that plane's
@@ -633,6 +1175,7 @@ impl GraphicsContext {
             content_hash: u64,
             content_varied: bool,
             genuine_draw: bool,
+            conversion: PresentPixelConversion,
         }
         // Sampled like the FRAME-CONTENT block below: hashing at snapshot
         // time (before a single-plane snapshot's pixels are taken for the
@@ -657,31 +1200,90 @@ impl GraphicsContext {
         let mut snapshots = Vec::with_capacity(planes.len());
         let mut admitted = Vec::with_capacity(planes.len());
         for plane in planes {
-            if plane.count == 0 || plane.resources_null
-                || admitted.iter().any(|other: &PresentPlane| other.resource == plane.resource)
+            // Recorded format/backing for a rejection line when the resource
+            // is known; unknown handles report format 0/None in the line.
+            let recorded = self
+                .resources
+                .get(&plane.resource)
+                .map(|r| (r.dxgi_format, r.texture_format));
+            if plane.count == 0
+                || plane.resources_null
+                || admitted
+                    .iter()
+                    .any(|other: &PresentPlane| other.resource == plane.resource)
             {
+                let (dxgi_format, texture_format) = recorded.unwrap_or((0, None));
+                log_present_plane_rejection(
+                    plane.resource,
+                    dxgi_format,
+                    texture_format,
+                    if plane.count == 0 {
+                        "empty resource list"
+                    } else if plane.resources_null {
+                        "null resource list"
+                    } else {
+                        "duplicate resource"
+                    },
+                );
                 continue;
             }
-            let Some(r) = self.resources.get(&plane.resource) else { continue };
+            let Some(r) = self.resources.get(&plane.resource) else {
+                log_present_plane_rejection(plane.resource, 0, None, "unknown resource handle");
+                continue;
+            };
             let w = usize::try_from(r.desc.width).map_err(|_| GraphicsError::InvalidDescriptor)?;
             let h = r.desc.height as usize;
-            if r.device != device
-                || r.guest_backing_addr.is_none()
-                || r.desc.dimension != ResourceDimension::Texture2D
-                || r.texture_format != Some(TextureFormat::Rgba8Unorm)
-                || r.desc.depth_or_array_size != 1
-                || r.desc.mip_levels != 1
-                || w == 0
-                || h == 0
-                || w > 4096
-                || h > 4096
-                || w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(r.data.len())
+            // Structural gates, first failure wins, in the order they were
+            // previously checked silently. The format gate now admits the
+            // conversions in `present_pixel_conversion` (native snapshot
+            // bytes decoded to RGBA8 here) instead of RGBA8 alone; every
+            // other gate is unchanged.
+            let conversion = present_pixel_conversion(r.texture_format, r.dxgi_format);
+            let reject_reason: Option<&'static str> = if r.device != device {
+                Some("device mismatch")
+            } else if r.guest_backing_addr.is_none() {
+                Some("no guest backing")
+            } else if r.desc.dimension != ResourceDimension::Texture2D {
+                Some("not a Texture2D")
+            } else if let Err(reason) = conversion {
+                Some(reason)
+            } else if r.desc.depth_or_array_size != 1 {
+                Some("depth/array size is not 1")
+            } else if r.desc.mip_levels != 1 {
+                Some("mip levels is not 1")
+            } else if w == 0 || h == 0 || w > 4096 || h > 4096 {
+                Some("extent out of range")
+            } else if w
+                .checked_mul(h)
+                .and_then(|n| n.checked_mul(conversion.unwrap().bytes_per_texel()))
+                != Some(r.data.len())
             {
+                Some("data length does not match format and extent")
+            } else {
+                None
+            };
+            if let Some(reason) = reject_reason {
+                log_present_plane_rejection(
+                    plane.resource,
+                    r.dxgi_format,
+                    r.texture_format,
+                    reason,
+                );
                 continue;
             }
+            let conversion = conversion.unwrap();
+            let Some(pixels) = convert_present_plane_pixels(conversion, &r.data, w, h) else {
+                log_present_plane_rejection(
+                    plane.resource,
+                    r.dxgi_format,
+                    r.texture_format,
+                    "pixel conversion failed",
+                );
+                continue;
+            };
             admitted.push(*plane);
             let (content_hash, content_varied) = if frame_content_sampled {
-                present_plane_content_hash(&r.data)
+                present_plane_content_hash(&pixels)
             } else {
                 (0, false)
             };
@@ -689,7 +1291,7 @@ impl GraphicsContext {
                 handle: plane.resource,
                 width: w,
                 height: h,
-                pixels: r.data.clone(),
+                pixels,
                 draws: r.draw_count_since_present,
                 rendered_epoch: r.rendered_epoch,
                 presented_epoch: r.presented_epoch,
@@ -702,6 +1304,7 @@ impl GraphicsContext {
                     && r.rendered_epoch > r.presented_epoch
                     && r.last_submitted_ns <= r.last_gpu_completed_ns
                     && r.last_gpu_completed_ns <= now,
+                conversion,
             });
         }
         if let Some(resource) = hdr10_base_resource
@@ -714,7 +1317,25 @@ impl GraphicsContext {
             return Ok(());
         }
         let planes = admitted.as_slice();
-        let Some(base_index) = present_base_plane_index(planes) else { return Ok(()) };
+        // Largest-drawn step evidence from the snapshots, parallel to the
+        // admitted planes: first-resource area, and drawn = rendered at
+        // least once on this path (a rendered epoch or a draw since the
+        // last present). A clear-only plane (clear epoch but no rendered
+        // epoch and no draws) is not drawn evidence, so a larger
+        // never-drawn later plane cannot displace plane 0 either.
+        let areas: Vec<usize> = snapshots.iter().map(|s| s.width * s.height).collect();
+        let drawn: Vec<bool> = snapshots
+            .iter()
+            .map(|s| s.rendered_epoch > 0 || s.draws > 0)
+            .collect();
+        let Some((base_index, selection_rule)) = select_present_base_plane_with_rule(
+            planes,
+            &areas,
+            &drawn,
+            present_plane_env_override(),
+        ) else {
+            return Ok(());
+        };
         if self.backend_id != GraphicsBackendId::MetalNative {
             return Err(GraphicsError::NativeMetalRequired);
         }
@@ -771,6 +1392,12 @@ impl GraphicsContext {
                     reject = Some("plane not clear-only".to_string());
                 } else if src_handle == dst {
                     reject = Some("source is the presented plane".to_string());
+                } else if snapshot.conversion != PresentPixelConversion::Rgba8 {
+                    // The resolve overwrites the destination shadow with
+                    // RGBA8 readback; on a converted (BGRA8/R10/RGBA16F)
+                    // plane that would corrupt its native-format bytes.
+                    // Present the converted snapshot as-is instead.
+                    reject = Some("plane pixel format is not RGBA8".to_string());
                 } else {
                     let dst_backing = self
                         .resources
@@ -910,7 +1537,15 @@ impl GraphicsContext {
                     snapshot.handle, snapshot.rendered_epoch, snapshot.backing
                 );
                 if let Some(r) = self.resources.get(&snapshot.handle) {
-                    snapshot.pixels = r.data.clone();
+                    // Re-take through the same conversion as admission, so a
+                    // drifted BGRA8/R10/RGBA16F plane still presents RGBA8.
+                    snapshot.pixels = convert_present_plane_pixels(
+                        snapshot.conversion,
+                        &r.data,
+                        snapshot.width,
+                        snapshot.height,
+                    )
+                    .unwrap_or_else(|| snapshot.pixels.clone());
                     snapshot.draws = r.draw_count_since_present;
                     snapshot.rendered_epoch = r.rendered_epoch;
                     snapshot.presented_epoch = r.presented_epoch;
@@ -929,6 +1564,20 @@ impl GraphicsContext {
             }
         }
         let (width, height) = (snapshots[base_index].width, snapshots[base_index].height);
+        // Per-plane strided levels on the final (converted/resolved)
+        // snapshot bytes, for the black-transition tracker below. Computed
+        // before the single-plane take moves the base pixels out.
+        let context_key = (self as *const Self) as usize as u64;
+        let plane_levels: Vec<(u64, GraphicsHandle, u8)> = snapshots
+            .iter()
+            .map(|snapshot| {
+                (
+                    context_key,
+                    snapshot.handle,
+                    present_plane_strided_level(&snapshot.pixels),
+                )
+            })
+            .collect();
         // Single-plane presents skip compose_present_planes' base.to_vec()
         // clone (~33MB/frame at 4K): take the snapshot pixels directly.
         // The snapshot is taken after the opt-in present-resolve above, so
@@ -1053,13 +1702,25 @@ impl GraphicsContext {
             pres.backend = Some(self.backend_id);
         }
         eprintln!(
-            "[PHOENIX-MULTIPLANE-PRESENTED] seq={seq} planes={} base={base_index} size={width}x{height} draws={total_draws}",
+            "[PHOENIX-MULTIPLANE-PRESENTED] seq={seq} planes={} base={base_index} selection={selection_rule} size={width}x{height} draws={total_draws}",
             planes.len()
         );
         eprintln!(
             "[PHOENIX-V36.4-PRESENTED] seq={seq} target={:?} size={width}x{height} draws={total_draws}; explicit guest planes",
             snapshots[base_index].handle
         );
+        for report in observe_presented_plane_levels(seq, &plane_levels) {
+            eprintln!(
+                "[PHOENIX-MULTIPLANE-BLACK-TRANSITION] seq={seq} handle={:?} transition_seq={} due_seq={} level_before={} current_level={:?} ring={:?}; plane went non-black to black {} frames earlier",
+                report.handle,
+                report.transition_seq,
+                report.due_seq,
+                report.level_before,
+                report.current_level,
+                report.ring,
+                PRESENT_BLACK_REPORT_DELAY
+            );
+        }
         Ok(())
     }
 
@@ -1244,6 +1905,44 @@ mod multiplane_present_tests {
         handle
     }
 
+    fn custom_format_plane(
+        g: &mut GraphicsContext,
+        device: GraphicsHandle,
+        backing: u64,
+        width: u64,
+        height: u32,
+        texture_format: Option<TextureFormat>,
+        dxgi_format: u32,
+        pixels: &[u8],
+    ) -> GraphicsHandle {
+        let handle = g
+            .create_committed_resource_with_texture_format(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Texture2D,
+                    width,
+                    height,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: texture_format == Some(TextureFormat::Rgba8Unorm),
+                },
+                texture_format,
+                ResourceStates::UNORDERED_ACCESS,
+                None,
+            )
+            .unwrap();
+        g.resources.get_mut(&handle).unwrap().dxgi_format = dxgi_format;
+        g.clxvi_bind_guest_backing(handle, backing).unwrap();
+        let resource = g.resources.get_mut(&handle).unwrap();
+        assert_eq!(resource.data.len(), pixels.len());
+        resource.data.copy_from_slice(pixels);
+        resource.rendered_epoch = 1;
+        resource.draw_count_since_present = 1;
+        resource.last_submitted_ns = 1;
+        resource.last_gpu_completed_ns = 1;
+        handle
+    }
+
     fn capturing_presenter(
         g: &mut GraphicsContext,
     ) -> Arc<Mutex<Vec<(Vec<u8>, usize, usize, u64)>>> {
@@ -1377,6 +2076,83 @@ mod multiplane_present_tests {
             Some(0)
         );
         assert_eq!(present_base_plane_index(&[hdr10_no_resources]), Some(0));
+    }
+
+    #[test]
+    fn present_plane_override_parses_and_wins_over_hdr10() {
+        assert_eq!(parse_present_plane_override(Some("1")), Some(1));
+        assert_eq!(parse_present_plane_override(Some(" 2 ")), Some(2));
+        assert_eq!(parse_present_plane_override(Some("-1")), None);
+        assert_eq!(parse_present_plane_override(Some("scene")), None);
+        assert_eq!(parse_present_plane_override(Some("")), None);
+        assert_eq!(parse_present_plane_override(None), None);
+
+        let plane = |colour_space| PresentPlane {
+            token: 0,
+            count: 1,
+            resources_null: false,
+            resource: GraphicsHandle::NULL,
+            colour_space,
+        };
+        let planes = [plane(0), plane(HDR10_COLOUR_SPACE), plane(0)];
+        // In-range override beats the HDR10 rule in either direction.
+        assert_eq!(select_present_base_plane(&planes, &[], &[], Some(2)), Some(2));
+        assert_eq!(select_present_base_plane(&planes, &[], &[], Some(0)), Some(0));
+        // Out-of-range override is ignored: the HDR10 rule applies.
+        assert_eq!(select_present_base_plane(&planes, &[], &[], Some(3)), Some(1));
+        assert_eq!(select_present_base_plane(&planes, &[], &[], Some(99)), Some(1));
+        assert_eq!(select_present_base_plane(&[], &[], &[], Some(0)), None);
+    }
+
+    #[test]
+    fn present_base_selection_largest_drawn_only_when_strictly_larger_than_plane0() {
+        let plane = |colour_space| PresentPlane {
+            token: 0,
+            count: 1,
+            resources_null: false,
+            resource: GraphicsHandle::NULL,
+            colour_space,
+        };
+        let sdr_pair = [plane(0), plane(0)];
+        let sdr_trio = [plane(0), plane(0), plane(0)];
+        // Small (clear/UI) plane 0, larger drawn scene behind it: the
+        // largest drawn plane is the base.
+        assert_eq!(
+            select_present_base_plane(&sdr_trio, &[4, 16, 9], &[false, true, true], None),
+            Some(1)
+        );
+        // Tie among larger drawn planes: the earliest wins.
+        assert_eq!(
+            select_present_base_plane(&sdr_trio, &[1, 16, 16], &[false, true, true], None),
+            Some(1)
+        );
+        // Equal area never displaces plane 0, even when plane 0 was never
+        // drawn and the later plane was (Series S / transparent-base
+        // shapes; `present_keeps_never_drawn_first_plane_as_base`).
+        assert_eq!(
+            select_present_base_plane(&sdr_pair, &[4, 4], &[false, true], None),
+            Some(0)
+        );
+        // Plane 0 already the largest: it stays the base.
+        assert_eq!(
+            select_present_base_plane(&sdr_pair, &[16, 4], &[true, true], None),
+            Some(0)
+        );
+        // A larger later plane with no drawn evidence does not displace
+        // plane 0.
+        assert_eq!(
+            select_present_base_plane(&sdr_pair, &[4, 16], &[false, false], None),
+            Some(0)
+        );
+        // HDR10 still beats a larger drawn SDR plane.
+        let hdr_last = [plane(0), plane(0), plane(HDR10_COLOUR_SPACE)];
+        assert_eq!(
+            select_present_base_plane(&hdr_last, &[4, 64, 4], &[true, true, true], None),
+            Some(2)
+        );
+        // No area/drawn evidence (the `present_base_plane_index` path):
+        // the largest-drawn step yields nothing and plane 0 is kept.
+        assert_eq!(select_present_base_plane(&sdr_pair, &[], &[], None), Some(0));
     }
 
     #[test]
@@ -1639,6 +2415,104 @@ mod multiplane_present_tests {
     }
 
     #[test]
+    fn present_uses_largest_drawn_plane_as_base_when_clear_plane_first() {
+        // Series X largest-area shape / failure shape: a small clear-only
+        // plane first, the larger drawn scene second. Presenting plane 0
+        // as base would show a 1x1 black frame while the scene varies in
+        // the second plane; the largest drawn plane is the base instead.
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let queue = g.create_command_queue(device, CommandListType::Direct).unwrap();
+        let clear = presentable_plane(&mut g, device, 0x10000, 1, 1, &[0, 0, 0, 0], 0, 1, 0);
+        let scene_pixels: Vec<u8> = [10, 20, 30, 255].repeat(8);
+        let scene = presentable_plane(&mut g, device, 0x20000, 4, 2, &scene_pixels, 1, 0, 1);
+        g.backend_id = GraphicsBackendId::MetalNative;
+        let seen = capturing_presenter(&mut g);
+        let plane = |resource| PresentPlane {
+            token: 0,
+            count: 1,
+            resources_null: false,
+            resource,
+            colour_space: 0,
+        };
+
+        g.present_display_planes(queue, &[plane(clear), plane(scene)]).unwrap();
+
+        // The transparent clear plane overlays the scene base unchanged.
+        assert_eq!(*seen.lock().unwrap(), vec![(scene_pixels, 4, 2, 1)]);
+        assert_eq!(g.present_sequence, 1);
+        assert_eq!(g.resources[&scene].presented_epoch, 1);
+        assert_eq!(g.resources[&clear].presented_epoch, 0);
+    }
+
+    #[test]
+    fn present_keeps_first_plane_when_larger_later_plane_never_drawn() {
+        // Drawn gate: a larger later plane with no rendered epoch and no
+        // draws is not largest-drawn evidence, so plane 0 stays the base
+        // exactly as when the areas are equal.
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let queue = g.create_command_queue(device, CommandListType::Direct).unwrap();
+        let scene_pixels: Vec<u8> = [10, 20, 30, 255].repeat(4);
+        let scene = presentable_plane(&mut g, device, 0x10000, 2, 2, &scene_pixels, 0, 0, 0);
+        let later = presentable_plane(&mut g, device, 0x20000, 4, 4, &vec![0; 64], 0, 0, 0);
+        g.backend_id = GraphicsBackendId::MetalNative;
+        let seen = capturing_presenter(&mut g);
+        let plane = |resource| PresentPlane {
+            token: 0,
+            count: 1,
+            resources_null: false,
+            resource,
+            colour_space: 0,
+        };
+
+        g.present_display_planes(queue, &[plane(scene), plane(later)]).unwrap();
+
+        // The transparent later plane overlays the plane-0 base unchanged.
+        assert_eq!(*seen.lock().unwrap(), vec![(scene_pixels, 2, 2, 1)]);
+        assert_eq!(g.present_sequence, 1);
+    }
+
+    #[test]
+    fn present_hdr10_base_beats_larger_drawn_sdr_plane() {
+        // Rule order: HDR10-with-resource outranks largest-drawn, so a
+        // larger drawn SDR plane does not displace a smaller HDR10 scene.
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let queue = g.create_command_queue(device, CommandListType::Direct).unwrap();
+        let large = presentable_plane(&mut g, device, 0x10000, 4, 2, &vec![0; 32], 1, 0, 1);
+        let scene_pixels: Vec<u8> = [10, 20, 30, 255].repeat(4);
+        let scene = presentable_plane(&mut g, device, 0x20000, 2, 2, &scene_pixels, 1, 0, 1);
+        g.backend_id = GraphicsBackendId::MetalNative;
+        let seen = capturing_presenter(&mut g);
+
+        g.present_display_planes(
+            queue,
+            &[
+                PresentPlane {
+                    token: 0,
+                    count: 1,
+                    resources_null: false,
+                    resource: large,
+                    colour_space: 0,
+                },
+                PresentPlane {
+                    token: 0,
+                    count: 1,
+                    resources_null: false,
+                    resource: scene,
+                    colour_space: HDR10_COLOUR_SPACE,
+                },
+            ],
+        )
+        .unwrap();
+
+        // The transparent large plane overlays the HDR10 base unchanged.
+        assert_eq!(*seen.lock().unwrap(), vec![(scene_pixels, 2, 2, 1)]);
+        assert_eq!(g.resources[&scene].presented_epoch, 1);
+    }
+
+    #[test]
     fn present_skips_unusable_planes_and_snapshots_suspended_queues() {
         let mut g = GraphicsContext::new();
         let device = g.create_device().unwrap();
@@ -1779,7 +2653,10 @@ mod multiplane_present_tests {
     #[test]
     fn present_plane_hash_distinguishes_content() {
         let black = present_plane_content_hash(&[0; 16]);
-        let other = present_plane_content_hash(&[0, 0, 0, 255].repeat(4));
+        // First pixel transparent black, the rest opaque black: content
+        // differs from all-zero and pixels vary. (Four identical opaque
+        // pixels would not be "varied" under this helper's definition.)
+        let other = present_plane_content_hash(&[0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]);
         assert_eq!(black, present_plane_content_hash(&[0; 16]));
         assert_ne!(black.0, other.0);
         assert!(!black.1);
@@ -1968,5 +2845,329 @@ mod multiplane_present_tests {
         unsafe { std::env::remove_var("XENORA_PHOENIX_V36_8_PRESENT_RESOLVE") };
         assert!(g.phoenix_v36_8_present_source.is_none());
         assert_eq!(*seen.lock().unwrap(), vec![(vec![200u8; 16], 2, 2, 1)]);
+    }
+
+    #[test]
+    fn parse_sniffs_stride_64_when_72_byte_parse_undercounts() {
+        // Two records spaced 64 bytes (not 72), sharing one frame token.
+        // The 72-byte parse reads record 1 in the filler and undercounts;
+        // the sniff must recover both planes with colour_space unknown/0.
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x10000, 0x1000, crate::memory::MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_u64(0x10000, 7).unwrap();
+        memory.write_u32(0x10008, 1).unwrap();
+        memory.write_u64(0x10010, 0x10100).unwrap();
+        memory.write_u64(0x10040, 7).unwrap();
+        memory.write_u32(0x10048, 1).unwrap();
+        memory.write_u64(0x10050, 0x10108).unwrap();
+        memory.write_u64(0x10100, 0x20000).unwrap();
+        memory.write_u64(0x10108, 0x21000).unwrap();
+
+        assert_eq!(
+            parse_guest_present_planes(&memory, 2, 0x10000).unwrap(),
+            vec![
+                GuestPresentPlane {
+                    token: 7,
+                    count: 1,
+                    resources_null: false,
+                    first_resource: 0x20000,
+                    colour_space: 0,
+                },
+                GuestPresentPlane {
+                    token: 7,
+                    count: 1,
+                    resources_null: false,
+                    first_resource: 0x21000,
+                    colour_space: 0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn present_pixel_conversion_determination() {
+        use PresentPixelConversion as C;
+        let t = TextureFormat::Rgba8Unorm;
+        assert_eq!(present_pixel_conversion(Some(t), 28), Ok(C::Rgba8));
+        assert_eq!(present_pixel_conversion(Some(t), 29), Ok(C::Rgba8));
+        // Swapchain BGRA stamp over the RGBA8 texture metadata.
+        assert_eq!(present_pixel_conversion(Some(t), 87), Ok(C::Bgra8));
+        assert_eq!(present_pixel_conversion(Some(t), 91), Ok(C::Bgra8));
+        assert_eq!(
+            present_pixel_conversion(Some(TextureFormat::Rgba8UnormSrgb), 29),
+            Ok(C::Rgba8)
+        );
+        assert_eq!(
+            present_pixel_conversion(Some(TextureFormat::Rgb10A2Unorm), 24),
+            Ok(C::Rgb10A2)
+        );
+        assert_eq!(
+            present_pixel_conversion(Some(TextureFormat::Rgb10A2Uint), 25),
+            Ok(C::Rgb10A2)
+        );
+        assert_eq!(
+            present_pixel_conversion(Some(TextureFormat::Rgba16Float), 10),
+            Ok(C::Rgba16Float)
+        );
+        assert_eq!(present_pixel_conversion(None, 87), Ok(C::Bgra8));
+        assert_eq!(present_pixel_conversion(None, 24), Ok(C::Rgb10A2));
+        assert_eq!(present_pixel_conversion(None, 10), Ok(C::Rgba16Float));
+        // No codebase mapping exists for 90, and non-float 16-bit formats
+        // (11..=14) are not half floats: both reject rather than guess.
+        assert!(present_pixel_conversion(None, 90).is_err());
+        assert!(present_pixel_conversion(None, 0).is_err());
+        assert!(present_pixel_conversion(Some(TextureFormat::Bc1Unorm), 71).is_err());
+        assert!(present_pixel_conversion(Some(TextureFormat::Rgba16Unorm), 11).is_err());
+        assert!(present_pixel_conversion(Some(t), 10).is_err());
+    }
+
+    #[test]
+    fn present_pixel_conversions_decode_native_bytes() {
+        use PresentPixelConversion as C;
+        // BGRA -> RGBA8 swizzle.
+        assert_eq!(
+            convert_present_plane_pixels(C::Bgra8, &[30, 20, 10, 255, 1, 2, 3, 4], 2, 1).unwrap(),
+            vec![10, 20, 30, 255, 3, 2, 1, 4]
+        );
+        // R10G10B10A2: full red, full green, alpha 3 -> 255.
+        let packed: Vec<u8> = [0xfff0_0000u32, 0xc00f_fc00]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert_eq!(
+            convert_present_plane_pixels(C::Rgb10A2, &packed, 2, 1).unwrap(),
+            vec![255, 0, 0, 255, 0, 255, 0, 255]
+        );
+        // Mid components scale by /1023 (341 -> 85, 512 -> 128), alpha by /3.
+        let mid = ((2u32) << 30) | (512 << 20) | (341 << 10);
+        let mid_bytes = mid.to_le_bytes();
+        assert_eq!(
+            convert_present_plane_pixels(C::Rgb10A2, &mid_bytes, 1, 1).unwrap(),
+            vec![128, 85, 0, 170]
+        );
+        // RGBA16F: 1.0 -> 255, 0.5 -> 128, 0.0 -> 0.
+        let half_px: Vec<u8> = [0x3c00u16, 0x3800, 0x0000, 0x3c00]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert_eq!(
+            convert_present_plane_pixels(C::Rgba16Float, &half_px, 1, 1).unwrap(),
+            vec![255, 128, 0, 255]
+        );
+        // Negative clamps to 0, >1 clamps to 255.
+        let extreme: Vec<u8> = [0xbc00u16, 0x4000, 0x0000, 0x3c00]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert_eq!(
+            convert_present_plane_pixels(C::Rgba16Float, &extreme, 1, 1).unwrap(),
+            vec![0, 255, 0, 255]
+        );
+        // Exact-length guard.
+        assert_eq!(convert_present_plane_pixels(C::Bgra8, &[0; 3], 1, 1), None);
+        assert_eq!(convert_present_plane_pixels(C::Rgba8, &[0; 8], 1, 1), None);
+    }
+
+    #[test]
+    fn present_converts_bgra_and_rgb10_planes_at_present() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let queue = g.create_command_queue(device, CommandListType::Direct).unwrap();
+        // BGRA8 stored bytes over RGBA8 texture metadata (swapchain shape).
+        let bgra = custom_format_plane(
+            &mut g,
+            device,
+            0x10000,
+            2,
+            1,
+            Some(TextureFormat::Rgba8Unorm),
+            87,
+            &[30, 20, 10, 255, 60, 50, 40, 255],
+        );
+        // R10G10B10A2 typed plane: red, green.
+        let packed: Vec<u8> = [0xfff0_0000u32, 0xc00f_fc00]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let rgb10 = custom_format_plane(
+            &mut g,
+            device,
+            0x20000,
+            2,
+            1,
+            Some(TextureFormat::Rgb10A2Unorm),
+            24,
+            &packed,
+        );
+        g.backend_id = GraphicsBackendId::MetalNative;
+        let seen = capturing_presenter(&mut g);
+        let plane = |resource| PresentPlane {
+            token: 0,
+            count: 1,
+            resources_null: false,
+            resource,
+            colour_space: 0,
+        };
+        g.present_display_planes(queue, &[plane(bgra)]).unwrap();
+        g.present_display_planes(queue, &[plane(rgb10)]).unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                (vec![10, 20, 30, 255, 40, 50, 60, 255], 2, 1, 1),
+                (vec![255, 0, 0, 255, 0, 255, 0, 255], 2, 1, 2),
+            ]
+        );
+        // The native-format shadows are not rewritten by conversion.
+        assert_eq!(g.resources[&bgra].data, vec![30, 20, 10, 255, 60, 50, 40, 255]);
+        assert_eq!(g.resources[&rgb10].data, packed);
+    }
+
+    #[test]
+    fn present_rejects_unsupported_format_plane_without_presenting() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let queue = g.create_command_queue(device, CommandListType::Direct).unwrap();
+        let bc1 = custom_format_plane(
+            &mut g,
+            device,
+            0x10000,
+            2,
+            2,
+            Some(TextureFormat::Bc1Unorm),
+            71,
+            &[0; 8],
+        );
+        g.backend_id = GraphicsBackendId::MetalNative;
+        let seen = capturing_presenter(&mut g);
+        g.present_display_planes(
+            queue,
+            &[PresentPlane {
+                token: 0,
+                count: 1,
+                resources_null: false,
+                resource: bc1,
+                colour_space: 0,
+            }],
+        )
+        .unwrap();
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(g.present_sequence, 0);
+    }
+
+    #[test]
+    fn present_rejection_log_key_is_once_per_handle_format_reason() {
+        let key = (0xfeed_0001u64, 71u64, "unit-test-rejection-dedup");
+        assert!(present_log_once_new(key));
+        assert!(!present_log_once_new(key));
+        // A different reason on the same handle/format logs again.
+        assert!(present_log_once_new((key.0, key.1, "unit-test-rejection-dedup-2")));
+    }
+
+    #[test]
+    fn present_selection_rule_tags_each_rule() {
+        let plane = |colour_space| PresentPlane {
+            token: 0,
+            count: 1,
+            resources_null: false,
+            resource: GraphicsHandle::NULL,
+            colour_space,
+        };
+        let hdr = [plane(0), plane(HDR10_COLOUR_SPACE)];
+        assert_eq!(select_present_base_plane_with_rule(&hdr, &[], &[], None), Some((1, "hdr10")));
+        assert_eq!(
+            select_present_base_plane_with_rule(&hdr, &[], &[], Some(0)),
+            Some((0, "env-override"))
+        );
+        let sdr = [plane(0), plane(0)];
+        assert_eq!(
+            select_present_base_plane_with_rule(&sdr, &[4, 16], &[false, true], None),
+            Some((1, "largest-drawn"))
+        );
+        assert_eq!(
+            select_present_base_plane_with_rule(&sdr, &[4, 4], &[false, true], None),
+            Some((0, "plane0"))
+        );
+        assert_eq!(select_present_base_plane_with_rule(&[], &[], &[], None), None);
+        // The wrapped selector agrees on the index.
+        assert_eq!(select_present_base_plane(&hdr, &[], &[], None), Some(1));
+    }
+
+    #[test]
+    fn present_plane_level_ignores_alpha_and_strides() {
+        assert_eq!(present_plane_strided_level(&[0, 0, 0, 255]), 0);
+        assert_eq!(present_plane_strided_level(&[0, 0, 0, 0]), 0);
+        assert_eq!(present_plane_strided_level(&[]), 0);
+        assert_eq!(present_plane_strided_level(&[9, 200, 30, 255]), 200);
+        // A single bright texel among many still registers (small plane:
+        // step 1).
+        let mut pixels = vec![0u8; 4 * 16];
+        pixels[4 * 7 + 1] = 77;
+        assert_eq!(present_plane_strided_level(&pixels), 77);
+        // Large plane: stride > 1 still finds sampled brightness and the
+        // walk is bounded (texels 0, step, 2*step, ...).
+        let mut big = vec![0u8; 4 * 9000];
+        big[4 * 4500 + 2] = 123;
+        assert_eq!(present_plane_strided_level(&big), 123);
+    }
+
+    #[test]
+    fn black_transition_reports_six_frames_later_with_ring() {
+        let handle = GraphicsHandle { id: 9101, generation: 1 };
+        let frame = |level: u8| [(7u64, handle, level)];
+        let mut tracker = BlackTransitionTracker::default();
+        // Black from the start is not a transition.
+        assert!(tracker.observe(1, &frame(0)).is_empty());
+        assert!(tracker.observe(2, &frame(0)).is_empty());
+        // Non-black, then black at seq 4: no report until seq 10.
+        assert!(tracker.observe(3, &frame(120)).is_empty());
+        assert!(tracker.observe(4, &frame(0)).is_empty());
+        for seq in 5..10 {
+            assert!(tracker.observe(seq, &frame(0)).is_empty(), "seq {seq}");
+        }
+        let reports = tracker.observe(10, &frame(0));
+        assert_eq!(reports.len(), 1);
+        let report = &reports[0];
+        assert_eq!(report.handle, handle);
+        assert_eq!(report.transition_seq, 4);
+        assert_eq!(report.due_seq, 10);
+        assert_eq!(report.level_before, 120);
+        assert_eq!(report.current_level, Some(0));
+        // Ring holds seq 1..=10 here (cap 12 not yet reached), including
+        // the non-black level that preceded the transition.
+        assert_eq!(report.ring.first(), Some(&(1, 0)));
+        assert!(report.ring.contains(&(3, 120)));
+        assert_eq!(report.ring.last(), Some(&(10, 0)));
+        // Staying black does not re-trigger.
+        assert!(tracker.observe(11, &frame(0)).is_empty());
+    }
+
+    #[test]
+    fn black_transition_ring_is_capped_at_twelve_and_sees_recovery() {
+        let handle = GraphicsHandle { id: 9102, generation: 1 };
+        let frame = |level: u8| [(7u64, handle, level)];
+        let mut tracker = BlackTransitionTracker::default();
+        for seq in 1..=14u64 {
+            assert!(tracker.observe(seq, &frame(100)).is_empty());
+        }
+        // Transition at 15 (due 21); recovery at 18 is the current level
+        // when the +6 report fires.
+        assert!(tracker.observe(15, &frame(0)).is_empty());
+        assert!(tracker.observe(16, &frame(0)).is_empty());
+        assert!(tracker.observe(17, &frame(0)).is_empty());
+        assert!(tracker.observe(18, &frame(55)).is_empty());
+        for seq in 19..21u64 {
+            assert!(tracker.observe(seq, &frame(55)).is_empty(), "seq {seq}");
+        }
+        let reports = tracker.observe(21, &frame(55));
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].transition_seq, 15);
+        assert_eq!(reports[0].level_before, 100);
+        assert_eq!(reports[0].current_level, Some(55));
+        // Ring holds only the newest 12 frames (seq 10..=21 at due time).
+        assert_eq!(reports[0].ring.len(), 12);
+        assert_eq!(reports[0].ring.first(), Some(&(10, 100)));
+        assert_eq!(reports[0].ring.last(), Some(&(21, 55)));
     }
 }

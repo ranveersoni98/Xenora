@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Public GameInput v0 interface and bounded gamepad readings.
 //! See microsoftconnect/GameInput include/v0/GameInput.h.
+use super::events::Waitable;
+use super::threads::ThreadRequest;
 use super::xinput::{XInputConnection, XInputHistoryError, XInputPublication};
 use super::{ServicesState, XInputControllerState};
 use crate::cpu::{CpuState, ExitReason};
@@ -243,7 +245,39 @@ struct InputState {
     fallback_standin: bool,
     /// Connected-set snapshot from the last transition poll:
     /// key (real slot 0..4, fallback stand-in = key 4) -> device address.
+    /// Updated only when a transition is materialized on a guest thread
+    /// (device allocation needs guest memory).
     known_connected: BTreeMap<usize, u64>,
+    /// Connected set last *observed* by transition collection:
+    /// key -> source connection. Collection is memory-free, so the
+    /// host poll thread can run it; materialization turns the queued
+    /// transitions into device objects and deliveries on a guest
+    /// thread. The keys here and in `known_connected` advance together
+    /// except while a connect waits for materialization (or rolls back
+    /// after an allocation failure, which removes the observed key so
+    /// collection re-reports it).
+    observed_connected: BTreeMap<usize, XInputConnection>,
+    /// Observed connect/disconnect transitions awaiting
+    /// materialization on a guest thread, in observation order.
+    pending_transitions: VecDeque<ObservedTransition>,
+    /// Dynamic-trampoline VA of the private delivery-worker callback
+    /// task (`GameInputDeliver`), recorded at registration; 0 until
+    /// then (delivery stays on the entry-flush path).
+    deliver_trampoline: u64,
+    /// A delivery worker is claimed (spawned directly, or queued on
+    /// the GDK process queue for the scheduler pump to spawn) and has
+    /// not finished draining. Claims serialize workers: at most one
+    /// drains GameInput deliveries at a time.
+    delivery_worker_active: bool,
+    /// Guest thread id of the directly spawned worker, when it could
+    /// be tracked; `None` is also the state for workers spawned by
+    /// the GDK pump (their finish clears the claim unconditionally).
+    delivery_worker: Option<u32>,
+    /// The 8 ms host poll thread for this state has been spawned.
+    poll_thread_started: bool,
+    /// Reading/device vtable trampolines recorded at registration,
+    /// for the delivery worker's transition materialization.
+    worker_vtables: Option<Vtables>,
     focus: u32,
     next_device_tag: u64,
     readings: BTreeMap<u64, Reading>,
@@ -1088,11 +1122,11 @@ const STATUS_CONNECTED_BOTH: u64 = 0x3;
 const FALLBACK_KEY: usize = 4;
 
 /// How a slot-9 registration's enumeration mode is delivered, matching
-/// the reference emulator: 0 = none, 1 = async (the enumeration events
-/// are queued and delivered at the next service entry), any other
-/// nonzero value = synchronous on the registering thread (first event
-/// inline; in this loader the extra per-device events are queued for
-/// the next entry because one `CallbackStart::Call` carries one call).
+/// the reference emulator: 0 = none, 1 = async (queued for the
+/// poll-driven delivery worker), any other nonzero value =
+/// synchronous on the registering thread (all found events inline
+/// before the registration returns, chained through the flush
+/// task's queue — one `CallbackStep::Call` per event).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EnumerationMode {
     None,
@@ -1140,19 +1174,26 @@ fn note_gamepad_association(host: &ServicesState, m: &mut GuestMemory, device_id
     super::xuser::submit_association_deliveries(host, m, deliveries);
 }
 
-/// Poll transition bookkeeping at a GameInput service entry: maintain
-/// the fallback stand-in lifecycle, diff the connected set against the
-/// last snapshot, and queue one delivery per connect/disconnect for
-/// every live slot-9 registration whose kind/device/status filters
-/// match. Background bookkeeping: a device allocation failure skips
-/// that slot for this poll (retried at the next entry) instead of
-/// failing the guest's unrelated service call.
-fn poll_transitions(
-    s: &mut InputState,
-    host: &ServicesState,
-    m: &mut GuestMemory,
-    vtables: &Vtables,
-) {
+/// One observed connect/disconnect awaiting materialization on a
+/// guest thread. `connection` is the source publication connection
+/// for a connect (device allocation happens at materialization);
+/// disconnects resolve their device from `known_connected`, which
+/// sequential materialization guarantees is populated by any earlier
+/// queued connect for the same key.
+#[derive(Clone, Copy)]
+struct ObservedTransition {
+    key: usize,
+    connected: bool,
+    connection: Option<XInputConnection>,
+}
+
+/// Memory-free half of a transition poll: maintain the fallback
+/// stand-in lifecycle, diff the currently published connected set
+/// against the last observed snapshot, and queue the changes for
+/// materialization. Everything here touches only host-side
+/// publication state, so the 8 ms host poll thread can run it
+/// without guest memory; returns how many transitions were queued.
+fn collect_transitions(s: &mut InputState, host: &ServicesState) -> usize {
     let mut publications = host.xinput_publications();
     if s.fallback_standin {
         if publications.iter().any(|p| !p.fallback) {
@@ -1185,26 +1226,58 @@ fn poll_transitions(
         })
         .collect();
     let current_keys: BTreeSet<usize> = current.iter().map(|&(key, _)| key).collect();
-    let known_keys: BTreeSet<usize> = s.known_connected.keys().copied().collect();
-    let changes = transition_diff(&known_keys, &current_keys);
-    if changes.is_empty() {
-        return;
-    }
-    let now = host.clock.performance_count() / 10;
-    let mut new_known: BTreeMap<usize, u64> = BTreeMap::new();
-    for (&key, &address) in &s.known_connected {
-        if current_keys.contains(&key) {
-            new_known.insert(key, address);
-        }
-    }
+    let observed_keys: BTreeSet<usize> = s.observed_connected.keys().copied().collect();
+    let changes = transition_diff(&observed_keys, &current_keys);
+    s.observed_connected = current.iter().copied().collect();
+    let queued = changes.len();
     for (key, connected) in changes {
+        let connection = if connected {
+            current.iter().find(|&&(k, _)| k == key).map(|&(_, c)| c)
+        } else {
+            None
+        };
+        s.pending_transitions.push_back(ObservedTransition {
+            key,
+            connected,
+            connection,
+        });
+    }
+    queued
+}
+
+/// Guest-thread half of a transition poll: turn every queued
+/// observed transition into a device object (connects), the
+/// known-connected snapshot, the XUser association note, and one
+/// queued delivery per live slot-9 registration whose
+/// kind/device/status filters match, in observation order.
+/// Background bookkeeping: a device allocation failure drops that
+/// connect and rolls its observed key back so the next collection
+/// re-reports it, instead of failing an unrelated service call.
+fn materialize_transitions(
+    s: &mut InputState,
+    host: &ServicesState,
+    m: &mut GuestMemory,
+    vtables: &Vtables,
+) -> usize {
+    let now = host.clock.performance_count() / 10;
+    let mut queued = 0;
+    while let Some(transition) = s.pending_transitions.pop_front() {
+        let ObservedTransition {
+            key,
+            connected,
+            connection,
+        } = transition;
         let device = if connected {
-            let Some(&(_, connection)) = current.iter().find(|&&(k, _)| k == key) else {
+            let Some(connection) = connection else {
+                s.observed_connected.remove(&key);
                 continue;
             };
             match s.retain_reading_device(m, connection, &vtables.device) {
                 Ok(Some(address)) => address,
-                _ => continue,
+                _ => {
+                    s.observed_connected.remove(&key);
+                    continue;
+                }
             }
         } else {
             let Some(&address) = s.known_connected.get(&key) else {
@@ -1213,11 +1286,23 @@ fn poll_transitions(
             address
         };
         if connected {
-            new_known.insert(key, device);
+            s.known_connected.insert(key, device);
             if let Some(device_id) = s.devices.get(&device).map(|dev| dev.id) {
                 note_gamepad_association(host, m, device_id);
             }
+        } else {
+            s.known_connected.remove(&key);
         }
+        // Kind filter: these transitions are gamepad
+        // connect/disconnects, so they go only to registrations
+        // whose input-kind mask admits GAMEPAD. Keyboard has no
+        // connect/disconnect transitions in this model (the
+        // stand-in device is always connected; a keyboard-kind
+        // registration hears about it from the enumeration delivery
+        // at registration, which is computed separately above), and
+        // there is no mouse device or mouse samples at all — the
+        // reference model likewise reports mouse devices only when
+        // mouse samples exist, so no mouse events are fabricated.
         let targets: Vec<(u64, u64, u64)> = s
             .callbacks
             .iter()
@@ -1251,9 +1336,23 @@ fn poll_transitions(
                 current: current_status,
                 previous: previous_status,
             });
+            queued += 1;
         }
     }
-    s.known_connected = new_known;
+    queued
+}
+
+/// Poll transition bookkeeping at a GameInput service entry (or on
+/// the delivery worker): collect observed changes, then materialize
+/// them into queued deliveries.
+fn poll_transitions(
+    s: &mut InputState,
+    host: &ServicesState,
+    m: &mut GuestMemory,
+    vtables: &Vtables,
+) {
+    collect_transitions(s, host);
+    materialize_transitions(s, host, m, vtables);
 }
 
 /// Adopt (slot-9 registration) or refresh the fallback stand-in: when
@@ -1274,6 +1373,7 @@ fn ensure_fallback_standin(
         if publications.iter().any(|p| p.fallback) {
             host.xinput_clear_fallback_publication();
             s.known_connected.remove(&FALLBACK_KEY);
+            s.observed_connected.remove(&FALLBACK_KEY);
         }
         return;
     }
@@ -1290,6 +1390,10 @@ fn ensure_fallback_standin(
             s.retain_reading_device(m, publication.connection, &vtables.device)
     {
         s.known_connected.insert(FALLBACK_KEY, device);
+        // Adopted without a transition: record it as already observed
+        // too, so collection does not queue a spurious connect for it.
+        s.observed_connected
+            .insert(FALLBACK_KEY, publication.connection);
         // The stand-in is adopted without a poll transition, so note it
         // with the user services here as a connect would.
         if let Some(device_id) = s.devices.get(&device).map(|dev| dev.id) {
@@ -1314,6 +1418,303 @@ fn next_live_delivery(
         }
     }
     None
+}
+
+/// Host poll cadence, matching the reference model's 8 ms poll
+/// thread: asynchronous enumeration and connect/disconnect
+/// transitions are observed and queued on this cadence regardless of
+/// whether the guest makes further GameInput calls.
+const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(8);
+
+/// Lock the GameInput state, recovering from poisoning: the host
+/// poll thread must not die (or skip scheduling a delivery worker)
+/// because a guest thread panicked while holding the lock.
+fn lock_input(shared: &Arc<Mutex<InputState>>) -> std::sync::MutexGuard<'_, InputState> {
+    shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Claim the single delivery-worker slot. Returns false when a
+/// worker is already claimed (spawned or queued); the claimant is
+/// responsible for releasing it on scheduling failure, and the
+/// worker itself releases it when it finishes draining.
+fn claim_delivery_worker(s: &mut InputState) -> bool {
+    if s.delivery_worker_active {
+        return false;
+    }
+    s.delivery_worker_active = true;
+    true
+}
+
+fn release_delivery_worker(s: &mut InputState) {
+    s.delivery_worker_active = false;
+    s.delivery_worker = None;
+}
+
+/// Queue the private delivery-worker trampoline on the process
+/// GDK queue's completion port. The scheduler pumps that queue on
+/// every turn (`pump_serialized_callback` in `scheduler.rs`) and
+/// spawns a guest pool worker at the entry, which is how the host
+/// poll thread — which owns no guest memory and therefore cannot
+/// create a guest thread itself — gets a worker started. The
+/// process queue's ports are thread-pool mode, so the pump picks
+/// the item up without any guest dispatch. Mirrors the XUser
+/// association-delivery submission in `xuser.rs`.
+fn schedule_delivery_worker_on_gdk(host: &ServicesState, trampoline: u64) -> bool {
+    let mut queues = host.gdk_queues.lock().expect("GDK queue handle table");
+    let queue = queues.ensure_process_queue();
+    if queue == 0 {
+        return false;
+    }
+    queues.schedule_association(queue, trampoline, 0, 0).is_ok()
+}
+
+/// One host poll tick: collect observed transitions (memory-free),
+/// and when deliveries or unmaterialized transitions are waiting
+/// and no delivery worker is claimed, claim one and either queue it
+/// on the GDK process queue (scheduler-attached runs) or leave the
+/// work queued for the next GameInput-entry flush (direct dispatch
+/// without a scheduler). Signals the scheduler hooks either way so
+/// blocked waiters are retried promptly. Returns whether work was
+/// found. This is also the scheduler-turn pump entry point: the
+/// scheduler has no generic pump registry (its turn pumps are
+/// hardcoded calls), so nothing in `scheduler.rs` calls this today;
+/// the spawn-once host poll thread below drives it instead, and a
+/// future scheduler hook can call it directly per turn.
+pub(crate) fn poll_tick(shared: &Arc<Mutex<InputState>>, host: &ServicesState) -> bool {
+    let (work, claim) = {
+        let mut s = lock_input(shared);
+        let queued = collect_transitions(&mut s, host);
+        let work = queued > 0 || !s.pending_transitions.is_empty() || !s.pending.is_empty();
+        let claim = work
+            && host.hooks.is_attached()
+            && s.deliver_trampoline != 0
+            && claim_delivery_worker(&mut s);
+        (work, claim.then_some(s.deliver_trampoline))
+    };
+    if let Some(trampoline) = claim
+        && !schedule_delivery_worker_on_gdk(host, trampoline)
+    {
+        release_delivery_worker(&mut lock_input(shared));
+    }
+    if work {
+        host.hooks.signal();
+        host.hooks.bump_wake_generation();
+    }
+    work
+}
+
+/// Spawn the 8 ms host poll thread once per InputState (at the
+/// first slot-9 registration). The thread holds only weak
+/// references, so it exits when the registry owning this state is
+/// dropped. It never touches guest memory and never invokes guest
+/// callbacks: it only collects transitions into the pending queue
+/// and signals/hooks the scheduler (see [`poll_tick`]).
+fn ensure_poll_thread(shared: &Arc<Mutex<InputState>>, host: &Arc<ServicesState>) {
+    {
+        let mut s = lock_input(shared);
+        if s.poll_thread_started {
+            return;
+        }
+        s.poll_thread_started = true;
+    }
+    let weak_state = Arc::downgrade(shared);
+    let weak_host = Arc::downgrade(host);
+    let spawned = std::thread::Builder::new()
+        .name("xenora-gameinput-poll".to_owned())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(POLL_INTERVAL);
+                let (Some(state), Some(host)) = (weak_state.upgrade(), weak_host.upgrade())
+                else {
+                    break;
+                };
+                poll_tick(&state, &host);
+            }
+        });
+    if spawned.is_err() {
+        lock_input(shared).poll_thread_started = false;
+    }
+}
+
+/// Spawn a one-shot guest delivery worker at the private
+/// trampoline when queued deliveries or unmaterialized transitions
+/// are waiting and no worker is claimed. Best-effort background
+/// bookkeeping: every failure leaves the claim released and the
+/// work queued for the next GameInput-entry flush, never failing
+/// the guest service call that happened to trigger this. The
+/// InputState lock is dropped across `create_thread`.
+fn spawn_delivery_worker(
+    shared: &Arc<Mutex<InputState>>,
+    host: &Arc<ServicesState>,
+    m: &mut GuestMemory,
+) {
+    let trampoline = {
+        let mut s = lock_input(shared);
+        let waiting = !s.pending.is_empty() || !s.pending_transitions.is_empty();
+        (waiting
+            && host.hooks.is_attached()
+            && s.deliver_trampoline != 0
+            && claim_delivery_worker(&mut s))
+        .then_some(s.deliver_trampoline)
+    };
+    let Some(trampoline) = trampoline else {
+        return;
+    };
+    let request = ThreadRequest {
+        stack: 0,
+        start: trampoline,
+        parameter: 0,
+        suspended: false,
+        reservation: false,
+        id_output: 0,
+    };
+    let worker = host
+        .create_thread(0, m, &request)
+        .ok()
+        .filter(|&handle| handle != 0)
+        .and_then(|handle| {
+            let tracked = host.thread_handle(0, handle).ok().and_then(|(object, _)| {
+                let id = match *object.lock().expect("guest thread object") {
+                    Waitable::Thread { id, .. } => Some(id),
+                    _ => None,
+                };
+                id.map(|id| (object, id))
+            });
+            let _ = host.close_thread_waitable(handle);
+            tracked
+        });
+    let mut s = lock_input(shared);
+    match worker {
+        // Record the id only while the claim is still held: a
+        // worker that already finished cleared the claim itself.
+        Some((_, id)) if s.delivery_worker_active => s.delivery_worker = Some(id),
+        _ => release_delivery_worker(&mut s),
+    }
+}
+
+/// One-shot guest-thread delivery worker: the same drain loop as
+/// `GameInputFlushTask`, but with no following service call — it
+/// materializes collected transitions, delivers every live queued
+/// callback in order, then releases the claim and exits. The state
+/// lock is never held across a guest call (callbacks re-enter
+/// GameInput), and each delivery is re-checked against live
+/// registrations via `next_live_delivery` before it runs.
+struct GameInputDeliveryTask {
+    shared: Arc<Mutex<InputState>>,
+    host: Arc<ServicesState>,
+    vtables: Vtables,
+    queue: VecDeque<DeviceDelivery>,
+    stack: [u64; 2],
+    thread_id: u32,
+}
+
+impl GameInputDeliveryTask {
+    fn next_delivery(&mut self, memory: &mut GuestMemory) -> Option<DeviceDelivery> {
+        let mut s = lock_input(&self.shared);
+        poll_transitions(&mut s, &self.host, memory, &self.vtables);
+        if self.queue.is_empty() {
+            self.queue = std::mem::take(&mut s.pending);
+        }
+        next_live_delivery(&s, &mut self.queue)
+    }
+
+    fn finish(&self) {
+        let mut s = lock_input(&self.shared);
+        if s.delivery_worker.is_none()
+            || (self.thread_id != 0 && s.delivery_worker == Some(self.thread_id))
+        {
+            release_delivery_worker(&mut s);
+        }
+    }
+
+    fn call_step(&mut self, delivery: DeviceDelivery) -> CallbackStep {
+        self.stack = [delivery.current, delivery.previous];
+        CallbackStep::Call {
+            entry: delivery.callback,
+            args: [
+                delivery.token,
+                delivery.context,
+                delivery.device,
+                delivery.timestamp,
+            ],
+        }
+    }
+}
+
+impl CallbackTask for GameInputDeliveryTask {
+    fn stack_arguments(&self) -> &[u64] {
+        &self.stack
+    }
+
+    fn resume(
+        &mut self,
+        _result: u64,
+        _teb: u64,
+        memory: &mut GuestMemory,
+    ) -> Result<CallbackStep, ExitReason> {
+        match self.next_delivery(memory) {
+            Some(delivery) => Ok(self.call_step(delivery)),
+            None => {
+                self.finish();
+                Ok(CallbackStep::Return(0))
+            }
+        }
+    }
+}
+
+/// Start of the private delivery-worker trampoline, entered as a
+/// guest thread start routine (directly spawned, or spawned by the
+/// scheduler's GDK pump). An unclaimed entry is spurious (the
+/// trampoline is not a guest-callable export) and returns at once.
+fn start_delivery_worker(
+    shared: &Arc<Mutex<InputState>>,
+    host: &Arc<ServicesState>,
+    teb: u64,
+    memory: &mut GuestMemory,
+) -> Result<CallbackStart, ExitReason> {
+    if !lock_input(shared).delivery_worker_active {
+        return Ok(CallbackStart::Return(0));
+    }
+    let thread_id = host.thread_id_of(teb);
+    let vtables = {
+        let mut s = lock_input(shared);
+        if thread_id != 0 && s.delivery_worker.is_none() {
+            s.delivery_worker = Some(thread_id);
+        }
+        s.worker_vtables
+    };
+    let Some(vtables) = vtables else {
+        let mut s = lock_input(shared);
+        release_delivery_worker(&mut s);
+        return Ok(CallbackStart::Return(0));
+    };
+    let mut task = GameInputDeliveryTask {
+        shared: Arc::clone(shared),
+        host: Arc::clone(host),
+        vtables,
+        queue: VecDeque::new(),
+        stack: [0, 0],
+        thread_id,
+    };
+    match task.next_delivery(memory) {
+        Some(delivery) => {
+            let step = task.call_step(delivery);
+            match step {
+                CallbackStep::Call { entry, args } => Ok(CallbackStart::Call {
+                    task: Box::new(task),
+                    entry,
+                    args,
+                }),
+                CallbackStep::Return(_) => unreachable!("call_step only calls"),
+            }
+        }
+        None => {
+            task.finish();
+            Ok(CallbackStart::Return(0))
+        }
+    }
 }
 
 /// Shared handler type for the main InputSlots. The phoenix flush task
@@ -1377,39 +1778,53 @@ impl CallbackTask for GameInputFlushTask {
         match self.after {
             AfterFlush::Service { args } => {
                 let mut cpu = CpuState::default();
-                Ok(CallbackStep::Return((self.handler)(
-                    &args, &mut cpu, memory,
-                )?))
+                let value = (self.handler)(&args, &mut cpu, memory)?;
+                // Deliveries/transitions queued while this flush ran
+                // (host poll collection, callback re-entry) get their
+                // own worker instead of waiting for a later entry.
+                spawn_delivery_worker(&self.shared, &self.host, memory);
+                Ok(CallbackStep::Return(value))
             }
-            AfterFlush::ReturnOnly { value } => Ok(CallbackStep::Return(value)),
+            AfterFlush::ReturnOnly { value } => {
+                spawn_delivery_worker(&self.shared, &self.host, memory);
+                Ok(CallbackStep::Return(value))
+            }
             AfterFlush::RegisterDevice { args } => {
                 let (hr, deliveries, enumeration) = {
                     let mut s = self.shared.lock().expect("GameInput state");
                     register_callback_inner(&mut s, &self.host, memory, 9, &args, &self.vtables)?
                 };
-                apply_enumeration_mode(self, hr, deliveries, enumeration)
+                apply_enumeration_mode(self, hr, deliveries, enumeration, memory)
             }
         }
     }
 }
 
 /// Apply a just-completed registration's enumeration deliveries:
-/// async queues everything for the next entry, sync delivers the
-/// first event inline from the running flush task and queues the
-/// extras, none (or no connected matches) returns the HRESULT.
+/// async queues everything for delivery by the poll-driven worker
+/// (falling back to the next entry when no scheduler is attached),
+/// sync delivers the first event inline from the running flush
+/// task and queues the extras for the worker, none (or no connected
+/// matches) returns the HRESULT.
 fn apply_enumeration_mode(
     task: &mut GameInputFlushTask,
     hr: u64,
     mut deliveries: Vec<DeviceDelivery>,
     enumeration: u32,
+    memory: &mut GuestMemory,
 ) -> Result<CallbackStep, ExitReason> {
+    // A completed slot-9 registration is what the host poll thread
+    // exists for; start it (once) regardless of enumeration mode.
+    ensure_poll_thread(&task.shared, &task.host);
     match enumeration_mode(enumeration) {
         EnumerationMode::Sync if !deliveries.is_empty() => {
             let first = deliveries.remove(0);
-            if !deliveries.is_empty() {
-                let mut s = task.shared.lock().expect("GameInput state");
-                s.pending.extend(deliveries);
-            }
+            // Sync means ALL found events are delivered inline
+            // before the registration returns: the extras ride this
+            // task's own queue, which `resume` drains (live-token
+            // re-checked per call) before the ReturnOnly step, so
+            // the chain is first + extras, all on this thread.
+            task.queue.extend(deliveries);
             task.after = AfterFlush::ReturnOnly { value: hr };
             task.stack = [first.current, first.previous];
             Ok(CallbackStep::Call {
@@ -1418,8 +1833,13 @@ fn apply_enumeration_mode(
             })
         }
         EnumerationMode::Async if !deliveries.is_empty() => {
-            let mut s = task.shared.lock().expect("GameInput state");
-            s.pending.extend(deliveries);
+            {
+                let mut s = task.shared.lock().expect("GameInput state");
+                s.pending.extend(deliveries);
+            }
+            // Async means "not on this thread": hand the queued
+            // events to the delivery worker now.
+            spawn_delivery_worker(&task.shared, &task.host, memory);
             Ok(CallbackStep::Return(hr))
         }
         _ => Ok(CallbackStep::Return(hr)),
@@ -1477,14 +1897,16 @@ fn begin_input_entry(
                     EnumerationMode::Sync if !deliveries.is_empty() => {
                         let mut deliveries = deliveries;
                         let first = deliveries.remove(0);
-                        s.pending.extend(deliveries);
+                        // All sync events inline before return: the
+                        // extras ride the flush task's queue (drained
+                        // by `resume` before ReturnOnly), not pending.
                         BeginOutcome::Call(
                             Box::new(GameInputFlushTask {
                                 shared: Arc::clone(shared),
                                 host: Arc::clone(host),
                                 vtables: *vtables,
                                 handler: Arc::clone(handler),
-                                queue: VecDeque::new(),
+                                queue: deliveries.into_iter().collect(),
                                 after: AfterFlush::ReturnOnly { value: hr },
                                 stack: [first.current, first.previous],
                             }),
@@ -1501,6 +1923,19 @@ fn begin_input_entry(
             None => BeginOutcome::ExecuteHandler,
         }
     };
+    if slot == 9 {
+        // The first device-callback registration starts the host
+        // poll thread (see `ensure_poll_thread`); starting it on a
+        // deferred registration too is harmless (spawn-once).
+        ensure_poll_thread(shared, host);
+    }
+    // Queued work this entry deliberately does not deliver itself
+    // (async enumeration, sync extras) goes to the delivery worker
+    // now; the flush-task path delivers its own taken queue inline
+    // and only spawns for work queued during that flush.
+    if !matches!(outcome, BeginOutcome::ExecuteHandler) {
+        spawn_delivery_worker(shared, host, m);
+    }
     match outcome {
         BeginOutcome::Return(value) => Ok(CallbackStart::Return(value)),
         BeginOutcome::ExecuteHandler => {
@@ -1718,6 +2153,7 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
                     if s.refs == 0 {
                         s.callbacks.clear();
                         s.pending.clear();
+                        s.pending_transitions.clear();
                         s.focus = 0;
                     }
                     Ok(u64::from(s.refs))
@@ -1811,6 +2247,10 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
                     // (inline/queued per enumeration mode); a plain
                     // handler call only records the registration.
                     let (hr, _, _) = register_callback_inner(&mut s, &host, m, slot, a, &vtables)?;
+                    if slot == 9 {
+                        drop(s);
+                        ensure_poll_thread(&shared, &host);
+                    }
                     Ok(hr)
                 }
                 12 => {
@@ -1933,6 +2373,11 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
     // in r8, statuses on the stack. The fallback stand-in is adopted
     // at the first slot-9 registration, not at GameInputCreate, so a
     // title that only polls readings keeps the empty-device answers.
+    // Queued work is additionally delivered by the 8 ms host poll
+    // thread + guest delivery worker below, so async enumeration
+    // and transitions no longer wait for a later GameInput entry;
+    // the entry flush remains the path when no scheduler is
+    // attached (direct dispatch).
     for slot in 0..NAMES.len() {
         let shared = Arc::clone(&shared);
         let host = Arc::clone(host);
@@ -1942,6 +2387,32 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
             begin_input_entry(&shared, &host, &vtables, &handler, slot, a, m)
         });
     }
+    // Private delivery-worker trampoline (not a guest export): a
+    // one-shot guest thread whose callback task drains queued
+    // deliveries and materializes collected transitions, so async
+    // enumeration and host-observed transitions are delivered
+    // without another guest GameInput entry. Spawned directly at
+    // registration points and by the scheduler's GDK pump for
+    // host-poll-detected work (see `poll_tick`).
+    {
+        let worker_shared = Arc::clone(&shared);
+        let worker_host = Arc::clone(host);
+        registry.register_callback_task(
+            PRIVATE,
+            "GameInputDeliver",
+            ServiceStatus::Partial,
+            move |_, teb, m, _| start_delivery_worker(&worker_shared, &worker_host, teb, m),
+        );
+        let trampoline = registry.dynamic_trampolines().expose(
+            registry
+                .service_index(PRIVATE, "GameInputDeliver")
+                .expect("GameInput delivery worker"),
+        );
+        let mut s = shared.lock().expect("GameInput state");
+        s.deliver_trampoline = trampoline;
+        s.worker_vtables = Some(vtables);
+    }
+    let create_host = Arc::clone(host);
     registry.register_with_status(
         DLL,
         "GameInputCreate",
@@ -1978,6 +2449,13 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
             let refs = s.refs.checked_add(1).ok_or(LIMIT)?;
             m.write_u64(a.rcx, s.address).map_err(fault)?;
             s.refs = refs;
+            drop(s);
+            // Start the 8 ms host poll thread at hub creation (not
+            // only at the first slot-9 registration), matching the
+            // reference model's poll thread lifetime. Before any
+            // registration it only collects observations; deliveries
+            // need a live registration to target.
+            ensure_poll_thread(&shared, &create_host);
             Ok(0)
         },
     );
@@ -2105,5 +2583,150 @@ mod tests {
             .xinput_temporal_publication(Some(stored), u64::MAX)
             .expect("temporal reading exists");
         assert_eq!(temporal.ordinal, second.ordinal);
+    }
+
+    fn live_device_registration(s: &mut InputState, token: u64) {
+        s.callbacks.insert(
+            token,
+            CallbackReg {
+                callback: 0x1000,
+                context: 0,
+                stopped: false,
+                device: 0,
+                kind: GAMEPAD,
+                status: 0x3,
+            },
+        );
+    }
+
+    #[test]
+    fn delivery_worker_claim_is_exclusive_until_released() {
+        let mut s = InputState::default();
+        assert!(claim_delivery_worker(&mut s));
+        assert!(!claim_delivery_worker(&mut s), "second claim must lose");
+        release_delivery_worker(&mut s);
+        assert!(claim_delivery_worker(&mut s));
+    }
+
+    #[test]
+    fn poll_tick_reports_queued_async_enumeration_without_gameinput_entry() {
+        use crate::services::MockClock;
+        let host = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let publication = host
+            .xinput_ensure_fallback_publication()
+            .expect("fallback publication");
+        let shared = Arc::new(Mutex::new(InputState::default()));
+        {
+            let mut s = shared.lock().expect("GameInput state");
+            live_device_registration(&mut s, 1);
+            // What the slot-9 async-enumeration branch queues at
+            // registration: the delivery now waits without any
+            // further guest GameInput entry.
+            s.pending.push_back(delivery(1));
+            s.observed_connected
+                .insert(FALLBACK_KEY, publication.connection);
+        }
+        assert!(
+            poll_tick(&shared, &host),
+            "host tick must observe the queued async enumeration"
+        );
+        let mut s = shared.lock().expect("GameInput state");
+        assert_eq!(
+            s.pending.len(),
+            1,
+            "the tick queues/claims work; it never consumes deliveries itself"
+        );
+        assert!(
+            !s.delivery_worker_active,
+            "no scheduler is attached in this unit test, so the claim \
+             (and worker spawn) is deferred to the entry-flush path"
+        );
+        // The drain the delivery worker performs on its guest
+        // thread: the queued enumeration is deliverable as-is.
+        let mut queue = std::mem::take(&mut s.pending);
+        let next = next_live_delivery(&s, &mut queue).expect("live async delivery");
+        assert_eq!(next.token, 1);
+        assert_eq!(next.current, STATUS_CONNECTED_BOTH);
+        assert_eq!(next.previous, 0);
+    }
+
+    #[test]
+    fn host_poll_tick_queues_transitions_and_guest_materialization_delivers_them() {
+        use crate::services::MockClock;
+        let host = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let publication = host
+            .xinput_ensure_fallback_publication()
+            .expect("fallback publication");
+        let shared = Arc::new(Mutex::new(InputState::default()));
+        {
+            let mut s = shared.lock().expect("GameInput state");
+            live_device_registration(&mut s, 1);
+            // fallback_standin stays false so clearing the
+            // publication below is a plain host-side disconnect
+            // (the stand-in re-add lifecycle is covered by the
+            // collection code, not this tick contract).
+        }
+        let vtables = Vtables {
+            reading: [0; READING_NAMES.len()],
+            device: [0; DEVICE_NAMES.len()],
+        };
+
+        // Host-side tick: the connect is observed and queued without
+        // any guest GameInput entry and without guest memory.
+        assert!(poll_tick(&shared, &host));
+        {
+            let s = shared.lock().expect("GameInput state");
+            assert_eq!(s.pending_transitions.len(), 1);
+            let transition = s.pending_transitions.front().expect("queued connect");
+            assert_eq!(transition.key, FALLBACK_KEY);
+            assert!(transition.connected);
+            assert_eq!(transition.connection, Some(publication.connection));
+            assert!(
+                s.pending.is_empty(),
+                "materialization (guest memory) has not happened yet"
+            );
+        }
+        // A second tick must not duplicate the queued transition.
+        assert!(poll_tick(&shared, &host), "work is still waiting");
+        assert_eq!(
+            shared.lock().expect("GameInput state").pending_transitions.len(),
+            1
+        );
+
+        // Guest-thread materialization — the exact step the
+        // delivery worker performs — turns it into a delivery.
+        let mut memory = GuestMemory::new();
+        let device = {
+            let mut s = shared.lock().expect("GameInput state");
+            poll_transitions(&mut s, &host, &mut memory, &vtables);
+            assert_eq!(s.pending.len(), 1);
+            let queued = &s.pending[0];
+            assert_eq!(queued.token, 1);
+            assert_eq!((queued.current, queued.previous), (0x3, 0));
+            assert_ne!(queued.device, 0);
+            assert_eq!(
+                s.known_connected.get(&FALLBACK_KEY),
+                Some(&queued.device)
+            );
+            queued.device
+        };
+
+        // Host-side change: the pad goes away. The next tick queues
+        // the disconnect; materialization delivers it against the
+        // same device object.
+        host.xinput_clear_fallback_publication();
+        assert!(poll_tick(&shared, &host));
+        {
+            let mut s = shared.lock().expect("GameInput state");
+            assert_eq!(s.pending_transitions.len(), 1);
+            assert!(!s.pending_transitions.front().expect("disconnect").connected);
+            poll_transitions(&mut s, &host, &mut memory, &vtables);
+            assert_eq!(s.pending.len(), 2);
+            let queued = &s.pending[1];
+            assert_eq!(queued.token, 1);
+            assert_eq!((queued.current, queued.previous), (0, 0x3));
+            assert_eq!(queued.device, device);
+            assert!(!s.known_connected.contains_key(&FALLBACK_KEY));
+        }
     }
 }

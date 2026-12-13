@@ -129,6 +129,22 @@ pub struct Scheduler {
     // differs from the one at its last retry, a wait deadline is due, or no
     // thread can run (forced pass before `idle`, preserving deadlock checks).
     wake_last_tried: Mutex<std::collections::BTreeMap<u32, u64>>,
+    // Last `report.turns` value at which each blocked thread's pending
+    // call was dispatched (from `wake`, or from the `turn` Blocked arm
+    // that parked it). A generation-triggered retry is rate-limited to
+    // one dispatch per `WAKE_RETRY_MIN_TURNS` turns: wake generations
+    // bump on unrelated signals and graphics-pump progress, so without
+    // this bound every parked INFINITE waiter would re-run its
+    // trampoline on nearly every busy turn. Forced passes (no ready
+    // thread), due deadlines (generation gate only), and host-side
+    // probe-ready waits bypass the bound — see `wake`.
+    wake_last_dispatch_turn: Mutex<std::collections::BTreeMap<u32, usize>>,
+    // Consecutive tiny front-requeued turns per thread (see
+    // `front_yield_streak_next`): a guest loop whose every slice stops
+    // at a signaling service call after consuming only a few
+    // instructions would otherwise requeue at the front turn after
+    // turn, paying a full graphics/wake pass per instruction.
+    front_yield_streak: Mutex<std::collections::BTreeMap<u32, u32>>,
     // Title-watchdog feeder (see `WatchdogFeedState` below): enabled unless
     // `XENORA_WATCHDOG_FEED=0`. The heartbeat VA itself is resolved per run
     // in `run_with_engine`, gated on the same trap bytes `cix_snapshot`
@@ -860,6 +876,8 @@ impl Scheduler {
             milestone_first_present_pipelines: Mutex::new(None),
             interpreter_exit: Mutex::new(None),
             wake_last_tried: Mutex::new(std::collections::BTreeMap::new()),
+            wake_last_dispatch_turn: Mutex::new(std::collections::BTreeMap::new()),
+            front_yield_streak: Mutex::new(std::collections::BTreeMap::new()),
             watchdog_feeding: std::env::var("XENORA_WATCHDOG_FEED").ok().as_deref() != Some("0"),
             watchdog_feed: Mutex::new(WatchdogFeedState::default()),
             pump_scratch: Mutex::new(PumpScratch::default()),
@@ -928,6 +946,14 @@ impl Scheduler {
         self.wake_last_tried
             .lock()
             .expect("wake generations")
+            .clear();
+        self.wake_last_dispatch_turn
+            .lock()
+            .expect("wake dispatch turns")
+            .clear();
+        self.front_yield_streak
+            .lock()
+            .expect("front yield streaks")
             .clear();
         self.bump_wake_generation();
         let mut cix_last = std::time::Instant::now();
@@ -1062,6 +1088,13 @@ impl Scheduler {
             return self.idle();
         };
         report.turns += 1;
+        // Guest thread priorities are deliberately not mapped to quantum
+        // here: `GuestThread` carries no priority and the services layer
+        // keeps only the main thread's `SetThreadPriority` value, which
+        // this scheduler never reads. Every ready thread therefore gets
+        // the full FIFO quantum below, so `THREAD_PRIORITY_IDLE` receives
+        // the same weight as any other ready thread — the minimum weight
+        // is the whole quantum, never a starved share.
         let turn = self.take_credit(id).unwrap_or(self.quantum);
         let limit = turn.min(budget.saturating_sub(report.instructions));
         if limit == 0 {
@@ -1073,17 +1106,21 @@ impl Scheduler {
         match stop {
             Stop::Outcome(outcome) => Turn::Stop(outcome),
             Stop::Ended => {
+                self.clear_front_yield_streak(id);
                 // Waiters on this thread's object can now complete.
                 self.bump_wake_generation();
                 Turn::Continue
             }
             Stop::Notification => {
+                self.clear_front_yield_streak(id);
                 // Even when this quantum is exhausted the callback sequence
                 // retains the next turn. The total run budget still applies.
                 self.requeue(id);
                 Turn::Continue
             }
             Stop::Blocked => {
+                self.clear_front_yield_streak(id);
+                self.note_wake_dispatched(id, report.turns);
                 {
                     let mut table = self.state.threads.lock().expect("guest thread table");
                     let sequence = table.ticket();
@@ -1098,12 +1135,35 @@ impl Scheduler {
             }
             Stop::Preempted { front } => {
                 // Signaling keeps the caller's turn, but never renews it.
-                let left = turn.saturating_sub(report.instructions - before);
+                let consumed = report.instructions - before;
+                let left = turn.saturating_sub(consumed);
+                // Bound the signaling-keeps-the-turn rule: a slice that
+                // stops at a service call having consumed only a few
+                // instructions (a tight call/yield/poll loop) requeues at
+                // the front turn after turn — each turn also pays the
+                // graphics pump and wake pass — so after
+                // `MAX_CONSECUTIVE_FRONT_YIELDS` such tiny front turns the
+                // thread rotates to the back instead. Its leftover credit
+                // is preserved, so no quantum is lost or invented, and
+                // the streak restarts once other threads have run.
+                // Explicit yields (`Sleep(0)`, `SwitchToThread`) already
+                // arrive with `front == false` and rotate immediately;
+                // immediate-return polls (timeout=0 waits) consume one
+                // counted instruction per call toward this same credit.
+                let streak = self.next_front_yield_streak(id, consumed, front);
+                let rotate = front && front_yield_rotates(streak);
+                if rotate {
+                    self.clear_front_yield_streak(id);
+                }
                 let mut table = self.state.threads.lock().expect("guest thread table");
                 if let Some(thread) = table.threads.get_mut(&id) {
                     if front && left > 0 {
                         thread.credit = Some(left);
-                        table.queue.push_front(id);
+                        if rotate {
+                            table.queue.push_back(id);
+                        } else {
+                            table.queue.push_front(id);
+                        }
                     } else {
                         table.queue.push_back(id);
                     }
@@ -1356,10 +1416,39 @@ impl Scheduler {
                 // inside this same trap-byte gate, memory-only, every
                 // field failure-tolerant.
                 let streaming = StreamingSample::sample(memory, main.base);
-                sample = Some((value, quit, jobs, jobs_word, jobs_flag, boot, streaming));
+                // Optional latch-counter watch (diagnostic): guest address
+                // from XENORA_LATCH_WATCH_ADDR (hex), read memory-only.
+                static LATCH_WATCH: std::sync::OnceLock<Option<u64>> =
+                    std::sync::OnceLock::new();
+                let latch_watch_addr = *LATCH_WATCH.get_or_init(|| {
+                    std::env::var("XENORA_LATCH_WATCH_ADDR")
+                        .ok()
+                        .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+                });
+                let latch_watch = latch_watch_addr.and_then(|addr| memory.read_u32(addr).ok());
+                sample = Some((
+                    value,
+                    quit,
+                    jobs,
+                    jobs_word,
+                    jobs_flag,
+                    boot,
+                    streaming,
+                    latch_watch,
+                ));
             }
         }
-        if let Some((value, quit, jobs, jobs_word, jobs_flag, boot, streaming)) = sample {
+        if let Some((
+            value,
+            quit,
+            jobs,
+            jobs_word,
+            jobs_flag,
+            boot,
+            streaming,
+            latch_watch,
+        )) = sample
+        {
             let splash_open = boot
                 .splash_open()
                 .map_or("unknown", |open| if open { "true" } else { "false" });
@@ -1393,7 +1482,7 @@ impl Scheduler {
                 .peak
                 .map_or_else(|| "unknown".to_owned(), |bytes| bytes.to_string());
             eprintln!(
-                "[phoenix-cix] heartbeat={value} quit_byte={quit} jobs_outstanding={jobs} jobs_word={jobs_word} jobs_flag={jobs_flag} splash_open={splash_open} splash_ptr={splash_ptr} boot_mgr_ptr={boot_mgr_ptr} boot_flow={boot_flow} boot_mgr_words=[{boot_mgr_words}] streaming_starved={streaming_starved} stream_used={stream_used} stream_budget={stream_budget} stream_peak={stream_peak}"
+                "[phoenix-cix] heartbeat={value} quit_byte={quit} jobs_outstanding={jobs} jobs_word={jobs_word} jobs_flag={jobs_flag} splash_open={splash_open} splash_ptr={splash_ptr} boot_mgr_ptr={boot_mgr_ptr} boot_flow={boot_flow} boot_mgr_words=[{boot_mgr_words}] streaming_starved={streaming_starved} stream_used={stream_used} stream_budget={stream_budget} stream_peak={stream_peak} latch_watch={latch_watch:x?}"
             );
             // Stall dump: main loop alive (heartbeat advancing) but the
             // job counters flat at zero for the whole threshold window.
@@ -1436,7 +1525,7 @@ impl Scheduler {
         // boot, intro graphics, setup/menus, world loading) without
         // correlating the scattered per-subsystem lines.
         let jobs_outstanding = match sample {
-            Some((_, _, jobs, _, _, _, _)) => jobs.to_string(),
+            Some((_, _, jobs, _, _, _, _, _)) => jobs.to_string(),
             None => "unavailable".to_owned(),
         };
         eprintln!(
@@ -1561,6 +1650,48 @@ impl Scheduler {
             .insert(id, generation);
     }
 
+    /// Record the turn at which `id`'s pending call was last dispatched
+    /// (from `wake`, or from the `turn` Blocked arm that parked it), for
+    /// the generation-retry rate limit in `wake`.
+    fn note_wake_dispatched(&self, id: u32, turns: usize) {
+        self.wake_last_dispatch_turn
+            .lock()
+            .expect("wake dispatch turns")
+            .insert(id, turns);
+    }
+
+    /// Whether a generation-triggered retry of `id` is rate-limited at
+    /// `turns` (dispatched within `WAKE_RETRY_MIN_TURNS` turns).
+    fn wake_dispatch_rate_limited(&self, id: u32, turns: usize) -> bool {
+        let last = self
+            .wake_last_dispatch_turn
+            .lock()
+            .expect("wake dispatch turns")
+            .get(&id)
+            .copied();
+        wake_retry_rate_limited(last, turns)
+    }
+
+    /// Advance `id`'s tiny-front-turn streak (see `turn`'s Preempted
+    /// arm) and return the new value; a zero streak removes the entry.
+    fn next_front_yield_streak(&self, id: u32, consumed: usize, front: bool) -> u32 {
+        let mut streaks = self.front_yield_streak.lock().expect("front yield streaks");
+        let next = front_yield_streak_next(streaks.get(&id).copied().unwrap_or(0), consumed, front);
+        if next == 0 {
+            streaks.remove(&id);
+        } else {
+            streaks.insert(id, next);
+        }
+        next
+    }
+
+    fn clear_front_yield_streak(&self, id: u32) {
+        self.front_yield_streak
+            .lock()
+            .expect("front yield streaks")
+            .remove(&id);
+    }
+
     /// Remove and return the first thread that can run.
     fn next_ready(&self) -> Option<u32> {
         let mut table = self.state.threads.lock().expect("guest thread table");
@@ -1623,7 +1754,6 @@ impl Scheduler {
         self.note_signal_if_requested();
         loop {
             let (candidates, deadline_due) = self.blocked(report);
-            let forced_pass = forced || deadline_due;
             // One lock for the retain and the per-candidate last-tried
             // snapshot, replacing the retain lock plus one lock per
             // candidate: a candidate's entry can only change when that
@@ -1651,6 +1781,10 @@ impl Scheduler {
                     }
                 }
             }
+            self.wake_last_dispatch_turn
+                .lock()
+                .expect("wake dispatch turns")
+                .retain(|id, _| candidates.iter().any(|&(_, candidate)| candidate == *id));
             let mut ended = false;
             for (index, &(_, id)) in candidates.iter().enumerate() {
                 if report.instructions >= budget {
@@ -1667,11 +1801,34 @@ impl Scheduler {
                 } else {
                     spilled_tried[index - INLINE_TRIED]
                 };
-                if !wake_retry_due(last_tried, generation, forced_pass)
-                    && !(probe_turn && self.probe_wait_ready(memory, id))
-                {
+                // Eligibility, in order: a forced pass (no ready thread,
+                // so this precedes `idle`/deadlock) retries unconditionally;
+                // a generation change or a due deadline (any waiter's —
+                // the deadline owner cannot be identified from here, and
+                // its retry normally clears the due state) makes the
+                // trampoline worth re-running; otherwise only a
+                // probe-ready wait (host-side publication with no signal)
+                // retries. Non-forced dispatches are additionally
+                // rate-limited to one per `WAKE_RETRY_MIN_TURNS` turns per
+                // thread unless probe-ready: generations bump on
+                // unrelated signals and pump progress, and parked INFINITE
+                // waiters must not re-run their trampolines every turn
+                // while other threads run. A due deadline is therefore
+                // honored within that bounded window rather than
+                // immediately, and immediately on the next forced pass.
+                let generation_due = wake_retry_due(last_tried, generation, forced);
+                let probe_ready = !forced
+                    && !generation_due
+                    && !deadline_due
+                    && probe_turn
+                    && self.probe_wait_ready(memory, id);
+                if !forced && !generation_due && !deadline_due && !probe_ready {
                     continue;
                 }
+                if !forced && !probe_ready && self.wake_dispatch_rate_limited(id, report.turns) {
+                    continue;
+                }
+                self.note_wake_dispatched(id, report.turns);
                 let stop = self.run_thread(engine, memory, id, main_id, 1, report);
                 match stop {
                     Stop::Outcome(outcome) => return Some(outcome),
@@ -2048,9 +2205,50 @@ fn wake_retry_due(last_tried: Option<u64>, generation: u64, forced: bool) -> boo
     forced || last_tried.is_none_or(|tried| tried != generation)
 }
 
+/// Minimum turns between generation-triggered trampoline re-dispatches of
+/// one blocked thread (forced passes and probe-ready waits excepted; see
+/// `wake`). Matches the probe stagger so a satisfiable wait is still
+/// retried within the same bounded window.
+const WAKE_RETRY_MIN_TURNS: usize = 32;
+
+/// Whether a retry at `turns` is rate-limited given the turn of the last
+/// dispatch (`None` = never dispatched, never limited).
+fn wake_retry_rate_limited(last_dispatch_turn: Option<usize>, turns: usize) -> bool {
+    last_dispatch_turn.is_some_and(|t| turns.wrapping_sub(t) < WAKE_RETRY_MIN_TURNS)
+}
+
+/// A front-requeued slice consuming at most this many instructions made
+/// no progress beyond the stopping service call (the call itself plus a
+/// few guest instructions around it).
+const FRONT_YIELD_TINY_MAX: usize = 4;
+
+/// Consecutive tiny front turns after which the thread rotates to the
+/// back of the queue instead of requeuing at the front (leftover credit
+/// preserved; see `turn`'s Preempted arm).
+const MAX_CONSECUTIVE_FRONT_YIELDS: u32 = 8;
+
+/// Next tiny-front-turn streak: increments only for a front slice that
+/// consumed at most `FRONT_YIELD_TINY_MAX` instructions, resets otherwise
+/// (back yields such as `Sleep(0)`/`SwitchToThread`, and slices that did
+/// real work).
+fn front_yield_streak_next(streak: u32, consumed: usize, front: bool) -> u32 {
+    if front && consumed <= FRONT_YIELD_TINY_MAX {
+        streak.saturating_add(1)
+    } else {
+        0
+    }
+}
+
+fn front_yield_rotates(streak: u32) -> bool {
+    streak >= MAX_CONSECUTIVE_FRONT_YIELDS
+}
+
 #[cfg(test)]
 mod wake_gate_tests {
-    use super::{fence_values_changed, wake_retry_due};
+    use super::{
+        fence_values_changed, front_yield_rotates, front_yield_streak_next, wake_retry_due,
+        wake_retry_rate_limited,
+    };
 
     #[test]
     fn unchanged_generation_skips_retry() {
@@ -2066,6 +2264,33 @@ mod wake_gate_tests {
     fn first_retry_and_forced_pass_are_always_due() {
         assert!(wake_retry_due(None, 0, false));
         assert!(wake_retry_due(Some(7), 7, true));
+    }
+
+    #[test]
+    fn generation_retries_are_rate_limited_per_thread() {
+        // Never dispatched: never limited.
+        assert!(!wake_retry_rate_limited(None, 0));
+        assert!(!wake_retry_rate_limited(None, 100));
+        // Dispatched at turn 10: limited until turn 42 (32-turn window).
+        assert!(wake_retry_rate_limited(Some(10), 10));
+        assert!(wake_retry_rate_limited(Some(10), 41));
+        assert!(!wake_retry_rate_limited(Some(10), 42));
+        assert!(!wake_retry_rate_limited(Some(10), 1_000));
+    }
+
+    #[test]
+    fn tiny_front_turns_streak_and_rotate() {
+        // Tiny front slices streak; back yields and real work reset.
+        assert_eq!(front_yield_streak_next(0, 1, true), 1);
+        assert_eq!(front_yield_streak_next(3, 4, true), 4);
+        assert_eq!(front_yield_streak_next(3, 5, true), 0);
+        assert_eq!(front_yield_streak_next(3, 1, false), 0);
+        assert_eq!(front_yield_streak_next(u32::MAX, 1, true), u32::MAX);
+        // Rotation only at the bound.
+        assert!(!front_yield_rotates(0));
+        assert!(!front_yield_rotates(7));
+        assert!(front_yield_rotates(8));
+        assert!(front_yield_rotates(100));
     }
 
     #[test]

@@ -597,8 +597,13 @@ impl GuestMemory {
     /// Shared aliases into reserved holes are supported: a token already
     /// mapped contiguously (or by an earlier scatter) resolves to its
     /// canonical binding, matching the contiguous path's second-window
-    /// aliasing. Live destination replacement and unmapping remain
-    /// deliberately unsupported.
+    /// aliasing. Token-0 entries unmap their page (the pager's unmap
+    /// shape): the PhoenixPhysical page is torn down and its span
+    /// returns to the reservation holes, split-aware for multi-page
+    /// regions; unmapping an already-free hole page is a no-op success.
+    /// Canonical bindings are retained, so a later remap of the same
+    /// token restores its bytes. Live destination replacement (map
+    /// onto a still-mapped span) remains unsupported.
     pub(crate) fn phoenix_scatter_map(
         &mut self,
         addresses: u64,
@@ -634,6 +639,7 @@ impl GuestMemory {
             .map_err(|_| 8u32)?;
 
         let mut tokens = std::collections::BTreeSet::new();
+        let mut unmaps: Vec<u64> = Vec::new();
 
         for i in 0..count {
             let addr = self.read_u64(addresses + i * 8)
@@ -649,8 +655,21 @@ impl GuestMemory {
             }
 
             if token == 0 {
-                eprintln!("[XMEM-SCATTER-REJECT] index={i} unmap unsupported");
-                return Err(50);
+                // Unmap entry: the page must be a live PhoenixPhysical
+                // mapping or an already-free reservation hole (no-op).
+                let in_hole = self.wave48_sparse.iter()
+                    .any(|&(lo, hi)| addr >= lo && addr + PAGE <= hi);
+                let in_phys = self.regions.iter().any(|r| {
+                    matches!(r.data, RegionData::PhoenixPhysical { .. })
+                        && addr >= r.base
+                        && addr + PAGE <= r.base + r.data.len() as u64
+                });
+                if !in_hole && !in_phys {
+                    eprintln!("[XMEM-SCATTER-REJECT] index={i} unmap outside mapping address={addr:#x}");
+                    return Err(487);
+                }
+                unmaps.push(addr);
+                continue;
             }
 
             let Some(backing) = self.cxiv_physical_pages.get(&token) else {
@@ -757,6 +776,12 @@ impl GuestMemory {
             }
         }
 
+        // Apply unmaps before hole planning so freed spans rejoin the
+        // reservation holes the planning below consumes.
+        for &addr in &unmaps {
+            self.phoenix_scatter_unmap_page(addr);
+        }
+
         // Plan remaining reservation holes independently of live state.
         let mut holes = Vec::new();
         let mut placeholders = self.cxxvi_placeholders.clone();
@@ -833,11 +858,114 @@ impl GuestMemory {
         self.cxxvii_mapped_tokens.extend(tokens);
 
         eprintln!(
-            "[XMEM-SCATTER] mapped pages={count} runs={run_count} bytes={}",
-            count * PAGE
+            "[XMEM-SCATTER] mapped pages={} runs={run_count} unmapped={} bytes={}",
+            count - unmaps.len() as u64,
+            unmaps.len(),
+            (count - unmaps.len() as u64) * PAGE
         );
 
         Ok(())
+    }
+
+    /// Tear down one PhoenixPhysical page at `addr`: split its region
+    /// (and mapped-range record) around the page, drop the page's
+    /// mapping, and return the freed span to the reservation holes
+    /// (merged with neighbours) plus placeholders. Already-free hole
+    /// pages are a no-op. Canonical token bindings are retained.
+    fn phoenix_scatter_unmap_page(&mut self, addr: u64) {
+        const PAGE: u64 = 65536;
+        let Some(idx) = self.regions.iter().position(|r| {
+            matches!(r.data, RegionData::PhoenixPhysical { .. })
+                && addr >= r.base
+                && addr + PAGE <= r.base + r.data.len() as u64
+        }) else {
+            return;
+        };
+        let region = self.regions.remove(idx);
+        let RegionData::PhoenixPhysical { views } = region.data else {
+            return;
+        };
+        let base = region.base;
+        let end = base + views.len() as u64 * PAGE;
+        let k = ((addr - base) / PAGE) as usize;
+        let protect = region.allocation_protect;
+        self.scatter_regions.remove(&base);
+        let range = self.cxxvii_mapped_ranges.remove(&base);
+        if k > 0 {
+            self.regions.push(MappedRegion {
+                base,
+                data: RegionData::PhoenixPhysical { views: views[..k].to_vec() },
+                permissions: region.permissions,
+                guard: false,
+                allocation: region.allocation,
+                allocation_base: region.allocation_base,
+                allocation_protect: protect,
+            });
+            self.scatter_regions.insert(base);
+            if let Some((rend, rprot, rtokens)) = &range {
+                if *rend == end && rtokens.len() > k {
+                    self.cxxvii_mapped_ranges
+                        .insert(base, (addr, *rprot, rtokens[..k].to_vec()));
+                }
+            }
+        }
+        if k + 1 < views.len() {
+            let rbase = addr + PAGE;
+            self.regions.push(MappedRegion {
+                base: rbase,
+                data: RegionData::PhoenixPhysical { views: views[k + 1..].to_vec() },
+                permissions: region.permissions,
+                guard: false,
+                allocation: region.allocation,
+                allocation_base: region.allocation_base,
+                allocation_protect: protect,
+            });
+            self.scatter_regions.insert(rbase);
+            if let Some((rend, rprot, rtokens)) = &range {
+                if *rend == end && rtokens.len() > k + 1 {
+                    self.cxxvii_mapped_ranges
+                        .insert(rbase, (end, *rprot, rtokens[k + 1..].to_vec()));
+                }
+            }
+        }
+        // Freed span rejoins the reservation holes, merged with any
+        // directly adjacent holes; placeholders follow the merge.
+        let mut start = addr;
+        let mut stop = addr + PAGE;
+        let pos = self.wave48_sparse.partition_point(|&(lo, _)| lo <= start);
+        let merge_prev = pos > 0 && self.wave48_sparse[pos - 1].1 == start;
+        if merge_prev {
+            start = self.wave48_sparse[pos - 1].0;
+        }
+        let merge_next = pos < self.wave48_sparse.len()
+            && self.wave48_sparse[pos].0 == stop;
+        if merge_next {
+            stop = self.wave48_sparse[pos].1;
+        }
+        let remove_from = if merge_prev { pos - 1 } else { pos };
+        let remove_to = if merge_next { pos + 1 } else { pos };
+        self.wave48_sparse.splice(remove_from..remove_to, [(start, stop)]);
+        if merge_prev {
+            if let Some((ph_end, _)) = self.cxxvi_placeholders.get_mut(&start) {
+                *ph_end = stop;
+            } else {
+                self.cxxvi_placeholders.insert(start, (stop, Some(protect)));
+            }
+            if merge_next {
+                self.cxxvi_placeholders.remove(&(addr + PAGE));
+            }
+        } else {
+            let prot = self
+                .cxxvi_placeholders
+                .get(&(addr + PAGE))
+                .map(|&(_, p)| p)
+                .unwrap_or(Some(protect));
+            if merge_next {
+                self.cxxvi_placeholders.remove(&(addr + PAGE));
+            }
+            self.cxxvi_placeholders.insert(start, (stop, prot));
+        }
+        self.regions.sort_by_key(|r| r.base);
     }
 
     /// Verify an entire span belongs to contiguous, live CXXVII mappings.
@@ -971,6 +1099,39 @@ mod pager_window_alias_tests {
         write_list(&mut m, PAGE_LIST, &tokens);
         assert_eq!(m.cxxvii_map_physical_pages(third, 3, PAGE_LIST), Ok(third));
         assert_eq!(m.read_u64(third + 8).unwrap(), 0x1122_3344_5566_7788);
+    }
+
+    /// Scatter unmap (token 0, the pager shape): tears down one page
+    /// of a contiguous mapping (splitting the region), leaves the
+    /// neighbour page readable, and a remap of the same token
+    /// restores its bytes from the retained canonical binding.
+    /// Unmapping an already-free hole page is a no-op success.
+    #[test]
+    fn scatter_unmap_tears_down_page_and_remap_restores_bytes() {
+        let (mut m, tokens) = pager_memory(2);
+        let va = placeholder(&mut m, 2, 0x1004);
+        write_list(&mut m, PAGE_LIST, &tokens);
+        assert_eq!(m.cxxvii_map_physical_pages(va, 2, PAGE_LIST), Ok(va));
+        m.write_u64(va, 0x1111).unwrap();
+        m.write_u64(va + PAGE, 0x2222).unwrap();
+
+        write_list(&mut m, ADDRS, &[va]);
+        write_list(&mut m, PAGE_LIST, &[0]);
+        assert_eq!(m.phoenix_scatter_map(ADDRS, 1, PAGE_LIST), Ok(()));
+        assert!(!m.can_read(va, 1));
+        assert_eq!(m.read_u64(va + PAGE).unwrap(), 0x2222);
+
+        write_list(&mut m, PAGE_LIST, &[tokens[0]]);
+        assert_eq!(m.phoenix_scatter_map(ADDRS, 1, PAGE_LIST), Ok(()));
+        assert_eq!(m.read_u64(va).unwrap(), 0x1111);
+
+        // Unmap again, then once more on the free hole: both succeed,
+        // the second is a no-op, and the sibling page stays live.
+        write_list(&mut m, PAGE_LIST, &[0]);
+        assert_eq!(m.phoenix_scatter_map(ADDRS, 1, PAGE_LIST), Ok(()));
+        assert_eq!(m.phoenix_scatter_map(ADDRS, 1, PAGE_LIST), Ok(()));
+        assert!(!m.can_read(va, 1));
+        assert_eq!(m.read_u64(va + PAGE).unwrap(), 0x2222);
     }
 
     /// Contiguous after contiguous also aliases (no distinct backing is

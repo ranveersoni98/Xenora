@@ -768,7 +768,7 @@ fn slot86_blake3(input: &[u8]) -> [u8; 32] {
 /// the cache precedents above. Entries are overwritten by pointer on
 /// every deferred allocation, so a reused guest address never inherits a
 /// released object's classification.
-const SLOT86_DEFERRED_RETRY_MAX: usize = 4096;
+const SLOT86_DEFERRED_RETRY_MAX: usize = 262_144;
 
 #[derive(Clone)]
 struct Slot86DeferredRetrySnapshot {
@@ -786,7 +786,10 @@ struct Slot86DeferredRetrySnapshot {
 
 struct Slot86DeferredRetryEntry {
     reason: String,
-    snapshot: Option<Slot86DeferredRetrySnapshot>,
+    // Arc-shared by cache key: lazy creation records one snapshot per
+    // distinct pipeline content, not per guest handle (151k creates
+    // would otherwise clone shader bytes per handle).
+    snapshot: Option<Arc<Slot86DeferredRetrySnapshot>>,
     last_failure: Option<Instant>,
     in_flight: bool,
     attempts: u32,
@@ -822,12 +825,31 @@ fn slot86_register_deferred_refused(objects: &Mutex<Objects>, pipeline: u64, rea
     }
 }
 
+/// Snapshots shared by pipeline-cache key: lazy creation records one
+/// snapshot per distinct pipeline content, not per guest handle, so a
+/// 151k-create enumeration clones shader bytes once per distinct combo.
+static SLOT86_RETRY_SNAPSHOT_SHARING: Mutex<
+    BTreeMap<Vec<u8>, Arc<Slot86DeferredRetrySnapshot>>,
+> = Mutex::new(BTreeMap::new());
+
 fn slot86_register_deferred_retry(
     objects: &Mutex<Objects>,
     pipeline: u64,
     snapshot: Slot86DeferredRetrySnapshot,
     reason: &str,
 ) {
+    let shared = match &snapshot.cache_key {
+        Some(cache_key) => {
+            let mut sharing = SLOT86_RETRY_SNAPSHOT_SHARING
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            sharing
+                .entry(cache_key.clone())
+                .or_insert_with(|| Arc::new(snapshot))
+                .clone()
+        }
+        None => Arc::new(snapshot),
+    };
     if let Ok(mut retries) = SLOT86_DEFERRED_RETRIES.lock() {
         let key = slot86_deferred_retry_key(objects, pipeline);
         if retries.contains_key(&key) || retries.len() < SLOT86_DEFERRED_RETRY_MAX {
@@ -835,7 +857,7 @@ fn slot86_register_deferred_retry(
                 key,
                 Slot86DeferredRetryEntry {
                     reason: reason.to_owned(),
-                    snapshot: Some(snapshot),
+                    snapshot: Some(shared),
                     last_failure: None,
                     in_flight: false,
                     attempts: 0,
@@ -2003,6 +2025,66 @@ fn slot86_create_pipeline_state(
                     .map_err(ExitReason::MemoryFault)?;
                 return Ok(0);
             }
+        }
+    }
+    // Lazy compile-on-first-bind (larp model): record the retry snapshot
+    // and hand out a deferred handle immediately; the existing
+    // retry-on-bind path compiles on first use. Opt out with
+    // XENORA_LAZY_PSO_COMPILE=0. The dedup cache above already returned
+    // hits for previously promoted pipelines, so enumeration of mostly
+    // never-drawn pipelines costs no Metal compiles.
+    {
+        static LAZY_PSO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let lazy = *LAZY_PSO.get_or_init(|| {
+            std::env::var_os("XENORA_LAZY_PSO_COMPILE").is_some_and(|v| v == "1")
+        });
+        if lazy {
+            let is_compute_descriptor =
+                parsed.get(crate::pipeline_stream::SubobjectKind::ComputeShader).is_some()
+                    && parsed
+                        .get(crate::pipeline_stream::SubobjectKind::VertexShader)
+                        .is_none()
+                    && parsed
+                        .get(crate::pipeline_stream::SubobjectKind::PixelShader)
+                        .is_none();
+            let pixel_container = shaders
+                .iter()
+                .find(|(stage, _)| matches!(stage, crate::cci::ShaderStage::Pixel))
+                .map_or(&[][..], |(_, blob)| blob.as_slice());
+            let lasting = slot86_retry_is_lasting(is_compute_descriptor, pixel_container);
+            let snapshot = Slot86DeferredRetrySnapshot {
+                device_ptr: a.rcx,
+                dev_handle,
+                vertex_code: vertex_code.to_vec(),
+                pixel_code: pixel_code.to_vec(),
+                spec: spec.clone(),
+                numeric: numeric.clone(),
+                v36_root: v36_root_signature,
+                depth_stencil: pipeline_depth_stencil,
+                cache_key: pipeline_cache_key.clone(),
+                lasting,
+            };
+            let allocated = allocate_deferred_pipeline(
+                objects,
+                vt,
+                a.rcx,
+                a.r9,
+                m,
+                "lazy deferred to first bind",
+            );
+            if allocated == Ok(0) {
+                if let Ok(ptr) = m.read_u64(a.r9) {
+                    if ptr != 0 {
+                        slot86_register_deferred_retry(
+                            objects,
+                            ptr,
+                            snapshot,
+                            "lazy deferred to first bind",
+                        );
+                    }
+                }
+            }
+            return allocated;
         }
     }
     let native_outcome = {

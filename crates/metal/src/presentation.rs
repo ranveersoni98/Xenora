@@ -18,13 +18,12 @@ use objc2::sel;
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{NSDictionary, NSString};
 use objc2_metal::{
-    MTLAllocation, MTLBlitCommandEncoder, MTLBuffer, MTLClearColor, MTLCommandBuffer,
-    MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLDrawable,
-    MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
+    MTLBlitCommandEncoder, MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus,
+    MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLDrawable, MTLLoadAction, MTLOrigin,
+    MTLPixelFormat, MTLPrimitiveType, MTLPurgeableState, MTLRegion, MTLRenderCommandEncoder,
     MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResidencySet,
-    MTLResidencySetDescriptor, MTLResource, MTLResourceOptions, MTLSharedEvent, MTLSize,
-    MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType,
-    MTLTextureUsage, MTLViewport,
+    MTLResource, MTLResourceOptions, MTLSharedEvent, MTLSize, MTLStorageMode, MTLStoreAction,
+    MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLViewport,
 };
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use xenora_texture::{FilterMode, SamplerDesc};
@@ -436,18 +435,20 @@ pub struct PresentationStats {
     /// (`> 33_000_000` ns; exactly 33 ms does not count) — the frames that
     /// could not have held a 30 Hz cadence on GPU time alone.
     pub gpu_ns_over_33ms: u64,
-    /// Replaced headless-ring textures whose residency-set removal was
-    /// deferred at `resize` instead of removed in the resize commit
-    /// (cumulative). Counted in the plain stats field.
+    /// Retained for API compatibility; always zero. Xenora no longer
+    /// owns a headless queue residency set, so replaced ring textures
+    /// are released synchronously in the `resize` commit (after
+    /// `retire_through`) instead of being deferred for later removal
+    /// from a set, and the layer-managed set's contents are never
+    /// modified (no `removeAllocation` calls exist for it either).
     pub residency_removals_deferred: u64,
-    /// Deferred removals actually applied (`removeAllocation` plus a
-    /// commit): the per-acquire slices plus any forced full drain at a
-    /// resize that would have exceeded the pending bound (cumulative).
+    /// Retained for API compatibility; always zero, for the same
+    /// reason as `residency_removals_deferred`: there is no owned set
+    /// to drain removals from, synchronously or otherwise.
     pub residency_removals_drained: u64,
-    /// Replaced textures still awaiting sliced removal at snapshot time.
-    /// Folded in by [`MetalPresenter::stats`] from the pending queue
-    /// length; the plain field stays zero, like `staging_buffer_allocations`.
-    /// For an owned-set presenter: `deferred == drained + pending`.
+    /// Retained for API compatibility; always zero. No replaced texture
+    /// is ever queued awaiting removal: the old headless ring drops in
+    /// the `resize` commit that installs its replacement.
     pub pending_residency_removals: u64,
 }
 
@@ -692,73 +693,39 @@ fn register_presented_handler(
     unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(handler)) };
 }
 
-/// Minimum macOS major version for `MTLResidencySet` and
-/// `MTLCommandQueue.addResidencySet:` (`API_AVAILABLE(macos(15.0))` in
-/// `MTLResidencySet.h` / `MTLCommandQueue.h`).
-const RESIDENCY_SET_MIN_MACOS_MAJOR: isize = 15;
 /// Minimum macOS major version for `CAMetalLayer.residencySet`
-/// (`API_AVAILABLE(macos(26.0))` in `CAMetalLayer.h`).
+/// (`API_AVAILABLE(macos(26.0))` in `CAMetalLayer.h`). This is now the
+/// only queue residency set Xenora attaches: the former Xenora-owned
+/// headless ring set (macOS 15+, `MTLResidencySet.h`) was removed
+/// because it pinned the whole headless ring resident (`requestResidency`
+/// on a queue-attached set, held for the presenter's lifetime) for no
+/// correctness benefit — see `attach_present_queue_residency_set`.
 const LAYER_RESIDENCY_SET_MIN_MACOS_MAJOR: isize = 26;
 
-/// Whether the OS version carries the residency-set API a presenter mode
-/// needs: an owned set needs macOS 15+, the layer-managed set needs
-/// macOS 26+. Pure so the availability gate is testable without a GPU.
-const fn queue_residency_os_supported(major_version: isize, layer_managed: bool) -> bool {
-    major_version
-        >= if layer_managed {
-            LAYER_RESIDENCY_SET_MIN_MACOS_MAJOR
-        } else {
-            RESIDENCY_SET_MIN_MACOS_MAJOR
-        }
-}
-
-/// Residency-set removals drained per acquired frame: at most this many
-/// deferred replaced-ring textures are removed (and committed) on one
-/// acquire, so a resize never pays for every old ring texture's removal
-/// in the resize commit. Mirrors the sliced residency removals of
-/// macbox-gdk-neonframes §8.6 (`MACBOX_RES_REMOVE_LAZY`), scaled to this
-/// file's three-texture ring. Pure bound logic is tested below.
-pub const RESIDENCY_REMOVALS_PER_ACQUIRE: usize = 1;
-/// Hard bound on deferred residency removals: two headless rings. A
-/// resize that would queue past this bound first drains every previously
-/// deferred removal in its own commit, so a resize burst retains at
-/// most this many replaced textures (plus the live ring).
-pub const MAX_PENDING_RESIDENCY_REMOVALS: usize = MAX_PRESENT_FRAMES_IN_FLIGHT * 2;
-
-/// Size of one removal slice: at most `budget`, never more than pending.
-const fn residency_removal_slice(pending_len: usize, budget: usize) -> usize {
-    if pending_len < budget {
-        pending_len
-    } else {
-        budget
-    }
-}
-
-/// Whether queueing `incoming_len` further deferred removals would exceed
-/// [`MAX_PENDING_RESIDENCY_REMOVALS`], forcing a full drain of the
-/// previously deferred removals at the next resize.
-const fn residency_removals_must_force_drain(pending_len: usize, incoming_len: usize) -> bool {
-    pending_len.saturating_add(incoming_len) > MAX_PENDING_RESIDENCY_REMOVALS
+/// Whether the OS version carries `CAMetalLayer.residencySet` (macOS
+/// 26+). Pure so the availability gate is testable without a GPU.
+const fn queue_residency_os_supported(major_version: isize) -> bool {
+    major_version >= LAYER_RESIDENCY_SET_MIN_MACOS_MAJOR
 }
 
 /// The residency set attached to a presenter's queue for its lifetime
 /// (see the `queue_residency_set` field on [`MetalPresenter`]).
 enum QueueResidencySet {
-    /// Unavailable on this OS/device (the version or selector gate
-    /// failed, or creation failed — logged once at construction). The
-    /// presenter then runs exactly as it did before queue residency
-    /// existed: Metal makes resources resident on demand.
+    /// No queue residency set: either headless mode (deliberately, at
+    /// every OS version — see `attach_present_queue_residency_set`) or
+    /// a failed version/selector gate in layer mode (logged once at
+    /// construction). The presenter then runs exactly as it did before
+    /// queue residency existed: Metal makes resources resident on demand.
     Unavailable,
-    /// Xenora-owned set holding the headless ring textures. Removed
-    /// from the queue and ended on drop.
-    Owned(Retained<ProtocolObject<dyn MTLResidencySet>>),
     /// The `CAMetalLayer`-owned auto-tracking set (macOS 26+), which
     /// always tracks the layer's latest drawable resources. Its
     /// contents are never modified here (no add/remove/commit — the
     /// header forbids applications changing it); it is only attached
-    /// to the queue and asked to request residency. Detached from the
-    /// queue on drop, but `endResidency` is never called on it: the
-    /// layer may outlive the presenter and owns the set's lifecycle.
+    /// to the queue and asked to request residency. On drop it is
+    /// detached from the queue and `endResidency` ends the claim this
+    /// presenter requested, so it cannot keep pinning drawables after
+    /// the presenter is gone; the layer's own contents stay untouched
+    /// and a later presenter (or on-demand residency) re-requests.
     LayerManaged(Retained<ProtocolObject<dyn MTLResidencySet>>),
 }
 
@@ -766,7 +733,7 @@ impl QueueResidencySet {
     fn retained(&self) -> Option<&ProtocolObject<dyn MTLResidencySet>> {
         match self {
             Self::Unavailable => None,
-            Self::Owned(set) | Self::LayerManaged(set) => Some(set),
+            Self::LayerManaged(set) => Some(set),
         }
     }
 
@@ -775,19 +742,9 @@ impl QueueResidencySet {
     }
 }
 
-/// A present texture viewed as the `MTLAllocation` a residency set
-/// holds. `MTLTexture` conforms through `MTLResource` (`MTLResource.h`:
-/// `@protocol MTLResource <MTLAllocation>`), the same upcast
-/// `resources.rs` uses for heap allocations.
-fn texture_allocation(
-    texture: &ProtocolObject<dyn MTLTexture>,
-) -> &ProtocolObject<dyn MTLAllocation> {
-    ProtocolObject::from_ref(texture)
-}
-
-/// Create (or, for a layer, adopt) the one long-lived residency set
-/// for this presenter, attach it to the present queue once, and
-/// request residency ahead of first use.
+/// Adopt the layer's residency set for this presenter (layer mode
+/// only), attach it to the present queue once, and request residency
+/// ahead of first use. Headless mode deliberately attaches nothing.
 ///
 /// Apple's model is queue-level attachment: `addResidencySet:` on an
 /// `MTLCommandQueue` keeps the set resident during execution of every
@@ -797,26 +754,41 @@ fn texture_allocation(
 /// stay as they are: those sets are scoped to guest draws, not to
 /// this queue.
 ///
+/// Headless mode attaches no set at any OS version. The former owned
+/// ring set kept every ring texture resident for the presenter's whole
+/// lifetime (`requestResidency` on a queue-attached set), pinning the
+/// ring's wired memory even while its frames were idle, and a resize
+/// transiently retained the replaced ring beside the new one. That
+/// bought nothing correctness-wise: residency is a driver hint, not a
+/// precondition — resources were made resident on demand before queue
+/// residency existed in this file (the `Unavailable` fallback below
+/// ran that way), and Metal still makes a texture resident on demand
+/// when a command buffer uses it. The only cost of the fallback is a
+/// possible first-use residency hit on the ring, the same cost every
+/// non-set presentation path already pays.
+///
 /// Sets cannot nest — verified in the SDK headers: `MTLResidencySet`
 /// is a plain `NSObject` protocol while `addAllocation:` takes an
 /// `id<MTLAllocation>` (`MTLHeap` and `MTLResource` conform; a
 /// residency set does not). The heap arena's set therefore cannot be
-/// folded into this one; this set holds the present ring textures
-/// directly, and in layer mode the layer's own set (adopted
-/// read-only) covers the ephemeral drawables instead.
+/// folded into a queue set in any case; in layer mode the layer's own
+/// set (adopted read-only) covers the ephemeral drawables instead.
 ///
 /// Failure is not fatal: residency is a driver hint (resources were
 /// made resident on demand before this existed), so an unavailable
-/// gate or a creation error logs once and yields
-/// [`QueueResidencySet::Unavailable`].
+/// gate logs once and yields [`QueueResidencySet::Unavailable`].
 fn attach_present_queue_residency_set(
-    device: &ProtocolObject<dyn MTLDevice>,
     queue: &ProtocolObject<dyn MTLCommandQueue>,
     target: &PresentTarget,
 ) -> QueueResidencySet {
-    let layer_managed = matches!(target, PresentTarget::Layer { .. });
+    // Headless: no queue-attached set, ever (see above). Returning
+    // before any selector/OS check also keeps the headless path free
+    // of the log lines the old creation-failure fallbacks emitted.
+    if matches!(target, PresentTarget::Headless { .. }) {
+        return QueueResidencySet::Unavailable;
+    }
     let (major_version, ..) = macos_version();
-    if !queue_residency_os_supported(major_version, layer_managed) {
+    if !queue_residency_os_supported(major_version) {
         return QueueResidencySet::Unavailable;
     }
     if !queue.respondsToSelector(sel!(addResidencySet:)) {
@@ -827,41 +799,7 @@ fn attach_present_queue_residency_set(
         return QueueResidencySet::Unavailable;
     }
     match target {
-        PresentTarget::Headless { ring } => {
-            if !device.respondsToSelector(sel!(newResidencySetWithDescriptor:error:)) {
-                eprintln!(
-                    "[presentation] MTLDevice lacks newResidencySetWithDescriptor:error:; \
-                     presenting without a queue residency set"
-                );
-                return QueueResidencySet::Unavailable;
-            }
-            let descriptor = MTLResidencySetDescriptor::new();
-            descriptor.setLabel(Some(&NSString::from_str("xenora.present.ring.residency")));
-            // SAFETY: `initialCapacity` only pre-sizes the set's
-            // internal arrays (MTLResidencySet.h); the value is the
-            // exact ring length, bounded by MAX_PRESENT_FRAMES_IN_FLIGHT.
-            unsafe { descriptor.setInitialCapacity(ring.len()) };
-            let set = match device.newResidencySetWithDescriptor_error(&descriptor) {
-                Ok(set) => set,
-                Err(error) => {
-                    eprintln!(
-                        "[presentation] newResidencySetWithDescriptor failed ({}); \
-                         presenting without a queue residency set",
-                        error.localizedDescription()
-                    );
-                    return QueueResidencySet::Unavailable;
-                }
-            };
-            for texture in ring {
-                set.addAllocation(texture_allocation(texture));
-            }
-            set.commit();
-            // Requested at creation, ahead of first use, per Apple's
-            // guidance; later ring replacements re-request in `resize`.
-            set.requestResidency();
-            queue.addResidencySet(&set);
-            QueueResidencySet::Owned(set)
-        }
+        PresentTarget::Headless { .. } => QueueResidencySet::Unavailable,
         PresentTarget::Layer { layer } => {
             // The typed getter returns a non-optional retained set, so
             // it is only called behind the macOS 26 gate above, the
@@ -897,17 +835,18 @@ pub struct MetalPresenter {
     flight_limit: usize,
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    /// The one long-lived residency set attached to `queue` at
-    /// construction (see `attach_present_queue_residency_set`):
-    /// headless mode owns a set holding the ring textures, layer mode
-    /// adopts the layer's auto-tracking set on macOS 26+. Detached on
-    /// drop because `queue` is the shared `NativeCompute` queue, not a
-    /// present-only queue: it must not keep this presenter's resources
-    /// resident after the presenter is gone. While attached, the set
-    /// is therefore also resident during other submissions on that
-    /// queue — the accepted cost of queue-level attachment, bounded
-    /// by the ring (headless) or by the layer's drawable pool (layer
-    /// mode). A dedicated present queue would avoid that sharing but
+    /// The residency set attached to `queue` at construction (see
+    /// `attach_present_queue_residency_set`): layer mode adopts the
+    /// layer's auto-tracking set on macOS 26+; headless mode attaches
+    /// nothing at any OS version, so its ring is resident only while
+    /// command buffers actually use it (on-demand residency). Detached
+    /// (and ended) on drop because `queue` is the shared
+    /// `NativeCompute` queue, not a present-only queue: it must not
+    /// keep this presenter's resources resident after the presenter
+    /// is gone. While attached, the layer set is therefore also
+    /// resident during other submissions on that queue — the accepted
+    /// cost of queue-level attachment, bounded by the layer's drawable
+    /// pool. A dedicated present queue would avoid that sharing but
     /// break the serial ordering presentation relies on (guest work
     /// and present work currently share one queue), so it is not used.
     queue_residency_set: QueueResidencySet,
@@ -924,16 +863,6 @@ pub struct MetalPresenter {
     /// for the same target sequence.
     gpu_sampled_sequence: u64,
     submitted: VecDeque<SubmittedFrame>,
-    /// Replaced headless-ring textures whose removal from the owned
-    /// queue residency set was deferred at `resize`. Retaining them here
-    /// keeps them (and their residency) alive until
-    /// `drain_pending_residency_removals` removes them, at most
-    /// [`RESIDENCY_REMOVALS_PER_ACQUIRE`] per acquire; a resize that would
-    /// exceed [`MAX_PENDING_RESIDENCY_REMOVALS`] forced-drains them first,
-    /// and dropping the presenter releases whatever is still queued.
-    /// Only ever populated when `queue_residency_set` is the owned
-    /// headless set; layer mode and unavailable sets never queue.
-    pending_residency_removals: VecDeque<Retained<ProtocolObject<dyn MTLTexture>>>,
     source_ring: [Option<CachedSourceTexture>; MAX_PRESENT_FRAMES_IN_FLIGHT],
     /// Reusable staging buffers for `encode_upload_rgba8`, one per
     /// frames-in-flight slot. Interior mutability because that encode
@@ -1002,22 +931,24 @@ pub struct MetalPresenter {
 }
 
 /// Detach this presenter's residency set from the shared queue on
-/// drop, so the queue does not keep the set (and its pinned ring
-/// textures) resident after the presenter is gone. The owned headless
-/// set is also ended; the layer-managed set is only detached — the
-/// layer owns it and may outlive the presenter (its retained clones
-/// are handed out by [`MetalPresenter::layer`]), so its residency is
-/// never ended or modified here.
+/// drop, so the queue does not keep the set resident after the
+/// presenter is gone, then end the residency this presenter
+/// requested. Headless mode has no set to detach (`Unavailable`).
+/// The layer-managed set's *contents* are still never modified here
+/// (no add/remove/commit): `removeResidencySet:` only un-attaches it
+/// from this queue and `endResidency` only makes its allocations
+/// non-resident, relinquishing the pin this presenter asked for at
+/// attach. The layer may outlive the presenter (its retained clones
+/// are handed out by [`MetalPresenter::layer`]); if a later presenter
+/// adopts the same set it re-requests residency at attach, and any
+/// use in between falls back to on-demand residency.
 impl Drop for MetalPresenter {
     fn drop(&mut self) {
         match &self.queue_residency_set {
             QueueResidencySet::Unavailable => {}
-            QueueResidencySet::Owned(set) => {
-                self.queue.removeResidencySet(set);
-                set.endResidency();
-            }
             QueueResidencySet::LayerManaged(set) => {
                 self.queue.removeResidencySet(set);
+                set.endResidency();
             }
         }
     }
@@ -1067,6 +998,26 @@ fn staging_slot_for_sequence(sequence: u64) -> usize {
 /// is smaller than the upload.
 fn staging_needs_allocation(cached_len: Option<usize>, needed: usize) -> bool {
     cached_len.is_none_or(|len| len < needed)
+}
+
+/// Set a presentation ring staging buffer's purgeable state, guarded on
+/// the selector (present on every device that vends `MTLBuffer`; the
+/// guard keeps a hypothetical runtime without it from aborting on
+/// `msg_send`). Mirrors `set_pooled_buffer_purgeable` in `resources.rs`.
+/// Only the internal staging/source rings are ever marked this way —
+/// never a drawable, headless ring texture, or caller texture, whose
+/// contents are read outside this file's frame lifecycle.
+fn set_ring_buffer_purgeable(buffer: &ProtocolObject<dyn MTLBuffer>, state: MTLPurgeableState) {
+    if buffer.respondsToSelector(sel!(setPurgeableState:)) {
+        let _ = buffer.setPurgeableState(state);
+    }
+}
+
+/// Texture counterpart of [`set_ring_buffer_purgeable`].
+fn set_ring_texture_purgeable(texture: &ProtocolObject<dyn MTLTexture>, state: MTLPurgeableState) {
+    if texture.respondsToSelector(sel!(setPurgeableState:)) {
+        let _ = texture.setPurgeableState(state);
+    }
 }
 
 /// Copy tightly packed RGBA8 texels into `dst` as BGRA8: the exact
@@ -1360,8 +1311,7 @@ impl NativeCompute {
             })
         };
         let queue = Message::retain(self.queue());
-        let queue_residency_set =
-            attach_present_queue_residency_set(self.device(), &queue, &target);
+        let queue_residency_set = attach_present_queue_residency_set(&queue, &target);
         let mut presenter = MetalPresenter {
             flight_limit,
             device: Message::retain(self.device()),
@@ -1375,7 +1325,6 @@ impl NativeCompute {
             retired_sequence: 0,
             gpu_sampled_sequence: 0,
             submitted: VecDeque::with_capacity(flight_limit),
-            pending_residency_removals: VecDeque::new(),
             source_ring: [None, None, None],
             staging_buffers: RefCell::new(StagingBufferRing::new()),
             pipelines: None,
@@ -1440,10 +1389,11 @@ impl MetalPresenter {
     }
 
     /// Whether a residency set is attached to the present queue for
-    /// this presenter: the owned ring set in headless mode, or the
-    /// layer's auto-tracking set in layer mode on macOS 26+. `false`
-    /// means the platform gate failed at construction (logged there)
-    /// and Metal manages residency on demand, as before.
+    /// this presenter. Only layer mode on macOS 26+ attaches one (the
+    /// layer's auto-tracking set); headless mode never does, and a
+    /// failed platform gate in layer mode (logged at construction)
+    /// also yields `false`. `false` means Metal manages residency on
+    /// demand, as it did before queue residency existed here.
     #[must_use]
     pub fn queue_residency_set_active(&self) -> bool {
         self.queue_residency_set.is_active()
@@ -1463,9 +1413,8 @@ impl MetalPresenter {
         snapshot.staging_buffer_allocations = snapshot
             .staging_buffer_allocations
             .saturating_add(self.staging_buffers.borrow().allocations);
-        // Likewise folded in: deferred residency removals still queued.
-        snapshot.pending_residency_removals =
-            u64::try_from(self.pending_residency_removals.len()).unwrap_or(u64::MAX);
+        // The residency-removal fields need no folding: they stay zero
+        // (no owned set, no deferred removals — see the field docs).
         // The `gpu_*` fields need no folding here: they live in the plain
         // stats (retirement is `&mut self`), so the clone above already
         // carries the accumulated samples.
@@ -1684,6 +1633,10 @@ impl MetalPresenter {
             && cached.usage.contains(required_usage)
         {
             self.stats.source_texture_reuses += 1;
+            // Checkout: undo the `Volatile` marking applied when the
+            // slot's last frame retired, synchronously, before the
+            // caller replaces the region before sampling it.
+            set_ring_texture_purgeable(&cached.texture, MTLPurgeableState::NonVolatile);
             return Ok(cached.texture.clone());
         }
         // SAFETY: Dimensions were validated above and RGBA8Unorm is valid on all Apple GPUs.
@@ -1707,6 +1660,10 @@ impl MetalPresenter {
                 )
             })?;
         self.stats.source_texture_allocations += 1;
+        // Fresh textures are `NonVolatile` by default; set it anyway so
+        // every texture handed out here carries the same invariant
+        // (mirrors `staging_buffer_for` in `texture_pipeline.rs`).
+        set_ring_texture_purgeable(&texture, MTLPurgeableState::NonVolatile);
         self.source_ring[slot] = Some(CachedSourceTexture {
             width,
             height,
@@ -1809,13 +1766,15 @@ impl MetalPresenter {
             height,
         )?;
         self.retire_through(self.next_sequence.saturating_sub(1))?;
-        // Retain the outgoing ring across the swap so the residency
-        // update below still names live texture objects after the ring
-        // assignment has released its own references to them.
-        let replaced_ring: Vec<Retained<ProtocolObject<dyn MTLTexture>>> = match &self.target {
-            PresentTarget::Headless { ring } => ring.clone(),
-            PresentTarget::Layer { .. } => Vec::new(),
-        };
+        // No residency-set update follows the swap, and none is needed
+        // before it: `retire_through` above has waited for every
+        // submitted frame, so the GPU is finished with the outgoing
+        // ring (and no `PresentFrame` can be alive across this `&mut
+        // self` call to hold a clone of it). The assignment below
+        // therefore releases the replaced ring synchronously, inside
+        // this resize commit — all of it, immediately — instead of
+        // deferring its removal from a queue residency set over later
+        // acquires. There is no pending-removal queue any more.
         autoreleasepool(|_| {
             match &mut self.target {
                 PresentTarget::Headless { ring } => {
@@ -1830,89 +1789,13 @@ impl MetalPresenter {
             self.stats.resizes += 1;
             Ok(())
         })?;
-        // Swap the ring inside the same long-lived queue set (one
-        // commit for the new textures, then re-request residency ahead
-        // of their first use). The replaced ring's removals are deferred
-        // (see `pending_residency_removals`): this resize commit adds the
-        // new ring only, and the old textures leave the set one per
-        // subsequent acquire. Only when queueing the replaced ring would
-        // exceed the pending bound (a resize burst) are the previously
-        // deferred removals forced into this same commit, so pending
-        // retention stays bounded by two rings. Layer mode needs nothing
-        // here: its set is layer-managed and tracks the drawables itself,
-        // and its contents must not be modified; an unavailable set has
-        // nothing to remove from, so the replaced ring drops here.
-        if matches!(self.queue_residency_set, QueueResidencySet::Owned(_)) {
-            let forced: Vec<Retained<ProtocolObject<dyn MTLTexture>>> =
-                if residency_removals_must_force_drain(
-                    self.pending_residency_removals.len(),
-                    replaced_ring.len(),
-                ) {
-                    self.pending_residency_removals.drain(..).collect()
-                } else {
-                    Vec::new()
-                };
-            let forced_len = forced.len();
-            self.stats.residency_removals_deferred = self
-                .stats
-                .residency_removals_deferred
-                .saturating_add(u64::try_from(replaced_ring.len()).unwrap_or(u64::MAX));
-            self.pending_residency_removals.extend(replaced_ring);
-            if let QueueResidencySet::Owned(set) = &self.queue_residency_set {
-                for texture in &forced {
-                    set.removeAllocation(texture_allocation(texture));
-                }
-                if let PresentTarget::Headless { ring } = &self.target {
-                    for texture in ring {
-                        set.addAllocation(texture_allocation(texture));
-                    }
-                }
-                set.commit();
-                set.requestResidency();
-            }
-            self.stats.residency_removals_drained = self
-                .stats
-                .residency_removals_drained
-                .saturating_add(u64::try_from(forced_len).unwrap_or(u64::MAX));
-        }
+        // Layer mode needs nothing here either: its set is
+        // layer-managed, tracks the drawables itself across a drawable
+        // size change, and its contents must not be modified. Headless
+        // mode has no set (see `attach_present_queue_residency_set`),
+        // and its replaced ring already dropped in the assignment
+        // above — nothing is deferred to later acquires.
         Ok(())
-    }
-
-    /// Remove up to `budget` deferred replaced-ring textures from the
-    /// owned queue residency set, committing that one slice. Returns how
-    /// many were removed. A removal-only slice does not re-request
-    /// residency: `commit` already makes the removed allocations
-    /// non-resident (MTLResidencySet.h) and leaves the remaining set's
-    /// residency untouched. Empty queues (always, in layer mode) and
-    /// budgets of zero touch no Metal object.
-    fn drain_pending_residency_removals(&mut self, budget: usize) -> usize {
-        let slice = residency_removal_slice(self.pending_residency_removals.len(), budget);
-        if slice == 0 {
-            return 0;
-        }
-        let mut drained_textures = Vec::with_capacity(slice);
-        for _ in 0..slice {
-            match self.pending_residency_removals.pop_front() {
-                Some(texture) => drained_textures.push(texture),
-                None => break,
-            }
-        }
-        // Only the owned headless set ever queues removals (see `resize`),
-        // and the set variant never changes after construction; the
-        // popped textures are simply released if it somehow is not owned.
-        let QueueResidencySet::Owned(set) = &self.queue_residency_set else {
-            return 0;
-        };
-        for texture in &drained_textures {
-            set.removeAllocation(texture_allocation(texture));
-        }
-        set.commit();
-        let drained = drained_textures.len();
-        self.stats.residency_removals_drained = self
-            .stats
-            .residency_removals_drained
-            .saturating_add(u64::try_from(drained).unwrap_or(u64::MAX));
-        drained
     }
 
     /// Acquire the next frame after enforcing the bounded frames-in-flight
@@ -1934,13 +1817,6 @@ impl MetalPresenter {
     /// to an unbounded block.
     pub fn acquire_frame(&mut self) -> Result<PresentFrame<'_>, MetalError> {
         autoreleasepool(|_| {
-            // Drain one deferred residency removal before this frame is
-            // submitted, spreading a resize's replaced-ring removals over
-            // the following acquires instead of one resize commit. A
-            // failed acquire may already have drained its slice; that is
-            // harmless (residency is only a driver hint) and lets a
-            // caller retrying acquisition still make progress.
-            self.drain_pending_residency_removals(RESIDENCY_REMOVALS_PER_ACQUIRE);
             let sequence = self.next_sequence;
             if sequence > self.flight_limit as u64 {
                 let required = sequence - self.flight_limit as u64;
@@ -1990,6 +1866,7 @@ impl MetalPresenter {
                     // stalls, with no error anywhere.
                     if !layer.allowsNextDrawableTimeout()
                         || !layer.displaySyncEnabled()
+                        || !layer.framebufferOnly()
                         || layer.maximumDrawableCount() != MAX_PRESENT_FRAMES_IN_FLIGHT
                         || layer.device().is_none_or(|device| {
                             !std::ptr::eq(Retained::as_ptr(&device), &*self.device)
@@ -1999,7 +1876,7 @@ impl MetalPresenter {
                         return Err(MetalError::new(
                             "nextDrawable",
                             "layer no longer has the configured device, format, \
-                             display sync, drawable count or timeout",
+                             display sync, drawable count, framebuffer-only or timeout",
                         ));
                     }
                     let drawable = layer.nextDrawable().ok_or_else(|| {
@@ -2085,10 +1962,6 @@ impl MetalPresenter {
         drawable: &ProtocolObject<dyn CAMetalDrawable>,
     ) -> Result<PresentFrame<'_>, MetalError> {
         autoreleasepool(|_| {
-            // Same one-slice drain as `acquire_frame`; always empty here
-            // (only the owned headless set queues removals, and this
-            // path refuses headless presenters below), kept for symmetry.
-            self.drain_pending_residency_removals(RESIDENCY_REMOVALS_PER_ACQUIRE);
             let sequence = self.next_sequence;
             if sequence > self.flight_limit as u64 {
                 let required = sequence - self.flight_limit as u64;
@@ -2134,6 +2007,7 @@ impl MetalPresenter {
                 }
                 PresentTarget::Layer { layer } => {
                     if !layer.displaySyncEnabled()
+                        || !layer.framebufferOnly()
                         || layer.maximumDrawableCount() != MAX_PRESENT_FRAMES_IN_FLIGHT
                         || layer.device().is_none_or(|device| {
                             !std::ptr::eq(Retained::as_ptr(&device), &*self.device)
@@ -2143,7 +2017,7 @@ impl MetalPresenter {
                         return Err(MetalError::new(
                             "acquire_frame_with_drawable",
                             "layer no longer has the configured device, format, \
-                             display sync or drawable count",
+                             display sync, drawable count or framebuffer-only",
                         ));
                     }
                     let drawable_layer = drawable.layer();
@@ -2298,6 +2172,21 @@ impl MetalPresenter {
             }
             let frame = self.submitted.pop_front().expect("front checked above");
             self.retired_sequence = frame.sequence;
+            let retired_seq = frame.sequence;
+            drop(frame);
+            // NOTE: ring slots are intentionally NOT marked purgeable
+            // here. An earlier version marked the retired sequence's
+            // staging buffer `Empty` and source texture `Volatile`;
+            // the debug layer aborts `setPurgeableState:` while the
+            // resource is referenced by a command buffer, and the
+            // acquiring `PresentFrame` retains its command buffer
+            // across `finish()`/`retire_through`, so the marking raced
+            // that reference (observed abort under
+            // `scripts/test-gpu.sh`). The rings are bounded (flight
+            // limit ≤ ring depth), so the reclaim is not worth the
+            // lifetime hazard; checkout `NonVolatile` restores remain
+            // as harmless invariants for any future marking site.
+            let _ = retired_seq;
         }
         Ok(())
     }
@@ -2625,6 +2514,10 @@ impl PresentFrame<'_> {
                 .get(slot)
                 .and_then(Option::as_ref)
                 .expect("staging buffer present after allocation check");
+            // Checkout: undo the `Empty` marking applied when the
+            // slot's last frame retired, synchronously, before the
+            // CPU writes the upload bytes below.
+            set_ring_buffer_purgeable(staging, MTLPurgeableState::NonVolatile);
             // SAFETY: the buffer's length is at least `expected` (fresh
             // allocations are exact-length; cached buffers passed
             // `staging_needs_allocation` above), it uses shared storage,
@@ -4374,114 +4267,47 @@ mod tests {
 
     #[test]
     fn queue_residency_os_gate_matches_sdk_availability() {
-        // MTLResidencySet / addResidencySet:: macOS 15+; the
-        // layer-managed set (CAMetalLayer.residencySet) macOS 26+.
-        assert!(!queue_residency_os_supported(14, false));
-        assert!(queue_residency_os_supported(15, false));
-        assert!(!queue_residency_os_supported(25, true));
-        assert!(queue_residency_os_supported(26, true));
-    }
-
-    #[test]
-    fn residency_removal_slice_caps_each_acquire_drain() {
-        // One removal per acquire: a replaced three-texture ring takes
-        // three acquires to leave the set, never one resize commit.
-        assert_eq!(RESIDENCY_REMOVALS_PER_ACQUIRE, 1);
-        assert_eq!(
-            residency_removal_slice(0, RESIDENCY_REMOVALS_PER_ACQUIRE),
-            0
-        );
-        assert_eq!(
-            residency_removal_slice(MAX_PRESENT_FRAMES_IN_FLIGHT, RESIDENCY_REMOVALS_PER_ACQUIRE),
-            1
-        );
-        // A zero budget drains nothing; a large (forced-drain) budget is
-        // still capped by what is actually pending.
-        assert_eq!(residency_removal_slice(3, 0), 0);
-        assert_eq!(residency_removal_slice(2, usize::MAX), 2);
-    }
-
-    #[test]
-    fn residency_removal_force_drain_only_past_pending_bound() {
-        // The bound is two rings: queueing a second replaced ring into a
-        // queue holding one ring lands exactly on it (no force), and any
-        // further resize burst forces a drain instead of growing past it.
-        assert_eq!(
-            MAX_PENDING_RESIDENCY_REMOVALS,
-            MAX_PRESENT_FRAMES_IN_FLIGHT * 2
-        );
-        assert!(!residency_removals_must_force_drain(
-            0,
-            MAX_PRESENT_FRAMES_IN_FLIGHT
-        ));
-        assert!(!residency_removals_must_force_drain(
-            MAX_PRESENT_FRAMES_IN_FLIGHT,
-            MAX_PRESENT_FRAMES_IN_FLIGHT
-        ));
-        assert!(residency_removals_must_force_drain(
-            MAX_PRESENT_FRAMES_IN_FLIGHT + 1,
-            MAX_PRESENT_FRAMES_IN_FLIGHT
-        ));
-        assert!(residency_removals_must_force_drain(
-            MAX_PENDING_RESIDENCY_REMOVALS,
-            MAX_PRESENT_FRAMES_IN_FLIGHT
-        ));
-        // Saturating: a degenerate pending count cannot wrap the bound.
-        assert!(residency_removals_must_force_drain(usize::MAX, 3));
+        // Only the layer-managed set (CAMetalLayer.residencySet) is
+        // attached now: macOS 26+. Headless mode attaches no set at
+        // any version, so there is no macOS 15 owned-set gate left.
+        assert!(!queue_residency_os_supported(15));
+        assert!(!queue_residency_os_supported(25));
+        assert!(queue_residency_os_supported(26));
     }
 
     #[test]
     #[ignore = "requires native Metal on Apple Silicon"]
-    fn headless_presenter_attaches_ring_textures_to_queue_residency_set() {
+    fn headless_presenter_has_no_queue_residency_set_and_resize_defers_nothing() {
         let gpu = NativeCompute::new().unwrap();
         let mut presenter = gpu.new_headless_presenter(8, 4).unwrap();
-        // This host runs macOS 26+ with residency sets, so the owned
-        // set must be active and hold exactly the ring textures.
-        assert!(presenter.queue_residency_set_active());
-        let QueueResidencySet::Owned(set) = &presenter.queue_residency_set else {
-            panic!("headless presenter must own its queue residency set");
-        };
-        assert_eq!(set.allocationCount(), MAX_PRESENT_FRAMES_IN_FLIGHT);
-        assert!(set.allocatedSize() > 0);
-        // Resize swaps the ring inside the same set: the new ring is
-        // added in the resize commit, while the replaced ring's removals
-        // are deferred and drained one per acquire (the count is two
-        // rings until the acquires below drain the old one).
+        // Headless attaches no queue residency set at any OS version:
+        // the ring is made resident on demand and nothing is pinned
+        // for the presenter's lifetime.
+        assert!(!presenter.queue_residency_set_active());
+        assert!(matches!(
+            presenter.queue_residency_set,
+            QueueResidencySet::Unavailable
+        ));
+        // Presents work on the on-demand fallback, exactly as the
+        // pre-residency presenter did.
+        presenter.acquire_frame().unwrap().finish().unwrap();
+        // Resize releases the replaced ring synchronously in its own
+        // commit: no removal is deferred, pending, or drained later,
+        // so a resize burst cannot transiently retain a second ring.
         presenter.resize(16, 8).unwrap();
-        assert!(presenter.queue_residency_set_active());
-        assert_eq!(
-            presenter.stats().pending_residency_removals,
-            MAX_PRESENT_FRAMES_IN_FLIGHT as u64
-        );
-        assert_eq!(
-            presenter.stats().residency_removals_deferred,
-            MAX_PRESENT_FRAMES_IN_FLIGHT as u64
-        );
-        assert_eq!(presenter.stats().residency_removals_drained, 0);
-        let QueueResidencySet::Owned(set) = &presenter.queue_residency_set else {
-            panic!("resize must keep the owned queue residency set");
-        };
-        assert_eq!(set.allocationCount(), MAX_PRESENT_FRAMES_IN_FLIGHT * 2);
+        assert!(!presenter.queue_residency_set_active());
+        let stats = presenter.stats();
+        assert_eq!(stats.pending_residency_removals, 0);
+        assert_eq!(stats.residency_removals_deferred, 0);
+        assert_eq!(stats.residency_removals_drained, 0);
+        assert_eq!(stats.resizes, 1);
+        // The new ring presents on demand too, across a full rotation.
         for _ in 0..MAX_PRESENT_FRAMES_IN_FLIGHT {
             presenter.acquire_frame().unwrap().finish().unwrap();
         }
-        let stats = presenter.stats();
-        assert_eq!(stats.pending_residency_removals, 0);
-        assert_eq!(
-            stats.residency_removals_drained,
-            MAX_PRESENT_FRAMES_IN_FLIGHT as u64
-        );
-        assert_eq!(
-            stats.residency_removals_deferred,
-            stats.residency_removals_drained
-        );
-        let QueueResidencySet::Owned(set) = &presenter.queue_residency_set else {
-            panic!("draining must keep the owned queue residency set");
-        };
-        assert_eq!(set.allocationCount(), MAX_PRESENT_FRAMES_IN_FLIGHT);
-        // Drop detaches the set from the shared queue (exercised here;
-        // queue contents cannot be inspected back, so this asserts the
-        // detach path itself does not crash).
+        assert_eq!(presenter.stats().pending_residency_removals, 0);
+        // Drop with no set attached is a no-op (asserts the path does
+        // not crash; there is nothing to detach or end).
         drop(presenter);
     }
 
@@ -4525,7 +4351,10 @@ mod tests {
                 "layer presenter must adopt (never own) the layer set"
             );
         }
-        // Drop detaches from the queue without ending the layer's set.
+        // Drop detaches the set from the shared queue and ends the
+        // residency this presenter requested (contents untouched);
+        // exercised here — queue contents cannot be inspected back,
+        // so this asserts the detach+end path itself does not crash.
         drop(presenter);
     }
 

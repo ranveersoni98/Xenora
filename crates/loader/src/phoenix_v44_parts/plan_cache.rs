@@ -8,8 +8,13 @@
 // keep their diagnostic side effects (phoenix_v70_diag totals) on every
 // attempt. The explicit create (device/render-target gates, compile)
 // still runs per attempt, so gate-versus-planning ordering is unchanged.
-// Bounded: at the entry cap the cache stops inserting (no eviction).
+// Bounded: charged bytes (key + plan) with `pop_first` eviction, plus
+// the entry cap as a secondary guard (mirrors `SLOT86_PIPELINE_CACHE`
+// in pso.rs). The former stop-inserting entry cap bounded entries but
+// not bytes: each entry pins the full content key plus both
+// translated plans, so 4096 entries could retain multiple GiB.
 const PHOENIX_V44_PLAN_CACHE_MAX: usize = 4096;
+const PHOENIX_V44_PLAN_CACHE_BYTE_BUDGET: usize = 256 * 1024 * 1024;
 #[derive(Clone)]
 struct PhoenixV44CachedPlan {
     vertex: Vec<u8>,
@@ -19,21 +24,60 @@ struct PhoenixV44CachedPlan {
     bindings: Vec<PhoenixV44Binding>,
     textures: Vec<PhoenixV44Texture>,
 }
-static PHOENIX_V44_PLAN_CACHE: std::sync::Mutex<
-    std::collections::BTreeMap<Vec<u8>, PhoenixV44CachedPlan>,
-> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+struct PhoenixV44PlanCache {
+    map: std::collections::BTreeMap<Vec<u8>, (usize, PhoenixV44CachedPlan)>,
+    /// Summed charged bytes of all entries (key + plan); maintained on
+    /// every insert/replace/evict so the budget check is O(1).
+    bytes: usize,
+}
+
+static PHOENIX_V44_PLAN_CACHE: std::sync::Mutex<PhoenixV44PlanCache> =
+    std::sync::Mutex::new(PhoenixV44PlanCache {
+        map: std::collections::BTreeMap::new(),
+        bytes: 0,
+    });
+
+fn phoenix_v44_plan_cache_entry_bytes(key: &[u8], plan: &PhoenixV44CachedPlan) -> usize {
+    key.len()
+        .saturating_add(plan.vertex.len())
+        .saturating_add(plan.pixel.len())
+        .saturating_add(std::mem::size_of_val(plan.bindings.as_slice()))
+        .saturating_add(std::mem::size_of_val(plan.textures.as_slice()))
+        .saturating_add(std::mem::size_of_val(&plan.vertex_abi))
+        .saturating_add(std::mem::size_of_val(&plan.pixel_abi))
+        .saturating_add(plan.vertex_abi.indexed_cbvs.len())
+        .saturating_add(plan.pixel_abi.indexed_cbvs.len())
+}
 
 fn phoenix_v44_plan_cache_get(key: &[u8]) -> Option<PhoenixV44CachedPlan> {
     match PHOENIX_V44_PLAN_CACHE.lock() {
-        Ok(cache) => cache.get(key).cloned(),
+        Ok(cache) => cache.map.get(key).map(|(_, plan)| plan.clone()),
         Err(_) => None,
     }
 }
 fn phoenix_v44_plan_cache_put(key: Vec<u8>, plan: PhoenixV44CachedPlan) {
+    let entry_bytes = phoenix_v44_plan_cache_entry_bytes(&key, &plan);
+    // An entry that alone exceeds the budget is never cached; its
+    // caller still gets the freshly planned result, as on a miss.
+    if entry_bytes > PHOENIX_V44_PLAN_CACHE_BYTE_BUDGET {
+        return;
+    }
     if let Ok(mut cache) = PHOENIX_V44_PLAN_CACHE.lock() {
-        if cache.len() < PHOENIX_V44_PLAN_CACHE_MAX {
-            cache.insert(key, plan);
+        if let Some((old_bytes, _)) = cache.map.remove(&key) {
+            cache.bytes = cache.bytes.saturating_sub(old_bytes);
         }
+        while !cache.map.is_empty()
+            && (cache.bytes.saturating_add(entry_bytes) > PHOENIX_V44_PLAN_CACHE_BYTE_BUDGET
+                || cache.map.len() >= PHOENIX_V44_PLAN_CACHE_MAX)
+        {
+            let (_, (evicted_bytes, _)) = cache
+                .map
+                .pop_first()
+                .expect("loop guard: map is non-empty");
+            cache.bytes = cache.bytes.saturating_sub(evicted_bytes);
+        }
+        cache.map.insert(key, (entry_bytes, plan));
+        cache.bytes = cache.bytes.saturating_add(entry_bytes);
     }
 }
 fn phoenix_v44_cache_u32(key: &mut Vec<u8>, value: u32) {

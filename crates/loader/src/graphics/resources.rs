@@ -141,7 +141,7 @@ impl GraphicsContext {
             }
             if let Some(base) = other.guest_backing_addr {
                 let other_end = base
-                    .checked_add(other.data.len() as u64)
+                    .checked_add(other.shadow_len)
                     .ok_or(GraphicsError::InvalidGpuAddress)?;
                 if address < other_end && base < end {
                     return Err(GraphicsError::Unsupported(
@@ -158,10 +158,24 @@ impl GraphicsContext {
                 ));
             }
         }
-        self.resources
-            .get_mut(&resource)
-            .expect("resource checked above")
-            .guest_backing_addr = Some(address);
+        {
+            let res = self
+                .resources
+                .get_mut(&resource)
+                .expect("resource checked above");
+            res.guest_backing_addr = Some(address);
+            // Sampled reads of a guest-backed resource live-read guest
+            // memory (see `read_resource_with_backing`), so the host
+            // shadow copy is dead weight: drop it and keep only the
+            // logical length. Sync `shadow_len` to the actual shadow
+            // bytes first: the borrowed-standard creation path replaces
+            // `data` with tiled backing after creation, so the current
+            // `data.len()` (== `len` above), not the creation-time
+            // `shadow_len`, is the proven guest span.
+            res.shadow_len = len;
+            res.data.clear();
+            res.data.shrink_to_fit();
+        }
         self.bump_range_table_version();
         Ok(())
     }
@@ -187,7 +201,7 @@ impl GraphicsContext {
             if mapped != resource
                 || range.device != res.device
                 || offset != 0
-                || range.size != res.data.len() as u64
+                || range.size != res.shadow_len
             {
                 continue;
             }
@@ -354,11 +368,13 @@ impl GraphicsContext {
                 state: initial_state,
                 guest_backing_addr: guest_addr,
                 data: shadow,
+                shadow_len: size as u64,
                 texture_format,
                 rendered_epoch: 0,
                 guest_write_epoch: 0,
                 phoenix_v36_4_clear_epoch: 0,
                 presented_epoch: 0,
+                presented_guest_epoch: 0,
                 draw_count_since_present: 0,
                 explicit_clear_since_present: false,
                 last_submitted_ns: 0,
@@ -413,7 +429,7 @@ impl GraphicsContext {
                 "mapped resource belongs to another device",
             ));
         }
-        let resource_len = length.data.len() as u64;
+        let resource_len = length.shadow_len;
         let mapped = self
             .gpu_addresses
             .map(device, base, size, resource, offset, resource_len);
@@ -482,7 +498,7 @@ impl GraphicsContext {
                 for res in self.resources.values() {
                     if res.device == device
                         && let Some(base) = res.guest_backing_addr
-                        && let Some(limit) = base.checked_add(res.data.len() as u64)
+                        && let Some(limit) = base.checked_add(res.shadow_len)
                         && base <= address
                         && end <= limit
                     {

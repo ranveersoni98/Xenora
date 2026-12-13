@@ -334,11 +334,17 @@ pub(crate) fn prepare_runtime_module_load(
         });
     }
 
+    // The one rollback snapshot for this preparation: mapping, relocation,
+    // exception registration, IAT binding, TLS allocation and service data
+    // providers all mutate memory and loader metadata here, and there is no
+    // targeted undo for the allocation/metadata portion. Inner steps run
+    // without their own snapshots and rely on this restore on error.
     let before = memory.clone();
     let prepared = (|| {
         let fresh_reservations =
-            map_module_batch(&fresh_images, &plan, memory).map_err(RuntimeLoadError::Map)?;
-        relocate_module_batch(&fresh_images, &fresh_reservations, memory)
+            map_module_batch_without_snapshot(&fresh_images, &plan, memory)
+                .map_err(RuntimeLoadError::Map)?;
+        relocate_module_batch_without_snapshot(&fresh_images, &fresh_reservations, memory)
             .map_err(RuntimeLoadError::Relocate)?;
         register_module_exception_directories(&fresh_images, &fresh_reservations, memory)
             .map_err(RuntimeLoadError::Exceptions)?;
@@ -460,7 +466,11 @@ pub(crate) fn prepare_runtime_module_load(
         Ok((init_plan, tls))
     })();
     let (init_plan, tls) = match prepared {
-        Ok(done) => done,
+        Ok(done) => {
+            // Release the snapshot before building the result records.
+            drop(before);
+            done
+        }
         Err(error) => {
             *memory = before;
             return Err(error);

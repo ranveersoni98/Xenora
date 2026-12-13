@@ -70,9 +70,13 @@ struct Pool {
     join_failures_total: u64,
 }
 impl Pool {
-    fn start(&mut self, id: u32, param: u64) -> bool {
-        if param != 0
-            || id > i32::MAX as u32
+    fn start(&mut self, id: u32, _param: u64) -> bool {
+        // `param` is an opaque `void const *` in the public Bink header
+        // (`S32 BinkStartAsyncThread(S32 thread_num, void const * param)`);
+        // no must-be-null contract is evidenced (larp leaves async threads
+        // to the real DLL), and this parked lifecycle thread ignores it,
+        // so a non-null param no longer rejects the start.
+        if id > i32::MAX as u32
             || self.workers.len() >= MAX_WORKERS
             || self.workers.contains_key(&id)
         {
@@ -305,7 +309,11 @@ mod tests {
     fn wave35_bounds() {
         let mut p = Pool::default();
         assert!(!p.start(u32::MAX, 0));
-        assert!(!p.start(1, 1));
+        // Opaque non-null param is accepted (and ignored by the parked
+        // lifecycle thread); clean it up so the loop below starts fresh.
+        assert!(p.start(1, 1));
+        assert!(p.request(1));
+        assert!(p.wait(1));
         for id in 0..MAX_WORKERS as u32 {
             assert!(p.start(id, 0));
         }

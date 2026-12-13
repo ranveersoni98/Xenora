@@ -473,11 +473,15 @@ fn new_rtv_heap_core(
     // In the extended form, a zero requested address and a complete span
     // requests a new writable guest range. The COM object owns its lifetime.
     // A standard descriptor names no range, so it never owns guest backing.
+    // Ranges above 4 MiB are demand-backed sparse HostCom regions, not a
+    // dense host allocation of the full span (see
+    // `map_descriptor_backing_allocation`); release by exact base through
+    // `release_heap_allocation` is unchanged.
     let backing = if layout == HeapLayout::Extended32 && requested_address == 0 && byte_span != 0 {
         let Ok(size) = usize::try_from(byte_span) else {
             reject!(INVALID, "byte span does not fit host size");
         };
-        match m.map_com_object_allocation(size) {
+        match m.map_descriptor_backing_allocation(size) {
             Ok(address) => Some(address),
             Err(_) => reject!(OUT_OF_MEMORY, "writable guest backing allocation failed"),
         }
@@ -576,7 +580,10 @@ fn new_rtv_heap_core(
                     // Synthetic handle bases are not guest mappings; console
                     // guests write descriptor structs directly into heap
                     // memory, so map the handle range (best-effort: host
-                    // slots stay authoritative for binds).
+                    // slots stay authoritative for binds). Ranges above
+                    // 4 MiB are demand-backed sparse regions, not a dense
+                    // host allocation of the full span (see
+                    // `map_descriptor_heap_range`).
                     let span = u64::from(count) * RTV_INCREMENT;
                     // A wrapped range would alias low guest memory when
                     // mapped; skip it (host slots stay authoritative).
@@ -585,7 +592,7 @@ fn new_rtv_heap_core(
                             "[descriptor-heap] guest mapping skipped base={base:#x} span={span:#x}: range wraps guest address space"
                         );
                     } else if let Ok(size) = usize::try_from(span) {
-                        if let Err(e) = m.map_region(
+                        if let Err(e) = m.map_descriptor_heap_range(
                             base,
                             size,
                             crate::memory::MemoryPermissions::READ_WRITE,
@@ -700,13 +707,15 @@ fn new_rtv_heap_core(
     if cpu_address == 0 {
         // Token bases are synthetic handles, not guest mappings; map the
         // range best-effort so direct guest writes do not fault. A wrapped
-        // range is never mapped: it would alias low guest memory.
+        // range is never mapped: it would alias low guest memory. Ranges
+        // above 4 MiB are demand-backed sparse regions, not a dense host
+        // allocation of the full span (see `map_descriptor_heap_range`).
         if heap_range_end(base, span).is_none() {
             eprintln!(
                 "[descriptor-heap] guest mapping skipped base={base:#x} span={span:#x}: range wraps guest address space"
             );
         } else if let Ok(size) = usize::try_from(span) {
-            if let Err(e) = m.map_region(
+            if let Err(e) = m.map_descriptor_heap_range(
                 base,
                 size,
                 crate::memory::MemoryPermissions::READ_WRITE,
@@ -977,5 +986,56 @@ mod heap_tests {
         let mut back = [0u8; 32];
         memory.read_bytes(slot15, &mut back).unwrap();
         assert_eq!(back, [0xab; 32]);
+    }
+
+    /// A token heap above the 4 MiB dense threshold maps its CPU range
+    /// demand-backed sparse instead of a dense host allocation of the
+    /// full span: the far end reads zero and round-trips a descriptor
+    /// write, and no dense fast-path span is offered over the range.
+    #[test]
+    fn heap_large_rtv_token_range_is_sparse_and_writable_at_far_end() {
+        let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
+            0,
+        ))));
+        let mut registry = ImportRegistry::new();
+        let objects = register_objects(&mut registry, &state);
+        let (mut memory, args) = heap_test_device(&state, &objects);
+        let count: u32 = 200_000; // 6.4 MiB at RTV_INCREMENT, above 4 MiB.
+        let mut raw = [0u8; 16];
+        raw[0..4].copy_from_slice(&2u32.to_le_bytes());
+        raw[4..8].copy_from_slice(&count.to_le_bytes());
+        raw[8..12].copy_from_slice(&0u32.to_le_bytes());
+        raw[12..16].copy_from_slice(&1u32.to_le_bytes());
+        memory.write_bytes(args.rdx, &raw).unwrap();
+        let mut reason = "none";
+        assert_eq!(
+            new_rtv_heap_core(
+                &state,
+                &objects,
+                &[0; 11],
+                &args,
+                &mut memory,
+                HeapLayout::Standard16,
+                &mut reason
+            )
+            .unwrap(),
+            0,
+            "reason={reason}"
+        );
+        let ptr = memory.read_u64(args.r9).unwrap();
+        assert_ne!(ptr, 0);
+        let base = {
+            let o = objects.lock().unwrap();
+            o.0.get(&ptr).unwrap().rtv.as_ref().unwrap().base
+        };
+        let span = u64::from(count) * RTV_INCREMENT;
+        assert!(memory.dense_read_span(base, 8).is_none(), "sparse range");
+        let last = base + span - 32;
+        let mut back = [0u8; 32];
+        memory.read_bytes(last, &mut back).unwrap();
+        assert_eq!(back, [0u8; 32]);
+        memory.write_bytes(last, &[0xcd; 32]).unwrap();
+        memory.read_bytes(last, &mut back).unwrap();
+        assert_eq!(back, [0xcd; 32]);
     }
 }

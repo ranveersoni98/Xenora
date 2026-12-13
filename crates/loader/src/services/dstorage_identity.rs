@@ -29,6 +29,8 @@ fn civ_supported(requested: Option<[u8; 16]>, enabled: bool) -> bool {
 }
 
 // Zero releases staging. The guest may request any byte count between the bounds.
+// Only the size is recorded: the drain path never reads staging bytes, so
+// no buffer is allocated; the size feeds the scheduler budget below.
 fn civ_staging(f: &mut Factory, size: u32) -> u64 {
     if !f.files.is_empty() || !f.storage_batch.queues.is_empty() {
         return CIV_INVALIDARG;
@@ -37,18 +39,13 @@ fn civ_staging(f: &mut Factory, size: u32) -> u64 {
         0 => 0,
         n => (n as usize).clamp(16 * CIV_MIB, 512 * CIV_MIB),
     };
-    if f.staging.len() == size {
+    if f.staging_size == size {
         return 0;
     }
-    let mut next = Vec::new();
-    if next.try_reserve_exact(size).is_err() {
-        return E_OUTOFMEMORY;
-    }
-    next.resize(size, 0u8);
-    f.staging = next;
+    f.staging_size = size;
     // The guest staging size is the scheduler's in-flight byte budget
     // (32 MiB by default, matching CIV_DEFAULT below). Zero releases
-    // the buffer and the budget with it; the scheduler still admits a
+    // the size and the budget with it; the scheduler still admits a
     // first request at staged == 0, so this cannot deadlock.
     f.storage_batch.set_staging_budget(size as u64);
     0
@@ -153,7 +150,7 @@ struct Factory {
     address: u64,
     refs: u32,
     span: u64,
-    staging: Vec<u8>,
+    staging_size: usize,
     files: std::collections::BTreeMap<u64, CviiFile>,
     storage_batch: phoenix_storage_batch::State,
     d3d_fence: Option<D3dFenceHandlers>,
@@ -451,9 +448,7 @@ fn register_configured(
                 };
                 eprintln!(
                     "[civ-dstorage] staging requested={:#x} current={:#x} hr={:#x}",
-                    a.rdx as u32,
-                    f.staging.len(),
-                    answer
+                    a.rdx as u32, f.staging_size, answer
                 );
                 Ok(answer)
             },
@@ -556,7 +551,7 @@ fn register_configured(
                     "[civ-dstorage] factory={:#x} refs={} staging={:#x} staging_budget={:#x} slots={}",
                     f.address,
                     f.refs,
-                    f.staging.len(),
+                    f.staging_size,
                     f.storage_batch.staging_budget(),
                     entries.len()
                 );
@@ -631,10 +626,10 @@ mod dstorage_fence_unit_tests {
         // the clamped size is what the budget adopts.
         assert_eq!(civ_staging(&mut f, 1), 0);
         assert_eq!(f.storage_batch.staging_budget(), 16 * CIV_MIB as u64);
-        // Zero releases the buffer and budget together.
+        // Zero releases the size and budget together.
         assert_eq!(civ_staging(&mut f, 0), 0);
         assert_eq!(f.storage_batch.staging_budget(), 0);
-        assert!(f.staging.is_empty());
+        assert_eq!(f.staging_size, 0);
     }
 
     #[test]

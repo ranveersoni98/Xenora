@@ -18,6 +18,13 @@ fn raise_trace_sampled(code: u32) -> bool {
     let counts =
         RAISE_TRACE_COUNTS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
     let mut counts = counts.lock().expect("raise trace counters");
+    // Bound distinct codes (mirrors the event/futex trace caps): at
+    // saturation clear before inserting a new key. Sampling only —
+    // counters restart, which affects log volume, never guest behavior.
+    const RAISE_TRACE_MAX_KEYS: usize = 4096;
+    if !counts.contains_key(&code) && counts.len() >= RAISE_TRACE_MAX_KEYS {
+        counts.clear();
+    }
     let count = counts.entry(code).or_default();
     *count = count.saturating_add(1);
     *count <= 100 || *count % 10_000 == 0

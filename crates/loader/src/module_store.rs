@@ -71,7 +71,7 @@ use crate::module_layout::{
 };
 use crate::module_memory::{
     ExplicitModuleImage, ModuleMemoryError, ModuleRelocationError, ModuleReservation,
-    map_module_batch, relocate_module_batch,
+    map_module_batch_without_snapshot, relocate_module_batch_without_snapshot,
 };
 use crate::module_tls::{ModuleTlsError, ModuleTlsReport, prepare_module_tls};
 use crate::package::{
@@ -1357,11 +1357,16 @@ pub fn prepare_runtime_load(
         )));
     }
 
+    // The one rollback snapshot for this preparation: mapping, relocation,
+    // exception registration, IAT binding, TLS allocation and service data
+    // bindings all mutate memory and loader metadata here, and there is no
+    // targeted undo for the allocation/metadata portion. Inner steps run
+    // without their own snapshots and rely on this restore on error.
     let before = memory.clone();
     let prepared = (|| -> Result<PreparedModuleLoad, RuntimeLoadPreparationError> {
-        let reservations =
-            map_module_batch(&images, &plan, memory).map_err(RuntimeLoadPreparationError::Map)?;
-        let relocations = relocate_module_batch(&images, &reservations, memory)
+        let reservations = map_module_batch_without_snapshot(&images, &plan, memory)
+            .map_err(RuntimeLoadPreparationError::Map)?;
+        let relocations = relocate_module_batch_without_snapshot(&images, &reservations, memory)
             .map_err(RuntimeLoadPreparationError::Relocate)?;
         let exceptions = register_module_exception_directories(&images, &reservations, memory)
             .map_err(RuntimeLoadPreparationError::Exceptions)?;
@@ -1443,6 +1448,9 @@ pub fn prepare_runtime_load(
 
     if prepared.is_err() {
         *memory = before;
+    } else {
+        // Release the snapshot before returning the preparation.
+        drop(before);
     }
     prepared
 }

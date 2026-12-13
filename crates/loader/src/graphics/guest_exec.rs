@@ -223,23 +223,29 @@ impl GraphicsContext {
         Ok(())
     }
 
-    /// Release loader-held prepared pipeline states for explicit-ABI
-    /// pipelines at the present boundary. The compiled MSL stays, so
-    /// the ABI draw backend re-prepares from the same source on next
-    /// draw (a cache hit while the Metal cache retains the state).
-    /// Without this, every ABI pipeline ever compiled pins its
+    /// Release loader-held prepared pipeline states at the present
+    /// boundary for every pipeline whose draw backend can re-prepare:
+    /// explicit-ABI entries (the ABI draw backend rebuilds the
+    /// single-RGBA8 descriptor from the retained MSL) and any entry
+    /// whose compiled pipeline stored its exact descriptor
+    /// (`prepared_desc`, currently the V44/V36 attachment backends,
+    /// whose draw closures re-prepare from the stored descriptor).
+    /// The compiled MSL/descriptor stay, so re-preparation is a cache
+    /// hit while the Metal cache retains the state and a correct
+    /// recompile otherwise — never a silent no-op draw. Entries with
+    /// neither an ABI nor a stored descriptor keep their prepared
+    /// refs: their draw paths cannot reconstruct the descriptor.
+    /// Without this, every pipeline ever compiled pins its
     /// `MTLRenderPipelineState` through the loader map for the process
     /// life, defeating the Metal prepared cache's entry cap (tens of
-    /// thousands of retained states at title scale). Non-ABI entries
-    /// keep their prepared refs: their draw paths cannot reconstruct
-    /// the descriptor. Returns how many were released.
+    /// thousands of retained states at title scale). Returns how many
+    /// were released.
     pub fn release_abi_pipeline_prepared(&mut self) -> usize {
         let mut released = 0usize;
         for entry in self.rdna2_pipelines.values_mut() {
-            if entry.abi.is_none() {
-                continue;
-            }
+            let abi_reconstructible = entry.abi.is_some();
             if let Some(compiled) = &mut entry.compiled
+                && (abi_reconstructible || compiled.can_reprepare())
                 && compiled.prepared.take().is_some()
             {
                 released += 1;

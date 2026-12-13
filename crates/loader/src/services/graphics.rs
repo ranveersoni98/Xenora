@@ -198,6 +198,9 @@ fn remember_heap(state: &Arc<ServicesState>, heap: GraphicsHandle, info: GuestHe
     let Ok(mut registry) = heap_registry().lock() else {
         return;
     };
+    // Prune heaps of dead contexts (known_heap treats them as absent);
+    // without this they retire only if the same heap is looked up again.
+    registry.retain(|_, (context, _)| context.strong_count() > 0);
     registry.insert(key, (Arc::downgrade(&state.graphics), info));
 }
 

@@ -2727,9 +2727,9 @@ fn phoenix_v36_4_clear_pixels(
         && resource.texture_format == Some(TextureFormat::Rgba8Unorm)
         && resource.desc.depth_or_array_size == 1
         && resource.desc.mip_levels == 1
-        && expected == Some(resource.data.len())
-        && !resource.data.is_empty()
-        && resource.data.len() <= 64 * 1024 * 1024;
+        && expected == Some(resource.shadow_len as usize)
+        && resource.shadow_len > 0
+        && resource.shadow_len <= 64 * 1024 * 1024;
     if resource.state != ResourceStates::RENDER_TARGET
         && !(display && resource.state == ResourceStates::UNORDERED_ACCESS)
     {
@@ -2739,6 +2739,9 @@ fn phoenix_v36_4_clear_pixels(
         );
         return Err(GraphicsError::ResourceLifetimeViolation);
     }
+    // The clear writes both representations; a shadow dropped at bind
+    // time (guest-backed) materializes again here at full span.
+    resource.materialize_shadow();
     if display {
         // CLXVI is Xenora's packed display shadow, not an implementation of
         // proprietary tile/compression metadata. A full uniform RGBA8 clear
@@ -4319,9 +4322,10 @@ mod phoenix_v44_rect_e2e_tests {
         g.set_phoenix_v44_backend(
             |_vs, _ps, _va, _pa, _color, _depth, _blend| {
                 Ok(CompiledRdna2Pipeline {
-                    msl: String::new(),
+                    msl: Arc::from(""),
                     uses_textures: false,
                     prepared: Some(Arc::new(0x44u32)),
+                    prepared_desc: None,
                 })
             },
             move |draw| {

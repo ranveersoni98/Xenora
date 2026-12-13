@@ -277,6 +277,15 @@ pub struct GraphicsResource {
     pub state: ResourceStates,
     pub guest_backing_addr: Option<u64>,
     pub data: Vec<u8>,
+    /// Logical shadow size in bytes: the resource's capacity, set at
+    /// creation to the allocated shadow size. `data.len()` equals this
+    /// except after `bind_proven_guest_backing` drops the shadow bytes
+    /// of a guest-backed resource (sampled reads then live-read guest
+    /// memory), when `data` is empty. Span/capacity math on a resource
+    /// that may be guest-backed must use `shadow_len`, never
+    /// `data.len()`; code that writes into the shadow must call
+    /// `materialize_shadow` first.
+    pub shadow_len: u64,
     /// The texel format of a `Texture2D` that a shader resource view may
     /// read; `None` for buffers and textures without a supported format.
     pub texture_format: Option<TextureFormat>,
@@ -304,6 +313,11 @@ pub struct GraphicsResource {
     pub phoenix_v36_4_clear_epoch: u64,
     /// Last render generation presented explicitly via a swapchain.
     pub presented_epoch: u64,
+    /// `guest_write_epoch` value at the last completed present of this
+    /// resource. A CPU-written plane (Bink decode writeback) is fresh
+    /// when `guest_write_epoch > presented_guest_epoch`, independent of
+    /// any GPU draw into the handle.
+    pub presented_guest_epoch: u64,
     /// Number of genuine draws targeting this resource since its last present.
     pub draw_count_since_present: usize,
     /// One completed explicit RTV clear, independent of genuine draw evidence.
@@ -468,6 +482,16 @@ pub(crate) fn sampled_hash_budget_skipped_count() -> u64 {
 }
 
 impl GraphicsResource {
+    /// Re-materialize a dropped shadow to `shadow_len` zero bytes, for a
+    /// caller about to write shadow bytes into a guest-backed resource
+    /// whose backing was dropped at bind time. No-op when the shadow is
+    /// already at full length.
+    pub(crate) fn materialize_shadow(&mut self) {
+        if self.data.len() as u64 != self.shadow_len {
+            self.data.resize(self.shadow_len as usize, 0);
+        }
+    }
+
     /// Advance the guest-write epoch by one (saturating at `u64::MAX`, so
     /// equality checks against a previously sampled epoch stay sound) and
     /// return the new value.
@@ -479,7 +503,7 @@ impl GraphicsResource {
     /// Record a guest write of `len` bytes at `address`: bump
     /// `guest_write_epoch` and return `true` iff the written range
     /// overlaps this resource's guest-backed span
-    /// `[guest_backing_addr, guest_backing_addr + data.len())`.
+    /// `[guest_backing_addr, guest_backing_addr + shadow_len)`.
     /// Unbacked and empty resources, zero-length writes, and ranges that
     /// overflow `u64` never bump.
     pub fn note_guest_write(&mut self, address: u64, len: u64) -> bool {
@@ -497,11 +521,11 @@ impl GraphicsResource {
     /// than an explicit bind, so their epoch bumps on guest stores
     /// exactly like bound planes.
     pub fn note_write_to_backing(&mut self, base: u64, address: u64, len: u64) -> bool {
-        if len == 0 || self.data.is_empty() {
+        if len == 0 || self.shadow_len == 0 {
             return false;
         }
         let (Some(span_end), Some(write_end)) = (
-            base.checked_add(self.data.len() as u64),
+            base.checked_add(self.shadow_len),
             address.checked_add(len),
         ) else {
             return false;
@@ -632,7 +656,7 @@ impl Drop for PublishCpuWrites<'_> {
             };
             if publishes
                 && let Some(r) = graphics.resources.get_mut(&range.handle)
-                && r.data.len() as u64 == range.end - range.base
+                && r.shadow_len == range.end - range.base
             {
                 r.guest_write_epoch = r.guest_write_epoch.saturating_add(range.stores);
             }
@@ -704,7 +728,7 @@ impl GraphicsContext {
                 let snapshot: Vec<_> = graphics
                     .resources
                     .iter()
-                    .map(|(&handle, r)| (handle, r.guest_backing_addr, r.data.len() as u64))
+                    .map(|(&handle, r)| (handle, r.guest_backing_addr, r.shadow_len))
                     .collect();
                 let mut ranges: Vec<CpuWriteRange> = snapshot
                     .into_iter()
@@ -2798,9 +2822,36 @@ pub struct Rdna2Draw<'a> {
 /// Translated RDNA2 graphics pipeline metadata produced by `xenora-shader`.
 #[derive(Clone, Debug)]
 pub struct CompiledRdna2Pipeline {
-    pub msl: String,
+    /// Interned MSL source, shared (not copied) when an entry is cloned
+    /// into a pipelines snapshot; see `rdna2_pipelines_snapshot_arc`.
+    pub msl: Arc<str>,
     pub uses_textures: bool,
     pub prepared: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    /// The exact descriptor `prepared` was built from, when the backend
+    /// filled it. Presence means the prepared state is reconstructible:
+    /// the loader may drop `prepared` at the present boundary (bounding
+    /// retained Metal pipeline states) and the backend re-prepares from
+    /// this descriptor on the next draw. Backends that cannot store a
+    /// reconstructible descriptor leave this `None` and keep their
+    /// prepared reference for the process life.
+    pub prepared_desc: Option<xenora_metal::PreparedPipelineDesc>,
+}
+
+impl CompiledRdna2Pipeline {
+    /// Whether `prepared` can be dropped and rebuilt from `prepared_desc`.
+    pub fn can_reprepare(&self) -> bool {
+        self.prepared_desc.is_some()
+    }
+
+    /// Drop the prepared reference if it can be re-prepared from the
+    /// stored descriptor. Returns true when a reference was released.
+    pub fn release_reconstructible_prepared(&mut self) -> bool {
+        if self.can_reprepare() {
+            self.prepared.take().is_some()
+        } else {
+            false
+        }
+    }
 }
 
 pub type Rdna2PipelineCompiler =
@@ -2904,11 +2955,13 @@ fn guest_write_epoch_bumps_only_on_backing_overlap() {
             state: ResourceStates::COMMON,
             guest_backing_addr: backing,
             data: vec![0; len],
+            shadow_len: len as u64,
             texture_format: Some(TextureFormat::Rgba8Unorm),
             rendered_epoch: 0,
             guest_write_epoch: 0,
             phoenix_v36_4_clear_epoch: 0,
             presented_epoch: 0,
+            presented_guest_epoch: 0,
             draw_count_since_present: 0,
             explicit_clear_since_present: false,
             last_submitted_ns: 0,
@@ -2999,7 +3052,12 @@ pub struct PhoenixV36GraphicsDraw<'a> {
     pub additional: &'a [&'a [u8]],
     /// Includes the registry generation, so a reused slot cannot match a stale draw.
     pub target_handle: GraphicsHandle,
-    pub prepared: &'a Arc<dyn std::any::Any + Send + Sync>,
+    /// Live prepared pipeline state, or `None` when the loader released
+    /// it at a present boundary because `prepared_desc` can rebuild it.
+    pub prepared: Option<&'a Arc<dyn std::any::Any + Send + Sync>>,
+    /// Descriptor the prepared state was built from; the backend
+    /// re-prepares from it when `prepared` is `None`.
+    pub prepared_desc: Option<&'a xenora_metal::PreparedPipelineDesc>,
     pub root_packet: &'a [u8],
     pub indices: Option<&'a [u32]>,
     pub vertex_count: u32,

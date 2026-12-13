@@ -684,7 +684,18 @@ impl NativeCompute {
                 let library = compile(source)?;
                 match self.libraries.lock() {
                     Ok(mut cache) => {
-                        let room = cache.len() < MAX_CACHED_LIBRARIES;
+                        // Count bound plus a byte budget over the live
+                        // key sources (recomputed under this lock hold,
+                        // so it cannot desync); over budget the library
+                        // is returned uncached exactly as at the count
+                        // bound.
+                        let room = cache.len() < MAX_CACHED_LIBRARIES
+                            && cache
+                                .keys()
+                                .map(|held| held.source.len())
+                                .sum::<usize>()
+                                <= MAX_CACHED_LIBRARY_SOURCE_BYTES
+                                    .saturating_sub(source.len());
                         Ok(match cache.entry(make_key()) {
                             std::collections::hash_map::Entry::Occupied(entry) => {
                                 Retained::clone(entry.into_mut())

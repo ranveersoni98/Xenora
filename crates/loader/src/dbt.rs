@@ -405,7 +405,13 @@ impl DbtEngine {
     fn recycle_jit(&mut self) {
         let used = self.jit.used();
         self.retire_translations();
-        self.jit.clear();
+        // Mirror the pressure-retirement path below: `discard_code` retires
+        // the epoch (as `clear` did) and advises MADV_FREE on the written
+        // prefix. Safe under this method's quiescence conditions above;
+        // failure is non-fatal (the epoch is already retired).
+        if let Err(error) = self.jit.discard_code() {
+            eprintln!("[jit-cache] host declined code-page discard: {error}");
+        }
         if std::env::var_os("XENORA_JIT_TRACE").is_some() {
             eprintln!(
                 "[jit-cache] recycled={} previous_used_bytes={} capacity_bytes={}",

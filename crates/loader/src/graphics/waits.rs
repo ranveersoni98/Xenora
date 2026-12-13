@@ -1,3 +1,28 @@
+// BMV #1085-shape probe (diagnostics only, default off): when
+// `XENORA_WAIT_TRACE=1`, blocking native fence waits lasting at least
+// `GRAPHICS_WAIT_TRACE_MIN_MS` and held-signal enqueue/still-held
+// snapshots (sampled 1-in-128) are logged with queue/fence/value, so a
+// live run shows whether a CPU-held value wait stalls here the way
+// BareMetalVI #1085 stalls per command buffer (~0.7 s/CB). Logging
+// only: no wait, signal, or drain behaviour changes.
+const GRAPHICS_WAIT_TRACE_MIN_MS: u128 = 50;
+static GRAPHICS_WAIT_TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
+static GRAPHICS_WAIT_TRACE_HELD_SAMPLE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn graphics_wait_trace_enabled() -> bool {
+    *GRAPHICS_WAIT_TRACE_ENABLED.get_or_init(|| {
+        std::env::var_os("XENORA_WAIT_TRACE").is_some_and(|value| value == "1")
+    })
+}
+
+fn graphics_wait_trace_held_sampled() -> bool {
+    GRAPHICS_WAIT_TRACE_HELD_SAMPLE
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        % 128
+        == 0
+}
+
 impl GraphicsContext {
     pub fn destroy_fence(&mut self, fence: GraphicsHandle) -> Result<(), GraphicsError> {
         self.fence(fence)?;
@@ -187,6 +212,7 @@ impl GraphicsContext {
         if completed >= value || timeout.is_zero() {
             return Self::check_fence_value(fence_handle, GraphicsHandle::NULL, value, completed);
         }
+        let trace_started = Instant::now();
         let reached = match &fence.native {
             Some(native) => native(FenceOperation::HostWait { value, timeout })?,
             None => {
@@ -203,6 +229,15 @@ impl GraphicsContext {
                 completed
             }
         };
+        if graphics_wait_trace_enabled() {
+            let elapsed_ms = trace_started.elapsed().as_millis();
+            if elapsed_ms >= GRAPHICS_WAIT_TRACE_MIN_MS {
+                eprintln!(
+                    "[wait-trace] loader host_wait fence={fence_handle:?} value={value} completed={reached} budget_ms={} elapsed_ms={elapsed_ms}",
+                    timeout.as_millis()
+                );
+            }
+        }
         Self::check_fence_value(fence_handle, GraphicsHandle::NULL, value, reached)
     }
 
@@ -392,6 +427,12 @@ impl GraphicsContext {
                 return Err(GraphicsError::FenceLimitExceeded);
             }
             pending.push_back((fence, value));
+            if graphics_wait_trace_enabled() && graphics_wait_trace_held_sampled() {
+                eprintln!(
+                    "[wait-trace] loader held_signal queue={queue:?} fence={fence:?} value={value} depth={}",
+                    pending.len()
+                );
+            }
             return Ok(());
         }
         self.apply_queue_waits(queue, self.backend_id)?;
@@ -458,6 +499,7 @@ impl GraphicsContext {
     /// without a native call cannot lose a completion anyone still waits
     /// for, since `last_signal` already covers it.
     fn drain_pending_signals(&mut self, queue: GraphicsHandle) -> Result<(), GraphicsError> {
+        let trace_started = Instant::now();
         loop {
             let front = self
                 .queues
@@ -470,6 +512,16 @@ impl GraphicsContext {
                 return Ok(());
             };
             if !self.queue_waits_satisfied(queue)? {
+                if graphics_wait_trace_enabled() && graphics_wait_trace_held_sampled() {
+                    let depth = self
+                        .queues
+                        .get(&queue)
+                        .map(|held| held.pending_signals.len())
+                        .unwrap_or(0);
+                    eprintln!(
+                        "[wait-trace] loader held_signal_still_held queue={queue:?} fence={fence:?} value={value} depth={depth}"
+                    );
+                }
                 return Ok(());
             }
             self.apply_queue_waits_inner(queue, self.backend_id)?;
@@ -491,6 +543,14 @@ impl GraphicsContext {
                 .unwrap()
                 .pending_signals
                 .pop_front();
+            if graphics_wait_trace_enabled() {
+                let elapsed_ms = trace_started.elapsed().as_millis();
+                if elapsed_ms >= GRAPHICS_WAIT_TRACE_MIN_MS {
+                    eprintln!(
+                        "[wait-trace] loader held_signal_drained queue={queue:?} fence={fence:?} value={value} elapsed_ms={elapsed_ms}"
+                    );
+                }
+            }
         }
     }
 
@@ -632,7 +692,16 @@ impl GraphicsContext {
             let fence = self.fence(handle)?;
             if let Some(native) = &fence.native {
                 let timeout = MAX_FENCE_WAIT.saturating_sub(started.elapsed());
+                let wait_started = Instant::now();
                 let completed = native(FenceOperation::QueueWait { value, timeout })?;
+                if graphics_wait_trace_enabled() {
+                    let elapsed_ms = wait_started.elapsed().as_millis();
+                    if elapsed_ms >= GRAPHICS_WAIT_TRACE_MIN_MS {
+                        eprintln!(
+                            "[wait-trace] loader queue_wait queue={queue:?} fence={handle:?} value={value} completed={completed} elapsed_ms={elapsed_ms}"
+                        );
+                    }
+                }
                 Self::check_fence_value(handle, queue, value, completed)?;
             }
         }

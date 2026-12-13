@@ -42,7 +42,13 @@ use crate::{MetalError, NativeCompute};
 
 /// Default-heap buffer copies kept between submissions.
 const MAX_CACHED_BUFFERS: usize = 256;
+/// Upper bound on the total bytes of cached default-heap buffer copies:
+/// the count bound alone permits 256 copies of arbitrarily large slices.
+const MAX_CACHED_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CACHED_PIPELINES: usize = 256;
+/// Depth-stencil states kept between submissions (finite key space, but
+/// bounded like the pipeline cache so retention cannot drift).
+const MAX_CACHED_DEPTH_STATES: usize = 256;
 /// Sampler states kept between submissions.
 const MAX_CACHED_SAMPLERS: usize = 64;
 
@@ -438,8 +444,20 @@ impl MetalFrameBackend {
         if self.buffers.len() >= MAX_CACHED_BUFFERS {
             self.buffers.clear();
         }
-        // Command buffers already encoded keep their own reference.
-        self.buffers.insert(id, (version, buffer.clone()));
+        let bytes = buffer.length();
+        if bytes <= MAX_CACHED_BUFFER_BYTES {
+            // Byte budget, like the count bound above: clear instead of
+            // growing past it. Recomputed from the live buffers on this
+            // miss path, so it cannot desync; replacing this id frees
+            // its held copy first. An oversized slice runs uncached.
+            let cached: usize = self.buffers.values().map(|(_, held)| held.length()).sum();
+            let replaced = self.buffers.get(&id).map_or(0, |(_, held)| held.length());
+            if cached.saturating_sub(replaced).saturating_add(bytes) > MAX_CACHED_BUFFER_BYTES {
+                self.buffers.clear();
+            }
+            // Command buffers already encoded keep their own reference.
+            self.buffers.insert(id, (version, buffer.clone()));
+        }
         Ok((buffer, slice.offset))
     }
 
@@ -561,6 +579,11 @@ impl MetalFrameBackend {
             .device
             .newDepthStencilStateWithDescriptor(&descriptor)
             .ok_or_else(|| failed("newDepthStencilState"))?;
+        // Bound like the pipeline cache above: a miss recreates the
+        // state, so clearing at the bound is correctness-neutral.
+        if self.depth_states.len() >= MAX_CACHED_DEPTH_STATES {
+            self.depth_states.clear();
+        }
         self.depth_states.insert(state, created.clone());
         Ok(created)
     }

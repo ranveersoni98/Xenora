@@ -1685,6 +1685,7 @@ impl Scheduler {
                 self.clear_front_yield_streak(id);
                 self.clear_spin(id);
                 self.clear_blocked_since(id);
+                self.clear_cix_steps(id);
                 // Waiters on this thread's object can now complete.
                 self.bump_wake_generation();
                 Turn::Continue
@@ -2009,7 +2010,7 @@ impl Scheduler {
         // counter update for the whole snapshot. The clone is one
         // entry per live thread at snapshot cadence; zero scheduling
         // effect (diagnostic path only).
-        let steps = self.cix_steps.lock().expect("CIX counters").clone();
+        let mut steps = self.cix_steps.lock().expect("CIX counters").clone();
         // Deadlock-cycle alarm (see `DeadlockCycleState`): observed here,
         // before the thread-table lock below is taken, so the edge
         // builder's own table/synch acquisitions stay sequential. Like
@@ -2017,6 +2018,17 @@ impl Scheduler {
         // only after the cycle persisted across consecutive snapshots.
         self.observe_deadlock_cycle(memory, phase, false);
         let table = self.state.threads.lock().expect("guest thread table");
+        // Prune dead ids from `cix_steps` (RAM2 leak hunt): the dump below
+        // only reads steps for live threads, so retaining live ids only —
+        // in both the internal map and the snapshot clone — bounds the map
+        // by live threads between `Stop::Ended` prunes. `cix_steps` is a
+        // leaf lock here (never held while acquiring the thread table), so
+        // taking it under the table guard at snapshot cadence is safe.
+        steps.retain(|id, _| table.threads.contains_key(id));
+        self.cix_steps
+            .lock()
+            .expect("CIX counters")
+            .retain(|id, _| table.threads.contains_key(id));
         // Title watchdog heartbeat (reference-measured offsets, gated on
         // the trap instruction bytes so a different build never reads
         // meaning into unrelated data): a changing heartbeat with the
@@ -2311,6 +2323,7 @@ impl Scheduler {
         eprintln!(
             "[phoenix-cix] milestone phase={phase} presents={presents} pipelines_created={pipelines_created} pipelines_after_first_present={pipelines_after_first_present} draws={draws} storage_completed={storage_completed} storage_failed={storage_failed} jobs_outstanding={jobs_outstanding} bink_open_calls={bink_open_calls}"
         );
+        crate::host_memory::log_phase_footprint_first_storage(storage_completed);
         eprintln!(
             "[phoenix-cix] phase={phase} qpc={now} main_id={main_id} main_rip={:#x} total_steps={} turns={} live_threads={} ready_queue={:?} next_deadline={:?} outcome={:?}",
             report.main.rip,
@@ -2507,6 +2520,21 @@ impl Scheduler {
         self.spin_tracks.lock().expect("spin sampler").remove(&id);
     }
 
+    /// Forget `id`'s cumulative CIX step count when its thread ends.
+    /// `cix_steps` is keyed by distinct thread id and was otherwise
+    /// cumulative for the whole run (RAM2 leak hunt); the snapshot dump
+    /// only ever looks steps up for live threads
+    /// (`ThreadTable::cix_trace` iterates `self.threads`), so dropping a
+    /// dead id loses nothing observable. Gated on `cix_trace` like the
+    /// insertion in `run_thread`, so the off path stays lock-free. The
+    /// snapshot path additionally retains live ids only, covering any
+    /// removal that did not surface as `Stop::Ended` here.
+    fn clear_cix_steps(&self, id: u32) {
+        if self.cix_trace {
+            self.cix_steps.lock().expect("CIX counters").remove(&id);
+        }
+    }
+
     /// The spinner to surface in the stall dump, if any (see
     /// `top_spin_sample`).
     fn top_spinner(&self) -> Option<SpinSample> {
@@ -2601,8 +2629,7 @@ impl Scheduler {
             // safely; ticket waiters must only wake on a real producer
             // post, which increments the ticket they park on.
             if table.wait_stack_references_ring_ticket(memory, id) {
-                static SKIPPED: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(0);
+                static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let n = SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 if n == 1 || n % 1024 == 0 {
                     eprintln!(
@@ -3174,6 +3201,7 @@ impl Scheduler {
                     Stop::Ended => {
                         self.clear_spin(id);
                         self.clear_blocked_since(id);
+                        self.clear_cix_steps(id);
                         ended = true;
                         self.bump_wake_generation();
                     }

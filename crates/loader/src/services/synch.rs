@@ -1250,6 +1250,32 @@ fn futex_trace_due(count: u64) -> bool {
     count <= 200 || count % 10_000 == 0
 }
 
+/// Bound on distinct `(kind, address)` trace counters (RAM2 leak hunt,
+/// S29: ~100 B per distinct address, unbounded over a long run). At
+/// saturation the map is cleared before inserting the new key, so memory
+/// stays bounded while tracing continues; counts restart at 1, which only
+/// restarts the diagnostic first-200 window — the returned bool gates an
+/// `eprintln!` only, never guest behavior. Existing keys keep counting
+/// normally below saturation.
+const FUTEX_TRACE_MAX_KEYS: usize = 4096;
+
+/// Advance the counter for `(kind, address)` and return its new value,
+/// clearing `counts` first when a new key would exceed `max_keys`.
+fn futex_trace_count_next(
+    counts: &mut BTreeMap<(u8, u64), u64>,
+    kind: u8,
+    address: u64,
+    max_keys: usize,
+) -> u64 {
+    let key = (kind, address);
+    if !counts.contains_key(&key) && counts.len() >= max_keys {
+        counts.clear();
+    }
+    let count = counts.entry(key).or_default();
+    *count = count.saturating_add(1);
+    *count
+}
+
 fn futex_trace_wanted(kind: u8, address: u64) -> bool {
     if !futex_trace_enabled() {
         return false;
@@ -1257,9 +1283,8 @@ fn futex_trace_wanted(kind: u8, address: u64) -> bool {
     static COUNTS: OnceLock<Mutex<BTreeMap<(u8, u64), u64>>> = OnceLock::new();
     let counts = COUNTS.get_or_init(|| Mutex::new(BTreeMap::new()));
     let mut counts = counts.lock().expect("futex trace counters");
-    let count = counts.entry((kind, address)).or_default();
-    *count = count.saturating_add(1);
-    futex_trace_due(*count)
+    let count = futex_trace_count_next(&mut counts, kind, address, FUTEX_TRACE_MAX_KEYS);
+    futex_trace_due(count)
 }
 
 /// Little-endian word formed by the first `width` bytes (width 1, 2, 4 or 8).
@@ -2176,6 +2201,23 @@ mod futex_trace_tests {
         assert_eq!(futex_word(&bytes, 2), 0x0201);
         assert_eq!(futex_word(&bytes, 4), 0x0403_0201);
         assert_eq!(futex_word(&bytes, 8), 0x0807_0605_0403_0201);
+    }
+
+    #[test]
+    fn futex_trace_count_next_caps_distinct_keys_and_restarts_counts() {
+        let mut counts: BTreeMap<(u8, u64), u64> = BTreeMap::new();
+        // Existing keys count normally up to saturation.
+        assert_eq!(futex_trace_count_next(&mut counts, 0, 0x1000, 2), 1);
+        assert_eq!(futex_trace_count_next(&mut counts, 0, 0x1000, 2), 2);
+        assert_eq!(futex_trace_count_next(&mut counts, 0, 0x2000, 2), 1);
+        assert_eq!(counts.len(), 2);
+        // A new key at saturation clears the map, then counts from 1:
+        // bounded memory, and the previously hot key restarts its window.
+        assert_eq!(futex_trace_count_next(&mut counts, 0, 0x3000, 2), 1);
+        assert_eq!(counts.len(), 1);
+        assert_eq!(futex_trace_count_next(&mut counts, 0, 0x1000, 2), 1);
+        // The production cap must stay a small fixed bound.
+        assert_eq!(FUTEX_TRACE_MAX_KEYS, 4096);
     }
 
     #[test]

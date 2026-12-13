@@ -130,8 +130,9 @@ mod phoenix_slot86_tests {
                     })?;
                     Ok(CompiledRdna2Pipeline {
                         uses_textures: false,
-                        msl: compiled.msl,
+                        msl: compiled.msl.into(),
                         prepared: None,
+                        prepared_desc: None,
                     })
                 },
                 |_| Err(GraphicsError::Unsupported("test renderer")),

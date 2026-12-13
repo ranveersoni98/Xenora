@@ -170,7 +170,9 @@ fn insert_waitable_handle(
             Waitable::Mutex { .. } => "Mutex".to_string(),
             Waitable::Thread { id, .. } => format!("Thread(id={id})"),
         };
-        eprintln!("[event-trace] insert_waitable handle={handle:#x} kind={kind} teb={teb:#x}");
+        eprintln!(
+            "[event-trace] insert_waitable handle={handle:#x} ptr={object:p} kind={kind} teb={teb:#x}"
+        );
     }
     Ok(handle)
 }
@@ -1020,6 +1022,7 @@ pub(super) fn set_or_reset_event_typed(
     else {
         return state.fail(teb, ERROR_INVALID_HANDLE, 0);
     };
+    let event_ptr = Arc::as_ptr(event);
     let mut event = event.lock().expect("guest waitable state");
     let Waitable::Event {
         signaled: current, ..
@@ -1031,6 +1034,11 @@ pub(super) fn set_or_reset_event_typed(
         return state.fail(teb, ERROR_ACCESS_DENIED, 0);
     }
     *current = signaled;
+    if std::env::var_os("XENORA_EVENT_TRACE").is_some_and(|v| v == "1") {
+        eprintln!(
+            "[event-trace] set_or_reset handle={handle:#x} ptr={event_ptr:p} signaled={signaled} teb={teb:#x}"
+        );
+    }
     if signaled {
         state.hooks.signal();
     }
@@ -1067,6 +1075,7 @@ pub(super) fn signal_event_handle(state: &ServicesState, handle: u64) -> bool {
     if access & EVENT_MODIFY_STATE == 0 {
         return false;
     }
+    let event_ptr = Arc::as_ptr(event);
     let mut event = event.lock().expect("guest waitable state");
     let Waitable::Event {
         signaled: current, ..
@@ -1075,6 +1084,9 @@ pub(super) fn signal_event_handle(state: &ServicesState, handle: u64) -> bool {
         return false;
     };
     *current = true;
+    if std::env::var_os("XENORA_EVENT_TRACE").is_some_and(|v| v == "1") {
+        eprintln!("[event-trace] signal_handle handle={handle:#x} ptr={event_ptr:p}");
+    }
     state.hooks.signal();
     true
 }

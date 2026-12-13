@@ -505,19 +505,19 @@ impl ThreadTable {
                         .map(|object| match object.try_lock() {
                             Ok(guard) => match &*guard {
                                 super::events::Waitable::Event { signaled, .. } => {
-                                    format!("event(sig={signaled})")
+                                    format!("event@{object:p}(sig={signaled})")
                                 }
                                 super::events::Waitable::Semaphore { count, maximum, .. } => {
-                                    format!("sem({count}/{maximum})")
+                                    format!("sem@{object:p}({count}/{maximum})")
                                 }
                                 super::events::Waitable::Mutex { owner, .. } => {
-                                    format!("mutex(owner={owner:?})")
+                                    format!("mutex@{object:p}(owner={owner:?})")
                                 }
                                 super::events::Waitable::Thread { id, exit_code } => {
-                                    format!("thread({id},exit={exit_code:?})")
+                                    format!("thread@{object:p}({id},exit={exit_code:?})")
                                 }
                             },
-                            Err(_) => "locked".to_owned(),
+                            Err(_) => format!("locked@{object:p}"),
                         })
                         .collect();
                     format!(

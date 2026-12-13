@@ -2166,6 +2166,46 @@ impl Scheduler {
                 } else {
                     None
                 };
+                // Optional guest semaphore-pool dump (diagnostic): the
+                // pool pointer cell is the runtime VA of the global the
+                // dequeue helper at PE 0x140006180 loads into r14 before
+                // calling the pool acquire (PE 0x144e7f340: handles at
+                // pool+index*8, state bytes at pool+0x3f8+index, busy
+                // bitmap word at pool+0x478). Env-gated, off by default.
+                static POOL_DUMP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let pool_dump_enabled = *POOL_DUMP
+                    .get_or_init(|| std::env::var_os("XENORA_POOL_DUMP").is_some_and(|v| v == "1"));
+                let pool_dump = if pool_dump_enabled {
+                    memory.read_u64(0x1571c1390).ok().and_then(|pool| {
+                        if pool == 0 {
+                            return None;
+                        }
+                        let handles = (0..8_u64)
+                            .map(|i| match memory.read_u64(pool + i * 8) {
+                                Ok(word) => format!("{word:#x}"),
+                                Err(_) => "?".to_owned(),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let states = match memory.read_u64(pool + 0x3f8) {
+                            Ok(word) => format!("{word:#018x}"),
+                            Err(_) => "?".to_owned(),
+                        };
+                        let bitmap = match memory.read_u32(pool + 0x478) {
+                            Ok(word) => format!("{word:#x}"),
+                            Err(_) => "?".to_owned(),
+                        };
+                        let tail = match memory.read_u64(pool + 0x480) {
+                            Ok(word) => format!("{word:#x}"),
+                            Err(_) => "?".to_owned(),
+                        };
+                        Some(format!(
+                            "pool={pool:#x} handles=[{handles}] states={states} bitmap={bitmap} tail480={tail}"
+                        ))
+                    })
+                } else {
+                    None
+                };
                 // Optional ring-buffer watch (diagnostic):
                 // XENORA_RING_WATCH holds the runtime address of the
                 // ring lock struct (hex). Count at +0x1E8, head
@@ -2235,6 +2275,7 @@ impl Scheduler {
                     ring_head_vtable,
                     guest_words,
                     graph_owner_dump,
+                    pool_dump,
                 ));
             }
         }
@@ -2253,6 +2294,7 @@ impl Scheduler {
             ring_head_vtable,
             ref guest_words,
             ref graph_owner_dump,
+            ref pool_dump,
         )) = sample
         {
             let splash_open = boot
@@ -2290,8 +2332,9 @@ impl Scheduler {
             let graph_outstanding = graph_fields_watch.and_then(|(out, _)| out);
             let graph_latch48 = graph_fields_watch.and_then(|(_, latch)| latch);
             eprintln!(
-                "[phoenix-cix] heartbeat={value} quit_byte={quit} jobs_outstanding={jobs} jobs_word={jobs_word} jobs_flag={jobs_flag} splash_open={splash_open} splash_ptr={splash_ptr} boot_mgr_ptr={boot_mgr_ptr} boot_flow={boot_flow} boot_mgr_words=[{boot_mgr_words}] streaming_starved={streaming_starved} stream_used={stream_used} stream_budget={stream_budget} stream_peak={stream_peak} latch_watch={latch_watch:x?} latch_global={latch_global_watch:x?} graph_outstanding={graph_outstanding:x?} graph_latch48={graph_latch48:x?} ring_count={ring_count:x?} ring_head_vtable={ring_head_vtable:x?} guest_words=[{guest_words}] graph_owner_dump={graph_owner_dump_str}",
+                "[phoenix-cix] heartbeat={value} quit_byte={quit} jobs_outstanding={jobs} jobs_word={jobs_word} jobs_flag={jobs_flag} splash_open={splash_open} splash_ptr={splash_ptr} boot_mgr_ptr={boot_mgr_ptr} boot_flow={boot_flow} boot_mgr_words=[{boot_mgr_words}] streaming_starved={streaming_starved} stream_used={stream_used} stream_budget={stream_budget} stream_peak={stream_peak} latch_watch={latch_watch:x?} latch_global={latch_global_watch:x?} graph_outstanding={graph_outstanding:x?} graph_latch48={graph_latch48:x?} ring_count={ring_count:x?} ring_head_vtable={ring_head_vtable:x?} guest_words=[{guest_words}] graph_owner_dump={graph_owner_dump_str} pool_dump={pool_dump_str}",
                 graph_owner_dump_str = graph_owner_dump.as_deref().unwrap_or("none"),
+                pool_dump_str = pool_dump.as_deref().unwrap_or("none"),
             );
             // Stall dump: main loop alive (heartbeat advancing) but the
             // job counters flat at zero for the whole threshold window.
@@ -2372,7 +2415,7 @@ impl Scheduler {
         // boot, intro graphics, setup/menus, world loading) without
         // correlating the scattered per-subsystem lines.
         let jobs_outstanding = match sample {
-            Some((_, _, jobs, _, _, _, _, _, _, _, _, _, _, _)) => jobs.to_string(),
+            Some((_, _, jobs, _, _, _, _, _, _, _, _, _, _, _, _)) => jobs.to_string(),
             None => "unavailable".to_owned(),
         };
         eprintln!(

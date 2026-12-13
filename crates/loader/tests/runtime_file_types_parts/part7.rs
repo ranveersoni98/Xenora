@@ -420,10 +420,9 @@ fn wave13_trace_level_filter_and_literal_boundary() {
         support::RUNTIME_LIMIT
     );
     assert_eq!(g.call("HCTraceSetEtwEnabled", &[0]), 0);
-    assert_eq!(
-        g.fails("HCTraceSetEtwEnabled", &[1]),
-        support::RUNTIME_LIMIT
-    );
+    // Enabling is accepted (recorded toggle, no host ETW emission):
+    // real titles enable ETW tracing during logging init at startup.
+    assert_eq!(g.call("HCTraceSetEtwEnabled", &[1]), 0);
 }
 
 #[test]

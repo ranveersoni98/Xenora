@@ -203,4 +203,11 @@ fn basic_iostream_base_construction_resolves_vbtable_ios() {
     assert_eq!(guest.u64_at(object + 8), 0);
     // The complete-object ios slot keeps the guest fill pattern.
     assert_eq!(guest.u64_at(object + 32 + 72), 0xA5A500000000 + 13);
+
+    // Adjusted base destructor entry (vtordisp +32): validated no-op,
+    // the locale stays caller-owned (still live on the heap).
+    let locale = guest.u64_at(ios + 64);
+    let heap = guest.call("GetProcessHeap", &[]);
+    assert_eq!(guest.call(DTOR, &[object + 32]), 0);
+    assert_ne!(guest.call("HeapSize", &[heap, 0, locale]), u64::MAX);
 }

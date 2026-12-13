@@ -2186,10 +2186,24 @@ impl Scheduler {
                         let hash_used = memory.read_u32(owner + 0x62c).unwrap_or(0);
                         let hash_base = memory.read_u64(owner + 0x630).unwrap_or(0);
                         let hash_keys = if hash_base != 0 {
-                            (0..16_u64)
-                                .map(|i| match memory.read_u32(hash_base + i * 0x10) {
-                                    Ok(word) => format!("{word:#x}"),
-                                    Err(_) => "?".to_owned(),
+                            // All occupied entries (cap is a power of two,
+                            // small at plateau): idx:key:payload_qword.
+                            (0..u64::from(hash_cap.min(4096)))
+                                .filter_map(|i| {
+                                    let key =
+                                        memory.read_u32(hash_base + i * 0x10).ok()?;
+                                    if key == 0 {
+                                        return None;
+                                    }
+                                    let payload =
+                                        memory.read_u64(hash_base + i * 0x10 + 8).ok();
+                                    Some(format!(
+                                        "{i}:{key:#x}:{}",
+                                        payload.map_or_else(
+                                            || "?".to_owned(),
+                                            |word| format!("{word:#x}")
+                                        )
+                                    ))
                                 })
                                 .collect::<Vec<_>>()
                                 .join(",")

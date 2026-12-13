@@ -1793,15 +1793,26 @@ impl GraphicsContext {
                     if *instance_count != 1 || *start_instance_location != 0 {
                         return Err(GraphicsError::Unsupported("V44 instance subset"));
                     }
-                    self.phoenix_v44_draw_explicit(
-                        st,
-                        &entry,
-                        memory,
-                        ctx.device,
-                        *index_count_per_instance / 3 * 3,
-                        0,
-                        Some((*start_index_location, *base_vertex_location)),
-                    )?;
+                    match &mut ctx.memory_access {
+                        PhoenixV27Memory::Live(m) => self.phoenix_v44_draw_explicit(
+                            st,
+                            &entry,
+                            m,
+                            ctx.device,
+                            *index_count_per_instance / 3 * 3,
+                            0,
+                            Some((*start_index_location, *base_vertex_location)),
+                        )?,
+                        PhoenixV27Memory::ReadOnly(m) => self.phoenix_v44_draw_explicit_ro(
+                            st,
+                            &entry,
+                            m,
+                            ctx.device,
+                            *index_count_per_instance / 3 * 3,
+                            0,
+                            Some((*start_index_location, *base_vertex_location)),
+                        )?,
+                    }
                     return Ok(true);
                 }
                 if st.additional[0].is_some() && !st.active_rdna2_pipeline
@@ -2211,15 +2222,26 @@ impl GraphicsContext {
                     if *instance_count != 1 || *start_instance_location != 0 {
                         return Err(GraphicsError::Unsupported("V44 instance subset"));
                     }
-                    self.phoenix_v44_draw_explicit(
-                        st,
-                        &entry,
-                        memory,
-                        ctx.device,
-                        *vertex_count_per_instance / 3 * 3,
-                        *start_vertex_location,
-                        None,
-                    )?;
+                    match &mut ctx.memory_access {
+                        PhoenixV27Memory::Live(m) => self.phoenix_v44_draw_explicit(
+                            st,
+                            &entry,
+                            m,
+                            ctx.device,
+                            *vertex_count_per_instance / 3 * 3,
+                            *start_vertex_location,
+                            None,
+                        )?,
+                        PhoenixV27Memory::ReadOnly(m) => self.phoenix_v44_draw_explicit_ro(
+                            st,
+                            &entry,
+                            m,
+                            ctx.device,
+                            *vertex_count_per_instance / 3 * 3,
+                            *start_vertex_location,
+                            None,
+                        )?,
+                    }
                     return Ok(true);
                 }
                 if st.additional[0].is_some() && !st.active_rdna2_pipeline

@@ -62,7 +62,7 @@ fn apply_prepared_blend(
 /// `evict_one_prepared_pipeline`); eviction is correctness-neutral --
 /// callers holding the evicted `Arc` keep their pipeline, and a later
 /// prepare of the evicted key simply recompiles it exactly.
-const MAX_CACHED_PREPARED_PIPELINES: usize = 512;
+const MAX_CACHED_PREPARED_PIPELINES: usize = 8192;
 
 /// Drop one entry from a full prepared-pipeline cache. Prefers an entry
 /// whose only strong reference is the cache itself (dropping it frees

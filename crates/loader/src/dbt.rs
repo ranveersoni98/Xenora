@@ -547,7 +547,8 @@ impl DbtEngine {
     /// As [`Self::run`], but stop at the first block boundary that reaches the
     /// budget. Repeated slices reuse whole blocks instead of compiling a
     /// shortened one at every cutoff. The budget may be exceeded by less than
-    /// one block. PAUSE and MWAITX can return a shorter slice.
+    /// one block. PAUSE, MWAITX and a taken polling-loop backedge (see
+    /// `polling_loop_backedge`) can return a shorter slice.
     pub(crate) fn run_slice(
         &mut self,
         cpu: &mut CpuState,
@@ -697,6 +698,15 @@ impl DbtEngine {
             // Predicate witness (env-gated inside; cheap OnceLock check).
             phoenix_predicate_witness(cpu, memory);
 
+            // Bink writeback watch at this block entry (opt-in;
+            // dormant cost is one atomic load). Arms at the writeback
+            // entry RIP and snapshots present planes on arrival at the
+            // armed return RIP, queueing spans for the scheduler-turn
+            // drain — the DBT counterpart of the interpreter step hook.
+            if crate::cpu::bink_writeback_watch_enabled() {
+                crate::cpu::bink_writeback_before_block(cpu, memory);
+            }
+
             // Targeted RIP execution counters (diagnostic), hoisted to
             // `execute` entry above: first hit and every 1000th are logged.
             // Empty by default; one predictable branch when unset.
@@ -735,6 +745,15 @@ impl DbtEngine {
             // Predicate witness: single-step the callback acceptance
             // window so its RIPs are observed at block entries.
             let block_limit = if phoenix_predicate_watch(cpu.rip) {
+                1
+            } else {
+                block_limit
+            };
+            // Bink writeback watch: single-step the writeback entry and
+            // any armed return RIP. Only full blocks carry link stubs,
+            // so these one-instruction blocks can never be link targets
+            // a predecessor jumps into unobserved.
+            let block_limit = if crate::cpu::bink_writeback_single_step(cpu, memory) {
                 1
             } else {
                 block_limit

@@ -52,7 +52,8 @@ struct BlockContext {
     fast_guest_end: u64,
     fast_host_base: u64,
     fast_epoch: u64,
-    /// A translated PAUSE or MWAITX ended this chain.
+    /// A translated PAUSE or MWAITX, or a taken polling-loop backedge,
+    /// ended this chain.
     wait_hint: u64,
 }
 

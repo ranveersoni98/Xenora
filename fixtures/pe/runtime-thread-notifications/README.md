@@ -8,7 +8,8 @@ static TLS value. The executable verifies those records against its own
 thread handles and expected TLS values.
 
 The executable creates a suspended worker before LoadLibrary; that worker
-gets no thread attach but still receives thread detach on a normal return.
+still receives thread attach (snapshot taken when it first runs, after
+resume) and thread detach on a normal return.
 Later workers receive attach before their routines and detach on explicit
 ExitThread or return. Another worker receives attach, then is terminated,
 so no thread detach may occur. The unload happens while a worker is still

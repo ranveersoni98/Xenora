@@ -464,21 +464,64 @@ pub(crate) fn parse_guest_present_planes(
     Ok(parsed)
 }
 
-/// Compose premultiplied RGBA8 planes into one presented frame buffer.
+/// Whether overlay colours are taken as already weighted by their alpha
+/// (premultiplied), read once per process from
+/// `XENORA_PRESENT_PREMULTIPLIED=1`. Off by default: see
+/// [`compose_present_planes`].
+fn present_overlay_premultiplied() -> bool {
+    static PREMULTIPLIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PREMULTIPLIED.get_or_init(|| {
+        std::env::var_os("XENORA_PRESENT_PREMULTIPLIED").is_some_and(|v| v == "1")
+    })
+}
+
+/// Compose RGBA8 planes into one presented frame buffer.
 ///
 /// The base plane is copied verbatim; each overlay is then laid over the
 /// accumulated frame in order, stretched over the whole output when its
-/// size differs (nearest neighbour). Blending takes the overlay's colours
-/// as already weighted by its alpha (source ONE, destination one minus
-/// source alpha), matching larp's plane pass: a transparent overlay leaves
-/// the frame unchanged and an opaque one replaces it. All dimensions are
-/// bounded to the present path's 4096 limit and every buffer length is
+/// size differs (nearest neighbour). By default overlay colours are
+/// straight alpha — weighted by the overlay's alpha at blend time
+/// (source alpha, destination one minus source alpha), matching
+/// the Metal reference port's native Metal present (`victory-metal/src/present.rs`,
+/// `docs/macos.md` "Present planes": straight alpha is their stated
+/// guess for console plane compositing, with no placement or alpha
+/// mode decoded from the plane record): a transparent overlay leaves
+/// the frame unchanged and an opaque one replaces it. With
+/// `XENORA_PRESENT_PREMULTIPLIED=1` the overlay's colours are instead
+/// taken as already weighted by its alpha (source ONE, destination
+/// one minus source alpha), matching larp's plane pass, whose
+/// rationale is that blending interface elements into a cleared
+/// target leaves premultiplied colours behind. The resulting alpha
+/// channel blends the same way in both modes (source alpha over
+/// destination one minus source alpha). All dimensions are bounded
+/// to the present path's 4096 limit and every buffer length is
 /// checked against its declared size.
 pub(crate) fn compose_present_planes(
     base_width: usize,
     base_height: usize,
     base: &[u8],
     overlays: &[(usize, usize, &[u8])],
+) -> Result<Vec<u8>, GraphicsError> {
+    compose_present_planes_with_alpha_mode(
+        base_width,
+        base_height,
+        base,
+        overlays,
+        present_overlay_premultiplied(),
+    )
+}
+
+/// [`compose_present_planes`] with the overlay alpha interpretation
+/// given explicitly: `premultiplied` takes overlay colours as already
+/// weighted by their alpha, otherwise they are straight alpha and
+/// weighted here. Split out so tests can pin both modes without
+/// mutating the process-wide environment override.
+fn compose_present_planes_with_alpha_mode(
+    base_width: usize,
+    base_height: usize,
+    base: &[u8],
+    overlays: &[(usize, usize, &[u8])],
+    premultiplied: bool,
 ) -> Result<Vec<u8>, GraphicsError> {
     fn expected_len(width: usize, height: usize) -> Option<usize> {
         width.checked_mul(height).and_then(|n| n.checked_mul(4))
@@ -512,7 +555,13 @@ pub(crate) fn compose_present_planes(
                 let alpha = u32::from(source[src_index + 3]);
                 let inverse = 255 - alpha;
                 for channel in 0..3 {
-                    let blended = u32::from(source[src_index + channel])
+                    let source_channel = u32::from(source[src_index + channel]);
+                    let weighted = if premultiplied {
+                        source_channel
+                    } else {
+                        (source_channel * alpha + 127) / 255
+                    };
+                    let blended = weighted
                         + (u32::from(out[dst_index + channel]) * inverse + 127) / 255;
                     out[dst_index + channel] = blended.min(255) as u8;
                 }
@@ -2225,34 +2274,97 @@ mod multiplane_present_tests {
     }
 
     #[test]
-    fn compose_blends_premultiplied_overlays_in_order() {
-        // A transparent overlay leaves the base unchanged.
+    fn compose_blends_overlays_in_order_straight_by_default() {
+        // A transparent overlay leaves the base unchanged in either mode.
         assert_eq!(
             compose_present_planes(1, 1, &[10, 20, 30, 255], &[(1, 1, &[0, 0, 0, 0])]).unwrap(),
             vec![10, 20, 30, 255]
         );
-        // An opaque overlay replaces the base.
+        // An opaque overlay replaces the base in either mode.
         assert_eq!(
             compose_present_planes(1, 1, &[10, 20, 30, 255], &[(1, 1, &[200, 100, 50, 255])])
                 .unwrap(),
             vec![200, 100, 50, 255]
         );
-        // Premultiplied half-alpha overlay: colour adds over
-        // dst * (1 - alpha), so r = 50 + 100*127/255 = 100, g = b = 50,
-        // a = 128 + 255*127/255 = 255 (rounded integer blend).
+        // Straight-alpha half overlay (the default, the Metal reference port's native
+        // present): the overlay colour is weighted by its alpha, so
+        // r = 50*128/255 + 100*127/255 = 75, g = b = 50, and the alpha
+        // channel still blends as a = 128 + 255*127/255 = 255.
         assert_eq!(
-            compose_present_planes(1, 1, &[100, 100, 100, 255], &[(1, 1, &[50, 0, 0, 128])])
-                .unwrap(),
+            compose_present_planes_with_alpha_mode(
+                1,
+                1,
+                &[100, 100, 100, 255],
+                &[(1, 1, &[50, 0, 0, 128])],
+                false,
+            )
+            .unwrap(),
+            vec![75, 50, 50, 255]
+        );
+        // Premultiplied half overlay (`XENORA_PRESENT_PREMULTIPLIED=1`,
+        // larp's plane pass): the colour adds over dst * (1 - alpha),
+        // so r = 50 + 100*127/255 = 100, g = b = 50.
+        assert_eq!(
+            compose_present_planes_with_alpha_mode(
+                1,
+                1,
+                &[100, 100, 100, 255],
+                &[(1, 1, &[50, 0, 0, 128])],
+                true,
+            )
+            .unwrap(),
             vec![100, 50, 50, 255]
         );
-        // Order matters: opaque red first, then premultiplied half-blue
-        // over it gives r = 255*127/255 = 127, b = 255.
+        // A fully transparent overlay's colour contributes nothing
+        // under straight alpha, whatever RGB it carries; under
+        // premultiplied alpha that RGB would add over the base.
         assert_eq!(
-            compose_present_planes(
+            compose_present_planes_with_alpha_mode(
+                1,
+                1,
+                &[10, 20, 30, 255],
+                &[(1, 1, &[200, 100, 50, 0])],
+                false,
+            )
+            .unwrap(),
+            vec![10, 20, 30, 255]
+        );
+        // Zero-alpha scene under a half-alpha UI texel (the Metal reference port's
+        // measured present test shape): straight blending weights the
+        // UI colour by its alpha and blends the resulting alpha over
+        // the scene's zero alpha.
+        assert_eq!(
+            compose_present_planes_with_alpha_mode(
+                1,
+                1,
+                &[160, 40, 80, 0],
+                &[(1, 1, &[32, 180, 64, 128])],
+                false,
+            )
+            .unwrap(),
+            vec![96, 110, 72, 128]
+        );
+        // Order matters: opaque red first, then half-blue over it.
+        // Straight: r = 255*127/255 = 127, b = 255*128/255 = 128.
+        assert_eq!(
+            compose_present_planes_with_alpha_mode(
                 1,
                 1,
                 &[0, 0, 0, 255],
                 &[(1, 1, &[255, 0, 0, 255]), (1, 1, &[0, 0, 255, 128])],
+                false,
+            )
+            .unwrap(),
+            vec![127, 0, 128, 255]
+        );
+        // Premultiplied in the same order gives b = 255 instead.
+        assert_eq!(
+            compose_present_planes_with_alpha_mode(
+                1,
+                1,
+                &[0, 0, 0, 255],
+                &[(1, 1, &[255, 0, 0, 255]), (1, 1, &[0, 0, 255, 128])],
+                true,
             )
             .unwrap(),
             vec![127, 0, 255, 255]
@@ -2868,7 +2980,11 @@ mod multiplane_present_tests {
         assert!(!g.phoenix_v36_5_native_draw_presented());
         g.present_display_planes(queue, &[plane(unrendered), plane(base), plane(base)])
             .unwrap();
-        assert_eq!(seen.lock().unwrap()[1].0, vec![9; 16]);
+        // Straight-alpha default: the duplicate `base` plane is dropped,
+        // and the surviving overlay's [9, 9, 9, 9] texels weight its
+        // colour by alpha 9/255 over the transparent-black base, so
+        // only the alpha channel survives at 9.
+        assert_eq!(seen.lock().unwrap()[1].0, vec![0, 0, 0, 9].repeat(4));
         let q = g.queues.get_mut(&queue).unwrap();
         q.phoenix_v33_failed = true;
         q.phoenix_v36_jobs.push_back(PhoenixV36Job::Wait {

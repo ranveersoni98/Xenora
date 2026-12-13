@@ -1678,6 +1678,132 @@
     }
 
     #[test]
+    fn pause_lowers_to_arm_yield_while_mwaitx_does_not() {
+        // PAUSE is the host spin-loop hint: its native block carries
+        // ARM64 YIELD (HINT #1, 0xD503203F) and still ends the slice.
+        // MWAITX keeps only the `wait_hint` slice break, with no yield
+        // word — its block must not contain the hint.
+        fn cached_words(engine: &DbtEngine) -> Vec<u32> {
+            let cached = engine.block_cache.get(&ENTRY).expect("pause/mwaitx block");
+            // SAFETY: the cached block is live and `native_bytes` long;
+            // no guest code is executing while the test reads it.
+            (0..cached.native_bytes / 4)
+                .map(|word| unsafe {
+                    cached.code.add(word * 4).cast::<u32>().read_unaligned()
+                })
+                .collect()
+        }
+
+        let (mut engine, mut cpu, mut memory) = fixture(&[0xF3, 0x90, 0xF4]);
+        let result = engine.run_slice(&mut cpu, &mut memory, 32);
+        assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded);
+        assert_eq!(result.instructions_executed, 1);
+        assert_eq!(cpu.rip, ENTRY + 2);
+        assert_eq!(engine.metrics.interpreter_fallbacks, 0);
+        assert!(
+            cached_words(&engine).contains(&ARM64_YIELD),
+            "pause block must emit ARM64 yield"
+        );
+
+        let (mut engine, mut cpu, mut memory) = fixture(&[0x0F, 0x01, 0xFB, 0xF4]);
+        let result = engine.run_slice(&mut cpu, &mut memory, 32);
+        assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded);
+        assert_eq!(result.instructions_executed, 1);
+        assert_eq!(cpu.rip, ENTRY + 3);
+        assert_eq!(engine.metrics.interpreter_fallbacks, 0);
+        assert!(
+            !cached_words(&engine).contains(&ARM64_YIELD),
+            "mwaitx block must not emit ARM64 yield"
+        );
+    }
+
+    #[test]
+    fn plain_load_spin_loop_ends_each_slice_at_the_backedge() {
+        // L: mov eax, [rcx]; cmp eax, 8; jne L; hlt
+        // No PAUSE: only an external writer can end this loop.
+        let code = [0x8B, 0x01, 0x83, 0xF8, 0x08, 0x75, 0xF9, 0xF4];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        let data = 0x4000;
+        memory
+            .map_region_with_data(data, 16, MemoryPermissions::READ_WRITE, &[0u8; 16])
+            .unwrap();
+        cpu.gpr[Register::Rcx as usize] = data;
+        // Each scheduled slice runs exactly one poll iteration and ends at
+        // the backedge, so the dispatcher (and with it the scheduler turn
+        // boundary) intervenes instead of the block chaining against itself
+        // until the quantum is spent. The load is re-executed every slice.
+        for _ in 0..2 {
+            let result = engine.run_slice(&mut cpu, &mut memory, 64);
+            assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded);
+            assert_eq!(result.instructions_executed, 3, "{result:?}");
+            assert_eq!(cpu.rip, ENTRY);
+            assert_eq!(cpu.get(Register::Rax), 0);
+        }
+        // An external write between slices is observed by the next poll:
+        // the loop exits and the slice runs into the halt.
+        memory.write_u32(data, 8).unwrap();
+        let result = engine.run_slice(&mut cpu, &mut memory, 64);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.instructions_executed, 4, "{result:?}");
+        assert_eq!(cpu.get(Register::Rax), 8);
+        // The spin block never chains to itself.
+        assert_eq!(engine.link_metrics.links_followed, 0);
+        // Exact runs ignore the slice hint: the budget stops them, and the
+        // poll still re-reads the cell on every iteration.
+        memory.write_u32(data, 0).unwrap();
+        cpu.rip = ENTRY;
+        let exact = engine.run(&mut cpu, &mut memory, 7);
+        assert_eq!(exact.exit_reason, ExitReason::StepLimitExceeded);
+        assert_eq!(exact.instructions_executed, 7);
+        assert_eq!(cpu.rip, ENTRY + 2);
+    }
+
+    #[test]
+    fn polling_loop_classifier_accepts_only_load_only_backedges() {
+        fn classified(code: &[u8]) -> Option<u64> {
+            let mut memory = GuestMemory::new();
+            memory
+                .map_region_with_data(ENTRY, code.len(), MemoryPermissions::READ_EXECUTE, code)
+                .unwrap();
+            let mut insns = Vec::new();
+            decode_block(&memory, ENTRY, MAX_BLOCK_INSTRUCTIONS, &mut insns).unwrap();
+            polling_loop_backedge(&insns)
+        }
+        // mov eax, [rcx]; cmp eax, 8; jne L
+        assert_eq!(
+            classified(&[0x8B, 0x01, 0x83, 0xF8, 0x08, 0x75, 0xF9, 0xF4]),
+            Some(ENTRY)
+        );
+        // movzx eax, byte [rcx]; test al, al; jne L
+        assert_eq!(
+            classified(&[0x0F, 0xB6, 0x01, 0x84, 0xC0, 0x75, 0xF9, 0xF4]),
+            Some(ENTRY)
+        );
+        // A store in the body can change the loop outcome itself.
+        assert_eq!(
+            classified(&[0x89, 0x01, 0x83, 0xF8, 0x08, 0x75, 0xF9, 0xF4]),
+            None
+        );
+        // Arithmetic in the body carries loop state between iterations.
+        assert_eq!(
+            classified(&[0x8B, 0x01, 0xFF, 0xC0, 0x83, 0xF8, 0x08, 0x75, 0xF7, 0xF4]),
+            None
+        );
+        // No load: nothing external can end this loop.
+        assert_eq!(classified(&[0x83, 0xF8, 0x08, 0x75, 0xFB, 0xF4]), None);
+        // A forward exit branch is not a backedge.
+        assert_eq!(
+            classified(&[0x8B, 0x01, 0x83, 0xF8, 0x08, 0x74, 0x02, 0xF4]),
+            None
+        );
+        // A call ends the block long before any backedge.
+        assert_eq!(
+            classified(&[0x8B, 0x01, 0xE8, 0x00, 0x00, 0x00, 0x00, 0xF4]),
+            None
+        );
+    }
+
+    #[test]
     fn zen_native_counters_and_sse4a() {
         use crate::services::{Clock, SystemClock};
         let code = [0x0f, 1, 0xfd, 0xf3, 0x41, 0x0f, 0xc7, 0xf9, 0xf4];
@@ -4426,4 +4552,149 @@
                 "RIP-relative data region at {base:#x}"
             );
         }
+    }
+
+    /// The Bink writeback watch runs at DBT block entries too: a guest
+    /// `call` to the writeback function executes under the DBT, arms at
+    /// the entry RIP (one-instruction block, so no link target is ever
+    /// installed for it), returns through the dispatcher loop top, and
+    /// queues spans for the present planes. A second run over the cached
+    /// translations queues the same spans again, pinning that block
+    /// linking cannot skip the watch on warm blocks.
+    #[test]
+    fn dbt_bink_writeback_watch_queues_planes_on_return() {
+        const FUNC_VA: u64 = 0x1453_2F140;
+        const FUNC_REGION: u64 = 0x1453_2F000;
+        const CALLER_BASE: u64 = 0x1453_00000;
+        const PLAYER: u64 = 0x500000;
+        const PLANE0_BUFFER: u64 = 0x600000;
+        const PLANE3_BUFFER: u64 = 0x610000;
+        const ALLOC: u64 = 0x620000;
+        const STACK_BASE: u64 = 0x8000000;
+
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(FUNC_REGION, 0x2000, MemoryPermissions::READ_WRITE_EXECUTE)
+            .unwrap();
+        memory
+            .write_bytes(
+                FUNC_VA,
+                &[
+                    0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, // push rsi/rdi/rbx; sub rsp,0x20
+                    0x48, 0x83, 0xC4, 0x20, // add rsp,0x20
+                    0x5B, 0x5F, 0x5E, 0xC3, // pop rbx/rdi/rsi; ret
+                ],
+            )
+            .unwrap();
+        assert_eq!(memory.read_u8(FUNC_VA).unwrap(), 0x56);
+
+        let mut caller = vec![0x48, 0xB9];
+        caller.extend_from_slice(&PLAYER.to_le_bytes());
+        let rel = (i64::try_from(FUNC_VA).unwrap()
+            - i64::try_from(CALLER_BASE + 15).unwrap()) as i32;
+        caller.push(0xE8);
+        caller.extend_from_slice(&rel.to_le_bytes());
+        caller.push(0xF4); // hlt
+        memory
+            .map_region_with_data(
+                CALLER_BASE,
+                0x1000,
+                MemoryPermissions::READ_WRITE_EXECUTE,
+                &caller,
+            )
+            .unwrap();
+
+        memory
+            .map_region(PLAYER, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_u32(PLAYER + 108, 1).unwrap(); // set 1
+        let set1 = PLAYER + 112 + 80;
+        memory.write_u64(set1, PLANE0_BUFFER).unwrap();
+        memory.write_u64(set1 + 8, ALLOC).unwrap();
+        memory.write_u64(set1 + 48, PLANE3_BUFFER).unwrap();
+        memory.write_u64(set1 + 56, ALLOC).unwrap();
+        memory.write_bytes(PLAYER + 408, &[0]).unwrap();
+        memory.write_u32(PLAYER + 452, 9).unwrap(); // playing
+        for base in [PLANE0_BUFFER, PLANE3_BUFFER, ALLOC] {
+            memory
+                .map_region(base, 0x1000, MemoryPermissions::READ_WRITE)
+                .unwrap();
+        }
+        memory
+            .map_region(STACK_BASE, 0x10000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+
+        crate::cpu::force_bink_writeback_watch_enabled_for_test();
+        let mut engine = DbtEngine::new(64 * 1024).unwrap();
+        let want = vec![
+            crate::cpu::BinkPlaneSpan {
+                address: PLANE0_BUFFER,
+                len: 1,
+            },
+            crate::cpu::BinkPlaneSpan {
+                address: PLANE3_BUFFER,
+                len: 1,
+            },
+        ];
+        for run in 0..2 {
+            let _ = crate::cpu::take_bink_writeback_spans();
+            let mut cpu = CpuState::new(CALLER_BASE, STACK_BASE + 0x8000);
+            let result = engine.run(&mut cpu, &mut memory, 64);
+            assert_eq!(result.exit_reason, ExitReason::Halt, "run {run}");
+            assert_eq!(
+                cpu.get(Register::Rcx),
+                PLAYER,
+                "run {run}: player argument preserved"
+            );
+            assert_eq!(
+                crate::cpu::take_bink_writeback_spans(),
+                want,
+                "run {run}: DBT-executed writeback queues present-plane spans"
+            );
+        }
+    }
+
+    /// DBT store helpers route through the counted `GuestMemory` write
+    /// entries, so a DBT store to a bound plane inside
+    /// `with_guest_write_epochs` publishes a guest-write epoch bump at
+    /// scope exit — the counted-store channel the span drain complements.
+    #[test]
+    fn dbt_store_inside_counted_scope_bumps_guest_write_epoch() {
+        const PLANE: u64 = 0x11000;
+        // mov rax, PLANE; mov dword [rax], 0x11223344; hlt
+        let mut code = vec![0x48, 0xB8];
+        code.extend_from_slice(&PLANE.to_le_bytes());
+        code.extend_from_slice(&[0xC7, 0x00, 0x44, 0x33, 0x22, 0x11, 0xF4]);
+        let (mut engine, mut memory) = writable_fixture(&code);
+        memory
+            .map_region(PLANE, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+
+        let mut graphics = crate::graphics::GraphicsContext::new();
+        let device = graphics.create_device().unwrap();
+        let texture = graphics
+            .create_committed_texture2d(
+                device,
+                2,
+                2,
+                28,
+                crate::graphics::ResourceStates::COMMON,
+                Some(PLANE),
+            )
+            .unwrap();
+        let graphics = std::sync::Mutex::new(graphics);
+
+        let mut cpu = CpuState::new(ENTRY, 0);
+        let result = crate::graphics::GraphicsContext::with_guest_write_epochs(
+            &graphics,
+            &mut memory,
+            |m| engine.run(&mut cpu, m, 16),
+        );
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(memory.read_u32(PLANE).unwrap(), 0x1122_3344);
+        assert_eq!(
+            graphics.lock().unwrap().guest_write_epoch(texture),
+            Some(1),
+            "DBT helper store counts in the guest-write epoch scope"
+        );
     }

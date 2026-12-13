@@ -728,6 +728,68 @@ fn clone_transfer(transfer: &Transfer) -> Transfer {
     }
 }
 
+/// Locality identity of a transfer's file source for worker-slot
+/// choice: the pinned source's allocation identity and its file
+/// offset, or `(0, 0)` for a memory source. The identity only ever
+/// steers which *free* slot a copy is handed to (see
+/// `pick_locality_slot`); the copy still reads through the `Arc`
+/// its transfer actually carries, so a stale or reused identity can
+/// at worst pick a different free slot — never a wrong source. A
+/// `FilePipeline` lives for one drain pass, and every source it
+/// records stays pinned by a queued transfer for that pass.
+fn transfer_source_locality(transfer: &Transfer) -> (usize, u64) {
+    match &transfer.source {
+        Source::File(file, offset) => (Arc::as_ptr(file) as usize, *offset),
+        Source::Memory(_) => (0, 0),
+    }
+}
+
+/// Choose a currently free worker slot for the next copy to hand
+/// out, preferring the slot whose last handed-out copy read the
+/// same pinned source nearest this copy's offset: a sequential
+/// continuation (this offset is that slot's last end offset) scores
+/// distance zero, and a backward or gapped read scores its
+/// absolute distance. An unused slot beats a slot last used for a
+/// different source, and ties keep the former first-free choice
+/// (lowest slot index). A memory source (`source_id == 0`) always
+/// takes the first free slot, exactly as before this gate.
+///
+/// This is a seek-penalty gate on slot *choice* only, not on
+/// submission order: `FilePipeline::prime` still scans copies in
+/// queue order, stops at the first staging refusal, and hands out
+/// at most one outstanding job per slot, so the submitted prefix,
+/// the channel discipline and the in-order flush at landing are
+/// all unchanged. Reads themselves stay position-independent
+/// `pread`s on the shared pinned source (`read_at` in
+/// `host_read.rs`); grouping near-sequential same-source chunks on
+/// one slot merely reuses that slot's retained scratch at its
+/// warm capacity and the kernel's readahead state for that open
+/// description, instead of spreading a sequential run round-robin
+/// across slots and paying a cold scratch (and a far-apart offset)
+/// on each. No correctness property rests on the choice.
+fn pick_locality_slot(
+    busy: &[bool; MAX_FILE_WORKERS],
+    locality: &[Option<(usize, u64)>; MAX_FILE_WORKERS],
+    worker_count: usize,
+    source_id: usize,
+    offset: u64,
+) -> Option<usize> {
+    let mut free = (0..worker_count.min(MAX_FILE_WORKERS)).filter(|&slot| !busy[slot]);
+    if source_id == 0 {
+        return free.next();
+    }
+    free.map(|slot| {
+        let (tier, distance) = match locality[slot] {
+            Some((id, end)) if id == source_id => (0u8, offset.abs_diff(end)),
+            Some(_) => (2u8, 0),
+            None => (1u8, 0),
+        };
+        (tier, distance, slot)
+    })
+    .min()
+    .map(|(_, _, slot)| slot)
+}
+
 /// Read-ahead for file lanes: host reads and decompression (zlib and
 /// BCPack alike) run on the existing worker slots while the drain
 /// thread flushes landings and barriers in queue order. Only the
@@ -746,12 +808,23 @@ fn clone_transfer(transfer: &Transfer) -> Transfer {
 /// - Each slot carries at most one outstanding job, and its scratch
 ///   buffer is owned by the job/result until the drain collects it
 ///   at flush; only then does the buffer return to the pool.
+/// - Which free slot a copy goes to may differ from first-free by
+///   the locality gate (`pick_locality_slot`); copies are still
+///   submitted strictly in queue order as a prefix of the flush
+///   front, one outstanding job per slot.
 /// - `in_flight` counts submitted-but-not-yet-collected copies; its
 ///   peak is the drain's reported `worker_batch` width.
 struct FilePipeline {
     workers: FileWorkers,
     inputs: [Vec<u8>; MAX_FILE_WORKERS],
     busy: [bool; MAX_FILE_WORKERS],
+    /// Per-slot locality of the last copy handed to that slot in
+    /// this drain: `(source identity, end offset)`, where the
+    /// identity is `transfer_source_locality`'s and the end is
+    /// that copy's offset plus its input size. `None` until a
+    /// file copy is handed to the slot. Heuristic input to
+    /// `pick_locality_slot` only.
+    slot_locality: [Option<(usize, u64)>; MAX_FILE_WORKERS],
     in_flight: usize,
     /// Copies handed to a worker in this drain (cumulative, unlike
     /// `in_flight`); reported by the `[ds-segments]` snapshot.
@@ -764,6 +837,7 @@ impl FilePipeline {
             workers,
             inputs: std::array::from_fn(|_| Vec::new()),
             busy: [false; MAX_FILE_WORKERS],
+            slot_locality: [None; MAX_FILE_WORKERS],
             in_flight: 0,
             handed_total: 0,
         }
@@ -781,9 +855,14 @@ impl FilePipeline {
     /// slot's pooled scratch. Failure returns the scratch to the
     /// pool unconsumed.
     fn submit(&mut self, slot: usize, transfer: &Transfer) -> Result<(), ()> {
+        let (source_id, offset) = transfer_source_locality(transfer);
+        let source_end = offset.saturating_add(transfer.input as u64);
         let scratch = std::mem::take(&mut self.inputs[slot]);
         match self.workers.submit(slot, transfer, scratch) {
             Ok(()) => {
+                if source_id != 0 {
+                    self.slot_locality[slot] = Some((source_id, source_end));
+                }
                 self.busy[slot] = true;
                 self.in_flight += 1;
                 self.handed_total += 1;
@@ -821,14 +900,18 @@ impl FilePipeline {
             workers,
             inputs,
             busy,
+            slot_locality,
             in_flight,
             handed_total,
         } = self;
         loop {
-            let Some(slot) = (0..workers.len()).find(|&slot| !busy[slot]) else {
-                break;
-            };
-            let Some(item) = items.iter_mut().find(|item| {
+            // Find the next fresh copy in queue order first, then
+            // choose its slot by locality among the free ones. The
+            // scan itself, the staging-refusal stop below and the
+            // one-outstanding-job-per-slot rule are unchanged; only
+            // which free slot carries the copy can differ from
+            // first-free (see `pick_locality_slot`).
+            let Some(position) = items.iter().position(|item| {
                 matches!(
                     item,
                     PipeItem::Copy {
@@ -841,6 +924,18 @@ impl FilePipeline {
             }) else {
                 break;
             };
+            let (source_id, offset) = match &items[position] {
+                PipeItem::Copy { transfer, .. } => transfer_source_locality(transfer),
+                _ => unreachable!("the scan only selects fresh copies"),
+            };
+            let Some(slot) =
+                pick_locality_slot(busy, slot_locality, workers.len(), source_id, offset)
+            else {
+                break;
+            };
+            let Some(item) = items.iter_mut().nth(position) else {
+                unreachable!("position was just found in items");
+            };
             let PipeItem::Copy {
                 transfer,
                 slot: item_slot,
@@ -852,6 +947,7 @@ impl FilePipeline {
             else {
                 unreachable!("the scan only selects fresh copies");
             };
+            let source_end = offset.saturating_add(transfer.input as u64);
             let staged_bytes = transfer.staging_bytes();
             if !f.storage_batch.try_reserve_staging(
                 queue,
@@ -869,6 +965,9 @@ impl FilePipeline {
             let scratch = std::mem::take(&mut inputs[slot]);
             match workers.submit(slot, transfer, scratch) {
                 Ok(()) => {
+                    if source_id != 0 {
+                        slot_locality[slot] = Some((source_id, source_end));
+                    }
                     *item_slot = Some(slot);
                     *submitted = true;
                     busy[slot] = true;
@@ -2121,6 +2220,52 @@ fn landing_segment_publishes_each_landing_once_in_order() {
     // only counts texture-overlapping landings) stays zero here.
     assert_eq!(stats.texture_landings_published, 0);
     assert_eq!(stats.same_frame_texture_landings, 0);
+}
+
+#[test]
+fn locality_slot_pick_prefers_same_source_continuation() {
+    let free = [false; MAX_FILE_WORKERS];
+    let unused = [None; MAX_FILE_WORKERS];
+    // No locality yet, and a memory source: first-free, as before.
+    assert_eq!(pick_locality_slot(&free, &unused, 3, 0, 0), Some(0));
+    assert_eq!(pick_locality_slot(&free, &unused, 3, 7, 100), Some(0));
+    // A sequential continuation on slot 2 (its last end is this
+    // offset) beats slot 0 (different source) and slot 1 (unused).
+    let mut locality = unused;
+    locality[0] = Some((9, 500));
+    locality[2] = Some((7, 100));
+    assert_eq!(pick_locality_slot(&free, &locality, 3, 7, 100), Some(2));
+    // Among same-source slots the nearest end wins, in either
+    // direction (forward continuation or backward re-read).
+    let mut locality = unused;
+    locality[0] = Some((7, 0));
+    locality[1] = Some((7, 90));
+    assert_eq!(pick_locality_slot(&free, &locality, 3, 7, 100), Some(1));
+    locality[1] = Some((7, 400));
+    assert_eq!(pick_locality_slot(&free, &locality, 3, 7, 100), Some(0));
+    // An unused slot beats a different-source slot.
+    let mut locality = unused;
+    locality[0] = Some((9, 0));
+    assert_eq!(pick_locality_slot(&free, &locality, 2, 7, 0), Some(1));
+    // Equal same-source distances keep the lowest slot (first-free).
+    let mut locality = unused;
+    locality[0] = Some((7, 100));
+    locality[1] = Some((7, 100));
+    assert_eq!(pick_locality_slot(&free, &locality, 3, 7, 100), Some(0));
+    // Busy slots and slots past the worker count are never picked.
+    let mut busy = free;
+    busy[0] = true;
+    busy[1] = true;
+    assert_eq!(pick_locality_slot(&busy, &unused, 6, 7, 0), Some(2));
+    assert_eq!(pick_locality_slot(&busy, &unused, 2, 7, 0), None);
+    assert_eq!(
+        pick_locality_slot(&[true; MAX_FILE_WORKERS], &unused, 6, 7, 0),
+        None
+    );
+    assert_eq!(pick_locality_slot(&free, &unused, 0, 7, 0), None);
+    // An over-large worker count is clamped to the slot arrays.
+    let picked = pick_locality_slot(&free, &unused, usize::MAX, 7, 0).unwrap();
+    assert!(picked < MAX_FILE_WORKERS);
 }
 
 #[test]

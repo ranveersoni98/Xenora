@@ -11,6 +11,9 @@
 /// it: no guest store targets the block context.
 const FAST_WRITABLE_BIT: u64 = 1 << 63;
 
+/// ARM64 `yield` (HINT #1): the host spin-loop hint PAUSE lowers to.
+const ARM64_YIELD: u32 = 0xD503_203F;
+
 const BLOCK_CTX_CODE_START_OFFSET: u32 = std::mem::offset_of!(BlockContext, code_start) as u32;
 const BLOCK_CTX_CODE_END_OFFSET: u32 = std::mem::offset_of!(BlockContext, code_end) as u32;
 
@@ -22,6 +25,10 @@ struct Emitter<'a> {
     /// False as soon as a host address, helper pointer or decoded-instruction
     /// pointer is emitted. Only portable blocks may enter the on-disk cache.
     portable: bool,
+    /// Backedge target when this block is a polling loop iteration (see
+    /// `polling_loop_backedge` in translate.rs). A taken branch to it sets
+    /// `wait_hint`, ending a scheduled slice at the backedge.
+    spin_backedge: Option<u64>,
 }
 
 impl Emitter<'_> {
@@ -61,6 +68,9 @@ impl Emitter<'_> {
         // the dispatcher ends a scheduled slice at this block boundary
         // instead of re-dispatching the spin until the budget is spent.
         if matches!(insn.op, Op::Pause | Op::Mwaitx) {
+            if insn.op == Op::Pause {
+                self.asm.emit(ARM64_YIELD);
+            }
             self.asm.load_imm_64(X9, 1);
             self.asm.str_uoff_64(
                 X9,
@@ -1495,6 +1505,18 @@ impl Emitter<'_> {
         let flags = live & insn.op.flags_written() != 0;
         match insn.op {
             Op::Pause | Op::Mwaitx => {
+                // PAUSE is a host spin-loop hint: emit ARM64 YIELD
+                // (HINT #1) before ending the block. The block exit
+                // already forces the next spin iteration to re-read
+                // guest memory through the dispatcher, so only the host
+                // hint was missing; MWAITX gets no yield word (its
+                // `wait_hint` slice break is the cooperative substitute
+                // for a monitor wait). In exact-budget runs, which
+                // ignore `wait_hint`, this is the only deprioritisation
+                // a tight PAUSE spin ever reaches.
+                if insn.op == Op::Pause {
+                    self.asm.emit(ARM64_YIELD);
+                }
                 self.asm.load_imm_64(X9, insn.next_rip());
                 self.asm.str_uoff_64(X9, X19, RIP_OFFSET);
                 self.asm.load_imm_64(X9, 1);
@@ -1723,12 +1745,37 @@ impl Emitter<'_> {
             Op::Jmp => {
                 self.load_target(X9, insn, completed);
                 self.asm.str_uoff_64(X9, X19, RIP_OFFSET);
+                if insn.encoding == Encoding::Rel && self.spin_backedge == Some(insn.imm) {
+                    self.asm.load_imm_64(X13, 1);
+                    self.asm.str_uoff_64(
+                        X13,
+                        X20,
+                        std::mem::offset_of!(BlockContext, wait_hint) as u32,
+                    );
+                }
             }
             Op::Jcc => {
                 self.load_condition(insn.condition);
                 self.asm.load_imm_64(X9, insn.next_rip());
                 self.asm.load_imm_64(X10, insn.imm);
                 self.asm.tst_reg_32(X12, X12);
+                if insn.encoding == Encoding::Rel && self.spin_backedge == Some(insn.imm) {
+                    // Taken backedge: end a scheduled slice here, like a
+                    // PAUSE. Nothing between the TST and the CSEL sets
+                    // flags (MOVZ/STR do not), so the CSEL still reads
+                    // the condition the TST produced.
+                    let skip = self.asm.current_offset();
+                    self.asm.b_cond(Condition::Eq, 0);
+                    self.asm.load_imm_64(X13, 1);
+                    self.asm.str_uoff_64(
+                        X13,
+                        X20,
+                        std::mem::offset_of!(BlockContext, wait_hint) as u32,
+                    );
+                    let done = self.asm.current_offset();
+                    self.asm
+                        .patch_b_cond(skip, Condition::Eq, done as i32 - skip as i32);
+                }
                 self.asm.csel_64(X9, X10, X9, Condition::Ne);
                 self.asm.str_uoff_64(X9, X19, RIP_OFFSET);
             }

@@ -2917,7 +2917,9 @@ impl PrivateRuntimeApi {
                         name,
                         ServiceStatus::Partial,
                         move |args, _, memory| {
-                            async_complete_with(&shared, &state_ref, args, memory, args.r9, E_NOTIMPL)
+                            async_complete_with(
+                                &shared, &state_ref, args, memory, args.r9, E_NOTIMPL,
+                            )
                         },
                     );
                     registry
@@ -2925,6 +2927,44 @@ impl PrivateRuntimeApi {
                         .ok_or("interface slot registration missing")?
                 }
                 "XUserResolveIssueWithUiResult" | "XUserResolveIssueWithUiUtf16Result"
+                    if registry.service_index(DLL, name).is_none() =>
+                {
+                    let shared = Arc::clone(&self.inner);
+                    let state_ref = state_ref()?;
+                    registry.register_with_status(
+                        USER_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, _| Ok(async_status(&shared, &state_ref, args, args.rdx)),
+                    );
+                    registry
+                        .service_index(USER_SLOTS, name)
+                        .ok_or("interface slot registration missing")?
+                }
+                // R4 continuation: gamer-picture begin has the public
+                // `(user, gamertag, block)` shape, so the block is r9 once
+                // `this` is dropped. Error-complete it with E_NOTIMPL
+                // instead of the synchronous stub (which would leave
+                // pollers pending forever); its size/result companions
+                // then report the stored status.
+                "XUserGetGamerPictureAsync" if registry.service_index(DLL, name).is_none() => {
+                    let shared = Arc::clone(&self.inner);
+                    let state_ref = state_ref()?;
+                    registry.register_with_status(
+                        USER_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, memory| {
+                            async_complete_with(
+                                &shared, &state_ref, args, memory, args.r9, E_NOTIMPL,
+                            )
+                        },
+                    );
+                    registry
+                        .service_index(USER_SLOTS, name)
+                        .ok_or("interface slot registration missing")?
+                }
+                "XUserGetGamerPictureResultSize" | "XUserGetGamerPictureResult"
                     if registry.service_index(DLL, name).is_none() =>
                 {
                     let shared = Arc::clone(&self.inner);
@@ -3249,6 +3289,43 @@ impl PrivateRuntimeApi {
                         name,
                         ServiceStatus::Partial,
                         move |args, _, _| Ok(pkg_true(&shared, args)),
+                    );
+                }
+                // Mount-with-UI begin is `(this, package id, block)`: the
+                // block is r8. Error-complete with E_NOTIMPL instead of
+                // the synchronous stub, which would strand pollers
+                // pending forever (the reference model completes the
+                // block with its not-installed error).
+                "XPackageMountWithUiAsync" => {
+                    let state_ref = self
+                        .inner
+                        .lock()
+                        .map_err(|_| "private runtime state poisoned")?
+                        .state
+                        .clone();
+                    registry.register_with_status(
+                        PACKAGE_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, memory| {
+                            async_complete_with(
+                                &shared, &state_ref, args, memory, args.r8, E_NOTIMPL,
+                            )
+                        },
+                    );
+                }
+                "XPackageMountWithUiResult" => {
+                    let state_ref = self
+                        .inner
+                        .lock()
+                        .map_err(|_| "private runtime state poisoned")?
+                        .state
+                        .clone();
+                    registry.register_with_status(
+                        PACKAGE_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, _| Ok(async_status(&shared, &state_ref, args, args.rdx)),
                     );
                 }
                 "XPackageCloseInstallationMonitorHandle"
@@ -3842,10 +3919,14 @@ impl PrivateRuntimeApi {
         // sentinel, no save storage), remaining quota (documented quota,
         // all free), container/blob enumeration over an always-empty
         // provider (answers `S_OK`, callback never runs), container/update
-        // creation (opaque sentinels) and the close slots. Reads, writes,
-        // submit and delete stay `E_NOTIMPL` stubs rather than fabricating
-        // stored saves. Blocking variants (3, 7, 10, 27) stub as in the
-        // reference model.
+        // creation (opaque sentinels) and the close slots. The async
+        // read/delete/submit begins (21/11/28) error-complete their block
+        // with `E_NOTIMPL` instead of returning it synchronously without
+        // completing the block, which would strand pollers pending
+        // forever; no save data is fabricated (the provider stays the
+        // sentinel-only model above). Blocking variants (3, 7, 10, 27)
+        // and the synchronous blob write/delete slots stay sync stubs,
+        // as in the reference model.
         let state_ref = self
             .inner
             .lock()
@@ -3939,6 +4020,63 @@ impl PrivateRuntimeApi {
                                 memory,
                                 GAMESAVE_UPDATE_HANDLE,
                                 args.r8,
+                            )
+                        },
+                    );
+                    Ok(())
+                }
+                // Async begins whose block position the reference model's
+                // signatures pin down: delete (provider, name, block) =>
+                // r9; read (container, names, count, block) => first
+                // stack argument; submit (update, block) => r8. Each
+                // error-completes E_NOTIMPL; the result slots (12/22/29)
+                // take `(this, block)` and report the stored status.
+                11 => {
+                    let state_ref = state_ref.clone();
+                    registry.register_with_status(
+                        GAMESAVE_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, memory| {
+                            async_complete_with(
+                                &shared, &state_ref, args, memory, args.r9, E_NOTIMPL,
+                            )
+                        },
+                    );
+                    Ok(())
+                }
+                12 | 22 | 29 => {
+                    let state_ref = state_ref.clone();
+                    registry.register_with_status(
+                        GAMESAVE_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, _| Ok(async_status(&shared, &state_ref, args, args.rdx)),
+                    );
+                    Ok(())
+                }
+                21 => {
+                    let state_ref = state_ref.clone();
+                    registry.register_with_status(
+                        GAMESAVE_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, memory| {
+                            let block = args.get(4, memory).map_err(fault)?;
+                            async_complete_with(&shared, &state_ref, args, memory, block, E_NOTIMPL)
+                        },
+                    );
+                    Ok(())
+                }
+                28 => {
+                    let state_ref = state_ref.clone();
+                    registry.register_with_status(
+                        GAMESAVE_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, memory| {
+                            async_complete_with(
+                                &shared, &state_ref, args, memory, args.r8, E_NOTIMPL,
                             )
                         },
                     );
@@ -5504,6 +5642,95 @@ mod tests {
             S_OK
         );
         assert_eq!(memory.read_u64(0x10198).unwrap(), GAMESAVE_QUOTA_BYTES);
+    }
+
+    #[test]
+    fn stubbed_async_begins_error_complete_so_pollers_terminate() {
+        let (_state, registry, _private, mut memory) = setup();
+
+        // User slot 16 gamer-picture begin (block = r9), then its
+        // size/result companions (block = rdx) report the stored error
+        // instead of leaving the block pending.
+        let user = acquire_pair(&registry, &mut memory, &USER_CLASS, &USER_CLASS);
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, user, 16, 0xdead_beef, 0, 0x10900, 0),
+            S_OK
+        );
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, user, 17, 0x10900, 0x10910, 0, 0),
+            E_NOTIMPL
+        );
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, user, 18, 0x10900, 0, 0x10910, 0),
+            E_NOTIMPL
+        );
+
+        // Package slots 37/38 mount-with-UI (block = r8 at begin).
+        let package = acquire_pair(&registry, &mut memory, &PACKAGE_CLASS, &PACKAGE_IID);
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, package, 37, 0, 0x10940, 0, 0),
+            S_OK
+        );
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, package, 38, 0x10940, 0x10950, 0, 0),
+            E_NOTIMPL
+        );
+
+        // GameSave async begins: delete 11 (block = r9), read 21 (block =
+        // first stack argument), submit 28 (block = r8); results 12/22/29
+        // report the stored error.
+        let gamesave = acquire_pair(&registry, &mut memory, &GAMESAVE_CLASS, &GAMESAVE_CLASS);
+        assert_eq!(
+            dispatch_slot(
+                &registry,
+                &mut memory,
+                gamesave,
+                11,
+                GAMESAVE_PROVIDER_HANDLE,
+                0,
+                0x10980,
+                0
+            ),
+            S_OK
+        );
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, gamesave, 12, 0x10980, 0, 0, 0),
+            E_NOTIMPL
+        );
+        assert_eq!(
+            dispatch_slot(
+                &registry,
+                &mut memory,
+                gamesave,
+                21,
+                GAMESAVE_CONTAINER_HANDLE,
+                0,
+                0,
+                0x109c0
+            ),
+            S_OK
+        );
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, gamesave, 22, 0x109c0, 0, 0, 0),
+            E_NOTIMPL
+        );
+        assert_eq!(
+            dispatch_slot(
+                &registry,
+                &mut memory,
+                gamesave,
+                28,
+                GAMESAVE_UPDATE_HANDLE,
+                0x10a00,
+                0,
+                0
+            ),
+            S_OK
+        );
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, gamesave, 29, 0x10a00, 0, 0, 0),
+            E_NOTIMPL
+        );
     }
 
     #[test]

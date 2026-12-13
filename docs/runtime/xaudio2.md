@@ -204,6 +204,19 @@ voice destruction or final engine release while a callback is executing.
 Creation and destruction from inside a voice callback are refused.
 Callback-enabled destinations above 48 kHz are explicitly unsupported.
 
+An engine callback recorded with `RegisterForCallbacks` is delivered by the
+same worker: `OnProcessingPassStart` runs once per engine just before a
+rendered pass begins, before that engine's voice events, and
+`OnProcessingPassEnd` once per engine just after the pass ends, after the
+voice pass-end events. Registration is refused from inside any callback, an
+unfilled engine slot is skipped at dispatch, and an engine callback in flight
+blocks final engine release like a voice callback does. When opening the
+output or rendering a pass fails with a device-invalidated error, each
+affected engine instead receives `OnCriticalError` carrying that HRESULT
+after its voices' terminal errors; other render failures end the pass
+normally. Passes are not manufactured for an idle engine with no started
+voice and no WASAPI stream, so a silent engine produces no engine callbacks.
+
 The native driver owns a macOS DefaultOutput AudioUnit on a separate thread.
 It configures interleaved float PCM at 48 kHz and uses a fixed-capacity
 single-producer, single-consumer ring with atomic frame slots. Output is
@@ -226,6 +239,7 @@ the device before the ring drains.
 Public sources: [sample-rate conversions](https://learn.microsoft.com/en-us/windows/win32/xaudio2/xaudio2-sample-rate-conversions),
 [buffer start callback](https://learn.microsoft.com/en-us/windows/win32/api/xaudio2/nf-xaudio2-ixaudio2voicecallback-onbufferstart),
 [buffer end callback](https://learn.microsoft.com/en-us/windows/win32/api/xaudio2/nf-xaudio2-ixaudio2voicecallback-onbufferend),
+[engine callback](https://learn.microsoft.com/en-us/windows/win32/api/xaudio2/nn-xaudio2-ixaudio2enginecallback),
 [voice destruction](https://learn.microsoft.com/en-us/windows/win32/api/xaudio2/nf-xaudio2-ixaudio2voice-destroyvoice),
 [AudioUnit render callback](https://developer.apple.com/documentation/audiotoolbox/aurendercallback),
 [Apple Audio Unit programming guide](https://developer.apple.com/library/archive/documentation/MusicAudio/Conceptual/AudioUnitProgrammingGuide/TheAudioUnit/TheAudioUnit.html).
@@ -290,8 +304,11 @@ XENORA_AUDIO_OUTPUT=offline cargo test --locked -j 4 -p xenora-loader --test gue
 cargo test --locked -j 4 -p xenora-audio --test output native_finish_drains_a_paused_queue_and_disposes_the_owner -- --ignored
 ```
 
-Engine flags, effects, filters, WMA, XMA decoding, engine callback registration,
+Engine flags, effects, filters, WMA, XMA decoding,
 spatial audio, capture and commercial Xbox execution remain unsupported.
+Engine callbacks (`RegisterForCallbacks`) are recorded and delivered for the
+passes the worker renders, as described above; no idle-pass callbacks are
+manufactured for a silent engine.
 The real-time path has bounded processing and buffering, and the reported
 underrun and reject counters describe the actual output. No general latency
 or zero-xrun guarantee is made.

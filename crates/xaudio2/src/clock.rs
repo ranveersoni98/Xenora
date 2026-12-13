@@ -40,6 +40,23 @@ pub enum ProcessingEvent {
     PassEnd,
 }
 
+/// Notifications produced by one engine processing pass, as delivered to
+/// `IXAudio2EngineCallback`. Unlike [`ProcessingEvent`], which is keyed by
+/// voice, these fire once per engine per pass: `OnProcessingPassStart` just
+/// before the pass begins, `OnProcessingPassEnd` just after it ends, and
+/// `OnCriticalError` when a critical failure requires the engine to be shut
+/// down and restarted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngineProcessingEvent {
+    /// An audio processing pass is about to begin (`OnProcessingPassStart`).
+    PassStart,
+    /// An audio processing pass has ended (`OnProcessingPassEnd`).
+    PassEnd,
+    /// A critical error requires the engine to be closed down and restarted
+    /// (`OnCriticalError`), carrying the HRESULT of the failure.
+    CriticalError(u32),
+}
+
 fn scaled_ratio(source: &SourceState) -> u64 {
     (f64::from(source.frequency_ratio) * RATIO_SCALE as f64) as u64
 }
@@ -160,6 +177,62 @@ impl Runtime {
             }
         }
         Ok(events)
+    }
+
+    /// The engine-level event for the processing pass that is now open, or
+    /// an invalid-call error when no pass is active on a running clock.
+    pub fn engine_processing_pass_start(
+        &self,
+        engine: EngineId,
+    ) -> Result<EngineProcessingEvent, Error> {
+        let state = self
+            .engines
+            .get(engine.slot(), engine.generation())
+            .ok_or(Error::InvalidCall("the engine handle is no longer valid"))?;
+        if !state.clock_running || !state.processing_pass {
+            return Err(Error::InvalidCall(
+                "the engine has no active processing pass",
+            ));
+        }
+        Ok(EngineProcessingEvent::PassStart)
+    }
+
+    /// The engine-level event for the processing pass that is now ending,
+    /// or an invalid-call error when no pass is active.
+    pub fn engine_processing_pass_end(
+        &self,
+        engine: EngineId,
+    ) -> Result<EngineProcessingEvent, Error> {
+        let state = self
+            .engines
+            .get(engine.slot(), engine.generation())
+            .ok_or(Error::InvalidCall("the engine handle is no longer valid"))?;
+        if !state.processing_pass {
+            return Err(Error::InvalidCall(
+                "the engine has no active processing pass",
+            ));
+        }
+        Ok(EngineProcessingEvent::PassEnd)
+    }
+
+    /// The engine-level critical-error event carrying `error`, for a live
+    /// engine. A zero code is not an error and is refused. The engine need
+    /// not have an open pass: the failure that aborted the pass may already
+    /// have closed it.
+    pub fn engine_critical_error(
+        &self,
+        engine: EngineId,
+        error: u32,
+    ) -> Result<EngineProcessingEvent, Error> {
+        if error == 0 {
+            return Err(Error::InvalidArg(
+                "a critical engine error must carry an HRESULT",
+            ));
+        }
+        self.engines
+            .get(engine.slot(), engine.generation())
+            .ok_or(Error::InvalidCall("the engine handle is no longer valid"))?;
+        Ok(EngineProcessingEvent::CriticalError(error))
     }
 
     fn engine_clock_plan(&self, engine: EngineId) -> Result<(u32, Vec<VoiceId>), Error> {

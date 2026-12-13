@@ -7,7 +7,7 @@
 //! is not a benchmark or display-timing claim.
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -87,16 +87,310 @@ struct TimelineEntry {
 // entry is under the scheduler mutex or after ownership was consumed by wait.
 unsafe impl Send for TimelineEntry {}
 
-#[derive(Default)]
+type TimelineEvent = Retained<ProtocolObject<dyn MTLSharedEvent>>;
+
 struct TimelineState {
     next_submission: u64,
     next_values: [u64; 3],
     entries: BTreeMap<u64, TimelineEntry>,
+    chains: [FenceEpochChain<TimelineEvent>; 3],
 }
 
 impl TimelineState {
     fn in_flight(&self) -> usize {
         self.entries.values().filter(|entry| entry.pending).count()
+    }
+
+    fn chain_mut(&mut self, queue: MetalTimelineQueue) -> &mut FenceEpochChain<TimelineEvent> {
+        &mut self.chains[queue_slot(queue)]
+    }
+}
+
+/// A shared event usable as one epoch of a [`FenceEpochChain`].
+///
+/// The production implementation is a retained `MTLSharedEvent`; unit tests
+/// substitute a fake whose signaled value is a plain counter so epoch
+/// transitions can be checked without a Metal device. The fake proves the
+/// planning logic only, not GPU execution.
+pub trait TimelineSharedEvent: Clone {
+    fn signaled_value(&self) -> u64;
+    fn set_signaled_value(&self, value: u64);
+}
+
+impl TimelineSharedEvent for Retained<ProtocolObject<dyn MTLSharedEvent>> {
+    fn signaled_value(&self) -> u64 {
+        self.signaledValue()
+    }
+
+    fn set_signaled_value(&self, value: u64) {
+        self.setSignaledValue(value);
+    }
+}
+
+struct FenceEpoch<E> {
+    event: E,
+    /// `0` for CPU-initialised epochs (`raw == value`); `1` for GPU-rewound
+    /// or GPU-repeated epochs (`raw == 0` until the buffer signals
+    /// `first_target + 1`).
+    offset: u64,
+    first_target: u64,
+    last_target: u64,
+    waiters: Vec<u64>,
+}
+
+impl<E: TimelineSharedEvent> FenceEpoch<E> {
+    fn landed_value(&self) -> Option<u64> {
+        let raw = self.event.signaled_value();
+        if raw < self.offset {
+            return None;
+        }
+        if raw >= (1 << 62) {
+            return Some(self.last_target);
+        }
+        Some(raw - self.offset)
+    }
+}
+
+struct CarryWaiter<E> {
+    event: E,
+    raw: u64,
+    want: u64,
+}
+
+/// Epoch chain for one fence value space whose signaled value can rewind or
+/// repeat across cycles, which a single `MTLSharedEvent` cannot represent
+/// (`signaledValue` only increases).
+///
+/// A rewind or repeat starts a fresh shared event: offset `1` for a GPU
+/// signal (so signaling the rewind value itself does not land the new
+/// epoch), offset `0` for a CPU-initialised epoch (whose event is set to the
+/// signaled value at creation). Waiters registered on a superseded epoch
+/// are carried onto the old event and paid by the next signal at or above
+/// their value, both on the GPU (as an extra encoded signal) and on the CPU
+/// (as a direct `setSignaledValue`). Allocation for a new epoch happens
+/// before any epoch, waiter or carry state is mutated, so a failed
+/// allocation leaves the chain untouched and the signal retryable.
+pub struct FenceEpochChain<E> {
+    epochs: VecDeque<FenceEpoch<E>>,
+    carry_waiters: Vec<CarryWaiter<E>>,
+}
+
+impl<E: TimelineSharedEvent> FenceEpochChain<E> {
+    /// Start a chain in a CPU-initialised epoch at `initial`.
+    pub fn new(event: E, initial: u64) -> Self {
+        event.set_signaled_value(initial);
+        let mut epochs = VecDeque::with_capacity(2);
+        epochs.push_back(FenceEpoch {
+            event,
+            offset: 0,
+            first_target: initial,
+            last_target: initial,
+            waiters: Vec::new(),
+        });
+        Self {
+            epochs,
+            carry_waiters: Vec::new(),
+        }
+    }
+
+    /// Landed completed value: the last epoch that has landed, after
+    /// garbage-collecting landed prefix epochs and satisfied carry waiters.
+    pub fn completed(&mut self) -> u64 {
+        self.gc_and_completed()
+    }
+
+    fn gc_and_completed(&mut self) -> u64 {
+        let mut landed_idx = 0;
+        let mut current = 0;
+        for (index, epoch) in self.epochs.iter().enumerate() {
+            if let Some(value) = epoch.landed_value() {
+                landed_idx = index;
+                current = value;
+            }
+        }
+        if landed_idx > 0 {
+            self.epochs.drain(..landed_idx);
+        }
+        self.carry_waiters
+            .retain(|waiter| waiter.event.signaled_value() < waiter.raw);
+        current
+    }
+
+    fn retire_back_waiters(&mut self) {
+        let retired = self.epochs.back_mut().map(|epoch| {
+            (
+                epoch.event.clone(),
+                epoch.offset,
+                std::mem::take(&mut epoch.waiters),
+            )
+        });
+        if let Some((event, offset, waiters)) = retired {
+            for want in waiters {
+                let raw = want.saturating_add(offset);
+                if event.signaled_value() < raw {
+                    self.carry_waiters.push(CarryWaiter {
+                        event: event.clone(),
+                        raw,
+                        want,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Plan the `(event, raw)` pairs a GPU signal of `value` must signal,
+    /// starting a fresh epoch at offset `1` whenever `value` rewinds or
+    /// repeats the active epoch's last target. The new event is allocated
+    /// before any state changes; on allocation failure the chain is
+    /// unchanged and the error is returned.
+    pub fn encode_signal(
+        &mut self,
+        value: u64,
+        allocate: impl FnOnce() -> Option<E>,
+    ) -> Result<Vec<(E, u64)>, MetalError> {
+        self.gc_and_completed();
+        let needs_new_epoch = self
+            .epochs
+            .back()
+            .is_none_or(|epoch| value <= epoch.last_target);
+        let mut out = Vec::with_capacity(2);
+        if needs_new_epoch {
+            let event = allocate().ok_or_else(|| {
+                MetalError::new(
+                    "timeline fence signal",
+                    "newSharedEvent failed; fence state unchanged",
+                )
+            })?;
+            self.retire_back_waiters();
+            let raw = value.saturating_add(1);
+            out.push((event.clone(), raw));
+            self.epochs.push_back(FenceEpoch {
+                event,
+                offset: 1,
+                first_target: value,
+                last_target: value,
+                waiters: Vec::new(),
+            });
+        } else {
+            let epoch = self.epochs.back_mut().expect("back epoch checked above");
+            epoch.last_target = value;
+            epoch.waiters.retain(|&want| want > value);
+            out.push((epoch.event.clone(), value.saturating_add(epoch.offset)));
+        }
+        self.carry_waiters.retain(|waiter| {
+            if value >= waiter.want {
+                if waiter.event.signaled_value() < waiter.raw {
+                    out.push((waiter.event.clone(), waiter.raw));
+                }
+                false
+            } else {
+                waiter.event.signaled_value() < waiter.raw
+            }
+        });
+        Ok(out)
+    }
+
+    /// Plan the `(event, raw)` a wait for `want` must wait on, or `None`
+    /// when `want` is already satisfied with no pending rewind or repeat
+    /// epoch at or below `want`. A pending epoch blocks the satisfied fast
+    /// path even when a previous cycle reached `want`, so a wait never
+    /// passes on a stale cycle's value. Unsatisfied waits register on the
+    /// active epoch so a later rewind carries them instead of losing them.
+    pub fn encode_wait(&mut self, want: u64) -> Option<(E, u64)> {
+        if want == 0 {
+            return None;
+        }
+        let current = self.gc_and_completed();
+        if current >= want
+            && self
+                .epochs
+                .iter()
+                .skip(1)
+                .all(|epoch| epoch.first_target > want)
+        {
+            return None;
+        }
+        let epoch = self.epochs.back_mut()?;
+        let raw = want.saturating_add(epoch.offset);
+        if epoch.event.signaled_value() >= raw {
+            return None;
+        }
+        if !epoch.waiters.contains(&want) {
+            epoch.waiters.push(want);
+        }
+        Some((epoch.event.clone(), raw))
+    }
+
+    /// Whether `want` is satisfied now, with the pending-epoch guard of
+    /// [`Self::encode_wait`]. Unsatisfied checks register a waiter on the
+    /// active epoch, exactly as encoding the wait would.
+    pub fn wait_satisfied(&mut self, want: u64) -> bool {
+        self.encode_wait(want).is_none()
+    }
+
+    /// Signal `value` on the CPU, starting a fresh CPU-initialised epoch
+    /// at offset `0` when the value cannot advance the single active
+    /// epoch in place. The new event is allocated before any epoch or
+    /// waiter state is dropped; on allocation failure the chain is
+    /// unchanged and the error is returned, so the signal can be retried.
+    pub fn cpu_signal(
+        &mut self,
+        value: u64,
+        allocate: impl FnOnce() -> Option<E>,
+    ) -> Result<(), MetalError> {
+        self.gc_and_completed();
+        let can_advance_in_place = self.epochs.len() == 1
+            && self.epochs.back().is_some_and(|epoch| {
+                epoch.event.signaled_value() <= value.saturating_add(epoch.offset)
+            });
+        if can_advance_in_place {
+            let epoch = self.epochs.back_mut().expect("one epoch checked above");
+            let raw = value.saturating_add(epoch.offset);
+            if epoch.event.signaled_value() < raw {
+                epoch.event.set_signaled_value(raw);
+            }
+            epoch.last_target = epoch.last_target.max(value);
+            epoch.waiters.retain(|&want| want > value);
+        } else {
+            let event = allocate().ok_or_else(|| {
+                MetalError::new(
+                    "timeline fence signal",
+                    "newSharedEvent failed; fence state unchanged",
+                )
+            })?;
+            while let Some(mut epoch) = self.epochs.pop_back() {
+                let offset = epoch.offset;
+                for want in epoch.waiters.drain(..) {
+                    let raw = want.saturating_add(offset);
+                    if epoch.event.signaled_value() < raw {
+                        self.carry_waiters.push(CarryWaiter {
+                            event: epoch.event.clone(),
+                            raw,
+                            want,
+                        });
+                    }
+                }
+            }
+            event.set_signaled_value(value);
+            self.epochs.push_back(FenceEpoch {
+                event,
+                offset: 0,
+                first_target: value,
+                last_target: value,
+                waiters: Vec::new(),
+            });
+        }
+        self.carry_waiters.retain(|waiter| {
+            if value >= waiter.want {
+                if waiter.event.signaled_value() < waiter.raw {
+                    waiter.event.set_signaled_value(waiter.raw);
+                }
+                false
+            } else {
+                waiter.event.signaled_value() < waiter.raw
+            }
+        });
+        Ok(())
     }
 }
 
@@ -108,12 +402,10 @@ impl TimelineState {
 /// At most [`MAX_TIMELINE_IN_FLIGHT`] committed buffers may be incomplete.
 pub struct MetalTimeline {
     scheduler: u64,
+    device: Retained<ProtocolObject<dyn MTLDevice>>,
     compute_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     render_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     copy_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    compute_event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
-    render_event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
-    copy_event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
     compute_order: Mutex<()>,
     render_order: Mutex<()>,
     copy_order: Mutex<()>,
@@ -158,19 +450,27 @@ impl NativeCompute {
                 })?);
             }
             let mut events = events.into_iter();
+            let chains = [
+                FenceEpochChain::new(events.next().expect("three events"), 0),
+                FenceEpochChain::new(events.next().expect("three events"), 0),
+                FenceEpochChain::new(events.next().expect("three events"), 0),
+            ];
             let mut queues = queues.into_iter();
             Ok(MetalTimeline {
                 scheduler,
-                compute_event: events.next().expect("three events"),
-                render_event: events.next().expect("three events"),
-                copy_event: events.next().expect("three events"),
+                device: Retained::from(self.device()),
                 compute_queue: queues.next().expect("three queues"),
                 render_queue: queues.next().expect("three queues"),
                 copy_queue: queues.next().expect("three queues"),
                 compute_order: Mutex::default(),
                 render_order: Mutex::default(),
                 copy_order: Mutex::default(),
-                state: Mutex::default(),
+                state: Mutex::new(TimelineState {
+                    next_submission: 0,
+                    next_values: [0; 3],
+                    entries: BTreeMap::new(),
+                    chains,
+                }),
             })
         })
     }
@@ -298,12 +598,13 @@ impl MetalTimeline {
         })
     }
 
-    /// Completed value currently visible on a queue's shared event.
+    /// Completed value currently visible on a queue's timeline. Reads the
+    /// landed epoch value, so a rewound or repeated epoch reports its new
+    /// cycle's progress instead of a previous cycle's raw signaled value.
     pub fn completed_value(&self, queue: MetalTimelineQueue) -> u64 {
         let mut state = self.state();
         self.retire_locked(&mut state);
-        drop(state);
-        self.event(queue).signaledValue()
+        state.chain_mut(queue).completed()
     }
 
     /// Number of committed or reserved command buffers not known complete.
@@ -409,7 +710,7 @@ impl MetalTimeline {
         let budget = timeout.min(TIMELINE_WAIT_LIMIT);
         let started = Instant::now();
         loop {
-            {
+            let planned_wait = {
                 let mut state = self.state();
                 self.retire_locked(&mut state);
                 let Some(entry) = state.entries.get(&id) else {
@@ -424,7 +725,8 @@ impl MetalTimeline {
                     result.wait_seconds = started.elapsed().as_secs_f64();
                     return Ok(Some(result));
                 }
-            }
+                state.chain_mut(queue).encode_wait(value)
+            };
             if started.elapsed() >= budget {
                 return Ok(None);
             }
@@ -432,8 +734,15 @@ impl MetalTimeline {
             let millis = u64::try_from(remaining.max(Duration::from_millis(1)).as_millis())
                 .unwrap_or(1)
                 .min(10);
-            self.event(queue)
-                .waitUntilSignaledValue_timeoutMS(value, millis);
+            match planned_wait {
+                Some((event, raw)) => {
+                    event.waitUntilSignaledValue_timeoutMS(raw, millis);
+                }
+                // Satisfied per the pending-epoch guard but the command
+                // status is not terminal yet; re-check retirement shortly
+                // instead of spinning on an already-signaled event.
+                None => std::thread::sleep(Duration::from_millis(1).min(remaining)),
+            }
         }
     }
 
@@ -446,13 +755,27 @@ impl MetalTimeline {
     ) -> Result<(), MetalError> {
         hold_dependencies_on_cpu(
             waits,
-            |queue| self.event(queue).signaledValue(),
+            |wait| self.dependency_satisfied(wait),
             |wait| {
-                self.event(wait.queue)
-                    .waitUntilSignaledValue_timeoutMS(wait.value, DEPENDENCY_POLL_MS);
+                let planned = {
+                    let mut state = self.state();
+                    state.chain_mut(wait.queue).encode_wait(wait.value)
+                };
+                if let Some((event, raw)) = planned {
+                    event.waitUntilSignaledValue_timeoutMS(raw, DEPENDENCY_POLL_MS);
+                }
             },
             |wait| self.check_dependency_blocker(wait),
         )
+    }
+
+    /// Whether a dependency is satisfied on its queue's epoch chain,
+    /// with the pending-epoch guard: a previous cycle's landed value
+    /// never satisfies a wait while a rewind or repeat epoch at or below
+    /// the waited value is still pending.
+    fn dependency_satisfied(&self, wait: &MetalTimelineDependency) -> bool {
+        let mut state = self.state();
+        state.chain_mut(wait.queue).wait_satisfied(wait.value)
     }
 
     /// Fail a CPU-held wait whose producer can never signal: it completed
@@ -463,7 +786,7 @@ impl MetalTimeline {
     /// is re-checked first because a producer may complete and be collected
     /// between the caller's check and this one.
     fn check_dependency_blocker(&self, wait: &MetalTimelineDependency) -> Result<(), MetalError> {
-        if self.event(wait.queue).signaledValue() >= wait.value {
+        if self.dependency_satisfied(wait) {
             return Ok(());
         }
         let mut state = self.state();
@@ -518,16 +841,35 @@ impl MetalTimeline {
         // caller's cross-queue dependencies. Value zero is the shared event's
         // initial state, so the first submission proceeds immediately.
         // Cross-queue waits passed the CPU hold in `submit` before this
-        // buffer existed, and signaled values are monotonic, so the waits
-        // encoded below are already satisfied and cannot age into Metal's
-        // event-wait timeout; they are retained so the satisfied fast path
-        // encodes exactly as before.
-        command.encodeWaitForEvent_value((*self.event(queue)).as_ref(), value - 1);
-        for wait in waits {
-            command.encodeWaitForEvent_value((*self.event(wait.queue)).as_ref(), wait.value);
+        // buffer existed, so their epoch plans below are already satisfied
+        // and encode no GPU wait that could age into Metal's event-wait
+        // timeout; an unsatisfied plan (for example the same-queue
+        // predecessor) encodes its wait on the active epoch event at the
+        // epoch's raw value, and carried waiters from a superseded epoch
+        // are paid by extra signals after the encode callback.
+        let (wait_targets, signal_targets) = {
+            let mut state = self.state();
+            let mut wait_targets = Vec::new();
+            if let Some(target) = state.chain_mut(queue).encode_wait(value - 1) {
+                wait_targets.push(target);
+            }
+            for wait in waits {
+                if let Some(target) = state.chain_mut(wait.queue).encode_wait(wait.value) {
+                    wait_targets.push(target);
+                }
+            }
+            let signal_targets = state
+                .chain_mut(queue)
+                .encode_signal(value, || self.device.newSharedEvent())?;
+            (wait_targets, signal_targets)
+        };
+        for (event, raw) in &wait_targets {
+            command.encodeWaitForEvent_value((*event).as_ref(), *raw);
         }
         encode(&command)?;
-        command.encodeSignalEvent_value((*self.event(queue)).as_ref(), value);
+        for (event, raw) in &signal_targets {
+            command.encodeSignalEvent_value((*event).as_ref(), *raw);
+        }
         Ok(command)
     }
 
@@ -580,14 +922,6 @@ impl MetalTimeline {
         }
     }
 
-    fn event(&self, queue: MetalTimelineQueue) -> &ProtocolObject<dyn MTLSharedEvent> {
-        match queue {
-            MetalTimelineQueue::Compute => &self.compute_event,
-            MetalTimelineQueue::Render => &self.render_event,
-            MetalTimelineQueue::Copy => &self.copy_event,
-        }
-    }
-
     fn order_lock(&self, queue: MetalTimelineQueue) -> &Mutex<()> {
         match queue {
             MetalTimelineQueue::Compute => &self.compute_order,
@@ -601,16 +935,16 @@ impl MetalTimeline {
     }
 }
 
-/// First dependency whose queue event has not yet signaled the waited
-/// value, in list order. `None` is the satisfied fast path: every waited
-/// value is at or below its queue's signaled value.
-fn first_unsatisfied<'a>(
+/// First dependency in list order that `satisfied_of` does not yet report
+/// satisfied. `None` is the satisfied fast path. The predicate is the
+/// epoch chain's guarded check, not a raw signaled-value comparison, so
+/// a previous cycle's value cannot release the hold across a pending
+/// rewind or repeat epoch.
+fn first_not_satisfied<'a>(
     waits: &'a [MetalTimelineDependency],
-    signaled_of: &dyn Fn(MetalTimelineQueue) -> u64,
+    satisfied_of: &dyn Fn(&MetalTimelineDependency) -> bool,
 ) -> Option<&'a MetalTimelineDependency> {
-    waits
-        .iter()
-        .find(|wait| signaled_of(wait.queue) < wait.value)
+    waits.iter().find(|wait| !satisfied_of(wait))
 }
 
 /// Hold dependencies on the CPU until all are signaled. Each round checks
@@ -621,16 +955,16 @@ fn first_unsatisfied<'a>(
 /// while a producer that can never signal fails via `check_blocker`.
 fn hold_dependencies_on_cpu<F, W, B>(
     waits: &[MetalTimelineDependency],
-    signaled_of: F,
+    satisfied_of: F,
     wait_slice: W,
     check_blocker: B,
 ) -> Result<(), MetalError>
 where
-    F: Fn(MetalTimelineQueue) -> u64,
+    F: Fn(&MetalTimelineDependency) -> bool,
     W: Fn(&MetalTimelineDependency),
     B: Fn(&MetalTimelineDependency) -> Result<(), MetalError>,
 {
-    while let Some(wait) = first_unsatisfied(waits, &signaled_of) {
+    while let Some(wait) = first_not_satisfied(waits, &satisfied_of) {
         check_blocker(wait)?;
         wait_slice(wait);
     }
@@ -731,11 +1065,12 @@ impl Drop for MetalTimelineSubmission<'_> {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::sync::{Arc, Mutex};
 
     use super::{
-        DEPENDENCY_POLL_MS, MAX_TIMELINE_DEPENDENCIES, MetalError, MetalTimelineDependency,
-        MetalTimelineQueue, first_unsatisfied, hold_dependencies_on_cpu,
-        validate_timeline_dependencies,
+        DEPENDENCY_POLL_MS, FenceEpochChain, MAX_TIMELINE_DEPENDENCIES, MetalError,
+        MetalTimelineDependency, MetalTimelineQueue, TimelineSharedEvent, first_not_satisfied,
+        hold_dependencies_on_cpu, validate_timeline_dependencies,
     };
 
     fn dependency(scheduler: u64, value: u64) -> MetalTimelineDependency {
@@ -786,17 +1121,18 @@ mod tests {
             MetalTimelineQueue::Render => 12,
             MetalTimelineQueue::Copy => 9,
         };
-        assert!(first_unsatisfied(&waits, &signaled_of).is_none());
+        let satisfied_of = |wait: &MetalTimelineDependency| signaled_of(wait.queue) >= wait.value;
+        assert!(first_not_satisfied(&waits, &satisfied_of).is_none());
         let waits_taken = Cell::new(0_u64);
         hold_dependencies_on_cpu(
             &waits,
-            signaled_of,
+            satisfied_of,
             |_| waits_taken.set(waits_taken.get() + 1),
             |_| Ok(()),
         )
         .expect("signaled dependencies hold for zero slices");
         assert_eq!(waits_taken.get(), 0, "fast path must not wait at all");
-        assert!(first_unsatisfied(&[], &signaled_of).is_none());
+        assert!(first_not_satisfied(&[], &satisfied_of).is_none());
     }
 
     #[test]
@@ -811,7 +1147,8 @@ mod tests {
             MetalTimelineQueue::Render => 1,
             MetalTimelineQueue::Copy => 0,
         };
-        let blocked = first_unsatisfied(&waits, &signaled_of).expect("render dep unsatisfied");
+        let satisfied_of = |wait: &MetalTimelineDependency| signaled_of(wait.queue) >= wait.value;
+        let blocked = first_not_satisfied(&waits, &satisfied_of).expect("render dep unsatisfied");
         assert_eq!(blocked.queue, MetalTimelineQueue::Render);
         assert_eq!(blocked.value, 2);
     }
@@ -828,7 +1165,7 @@ mod tests {
         let waits = [dependency_on(MetalTimelineQueue::Render, 7, 4)];
         hold_dependencies_on_cpu(
             &waits,
-            |_| signaled.get(),
+            |wait| signaled.get() >= wait.value,
             |_| {
                 let elapsed = slices.get() + 1;
                 slices.set(elapsed);
@@ -843,7 +1180,7 @@ mod tests {
             slices.get() * u64::from(DEPENDENCY_POLL_MS) > 5_000,
             "hold released before the simulated long delay elapsed"
         );
-        assert!(first_unsatisfied(&waits, &|_| signaled.get()).is_none());
+        assert!(first_not_satisfied(&waits, &|wait| signaled.get() >= wait.value).is_none());
     }
 
     #[test]
@@ -853,7 +1190,7 @@ mod tests {
         let waits = [dependency_on(MetalTimelineQueue::Compute, 7, 2)];
         let error = hold_dependencies_on_cpu(
             &waits,
-            |_| 0,
+            |_| false,
             |_| slices.set(slices.get() + 1),
             |_| {
                 let check = checks.get() + 1;
@@ -876,5 +1213,262 @@ mod tests {
         let error =
             validate_timeline_dependencies(7, &waits).expect_err("excess dependency list accepted");
         assert_eq!(error.operation, "timeline dependencies");
+    }
+
+    /// Fake shared event for epoch planning tests. `signaled` plays the raw
+    /// `MTLSharedEvent.signaledValue`; tests land GPU signals by setting it
+    /// to the planned raw value. Simulation only: no Metal device is used.
+    #[derive(Clone, Debug, Default)]
+    struct FakeEvent(Arc<Mutex<u64>>);
+
+    impl FakeEvent {
+        fn new(value: u64) -> Self {
+            Self(Arc::new(Mutex::new(value)))
+        }
+
+        fn is(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.0, &other.0)
+        }
+    }
+
+    impl TimelineSharedEvent for FakeEvent {
+        fn signaled_value(&self) -> u64 {
+            *self.0.lock().expect("fake event lock")
+        }
+
+        fn set_signaled_value(&self, value: u64) {
+            *self.0.lock().expect("fake event lock") = value;
+        }
+    }
+
+    /// Simulate the GPU executing planned signal commands in order.
+    fn gpu_land(targets: &[(FakeEvent, u64)]) {
+        for (event, raw) in targets {
+            event.set_signaled_value(*raw);
+        }
+    }
+
+    fn fake_chain(initial: u64) -> FenceEpochChain<FakeEvent> {
+        FenceEpochChain::new(FakeEvent::new(initial), initial)
+    }
+
+    #[test]
+    fn cpu_rewind_then_wait_waits_for_the_new_cycle() {
+        // Simulation only, mirroring the BMV CPU-rewind rounds: a fence
+        // signaled to 5, rewound to 0 on the CPU and signaled to 1 again
+        // must keep waiting for each new cycle's buffer even though a
+        // single shared event's raw value only ever reached 5 before.
+        let mut chain = fake_chain(5);
+        assert_eq!(chain.completed(), 5);
+        for _round in 1..=2 {
+            chain
+                .cpu_signal(0, || Some(FakeEvent::new(0)))
+                .expect("CPU rewind allocates a fresh epoch");
+            assert_eq!(chain.completed(), 0, "rewound fence reads the new cycle");
+            let wait = chain
+                .encode_wait(1)
+                .expect("new-cycle wait must park on the new epoch, not the old 5");
+            assert_eq!(wait.1, 1, "CPU-initialised epoch has offset 0");
+            assert!(!chain.wait_satisfied(1));
+            let signals = chain
+                .encode_signal(1, || panic!("in-place signal must not allocate"))
+                .expect("producer signals 1 in the rewound epoch");
+            assert!(!chain.wait_satisfied(1), "wait passes only once landed");
+            gpu_land(&signals);
+            assert_eq!(chain.completed(), 1);
+            assert!(chain.wait_satisfied(1));
+            assert!(chain.encode_wait(1).is_none());
+        }
+    }
+
+    #[test]
+    fn gpu_rewind_and_repeat_cycles_wait_for_each_new_epoch() {
+        // Simulation only, mirroring the BMV pipelined GPU-rewind shape:
+        // Signal(0) starts an offset-1 epoch (its raw signal is 1, landed
+        // value 0), then a gated Signal(1) lands at raw 2. Repeating
+        // Signal(1) at the same value likewise starts a new epoch, and
+        // the pending-epoch guard keeps a wait for 1 from passing on the
+        // previous cycle's landed 1 until the repeat actually lands.
+        let mut chain = fake_chain(0);
+        let first = chain
+            .encode_signal(1, || panic!("first signal advances in place"))
+            .expect("signal 1");
+        gpu_land(&first);
+        assert_eq!(chain.completed(), 1);
+
+        let rewind = chain
+            .encode_signal(0, || Some(FakeEvent::new(0)))
+            .expect("GPU rewind allocates a fresh epoch");
+        assert_eq!(rewind[0].1, 1, "rewind epoch raw is value + offset 1");
+        gpu_land(&rewind);
+        assert_eq!(chain.completed(), 0, "landed rewind reports the new cycle");
+        let wait = chain
+            .encode_wait(1)
+            .expect("wait for the new cycle's 1 must park on the new epoch");
+        assert_eq!(wait.1, 2, "offset-1 epoch waits at raw want + 1");
+        assert!(!chain.wait_satisfied(1));
+
+        let signal = chain
+            .encode_signal(1, || panic!("rewound epoch advances in place"))
+            .expect("signal 1 in the rewound epoch");
+        assert_eq!(signal[0].1, 2, "offset-1 epoch signals at raw value + 1");
+        assert!(!chain.wait_satisfied(1), "wait passes only once landed");
+        gpu_land(&signal);
+        assert_eq!(chain.completed(), 1);
+        assert!(chain.wait_satisfied(1));
+
+        // Repeat: Signal(1) again is `value <= last_target`, so it starts
+        // another offset-1 epoch and the old landed 1 must not satisfy
+        // waits while that epoch is pending.
+        let repeat = chain
+            .encode_signal(1, || Some(FakeEvent::new(0)))
+            .expect("repeated signal allocates a fresh epoch");
+        assert_eq!(repeat[0].1, 2);
+        assert!(
+            !chain.wait_satisfied(1),
+            "pending repeat epoch blocks the stale satisfied fast path"
+        );
+        let wait = chain
+            .encode_wait(1)
+            .expect("wait must park on the repeat epoch");
+        assert!(wait.0.is(&repeat[0].0));
+        gpu_land(&repeat);
+        assert_eq!(chain.completed(), 1);
+        assert!(chain.wait_satisfied(1));
+    }
+
+    #[test]
+    fn waiter_registered_before_rewind_is_carried_and_paid_by_next_signal() {
+        // Simulation only, mirroring the BMV carry shape: the consumer
+        // encodes Wait(1) before the producer queues Signal(0) then a
+        // gated Signal(1). Signal(0) must not wake the wait, and
+        // Signal(1) must wake it across epochs by paying the carried
+        // waiter on the superseded event.
+        let mut chain = fake_chain(0);
+        let consumer_wait = chain
+            .encode_wait(1)
+            .expect("consumer wait parks on epoch 0");
+        let old_event = consumer_wait.0.clone();
+        assert_eq!(consumer_wait.1, 1);
+
+        let rewind = chain
+            .encode_signal(0, || Some(FakeEvent::new(0)))
+            .expect("GPU rewind allocates a fresh epoch");
+        gpu_land(&rewind);
+        assert_eq!(
+            old_event.signaled_value(),
+            0,
+            "Signal(0) must not wake the pre-queued Wait(1)"
+        );
+        assert_eq!(chain.completed(), 0);
+
+        let signals = chain
+            .encode_signal(1, || panic!("rewound epoch advances in place"))
+            .expect("gated Signal(1)");
+        assert!(
+            signals
+                .iter()
+                .any(|(event, raw)| event.is(&old_event) && *raw == consumer_wait.1),
+            "Signal(1) must pay the carried waiter on the old event"
+        );
+        gpu_land(&signals);
+        assert!(old_event.signaled_value() >= consumer_wait.1);
+        assert!(chain.wait_satisfied(1));
+
+        // CPU variant: cpu_signal pays carried waiters directly on the
+        // old event instead of returning signal targets.
+        let mut chain = fake_chain(0);
+        let consumer_wait = chain.encode_wait(1).expect("wait parks on epoch 0");
+        let old_event = consumer_wait.0.clone();
+        chain
+            .cpu_signal(0, || Some(FakeEvent::new(0)))
+            .expect("CPU rewind");
+        assert_eq!(
+            old_event.signaled_value(),
+            0,
+            "CPU rewind must not release the wait"
+        );
+        chain
+            .cpu_signal(1, || panic!("in-place CPU signal must not allocate"))
+            .expect("CPU Signal(1)");
+        assert_eq!(
+            old_event.signaled_value(),
+            consumer_wait.1,
+            "CPU Signal(1) pays the carried waiter in place"
+        );
+        assert!(chain.wait_satisfied(1));
+    }
+
+    #[test]
+    fn cpu_signal_allocation_failure_preserves_chain_and_waiters() {
+        // Simulation only: allocating the replacement epoch happens
+        // before any epoch or waiter state is dropped, so a failed CPU
+        // rewind leaves the fence at its previous completed value with
+        // its registered waiter intact and the signal retryable.
+        let mut chain = fake_chain(5);
+        assert!(
+            chain.encode_wait(7).is_some(),
+            "waiter registers on the active epoch"
+        );
+        let error = chain
+            .cpu_signal(0, || None)
+            .expect_err("allocation failure must fail the CPU rewind");
+        assert_eq!(error.operation, "timeline fence signal");
+        assert_eq!(chain.completed(), 5, "completed value is unchanged");
+        assert_eq!(chain.epochs.len(), 1, "active epoch is not dropped");
+        assert_eq!(
+            chain.epochs.back().expect("active epoch").waiters,
+            vec![7],
+            "registered waiter is not lost or prematurely carried"
+        );
+        assert!(chain.carry_waiters.is_empty());
+
+        // Retrying with allocation available succeeds and carries the
+        // still-unsatisfied waiter instead of dropping it.
+        chain
+            .cpu_signal(0, || Some(FakeEvent::new(0)))
+            .expect("retried CPU rewind");
+        assert_eq!(chain.completed(), 0);
+        assert_eq!(
+            chain.carry_waiters.len(),
+            1,
+            "waiter 7 is carried, not lost"
+        );
+        assert_eq!(chain.carry_waiters[0].want, 7);
+    }
+
+    #[test]
+    fn gpu_encode_signal_allocation_failure_preserves_chain_and_waiters() {
+        // Simulation only: the GPU encode path likewise allocates its
+        // fresh epoch before retiring waiters, so a failed allocation
+        // neither drops the active epoch nor strands its waiters in the
+        // carry list, and a later in-place signal still works.
+        let mut chain = fake_chain(5);
+        assert!(
+            chain.encode_wait(7).is_some(),
+            "waiter registers on the active epoch"
+        );
+        let error = chain
+            .encode_signal(0, || None)
+            .expect_err("allocation failure must fail the GPU rewind");
+        assert_eq!(error.operation, "timeline fence signal");
+        assert_eq!(chain.completed(), 5, "completed value is unchanged");
+        assert_eq!(chain.epochs.len(), 1, "active epoch is not dropped");
+        assert_eq!(
+            chain.epochs.back().expect("active epoch").waiters,
+            vec![7],
+            "waiter stays on the active epoch"
+        );
+        assert!(
+            chain.carry_waiters.is_empty(),
+            "no waiter is carried by a signal that never allocated"
+        );
+
+        let signals = chain
+            .encode_signal(7, || panic!("in-place signal must not allocate"))
+            .expect("in-place signal after the failed rewind");
+        gpu_land(&signals);
+        assert_eq!(chain.completed(), 7);
+        assert!(chain.wait_satisfied(7));
     }
 }

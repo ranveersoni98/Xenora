@@ -16188,8 +16188,9 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::basic_iostream_ctor(&mut context, a0, a1)?;
+        let result: u64 = handlers::basic_iostream_ctor(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

@@ -1331,6 +1331,20 @@ fn xcviii_ctype_method(
     a: &crate::imports::Win64Args,
     m: &mut GuestMemory,
 ) -> Result<u64, ExitReason> {
+    // Scalar-shaped calls landing on Range slots (wr18: guest
+    // WidenScalar call reached WidenRange with rdx=ch, r8=0): the
+    // guest facet vtable layout is one slot narrower than our base
+    // table, so scalar calls shift onto the preceding Range slot.
+    // A range call always carries a nonzero end pointer, so r8 == 0
+    // is unambiguous: delegate to the Scalar logic.
+    if a.r8 == 0 {
+        match index {
+            4 => return xcvii_case(a.rdx as u16, false).map(u64::from),
+            6 => return xcvii_case(a.rdx as u16, true).map(u64::from),
+            8 => return xcvii_widen(a.rdx as u8).map(u64::from),
+            _ => {}
+        }
+    }
     match index {
         0 => {
             // is(first,last,mask_destination)

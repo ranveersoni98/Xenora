@@ -1352,7 +1352,11 @@ impl Scheduler {
                 .notification = Some(notification);
         }
         self.state.hooks.take_switch();
-        let result = engine.run_slice(&mut cpu, memory, limit);
+        let result = crate::graphics::GraphicsContext::with_guest_write_epochs(
+            &self.state.graphics,
+            memory,
+            |memory| engine.run_slice(&mut cpu, memory, limit),
+        );
         // Sample before the exit-reason match consumes the flag: any signal
         // this slice made may complete another thread's wait next turn.
         self.note_signal_if_requested();

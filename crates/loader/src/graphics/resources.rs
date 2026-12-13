@@ -324,6 +324,7 @@ impl GraphicsContext {
                 data: shadow,
                 texture_format,
                 rendered_epoch: 0,
+                guest_write_epoch: 0,
                 phoenix_v36_4_clear_epoch: 0,
                 presented_epoch: 0,
                 draw_count_since_present: 0,

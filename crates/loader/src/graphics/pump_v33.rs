@@ -5,20 +5,51 @@ impl GraphicsContext {
     // Virtual timestamp domain: exactly the clock used by the existing
     // QueueGetClockCalibration / 100 MHz QueueGetTimestampFrequency. It is
     // sampled at execution, NOT recording. Not a native GPU cycle counter.
+    #[cfg(test)]
     pub(crate) fn phoenix_v33b_record_timestamp(
         &mut self,
         list: GraphicsHandle,
         memory: &GuestMemory,
         address: u64,
     ) -> Result<(), GraphicsError> {
-        if address == 0 || address % 8 != 0 || address.checked_add(8).is_none() {
+        self.record_guest_timestamp(list, memory, address, 8)
+    }
+
+    pub(crate) fn record_guest_timestamp(
+        &mut self, list: GraphicsHandle, memory: &GuestMemory, address: u64, width: u8,
+    ) -> Result<(), GraphicsError> {
+        if !matches!(width, 4 | 8) || address == 0 || !address.is_multiple_of(u64::from(width)) {
             return Err(GraphicsError::InvalidDescriptor);
         }
-        memory.check_write(address, 8)?;
+        memory.check_write(address, usize::from(width))?;
         self.recording_list(list)?
             .commands
-            .push(GraphicsCommand::PhoenixV33bTimestamp { address });
+            .push(GraphicsCommand::PhoenixV33bTimestamp { address, width });
         Ok(())
+    }
+
+    fn guest_timestamp(width: u8) -> u64 {
+        let ticks = monotonic_nanos() / 10;
+        if width == 4 { ticks & u64::from(u32::MAX) } else { ticks }
+    }
+
+    fn guest_wait_met(
+        memory: &GuestMemory, address: u64, width: u8,
+        comparison: u32, value: u64, mask: u64,
+    ) -> Result<bool, GraphicsError> {
+        if !(1..=8).contains(&comparison) {
+            return Ok(true);
+        }
+        let observed = match width {
+            4 => memory.read_u32(address).map(u64::from),
+            8 => memory.read_u64(address),
+            _ => return Err(GraphicsError::InvalidDescriptor),
+        };
+        match observed {
+            Ok(word) => Ok(phoenix_v30_compare(comparison, word & mask, value).unwrap_or(true)),
+            Err(MemoryError::UnmappedAddress(_)) => Ok(true),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn phoenix_v33_memory_only(&self, list: GraphicsHandle) -> bool {
@@ -46,7 +77,7 @@ impl GraphicsContext {
         queue: GraphicsHandle,
         lists: &[GraphicsHandle],
     ) -> Result<(), GraphicsError> {
-        if lists.len() > 64 || self.frame.pending_on(queue) {
+        if lists.len() > MAX_SUBMISSION_LISTS || self.frame.pending_on(queue) {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
         let q = self
@@ -62,7 +93,8 @@ impl GraphicsContext {
         {
             return Err(GraphicsError::SubmissionFailed);
         }
-        if q.phoenix_v33_jobs.len().saturating_add(lists.len()) > 4096 {
+        if q.phoenix_v33_jobs.len().saturating_add(q.phoenix_v36_jobs.len())
+            .saturating_add(lists.len()) > MAX_SUBMISSION_LISTS {
             return Err(GraphicsError::FenceLimitExceeded);
         }
         for (i, &list) in lists.iter().enumerate() {
@@ -202,14 +234,7 @@ impl GraphicsContext {
                         value,
                         mask,
                     } => {
-                        let observed = match width {
-                            4 => u64::from(memory.read_u32(address)?),
-                            8 => memory.read_u64(address)?,
-                            _ => return Err(GraphicsError::InvalidDescriptor),
-                        };
-                        if !phoenix_v30_compare(comparison, observed & mask, value)
-                            .ok_or(GraphicsError::InvalidDescriptor)?
-                        {
+                        if !Self::guest_wait_met(memory, address, width, comparison, value, mask)? {
                             return Ok(false);
                         }
                     }
@@ -220,12 +245,12 @@ impl GraphicsContext {
                     } => {
                         Self::phoenix_v33_store(&mut self.resources, memory, address, width, value)?
                     }
-                    GraphicsCommand::PhoenixV33bTimestamp { address } => Self::phoenix_v33_store(
+                    GraphicsCommand::PhoenixV33bTimestamp { address, width } => Self::phoenix_v33_store(
                         &mut self.resources,
                         memory,
                         address,
-                        8,
-                        monotonic_nanos() / 10,
+                        width,
+                        Self::guest_timestamp(width),
                     )?,
                     _ => {
                         return Err(GraphicsError::Unsupported(
@@ -414,5 +439,35 @@ mod phoenix_v33_fail_drain_tests {
         assert_eq!(g.poll_ready_fence_events().unwrap(), vec![0xdef]);
         assert!(!g.phoenix_v33_pending(q));
         assert!(g.queues[&q].phoenix_v33_failed);
+    }
+
+    // Submission cap: an 88-list batch of marker-only (single-write)
+    // memory lists is admitted as one submission through the V33 queue,
+    // every write lands, and all 88 lists retire.
+    #[test]
+    fn phoenix_v33_submit_accepts_88_marker_only_lists() {
+        let mut g = GraphicsContext::new();
+        let d = g.create_device().unwrap();
+        let a = g
+            .create_command_allocator(d, CommandListType::Direct)
+            .unwrap();
+        let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+        let mut m = GuestMemory::new();
+        m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let mut lists = Vec::new();
+        for i in 0..88u64 {
+            let list = g.create_command_list(d, a, CommandListType::Direct).unwrap();
+            g.phoenix_v30_record_write(list, &m, 0x10000 + i * 4, 4, 1000 + i)
+                .unwrap();
+            g.close_command_list(list).unwrap();
+            lists.push(list);
+        }
+        g.phoenix_v33_enqueue(q, &lists).unwrap();
+        g.phoenix_v33_pump(&mut m).unwrap();
+        assert!(!g.phoenix_v33_pending(q));
+        assert_eq!(g.queue_retired_submissions(q).unwrap(), 88);
+        assert_eq!(m.read_u32(0x10000).unwrap(), 1000);
+        assert_eq!(m.read_u32(0x10000 + 87 * 4).unwrap(), 1087);
     }
 }

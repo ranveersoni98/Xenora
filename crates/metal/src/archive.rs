@@ -562,6 +562,7 @@ fn open_or_create_archive_object(
 /// log line, no per-build retry) and leave the shard unloaded; searches
 /// then miss on this shard and compile from source.
 fn ensure_archive_object(inner: &ArchiveInner, state: &mut ArchiveState) -> bool {
+    state.last_search = Instant::now();
     if inner
         .archive
         .lock()
@@ -767,6 +768,7 @@ fn clone_archive_object_from(
 
 /// Mutable per-shard state, guarded by [`ArchiveInner::state`]'s mutex.
 struct ArchiveState {
+    last_search: Instant,
     stats: BinaryArchiveStats,
     /// Cumulative telemetry of this shard object before its last
     /// self-replacement after a periodic save (see
@@ -1335,6 +1337,7 @@ impl PipelineBinaryArchive {
                     periodic_save_path: std::sync::Mutex::new(None),
                     shader_validation,
                     state: std::sync::Mutex::new(ArchiveState {
+                        last_search: Instant::now(),
                         stats: BinaryArchiveStats {
                             opened_existing,
                             archive_lookups: 0,
@@ -1391,6 +1394,7 @@ impl PipelineBinaryArchive {
                 periodic_save_path: std::sync::Mutex::new(None),
                 shader_validation: current_shader_validation(),
                 state: std::sync::Mutex::new(ArchiveState {
+                    last_search: Instant::now(),
                     stats: BinaryArchiveStats::default(),
                     stats_base: BinaryArchiveStats::default(),
                     autosave_failed: false,
@@ -1403,6 +1407,59 @@ impl PipelineBinaryArchive {
                 dropped_saves: AtomicU64::new(0),
             }),
         })
+    }
+
+    /// A cold dirty shard first goes through the existing single-writer
+    /// queue. On success keep its path and counters without reopening it.
+    pub(crate) fn trim_if_idle(&self, pressure: bool) {
+        let Ok(mut state) = self.inner.state.try_lock() else {
+            return;
+        };
+        if self.save_pending()
+            || (!pressure && state.last_search.elapsed() < Duration::from_secs(15))
+        {
+            return;
+        }
+        let Some(path) = self
+            .inner
+            .periodic_save_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
+            return;
+        };
+        if let Some(done) = state.completed_save.as_ref() {
+            if done.path != path || done.outcome.is_err() {
+                return;
+            }
+            state.completed_save = None;
+            fold_stats_for_replacement(&mut state);
+            state.serialized = false;
+        }
+        if state.serialized {
+            return;
+        }
+        if state.stats.recorded_functions != 0 {
+            if !state.autosave_failed
+                && !binary_archive_autosave_disabled()
+                && let Err(error) = self.enqueue_save_to_path(&path)
+            {
+                state.autosave_failed = true;
+                eprintln!("xenora-metal: idle archive save failed: {error}");
+            }
+            return;
+        }
+        *self
+            .inner
+            .source_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path);
+        self.inner
+            .archive
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
     }
 
     /// Detaches the resident archive object, keeping `path` as the source
@@ -2332,7 +2389,8 @@ pub fn shard_file_names(count: usize) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn current_shader_validation() -> bool {
+/// Returns the latched validation mode used to namespace binary archives.
+pub fn current_shader_validation() -> bool {
     // Apple latches MTL_SHADER_VALIDATION when the first device is
     // created and enables it for any non-zero value. Snapshot the first
     // read so later environment mutation cannot desynchronize the
@@ -2482,6 +2540,7 @@ mod tests {
         // Two successive self-replacements: totals accumulate in the base
         // while the live counters restart (opened_existing latched true).
         let mut state = ArchiveState {
+            last_search: Instant::now(),
             stats: BinaryArchiveStats {
                 opened_existing: false,
                 archive_lookups: 3,
@@ -2596,6 +2655,7 @@ mod tests {
         // the save that actually wrote the file, so the poll/flush that
         // collects it sees the bytes that were saved.
         let mut state = ArchiveState {
+            last_search: Instant::now(),
             stats: BinaryArchiveStats::default(),
             stats_base: BinaryArchiveStats::default(),
             autosave_failed: false,

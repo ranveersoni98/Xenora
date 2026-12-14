@@ -80,10 +80,131 @@ fn mrt_seed_return(buf: Vec<u8>) {
     }
     MRT_SEED_POOL.with(|pool| {
         let mut pool = pool.borrow_mut();
-        if pool.len() < MRT_SEED_POOL_MAX {
+        if matches!(crate::dbt_pressure::observed_pressure(), "warning" | "critical") {
+            pool.clear();
+            return;
+        }
+        if pool.len() < MRT_SEED_POOL_MAX
+            && pool.iter().map(Vec::capacity).sum::<usize>().saturating_add(buf.capacity()) <= 64 << 20
+        {
             pool.push(buf);
         }
     });
+}
+
+// One process-wide allowance for replaceable pipeline data and frame history.
+// The latest frame and live guest handles are required state, not cache entries.
+pub(crate) const GRAPHICS_CACHE_LIMIT: usize = 256 << 20;
+static GRAPHICS_CACHE_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(Default)]
+pub(crate) struct GraphicsCacheCharge(usize);
+
+impl GraphicsCacheCharge {
+    pub(crate) const fn new() -> Self { Self(0) }
+
+    pub(crate) fn resize(&mut self, bytes: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if GRAPHICS_CACHE_BYTES.try_update(Relaxed, Relaxed, |used| {
+            let next = (used - self.0).checked_add(bytes)?;
+            (next <= GRAPHICS_CACHE_LIMIT || bytes <= self.0).then_some(next)
+        }).is_err() {
+            return false;
+        }
+        self.0 = bytes;
+        true
+    }
+}
+
+impl Drop for GraphicsCacheCharge {
+    fn drop(&mut self) {
+        GRAPHICS_CACHE_BYTES.fetch_sub(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn graphics_cache_digest(bytes: &[u8]) -> Vec<u8> {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).to_vec()
+}
+
+type PipelineMap = HashMap<GraphicsHandle, Arc<Rdna2PipelineEntry>>;
+
+// Guest handles are live objects, never eviction candidates. The index only
+// provides reuse and cannot keep a destroyed pipeline or Metal state alive.
+#[derive(Default)]
+struct PipelineRegistry {
+    entries: PipelineMap,
+    shared: HashMap<u64, (std::sync::Weak<CompiledRdna2Pipeline>, usize)>,
+    charged: usize,
+    prepared_bytes: usize,
+}
+
+impl std::ops::Deref for PipelineRegistry {
+    type Target = PipelineMap;
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl PipelineRegistry {
+    const BUDGET: usize = 32 * 1024 * 1024;
+
+    fn intern(&mut self, value: CompiledRdna2Pipeline) -> Arc<CompiledRdna2Pipeline> {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        value.msl.hash(&mut hash);
+        value.uses_textures.hash(&mut hash);
+        value.prepared_desc.hash(&mut hash);
+        let key = hash.finish();
+        if let Some((weak, _)) = self.shared.get(&key)
+            && let Some(old) = weak.upgrade()
+            && old.msl == value.msl
+            && old.uses_textures == value.uses_textures
+            && old.prepared_desc == value.prepared_desc
+            && match (&old.prepared, &value.prepared) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+        {
+            return old;
+        }
+        let value = Arc::new(value);
+        let charge = value.msl.len().saturating_add(std::mem::size_of::<CompiledRdna2Pipeline>())
+            .saturating_add(std::mem::size_of::<(u64, (std::sync::Weak<CompiledRdna2Pipeline>, usize))>());
+        if charge <= Self::BUDGET {
+            if self.charged + charge > Self::BUDGET {
+                self.shared.clear();
+                self.charged = 0;
+            }
+            if let Some((_, old)) = self.shared.insert(key, (Arc::downgrade(&value), charge)) {
+                self.charged -= old;
+            }
+            self.charged += charge;
+        }
+        value
+    }
+
+    fn insert(&mut self, handle: GraphicsHandle, entry: Rdna2PipelineEntry<CompiledRdna2Pipeline>) {
+        let compiled = entry.compiled.map(|value| self.intern(value));
+        if let Some(c) = &compiled
+            && c.prepared.is_some() && (entry.abi.is_some() || c.can_reprepare())
+        {
+            // Metal does not expose PSO allocation size. Charge retained
+            // source bytes and cap the count via a minimum per-state charge.
+            self.prepared_bytes = self.prepared_bytes.saturating_add(c.msl.len().max(16384));
+        }
+        self.entries.insert(handle, Arc::new(Rdna2PipelineEntry {
+            compiled, device: entry.device, abi: entry.abi,
+            phoenix_v44: entry.phoenix_v44,
+            phoenix_v36_graphics: entry.phoenix_v36_graphics,
+            phoenix_v27_roots: entry.phoenix_v27_roots,
+        }));
+    }
+
+    fn get_mut(&mut self, handle: &GraphicsHandle) -> Option<&mut Rdna2PipelineEntry> {
+        self.entries.get_mut(handle).map(Arc::make_mut)
+    }
 }
 
 impl GraphicsContext {
@@ -138,7 +259,7 @@ impl GraphicsContext {
             phoenix_v36_8_draw_seq: 0,
             phoenix_v36_8_present_source: None,
             provisioned_dxil: None,
-            rdna2_pipelines: HashMap::new(),
+            rdna2_pipelines: PipelineRegistry::default(),
             rdna2_pipelines_version: 0,
             rdna2_snapshot_cache: None,
             swizzle_modes: HashMap::new(),
@@ -171,6 +292,8 @@ impl GraphicsContext {
             cpu_heap_bases: Default::default(),
             root_signatures: HashMap::new(),
             last_presentation: Arc::new(Mutex::new(FramePresentation::default())),
+            history_charge: GraphicsCacheCharge::new(),
+            pressure_owner: None,
             presented_frames: Arc::new(Mutex::new(Vec::new())),
             last_swapchain_presentation: Arc::new(Mutex::new(None)),
             swapchains: HashMap::new(),
@@ -188,58 +311,23 @@ impl GraphicsContext {
         }
     }
 
-    /// Shared snapshot of the pipeline registry for execution contexts:
-    /// cloned only when the registry version changed since the last
-    /// snapshot; otherwise an Arc clone. Semantics match the historical
-    /// per-step deep clone (a guest-created pipeline between steps is
-    /// visible from the next step because creation bumps the version).
-    ///
-    /// When the version changed but the cached snapshot Arc is uniquely
-    /// owned (the previous execution context was dropped, the usual
-    /// pump/submit shape), the cached map is updated in place instead
-    /// of deep-cloning every entry (plan code, ABIs; compiled MSL is an
-    /// `Arc<str>`, so cloning an entry shares the MSL allocation):
-    /// destroyed handles are retained out, inserted and
-    /// shape-changed entries are cloned in, and unchanged entries keep
-    /// their existing allocation. Creation bumps the version per
-    /// pipeline, so a full re-clone at the first step after a creation
-    /// burst costs one deep clone of the whole ~17k-entry registry per
-    /// such step; the in-place update clones each entry into a snapshot
-    /// at most once per snapshot lifetime, plus one hash lookup per
-    /// live entry per changed-version snapshot.
-    ///
-    /// Soundness rests on the registry's insert-once shape, audited
-    /// across the loader: entries are inserted under a fresh
-    /// `allocate_handle` handle, removed by `destroy_rdna2_pipeline`,
-    /// and the sole in-place fill is `phoenix_v27_roots` right after
-    /// insertion in `phoenix_v27_create_direct_pipeline`, before the
-    /// handle can escape, and version-bumped there. The shape check
-    /// re-clones an overlapping entry whose checked fields changed, so
-    /// that fill is picked up even if a snapshot somehow observed the
-    /// pre-fill entry. A future in-place mutation that changes neither
-    /// presence nor a checked field must extend the shape check (or
-    /// replace the entry instead of mutating it).
-    fn rdna2_pipelines_snapshot_arc(&mut self) -> Arc<HashMap<GraphicsHandle, Rdna2PipelineEntry>> {
+    /// Invoke backend cache relief off the system memory pressure queue.
+    pub fn set_graphics_pressure_handler(&mut self, owner: Arc<dyn Fn() + Send + Sync>) {
+        crate::dbt_pressure::register_cache_owner(&owner);
+        self.pressure_owner = Some(owner);
+    }
+
+    /// Share immutable entries with submissions. Mutations copy only the
+    /// affected entry, so a pending submission keeps its original bindings.
+    fn rdna2_pipelines_snapshot_arc(&mut self) -> Arc<PipelineMap> {
         let version = self.rdna2_pipelines_version;
-        if let Some((cached_version, arc)) = &self.rdna2_snapshot_cache {
+        let live = &self.rdna2_pipelines.entries;
+        if let Some((cached_version, arc)) = &mut self.rdna2_snapshot_cache {
             if *cached_version == version {
                 return Arc::clone(arc);
             }
-        }
-        // Disjoint field borrows: read the live registry while the
-        // cached snapshot is updated in place.
-        let live = &self.rdna2_pipelines;
-        if let Some((cached_version, arc)) = &mut self.rdna2_snapshot_cache {
             if let Some(snapshot) = Arc::get_mut(arc) {
-                snapshot.retain(|handle, _| live.contains_key(handle));
-                for (handle, entry) in live.iter() {
-                    let unchanged = snapshot
-                        .get(handle)
-                        .is_some_and(|old| !Self::rdna2_pipeline_entry_shape_differs(old, entry));
-                    if !unchanged {
-                        snapshot.insert(*handle, entry.clone());
-                    }
-                }
+                snapshot.clone_from(live);
                 *cached_version = version;
                 return Arc::clone(arc);
             }
@@ -249,41 +337,11 @@ impl GraphicsContext {
         arc
     }
 
-    /// Whether two registry entries for one handle differ in any field
-    /// the incremental snapshot update checks: device, ABI, compiled
-    /// MSL / texture use / prepared identity, and plan presence. See
-    /// `rdna2_pipelines_snapshot_arc` for the invariant this relies on.
-    fn rdna2_pipeline_entry_shape_differs(
-        old: &Rdna2PipelineEntry,
-        new: &Rdna2PipelineEntry,
-    ) -> bool {
-        if old.device.to_u64() != new.device.to_u64() || old.abi != new.abi {
-            return true;
-        }
-        if old.phoenix_v44.is_some() != new.phoenix_v44.is_some()
-            || old.phoenix_v36_graphics.is_some() != new.phoenix_v36_graphics.is_some()
-            || old.phoenix_v27_roots.is_some() != new.phoenix_v27_roots.is_some()
-        {
-            return true;
-        }
-        match (&old.compiled, &new.compiled) {
-            (None, None) => false,
-            (Some(old), Some(new)) => {
-                old.msl != new.msl
-                    || old.prepared_desc != new.prepared_desc
-                    || old.uses_textures != new.uses_textures
-                    || match (&old.prepared, &new.prepared) {
-                        (None, None) => false,
-                        (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
-                        _ => true,
-                    }
-            }
-            _ => true,
-        }
-    }
-
     fn bump_rdna2_pipelines_version(&mut self) {
         self.rdna2_pipelines_version = self.rdna2_pipelines_version.wrapping_add(1);
+        if self.rdna2_pipelines.prepared_bytes >= PipelineRegistry::BUDGET {
+            self.release_abi_pipeline_prepared();
+        }
     }
 
     pub fn set_phoenix_v16_msaa_factory<F>(&mut self, f: F)
@@ -2144,12 +2202,20 @@ impl GraphicsContext {
         let compiled = with_serial_pso_compile(|| {
             compiler(vertex, pixel, &attachments, spec.depth_format, topology)
         })?;
-        if compiled.prepared.is_none() || &*compiled.msl != translated.msl.as_str() {
+        let exact_descriptor = compiled
+            .prepared_desc
+            .as_ref()
+            .is_some_and(|desc| desc.msl.as_ref() == translated.msl);
+        if (compiled.prepared.is_none() && !exact_descriptor)
+            || &*compiled.msl != translated.msl.as_str()
+        {
             return Err(GraphicsError::Unsupported(
                 "V36 backend did not prepare the exact translation",
             ));
         }
         let plan = PhoenixV36GraphicsPlan {
+            pixel_code: Arc::from(pixel),
+            attachments: attachments.into(),
             code: vertex.to_vec(),
             stage: translated.vertex,
             root_signature,
@@ -2178,7 +2244,7 @@ impl GraphicsContext {
         self.bump_rdna2_pipelines_version();
         self.milestone_pipelines_created = self.milestone_pipelines_created.saturating_add(1);
         eprintln!(
-            "[PHOENIX-V36-GRAPHICS-PSO] native Metal pipeline prepared; handle={} root_slot={}",
+            "[PHOENIX-V36-GRAPHICS-PSO] registered pipeline handle={} root_slot={}",
             handle.to_u64(),
             root.root_slot
         );
@@ -2210,6 +2276,23 @@ impl GraphicsContext {
         if entry.device != device || count == 0 || count % 3 != 0 {
             return Err(GraphicsError::InvalidDescriptor);
         }
+        // Descriptor-less backends need the original shaders after a burst eviction.
+        let compiled = entry.compiled.as_deref().ok_or(GraphicsError::InvalidDescriptor)?;
+        let rebuilt;
+        let active = if compiled.prepared.is_none() && compiled.prepared_desc.is_none() {
+            let compiler = self.phoenix_v36_graphics_compiler.as_ref()
+                .ok_or(GraphicsError::NativeMetalRequired)?;
+            rebuilt = with_serial_pso_compile(|| {
+                compiler(&plan.code, &plan.pixel_code, &plan.attachments, plan.depth_format, plan.topology)
+            })?;
+            if rebuilt.msl != compiled.msl || rebuilt.prepared.is_none() {
+                return Err(GraphicsError::InvalidDescriptor);
+            }
+            &rebuilt
+        } else {
+            compiled
+        };
+        let (prepared, prepared_desc) = (active.prepared.as_ref(), active.prepared_desc.as_ref());
         // RectList completion lives in the vertex wrapper keyed on the
         // issued vertex id, so it covers non-indexed draws only; an
         // indexed RectList draw would need index-buffer expansion.
@@ -2384,10 +2467,6 @@ impl GraphicsContext {
                     "V36 multi-target depth attachment",
                 ));
             }
-            let (prepared, prepared_desc) = match entry.compiled.as_ref() {
-                Some(c) => (c.prepared.as_ref(), c.prepared_desc.as_ref()),
-                None => (None, None),
-            };
             let renderer = self
                 .phoenix_v36_graphics_renderer
                 .clone()
@@ -2520,10 +2599,6 @@ impl GraphicsContext {
                 .checked_mul(height)
                 .and_then(|p| p.checked_mul(4))
                 .ok_or(GraphicsError::InvalidViewport)?;
-            let (prepared, prepared_desc) = match entry.compiled.as_ref() {
-                Some(c) => (c.prepared.as_ref(), c.prepared_desc.as_ref()),
-                None => (None, None),
-            };
             let renderer = self
                 .phoenix_v36_graphics_renderer
                 .clone()
@@ -2664,10 +2739,6 @@ impl GraphicsContext {
                 .checked_mul(height)
                 .and_then(|p| p.checked_mul(4))
                 .ok_or(GraphicsError::InvalidViewport)?;
-            let (prepared, prepared_desc) = match entry.compiled.as_ref() {
-                Some(c) => (c.prepared.as_ref(), c.prepared_desc.as_ref()),
-                None => (None, None),
-            };
             let renderer = self
                 .phoenix_v36_graphics_renderer
                 .clone()
@@ -2757,10 +2828,6 @@ impl GraphicsContext {
             }
             // OM binding itself does not clear a raw attachment. The ordered
             // explicit clear command writes the actual format before drawing.
-            let (prepared, prepared_desc) = match entry.compiled.as_ref() {
-                Some(c) => (c.prepared.as_ref(), c.prepared_desc.as_ref()),
-                None => (None, None),
-            };
             let renderer = self
                 .phoenix_v36_graphics_renderer
                 .clone()
@@ -2849,10 +2916,6 @@ impl GraphicsContext {
             }
         }
         let initial_pixels = (!st.pending_clear).then_some(initial.as_slice());
-        let (prepared, prepared_desc) = match entry.compiled.as_ref() {
-            Some(c) => (c.prepared.as_ref(), c.prepared_desc.as_ref()),
-            None => (None, None),
-        };
         let renderer = self
             .phoenix_v36_graphics_renderer
             .clone()
@@ -3411,7 +3474,7 @@ mod pipeline_snapshot_tests {
     use super::*;
     use std::sync::Arc;
 
-    fn entry(device: GraphicsHandle, msl: &str) -> Rdna2PipelineEntry {
+    fn entry(device: GraphicsHandle, msl: &str) -> Rdna2PipelineEntry<CompiledRdna2Pipeline> {
         Rdna2PipelineEntry {
             phoenix_v44: None,
             phoenix_v36_graphics: None,
@@ -3427,7 +3490,7 @@ mod pipeline_snapshot_tests {
         }
     }
 
-    fn insert(ctx: &mut GraphicsContext, entry: Rdna2PipelineEntry) -> GraphicsHandle {
+    fn insert(ctx: &mut GraphicsContext, entry: Rdna2PipelineEntry<CompiledRdna2Pipeline>) -> GraphicsHandle {
         let handle = ctx.allocate_handle();
         ctx.rdna2_pipelines.insert(handle, entry);
         ctx.bump_rdna2_pipelines_version();

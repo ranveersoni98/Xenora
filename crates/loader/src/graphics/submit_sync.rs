@@ -62,6 +62,8 @@ static RAW_CLEAR_LOG_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 static DESCRIPTOR_SPAN_LOG_COUNT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static EMPTY_LIST_LOG_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HELD_SUBMISSION_LOG_COUNT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// Advance `counter` and return `Some(n)` when the caller should emit
 /// its sampled log line (first occurrence and every 120th), else `None`.
@@ -959,9 +961,9 @@ impl GraphicsContext {
         lists: &[GraphicsHandle],
         memory: &GuestMemory,
     ) -> Result<(), GraphicsError> {
-        if lists.len() > 64 {
+        if lists.len() > MAX_SUBMISSION_LISTS {
             return Err(GraphicsError::Unsupported(
-                "more than 64 command lists per submission",
+                "more than 4096 command lists per submission",
             ));
         }
         if !self.queues.contains_key(&queue) {
@@ -1037,6 +1039,55 @@ impl GraphicsContext {
         )
     }
 
+    /// Whether a synchronous submission on `queue` must be held for the
+    /// cooperative queues instead of running now: recorded fence waits
+    /// that are not yet satisfied, or pending V33/V36 jobs ahead of it on
+    /// this queue. A peek error (unknown fence, or a backend mismatch
+    /// judged under this context's backend) is not a hold: the
+    /// synchronous `apply_queue_waits` path reports it with the caller's
+    /// backend exactly as before.
+    fn queue_must_hold_for_cooperative(&self, queue: GraphicsHandle) -> bool {
+        self.phoenix_v33_pending(queue)
+            || self.phoenix_v36_pending(queue)
+            || matches!(self.queue_waits_satisfied(queue), Ok(false))
+    }
+
+    /// Hold `list` on `queue`'s cooperative V36 tail instead of running
+    /// it synchronously. Nothing runs early: the V36 step applies the
+    /// queue's recorded fence waits before its front job and stops at
+    /// the first unmet wait (FIFO drain), and a pending V33 prefix owns
+    /// the queue until its cursor retires, so this list runs only once
+    /// every wait ahead of it is satisfied and in submission order.
+    /// Enqueueing needs no guest memory (the pump supplies it later),
+    /// so a read-only synchronous caller can hold as well as a live
+    /// guest caller. Returns the empty outcome: work that the
+    /// best-effort pump below does retire during this call publishes
+    /// through the usual presentation accounting, not this outcome.
+    fn hold_submission_for_cooperative(
+        &mut self,
+        queue: GraphicsHandle,
+        list: GraphicsHandle,
+        memory_access: &mut PhoenixV27Memory<'_>,
+        backend_id: GraphicsBackendId,
+    ) -> Result<ExecutionOutcome, GraphicsError> {
+        self.phoenix_v36_enqueue(queue, &[list])?;
+        if let Some(n) = submit_sync_log_sample(&HELD_SUBMISSION_LOG_COUNT) {
+            eprintln!(
+                "[queue-hold] count={n} queue={queue:?} list={list:?} held for cooperative queue (unmet fence wait or pending jobs ahead); not run early"
+            );
+        }
+        if let PhoenixV27Memory::Live(memory) = memory_access {
+            let _ = self.phoenix_v36_pump(&mut **memory);
+        }
+        Ok(ExecutionOutcome {
+            backend: backend_id,
+            pixels: Vec::new(),
+            width: 0,
+            height: 0,
+            draw_count: 0,
+        })
+    }
+
     /// `execute_command_list_internal` with the preflight in-flight test
     /// answered from a batch snapshot (see
     /// `preflight_command_submission_with_in_flight`); `None` keeps the
@@ -1055,16 +1106,6 @@ impl GraphicsContext {
         let textured_backend = self.textured_backend.clone();
         self.preflight_command_submission_with_in_flight(queue, list, in_flight)?;
 
-        if self.phoenix_v33_pending(queue) {
-            return Err(GraphicsError::Unsupported(
-                "V33 pending queue cannot run synchronous list",
-            ));
-        }
-        if self.phoenix_v36_pending(queue) {
-            return Err(GraphicsError::Unsupported(
-                "V36 pending queue cannot run synchronous list",
-            ));
-        }
         // Fence-wait region: a synchronous list's queue waits may name a
         // fence whose signal is queued behind a suspended list on another
         // queue (cross-queue wait). Pump the cooperative queues first, as
@@ -1072,15 +1113,42 @@ impl GraphicsContext {
         // before this queue's waits are applied; larp drains every queue's
         // held work after each submission and signal for the same reason.
         // Best-effort: a producer queue that still cannot run leaves its
-        // fence unreached and `apply_queue_waits` below keeps the historical
-        // timeout, and a failed producer queue surfaces at its own pump
-        // boundaries as before. Read-only memory cannot pump, so the
-        // historical path is unchanged there.
+        // fence unreached, and a failed producer queue surfaces at its own
+        // pump boundaries as before. Read-only memory cannot pump, so the
+        // hold check below is the only path there.
         if let PhoenixV27Memory::Live(memory) = &mut memory_access {
             let _ = self.phoenix_v33_pump(&mut **memory);
             let _ = self.phoenix_v36_pump(&mut **memory);
         }
-        self.apply_queue_waits(queue, backend_id)?;
+        // Held queue: unsatisfied fence waits or pending V33/V36 jobs
+        // ahead of this list on its queue. Holding is not an error: the
+        // guest thread may submit the producer later, so this submission
+        // joins the cooperative tail (in order, nothing runs early)
+        // instead of faulting the whole submission on an unmet wait.
+        if self.queue_must_hold_for_cooperative(queue) {
+            return self.hold_submission_for_cooperative(
+                queue,
+                list,
+                &mut memory_access,
+                backend_id,
+            );
+        }
+        match self.apply_queue_waits(queue, backend_id) {
+            Ok(()) => {}
+            // A native fence still lagging its CPU timeline (or a signal
+            // that lost the race with the peek above) surfaces here as a
+            // timeout with the waits still recorded: hold the same way
+            // instead of propagating `FenceTimeout` to the caller.
+            Err(GraphicsError::FenceTimeout { .. }) => {
+                return self.hold_submission_for_cooperative(
+                    queue,
+                    list,
+                    &mut memory_access,
+                    backend_id,
+                );
+            }
+            Err(e) => return Err(e),
+        }
         let (device, list_type, command_count) = {
             let cmd_list = self.command_lists.get(&list).unwrap();
             (cmd_list.device, cmd_list.list_type, cmd_list.commands.len())
@@ -1614,13 +1682,13 @@ impl GraphicsContext {
             ));
         };
         for command in &recorded.commands {
-            if let GraphicsCommand::PhoenixV33bTimestamp { address } = command {
+            if let GraphicsCommand::PhoenixV33bTimestamp { address, width } = command {
                 Self::phoenix_v33_store(
                     &mut self.resources,
                     m,
                     *address,
-                    8,
-                    monotonic_nanos() / 10,
+                    *width,
+                    Self::guest_timestamp(*width),
                 )?;
             }
         }
@@ -1777,16 +1845,10 @@ impl GraphicsContext {
                 value,
                 mask,
             } => {
-                let observed = match width {
-                    4 => u64::from(memory.read_u32(*address)?),
-                    8 => memory.read_u64(*address)?,
-                    _ => return Err(GraphicsError::InvalidDescriptor),
-                };
-                let satisfied = phoenix_v30_compare(*comparison, observed & *mask, *value)
-                    .ok_or(GraphicsError::InvalidDescriptor)?;
+                let satisfied = Self::guest_wait_met(memory, *address, *width, *comparison, *value, *mask)?;
                 if let Some(n) = submit_sync_log_sample(&V30_WAIT_LOG_COUNT) {
                     eprintln!(
-                        "[PHOENIX-V30-WAIT] count={n} address={address:#x} width={width} op={comparison} observed={observed:#x} reference={value:#x} mask={mask:#x} satisfied={satisfied}"
+                        "[PHOENIX-V30-WAIT] count={n} address={address:#x} width={width} op={comparison} reference={value:#x} mask={mask:#x} satisfied={satisfied}"
                     );
                 }
                 // The current queue is synchronous. Never skip an unmet wait or
@@ -1796,7 +1858,7 @@ impl GraphicsContext {
                     return Ok(false);
                 }
             }
-            GraphicsCommand::PhoenixV33bTimestamp { address } => {
+            GraphicsCommand::PhoenixV33bTimestamp { address, width } => {
                 // Bottom-of-pipe timestamp: never stored at its place. The
                 // store is deferred to flight completion
                 // (`phoenix_v36_flush_pending_timestamps`, run when the
@@ -1811,7 +1873,7 @@ impl GraphicsContext {
                         "V33B timestamp requires live memory",
                     ));
                 };
-                if *address == 0 || *address % 8 != 0 {
+                if !matches!(*width, 4 | 8) || *address == 0 || !address.is_multiple_of(u64::from(*width)) {
                     return Err(GraphicsError::InvalidDescriptor);
                 }
             }
@@ -4572,6 +4634,98 @@ mod fence_wait_tests {
     }
 
     #[test]
+    fn guest_wait_queues_consumer_until_producer_signals() {
+        let mut fx = cross_queue_fence_fixture(0);
+        fx.g.phoenix_v27_execute_guest_lists(fx.consumer_q, &[fx.consumer], &mut fx.m).unwrap();
+        assert_eq!(fx.m.read_u32(0x1000c).unwrap(), 0);
+        assert!(fx.g.phoenix_v36_pending(fx.consumer_q));
+        fx.m.write_bytes(0x10000, &1u64.to_le_bytes()).unwrap();
+        fx.g.phoenix_v36_pump(&mut fx.m).unwrap();
+        assert_eq!(fx.m.read_u32(0x1000c).unwrap(), 77);
+        assert_eq!(fx.g.queue_retired_submissions(fx.consumer_q).unwrap(), 1);
+    }
+
+    #[test]
+    fn guest_batch_accepts_88_lists_and_failed_signal_prevents_reuse() {
+        let mut g = GraphicsContext::new();
+        let d = g.create_device().unwrap();
+        let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+        let a = g.create_command_allocator(d, CommandListType::Direct).unwrap();
+        let mut memory = GuestMemory::new();
+        let mut lists = Vec::new();
+        for _ in 0..88 {
+            let list = g.create_command_list(d, a, CommandListType::Direct).unwrap();
+            g.close_command_list(list).unwrap();
+            lists.push(list);
+        }
+        g.phoenix_v27_execute_guest_lists(q, &lists, &mut memory).unwrap();
+        g.note_guest_submission(q, &lists);
+        g.note_guest_signal(q, false);
+        assert_eq!(g.queue_completion_stats(q).unwrap().submitted, 88);
+        assert!(g.reset_command_list(lists[0], a).is_err());
+        assert!(g.reset_command_allocator(a).is_err());
+    }
+
+    // The guest synchronous route (guest_exec cap site): an 88-list batch
+    // whose first list is marker-only (a single write) executes as real
+    // work — the write lands and the list retires with the other 87.
+    #[test]
+    fn submit_88_lists_marker_only_list_is_real_work() {
+        let mut g = GraphicsContext::new();
+        let d = g.create_device().unwrap();
+        let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+        let a = g.create_command_allocator(d, CommandListType::Direct).unwrap();
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let mut lists = Vec::new();
+        for i in 0..88 {
+            let list = g.create_command_list(d, a, CommandListType::Direct).unwrap();
+            if i == 0 {
+                g.phoenix_v30_record_write(list, &memory, 0x10008, 4, 4242)
+                    .unwrap();
+            }
+            g.close_command_list(list).unwrap();
+            lists.push(list);
+        }
+        g.phoenix_v27_execute_guest_lists(q, &lists, &mut memory).unwrap();
+        assert_eq!(g.queue_completion_stats(q).unwrap().submitted, 88);
+        assert_eq!(g.queue_retired_submissions(q).unwrap(), 88);
+        assert_eq!(memory.read_u32(0x10008).unwrap(), 4242);
+    }
+
+    // The shared bound still rejects before any work: 4097 lists are
+    // refused by the synchronous batch entry and nothing is submitted.
+    #[test]
+    fn submit_rejects_4097_lists_before_any_work() {
+        let mut g = GraphicsContext::new();
+        let d = g.create_device().unwrap();
+        let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+        let a = g.create_command_allocator(d, CommandListType::Direct).unwrap();
+        let memory = GuestMemory::new();
+        let mut lists = Vec::new();
+        for _ in 0..4097 {
+            let list = g.create_command_list(d, a, CommandListType::Direct).unwrap();
+            g.close_command_list(list).unwrap();
+            lists.push(list);
+        }
+        assert!(g.execute_command_lists(q, &lists, &memory).is_err());
+        assert_eq!(g.queue_completion_stats(q).unwrap().submitted, 0);
+        assert_eq!(g.queue_retired_submissions(q).unwrap(), 0);
+    }
+
+    #[test]
+    fn guest_wait_accepts_unaligned_unknown_and_absent_inputs() {
+        let mut fx = cross_queue_fence_fixture(0);
+        fx.m.write_u32(0x10001, 91).unwrap();
+        assert!(GraphicsContext::guest_wait_met(&fx.m, 0x10001, 4, 3, 91, !0).unwrap());
+        assert!(!GraphicsContext::guest_wait_met(&fx.m, 0x10001, 4, 3, 92, !0).unwrap());
+        assert!(GraphicsContext::guest_wait_met(&fx.m, 0x10001, 4, 999, 92, !0).unwrap());
+        assert!(GraphicsContext::guest_wait_met(&fx.m, 0x20000, 8, 3, 92, !0).unwrap());
+    }
+
+    #[test]
     fn fence_wait_sync_execute_pumps_queued_producer_signal() {
         // The producer's wait is already met in memory, so pumping it at
         // the synchronous execute applies its signal (value 5) before the
@@ -4587,26 +4741,100 @@ mod fence_wait_tests {
     }
 
     #[test]
-    fn fence_wait_sync_execute_still_times_out_when_producer_cannot_signal() {
+    fn fence_wait_sync_execute_holds_when_producer_cannot_signal() {
         // The producer's wait is unmet, so no pump can reach its signal:
-        // the consumer keeps the historical fence timeout, its list does
-        // not run, and the producer stays suspended (never a fake pass).
+        // the synchronous execute must not fault on the unmet fence wait.
+        // The consumer submission is held on its queue's cooperative
+        // tail, nothing runs early, and the producer stays suspended
+        // (never a fake pass). Once the producer can run and signal,
+        // the held consumer drains in order.
         let mut fx = cross_queue_fence_fixture(0);
-        let result = fx.g.phoenix_v27_execute_guest_lists_with(
+        fx.g.phoenix_v27_execute_guest_lists_with(
             fx.consumer_q,
             &[fx.consumer],
             &mut fx.m,
             false,
-        );
-        assert!(
-            matches!(&result, Err(GraphicsError::FenceTimeout { .. })),
-            "expected fence timeout, got {result:?}"
-        );
+        )
+        .unwrap();
         assert_eq!(fx.m.read_u32(0x10008).unwrap(), 0);
         assert_eq!(fx.m.read_u32(0x1000c).unwrap(), 0);
         assert_eq!(fx.g.fence_completed_value(fx.fence).unwrap(), 0);
         assert!(fx.g.phoenix_v36_pending(fx.producer_q));
+        assert!(fx.g.phoenix_v36_pending(fx.consumer_q));
         assert_eq!(fx.g.queue_retired_submissions(fx.consumer_q).unwrap(), 0);
+        fx.m.write_bytes(0x10000, &1u64.to_le_bytes()).unwrap();
+        fx.g.phoenix_v36_pump(&mut fx.m).unwrap();
+        assert_eq!(fx.m.read_u32(0x10008).unwrap(), 42);
+        assert_eq!(fx.m.read_u32(0x1000c).unwrap(), 77);
+        assert_eq!(fx.g.fence_completed_value(fx.fence).unwrap(), 5);
+        assert_eq!(fx.g.queue_retired_submissions(fx.consumer_q).unwrap(), 1);
+    }
+
+    #[test]
+    fn fence_wait_readonly_sync_execute_holds_instead_of_faulting() {
+        // The public read-only execute path has no live memory to pump
+        // with: an unsatisfied queue fence wait holds the submission on
+        // the cooperative tail and returns Ok, never FenceTimeout. A
+        // later live pump runs producer then consumer in order.
+        let mut fx = cross_queue_fence_fixture(0);
+        fx.g.execute_command_list(fx.consumer_q, fx.consumer, &fx.m)
+            .unwrap();
+        assert_eq!(fx.m.read_u32(0x1000c).unwrap(), 0);
+        assert!(fx.g.phoenix_v36_pending(fx.consumer_q));
+        assert_eq!(fx.g.queue_retired_submissions(fx.consumer_q).unwrap(), 0);
+        fx.m.write_bytes(0x10000, &1u64.to_le_bytes()).unwrap();
+        fx.g.phoenix_v36_pump(&mut fx.m).unwrap();
+        assert_eq!(fx.m.read_u32(0x10008).unwrap(), 42);
+        assert_eq!(fx.m.read_u32(0x1000c).unwrap(), 77);
+        assert_eq!(fx.g.queue_retired_submissions(fx.consumer_q).unwrap(), 1);
+    }
+
+    #[test]
+    fn pending_v36_jobs_hold_sync_submission_behind_them_in_order() {
+        // A queue with pending cooperative jobs ahead of a synchronous
+        // submission holds that submission behind them (previously an
+        // Unsupported error): the suspended producer runs first, then
+        // the held wait-free list, each exactly once.
+        let mut fx = cross_queue_fence_fixture(0);
+        let d = fx.g.create_device().unwrap();
+        let a2 = fx
+            .g
+            .create_command_allocator(d, CommandListType::Direct)
+            .unwrap();
+        let second = fx
+            .g
+            .create_command_list(d, a2, CommandListType::Direct)
+            .unwrap();
+        fx.g.phoenix_v30_record_write(second, &fx.m, 0x10010, 4, 55)
+            .unwrap();
+        fx.g.close_command_list(second).unwrap();
+        fx.g.execute_command_list(fx.producer_q, second, &fx.m).unwrap();
+        assert_eq!(fx.m.read_u32(0x10010).unwrap(), 0);
+        assert_eq!(fx.g.queue_retired_submissions(fx.producer_q).unwrap(), 0);
+        fx.m.write_bytes(0x10000, &1u64.to_le_bytes()).unwrap();
+        fx.g.phoenix_v36_pump(&mut fx.m).unwrap();
+        assert_eq!(fx.m.read_u32(0x10008).unwrap(), 42);
+        assert_eq!(fx.m.read_u32(0x10010).unwrap(), 55);
+        assert_eq!(fx.g.queue_retired_submissions(fx.producer_q).unwrap(), 2);
+    }
+
+    #[test]
+    fn guest_successful_signal_allows_list_reuse() {
+        // Companion to the failed-signal quarantine: a trailing signal
+        // that succeeds clears the sent tracking without quarantining
+        // the list, so it can be reset and reused.
+        let mut g = GraphicsContext::new();
+        let d = g.create_device().unwrap();
+        let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+        let a = g.create_command_allocator(d, CommandListType::Direct).unwrap();
+        let list = g.create_command_list(d, a, CommandListType::Direct).unwrap();
+        g.close_command_list(list).unwrap();
+        let mut memory = GuestMemory::new();
+        g.phoenix_v27_execute_guest_lists(q, &[list], &mut memory).unwrap();
+        g.note_guest_submission(q, &[list]);
+        g.note_guest_signal(q, true);
+        assert!(!g.signal_failed_for(list));
+        g.reset_command_list(list, a).unwrap();
     }
 
     #[test]

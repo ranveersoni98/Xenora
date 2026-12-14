@@ -67,7 +67,10 @@ fn command_method(
                     return Ok(0);
                 }
                 let trace = std::env::var_os("XENORA_GRAPHICS_TRACE").is_some();
-                if count > 64 || a.r8 == 0 || !m.can_read(a.r8, count * 8) {
+                // Whole array is validated below before any execution, and
+                // the downstream queues already bound admitted jobs at
+                // MAX_SUBMISSION_LISTS, so large batches are not chunked.
+                if count > crate::graphics::MAX_SUBMISSION_LISTS || a.r8 == 0 || !m.can_read(a.r8, count * 8) {
                     if trace {
                         eprintln!("[graphics-submit] rejected invalid list array count={count}");
                     }
@@ -103,6 +106,7 @@ fn command_method(
                     }
                     return Err(FAULT);
                 }
+                g.note_guest_submission(obj.handle, &lists);
                 let poll_key = format!(
                     "QueueExecute queue={:#x} lists={lists:?}",
                     obj.handle.to_u64()
@@ -143,7 +147,9 @@ fn command_method(
                 }
                 let fence_handle = f.handle;
                 let fence_cell = f.fence_completed_cell;
-                match g.queue_signal(obj.handle, fence_handle, a.r8) {
+                let signal = g.queue_signal(obj.handle, fence_handle, a.r8);
+                g.note_guest_signal(obj.handle, signal.is_ok());
+                match signal {
                     Ok(()) => {
                         let cells = fence_cell_snapshot(&o);
                         if let Err(e) = g.phoenix_v33_pump_with_cells(m, &cells) {

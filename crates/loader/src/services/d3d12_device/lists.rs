@@ -146,83 +146,11 @@ fn phoenix_v30_memory_method(
                 "[PHOENIX-V30-WAIT-ABI] list={:#x} address={:#x} op={op} value={value:#x} mask={mask:#x} flags={flags:#x} stack4={stack4:#x}",
                 a.rcx, a.rdx
             );
-            // Two external implementations disagree on unknown codes. In the
-            // observed zero/zero/zero case only, an explicit opt-in permits
-            // testing the hypothesis that comparison zero denotes ALWAYS.
-            // All other unknown codes remain hard failures.
-            // PHOENIX_FIRST_LIGHT_V31: V30's live trace has nonzero stack flags.
-            // Probe only the captured zero comparison/reference/mask shape.
-            // This does not prove comparison zero is ALWAYS. Never enable by default.
-            let flags = if op == 0
-                && value == 0
-                && is32
-                && mask == 0
-                && stack4 == 0x100000000
-                && flags == 0x041e4340
-                && std::env::var_os("XENORA_PHOENIX_V31_ZERO_WAIT_PROBE").is_some_and(|v| v == "1")
-            {
-                eprintln!(
-                    "[PHOENIX-V31-ABI-PROBE] treating captured stack flags as unused; experimental"
-                );
-                0
-            } else {
-                flags
-            };
-            let op = if op == 0
-                && value == 0
-                && is32
-                && mask == 0
-                && flags == 0
-                && std::env::var_os("XENORA_PHOENIX_V30_ZERO_ALWAYS").is_some_and(|v| v == "1")
-            {
-                eprintln!(
-                    "[PHOENIX-V30-EXPERIMENT] comparison zero interpreted as ALWAYS; unverified ABI"
-                );
-                8
-            } else {
-                op
-            };
-            // PHOENIX_FIRST_LIGHT_V32: separately opt in to a bounded Wait64 ABI hypothesis.
-            // V31 captured flags=1, op=0, reference=0. Never substitute ALWAYS:
-            // a full-width equality must still be observed at queue execution.
-            let (op, flags) = if !is32
-                && op == 0
-                && value == 0
-                && flags == 1
-                && mask == u64::MAX
-                && std::env::var_os("XENORA_PHOENIX_V32_WAIT64_EQ_ZERO").is_some_and(|v| v == "1")
-            {
-                eprintln!(
-                    "[PHOENIX-V32-WAIT64-PROBE] comparison=EQUAL reference=0 flags=1 (experimental; queue wait enforced)"
-                );
-                (3, 0)
-            } else {
-                (op, flags)
-            };
-            // PHOENIX_V35_ORDERED_WAIT: flag 1 remains an explicit software
-            // ordering hypothesis. Preserve op/value/mask; never force a pass.
-            // PHOENIX_V36_WAIT_FLAGS: the newer console Wait64 ABI carries
-            // flags=1 on the one legitimately observed wait (comparison=7
-            // GREATER_EQUAL, reference=1, full-width mask). The flag bit's
-            // meaning is unverified (evidence class U); it is tolerated on
-            // Wait64 only, never applied as a mask, and never overrides the
-            // comparison. The wait predicate stays fully enforced at queue
-            // execution through the cooperative scheduler, so an unsatisfied
-            // wait suspends its list exactly as before. No opt-in is required:
-            // admitting the observed call shape changes no recorded
-            // comparison, value or mask. Wait32 keeps the flags==0 rule and
-            // every other flag combination fails closed.
             if !phoenix_v36_wait_flags(is32, op, flags) {
-                return Err(FAULT);
+                eprintln!("[guest-wait] compatibility flags={flags:#x} op={op} address={:#x}", a.rdx);
             }
-            if flags != 0 {
-                eprintln!(
-                    "[PHOENIX-V36-WAIT-FLAGS] flags={flags:#x} comparison={op} reference={value:#x}; unverified flag tolerated on Wait64, predicate enforced"
-                );
-            }
-            g.phoenix_v30_record_wait(
+            g.record_guest_wait(
                 list.handle,
-                m,
                 a.rdx,
                 if is32 { 4 } else { 8 },
                 op,
@@ -243,29 +171,14 @@ fn phoenix_v30_memory_method(
                 "[PHOENIX-V30-WRITE-ABI] name={name} address={:#x} flush={flush:#x} flags={flags:#x}",
                 a.rdx
             );
-            // The newer slot 72 call shape requests a GPU timestamp, not a wait.
-            // Use the established virtual calibration domain only on explicit opt-in.
-            if bottom
-                && !is32
-                && flags == 1
-                && flush == 0
-                && a.r8 == 0
-                && std::env::var_os("XENORA_PHOENIX_V33B_NEW_LIST").is_some_and(|v| v == "1")
-                && std::env::var_os("XENORA_PHOENIX_V33B_VIRTUAL_CLOCK").is_some_and(|v| v == "1")
-            {
-                g.phoenix_v33b_record_timestamp(list.handle, m, a.rdx)
-                    .map_err(|e| {
-                        eprintln!("[PHOENIX-V33B-TIMESTAMP-REJECT] {e:?}");
-                        FAULT
-                    })?;
-                eprintln!(
-                    "[PHOENIX-V33B-TIMESTAMP] recorded virtual 100MHz timestamp, address={:#x}",
-                    a.rdx
-                );
+            // Flush is advisory. Timestamps are sampled by the executor,
+            // using the same 100 MHz domain as queue clock calibration.
+            if bottom && matches!(flags, 1 | 2) {
+                g.record_guest_timestamp(list.handle, m, a.rdx, if is32 { 4 } else { 8 })
+                    .map_err(|_| FAULT)?;
                 return Ok(0);
             }
-            // Unknown cache and timing modes still fail closed.
-            if flags != 0 || flush != 0 {
+            if flags != 0 {
                 return Err(FAULT);
             }
             g.phoenix_v30_record_write(

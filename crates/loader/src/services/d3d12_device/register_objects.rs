@@ -848,6 +848,61 @@ fn list_resolve_query_data(
     Ok(0)
 }
 
+/// HRESULT `E_NOTIMPL`: the answer an unwritten D3D12 slot gives in
+/// larp, so a guest calling a method Xenora has no handler for sees a
+/// failure code in RAX instead of the thread dying on `FAULT`
+/// (`IllegalInstruction`). `FAULT` is reserved for a `this` pointer that
+/// is not a registered Xenora object at all (a corrupt guest pointer).
+const SLOT_E_NOTIMPL: u64 = 0x8000_4001;
+
+/// The default answer for a slot with no handler: `E_NOTIMPL` for a
+/// known object, `FAULT` for an unknown (corrupt) `this` pointer.
+fn unsupported_slot_answer(known_object: bool) -> Result<u64, ExitReason> {
+    if known_object {
+        Ok(SLOT_E_NOTIMPL)
+    } else {
+        Err(FAULT)
+    }
+}
+
+/// Sampled-logging schedule for the unsupported-slot line: the first
+/// eight calls, then every 120th (1-based), mirroring the sampled
+/// counters elsewhere in the loader so a hot unwritten slot cannot
+/// flood the log.
+fn unsupported_slot_should_log(call_number: u64) -> bool {
+    call_number <= 8 || call_number % 120 == 0
+}
+
+/// Newer-layout `Signal2X` slot on the command queue.
+const QUEUE_SIGNAL2X_SLOT: usize = 34;
+/// Queue profiling slots (`BeginEvent`/`EndEvent`/`SetMarker` family).
+const QUEUE_MARKER_SLOTS: [usize; 3] = [11, 12, 13];
+
+/// Wire `Signal2X` to the `QueueSignal` trampoline when the extended
+/// 44-slot queue table is in use. `Signal2X` carries the same
+/// fence/value arguments as `Signal` in rcx/rdx/r8; its extra pipe
+/// parameters are ignored by `QueueSignal`'s handler, so the signal
+/// lands immediately, as in larp. Returns whether the slot was wired.
+fn wire_queue_signal2x(queue: &mut [u64], signal: u64) -> bool {
+    if queue.len() > QUEUE_SIGNAL2X_SLOT {
+        queue[QUEUE_SIGNAL2X_SLOT] = signal;
+        true
+    } else {
+        false
+    }
+}
+
+/// Wire the queue marker slots to `marker` wherever they are still
+/// unwritten, with no environment gate: the handlers are metadata-only
+/// and answer `S_OK` for a known queue.
+fn wire_queue_marker_slots(queue: &mut [u64], marker: u64, unsupported: u64) {
+    for slot in QUEUE_MARKER_SLOTS {
+        if queue.get(slot) == Some(&unsupported) {
+            queue[slot] = marker;
+        }
+    }
+}
+
 #[cfg(test)]
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let _ = register_objects(registry, state);
@@ -2242,7 +2297,29 @@ pub(super) fn register_objects(
                         }
                     }
 
-                    Err(FAULT)
+                    // Default for every unwritten slot in every table
+                    // built below: a known object answers E_NOTIMPL
+                    // (larp's unwritten-slot answer) so the guest thread
+                    // survives; only a `this` that is not a registered
+                    // object at all faults. The line is sampled (first
+                    // eight calls, then every 120th) so a hot unwritten
+                    // slot cannot flood the log.
+                    let known = objects
+                        .lock()
+                        .map_err(|_| FAULT)?
+                        .0
+                        .contains_key(&args.rcx);
+                    let answer = unsupported_slot_answer(known);
+                    static SEQ: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if unsupported_slot_should_log(n) {
+                        eprintln!(
+                            "[unsupported-slot] this={:#x} call={n} answer={answer:?}",
+                            args.rcx
+                        );
+                    }
+                    answer
                 },
                 "QueueExecuteX" => {
                     let flags = args.get(4, memory).map_err(ExitReason::MemoryFault)? as u32;
@@ -2452,8 +2529,11 @@ pub(super) fn register_objects(
         );
         queue[31] = trampoline(registry, "QueueCopyPageMappingsX");
     }
-    if queue.len() == 44
-        && std::env::var_os("XENORA_PHOENIX_V36_5_QUEUE_METADATA").is_some_and(|v| v == "1")
+    // Signal2X (newer-layout slot 34) shares QueueSignal's fence and
+    // value arguments; the helper wires it whenever the extended
+    // 44-slot table is in use and ignores the extra pipe parameters,
+    // so the signal lands immediately (larp).
+    wire_queue_signal2x(&mut queue, trampoline(registry, "QueueSignal"));
     {
         let obs = Arc::clone(&objects);
         registry.register_with_status(
@@ -2470,15 +2550,13 @@ pub(super) fn register_objects(
             },
         );
         let marker = trampoline(registry, "PhoenixV365QueueMarker");
-        for slot in [11usize, 12, 13] {
-            if queue[slot] == unsupported {
-                queue[slot] = marker;
-            }
-        }
-        if queue[28] == unsupported {
+        // Profiling slots: wired unconditionally (no env gate) wherever
+        // still unwritten; the handler above answers S_OK for a queue.
+        wire_queue_marker_slots(&mut queue, marker, unsupported);
+        if queue.len() == 44 && queue[28] == unsupported {
             queue[28] = trampoline(registry, "QueueGetDesc");
         }
-        eprintln!("[PHOENIX-V36.5-QUEUE-METADATA] profiling slots=11/12/13 newer GetDesc=28");
+
     }
     if std::env::var_os("XENORA_PHOENIX_V36_4_SLOT_TRACE").is_some_and(|v| v == "1")
         && queue.len() == 44
@@ -2488,9 +2566,11 @@ pub(super) fn register_objects(
                 continue;
             }
             let name = format!("PhoenixV364QueueSlot{slot}");
+            let obs = Arc::clone(&objects);
             registry.register_with_status(PRIVATE,&name,ServiceStatus::Partial,move |a,_,m|{
                 eprintln!("[PHOENIX-V36.4-UNKNOWN-SLOT] kind=Queue slot={slot} caller={:x?} this={:#x} args=[{:#x},{:#x},{:#x}]",m.read_u64(a.rsp).ok(),a.rcx,a.rdx,a.r8,a.r9);
-                Err(FAULT)
+                let known = obs.lock().map_err(|_| FAULT)?.0.get(&a.rcx).is_some_and(|obj| obj.kind == Kind::Queue);
+                unsupported_slot_answer(known)
             });
             *entry = trampoline(registry, &name);
         }
@@ -3163,9 +3243,11 @@ pub(super) fn register_objects(
                 continue;
             }
             let name = format!("PhoenixV364ListSlot{slot}");
+            let obs = Arc::clone(&objects);
             registry.register_with_status(PRIVATE,&name,ServiceStatus::Partial,move |a,_,m|{
                 eprintln!("[PHOENIX-V36.4-UNKNOWN-SLOT] kind=List slot={slot} caller={:x?} this={:#x} args=[{:#x},{:#x},{:#x}]",m.read_u64(a.rsp).ok(),a.rcx,a.rdx,a.r8,a.r9);
-                Err(FAULT)
+                let known = obs.lock().map_err(|_| FAULT)?.0.get(&a.rcx).is_some_and(|obj| obj.kind == Kind::List);
+                unsupported_slot_answer(known)
             });
             *entry = trampoline(registry, &name);
         }
@@ -3972,5 +4054,118 @@ mod query_slot_tests {
             0
         );
         assert_eq!(m.read_u64(0x10408).unwrap(), value);
+    }
+}
+
+#[cfg(test)]
+mod queue_slot_default_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+
+    #[test]
+    fn queue_unsupported_slot_answers_e_notimpl_only_for_known_objects() {
+        // larp's unwritten-slot answer for a real object; FAULT is kept
+        // for a `this` that is not a registered object.
+        assert_eq!(unsupported_slot_answer(true), Ok(0x8000_4001));
+        assert_eq!(unsupported_slot_answer(false), Err(FAULT));
+        // Sampled logging: first eight calls, then every 120th.
+        for n in 1..=8 {
+            assert!(unsupported_slot_should_log(n), "call {n} logs");
+        }
+        assert!(!unsupported_slot_should_log(9));
+        assert!(!unsupported_slot_should_log(119));
+        assert!(unsupported_slot_should_log(120));
+        assert!(!unsupported_slot_should_log(121));
+        assert!(unsupported_slot_should_log(240));
+    }
+
+    #[test]
+    fn queue_signal2x_and_marker_wiring() {
+        // Signal2X lands on the extended table's slot 34 only.
+        let mut queue = vec![999u64; 44];
+        assert!(wire_queue_signal2x(&mut queue, 4242));
+        assert_eq!(queue[34], 4242);
+        assert_eq!(queue[35], 999, "ExecuteX slot untouched");
+        assert_eq!(queue[14], 999, "Signal slot untouched");
+        let mut short = vec![999u64; 20];
+        assert!(!wire_queue_signal2x(&mut short, 4242));
+        assert!(short.iter().all(|&slot| slot == 999));
+        // Markers fill only unwritten slots 11/12/13.
+        let mut queue = vec![999u64; 20];
+        queue[12] = 777;
+        wire_queue_marker_slots(&mut queue, 555, 999);
+        assert_eq!((queue[11], queue[12], queue[13]), (555, 777, 555));
+    }
+
+    #[test]
+    fn queue_marker_and_unsupported_handlers_answer_without_env_gate() {
+        let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
+            0,
+        ))));
+        let mut registry = ImportRegistry::new();
+        let objects = register_objects(&mut registry, &state);
+        let mut m = GuestMemory::new();
+        m.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        assert_eq!(
+            create_xbox_device_object(&state, &objects, &mut m, &DEVICE, 0x10050).unwrap(),
+            0
+        );
+        let dev = m.read_u64(0x10050).unwrap();
+        // Direct queue (type 0) through the registered creation handler.
+        m.write_bytes(0x10100, &[0u8; 16]).unwrap();
+        m.write_bytes(0x10120, &QUEUE).unwrap();
+        let mut cpu = crate::cpu::CpuState::new(0x1000, 0x8000);
+        let create = registry.binding(PRIVATE, "CreateCommandQueue").unwrap();
+        assert_eq!(
+            (create.handler)(
+                &Win64Args {
+                    rcx: dev,
+                    rdx: 0x10100,
+                    r8: 0x10120,
+                    r9: 0x10140,
+                    rsp: 0x8000,
+                },
+                &mut cpu,
+                &mut m
+            )
+            .unwrap(),
+            0
+        );
+        let queue = m.read_u64(0x10140).unwrap();
+        assert_ne!(queue, 0);
+        // Marker slots 11/12/13 in the created queue's vtable are wired
+        // (not the Unsupported trampoline) with no env gate set.
+        let vt = m.read_u64(queue).unwrap();
+        let unsupported_trampoline = registry
+            .dynamic_trampolines()
+            .expose(registry.service_index(PRIVATE, "Unsupported").unwrap());
+        for slot in QUEUE_MARKER_SLOTS {
+            let entry = m.read_u64(vt + slot as u64 * 8).unwrap();
+            assert_ne!(entry, unsupported_trampoline, "queue slot {slot} wired");
+            assert_ne!(entry, 0, "queue slot {slot} non-null");
+        }
+        let mut call = |name: &str, rcx: u64| {
+            let binding = registry.binding(PRIVATE, name).unwrap();
+            (binding.handler)(
+                &Win64Args {
+                    rcx,
+                    rdx: 0x10100,
+                    r8: 0,
+                    r9: 0,
+                    rsp: 0x8000,
+                },
+                &mut cpu,
+                &mut m,
+            )
+        };
+        // Markers: S_OK for the queue, FAULT for an unknown `this`.
+        assert_eq!(call("PhoenixV365QueueMarker", queue).unwrap(), 0);
+        assert_eq!(call("PhoenixV365QueueMarker", 0x7777), Err(FAULT));
+        // Default unwritten slot: E_NOTIMPL for the queue, FAULT for an
+        // unknown `this` (and for a null `this`).
+        assert_eq!(call("Unsupported", queue).unwrap(), 0x8000_4001);
+        assert_eq!(call("Unsupported", 0x7777), Err(FAULT));
+        assert_eq!(call("Unsupported", 0), Err(FAULT));
     }
 }

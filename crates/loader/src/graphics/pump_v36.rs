@@ -16,11 +16,13 @@ static PHOENIX_V36_RETIRE_REPORTED: std::sync::atomic::AtomicUsize =
 /// budget). The step builds `PhoenixV36ExecCtx` once — including the
 /// `rdna2_pipelines` HashMap clone and the renderer Arc clones — instead of
 /// once per command, so this budget is the amortization factor for that
-/// rebuild cost. 64 matches the existing per-submission list cap
-/// (`phoenix_v36_enqueue` rejects more than 64 lists) and bounds one queue's
-/// turn within a pump pass before other queues or the caller run again; an
-/// unmet wait still ends the step immediately regardless of remaining
-/// budget, and the pump pass cap is unchanged.
+/// rebuild cost. This bounds one queue's turn within a pump pass before
+/// other queues or the caller run again; an unmet wait still ends the step
+/// immediately regardless of remaining budget, and the pump pass cap is
+/// unchanged. This is a per-step *command* budget, not a list cap: a
+/// submission may carry up to `MAX_SUBMISSION_LISTS` lists (see
+/// `phoenix_v36_enqueue`), matching the 4096-job bound the enqueue and
+/// pump loops already used, so no internal chunking is needed.
 const PHOENIX_V36_COMMANDS_PER_STEP: usize = 64;
 
 fn note_v36_fence_stall(
@@ -102,7 +104,7 @@ impl GraphicsContext {
         queue: GraphicsHandle,
         lists: &[GraphicsHandle],
     ) -> Result<(), GraphicsError> {
-        if lists.len() > 64 || self.frame.pending_on(queue) {
+        if lists.len() > MAX_SUBMISSION_LISTS || self.frame.pending_on(queue) {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
         let q = self
@@ -112,12 +114,8 @@ impl GraphicsContext {
         if q.phoenix_v33_failed || q.phoenix_v36_failed {
             return Err(GraphicsError::SubmissionFailed);
         }
-        if self.phoenix_v33_pending(queue) {
-            return Err(GraphicsError::Unsupported(
-                "V36 list cannot queue behind a suspended V33 memory queue",
-            ));
-        }
-        if q.phoenix_v36_jobs.len().saturating_add(lists.len()) > 4096 {
+        if q.phoenix_v33_jobs.len().saturating_add(q.phoenix_v36_jobs.len())
+            .saturating_add(lists.len()) > MAX_SUBMISSION_LISTS {
             return Err(GraphicsError::FenceLimitExceeded);
         }
         for (i, &list) in lists.iter().enumerate() {
@@ -233,7 +231,10 @@ impl GraphicsContext {
             .queues
             .get(&queue)
             .ok_or(GraphicsError::InvalidQueueHandle)?;
-        if q.phoenix_v36_failed {
+        // A suspended memory prefix owns the queue until its cursor
+        // retires. Later lists, signals and waits all join the V36 tail.
+        if !q.phoenix_v33_jobs.is_empty() { return Ok(false); }
+        if q.phoenix_v36_failed || q.phoenix_v33_failed {
             return Err(GraphicsError::SubmissionFailed);
         }
         let Some(job) = q.phoenix_v36_jobs.front().cloned() else {
@@ -740,5 +741,32 @@ mod phoenix_v36_run_to_boundary_tests {
         assert_eq!(pres.draw_count, 1);
         assert_eq!((pres.width, pres.height), (6, 4));
         assert!(!g.phoenix_v36_pending(q));
+    }
+
+    // Submission cap: an 88-list batch (the title's main graphics lists,
+    // per larp research) is admitted as one submission, and a marker-only
+    // list (a single write) counts as real work: its effect lands and it
+    // retires alongside the empty lists instead of being skipped.
+    #[test]
+    fn phoenix_v36_submit_accepts_88_lists_including_marker_only() {
+        let mut g = GraphicsContext::new();
+        let (d, a, l, q) = fresh(&mut g);
+        let mut m = GuestMemory::new();
+        m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+            .unwrap();
+        g.phoenix_v30_record_write(l, &m, 0x10008, 4, 17).unwrap();
+        g.close_command_list(l).unwrap();
+        let mut lists = vec![l];
+        for _ in 1..88 {
+            let list = g.create_command_list(d, a, CommandListType::Direct).unwrap();
+            g.close_command_list(list).unwrap();
+            lists.push(list);
+        }
+        g.phoenix_v36_enqueue(q, &lists).unwrap();
+        g.phoenix_v36_pump(&mut m).unwrap();
+        assert!(!g.phoenix_v36_pending(q));
+        assert_eq!(g.queue_retired_submissions(q).unwrap(), 88);
+        assert_eq!(g.queue_completion_stats(q).unwrap().submitted, 88);
+        assert_eq!(m.read_u32(0x10008).unwrap(), 17);
     }
 }

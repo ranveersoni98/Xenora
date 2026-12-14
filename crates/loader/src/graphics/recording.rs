@@ -3268,7 +3268,8 @@ impl GraphicsContext {
         Ok(handle)
     }
 
-    /// Record a memory wait; do not evaluate it while the list is recording.
+    /// Strict fixture admission, distinct from console wait recording.
+    #[cfg(test)]
     pub(crate) fn phoenix_v30_record_wait(
         &mut self,
         list: GraphicsHandle,
@@ -3287,6 +3288,17 @@ impl GraphicsContext {
             || !memory.can_read(address, usize::from(width))
             || !(1..=8).contains(&comparison)
         {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        self.record_guest_wait(list, address, width, comparison, value, mask)
+    }
+
+    /// Console waits resolve their addresses when the queue reaches them.
+    pub(crate) fn record_guest_wait(
+        &mut self, list: GraphicsHandle, address: u64, width: u8,
+        comparison: u32, value: u64, mask: u64,
+    ) -> Result<(), GraphicsError> {
+        if !matches!(width, 4 | 8) {
             return Err(GraphicsError::InvalidDescriptor);
         }
         self.recording_list(list)?
@@ -3660,6 +3672,9 @@ impl GraphicsContext {
         list: GraphicsHandle,
         allocator: GraphicsHandle,
     ) -> Result<(), GraphicsError> {
+        if self.signal_failed_for(list) {
+            return Err(GraphicsError::ResourceLifetimeViolation);
+        }
         if self.queues.values().any(|q| {
             q.phoenix_v33_jobs
                 .iter()
@@ -3701,6 +3716,7 @@ impl GraphicsContext {
         // for: every backend call it made returned before the error. Its
         // in-flight attribution is therefore safe to drop with the commands.
         for queue in self.queues.values_mut() {
+            queue.sent_lists.remove(&list);
             queue.in_flight.retain(|submission| submission.list != list);
         }
         self.reap_released_back_buffers();
@@ -3722,6 +3738,7 @@ impl GraphicsContext {
         let busy = self.command_lists.values().any(|list| {
             list.allocator == allocator
                 && (list.is_recording
+                    || self.signal_failed_for(list.handle)
                     || self.queues.values().any(|queue| {
                         queue
                             .in_flight

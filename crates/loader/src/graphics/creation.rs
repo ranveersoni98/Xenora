@@ -29,6 +29,8 @@ impl GraphicsContext {
                 device,
                 list_type,
                 submitted_lists: Vec::new(),
+                sent_lists: Default::default(),
+                failed_signal_lists: Default::default(),
                 fence_waits: Vec::new(),
                 pending_signals: std::collections::VecDeque::new(),
                 phoenix_v33_jobs: std::collections::VecDeque::new(),

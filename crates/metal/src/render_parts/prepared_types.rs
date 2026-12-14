@@ -162,7 +162,10 @@ impl PreparedColorAttachment<'_> {
 /// Description used to compile, validate, and cache a native `MTLRenderPipelineState`.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct PreparedPipelineDesc {
-    pub msl: String,
+    pub msl: std::sync::Arc<str>,
+    /// Expected fragment slots from translation. Validated by the guest
+    /// draw backend, independent of the native pipeline cache identity.
+    pub expected_fragment_slots: Option<(Vec<u8>, Vec<u8>)>,
     pub entries: [String; 2],
     pub color_formats: Vec<PreparedRenderTargetFormat>,
     pub depth_format: PreparedDepthFormat,
@@ -175,7 +178,8 @@ impl PreparedPipelineDesc {
     #[must_use]
     pub fn single_rgba8(msl: String, vertex_entry: &str, fragment_entry: &str) -> Self {
         Self {
-            msl,
+            msl: msl.into(),
+            expected_fragment_slots: None,
             entries: [vertex_entry.to_string(), fragment_entry.to_string()],
             color_formats: vec![PreparedRenderTargetFormat::Rgba8Unorm],
             depth_format: PreparedDepthFormat::None,
@@ -187,7 +191,7 @@ impl PreparedPipelineDesc {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct PreparedPipelineKey {
-    msl: String,
+    msl: std::sync::Arc<str>,
     entries: [String; 2],
     color_formats: Vec<PreparedRenderTargetFormat>,
     depth_format: PreparedDepthFormat,

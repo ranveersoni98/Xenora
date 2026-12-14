@@ -1,4 +1,4 @@
-// PHOENIX_V44_PLAN_CACHE: exact-key memoization of the pure planning half
+// PHOENIX_V44_PLAN_CACHE: SHA-256 memoization of the pure planning half
 // of phoenix_v44_create_numeric (extent, relocation, both stage plans,
 // sample pairs/loads, texture plan). Planning reads only the supplied code
 // slices, census records, the already-parsed root-signature model, the
@@ -11,10 +11,10 @@
 // Bounded: charged bytes (key + plan) with `pop_first` eviction, plus
 // the entry cap as a secondary guard (mirrors `SLOT86_PIPELINE_CACHE`
 // in pso.rs). The former stop-inserting entry cap bounded entries but
-// not bytes: each entry pins the full content key plus both
+// not bytes: each entry pins a content digest plus both
 // translated plans, so 4096 entries could retain multiple GiB.
 const PHOENIX_V44_PLAN_CACHE_MAX: usize = 4096;
-const PHOENIX_V44_PLAN_CACHE_BYTE_BUDGET: usize = 256 * 1024 * 1024;
+const PHOENIX_V44_PLAN_CACHE_BYTE_BUDGET: usize = crate::graphics::GRAPHICS_CACHE_LIMIT;
 #[derive(Clone)]
 struct PhoenixV44CachedPlan {
     vertex: Vec<u8>,
@@ -28,13 +28,15 @@ struct PhoenixV44PlanCache {
     map: std::collections::BTreeMap<Vec<u8>, (usize, PhoenixV44CachedPlan)>,
     /// Summed charged bytes of all entries (key + plan); maintained on
     /// every insert/replace/evict so the budget check is O(1).
+    charge: crate::graphics::GraphicsCacheCharge,
     bytes: usize,
 }
 
 static PHOENIX_V44_PLAN_CACHE: std::sync::Mutex<PhoenixV44PlanCache> =
     std::sync::Mutex::new(PhoenixV44PlanCache {
         map: std::collections::BTreeMap::new(),
-        bytes: 0,
+        charge: crate::graphics::GraphicsCacheCharge::new(),
+    bytes: 0,
     });
 
 fn phoenix_v44_plan_cache_entry_bytes(key: &[u8], plan: &PhoenixV44CachedPlan) -> usize {
@@ -66,15 +68,16 @@ fn phoenix_v44_plan_cache_put(key: Vec<u8>, plan: PhoenixV44CachedPlan) {
         if let Some((old_bytes, _)) = cache.map.remove(&key) {
             cache.bytes = cache.bytes.saturating_sub(old_bytes);
         }
-        while !cache.map.is_empty()
-            && (cache.bytes.saturating_add(entry_bytes) > PHOENIX_V44_PLAN_CACHE_BYTE_BUDGET
-                || cache.map.len() >= PHOENIX_V44_PLAN_CACHE_MAX)
-        {
-            let (_, (evicted_bytes, _)) = cache
-                .map
-                .pop_first()
-                .expect("loop guard: map is non-empty");
-            cache.bytes = cache.bytes.saturating_sub(evicted_bytes);
+        loop {
+            let next = cache.bytes.saturating_add(entry_bytes);
+            if cache.map.len() < PHOENIX_V44_PLAN_CACHE_MAX && cache.charge.resize(next) {
+                break;
+            }
+            let Some((_, (evicted_bytes, _))) = cache.map.pop_first() else {
+                cache.charge.resize(0);
+                return;
+            };
+            cache.bytes -= evicted_bytes;
         }
         cache.map.insert(key, (entry_bytes, plan));
         cache.bytes = cache.bytes.saturating_add(entry_bytes);
@@ -280,5 +283,5 @@ fn phoenix_v44_plan_cache_key(
     phoenix_v44_cache_record(&mut key, ps);
     phoenix_v44_cache_layout(&mut key, layout);
     phoenix_v44_cache_abi(&mut key, base_abi);
-    key
+    crate::graphics::graphics_cache_digest(&key)
 }

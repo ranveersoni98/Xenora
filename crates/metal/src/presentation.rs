@@ -1936,7 +1936,11 @@ impl MetalPresenter {
     /// a display-link callback must draw into `update.drawable()` and never
     /// call `nextDrawable` there (the link already vends the drawable for
     /// that tick). The bounded frames-in-flight retirement, command-buffer
-    /// creation and sequence-event wait mirror `acquire_frame` exactly; the
+    /// creation and sequence-event wait mirror `acquire_frame` exactly,
+    /// except the previous frame's signal is not held on the CPU here
+    /// (see `previous_frame_cpu_hold_required`): blocking the link
+    /// callback would collapse the flight limit to depth 1 and overrun
+    /// the tick's target presentation time. The
     /// layer/device validation is mirrored too — including the
     /// `displaySyncEnabled` / `maximumDrawableCount` pacing contract,
     /// which still governs the finish-path present and the pool the
@@ -1973,14 +1977,28 @@ impl MetalPresenter {
                     "zero-sized layer has no drawable",
                 ));
             }
-            // Same CPU hold as `acquire_frame`: observe the previous
-            // frame's signal on the CPU before encoding any GPU event
-            // wait, so a producer delayed past Metal's ~5 s event-wait
-            // window cannot fail this frame's buffer (and, through its
-            // signal, every frame behind it). Already-signaled frames
-            // do not wait at all.
+            // Display-link path: do NOT hold the previous frame's
+            // signal on the CPU (see `previous_frame_cpu_hold_required`).
+            // Blocking this callback until frame `sequence - 1` signals
+            // serializes encode behind the previous frame's GPU
+            // completion, collapsing the `flight_limit` pipeline to
+            // depth 1: a previous frame still queued behind guest work
+            // makes the callback overrun its target presentation time,
+            // so the system drops/coalesces ticks (67 ms gaps at the
+            // pinned 30 Hz guest rate). Ordering is preserved by the
+            // encoded event wait below, and a terminally failed
+            // previous frame still fails fast here. The ~5 s
+            // event-wait aging the CPU hold guards against cannot
+            // accumulate on this path: the next acquire's
+            // `retire_through(sequence - flight_limit)` bounds an
+            // unsignaled wait to the 1 s `PRESENT_WAIT_TIMEOUT` before
+            // it errors without consuming a sequence number.
             if sequence > 1 {
-                self.hold_previous_frame_on_cpu(sequence - 1)?;
+                if previous_frame_cpu_hold_required(true) {
+                    self.hold_previous_frame_on_cpu(sequence - 1)?;
+                } else {
+                    self.check_previous_frame_blocker(sequence - 1)?;
+                }
             }
 
             let command = self.queue.commandBuffer().ok_or_else(|| {
@@ -1991,9 +2009,10 @@ impl MetalPresenter {
             })?;
             // Commands on a queue may overlap: each presentation depends on
             // the prior event signal so a later sequence cannot bypass it.
-            // The CPU hold above has already observed that signal, and
-            // signaled values are monotonic, so this encoded wait is
-            // satisfied and cannot age into the event-wait timeout.
+            // On this display-link path the CPU has not held that signal
+            // (see the blocker check above); the encoded wait itself
+            // provides the ordering, and the next acquire's bounded
+            // retirement caps how long an unsatisfied wait can age.
             if sequence > 1 {
                 command.encodeWaitForEvent_value((*self.event).as_ref(), sequence - 1);
             }
@@ -3151,6 +3170,20 @@ fn timed_pacing_allowed(present_30hz_pacing: bool, display_link_active: bool) ->
     present_30hz_pacing && !display_link_active
 }
 
+/// Whether an acquire must hold the previous frame's shared-event
+/// signal on the CPU before encoding this frame's GPU event wait.
+/// Required on the `nextDrawable` path (`acquire_frame`), whose caller
+/// thread may block and retry; refused on the caller-supplied-drawable
+/// (display-link) path, where blocking the link callback behind the
+/// previous frame's GPU completion collapses the frames-in-flight
+/// pipeline to depth 1 and overruns the tick's target presentation
+/// time. There the encoded event wait orders the frames and only a
+/// terminal previous-frame failure is checked on the CPU. Pure so the
+/// pacing decision is testable without a GPU.
+fn previous_frame_cpu_hold_required(supplied_drawable: bool) -> bool {
+    !supplied_drawable
+}
+
 /// Encode budget for one `CAMetalDisplayLink` tick, in seconds:
 /// `target_timestamp - now`, clamped at zero, where both timestamps are
 /// on the `CACurrentMediaTime` timebase (`CAMetalDisplayLinkUpdate::
@@ -3703,6 +3736,15 @@ mod tests {
         assert!(!staging_needs_allocation(Some(64), 64));
         assert!(!staging_needs_allocation(Some(128), 64));
         assert!(staging_needs_allocation(Some(64), 65));
+    }
+
+    #[test]
+    fn previous_frame_cpu_hold_is_skipped_only_on_display_link_path() {
+        // nextDrawable acquires keep the CPU hold; caller-supplied
+        // (display-link) acquires must not block the link callback on
+        // the previous frame's GPU signal.
+        assert!(previous_frame_cpu_hold_required(false));
+        assert!(!previous_frame_cpu_hold_required(true));
     }
 
     #[test]

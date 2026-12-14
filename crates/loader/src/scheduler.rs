@@ -2307,8 +2307,76 @@ impl Scheduler {
                         } else {
                             0
                         };
+                        // Executor pool object (ptr stored at +0xb8;
+                        // slot-run PE 0x144e53ef0 scans claimed range
+                        // +0x1a90..+0x1a92 with count +0x1a94, enqueue
+                        // PE 0x14003f470 appends slot ids (i16) to the
+                        // queue at +0x1868 (cap +0x1860, count +0x1864)
+                        // and sets state word +0x1850): name whether
+                        // slot work is stuck queued/claimed. Also dump
+                        // the wait-helper task ptr at +0x618 head fields
+                        // (state +0xe0, word +0xf0, slot +0xce, flags
+                        // +0xf4/+0xf8) that main waits on.
+                        let poolobj = memory.read_u64(owner + 0xb8).unwrap_or(0);
+                        let pool_dump2 = if poolobj != 0 {
+                            let st1850 = memory.read_u16(poolobj + 0x1850).unwrap_or(0xffff);
+                            let cap1860 = memory.read_u32(poolobj + 0x1860).unwrap_or(0);
+                            let cnt1864 = memory.read_u32(poolobj + 0x1864).unwrap_or(0);
+                            let qptr = memory.read_u64(poolobj + 0x1868).unwrap_or(0);
+                            let queue: Vec<String> = if qptr != 0 {
+                                (0..8_u64)
+                                    .map(|i| {
+                                        memory
+                                            .read_u16(qptr + i * 2)
+                                            .map_or_else(|_| "?".to_owned(), |w| format!("{w}"))
+                                    })
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            let claimed: Vec<String> = (0..4_u64)
+                                .map(|i| {
+                                    memory.read_u64(poolobj + 0x1870 + i * 8).map_or_else(
+                                        |_| "?".to_owned(),
+                                        |w| format!("{w:#x}"),
+                                    )
+                                })
+                                .collect();
+                            let freebm: Vec<String> = (0..4_u64)
+                                .map(|i| {
+                                    memory.read_u64(poolobj + 0x11f0 + i * 8).map_or_else(
+                                        |_| "?".to_owned(),
+                                        |w| format!("{w:#x}"),
+                                    )
+                                })
+                                .collect();
+                            let lo = memory.read_u16(poolobj + 0x1a90).unwrap_or(0xffff);
+                            let hi = memory.read_u16(poolobj + 0x1a92).unwrap_or(0xffff);
+                            let cn = memory.read_u16(poolobj + 0x1a94).unwrap_or(0xffff);
+                            format!(
+                                "poolobj={poolobj:#x} st1850={st1850:#x} qcap={cap1860} qcnt={cnt1864} q=[{}] claimed=[{}] freebm=[{}] range={lo}..{hi} claimed_cnt={cn}",
+                                queue.join(","),
+                                claimed.join(","),
+                                freebm.join(",")
+                            )
+                        } else {
+                            String::new()
+                        };
+                        let task_dump = if qword_618 != 0 {
+                            format!(
+                                "task618={qword_618:#x}:e0={}:f0={:#x}:ce={:#x}:f4={}:f8={}:own80={:#x}",
+                                memory.read_u8(qword_618 + 0xe0).unwrap_or(0xff),
+                                memory.read_u32(qword_618 + 0xf0).unwrap_or(u32::MAX),
+                                memory.read_u16(qword_618 + 0xce).unwrap_or(0xffff),
+                                memory.read_u8(qword_618 + 0xf4).unwrap_or(0xff),
+                                memory.read_u8(qword_618 + 0xf8).unwrap_or(0xff),
+                                memory.read_u64(qword_618 + 0x80).unwrap_or(0),
+                            )
+                        } else {
+                            String::new()
+                        };
                         Some(format!(
-                            "owner={owner:#x} words=[{words}] subs={subs} ring={ring:#x} head={ring_head} tail={ring_tail} mod={ring_mod} entry=[{ring_entry}] hash_cap={hash_cap} hash_used={hash_used} hash_base={hash_base:#x} keys=[{hash_keys}] nodes={nodes_ptr:#x} ncount={nodes_count} nodes=[{nodes_dump}] latches={latches_ptr:#x} lcount={latch_count} latch=[{latches_dump}] h610={handle_610:#x} grp_c={grp_c} b70={byte_70:#x} q5b0={qword_5b0:#x} q618={qword_618:#x} q620={qword_620:#x} vt48={vt48:#x}"
+                            "owner={owner:#x} words=[{words}] subs={subs} ring={ring:#x} head={ring_head} tail={ring_tail} mod={ring_mod} entry=[{ring_entry}] hash_cap={hash_cap} hash_used={hash_used} hash_base={hash_base:#x} keys=[{hash_keys}] nodes={nodes_ptr:#x} ncount={nodes_count} nodes=[{nodes_dump}] latches={latches_ptr:#x} lcount={latch_count} latch=[{latches_dump}] h610={handle_610:#x} grp_c={grp_c} b70={byte_70:#x} q5b0={qword_5b0:#x} q618={qword_618:#x} q620={qword_620:#x} vt48={vt48:#x} {pool_dump2} {task_dump}"
                         ))
                     })
                 } else {

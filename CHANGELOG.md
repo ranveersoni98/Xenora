@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Extended the graph-owner dump with the owner-vfunc scope spinlock global (packed holder/count qword at runtime `0x1571bfec0`, recursion count at `+0x10`, acquisition timestamp at `+0x28`; PE `0x1454f5080`/`0x1454f50f0`, called from vfunc `+0x20` at PE `0x1421b9230` on the executor ready path) to name whether executor workers block acquiring it. Diagnostics only, off by default.
+
 - Extended the graph-owner dump's wait-task section with the task's function pointer (`+0x50`), dependency object (`+0xe8`) and its readiness vfunc (`dep+0x50`), flags (`+0xd8`), dependent array (`+0x78`, count `+0x72`), and child array (`+0x90`, count `+0x98`), matching the executor gates at PE `0x140063cd0` (mask/class checks, dep vfunc, `+0xf0=4` store, task vfunc call). Diagnostics only, off by default.
 
 - Extended the handle-targeted trace to the plain `CreateEvent` typed path (the graph latch event is created there, not via the Ex path) with its own 100k budget and a resume marker, and extended the graph-owner dump with executor pool-object state (slot queue at `+0x1868` with cap/count at `+0x1860/+0x1864`, state word `+0x1850`, claimed bitmap `+0x1870`, free bitmap `+0x11f0`, claimed range/count at `+0x1a90/+0x1a92/+0x1a94` from slot-run PE `0x144e53ef0`/enqueue PE `0x14003f470`) plus the wait-helper task at `+0x618` head fields. Diagnostics only, off by default.

@@ -2287,6 +2287,15 @@ impl Scheduler {
                         } else {
                             String::new()
                         };
+                        // Spinlock global of the owner vfunc+0x20 scope
+                        // helper (PE 0x1454f5080/0x1454f50f0): packed
+                        // qword at PE 0x1471bfec0 (runtime 0x1571bfec0;
+                        // hi32 = holder thread id or 0xffffffff free
+                        // sentinel, lo32 = recursion count), count u32
+                        // at +0x10, acquisition timestamp qword at +0x28.
+                        let spin_packed = memory.read_u64(0x1571bfec0).unwrap_or(u64::MAX);
+                        let spin_count = memory.read_u32(0x1571bfec0 + 0x10).unwrap_or(u32::MAX);
+                        let spin_ts = memory.read_u64(0x1571bfec0 + 0x28).unwrap_or(0);
                         let handle_610 = memory.read_u64(owner + 0x610).unwrap_or(0);
                         let grp_c = memory.read_u32(owner + 0xc).unwrap_or(0);
                         // Classifier gate byte at +0x70 (vfunc result
@@ -2406,7 +2415,7 @@ impl Scheduler {
                             String::new()
                         };
                         Some(format!(
-                            "owner={owner:#x} words=[{words}] subs={subs} ring={ring:#x} head={ring_head} tail={ring_tail} mod={ring_mod} entry=[{ring_entry}] hash_cap={hash_cap} hash_used={hash_used} hash_base={hash_base:#x} keys=[{hash_keys}] nodes={nodes_ptr:#x} ncount={nodes_count} nodes=[{nodes_dump}] latches={latches_ptr:#x} lcount={latch_count} latch=[{latches_dump}] h610={handle_610:#x} grp_c={grp_c} b70={byte_70:#x} q5b0={qword_5b0:#x} q618={qword_618:#x} q620={qword_620:#x} vt48={vt48:#x} {pool_dump2} {task_dump}"
+                            "owner={owner:#x} words=[{words}] subs={subs} ring={ring:#x} head={ring_head} tail={ring_tail} mod={ring_mod} entry=[{ring_entry}] hash_cap={hash_cap} hash_used={hash_used} hash_base={hash_base:#x} keys=[{hash_keys}] nodes={nodes_ptr:#x} ncount={nodes_count} nodes=[{nodes_dump}] latches={latches_ptr:#x} lcount={latch_count} latch=[{latches_dump}] h610={handle_610:#x} grp_c={grp_c} b70={byte_70:#x} q5b0={qword_5b0:#x} q618={qword_618:#x} q620={qword_620:#x} vt48={vt48:#x} {pool_dump2} {task_dump} spin={spin_packed:#x}/{spin_count}@{spin_ts:#x}"
                         ))
                     })
                 } else {

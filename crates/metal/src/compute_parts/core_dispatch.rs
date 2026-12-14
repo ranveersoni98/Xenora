@@ -807,8 +807,8 @@ impl NativeCompute {
                                 "attached binary archive validation mode does not match MTL_SHADER_VALIDATION",
                             ));
                         }
-                        // Search every attached shard; harvest into the
-                        // FNV-selected shard for this (source, entry) key.
+                        // Search the same shard we harvest into. A cache
+                        // miss must not materialize unrelated archives.
                         let shard = crate::archive::shard_index(
                             crate::archive::fnv1a_64(&[source.as_bytes(), entry.as_bytes()]),
                             archive_guard.len(),
@@ -829,7 +829,7 @@ impl NativeCompute {
                         let built = crate::archive::PipelineBinaryArchive::compile_compute_pipeline_with_archives(
                             &self.device,
                             &function,
-                            &mut archive_guard[..],
+                            &mut archive_guard[shard..=shard],
                         );
                         if built.is_err() {
                             archive_trace.set_outcome("err");

@@ -3033,6 +3033,8 @@ fn guest_write_epoch_bumps_only_on_backing_overlap() {
 
 #[derive(Clone, Debug)]
 struct PhoenixV36GraphicsPlan {
+    pixel_code: Arc<[u8]>,
+    attachments: Arc<[(u32, [u8; 8])]>,
     code: Vec<u8>,
     stage: xenora_shader::phoenix_v36_graphics::Stage,
     root_signature: GraphicsHandle,
@@ -3100,12 +3102,12 @@ type PhoenixV36GraphicsRenderer =
     Arc<dyn Fn(&PhoenixV36GraphicsDraw<'_>) -> Result<Vec<Vec<u8>>, GraphicsError> + Send + Sync>;
 
 #[derive(Clone, Debug)]
-struct Rdna2PipelineEntry {
+struct Rdna2PipelineEntry<C = Arc<CompiledRdna2Pipeline>> {
     phoenix_v44: Option<PhoenixV44Plan>,
     phoenix_v36_graphics: Option<PhoenixV36GraphicsPlan>,
     phoenix_v27_roots: Option<Vec<PhoenixV27StageRoots>>,
     device: GraphicsHandle,
-    compiled: Option<CompiledRdna2Pipeline>,
+    compiled: Option<C>,
     /// Present only for a pipeline created with explicit ABI metadata.
     abi: Option<GraphicsAbi>,
 }
@@ -3128,6 +3130,7 @@ pub enum GraphicsCommand {
     },
     PhoenixV33bTimestamp {
         address: u64,
+        width: u8,
     },
     PhoenixV18AttachmentClear {
         target: GraphicsHandle,
@@ -3439,8 +3442,11 @@ struct PhoenixV36ExecCtx<'a> {
     backend_id: GraphicsBackendId,
     rdna2_backend: Option<Rdna2PipelineRenderer>,
     rdna2_geometry_backend: Option<Rdna2GeometryRenderer>,
-    rdna2_pipelines_snapshot: Arc<HashMap<GraphicsHandle, Rdna2PipelineEntry>>,
+    rdna2_pipelines_snapshot: Arc<PipelineMap>,
 }
+
+/// Matches the cooperative queue capacity. Validate a whole batch before admission.
+pub(crate) const MAX_SUBMISSION_LISTS: usize = 4096;
 
 /// Command Queue for command list submission and execution.
 pub struct GraphicsCommandQueue {
@@ -3449,6 +3455,9 @@ pub struct GraphicsCommandQueue {
     pub device: GraphicsHandle,
     pub list_type: CommandListType,
     pub submitted_lists: Vec<GraphicsHandle>,
+    // Accepted guest submissions since the last trailing queue signal.
+    sent_lists: std::collections::HashSet<GraphicsHandle>,
+    failed_signal_lists: std::collections::HashSet<GraphicsHandle>,
     fence_waits: Vec<(GraphicsHandle, u64)>,
     /// Ordinary-path queue signals recorded behind unmet fence waits, in
     /// submission order. A signal behind a wait is legal queueing, not an
@@ -3868,13 +3877,13 @@ pub struct GraphicsContext {
     phoenix_v36_8_draw_seq: u64,
     phoenix_v36_8_present_source: Option<(GraphicsHandle, u64)>,
     provisioned_dxil: Option<ProvisionedDxil>,
-    rdna2_pipelines: HashMap<GraphicsHandle, Rdna2PipelineEntry>,
+    rdna2_pipelines: PipelineRegistry,
     /// Bumped on every rdna2_pipelines insert/remove; the snapshot cache
     /// below is reused while the version is unchanged (the map holds
     /// ~17k entries with MSL strings — cloning it per pump step was the
     /// dominant host cost in the PE frame loop).
     rdna2_pipelines_version: u64,
-    rdna2_snapshot_cache: Option<(u64, Arc<HashMap<GraphicsHandle, Rdna2PipelineEntry>>)>,
+    rdna2_snapshot_cache: Option<(u64, Arc<PipelineMap>)>,
     swizzle_modes: HashMap<GraphicsHandle, xenora_texture::SwizzleMode>,
     address_r8_resources: Vec<GraphicsHandle>,
     released_back_buffers: Vec<GraphicsHandle>,
@@ -3937,6 +3946,8 @@ pub struct GraphicsContext {
     root_signatures: HashMap<GraphicsHandle, RootSignature>,
     pub last_presentation: Arc<Mutex<FramePresentation>>,
     pub presented_frames: Arc<Mutex<Vec<SwapChainPresentedFrame>>>,
+    history_charge: GraphicsCacheCharge,
+    pressure_owner: Option<Arc<dyn Fn() + Send + Sync>>,
     pub last_swapchain_presentation: Arc<Mutex<Option<SwapChainPresentedFrame>>>,
     swapchains: HashMap<u32, SwapChainInstance>,
     next_swapchain_id: u32,

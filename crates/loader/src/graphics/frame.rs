@@ -511,7 +511,7 @@ impl FrameState {
 
     /// Whether a pending submission will signal `fence`.
     pub(super) fn signals(&self, fence: GraphicsHandle) -> bool {
-        self.pending.iter().any(|item| item.signal().0 == fence)
+        self.pending.iter().any(|item| item.signal() == Some(fence))
     }
 
     fn texture(&self, handle: GraphicsHandle) -> Result<(&Resource, TextureDesc), FrameError> {
@@ -1216,6 +1216,9 @@ impl GraphicsContext {
     ///
     /// Returns an error if the list is still recording.
     pub fn frame_reset_command_list(&mut self, list: GraphicsHandle) -> Result<(), FrameError> {
+        if self.frame.pending.iter().any(|item| item.list == list) {
+            return Err(FrameError::Lifetime("submission has not retired"));
+        }
         let entry = self.frame.list(list)?;
         if entry.recording {
             return Err(FrameError::Lifetime("command list is recording"));
@@ -1231,6 +1234,9 @@ impl GraphicsContext {
     ///
     /// Returns an error if the list is still recording.
     pub fn frame_destroy_command_list(&mut self, list: GraphicsHandle) -> Result<(), FrameError> {
+        if self.frame.pending.iter().any(|item| item.list == list) {
+            return Err(FrameError::Lifetime("submission has not retired"));
+        }
         if self.frame.list(list)?.recording {
             return Err(FrameError::Lifetime("command list is recording"));
         }

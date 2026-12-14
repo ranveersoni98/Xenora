@@ -1625,3 +1625,15 @@ fn pipeline_and_root_arguments_switch_between_draws_of_one_pass() {
     let stats = rig.graphics.frame_execution_stats();
     assert_eq!((stats.passes, stats.draws), (1, 2));
 }
+
+#[test]
+fn synchronous_timeout_keeps_list_owned_until_completion() {
+    let (mut rig, open) = Rig::gated();
+    let list = rig.copy_list(0);
+    assert!(rig.execute(list).is_err());
+    assert_eq!(rig.graphics.frame_pending_submissions(), 1);
+    assert!(rig.graphics.frame_reset_command_list(list).is_err());
+    open.store(true, Ordering::Relaxed);
+    rig.graphics.frame_poll(&mut rig.memory).unwrap();
+    rig.graphics.frame_reset_command_list(list).unwrap();
+}

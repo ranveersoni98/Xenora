@@ -1232,7 +1232,10 @@ impl GraphicsContext {
                 );
                 e
             })?;
-        if compiled.prepared.is_none() || compiled.uses_textures != !textures.is_empty() {
+        let deferred = compiled.prepared_desc.as_ref().is_some_and(|desc| {
+            desc.msl == compiled.msl && desc.expected_fragment_slots.is_some()
+        });
+        if (compiled.prepared.is_none() && !deferred) || compiled.uses_textures == textures.is_empty() {
             return Err(GraphicsError::NativeMetalRequired);
         }
         let plan = PhoenixV44Plan {
@@ -1261,7 +1264,7 @@ impl GraphicsContext {
         self.bump_rdna2_pipelines_version();
         self.milestone_pipelines_created = self.milestone_pipelines_created.saturating_add(1);
         eprintln!(
-            "[PHOENIX-V44-PSO] prepared native explicit pipeline handle={} color={color}",
+            "[PHOENIX-V44-PSO] registered explicit pipeline handle={} color={color}",
             handle.to_u64()
         );
         Ok(handle)

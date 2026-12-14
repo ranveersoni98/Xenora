@@ -4581,6 +4581,7 @@ mod fence_wait_tests {
     struct CrossQueueFenceFixture {
         g: GraphicsContext,
         m: GuestMemory,
+        device: GraphicsHandle,
         producer_q: GraphicsHandle,
         consumer_q: GraphicsHandle,
         fence: GraphicsHandle,
@@ -4626,6 +4627,7 @@ mod fence_wait_tests {
         CrossQueueFenceFixture {
             g,
             m,
+            device: d,
             producer_q,
             consumer_q,
             fence: f,
@@ -4796,7 +4798,7 @@ mod fence_wait_tests {
         // Unsupported error): the suspended producer runs first, then
         // the held wait-free list, each exactly once.
         let mut fx = cross_queue_fence_fixture(0);
-        let d = fx.g.create_device().unwrap();
+        let d = fx.device;
         let a2 = fx
             .g
             .create_command_allocator(d, CommandListType::Direct)

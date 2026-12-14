@@ -1124,7 +1124,9 @@ impl GraphicsContext {
 
     /// `ExecuteCommandLists` with one closed list: render, apply the copies
     /// and write the readback buffers before returning. Earlier asynchronous
-    /// submissions complete first.
+    /// submissions that have already completed are collected first;
+    /// still-running ones stay ahead of this list and are collected, in
+    /// submission order, by the wait below.
     ///
     /// # Errors
     ///
@@ -1136,7 +1138,18 @@ impl GraphicsContext {
         list: GraphicsHandle,
         memory: &mut GuestMemory,
     ) -> Result<(), FrameError> {
-        self.frame_drain(memory)?;
+        // Collect only what has already finished. A full drain here would
+        // idle the backend while this list is planned and submitted behind
+        // it; instead, still-running submissions keep their place ahead of
+        // this one in the pending queue and on the backend (which executes
+        // submissions in submission order), so planning overlaps their
+        // execution. The collect below still waits for everything up to and
+        // including this list, applying readback writes and signaling
+        // fences in order before returning. Planning before those writes
+        // land is safe: snapshots read upload-heap guest pages, deferred
+        // writes target readback-heap pages, and resource states and
+        // default-buffer contents were committed at submission time.
+        self.frame_poll(memory)?;
         let plan = self.plan_list(queue, list, memory)?;
         let (submission, writes, uses) = self.submit_plan(queue, plan)?;
         self.frame.pending.push_back(PendingSubmission {

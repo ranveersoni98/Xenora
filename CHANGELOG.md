@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Extended the graph-owner dump's wait-task section with the task's function pointer (`+0x50`), dependency object (`+0xe8`) and its readiness vfunc (`dep+0x50`), flags (`+0xd8`), dependent array (`+0x78`, count `+0x72`), and child array (`+0x90`, count `+0x98`), matching the executor gates at PE `0x140063cd0` (mask/class checks, dep vfunc, `+0xf0=4` store, task vfunc call). Diagnostics only, off by default.
+
 - Extended the handle-targeted trace to the plain `CreateEvent` typed path (the graph latch event is created there, not via the Ex path) with its own 100k budget and a resume marker, and extended the graph-owner dump with executor pool-object state (slot queue at `+0x1868` with cap/count at `+0x1860/+0x1864`, state word `+0x1850`, claimed bitmap `+0x1870`, free bitmap `+0x11f0`, claimed range/count at `+0x1a90/+0x1a92/+0x1a94` from slot-run PE `0x144e53ef0`/enqueue PE `0x14003f470`) plus the wait-helper task at `+0x618` head fields. Diagnostics only, off by default.
 
 - Added a handle-targeted event trace (`XENORA_EVENT_TRACE_HANDLE=<hex guest handle>`): guest handle ids are allocation-order deterministic across runs (the graph latch event is `0xa78` in wr47/wr48) while inner Arc pointers vary, so create/set/reset/pulse/wait-entry transitions for one handle now log unconditionally (shared 10,000-line filtered budget) regardless of the sampled `[event-trace]` windows. Also extended the graph-owner node dump with each node's owner ptr (`+0x80`), pending bytes (`+0xca/+0xcb/+0xcc/+0xcd`), slot id (`+0xce`), and flags (`+0xf4/+0xf5/+0xf8`), plus owner gate byte `+0x70`, qwords at `+0x5b0/+0x618/+0x620`, and vtable slot `+0x48`. Diagnostics only, off by default.

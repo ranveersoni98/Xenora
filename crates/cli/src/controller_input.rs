@@ -2000,4 +2000,68 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
     }
+
+    #[test]
+    fn key_schedule_y_names_map_to_the_y_button_bit_with_a_sufficient_default_hold() {
+        use xenora_input::buttons;
+        // The public XInput Y bit, pinned literally so a renumbering
+        // of `buttons` cannot silently turn `Y` into another button.
+        assert_eq!(buttons::Y, 0x8000);
+        // Schedule names `Y`, `North` and `ButtonY` (any case) all name
+        // the pad Y button directly -- not the A bit Enter produces.
+        let entries = parse_key_schedule("10:Y, 20:y, 30:North, 40:ButtonY, 50:Y:0.2, 60:Y:200ms");
+        assert_eq!(entries.len(), 6);
+        for entry in &entries {
+            assert_eq!(entry.buttons, buttons::Y);
+        }
+        // A missing hold defaults to 250 ms, at/above the 200 ms floor
+        // a title sampling on an 8 ms poll needs to see the press.
+        assert_eq!(entries[0].hold_ms, 250);
+        assert!(entries[0].hold_ms >= 200);
+        // Explicit 200 ms holds parse in both seconds and ms forms.
+        assert_eq!(entries[4].hold_ms, 200);
+        assert_eq!(entries[5].hold_ms, 200);
+        // The physical-pad path agrees: the north face element alone
+        // publishes exactly the Y bit and nothing else.
+        let raw = RawPad {
+            elements: element::NORTH,
+            ..RawPad::default()
+        };
+        assert_eq!(raw_to_xinput(&raw).buttons, buttons::Y);
+    }
+
+    #[test]
+    fn scheduled_y_press_publishes_only_the_y_bit_for_at_least_200ms() {
+        use xenora_input::buttons;
+        // Default hold: Y alone, from the start tick through the last
+        // millisecond before the 250 ms release tick.
+        let keys = ScheduledKeys::new(Some("1:Y"), None, 0);
+        assert_eq!(keys.buttons_at(999), 0);
+        assert_eq!(keys.buttons_at(1_000), buttons::Y);
+        assert_eq!(keys.buttons_at(1_199), buttons::Y);
+        assert_eq!(keys.buttons_at(1_249), buttons::Y);
+        assert_eq!(keys.buttons_at(1_250), 0);
+
+        // Explicit 200 ms hold: still Y at start+199 ms, up at +200 ms.
+        let keys = ScheduledKeys::new(Some("2:Y:0.2"), None, 0);
+        assert_eq!(keys.buttons_at(1_999), 0);
+        assert_eq!(keys.buttons_at(2_000), buttons::Y);
+        assert_eq!(keys.buttons_at(2_199), buttons::Y);
+        assert_eq!(keys.buttons_at(2_200), 0);
+
+        // The account-picker shape that needs Y, not Enter-only: Y held
+        // continuously from 10 s to 240 s (a 230 s hold), then Enter
+        // (the A bit) in short pulses every 30 s. This locks the exact
+        // prefix of the recommended `XENORA_KEYS` string.
+        let keys = ScheduledKeys::new(Some("10:Y:230,250:Enter:0.25,280:Enter:0.25"), None, 0);
+        assert_eq!(keys.buttons_at(9_999), 0);
+        assert_eq!(keys.buttons_at(10_000), buttons::Y);
+        assert_eq!(keys.buttons_at(239_999), buttons::Y);
+        assert_eq!(keys.buttons_at(240_000), 0);
+        assert_eq!(keys.buttons_at(250_000), buttons::A);
+        assert_eq!(keys.buttons_at(250_249), buttons::A);
+        assert_eq!(keys.buttons_at(250_250), 0);
+        assert_eq!(keys.buttons_at(279_999), 0);
+        assert_eq!(keys.buttons_at(280_000), buttons::A);
+    }
 }

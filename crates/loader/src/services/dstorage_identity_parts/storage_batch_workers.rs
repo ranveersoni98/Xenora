@@ -2,7 +2,7 @@ use super::super::events::{EVENT_MODIFY_STATE, Waitable};
 use super::super::{GuestObject, ServicesState};
 use super::*;
 use crate::imports::Win64Args;
-use crate::tasks::{QOS_CLASS_UTILITY, apply_host_qos};
+use crate::tasks::{QOS_CLASS_BACKGROUND, QOS_CLASS_UTILITY, apply_host_qos};
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Deref;
 use std::sync::Mutex;
@@ -105,6 +105,189 @@ impl FileWorkerConfig {
     }
 }
 
+/// Apple `QOS_CLASS_DEFAULT` raw value (`<sys/qos.h>`), mirroring
+/// PSO's local `SLOT86_QOS_CLASS_DEFAULT` (pso.rs): local because
+/// `tasks.rs` exports only BACKGROUND/UTILITY, and promotion sets
+/// through `apply_host_qos`, which already honors
+/// `XENORA_HOST_QOS=0`.
+const DS_QOS_CLASS_DEFAULT: u32 = 0x15;
+/// Apple `QOS_CLASS_USER_INITIATED` raw value (`<sys/qos.h>`).
+const DS_QOS_CLASS_USER_INITIATED: u32 = 0x19;
+/// Apple `QOS_CLASS_USER_INTERACTIVE` raw value (`<sys/qos.h>`).
+const DS_QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+/// Apple `QOS_CLASS_UNSPECIFIED` raw value (`<sys/qos.h>`).
+const DS_QOS_CLASS_UNSPECIFIED: u32 = 0x00;
+
+/// Whether host QoS mutation is opted out via `XENORA_HOST_QOS=0`
+/// (read once), mirroring `tasks.rs::host_qos_disabled` (private
+/// there) and the timeline/present-window local copies. Off
+/// macOS ARM64 this returns false; the get helper is a no-op there.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn ds_host_qos_disabled() -> bool {
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DISABLED.get_or_init(|| std::env::var("XENORA_HOST_QOS").is_ok_and(|value| value == "0"))
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+fn ds_host_qos_disabled() -> bool {
+    false
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+unsafe extern "C" {
+    /// `pthread_get_qos_class_np(pthread_t, qos_class_t*, int*)` from
+    /// libSystem (`<pthread/qos.h>`, macOS 10.10+).
+    fn pthread_get_qos_class_np(
+        thread: *mut std::ffi::c_void,
+        qos_class: *mut u32,
+        relative_priority: *mut i32,
+    ) -> i32;
+    /// `pthread_self()` from libSystem.
+    fn pthread_self() -> *mut std::ffi::c_void;
+}
+
+/// Current thread's QoS class, or `None` when it cannot be read
+/// (non-macOS ARM64 host, `XENORA_HOST_QOS=0`, or a get failure):
+/// promotion is then skipped rather than guessed. Timeline pattern
+/// (`crates/metal/src/timeline.rs` `pthread_get_qos_class_np` read).
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn ds_current_host_qos() -> Option<u32> {
+    if ds_host_qos_disabled() {
+        return None;
+    }
+    let mut current = DS_QOS_CLASS_UNSPECIFIED;
+    // SAFETY: `pthread_self` returns the calling thread handle; the
+    // output pointers refer to live stack variables for the call.
+    let error =
+        unsafe { pthread_get_qos_class_np(pthread_self(), &mut current, std::ptr::null_mut()) };
+    if error == 0 {
+        Some(current)
+    } else {
+        None
+    }
+}
+
+/// No-op counterpart of `ds_current_host_qos` off macOS ARM64.
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+fn ds_current_host_qos() -> Option<u32> {
+    None
+}
+
+/// Promotion target for a thread parked below DEFAULT (timeline
+/// pattern, pure so the table is testable without touching a real
+/// thread): DEFAULT from UNSPECIFIED/BACKGROUND/UTILITY only.
+/// DEFAULT itself, USER_INITIATED, USER_INTERACTIVE and unknown
+/// classes are left untouched (never downgrade), as is everything
+/// under the `XENORA_HOST_QOS=0` opt-out.
+fn ds_worker_qos_promotion(current: u32, disabled: bool) -> Option<u32> {
+    if disabled {
+        return None;
+    }
+    match current {
+        DS_QOS_CLASS_UNSPECIFIED | QOS_CLASS_BACKGROUND | QOS_CLASS_UTILITY => {
+            Some(DS_QOS_CLASS_DEFAULT)
+        }
+        _ => None,
+    }
+}
+
+/// QoS class to restore after a promoted job: the saved previous
+/// class when it is a known SDK class, else UTILITY (this pool's
+/// baseline, as in PSO's demote-to-UTILITY).
+fn ds_worker_qos_restore(previous: u32) -> u32 {
+    match previous {
+        QOS_CLASS_BACKGROUND
+        | QOS_CLASS_UTILITY
+        | DS_QOS_CLASS_DEFAULT
+        | DS_QOS_CLASS_USER_INITIATED
+        | DS_QOS_CLASS_USER_INTERACTIVE => previous,
+        _ => QOS_CLASS_UTILITY,
+    }
+}
+
+/// RAII promote-on-wait guard (PSO priority-lane pattern,
+/// pso.rs `apply_host_qos` promote/demote): raises the calling
+/// thread to DEFAULT for one job and restores its saved previous
+/// QoS on drop, on the panic path too. A drain submits file jobs
+/// and then blocks receiving their results while holding the
+/// Factory mutex, so leaving the workers at UTILITY inverts
+/// priority against the waiting guest thread (srt54558 #262
+/// lesson). DEFAULT, not USER_INITIATED: bulk file IO must not
+/// outrank interactive guest work, only stop starving behind it.
+/// No-op when the current class is already at/above DEFAULT, when
+/// `XENORA_HOST_QOS=0`, or off macOS ARM64.
+struct DsQosGuard {
+    previous: Option<u32>,
+}
+
+impl DsQosGuard {
+    fn promote() -> Self {
+        let Some(current) = ds_current_host_qos() else {
+            return Self { previous: None };
+        };
+        match ds_worker_qos_promotion(current, ds_host_qos_disabled()) {
+            Some(target) => {
+                apply_host_qos(target);
+                Self {
+                    previous: Some(current),
+                }
+            }
+            None => Self { previous: None },
+        }
+    }
+}
+
+impl Drop for DsQosGuard {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            apply_host_qos(ds_worker_qos_restore(previous));
+        }
+    }
+}
+
+std::thread_local! {
+    /// True only on the held-batch watchdog thread while it runs
+    /// its lock+drain section (set by `DsWatchdogDrainGuard` in
+    /// storage_batch_register.rs). Job submission reads it on the
+    /// draining thread: jobs submitted from any other thread come
+    /// from a guest-triggered drain whose guest thread blocks on
+    /// the result under the Factory mutex, so those workers
+    /// promote per job; watchdog-submitted jobs stay at UTILITY
+    /// and only the watchdog thread itself promotes (register.rs).
+    static DS_DRAIN_ON_WATCHDOG: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+fn ds_drain_on_watchdog() -> bool {
+    DS_DRAIN_ON_WATCHDOG.with(|on_watchdog| on_watchdog.get())
+}
+
+/// Watchdog drain-section guard: marks this thread as the watchdog
+/// drainer for job classification and promotes it to DEFAULT for
+/// the lock+drain section only. Drop clears the marker and
+/// restores the previous QoS (normally UTILITY, where the 1 s
+/// watchdog sleep stays).
+struct DsWatchdogDrainGuard {
+    _qos: DsQosGuard,
+}
+
+impl DsWatchdogDrainGuard {
+    fn enter() -> Self {
+        DS_DRAIN_ON_WATCHDOG.with(|on_watchdog| on_watchdog.set(true));
+        Self {
+            _qos: DsQosGuard::promote(),
+        }
+    }
+}
+
+impl Drop for DsWatchdogDrainGuard {
+    fn drop(&mut self) {
+        // `try_with`: the thread-local may already be destroyed if
+        // this guard is dropped during thread teardown.
+        let _ = DS_DRAIN_ON_WATCHDOG.try_with(|on_watchdog| on_watchdog.set(false));
+    }
+}
+
 struct FileJob {
     source: Arc<ReadSource>,
     offset: u64,
@@ -115,6 +298,10 @@ struct FileJob {
     intermediate: usize,
     scratch: Vec<u8>,
     decoded_pool: Arc<DecodedPool>,
+    /// Priority-lane flag (PSO pattern): true when a guest-triggered
+    /// drain submitted this job, so the worker promotes to DEFAULT
+    /// while running it and demotes back after (see `DsQosGuard`).
+    guest_triggered: bool,
 }
 
 /// Shared retention pool for decoded worker output buffers (see the
@@ -383,12 +570,21 @@ impl FileWorker {
             .spawn(move || {
                 apply_host_qos(QOS_CLASS_UTILITY);
                 while let Ok(mut job) = jobs.recv() {
+                    // Promote-on-wait: a guest-triggered drain blocks
+                    // on this result under the Factory mutex, so run
+                    // the job at DEFAULT instead of UTILITY and
+                    // demote back before blocking on `recv` again.
+                    // Watchdog-submitted jobs stay at UTILITY (the
+                    // watchdog promotes its own thread instead; see
+                    // `DsWatchdogDrainGuard`).
+                    let qos_guard = job.guest_triggered.then(DsQosGuard::promote);
                     // Take the scratch out of the job so the unwind
                     // guard can recover its allocation on panic (see
                     // `run_job_guarded`); a successful run takes it
                     // into the result, leaving both buffers empty here.
                     let mut scratch = std::mem::take(&mut job.scratch);
                     let result = run_job_guarded(&mut scratch, |scratch| job.run(scratch));
+                    drop(qos_guard);
                     if send_results.send(result).is_err() {
                         break;
                     }
@@ -425,6 +621,7 @@ impl FileWorker {
             intermediate: transfer.intermediate,
             scratch,
             decoded_pool,
+            guest_triggered: !ds_drain_on_watchdog(),
         })
         .map_err(|error| error.0.scratch)
     }
@@ -935,5 +1132,113 @@ mod worker_copy_tests {
         assert!(matches!(result.data, Ok(FileData::Plain)));
         assert_eq!(result.scratch.capacity(), 32);
         assert_eq!(result.io.read_bytes, 32);
+    }
+
+    #[test]
+    fn ds_worker_qos_promotion_table_and_restore_targets() {
+        // SDK raw values (`<sys/qos.h>`), pinned so a transcription
+        // slip fails here instead of setting a wrong class. UTILITY
+        // is imported from `tasks.rs`; pin it too.
+        assert_eq!(DS_QOS_CLASS_DEFAULT, 0x15);
+        assert_eq!(DS_QOS_CLASS_USER_INITIATED, 0x19);
+        assert_eq!(DS_QOS_CLASS_USER_INTERACTIVE, 0x21);
+        assert_eq!(DS_QOS_CLASS_UNSPECIFIED, 0x00);
+        assert_eq!(QOS_CLASS_UTILITY, 0x11);
+        assert_eq!(QOS_CLASS_BACKGROUND, 0x09);
+        for below in [
+            DS_QOS_CLASS_UNSPECIFIED,
+            QOS_CLASS_BACKGROUND,
+            QOS_CLASS_UTILITY,
+        ] {
+            assert_eq!(
+                ds_worker_qos_promotion(below, false),
+                Some(DS_QOS_CLASS_DEFAULT),
+                "class {below:#x} must promote to DEFAULT"
+            );
+            assert_eq!(
+                ds_worker_qos_promotion(below, true),
+                None,
+                "XENORA_HOST_QOS=0 opt-out must promote nothing"
+            );
+        }
+        // Already at/above DEFAULT, or unknown: never touched, so a
+        // pooled thread is never downgraded by the promote path.
+        for at_or_above in [
+            DS_QOS_CLASS_DEFAULT,
+            DS_QOS_CLASS_USER_INITIATED,
+            DS_QOS_CLASS_USER_INTERACTIVE,
+            0x99,
+        ] {
+            assert_eq!(
+                ds_worker_qos_promotion(at_or_above, false),
+                None,
+                "class {at_or_above:#x} must be left alone"
+            );
+        }
+        // Restore: known previous classes round-trip; UNSPECIFIED or
+        // unknown restores to this pool's UTILITY baseline.
+        for known in [
+            QOS_CLASS_BACKGROUND,
+            QOS_CLASS_UTILITY,
+            DS_QOS_CLASS_DEFAULT,
+            DS_QOS_CLASS_USER_INITIATED,
+            DS_QOS_CLASS_USER_INTERACTIVE,
+        ] {
+            assert_eq!(ds_worker_qos_restore(known), known);
+        }
+        assert_eq!(
+            ds_worker_qos_restore(DS_QOS_CLASS_UNSPECIFIED),
+            QOS_CLASS_UTILITY
+        );
+        assert_eq!(ds_worker_qos_restore(0x99), QOS_CLASS_UTILITY);
+    }
+
+    /// The promote/restore path executes for real on a spawned
+    /// worker-like thread (no mock seam exists for `apply_host_qos`):
+    /// baseline UTILITY, guard promotes to the pure decision's
+    /// target, drop restores the previous class. Off macOS ARM64 or
+    /// under `XENORA_HOST_QOS=0` the get helper returns `None` and
+    /// only the no-error/restore halves are observable.
+    #[test]
+    fn ds_qos_guard_promotion_executes_and_restores_on_spawned_thread() {
+        let (before, during, promoted, after) = std::thread::spawn(|| {
+            apply_host_qos(QOS_CLASS_UTILITY);
+            let before = ds_current_host_qos();
+            let (during, promoted) = {
+                let guard = DsQosGuard::promote();
+                let during = ds_current_host_qos();
+                let promoted = guard.previous.is_some();
+                (during, promoted)
+            };
+            let after = ds_current_host_qos();
+            (before, during, promoted, after)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(after, before, "drop must restore the previous QoS");
+        if let Some(current) = before {
+            match ds_worker_qos_promotion(current, ds_host_qos_disabled()) {
+                Some(target) => {
+                    assert!(promoted, "class {current:#x} must have promoted");
+                    assert_eq!(during, Some(target));
+                }
+                None => assert!(!promoted, "class {current:#x} must be left alone"),
+            }
+        }
+    }
+
+    /// The watchdog marker classifies drains: inside the watchdog
+    /// guard, submissions on this thread are not guest-triggered;
+    /// after drop they are again, and the QoS is restored.
+    #[test]
+    fn ds_watchdog_drain_guard_toggles_marker_and_restores() {
+        assert!(!ds_drain_on_watchdog());
+        let before = ds_current_host_qos();
+        {
+            let _guard = DsWatchdogDrainGuard::enter();
+            assert!(ds_drain_on_watchdog());
+        }
+        assert!(!ds_drain_on_watchdog());
+        assert_eq!(ds_current_host_qos(), before);
     }
 }

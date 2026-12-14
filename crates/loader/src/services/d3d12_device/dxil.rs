@@ -1203,7 +1203,7 @@ fn dxil_retry_deferred_waiting(
                 .get(&retry_key)
                 .and_then(|entry| entry.snapshot.as_ref())
                 .map_or((false, false), |snapshot| {
-                    (snapshot.lasting, snapshot.screen)
+                    (slot86_snapshot_is_lasting(snapshot), snapshot.screen)
                 })
         })
         .unwrap_or((false, false));

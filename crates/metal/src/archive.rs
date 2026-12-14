@@ -2448,7 +2448,7 @@ fn path_to_file_url(path: &Path, op: &'static str) -> Result<Retained<NSURL>, Me
 mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, atomic::AtomicU64, mpsc};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::{
         ArchiveSaveEnqueue, ArchiveState, AsyncSaveQueue,

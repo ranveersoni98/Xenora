@@ -2399,14 +2399,16 @@ impl Scheduler {
                             let child_cnt =
                                 memory.read_u16(qword_618 + 0x98).unwrap_or(0xffff);
                             let child_ptr = memory.read_u64(qword_618 + 0x90).unwrap_or(0);
-                            // Latch subobject at task+0x10 (release
-                            // vfunc PE 0x1421c3b60 decs latch word at
-                            // subobj+0x68, signalling handle at +0x70
-                            // when old==0x80000001) and dispatch ring
+                            // Latch subobject at task+0x0 (release
+                            // vfunc PE 0x1421c3b60 loads rax=[rcx] with
+                            // rcx=align16(task+0xf)=task base, then decs
+                            // latch word at subobj+0x68, signalling
+                            // handle at +0x70 when old==0x80000001) and
+                            // dispatch ring
                             // global (PE 0x14764a8e8, runtime
                             // 0x15764a8e8: count +0x10, flag +0x18,
                             // packed head qword +0x20) ticket state.
-                            let sub10 = memory.read_u64(qword_618 + 0x10).unwrap_or(0);
+                            let sub10 = memory.read_u64(qword_618).unwrap_or(0);
                             let sub_latch = if sub10 != 0 {
                                 memory.read_u32(sub10 + 0x68).unwrap_or(u32::MAX)
                             } else {

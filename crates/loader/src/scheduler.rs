@@ -2438,8 +2438,83 @@ impl Scheduler {
                         } else {
                             String::new()
                         };
+                        // Parent search: hash payloads whose dependent
+                        // list (+0x78, count byte +0x72) contains the
+                        // wait task qword_618 (completion propagation
+                        // PE 0x144e53c30 buckets dependents whose
+                        // pending u16 at +0x8 reaches zero), plus the
+                        // wait task's own children (+0x90 array, count
+                        // u16 +0x98) head fields.
+                        let parents_dump = if qword_618 != 0 && hash_base != 0 {
+                            let mut found: Vec<String> = Vec::new();
+                            for i in 0..u64::from(hash_cap.min(4096)) {
+                                let Ok(key) = memory.read_u32(hash_base + i * 0x10) else {
+                                    continue;
+                                };
+                                if key == 0 {
+                                    continue;
+                                }
+                                let Ok(payload) = memory.read_u64(hash_base + i * 0x10 + 8)
+                                else {
+                                    continue;
+                                };
+                                if payload == 0 {
+                                    continue;
+                                }
+                                let cnt =
+                                    memory.read_u8(payload + 0x72).unwrap_or(0) as u64;
+                                for d in 0..cnt.min(32) {
+                                    let dep_at = memory
+                                        .read_u64(payload + 0x78 + d * 8)
+                                        .unwrap_or(0);
+                                    if dep_at == qword_618 {
+                                        found.push(format!(
+                                            "{payload:#x}(key={key:#x},f0={:#x},e0={},ce={:#x},fn50={:#x})",
+                                            memory.read_u32(payload + 0xf0).unwrap_or(u32::MAX),
+                                            memory.read_u8(payload + 0xe0).unwrap_or(0xff),
+                                            memory.read_u16(payload + 0xce).unwrap_or(0xffff),
+                                            memory.read_u64(payload + 0x50).unwrap_or(0),
+                                        ));
+                                        break;
+                                    }
+                                }
+                            }
+                            found.join(",")
+                        } else {
+                            String::new()
+                        };
+                        let children_dump = if qword_618 != 0 {
+                            let child_ptr2 =
+                                memory.read_u64(qword_618 + 0x90).unwrap_or(0);
+                            let child_cnt2 =
+                                memory.read_u16(qword_618 + 0x98).unwrap_or(0);
+                            if child_ptr2 != 0 {
+                                (0..u64::from(child_cnt2.min(8)))
+                                    .map(|i| {
+                                        let ch =
+                                            memory.read_u64(child_ptr2 + i * 8).unwrap_or(0);
+                                        if ch == 0 {
+                                            return format!("{i}:null");
+                                        }
+                                        format!(
+                                            "{i}:{ch:#x}:f0={:#x}:e0={}:ce={:#x}:fn50={:#x}:pend8={}",
+                                            memory.read_u32(ch + 0xf0).unwrap_or(u32::MAX),
+                                            memory.read_u8(ch + 0xe0).unwrap_or(0xff),
+                                            memory.read_u16(ch + 0xce).unwrap_or(0xffff),
+                                            memory.read_u64(ch + 0x50).unwrap_or(0),
+                                            memory.read_u16(ch + 0x8).unwrap_or(0xffff),
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            } else {
+                                String::new()
+                            }
+                        } else {
+                            String::new()
+                        };
                         Some(format!(
-                            "owner={owner:#x} words=[{words}] subs={subs} ring={ring:#x} head={ring_head} tail={ring_tail} mod={ring_mod} entry=[{ring_entry}] hash_cap={hash_cap} hash_used={hash_used} hash_base={hash_base:#x} keys=[{hash_keys}] nodes={nodes_ptr:#x} ncount={nodes_count} nodes=[{nodes_dump}] latches={latches_ptr:#x} lcount={latch_count} latch=[{latches_dump}] h610={handle_610:#x} grp_c={grp_c} b70={byte_70:#x} q5b0={qword_5b0:#x} q618={qword_618:#x} q620={qword_620:#x} vt48={vt48:#x} {pool_dump2} {task_dump} spin={spin_packed:#x}/{spin_count}@{spin_ts:#x}"
+                            "owner={owner:#x} words=[{words}] subs={subs} ring={ring:#x} head={ring_head} tail={ring_tail} mod={ring_mod} entry=[{ring_entry}] hash_cap={hash_cap} hash_used={hash_used} hash_base={hash_base:#x} keys=[{hash_keys}] nodes={nodes_ptr:#x} ncount={nodes_count} nodes=[{nodes_dump}] latches={latches_ptr:#x} lcount={latch_count} latch=[{latches_dump}] h610={handle_610:#x} grp_c={grp_c} b70={byte_70:#x} q5b0={qword_5b0:#x} q618={qword_618:#x} q620={qword_620:#x} vt48={vt48:#x} {pool_dump2} {task_dump} spin={spin_packed:#x}/{spin_count}@{spin_ts:#x} parents=[{parents_dump}] children=[{children_dump}]"
                         ))
                     })
                 } else {

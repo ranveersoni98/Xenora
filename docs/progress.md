@@ -44,6 +44,35 @@ scripts/audit/dependencies.sh
 
 The independent CPU validation tests are part of the workspace. The native suite and optional LLVM oracle run separately so CPU-only CI can report them accurately. Final local logs are under ignored `artifacts/`. Keep the historical lab and candidate logs separate.
 
+## Known live-run blocker: guest graph freeze (123 outstanding)
+
+Live title runs still stall at startup with the guest graph owner's
+outstanding count (+0xb0) stuck at 123 and the milestone draw counter
+at 0: main submits an empty graph before the builder thread fills the
+node list, then parks on the graph latch. Present frames do advance
+on other threads, so a moving picture is not evidence the graph
+dispatched. The releaser no-repeat fix (wr58) did not change that
+ordering; an env-gated transitive-tier pick cap
+(`XENORA_TRANSITIVE_CAP`, default off) is under A/B test (wr59
+pending). Static analysis (2026-12-14) shows the main-init gate byte
+is a lifecycle-state resting value, not a builder-completion flag,
+and the empty submit is by construction on a freshly created object;
+real dispatches come from other submit callers whose fill never
+lands in Xenora. The stall-breaker that fabricated semaphore tokens
+is default-off and inert for object waits by design — fabricated
+wakes caused empty-slot faults (wr26/wr35) — pending a lost-post
+root fix. No fix is claimed; synthetic-fixture passes are not
+evidence against this blocker. Re-measure at HEAD before quoting
+these numbers.
+
+Prevention invariants for this class: forced tokens never default-on,
+never into timed or object waits, never into ring-ticket waits; a
+nonzero-but-plateaued outstanding count must alarm (the existing
+latch-stall detector only fires at zero); modeled graph edges must
+never be silently zero-filled; changelog "fixed" wording for this
+freeze requires a live A/B at HEAD showing outstanding below 123
+with presents advancing from dispatched work.
+
 ## Remaining work
 
 The proposed 32-byte Xbox descriptor heap layout remains unverified (evidence

@@ -1699,6 +1699,10 @@ where
             "legacy"
         };
         let mut fps_sampler = FpsSampler::new(Instant::now(), fps_enabled && !display_link_enabled);
+        // Last paused state applied to the display link; transitions are
+        // logged once here because a paused link otherwise fails
+        // silently (delegate ticks stop, producer frames supersede).
+        let mut last_link_paused: Option<bool> = None;
         let display_link = if display_link_enabled {
             let delegate = DisplayLinkDelegate::new(
                 mtm,
@@ -2012,7 +2016,15 @@ where
             // occluded/minimized (the callback also guards, but
             // pausing stops ticks entirely instead of burning them).
             if let Some((_, link)) = &display_link {
-                link.setPaused(minimized || occluded);
+                let paused = minimized || occluded;
+                if last_link_paused != Some(paused) {
+                    eprintln!(
+                        "[display-link] paused={paused} minimized={minimized} occluded={occluded} active={}",
+                        app.isActive()
+                    );
+                    last_link_paused = Some(paused);
+                }
+                link.setPaused(paused);
             }
 
             let scale = window.backingScaleFactor().max(1.0);

@@ -6776,14 +6776,17 @@ mod guest_watch_words_tests {
     }
 
     #[test]
-    fn keeps_at_most_eight_entries() {
-        let raw = (0..10)
+    fn keeps_at_most_max_entries() {
+        let raw = (0..30)
             .map(|i| format!("{:#x}:u32", 0x1000 + i * 8))
             .collect::<Vec<_>>()
             .join(",");
         let words = parse_guest_watch_words(Some(&raw));
         assert_eq!(words.len(), GUEST_WATCH_WORDS_MAX);
-        assert_eq!(words.last().unwrap().address, 0x1000 + 7 * 8);
+        assert_eq!(
+            words.last().unwrap().address,
+            0x1000 + (GUEST_WATCH_WORDS_MAX as u64 - 1) * 8
+        );
     }
 }
 

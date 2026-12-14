@@ -163,6 +163,35 @@ fn present_bottom_first_override() -> bool {
     })
 }
 
+/// Parse a `XENORA_PRESENT_SHA256` value: only an exact `0` (after
+/// trimming) disables the per-present SHA-256; unset, empty, and every
+/// other value keep it. Default-on, unlike the opt-in
+/// `XENORA_PHOENIX_V36_8_FRAME_CONTENT=1` trace at the multiplane
+/// present, because the swapchain digest is not log-only: it is the
+/// stored `pixel_sha256` evidence field on every retained presented
+/// frame, and loader/CLI acceptance checks assert that distinct
+/// frames carry distinct digests. No production dedup reads the
+/// digest, so an operator who has measured the unconditional walk
+/// over a full 4K frame on the present thread may opt out with `=0`
+/// (the stored digest is then zero and must not be read as evidence);
+/// the default path is unchanged.
+fn parse_present_sha256_enabled(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
+/// The `XENORA_PRESENT_SHA256=0` opt-out, read once per process and
+/// cached like [`present_bottom_first_override`].
+fn present_swapchain_sha256_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_present_sha256_enabled(
+            std::env::var_os("XENORA_PRESENT_SHA256")
+                .as_deref()
+                .and_then(|value| value.to_str()),
+        )
+    })
+}
+
 /// Select the base plane index over `planes`, in rule order:
 ///
 /// 1. the `XENORA_PRESENT_PLANE` override, matched against each plane's
@@ -3090,9 +3119,17 @@ impl GraphicsContext {
         if let Some(native_presenter) = &self.native_presenter {
             native_presenter(&pixels, width, height, next_seq, Some(buf_handle))?;
         }
-        let mut hasher = Sha256::new();
-        hasher.update(&pixels);
-        let digest: [u8; 32] = hasher.finalize().into();
+        // Default-on (see `parse_present_sha256_enabled`): the digest
+        // is stored evidence on the retained frame record, so only an
+        // explicit `XENORA_PRESENT_SHA256=0` skips the full-frame walk
+        // and leaves the stored digest zero.
+        let digest: [u8; 32] = if present_swapchain_sha256_enabled() {
+            let mut hasher = Sha256::new();
+            hasher.update(&pixels);
+            hasher.finalize().into()
+        } else {
+            [0; 32]
+        };
         let presented_ns = monotonic_nanos().max(gpu_completed_ns);
         {
             let res = self.resources.get_mut(&buf_handle).unwrap();
@@ -5617,5 +5654,109 @@ mod multiplane_present_tests {
         let mut empty: Vec<SwapChainPresentedFrame> = Vec::new();
         trim_presented_frames(&mut empty);
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn present_sha256_gate_defaults_on_and_only_exact_zero_disables() {
+        // The digest is stored evidence on retained frames (acceptance
+        // checks assert distinct frames carry distinct digests), so
+        // the gate is default-on: only an explicit trimmed `0` opts out.
+        assert!(parse_present_sha256_enabled(None));
+        assert!(parse_present_sha256_enabled(Some("")));
+        assert!(parse_present_sha256_enabled(Some("1")));
+        assert!(parse_present_sha256_enabled(Some("00")));
+        assert!(parse_present_sha256_enabled(Some("false")));
+        assert!(!parse_present_sha256_enabled(Some("0")));
+        assert!(!parse_present_sha256_enabled(Some(" 0 ")));
+    }
+
+    /// History/latest/returned retention after a swapchain present:
+    /// every retained copy must carry the exact hand-derived clear
+    /// bytes for its buffer, in presentation order, with the digest
+    /// of those bytes (the default-on SHA-256 path).
+    #[test]
+    fn swapchain_present_history_retains_identical_bytes() {
+        use sha2::Digest;
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let queue = g
+            .create_command_queue(device, CommandListType::Direct)
+            .unwrap();
+        let alloc = g
+            .create_command_allocator(device, CommandListType::Direct)
+            .unwrap();
+        let (id, buffers) = g
+            .create_swapchain_resources(SwapChainDesc {
+                queue,
+                device,
+                hwnd: 1,
+                width: 4,
+                height: 4,
+                format: 28,
+                buffer_count: 2,
+                swap_effect: 3,
+                flags: 0,
+            })
+            .unwrap();
+        // Hand-derived 4x4 clears: one RGBA texel repeated 16 times.
+        let colors: [[u8; 4]; 2] = [[10, 20, 30, 255], [200, 100, 50, 255]];
+        let mut returned = Vec::new();
+        for (index, target) in buffers.into_iter().enumerate() {
+            let list = g
+                .create_command_list(device, alloc, CommandListType::Direct)
+                .unwrap();
+            g.cmd_resource_barrier(
+                list,
+                target,
+                ResourceStates::PRESENT,
+                ResourceStates::RENDER_TARGET,
+            )
+            .unwrap();
+            g.cmd_clear_render_target(list, target, colors[index])
+                .unwrap();
+            g.cmd_resource_barrier(
+                list,
+                target,
+                ResourceStates::RENDER_TARGET,
+                ResourceStates::PRESENT,
+            )
+            .unwrap();
+            g.close_command_list(list).unwrap();
+            g.execute_command_list(queue, list, &GuestMemory::new())
+                .unwrap();
+            returned.push(g.present_swapchain(id, 1, 0).unwrap().unwrap());
+        }
+
+        let expected: Vec<Vec<u8>> = colors.iter().map(|c| c.repeat(16)).collect();
+        for (index, frame) in returned.iter().enumerate() {
+            assert_eq!(frame.pixels, expected[index]);
+            assert_eq!(frame.buffer_index, index as u32);
+            assert_eq!(frame.present_sequence, index as u64 + 1);
+            let digest: [u8; 32] = sha2::Sha256::digest(&expected[index]).into();
+            assert_eq!(frame.pixel_sha256, digest);
+            assert_ne!(frame.pixel_sha256, [0; 32]);
+        }
+        assert_ne!(returned[0].pixel_sha256, returned[1].pixel_sha256);
+
+        // The retained history returns the identical bytes in order,
+        // the latest record is the second frame, and the generic
+        // last-presentation slot holds the same second frame.
+        let history = g.presented_frames_snapshot();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].pixels, expected[0]);
+        assert_eq!(history[1].pixels, expected[1]);
+        assert_eq!(history[0].pixel_sha256, returned[0].pixel_sha256);
+        assert_eq!(history[1].pixel_sha256, returned[1].pixel_sha256);
+        let latest = g
+            .last_swapchain_presentation
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        assert_eq!(latest.pixels, expected[1]);
+        assert_eq!(latest.present_sequence, 2);
+        let last = g.last_presentation.lock().unwrap().clone();
+        assert_eq!(last.pixels, expected[1]);
+        assert_eq!(last.frame_index, 2);
     }
 }

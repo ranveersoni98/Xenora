@@ -58,6 +58,18 @@ enum AsyncValue {
     Status(u64),
 }
 
+/// Default persistent save root: `~/Documents/Example Publisher/ExampleGame/saves`
+/// when `HOME` is absolute, else `None` (caller falls back to a temp dir).
+fn documents_save_root(home: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let home = PathBuf::from(home?);
+    home.is_absolute().then(|| {
+        home.join("Documents")
+            .join("Example Publisher")
+            .join("ExampleGame")
+            .join("saves")
+    })
+}
+
 impl Default for XGameSaves {
     fn default() -> Self {
         Self {
@@ -66,11 +78,15 @@ impl Default for XGameSaves {
                     let path = PathBuf::from(path);
                     path.is_absolute().then_some(path)
                 }
-                None => Some(std::env::temp_dir().join(format!(
-                    "xenora-xgamesave-{}-{}",
-                    std::process::id(),
-                    TEMP_ROOT_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-                ))),
+                None => Some(
+                    documents_save_root(std::env::var_os("HOME").as_deref()).unwrap_or_else(|| {
+                        std::env::temp_dir().join(format!(
+                            "xenora-xgamesave-{}-{}",
+                            std::process::id(),
+                            TEMP_ROOT_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+                        ))
+                    }),
+                ),
             },
             next_handle: FIRST_SAVE_HANDLE,
             providers: BTreeMap::new(),

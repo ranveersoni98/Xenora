@@ -36,14 +36,33 @@ impl GuestMemory {
     ) -> Result<(), MemoryError> {
         let size_u64 = size as u64;
         let end = base.checked_add(size_u64).ok_or(MemoryError::Overflow)?;
-        for r in &self.regions {
-            let r_end = r.base + r.data.len() as u64;
-            if base < r_end && r.base < end {
-                return Err(MemoryError::OverlappingRegion {
-                    base,
-                    size: size_u64,
-                });
+        // The table is base-sorted and no region's base lies strictly
+        // inside another (see `first_ending_after`), so an overlap can
+        // only come from the successor by base or from the equal-base
+        // group ending at the insertion point. That group's ends need
+        // not be sorted (an empty marker can grow over a same-base
+        // mapping), so the whole group is checked; earlier distinct-base
+        // groups end at or before its base, and later regions start at
+        // or after the successor.
+        let position = self.regions.partition_point(|region| region.base <= base);
+        let mut group_start = position;
+        if let Some(predecessor) = position.checked_sub(1) {
+            let predecessor_base = self.regions[predecessor].base;
+            while group_start > 0 && self.regions[group_start - 1].base == predecessor_base {
+                group_start -= 1;
             }
+        }
+        let overlaps = self.regions[group_start..position]
+            .iter()
+            .chain(self.regions.get(position))
+            .any(|region| {
+                base < region.base + region.data.len() as u64 && region.base < end
+            });
+        if overlaps {
+            return Err(MemoryError::OverlappingRegion {
+                base,
+                size: size_u64,
+            });
         }
         let empty_in_reservation = size_u64 == 0
             && self
@@ -81,11 +100,9 @@ impl GuestMemory {
             RegionData::Dense(bytes)
         };
 
-        // The table is already sorted. Insert at the sorted position instead
-        // of pushing and sorting the whole table again; use the end of any
-        // equal-base empty markers to preserve the stable ordering the sort
-        // provided.
-        let position = self.regions.partition_point(|region| region.base <= base);
+        // The table is already sorted. Insert at the sorted position computed
+        // above, after any equal-base markers, preserving the stable
+        // ordering the sort provided.
         self.regions.insert(
             position,
             MappedRegion {

@@ -873,6 +873,26 @@ impl BinaryArchiveSession {
         if std::env::var_os("XENORA_BINARY_ARCHIVE").is_some_and(|value| value == "0") {
             return None;
         }
+        let legacy_archive_dir: Option<PathBuf> =
+            if std::env::var_os("XENORA_BINARY_ARCHIVE_DIR").is_none() {
+                std::env::var_os("HOME").map(PathBuf::from).and_then(|home| {
+                    if !home.is_absolute() {
+                        return None;
+                    }
+                    let cache =
+                        xenora_loader::output_path::macos_cache_directory(&home).ok()?;
+                    Some(cache.join("metal-binary-archives").join(
+                        binary_archive_identity_dir(
+                            &gpu.device_name(),
+                            xenora_metal::macos_version(),
+                            gpu.device_memory_snapshot().highest_known_apple_family,
+                            xenora_metal::archive::current_shader_validation(),
+                        ),
+                    ))
+                })
+            } else {
+                None
+            };
         let dir = match std::env::var_os("XENORA_BINARY_ARCHIVE_DIR") {
             Some(raw) => {
                 let dir = PathBuf::from(raw);
@@ -894,16 +914,11 @@ impl BinaryArchiveSession {
                     eprintln!("[binary-archive] disabled: HOME must be absolute");
                     return None;
                 }
-                let cache = match xenora_loader::output_path::macos_cache_directory(&home) {
-                    Ok(cache) => cache,
-                    Err(error) => {
-                        eprintln!("[binary-archive] disabled: {error}");
-                        return None;
-                    }
-                };
                 let shader_validation = xenora_metal::archive::current_shader_validation();
-                cache
-                    .join("metal-binary-archives")
+                home.join("Documents")
+                    .join("Example Publisher")
+                    .join("ExampleGame")
+                    .join("pso-cache")
                     .join(binary_archive_identity_dir(
                         &gpu.device_name(),
                         xenora_metal::macos_version(),
@@ -924,6 +939,42 @@ impl BinaryArchiveSession {
             use std::os::unix::fs::PermissionsExt;
             // Best-effort: the cache namespace is private to this user.
             let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        if let Some(legacy) = &legacy_archive_dir {
+            let has_shards = std::fs::read_dir(&dir)
+                .map(|mut entries| {
+                    entries.any(|entry| {
+                        entry
+                            .map(|entry| {
+                                entry
+                                    .path()
+                                    .extension()
+                                    .is_some_and(|ext| ext == "metallib")
+                            })
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+            if !has_shards && legacy.is_dir() {
+                let mut copied = 0u32;
+                if let Ok(entries) = std::fs::read_dir(legacy) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.extension().is_some_and(|ext| ext == "metallib")
+                            && std::fs::copy(&path, dir.join(entry.file_name())).is_ok()
+                        {
+                            copied += 1;
+                        }
+                    }
+                }
+                if copied > 0 {
+                    eprintln!(
+                        "[binary-archive] migrated {copied} shard(s) from {} to {}",
+                        legacy.display(),
+                        dir.display()
+                    );
+                }
+            }
         }
         let shard_paths: Vec<PathBuf> = shard_file_names(BINARY_ARCHIVE_SHARDS)
             .iter()

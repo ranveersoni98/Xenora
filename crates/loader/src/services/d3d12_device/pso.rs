@@ -157,13 +157,25 @@ fn slot86_numeric_cache_entry_bytes(
     key.len().saturating_add(slot86_numeric_cache_value_bytes(value))
 }
 
+/// SHA-256 of `(stage, blob)` for the numeric-cache and authored-parse
+/// memo keys: stage name, `0`, blob length (`u64` LE), then the blob
+/// bytes -- exactly the byte sequence the former copy-then-hash key
+/// built, so the digest is bit-identical. The hasher is fed streaming
+/// (`graphics_cache_digest_parts`) instead of copying the blob into a
+/// key buffer first. Computed once per stage blob in the ingestion
+/// loop and reused for both caches (see `slot86_create_pipeline_state`).
+fn slot86_stage_blob_digest(stage: crate::cci::ShaderStage, blob: &[u8]) -> Vec<u8> {
+    let length = (blob.len() as u64).to_le_bytes();
+    crate::graphics::graphics_cache_digest_parts(&[
+        stage.name().as_bytes(),
+        &[0],
+        &length,
+        blob,
+    ])
+}
+
 fn slot86_numeric_cache_key(stage: crate::cci::ShaderStage, blob: &[u8]) -> Vec<u8> {
-    let mut key = Vec::with_capacity(blob.len() + 16);
-    key.extend_from_slice(stage.name().as_bytes());
-    key.push(0);
-    key.extend_from_slice(&(blob.len() as u64).to_le_bytes());
-    key.extend_from_slice(blob);
-    crate::graphics::graphics_cache_digest(&key)
+    slot86_stage_blob_digest(stage, blob)
 }
 
 fn slot86_numeric_cache_get(
@@ -210,12 +222,23 @@ fn slot86_extract_numeric_cached(
     blob: &[u8],
     expected: crate::cci::ShaderStage,
 ) -> Result<Vec<crate::cci::PhoenixV3Program>, &'static str> {
-    let key = slot86_numeric_cache_key(expected, blob);
-    if let Some(cached) = slot86_numeric_cache_get(&key) {
+    let key = slot86_stage_blob_digest(expected, blob);
+    slot86_extract_numeric_cached_with_key(blob, expected, &key)
+}
+
+/// `slot86_extract_numeric_cached` with the `(stage, blob)` digest
+/// already computed by the caller (the ingestion loop computes it once
+/// and shares it with the authored-parse memo).
+fn slot86_extract_numeric_cached_with_key(
+    blob: &[u8],
+    expected: crate::cci::ShaderStage,
+    key: &[u8],
+) -> Result<Vec<crate::cci::PhoenixV3Program>, &'static str> {
+    if let Some(cached) = slot86_numeric_cache_get(key) {
         return cached;
     }
     let result = crate::cci::phoenix_v3_extract_numeric_programs(blob, expected);
-    slot86_numeric_cache_put(key, result.clone());
+    slot86_numeric_cache_put(key.to_vec(), result.clone());
     result
 }
 
@@ -330,15 +353,30 @@ fn slot86_console_shader_parse_memoized<'a>(
         crate::cci::ShaderStage,
     ) -> Result<crate::cci::ConsoleShader<'a>, crate::cci::CciError>,
 ) -> Result<crate::cci::ConsoleShader<'a>, crate::cci::CciError> {
-    let key = slot86_numeric_cache_key(expected, blob);
-    if slot86_authored_parse_failure_contains(&key) {
+    let key = slot86_stage_blob_digest(expected, blob);
+    slot86_console_shader_parse_memoized_with_key(blob, expected, &key, parse)
+}
+
+/// `slot86_console_shader_parse_memoized` with the `(stage, blob)`
+/// digest already computed by the caller (shared with the numeric
+/// cache lookup in the ingestion loop).
+fn slot86_console_shader_parse_memoized_with_key<'a>(
+    blob: &'a [u8],
+    expected: crate::cci::ShaderStage,
+    key: &[u8],
+    parse: impl FnOnce(
+        &'a [u8],
+        crate::cci::ShaderStage,
+    ) -> Result<crate::cci::ConsoleShader<'a>, crate::cci::CciError>,
+) -> Result<crate::cci::ConsoleShader<'a>, crate::cci::CciError> {
+    if slot86_authored_parse_failure_contains(key) {
         return Err(crate::cci::CciError::Unsupported(
             "authored parse failed for identical (stage, blob); memoized failure",
         ));
     }
     let result = parse(blob, expected);
     if result.is_err() {
-        slot86_authored_parse_remember_failure(key);
+        slot86_authored_parse_remember_failure(key.to_vec());
     }
     result
 }
@@ -432,6 +470,34 @@ fn slot86_pipeline_cache_put(key: Vec<u8>, entry: Slot86PipelineCacheEntry) {
     }
 }
 
+/// Version byte prepended to every v2 PSO content key (pipeline
+/// cache, compile dedup, and the used-pipelines identity). Version 1
+/// copied the raw vertex/pixel codes into each key preimage and
+/// appended `format!("{abi:?}")` to the ABI encoding; version 2
+/// composes keys from per-stage SHA-256 code digests plus the
+/// small-field encodings below (the field-for-field ABI encoding is
+/// complete for the current `GraphicsAbi`, so the Debug tail was
+/// redundant; bump this byte whenever `GraphicsAbi` or `PipelineSpec`
+/// gains a field the encoders below do not yet cover). The equality
+/// relation is unchanged -- identical inputs still produce identical
+/// keys and distinct inputs still differ (up to SHA-256 collision,
+/// the same trust the v1 outer digest already required) -- but the
+/// key bytes themselves change: in-process caches simply miss once,
+/// and persisted used-pipeline digests from v1 no longer match (the
+/// priority hint is lost fail-open; the file is rewritten under the
+/// v2 domain). This does not touch the bake/classification BLAKE3
+/// domain, which hashes the raw guest container.
+const SLOT86_PSO_KEY_VERSION: u8 = 2;
+
+/// SHA-256 of one derived stage code, computed once per creation and
+/// shared by the pipeline-cache key, the compile-dedup key, and the
+/// used-pipelines identity -- replacing three copies of the code
+/// bytes (and two further full SHA-256 passes over them) with one
+/// pass and two 32-byte digests.
+fn slot86_code_digest(code: &[u8]) -> Vec<u8> {
+    crate::graphics::graphics_cache_digest(code)
+}
+
 fn slot86_pso_cache_u32(key: &mut Vec<u8>, value: u32) {
     key.extend_from_slice(&value.to_le_bytes());
 }
@@ -482,8 +548,10 @@ fn slot86_pso_cache_record(key: &mut Vec<u8>, record: &crate::cci::NativeRecordC
 }
 
 // ABI encoding mirrors `phoenix_v44_cache_abi` in
-// `phoenix_v44_parts/plan_cache.rs`; the derived `Debug` form is also
-// appended so a future `GraphicsAbi` field cannot silently collide.
+// `phoenix_v44_parts/plan_cache.rs` field-for-field (all eight
+// `GraphicsAbi` fields). The former derived-`Debug` tail is gone in
+// key version 2 (see `SLOT86_PSO_KEY_VERSION`): bump that byte when
+// `GraphicsAbi` gains a field so a new field cannot silently collide.
 fn slot86_pso_cache_abi(key: &mut Vec<u8>, abi: &xenora_shader::GraphicsAbi) {
     use xenora_shader::{InputRate, VertexFormat};
     slot86_pso_cache_usize(key, abi.vertex_buffers.len());
@@ -545,7 +613,6 @@ fn slot86_pso_cache_abi(key: &mut Vec<u8>, abi: &xenora_shader::GraphicsAbi) {
         key.push(b);
         key.push(c);
     }
-    slot86_pso_cache_bytes(key, format!("{abi:?}").as_bytes());
 }
 
 fn slot86_pso_cache_spec(key: &mut Vec<u8>, spec: &crate::graphics_pipeline::PipelineSpec) {
@@ -595,8 +662,8 @@ fn slot86_pso_cache_spec(key: &mut Vec<u8>, spec: &crate::graphics_pipeline::Pip
 fn slot86_pipeline_cache_key(
     state_token: usize,
     device: GraphicsHandle,
-    vertex_code: &[u8],
-    pixel_code: &[u8],
+    vertex_digest: &[u8],
+    pixel_digest: &[u8],
     spec: &crate::graphics_pipeline::PipelineSpec,
     numeric: &[crate::cci::PhoenixV3Program],
     v36_root: Option<GraphicsHandle>,
@@ -618,10 +685,11 @@ fn slot86_pipeline_cache_key(
         0
     };
     let mut key = Vec::new();
+    key.push(SLOT86_PSO_KEY_VERSION);
     slot86_pso_cache_usize(&mut key, state_token);
     key.extend_from_slice(&device.to_u64().to_le_bytes());
-    slot86_pso_cache_bytes(&mut key, vertex_code);
-    slot86_pso_cache_bytes(&mut key, pixel_code);
+    slot86_pso_cache_bytes(&mut key, vertex_digest);
+    slot86_pso_cache_bytes(&mut key, pixel_digest);
     slot86_pso_cache_spec(&mut key, spec);
     key.push(path);
     slot86_pso_cache_usize(&mut key, numeric.len());
@@ -680,8 +748,8 @@ fn slot86_pipeline_cache_key(
 fn slot86_compile_dedup_key(
     state_token: usize,
     device: GraphicsHandle,
-    vertex_code: &[u8],
-    pixel_code: &[u8],
+    vertex_digest: &[u8],
+    pixel_digest: &[u8],
     spec: &crate::graphics_pipeline::PipelineSpec,
     numeric: &[crate::cci::PhoenixV3Program],
     v36_root: Option<GraphicsHandle>,
@@ -702,11 +770,12 @@ fn slot86_compile_dedup_key(
         0
     };
     let mut key = Vec::new();
+    key.push(SLOT86_PSO_KEY_VERSION);
     slot86_pso_cache_usize(&mut key, state_token);
     key.extend_from_slice(&device.to_u64().to_le_bytes());
     key.push(path);
-    slot86_pso_cache_bytes(&mut key, vertex_code);
-    slot86_pso_cache_bytes(&mut key, pixel_code);
+    slot86_pso_cache_bytes(&mut key, vertex_digest);
+    slot86_pso_cache_bytes(&mut key, pixel_digest);
     match path {
         2 => {
             // Both V36 sub-branches consume the census records (plan
@@ -886,6 +955,76 @@ fn slot86_retry_is_lasting(is_compute_descriptor: bool, pixel_container: &[u8]) 
     let mut first_eight = [0u8; 8];
     first_eight.copy_from_slice(&hash[..8]);
     slot86_bake_pixel_hash(&first_eight)
+}
+
+// SLOT86_LASTING_MEMO: memoize the bake half of `slot86_retry_is_lasting`
+// by the pixel container's `(stage, blob)` SHA-256 digest (the step-1
+// digest the ingestion loop already computed for the numeric/authored
+// caches, so the memo key costs no extra hash pass). The enumeration
+// re-creates the same few hundred containers tens of thousands of
+// times; without the memo every creation paid a full BLAKE3 over the
+// raw pixel container before the sharing-map peek could even be
+// consulted. Bounded at 1024 entries; eviction removes the
+// lexicographically-first *non-lasting* entry and never a lasting
+// one (there are at most twelve bake containers, plus compute
+// descriptors memoized under their pixel digest), so a memo miss in
+// the eviction fallback below can never lose a lasting=true: a true
+// entry, once recorded, is retained. A poisoned lock degrades to a
+// plain recompute, exactly as the numeric cache treats its lock.
+const SLOT86_LASTING_MEMO_MAX: usize = 1024;
+
+static SLOT86_LASTING_MEMO: Mutex<BTreeMap<Vec<u8>, bool>> = Mutex::new(BTreeMap::new());
+
+fn slot86_lasting_memo_get(digest: &[u8]) -> Option<bool> {
+    match SLOT86_LASTING_MEMO.lock() {
+        Ok(memo) => memo.get(digest).copied(),
+        Err(_) => None,
+    }
+}
+
+/// `slot86_retry_is_lasting` memoized by `pixel_digest` (the SHA-256
+/// `(stage, blob)` digest of the pixel container, when the caller has
+/// one). The classification itself is unchanged and still hashes the
+/// raw container with BLAKE3 on a memo miss -- the digest is only the
+/// memo key, never a lasting-domain input.
+fn slot86_retry_is_lasting_memoized(
+    is_compute_descriptor: bool,
+    pixel_container: &[u8],
+    pixel_digest: Option<&[u8]>,
+) -> bool {
+    if is_compute_descriptor {
+        return true;
+    }
+    let Some(digest) = pixel_digest else {
+        return slot86_retry_is_lasting(false, pixel_container);
+    };
+    if let Some(lasting) = slot86_lasting_memo_get(digest) {
+        return lasting;
+    }
+    let lasting = slot86_retry_is_lasting(false, pixel_container);
+    if let Ok(mut memo) = SLOT86_LASTING_MEMO.lock() {
+        if !memo.contains_key(digest) {
+            while memo.len() >= SLOT86_LASTING_MEMO_MAX {
+                let victim = memo
+                    .iter()
+                    .find(|(_, value)| !**value)
+                    .map(|(key, _)| key.clone());
+                match victim {
+                    Some(key) => {
+                        memo.remove(&key);
+                    }
+                    // Every entry is lasting (unreachable in
+                    // practice: at most twelve bake containers);
+                    // fall back to plain lexicographic eviction.
+                    None => {
+                        memo.pop_first();
+                    }
+                }
+            }
+            memo.insert(digest.to_vec(), lasting);
+        }
+    }
+    lasting
 }
 
 /// Screen/fullscreen-pass classification for a retry snapshot
@@ -1213,7 +1352,21 @@ struct Slot86DeferredRetrySnapshot {
     /// snapshot sharing, or the used-pipelines identity, which all
     /// keep the exact `cache_key`/stable identity.
     compile_key: Option<Vec<u8>>,
-    lasting: bool,
+    /// BLAKE3 used-pipelines identity (`slot86_used_digest_parts`),
+    /// computed once when the snapshot is built and carried here so
+    /// lock-free readers (registration priority, promotion recording,
+    /// parked eviction) never rebuild the identity or re-hash the
+    /// codes. The sharing-map entry carries the same copy as its
+    /// single source for the lasting class (see
+    /// `Slot86SharedSnapshot`); this field is that copy in the
+    /// snapshot. There is deliberately no `lasting` bool here.
+    used_digest: [u8; 32],
+    /// Memo key for the lasting classification: the pixel container's
+    /// `(stage, blob)` SHA-256 digest from the ingestion loop. Lets
+    /// `slot86_snapshot_is_lasting` recompute the class from
+    /// `SLOT86_LASTING_MEMO` after the sharing entry is evicted,
+    /// without retaining the raw container.
+    lasting_key: Option<Vec<u8>>,
     /// Screen/fullscreen-pass class (`slot86_retry_is_screen`):
     /// exempt from burst-tightened bind waits in `dxil.rs` and queued
     /// on the dedicated screen prewarm lane, ahead of the priority
@@ -1325,11 +1478,140 @@ fn slot86_register_deferred_refused(objects: &Mutex<Objects>, pipeline: u64, rea
     }
 }
 
+/// One sharing-map entry: the shared snapshot plus the two digests /
+/// classes registration computes once per distinct pipeline content.
+/// This entry is the single source for the lasting class
+/// (`slot86_snapshot_is_lasting` peeks here first); the snapshot
+/// carries a copy of `used_digest` for lock-free readers, and
+/// `lasting_key` (in the snapshot) reaches the lasting memo after
+/// this entry is evicted.
+#[derive(Clone)]
+struct Slot86SharedSnapshot {
+    snapshot: Arc<Slot86DeferredRetrySnapshot>,
+    used_digest: [u8; 32],
+    lasting: bool,
+}
+
 /// Snapshots shared by pipeline-cache key: lazy creation records one
 /// snapshot per distinct pipeline content, not per guest handle, so a
 /// 151k-create enumeration clones shader bytes once per distinct combo.
-static SLOT86_RETRY_SNAPSHOT_SHARING: Mutex<BTreeMap<Vec<u8>, Arc<Slot86DeferredRetrySnapshot>>> =
+static SLOT86_RETRY_SNAPSHOT_SHARING: Mutex<BTreeMap<Vec<u8>, Slot86SharedSnapshot>> =
     Mutex::new(BTreeMap::new());
+
+/// Short-lock peek at the sharing map: clones the entry's `Arc` (and
+/// copies the two small fields) without building a snapshot, cloning
+/// codes, or hashing anything. `slot86_register_deferred_retry`
+/// consults this before building, so a sharing hit costs no snapshot
+/// construction at all.
+fn slot86_sharing_peek(cache_key: &[u8]) -> Option<Slot86SharedSnapshot> {
+    let sharing = SLOT86_RETRY_SNAPSHOT_SHARING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    sharing.get(cache_key).cloned()
+}
+
+/// The lasting class of a recorded snapshot, single-sourced from the
+/// sharing-map entry. When that entry is gone (cap eviction, or a
+/// snapshot that never had a cache key), the class is recomputed from
+/// the lasting memo by the snapshot's `lasting_key` pixel digest; a
+/// memo miss there reads as non-lasting, which is exact for every
+/// snapshot whose lasting entry was ever recorded because true memo
+/// entries are never evicted (see `SLOT86_LASTING_MEMO`). Callers
+/// must not hold the sharing or memo locks (the registry-locked bind
+/// path in `dxil.rs` nests retries -> sharing/memo; no path takes
+/// those locks and then the registry lock, so the order is sound).
+fn slot86_snapshot_is_lasting(snapshot: &Slot86DeferredRetrySnapshot) -> bool {
+    if let Some(cache_key) = &snapshot.cache_key {
+        if let Some(entry) = slot86_sharing_peek(cache_key) {
+            return entry.lasting;
+        }
+    }
+    snapshot
+        .lasting_key
+        .as_deref()
+        .and_then(slot86_lasting_memo_get)
+        .unwrap_or(false)
+}
+
+/// Borrowed inputs for one deferred-retry snapshot, so registration
+/// can peek the sharing map before paying for the owned snapshot:
+/// on a hit none of these are cloned, hashed, or even read beyond the
+/// cache key. On a miss `slot86_build_snapshot` materializes the
+/// snapshot (and its digests) outside every lock.
+struct Slot86SnapshotParts<'a> {
+    device_ptr: u64,
+    dev_handle: GraphicsHandle,
+    vertex_code: &'a [u8],
+    pixel_code: &'a [u8],
+    spec: &'a crate::graphics_pipeline::PipelineSpec,
+    numeric: &'a [crate::cci::PhoenixV3Program],
+    v36_root: Option<GraphicsHandle>,
+    depth_stencil: Option<([u32; 2], [u32; 7])>,
+    cache_key: Option<&'a Vec<u8>>,
+    compile_key: Option<&'a Vec<u8>>,
+    screen: bool,
+    is_compute_descriptor: bool,
+    /// Raw guest pixel container, read only on a sharing miss (the
+    /// lasting memo key is `pixel_digest`; the container itself is
+    /// hashed with BLAKE3 only when the memo misses too).
+    pixel_container: &'a [u8],
+    /// `(stage, blob)` SHA-256 of the pixel container from the
+    /// ingestion loop, when the caller has one.
+    pixel_digest: Option<&'a [u8]>,
+    /// Per-stage SHA-256 digests of the derived codes, shared with
+    /// the pipeline/compile keys.
+    vertex_code_digest: &'a [u8],
+    pixel_code_digest: &'a [u8],
+}
+
+/// Materializes the owned snapshot from borrowed parts, computing the
+/// used digest and the (memoized) lasting class outside any lock.
+/// Returns the snapshot with both values; the caller decides whether
+/// to share it (cache-key entry) or keep it private (no cache key).
+fn slot86_build_snapshot(
+    parts: &Slot86SnapshotParts<'_>,
+) -> (Arc<Slot86DeferredRetrySnapshot>, [u8; 32], bool) {
+    let used_digest = slot86_used_digest_parts(
+        parts.vertex_code_digest,
+        parts.pixel_code_digest,
+        parts.spec,
+        parts.numeric,
+        parts.depth_stencil,
+    );
+    let lasting = slot86_retry_is_lasting_memoized(
+        parts.is_compute_descriptor,
+        parts.pixel_container,
+        parts.pixel_digest,
+    );
+    let snapshot = Arc::new(Slot86DeferredRetrySnapshot {
+        device_ptr: parts.device_ptr,
+        dev_handle: parts.dev_handle,
+        vertex_code: parts.vertex_code.to_vec(),
+        pixel_code: parts.pixel_code.to_vec(),
+        spec: parts.spec.clone(),
+        // Snapshot retention: retry compile and used-identity read
+        // only `record`; the extracted `code` bytes are a third live
+        // copy of the same shader bytes held for the process life in
+        // the sharing map. Strip them here.
+        numeric: parts
+            .numeric
+            .iter()
+            .cloned()
+            .map(|mut program| {
+                program.code = Vec::new();
+                program
+            })
+            .collect(),
+        v36_root: parts.v36_root,
+        depth_stencil: parts.depth_stencil,
+        cache_key: parts.cache_key.cloned(),
+        compile_key: parts.compile_key.cloned(),
+        used_digest,
+        lasting_key: parts.pixel_digest.map(|digest| digest.to_vec()),
+        screen: parts.screen,
+    });
+    (snapshot, used_digest, lasting)
+}
 
 /// `XENORA_PSO_PREWARM_USED_ONLY=1` gate for creation-time prewarm
 /// (see `slot86_register_deferred_retry`): latched once per process.
@@ -1343,33 +1625,55 @@ fn slot86_prewarm_used_only() -> bool {
 fn slot86_register_deferred_retry(
     objects: &Mutex<Objects>,
     pipeline: u64,
-    snapshot: Slot86DeferredRetrySnapshot,
+    parts: &Slot86SnapshotParts<'_>,
     reason: &str,
     graphics: &Arc<Mutex<crate::graphics::GraphicsContext>>,
 ) {
-    let shared = match &snapshot.cache_key {
-        Some(cache_key) => {
-            let mut sharing = SLOT86_RETRY_SNAPSHOT_SHARING
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            // Retention bound: the sharing map lives for the process
-            // life and each entry pins multiple copies of the shader
-            // bytes (measured multi-GiB at 50k distinct pipelines).
-            // Cap distinct snapshots; eviction only drops the shared
-            // Arc reference — retry entries and in-flight prewarm jobs
-            // keep their own clones and compile unaffected.
-            const SLOT86_SHARING_MAX: usize = 8192;
-            if !sharing.contains_key(cache_key) {
-                while sharing.len() >= SLOT86_SHARING_MAX {
-                    sharing.pop_first();
+    // Peek-first sharing: a hit clones only the shared `Arc` out of a
+    // short lock -- no snapshot is built, no codes are cloned, and no
+    // BLAKE3 runs. A miss builds the snapshot and computes its digests
+    // outside every lock, then inserts with `or_insert` (a racing
+    // registration that inserted first wins, as before, and the
+    // just-built duplicate is dropped).
+    let shared = match parts
+        .cache_key
+        .and_then(|cache_key| slot86_sharing_peek(cache_key))
+    {
+        Some(entry) => entry.snapshot,
+        None => {
+            let (built, used_digest, lasting) = slot86_build_snapshot(parts);
+            match parts.cache_key {
+                Some(cache_key) => {
+                    let mut sharing = SLOT86_RETRY_SNAPSHOT_SHARING
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    // Retention bound: the sharing map lives for the
+                    // process life and each entry pins multiple copies
+                    // of the shader bytes (measured multi-GiB at 50k
+                    // distinct pipelines). Cap distinct snapshots;
+                    // eviction only drops the shared Arc reference --
+                    // retry entries and in-flight prewarm jobs keep
+                    // their own clones and compile unaffected.
+                    const SLOT86_SHARING_MAX: usize = 8192;
+                    if !sharing.contains_key(cache_key) {
+                        while sharing.len() >= SLOT86_SHARING_MAX {
+                            sharing.pop_first();
+                        }
+                    }
+                    Arc::clone(
+                        &sharing
+                            .entry(cache_key.clone())
+                            .or_insert(Slot86SharedSnapshot {
+                                snapshot: built,
+                                used_digest,
+                                lasting,
+                            })
+                            .snapshot,
+                    )
                 }
+                None => built,
             }
-            sharing
-                .entry(cache_key.clone())
-                .or_insert_with(|| Arc::new(snapshot))
-                .clone()
         }
-        None => Arc::new(snapshot),
     };
     if let Ok(mut by_objects) = SLOT86_GRAPHICS_BY_OBJECTS.lock() {
         by_objects.insert(std::ptr::addr_of!(*objects) as usize, Arc::clone(graphics));
@@ -1419,7 +1723,8 @@ fn slot86_register_deferred_retry(
         // snapshots are priority too: `slot86_prewarm_try_enqueue`
         // routes them to the dedicated screen lane (falling back to
         // this priority lane when no dedicated worker is running).
-        let priority = shared.screen || slot86_used_pipelines_contains_snapshot(&shared);
+        let priority =
+            shared.screen || slot86_used_pipelines_contains_digest(&shared.used_digest);
         // Fast-cycle gate (`XENORA_PSO_PREWARM_USED_ONLY=1`): guest
         // enumeration creates ~50k deferred pipelines of which a run
         // draws from only a handful (v76: 26,610 registrations, 6 bind
@@ -1451,7 +1756,7 @@ fn slot86_register_deferred_retry(
 // Metal-only inputs (device name, Apple GPU family, latched shader
 // validation) the loader does not have. So the used list keeps its own
 // small file, one BLAKE3 hex digest per line of the STABLE pipeline
-// identity (`slot86_used_identity` below: shader code, derived spec,
+// identity (`slot86_used_digest_parts` below: code digests, spec,
 // numeric census records, depth/stencil -- explicitly NOT the dedup
 // cache key, which embeds the per-process `state_token` and runtime
 // device handle and would never match across runs). Recording is
@@ -1494,10 +1799,6 @@ static SLOT86_USED_PIPELINES: Mutex<Slot86UsedPipelines> = Mutex::new(Slot86Used
     last_save: None,
     first_unsaved_at: None,
 });
-
-fn slot86_used_digest(cache_key: &[u8]) -> [u8; 32] {
-    slot86_blake3(cache_key)
-}
 
 fn slot86_used_hex(digest: &[u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -1627,7 +1928,7 @@ fn slot86_used_save(path: &std::path::Path, order: &VecDeque<[u8; 32]>) -> std::
         }
     }
     let mut text = String::with_capacity(order.len() * 65 + 128);
-    text.push_str("# pso used pipelines: BLAKE3(pipeline cache key) hex, most-recent-first\n");
+    text.push_str("# pso used pipelines v2: BLAKE3(used identity) hex, most-recent-first\n");
     for digest in order {
         text.push_str(&slot86_used_hex(digest));
         text.push('\n');
@@ -1655,25 +1956,32 @@ fn slot86_used_ensure_loaded(used: &mut Slot86UsedPipelines) {
     }
 }
 
-/// Stable cross-run pipeline identity for the used list: final shader
-/// code, derived `PipelineSpec`, numeric census records, and
+/// Stable cross-run pipeline identity digest for the used list:
+/// BLAKE3 over the key-version byte, the per-stage SHA-256 code
+/// digests, the derived `PipelineSpec`, numeric census records, and
 /// depth/stencil state -- the same content encodings the dedup cache
 /// key uses, minus its per-process parts (`state_token` = address of
 /// `ServicesState`, runtime device handle, V36 root handle). Those
 /// change every run, so a persisted digest of the dedup key would
 /// never match next run. A false positive here only earns a pipeline
 /// the priority lane (a scheduling hint), never a wrong pipeline: the
-/// compile itself still runs from the snapshot.
-fn slot86_used_identity_parts(
-    vertex_code: &[u8],
-    pixel_code: &[u8],
+/// compile itself still runs from the snapshot. Computed once per
+/// distinct pipeline (at snapshot build, or at a creation-time
+/// success) and carried in the snapshot / sharing entry thereafter,
+/// so register, bind, and evict paths never rebuild it. Version 2
+/// domain (see `SLOT86_PSO_KEY_VERSION`): v1 persisted digests do not
+/// match and simply never hit.
+fn slot86_used_digest_parts(
+    vertex_digest: &[u8],
+    pixel_digest: &[u8],
     spec: &crate::graphics_pipeline::PipelineSpec,
     numeric: &[crate::cci::PhoenixV3Program],
     depth_stencil: Option<([u32; 2], [u32; 7])>,
-) -> Vec<u8> {
+) -> [u8; 32] {
     let mut key = Vec::new();
-    slot86_pso_cache_bytes(&mut key, vertex_code);
-    slot86_pso_cache_bytes(&mut key, pixel_code);
+    key.push(SLOT86_PSO_KEY_VERSION);
+    slot86_pso_cache_bytes(&mut key, vertex_digest);
+    slot86_pso_cache_bytes(&mut key, pixel_digest);
     slot86_pso_cache_spec(&mut key, spec);
     slot86_pso_cache_usize(&mut key, numeric.len());
     for program in numeric {
@@ -1688,32 +1996,22 @@ fn slot86_used_identity_parts(
         }
         None => key.push(0),
     }
-    key
+    slot86_blake3(&key)
 }
 
-fn slot86_used_identity(snapshot: &Slot86DeferredRetrySnapshot) -> Vec<u8> {
-    slot86_used_identity_parts(
-        &snapshot.vertex_code,
-        &snapshot.pixel_code,
-        &snapshot.spec,
-        &snapshot.numeric,
-        snapshot.depth_stencil,
-    )
-}
-
-/// Whether this pipeline was bound successfully by this or a previous
-/// run. Loads the persisted list on first use; a missing or unreadable
-/// file simply yields an empty list.
-fn slot86_used_pipelines_contains_snapshot(snapshot: &Slot86DeferredRetrySnapshot) -> bool {
+/// Whether this pipeline (by its precomputed used digest) was bound
+/// successfully by this or a previous run. Loads the persisted list
+/// on first use; a missing or unreadable file simply yields an empty
+/// list.
+fn slot86_used_pipelines_contains_digest(digest: &[u8; 32]) -> bool {
     if !slot86_prewarm_enabled() {
         return false;
     }
-    let digest = slot86_used_digest(&slot86_used_identity(snapshot));
     let mut used = SLOT86_USED_PIPELINES
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     slot86_used_ensure_loaded(&mut used);
-    used.set.contains(&digest)
+    used.set.contains(digest)
 }
 
 /// Whether the throttled writer should flush at `now`: at least 64
@@ -1795,11 +2093,10 @@ pub fn slot86_flush_used_pipelines() {
 /// throttled (see `slot86_used_flush_due`) -- never a whole-file
 /// rewrite per bind. Best-effort: a persistence failure keeps the
 /// dirty counter and never affects the caller.
-fn slot86_note_used_identity(identity: &[u8]) {
+fn slot86_note_used_digest(digest: [u8; 32]) {
     if !slot86_prewarm_enabled() {
         return;
     }
-    let digest = slot86_used_digest(identity);
     let mut used = SLOT86_USED_PIPELINES
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -1818,9 +2115,7 @@ fn slot86_note_used_identity(identity: &[u8]) {
     }
 }
 
-fn slot86_note_used_snapshot(snapshot: &Slot86DeferredRetrySnapshot) {
-    slot86_note_used_identity(&slot86_used_identity(snapshot));
-}
+
 
 // SLOT86_PREWARM_POOL: background prewarm of deferred snapshots.
 //
@@ -2389,8 +2684,10 @@ fn slot86_prewarm_run_job(job: Slot86PrewarmJob) {
 ///
 /// Exempt entries are never counted and never evicted: screen-class
 /// (`snapshot.screen`, present-path passes), lasting
-/// (`snapshot.lasting`, compute/bake), and used-pipeline snapshots
-/// (`slot86_used_pipelines_contains_snapshot`, bound successfully by
+/// (`slot86_snapshot_is_lasting`: the sharing-map entry's class,
+/// recomputed from the lasting memo only when that entry is gone),
+/// and used-pipeline snapshots
+/// (`slot86_used_pipelines_contains_digest`, bound successfully by
 /// this or a previous run). The bound therefore applies to the
 /// evictable parked-undrawn population; exempt classes are expected
 /// small by construction, and if one ever grew past the bound it
@@ -2404,8 +2701,9 @@ fn slot86_prewarm_run_job(job: Slot86PrewarmJob) {
 /// recompile. The guest must recreate the pipeline state to obtain a
 /// fresh handle/snapshot if it still needs that pipeline.
 ///
-/// Lock discipline: the retries lock is held only to count, collect
-/// candidates, and re-validate-then-remove; the used-pipeline check,
+/// Lock discipline: the retries lock is held only to collect
+/// candidates and to re-validate-then-remove; the lasting/used
+/// checks (sharing-map and memo peeks, used-list lookup),
 /// graphics-context lookup, and destroy all run with it dropped. A
 /// candidate whose entry was promoted, overwritten, or already
 /// evicted meanwhile fails re-validation (park sequence/handle and
@@ -2416,27 +2714,10 @@ fn slot86_prewarm_run_job(job: Slot86PrewarmJob) {
 /// so this is a belt-and-braces guard only. On a poisoned registry
 /// lock the pass is skipped, matching the registration sites.
 fn slot86_evict_excess_parked() {
-    let excess = {
-        let Ok(retries) = SLOT86_DEFERRED_RETRIES.lock() else {
-            return;
-        };
-        let parked = retries
-            .values()
-            .filter(|entry| {
-                entry.prewarmed.is_some()
-                    && entry.parked_seq.is_some()
-                    && !entry.in_flight
-                    && entry
-                        .snapshot
-                        .as_ref()
-                        .is_some_and(|snapshot| !snapshot.screen && !snapshot.lasting)
-            })
-            .count();
-        parked.saturating_sub(SLOT86_PARKED_MAX)
-    };
-    if excess == 0 {
-        return;
-    }
+    // Collect every parked-undrawn entry under the registry lock, then
+    // drop it: the lasting class now lives in the sharing map / memo
+    // (peeked without the registry lock held) and the used check is a
+    // plain set lookup by the snapshot's carried digest.
     let mut candidates: Vec<(
         u64,
         Slot86DeferredRetryKey,
@@ -2455,20 +2736,30 @@ fn slot86_evict_excess_parked() {
                     return None;
                 }
                 let snapshot = entry.snapshot.as_ref()?;
-                if snapshot.screen || snapshot.lasting {
-                    return None;
-                }
                 Some((seq, *key, handle, Arc::clone(snapshot)))
             })
             .collect()
     };
+    let evictable = candidates
+        .iter()
+        .filter(|(_, _, _, snapshot)| {
+            !snapshot.screen && !slot86_snapshot_is_lasting(snapshot)
+        })
+        .count();
+    let excess = evictable.saturating_sub(SLOT86_PARKED_MAX);
+    if excess == 0 {
+        return;
+    }
     candidates.sort_by_key(|(seq, ..)| *seq);
     let mut evicted = 0usize;
     for (seq, key, handle, snapshot) in candidates {
         if evicted >= excess {
             break;
         }
-        if slot86_used_pipelines_contains_snapshot(&snapshot) {
+        if snapshot.screen || slot86_snapshot_is_lasting(&snapshot) {
+            continue;
+        }
+        if slot86_used_pipelines_contains_digest(&snapshot.used_digest) {
             continue;
         }
         let graphics = {
@@ -2834,7 +3125,7 @@ fn slot86_retry_deferred_on_bind(
                 if let Ok(mut sharing) = SLOT86_RETRY_SNAPSHOT_SHARING.lock() {
                     let unshared = sharing
                         .get(cache_key)
-                        .is_some_and(|arc| Arc::strong_count(arc) == 1);
+                        .is_some_and(|entry| Arc::strong_count(&entry.snapshot) == 1);
                     if unshared {
                         sharing.remove(cache_key);
                     }
@@ -2852,7 +3143,7 @@ fn slot86_retry_deferred_on_bind(
             // SLOT86_USED_PIPELINES: this was a successful first bind --
             // remember the stable identity across runs so its next
             // creation queues on the priority lane.
-            slot86_note_used_snapshot(&snapshot);
+            slot86_note_used_digest(snapshot.used_digest);
             if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
                 eprintln!(
                     "[SLOT86-RETRY] pipeline={pipeline:#x} promoted handle={} at first bind",
@@ -2871,7 +3162,7 @@ fn slot86_retry_deferred_on_bind(
             }
             // The racing bind already promoted (and recorded) this
             // pipeline; recording again only refreshes recency.
-            slot86_note_used_snapshot(&snapshot);
+            slot86_note_used_digest(snapshot.used_digest);
             Slot86RetryOutcome::Promoted(existing)
         }
         Promote::Gone => {
@@ -3197,10 +3488,18 @@ fn slot86_create_pipeline_state(
     let mut console = Vec::new();
     let mut rejected = false;
     let mut numeric = Vec::new();
+    // One `(stage, blob)` SHA-256 per stage container, computed here
+    // and shared by the authored-parse memo, the numeric cache, and
+    // (for the pixel stage) the lasting memo key -- replacing the two
+    // copy-then-hash passes both caches used to pay per stage.
+    let mut shader_digests: Vec<Vec<u8>> = Vec::with_capacity(shaders.len());
     for (expected, blob) in &shaders {
-        match slot86_console_shader_parse_memoized(
+        let digest = slot86_stage_blob_digest(*expected, blob);
+        shader_digests.push(digest.clone());
+        match slot86_console_shader_parse_memoized_with_key(
             blob,
             *expected,
+            &digest,
             crate::cci::ConsoleShader::parse,
         ) {
             Ok(parsed) => {
@@ -3219,7 +3518,7 @@ fn slot86_create_pipeline_state(
             Err(error) => {
                 // PHOENIX_V42_SLOT86_RESOURCE: failure of the authored parser
                 // is not a container rejection if numeric ingestion succeeds.
-                match slot86_extract_numeric_cached(blob, *expected) {
+                match slot86_extract_numeric_cached_with_key(blob, *expected, &digest) {
                     Ok(mut programs) if programs.len() == 1 => {
                         let mut program = programs.pop().unwrap();
                         // PHOENIX_V70_SLOT86_CAPTURE: record the numeric program
@@ -3659,11 +3958,22 @@ fn slot86_create_pipeline_state(
         (Some(depth), Some(stencil)) => Some((depth, stencil)),
         _ => None,
     };
+    // One SHA-256 pass per derived code, shared by both content keys
+    // and the used identity (key version 2; see
+    // `SLOT86_PSO_KEY_VERSION`), plus the pixel container's
+    // ingestion-loop stage digest as the lasting memo key.
+    let vertex_code_digest = slot86_code_digest(vertex_code);
+    let pixel_code_digest = slot86_code_digest(pixel_code);
+    let pixel_digest: Option<&[u8]> = shaders
+        .iter()
+        .position(|(stage, _)| matches!(stage, crate::cci::ShaderStage::Pixel))
+        .and_then(|index| shader_digests.get(index))
+        .map(|digest| digest.as_slice());
     let pipeline_cache_key = slot86_pipeline_cache_key(
         std::ptr::addr_of!(*state) as usize,
         dev_handle,
-        vertex_code,
-        pixel_code,
+        &vertex_code_digest,
+        &pixel_code_digest,
         &spec,
         &numeric,
         v36_root_signature,
@@ -3674,8 +3984,8 @@ fn slot86_create_pipeline_state(
     let pipeline_compile_key = slot86_compile_dedup_key(
         std::ptr::addr_of!(*state) as usize,
         dev_handle,
-        vertex_code,
-        pixel_code,
+        &vertex_code_digest,
+        &pixel_code_digest,
         &spec,
         &numeric,
         v36_root_signature,
@@ -3719,10 +4029,10 @@ fn slot86_create_pipeline_state(
                 // path returns in dxil.rs), so a successful cache-hit
                 // creation is the reachable success signal here. The
                 // LRU cap bounds never-drawn pollution; writes are
-                // throttled in `slot86_note_used_identity`.
-                slot86_note_used_identity(&slot86_used_identity_parts(
-                    vertex_code,
-                    pixel_code,
+                // throttled in `slot86_note_used_digest`.
+                slot86_note_used_digest(slot86_used_digest_parts(
+                    &vertex_code_digest,
+                    &pixel_code_digest,
                     &spec,
                     &numeric,
                     pipeline_depth_stencil,
@@ -3755,7 +4065,6 @@ fn slot86_create_pipeline_state(
                 .iter()
                 .find(|(stage, _)| matches!(stage, crate::cci::ShaderStage::Pixel))
                 .map_or(&[][..], |(_, blob)| blob.as_slice());
-            let lasting = slot86_retry_is_lasting(is_compute_descriptor, pixel_container);
             // Screen class (see `slot86_retry_is_screen`): vertex
             // shader present, no vertex input (derived ABI buffers/
             // attributes and any nonzero input-layout element count
@@ -3775,30 +4084,26 @@ fn slot86_create_pipeline_state(
                     || parsed.input_layout().is_ok_and(|layout| layout.count > 0),
                 spec.depth_format,
             );
-            let snapshot = Slot86DeferredRetrySnapshot {
+            // Borrowed parts only: registration peeks the sharing map
+            // first, so a hit builds no snapshot and hashes nothing;
+            // the lasting class is computed (memoized) only on a miss.
+            let parts = Slot86SnapshotParts {
                 device_ptr: a.rcx,
                 dev_handle,
-                vertex_code: vertex_code.to_vec(),
-                pixel_code: pixel_code.to_vec(),
-                spec: spec.clone(),
-                // Snapshot retention: retry compile and used-identity
-                // read only `record`; the extracted `code` bytes are a
-                // third live copy of the same shader bytes held for the
-                // process life in the sharing map. Strip them here.
-                numeric: numeric
-                    .iter()
-                    .cloned()
-                    .map(|mut program| {
-                        program.code = Vec::new();
-                        program
-                    })
-                    .collect(),
+                vertex_code,
+                pixel_code,
+                spec: &spec,
+                numeric: &numeric,
                 v36_root: v36_root_signature,
                 depth_stencil: pipeline_depth_stencil,
-                cache_key: pipeline_cache_key.clone(),
-                compile_key: pipeline_compile_key.clone(),
-                lasting,
+                cache_key: pipeline_cache_key.as_ref(),
+                compile_key: pipeline_compile_key.as_ref(),
                 screen,
+                is_compute_descriptor,
+                pixel_container,
+                pixel_digest,
+                vertex_code_digest: &vertex_code_digest,
+                pixel_code_digest: &pixel_code_digest,
             };
             let allocated = allocate_deferred_pipeline(
                 objects,
@@ -3814,7 +4119,7 @@ fn slot86_create_pipeline_state(
                         slot86_register_deferred_retry(
                             objects,
                             ptr,
-                            snapshot,
+                            &parts,
                             "lazy deferred to first bind",
                             &state.graphics,
                         );
@@ -3931,7 +4236,6 @@ fn slot86_create_pipeline_state(
                 .iter()
                 .find(|(stage, _)| matches!(stage, crate::cci::ShaderStage::Pixel))
                 .map_or(&[][..], |(_, blob)| blob.as_slice());
-            let lasting = slot86_retry_is_lasting(is_compute_descriptor, pixel_container);
             // Screen class (see `slot86_retry_is_screen`): vertex
             // shader present, no vertex input (derived ABI buffers/
             // attributes and any nonzero input-layout element count
@@ -3951,30 +4255,26 @@ fn slot86_create_pipeline_state(
                     || parsed.input_layout().is_ok_and(|layout| layout.count > 0),
                 spec.depth_format,
             );
-            let snapshot = Slot86DeferredRetrySnapshot {
+            // Borrowed parts only (see the lazy site): a sharing hit
+            // builds no snapshot; the lasting class is memoized by
+            // the pixel stage digest and computed only on a miss.
+            let parts = Slot86SnapshotParts {
                 device_ptr: a.rcx,
                 dev_handle,
-                vertex_code: vertex_code.to_vec(),
-                pixel_code: pixel_code.to_vec(),
-                spec: spec.clone(),
-                // Snapshot retention: retry compile and used-identity
-                // read only `record`; the extracted `code` bytes are a
-                // third live copy of the same shader bytes held for the
-                // process life in the sharing map. Strip them here.
-                numeric: numeric
-                    .iter()
-                    .cloned()
-                    .map(|mut program| {
-                        program.code = Vec::new();
-                        program
-                    })
-                    .collect(),
+                vertex_code,
+                pixel_code,
+                spec: &spec,
+                numeric: &numeric,
                 v36_root: v36_root_signature,
                 depth_stencil: pipeline_depth_stencil,
-                cache_key: pipeline_cache_key.clone(),
-                compile_key: pipeline_compile_key.clone(),
-                lasting,
+                cache_key: pipeline_cache_key.as_ref(),
+                compile_key: pipeline_compile_key.as_ref(),
                 screen,
+                is_compute_descriptor,
+                pixel_container,
+                pixel_digest,
+                vertex_code_digest: &vertex_code_digest,
+                pixel_code_digest: &pixel_code_digest,
             };
             let allocated = allocate_deferred_pipeline(
                 objects,
@@ -3990,7 +4290,7 @@ fn slot86_create_pipeline_state(
                         slot86_register_deferred_retry(
                             objects,
                             ptr,
-                            snapshot,
+                            &parts,
                             "native pipeline preparation failed or unsupported",
                             &state.graphics,
                         );
@@ -4052,9 +4352,9 @@ fn slot86_create_pipeline_state(
             // recorded like a cache hit (see above); a later deferred
             // creation of the same content in lazy mode then queues
             // on the priority lane.
-            slot86_note_used_identity(&slot86_used_identity_parts(
-                vertex_code,
-                pixel_code,
+            slot86_note_used_digest(slot86_used_digest_parts(
+                &vertex_code_digest,
+                &pixel_code_digest,
                 &spec,
                 &numeric,
                 pipeline_depth_stencil,
@@ -4228,6 +4528,300 @@ mod pso_tests {
             slot86_numeric_cache_key(crate::cci::ShaderStage::Vertex, b"pso-cache-test-err");
         slot86_numeric_cache_put(err_key.clone(), Err("synthetic"));
         assert_eq!(slot86_numeric_cache_get(&err_key), Some(Err("synthetic")));
+    }
+
+    #[test]
+    fn pso_stage_blob_digest_matches_legacy_copy_then_hash() {
+        // Independent re-derivation of the former key: copy
+        // stage name + 0 + length + blob into one buffer, then hash
+        // it in one shot. The streaming digest must be bit-identical
+        // on every shape, fixture containers included.
+        let legacy = |stage: crate::cci::ShaderStage, blob: &[u8]| {
+            let mut key = Vec::with_capacity(blob.len() + 16);
+            key.extend_from_slice(stage.name().as_bytes());
+            key.push(0);
+            key.extend_from_slice(&(blob.len() as u64).to_le_bytes());
+            key.extend_from_slice(blob);
+            crate::graphics::graphics_cache_digest(&key)
+        };
+        let pattern: Vec<u8> = (0..10_000).map(|i| (i % 251) as u8).collect();
+        let vs_container =
+            crate::cci::build_console_shader(crate::cci::ShaderStage::Vertex, 6, VERTEX_CODE, 0, 0);
+        let ps_container =
+            crate::cci::build_console_shader(crate::cci::ShaderStage::Pixel, 6, PIXEL_CODE, 0, 0);
+        let cases: [(crate::cci::ShaderStage, &[u8]); 7] = [
+            (crate::cci::ShaderStage::Vertex, &[]),
+            (crate::cci::ShaderStage::Pixel, b"abc"),
+            (crate::cci::ShaderStage::Vertex, VERTEX_CODE),
+            (crate::cci::ShaderStage::Pixel, PIXEL_CODE),
+            (crate::cci::ShaderStage::Vertex, &vs_container),
+            (crate::cci::ShaderStage::Pixel, &ps_container),
+            (crate::cci::ShaderStage::Vertex, &pattern),
+        ];
+        for (stage, blob) in cases {
+            assert_eq!(
+                slot86_stage_blob_digest(stage, blob),
+                legacy(stage, blob),
+                "stage={:?} len={}",
+                stage.name(),
+                blob.len()
+            );
+            assert_eq!(slot86_numeric_cache_key(stage, blob), legacy(stage, blob));
+        }
+        // The streaming helper itself: split parts digest identically
+        // to the one-shot digest over the concatenation.
+        assert_eq!(
+            crate::graphics::graphics_cache_digest_parts(&[b"abc", b"", b"defghij"]),
+            crate::graphics::graphics_cache_digest(b"abcdefghij")
+        );
+    }
+
+    #[test]
+    fn pso_digest_keys_preserve_equality_without_debug_tail() {
+        // Key version 2: identical inputs -> identical keys, a changed
+        // code digest or a changed ABI field -> a different key (the
+        // field-for-field ABI encoding covers the dropped Debug tail).
+        let (_state, registry, objects, mut m, device) = device_setup();
+        write_vs_ps_stream(&mut m);
+        m.write_u64(0x20920, 0xdead_beef).unwrap();
+        assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20920), 0);
+        let deferred = m.read_u64(0x20920).unwrap();
+        let snapshot = {
+            let key = slot86_deferred_retry_key(&objects, deferred);
+            let retries = SLOT86_DEFERRED_RETRIES.lock().unwrap();
+            Arc::clone(
+                retries
+                    .get(&key)
+                    .expect("retry entry recorded")
+                    .snapshot
+                    .as_ref()
+                    .expect("retryable snapshot"),
+            )
+        };
+        let vdig = slot86_code_digest(&snapshot.vertex_code);
+        let pdig = slot86_code_digest(&snapshot.pixel_code);
+        let pipeline_key = |v: &[u8],
+                            p: &[u8],
+                            spec: &crate::graphics_pipeline::PipelineSpec| {
+            slot86_pipeline_cache_key(
+                7,
+                snapshot.dev_handle,
+                v,
+                p,
+                spec,
+                &snapshot.numeric,
+                snapshot.v36_root,
+                snapshot.depth_stencil,
+            )
+            .expect("pipeline cache key")
+        };
+        let dedup_key = |v: &[u8],
+                         p: &[u8],
+                         spec: &crate::graphics_pipeline::PipelineSpec| {
+            slot86_compile_dedup_key(
+                7,
+                snapshot.dev_handle,
+                v,
+                p,
+                spec,
+                &snapshot.numeric,
+                snapshot.v36_root,
+                snapshot.depth_stencil,
+            )
+            .expect("compile dedup key")
+        };
+        let base = pipeline_key(&vdig, &pdig, &snapshot.spec);
+        assert_eq!(base, pipeline_key(&vdig, &pdig, &snapshot.spec));
+        assert_eq!(
+            dedup_key(&vdig, &pdig, &snapshot.spec),
+            dedup_key(&vdig, &pdig, &snapshot.spec)
+        );
+        // The snapshot's carried used digest is the parts digest over
+        // the same inputs (no identity rebuild needed to reproduce).
+        assert_eq!(
+            slot86_used_digest_parts(
+                &vdig,
+                &pdig,
+                &snapshot.spec,
+                &snapshot.numeric,
+                snapshot.depth_stencil,
+            ),
+            snapshot.used_digest
+        );
+        let mut changed_digest = vdig.clone();
+        changed_digest[0] ^= 1;
+        assert_ne!(base, pipeline_key(&changed_digest, &pdig, &snapshot.spec));
+        assert_ne!(
+            dedup_key(&vdig, &pdig, &snapshot.spec),
+            dedup_key(&changed_digest, &pdig, &snapshot.spec)
+        );
+        let mut changed_spec = snapshot.spec.clone();
+        changed_spec
+            .abi
+            .scalar_buffers
+            .push(xenora_shader::ScalarBuffer { sgpr: 1, slot: 2 });
+        assert_ne!(
+            base,
+            pipeline_key(&vdig, &pdig, &changed_spec),
+            "an ABI field change must split the v2 key (no Debug tail)"
+        );
+        assert_ne!(
+            dedup_key(&vdig, &pdig, &snapshot.spec),
+            dedup_key(&vdig, &pdig, &changed_spec)
+        );
+    }
+
+    #[test]
+    fn pso_register_sharing_hit_does_not_rebuild_snapshot() {
+        // Peek-first registration: re-registering poisoned parts under
+        // a cache key already in the sharing map must return the
+        // shared snapshot untouched -- no build, no code clones.
+        let (state, registry, objects, mut m, device) = device_setup();
+        write_vs_ps_stream(&mut m);
+        m.write_u64(0x20920, 0xdead_beef).unwrap();
+        assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20920), 0);
+        let deferred = m.read_u64(0x20920).unwrap();
+        wait_prewarm_settled(&objects, deferred);
+        let original = {
+            let key = slot86_deferred_retry_key(&objects, deferred);
+            let retries = SLOT86_DEFERRED_RETRIES.lock().unwrap();
+            Arc::clone(
+                retries
+                    .get(&key)
+                    .expect("retry entry recorded")
+                    .snapshot
+                    .as_ref()
+                    .expect("retryable snapshot"),
+            )
+        };
+        let mut unique_key = vec![0x5au8; 32];
+        unique_key[..8].copy_from_slice(&(std::process::id() as u64).to_le_bytes());
+        {
+            let mut sharing = SLOT86_RETRY_SNAPSHOT_SHARING.lock().unwrap();
+            sharing.insert(
+                unique_key.clone(),
+                Slot86SharedSnapshot {
+                    snapshot: Arc::clone(&original),
+                    used_digest: original.used_digest,
+                    lasting: false,
+                },
+            );
+        }
+        let poison_vs = b"poison-vertex-not-the-fixture-code".to_vec();
+        let poison_ps = b"poison-pixel-not-the-fixture-code".to_vec();
+        let vdig = slot86_code_digest(&poison_vs);
+        let pdig = slot86_code_digest(&poison_ps);
+        let parts = Slot86SnapshotParts {
+            device_ptr: original.device_ptr,
+            dev_handle: original.dev_handle,
+            vertex_code: &poison_vs,
+            pixel_code: &poison_ps,
+            spec: &original.spec,
+            numeric: &original.numeric,
+            v36_root: original.v36_root,
+            depth_stencil: original.depth_stencil,
+            cache_key: Some(&unique_key),
+            compile_key: original.compile_key.as_ref(),
+            screen: original.screen,
+            is_compute_descriptor: false,
+            pixel_container: b"poison-pixel-container",
+            pixel_digest: original.lasting_key.as_deref(),
+            vertex_code_digest: &vdig,
+            pixel_code_digest: &pdig,
+        };
+        slot86_register_deferred_retry(
+            &objects,
+            deferred,
+            &parts,
+            "test sharing hit",
+            &state.graphics,
+        );
+        wait_prewarm_settled(&objects, deferred);
+        let after = {
+            let key = slot86_deferred_retry_key(&objects, deferred);
+            let retries = SLOT86_DEFERRED_RETRIES.lock().unwrap();
+            Arc::clone(
+                retries
+                    .get(&key)
+                    .expect("retry entry recorded")
+                    .snapshot
+                    .as_ref()
+                    .expect("retryable snapshot"),
+            )
+        };
+        assert!(
+            Arc::ptr_eq(&after, &original),
+            "sharing hit must reuse the shared snapshot Arc"
+        );
+        assert_eq!(after.vertex_code, original.vertex_code);
+        assert_ne!(after.vertex_code, poison_vs);
+        assert_eq!(after.used_digest, original.used_digest);
+        let _ = SLOT86_RETRY_SNAPSHOT_SHARING.lock().unwrap().remove(&unique_key);
+    }
+
+    #[test]
+    fn pso_snapshot_lasting_falls_back_to_memo_after_sharing_eviction() {
+        // The sharing entry is the single lasting source; once it is
+        // evicted the class is recomputed from the lasting memo by
+        // the snapshot's pixel-digest key (exact for recorded true
+        // entries, which the memo never evicts).
+        let (_state, registry, objects, mut m, device) = device_setup();
+        write_vs_ps_stream(&mut m);
+        m.write_u64(0x20920, 0xdead_beef).unwrap();
+        assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20920), 0);
+        let deferred = m.read_u64(0x20920).unwrap();
+        let probe_arc = {
+            let key = slot86_deferred_retry_key(&objects, deferred);
+            let retries = SLOT86_DEFERRED_RETRIES.lock().unwrap();
+            Arc::clone(
+                retries
+                    .get(&key)
+                    .expect("retry entry recorded")
+                    .snapshot
+                    .as_ref()
+                    .expect("retryable snapshot"),
+            )
+        };
+        let mut probe: Slot86DeferredRetrySnapshot = Clone::clone(&*probe_arc);
+        let mut unique_key = vec![0x6bu8; 32];
+        unique_key[..8].copy_from_slice(&(std::process::id() as u64).to_le_bytes());
+        let mut unique_digest = vec![0x42u8; 32];
+        unique_digest[..4].copy_from_slice(&(std::process::id() as u32).to_le_bytes());
+        probe.cache_key = Some(unique_key.clone());
+        probe.lasting_key = Some(unique_digest.clone());
+        // Sharing entry present: its lasting=true wins.
+        {
+            let mut sharing = SLOT86_RETRY_SNAPSHOT_SHARING.lock().unwrap();
+            sharing.insert(
+                unique_key.clone(),
+                Slot86SharedSnapshot {
+                    snapshot: Arc::new(probe.clone()),
+                    used_digest: probe.used_digest,
+                    lasting: true,
+                },
+            );
+        }
+        assert!(slot86_snapshot_is_lasting(&probe));
+        // Entry evicted and memo still empty: non-lasting.
+        let _ = SLOT86_RETRY_SNAPSHOT_SHARING.lock().unwrap().remove(&unique_key);
+        assert!(!slot86_snapshot_is_lasting(&probe));
+        // Memo recompute: a recorded true entry answers true again.
+        {
+            let mut memo = SLOT86_LASTING_MEMO.lock().unwrap();
+            memo.insert(unique_digest.clone(), true);
+        }
+        assert!(slot86_snapshot_is_lasting(&probe));
+        // The memoized classifier itself records by pixel digest.
+        let mut memo_digest = vec![0x24u8; 32];
+        memo_digest[..4].copy_from_slice(&(std::process::id() as u32).to_le_bytes());
+        assert!(!slot86_retry_is_lasting_memoized(
+            false,
+            b"ordinary-container",
+            Some(&memo_digest),
+        ));
+        assert_eq!(slot86_lasting_memo_get(&memo_digest), Some(false));
+        let _ = SLOT86_LASTING_MEMO.lock().unwrap().remove(&unique_digest);
+        let _ = SLOT86_LASTING_MEMO.lock().unwrap().remove(&memo_digest);
     }
 
     #[test]
@@ -5350,10 +5944,35 @@ mod pso_tests {
                 },
                 |_| Err(GraphicsError::Unsupported("test renderer")),
             );
+        let vertex_digest = slot86_code_digest(&snapshot.vertex_code);
+        let pixel_digest = slot86_code_digest(&snapshot.pixel_code);
+        let parts = Slot86SnapshotParts {
+            device_ptr: snapshot.device_ptr,
+            dev_handle: snapshot.dev_handle,
+            vertex_code: &snapshot.vertex_code,
+            pixel_code: &snapshot.pixel_code,
+            spec: &snapshot.spec,
+            numeric: &snapshot.numeric,
+            v36_root: snapshot.v36_root,
+            depth_stencil: snapshot.depth_stencil,
+            cache_key: snapshot.cache_key.as_ref(),
+            compile_key: snapshot.compile_key.as_ref(),
+            screen: snapshot.screen,
+            is_compute_descriptor: false,
+            // The snapshot's cache key is already in the sharing map,
+            // so registration takes the peek-hit path and never reads
+            // the container; on a miss this derived code would be the
+            // wrong domain, which is exactly why production sites
+            // pass the raw guest container.
+            pixel_container: &snapshot.pixel_code,
+            pixel_digest: snapshot.lasting_key.as_deref(),
+            vertex_code_digest: &vertex_digest,
+            pixel_code_digest: &pixel_digest,
+        };
         slot86_register_deferred_retry(
             &objects,
             deferred,
-            snapshot,
+            &parts,
             "test prewarm",
             &state.graphics,
         );
@@ -5432,12 +6051,18 @@ mod pso_tests {
             other.cache_key = Some(vec![9, 9, 9]);
             other.compile_key = Some(vec![7, 7, 7]);
             assert_eq!(
-                slot86_used_identity(&other),
-                slot86_used_identity(&snapshot),
+                slot86_used_digest_parts(
+                    &slot86_code_digest(&other.vertex_code),
+                    &slot86_code_digest(&other.pixel_code),
+                    &other.spec,
+                    &other.numeric,
+                    other.depth_stencil,
+                ),
+                snapshot.used_digest,
                 "used identity excludes per-process state"
             );
-            slot86_note_used_snapshot(&snapshot);
-            assert!(slot86_used_pipelines_contains_snapshot(&other));
+            slot86_note_used_digest(snapshot.used_digest);
+            assert!(slot86_used_pipelines_contains_digest(&other.used_digest));
         }
         let make_job = |ptr: u64| Slot86PrewarmJob {
             key: (0, ptr),
@@ -5505,9 +6130,9 @@ mod pso_tests {
 
     #[test]
     fn pso_used_pipelines_roundtrip_cap_and_recency() {
-        let digest_a = slot86_used_digest(b"used-key-a");
-        let digest_b = slot86_used_digest(b"used-key-b");
-        let digest_c = slot86_used_digest(b"used-key-c");
+        let digest_a = slot86_blake3(b"used-key-a");
+        let digest_b = slot86_blake3(b"used-key-b");
+        let digest_c = slot86_blake3(b"used-key-c");
         assert_ne!(digest_a, digest_b);
 
         let mut used = Slot86UsedPipelines::new();
@@ -5616,8 +6241,8 @@ mod pso_tests {
         // far below the 64-change throttle -- write the file and
         // reset the batch, and a second flush with nothing pending
         // writes nothing.
-        let digest_a = slot86_used_digest(b"flush-key-a");
-        let digest_b = slot86_used_digest(b"flush-key-b");
+        let digest_a = slot86_blake3(b"flush-key-a");
+        let digest_b = slot86_blake3(b"flush-key-b");
         let mut used = Slot86UsedPipelines::new();
         assert!(used.note(digest_a));
         assert!(used.note(digest_b));
@@ -5884,7 +6509,7 @@ mod pso_tests {
         let entry = retries.get(&key).expect("retry entry recorded");
         let snapshot = entry.snapshot.as_ref().expect("retryable snapshot");
         assert!(
-            !snapshot.lasting,
+            !slot86_snapshot_is_lasting(snapshot),
             "ordinary pipeline must take the 500 ms path, not the lasting bank"
         );
         assert!(
@@ -5925,7 +6550,7 @@ mod pso_tests {
             snapshot.screen,
             "no vertex input + no depth + vertex shader must classify screen"
         );
-        assert!(!snapshot.lasting);
+        assert!(!slot86_snapshot_is_lasting(snapshot));
     }
 
     #[test]

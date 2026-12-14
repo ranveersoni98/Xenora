@@ -3112,18 +3112,25 @@ impl GraphicsContext {
             // passing a short initial slice to the renderer. The
             // guard above pinned desc dims == viewport, so the shadow
             // row pitch equals the viewport pitch and a contiguous
-            // copy of the available prefix is exact.
-            let initial;
+            // copy of the available prefix is exact. When the shadow
+            // already holds the whole frame prefix (`data.len() >=
+            // total`, the guard's capacity term), the seed borrows
+            // that prefix directly: byte-identical to the former
+            // zero-filled buffer plus prefix copy of `min(len, total)`
+            // bytes, without the memset and shadow copy. A partial
+            // shadow keeps the zero-filled prefix copy exactly as
+            // before, and a pending clear still seeds `None`.
             let seed = if st.pending_clear {
                 None
+            } else if r.data.len() >= total {
+                Some(std::borrow::Cow::Borrowed(&r.data[..total]))
             } else {
                 let mut buf = vec![0u8; total];
                 let n = r.data.len().min(total);
                 buf[..n].copy_from_slice(&r.data[..n]);
-                initial = buf;
-                Some(initial.as_slice())
+                Some(std::borrow::Cow::Owned(buf))
             };
-            let pixels = render(seed)?;
+            let pixels = render(seed.as_deref())?;
             if pixels.len() != total {
                 Self::phoenix_v44_postconst_fail_trace(
                     "pixels_len_color28",
@@ -3134,7 +3141,12 @@ impl GraphicsContext {
                 );
                 return Err(GraphicsError::InvalidDescriptor);
             }
-            Self::phoenix_v36_commit_draw(
+            // Full-coverage commit (`commit_draw_full`): the former
+            // all-true `vec![true; w * h]` mask is exactly the
+            // no-mask variant's conceptually all-true coverage, so
+            // extent validation and the scissor filter are unchanged
+            // without the per-draw mask allocation.
+            Self::phoenix_v36_commit_draw_full(
                 &mut self.resources,
                 st.viewport,
                 st.scissor,
@@ -3143,7 +3155,6 @@ impl GraphicsContext {
                 &mut st.rendered_output,
                 &mut st.pending_clear,
                 &pixels,
-                &vec![true; w * h],
             )?;
         } else {
             // Retained-token target: placed resources created through
@@ -3274,7 +3285,10 @@ impl GraphicsContext {
                 entry.phoenix_v36_8_draw_seq = draw_seq;
             }
             self.phoenix_v36_8_present_source = Some((target, draw_seq));
-            Self::phoenix_v36_commit_draw(
+            // Full-coverage commit, as at the ordinary-resource
+            // branch above: no-mask is the all-true coverage this
+            // call formerly allocated per draw.
+            Self::phoenix_v36_commit_draw_full(
                 &mut self.resources,
                 st.viewport,
                 st.scissor,
@@ -3283,7 +3297,6 @@ impl GraphicsContext {
                 &mut st.rendered_output,
                 &mut st.pending_clear,
                 &pixels,
-                &vec![true; w * h],
             )
             .map_err(|err| {
                 Self::phoenix_v44_postconst_fail_trace(
@@ -3774,6 +3787,98 @@ mod color28_msaa_target_tests {
         let target = h.st.target_handle.unwrap();
         assert_eq!(h.g.phoenix_v36_8_present_source, Some((target, 1)));
         assert_eq!(h.g.phoenix_v16_msaa[&target].phoenix_v36_8_draw_seq, 1);
+    }
+
+    /// Seed equivalence for the ordinary-resource color28 branch,
+    /// with an echo renderer (the backend returns its `initial`
+    /// seed verbatim, or 77s when there is no seed): a full-length
+    /// shadow seeds directly from `data`, a partial shadow seeds
+    /// the former zero-filled prefix copy, and a bind-dropped
+    /// shadow seeds zeros. In every case the committed frame and
+    /// the written-back shadow are the hand-derived seed bytes.
+    fn ordinary_seed_case(
+        data: Vec<u8>,
+        shadow_len: u64,
+        guest_backing_addr: Option<u64>,
+    ) -> (Option<Vec<u8>>, Vec<u8>, Vec<u8>) {
+        let mut h = harness(false);
+        let handle = h.st.target_handle.unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(None::<Vec<u8>>));
+        let seen2 = Arc::clone(&seen);
+        h.g.set_phoenix_v44_attachment_backend(
+            |_, _, _, _, _, _| Err(GraphicsError::Unsupported("unused in test")),
+            move |draw| {
+                let initial = draw.initial.map(|b| b.to_vec());
+                *seen2.lock().unwrap() = initial.clone();
+                Ok(vec![initial.unwrap_or_else(|| {
+                    vec![77u8; draw.viewport.0 * draw.viewport.1 * 4]
+                })])
+            },
+        );
+        h.g.resources.insert(
+            handle,
+            GraphicsResource {
+                handle,
+                device: h.device,
+                desc: ResourceDesc {
+                    dimension: ResourceDimension::Texture2D,
+                    width: 2,
+                    height: 2,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: true,
+                },
+                state: ResourceStates::RENDER_TARGET,
+                guest_backing_addr,
+                guest_borrowed: false,
+                data,
+                shadow_len,
+                texture_format: Some(TextureFormat::Rgba8Unorm),
+                rendered_epoch: 0,
+                guest_write_epoch: 0,
+                phoenix_v36_4_clear_epoch: 1,
+                presented_epoch: 0,
+                presented_guest_epoch: 0,
+                draw_count_since_present: 0,
+                explicit_clear_since_present: false,
+                last_submitted_ns: 0,
+                last_gpu_completed_ns: 0,
+                dxgi_format: 28,
+            },
+        );
+        h.g.phoenix_v44_draw_explicit(&mut h.st, &h.entry, &mut h.memory, h.device, 3, 0, None)
+            .unwrap();
+        let rendered = h.st.rendered_output.clone().unwrap().1;
+        let shadow = h.g.resources[&handle].data.clone();
+        (seen.lock().unwrap().clone(), rendered, shadow)
+    }
+
+    #[test]
+    fn ordinary_color28_seed_paths_produce_hand_derived_frames() {
+        // 2x2 RGBA8 frame, texel bytes 1..=16 in row-major order.
+        let full: Vec<u8> = (1..=16u8).collect();
+        let (seen, rendered, shadow) = ordinary_seed_case(full.clone(), 16, None);
+        assert_eq!(seen, Some(full.clone()));
+        assert_eq!(rendered, full);
+        assert_eq!(shadow, full);
+
+        // Partial shadow (first two texels present, `shadow_len`
+        // full): the zero-filled prefix copy is unchanged.
+        let mut partial_expected: Vec<u8> = (1..=8u8).collect();
+        partial_expected.resize(16, 0);
+        let (seen, rendered, shadow) =
+            ordinary_seed_case((1..=8u8).collect(), 16, None);
+        assert_eq!(seen, Some(partial_expected.clone()));
+        assert_eq!(rendered, partial_expected);
+        assert_eq!(shadow, partial_expected);
+
+        // Bind-dropped shadow (empty `data`, full `shadow_len`,
+        // guest-backed): zero seed, exactly as before.
+        let zeros = vec![0u8; 16];
+        let (seen, rendered, shadow) = ordinary_seed_case(Vec::new(), 16, Some(0x10000));
+        assert_eq!(seen, Some(zeros.clone()));
+        assert_eq!(rendered, zeros);
+        assert_eq!(shadow, zeros);
     }
 
     #[test]

@@ -1295,4 +1295,114 @@ mod xmem_budget_tests {
         assert!(memory.release_heap_allocation(PROCESS_HEAP, second));
         assert_eq!(memory.wave50_xmem_usage(), (0, 0));
     }
+
+    #[test]
+    fn occupied_intervals_merges_sorted_streams_on_unsorted_by_end_fixtures() {
+        let mut memory = GuestMemory::new();
+        // Long region followed by an empty marker at the same base: the
+        // region stream is base-sorted but its ends go long -> short.
+        memory
+            .map_region(0x1_0000, 0x3000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(0x1_0000, 0, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        // Adjacent region, a reservation overlapping its tail and
+        // extending past the disjoint region, and an isolated empty
+        // marker (kept as its own empty interval, as before).
+        memory
+            .map_region(0x1_3000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(0x2_0000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .reserve_module_image_span(0x1_3800, 0x2_0800)
+            .unwrap();
+        memory
+            .map_region(0x2_8000, 0, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(0x3_0000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        assert_eq!(
+            memory.occupied_intervals(),
+            vec![
+                (0x1_0000, 0x2_1000),
+                (0x2_8000, 0x2_8000),
+                (0x3_0000, 0x3_1000),
+            ]
+        );
+    }
+
+    #[test]
+    fn insert_region_neighbour_check_matches_full_scan_cases() {
+        const BASE: u64 = 0x0000_0003_0000_0000;
+        // Equal-base group with descending ends: a 0x2000 mapping and an
+        // empty heap marker at the same base grown to one 4 KiB commit.
+        // The immediate predecessor (the heap marker) ends before
+        // BASE+0x1800, but the mapping behind it still covers that
+        // address, so the insertion must be refused.
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(BASE, 0x2000, MemoryPermissions::READ_EXECUTE, &[0x90; 0x2000])
+            .unwrap();
+        let empty = memory.map_heap_allocation(PROCESS_HEAP, 0).unwrap();
+        assert_eq!(empty, BASE);
+        assert_eq!(
+            memory.resize_heap_allocation(PROCESS_HEAP, empty, 0x10, true),
+            Ok(BASE)
+        );
+        assert_eq!(
+            memory.map_region(BASE + 0x1800, 0x100, MemoryPermissions::READ_WRITE),
+            Err(MemoryError::OverlappingRegion {
+                base: BASE + 0x1800,
+                size: 0x100,
+            })
+        );
+        // Adjacent to the longest group member's end is free.
+        assert!(
+            memory
+                .map_region(BASE + 0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                .is_ok()
+        );
+
+        // An empty successor strictly inside the new span still blocks
+        // it, while ending exactly at the empty marker is adjacent.
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(BASE + 0x1000, 0, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        assert!(
+            memory
+                .map_region(BASE, 0x2000, MemoryPermissions::READ_WRITE)
+                .is_err()
+        );
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(BASE + 0x1000, 0, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        assert!(
+            memory
+                .map_region(BASE, 0x1000, MemoryPermissions::READ_WRITE)
+                .is_ok()
+        );
+
+        // An empty insertion at a live region's base is allowed; an
+        // empty insertion strictly inside it is not.
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(BASE, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        assert!(
+            memory
+                .map_region(BASE, 0, MemoryPermissions::READ_WRITE)
+                .is_ok()
+        );
+        assert!(
+            memory
+                .map_region(BASE + 0x800, 0, MemoryPermissions::READ_WRITE)
+                .is_err()
+        );
+    }
 }

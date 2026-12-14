@@ -127,6 +127,19 @@ pub(crate) fn graphics_cache_digest(bytes: &[u8]) -> Vec<u8> {
     sha2::Sha256::digest(bytes).to_vec()
 }
 
+/// Streaming form of `graphics_cache_digest`: digests the concatenation
+/// of `parts` without first copying them into one contiguous buffer.
+/// The result is identical to `graphics_cache_digest` over the
+/// concatenated bytes; only the copying is avoided.
+pub(crate) fn graphics_cache_digest_parts(parts: &[&[u8]]) -> Vec<u8> {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    for part in parts {
+        hasher.update(part);
+    }
+    hasher.finalize().to_vec()
+}
+
 type PipelineMap = HashMap<GraphicsHandle, Arc<Rdna2PipelineEntry>>;
 
 // Guest handles are live objects, never eviction candidates. The index only

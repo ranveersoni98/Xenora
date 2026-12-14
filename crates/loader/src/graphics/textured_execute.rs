@@ -686,9 +686,35 @@ impl GraphicsContext {
     /// `sampled_content_hash_matches_runner_vectors` pin the two copies
     /// to independently derived values.
     fn sampled_texture_content_hash(bytes: &[u8]) -> (u64, u64) {
-        let len = bytes.len() as u64;
-        let mut lo = 0xcbf2_9ce4_8422_2325 ^ len.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let mut hi = 0x8422_2325_cbf2_9ce4 ^ len.rotate_left(31);
+        let state = Self::sampled_hash_seed(bytes.len());
+        let state = Self::sampled_hash_update(state, bytes, true);
+        Self::sampled_hash_finish(state)
+    }
+
+    /// Seed for [`Self::sampled_texture_content_hash`] over a buffer
+    /// of `len` bytes whose chunks are hashed incrementally (the
+    /// length is mixed in up front, exactly as the one-shot walk).
+    fn sampled_hash_seed(len: usize) -> (u64, u64) {
+        let len = len as u64;
+        (
+            0xcbf2_9ce4_8422_2325 ^ len.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            0x8422_2325_cbf2_9ce4 ^ len.rotate_left(31),
+        )
+    }
+
+    /// Fold one chunk into a seeded sampled-hash state. Word-sized
+    /// pieces update exactly as the one-shot walk; the trailing
+    /// partial word is the one-shot tail only on the final chunk
+    /// (`final_chunk`), and must be absent otherwise — callers chunk
+    /// at a multiple of eight bytes so only the last chunk can carry
+    /// one. A non-final remainder is a programming error and refuses
+    /// loudly instead of silently dropping bytes from the hash.
+    fn sampled_hash_update(
+        state: (u64, u64),
+        bytes: &[u8],
+        final_chunk: bool,
+    ) -> (u64, u64) {
+        let (mut lo, mut hi) = state;
         let mut chunks = bytes.chunks_exact(8);
         for chunk in &mut chunks {
             let word = u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
@@ -698,13 +724,30 @@ impl GraphicsContext {
                 .wrapping_mul(0x9e37_79b9_7f4a_7c15);
             hi ^= hi >> 29;
         }
-        for &byte in chunks.remainder() {
-            let word = u64::from(byte);
-            lo = (lo ^ word).wrapping_mul(0x0000_0100_0000_01b3);
-            hi = hi
-                .wrapping_add(word.rotate_left(17))
-                .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let remainder = chunks.remainder();
+        if final_chunk {
+            for &byte in remainder {
+                let word = u64::from(byte);
+                lo = (lo ^ word).wrapping_mul(0x0000_0100_0000_01b3);
+                hi = hi
+                    .wrapping_add(word.rotate_left(17))
+                    .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            }
+        } else {
+            assert!(
+                remainder.is_empty(),
+                "sampled hash non-final chunk of {} bytes carries a {}-byte remainder",
+                bytes.len(),
+                remainder.len()
+            );
         }
+        (lo, hi)
+    }
+
+    /// Final mixes of a seeded sampled-hash state, unchanged from
+    /// the one-shot walk.
+    fn sampled_hash_finish(state: (u64, u64)) -> (u64, u64) {
+        let (lo, hi) = state;
         (
             Self::sampled_hash_splitmix64(lo),
             Self::sampled_hash_splitmix64(hi ^ lo.rotate_left(27)),
@@ -1143,12 +1186,53 @@ impl GraphicsContext {
         }) {
             return Err(GraphicsError::IndexOutOfRange);
         }
-        let bytes = Self::fill_uninit_buffer(
-            size,
-            GraphicsError::Unsupported("sample allocation"),
-            |buf| Self::read_resource_with_backing(texture, memory, offset, buf, backing),
-        )?;
-        let content_hash = compute_hash.then(|| Self::sampled_texture_content_hash(&bytes));
+        // Copy+hash fusion for the linear level: when a hash is
+        // required, copy the level in 64 KiB chunks (a multiple of
+        // eight, so only the last chunk can carry the hash tail) and
+        // fold each chunk into the hash immediately after its copy,
+        // instead of re-walking the copied buffer. The read is still
+        // live on every call (no caching is introduced, for film
+        // planes or any other texture) and the hashed bytes are
+        // exactly the returned bytes, chunk by chunk. The tiled and
+        // BC detile returns above keep their one-shot hash: their
+        // fills are scattered detiles, not sequential copies, so
+        // there is no single pass to fuse into there.
+        const SAMPLED_COPY_HASH_CHUNK: usize = 64 * 1024;
+        let (bytes, content_hash) = if compute_hash {
+            let mut hash_state = Self::sampled_hash_seed(size);
+            let chunk_count = size.div_ceil(SAMPLED_COPY_HASH_CHUNK);
+            let bytes = Self::fill_uninit_buffer(
+                size,
+                GraphicsError::Unsupported("sample allocation"),
+                |buf| {
+                    for (index, chunk) in
+                        buf.chunks_mut(SAMPLED_COPY_HASH_CHUNK).enumerate()
+                    {
+                        Self::read_resource_with_backing(
+                            texture,
+                            memory,
+                            offset + index * SAMPLED_COPY_HASH_CHUNK,
+                            chunk,
+                            backing,
+                        )?;
+                        hash_state = Self::sampled_hash_update(
+                            hash_state,
+                            chunk,
+                            index + 1 == chunk_count,
+                        );
+                    }
+                    Ok(())
+                },
+            )?;
+            (bytes, Some(Self::sampled_hash_finish(hash_state)))
+        } else {
+            let bytes = Self::fill_uninit_buffer(
+                size,
+                GraphicsError::Unsupported("sample allocation"),
+                |buf| Self::read_resource_with_backing(texture, memory, offset, buf, backing),
+            )?;
+            (bytes, None)
+        };
         Ok(((format, width, height, bytes), content_hash))
     }
 
@@ -2349,6 +2433,49 @@ mod proven_guest_backing_tests {
             ]),
             (0x2ff3_7b6e_3915_b26a, 0xc84f_10af_a005_4bf2)
         );
+    }
+
+    #[test]
+    fn sampled_hash_chunked_update_matches_one_shot() {
+        // The copy+hash fusion feeds the seeded state in 64 KiB
+        // chunks (the production chunk size); the result must be
+        // byte-identical to the one-shot walk for every shape,
+        // including the empty buffer, sub-word tails, and lengths
+        // straddling chunk boundaries. Patterned bytes are a
+        // deterministic re-derivation, not the production buffers.
+        const CHUNK: usize = 64 * 1024;
+        for len in [
+            0usize,
+            1,
+            7,
+            8,
+            9,
+            63,
+            64,
+            65,
+            CHUNK - 1,
+            CHUNK,
+            CHUNK + 1,
+            CHUNK + 7,
+            2 * CHUNK + 13,
+            200_001,
+        ] {
+            let bytes: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let mut state = GraphicsContext::sampled_hash_seed(len);
+            let chunk_count = len.div_ceil(CHUNK);
+            for (index, chunk) in bytes.chunks(CHUNK).enumerate() {
+                state = GraphicsContext::sampled_hash_update(
+                    state,
+                    chunk,
+                    index + 1 == chunk_count,
+                );
+            }
+            assert_eq!(
+                GraphicsContext::sampled_hash_finish(state),
+                GraphicsContext::sampled_texture_content_hash(&bytes),
+                "len={len}"
+            );
+        }
     }
 
     #[test]

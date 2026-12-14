@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Added an env-gated transitive-holder pick cap (`XENORA_TRANSITIVE_CAP`, default off) to the guest scheduler and dumped main's init gate byte (runtime `0x1571b9048`, PE `0x145ea6930`) in the graph-owner dump. The releaser no-repeat fix alone (below) did not change startup ordering in wr58 — main still submitted an empty guest graph before the builder filled the node list — so the transitive tier (repeated picks of the waits-for chain head while any waiter is long-blocked) is now cap-able for A/B testing. No boot claim is made; wr59 verification pending.
+
 - Fixed releaser-boost monopolization in the guest scheduler: the releaser tier now drops a credit naming the thread picked via that tier on the immediately preceding releaser pick (no-repeat rule), and `next_ready` logs its chosen tier under `XENORA_CIX_SCHED_TRACE`. A thread signaling on most slices could previously re-earn the boost every turn while any waiter stayed long-blocked, starving ready threads queued behind it — matching the startup shape where main submits an empty guest graph before the builder thread ever runs. The transitive-holder tier keeps its repeat-pick semantics (capping it risks a known InitOnce cycle class). No boot claim is made; live verification pending.
 
 - Extended the executor pool-object dump with slot objects (array at `+0x1ab0`, first 8 slots' state/word/slot-id/queued/flags fields from slot-run PE `0x144e53ef0`) to name the root task of the waited subtree. Diagnostics only, off by default.

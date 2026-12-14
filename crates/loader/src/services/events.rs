@@ -263,11 +263,17 @@ fn event_trace_handle_filter() -> Option<u64> {
     })
 }
 
-/// Log one transition of the handle-filtered waitable (bounded by the
-/// shared filtered budget). No-op unless the filter names `handle`.
+/// Log one transition of the handle-filtered waitable (own 100k budget:
+/// scheduler re-entries of a parked wait are numerous and must not starve
+/// the rare create/set transitions behind the shared filtered budget).
+/// No-op unless the filter names `handle`.
 fn trace_handle_transition(tag: &str, handle: u64, teb: u64, detail: &str) {
-    if event_trace_handle_filter() == Some(handle) && event_trace_filtered_budget() {
-        eprintln!("[event-trace-handle] {tag} handle={handle:#x} teb={teb:#x} {detail}");
+    static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if event_trace_handle_filter() == Some(handle) {
+        let count = LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if count <= 100_000 {
+            eprintln!("[event-trace-handle] {tag} handle={handle:#x} teb={teb:#x} {detail}");
+        }
     }
 }
 
@@ -596,15 +602,16 @@ pub(super) fn wait_for_single(
     alertable: u32,
     extended: bool,
 ) -> Result<u32, ExitReason> {
+    if let Some(result) = resume_wait(state, teb) {
+        trace_handle_transition("wait_single_resumed", handle, teb, "result_ready");
+        return result.map(|value| value as u32);
+    }
     trace_handle_transition(
         "wait_single_entry",
         handle,
         teb,
         &format!("timeout={timeout}"),
     );
-    if let Some(result) = resume_wait(state, teb) {
-        return result.map(|value| value as u32);
-    }
     // Alertable waits use the ordinary object-wait path (queued APCs are
     // not delivered by them yet; refusing outright would fail the guest
     // call instead of blocking until signal/timeout).
@@ -1640,7 +1647,7 @@ pub(super) fn create_event_typed(
     if name != 0 {
         return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
     }
-    insert_waitable(
+    let handle = insert_waitable(
         state,
         teb,
         Waitable::Event {
@@ -1649,7 +1656,18 @@ pub(super) fn create_event_typed(
             pulse_epoch: 0,
         },
         EVENT_ALL_ACCESS,
-    )
+    )?;
+    trace_handle_transition(
+        "create_event_typed",
+        handle,
+        teb,
+        &format!(
+            "manual_reset={} initial={}",
+            manual_reset as u32 != 0,
+            signaled as u32 != 0
+        ),
+    );
+    Ok(handle)
 }
 
 /// Memory-carrying legacy `CreateEvent` entry: a null name takes the

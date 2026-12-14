@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Fixed releaser-boost monopolization in the guest scheduler: the releaser tier now drops a credit naming the thread picked via that tier on the immediately preceding releaser pick (no-repeat rule), and `next_ready` logs its chosen tier under `XENORA_CIX_SCHED_TRACE`. A thread signaling on most slices could previously re-earn the boost every turn while any waiter stayed long-blocked, starving ready threads queued behind it — matching the startup shape where main submits an empty guest graph before the builder thread ever runs. The transitive-holder tier keeps its repeat-pick semantics (capping it risks a known InitOnce cycle class). No boot claim is made; live verification pending.
+
 - Extended the executor pool-object dump with slot objects (array at `+0x1ab0`, first 8 slots' state/word/slot-id/queued/flags fields from slot-run PE `0x144e53ef0`) to name the root task of the waited subtree. Diagnostics only, off by default.
 
 - Extended the graph-owner dump with a parent search (hash payloads whose dependent list at `+0x78` contains the wait task at `+0x618`, with each parent's `+0xf0`/`+0xe0`/`+0xce`/`+0x50` fields) and the wait task's children (`+0x90` array, count `+0x98`) head fields, to name which completion should have dispatched the waited task. Diagnostics only, off by default.

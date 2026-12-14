@@ -161,6 +161,17 @@ pub struct Scheduler {
     // likely to release the next lock or complete the work waiters need.
     // It is a one-turn credit consumed by the next `next_ready` pick.
     releaser_boost: Mutex<Option<u32>>,
+    // Last thread actually picked via the releaser tier. A releaser
+    // credit identical to this id is dropped at the next pick: without
+    // the no-repeat rule, a thread that signals on most slices (cheap
+    // wake-generation bumps during enumeration) re-earns the credit
+    // every turn while any early-parked waiter stays past
+    // BLOCKED_BOOST_TURNS, monopolizing picks and starving ready
+    // threads queued behind it (startup builder starvation: main
+    // submits an empty graph before the builder ever runs). The
+    // transitive-holder tier is intentionally NOT capped here — its
+    // repeat-pick semantics prevent a known InitOnce cycle class.
+    last_releaser_pick: Mutex<Option<u32>>,
     // Waiters `wake` completed and front-inserted since the last
     // `next_ready` pick, oldest first. The immediate pick must honor
     // that front-insertion ahead of the releaser boost: the boost
@@ -1401,6 +1412,7 @@ impl Scheduler {
             front_yield_streak: Mutex::new(std::collections::BTreeMap::new()),
             spin_tracks: Mutex::new(std::collections::BTreeMap::new()),
             releaser_boost: Mutex::new(None),
+            last_releaser_pick: Mutex::new(None),
             wake_front_inserted: Mutex::new(Vec::new()),
             blocked_since_turn: Mutex::new(std::collections::BTreeMap::new()),
             forced_semaphore_turn: Mutex::new(std::collections::BTreeMap::new()),
@@ -1487,6 +1499,7 @@ impl Scheduler {
             .expect("front yield streaks")
             .clear();
         self.spin_tracks.lock().expect("spin sampler").clear();
+        *self.last_releaser_pick.lock().expect("releaser pick") = None;
         self.blocked_since_turn
             .lock()
             .expect("blocked-since turns")
@@ -3233,14 +3246,27 @@ impl Scheduler {
     fn next_ready(&self, turns: usize, memory: &GuestMemory) -> Option<u32> {
         let releaser = self.releaser_boost.lock().expect("releaser boost").take();
         let long_blocked = self.any_long_blocked(turns);
-        let effective = if long_blocked {
-            // Transitive head first (repeated, recomputed per pick);
-            // the one-turn releaser credit only when no chain head
-            // resolves (acyclic-but-edgeless long waits included).
-            self.transitive_holder(memory, turns).or(releaser)
+        // Transitive head first (repeated, recomputed per pick); the
+        // one-turn releaser credit only when no chain head resolves
+        // (acyclic-but-edgeless long waits included). Releaser
+        // no-repeat: a credit naming the thread picked via this tier
+        // on the immediately preceding releaser pick is dropped —
+        // a thread signaling on most slices otherwise re-earns the
+        // boost every turn while any waiter stays long-blocked,
+        // starving ready threads queued behind it (startup builder
+        // starvation). The transitive tier keeps its repeat semantics.
+        let transitive = if long_blocked {
+            self.transitive_holder(memory, turns)
         } else {
             None
         };
+        let last_releaser = *self.last_releaser_pick.lock().expect("releaser pick");
+        let releaser_eff = if transitive.is_none() && releaser != last_releaser {
+            releaser
+        } else {
+            None
+        };
+        let effective = transitive.or(releaser_eff);
         let mut table = self.state.threads.lock().expect("guest thread table");
         // One-pick priority for waiters `wake` just completed and
         // front-inserted (see `wake_front_inserted`): taken here so the
@@ -3254,6 +3280,24 @@ impl Scheduler {
         let id = pick_ready(&table.queue, effective, &front_woken, |id| {
             table.threads.get(&id).is_some_and(|t| t.suspend == 0)
         })?;
+        if releaser_eff == Some(id) {
+            *self.last_releaser_pick.lock().expect("releaser pick") = Some(id);
+        }
+        if self.cix_trace && turns % 100_000 == 0 {
+            let tier = if front_woken.contains(&id) {
+                "front-woken"
+            } else if transitive == Some(id) {
+                "transitive"
+            } else if releaser_eff == Some(id) {
+                "releaser"
+            } else {
+                "fifo"
+            };
+            eprintln!(
+                "[phoenix-cix-pick] turns={turns} tier={tier} id={id} queue={} releaser={releaser:?} transitive={transitive:?} last_releaser={last_releaser:?}",
+                table.queue.len()
+            );
+        }
         let position = table.queue.iter().position(|&queued| queued == id)?;
         table.queue.remove(position)
     }

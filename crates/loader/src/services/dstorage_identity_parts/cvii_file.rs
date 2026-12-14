@@ -21,8 +21,14 @@ fn cvii_path(m: &GuestMemory, p: u64) -> Result<Option<Vec<u8>>, ExitReason> {
             // No devices, arbitrary host paths, parent traversal or creation.
             let lower = s.replace('/', "\\").to_ascii_lowercase();
             let key = lower.strip_prefix("c:\\").or_else(|| lower.strip_prefix("g:\\")).unwrap_or(&lower);
-            if key.is_empty() || key.starts_with('.') ||
-                !key.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) { return Ok(None); }
+            // Subdirectory packs (e.g. pack\core_licenses\...) must
+            // open: validate per segment, reject empty/dot segments
+            // and any character outside the synthetic-FS charset.
+            let valid = !key.is_empty() && key.split('\\').all(|seg| {
+                !seg.is_empty() && seg != "." && seg != ".." &&
+                seg.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            });
+            if !valid { return Ok(None); }
             return Ok(Some(format!("c:\\{key}").encode_utf16().chain(std::iter::once(0)).flat_map(u16::to_le_bytes).collect()));
         }
         units.push(u);

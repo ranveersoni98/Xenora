@@ -146,9 +146,12 @@ fn parse_present_bottom_first(value: Option<&str>) -> bool {
 /// and cached like [`present_plane_env_override`]. Bottom-first is the
 /// BareMetalVI/VIvid order: every plane is shown in title order with
 /// guest plane 0 as the opaque base, and a present whose plane 0 is
-/// missing is dropped rather than promoting a later plane. It stays
-/// opt-in (see the rule order in [`select_present_base_plane_with_rule`])
-/// so a live run can A/B it against the default on the same title.
+/// missing is dropped rather than promoting a later plane. Explicit env
+/// use stays opt-in (see the rule order in
+/// [`select_present_base_plane_with_rule`]) so a live run can A/B it
+/// against the default on the same title; the narrower Series S
+/// two-plane shape instead selects bottom-first by default
+/// (`series-s-2plane`).
 fn present_bottom_first_override() -> bool {
     static BOTTOM_FIRST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *BOTTOM_FIRST.get_or_init(|| {
@@ -174,6 +177,14 @@ fn present_bottom_first_override() -> bool {
 ///    under an HDR10 output the guest gives the interface plane first
 ///    (sRGB) and the scene second (HDR10 colour space), and the scene is
 ///    the base the interface is laid over (larp's `queue::base_plane`);
+/// 2b. the Series S two-plane shape: exactly two admitted planes, guest
+///    plane 0 present, and the later plane's area strictly larger than
+///    guest plane 0's — guest plane 0 is the base (bottom-first) even
+///    though the later plane is larger. HDR10 (step 2) stays ahead of
+///    this rule: its colour space plus resource list explicitly encodes
+///    the scene base, a stronger guest signal than the size heuristic.
+///    The present path also blends overlays premultiplied for this rule
+///    (see `present_display_planes_with_memory`);
 /// 3. the largest drawn plane, but only when its first-resource area is
 ///    strictly greater than plane 0's area (Series X largest-area shape:
 ///    a small UI/clear plane first, the full-size scene second). Ties
@@ -205,9 +216,24 @@ fn select_present_base_plane(
         .map(|(index, _)| index)
 }
 
+/// Slice index of guest plane 0 in the Series S two-plane shape: exactly
+/// two admitted planes, guest plane 0 present, and the other plane's
+/// area strictly larger than guest plane 0's. `areas` is parallel to
+/// `planes`; missing or zero areas never match.
+fn series_s_two_plane_base_index(planes: &[PresentPlane], areas: &[usize]) -> Option<usize> {
+    if planes.len() != 2 {
+        return None;
+    }
+    let base = planes.iter().position(|plane| plane.guest_index == 0)?;
+    let other = 1 - base;
+    let base_area = areas.get(base).copied().unwrap_or(0);
+    let other_area = areas.get(other).copied().unwrap_or(0);
+    (base_area > 0 && other_area > base_area).then_some(base)
+}
+
 /// [`select_present_base_plane`] plus a short tag naming the rule that
-/// fired (`env-override`, `bottom-first`, `hdr10`, `largest-drawn`,
-/// `fresh-equal-area`, or `plane0`), carried on the MULTIPLANE-PRESENTED
+/// fired (`env-override`, `bottom-first`, `hdr10`, `series-s-2plane`,
+/// `largest-drawn`, `fresh-equal-area`, or `plane0`), carried on the MULTIPLANE-PRESENTED
 /// line so a present log shows which rule chose the base without
 /// re-deriving it from the plane list. Rule order: env override by
 /// guest index, then bottom-first (guest plane 0, or `None` when no
@@ -241,6 +267,12 @@ fn select_present_base_plane_with_rule(
         plane.colour_space == HDR10_COLOUR_SPACE && plane.count > 0 && !plane.resources_null
     }) {
         return Some((index, "hdr10"));
+    }
+    // Series S two-plane shape (guest plane 0 smaller than the later
+    // plane): bottom-first by default instead of promoting the larger
+    // later plane via largest-drawn below. HDR10 above keeps precedence.
+    if let Some(index) = series_s_two_plane_base_index(planes, areas) {
+        return Some((index, "series-s-2plane"));
     }
     let plane0_area = areas.first().copied().unwrap_or(0);
     let mut best: Option<usize> = None;
@@ -649,6 +681,30 @@ fn compose_present_planes_with_alpha_mode(
     overlays: &[(usize, usize, &[u8])],
     premultiplied: bool,
 ) -> Result<Vec<u8>, GraphicsError> {
+    compose_present_planes_owned(base_width, base_height, base.to_vec(), overlays, premultiplied)
+        .map_err(|(error, _)| error)
+}
+
+/// `(value + 127) / 255` for `value <= 255 * 255` without a division:
+/// every caller multiplies two bytes, so the input range is bounded by
+/// 65025 (pinned exhaustively by `div255_round_is_exact` below).
+#[inline]
+fn div255_round(value: u32) -> u32 {
+    let t = value + 128;
+    (t + (t >> 8)) >> 8
+}
+
+/// [`compose_present_planes_with_alpha_mode`] over an owned base buffer,
+/// blended in place so the present path reuses the base snapshot's
+/// allocation instead of cloning it every frame. On a validation error
+/// the buffer is handed back so the fallback can present it unchanged.
+fn compose_present_planes_owned(
+    base_width: usize,
+    base_height: usize,
+    mut out: Vec<u8>,
+    overlays: &[(usize, usize, &[u8])],
+    premultiplied: bool,
+) -> Result<Vec<u8>, (GraphicsError, Vec<u8>)> {
     fn expected_len(width: usize, height: usize) -> Option<usize> {
         width.checked_mul(height).and_then(|n| n.checked_mul(4))
     }
@@ -656,9 +712,9 @@ fn compose_present_planes_with_alpha_mode(
         || base_height == 0
         || base_width > 4096
         || base_height > 4096
-        || expected_len(base_width, base_height) != Some(base.len())
+        || expected_len(base_width, base_height) != Some(out.len())
     {
-        return Err(GraphicsError::InvalidDescriptor);
+        return Err((GraphicsError::InvalidDescriptor, out));
     }
     for &(width, height, pixels) in overlays {
         if width == 0
@@ -667,36 +723,100 @@ fn compose_present_planes_with_alpha_mode(
             || height > 4096
             || expected_len(width, height) != Some(pixels.len())
         {
-            return Err(GraphicsError::InvalidDescriptor);
+            return Err((GraphicsError::InvalidDescriptor, out));
         }
     }
-    let mut out = base.to_vec();
     for &(overlay_width, overlay_height, source) in overlays {
+        // Nearest-neighbour source column per destination column,
+        // computed once per overlay instead of one division per pixel
+        // (2M divisions per 1080p frame before this lookup).
+        let src_xs: Vec<u32> = (0..base_width)
+            .map(|dst_x| (dst_x * overlay_width / base_width) as u32)
+            .collect();
         for dst_y in 0..base_height {
             let src_y = dst_y * overlay_height / base_height;
-            for dst_x in 0..base_width {
-                let src_x = dst_x * overlay_width / base_width;
-                let src_index = (src_y * overlay_width + src_x) * 4;
-                let dst_index = (dst_y * base_width + dst_x) * 4;
+            let src_row = src_y * overlay_width * 4;
+            let dst_row = dst_y * base_width * 4;
+            for (dst_x, &src_x) in src_xs.iter().enumerate() {
+                let src_index = src_row + src_x as usize * 4;
+                let dst_index = dst_row + dst_x * 4;
                 let alpha = u32::from(source[src_index + 3]);
+                // Exact identities of the general blend below: under
+                // straight alpha, alpha 0 reproduces the destination
+                // (`(dst * 255 + 127) / 255 == dst`); under premultiplied
+                // alpha 0 still adds the source colour, so it takes the
+                // general path. Alpha 255 reproduces the source in both
+                // modes. Skipping also skips the divisions.
+                if alpha == 0 && !premultiplied {
+                    continue;
+                }
+                if alpha == 255 {
+                    out[dst_index..dst_index + 4]
+                        .copy_from_slice(&source[src_index..src_index + 4]);
+                    continue;
+                }
                 let inverse = 255 - alpha;
                 for channel in 0..3 {
                     let source_channel = u32::from(source[src_index + channel]);
                     let weighted = if premultiplied {
                         source_channel
                     } else {
-                        (source_channel * alpha + 127) / 255
+                        div255_round(source_channel * alpha)
                     };
-                    let blended = weighted
-                        + (u32::from(out[dst_index + channel]) * inverse + 127) / 255;
+                    let blended =
+                        weighted + div255_round(u32::from(out[dst_index + channel]) * inverse);
                     out[dst_index + channel] = blended.min(255) as u8;
                 }
-                let blended_alpha = alpha + (u32::from(out[dst_index + 3]) * inverse + 127) / 255;
+                let blended_alpha =
+                    alpha + div255_round(u32::from(out[dst_index + 3]) * inverse);
                 out[dst_index + 3] = blended_alpha.min(255) as u8;
             }
         }
     }
     Ok(out)
+}
+
+/// Compose overlays over the base, falling back to the base plane alone
+/// on a compose error: a bad overlay must not drop the whole present
+/// (the caller still presents the base this frame). `context` names the
+/// base/overlay set for the fallback log line.
+fn compose_present_planes_or_base(
+    base_width: usize,
+    base_height: usize,
+    base: &[u8],
+    overlays: &[(usize, usize, &[u8])],
+    premultiplied: bool,
+    context: &str,
+) -> Vec<u8> {
+    compose_present_planes_or_base_owned(
+        base_width,
+        base_height,
+        base.to_vec(),
+        overlays,
+        premultiplied,
+        context,
+    )
+}
+
+/// [`compose_present_planes_or_base`] over an owned base buffer: the
+/// fallback returns the buffer itself instead of cloning it.
+fn compose_present_planes_or_base_owned(
+    base_width: usize,
+    base_height: usize,
+    base: Vec<u8>,
+    overlays: &[(usize, usize, &[u8])],
+    premultiplied: bool,
+    context: &str,
+) -> Vec<u8> {
+    match compose_present_planes_owned(base_width, base_height, base, overlays, premultiplied) {
+        Ok(pixels) => pixels,
+        Err((error, base)) => {
+            eprintln!(
+                "[PHOENIX-MULTIPLANE-COMPOSE-FALLBACK] {context} error={error:?}; presenting base plane alone same frame instead of dropping the present"
+            );
+            base
+        }
+    }
 }
 
 /// FNV-1a hash of RGBA8 pixels plus whether any pixel differs from the
@@ -1788,10 +1908,14 @@ impl GraphicsContext {
     /// order over the admitted planes (see [`select_present_base_plane`]):
     /// `XENORA_PRESENT_PLANE` override (by preserved guest index),
     /// `XENORA_PRESENT_ORDER=bottom-first` (guest plane 0, dropping the
-    /// present when it is missing), first usable HDR10 plane, largest
-    /// drawn plane strictly larger than plane 0, then plane 0. Remaining
-    /// planes are blended over it in the order given (see
-    /// [`compose_present_planes`]). The output size is the base plane's
+    /// present when it is missing), first usable HDR10 plane, the Series
+    /// S two-plane shape (guest plane 0 smaller than the later plane:
+    /// bottom-first with premultiplied overlays), largest drawn plane
+    /// strictly larger than plane 0, then plane 0. Remaining planes are
+    /// blended over it in the order given (see [`compose_present_planes`]);
+    /// a compose failure presents the base plane alone that frame. The
+    /// `MULTIPLANE-PRESENTED` line logs requested (input) vs encoded
+    /// (admitted/composited) plane counts. The output size is the base plane's
     /// size. Epoch and resource-state bookkeeping are evidence fields
     /// (`genuine_draw` below), not admission gates: a structurally valid
     /// plane that was never drawn or cleared on this path — or whose state
@@ -1856,6 +1980,10 @@ impl GraphicsContext {
         if planes.len() > MAX_PRESENT_PLANES {
             return Err(GraphicsError::InvalidDescriptor);
         }
+        // Requested plane count for the per-present log: what this call
+        // was asked to present, before admission filtering. The encoded
+        // count logged alongside it is the admitted snapshot count.
+        let requested_plane_count = planes.len();
         // Frame boundary: release loader-held ABI prepared states so
         // retained MTL pipeline states stay bounded by the Metal
         // prepared cache cap instead of every pipeline ever compiled.
@@ -2478,6 +2606,32 @@ impl GraphicsContext {
         let pixels = if snapshots.len() == 1 {
             std::mem::take(&mut snapshots[base_index].pixels)
         } else {
+            // Series S two-plane shape: premultiplied overlays by default
+            // (bottom-first base already chosen above), matching the
+            // guest UI plane's weighted colours. Other selections keep
+            // the `XENORA_PRESENT_PREMULTIPLIED` opt-in. A compose error
+            // falls back to the base plane alone this frame.
+            let premultiplied =
+                present_overlay_premultiplied() || selection_rule == "series-s-2plane";
+            let overlay_count = snapshots
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| {
+                    *index != base_index && !(selection_rule == "fresh-equal-area" && *index == 0)
+                })
+                .count();
+            let fallback_context = format!(
+                "base_handle={:?} base_guest={} overlays={}",
+                snapshots[base_index].handle,
+                guest_indices[base_index],
+                overlay_count
+            );
+            // Take the base snapshot's allocation as the compose output
+            // (taken before the overlay slices are collected, which
+            // exclude the base): the multi-plane path then needs no
+            // base clone, matching the single-plane take above. The
+            // snapshot's pixels are not read again after this point.
+            let base_pixels = std::mem::take(&mut snapshots[base_index].pixels);
             let overlays: Vec<(usize, usize, &[u8])> = snapshots
                 .iter()
                 .enumerate()
@@ -2486,7 +2640,14 @@ impl GraphicsContext {
                 })
                 .map(|(_, snapshot)| (snapshot.width, snapshot.height, snapshot.pixels.as_slice()))
                 .collect();
-            compose_present_planes(width, height, &snapshots[base_index].pixels, &overlays)?
+            compose_present_planes_or_base_owned(
+                width,
+                height,
+                base_pixels,
+                &overlays,
+                premultiplied,
+                &fallback_context,
+            )
         };
         let total_draws = snapshots
             .iter()
@@ -2621,7 +2782,8 @@ impl GraphicsContext {
             base_index,
         ));
         eprintln!(
-            "[PHOENIX-MULTIPLANE-PRESENTED] seq={seq} planes={} base={base_index} base_guest={} guest={guest_indices:?} selection={selection_rule} size={width}x{height} draws={total_draws}",
+            "[PHOENIX-MULTIPLANE-PRESENTED] seq={seq} planes={} requested_planes={requested_plane_count} encoded_planes={} base={base_index} base_guest={} guest={guest_indices:?} selection={selection_rule} size={width}x{height} draws={total_draws}",
+            planes.len(),
             planes.len(),
             guest_indices[base_index]
         );
@@ -2752,6 +2914,10 @@ impl GraphicsContext {
         if let Ok(mut list) = self.presented_frames.lock() {
             list.push(frame_record.clone());
             trim_presented_frames(&mut list);
+            let mut history = list[..list.len() - 1].iter().map(|f| f.pixels.len()).sum();
+            while !self.history_charge.resize(history) {
+                history -= list.remove(0).pixels.len();
+            }
         }
         if let Ok(mut latest) = self.last_swapchain_presentation.lock() {
             *latest = Some(frame_record.clone());
@@ -3009,6 +3175,111 @@ mod multiplane_present_tests {
             )
             .unwrap(),
             vec![1, 1, 1, 255, 3, 3, 3, 255]
+        );
+    }
+
+    #[test]
+    fn div255_round_is_exact() {
+        // The fast path replaces `(value + 127) / 255` in the compose
+        // loop; every input there is a product of two bytes.
+        for value in 0..=255u32 * 255 {
+            assert_eq!(div255_round(value), (value + 127) / 255, "value={value}");
+        }
+    }
+
+    #[test]
+    fn compose_fast_path_matches_reference_loop() {
+        // The LUT/alpha-shortcut/div255 compose must stay byte-identical
+        // to the original per-pixel-division loop it replaced. Compare
+        // against that loop spelled out here over deterministic
+        // pseudo-random buffers at up-, down- and equal-scaled sizes,
+        // in both alpha modes, with alpha 0 and 255 texels forced in.
+        fn reference(
+            base_width: usize,
+            base_height: usize,
+            base: &[u8],
+            overlays: &[(usize, usize, &[u8])],
+            premultiplied: bool,
+        ) -> Vec<u8> {
+            let mut out = base.to_vec();
+            for &(overlay_width, overlay_height, source) in overlays {
+                for dst_y in 0..base_height {
+                    let src_y = dst_y * overlay_height / base_height;
+                    for dst_x in 0..base_width {
+                        let src_x = dst_x * overlay_width / base_width;
+                        let src_index = (src_y * overlay_width + src_x) * 4;
+                        let dst_index = (dst_y * base_width + dst_x) * 4;
+                        let alpha = u32::from(source[src_index + 3]);
+                        let inverse = 255 - alpha;
+                        for channel in 0..3 {
+                            let source_channel = u32::from(source[src_index + channel]);
+                            let weighted = if premultiplied {
+                                source_channel
+                            } else {
+                                (source_channel * alpha + 127) / 255
+                            };
+                            let blended = weighted
+                                + (u32::from(out[dst_index + channel]) * inverse + 127) / 255;
+                            out[dst_index + channel] = blended.min(255) as u8;
+                        }
+                        let blended_alpha =
+                            alpha + (u32::from(out[dst_index + 3]) * inverse + 127) / 255;
+                        out[dst_index + 3] = blended_alpha.min(255) as u8;
+                    }
+                }
+            }
+            out
+        }
+        fn pseudo_random(len: usize, mut state: u32) -> Vec<u8> {
+            (0..len)
+                .map(|_| {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (state >> 24) as u8
+                })
+                .collect()
+        }
+        for &(base_w, base_h, over_w, over_h) in &[
+            (7usize, 5usize, 13usize, 9usize),
+            (16, 16, 4, 4),
+            (13, 11, 13, 11),
+            (64, 48, 128, 96),
+        ] {
+            let mut base = pseudo_random(base_w * base_h * 4, 0x1234_5678);
+            let mut overlay = pseudo_random(over_w * over_h * 4, 0x9abc_def0);
+            // Force the shortcut branches onto known texels.
+            base[3] = 0;
+            overlay[3] = 0;
+            overlay[7] = 255;
+            overlay[11] = 1;
+            overlay[15] = 254;
+            let overlays = [(over_w, over_h, overlay.as_slice())];
+            for premultiplied in [false, true] {
+                assert_eq!(
+                    compose_present_planes_with_alpha_mode(
+                        base_w,
+                        base_h,
+                        &base,
+                        &overlays,
+                        premultiplied,
+                    )
+                    .unwrap(),
+                    reference(base_w, base_h, &base, &overlays, premultiplied),
+                    "base={base_w}x{base_h} overlay={over_w}x{over_h} premultiplied={premultiplied}"
+                );
+            }
+        }
+        // The owned fallback hands the base buffer back on a compose
+        // error instead of cloning it.
+        assert_eq!(
+            compose_present_planes_or_base_owned(
+                1,
+                1,
+                vec![10, 20, 30, 255],
+                &[(2, 2, &[0; 15])],
+                false,
+                "base_handle=test overlays=1",
+            ),
+            vec![10, 20, 30, 255]
         );
     }
 
@@ -3276,7 +3547,9 @@ mod multiplane_present_tests {
             Some(0)
         );
         // A larger later plane with no drawn evidence does not displace
-        // plane 0.
+        // plane 0: drawn evidence fails largest-drawn, and the Series S
+        // two-plane shape (guest plane 0 smaller) keeps plane 0 anyway,
+        // now regardless of drawn evidence.
         assert_eq!(
             select_present_base_plane(&sdr_pair, &[4, 16], &[false, false], None),
             Some(0)
@@ -3602,6 +3875,10 @@ mod multiplane_present_tests {
         // plane first, the larger drawn scene second. Presenting plane 0
         // as base would show a 1x1 black frame while the scene varies in
         // the second plane; the largest drawn plane is the base instead.
+        // Three planes are used so the Series S two-plane default
+        // (exactly two admitted planes) does not apply here; the
+        // two-plane shape is covered by
+        // `present_series_s_two_plane_uses_bottom_first_premultiplied`.
         let mut g = GraphicsContext::new();
         let device = g.create_device().unwrap();
         let queue = g
@@ -3610,6 +3887,7 @@ mod multiplane_present_tests {
         let clear = presentable_plane(&mut g, device, 0x10000, 1, 1, &[0, 0, 0, 0], 0, 1, 0);
         let scene_pixels: Vec<u8> = [10, 20, 30, 255].repeat(8);
         let scene = presentable_plane(&mut g, device, 0x20000, 4, 2, &scene_pixels, 1, 0, 1);
+        let tail = presentable_plane(&mut g, device, 0x30000, 1, 1, &[0, 0, 0, 0], 0, 0, 0);
         g.backend_id = GraphicsBackendId::MetalNative;
         let seen = capturing_presenter(&mut g);
         let plane = |resource| PresentPlane {
@@ -3621,7 +3899,7 @@ mod multiplane_present_tests {
             colour_space: 0,
         };
 
-        g.present_display_planes(queue, &[plane(clear), plane(scene)])
+        g.present_display_planes(queue, &[plane(clear), plane(scene), plane(tail)])
             .unwrap();
 
         // The transparent clear plane overlays the scene base unchanged.
@@ -3629,6 +3907,78 @@ mod multiplane_present_tests {
         assert_eq!(g.present_sequence, 1);
         assert_eq!(g.resources[&scene].presented_epoch, 1);
         assert_eq!(g.resources[&clear].presented_epoch, 0);
+    }
+
+    #[test]
+    fn present_series_s_two_plane_uses_bottom_first_premultiplied() {
+        // Series S shape: guest plane 0 is the smaller scene plane
+        // (black in menus), guest plane 1 is the larger UI plane.
+        // Default is now bottom-first (plane 0 base, output at plane 0
+        // size) with premultiplied overlays, instead of promoting the
+        // larger UI plane to base under straight alpha. The UI texel
+        // [50,0,0,128] over opaque black gives r=50 premultiplied,
+        // where straight alpha would give r=25.
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let queue = g
+            .create_command_queue(device, CommandListType::Direct)
+            .unwrap();
+        let base_pixels: Vec<u8> = [0, 0, 0, 255].repeat(4);
+        let base = presentable_plane(&mut g, device, 0x10000, 2, 2, &base_pixels, 1, 0, 1);
+        let ui_pixels: Vec<u8> = [50, 0, 0, 128].repeat(8);
+        let ui = presentable_plane(&mut g, device, 0x20000, 4, 2, &ui_pixels, 1, 0, 1);
+        g.backend_id = GraphicsBackendId::MetalNative;
+        let seen = capturing_presenter(&mut g);
+        let plane = |guest_index, resource| PresentPlane {
+            guest_index,
+            token: 0,
+            count: 1,
+            resources_null: false,
+            resource,
+            colour_space: 0,
+        };
+
+        g.present_display_planes(queue, &[plane(0, base), plane(1, ui)])
+            .unwrap();
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(vec![50, 0, 0, 255].repeat(4), 2, 2, 1)]
+        );
+        assert_eq!(g.present_sequence, 1);
+        assert_eq!(g.resources[&base].presented_epoch, 1);
+        assert_eq!(g.resources[&ui].presented_epoch, 1);
+    }
+
+    #[test]
+    fn compose_fallback_presents_base_alone_on_compose_error() {
+        // A mismatched overlay fails composition; the fallback returns
+        // the base bytes unchanged instead of propagating the error and
+        // dropping the whole present.
+        let base = [10, 20, 30, 255];
+        assert_eq!(
+            compose_present_planes_or_base(
+                1,
+                1,
+                &base,
+                &[(2, 2, &[0; 15])],
+                false,
+                "base_handle=test overlays=1",
+            ),
+            base.to_vec()
+        );
+        // Successful composition passes through unchanged.
+        assert_eq!(
+            compose_present_planes_or_base(
+                1,
+                1,
+                &base,
+                &[(1, 1, &[200, 100, 50, 255])],
+                false,
+                "base_handle=test overlays=1",
+            ),
+            vec![200, 100, 50, 255]
+        );
     }
 
     #[test]
@@ -4359,8 +4709,31 @@ mod multiplane_present_tests {
         assert!(!parse_present_bottom_first(Some("largest")));
         assert!(!parse_present_bottom_first(None));
         let sdr = [plane(0, 0), plane(1, 0)];
+        // Two planes with guest plane 0 smaller: the Series S default
+        // is bottom-first (`series-s-2plane`), not largest-drawn.
         assert_eq!(
             select_present_base_plane_with_rule(&sdr, &[4, 16], &[false, true], &[], false, false, None),
+            Some((0, "series-s-2plane"))
+        );
+        // HDR10 keeps precedence over the Series S shape: colour space
+        // plus a resource list explicitly encodes the scene base.
+        assert_eq!(
+            select_present_base_plane_with_rule(&hdr, &[4, 16], &[true, true], &[], false, false, None),
+            Some((1, "hdr10"))
+        );
+        // Without guest plane 0 admitted there is no Series S shape;
+        // the larger drawn later plane still wins via largest-drawn.
+        let without_guest0_pair = [plane(1, 0), plane(2, 0)];
+        assert_eq!(
+            select_present_base_plane_with_rule(
+                &without_guest0_pair,
+                &[4, 16],
+                &[false, true],
+                &[],
+                false,
+                false,
+                None
+            ),
             Some((1, "largest-drawn"))
         );
         // Equal area: without demotion the tie keeps plane 0; with

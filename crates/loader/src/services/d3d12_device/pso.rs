@@ -527,11 +527,20 @@ fn slot86_pipeline_cache_key(
 // and was refused there (no backend installed yet, a transient backend
 // refusal, an env gate off at creation) keeps an owned snapshot of
 // every input that compilation selection needs. Binding it on a list
-// promotes a landed prewarm compile, or retries the compilation once
-// on the binding thread within the shared budget as the fallback, with
-// no Objects/graphics lock held across it beyond the brief snaps
-// `slot86_create_pipeline_state` already takes (SLOT86_HOLD). Success
-// promotes the same COM object in place to
+// promotes a landed prewarm compile, or -- when no compile is in
+// flight yet -- queues the snapshot on the prewarm priority lane from
+// the binding thread and returns `RefusedRecent`, so the caller's
+// bounded wait in `dxil.rs` polls for the worker's result instead of
+// this thread compiling. No native compilation ever runs on the
+// binding (guest) thread in this path: peer evidence (Palmetto §15)
+// ties synchronous host PSO creation on title threads to a frozen or
+// stalled running graph, and Xenora's compiles additionally serialize
+// behind the global `with_serial_pso_compile` gate plus the graphics
+// lock, so an inline compile at first bind could park the title
+// thread for the whole queue ahead of it. The wait-with-budget at
+// first bind lives in `dxil.rs` (10 s grace/lasting/screen, 25/10 ms
+// tightened ordinary waits), where the deadline is already per-class.
+// Success promotes the same COM object in place to
 // `Rdna2Pipeline` (exactly-once Release/destroy keep working) and binds
 // normally; failure drops the bind exactly as today, with the reason in
 // the drop trace. Shapes that never reached a compilable (code, spec)
@@ -548,33 +557,26 @@ fn slot86_pipeline_cache_key(
 // Release destroy the pipeline under the second.
 use std::time::{Duration, Instant};
 
-/// Shared retry-compile budget per budget window for ordinary pipelines
-/// (larp's 500 ms per title frame). Xenora has no title-frame counter in
-/// the loader services, so a one-second window stands in for the frame:
-/// stricter than larp's at any frame rate above 1 fps, and only an
-/// admission check -- a compilation admitted runs to completion on the
-/// binding thread, as larp's `make_here` does past its budget.
-const SLOT86_RETRY_BUDGET: Duration = Duration::from_millis(500);
-const SLOT86_RETRY_WINDOW: Duration = Duration::from_secs(1);
-/// Per-pipeline timestamp guard: after a failed retry, binds within this
-/// interval drop without recompiling (larp's same-frame `SkipInFlight`
-/// for a pipeline that just missed its budgeted wait). The first bind
-/// retry is never guarded -- creation's failure does not start the guard.
+/// Per-pipeline timestamp guard: after a failed retry compile (on a
+/// prewarm worker), binds within this interval drop without queueing
+/// a new compile (larp's same-frame `SkipInFlight` for a pipeline that
+/// just missed its budgeted wait). The first bind retry is never
+/// guarded -- creation's failure does not start the guard. This guard
+/// is now the only bind-side pacing for retry compiles: the former
+/// shared 500 ms/window budget (and lasting bank) gated inline
+/// compiles on the binding thread, and with compiles moved to the
+/// prewarm pool the per-bind stall is bounded by the `dxil.rs` wait
+/// budgets instead, while worker throughput is naturally bounded by
+/// the pool size and the serial compile gate downstream.
 const SLOT86_RETRY_GUARD: Duration = Duration::from_millis(250);
-/// Lasting-class protection past the shared budget (larp `LASTING_FRAME`
-/// shared per frame, backed by `LASTING_BANK` refilling a quarter of
-/// elapsed time up to eight seconds): a lasting retry may spend up to
-/// four seconds per window, but never more than the bank holds, so
-/// sustained retry stalls are bounded to a quarter of elapsed time plus
-/// the initial bank. Classification follows larp `lasting()` in
+/// Lasting classification follows larp `lasting()` in
 /// `pipeline/make.rs`: a compute pipeline, or a pipeline one of whose
-/// shaders is a bake pixel shader, draws on this bank; every other
-/// pipeline takes the ordinary 500 ms path above. The earlier
-/// record-everything-as-lasting shape drained the bank on ordinary
-/// pipelines and is gone; see `slot86_retry_is_lasting` for the
-/// hash-domain caveat that applies to the bake half of the test.
-const SLOT86_LASTING_WINDOW_BUDGET: Duration = Duration::from_secs(4);
-const SLOT86_LASTING_BANK_MAX: Duration = Duration::from_secs(8);
+/// shaders is a bake pixel shader. The class still matters for the
+/// `dxil.rs` bind-wait budget (lasting binds keep the long wait) and
+/// for parked-handle eviction exemption below; it no longer draws on
+/// a retry-spend bank, because no retry compile runs on the binding
+/// thread any more. See `slot86_retry_is_lasting` for the hash-domain
+/// caveat that applies to the bake half of the test.
 /// Larp `BAKE_PIXEL_SHADERS` (`draw.rs`): the pixel shaders of the
 /// title's one-time decoration bake, env-BRDF/area-light/hair phase LUT
 /// integration, and decoration blends. Values are the first eight bytes
@@ -975,8 +977,8 @@ struct Slot86DeferredRetryEntry {
     // A background prewarm compile that already succeeded (see
     // SLOT86_PREWARM_POOL below): the finished native handle is parked
     // here and the next bind promotes it in place instead of compiling.
-    // `in_flight` is the worker claim while a prewarm (or an inline bind
-    // retry) is compiling this entry.
+    // `in_flight` is the worker claim while a prewarm compile (queued
+    // at creation or at first bind) is compiling this entry.
     prewarmed: Option<GraphicsHandle>,
     /// Park order of `prewarmed` (SLOT86_PARKED_SEQ at park time);
     /// `None` whenever nothing is parked. Cleared when a bind takes
@@ -1135,8 +1137,9 @@ fn slot86_register_deferred_retry(
         // compilation now, at creation, instead of leaving the whole
         // compile to whichever bind first asks for the pipeline on the
         // guest thread. Best-effort: a full queue or a duplicate of an
-        // already-queued compile leaves the entry unclaimed for the
-        // existing budgeted inline bind path. A pipeline whose cache
+        // already-queued compile leaves the entry unclaimed for a
+        // bind-requested priority enqueue (see
+        // `slot86_retry_deferred_on_bind`). A pipeline whose cache
         // key a previous run (or this one) bound successfully is queued
         // on the priority lane instead (SLOT86_USED_PIPELINES below):
         // creation enumerates far more pipelines than any run draws
@@ -1477,19 +1480,20 @@ fn slot86_note_used_snapshot(snapshot: &Slot86DeferredRetrySnapshot) {
 // `tasks.rs` `apply_host_qos` pattern), never on the guest thread.
 //
 // Thread-safety is the existing retry registry's: enqueueing claims the
-// entry (`in_flight = true`, `attempts += 1`) exactly as an inline bind
-// retry does, so a bind arriving mid-compile sees `RefusedRecent` and
-// the `dxil.rs` waiting loop polls for the outcome within its existing
-// deadline. The worker needs only owned handles -- the shared snapshot
-// and an `Arc` clone of the state's graphics context -- so no worker
-// ever touches the Objects table or borrows `ServicesState`/`Mutex`
-// references across threads. On success it parks the finished handle in
-// the entry (`prewarmed`); the bind that consumes it re-validates the
-// device and object and promotes/destroys exactly as the inline path
-// does. On failure (including a caught backend panic) it records the
-// failure timestamp and clears the claim exactly like an inline bind
-// failure (`slot86_note_retry_failure`), so the timestamp guard and
-// no-retry-storm behaviour are unchanged. A completion whose snapshot
+// entry (`in_flight = true`, `attempts += 1`) exactly as the former
+// inline bind retry did, so a bind arriving mid-compile sees
+// `RefusedRecent` and the `dxil.rs` waiting loop polls for the outcome
+// within its existing deadline. The worker needs only owned handles --
+// the shared snapshot and an `Arc` clone of the state's graphics
+// context -- so no worker ever touches the Objects table or borrows
+// `ServicesState`/`Mutex` references across threads. On success it
+// parks the finished handle in the entry (`prewarmed`); the bind that
+// consumes it re-validates the device and object and promotes/destroys
+// exactly as the former inline path did. On failure (including a
+// caught backend panic) it records the failure timestamp and clears
+// the claim exactly like a bind failure (`slot86_note_retry_failure`),
+// so the timestamp guard and no-retry-storm behaviour are unchanged.
+// A completion whose snapshot
 // no longer matches the entry (the guest released the handle and its
 // address was reused meanwhile) destroys its orphaned pipeline instead
 // of writing into the new object's entry.
@@ -1500,14 +1504,17 @@ fn slot86_note_used_snapshot(snapshot: &Slot86DeferredRetrySnapshot) {
 // so more workers do parallelize; six caps the RAM of concurrent
 // compiles), a 512-job queue per lane, and at most one queued/running
 // compile per pipeline-cache key (the enumeration creates the same
-// content many times; distinct handles sharing a key fall back to the
-// budgeted inline bind path). When the relevant lane is full the entry
-// is left unclaimed, so shedding prewarm work degrades to today's
-// behaviour rather than blocking creation. Parked-undrawn retention
+// content many times; distinct handles sharing a key queue their own
+// compile at bind once the active key frees). When the relevant lane
+// is full the entry is left unclaimed, so shedding prewarm work
+// degrades to a loud bind drop and a later bind retry rather than
+// blocking creation. Parked-undrawn retention
 // past landing is bounded separately at `SLOT86_PARKED_MAX` by
 // `slot86_evict_excess_parked` (oldest-first, screen/lasting/used
 // exempt). `XENORA_PSO_PREWARM=0`
-// disables the pool entirely (creation and bind behaviour unchanged).
+// disables the pool entirely: creation enqueues nothing and
+// bind-requested enqueues shed, so deferred binds drop loudly and
+// retry at later binds instead of ever compiling on the guest thread.
 //
 // Priority lanes: the queue is two FIFO lanes popped priority-first.
 // Jobs for pipelines already requested at bind (the waiting loop in
@@ -1516,9 +1523,9 @@ fn slot86_note_used_snapshot(snapshot: &Slot86DeferredRetrySnapshot) {
 // a previous run bound successfully (SLOT86_USED_PIPELINES above) jump
 // ahead of creation-only prewarm jobs, instead of a drawn pipeline's
 // compile sitting behind hundreds of never-drawn creations while the
-// bind falls back to an inline compile on the guest thread. Promotion
-// only moves an already-admitted job between lanes; claims, dedup, and
-// shedding of new enqueues are unchanged.
+// bind waits out its bounded budget. Promotion only moves an
+// already-admitted job between lanes; claims, dedup, and shedding of
+// new enqueues are unchanged.
 //
 // Screen lane: screen/fullscreen-class snapshots
 // (`slot86_retry_is_screen`, the present-path passes) get a third,
@@ -1686,10 +1693,10 @@ fn slot86_prewarm_ensure_pool() {
                     slot86_prewarm_worker_loop(false);
                 });
             if spawned.is_err() {
-                // A smaller (or empty) pool still serves binds through
-                // the inline budget path; queued jobs whose claim was
-                // taken keep their entries `in_flight` until the
-                // waiting loop's deadline drops those binds.
+                // A smaller (or empty) pool still serves binds whose
+                // compiles were queued before the failure; binds whose
+                // enqueue is shed drop loudly at the caller instead of
+                // compiling on the guest thread.
                 break;
             }
         }
@@ -1717,8 +1724,9 @@ fn slot86_prewarm_ensure_pool() {
 /// dedicated screen lane when that worker is running -- ahead of
 /// the priority lane -- and the priority lane when it is not.
 /// Returns false
-/// (entry left unclaimed, bind falls back to the budgeted inline path)
-/// when prewarm is disabled, the target lane is full, or the same
+/// (entry left unclaimed, so the bind drops loudly / retries at a
+/// later bind) when prewarm is disabled, the target lane is full, or
+/// the same
 /// cache key is already queued/running for another handle. Lock order
 /// is pool-inner then retry-registry; the worker never holds both at
 /// once.
@@ -1908,7 +1916,7 @@ fn slot86_prewarm_run_job(job: Slot86PrewarmJob) {
     }
     if failed && std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
         eprintln!(
-            "[SLOT86-PREWARM] pipeline={:#x} background compilation refused; bind retries within guard/budget rules",
+            "[SLOT86-PREWARM] pipeline={:#x} background compilation refused; bind retries within guard rules",
             job.key.1
         );
     }
@@ -2058,90 +2066,13 @@ fn slot86_retry_guard_allows(last_failure: Option<Instant>, now: Instant) -> boo
     last_failure.is_none_or(|last| now.duration_since(last) >= SLOT86_RETRY_GUARD)
 }
 
-struct Slot86RetryBudgetState {
-    window_start: Option<Instant>,
-    window_spent: Duration,
-    bank: Duration,
-    bank_at: Option<Instant>,
-}
-
-struct Slot86RetryReservation {
-    reserved: Duration,
-    lasting: bool,
-    window_start: Instant,
-}
-
-static SLOT86_RETRY_BUDGET_STATE: Mutex<Slot86RetryBudgetState> =
-    Mutex::new(Slot86RetryBudgetState {
-        window_start: None,
-        window_spent: Duration::ZERO,
-        bank: SLOT86_LASTING_BANK_MAX,
-        bank_at: None,
-    });
-
-/// Admits one retry compilation within the shared window budget and
-/// reserves the admitted remainder whole (larp `run_with_frame_budget`);
-/// `None` when the window (and, for lasting, the bank) is spent. The
-/// caller refunds the unused part with `slot86_retry_budget_refund`.
-fn slot86_retry_reserve(
-    state: &mut Slot86RetryBudgetState,
-    lasting: bool,
-    now: Instant,
-) -> Option<Slot86RetryReservation> {
-    if state
-        .window_start
-        .is_none_or(|start| now.duration_since(start) >= SLOT86_RETRY_WINDOW)
-    {
-        state.window_start = Some(now);
-        state.window_spent = Duration::ZERO;
-    }
-    let window_start = state.window_start.unwrap();
-    if let Some(at) = state.bank_at {
-        state.bank = (state.bank + now.duration_since(at) / 4).min(SLOT86_LASTING_BANK_MAX);
-    }
-    state.bank_at = Some(now);
-    let cap = if lasting {
-        SLOT86_LASTING_WINDOW_BUDGET
-    } else {
-        SLOT86_RETRY_BUDGET
-    };
-    let mut reserve = cap.saturating_sub(state.window_spent);
-    if lasting {
-        reserve = reserve.min(state.bank);
-    }
-    if reserve.is_zero() {
-        return None;
-    }
-    state.window_spent += reserve;
-    if lasting {
-        state.bank -= reserve;
-    }
-    Some(Slot86RetryReservation {
-        reserved: reserve,
-        lasting,
-        window_start,
-    })
-}
-
-/// Returns the part of `reservation` a compilation that took `elapsed`
-/// did not use, to its window and (for lasting) back to the bank, as
-/// larp's budgeted waits refund their take. A window that reset meanwhile
-/// keeps its own fresh budget; the bank refund still applies.
-fn slot86_retry_refund(
-    state: &mut Slot86RetryBudgetState,
-    reservation: &Slot86RetryReservation,
-    elapsed: Duration,
-) {
-    let unused = reservation.reserved - elapsed.min(reservation.reserved);
-    if state.window_start == Some(reservation.window_start) {
-        state.window_spent = state.window_spent.saturating_sub(unused);
-    }
-    if reservation.lasting {
-        state.bank = (state.bank + unused).min(SLOT86_LASTING_BANK_MAX);
-    }
-}
-
 /// What a bind of a deferred pipeline decided (`ListDxilPipeline`).
+/// `BudgetExhausted` is retained for the `dxil.rs` waiting loop's
+/// outcome contract even though the bind path no longer constructs
+/// it: compiles are off-thread now, so the binding thread's stall is
+/// bounded by that loop's own per-class wait budget, not by a retry
+/// spend budget here.
+#[allow(dead_code)]
 enum Slot86RetryOutcome {
     Promoted(GraphicsHandle),
     RefusedPermanent(String),
@@ -2150,23 +2081,13 @@ enum Slot86RetryOutcome {
     Failed(String),
 }
 
-/// Re-runs the creation-time native_outcome selection for a snapshot,
-/// under the graphics lock only (never the Objects lock), mirroring
-/// `slot86_create_pipeline_state` branch for branch -- including the
-/// env/root/depth gates, evaluated now, so a gate that was off (or a
-/// backend that was absent) at creation can pass at first use.
-fn slot86_compile_retry_snapshot(
-    state: &ServicesState,
-    snapshot: &Slot86DeferredRetrySnapshot,
-) -> Result<GraphicsHandle, GraphicsError> {
-    slot86_compile_with_graphics(&state.graphics, snapshot)
-}
-
 /// The compile itself, over an owned graphics-context lock so a
 /// prewarm worker (which holds only an `Arc` clone, never a borrowed
-/// `ServicesState`) and an inline bind retry run exactly the same
-/// branch selection. The graphics lock is held for the compile, as
-/// before; no Objects lock is taken here.
+/// `ServicesState`) runs exactly the creation-time branch selection,
+/// env/root/depth gates included, evaluated now. This is the only
+/// retry-compile entry point and it runs solely on host prewarm
+/// workers -- never on a guest/bind thread. The graphics lock is held
+/// for the compile, as before; no Objects lock is taken here.
 fn slot86_compile_with_graphics(
     graphics: &Mutex<crate::graphics::GraphicsContext>,
     snapshot: &Slot86DeferredRetrySnapshot,
@@ -2220,14 +2141,6 @@ fn slot86_compile_with_graphics(
             &snapshot.pixel_code,
             &snapshot.spec.abi,
         )
-    }
-}
-
-fn slot86_clear_retry_in_flight(key: Slot86DeferredRetryKey) {
-    if let Ok(mut retries) = SLOT86_DEFERRED_RETRIES.lock() {
-        if let Some(entry) = retries.get_mut(&key) {
-            entry.in_flight = false;
-        }
     }
 }
 
@@ -2285,20 +2198,24 @@ fn slot86_requeue_screen_after_pending_drop(
 
 /// First-use retry for the deferred pipeline bound at `pipeline` on a list
 /// of `device_ptr` (larp `ready`): unless the pipeline is permanently
-/// refused, a compilation is already in flight (a prewarm worker or
-/// another bind's inline retry -- see `SLOT86_PREWARM_POOL`), the
-/// timestamp guard still covers its last failure, or the shared budget
-/// is spent, this either promotes a prewarm compile that already landed
-/// (no compilation, no budget spent on this thread) -- promoting its
-/// still-queued job to the prewarm priority lane when a worker has not
-/// picked it up yet -- or, as the fallback,
-/// compiles synchronously on this thread within the budget (no
-/// watchdog-fed unbounded wait exists to feed -- the compile itself is
-/// the wait, and the guard/bank bound its repetition); on success
-/// promotes the object to `Rdna2Pipeline` in place under a fresh Objects
-/// lock and memoizes it in the dedup cache. The caller must not hold the
-/// Objects lock. Every non-promotion outcome is a refusal to retry now,
-/// never a phantom bind: the caller drops the bind as it did before.
+/// refused, a compilation is already in flight on a prewarm worker
+/// (see `SLOT86_PREWARM_POOL`), or the timestamp guard still covers
+/// its last failure, this either promotes a prewarm compile that
+/// already landed -- promoting its still-queued job to the prewarm
+/// priority lane when a worker has not picked it up yet -- or queues
+/// the snapshot for a background compile on the priority lane (the
+/// enqueue itself claims the entry) and returns `RefusedRecent` so
+/// the caller's bounded wait in `dxil.rs` polls for the worker's
+/// result within its per-class budget. No native compilation ever
+/// runs on this (guest/binding) thread: the former inline fallback
+/// compiled synchronously here, behind the graphics lock and the
+/// serial compile gate, which is exactly the title-thread stall peer
+/// research ties to a frozen running graph. On promotion the object
+/// becomes `Rdna2Pipeline` in place under a fresh Objects lock and is
+/// memoized in the dedup cache. The caller must not hold the
+/// Objects lock. Every non-promotion outcome is a refusal to bind
+/// now, never a phantom bind: the caller drops the bind (loudly, in
+/// its drop trace) and a later bind retries/promotes.
 fn slot86_retry_deferred_on_bind(
     state: &ServicesState,
     objects: &Mutex<Objects>,
@@ -2326,8 +2243,7 @@ fn slot86_retry_deferred_on_bind(
         // SLOT86_PREWARM_POOL: a background compile already landed --
         // take its parked handle and promote it below (claiming the
         // entry while promoting so a concurrent bind waits rather than
-        // compiling a duplicate). No budget is spent: no compilation
-        // runs on this thread.
+        // queueing a duplicate). No compilation runs on this thread.
         if let Some(handle) = entry.prewarmed.take() {
             // Promotion consumes the park: clear its order so the
             // entry is never an eviction candidate while promoting.
@@ -2336,20 +2252,24 @@ fn slot86_retry_deferred_on_bind(
             Some((snapshot, Some(handle)))
         } else if entry.in_flight || !slot86_retry_guard_allows(entry.last_failure, Instant::now())
         {
-            // `in_flight` here is either a prewarm worker compiling or
-            // another bind's inline retry; the caller's waiting loop
-            // distinguishes the two by re-reading the flag. When the
-            // claim is a still-queued prewarm job, this bind is what
-            // the job was waiting for: promote it to the priority lane
-            // (after the registry lock drops, keeping the pool-inner
-            // lock order) so it jumps ahead of creation-only work
-            // queued before it instead of leaving this bind to fall
-            // back to an inline compile after its wait expires.
+            // A prewarm worker (or a racing bind's enqueue) is already
+            // compiling this entry, or the timestamp guard after its
+            // last failure still covers this bind; the caller's
+            // waiting loop distinguishes the two by re-reading the
+            // flag. When the claim is a still-queued prewarm job, this
+            // bind is what the job was waiting for: promote it to the
+            // priority lane (after the registry lock drops, keeping
+            // the pool-inner lock order) so it jumps ahead of
+            // creation-only work queued before it instead of leaving
+            // this bind to wait behind that work.
             promote_queued = entry.in_flight;
             None
         } else {
-            entry.in_flight = true;
-            entry.attempts += 1;
+            // No compile in flight and no guard: do NOT claim here and
+            // do NOT compile here. The snapshot is handed to
+            // `slot86_prewarm_try_enqueue` below (after the verify
+            // snap), which claims the entry atomically with queueing
+            // the host-worker compile.
             Some((snapshot, None))
         }
     };
@@ -2359,48 +2279,9 @@ fn slot86_retry_deferred_on_bind(
         }
         return Slot86RetryOutcome::RefusedRecent;
     };
-    // The shared budget gates only an inline compile on this thread
-    // (the fallback when no prewarm landed, was queued, or was shed);
-    // promoting a parked prewarm handle reserves nothing.
-    let reservation = if prewarmed.is_some() {
-        None
-    } else {
-        let reserved = {
-            let mut budget = match SLOT86_RETRY_BUDGET_STATE.lock() {
-                Ok(budget) => budget,
-                Err(_) => {
-                    slot86_clear_retry_in_flight(key);
-                    return Slot86RetryOutcome::Failed("retry budget poisoned".into());
-                }
-            };
-            // Screen-class pipelines take the lasting admission cap
-            // too: an inline fallback compile for a present-path pass
-            // must not be the one the ordinary 500 ms window squeezes
-            // out while `dxil.rs` waits on it (its long screen wait
-            // would only poll for the window to refill). The bank
-            // still bounds sustained spend exactly as for lasting.
-            slot86_retry_reserve(
-                &mut budget,
-                snapshot.lasting || snapshot.screen,
-                Instant::now(),
-            )
-        };
-        let Some(reserved) = reserved else {
-            slot86_clear_retry_in_flight(key);
-            return Slot86RetryOutcome::BudgetExhausted;
-        };
-        Some(reserved)
-    };
-    let refund = |elapsed: Duration| {
-        if let Some(reservation) = &reservation {
-            if let Ok(mut budget) = SLOT86_RETRY_BUDGET_STATE.lock() {
-                slot86_retry_refund(&mut budget, reservation, elapsed);
-            }
-        }
-    };
     // Re-validate the device and the still-deferred object under a brief
-    // Objects lock, dropped before compilation (SLOT86_HOLD): another
-    // thread may have released or promoted either meanwhile.
+    // Objects lock, dropped before any queueing/promotion (SLOT86_HOLD):
+    // another thread may have released or promoted either meanwhile.
     let verified = {
         let objects = objects.lock().unwrap_or_else(|e| e.into_inner());
         objects.0.get(&pipeline).is_some_and(|obj| {
@@ -2414,7 +2295,6 @@ fn slot86_retry_deferred_on_bind(
             .is_some_and(|obj| obj.kind == Kind::Device && obj.handle == snapshot.dev_handle)
     };
     if !verified {
-        refund(Duration::ZERO);
         if let Some(handle) = prewarmed {
             let _ = state
                 .graphics
@@ -2426,26 +2306,27 @@ fn slot86_retry_deferred_on_bind(
             "deferred pipeline or its device changed since creation".into(),
         );
     }
-    let handle = match prewarmed {
-        Some(handle) => handle,
-        None => {
-            let started = Instant::now();
-            let compiled = slot86_compile_retry_snapshot(state, &snapshot);
-            refund(started.elapsed());
-            match compiled {
-                Ok(handle) => handle,
-                Err(error) => {
-                    slot86_note_retry_failure(key, Instant::now());
-                    if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
-                        eprintln!(
-                            "[SLOT86-RETRY] pipeline={pipeline:#x} retry compilation refused: {error}"
-                        );
-                    }
-                    return Slot86RetryOutcome::Failed(error.to_string());
-                }
-            }
+    if prewarmed.is_none() {
+        // Bind-requested compile, off the guest thread: queue the
+        // snapshot on the prewarm priority lane (screen snapshots
+        // take the dedicated screen lane inside the enqueue) and let
+        // the caller's bounded wait poll for the parked result. The
+        // enqueue claims the entry; if it sheds (lane full, pool
+        // disabled, duplicate cache key already active for another
+        // handle, or a racing bind won the claim) nothing is claimed
+        // by this call and a later bind retries the enqueue -- the
+        // caller drops this bind loudly either way, never silently
+        // and never with a phantom pipeline.
+        let queued =
+            slot86_prewarm_try_enqueue(objects, pipeline, snapshot, &state.graphics, true);
+        if !queued && std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+            eprintln!(
+                "[SLOT86-RETRY] pipeline={pipeline:#x} bind-requested prewarm enqueue shed; bind drops, later bind retries"
+            );
         }
-    };
+        return Slot86RetryOutcome::RefusedRecent;
+    }
+    let handle = prewarmed.expect("prewarmed handle checked above");
     enum Promote {
         Installed,
         AlreadyPromoted(GraphicsHandle),
@@ -2533,7 +2414,7 @@ fn slot86_retry_deferred_on_bind(
                 .lock()
                 .map(|mut g| g.destroy_rdna2_pipeline(handle));
             slot86_note_retry_failure(key, Instant::now());
-            Slot86RetryOutcome::Failed("pipeline object changed during retry compilation".into())
+            Slot86RetryOutcome::Failed("pipeline object changed during retry promotion".into())
         }
     }
 }
@@ -4543,8 +4424,8 @@ mod pso_tests {
         assert_ne!(deferred, 0);
         assert_eq!(deferred_kind(&objects, deferred), Kind::DxilPipeline);
         // The creation-time prewarm already ran (with no backend) and
-        // recorded its failure exactly like an inline failure: the
-        // guard timestamp is set and no handle is parked.
+        // recorded its failure: the guard timestamp is set and no
+        // handle is parked.
         wait_prewarm_settled(&objects, deferred);
         {
             let key = slot86_deferred_retry_key(&objects, deferred);
@@ -4594,8 +4475,10 @@ mod pso_tests {
             retries.get_mut(&key).unwrap().last_failure =
                 Some(Instant::now() - (SLOT86_RETRY_GUARD + Duration::from_secs(1)));
         }
-        // First bind retries the native compilation once, promotes the
-        // same COM object in place, and binds normally.
+        // First bind queues the retry compile on a host worker (the
+        // `dxil.rs` waiting loop polls within its budget for the
+        // parked result), promotes the same COM object in place, and
+        // binds normally -- exactly one compile, none on this thread.
         assert_eq!(
             call(
                 &registry,
@@ -4661,9 +4544,8 @@ mod pso_tests {
         let deferred = m.read_u64(0x20920).unwrap();
         assert_eq!(deferred_kind(&objects, deferred), Kind::DxilPipeline);
         // Creation compiled once; the background prewarm then compiled
-        // once more and failed
-        // the same way, recording the guard timestamp exactly like an
-        // inline bind failure (claim cleared, no handle parked).
+        // once more and failed, recording the guard timestamp (claim
+        // cleared, no handle parked).
         wait_prewarm_settled(&objects, deferred);
         assert_eq!(
             compiles.load(Ordering::SeqCst),
@@ -4690,8 +4572,7 @@ mod pso_tests {
             )
         };
         // First bind is covered by the prewarm failure's guard: it
-        // drops without recompiling, exactly as after a failed
-        // inline retry.
+        // drops without recompiling or queueing a new compile.
         assert_eq!(bind(&registry, &mut m, deferred), 0);
         assert_eq!(compiles.load(Ordering::SeqCst), 2);
         assert_eq!(deferred_kind(&objects, deferred), Kind::DxilPipeline);
@@ -5038,33 +4919,123 @@ mod pso_tests {
     }
 
     #[test]
-    fn pso_retry_guard_and_budget_logic() {
+    fn pso_retry_guard_logic() {
+        // The timestamp guard is the only bind-side pacing left for
+        // retry compiles (the former shared spend budget gated the
+        // removed inline compile on the binding thread).
         let now = Instant::now();
         assert!(slot86_retry_guard_allows(None, now));
         assert!(!slot86_retry_guard_allows(Some(now), now));
+        assert!(!slot86_retry_guard_allows(
+            Some(now - SLOT86_RETRY_GUARD + Duration::from_millis(1)),
+            now
+        ));
         assert!(slot86_retry_guard_allows(
             Some(now - SLOT86_RETRY_GUARD),
             now
         ));
+    }
 
-        let mut budget = Slot86RetryBudgetState {
-            window_start: Some(now),
-            window_spent: SLOT86_RETRY_BUDGET,
-            bank: SLOT86_LASTING_BANK_MAX,
-            bank_at: Some(now),
-        };
-        // Ordinary budget spent in this window: no admission.
-        assert!(slot86_retry_reserve(&mut budget, false, now).is_none());
-        // Lasting draws on its window budget backed by the bank.
-        let lasting = slot86_retry_reserve(&mut budget, true, now)
-            .expect("lasting retry admitted from the bank");
-        assert!(slot86_retry_reserve(&mut budget, true, now).is_none());
-        // Unused reservation is refunded.
-        slot86_retry_refund(&mut budget, &lasting, Duration::from_millis(100));
-        assert!(slot86_retry_reserve(&mut budget, true, now).is_some());
-        // A new window resets the ordinary budget.
-        let later = now + SLOT86_RETRY_WINDOW + Duration::from_millis(1);
-        assert!(slot86_retry_reserve(&mut budget, false, later).is_some());
+    #[test]
+    fn pso_bind_retry_queues_background_compile_off_caller_thread() {
+        // A first bind with no compile in flight must never compile
+        // on the calling (guest) thread: it queues the snapshot for
+        // a host prewarm worker and returns `RefusedRecent`; the
+        // caller's bounded wait (here, a second direct call) then
+        // promotes the parked result without recompiling.
+        let (state, registry, objects, mut m, device) = device_setup();
+        write_vs_ps_stream(&mut m);
+        // No backend at creation: deferred handle, creation-time
+        // prewarm fails and records the guard timestamp.
+        m.write_u64(0x20920, 0xdead_beef).unwrap();
+        assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20920), 0);
+        let deferred = m.read_u64(0x20920).unwrap();
+        assert_eq!(deferred_kind(&objects, deferred), Kind::DxilPipeline);
+        wait_prewarm_settled(&objects, deferred);
+
+        let compiles = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let compile_thread: Arc<Mutex<Option<std::thread::ThreadId>>> =
+            Arc::new(Mutex::new(None));
+        let compiles_probe = Arc::clone(&compiles);
+        let thread_probe = Arc::clone(&compile_thread);
+        state
+            .graphics
+            .lock()
+            .unwrap()
+            .set_rdna2_abi_pipeline_backend(
+                move |vs, ps, abi: &GraphicsAbi| {
+                    compiles_probe.fetch_add(1, Ordering::SeqCst);
+                    *thread_probe.lock().unwrap() = Some(std::thread::current().id());
+                    let compiled = xenora_shader::compile_graphics_with_abi(
+                        Architecture::Gfx1030,
+                        vs,
+                        ps,
+                        abi,
+                    )
+                    .map_err(|error: CompileError| {
+                        GraphicsError::BackendError(error.to_string())
+                    })?;
+                    Ok(CompiledRdna2Pipeline {
+                        uses_textures: false,
+                        msl: compiled.msl.into(),
+                        prepared: None,
+                        prepared_desc: None,
+                    })
+                },
+                |_| Err(GraphicsError::Unsupported("test renderer")),
+            );
+        // Expire the guard so this bind is the retry.
+        {
+            let key = slot86_deferred_retry_key(&objects, deferred);
+            let mut retries = SLOT86_DEFERRED_RETRIES.lock().unwrap();
+            retries.get_mut(&key).unwrap().last_failure =
+                Some(Instant::now() - (SLOT86_RETRY_GUARD + Duration::from_secs(1)));
+        }
+        let caller = std::thread::current().id();
+        let outcome = slot86_retry_deferred_on_bind(&state, &objects, deferred, device);
+        assert!(
+            matches!(outcome, Slot86RetryOutcome::RefusedRecent),
+            "bind queues the compile instead of running it: {outcome:?}",
+            outcome = match &outcome {
+                Slot86RetryOutcome::RefusedRecent => "refused-recent",
+                Slot86RetryOutcome::Promoted(_) => "promoted",
+                Slot86RetryOutcome::BudgetExhausted => "budget",
+                Slot86RetryOutcome::RefusedPermanent(_) => "permanent",
+                Slot86RetryOutcome::Failed(_) => "failed",
+            }
+        );
+        // Nothing was promoted synchronously on this thread.
+        assert_eq!(deferred_kind(&objects, deferred), Kind::DxilPipeline);
+        wait_prewarm_settled(&objects, deferred);
+        assert_eq!(compiles.load(Ordering::SeqCst), 1, "one worker compile");
+        assert_ne!(
+            *compile_thread.lock().unwrap(),
+            Some(caller),
+            "the compile ran on a host worker, not the calling thread"
+        );
+        // The next bind promotes the parked worker result in place
+        // without recompiling anywhere.
+        match slot86_retry_deferred_on_bind(&state, &objects, deferred, device) {
+            Slot86RetryOutcome::Promoted(handle) => {
+                assert_ne!(handle, GraphicsHandle::NULL);
+            }
+            other => panic!(
+                "expected promotion of the parked compile, got {}",
+                match &other {
+                    Slot86RetryOutcome::RefusedRecent => "refused-recent",
+                    Slot86RetryOutcome::BudgetExhausted => "budget",
+                    Slot86RetryOutcome::RefusedPermanent(_) => "permanent",
+                    Slot86RetryOutcome::Failed(_) => "failed",
+                    Slot86RetryOutcome::Promoted(_) => "promoted",
+                }
+            ),
+        }
+        assert_eq!(compiles.load(Ordering::SeqCst), 1, "no recompile at promotion");
+        let objects = objects.lock().unwrap();
+        assert_eq!(
+            objects.0.get(&deferred).expect("pipeline object").kind,
+            Kind::Rdna2Pipeline
+        );
     }
 
     #[test]

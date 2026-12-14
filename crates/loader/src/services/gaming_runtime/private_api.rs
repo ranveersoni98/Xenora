@@ -233,8 +233,15 @@ const GAMESAVE_IID_2026: [u8; 16] = [
 const GAMESAVE_VTABLE_SLOTS: usize = 30;
 /// Documented per-user game-save quota; an empty provider has it all free.
 const GAMESAVE_QUOTA_BYTES: u64 = 256 << 20;
-/// Opaque game-save handles. Never dereferenced by Xenora; later calls
-/// accept and ignore them (no save storage is modelled here).
+/// `E_GS_BLOB_NOT_FOUND` from `xgamesave.rs`: the read-result answer for a
+/// blob the real store does not hold. The aliased named read produces it;
+/// no private slot answers it directly.
+#[cfg(test)]
+const E_GS_BLOB_NOT_FOUND: u64 = 0x8083_0008;
+/// Opaque game-save handles, written only by the fallback handlers that
+/// run when no named `XGameSave*` export is registered. When the named
+/// exports exist the slots alias them and real store handles flow
+/// through instead (see `bind_gamesave_slots`).
 const GAMESAVE_PROVIDER_HANDLE: u64 = 0x52_0001;
 const GAMESAVE_CONTAINER_HANDLE: u64 = 0x52_0002;
 const GAMESAVE_UPDATE_HANDLE: u64 = 0x52_0003;
@@ -2495,9 +2502,10 @@ fn gameui_picker_result(
     Ok(S_OK)
 }
 
-/// Game-save initialize result `(this, block, &provider)`: the opaque
-/// provider sentinel. Xenora models no save storage; the provider handle
-/// only round-trips through the accepted-and-ignored slots below.
+/// Fallback game-save initialize result `(this, block, &provider)`: the
+/// opaque provider sentinel, used only when no named
+/// `XGameSaveInitializeProviderResult` export is registered. When it is,
+/// slot 5 aliases it and the real store provider handle flows through.
 fn gamesave_init_result(
     inner: &Arc<Mutex<Inner>>,
     state_ref: &std::sync::Weak<ServicesState>,
@@ -2518,8 +2526,10 @@ fn gamesave_init_result(
     Ok(S_OK)
 }
 
-/// Game-save remaining-quota result `(this, block, &i64)`: the documented
-/// quota, all free for the empty opaque provider.
+/// Fallback game-save remaining-quota result `(this, block, &i64)`: the
+/// documented quota, all free for the empty opaque provider. Used only
+/// when no named `XGameSaveGetRemainingQuotaResult` export is registered;
+/// aliased, the result reports the real provider's remaining quota.
 fn gamesave_quota_result(
     inner: &Arc<Mutex<Inner>>,
     state_ref: &std::sync::Weak<ServicesState>,
@@ -4146,195 +4156,395 @@ impl PrivateRuntimeApi {
     }
 
     fn bind_gamesave_slots(&self, registry: &mut ImportRegistry) -> Result<(), &'static str> {
-        // Only fixed-answer slots are modelled: initialize (opaque provider
-        // sentinel, no save storage), remaining quota (documented quota,
-        // all free), container/blob enumeration over an always-empty
-        // provider (answers `S_OK`, callback never runs), container/update
-        // creation (opaque sentinels) and the close slots. The async
-        // read/delete/submit begins (21/11/28) error-complete their block
-        // with `E_NOTIMPL` instead of returning it synchronously without
-        // completing the block, which would strand pollers pending
-        // forever; no save data is fabricated (the provider stays the
-        // sentinel-only model above). Blocking variants (3, 7, 10, 27)
-        // and the synchronous blob write/delete slots stay sync stubs,
-        // as in the reference model.
+        // The guest PE for this title binds no named `XGameSave*` export:
+        // its import table has no `xgameruntime.dll` entry and no
+        // `XGameSave*` name, while the statically linked
+        // `xgameruntime.lib` thunk table carries the GameSave class and
+        // 2026 interface GUIDs this class serves (see the audit note on
+        // `GAMESAVE_CLASS`). The private slots therefore have to reach
+        // save storage themselves or the title gets the former
+        // sentinel-only model: provider/container/update constants no
+        // store backs, enumeration that answers `S_OK` without ever
+        // invoking its callback (an empty-enumeration illusion), and
+        // async read/submit/delete begins error-completing `E_NOTIMPL`.
+        //
+        // The slots whose identity the measured reference signatures pin
+        // down (initialize 4/5, close provider 6, quota 8/9, delete
+        // 11/12, container info 13, enumerate containers 14 and by-name
+        // 15, create container 16, close container 17, enumerate blobs
+        // 19 and by-name 20, read 21/22, create update 23, close update
+        // 24, submit async 28/29) alias the same-named
+        // `xgameruntime.dll` exports whenever a session registration
+        // provides them, exactly as the threading and user classes do.
+        // `register_method_alias` drops `this`, validates the interface
+        // object, and copies any callback task, so one implementation —
+        // the real `xenora-save` store behind the named surface — backs
+        // both entry points: real provider/container/update handles
+        // flow through, enumeration invokes the guest callback once per
+        // real container/blob, and a read of a missing blob
+        // error-completes its block and answers
+        // `E_GS_BLOB_NOT_FOUND` (0x8083_0008) from the read-result slot
+        // instead of `E_NOTIMPL`. Arity is the number of arguments the
+        // named export consumes after `this`; for the four-argument
+        // exports the fifth guest argument arrives on the stack and the
+        // alias shift reads it into r9 (read-result `&count`, the
+        // enumeration callbacks, the async block).
+        //
+        // When no named export is registered (a session that binds the
+        // private surface without the standard services) the former
+        // sentinel behaviour remains as the fallback: initialize/quota
+        // fixed answers, opaque handles, accepted closes and
+        // error-completing read/delete/submit begins. Slots whose
+        // private identity is not pinned by a measured signature (3, 7,
+        // 10, 18, 25-27) keep their existing stub/accepted answers.
         let state_ref = self
             .inner
             .lock()
             .map_err(|_| "private runtime state poisoned")?
             .state
             .clone();
+        let guard = object_guard(&self.inner);
         self.bind_new_class_slots(
             registry,
             GAMESAVE_SLOTS,
             "XGameSaveSlot",
             GAMESAVE_VTABLE_SLOTS,
             InterfaceClass::GameSave,
-            |registry, slot, name, shared| match slot {
-                4 => {
+            |registry, slot, name, shared| {
+                // Alias `name` to the named export `target` when one is
+                // registered; report whether the alias was made so the
+                // caller can fall back to the sentinel handler.
+                let alias = |registry: &mut ImportRegistry,
+                             target: &str,
+                             arity: u8|
+                 -> Result<bool, &'static str> {
+                    if registry.service_index(DLL, target).is_none() {
+                        return Ok(false);
+                    }
+                    registry
+                        .register_method_alias(
+                            GAMESAVE_SLOTS,
+                            name,
+                            DLL,
+                            target,
+                            arity,
+                            Arc::clone(&guard),
+                        )
+                        .map_err(|_| "interface slot registration conflict")?;
+                    Ok(true)
+                };
+                match slot {
                     // InitializeAsync(user, config, sync, block): block is
                     // overall argument 4 (first stack slot after `this`).
-                    let state_ref = state_ref.clone();
-                    registry.register_with_status(
-                        GAMESAVE_SLOTS,
-                        name,
-                        ServiceStatus::Partial,
-                        move |args, _, memory| {
-                            let block = args.get(4, memory).map_err(fault)?;
-                            async_complete(&shared, &state_ref, args, memory, block)
-                        },
-                    );
-                    Ok(())
-                }
-                5 => {
-                    let state_ref = state_ref.clone();
-                    registry.register_with_status(
-                        GAMESAVE_SLOTS,
-                        name,
-                        ServiceStatus::Partial,
-                        move |args, _, memory| {
-                            gamesave_init_result(&shared, &state_ref, args, memory)
-                        },
-                    );
-                    Ok(())
-                }
-                8 => {
-                    let state_ref = state_ref.clone();
-                    registry.register_with_status(
-                        GAMESAVE_SLOTS,
-                        name,
-                        ServiceStatus::Partial,
-                        move |args, _, memory| {
-                            async_complete(&shared, &state_ref, args, memory, args.r8)
-                        },
-                    );
-                    Ok(())
-                }
-                9 => {
-                    let state_ref = state_ref.clone();
-                    registry.register_with_status(
-                        GAMESAVE_SLOTS,
-                        name,
-                        ServiceStatus::Partial,
-                        move |args, _, memory| {
-                            gamesave_quota_result(&shared, &state_ref, args, memory)
-                        },
-                    );
-                    Ok(())
-                }
-                // Create-container `(this, provider, name, &out)` and
-                // create-update `(this, container, display, &out)` put the
-                // out-pointer in r9 (victory-bygone `xgamesave.rs`
-                // `create_container`/`create_update` signatures). Writing
-                // to r8 overwrote the guest's name/display string with the
-                // sentinel handle and left `*out` untouched, corrupting
-                // the container the title then enumerated/wrote by name.
-                16 => {
-                    registry.register_with_status(
-                        GAMESAVE_SLOTS,
-                        name,
-                        ServiceStatus::Partial,
-                        move |args, _, memory| {
-                            write_opaque_handle(
-                                &shared,
-                                args,
-                                memory,
-                                GAMESAVE_CONTAINER_HANDLE,
-                                args.r9,
-                            )
-                        },
-                    );
-                    Ok(())
-                }
-                23 => {
-                    registry.register_with_status(
-                        GAMESAVE_SLOTS,
-                        name,
-                        ServiceStatus::Partial,
-                        move |args, _, memory| {
-                            write_opaque_handle(
-                                &shared,
-                                args,
-                                memory,
-                                GAMESAVE_UPDATE_HANDLE,
-                                args.r9,
-                            )
-                        },
-                    );
-                    Ok(())
-                }
-                // Async begins whose block position the reference model's
-                // signatures pin down: delete (provider, name, block) =>
-                // r9; read (container, names, count, block) => first
-                // stack argument; submit (update, block) => r8. Each
-                // error-completes E_NOTIMPL; the result slots (12/22/29)
-                // take `(this, block)` and report the stored status.
-                11 => {
-                    let state_ref = state_ref.clone();
-                    registry.register_with_status(
-                        GAMESAVE_SLOTS,
-                        name,
-                        ServiceStatus::Partial,
-                        move |args, _, memory| {
-                            async_complete_with(
-                                &shared, &state_ref, args, memory, args.r9, E_NOTIMPL,
-                            )
-                        },
-                    );
-                    Ok(())
-                }
-                12 | 22 | 29 => {
-                    let state_ref = state_ref.clone();
-                    registry.register_with_status(
-                        GAMESAVE_SLOTS,
-                        name,
-                        ServiceStatus::Partial,
-                        move |args, _, _| Ok(async_status(&shared, &state_ref, args, args.rdx)),
-                    );
-                    Ok(())
-                }
-                21 => {
-                    let state_ref = state_ref.clone();
-                    registry.register_with_status(
-                        GAMESAVE_SLOTS,
-                        name,
-                        ServiceStatus::Partial,
-                        move |args, _, memory| {
-                            let block = args.get(4, memory).map_err(fault)?;
-                            async_complete_with(&shared, &state_ref, args, memory, block, E_NOTIMPL)
-                        },
-                    );
-                    Ok(())
-                }
-                28 => {
-                    let state_ref = state_ref.clone();
-                    registry.register_with_status(
-                        GAMESAVE_SLOTS,
-                        name,
-                        ServiceStatus::Partial,
-                        move |args, _, memory| {
-                            async_complete_with(
-                                &shared, &state_ref, args, memory, args.r8, E_NOTIMPL,
-                            )
-                        },
-                    );
-                    Ok(())
-                }
-                // 6 close provider, 13 container info, 14 enumerate
-                // containers, 17 close container, 19 enumerate blobs,
-                // 24 close update: accepted, nothing modelled behind them.
-                6 | 13 | 14 | 17 | 19 | 24 => {
-                    registry.register_with_status(
-                        GAMESAVE_SLOTS,
-                        name,
-                        ServiceStatus::Partial,
-                        move |args, _, _| Ok(slot_ok(&shared, args)),
-                    );
-                    Ok(())
-                }
-                _ => {
-                    register_stub_slot(registry, GAMESAVE_SLOTS, name, shared);
-                    Ok(())
+                    4 => {
+                        if alias(registry, "XGameSaveInitializeProviderAsync", 4)? {
+                            return Ok(());
+                        }
+                        let state_ref = state_ref.clone();
+                        registry.register_with_status(
+                            GAMESAVE_SLOTS,
+                            name,
+                            ServiceStatus::Partial,
+                            move |args, _, memory| {
+                                let block = args.get(4, memory).map_err(fault)?;
+                                async_complete(&shared, &state_ref, args, memory, block)
+                            },
+                        );
+                        Ok(())
+                    }
+                    5 => {
+                        if alias(registry, "XGameSaveInitializeProviderResult", 2)? {
+                            return Ok(());
+                        }
+                        let state_ref = state_ref.clone();
+                        registry.register_with_status(
+                            GAMESAVE_SLOTS,
+                            name,
+                            ServiceStatus::Partial,
+                            move |args, _, memory| {
+                                gamesave_init_result(&shared, &state_ref, args, memory)
+                            },
+                        );
+                        Ok(())
+                    }
+                    6 => {
+                        if alias(registry, "XGameSaveCloseProvider", 1)? {
+                            return Ok(());
+                        }
+                        registry.register_with_status(
+                            GAMESAVE_SLOTS,
+                            name,
+                            ServiceStatus::Partial,
+                            move |args, _, _| Ok(slot_ok(&shared, args)),
+                        );
+                        Ok(())
+                    }
+                    8 => {
+                        if alias(registry, "XGameSaveGetRemainingQuotaAsync", 2)? {
+                            return Ok(());
+                        }
+                        let state_ref = state_ref.clone();
+                        registry.register_with_status(
+                            GAMESAVE_SLOTS,
+                            name,
+                            ServiceStatus::Partial,
+                            move |args, _, memory| {
+                                async_complete(&shared, &state_ref, args, memory, args.r8)
+                            },
+                        );
+                        Ok(())
+                    }
+                    9 => {
+                        if alias(registry, "XGameSaveGetRemainingQuotaResult", 2)? {
+                            return Ok(());
+                        }
+                        let state_ref = state_ref.clone();
+                        registry.register_with_status(
+                            GAMESAVE_SLOTS,
+                            name,
+                            ServiceStatus::Partial,
+                            move |args, _, memory| {
+                                gamesave_quota_result(&shared, &state_ref, args, memory)
+                            },
+                        );
+                        Ok(())
+                    }
+                    // Create-container `(this, provider, name, &out)` and
+                    // create-update `(this, container, display, &out)` put the
+                    // out-pointer in r9 (victory-bygone `xgamesave.rs`
+                    // `create_container`/`create_update` signatures). Writing
+                    // to r8 overwrote the guest's name/display string with the
+                    // sentinel handle and left `*out` untouched, corrupting
+                    // the container the title then enumerated/wrote by name.
+                    // The alias drops `this`, so the named export sees the
+                    // same three arguments and writes through the same r9
+                    // out-pointer with a real handle.
+                    16 => {
+                        if alias(registry, "XGameSaveCreateContainer", 3)? {
+                            return Ok(());
+                        }
+                        registry.register_with_status(
+                            GAMESAVE_SLOTS,
+                            name,
+                            ServiceStatus::Partial,
+                            move |args, _, memory| {
+                                write_opaque_handle(
+                                    &shared,
+                                    args,
+                                    memory,
+                                    GAMESAVE_CONTAINER_HANDLE,
+                                    args.r9,
+                                )
+                            },
+                        );
+                        Ok(())
+                    }
+                    23 => {
+                        if alias(registry, "XGameSaveCreateUpdate", 3)? {
+                            return Ok(());
+                        }
+                        registry.register_with_status(
+                            GAMESAVE_SLOTS,
+                            name,
+                            ServiceStatus::Partial,
+                            move |args, _, memory| {
+                                write_opaque_handle(
+                                    &shared,
+                                    args,
+                                    memory,
+                                    GAMESAVE_UPDATE_HANDLE,
+                                    args.r9,
+                                )
+                            },
+                        );
+                        Ok(())
+                    }
+                    // Async begins whose block position the reference model's
+                    // signatures pin down: delete (provider, name, block) =>
+                    // r9; read (container, names, count, block) => first
+                    // stack argument; submit (update, block) => r8. Each
+                    // error-completes E_NOTIMPL in the fallback; the result
+                    // slots (12/22/29) take `(this, block)` and report the
+                    // stored status. Aliased, the begin runs the named
+                    // operation against the real store: a missing blob
+                    // completes the read block with `E_GS_BLOB_NOT_FOUND`
+                    // for the result slot instead of `E_NOTIMPL`.
+                    11 => {
+                        if alias(registry, "XGameSaveDeleteContainerAsync", 3)? {
+                            return Ok(());
+                        }
+                        let state_ref = state_ref.clone();
+                        registry.register_with_status(
+                            GAMESAVE_SLOTS,
+                            name,
+                            ServiceStatus::Partial,
+                            move |args, _, memory| {
+                                async_complete_with(
+                                    &shared, &state_ref, args, memory, args.r9, E_NOTIMPL,
+                                )
+                            },
+                        );
+                        Ok(())
+                    }
+                    12 => {
+                        if alias(registry, "XGameSaveDeleteContainerResult", 1)? {
+                            return Ok(());
+                        }
+                        let state_ref = state_ref.clone();
+                        registry.register_with_status(
+                            GAMESAVE_SLOTS,
+                            name,
+                            ServiceStatus::Partial,
+                            move |args, _, _| Ok(async_status(&shared, &state_ref, args, args.rdx)),
+                        );
+                        Ok(())
+                    }
+                    21 => {
+                        if alias(registry, "XGameSaveReadBlobDataAsync", 4)? {
+                            return Ok(());
+                        }
+                        let state_ref = state_ref.clone();
+                        registry.register_with_status(
+                            GAMESAVE_SLOTS,
+                            name,
+                            ServiceStatus::Partial,
+                            move |args, _, memory| {
+                                let block = args.get(4, memory).map_err(fault)?;
+                                async_complete_with(
+                                    &shared, &state_ref, args, memory, block, E_NOTIMPL,
+                                )
+                            },
+                        );
+                        Ok(())
+                    }
+                    22 => {
+                        if alias(registry, "XGameSaveReadBlobDataResult", 4)? {
+                            return Ok(());
+                        }
+                        let state_ref = state_ref.clone();
+                        registry.register_with_status(
+                            GAMESAVE_SLOTS,
+                            name,
+                            ServiceStatus::Partial,
+                            move |args, _, _| Ok(async_status(&shared, &state_ref, args, args.rdx)),
+                        );
+                        Ok(())
+                    }
+                    28 => {
+                        if alias(registry, "XGameSaveSubmitUpdateAsync", 2)? {
+                            return Ok(());
+                        }
+                        let state_ref = state_ref.clone();
+                        registry.register_with_status(
+                            GAMESAVE_SLOTS,
+                            name,
+                            ServiceStatus::Partial,
+                            move |args, _, memory| {
+                                async_complete_with(
+                                    &shared, &state_ref, args, memory, args.r8, E_NOTIMPL,
+                                )
+                            },
+                        );
+                        Ok(())
+                    }
+                    29 => {
+                        if alias(registry, "XGameSaveSubmitUpdateResult", 1)? {
+                            return Ok(());
+                        }
+                        let state_ref = state_ref.clone();
+                        registry.register_with_status(
+                            GAMESAVE_SLOTS,
+                            name,
+                            ServiceStatus::Partial,
+                            move |args, _, _| Ok(async_status(&shared, &state_ref, args, args.rdx)),
+                        );
+                        Ok(())
+                    }
+                    // Container-info and enumeration slots (13/14/15,
+                    // 19/20): the named exports are callback tasks, and
+                    // `register_method_alias` copies the task, so the
+                    // guest callback runs once per real entry instead of
+                    // the former accepted-and-silent `S_OK`.
+                    13 => {
+                        if alias(registry, "XGameSaveGetContainerInfo", 4)? {
+                            return Ok(());
+                        }
+                        registry.register_with_status(
+                            GAMESAVE_SLOTS,
+                            name,
+                            ServiceStatus::Partial,
+                            move |args, _, _| Ok(slot_ok(&shared, args)),
+                        );
+                        Ok(())
+                    }
+                    14 => {
+                        if alias(registry, "XGameSaveEnumerateContainerInfo", 3)? {
+                            return Ok(());
+                        }
+                        registry.register_with_status(
+                            GAMESAVE_SLOTS,
+                            name,
+                            ServiceStatus::Partial,
+                            move |args, _, _| Ok(slot_ok(&shared, args)),
+                        );
+                        Ok(())
+                    }
+                    15 => {
+                        if alias(registry, "XGameSaveEnumerateContainerInfoByName", 4)? {
+                            return Ok(());
+                        }
+                        register_stub_slot(registry, GAMESAVE_SLOTS, name, shared);
+                        Ok(())
+                    }
+                    19 => {
+                        if alias(registry, "XGameSaveEnumerateBlobInfo", 3)? {
+                            return Ok(());
+                        }
+                        registry.register_with_status(
+                            GAMESAVE_SLOTS,
+                            name,
+                            ServiceStatus::Partial,
+                            move |args, _, _| Ok(slot_ok(&shared, args)),
+                        );
+                        Ok(())
+                    }
+                    20 => {
+                        if alias(registry, "XGameSaveEnumerateBlobInfoByName", 4)? {
+                            return Ok(());
+                        }
+                        register_stub_slot(registry, GAMESAVE_SLOTS, name, shared);
+                        Ok(())
+                    }
+                    // 17 close container, 24 close update: aliased, they
+                    // release the real store handle; fallback accepts.
+                    17 => {
+                        if alias(registry, "XGameSaveCloseContainer", 1)? {
+                            return Ok(());
+                        }
+                        registry.register_with_status(
+                            GAMESAVE_SLOTS,
+                            name,
+                            ServiceStatus::Partial,
+                            move |args, _, _| Ok(slot_ok(&shared, args)),
+                        );
+                        Ok(())
+                    }
+                    24 => {
+                        if alias(registry, "XGameSaveCloseUpdate", 1)? {
+                            return Ok(());
+                        }
+                        registry.register_with_status(
+                            GAMESAVE_SLOTS,
+                            name,
+                            ServiceStatus::Partial,
+                            move |args, _, _| Ok(slot_ok(&shared, args)),
+                        );
+                        Ok(())
+                    }
+                    _ => {
+                        register_stub_slot(registry, GAMESAVE_SLOTS, name, shared);
+                        Ok(())
+                    }
                 }
             },
         )
@@ -4971,6 +5181,46 @@ mod tests {
         registry.dispatch(method, &mut cpu, memory).unwrap();
         assert_eq!(cpu.rip, RETURN);
         cpu.get(Register::Rax)
+    }
+
+    /// Invoke a named `xgameruntime.dll` export handler directly with
+    /// register arguments only (all named GameSave handlers used here
+    /// consume at most r9). Used to seed the shared store through the
+    /// named surface, as a dual-surface title would.
+    fn call_named(
+        registry: &ImportRegistry,
+        memory: &mut GuestMemory,
+        name: &str,
+        args: [u64; 4],
+    ) -> u64 {
+        let mut cpu = CpuState::new(0x1000, 0x8000);
+        (registry.binding(DLL, name).expect("named export").handler)(
+            &Win64Args {
+                rcx: args[0],
+                rdx: args[1],
+                r8: args[2],
+                r9: args[3],
+                rsp: 0,
+            },
+            &mut cpu,
+            memory,
+        )
+        .unwrap()
+    }
+
+    fn read_guest_cstr(memory: &GuestMemory, at: u64) -> String {
+        let mut bytes = Vec::new();
+        loop {
+            let mut byte = [0u8; 1];
+            memory
+                .read_bytes(at + bytes.len() as u64, &mut byte)
+                .unwrap();
+            if byte[0] == 0 {
+                break;
+            }
+            bytes.push(byte[0]);
+        }
+        String::from_utf8(bytes).unwrap()
     }
 
     #[test]
@@ -6058,35 +6308,44 @@ mod tests {
     }
 
     #[test]
-    fn gamesave_class_is_served_with_opaque_provider_and_full_quota() {
-        let (_state, registry, _private, mut memory) = setup();
+    fn gamesave_class_is_served_with_real_provider_and_full_quota() {
+        let (state, registry, _private, mut memory) = setup();
+        let root = std::env::temp_dir().join(format!(
+            "xenora-private-gamesave-{}-served",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(state.set_save_root(root.clone()));
+        let user = state
+            .xusers
+            .lock()
+            .unwrap()
+            .find_for_device_handle()
+            .unwrap();
         let object = acquire_pair(&registry, &mut memory, &GAMESAVE_CLASS, &GAMESAVE_CLASS);
         assert_vtable_complete(&memory, object, GAMESAVE_VTABLE_SLOTS);
         let object_2026 = acquire_pair(&registry, &mut memory, &GAMESAVE_CLASS, &GAMESAVE_IID_2026);
         assert_vtable_complete(&memory, object_2026, GAMESAVE_VTABLE_SLOTS);
-        // Slot 4 initialize async: block is the first stack argument.
+        memory.write_bytes(0x10400, b"test-config\0").unwrap();
+        // Slot 4 initialize async (user, config, sync, block on stack):
+        // aliased to the named export, it opens a real provider.
         assert_eq!(
-            dispatch_slot(&registry, &mut memory, object, 4, 0, 0, 0, 0x10180),
+            dispatch_slot(&registry, &mut memory, object, 4, user, 0x10400, 0, 0x10180),
             S_OK
         );
-        // Slot 5 initialize result hands back the opaque provider handle.
+        // Slot 5 initialize result hands back the real provider handle,
+        // not the fallback sentinel.
         assert_eq!(
             dispatch_slot(&registry, &mut memory, object, 5, 0x10180, 0x10190, 0, 0),
             S_OK
         );
-        assert_eq!(memory.read_u64(0x10190).unwrap(), GAMESAVE_PROVIDER_HANDLE);
-        // Slots 8/9: remaining quota is the documented quota, all free.
+        let provider = memory.read_u64(0x10190).unwrap();
+        assert_ne!(provider, 0);
+        assert_ne!(provider, GAMESAVE_PROVIDER_HANDLE);
+        // Slots 8/9: remaining quota is the documented quota, all free
+        // for this fresh provider.
         assert_eq!(
-            dispatch_slot(
-                &registry,
-                &mut memory,
-                object,
-                8,
-                GAMESAVE_PROVIDER_HANDLE,
-                0x10188,
-                0,
-                0
-            ),
+            dispatch_slot(&registry, &mut memory, object, 8, provider, 0x10188, 0, 0),
             S_OK
         );
         assert_eq!(
@@ -6094,9 +6353,8 @@ mod tests {
             S_OK
         );
         assert_eq!(memory.read_u64(0x10198).unwrap(), GAMESAVE_QUOTA_BYTES);
-        // Slots 16/23: the handle goes through the r9 out-pointer, never
-        // over the r8 name/display string (victory-bygone
-        // `create_container`/`create_update` signatures).
+        // Slots 16/23: real container/update handles through the r9
+        // out-pointer, never over the r8 name/display string.
         memory.write_bytes(0x101a0, b"Slot_1\0").unwrap();
         assert_eq!(
             dispatch_slot(
@@ -6104,14 +6362,16 @@ mod tests {
                 &mut memory,
                 object,
                 16,
-                GAMESAVE_PROVIDER_HANDLE,
+                provider,
                 0x101a0,
                 0x101b0,
                 0
             ),
             S_OK
         );
-        assert_eq!(memory.read_u64(0x101b0).unwrap(), GAMESAVE_CONTAINER_HANDLE);
+        let container = memory.read_u64(0x101b0).unwrap();
+        assert_ne!(container, 0);
+        assert_ne!(container, GAMESAVE_CONTAINER_HANDLE);
         let mut name = [0u8; 7];
         memory.read_bytes(0x101a0, &mut name).unwrap();
         assert_eq!(&name, b"Slot_1\0");
@@ -6122,17 +6382,349 @@ mod tests {
                 &mut memory,
                 object,
                 23,
-                GAMESAVE_CONTAINER_HANDLE,
+                container,
                 0x101a8,
                 0x101b8,
                 0
             ),
             S_OK
         );
-        assert_eq!(memory.read_u64(0x101b8).unwrap(), GAMESAVE_UPDATE_HANDLE);
+        let update = memory.read_u64(0x101b8).unwrap();
+        assert_ne!(update, 0);
+        assert_ne!(update, GAMESAVE_UPDATE_HANDLE);
         let mut display = [0u8; 10];
         memory.read_bytes(0x101a8, &mut display).unwrap();
         assert_eq!(&display, b"Chapter 1\0");
+        // Close slots release the real handles (24 update, 17
+        // container, 6 provider).
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, object, 24, update, 0, 0, 0),
+            S_OK
+        );
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, object, 17, container, 0, 0, 0),
+            S_OK
+        );
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, object, 6, provider, 0, 0, 0),
+            S_OK
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gamesave_private_read_and_enumeration_use_the_named_store() {
+        use crate::imports::{CallbackStart, CallbackStep, CallbackTask};
+        let (state, registry, _private, mut memory) = setup();
+        let root = std::env::temp_dir().join(format!(
+            "xenora-private-gamesave-{}-read",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(state.set_save_root(root.clone()));
+        let user = state
+            .xusers
+            .lock()
+            .unwrap()
+            .find_for_device_handle()
+            .unwrap();
+        let object = acquire_pair(&registry, &mut memory, &GAMESAVE_CLASS, &GAMESAVE_CLASS);
+        // Guest strings and out-cells (region 0x10000..0x12000 is mapped).
+        memory.write_bytes(0x10400, b"test-config\0").unwrap();
+        memory.write_bytes(0x10440, b"slot1\0").unwrap();
+        memory.write_bytes(0x10480, b"Slot One\0").unwrap();
+        memory.write_bytes(0x104c0, b"player\0").unwrap();
+        memory.write_bytes(0x10500, b"0123456789abcdef").unwrap();
+        memory.write_bytes(0x10540, b"absent\0").unwrap();
+        memory.write_bytes(0x10580, b"settings\0").unwrap();
+        memory.write_bytes(0x105c0, b"ab").unwrap();
+        memory.write_u64(0x10700, 0x104c0).unwrap();
+        memory.write_u64(0x10720, 0x10540).unwrap();
+        memory.write_u64(0x10740, 0x10580).unwrap();
+        // Private initialize (4/5) and create container (16).
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, object, 4, user, 0x10400, 0, 0x10180),
+            S_OK
+        );
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, object, 5, 0x10180, 0x10600, 0, 0),
+            S_OK
+        );
+        let provider = memory.read_u64(0x10600).unwrap();
+        assert_eq!(
+            dispatch_slot(
+                &registry,
+                &mut memory,
+                object,
+                16,
+                provider,
+                0x10440,
+                0x10608,
+                0
+            ),
+            S_OK
+        );
+        let container = memory.read_u64(0x10608).unwrap();
+        // Seed one blob through the named surface (the same store).
+        assert_eq!(
+            call_named(
+                &registry,
+                &mut memory,
+                "XGameSaveCreateUpdate",
+                [container, 0x10480, 0x10618, 0,]
+            ),
+            S_OK
+        );
+        let update = memory.read_u64(0x10618).unwrap();
+        assert_eq!(
+            call_named(
+                &registry,
+                &mut memory,
+                "XGameSaveSubmitBlobWrite",
+                [update, 0x104c0, 0x10500, 16,]
+            ),
+            S_OK
+        );
+        assert_eq!(
+            call_named(
+                &registry,
+                &mut memory,
+                "XGameSaveSubmitUpdate",
+                [update, 0, 0, 0]
+            ),
+            S_OK
+        );
+        // Private read (21/22): block on the stack at the begin, &count
+        // on the stack at the result. Packed header is
+        // (name ptr, size u32, data ptr) per blob.
+        assert_eq!(
+            dispatch_slot(
+                &registry,
+                &mut memory,
+                object,
+                21,
+                container,
+                0x10700,
+                1,
+                0x10200
+            ),
+            S_OK
+        );
+        assert_eq!(
+            dispatch_slot(
+                &registry,
+                &mut memory,
+                object,
+                22,
+                0x10200,
+                4096,
+                0x10800,
+                0x10620
+            ),
+            S_OK
+        );
+        assert_eq!(memory.read_u32(0x10620).unwrap(), 1);
+        let name_ptr = memory.read_u64(0x10800).unwrap();
+        assert_eq!(read_guest_cstr(&memory, name_ptr), "player");
+        assert_eq!(memory.read_u32(0x10808).unwrap(), 16);
+        let data_ptr = memory.read_u64(0x10810).unwrap();
+        let mut data = [0u8; 16];
+        memory.read_bytes(data_ptr, &mut data).unwrap();
+        assert_eq!(&data, b"0123456789abcdef");
+        // Missing blob: the begin completes and the result answers
+        // blob-not-found, never E_NOTIMPL.
+        assert_eq!(
+            dispatch_slot(
+                &registry,
+                &mut memory,
+                object,
+                21,
+                container,
+                0x10720,
+                1,
+                0x10280
+            ),
+            S_OK
+        );
+        assert_eq!(
+            dispatch_slot(
+                &registry,
+                &mut memory,
+                object,
+                22,
+                0x10280,
+                4096,
+                0x10800,
+                0x10624
+            ),
+            E_GS_BLOB_NOT_FOUND
+        );
+        assert_ne!(E_GS_BLOB_NOT_FOUND, E_NOTIMPL);
+        // Enumerate containers (slot 14 callback task): one real entry,
+        // callback invoked with its info, continuation returns S_OK.
+        let enum_args = Win64Args {
+            rcx: provider,
+            rdx: 0x11800,
+            r8: 0x11f00,
+            r9: 0,
+            rsp: 0,
+        };
+        match registry
+            .start_callback_task(
+                GAMESAVE_SLOTS,
+                &ImportName::Name("XGameSaveSlot14".to_owned()),
+                &enum_args,
+                0,
+                &mut memory,
+                0x11f80,
+            )
+            .unwrap()
+        {
+            CallbackStart::Call {
+                mut task,
+                entry,
+                args,
+            } => {
+                assert_eq!(entry, 0x11f00);
+                assert_eq!(args[1], 0x11800);
+                let info_name = memory.read_u64(args[0]).unwrap();
+                assert_eq!(read_guest_cstr(&memory, info_name), "slot1");
+                match task.resume(1, 0, &mut memory).unwrap() {
+                    CallbackStep::Return(value) => assert_eq!(value, S_OK),
+                    CallbackStep::Call { .. } => panic!("only one container seeded"),
+                }
+            }
+            CallbackStart::Return(value) => panic!("enumeration must call back, got {value:#x}"),
+        }
+        // Enumerate blobs (slot 19): the one seeded blob.
+        let enum_blobs_args = Win64Args {
+            rcx: container,
+            rdx: 0x11810,
+            r8: 0x11f00,
+            r9: 0,
+            rsp: 0,
+        };
+        match registry
+            .start_callback_task(
+                GAMESAVE_SLOTS,
+                &ImportName::Name("XGameSaveSlot19".to_owned()),
+                &enum_blobs_args,
+                0,
+                &mut memory,
+                0x11f80,
+            )
+            .unwrap()
+        {
+            CallbackStart::Call {
+                mut task,
+                entry,
+                args,
+            } => {
+                assert_eq!(entry, 0x11f00);
+                let info_name = memory.read_u64(args[0]).unwrap();
+                assert_eq!(read_guest_cstr(&memory, info_name), "player");
+                assert_eq!(memory.read_u32(args[0] + 8).unwrap(), 16);
+                match task.resume(1, 0, &mut memory).unwrap() {
+                    CallbackStep::Return(value) => assert_eq!(value, S_OK),
+                    CallbackStep::Call { .. } => panic!("only one blob seeded"),
+                }
+            }
+            CallbackStart::Return(value) => panic!("enumeration must call back, got {value:#x}"),
+        }
+        // Private submit (23/28/29): create an update, seed a second
+        // blob through the named write, submit through the private
+        // slots, then read it back through the private read slots.
+        assert_eq!(
+            dispatch_slot(
+                &registry,
+                &mut memory,
+                object,
+                23,
+                container,
+                0x10480,
+                0x10630,
+                0
+            ),
+            S_OK
+        );
+        let update2 = memory.read_u64(0x10630).unwrap();
+        assert_eq!(
+            call_named(
+                &registry,
+                &mut memory,
+                "XGameSaveSubmitBlobWrite",
+                [update2, 0x10580, 0x105c0, 2,]
+            ),
+            S_OK
+        );
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, object, 28, update2, 0x10300, 0, 0),
+            S_OK
+        );
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, object, 29, 0x10300, 0, 0, 0),
+            S_OK
+        );
+        assert_eq!(
+            dispatch_slot(
+                &registry,
+                &mut memory,
+                object,
+                21,
+                container,
+                0x10740,
+                1,
+                0x103c0
+            ),
+            S_OK
+        );
+        assert_eq!(
+            dispatch_slot(
+                &registry,
+                &mut memory,
+                object,
+                22,
+                0x103c0,
+                4096,
+                0x10800,
+                0x10628
+            ),
+            S_OK
+        );
+        assert_eq!(memory.read_u32(0x10628).unwrap(), 1);
+        assert_eq!(memory.read_u32(0x10808).unwrap(), 2);
+        let data_ptr = memory.read_u64(0x10810).unwrap();
+        let mut data = [0u8; 2];
+        memory.read_bytes(data_ptr, &mut data).unwrap();
+        assert_eq!(&data, b"ab");
+        // Close the container (17), then private delete (11/12) removes
+        // it from the same store, and close provider (6) ends the flow.
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, object, 17, container, 0, 0, 0),
+            S_OK
+        );
+        assert_eq!(
+            dispatch_slot(
+                &registry,
+                &mut memory,
+                object,
+                11,
+                provider,
+                0x10440,
+                0x10380,
+                0
+            ),
+            S_OK
+        );
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, object, 12, 0x10380, 0, 0, 0),
+            S_OK
+        );
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, object, 6, provider, 0, 0, 0),
+            S_OK
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -6167,61 +6759,11 @@ mod tests {
             E_NOTIMPL
         );
 
-        // GameSave async begins: delete 11 (block = r9), read 21 (block =
-        // first stack argument), submit 28 (block = r8); results 12/22/29
-        // report the stored error.
-        let gamesave = acquire_pair(&registry, &mut memory, &GAMESAVE_CLASS, &GAMESAVE_CLASS);
-        assert_eq!(
-            dispatch_slot(
-                &registry,
-                &mut memory,
-                gamesave,
-                11,
-                GAMESAVE_PROVIDER_HANDLE,
-                0,
-                0x10980,
-                0
-            ),
-            S_OK
-        );
-        assert_eq!(
-            dispatch_slot(&registry, &mut memory, gamesave, 12, 0x10980, 0, 0, 0),
-            E_NOTIMPL
-        );
-        assert_eq!(
-            dispatch_slot(
-                &registry,
-                &mut memory,
-                gamesave,
-                21,
-                GAMESAVE_CONTAINER_HANDLE,
-                0,
-                0,
-                0x109c0
-            ),
-            S_OK
-        );
-        assert_eq!(
-            dispatch_slot(&registry, &mut memory, gamesave, 22, 0x109c0, 0, 0, 0),
-            E_NOTIMPL
-        );
-        assert_eq!(
-            dispatch_slot(
-                &registry,
-                &mut memory,
-                gamesave,
-                28,
-                GAMESAVE_UPDATE_HANDLE,
-                0x10a00,
-                0,
-                0
-            ),
-            S_OK
-        );
-        assert_eq!(
-            dispatch_slot(&registry, &mut memory, gamesave, 29, 0x10a00, 0, 0, 0),
-            E_NOTIMPL
-        );
+        // GameSave async begins (delete 11, read 21, submit 28) no
+        // longer belong here: they alias the named exports against the
+        // real store (a missing blob answers blob-not-found, not
+        // E_NOTIMPL) and are covered by
+        // `gamesave_private_read_and_enumeration_use_the_named_store`.
     }
 
     #[test]

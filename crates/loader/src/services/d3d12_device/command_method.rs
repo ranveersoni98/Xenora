@@ -23,8 +23,11 @@ fn command_method(
     let mut deferred_fault = false;
     let result = {
         let mut o = objects.lock().unwrap();
+        // Null/unknown this: answer E_INVALIDARG the guest can handle
+        // instead of a fatal FAULT trap (macbox #120 shape: methods on
+        // not-yet-created/released objects during opening init).
         let Some(obj) = o.0.get(&a.rcx) else {
-            return Err(FAULT);
+            return Ok(INVALID);
         };
         let mut g = state.graphics.lock().unwrap();
         match (name, obj.kind) {

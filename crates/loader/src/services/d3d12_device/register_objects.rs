@@ -2459,17 +2459,19 @@ pub(super) fn register_objects(
     queue[19] = trampoline(registry, "QueueGetClockCalibration");
     // Newer console layout: Signal/Wait also at 16/17; desktop 14/15 kept.
     phoenix_queue_dual_layout_slots(&mut queue);
-    if std::env::var_os("XENORA_PHOENIX_V36_1_QUEUE_X").is_some_and(|v| v == "1") {
-        phoenix_v36_1_queue_table(
-            &mut queue,
-            unsupported,
-            trampoline(registry, "QueueExecuteX"),
-        );
-        eprintln!("[PHOENIX-V36.1-LAYOUT] extended queue slots=44 execute_x=35");
-        if std::env::var_os("XENORA_PHOENIX_V36_4_QUEUE_SYNC").is_some_and(|v| v == "1") {
-            phoenix_v36_4_queue_sync(&mut queue, unsupported);
-            eprintln!("[PHOENIX-V36.4-LAYOUT] newer queue signal=16 wait=17; timestamp=18/19");
-        }
+    // Always allocate the extended 44-slot table (unsupported-filled
+    // beyond the desktop 20): a newer-layout guest calling slot 34+
+    // on a 20-entry allocation reads adjacent heap garbage and jumps
+    // through it with no host diagnostic. Table form, not env, gates
+    // the console-only slots below.
+    phoenix_v36_1_queue_table(
+        &mut queue,
+        unsupported,
+        trampoline(registry, "QueueExecuteX"),
+    );
+    if std::env::var_os("XENORA_PHOENIX_V36_4_QUEUE_SYNC").is_some_and(|v| v == "1") {
+        phoenix_v36_4_queue_sync(&mut queue, unsupported);
+        eprintln!("[PHOENIX-V36.4-LAYOUT] newer queue signal=16 wait=17; timestamp=18/19");
     }
     // PresentX: older console layout slot 30, newer slot 32 (two methods
     // inserted before Signal shift later slots by two; xcl-mac/larp queue

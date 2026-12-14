@@ -2668,8 +2668,36 @@ pub(super) fn complete_native_offline(
     }
     {
         let mut ops = state.xasync_ops.lock().expect("XAsync operation table");
-        if ops.ops.contains_key(&block) || ops.ops.len() >= 256 {
-            return Ok(E_INVALIDARG);
+        // A completed native-offline op has no payload GetResult can
+        // consume (result_size == 0, terminal result published), so a
+        // reused stack block may Begin again: reclaim it instead of
+        // wedging every retry on this block with E_INVALIDARG forever
+        // (mirrors the provider begin reclaim above). A still-pending
+        // op owns the block and keeps rejecting.
+        if let Some(old) = ops.ops.get(&block) {
+            let reclaimable = old
+                .result
+                .is_some_and(|result| (result as u32 as i32) < 0 || old.result_size == 0);
+            if !reclaimable {
+                return Ok(E_INVALIDARG);
+            }
+            ops.ops.remove(&block);
+        }
+        if ops.ops.len() >= 256 {
+            // At the cap, evict one completed op (any reclaimable entry)
+            // rather than failing every later offline completion for the
+            // life of the process; pending ops are never evicted.
+            let victim = ops.ops.iter().find_map(|(key, old)| {
+                old.result
+                    .is_some_and(|result| (result as u32 as i32) < 0 || old.result_size == 0)
+                    .then_some(*key)
+            });
+            match victim {
+                Some(key) => {
+                    ops.ops.remove(&key);
+                }
+                None => return Ok(E_INVALIDARG),
+            }
         }
         // Publish the completed operation before the completion routine can
         // run anywhere, whatever port mode delivers it.

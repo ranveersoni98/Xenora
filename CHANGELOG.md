@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Extended the executor pool-object dump with slot objects (array at `+0x1ab0`, first 8 slots' state/word/slot-id/queued/flags fields from slot-run PE `0x144e53ef0`) to name the root task of the waited subtree. Diagnostics only, off by default.
+
 - Extended the graph-owner dump with a parent search (hash payloads whose dependent list at `+0x78` contains the wait task at `+0x618`, with each parent's `+0xf0`/`+0xe0`/`+0xce`/`+0x50` fields) and the wait task's children (`+0x90` array, count `+0x98`) head fields, to name which completion should have dispatched the waited task. Diagnostics only, off by default.
 
 - Extended the wait-task dump with its pending count (`+0x8`), latch subobject (`+0x0`) word/handle (release vfunc PE `0x1421c3b60` decs subobject `+0x68`, signalling `+0x70` when old is `0x80000001`), and the dispatch ring global state (runtime `0x15764a8e8`: count `+0x10`, flag `+0x18`, packed head `+0x20`), to locate where the dispatch chain to the executor breaks. Diagnostics only, off by default.

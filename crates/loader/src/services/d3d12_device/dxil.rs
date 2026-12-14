@@ -604,10 +604,10 @@ static DXIL_DEPTH_BOUNDS_UNAPPLIED: std::sync::atomic::AtomicUsize =
 /// topology 17 (`RECTANGLES` in larp's `draw.rs`) draws and their fate at
 /// `ListDxilDraw` (below) and `ListDrawIndexed` (`list_batch.rs`).
 ///
-/// Xenora stores no list topology (`cmd_set_primitive_topology` in
-/// `graphics/guest_exec.rs` validates and discards it) and the V44 draw
-/// expansion in `phoenix_v44_parts/impl_v44.rs` keys on the *pipeline*
-/// topology (type 19), not on this list topology -- the two values are
+/// The recorded list topology (`SetPrimitiveTopology`, applied to
+/// exec state) keys the V44 strip expansion in
+/// `phoenix_v44_parts/impl_v44.rs`, while rectangle completion there
+/// keys on the *pipeline* topology (type 19) -- the two values are
 /// separate fields (see `pipeline_stream::PrimitiveTopology`). These
 /// counters therefore only classify each draw by the most recent
 /// `ListDxilTopology` call on the same list object, mirroring larp's
@@ -625,6 +625,23 @@ static DXIL_RECT_DRAWS_RECORDED: std::sync::atomic::AtomicUsize =
 static DXIL_RECT_DRAWS_DROPPED: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 static DXIL_LIST_RECT_TOPOLOGY: Mutex<BTreeMap<u64, bool>> = Mutex::new(BTreeMap::new());
+
+/// Triangle-strip bookkeeping for the DXIL list paths. Console topology
+/// 5 is the triangle strip, a real topology the reference runtime
+/// forwards to its D3D12 list (`IASetPrimitiveTopology`), where the
+/// hardware expands it. Strip draws are recorded with their raw
+/// vertex/index count (topology state travels in the recorded
+/// `SetPrimitiveTopology` command) and expanded to a triangle list at
+/// draw staging in the V44 path; non-V44 executors reject longer
+/// strips loudly instead of drawing the wrong triangles. This map is
+/// diagnostic-size bounded like the rectangle map and never routes a
+/// draw; it only feeds the throttled `[PHOENIX-LIST-STRIP-DRAW]` count
+/// line (with the guest count) so strip shapes stay visible in logs.
+static DXIL_STRIP_TOPOLOGY_SETS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static DXIL_STRIP_DRAWS_RECORDED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static DXIL_LIST_STRIP_TOPOLOGY: Mutex<BTreeMap<u64, bool>> = Mutex::new(BTreeMap::new());
 
 /// Advance one rectangle counter and emit a `[PHOENIX-RECT]` snapshot of
 /// all four counters on its first advance and every 1024th thereafter.
@@ -669,6 +686,52 @@ fn dxil_list_is_rect_topology(list_ptr: u64) -> bool {
         .get(&list_ptr)
         .copied()
         .unwrap_or(false)
+}
+
+/// Record whether this list's most recent topology is the triangle strip
+/// (console topology 5), so the draw paths can count strip draws.
+fn dxil_note_strip_topology(list_ptr: u64, topology: u32) {
+    let is_strip = topology == 5;
+    let mut map = DXIL_LIST_STRIP_TOPOLOGY.lock().unwrap();
+    if map.len() >= 512 && !map.contains_key(&list_ptr) {
+        map.clear();
+    }
+    map.insert(list_ptr, is_strip);
+    drop(map);
+    if is_strip {
+        use std::sync::atomic::Ordering;
+        let total = DXIL_STRIP_TOPOLOGY_SETS.fetch_add(1, Ordering::Relaxed) + 1;
+        if total == 1 || total % 64 == 0 {
+            eprintln!(
+                "[PHOENIX-STRIP-TOPO] list={list_ptr:#x} sets={total} note=triangle strip recorded; expansion happens at draw staging"
+            );
+        }
+    }
+}
+
+fn dxil_list_is_strip_topology(list_ptr: u64) -> bool {
+    DXIL_LIST_STRIP_TOPOLOGY
+        .lock()
+        .unwrap()
+        .get(&list_ptr)
+        .copied()
+        .unwrap_or(false)
+}
+
+/// Count one strip draw being recorded, logging the first and every
+/// 256th thereafter. `count` is the guest vertex count (non-indexed)
+/// or index count (indexed), so the run log shows the recorded strip
+/// shapes; `strip_triangles` is the expansion size (`count - 2`, the
+/// length of `crate::graphics::triangle_strip_positions(count)`).
+fn dxil_strip_draw_recorded(list_ptr: u64, indexed: bool, count: u32) {
+    use std::sync::atomic::Ordering;
+    let total = DXIL_STRIP_DRAWS_RECORDED.fetch_add(1, Ordering::Relaxed) + 1;
+    if total == 1 || total % 256 == 0 {
+        eprintln!(
+            "[PHOENIX-LIST-STRIP-DRAW] list={list_ptr:#x} indexed={indexed} total={total} count={count} strip_triangles={} reason=triangle-strip-recorded-for-staging-expansion",
+            count.saturating_sub(2)
+        );
+    }
 }
 
 /// Re-verify an RTV/DSV slot's source resource at `OMSetRenderTargets`
@@ -1504,13 +1567,20 @@ fn dxil_method(
             Ok(0)
         }
         "ListDxilTopology" => {
-            // Console topologies: 4 triangle list, 6 triangle fan,
-            // 17 rectangles, 18 line loop, 19 quads, 20 quad strip — all
-            // execute as triangle lists (see cmd_set_primitive_topology).
-            if !matches!(a.rdx, 4 | 6 | 17 | 18 | 19 | 20) {
+            // Console topologies: 4 triangle list, 5 triangle strip,
+            // 6 triangle fan, 17 rectangles, 18 line loop, 19 quads,
+            // 20 quad strip. All but the strip execute as triangle
+            // lists (see cmd_set_primitive_topology); a strip draw is
+            // recorded with its raw count and expanded at draw
+            // staging (see `triangle_strip_positions`), never recorded
+            // here with the wrong triangle order. In provisioned-DXIL
+            // mode the topology command is the legacy single-triangle
+            // marker and strip handling is unchanged there.
+            if !matches!(a.rdx, 4 | 5 | 6 | 17 | 18 | 19 | 20) {
                 return Err(FAULT);
             }
             dxil_rect_note_topology(a.rcx, a.rdx as u32);
+            dxil_note_strip_topology(a.rcx, a.rdx as u32);
             let mut g = state.graphics.lock().unwrap();
             if dxil_mode {
                 g.record_provisioned_dxil(list_handle, C::SetProvisionedDxilTopology)
@@ -1687,6 +1757,11 @@ fn dxil_method(
         }
         "ListDxilDraw" => {
             let start_instance = a.get(4, m).map_err(ExitReason::MemoryFault)?;
+            // Triangle-strip draws record with their raw vertex count;
+            // the recorded `SetPrimitiveTopology` state expands them
+            // at staging. Counted here (after the suppression check
+            // below decides this draw is recorded at all).
+            let strip_topology = dxil_list_is_strip_topology(a.rcx);
             let rect_topology = dxil_list_is_rect_topology(a.rcx);
             if rect_topology {
                 dxil_rect_count(&DXIL_RECT_DRAWS_ATTEMPTED, "draw-attempted", a.rcx);
@@ -1733,6 +1808,13 @@ fn dxil_method(
                 });
                 return Ok(0);
             }
+            if strip_topology {
+                dxil_strip_draw_recorded(
+                    a.rcx,
+                    false,
+                    u32::try_from(a.rdx).unwrap_or(u32::MAX),
+                );
+            }
             let mut g = state.graphics.lock().unwrap();
             if dxil_mode {
                 if a.rdx != 3 || a.r8 != 1 || a.r9 != 0 || start_instance != 0 {
@@ -1777,6 +1859,61 @@ mod rect_topology_diagnostic_tests {
         dxil_rect_note_topology(RECT_LIST, 4);
         assert!(!dxil_list_is_rect_topology(RECT_LIST));
     }
+
+    /// Console topology 5 is the triangle strip: it is recorded per list
+    /// so the draw paths can count strip draws, and any other topology
+    /// clears the mark.
+    #[test]
+    fn strip_topology_map_tracks_latest_topology_per_list() {
+        const STRIP_LIST: u64 = 0xf000_0011;
+        const LIST_LIST: u64 = 0xf000_0012;
+        dxil_note_strip_topology(STRIP_LIST, 5);
+        dxil_note_strip_topology(LIST_LIST, 4);
+        assert!(dxil_list_is_strip_topology(STRIP_LIST));
+        assert!(!dxil_list_is_strip_topology(LIST_LIST));
+        assert!(!dxil_list_is_strip_topology(0xf000_0013));
+        dxil_note_strip_topology(STRIP_LIST, 17);
+        assert!(!dxil_list_is_strip_topology(STRIP_LIST));
+    }
+
+    /// Hand-derived triangle-strip expansion: successive triangles
+    /// share an edge and alternate winding, giving
+    /// `(0,1,2), (2,1,3), (2,3,4), (4,3,5), ...`. Fewer than three
+    /// vertices form no triangle, and there is no restart: every
+    /// consecutive triple contributes, so a repeated guest vertex
+    /// yields degenerate seam triangles rather than a new strip.
+    #[test]
+    fn strip_triangle_positions_expand_with_alternate_winding() {
+        // The canonical expansion lives in the graphics module
+        // (`crate::graphics::triangle_strip_positions`); the V44
+        // staging expansion uses the same definition.
+        let collect =
+            |count: u32| crate::graphics::triangle_strip_positions(count).collect::<Vec<_>>();
+        assert_eq!(collect(0), Vec::<[u32; 3]>::new());
+        assert_eq!(collect(1), Vec::<[u32; 3]>::new());
+        assert_eq!(collect(2), Vec::<[u32; 3]>::new());
+        assert_eq!(collect(3), vec![[0, 1, 2]]);
+        assert_eq!(collect(4), vec![[0, 1, 2], [2, 1, 3]]);
+        assert_eq!(collect(5), vec![[0, 1, 2], [2, 1, 3], [2, 3, 4]]);
+        assert_eq!(
+            collect(7),
+            vec![[0, 1, 2], [2, 1, 3], [2, 3, 4], [4, 3, 5], [4, 5, 6]]
+        );
+        // The length is `count - 2` (saturating), as the recorded-draw
+        // log reports it. The iterator is lazy: the first triangles
+        // of an absurd count are still O(1).
+        let mut first = crate::graphics::triangle_strip_positions(u32::MAX);
+        assert_eq!(first.next(), Some([0, 1, 2]));
+        assert_eq!(first.next(), Some([2, 1, 3]));
+        for count in [0u32, 1, 2, 3, 4, 9] {
+            assert_eq!(
+                crate::graphics::triangle_strip_positions(count).count(),
+                count.saturating_sub(2) as usize,
+                "count={count}"
+            );
+        }
+    }
+
 }
 
 #[cfg(test)]

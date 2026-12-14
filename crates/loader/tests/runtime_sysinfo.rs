@@ -67,6 +67,16 @@ fn system_time(guest: &Guest, address: u64) -> [u16; 8] {
     std::array::from_fn(|index| guest.u16_at(address + 2 * index as u64))
 }
 
+/// Processor count of the default profile (host parallelism capped),
+/// clamped as the guest-visible reporting clamps it.
+fn default_processors() -> u32 {
+    GuestSystemProfile::default().processors.clamp(1, 64)
+}
+
+fn default_processor_mask() -> u64 {
+    u64::MAX >> (64 - default_processors())
+}
+
 fn write_system_time(guest: &mut Guest, address: u64, fields: [u16; 8]) {
     for (index, field) in fields.into_iter().enumerate() {
         guest
@@ -87,8 +97,8 @@ fn system_info_reports_the_simulated_guest_machine() {
         assert_eq!(guest.u32_at(info + 4), 4096); // dwPageSize
         assert_eq!(guest.u64_at(info + 8), 0x1_0000);
         assert_eq!(guest.u64_at(info + 16), 0x7fff_fffe_ffff);
-        assert_eq!(guest.u64_at(info + 24), 1); // dwActiveProcessorMask
-        assert_eq!(guest.u32_at(info + 32), 1); // dwNumberOfProcessors
+        assert_eq!(guest.u64_at(info + 24), default_processor_mask()); // dwActiveProcessorMask
+        assert_eq!(guest.u32_at(info + 32), default_processors()); // dwNumberOfProcessors
         assert_eq!(guest.u32_at(info + 36), 8664); // PROCESSOR_AMD_X8664
         assert_eq!(guest.u32_at(info + 40), 65_536); // dwAllocationGranularity
         assert_eq!(guest.u32_at(info + 44), 0); // no simulated CPU model
@@ -150,7 +160,7 @@ fn legacy_processor_topology_reports_one_node_core_and_package() {
     assert_eq!(guest.u32_at(size), 96);
     for (index, relationship) in [1u32, 0, 3].into_iter().enumerate() {
         let record = buffer + index as u64 * 32;
-        assert_eq!(guest.u64_at(record), 1); // processor 0
+        assert_eq!(guest.u64_at(record), default_processor_mask());
         assert_eq!(guest.u32_at(record + 8), relationship);
     }
     assert_eq!(guest.u32_at(buffer + 16), 0); // NUMA node zero
@@ -367,20 +377,33 @@ fn version_directories_name_and_processors_describe_the_simulated_machine() {
     assert_eq!(guest.call("GetLastError", &[]), 111);
     assert_eq!(guest.u32_at(SCRATCH), 7);
 
-    // Processors: one, in one group.
-    assert_eq!(guest.call("GetActiveProcessorCount", &[0]), 1);
-    assert_eq!(guest.call("GetActiveProcessorCount", &[0xffff]), 1);
+    // Processors: the default profile count, in one group.
+    assert_eq!(
+        guest.call("GetActiveProcessorCount", &[0]),
+        u64::from(default_processors())
+    );
+    assert_eq!(
+        guest.call("GetActiveProcessorCount", &[0xffff]),
+        u64::from(default_processors())
+    );
     assert_eq!(guest.call("GetActiveProcessorCount", &[7]), 0);
     assert_eq!(
         guest.call("GetProcessAffinityMask", &[u64::MAX, SCRATCH, SCRATCH + 8]),
         1
     );
-    assert_eq!(guest.u64_at(SCRATCH), 1);
-    assert_eq!(guest.u64_at(SCRATCH + 8), 1);
-    assert_eq!(guest.call("SetThreadAffinityMask", &[0, 1]), 1);
+    assert_eq!(guest.u64_at(SCRATCH), default_processor_mask());
+    assert_eq!(guest.u64_at(SCRATCH + 8), default_processor_mask());
+    // A subset mask succeeds and reports the previous (full) mask.
+    assert_eq!(
+        guest.call("SetThreadAffinityMask", &[0, 1]),
+        default_processor_mask()
+    );
     assert_eq!(guest.call("SetThreadAffinityMask", &[0, 0]), 0);
     assert_eq!(guest.call("GetLastError", &[]), 87);
-    assert_eq!(guest.call("SetThreadAffinityMask", &[0, 2]), 0);
+    assert_eq!(
+        guest.call("SetThreadAffinityMask", &[0, 1u64 << default_processors()]),
+        0
+    );
 
     // The topology: core then package entries of 48 bytes each.
     guest.memory.write_u32(SCRATCH, 0).unwrap();
@@ -400,6 +423,6 @@ fn version_directories_name_and_processors_describe_the_simulated_machine() {
     );
     assert_eq!(guest.u32_at(SCRATCH + 0x100), 0); // core first
     assert_eq!(guest.u32_at(SCRATCH + 0x104), 48);
-    assert_eq!(guest.u64_at(SCRATCH + 0x100 + 32), 1);
+    assert_eq!(guest.u64_at(SCRATCH + 0x100 + 32), default_processor_mask());
     assert_eq!(guest.u32_at(SCRATCH + 0x100 + 48), 3); // package second
 }

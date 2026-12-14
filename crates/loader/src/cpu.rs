@@ -852,16 +852,17 @@ pub struct ExecutionResult {
 /// armed. The interpreter observes every instruction, so its return
 /// watch remains exact.
 ///
-/// Layout/gates, from the larp evidence supplied with the task (struct
-/// field widths are the natural reading of that shorthand and every check
+/// Layout/gates, from the larp evidence supplied with the task (every check
 /// fails closed to "no spans" on an unreadable field): player frames are
 /// gated, in order, on `no_textures` (byte at +408, must be 0), `state`
-/// (u32 at +452, must be 9 = playing) and `set` (u32 at +108, must be
-/// < 3). Plane descriptors live in sets based at player +112, stride 80
-/// per set and 16 per plane (hence 5 slots per set; slots beyond the real
-/// plane count are filtered by the same nonzero predicate). A plane is
-/// present iff `buffer` (u64 at descriptor +0) and `alloc` (u64 at
-/// descriptor +8) are both nonzero and the buffer is readable.
+/// (byte at +452, must be 9 = playing; bytes +453..455 are not part of the
+/// field) and `set` (u32 at +108, must be < 3). Plane descriptors live in
+/// sets based at player +112, stride 80 per set and 16 per plane (hence 5
+/// slots per set; slots beyond the real plane count are filtered by the
+/// same nonzero predicate). A plane is present iff `buffer` (u64 at
+/// descriptor +0) and `alloc` (u32 at descriptor +8; the u32 pitch at +12
+/// is not part of the presence predicate) are both nonzero and the buffer
+/// is readable.
 pub(crate) const BINK_WRITEBACK_RVA: u64 = 0x0532_F140;
 /// Preferred image base of the observed build (VA 0x14532F140 at RVA above).
 const BINK_WRITEBACK_PREFERRED_VA: u64 = 0x1453_2F140;
@@ -871,7 +872,7 @@ const BINK_PLAYER_SET_OFFSET: u64 = 108;
 const BINK_PLAYER_SETS_OFFSET: u64 = 112;
 const BINK_PLAYER_NO_TEXTURES_OFFSET: u64 = 408;
 const BINK_PLAYER_STATE_OFFSET: u64 = 452;
-const BINK_PLAYER_STATE_PLAYING: u32 = 9;
+const BINK_PLAYER_STATE_PLAYING: u8 = 9;
 const BINK_SET_STRIDE: u64 = 80;
 const BINK_PLANE_STRIDE: u64 = 16;
 const BINK_PLANES_PER_SET: u64 = BINK_SET_STRIDE / BINK_PLANE_STRIDE;
@@ -888,10 +889,20 @@ const BINK_MAX_QUEUED_SPANS: usize = 1024;
 /// [`crate::graphics::GraphicsContext::note_guest_write`] epoch-bump
 /// overlap when a resource's guest backing is the plane buffer itself
 /// (the known Bink shape), and no larger extent is claimed.
+///
+/// `pitch` (descriptor +12) and `plane` (slot index within the set: the
+/// fixture's assumed Y, cR, cB, A, unknown order) ride along purely as
+/// diagnostics for the drain's `feed_bink_plane` entry trace: pitch is
+/// the first-run discriminator between a full-width plane (luma or an
+/// RGBA row), a half-width chroma plane, and an unfilled descriptor
+/// (pitch 0). Neither feeds any admission gate — presence stays
+/// buffer+alloc nonzero, exactly as before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BinkPlaneSpan {
     pub address: u64,
     pub len: u64,
+    pub pitch: u32,
+    pub plane: u64,
 }
 
 /// An armed entry awaiting its return.
@@ -928,16 +939,28 @@ static BINK_WATCH_ENABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static BINK_WATCH_PROBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
-/// The intercept is opt-in via `XENORA_BINK_WRITEBACK_WATCH` (presence) and
-/// dormant otherwise, so the per-instruction check is one atomic load.
+/// Env semantics for the watch gate: on by default, opt out only with
+/// `XENORA_BINK_WRITEBACK_WATCH=0`. Any other value (including empty) and
+/// an unset variable keep the watch on.
+fn bink_writeback_watch_enabled_value(value: Option<&std::ffi::OsStr>) -> bool {
+    value != Some(std::ffi::OsStr::new("0"))
+}
+
+/// The intercept is on by default; `XENORA_BINK_WRITEBACK_WATCH=0` is the
+/// documented opt-out (see [`bink_writeback_watch_enabled_value`]). The
+/// steady-state per-instruction check is one atomic load once the probe
+/// has latched enabled; the opt-out state re-reads the latched probe.
 pub(crate) fn bink_writeback_watch_enabled() -> bool {
     if BINK_WATCH_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
-    // Disabled steady state: one atomic load plus the latched probe
+    // Opted-out steady state: one atomic load plus the latched probe
     // (the previous form re-loaded the atomic a second time here).
-    let probed = *BINK_WATCH_PROBED
-        .get_or_init(|| std::env::var_os("XENORA_BINK_WRITEBACK_WATCH").is_some());
+    let probed = *BINK_WATCH_PROBED.get_or_init(|| {
+        bink_writeback_watch_enabled_value(
+            std::env::var_os("XENORA_BINK_WRITEBACK_WATCH").as_deref(),
+        )
+    });
     if probed {
         BINK_WATCH_ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -948,6 +971,64 @@ pub(crate) fn bink_writeback_watch_enabled() -> bool {
 pub(crate) fn force_bink_writeback_watch_enabled_for_test() {
     BINK_WATCH_ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
+
+/// Research override: `XENORA_FORCE_INTRO_SPLASH=1` clears this title
+/// build's "skip introductory splash" byte immediately before the
+/// guest's own splash driver runs.
+///
+/// Static trace of the title: the driver at RVA `0x81b270` calls the
+/// predicate at RVA `0x1c1ace0`, which is a bare load of the byte at
+/// RVA `0x684841e`; a nonzero answer jumps past the splash create call
+/// (`0x2258cc0`) and the surrounding setup. The byte is initialized to
+/// `1` in the image and is recomputed to `1` by the boot updater at
+/// RVA `0x2236c90` from a service-registry query that answers "absent"
+/// on this load, so the guest never runs its splash path. Writing `0`
+/// at the driver's block entry makes the driver's own predicate read
+/// `0` and take the create branch; no code is patched and nothing else
+/// is forced. Off by default; the environment read is latched once and
+/// the per-watch-hit cost when disabled is one atomic load.
+pub(crate) fn force_intro_splash_before_block(memory: &mut GuestMemory, rip: u64) {
+    static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static PROBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        let probed = *PROBED.get_or_init(|| {
+            matches!(
+                std::env::var_os("XENORA_FORCE_INTRO_SPLASH")
+                    .as_deref()
+                    .and_then(|value| value.to_str()),
+                Some("1") | Some("true")
+            )
+        });
+        if !probed {
+            return;
+        }
+        ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let Some(image) = memory.main_image else {
+        return;
+    };
+    if rip != image.base.saturating_add(INTRO_SPLASH_DRIVER_RVA) {
+        return;
+    }
+    let skip = image.base.saturating_add(INTRO_SPLASH_SKIP_RVA);
+    if memory.read_u8(skip).ok() != Some(1) {
+        return;
+    }
+    if memory.write_bytes(skip, &[0]).is_ok() {
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!(
+                "[phoenix-cix] intro splash forced: cleared skip byte at {skip:#x} before the splash driver at {rip:#x} (XENORA_FORCE_INTRO_SPLASH=1)"
+            );
+        }
+    }
+}
+
+/// Runtime VA (image-relative) of the splash driver, and image-relative
+/// address of the byte its predicate reads (see
+/// [`force_intro_splash_before_block`]).
+const INTRO_SPLASH_DRIVER_RVA: u64 = 0x81b270;
+const INTRO_SPLASH_SKIP_RVA: u64 = 0x684841e;
 
 /// Guest VA of the writeback function: main-image base + RVA when the image
 /// is known (and the RVA lies inside it), else the preferred VA.
@@ -974,15 +1055,23 @@ fn bink_read_u32(memory: &GuestMemory, player: u64, offset: u64) -> Option<u32> 
         .and_then(|at| memory.read_u32(at).ok())
 }
 
+fn bink_read_u8(memory: &GuestMemory, base: u64, offset: u64) -> Option<u8> {
+    base.checked_add(offset).and_then(|at| {
+        let mut byte = [0u8; 1];
+        memory.read_bytes(at, &mut byte).ok().map(|()| byte[0])
+    })
+}
+
 /// Snapshot the player's currently-selected set's present planes.
 ///
 /// Gates apply in order — `no_textures` byte at +408 must be 0, `state`
-/// u32 at +452 must be 9 (playing), `set` u32 at +108 must be < 3 — then
+/// byte at +452 must be 9 (playing), `set` u32 at +108 must be < 3 — then
 /// each plane descriptor (sets at +112, set stride 80, plane stride 16) is
-/// read with `read_bytes`; a plane is present iff buffer (+0) and alloc
-/// (+8) are nonzero and one byte at the buffer is readable. Any unreadable
-/// field fails closed to no spans for that gate/plane. Read-only: guest
-/// memory and register state are never modified.
+/// read with `read_bytes`; a plane is present iff buffer (u64 at +0) and
+/// alloc (u32 at +8; pitch u32 at +12 ignored) are nonzero and one byte at
+/// the buffer is readable. Any unreadable field fails closed to no spans
+/// for that gate/plane. Read-only: guest memory and register state are
+/// never modified.
 pub(crate) fn snapshot_bink_writeback_planes(
     memory: &GuestMemory,
     player: u64,
@@ -990,16 +1079,10 @@ pub(crate) fn snapshot_bink_writeback_planes(
     if player == 0 {
         return Vec::new();
     }
-    let no_textures = player
-        .checked_add(BINK_PLAYER_NO_TEXTURES_OFFSET)
-        .and_then(|at| {
-            let mut byte = [0u8; 1];
-            memory.read_bytes(at, &mut byte).ok().map(|()| byte[0])
-        });
-    if no_textures != Some(0) {
+    if bink_read_u8(memory, player, BINK_PLAYER_NO_TEXTURES_OFFSET) != Some(0) {
         return Vec::new();
     }
-    if bink_read_u32(memory, player, BINK_PLAYER_STATE_OFFSET) != Some(BINK_PLAYER_STATE_PLAYING) {
+    if bink_read_u8(memory, player, BINK_PLAYER_STATE_OFFSET) != Some(BINK_PLAYER_STATE_PLAYING) {
         return Vec::new();
     }
     let Some(set) = bink_read_u32(memory, player, BINK_PLAYER_SET_OFFSET) else {
@@ -1024,7 +1107,9 @@ pub(crate) fn snapshot_bink_writeback_planes(
             continue;
         }
         let buffer = u64::from_le_bytes(bytes[0..8].try_into().expect("8 buffer bytes"));
-        let alloc = u64::from_le_bytes(bytes[8..16].try_into().expect("8 alloc bytes"));
+        // Alloc is a u32 at +8; the u32 at +12 is pitch, not presence.
+        let alloc = u32::from_le_bytes(bytes[8..12].try_into().expect("4 alloc bytes"));
+        let pitch = u32::from_le_bytes(bytes[12..16].try_into().expect("4 pitch bytes"));
         if buffer == 0 || alloc == 0 {
             continue;
         }
@@ -1035,6 +1120,8 @@ pub(crate) fn snapshot_bink_writeback_planes(
         spans.push(BinkPlaneSpan {
             address: buffer,
             len: 1,
+            pitch,
+            plane,
         });
     }
     spans
@@ -1047,9 +1134,12 @@ pub(crate) fn take_bink_writeback_spans() -> Vec<BinkPlaneSpan> {
     BINK_WRITEBACK_SPANS.with(|queue| queue.borrow_mut().drain(..).collect())
 }
 
-/// Drain every queued writeback span into `graphics`, bumping the
-/// guest-write epoch of each overlapping guest-backed resource via
-/// [`apply_bink_writeback_spans`]. Returns the bumped handles. An empty
+/// Drain every queued writeback span into `graphics`: first feed each
+/// plane address to
+/// [`crate::graphics::GraphicsContext::feed_bink_plane`] (which may bind
+/// a tiled-size GPU-mapped texture to the plane buffer in `memory`), then
+/// bump the guest-write epoch of each overlapping guest-backed resource
+/// via [`apply_bink_writeback_spans`]. Returns the bumped handles. An empty
 /// queue returns immediately without locking the graphics context, so
 /// the per-slice call site pays one thread-local peek in the common
 /// case where no watch return fired.
@@ -1087,6 +1177,7 @@ pub(crate) fn take_bink_writeback_spans() -> Vec<BinkPlaneSpan> {
 /// covering anything neither can key.
 pub(crate) fn drain_bink_writeback_spans(
     graphics: &std::sync::Mutex<crate::graphics::GraphicsContext>,
+    memory: &GuestMemory,
 ) -> Vec<crate::graphics::GraphicsHandle> {
     let queued = BINK_WRITEBACK_SPANS.with(|queue| !queue.borrow().is_empty());
     if !queued {
@@ -1101,15 +1192,20 @@ pub(crate) fn drain_bink_writeback_spans(
         Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
     };
     let spans = take_bink_writeback_spans();
-    apply_bink_writeback_spans(&mut graphics, &spans)
+    apply_bink_writeback_spans(&mut graphics, memory, &spans)
 }
 
 /// Apply queued/fresh Bink plane spans to a graphics context: each span
-/// bumps the guest-write epoch of overlapping guest-backed resources via
+/// first feeds its plane address through
+/// [`crate::graphics::GraphicsContext::feed_bink_plane`] against
+/// `memory` (binding a not-yet-backed tiled-size GPU-mapped texture to
+/// the plane buffer when the recorded shape proves it), then bumps the
+/// guest-write epoch of overlapping guest-backed resources via
 /// [`crate::graphics::GraphicsContext::note_guest_write`], which is what
 /// invalidates sampled-texture cache entries keyed on
-/// `(handle, guest_write_epoch)`. Returns the bumped handles (unordered,
-/// one entry per span-resource hit).
+/// `(handle, guest_write_epoch)`. Feed runs first so a texture bound by
+/// this very span still receives its epoch bump. Returns the bumped
+/// handles (unordered, one entry per span-resource hit).
 ///
 /// Limit: neither the interpreter step nor the DBT dispatcher owns a
 /// `GraphicsContext` (it lives behind the services layer), so this cannot
@@ -1119,13 +1215,62 @@ pub(crate) fn drain_bink_writeback_spans(
 /// DBT dispatcher block entries.
 pub(crate) fn apply_bink_writeback_spans(
     graphics: &mut crate::graphics::GraphicsContext,
+    memory: &GuestMemory,
     spans: &[BinkPlaneSpan],
 ) -> Vec<crate::graphics::GraphicsHandle> {
     let mut bumped = Vec::new();
     for span in spans {
+        let _ = graphics.feed_bink_plane(memory, span.address, span.pitch, span.plane);
         bumped.extend(graphics.note_guest_write(span.address, span.len));
     }
     bumped
+}
+
+/// Capped diagnostic for a writeback return that queued no planes: print
+/// the three snapshot gates (read-only, same offsets as
+/// [`snapshot_bink_writeback_planes`]) plus the raw present-plane count
+/// the selected set would have contributed had the gates passed, so a
+/// `present_planes=0` return names its failing gate instead of staying
+/// blind. First eight empty returns only; never faults the guest.
+fn bink_writeback_gate_trace(memory: &GuestMemory, player: u64) {
+    static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 8 {
+        return;
+    }
+    let no_textures = bink_read_u8(memory, player, BINK_PLAYER_NO_TEXTURES_OFFSET);
+    let state = bink_read_u8(memory, player, BINK_PLAYER_STATE_OFFSET);
+    let set = bink_read_u32(memory, player, BINK_PLAYER_SET_OFFSET);
+    let raw_present_planes = match set.filter(|set| *set < 3) {
+        Some(set) => {
+            let set_base = player
+                .checked_add(BINK_PLAYER_SETS_OFFSET)
+                .and_then(|base| base.checked_add(u64::from(set) * BINK_SET_STRIDE));
+            let mut raw = 0u64;
+            if let Some(set_base) = set_base {
+                for plane in 0..BINK_PLANES_PER_SET {
+                    let Some(desc) = set_base.checked_add(plane * BINK_PLANE_STRIDE) else {
+                        continue;
+                    };
+                    let mut bytes = [0u8; 16];
+                    if memory.read_bytes(desc, &mut bytes).is_err() {
+                        continue;
+                    }
+                    let buffer =
+                        u64::from_le_bytes(bytes[0..8].try_into().expect("8 buffer bytes"));
+                    let alloc = u32::from_le_bytes(bytes[8..12].try_into().expect("4 alloc bytes"));
+                    if buffer != 0 && alloc != 0 {
+                        raw += 1;
+                    }
+                }
+            }
+            raw
+        }
+        None => 0,
+    };
+    eprintln!(
+        "[bink-writeback-gates] player={player:#x} no_textures={no_textures:?} \
+         state={state:?} set={set:?} raw_present_planes={raw_present_planes}"
+    );
 }
 
 /// Bink writeback watch at one instruction/block-entry boundary: arms on
@@ -1143,6 +1288,19 @@ pub(crate) fn bink_writeback_before_block(cpu: &CpuState, memory: &GuestMemory) 
     let rip = cpu.rip;
     if rip == func_va {
         if !bink_writeback_traps_match(memory, func_va) {
+            // The guest reached the writeback entry but the build-hash
+            // trap bytes do not match, so the watch stays dormant and
+            // queues nothing. Capped (first 8): this is the discriminator
+            // between "writeback never called" (no entry line at all)
+            // and "called but trap-gated out on this build" in a run log.
+            static TRAP_MISMATCH_LOGGED: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            if TRAP_MISMATCH_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                eprintln!(
+                    "[bink-writeback] entry-trap-mismatch rip={rip:#x} func_va={func_va:#x} player={:#x} (watch not armed)",
+                    cpu.get(Register::Rcx)
+                );
+            }
             return;
         }
         let rsp = cpu.get(Register::Rsp);
@@ -1203,6 +1361,7 @@ pub(crate) fn bink_writeback_before_block(cpu: &CpuState, memory: &GuestMemory) 
         spans.len()
     );
     if spans.is_empty() {
+        bink_writeback_gate_trace(memory, matched.player);
         return;
     }
     BINK_WRITEBACK_SPANS.with(|queue| {
@@ -1408,6 +1567,384 @@ pub(crate) fn guest_int3_sightings_for_test(rip: u64, teb: u64) -> Option<u64> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(&(rip, teb))
         .copied()
+}
+
+/// Deepest caller chain [`guest_call_chain`] reports. Bounds the walk so a
+/// corrupt or self-referential guest stack cannot make a fault report
+/// unbounded.
+pub(crate) const GUEST_CALL_CHAIN_MAX_FRAMES: usize = 16;
+/// Stack qwords [`guest_call_chain`] scans for call-preceded return addresses
+/// when the metadata walk stops early. 2 KiB, one qword read each.
+pub(crate) const GUEST_CALL_SCAN_SLOTS: u64 = 256;
+/// Most stack-scan candidates reported.
+pub(crate) const GUEST_CALL_SCAN_MAX_CANDIDATES: usize = 8;
+/// Bytes behind a return address searched for the `call` that produced it.
+const GUEST_CALL_BACKTRACK: u64 = crate::x86_decode::MAX_INSTRUCTION_LEN as u64;
+
+/// One caller named by the bounded guest call-chain walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GuestCallFrame {
+    /// The return address the callee returns to.
+    pub(crate) return_address: u64,
+    /// The frame's stack pointer before the step. For `from_unwind_metadata`
+    /// frames this is the frame base, not the slot that holds the return
+    /// address: the unwind codes name that slot at some offset above it, which
+    /// this walk deliberately does not decode. For leaf-fallback frames the
+    /// qword read at this exact address was the return address.
+    pub(crate) frame_rsp: u64,
+    /// True when a `.pdata` unwind entry produced the frame; false is the leaf
+    /// fallback (the qword at RSP taken as the return address).
+    pub(crate) from_unwind_metadata: bool,
+}
+
+/// A stack qword that is exactly the end of a `call` instruction: a candidate
+/// return address, not proof, because the qword may be stale data from an
+/// earlier call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GuestCallCandidate {
+    pub(crate) stack_slot: u64,
+    pub(crate) return_address: u64,
+}
+
+/// Result of one bounded fault-report walk.
+#[derive(Debug)]
+pub(crate) struct GuestCallChain {
+    pub(crate) frames: Vec<GuestCallFrame>,
+    /// Why the walk stopped. One of `depth-limit`, `chain-end`,
+    /// `unreadable-stack`, `no-progress`, `not-code`,
+    /// `unwind-metadata-rejected` or `unwind-metadata-unreadable`.
+    pub(crate) stop: &'static str,
+    /// Call-preceded stack qwords, gathered only when the walk stopped before
+    /// the depth cap. Empty when the chain reached the cap.
+    pub(crate) scan: Vec<GuestCallCandidate>,
+}
+
+/// The `[begin, end)` guest virtual span of the `.pdata` function covering
+/// `pc`, when the image registered an exception directory. `None` covers leaf
+/// functions without unwind data and addresses in no registered image.
+pub(crate) fn guest_function_span(memory: &GuestMemory, pc: u64) -> Option<(u64, u64)> {
+    let (base, entry) = crate::exceptions::lookup(memory, pc).ok().flatten()?;
+    let begin = u64::from(memory.read_u32(entry).ok()?);
+    let end = u64::from(memory.read_u32(entry + 4).ok()?);
+    Some((base.checked_add(begin)?, base.checked_add(end)?))
+}
+
+/// Image-relative offset of `pc` in the main image, when that image is known
+/// and covers the address.
+pub(crate) fn guest_image_rva(memory: &GuestMemory, pc: u64) -> Option<u64> {
+    memory.main_image.and_then(|image| {
+        pc.checked_sub(image.base)
+            .filter(|offset| image.size == 0 || *offset < u64::from(image.size))
+    })
+}
+
+/// Whether the byte immediately before `return_address` ends a `call`
+/// instruction. Decoded backwards with the shared decoder: of the at most 15
+/// start offsets, one must decode to a `call` that ends exactly at the
+/// return address. This is the same structural test a profiler uses; it
+/// cannot prove the qword belongs to a live frame, so callers label the
+/// result a candidate.
+fn guest_call_precedes(memory: &GuestMemory, return_address: u64) -> bool {
+    let Some(start) = return_address.checked_sub(GUEST_CALL_BACKTRACK) else {
+        return false;
+    };
+    (start..return_address).any(|at| {
+        decode(at, |address| memory.fetch_instruction_byte(address)).is_ok_and(|insn| {
+            insn.next_rip() == return_address && insn.op == crate::x86_table::Op::Call
+        })
+    })
+}
+
+/// Walk the guest call chain for a fault report.
+///
+/// This is the model the guest-visible `RtlCaptureStackBackTrace` already uses
+/// (`exceptions_parts/backtrace_register.rs`): when `.pdata` describes the
+/// current RIP, `virtual_unwind` undoes the frame and pops the return address;
+/// otherwise the qword at RSP is taken as the return address and the frame is
+/// marked as the leaf fallback, because a function without unwind data may
+/// keep locals below its return address. RSP must strictly increase, so a
+/// corrupt cycle stops the walk. The walk reads guest memory only, never
+/// writes it, never raises an exception and never changes the fault. An
+/// unreadable slot, a zero or sentinel-page return address, a non-executable
+/// return address, rejected unwind metadata and the depth cap each end the
+/// walk with a named `stop`.
+///
+/// When the walk stops before the depth cap, a bounded scan of the stack
+/// window follows. It reports qwords that are exactly the end of a `call`
+/// instruction, which is evidence of a return address but not proof.
+pub(crate) fn guest_call_chain(cpu: &CpuState, memory: &GuestMemory) -> GuestCallChain {
+    let mut frame = cpu.clone();
+    let mut frames = Vec::new();
+    let mut stop = "depth-limit";
+    while frames.len() < GUEST_CALL_CHAIN_MAX_FRAMES {
+        let rsp = frame.get(Register::Rsp);
+        let rip = frame.rip;
+        let mut next = frame;
+        let from_unwind_metadata = match crate::exceptions::lookup(memory, rip) {
+            Ok(Some((base, entry))) => {
+                match crate::exceptions::virtual_unwind(memory, base, entry, &mut next, 0) {
+                    Ok(_) => true,
+                    Err(_) => {
+                        stop = "unwind-metadata-rejected";
+                        break;
+                    }
+                }
+            }
+            Ok(None) => {
+                let Ok(value) = memory.read_u64(rsp) else {
+                    stop = "unreadable-stack";
+                    break;
+                };
+                let Some(after) = rsp.checked_add(8) else {
+                    stop = "no-progress";
+                    break;
+                };
+                next.rip = value;
+                next.set(Register::Rsp, after);
+                false
+            }
+            Err(_) => {
+                stop = "unwind-metadata-unreadable";
+                break;
+            }
+        };
+        let next_rsp = next.get(Register::Rsp);
+        if next_rsp <= rsp {
+            stop = "no-progress";
+            break;
+        }
+        let return_address = next.rip;
+        if return_address == 0 || return_address & !0xFFF == crate::imports::RETURN_SENTINEL_PAGE {
+            stop = "chain-end";
+            break;
+        }
+        if memory.fetch_instruction_byte(return_address).is_err() {
+            stop = "not-code";
+            break;
+        }
+        frames.push(GuestCallFrame {
+            return_address,
+            frame_rsp: rsp,
+            from_unwind_metadata,
+        });
+        frame = next;
+    }
+
+    let mut scan = Vec::new();
+    if stop != "depth-limit" {
+        let rsp = cpu.get(Register::Rsp);
+        for index in 0..GUEST_CALL_SCAN_SLOTS {
+            let Some(slot) = rsp.checked_add(index * 8) else {
+                break;
+            };
+            let Ok(value) = memory.read_u64(slot) else {
+                break;
+            };
+            if value == 0
+                || value & !0xFFF == crate::imports::RETURN_SENTINEL_PAGE
+                || frames.iter().any(|frame| frame.return_address == value)
+                || memory.fetch_instruction_byte(value).is_err()
+            {
+                continue;
+            }
+            if guest_call_precedes(memory, value) {
+                scan.push(GuestCallCandidate {
+                    stack_slot: slot,
+                    return_address: value,
+                });
+                if scan.len() == GUEST_CALL_SCAN_MAX_CANDIDATES {
+                    break;
+                }
+            }
+        }
+    }
+
+    GuestCallChain { frames, stop, scan }
+}
+
+#[cfg(test)]
+mod guest_call_chain_tests {
+    //! Expected values are worked by hand from the x64 unwind rules and the
+    //! `call rel32` encoding, not taken from a run. The synthetic image is the
+    //! same layout the exception-dispatch tests use: one `.pdata` function
+    //! whose prolog is `push rbp; push rbx; sub rsp, 0x28`, so its return
+    //! address sits at `rsp + 0x38`.
+    use super::{GUEST_CALL_CHAIN_MAX_FRAMES, guest_call_chain, guest_function_span};
+    use crate::cpu::{CpuState, Register};
+    use crate::exceptions::register_exception_directory;
+    use crate::memory::{GuestMemory, MemoryPermissions};
+
+    const BASE: u64 = 0x1_4000_0000;
+    const IMAGE: u32 = 0x4000;
+    const STACK: u64 = 0x10_0000;
+    const BEGIN: u64 = 0x1000;
+    const INFO: u64 = 0x2000;
+    /// Caller addresses used by the tests; `ret` filler lives there.
+    const CALLER: u64 = 0x1200;
+    const CALLER2: u64 = 0x1300;
+
+    /// PE headers naming an exception directory at `rva`, `size`.
+    fn headers(rva: u32, size: u32) -> Vec<u8> {
+        let mut bytes = vec![0; 0x40 + 24 + 240];
+        bytes[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        bytes[0x40 + 4 + 16..0x40 + 4 + 18].copy_from_slice(&240u16.to_le_bytes());
+        let optional = 0x40 + 24;
+        bytes[optional + 108..optional + 112].copy_from_slice(&16u32.to_le_bytes());
+        bytes[optional + 136..optional + 140].copy_from_slice(&rva.to_le_bytes());
+        bytes[optional + 140..optional + 144].copy_from_slice(&size.to_le_bytes());
+        bytes
+    }
+
+    fn memory() -> GuestMemory {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(BASE, IMAGE as usize, MemoryPermissions::READ_WRITE_EXECUTE)
+            .unwrap();
+        memory
+            .map_region(STACK, 0x10_000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        for pc in [BASE + CALLER, BASE + CALLER2] {
+            memory.write_bytes(pc, &[0xC3]).unwrap();
+        }
+        memory
+    }
+
+    /// [`memory`] plus one `.pdata` function at `BEGIN..BEGIN+0x100`.
+    fn image() -> GuestMemory {
+        let mut memory = memory();
+        let entry = [BEGIN as u32, BEGIN as u32 + 0x100, INFO as u32];
+        for (index, value) in entry.iter().enumerate() {
+            memory
+                .write_u32(BASE + 0x3000 + 4 * index as u64, *value)
+                .unwrap();
+        }
+        // UWOP_ALLOC_SMALL 0x28 at offset 6, saved RBP at offset 2, saved RBX
+        // at offset 1 — the codes the exception tests validate.
+        let codes: [u16; 3] = [0x4206, 0x3002, 0x5001];
+        memory
+            .write_bytes(BASE + INFO, &[1, 6, codes.len() as u8, 0])
+            .unwrap();
+        for (index, code) in codes.iter().enumerate() {
+            memory
+                .write_u16(BASE + INFO + 4 + 2 * index as u64, *code)
+                .unwrap();
+        }
+        register_exception_directory(&headers(0x3000, 12), BASE, IMAGE, &mut memory).unwrap();
+        memory
+    }
+
+    /// A body frame at `body_rsp`: the 0x28 allocation, saved values, and the
+    /// return address at `body_rsp + 0x38`.
+    fn body(memory: &mut GuestMemory, body_rsp: u64, return_address: u64) {
+        memory.write_u64(body_rsp + 0x28, 0xB0B0).unwrap();
+        memory.write_u64(body_rsp + 0x30, 0xBEBE).unwrap();
+        memory.write_u64(body_rsp + 0x38, return_address).unwrap();
+    }
+
+    /// The metadata walk reads the return address the unwind codes declare,
+    /// then continues through two leaf frames and stops at the sentinel.
+    #[test]
+    fn metadata_frame_then_leaf_frames_stop_at_the_sentinel() {
+        let mut memory = image();
+        let body_rsp = STACK + 0xF00;
+        body(&mut memory, body_rsp, BASE + CALLER);
+        memory.write_u64(body_rsp + 0x40, BASE + CALLER2).unwrap();
+        memory
+            .write_u64(body_rsp + 0x48, crate::imports::ENTRY_RETURN)
+            .unwrap();
+        let cpu = CpuState::new(BASE + BEGIN + 0x40, body_rsp);
+
+        let chain = guest_call_chain(&cpu, &memory);
+
+        assert_eq!(chain.stop, "chain-end");
+        assert_eq!(chain.frames.len(), 2);
+        assert_eq!(chain.frames[0].return_address, BASE + CALLER);
+        assert_eq!(chain.frames[0].frame_rsp, body_rsp);
+        assert!(chain.frames[0].from_unwind_metadata, "unwind codes name it");
+        assert_eq!(chain.frames[1].return_address, BASE + CALLER2);
+        assert_eq!(chain.frames[1].frame_rsp, body_rsp + 0x40);
+        assert!(!chain.frames[1].from_unwind_metadata, "leaf fallback");
+        assert_eq!(
+            guest_function_span(&memory, BASE + BEGIN + 0x40),
+            Some((BASE + BEGIN, BASE + BEGIN + 0x100))
+        );
+        assert_eq!(guest_function_span(&memory, BASE + CALLER), None);
+    }
+
+    /// An unmapped stack slot ends the walk instead of faulting.
+    #[test]
+    fn unreadable_stack_ends_the_walk() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(BASE, IMAGE as usize, MemoryPermissions::READ_WRITE_EXECUTE)
+            .unwrap();
+        memory.write_bytes(BASE + CALLER, &[0xC3]).unwrap();
+        let cpu = CpuState::new(BASE + CALLER, 0xDEAD_0000);
+
+        let chain = guest_call_chain(&cpu, &memory);
+
+        assert_eq!(chain.stop, "unreadable-stack");
+        assert!(chain.frames.is_empty());
+        assert!(chain.scan.is_empty());
+    }
+
+    /// A mapped but non-executable return address is not a caller.
+    #[test]
+    fn non_executable_return_address_ends_the_walk() {
+        let mut memory = memory();
+        let rsp = STACK + 0xF00;
+        memory.write_u64(rsp, STACK + 0x100).unwrap();
+        let cpu = CpuState::new(BASE + CALLER, rsp);
+
+        let chain = guest_call_chain(&cpu, &memory);
+
+        assert_eq!(chain.stop, "not-code");
+        assert!(chain.frames.is_empty());
+    }
+
+    /// A stack of valid return addresses stops at the depth cap, and a chain
+    /// that reaches the cap gathers no scan candidates.
+    #[test]
+    fn depth_cap_bounds_a_long_leaf_chain() {
+        let mut memory = memory();
+        let rsp = STACK + 0x100;
+        for index in 0..32 {
+            memory.write_u64(rsp + 8 * index, BASE + CALLER).unwrap();
+        }
+        let cpu = CpuState::new(BASE + CALLER, rsp);
+
+        let chain = guest_call_chain(&cpu, &memory);
+
+        assert_eq!(chain.stop, "depth-limit");
+        assert_eq!(chain.frames.len(), GUEST_CALL_CHAIN_MAX_FRAMES);
+        assert!(chain.scan.is_empty(), "a complete chain needs no scan");
+    }
+
+    /// When the metadata walk stops at once, the scan reports a qword whose
+    /// address is exactly the end of a `call`, and not one that is not.
+    #[test]
+    fn scan_reports_only_call_preceded_qwords() {
+        let mut memory = image();
+        let rsp = STACK + 0xF00;
+        // The fault is in a leaf without unwind data: the qword at RSP is 0,
+        // so the chain ends immediately and the scan takes over.
+        memory.write_u64(rsp, 0).unwrap();
+        memory.write_u64(rsp + 8, BASE + CALLER).unwrap();
+        memory.write_u64(rsp + 0x28, BASE + 0x1405).unwrap();
+        // `call rel32` at 0x1400 ends at 0x1405: E8 with a zero displacement.
+        memory
+            .write_bytes(BASE + 0x1400, &[0xE8, 0, 0, 0, 0])
+            .unwrap();
+        let cpu = CpuState::new(BASE + CALLER, rsp);
+
+        let chain = guest_call_chain(&cpu, &memory);
+
+        assert_eq!(chain.stop, "chain-end");
+        assert!(chain.frames.is_empty());
+        assert_eq!(chain.scan.len(), 1);
+        assert_eq!(chain.scan[0].return_address, BASE + 0x1405);
+        assert_eq!(chain.scan[0].stack_slot, rsp + 0x28);
+    }
 }
 
 /// Outcome of checking one executed control transfer for a null target
@@ -1816,9 +2353,9 @@ mod wait_hint_tests {
 #[cfg(test)]
 mod bink_writeback_tests {
     use super::{
-        BinkPlaneSpan, Interpreter, apply_bink_writeback_spans, drain_bink_writeback_spans,
-        force_bink_writeback_watch_enabled_for_test, snapshot_bink_writeback_planes,
-        take_bink_writeback_spans,
+        BinkPlaneSpan, Interpreter, apply_bink_writeback_spans, bink_writeback_watch_enabled_value,
+        drain_bink_writeback_spans, force_bink_writeback_watch_enabled_for_test,
+        snapshot_bink_writeback_planes, take_bink_writeback_spans,
     };
     use crate::cpu::{CpuState, ExitReason, Register};
     use crate::memory::{GuestMemory, MemoryPermissions};
@@ -1885,6 +2422,11 @@ mod bink_writeback_tests {
         plane(&mut memory, 2, PLANE0_BUFFER, 0); // absent: no alloc
         plane(&mut memory, 3, PLANE3_BUFFER, ALLOC);
         plane(&mut memory, 4, 0, 0); // absent: both zero
+        // Distinct pitches at descriptor +12 (the `plane` helper's u64
+        // alloc write leaves the pitch half zero): full-width plane 0
+        // vs half-width plane 3, so span pitch propagation is asserted.
+        memory.write_u32(set1 + 12, 1920).expect("plane0 pitch");
+        memory.write_u32(set1 + 48 + 12, 960).expect("plane3 pitch");
         memory.write_bytes(PLAYER + 408, &[0]).expect("no_textures");
         memory.write_u32(PLAYER + 452, state).expect("state");
 
@@ -1919,11 +2461,15 @@ mod bink_writeback_tests {
             vec![
                 BinkPlaneSpan {
                     address: PLANE0_BUFFER,
-                    len: 1
+                    len: 1,
+                    pitch: 1920,
+                    plane: 0,
                 },
                 BinkPlaneSpan {
                     address: PLANE3_BUFFER,
-                    len: 1
+                    len: 1,
+                    pitch: 960,
+                    plane: 3,
                 },
             ]
         );
@@ -1934,11 +2480,36 @@ mod bink_writeback_tests {
     }
 
     #[test]
+    fn watch_env_opt_out_is_exactly_zero() {
+        use std::ffi::OsStr;
+        // Default on (unset), opt out only with exactly "0"; any other
+        // value (including empty) keeps the watch on.
+        assert!(bink_writeback_watch_enabled_value(None));
+        assert!(!bink_writeback_watch_enabled_value(Some(OsStr::new("0"))));
+        assert!(bink_writeback_watch_enabled_value(Some(OsStr::new("1"))));
+        assert!(bink_writeback_watch_enabled_value(Some(OsStr::new(""))));
+    }
+
+    #[test]
     fn snapshot_gates_fail_closed_in_order() {
         // state != 9 (not playing): no planes, both via snapshot and watch.
         let memory = writeback_memory(8, true);
         assert!(snapshot_bink_writeback_planes(&memory, PLAYER).is_empty());
         let mut memory = writeback_memory(9, true);
+        assert_eq!(snapshot_bink_writeback_planes(&memory, PLAYER).len(), 2);
+        // State is a byte at +452: nonzero bytes at +453..455 do not
+        // change the playing gate.
+        memory
+            .write_bytes(PLAYER + 452, &[9, 0xFF, 0x7F, 0xAB])
+            .expect("state bytes");
+        assert_eq!(snapshot_bink_writeback_planes(&memory, PLAYER).len(), 2);
+        // Alloc is a u32 at descriptor +8: zero alloc with nonzero pitch
+        // (+12) is absent; nonzero alloc with nonzero pitch is present.
+        let plane0 = PLAYER + 112 + 80;
+        memory.write_u32(plane0 + 8, 0).expect("alloc zero");
+        memory.write_u32(plane0 + 12, 1920).expect("pitch nonzero");
+        assert_eq!(snapshot_bink_writeback_planes(&memory, PLAYER).len(), 1);
+        memory.write_u32(plane0 + 8, 1).expect("alloc nonzero");
         assert_eq!(snapshot_bink_writeback_planes(&memory, PLAYER).len(), 2);
         memory
             .write_bytes(PLAYER + 408, &[1])
@@ -1974,16 +2545,25 @@ mod bink_writeback_tests {
             )
             .expect("guest-backed texture");
         assert_eq!(graphics.guest_write_epoch(handle), Some(0));
+        // `feed_bink_plane` reads the plane through guest memory; an empty
+        // address space leaves that feed unresolved (logged once), which
+        // does not affect the epoch bumps this test asserts.
+        let memory = GuestMemory::new();
         let bumped = apply_bink_writeback_spans(
             &mut graphics,
+            &memory,
             &[
                 BinkPlaneSpan {
                     address: PLANE0_BUFFER,
                     len: 1,
+                    pitch: 0,
+                    plane: 0,
                 },
                 BinkPlaneSpan {
                     address: 0x700000,
                     len: 16,
+                    pitch: 0,
+                    plane: 0,
                 },
             ],
         );
@@ -2018,7 +2598,7 @@ mod bink_writeback_tests {
         let plane3 = backing(&mut graphics, PLANE3_BUFFER);
         let graphics = std::sync::Mutex::new(graphics);
 
-        let mut bumped = drain_bink_writeback_spans(&graphics);
+        let mut bumped = drain_bink_writeback_spans(&graphics, &memory);
         bumped.sort_by_key(|handle| handle.to_u64());
         let mut want = vec![plane0, plane3];
         want.sort_by_key(|handle| handle.to_u64());
@@ -2029,7 +2609,7 @@ mod bink_writeback_tests {
             assert_eq!(held.guest_write_epoch(plane3), Some(1));
         }
 
-        assert!(drain_bink_writeback_spans(&graphics).is_empty());
+        assert!(drain_bink_writeback_spans(&graphics, &memory).is_empty());
         let held = graphics.lock().unwrap();
         assert_eq!(held.guest_write_epoch(plane0), Some(1));
         assert_eq!(held.guest_write_epoch(plane3), Some(1));
@@ -2068,14 +2648,14 @@ mod bink_writeback_tests {
         // lock acquisition needed.
         let held = graphics.lock().unwrap();
         assert!(
-            drain_bink_writeback_spans(&graphics).is_empty(),
+            drain_bink_writeback_spans(&graphics, &memory).is_empty(),
             "contended drain defers instead of blocking"
         );
         assert_eq!(held.guest_write_epoch(plane0), Some(0));
         assert_eq!(held.guest_write_epoch(plane3), Some(0));
         drop(held);
 
-        let mut bumped = drain_bink_writeback_spans(&graphics);
+        let mut bumped = drain_bink_writeback_spans(&graphics, &memory);
         bumped.sort_by_key(|handle| handle.to_u64());
         let mut want = vec![plane0, plane3];
         want.sort_by_key(|handle| handle.to_u64());

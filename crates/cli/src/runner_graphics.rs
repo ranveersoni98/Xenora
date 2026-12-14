@@ -16,7 +16,7 @@ use xenora_loader::graphics::{
     D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
     D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE, D3D12_TEXTURE_ADDRESS_MODE_WRAP, FenceOperation,
     GraphicsBackendId, GraphicsError, GraphicsHandle, NativeFence, Rdna2Draw,
-    SamplerDesc as GuestSamplerDesc, TextureFormat, TexturedDraw,
+    SamplerDesc as GuestSamplerDesc, TextureFormat, TextureView, TexturedDraw,
 };
 use xenora_loader::memory_ledger::{self, MetalMemoryReading};
 use xenora_loader::{ServicesState, log_phase_footprint};
@@ -70,7 +70,8 @@ pub fn compile_rgba_shader() -> Result<String, Box<dyn Error>> {
         include_bytes!("../../../fixtures/rdna2/x9-constant-vs.bin"),
         include_bytes!("../../../fixtures/rdna2/x9-constant-ps.bin"),
     )?
-    .msl)
+    .msl
+    .to_string())
 }
 
 /// Pixel stage that interpolates parameter 0 and samples `tex0` through
@@ -88,7 +89,8 @@ pub fn compile_sampled_shader() -> Result<String, Box<dyn Error>> {
         include_bytes!("../../../fixtures/rdna2/x9-varying-vs.bin"),
         IMAGE_SAMPLE_LZ_PS,
     )?
-    .msl)
+    .msl
+    .to_string())
 }
 
 pub type WindowFrameObserver = Arc<dyn Fn(&[u8], usize, usize, u64) + Send + Sync>;
@@ -443,6 +445,121 @@ fn present_route(
     PresentRoute::HeadlessVerify
 }
 
+/// FNV-1a hash, varied flag and non-black RGB texel count for the
+/// presenter-seam trace below — the same hash shape the loader uses
+/// for its sampled frame/plane lines (`present_plane_content_hash`
+/// in xenora-loader's presentation.rs, not re-exported here), plus
+/// the black-texel count a hash alone cannot give. Only computed
+/// when the trace gate passes (first eight presents, then every
+/// 120th), never unconditionally.
+/// Seam-trace gate: enabled unless `XENORA_PRESENT_SEAM=0`. Default on
+/// preserves the hash evidence; the byte-serial hash costs tens of ms
+/// per call at 4K on the guest present thread, so steady-FPS runs can
+/// disable it without recompiling.
+fn present_seam_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("XENORA_PRESENT_SEAM").as_deref() != Some("0".as_ref()))
+}
+
+fn present_seam_content_stats(pixels: &[u8]) -> (u64, bool, usize) {
+    let mut hash = 0xcbf29ce484222325u64;
+    let mut varied = false;
+    let mut nonblack = 0usize;
+    if let Some(first) = pixels.get(..4) {
+        for p in pixels.chunks_exact(4) {
+            varied |= p != first;
+            nonblack += usize::from(p[0] | p[1] | p[2] != 0);
+            for &b in p {
+                hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
+            }
+        }
+    }
+    (hash, varied, nonblack)
+}
+
+/// Whether a present at `sequence` (the loader present numbering the
+/// seam trace uses) is eligible for a pixel dump: the first eight
+/// presents plus exactly seq 120 as a late reference frame. Deliberately
+/// not the trace's every‑120th gate — dumps are evidence files for the
+/// early splash window, not a sampled series.
+fn present_dump_sequence(sequence: u64) -> bool {
+    sequence <= 8 || sequence == 120
+}
+
+/// Parse the `XENORA_DUMP_PRESENT_FRAMES` directory value: unset or
+/// empty disables dumping entirely; anything else is the directory
+/// dumps are written into (created on first dump). Pure so the
+/// env-unset contract is unit-testable without mutating process env.
+fn present_dump_dir_from_env(value: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let value = value?;
+    if value.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(value))
+}
+
+/// The dump directory from the process environment, read once and
+/// cached: `None` (unset/empty) means the seam behaves byte-for-byte
+/// as before this instrumentation existed.
+fn present_dump_dir() -> Option<&'static PathBuf> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        present_dump_dir_from_env(std::env::var_os("XENORA_DUMP_PRESENT_FRAMES").as_deref())
+    })
+    .as_ref()
+}
+
+/// Write one present's RGBA8 `pixels` to `<dir>/present-seq<sequence>.ppm`
+/// as binary P6 (header `P6\n<width> <height>\n255\n`, then RGB texels
+/// with alpha stripped). Row order is exactly the `pixels` order —
+/// top-to-bottom as stored, no flip, no scale, no conversion — so a
+/// PPM→PNG conversion downstream reads the presented bytes as-is.
+/// Fails (writing nothing presented-changing; the caller logs and
+/// presents on unchanged) when the extent is zero or
+/// `pixels.len() != width * height * 4`.
+fn write_present_dump_ppm(
+    dir: &std::path::Path,
+    sequence: u64,
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+) -> std::io::Result<PathBuf> {
+    use std::io::Write as _;
+    let expected = width
+        .checked_mul(height)
+        .and_then(|texels| texels.checked_mul(4))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "present dump extent overflow",
+            )
+        })?;
+    if width == 0 || height == 0 || pixels.len() != expected {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "present dump extent {width}x{height} does not match {} pixel bytes",
+                pixels.len()
+            ),
+        ));
+    }
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(format!("present-seq{sequence}.ppm"));
+    let mut file = std::io::BufWriter::new(std::fs::File::create(&path)?);
+    file.write_all(format!("P6\n{width} {height}\n255\n").as_bytes())?;
+    // One reusable row buffer: strip alpha row by row in stored order.
+    let mut row_rgb = Vec::with_capacity(width * 3);
+    for row in pixels.chunks_exact(width * 4) {
+        row_rgb.clear();
+        for texel in row.chunks_exact(4) {
+            row_rgb.extend_from_slice(&texel[..3]);
+        }
+        file.write_all(&row_rgb)?;
+    }
+    file.flush()?;
+    Ok(path)
+}
+
 /// Bytes per `getBytes` call in [`read_present_texture_rgba8_pooled`]:
 /// one 16 KiB page, the chunk bound AeroUp/scarlettmac-native #79 found
 /// for texture-memory reads. Honest scope note: that PR's mechanism
@@ -663,7 +780,53 @@ pub struct PresentationConfig {
 }
 
 /// Number of binary-archive shards attached for a hosted guest session.
-const BINARY_ARCHIVE_SHARDS: usize = 16;
+///
+/// Sixty-four (the attached-archive policy bound in `xenora-metal`)
+/// quadruples the 16-shard total capacity under the per-shard
+/// 64 MiB file bound (1 GiB to 4 GiB): at wr114 scale one 16-way shard
+/// lineage accumulated gigabytes of harvested functions and every save
+/// of it was refused, so nothing persisted. The on-disk format is
+/// unchanged (`shard-NN.metallib` files, same load path): shard
+/// selection is `hash % shard_count`, so the sixteen pre-existing
+/// files still load as shards 0..16 and roughly a quarter of their
+/// entries (those whose hash modulo 64 equals their modulo 16) still
+/// hit on the first run at the new count; the rest recompile once and
+/// re-harvest into the wider distribution. Shards 16..64 are created
+/// on first save.
+const BINARY_ARCHIVE_SHARDS: usize = 64;
+
+/// Whether a session save attempt is due at `recorded` harvested
+/// functions, given the last successful save and the last attempt
+/// (successful or not) at their respective recorded counts.
+///
+/// Exactly-once per recorded epoch: an attempt records its epoch
+/// before calling Metal, so `finish` followed by `Drop` (or a second
+/// `finish`) cannot serialize the same archive objects twice -- the
+/// wr114 double-serialize, where a failed finish save left
+/// `last_saved` unchanged and `Drop` retried into the
+/// already-serialized latch. A failed attempt is terminal for the
+/// session (`terminal_failed`): the objects it latched can never be
+/// serialized again, and `save_binary_archives` stops at the first
+/// failing shard, so a retry could only fail again at the same shard
+/// without ever reaching the later ones. A later attempt is due only
+/// when more functions were recorded after the last attempt.
+///
+/// Periodic in-Metal saves do not consume this guard: a collected
+/// render periodic save replaces the shard object in place and clears
+/// its serialized latch (`apply_completed_periodic_save` in
+/// xenora-metal), and a still-pending one is flushed by
+/// `save_to_path` itself, so a due finish save serializes a fresh
+/// replacement object, never the already-serialized one. The
+/// generation tracked here is the folded `recorded_functions` total,
+/// which stays monotonic across those replacements.
+fn archive_save_attempt_due(
+    recorded: u64,
+    last_saved: u64,
+    last_attempted: u64,
+    terminal_failed: bool,
+) -> bool {
+    !terminal_failed && recorded > last_saved.max(last_attempted)
+}
 
 /// Host session owning the sharded Metal binary archives attached to one
 /// `NativeCompute` device.
@@ -689,6 +852,17 @@ pub struct BinaryArchiveSession {
     summary_path: PathBuf,
     summary_written: AtomicBool,
     last_saved_recorded: Mutex<u64>,
+    /// Recorded-functions epoch of the last save attempt, successful
+    /// or not; set before the Metal save runs (see
+    /// `archive_save_attempt_due`).
+    last_attempted_recorded: Mutex<u64>,
+    /// Latched when a save attempt fails: no further attempt is made
+    /// this session (see `archive_save_attempt_due`).
+    save_failed_terminal: AtomicBool,
+    /// Serializes `save_if_dirty` callers (`finish` vs `Drop`, possibly
+    /// from different threads) so the attempt decision and the Metal
+    /// save are one exactly-once step.
+    save_lock: Mutex<()>,
     finished: AtomicBool,
 }
 
@@ -789,37 +963,64 @@ impl BinaryArchiveSession {
             summary_path,
             summary_written: AtomicBool::new(false),
             last_saved_recorded: Mutex::new(0),
+            last_attempted_recorded: Mutex::new(0),
+            save_failed_terminal: AtomicBool::new(false),
+            save_lock: Mutex::new(()),
             finished: AtomicBool::new(false),
         })
     }
 
-    /// Save every shard when functions were recorded since the last save.
-    /// Logs the outcome; never propagates an error to the guest.
+    /// Save every shard when functions were recorded since the last
+    /// save attempt. Exactly-once per recorded epoch across `finish`
+    /// and `Drop` (see `archive_save_attempt_due`); the periodic
+    /// in-metal autosaves are unaffected and remain the crash-loss
+    /// bound during the run. Logs the outcome; never propagates an
+    /// error to the guest.
     fn save_if_dirty(&self) {
         // Same kill-switch as metal autosave: XENORA_BINARY_ARCHIVE_AUTOSAVE=0
         // skips finish-time serialization too (Metal archiver crash bisect).
         if std::env::var("XENORA_BINARY_ARCHIVE_AUTOSAVE").as_deref() == Ok("0") {
             return;
         }
-        let recorded = self
-            .gpu
-            .binary_archive_stats()
-            .map(|stats| stats.recorded_functions)
-            .unwrap_or(0);
+        // Held across the decision and the Metal save so concurrent
+        // `finish`/`Drop` callers cannot both pass the due check and
+        // serialize the same objects twice.
+        let _save_guard = self
+            .save_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let stats = self.gpu.binary_archive_stats();
+        let recorded = stats.map(|stats| stats.recorded_functions).unwrap_or(0);
+        let prior_save_count = stats.map(|stats| stats.save_count).unwrap_or(0);
         let last_saved = *self
             .last_saved_recorded
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if recorded <= last_saved {
+        let last_attempted = *self
+            .last_attempted_recorded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !archive_save_attempt_due(
+            recorded,
+            last_saved,
+            last_attempted,
+            self.save_failed_terminal.load(Ordering::SeqCst),
+        ) {
             return;
         }
+        // Record the attempt before calling Metal: whatever the
+        // outcome, this recorded epoch is never attempted again.
+        *self
+            .last_attempted_recorded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = recorded;
         match self.gpu.save_binary_archives(&self.shard_paths) {
             Ok(saved) => {
                 let bytes = saved
                     .iter()
                     .fold(0u64, |total, count| total.saturating_add(*count));
                 eprintln!(
-                    "[binary-archive] saved {} shards ({} bytes) recorded_functions={recorded}",
+                    "[binary-archive] saved {} shards ({} bytes) recorded_functions={recorded} prior_save_count={prior_save_count}",
                     saved.len(),
                     bytes
                 );
@@ -828,7 +1029,13 @@ impl BinaryArchiveSession {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) = recorded;
             }
-            Err(error) => eprintln!("[binary-archive] save failed: {error}"),
+            Err(error) => {
+                self.save_failed_terminal.store(true, Ordering::SeqCst);
+                eprintln!(
+                    "[binary-archive] save failed: {error} \
+                     (not retrying this session: a serialized archive object cannot be serialized again)"
+                );
+            }
         }
     }
 
@@ -958,6 +1165,11 @@ impl BinaryArchiveSession {
     pub fn finish(&self) {
         let already_finished = self.finished.swap(true, Ordering::SeqCst);
         self.save_if_dirty();
+        // Cross-run PSO priority hint: flush the loader's used-pipeline
+        // list now, ignoring its mid-run throttle, so pipelines this
+        // run bound successfully queue on the priority lane next run
+        // even when fewer than its 64-change flush threshold bound.
+        xenora_loader::services::d3d12_device::slot86_flush_used_pipelines();
         let summary_written = self.write_drawn_summary();
         if already_finished {
             return;
@@ -993,8 +1205,37 @@ impl Drop for BinaryArchiveSession {
         // instead of panicking; the summary write is plain file IO,
         // logged on failure).
         self.save_if_dirty();
+        // Same finish-time used-pipeline flush as `finish` (a no-op
+        // when nothing is unsaved, e.g. a session dropped right after
+        // install), so faulted runs that never reach `finish` still
+        // persist the cross-run priority hint.
+        xenora_loader::services::d3d12_device::slot86_flush_used_pipelines();
         self.write_drawn_summary_if_active();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn archive_save_attempt_due_is_exactly_once_per_recorded_epoch() {
+    // Nothing recorded, nothing attempted: not due.
+    assert!(!archive_save_attempt_due(0, 0, 0, false));
+    // First dirty epoch is due.
+    assert!(archive_save_attempt_due(10, 0, 0, false));
+    // After a successful save at the same epoch: not due again
+    // (finish-then-Drop idempotence).
+    assert!(!archive_save_attempt_due(10, 10, 10, false));
+    // After a FAILED attempt at the same epoch (last_attempted set,
+    // last_saved behind -- the wr114 finish/Drop double-serialize):
+    // not due again even before the terminal latch is consulted.
+    assert!(!archive_save_attempt_due(10, 0, 10, false));
+    // New harvests after a successful save open a new epoch: due.
+    assert!(archive_save_attempt_due(11, 10, 10, false));
+    // A terminal failure blocks every later epoch this session: the
+    // latched objects can never re-serialize, and `save_binary_archives`
+    // stops at the first failing shard, so retrying cannot persist
+    // the shards behind it either.
+    assert!(!archive_save_attempt_due(11, 10, 10, true));
+    assert!(!archive_save_attempt_due(u64::MAX, 0, 0, true));
 }
 
 pub fn install_metal(state: &ServicesState) -> Result<(), Box<dyn Error>> {
@@ -1456,7 +1697,10 @@ fn install_metal_backend(
                     // hit allocates and expands nothing.
                     match tex.format {
                         TextureFormat::Rgba8Unorm => {}
-                        TextureFormat::Rgba16Float | TextureFormat::R8Unorm => {
+                        TextureFormat::Rgba16Float
+                        | TextureFormat::R8Unorm
+                        | TextureFormat::Bc3Unorm
+                        | TextureFormat::Bc7Unorm => {
                             if tex.bytes.len() != tex.format.level_size(tex.width, tex.height) {
                                 return Err(GraphicsError::InvalidDescriptor);
                             }
@@ -1502,6 +1746,24 @@ fn install_metal_backend(
                             }
                             TextureFormat::Rgba16Float => {
                                 expanded = xenora_loader::graphics::decode_rgba16f_rgba8(tex.bytes);
+                                expanded.as_slice()
+                            }
+                            TextureFormat::Bc3Unorm => {
+                                expanded = xenora_texture::decode_bc3_rgba8(
+                                    tex.bytes,
+                                    tex.width as usize,
+                                    tex.height as usize,
+                                )
+                                .map_err(|_| GraphicsError::InvalidDescriptor)?;
+                                expanded.as_slice()
+                            }
+                            TextureFormat::Bc7Unorm => {
+                                expanded = xenora_texture::decode_bc7_rgba8(
+                                    tex.bytes,
+                                    tex.width as usize,
+                                    tex.height as usize,
+                                )
+                                .map_err(|_| GraphicsError::InvalidDescriptor)?;
                                 expanded.as_slice()
                             }
                             _ => tex.bytes,
@@ -1626,7 +1888,7 @@ fn install_metal_backend(
             // uploads natively as R8Unorm (samples as (r,0,0,1), identical
             // to the old [r,0,0,255] CPU expansion), and Rgba16Float decodes
             // only inside the cache-miss closure, so a hit expands nothing.
-            if !matches!(tex.format,TextureFormat::Rgba8Unorm|TextureFormat::R8Unorm|TextureFormat::Rgba16Float){return Err(GraphicsError::Unsupported("V46 sampled format"));}
+            if !matches!(tex.format,TextureFormat::Rgba8Unorm|TextureFormat::R8Unorm|TextureFormat::Rgba16Float|TextureFormat::X32TypelessG8X24Uint|TextureFormat::Bc3Unorm|TextureFormat::Bc7Unorm){return Err(GraphicsError::Unsupported("V46 sampled format"));}
             let key=sampled_texture_key_with_hash(tex.format,tex.width,tex.height,tex.bytes,tex.sampled_content_hash()).ok_or(GraphicsError::InvalidDescriptor)?;
             let texture=cached_sampled_rgba8_texture(&v44_texture_cache,key,||{
                 if tex.format==TextureFormat::R8Unorm{
@@ -1636,6 +1898,14 @@ fn install_metal_backend(
                 let bytes=match tex.format{
                     // PHOENIX_V70_FMT10: unpack R10G10B10A2 to the RGBA8 upload format.
                     TextureFormat::Rgba16Float=>{expanded=xenora_loader::graphics::decode_rgba16f_rgba8(tex.bytes);expanded.as_slice()},
+                    // Stencil plane: expand packed depth-stencil texels to
+                    // (0, stencil, 0, 255) so the float-typed sample reads
+                    // stencil in green (component 1), matching the CPU
+                    // reference. A raw X32_Stencil8 Metal view would pass
+                    // the stencil byte through as float bits instead.
+                    TextureFormat::X32TypelessG8X24Uint=>{expanded=xenora_loader::graphics::decode_stencil_view_rgba8(tex.bytes,tex.width,tex.height);expanded.as_slice()},
+                    TextureFormat::Bc3Unorm=>{expanded=xenora_texture::decode_bc3_rgba8(tex.bytes,tex.width as usize,tex.height as usize).map_err(|_|GraphicsError::InvalidDescriptor)?;expanded.as_slice()},
+                    TextureFormat::Bc7Unorm=>{expanded=xenora_texture::decode_bc7_rgba8(tex.bytes,tex.width as usize,tex.height as usize).map_err(|_|GraphicsError::InvalidDescriptor)?;expanded.as_slice()},
                     _=>tex.bytes,
                 };
                 let desc=Rgba8TextureDesc::new(tex.width as usize,tex.height as usize,1).map_err(backend_error)?;
@@ -1645,17 +1915,31 @@ fn install_metal_backend(
             uploaded.push((tex.slot,texture));
         }
         let mut native_samplers=Vec::new();
+        let mut converted_samplers=Vec::new();
         for item in draw.samplers {
             if item.visibility!=5{return Err(GraphicsError::InvalidDescriptor);}
             let s=item.desc;
             let mut desc=SamplerDesc::nearest_clamp();
             use xenora_texture::FilterMode;
-            if s.filter&!0x15!=0||s.mip_lod_bias!=0.||s.min_lod!=0.||s.max_lod.is_nan()||s.max_lod<0.{return Err(GraphicsError::InvalidDescriptor);}
+            if !matches!(s.filter&0x7f,0|1|4|5|16|17|20|21|0x55)||s.filter&!0x1ff!=0||s.mip_lod_bias!=0.||s.min_lod!=0.||s.max_lod.is_nan()||s.max_lod<0.{return Err(GraphicsError::InvalidDescriptor);}
             let f=|mask|if s.filter&mask!=0{FilterMode::Linear}else{FilterMode::Nearest};
-            desc.min_filter=f(0x10);desc.mag_filter=f(4);desc.mip_filter=f(1);desc.min_lod=s.min_lod;desc.max_lod=s.max_lod;
+            desc.min_filter=f(0x10);desc.mag_filter=f(4);desc.mip_filter=f(1);desc.min_lod=s.min_lod;desc.max_lod=s.max_lod;desc.max_anisotropy=if s.filter&0x7f==0x55{1<<s.max_aniso_ratio_log2.min(4)}else{1};
             let address=|mode|match mode{D3D12_TEXTURE_ADDRESS_MODE_CLAMP=>Ok(AddressMode::ClampToEdge),D3D12_TEXTURE_ADDRESS_MODE_WRAP=>Ok(AddressMode::Wrap),D3D12_TEXTURE_ADDRESS_MODE_MIRROR=>Ok(AddressMode::Mirror),D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE=>Ok(AddressMode::MirrorOnce),D3D12_TEXTURE_ADDRESS_MODE_BORDER=>Ok(AddressMode::ClampToBorder),_=>Err(GraphicsError::InvalidDescriptor)};
             desc.address_u=address(s.address_u)?;desc.address_v=address(s.address_v)?;desc.border_color=border_color(s)?;
+            converted_samplers.push(format!("slot{} loader_filter={:#x} loader_addr=[{},{},{}] loader_lod=[{}..{}] loader_aniso_log2={} metal={:?}",item.slot,s.filter,s.address_u,s.address_v,s.address_w,s.min_lod,s.max_lod,s.max_aniso_ratio_log2,desc));
             native_samplers.push((item.slot,v44_render_gpu.cached_sampler(desc).map_err(backend_error)?));
+        }
+        // Capped runner-side discriminator (wr110 follow-up): the exact
+        // converted blend/depth state and sampler state handed to Metal
+        // for this draw. A zero write mask or a Never/Less depth compare
+        // against a zeroed token shows up here even when the loader-side
+        // plan was correct.
+        {
+            static V44_RUNNER_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let rseq=V44_RUNNER_SEQ.fetch_add(1,std::sync::atomic::Ordering::Relaxed)+1;
+            if rseq<=4||rseq%120==0{
+                eprintln!("[PHOENIX-V44-RUNNER] seq={} vertex_count={} viewport={:?} clear={:?} initial_len={:?} depth_state={:?} depth_compare_write={:?} stencil_some={} color_formats={:?} depth_format={:?} attachments={:?} fragment_texture_slots={:?} fragment_sampler_slots={:?} samplers={:?}",rseq,draw.vertex_count,(draw.viewport.0,draw.viewport.1),draw.clear,draw.initial.map(|b|b.len()),draw.depth_state,depth.as_ref().map(|(_,s)|(s.compare,s.write)),stencil.is_some(),desc.color_formats,desc.depth_format,desc.attachments,prepared.fragment_texture_slots,prepared.fragment_sampler_slots,converted_samplers);
+            }
         }
         let textures:Vec<_>=uploaded.iter().map(|(slot,texture)|xenora_metal::MetalTextureBinding{stage:xenora_metal::MetalResourceStage::Fragment,slot:*slot,texture:&**texture}).collect();
         let samplers:Vec<_>=native_samplers.iter().map(|(slot,sampler)|xenora_metal::MetalSamplerBinding{stage:xenora_metal::MetalResourceStage::Fragment,slot:*slot,sampler}).collect();
@@ -2287,6 +2571,13 @@ fn install_metal_backend(
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(pending_frame.handle);
         }
+        // Pre-filter pending identity for the seam trace below: the
+        // filter drops a pending frame whose handle is not this
+        // present's single handle, and that drop is exactly the
+        // difference between the Texture and Pixels routes.
+        let pending_before_filter = pending.as_ref().map(|frame| {
+            (frame.handle, frame.width, frame.height)
+        });
         let pending = pending.filter(|frame| Some(frame.handle) == handle);
         let pending_extent = pending.as_ref().map(|p| (p.width, p.height));
         // A scaled pending texture legitimately differs from the loader
@@ -2305,12 +2596,55 @@ fn install_metal_backend(
         } else {
             (width, height)
         };
-        match present_route(
+        let route = present_route(
             frame_observer.is_some(),
             frame_texture_observer.is_some(),
             pending_extent,
             routed_frame_extent,
-        ) {
+        );
+        // Capped observer-seam trace: which packet kind this present
+        // hands the window, and the loader pixels it was handed.
+        // On the Texture route the pixels are dropped in favour of
+        // the retained texture, so their hash is the evidence that
+        // the two payloads diverged; on the Pixels route this hash
+        // must equal the loader's composed-frame hash for the same
+        // sequence, which narrows any later loss to the window-side
+        // packet/encode hops. First eight presents, then every 120th.
+        if present_seam_enabled() && (sequence <= 8 || sequence % 120 == 0) {
+            let (hash, varied, nonblack) = present_seam_content_stats(pixels);
+            eprintln!(
+                "[PHOENIX-PRESENT-SEAM] seq={sequence} route={route:?} handle={handle:?} pending_before_filter={pending_before_filter:?} pending_extent={pending_extent:?} pixels_hash={hash:016x} varied={varied} nonblack_texels={nonblack} first_texel={:?} bytes={} has_pixel_observer={} has_texture_observer={}",
+                pixels.get(..4),
+                pixels.len(),
+                frame_observer.is_some(),
+                frame_texture_observer.is_some(),
+            );
+            // Opt-in pixel dump (XENORA_DUMP_PRESENT_FRAMES, unset =
+            // zero behaviour): the exact loader bytes above, written
+            // before routing so the file captures what the seam was
+            // handed even on the Texture route, which drops `pixels`
+            // downstream. Dump gate is seq<=8 + exactly seq120 (see
+            // `present_dump_sequence`); the hash in the DUMP line is
+            // the seam stats hash just computed, never recomputed.
+            // A failed dump logs loudly and the present proceeds
+            // unchanged — evidence collection must not break a present.
+            if present_dump_sequence(sequence)
+                && let Some(dir) = present_dump_dir()
+            {
+                match write_present_dump_ppm(dir, sequence, pixels, width, height) {
+                    Ok(path) => eprintln!(
+                        "[PHOENIX-PRESENT-DUMP] seq={sequence} path={} width={width} height={height} hash={hash:016x} varied={varied} nonblack_texels={nonblack} route={route:?}; RGBA8 pixels as-is, alpha stripped, rows top-to-bottom in stored order",
+                        path.display()
+                    ),
+                    Err(error) => eprintln!(
+                        "[PHOENIX-PRESENT-DUMP-SKIP] seq={sequence} dir={} width={width} height={height} bytes={} error={error}; frame presented unchanged",
+                        dir.display(),
+                        pixels.len()
+                    ),
+                }
+            }
+        }
+        match route {
             PresentRoute::Texture => {
                 // `present_route` only returns `Texture` when a
                 // texture observer is installed and a pending texture
@@ -2603,7 +2937,7 @@ struct SampledTextureKey {
     hash_hi: u64,
     width: u32,
     height: u32,
-    /// Codes the three source formats the RGBA8 renderers accept.
+    /// Codes the source formats the RGBA8 renderers accept.
     format_code: u8,
 }
 
@@ -2802,6 +3136,12 @@ fn sampled_texture_key_with_hash(
         TextureFormat::Rgba8Unorm => 0,
         TextureFormat::R8Unorm => 1,
         TextureFormat::Rgba16Float => 2,
+        // Stencil plane (DXGI 22): distinct cache code so its packed
+        // bytes never hit an entry uploaded for another format; the
+        // uploaded texture itself is the (0, stencil, 0, 255) expansion.
+        TextureFormat::X32TypelessG8X24Uint => 3,
+        TextureFormat::Bc3Unorm => 4,
+        TextureFormat::Bc7Unorm => 5,
         _ => return None,
     };
     let (hash_lo, hash_hi) =
@@ -3203,6 +3543,80 @@ fn sampled_texture_upload_report(
     })
 }
 
+/// PHOENIX_V87 research dump: `XENORA_DUMP_SAMPLED_TEXTURE=1` writes the first
+/// sampled texture uploaded by this process to `artifacts/` as a PPM (RGBA8 and
+/// R8 sources) and prints its shape, format, content hash and a few statistics.
+///
+/// This separates a black *frame* from a black *source*: the window presented
+/// 2,000+ black frames while drawing one fullscreen triangle each (record 78),
+/// and nothing recorded what bytes the draw actually sampled. One-shot so a
+/// per-frame draw path pays no cost after the first texture.
+fn phoenix_v87_dump_sampled_texture(tex: &TextureView<'_>) {
+    use std::sync::atomic::AtomicBool;
+    static DUMPED: AtomicBool = AtomicBool::new(false);
+    if std::env::var_os("XENORA_DUMP_SAMPLED_TEXTURE").is_none() {
+        return;
+    }
+    if DUMPED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let width = tex.width as usize;
+    let height = tex.height as usize;
+    let nonzero = tex.bytes.iter().filter(|b| **b != 0).count();
+    let mut distinct: HashSet<[u8; 4]> = HashSet::new();
+    for px in tex.bytes.chunks_exact(4) {
+        distinct.insert([px[0], px[1], px[2], px[3]]);
+        if distinct.len() > 4096 {
+            break;
+        }
+    }
+    let hash = tex
+        .content_hash
+        .map(|(lo, _hi)| format!("{lo:016x}"))
+        .unwrap_or_else(|| "none".to_string());
+    let pixels = width.saturating_mul(height);
+    let first = tex.bytes.get(..8.min(tex.bytes.len())).unwrap_or(&[]);
+    eprintln!(
+        "[PHOENIX-V87-SAMPLED-TEXTURE] {width}x{height} format={:?} bytes={} pixels={pixels} nonzero_bytes={nonzero} distinct_rgba8={}{} hash={hash} first={first:02x?}",
+        tex.format,
+        tex.bytes.len(),
+        distinct.len(),
+        if distinct.len() > 4096 { "+" } else { "" },
+    );
+    // Only the uncompressed 4- and 1-byte formats can be written as a PPM.
+    let rgb: Option<Vec<u8>> = match tex.format {
+        TextureFormat::Rgba8Unorm if tex.bytes.len() == pixels * 4 => {
+            Some(tex.bytes.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect())
+        }
+        TextureFormat::R8Unorm if tex.bytes.len() == pixels => {
+            Some(tex.bytes.iter().flat_map(|b| [*b, *b, *b]).collect())
+        }
+        _ => None,
+    };
+    let Some(rgb) = rgb else {
+        eprintln!(
+            "[PHOENIX-V87-SAMPLED-TEXTURE] no PPM for {:?} (uncompressed RGBA8/R8 only)",
+            tex.format
+        );
+        return;
+    };
+    let path = PathBuf::from(format!(
+        "artifacts/sampled-texture-{}x{}-{}.ppm",
+        width,
+        height,
+        std::process::id()
+    ));
+    let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
+    out.extend_from_slice(&rgb);
+    match std::fs::write(&path, out) {
+        Ok(()) => eprintln!("[PHOENIX-V87-SAMPLED-TEXTURE] wrote {}", path.display()),
+        Err(err) => eprintln!(
+            "[PHOENIX-V87-SAMPLED-TEXTURE] write {} failed: {err}",
+            path.display()
+        ),
+    }
+}
+
 /// Submit one guest textured draw through the production Metal device.
 fn render_sampled(
     gpu: &NativeCompute,
@@ -3210,6 +3624,7 @@ fn render_sampled(
     draw: &TexturedDraw<'_>,
     texture_cache: &SampledTextureCacheHandle,
 ) -> Result<Vec<u8>, GraphicsError> {
+    phoenix_v87_dump_sampled_texture(&draw.texture);
     let address = |mode| match mode {
         D3D12_TEXTURE_ADDRESS_MODE_CLAMP => Ok(AddressMode::ClampToEdge),
         D3D12_TEXTURE_ADDRESS_MODE_WRAP => Ok(AddressMode::Wrap),
@@ -3229,18 +3644,32 @@ fn render_sampled(
     let width = draw.texture.width as usize;
     let height = draw.texture.height as usize;
     match draw.texture.format {
-        TextureFormat::Rgba8Unorm | TextureFormat::R8Unorm | TextureFormat::Rgba16Float => {
+        TextureFormat::Rgba8Unorm
+        | TextureFormat::R8Unorm
+        | TextureFormat::Rgba16Float
+        | TextureFormat::X32TypelessG8X24Uint
+        | TextureFormat::Bc3Unorm
+        | TextureFormat::Bc7Unorm => {
             // Validate lengths and key the cache on the source bytes BEFORE
             // any expansion: R8 uploads natively as R8Unorm (Metal samples
             // it as (r,0,0,1), identical to the old [r,0,0,255] CPU
             // expansion), and Rgba16Float decodes only inside the
             // cache-miss closure, so a cache hit allocates nothing.
+            // The stencil-plane format likewise expands only on a miss,
+            // to (0, stencil, 0, 255); its 4-byte DXGI-47 texel layout
+            // shares the variant and is accepted by byte length here.
+            let stencil_x24_bytes = draw.texture.format == TextureFormat::X32TypelessG8X24Uint
+                && (draw.texture.width as usize)
+                    .checked_mul(draw.texture.height as usize)
+                    .and_then(|texels| texels.checked_mul(4))
+                    .is_some_and(|expected| expected == draw.texture.bytes.len());
             if draw.texture.format != TextureFormat::Rgba8Unorm
                 && draw.texture.bytes.len()
                     != draw
                         .texture
                         .format
                         .level_size(draw.texture.width, draw.texture.height)
+                && !stencil_x24_bytes
             {
                 return Err(GraphicsError::InvalidDescriptor);
             }
@@ -3266,6 +3695,29 @@ fn render_sampled(
                 let expanded;
                 let bytes = if draw.texture.format == TextureFormat::Rgba16Float {
                     expanded = xenora_loader::graphics::decode_rgba16f_rgba8(draw.texture.bytes);
+                    expanded.as_slice()
+                } else if draw.texture.format == TextureFormat::X32TypelessG8X24Uint {
+                    expanded = xenora_loader::graphics::decode_stencil_view_rgba8(
+                        draw.texture.bytes,
+                        draw.texture.width,
+                        draw.texture.height,
+                    );
+                    expanded.as_slice()
+                } else if draw.texture.format == TextureFormat::Bc3Unorm {
+                    expanded = xenora_texture::decode_bc3_rgba8(
+                        draw.texture.bytes,
+                        width,
+                        height,
+                    )
+                    .map_err(|_| GraphicsError::InvalidDescriptor)?;
+                    expanded.as_slice()
+                } else if draw.texture.format == TextureFormat::Bc7Unorm {
+                    expanded = xenora_texture::decode_bc7_rgba8(
+                        draw.texture.bytes,
+                        width,
+                        height,
+                    )
+                    .map_err(|_| GraphicsError::InvalidDescriptor)?;
                     expanded.as_slice()
                 } else {
                     draw.texture.bytes
@@ -3399,9 +3851,6 @@ fn render_sampled(
         TextureFormat::R32FloatX8X24Typeless => Err(GraphicsError::Unsupported(
             "typeless depth companion (R32_FLOAT_X8X24) texture sampling in the native RGBA8 renderer",
         )),
-        TextureFormat::X32TypelessG8X24Uint => Err(GraphicsError::Unsupported(
-            "stencil plane (X32_TYPELESS_G8X24_UINT) shader load in the native RGBA8 renderer",
-        )),
         TextureFormat::Bc1Unorm => {
             let row_pitch = width.div_ceil(4) * 8;
             let desc = Bc1UploadDesc {
@@ -3499,6 +3948,35 @@ fn phoenix_v39_explicit_abi_contract() {
 
 #[cfg(test)]
 #[test]
+fn sampled_texture_key_codes_stencil_plane_distinctly() {
+    // The stencil-plane format expands to RGBA8 only on a cache miss;
+    // its key must not collide with another format's entry for the
+    // same packed bytes/extent.
+    let bytes = [0u8; 32];
+    let stencil =
+        sampled_texture_key_with_hash(TextureFormat::X32TypelessG8X24Uint, 2, 2, &bytes, None)
+            .expect("stencil-plane format is keyable");
+    assert_eq!(stencil.format_code, 3);
+    for (format, code) in [
+        (TextureFormat::Rgba8Unorm, 0),
+        (TextureFormat::R8Unorm, 1),
+        (TextureFormat::Rgba16Float, 2),
+        (TextureFormat::Bc3Unorm, 4),
+        (TextureFormat::Bc7Unorm, 5),
+    ] {
+        let key = sampled_texture_key_with_hash(format, 2, 2, &bytes, None).unwrap();
+        assert_eq!(key.format_code, code);
+        assert_ne!(key.format_code, stencil.format_code);
+    }
+    // Formats outside the sampled set stay unkeyable.
+    assert_eq!(
+        sampled_texture_key_with_hash(TextureFormat::R32Uint, 2, 2, &bytes, None),
+        None
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn present_route_prefers_texture_only_for_matching_pending_frame() {
     let frame = (1920, 1080);
     // Texture observer installed + pending retained texture at this
@@ -3545,6 +4023,80 @@ fn present_route_prefers_texture_only_for_matching_pending_frame() {
     assert_eq!(
         present_route(false, false, None, frame),
         PresentRoute::HeadlessVerify
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn present_seam_stats_count_nonblack_rgb_texels() {
+    // Hand-derived: opaque black does not count, a texel with any
+    // nonzero RGB channel counts, transparent black does not.
+    let pixels = [0, 0, 0, 255, 30, 0, 46, 255, 0, 0, 0, 0];
+    let (_, varied, nonblack) = present_seam_content_stats(&pixels);
+    assert!(varied);
+    assert_eq!(nonblack, 1);
+    let black = [0, 0, 0, 255, 0, 0, 0, 255];
+    let (_, varied, nonblack) = present_seam_content_stats(&black);
+    assert!(!varied);
+    assert_eq!(nonblack, 0);
+    assert_eq!(
+        present_seam_content_stats(&[]),
+        (0xcbf29ce484222325, false, 0)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn present_dump_writer_writes_exact_ppm_bytes() {
+    // Hand-built 2x2 RGBA8 frame (row-major, stored order):
+    //   row0: red opaque, green opaque
+    //   row1: blue opaque, (10,20,30) alpha 40 — alpha must be stripped
+    let pixels: [u8; 16] = [
+        255, 0, 0, 255, //
+        0, 255, 0, 255, //
+        0, 0, 255, 255, //
+        10, 20, 30, 40,
+    ];
+    let dir = std::env::temp_dir().join(format!(
+        "xenora-present-dump-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let path = write_present_dump_ppm(&dir, 3, &pixels, 2, 2).unwrap();
+    assert_eq!(path.file_name().unwrap(), "present-seq3.ppm");
+    let bytes = std::fs::read(&path).unwrap();
+    // Exact expected file: P6 header, then RGB texels in stored
+    // row order (top row first), alpha stripped, nothing else.
+    let mut expected: Vec<u8> = b"P6\n2 2\n255\n".to_vec();
+    expected.extend_from_slice(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 10, 20, 30]);
+    assert_eq!(bytes, expected);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(test)]
+#[test]
+fn present_dump_writer_refuses_extent_mismatch_and_gates_sequences() {
+    let dir = std::env::temp_dir().join("xenora-present-dump-test-mismatch");
+    // 2x2 RGBA8 needs 16 bytes; 15 must refuse before any file write.
+    assert!(write_present_dump_ppm(&dir, 1, &[0u8; 15], 2, 2).is_err());
+    assert!(write_present_dump_ppm(&dir, 1, &[0u8; 16], 0, 2).is_err());
+    // Dump gate: first eight presents plus exactly seq120 — not the
+    // seam trace's every-120th sampling (240 must not dump).
+    assert!(present_dump_sequence(1));
+    assert!(present_dump_sequence(8));
+    assert!(!present_dump_sequence(9));
+    assert!(!present_dump_sequence(119));
+    assert!(present_dump_sequence(120));
+    assert!(!present_dump_sequence(240));
+    // Env contract: unset and empty both disable dumping.
+    assert_eq!(present_dump_dir_from_env(None), None);
+    assert_eq!(present_dump_dir_from_env(Some("".as_ref())), None);
+    assert_eq!(
+        present_dump_dir_from_env(Some("artifacts/present-dumps-wr114".as_ref())),
+        Some(PathBuf::from("artifacts/present-dumps-wr114"))
     );
 }
 
@@ -4067,7 +4619,10 @@ fn phoenix_v368_apply_sampler(
     if !std::env::var_os("XENORA_PHOENIX_V36_8_SAMPLERS").is_some_and(|v| v == "1") {
         return Ok(());
     }
-    if guest.filter & !0x15 != 0
+    if !matches!(
+        guest.filter & 0x7f,
+        0 | 1 | 4 | 5 | 16 | 17 | 20 | 21 | 0x55
+    ) || guest.filter & !0x1ff != 0
         || guest.mip_lod_bias != 0.0
         || guest.min_lod != 0.0
         || guest.max_lod.is_nan()
@@ -4087,6 +4642,11 @@ fn phoenix_v368_apply_sampler(
     out.mip_filter = f(1);
     out.min_lod = guest.min_lod;
     out.max_lod = guest.max_lod;
+    out.max_anisotropy = if guest.filter & 0x7f == 0x55 {
+        1 << guest.max_aniso_ratio_log2.min(4)
+    } else {
+        1
+    };
     Ok(())
 }
 fn border_color(sampler: &GuestSamplerDesc) -> Result<BorderColor, GraphicsError> {

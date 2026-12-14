@@ -169,7 +169,14 @@ impl GuestCapabilities {
                 word(b"uest"),
                 word(b"ra g"),
             ],
-            1 => [0, 0, self.bits.leaf1_ecx, self.bits.leaf1_edx],
+            // EBX bits 23:16 report the logical-processor count of the
+            // default guest profile (see `host_default_processors`).
+            1 => [
+                0,
+                host_default_processors() << 16,
+                self.bits.leaf1_ecx,
+                self.bits.leaf1_edx,
+            ],
             7 if subleaf == 0 => [0, self.bits.leaf7_ebx, 0, 0],
             0x0d => match (self.xstate, subleaf) {
                 (Some(state), 0) => [
@@ -237,4 +244,13 @@ impl GuestCapabilities {
 
 const fn standard_area_size(mask: u64) -> u32 {
     if mask & XSTATE_AVX != 0 { 832 } else { 576 }
+}
+
+/// Logical-processor count for CPUID leaf 1 EBX bits 23:16. This mirrors
+/// the `GuestSystemProfile` default in `services::sysinfo` (host
+/// parallelism capped at eight) because the CPU engine receives no
+/// `ServicesState` profile; on the title path both derive the same count
+/// from the same host query.
+fn host_default_processors() -> u32 {
+    std::thread::available_parallelism().map_or(1u32, |count| count.get().min(8) as u32)
 }

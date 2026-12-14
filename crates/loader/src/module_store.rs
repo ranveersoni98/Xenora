@@ -40,16 +40,32 @@
 //! milestone counter never observes guest `BinkOpen` calls. Detection is
 //! observational only and never changes an admission outcome. Admission
 //! also registers each `BinkOpen`/`BinkOpenWithOptions` entry RIP in the
-//! DBT watch-RIP set (at the image's preferred base; `prepare_runtime_load`
-//! re-registers at the actual mapped base), so real guest entries into
+//! DBT watch-RIP set (at the image's preferred base; the live load paths
+//! re-register at the actual mapped base), so real guest entries into
 //! those exports are counted by the same `[watch-rip]` log merged with
-//! `XENORA_WATCH_RIPS`.
+//! `XENORA_WATCH_RIPS`. The wider watched set ([`BINK_WATCH_EXPORTS`]
+//! plus the DLL entry point, RVAs derived from the admitted image itself
+//! by [`bink_watch_rvas`]) is registered in the DBT set only, at the same
+//! bases, so per-frame entries into `BinkDoFrame` and friends log
+//! `[watch-rip]` first hits without counting as opens. The open RIPs are
+//! mirrored in this module's own
+//! real-path registry ([`bink_real_open_hits`]): the DBT per-RIP counters
+//! are private to `dbt.rs` (only the test-only registered seam is
+//! exposed), so the DBT watch loop calls [`note_bink_real_open_hit`] on a
+//! hit and the one-shot `[bink-open]` (fixture) and `[bink-binding]`
+//! lines report a real-path `BinkOpen` hit count beside the fixture
+//! counter. The interpreter engine does not consult the watch-RIP
+//! registry, so hits under it are uncounted by either mechanism. The
+//! first binding outcome per store family — real image admitted, or a
+//! beside-executable probe for the Bink name finding no real image so
+//! the fallback fixture is the only provider — emits one grep-able
+//! `[bink-binding]` line (winner=real-image / winner=fixture).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::export_table::{ExportTable, ExportTableError, ExportTarget};
@@ -127,7 +143,7 @@ const BINK_OPEN_EXPORTS: [&str; 2] = ["BinkOpen", "BinkOpenWithOptions"];
 /// forwarder or empty slot has no guest entry point in this image whose
 /// entries could be counted. Deriving both from a single pass keeps
 /// admission to one scan of the table the graph already parsed.
-fn bink_open_scan(exports: Option<&ExportTable>) -> (Vec<&'static str>, Vec<u32>) {
+pub(crate) fn bink_open_scan(exports: Option<&ExportTable>) -> (Vec<&'static str>, Vec<u32>) {
     let Some(exports) = exports else {
         return (Vec::new(), Vec::new());
     };
@@ -159,17 +175,167 @@ fn bink_open_scan(exports: Option<&ExportTable>) -> (Vec<&'static str>, Vec<u32>
     (names, rvas)
 }
 
-/// RVAs of the `BinkOpen`/`BinkOpenWithOptions` exports in `exports`.
-/// Plain `ExportRva` targets only.
-fn bink_open_export_rvas(exports: Option<&ExportTable>) -> Vec<u32> {
-    bink_open_scan(exports).1
+/// Export names whose entry RIPs are watch-registered in the DBT watch-RIP
+/// set (see [`bink_watch_rvas`]) when a real `Bink2Scarlett.dll` is placed
+/// at its actual mapped base: the movie-open pair plus the per-frame and
+/// frame-buffer surface the guest calls every frame, so a run log shows
+/// real guest entries into each of them (`[watch-rip]` first-hit lines),
+/// not only into the opens. The set beyond the original seven is every
+/// other export the title's main image imports from `Bink2Scarlett.dll`
+/// (23 imports in its import table, verified offline against the admitted
+/// executable: `BinkStartAsyncThread`, `BinkSetOSFileCallbacks`,
+/// `BinkNextFrame`/`BinkWait`/`BinkShouldSkip`, the stop pair, and the
+/// setup/teardown calls), so the whole movie sequence is traced by first
+/// hits rather than only its opens and frame submits. `BinkDoFrameAsync`
+/// (without `Multi`) is in the fallback fixture's inventory but is not
+/// imported by the main image, so it is deliberately not watched here.
+const BINK_WATCH_EXPORTS: [&str; 24] = [
+    "BinkOpen",
+    "BinkOpenWithOptions",
+    "BinkDoFrame",
+    "BinkDoFrameAsyncMulti",
+    "BinkDoFrameAsyncWait",
+    "BinkRegisterFrameBuffers",
+    "BinkGetFrameBuffersInfo",
+    "BinkClose",
+    "BinkFreeGlobals",
+    "BinkGetKeyFrame",
+    "BinkGetPlatformInfo",
+    "BinkGoto",
+    "BinkNextFrame",
+    "BinkPause",
+    "BinkRequestStopAsyncThreadsMulti",
+    "BinkSetMemory",
+    "BinkSetOSFileCallbacks",
+    "BinkSetSoundSystem",
+    "BinkSetVolume",
+    "BinkSetWillLoop",
+    "BinkShouldSkip",
+    "BinkStartAsyncThread",
+    "BinkWait",
+    "BinkWaitStopAsyncThreadsMulti",
+];
+
+/// Deduplicated entry RVAs to watch for an admitted real Bink image: the
+/// plain `ExportRva` targets of every [`BINK_WATCH_EXPORTS`] entry in the
+/// image's own export table (in table order), plus the DLL entry-point
+/// RVA when nonzero. Derived from the placed image at load time, never
+/// hardcoded: a different DLL build watches its own entries, and the
+/// audit-recorded RVAs for the title's DLL (BinkOpen 0x4470,
+/// BinkDoFrame 0x2ed0, entry 0x2ac1c, ...) are not recorded anywhere in
+/// this repo as verified DLL facts, so the table and PE header of the
+/// admitted bytes are the only source trusted here (the unit test below
+/// uses those numbers merely as synthetic table values). Forwarders
+/// contribute nothing.
+pub(crate) fn bink_watch_rvas(exports: Option<&ExportTable>, entry_point_rva: u32) -> Vec<u32> {
+    let mut rvas = Vec::new();
+    if let Some(exports) = exports {
+        for entry in &exports.entries {
+            let watched = entry
+                .names
+                .iter()
+                .any(|name| BINK_WATCH_EXPORTS.contains(&name.as_str()));
+            if watched
+                && let ExportTarget::ExportRva(rva) = entry.target
+                && !rvas.contains(&rva)
+            {
+                rvas.push(rva);
+            }
+        }
+    }
+    if entry_point_rva != 0 && !rvas.contains(&entry_point_rva) {
+        rvas.push(entry_point_rva);
+    }
+    rvas
+}
+
+/// RIPs of admitted real `BinkOpen`/`BinkOpenWithOptions` entries,
+/// mirrored from [`register_bink_open_watch_rips`] so real-path hits can
+/// be counted in this module (see [`note_bink_real_open_hit`]). Process
+/// lifetime, like the DBT watch registry it mirrors: a watch set only
+/// grows within a process.
+static BINK_REAL_OPEN_WATCH_RIPS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+/// Guest entries into the RIPs in [`BINK_REAL_OPEN_WATCH_RIPS`], reported
+/// via [`note_bink_real_open_hit`]. Distinct from the DBT `[watch-rip]`
+/// per-RIP counters (private to `dbt.rs`, hence not readable here) and
+/// from the fixture-only `bink_open_calls` in `ServicesState`: this is
+/// the real-image counterpart the scheduler milestone line can print
+/// alongside the fixture counter.
+static BINK_REAL_OPEN_HITS: AtomicU64 = AtomicU64::new(0);
+/// Serializes tests that assert deltas of the process-global
+/// [`BINK_REAL_OPEN_HITS`] counter. Rust tests run in parallel, and
+/// another test's increment between a test's `before` snapshot and its
+/// assertion would make the delta nondeterministic; the counter itself
+/// stays lock-free for guest execution.
+#[cfg(test)]
+pub(crate) static BINK_HITS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Record one guest entry into a registered real `BinkOpen` /
+/// `BinkOpenWithOptions` RIP: increments [`bink_real_open_hits`] and
+/// returns `true` only when `rip` is in the mirrored registry.
+///
+/// Caller: the DBT watch-RIP loop in `dbt.rs`, on the same hit that
+/// increments its own per-RIP counter (that counter is not exposed
+/// outside `dbt.rs` — only the test-only `watch_rip_registered` seam —
+/// so it cannot be reused from here). The interpreter engine does not
+/// consult the watch-RIP registry at all (pre-existing), so hits under
+/// it are uncounted by either mechanism.
+pub(crate) fn note_bink_real_open_hit(rip: u64) -> bool {
+    let registered = BINK_REAL_OPEN_WATCH_RIPS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&rip);
+    if registered {
+        BINK_REAL_OPEN_HITS.fetch_add(1, Ordering::Relaxed);
+    }
+    registered
+}
+
+/// Guest entries into real `BinkOpen`/`BinkOpenWithOptions` RIPs reported
+/// through [`note_bink_real_open_hit`]. Zero on a fixture-only run. Read
+/// by the one-shot `[bink-open]` and `[bink-binding]` lines alongside the
+/// fixture `bink_open_calls` so a real-path run is no longer
+/// indistinguishable from a fixture run that never opened a movie.
+pub(crate) fn bink_real_open_hits() -> u64 {
+    BINK_REAL_OPEN_HITS.load(Ordering::Relaxed)
+}
+
+/// Whether `rip` is in the mirrored real-Bink watch registry (test seam,
+/// mirroring `dbt::watch_rip_registered`).
+#[cfg(test)]
+pub(crate) fn bink_real_open_watch_rip_registered(rip: u64) -> bool {
+    BINK_REAL_OPEN_WATCH_RIPS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&rip)
 }
 
 /// Register `base + rva` for each RVA in the DBT watch-RIP set, so guest
 /// entries into the real `BinkOpen`/`BinkOpenWithOptions` are counted by
-/// the same `[watch-rip]` counter/log as `XENORA_WATCH_RIPS` entries.
-/// Observational only: an overflowing address registers nothing.
-fn register_bink_open_watch_rips(base: u64, rvas: &[u32]) {
+/// the same `[watch-rip]` counter/log as `XENORA_WATCH_RIPS` entries,
+/// and mirror the same RIPs in [`BINK_REAL_OPEN_WATCH_RIPS`] for
+/// [`bink_real_open_hits`]. Observational only: an overflowing address
+/// registers nothing.
+pub(crate) fn register_bink_open_watch_rips(base: u64, rvas: &[u32]) {
+    for &rva in rvas {
+        if let Some(rip) = base.checked_add(u64::from(rva)) {
+            BINK_REAL_OPEN_WATCH_RIPS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(rip);
+            crate::dbt::register_watch_rip(rip);
+        }
+    }
+}
+
+/// Register `base + rva` for each RVA in the DBT watch-RIP set only (no
+/// mirror in [`BINK_REAL_OPEN_WATCH_RIPS`]): the watched non-open Bink
+/// exports and the DLL entry point from [`bink_watch_rvas`], so their
+/// first hits log `[watch-rip]`/`[watch-rip-regs]` (registers free) like
+/// `XENORA_WATCH_RIPS` entries without inflating the real-open hit
+/// counter, which counts open entries only. Observational only: an
+/// overflowing address registers nothing.
+pub(crate) fn register_bink_watch_rips(base: u64, rvas: &[u32]) {
     for &rva in rvas {
         if let Some(rip) = base.checked_add(u64::from(rva)) {
             crate::dbt::register_watch_rip(rip);
@@ -183,6 +349,47 @@ fn bink_real_log_line(exports: &[&str]) -> String {
         "[bink-real] guest Bink2Scarlett.dll admitted exports={}",
         exports.join(",")
     )
+}
+
+/// The one-shot run-log line naming the binding winner when a real
+/// `Bink2Scarlett.dll` image owns the module name (package-first
+/// binding over the fallback fixture). Grep `[bink-binding]`.
+fn bink_binding_real_log_line(exports: &[&str]) -> String {
+    format!(
+        "[bink-binding] winner=real-image module={BINK_REAL_MODULE} \
+         exports={} real_open_hits={}",
+        exports.join(","),
+        bink_real_open_hits()
+    )
+}
+
+/// The one-shot run-log line naming the binding winner when no real
+/// `Bink2Scarlett.dll` image was admitted for a load, so the fallback
+/// fixture is the only provider. `reason` is a fixed diagnostic token
+/// from the call sites in `admit_beside_exe`. Grep `[bink-binding]`.
+fn bink_binding_fixture_log_line(reason: &str) -> String {
+    format!(
+        "[bink-binding] winner=fixture module={BINK_REAL_MODULE} \
+         reason={reason} real_open_hits={}",
+        bink_real_open_hits()
+    )
+}
+
+/// One-shot proof that a real `Bink2Scarlett.dll` was placed by the
+/// package-startup path (which never passes through the provisioned
+/// store, so the admission `[bink-real]` line above never fires there):
+/// the mapped base, the open exports found in its table, and how many
+/// entry RIPs the wider watch set registered at that base. Called from
+/// the package watch-registration site only; observational.
+pub(crate) fn log_bink_real_placed_once(base: u64, exports: &[&str], watched_rvas: usize) {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "[bink-real] guest Bink2Scarlett.dll placed-at-startup base={base:#x} \
+             exports={} watched_entry_rips={watched_rvas}",
+            exports.join(",")
+        );
+    }
 }
 
 /// Caller-assigned synthetic search location. Provisioning never reads a host
@@ -374,6 +581,12 @@ pub struct ProvisionedModuleStore {
     /// `ServicesState`, which counts invocations of the fallback host
     /// fixture and never sees guest code run from the real DLL.
     bink_real_admissions: Arc<AtomicU64>,
+    /// Whether the one-shot `[bink-binding]` winner line has been
+    /// emitted for this store family. Shared across clones like
+    /// `bink_real_admissions`: the first binding outcome logged — a
+    /// real image admission, or a beside-executable Bink probe finding
+    /// no real image — wins, and the other outcome is not relogged.
+    bink_binding_logged: Arc<AtomicBool>,
     /// Canonical beside-executable names already checked this run and
     /// found absent (or present but not an admissible DLL; see
     /// `admit_beside_file`). Post-opening guest code repeatedly probes
@@ -443,6 +656,35 @@ impl ProvisionedModuleStore {
         if self.bink_real_admissions.fetch_add(1, Ordering::Relaxed) == 0 {
             eprintln!("{}", bink_real_log_line(matched_exports));
         }
+        self.note_bink_binding_real(matched_exports);
+    }
+
+    /// Emit the one-shot `[bink-binding] winner=real-image` line. Called
+    /// at admission and again from `prepare_runtime_load` when the image
+    /// is actually placed; the shared flag keeps it to one line per
+    /// store family, normally the admission one.
+    fn note_bink_binding_real(&self, matched_exports: &[&str]) {
+        if !self.bink_binding_logged.swap(true, Ordering::Relaxed) {
+            eprintln!("{}", bink_binding_real_log_line(matched_exports));
+        }
+    }
+
+    /// Emit the one-shot `[bink-binding] winner=fixture` line for a
+    /// beside-executable probe of the Bink name that found no real
+    /// image, when no real Bink image is in the store and none was ever
+    /// admitted to this store family. No-op for other names, when a
+    /// Bink-named image is already stored (its own admission decided
+    /// the binding), and once a binding line was logged.
+    fn note_bink_binding_fixture_fallback(&self, canonical_name: &str, reason: &str) {
+        if !canonical_name.eq_ignore_ascii_case(BINK_REAL_MODULE)
+            || self.get(canonical_name).is_some()
+            || self.bink_real_admissions.load(Ordering::Relaxed) > 0
+        {
+            return;
+        }
+        if !self.bink_binding_logged.swap(true, Ordering::Relaxed) {
+            eprintln!("{}", bink_binding_fixture_log_line(reason));
+        }
     }
 
     /// Remaining aggregate budget, for callers admitting files incrementally.
@@ -478,6 +720,7 @@ impl ProvisionedModuleStore {
         }
         selected.beside_exe_dir.clone_from(&self.beside_exe_dir);
         selected.bink_real_admissions = Arc::clone(&self.bink_real_admissions);
+        selected.bink_binding_logged = Arc::clone(&self.bink_binding_logged);
         selected.beside_exe_misses = Arc::clone(&self.beside_exe_misses);
         selected.beside_exe_listing = Arc::clone(&self.beside_exe_listing);
         selected
@@ -758,16 +1001,16 @@ impl ProvisionedModuleStore {
         // only: admission succeeds or fails exactly as before.
         // Runtime entry RIPs for the DBT watch set come from that same
         // scan, based at the image's preferred base (the first base the
-        // layout planner tries). `prepare_runtime_load` re-registers at
-        // the actual mapped base when it places the image.
+        // layout planner tries). The live load paths re-register at the
+        // actual mapped base when they place the image.
         let (bink_exports, bink_open_rvas) =
             if canonical_name.eq_ignore_ascii_case(BINK_REAL_MODULE) {
                 bink_open_scan(module.exports.as_ref())
             } else {
                 (Vec::new(), Vec::new())
             };
-        let bink_preferred_base = (!bink_open_rvas.is_empty())
-            .then(|| ParsedPe::parse(&bytes).ok().map(|pe| pe.image_base))
+        let bink_preferred_pe = (!bink_open_rvas.is_empty())
+            .then(|| ParsedPe::parse(&bytes).ok())
             .flatten();
 
         let index = self.modules.len();
@@ -782,8 +1025,12 @@ impl ProvisionedModuleStore {
         self.total_bytes = self.total_bytes.saturating_add(size);
         if !bink_exports.is_empty() {
             self.note_bink_real_admission(&bink_exports);
-            if let Some(base) = bink_preferred_base {
-                register_bink_open_watch_rips(base, &bink_open_rvas);
+            if let Some(pe) = &bink_preferred_pe {
+                register_bink_open_watch_rips(pe.image_base, &bink_open_rvas);
+                register_bink_watch_rips(
+                    pe.image_base,
+                    &bink_watch_rvas(module.exports.as_ref(), pe.entry_point_rva),
+                );
             }
         }
         Ok(())
@@ -841,12 +1088,15 @@ impl ProvisionedModuleStore {
             });
         }
         if self.get(canonical_name).is_some() || host_provided(canonical_name) {
+            self.note_bink_binding_fixture_fallback(canonical_name, "host-provided");
             return Ok(false);
         }
         let Some(dir) = self.beside_exe_dir.clone() else {
+            self.note_bink_binding_fixture_fallback(canonical_name, "no-beside-exe-dir");
             return Ok(false);
         };
         if !self.admit_beside_file(&dir, canonical_name)? {
+            self.note_bink_binding_fixture_fallback(canonical_name, "no-real-image-beside-exe");
             return Ok(false);
         }
         // Transitive beside-executable dependencies, admitted through the
@@ -886,7 +1136,11 @@ impl ProvisionedModuleStore {
             }
             let mut admitted_any = false;
             for candidate in candidates {
-                admitted_any |= self.admit_beside_file(&dir, &candidate)?;
+                let admitted = self.admit_beside_file(&dir, &candidate)?;
+                if !admitted {
+                    self.note_bink_binding_fixture_fallback(&candidate, "no-real-image-beside-exe");
+                }
+                admitted_any |= admitted;
             }
             if !admitted_any {
                 return Ok(true);
@@ -1425,10 +1679,15 @@ pub fn prepare_runtime_load(
                 .canonical_file_name
                 .eq_ignore_ascii_case(BINK_REAL_MODULE)
             {
-                register_bink_open_watch_rips(
+                let (bink_exports, bink_rvas) = bink_open_scan(node.exports.as_ref());
+                register_bink_open_watch_rips(bases[index], &bink_rvas);
+                register_bink_watch_rips(
                     bases[index],
-                    &bink_open_export_rvas(node.exports.as_ref()),
+                    &bink_watch_rvas(node.exports.as_ref(), images[index].pe.entry_point_rva),
                 );
+                if !bink_exports.is_empty() {
+                    store.note_bink_binding_real(&bink_exports);
+                }
             }
         }
 
@@ -1668,6 +1927,116 @@ mod tests {
     }
 
     #[test]
+    fn bink_watch_rvas_cover_watched_exports_and_entry_and_register_at_base() {
+        use crate::export_table::ExportEntry;
+        let entry = |index: u32, names: &[&str], target: ExportTarget| ExportEntry {
+            ordinal: 1 + index,
+            index,
+            names: names.iter().map(|name| (*name).to_owned()).collect(),
+            target,
+            address_table_rva: EAT_RVA + 4 * index,
+        };
+        // Synthetic table values (the audit-recorded RVAs for the title's
+        // DLL), deliberately out of order, with a duplicate alias, a
+        // forwarder and an unrelated export mixed in.
+        let table = ExportTable {
+            time_date_stamp: 0,
+            major_version: 0,
+            minor_version: 0,
+            module: "Bink2Scarlett.dll".to_owned(),
+            ordinal_base: 1,
+            address_table_entries: 10,
+            name_pointers: 10,
+            entries: vec![
+                entry(0, &["BinkDoFrame"], ExportTarget::ExportRva(0x2ed0)),
+                entry(1, &["BinkOpen"], ExportTarget::ExportRva(0x4470)),
+                entry(
+                    2,
+                    &["BinkOpenWithOptions"],
+                    ExportTarget::ExportRva(0x4710),
+                ),
+                entry(
+                    3,
+                    &["BinkDoFrameAsyncMulti"],
+                    ExportTarget::ExportRva(0xa660),
+                ),
+                entry(
+                    4,
+                    &["BinkDoFrameAsyncWait"],
+                    ExportTarget::ExportRva(0xa890),
+                ),
+                entry(
+                    5,
+                    &["BinkRegisterFrameBuffers"],
+                    ExportTarget::ExportRva(0x48e0),
+                ),
+                entry(
+                    6,
+                    &["BinkGetFrameBuffersInfo"],
+                    ExportTarget::ExportRva(0x3140),
+                ),
+                // Alias of BinkDoFrame: same RVA, counted once.
+                entry(7, &["BinkDoFrame"], ExportTarget::ExportRva(0x2ed0)),
+                // Forwarder: no guest entry in this image, never watched.
+                entry(
+                    8,
+                    &["BinkDoFrameAsyncWait"],
+                    ExportTarget::Forwarder {
+                        rva: EXPORT_STRINGS,
+                        target: "Other.BinkDoFrameAsyncWait".to_owned(),
+                    },
+                ),
+                entry(9, &["Unrelated"], ExportTarget::ExportRva(0x9000)),
+                // Main-image-imported movie-sequence exports added to the
+                // watch set (synthetic RVAs, table order only).
+                entry(
+                    10,
+                    &["BinkStartAsyncThread"],
+                    ExportTarget::ExportRva(0xaa60),
+                ),
+                entry(
+                    11,
+                    &["BinkSetOSFileCallbacks"],
+                    ExportTarget::ExportRva(0x4a60),
+                ),
+                entry(12, &["BinkNextFrame"], ExportTarget::ExportRva(0x42d0)),
+                entry(13, &["BinkClose"], ExportTarget::ExportRva(0x2400)),
+            ],
+        };
+        let rvas = bink_watch_rvas(Some(&table), 0x2ac1c);
+        let mut got = rvas.clone();
+        got.sort_unstable();
+        let mut want = vec![
+            0x2ac1cu32, 0x2ed0, 0x3140, 0x2400, 0x42d0, 0x4470, 0x4710, 0x48e0, 0x4a60, 0xa660,
+            0xa890, 0xaa60,
+        ];
+        want.sort_unstable();
+        assert_eq!(got, want);
+        // No entry point (zero RVA) watches nothing extra; no table at all
+        // still watches the entry point alone.
+        assert!(!bink_watch_rvas(Some(&table), 0).contains(&0x2ac1c));
+        assert_eq!(bink_watch_rvas(None, 0x2ac1c), [0x2ac1c]);
+
+        // Registration lands at base + RVA in the DBT set only: the
+        // mirrored real-open registry (open entries) stays untouched, so
+        // per-frame hits cannot inflate the open counter. Unique base so
+        // parallel tests registering other RIPs cannot collide.
+        const BASE: u64 = 0xb170_0000;
+        register_bink_watch_rips(BASE, &rvas);
+        for rva in &want {
+            let rip = BASE + u64::from(*rva);
+            assert!(
+                crate::dbt::watch_rip_registered(rip),
+                "watched Bink RVA {rva:#x} not registered at mapped base {rip:#x}"
+            );
+            assert!(
+                !bink_real_open_watch_rip_registered(rip),
+                "non-open watch {rip:#x} leaked into the real-open mirror"
+            );
+        }
+    }
+
+    #[test]
     fn admitted_bink_image_registers_bink_open_watch_rip() {
         let services = ImportRegistry::new();
         let image = build_image("Bink2Scarlett.dll", &["BinkOpen"]);
@@ -1677,7 +2046,7 @@ mod tests {
         }])
         .expect("synthetic image parses");
         assert_eq!(
-            bink_open_export_rvas(graph.modules()[0].exports.as_ref()),
+            bink_open_scan(graph.modules()[0].exports.as_ref()).1,
             [CODE_RVA]
         );
 
@@ -1688,6 +2057,408 @@ mod tests {
         // The synthetic builder writes no preferred base, so the sole
         // `BinkOpen` export (at `CODE_RVA`) is registered at `CODE_RVA`.
         assert!(crate::dbt::watch_rip_registered(u64::from(CODE_RVA)));
+    }
+
+    #[test]
+    fn package_startup_registers_bink_open_watch_at_actual_base_off_preferred() {
+        // Preferred base outside the startup arena below, so the layout
+        // planner must fall back to an arena base; the watch must be
+        // registered at that actual base, not the preferred one.
+        const PREFERRED_BASE: u64 = 0x7_0000_0000;
+        let mut bink = build_image("Bink2Scarlett.dll", &["BinkOpen"]);
+        // PE32+ ImageBase (optional header + 24), and a DllMain returning
+        // TRUE (`mov eax, 1; ret`) at the .text entry (CODE_RVA, whose
+        // raw file offset is 0x200 in the synthetic builder).
+        bink[OPTIONAL + 24..OPTIONAL + 32].copy_from_slice(&PREFERRED_BASE.to_le_bytes());
+        bink[0x200..0x206].copy_from_slice(&[0xb8, 1, 0, 0, 0, 0xc3]);
+
+        let consumer: &[u8] = include_bytes!("../../../fixtures/pe/multidll/multidll-consumer.exe");
+        let chain: &[u8] = include_bytes!("../../../fixtures/pe/multidll/xenora_chain.dll");
+        let math: &[u8] = include_bytes!("../../../fixtures/pe/multidll/xenora_math.dll");
+        let package = [
+            PackageModule {
+                file_name: "multidll-consumer.exe",
+                bytes: consumer,
+            },
+            PackageModule {
+                file_name: "xenora_chain.dll",
+                bytes: chain,
+            },
+            PackageModule {
+                file_name: "xenora_math.dll",
+                bytes: math,
+            },
+            PackageModule {
+                file_name: "Bink2Scarlett.dll",
+                bytes: &bink,
+            },
+        ];
+        let layout = crate::package::PackageStartupLayout {
+            arena: crate::module_layout::ModuleLayoutArena {
+                base: 0x1_0000_0000,
+                size: 0x1000_0000,
+            },
+            stack_top: 0x2_0001_0000,
+            thread_tls_base: 0x3_0000_0000,
+        };
+        let state = std::sync::Arc::new(crate::services::ServicesState::new(std::sync::Arc::new(
+            crate::services::MockClock::new(0),
+        )));
+        let mut registry = ImportRegistry::new();
+        crate::services::register_standard_services(&mut registry, std::sync::Arc::clone(&state));
+        let result =
+            crate::package::run_package_startup(&package, layout, 0, registry, 2_000_000, None)
+                .expect("package with synthetic Bink DLL starts");
+        assert_eq!(
+            result.execution.exit_reason,
+            crate::cpu::ExitReason::ProcessExit(70)
+        );
+
+        let bink_module = result
+            .diagnostics
+            .modules
+            .iter()
+            .find(|module| module.file_name == "Bink2Scarlett.dll")
+            .expect("Bink module report");
+        assert_ne!(bink_module.base, PREFERRED_BASE);
+        let rip = bink_module.base + u64::from(CODE_RVA);
+        assert!(
+            crate::dbt::watch_rip_registered(rip),
+            "BinkOpen watch not registered at actual base {rip:#x}"
+        );
+        assert!(bink_real_open_watch_rip_registered(rip));
+        assert!(
+            !crate::dbt::watch_rip_registered(PREFERRED_BASE + u64::from(CODE_RVA)),
+            "BinkOpen watch registered at preferred base instead of actual base"
+        );
+    }
+
+    #[test]
+    fn bink_real_open_hit_counter_counts_only_registered_rips() {
+        let _guard = BINK_HITS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Unique base so parallel tests registering other RIPs (and the
+        // process-global counter) cannot perturb the deltas.
+        let rip = 0xb160_0000u64 + u64::from(CODE_RVA);
+        register_bink_open_watch_rips(0xb160_0000, &[CODE_RVA]);
+        assert!(bink_real_open_watch_rip_registered(rip));
+        assert!(crate::dbt::watch_rip_registered(rip));
+
+        let before = bink_real_open_hits();
+        assert!(note_bink_real_open_hit(rip));
+        assert!(note_bink_real_open_hit(rip));
+        assert_eq!(bink_real_open_hits(), before + 2);
+
+        // An unregistered RIP is not a real-path BinkOpen entry.
+        assert!(!note_bink_real_open_hit(rip + 0x1000));
+        assert_eq!(bink_real_open_hits(), before + 2);
+    }
+
+    /// Import census for the real title `Bink2Scarlett.dll` (255,488 bytes,
+    /// 74 exports, entry RVA 0x2ac1c): its ordinary import table has 60
+    /// slots across 20 modules and no delay imports. Package startup and
+    /// runtime-load preparation refuse the whole load when any slot is
+    /// unresolved or an explicit stub, so every slot below must resolve in
+    /// the standard registry through `binding_key` (the same lookup
+    /// `package::resolve_service` uses after the package graph misses) —
+    /// including `XAudio2_9.dll!Ordinal#1`, the DLL's only ordinal import,
+    /// which must land on the `XAudio2Create` handler. A slot that flips to
+    /// missing or stub fails here with the full census printed, before a
+    /// guest run can fault on an unbound IAT entry inside `DllMain` or
+    /// `BinkOpenWithOptions`.
+    #[test]
+    fn bink_import_census_resolves_in_standard_registry() {
+        use crate::import_table::ImportName;
+
+        fn named(symbol: &str) -> ImportName {
+            ImportName::Name(symbol.to_owned())
+        }
+        let census: [(&str, ImportName); 60] = [
+            ("VCRUNTIME140.dll", named("memcpy")),
+            ("VCRUNTIME140.dll", named("memmove")),
+            ("VCRUNTIME140.dll", named("memset")),
+            ("VCRUNTIME140.dll", named("__std_type_info_destroy_list")),
+            ("VCRUNTIME140.dll", named("__C_specific_handler")),
+            (
+                "api-ms-win-crt-runtime-l1-1-0.dll",
+                named("_configure_narrow_argv"),
+            ),
+            (
+                "api-ms-win-crt-runtime-l1-1-0.dll",
+                named("_initialize_narrow_environment"),
+            ),
+            ("api-ms-win-crt-runtime-l1-1-0.dll", named("_initterm")),
+            ("api-ms-win-crt-runtime-l1-1-0.dll", named("_cexit")),
+            ("api-ms-win-crt-runtime-l1-1-0.dll", named("_initterm_e")),
+            ("api-ms-win-crt-runtime-l1-1-0.dll", named("_seh_filter_dll")),
+            (
+                "api-ms-win-crt-runtime-l1-1-0.dll",
+                named("_execute_onexit_table"),
+            ),
+            (
+                "api-ms-win-crt-runtime-l1-1-0.dll",
+                named("_initialize_onexit_table"),
+            ),
+            ("xmem.dll", named("XMemFree")),
+            ("xmem.dll", named("XMemAlloc")),
+            ("api-ms-win-core-file-l1-1-0.dll", named("GetFileSizeEx")),
+            ("api-ms-win-core-file-l1-1-0.dll", named("SetFilePointerEx")),
+            ("api-ms-win-core-file-l1-1-0.dll", named("ReadFile")),
+            ("api-ms-win-core-file-l1-2-0.dll", named("CreateFile2")),
+            ("api-ms-win-core-handle-l1-1-0.dll", named("CloseHandle")),
+            (
+                "api-ms-win-core-profile-l1-1-0.dll",
+                named("QueryPerformanceCounter"),
+            ),
+            (
+                "api-ms-win-core-profile-l1-1-0.dll",
+                named("QueryPerformanceFrequency"),
+            ),
+            (
+                "api-ms-win-core-synch-l1-2-0.dll",
+                named("SleepConditionVariableCS"),
+            ),
+            (
+                "api-ms-win-core-synch-l1-2-0.dll",
+                named("InitializeConditionVariable"),
+            ),
+            (
+                "api-ms-win-core-synch-l1-2-0.dll",
+                named("WakeAllConditionVariable"),
+            ),
+            ("api-ms-win-core-synch-l1-2-0.dll", named("Sleep")),
+            (
+                "api-ms-win-core-synch-l1-2-0.dll",
+                named("WakeConditionVariable"),
+            ),
+            ("api-ms-win-core-com-l1-1-0.dll", named("CoTaskMemFree")),
+            ("api-ms-win-core-com-l1-1-0.dll", named("PropVariantClear")),
+            ("api-ms-win-core-com-l1-1-0.dll", named("CoCreateInstance")),
+            ("XAudio2_9.dll", ImportName::Ordinal(1)),
+            (
+                "api-ms-win-core-errorhandling-l1-1-0.dll",
+                named("SetUnhandledExceptionFilter"),
+            ),
+            (
+                "api-ms-win-core-errorhandling-l1-1-0.dll",
+                named("RaiseException"),
+            ),
+            (
+                "api-ms-win-core-errorhandling-l1-1-0.dll",
+                named("GetLastError"),
+            ),
+            (
+                "api-ms-win-core-errorhandling-l1-1-0.dll",
+                named("UnhandledExceptionFilter"),
+            ),
+            (
+                "api-ms-win-core-errorhandling-l1-1-1.dll",
+                named("RemoveVectoredExceptionHandler"),
+            ),
+            (
+                "api-ms-win-core-errorhandling-l1-1-1.dll",
+                named("AddVectoredExceptionHandler"),
+            ),
+            (
+                "api-ms-win-core-synch-l1-1-0.dll",
+                named("LeaveCriticalSection"),
+            ),
+            (
+                "api-ms-win-core-synch-l1-1-0.dll",
+                named("EnterCriticalSection"),
+            ),
+            (
+                "api-ms-win-core-synch-l1-1-0.dll",
+                named("WaitForSingleObject"),
+            ),
+            (
+                "api-ms-win-core-synch-l1-1-0.dll",
+                named("InitializeCriticalSection"),
+            ),
+            (
+                "api-ms-win-core-synch-l1-1-0.dll",
+                named("DeleteCriticalSection"),
+            ),
+            (
+                "api-ms-win-core-processthreads-l1-1-0.dll",
+                named("TerminateProcess"),
+            ),
+            (
+                "api-ms-win-core-processthreads-l1-1-0.dll",
+                named("GetCurrentProcess"),
+            ),
+            (
+                "api-ms-win-core-processthreads-l1-1-0.dll",
+                named("GetCurrentProcessId"),
+            ),
+            (
+                "api-ms-win-core-processthreads-l1-1-0.dll",
+                named("SetThreadPriority"),
+            ),
+            (
+                "api-ms-win-core-processthreads-l1-1-0.dll",
+                named("ResumeThread"),
+            ),
+            (
+                "api-ms-win-core-processthreads-l1-1-0.dll",
+                named("GetThreadPriority"),
+            ),
+            (
+                "api-ms-win-core-processthreads-l1-1-0.dll",
+                named("CreateThread"),
+            ),
+            (
+                "api-ms-win-core-processthreads-l1-1-0.dll",
+                named("GetCurrentThreadId"),
+            ),
+            (
+                "api-ms-win-core-processthreads-l1-1-0.dll",
+                named("GetCurrentThread"),
+            ),
+            (
+                "api-ms-win-core-processthreads-l1-1-1.dll",
+                named("SetThreadIdealProcessorEx"),
+            ),
+            (
+                "api-ms-win-core-processthreads-l1-1-1.dll",
+                named("IsProcessorFeaturePresent"),
+            ),
+            (
+                "api-ms-win-core-processtopology-obsolete-l1-1-0.dll",
+                named("SetThreadAffinityMask"),
+            ),
+            (
+                "api-ms-win-core-sysinfo-l1-1-0.dll",
+                named("GetSystemTimeAsFileTime"),
+            ),
+            (
+                "api-ms-win-core-rtlsupport-l1-1-0.dll",
+                named("RtlVirtualUnwind"),
+            ),
+            (
+                "api-ms-win-core-rtlsupport-l1-1-0.dll",
+                named("RtlLookupFunctionEntry"),
+            ),
+            (
+                "api-ms-win-core-rtlsupport-l1-1-0.dll",
+                named("RtlCaptureContext"),
+            ),
+            (
+                "api-ms-win-core-interlocked-l1-1-0.dll",
+                named("InitializeSListHead"),
+            ),
+            ("api-ms-win-core-debug-l1-1-0.dll", named("IsDebuggerPresent")),
+        ];
+        assert_eq!(census.len(), 60);
+
+        let state = std::sync::Arc::new(crate::services::ServicesState::new(std::sync::Arc::new(
+            crate::services::MockClock::new(0),
+        )));
+        let mut registry = ImportRegistry::new();
+        crate::services::register_standard_services(&mut registry, std::sync::Arc::clone(&state));
+
+        let mut failures = Vec::new();
+        for (module, symbol) in &census {
+            match registry.binding_key(module, symbol) {
+                Some(descriptor) => {
+                    eprintln!(
+                        "[bink-census] {module}!{symbol} -> {}!{} status={} data={}",
+                        descriptor.module,
+                        descriptor.symbol,
+                        descriptor.status.as_str(),
+                        descriptor.data_import,
+                    );
+                    if descriptor.status == crate::imports::ServiceStatus::Stub {
+                        failures.push(format!("{module}!{symbol} is an explicit stub"));
+                    }
+                    if descriptor.data_import {
+                        failures.push(format!("{module}!{symbol} resolved as data import"));
+                    }
+                    if *module == "XAudio2_9.dll" {
+                        assert_eq!(
+                            (descriptor.module.as_str(), descriptor.symbol.as_str()),
+                            ("xaudio2_9.dll", "XAudio2Create"),
+                            "XAudio2_9 ordinal 1 must resolve to XAudio2Create"
+                        );
+                    }
+                }
+                None => failures.push(format!("{module}!{symbol} missing")),
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "Bink2Scarlett.dll import census failures:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    #[test]
+    fn bink_binding_log_lines_name_the_winner() {
+        let _guard = BINK_HITS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(
+            bink_binding_real_log_line(&["BinkOpen", "BinkOpenWithOptions"]),
+            format!(
+                "[bink-binding] winner=real-image \
+                 module=bink2scarlett.dll exports=BinkOpen,BinkOpenWithOptions \
+                 real_open_hits={}",
+                bink_real_open_hits()
+            )
+        );
+        assert_eq!(
+            bink_binding_fixture_log_line("no-real-image-beside-exe"),
+            format!(
+                "[bink-binding] winner=fixture module=bink2scarlett.dll \
+                 reason=no-real-image-beside-exe real_open_hits={}",
+                bink_real_open_hits()
+            )
+        );
+    }
+
+    #[test]
+    fn bink_binding_is_logged_once_and_real_admission_suppresses_fixture() {
+        let services = ImportRegistry::new();
+        let store = ProvisionedModuleStore::new();
+        store.note_bink_binding_fixture_fallback(BINK_REAL_MODULE, "no-beside-exe-dir");
+        assert!(store.bink_binding_logged.load(Ordering::Relaxed));
+        // Second outcome for the same store family does not relog (flag
+        // already set), and non-Bink names never log.
+        store.note_bink_binding_real(&["BinkOpen"]);
+        let other = ProvisionedModuleStore::new();
+        other.note_bink_binding_fixture_fallback("other.dll", "no-beside-exe-dir");
+        assert!(!other.bink_binding_logged.load(Ordering::Relaxed));
+
+        // A real admission binds the module to the image, so a later
+        // fixture fallback note is a no-op (flag set by admission).
+        let mut real = ProvisionedModuleStore::new();
+        real.insert_runtime_image(
+            "Bink2Scarlett.dll".to_owned(),
+            build_image("Bink2Scarlett.dll", &["BinkOpen"]),
+            &services,
+        )
+        .expect("identity-checked guest Bink image admission");
+        assert!(real.bink_binding_logged.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn beside_exe_bink_absence_logs_fixture_binding() {
+        let dir =
+            std::env::temp_dir().join(format!("xenora-bink-fixture-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("fixture directory");
+
+        let mut store = ProvisionedModuleStore::new();
+        store.set_beside_exe_dir(&dir);
+        let admitted = store
+            .admit_beside_exe(BINK_REAL_MODULE, |_| false)
+            .expect("beside-executable absence is not an error");
+        assert!(!admitted);
+        assert_eq!(store.bink_real_admissions(), 0);
+        assert!(store.bink_binding_logged.load(Ordering::Relaxed));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

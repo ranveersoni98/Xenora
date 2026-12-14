@@ -268,6 +268,7 @@ fn xenora_create_sampler(
         // The guest ABI passes the sampler fields as separate arguments and
         // carries no border colour. None of the accepted modes uses one.
         border_color: [0.0; 4],
+        max_aniso_ratio_log2: 0,
     };
     write_guest_sampler(state, memory, device, heap, slot, desc)
 }
@@ -322,6 +323,7 @@ fn xenora_create_sampler_from_desc(
         min_lod: f32::from_bits(min),
         max_lod: f32::from_bits(max),
         border_color: [r, g, b, a].map(f32::from_bits),
+        max_aniso_ratio_log2: 0,
     };
     write_guest_sampler(state, memory, device, heap, slot, desc)
 }

@@ -151,14 +151,15 @@ fn find_first(
     // pattern, so a search of `./*` enumerates the working directory as
     // Windows does.
     let folded_raw = path.replace('/', "\\");
-    // The `platform:` scheme anchors at the volume root here too, so
-    // `platform:/shaders/v2/*` enumerates the admitted `shaders\v2`
+    // A device scheme (`platform:`, `xg:`) anchors at the volume root
+    // here too, so `platform:/shaders/v2/*` enumerates the admitted
+    // `shaders\v2`
     // directory instead of failing name validation on the colon. The
     // readers already map the scheme; this keeps any direct caller
     // honest as well.
     let folded_owned;
-    let folded: &str = if platform_rest(&folded_raw).is_some() {
-        folded_owned = platform_rooted(&folded_raw);
+    let folded: &str = if scheme_rest(&folded_raw).is_some() {
+        folded_owned = scheme_rooted(&folded_raw);
         &folded_owned
     } else {
         &folded_raw
@@ -302,12 +303,12 @@ fn full_name(cwd: &str, name: &str) -> Option<String> {
     if name.is_empty() {
         return None;
     }
-    // A `platform:` name expands against the volume root, never the
-    // working directory, exactly as the readers map it.
-    let platform_owned;
-    let name = if platform_rest(name).is_some() {
-        platform_owned = platform_rooted(name);
-        platform_owned.as_str()
+    // A device scheme (`platform:`, `xg:`) expands against the volume
+    // root, never the working directory, exactly as the readers map it.
+    let scheme_owned;
+    let name = if scheme_rest(name).is_some() {
+        scheme_owned = scheme_rooted(name);
+        scheme_owned.as_str()
     } else {
         name
     };

@@ -21,7 +21,7 @@
 //! -127. Output bytes are the stored endpoint bytes for indices 0 and 1 (so
 //! -128 is preserved, not rewritten) and -127 / 127 for the fixed values.
 
-use super::rgb565;
+use super::{TextureError, rgb565};
 
 /// Loads the 48-bit little-endian index field of an 8-byte BC4/BC5 channel
 /// block (bytes 2..8) once, so every texel is a shift and mask on a register
@@ -126,6 +126,17 @@ pub fn decode_bc2(block: [u8; 16]) -> [[u8; 4]; 16] {
         pair[1][3] = (byte >> 4) * 17;
     }
     out
+}
+
+/// Expands one tightly packed BC3 level (DXGI_FORMAT_BC3_UNORM, 77) to
+/// row-major RGBA8 texels. Partial edge blocks are clipped to
+/// `width` × `height`; the byte count must match the packed block grid.
+pub fn decode_bc3_rgba8(
+    bytes: &[u8],
+    width: usize,
+    height: usize,
+) -> Result<Vec<u8>, TextureError> {
+    super::expand_blocks_to_rgba8(bytes, width, height, decode_bc3)
 }
 
 /// Decodes a BC3 block to 16 row-major RGBA8 texels (interpolated alpha).

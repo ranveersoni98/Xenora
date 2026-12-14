@@ -7,8 +7,12 @@ const CLXXI_MAX_QUERIES: u32 = 65536;
 const CLXXI_MAX_TOTAL_QUERIES: usize = 262144;
 
 // Phoenix CLXXIX: public ID3D12CommandSignature ABI.
-// Supports validated single-command signatures.
-// ExecuteIndirect remains unsupported.
+// Supports validated single-command signatures. ExecuteIndirect
+// records them verbatim and expands at execution (types 0/1/2/105;
+// type 10 mesh records but counted-drops at execution, no mesh
+// executor in the V36 path). Multi-argument/root-signature
+// signatures stay refused above: their layout is not provable
+// in-tree, so no admission widening is claimed here.
 
 const CLXXIX_SIGNATURE_IID: [u8; 16] = [
     0x7c, 0x79, 0x6a, 0xc3, 0x80, 0xec, 0x0a, 0x4f, 0x89, 0x85, 0xa7, 0xb2, 0x47, 0x50, 0x82, 0xd1,
@@ -157,13 +161,13 @@ fn clxxix_create_command_signature(
 
     if kind == CLXXXI_DISPATCH_MESH {
         eprintln!(
-            "[CLXXXI] admitted DispatchMesh signature stride={stride} count={count} node={node} execution=unsupported"
+            "[CLXXXI] admitted DispatchMesh signature stride={stride} count={count} node={node} execution=recorded-counted-drop-at-submit"
         );
     }
 
     if kind == CLXXX_CONSOLE_DISPATCH {
         eprintln!(
-            "[CLXXX] admitted console signature type={kind} stride={stride} node={node} execution=unsupported"
+            "[CLXXX] admitted console signature type={kind} stride={stride} node={node} execution=recorded-expanded-as-dispatch-at-submit"
         );
     }
 
@@ -201,7 +205,7 @@ fn clxxix_create_command_signature(
     }
 
     eprintln!(
-        "[CLXXIX] command signature created object={ptr:#x} stride={stride} type={kind} execution=unsupported"
+        "[CLXXIX] command signature created object={ptr:#x} stride={stride} type={kind} execution=recorded-at-execute-indirect"
     );
 
     Ok(0)
@@ -493,6 +497,34 @@ mod phoenix_clxxvi_tests {
         assert_eq!(
             clxxvi_buffer_relative_offset(0x10000, 65536, 0x12000, 6144, 6, 32),
             Some(8198)
+        );
+    }
+
+    /// PHOENIX_V83: the measured pair of raw views over one live placed
+    /// buffer. The boot flow created the same 32-element R32 raw view at the
+    /// resource base (0x1d1d34de20, extension 0) and again 0x20000 bytes
+    /// further into the same allocation (0x1d1d36de20, extension 0x3ff).
+    /// Both are windows of the same buffer, so both resolve to a bounded
+    /// relative offset; before this, the second one was refused because its
+    /// base did not equal the resource base.
+    #[test]
+    fn phoenix_v83_windowed_raw_view_inside_placed_buffer() {
+        const PARENT: u64 = 0x1d1d34de20;
+        const CAPACITY: u64 = 0x40000;
+
+        assert_eq!(
+            clxxvi_buffer_relative_offset(PARENT, CAPACITY, PARENT, 128, 0, 128),
+            Some(0)
+        );
+        assert_eq!(
+            clxxvi_buffer_relative_offset(PARENT, CAPACITY, PARENT + 0x20000, 128, 0, 128),
+            Some(0x20000)
+        );
+        // The same window is still refused when it does not fit the buffer,
+        // so widening the resolution did not drop the bound.
+        assert_eq!(
+            clxxvi_buffer_relative_offset(PARENT, 128, PARENT + 0x20000, 128, 0, 128),
+            None
         );
     }
 

@@ -496,3 +496,284 @@ fn feature_discovery_agrees_with_executed_cpuid_and_xgetbv() {
         );
     }
 }
+
+/// Like [`both_instruction`], but with a caller-preset DATA page (for stack
+/// operands) and the DBT engine kept so fallback counts can be asserted.
+fn both_with_data(
+    cpu: &CpuState,
+    code: &[u8],
+    data: [u8; PAGE],
+) -> [(ExecutionResult, [u8; PAGE]); 2] {
+    let mut memory = GuestMemory::new();
+    let mut stream = code.to_vec();
+    stream.extend([0x90; 8]);
+    memory
+        .map_region_with_data(CODE, stream.len(), MemoryPermissions::READ_EXECUTE, &stream)
+        .unwrap();
+    memory
+        .map_region_with_data(DATA, PAGE, MemoryPermissions::READ_WRITE, &data)
+        .unwrap();
+    let mut other = memory.clone();
+    let interpreted = Interpreter::new(cpu.clone(), &mut memory, 1).run();
+    let translated = DbtEngine::new(65536)
+        .unwrap()
+        .run(&mut cpu.clone(), &mut other, 1);
+    [
+        (interpreted, read_page(&memory, DATA)),
+        (translated, read_page(&other, DATA)),
+    ]
+}
+
+fn dbt_fallback_count(cpu: &CpuState, code: &[u8], data: [u8; PAGE]) -> usize {
+    let mut memory = GuestMemory::new();
+    let mut stream = code.to_vec();
+    stream.push(0xF4);
+    memory
+        .map_region_with_data(CODE, stream.len(), MemoryPermissions::READ_EXECUTE, &stream)
+        .unwrap();
+    memory
+        .map_region_with_data(DATA, PAGE, MemoryPermissions::READ_WRITE, &data)
+        .unwrap();
+    let mut tc = cpu.clone();
+    let mut engine = DbtEngine::new(65536).unwrap();
+    let result = engine.run(&mut tc, &mut memory, 8);
+    assert_eq!(result.exit_reason, ExitReason::Halt);
+    engine.metrics.interpreter_fallbacks
+}
+
+#[test]
+fn vzeroupper_and_vzeroall_zero_the_documented_halves() {
+    let mut cpu = CpuState::new(CODE, 0);
+    for i in 0..16 {
+        cpu.xmm[i] = 0x1000 + i as u128;
+        cpu.ymm_high[i] = 0x2000 + i as u128;
+    }
+    let upper = both_instruction(&cpu, &[0xC5, 0xF8, 0x77]);
+    for (result, _) in &upper {
+        assert_eq!(result.final_state.xmm, cpu.xmm);
+        assert_eq!(result.final_state.ymm_high, [0; 16]);
+    }
+    assert_eq!(upper[0].0.final_state, upper[1].0.final_state);
+    let all = both_instruction(&cpu, &[0xC5, 0xFC, 0x77]);
+    for (result, _) in &all {
+        assert_eq!(result.final_state.xmm, [0; 16]);
+        assert_eq!(result.final_state.ymm_high, [0; 16]);
+    }
+    assert_eq!(all[0].0.final_state, all[1].0.final_state);
+}
+
+#[test]
+fn lahf_sahf_and_flag_ops_match_hand_derived_words() {
+    // LAHF: AH = SF:ZF:0:AF:0:PF:1:CF with SF=1, AF=1, CF=1, PF=0, ZF=0 -> 0x93.
+    let mut cpu = CpuState::new(CODE, 0);
+    cpu.flags.sf = true;
+    cpu.flags.af = true;
+    cpu.flags.cf = true;
+    cpu.flags.of = true;
+    cpu.set(Register::Rax, 0xDEAD_BEEF_0000_0000);
+    let lahf = both_instruction(&cpu, &[0x9F]);
+    for (result, _) in &lahf {
+        assert_eq!(result.final_state.get(Register::Rax), 0xDEAD_BEEF_0000_9300);
+    }
+    assert_eq!(lahf[0].0.final_state, lahf[1].0.final_state);
+    // SAHF: AH=0xD5 sets SF/ZF/AF/PF/CF and leaves OF alone.
+    let mut cpu = CpuState::new(CODE, 0);
+    cpu.flags.of = true;
+    cpu.set(Register::Rax, 0xD500);
+    let sahf = both_instruction(&cpu, &[0x9E]);
+    for (result, _) in &sahf {
+        let f = result.final_state.flags;
+        assert!(f.sf && f.zf && f.af && f.pf && f.cf && f.of);
+    }
+    assert_eq!(sahf[0].0.final_state, sahf[1].0.final_state);
+    // CLC/STC/CMC/Cld/STD single-step expectations.
+    for (code, cf_in, cf_out, df_in, df_out) in [
+        (&[0xF8][..], true, false, false, false),
+        (&[0xF9][..], false, true, true, true),
+        (&[0xF5][..], true, false, false, false),
+        (&[0xF5][..], false, true, true, true),
+        (&[0xFC][..], false, false, true, false),
+        (&[0xFD][..], true, true, false, true),
+    ] {
+        let mut cpu = CpuState::new(CODE, 0);
+        cpu.flags.cf = cf_in;
+        cpu.df = df_in;
+        let both = both_instruction(&cpu, code);
+        for (result, _) in &both {
+            assert_eq!(result.final_state.flags.cf, cf_out, "{code:02x?}");
+            assert_eq!(result.final_state.df, df_out, "{code:02x?}");
+        }
+        assert_eq!(both[0].0.final_state, both[1].0.final_state);
+    }
+}
+
+#[test]
+fn pushfq_popfq_round_trip_the_hand_derived_rflags_word() {
+    // PUSHF: CF=1, PF=0, AF=1, ZF=1, SF=1, DF=1, OF=1, bit1=1 -> 0xCD3.
+    let mut cpu = CpuState::new(CODE, 0);
+    cpu.set(Register::Rsp, DATA + 0x800);
+    cpu.flags.cf = true;
+    cpu.flags.af = true;
+    cpu.flags.zf = true;
+    cpu.flags.sf = true;
+    cpu.flags.of = true;
+    cpu.df = true;
+    let pushed = both_instruction(&cpu, &[0x9C]);
+    for (result, data) in &pushed {
+        assert_eq!(result.final_state.get(Register::Rsp), DATA + 0x7F8);
+        assert_eq!(
+            u64::from_le_bytes(data[0x7F8..0x800].try_into().unwrap()),
+            0xCD3
+        );
+    }
+    assert_eq!(pushed[0].0.final_state, pushed[1].0.final_state);
+    // POPF: an all-ones word sets every modelled flag and DF; zero clears.
+    for (word, want_df) in [(u64::MAX, true), (0u64, false)] {
+        let mut data = [0u8; PAGE];
+        data[0x800..0x808].copy_from_slice(&word.to_le_bytes());
+        let mut cpu = CpuState::new(CODE, 0);
+        cpu.set(Register::Rsp, DATA + 0x800);
+        let popped = both_with_data(&cpu, &[0x9D], data);
+        for (result, _) in &popped {
+            let f = result.final_state.flags;
+            let want = word != 0;
+            assert_eq!(result.final_state.get(Register::Rsp), DATA + 0x808);
+            assert_eq!(f.cf, want && word & 1 != 0);
+            assert_eq!(f.pf, want && word & 4 != 0);
+            assert_eq!(f.af, want && word & 0x10 != 0);
+            assert_eq!(f.zf, want && word & 0x40 != 0);
+            assert_eq!(f.sf, want && word & 0x80 != 0);
+            assert_eq!(f.of, want && word & 0x800 != 0);
+            assert_eq!(result.final_state.df, want_df && word & 0x400 != 0);
+        }
+        assert_eq!(popped[0].0.final_state, popped[1].0.final_state);
+    }
+}
+
+#[test]
+fn leave_restores_rbp_and_rsp_in_both_engines() {
+    let mut data = [0u8; PAGE];
+    data[0x800..0x808].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+    let mut cpu = CpuState::new(CODE, 0);
+    cpu.set(Register::Rbp, DATA + 0x800);
+    cpu.set(Register::Rsp, 0xDEAD_0000);
+    let left = both_with_data(&cpu, &[0xC9], data);
+    for (result, _) in &left {
+        assert_eq!(result.final_state.get(Register::Rbp), 0x1122_3344_5566_7788);
+        assert_eq!(result.final_state.get(Register::Rsp), DATA + 0x808);
+    }
+    assert_eq!(left[0].0.final_state, left[1].0.final_state);
+}
+
+#[test]
+fn cwde_cdq_family_matches_hand_derived_sign_extensions() {
+    // (code, rax in, rdx in, checked register, expected value)
+    let cases: [(&[u8], u64, u64, Register, u64); 6] = [
+        (
+            &[0x66, 0x98],
+            0x1234_5678_9ABC_0080,
+            0,
+            Register::Rax,
+            0x1234_5678_9ABC_FF80,
+        ),
+        (
+            &[0x98],
+            0x1234_5678_0000_8000,
+            0,
+            Register::Rax,
+            0xFFFF_8000,
+        ),
+        (
+            &[0x48, 0x98],
+            0x0000_0000_8000_0000,
+            0,
+            Register::Rax,
+            0xFFFF_FFFF_8000_0000,
+        ),
+        (
+            &[0x66, 0x99],
+            0x0000_0000_0000_8000,
+            0xAAAA_AAAA_AAAA_AAAA,
+            Register::Rdx,
+            0xAAAA_AAAA_AAAA_FFFF,
+        ),
+        (
+            &[0x99],
+            0x0000_0000_8000_0000,
+            0xAAAA_AAAA_AAAA_AAAA,
+            Register::Rdx,
+            0xFFFF_FFFF,
+        ),
+        (&[0x48, 0x99], u64::MAX, 0, Register::Rdx, u64::MAX),
+    ];
+    for (code, rax, rdx, reg, want) in cases {
+        let mut cpu = CpuState::new(CODE, 0);
+        cpu.set(Register::Rax, rax);
+        cpu.set(Register::Rdx, rdx);
+        let both = both_instruction(&cpu, code);
+        for (result, _) in &both {
+            assert_eq!(result.final_state.get(reg), want, "{code:02x?}");
+        }
+        assert_eq!(both[0].0.final_state, both[1].0.final_state, "{code:02x?}");
+    }
+}
+
+#[test]
+fn xchg_register_forms_swap_in_both_engines() {
+    // XCHG ECX,EAX (opcode form): 32-bit exchange zero-extends both.
+    let mut cpu = CpuState::new(CODE, 0);
+    cpu.set(Register::Rax, 0xFFFF_FFFF_1111_1111);
+    cpu.set(Register::Rcx, 0x2222_2222);
+    let both = both_instruction(&cpu, &[0x91]);
+    for (result, _) in &both {
+        assert_eq!(result.final_state.get(Register::Rax), 0x2222_2222);
+        assert_eq!(result.final_state.get(Register::Rcx), 0x1111_1111);
+    }
+    assert_eq!(both[0].0.final_state, both[1].0.final_state);
+    // XCHG AX,CX (16-bit): upper halves preserved.
+    let mut cpu = CpuState::new(CODE, 0);
+    cpu.set(Register::Rax, 0xDEAD_0000_0000_1111);
+    cpu.set(Register::Rcx, 0xBEEF_0000_0000_2222);
+    let both = both_instruction(&cpu, &[0x66, 0x87, 0xC8]);
+    for (result, _) in &both {
+        assert_eq!(result.final_state.get(Register::Rax), 0xDEAD_0000_0000_2222);
+        assert_eq!(result.final_state.get(Register::Rcx), 0xBEEF_0000_0000_1111);
+    }
+    assert_eq!(both[0].0.final_state, both[1].0.final_state);
+    // XCHG AL,AH (byte form): AH=0x12, AL=0xCD swap.
+    let mut cpu = CpuState::new(CODE, 0);
+    cpu.set(Register::Rax, 0xFFFF_FFFF_FFFF_12CD);
+    let both = both_instruction(&cpu, &[0x86, 0xC4]);
+    for (result, _) in &both {
+        assert_eq!(result.final_state.get(Register::Rax) & 0xFFFF, 0xCD12);
+    }
+    assert_eq!(both[0].0.final_state, both[1].0.final_state);
+}
+
+#[test]
+fn trivial_natives_do_not_use_the_shared_semantics() {
+    let mut data = [0u8; PAGE];
+    data[0x800..0x808].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+    let mut cpu = CpuState::new(CODE, 0);
+    cpu.set(Register::Rsp, DATA + 0x800);
+    cpu.set(Register::Rbp, DATA + 0x800);
+    for code in [
+        &[0x9C][..],
+        &[0x9D][..],
+        &[0x9F][..],
+        &[0x9E][..],
+        &[0xF8][..],
+        &[0xF9][..],
+        &[0xF5][..],
+        &[0xFC][..],
+        &[0xFD][..],
+        &[0xC5, 0xF8, 0x77][..],
+        &[0xC5, 0xFC, 0x77][..],
+        &[0x98][..],
+        &[0x99][..],
+        &[0x91][..],
+        &[0xC9][..],
+    ] {
+        assert_eq!(dbt_fallback_count(&cpu, code, data), 0, "{code:02x?}");
+    }
+}

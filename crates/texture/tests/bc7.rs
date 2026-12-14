@@ -10,7 +10,7 @@
 //! weights give 0, 36, 72, 108, 147, 183, 219, 255; the 4-bit weights give
 //! 0, 16, 36, 52, 68, 84, 104, 120, 135, 151, 171, 187, 203, 219, 239, 255.
 
-use xenora_texture::{BC7_SUPPORTED_MODES, bc7_mode, decode_bc7};
+use xenora_texture::{BC7_SUPPORTED_MODES, TextureError, bc7_mode, decode_bc7, decode_bc7_rgba8};
 
 /// Packs fields from bit 0 upward, starting with the mode's unary bits.
 struct Block {
@@ -337,4 +337,37 @@ fn independent_known_answer_vectors() {
         count += 1;
     }
     assert!(count >= 300, "only {count} vectors");
+}
+
+#[test]
+fn bc7_image_expansion_clips_edge_blocks() {
+    // The mode-6 block from `mode6_four_bit_indices_anchor_and_endpoint_pbits`:
+    // endpoints 0 (P=0) and 255 (P=1), indices 0..16, so texel t is the
+    // hand-computed 4-bit weight W4[t] in every channel.
+    let mut b = Block::new(6);
+    for _ in 0..4 {
+        b.put(0, 7).put(127, 7);
+    }
+    b.put(0, 1).put(1, 1);
+    b.put(0, 3);
+    for i in 1..16u32 {
+        b.put(i, 4);
+    }
+    let mut bytes = b.finish().to_vec();
+    // A zero low byte is reserved and decodes to all-zero texels.
+    bytes.extend_from_slice(&[0; 16]);
+    // A 5x4 image is two blocks wide and one block high: x = 4 reads the
+    // second (zero) block and the hand weights fill x = 0..4.
+    let mut expected = Vec::new();
+    for y in 0..4 {
+        for x in 0..5usize {
+            let v = if x < 4 { W4[y * 4 + x] } else { 0 };
+            expected.extend_from_slice(&[v; 4]);
+        }
+    }
+    assert_eq!(decode_bc7_rgba8(&bytes, 5, 4), Ok(expected));
+    assert_eq!(
+        decode_bc7_rgba8(&bytes[..31], 5, 4),
+        Err(TextureError::InvalidByteLength)
+    );
 }

@@ -279,6 +279,12 @@ fn cxxviii_create_placed_resource_x(
     // This preflight does not create an object or modify backing pages.
     if read32(&raw, 0) == 3 && read32(&raw, 36) > 1 {
         let result = phoenix_v13_msaa_placed_preflight(&raw, clear, a.rdx, a.r9, m);
+        // One sparse-backing scan serves the V15 census log and the V16
+        // admission test below; both are pure reads of the same span.
+        let sparse = match &result {
+            Ok((size, ..)) => m.clxxvii_sparse_backing(a.rdx, *size),
+            Err(_) => None,
+        };
         eprintln!(
             "[PHOENIX-V13-MSAA-PLACED] base={:#x} layout={:#x} fmt={} flags={:#x} result={result:?}",
             a.rdx,
@@ -304,7 +310,6 @@ fn cxxviii_create_placed_resource_x(
                 eprintln!(
                     "[PHOENIX-V14-MSAA-MAP] pages={pages} missing={missing} first_missing={first:?}"
                 );
-                let sparse = m.clxxvii_sparse_backing(a.rdx, size);
                 eprintln!(
                     "[PHOENIX-V15-MSAA-BACKING] base={:#x} bytes={size:#x} physical_pages={} sparse={sparse:?} layout={:#x}",
                     a.rdx,
@@ -319,7 +324,7 @@ fn cxxviii_create_placed_resource_x(
             if let Ok((size, _, fmt, clear_fmt, physical)) = result {
                 // Only the witnessed 4x 2D RT/DS shape and shader-resource
                 // initial layout; no invented swizzle or CPU alias contents.
-                if (physical || m.clxxvii_sparse_backing(a.rdx, size).is_some())
+                if (physical || sparse.is_some())
                     && a.r9 == 6
                     && read16(&raw, 28) == 1
                     && read16(&raw, 30) == 1

@@ -3,9 +3,12 @@
 //! System information, calendar time and sleeping.
 //!
 //! The guest sees a simulated machine described by [`GuestSystemProfile`].
-//! [`HostCapabilities`] reports what the Mac actually has. The two are kept
-//! separate so detected host hardware is never presented to the guest as its
-//! own, and guest-visible values do not change from one Mac to another.
+//! [`HostCapabilities`] reports what the Mac actually has for diagnostics.
+//! Every guest processor query derives from the one profile on
+//! `ServicesState`, so the count and masks a guest reads always agree with
+//! each other on a run. The profile's default count follows the host's
+//! parallelism capped at eight (see [`GuestSystemProfile::default`]), so
+//! that default can differ between Macs even though the queries agree.
 
 use super::{ERROR_INVALID_PARAMETER, ServicesState};
 use crate::cpu::{CPUID_CMPXCHG16B, CPUID_CX8, CPUID_TSC, ExitReason};
@@ -35,13 +38,41 @@ const MAX_FILETIME: u64 = 0x8000_0000_0000_0000;
 /// What the guest is told about the machine it runs on.
 #[derive(Clone, Debug)]
 pub struct GuestSystemProfile {
-    /// Reported processors. One, because guest code runs on one thread at a time.
+    /// Reported processors. Every processor query in this module derives
+    /// its count and affinity masks from this one field.
     pub processors: u32,
 }
 
+/// Cap on the host-derived default processor count. Explicit profiles may
+/// request up to one group of 64; the cap only bounds the default so work
+/// a guest sizes from the count does not grow without limit on large hosts.
+const DEFAULT_PROCESSOR_CAP: u32 = 8;
+const MAX_GUEST_PROCESSORS: u32 = 64;
+
+fn default_guest_processors() -> u32 {
+    std::thread::available_parallelism().map_or(1, |count| {
+        count.get().min(DEFAULT_PROCESSOR_CAP as usize) as u32
+    })
+}
+
+/// The profile count as reported to the guest, clamped to one group.
+fn guest_processors(profile: &GuestSystemProfile) -> u32 {
+    profile.processors.clamp(1, MAX_GUEST_PROCESSORS)
+}
+
+/// Affinity mask of every reported processor.
+fn guest_processor_mask(profile: &GuestSystemProfile) -> u64 {
+    u64::MAX >> (64 - guest_processors(profile))
+}
+
 impl Default for GuestSystemProfile {
+    /// The title path constructs its profile through this default
+    /// (`ServicesState::new`), so the guest sees the host's parallelism
+    /// capped at eight processors instead of a hard-coded one.
     fn default() -> Self {
-        Self { processors: 1 }
+        Self {
+            processors: default_guest_processors(),
+        }
     }
 }
 
@@ -231,8 +262,8 @@ fn write_system_info(
     memory: &mut GuestMemory,
     address: u64,
 ) -> Result<(), ExitReason> {
-    let processors = state.guest_profile.processors.clamp(1, 64);
-    let mask = u64::MAX >> (64 - processors);
+    let processors = guest_processors(&state.guest_profile);
+    let mask = guest_processor_mask(&state.guest_profile);
     let mut info = [0u8; 48];
     info[0..2].copy_from_slice(&PROCESSOR_ARCHITECTURE_AMD64.to_le_bytes());
     info[4..8].copy_from_slice(&GUEST_PAGE_SIZE.to_le_bytes());
@@ -464,7 +495,11 @@ pub(super) fn get_system_time_typed(
     Ok(0)
 }
 
-pub(super) fn get_current_processor_number_typed() -> Result<u64, ExitReason> {
+pub(super) fn get_current_processor_number_typed(state: &ServicesState) -> Result<u64, ExitReason> {
+    // Every guest thread is scheduled on virtual processor zero, so the
+    // answer is zero for any profile count; zero is a member of the
+    // profile mask whenever the count is valid (always, after clamping).
+    let _ = guest_processors(&state.guest_profile);
     Ok(0)
 }
 
@@ -473,13 +508,15 @@ pub(super) fn set_thread_affinity_mask_typed(
     teb: u64,
     mask: u64,
 ) -> Result<u64, ExitReason> {
-    if mask == 0 || mask & !1 != 0 {
-        // Zero is invalid, and bits outside the one processor never
+    let allowed = guest_processor_mask(&state.guest_profile);
+    if mask == 0 || mask & !allowed != 0 {
+        // Zero is invalid, and bits outside the profile processors never
         // overlap the process affinity mask.
         return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
     }
-    // The previous mask is one: the only processor there is.
-    Ok(1)
+    // No per-thread mask is stored; the previous mask is modeled as the
+    // full profile mask, as `GetProcessAffinityMask` reports it.
+    Ok(allowed)
 }
 
 pub(super) fn global_memory_status_ex_typed(
@@ -543,8 +580,9 @@ pub(super) fn get_process_affinity_mask_typed(
         // Only the current process exists.
         return state.fail(teb, ERROR_INVALID_HANDLE, 0);
     }
-    memory.write_u64(process_mask, 1).map_err(fault)?;
-    memory.write_u64(system_mask, 1).map_err(fault)?;
+    let mask = guest_processor_mask(&state.guest_profile);
+    memory.write_u64(process_mask, mask).map_err(fault)?;
+    memory.write_u64(system_mask, mask).map_err(fault)?;
     Ok(1)
 }
 
@@ -560,10 +598,14 @@ pub(super) fn get_windows_directory_typed(
     write_directory(memory, buffer, capacity, path).map_err(fault)
 }
 
-pub(super) fn get_active_processor_count_typed(group: u64) -> Result<u64, ExitReason> {
+pub(super) fn get_active_processor_count_typed(
+    state: &ServicesState,
+    group: u64,
+) -> Result<u64, ExitReason> {
     let group = group as u32;
     if group == 0 || group == ALL_PROCESSOR_GROUPS {
-        Ok(1)
+        // All profile processors live in group zero.
+        Ok(u64::from(guest_processors(&state.guest_profile)))
     } else {
         Ok(0)
     }
@@ -616,7 +658,11 @@ pub(super) fn get_logical_processor_information_ex_typed(
             .map_err(fault)?;
         // flags and efficiency class zero, twenty reserved bytes zero.
         memory.write_u16(at + 30, 1).map_err(fault)?; // one group affinity
-        memory.write_u64(at + 32, 1).map_err(fault)?; // mask: processor 0
+        // Mask of every profile processor: the modeled core and package
+        // together contain the whole group-zero machine.
+        memory
+            .write_u64(at + 32, guest_processor_mask(&state.guest_profile))
+            .map_err(fault)?;
         memory.write_u16(at + 40, 0).map_err(fault)?; // group zero
         at += PROCESSOR_ENTRY_SIZE;
     }
@@ -648,10 +694,13 @@ pub(super) fn get_logical_processor_information_typed(
     .enumerate()
     {
         let at = buffer + index as u64 * LEGACY_PROCESSOR_ENTRY_SIZE;
-        memory.write_u64(at, 1).map_err(fault)?; // processor mask
+        // Processor mask: every profile processor (see the Ex form above).
+        memory
+            .write_u64(at, guest_processor_mask(&state.guest_profile))
+            .map_err(fault)?;
         memory.write_u32(at + 8, relationship).map_err(fault)?;
         // The union's active member starts at offset 16. SMT is
-        // off for the single core; the NUMA node is node zero.
+        // off for the modeled core; the NUMA node is node zero.
         match relationship {
             RELATION_PROCESSOR_CORE => memory.write_bytes(at + 16, &[0]).map_err(fault)?,
             RELATION_NUMA_NODE => memory.write_u32(at + 16, 0).map_err(fault)?,
@@ -759,5 +808,148 @@ mod tests {
         assert!(host.page_size.unwrap() >= 4096);
         #[cfg(target_os = "macos")]
         assert!(host.physical_memory.unwrap() >= 1 << 30);
+    }
+
+    #[test]
+    fn default_profile_processors_follow_host_parallelism_capped() {
+        let expected = std::thread::available_parallelism().map_or(1u32, |count| {
+            count.get().min(DEFAULT_PROCESSOR_CAP as usize) as u32
+        });
+        assert_eq!(GuestSystemProfile::default().processors, expected);
+        assert!((1..=DEFAULT_PROCESSOR_CAP).contains(&expected));
+    }
+
+    /// With an explicit four-processor profile, every processor query in
+    /// this module must agree: count 4, masks `0b1111`, in-range masks
+    /// accepted and out-of-range masks rejected. CPUID leaf 1 EBX bits
+    /// 23:16 separately encode the default-profile count the title path
+    /// runs with (the CPU engine has no profile input).
+    #[test]
+    fn processor_queries_agree_on_the_configured_count() {
+        use crate::memory::MemoryPermissions;
+        use crate::services::MockClock;
+        use std::sync::Arc;
+
+        const BASE: u64 = 0x5_0000;
+        const MASK: u64 = 0b1111;
+        let mut state = ServicesState::new(Arc::new(MockClock::new(0)));
+        state.guest_profile = GuestSystemProfile { processors: 4 };
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(BASE, 0x1000, MemoryPermissions::READ_WRITE)
+            .expect("map processor query outputs");
+
+        // GetSystemInfo: count at +32, active mask at +24.
+        get_system_info_typed(&state, &mut memory, BASE).expect("system info");
+        assert_eq!(memory.read_u32(BASE + 32).expect("count"), 4);
+        assert_eq!(memory.read_u64(BASE + 24).expect("mask"), MASK);
+
+        // GetActiveProcessorCount: group zero and ALL_PROCESSOR_GROUPS
+        // only; any other group is empty.
+        assert_eq!(
+            get_active_processor_count_typed(&state, 0).expect("group 0"),
+            4
+        );
+        assert_eq!(
+            get_active_processor_count_typed(&state, u64::from(ALL_PROCESSOR_GROUPS))
+                .expect("all groups"),
+            4
+        );
+        assert_eq!(
+            get_active_processor_count_typed(&state, 7).expect("group 7"),
+            0
+        );
+
+        // GetProcessAffinityMask: process and system masks are the profile mask.
+        assert_eq!(
+            get_process_affinity_mask_typed(
+                &state,
+                &mut memory,
+                0,
+                u64::MAX,
+                BASE + 0x100,
+                BASE + 0x108,
+            )
+            .expect("affinity masks"),
+            1
+        );
+        assert_eq!(memory.read_u64(BASE + 0x100).expect("process mask"), MASK);
+        assert_eq!(memory.read_u64(BASE + 0x108).expect("system mask"), MASK);
+
+        // SetThreadAffinityMask: a subset of the profile mask succeeds and
+        // reports the previous (full) mask; zero and outside bits fail.
+        assert_eq!(
+            set_thread_affinity_mask_typed(&state, 0, 0b0101).expect("subset mask"),
+            MASK
+        );
+        assert_eq!(
+            set_thread_affinity_mask_typed(&state, 0, MASK).expect("full mask"),
+            MASK
+        );
+        assert_eq!(
+            set_thread_affinity_mask_typed(&state, 0, 1 << 4).expect("outside"),
+            0
+        );
+        assert_eq!(
+            set_thread_affinity_mask_typed(&state, 0, 0).expect("zero"),
+            0
+        );
+
+        // GetCurrentProcessorNumber: virtual processor zero, which is
+        // inside the profile mask and below the active count.
+        let current = get_current_processor_number_typed(&state).expect("current");
+        assert_eq!(current, 0);
+        assert!(current < 4 && (MASK >> current) & 1 == 1);
+
+        // Logical-processor information (Ex and legacy): every entry's
+        // mask covers the same four processors.
+        memory.write_u32(BASE + 0x200, 96).expect("ex size");
+        assert_eq!(
+            get_logical_processor_information_ex_typed(
+                &state,
+                &mut memory,
+                0,
+                u64::from(RELATION_ALL),
+                BASE + 0x300,
+                BASE + 0x200,
+            )
+            .expect("logical ex"),
+            1
+        );
+        assert_eq!(memory.read_u64(BASE + 0x300 + 32).expect("core mask"), MASK);
+        assert_eq!(
+            memory
+                .read_u64(BASE + 0x300 + 48 + 32)
+                .expect("package mask"),
+            MASK
+        );
+        memory.write_u32(BASE + 0x200, 96).expect("legacy size");
+        assert_eq!(
+            get_logical_processor_information_typed(
+                &state,
+                &mut memory,
+                0,
+                BASE + 0x300,
+                BASE + 0x200
+            )
+            .expect("logical legacy"),
+            1
+        );
+        for index in 0..3u64 {
+            assert_eq!(
+                memory
+                    .read_u64(BASE + 0x300 + index * LEGACY_PROCESSOR_ENTRY_SIZE)
+                    .expect("legacy mask"),
+                MASK,
+                "legacy entry {index}"
+            );
+        }
+
+        // CPUID leaf 1 EBX: bits 23:16 are the logical-processor count of
+        // the default profile; brand/APIC fields stay zero.
+        let ebx = crate::cpu::cpuid(1, 0)[1];
+        assert_eq!(ebx >> 16, GuestSystemProfile::default().processors);
+        assert_eq!(ebx & 0xff, 0, "EBX bits 7:0");
+        assert_eq!(ebx >> 24, 0, "EBX bits 31:24 initial APIC id");
     }
 }

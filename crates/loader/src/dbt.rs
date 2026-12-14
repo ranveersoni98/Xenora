@@ -122,7 +122,10 @@ fn watch_rip_registry_version() -> u64 {
 }
 
 /// Env watch RIPs merged with the programmatic registry (env wins on a
-/// duplicate RIP, keeping its counter).
+/// duplicate RIP, keeping its counter), sorted by RIP so the per-block
+/// lookup in `execute` is a binary search instead of a linear scan over
+/// every watched RIP (the ~90-entry `XENORA_WATCH_RIPS` lists cost one
+/// compare per entry per dispatcher block entry when scanned linearly).
 fn merged_watch_rips() -> Vec<(u64, std::sync::Arc<std::sync::atomic::AtomicU64>)> {
     let mut merged: Vec<(u64, std::sync::Arc<std::sync::atomic::AtomicU64>)> =
         env_watch_rips().to_vec();
@@ -134,7 +137,119 @@ fn merged_watch_rips() -> Vec<(u64, std::sync::Arc<std::sync::atomic::AtomicU64>
             merged.push((*rip, std::sync::Arc::clone(counter)));
         }
     }
+    drop(registry);
+    merged.sort_by_key(|(rip, _)| *rip);
     merged
+}
+
+/// Range of entries in the RIP-sorted `watched` list whose RIP equals
+/// `rip`; empty (at the insertion point) on a miss. Duplicate watched
+/// RIPs stay contiguous under the stable sort, so every duplicate
+/// counter keeps the increment the former linear scan gave it.
+fn watched_rip_range(
+    watched: &[(u64, std::sync::Arc<std::sync::atomic::AtomicU64>)],
+    rip: u64,
+) -> (usize, usize) {
+    let start = watched.partition_point(|(r, _)| *r < rip);
+    let mut end = start;
+    while end < watched.len() && watched[end].0 == rip {
+        end += 1;
+    }
+    (start, end)
+}
+
+#[cfg(test)]
+mod watch_rip_range_tests {
+    use super::{merged_watch_rips, watched_rip_range};
+    use std::sync::{Arc, atomic::AtomicU64};
+
+    fn sorted_watch(rips: &[u64]) -> Vec<(u64, Arc<AtomicU64>)> {
+        rips.iter()
+            .map(|rip| (*rip, Arc::new(AtomicU64::new(0))))
+            .collect()
+    }
+
+    #[test]
+    fn watch_rip_range_finds_hit_miss_and_duplicates() {
+        let watched = sorted_watch(&[0x1000, 0x2000, 0x2000, 0x4000]);
+        // Hit, including both duplicate counters for 0x2000.
+        let (lo, hi) = watched_rip_range(&watched, 0x2000);
+        assert_eq!((lo, hi), (1, 3));
+        for (dup, _) in &watched[lo..hi] {
+            assert_eq!(*dup, 0x2000);
+        }
+        // Misses below, between, and above entries give an empty range
+        // at the insertion point.
+        for miss in [0, 0x1500, 0x3000, 0x5000] {
+            let (lo, hi) = watched_rip_range(&watched, miss);
+            assert_eq!(lo, hi, "miss {miss:#x} must be an empty range");
+            assert!(watched[..lo].iter().all(|(r, _)| *r < miss));
+            assert!(watched[lo..].iter().all(|(r, _)| *r > miss));
+        }
+        assert_eq!(watched_rip_range(&[], 0x1000), (0, 0));
+    }
+
+    #[test]
+    fn merged_watch_rips_is_sorted_by_rip() {
+        let merged = merged_watch_rips();
+        assert!(
+            merged.windows(2).all(|w| w[0].0 <= w[1].0),
+            "merged watch snapshot must stay RIP-sorted for binary search"
+        );
+        // Every merged RIP is findable through the sorted snapshot.
+        for (rip, _) in &merged {
+            let (lo, hi) = watched_rip_range(&merged, *rip);
+            assert!(lo < hi && merged[lo].0 == *rip);
+        }
+    }
+}
+
+#[cfg(test)]
+mod bink_real_open_hook_tests {
+    use super::DbtEngine;
+    use crate::cpu::{CpuState, ExitReason};
+    use crate::memory::{GuestMemory, MemoryPermissions};
+
+    /// The watch loop calls [`crate::module_store::note_bink_real_open_hit`]
+    /// on a hit, not just on a direct call from a test: executing a guest
+    /// block at a registered real `BinkOpen` RIP raises the mirrored
+    /// real-path counter. The module-store tests call the mirror
+    /// directly, so without this test the DBT hook could stop calling it
+    /// and every test would still pass.
+    #[test]
+    fn dbt_watch_hit_reaches_bink_real_open_mirror() {
+        // The watch registry and the mirrored counter are process-global;
+        // serialize against the other delta-asserting test.
+        let _guard = crate::module_store::BINK_HITS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A base no other test uses.
+        const BASE: u64 = 0xb180_0000;
+        const ENTRY_RVA: u32 = 0x1000;
+        let entry = BASE + u64::from(ENTRY_RVA);
+        crate::module_store::register_bink_open_watch_rips(BASE, &[ENTRY_RVA]);
+        assert!(crate::module_store::bink_real_open_watch_rip_registered(entry));
+        // `mov eax, 0x2a; hlt`
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(
+                entry,
+                6,
+                MemoryPermissions::READ_EXECUTE,
+                &[0xB8, 0x2a, 0, 0, 0, 0xF4],
+            )
+            .unwrap();
+        let mut cpu = CpuState::new(entry, 0);
+        let mut engine = DbtEngine::new(64 * 1024).unwrap();
+        let before = crate::module_store::bink_real_open_hits();
+        let result = engine.run(&mut cpu, &mut memory, 4);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(
+            crate::module_store::bink_real_open_hits(),
+            before + 1,
+            "the DBT watch loop must report the real BinkOpen entry through the mirror"
+        );
+    }
 }
 
 /// MXCSR bits that change SSE arithmetic results: DAZ (bit 6), RC (13-14)
@@ -293,6 +408,12 @@ pub struct DbtEngine {
     services: HashMap<u64, HostServiceFn>,
     pub import_registry: Option<crate::imports::ImportRegistry>,
     pub metrics: DbtMetrics,
+    /// Cumulative per-class fallback counts (see `fallback_class` in
+    /// `dbt_parts/runtime.rs`). Only accumulated while the
+    /// `XENORA_DBT_FALLBACK_HIST` latch is enabled; kept beside `metrics`
+    /// rather than inside `DbtMetrics`, which other tools construct
+    /// field by field.
+    fallback_histogram: [u64; FALLBACK_HISTOGRAM_CLASSES],
     pub link_metrics: LinkMetrics,
     pub profile: DbtProfile,
     /// Whether the timing counters are collected. Disabled by default: the
@@ -340,6 +461,7 @@ impl DbtEngine {
             services: HashMap::new(),
             import_registry: None,
             metrics: DbtMetrics::default(),
+            fallback_histogram: [0; FALLBACK_HISTOGRAM_CLASSES],
             link_metrics: LinkMetrics::default(),
             profile: DbtProfile::default(),
             profiling: false,
@@ -547,6 +669,13 @@ impl DbtEngine {
         self.persistent_cache
             .as_ref()
             .map(|cache| cache.stats().snapshot())
+    }
+
+    /// Cumulative per-class fallback counts (index by
+    /// [`FALLBACK_HISTOGRAM_NAMES`]). All zero unless the
+    /// `XENORA_DBT_FALLBACK_HIST` latch was enabled for this process.
+    pub fn fallback_histogram_snapshot(&self) -> [u64; FALLBACK_HISTOGRAM_CLASSES] {
+        self.fallback_histogram
     }
 
     /// Human-readable detail of the most recent persistent-cache rejection.
@@ -793,6 +922,9 @@ impl DbtEngine {
         static VALIDATOR_WATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let watch_validator =
             *VALIDATOR_WATCH.get_or_init(|| std::env::var_os("XENORA_VALIDATOR_WATCH").is_some());
+        static FALLBACK_HIST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let fallback_hist_enabled =
+            *FALLBACK_HIST.get_or_init(|| std::env::var_os("XENORA_DBT_FALLBACK_HIST").is_some());
         // Targeted RIP counters: the `XENORA_WATCH_RIPS` env list merged
         // with programmatically registered RIPs (`register_watch_rip`),
         // resolved once per run and rebuilt when the registry version
@@ -898,9 +1030,15 @@ impl DbtEngine {
             }
             if !watched_rips.is_empty() {
                 use std::sync::atomic::Ordering::Relaxed;
-                for (rip, counter) in &watched_rips {
+                // `watched_rips` is RIP-sorted (see `merged_watch_rips`):
+                // one binary search per block entry instead of a linear
+                // scan over every watched RIP.
+                let (watch_lo, watch_hi) = watched_rip_range(&watched_rips, cpu.rip);
+                for (rip, counter) in &watched_rips[watch_lo..watch_hi] {
                     if cpu.rip == *rip {
                         let n = counter.fetch_add(1, Relaxed);
+                        crate::module_store::note_bink_real_open_hit(*rip);
+                        crate::cpu::force_intro_splash_before_block(memory, *rip);
                         if n == 0 || n % 1000 == 999 {
                             eprintln!("[watch-rip] rip={rip:#x} hits={}", n + 1);
                         }
@@ -1051,6 +1189,8 @@ impl DbtEngine {
                 fast_host_base: 0,
                 fast_epoch: 0,
                 wait_hint: 0,
+                fallback_hist: [0; FALLBACK_HISTOGRAM_CLASSES],
+                fallback_hist_enabled,
             };
 
             self.metrics.dbt_dispatches += 1;
@@ -1087,6 +1227,15 @@ impl DbtEngine {
             instructions_count += executed;
             self.metrics.instructions_executed += executed;
             self.metrics.interpreter_fallbacks += ctx.helper_instructions as usize;
+            if ctx.fallback_hist_enabled {
+                for (total, delta) in self
+                    .fallback_histogram
+                    .iter_mut()
+                    .zip(ctx.fallback_hist.iter())
+                {
+                    *total += u64::from(*delta);
+                }
+            }
             self.profile.guest_memory_helper_calls += ctx.guest_memory_calls;
             self.link_metrics.links_followed += ctx.links_followed as usize;
             if self.hot_profiler.enabled {

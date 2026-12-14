@@ -367,11 +367,15 @@ impl GuestMemory {
             self.wave50_check_new_pages(new_pages)?;
             self.regions[index].data.write(range.start, src);
             crate::graphics::note_cpu_store(self, address, src.len());
+            crate::dbt::watch_interp_access("store", address, src);
             return Ok(());
         }
         let result = self.write_checked(address, src, Some("write"));
         if let Err(MemoryError::UnmappedAddress(at)) = result {
             self.write_fault = Some(at);
+        }
+        if result.is_ok() {
+            crate::dbt::watch_interp_access("store", address, src);
         }
         result
     }
@@ -404,9 +408,11 @@ impl GuestMemory {
             && !self.regions[index].guard
         {
             self.regions[index].data.read(range.start, dst);
-            return Ok(());
+        } else {
+            self.read_checked(address, dst, Some("read"))?;
         }
-        self.read_checked(address, dst, Some("read"))
+        crate::dbt::watch_interp_access("load", address, dst);
+        Ok(())
     }
 
     /// Compare dense code directly in its validated mapping. Sparse and
@@ -594,8 +600,10 @@ impl GuestMemory {
                 )
             };
             dst.copy_from_slice(src);
+            crate::dbt::watch_interp_access("load", address, dst);
             return Ok(());
         }
+        // Slow transfers and extended-state accesses are traced in read_bytes/write_bytes.
         match self.read_bytes(address, dst) {
             Err(MemoryError::PermissionViolation {
                 address: fault,
@@ -628,6 +636,7 @@ impl GuestMemory {
             {
                 bytes[range].copy_from_slice(src);
                 crate::graphics::note_cpu_store(self, address, src.len());
+                crate::dbt::watch_interp_access("store", address, src);
                 return Ok(());
             }
         }

@@ -467,25 +467,29 @@ fn retained_snapshot(
     state
 }
 
-/// Keyboard accept (A) for `auto` slot 0 when no physical pad is
-/// present, consuming the latched-keys snapshot exactly once per call.
+/// Keyboard accept/switch (A/Y) for `auto` slot 0 when no physical
+/// pad is present, consuming the latched-keys snapshot exactly once
+/// per call.
 ///
 /// The present-window loop already records physical keys whenever a
 /// controller was requested, but only `keyboard` mode consumed them,
 /// so in the default `auto` mode Enter/Space never reached the guest
 /// and a picker waiting for an accept press was stuck on a pad-less
 /// machine. This is the narrow fallback, at parity with scheduled
-/// keys: only the A bit of the latched snapshot (Enter/Space/KP-Enter
-/// per [`pressed_keys_to_xinput`]; WASD/sticks stay `keyboard`-mode
+/// keys: only the A and Y bits of the latched snapshot (Enter/Space/
+/// KP-Enter = A, ANSI_Y = Y per [`pressed_keys_to_xinput`]; the
+/// account picker uses Y to switch accounts and A to select, so both
+/// must reach a pad-less guest; WASD/sticks stay `keyboard`-mode
 /// only), OR-ed into slot 0 before tap retention, so a tap released
 /// between polls publishes one down sample and retention holds it
 /// like any other tap. The latch is drained on every call even when
 /// a pad is present (returning 0 then), so a tap made while a pad was
 /// connected cannot leak onto slot 0 later when the pad unplugs; a
-/// still-held Enter keeps publishing via the held set.
+/// still-held Enter/Y keeps publishing via the held set.
 fn auto_fallback_keyboard_a(shared: &SharedState, pad_present: bool) -> u16 {
-    let a = shared.keyboard_xinput_state_latched().buttons & xenora_input::buttons::A;
-    if pad_present { 0 } else { a }
+    let buttons = shared.keyboard_xinput_state_latched().buttons
+        & (xenora_input::buttons::A | xenora_input::buttons::Y);
+    if pad_present { 0 } else { buttons }
 }
 
 /// Snapshot `auto` mode publishes for one slot. Slot 0 with no physical
@@ -1696,6 +1700,18 @@ mod tests {
         shared.record_key(keycode::SPACE, true);
         shared.record_key(keycode::SPACE, false);
         assert_eq!(auto_fallback_keyboard_a(&shared, true), 0);
+        assert_eq!(auto_fallback_keyboard_a(&shared, false), 0);
+
+        // Pad-less `auto`: the physical Y key (switch-account on the
+        // picker) reaches slot 0 as Y, tap once and held every tick.
+        shared.record_key(keycode::ANSI_Y, true);
+        shared.record_key(keycode::ANSI_Y, false);
+        assert_eq!(auto_fallback_keyboard_a(&shared, false), buttons::Y);
+        assert_eq!(auto_fallback_keyboard_a(&shared, false), 0);
+        shared.record_key(keycode::ANSI_Y, true);
+        assert_eq!(auto_fallback_keyboard_a(&shared, false), buttons::Y);
+        assert_eq!(auto_fallback_keyboard_a(&shared, false), buttons::Y);
+        shared.record_key(keycode::ANSI_Y, false);
         assert_eq!(auto_fallback_keyboard_a(&shared, false), 0);
     }
 

@@ -1,3 +1,329 @@
+/// Shared state for the EA watch (`XENORA_WATCH_VA`) and the PC watch
+/// (`XENORA_WATCH_PC`): one process-wide `XENORA_WATCH_CAP` budget is spent
+/// by whichever watch records an event, so a run with both watches enabled
+/// prints a single `cap-reached` marker in total.
+struct WatchState {
+    va_ranges: Vec<std::ops::RangeInclusive<u64>>,
+    pc_ranges: Vec<std::ops::RangeInclusive<u64>>,
+    remaining: std::sync::atomic::AtomicUsize,
+    pc_dedup: bool,
+    pc_seen: std::sync::Mutex<std::collections::HashSet<u64>>,
+    pc_suppressed: std::sync::atomic::AtomicUsize,
+}
+
+/// The one range syntax both watches share: comma-separated inclusive
+/// `0xSTART:0xEND` pairs; any malformed pair (or `START > END`) rejects the
+/// whole spec.
+fn parse_watch_ranges(spec: &str) -> Option<Vec<std::ops::RangeInclusive<u64>>> {
+    let parse = |s: &str| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+    spec.split(',').map(|pair| {
+        let (lo, hi) = pair.split_once(':')?;
+        let (lo, hi) = (parse(lo)?, parse(hi)?);
+        (lo <= hi).then_some(lo..=hi)
+    }).collect()
+}
+
+fn watch_state() -> Option<&'static WatchState> {
+    static WATCH: std::sync::OnceLock<Option<WatchState>> = std::sync::OnceLock::new();
+    WATCH.get_or_init(|| {
+        // `Some(ranges)` only for a present spec that parsed; an absent or
+        // invalid spec leaves that watch with no ranges (and one invalid
+        // line when the spec was present but malformed).
+        let va_valid_ranges = std::env::var("XENORA_WATCH_VA").ok().map(|spec| {
+            parse_watch_ranges(&spec).or_else(|| {
+                eprintln!("[watch-va] invalid XENORA_WATCH_VA, disabled");
+                None
+            })
+        });
+        let pc_valid_ranges = std::env::var("XENORA_WATCH_PC").ok().map(|spec| {
+            parse_watch_ranges(&spec).or_else(|| {
+                eprintln!("[watch-pc] invalid XENORA_WATCH_PC, disabled");
+                None
+            })
+        });
+        let va_ranges = va_valid_ranges.flatten().unwrap_or_default();
+        let pc_ranges = pc_valid_ranges.flatten().unwrap_or_default();
+        let va_valid = !va_ranges.is_empty();
+        let pc_valid = !pc_ranges.is_empty();
+        if !va_valid && !pc_valid {
+            return None;
+        }
+        let pc_dedup = std::env::var("XENORA_WATCH_PC_DEDUP").ok().as_deref() == Some("1");
+        let cap = std::env::var("XENORA_WATCH_CAP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(256);
+        if va_valid {
+            eprintln!("[watch-va] coverage=dbt-inline,dbt-probe,dbt-helpers interp=covered (including fallback) transfers=successful-only cap={cap}");
+        }
+        if pc_valid {
+            eprintln!("[watch-pc] coverage=dbt=block-entry interp=per-instruction fallback-inside-dbt=block-entry-only mid-block-dbt=uncovered cap={cap} dedup={}", if pc_dedup { "on" } else { "off" });
+        }
+        if cap == 0 {
+            eprintln!("{}", if va_valid { "[watch-va] cap-reached" } else { "[watch-pc] cap-reached" });
+            return None;
+        }
+        Some(WatchState {
+            va_ranges,
+            pc_ranges,
+            remaining: std::sync::atomic::AtomicUsize::new(cap),
+            pc_dedup,
+            pc_seen: std::sync::Mutex::new(std::collections::HashSet::new()),
+            pc_suppressed: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }).as_ref()
+}
+
+#[inline]
+fn va_watch_enabled() -> bool {
+    watch_state().is_some_and(|watch| !watch.va_ranges.is_empty())
+}
+
+#[inline]
+fn pc_watch_enabled() -> bool {
+    watch_state().is_some_and(|watch| !watch.pc_ranges.is_empty())
+}
+
+// The dispatcher RIP can lag a linked block. Stamp the decoded PC before
+// native memory instructions, independently for each execution thread.
+thread_local! {
+    static INTERP_PC: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static WATCH_PC: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Depth of DBT shared-semantics fallback execution on this thread.
+    /// `x86_exec::execute` also runs inside DBT blocks (via
+    /// `execute_helper`); those instructions belong to the DBT path, whose
+    /// PC watch granularity is block entry, so `watch_instruction`
+    /// suppresses per-instruction PC records while this is non-zero. EA
+    /// records there keep their existing `via=interp` labelling.
+    static IN_DBT_FALLBACK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+// Scope the PC to execution, excluding instruction fetch, host accesses and
+// native helpers that use the same GuestMemory routines. Restore on early exits.
+pub(crate) struct InterpWatchScope(Option<u64>);
+
+impl Drop for InterpWatchScope {
+    fn drop(&mut self) {
+        INTERP_PC.set(self.0);
+    }
+}
+
+struct DbtFallbackScope;
+
+impl DbtFallbackScope {
+    fn enter() -> Self {
+        IN_DBT_FALLBACK.set(IN_DBT_FALLBACK.get() + 1);
+        Self
+    }
+}
+
+impl Drop for DbtFallbackScope {
+    fn drop(&mut self) {
+        IN_DBT_FALLBACK.set(IN_DBT_FALLBACK.get() - 1);
+    }
+}
+
+#[inline]
+pub(crate) fn watch_instruction(pc: u64) -> Option<InterpWatchScope> {
+    let watch = watch_state()?;
+    if IN_DBT_FALLBACK.get() == 0 {
+        watch.record_pc(pc, "interp");
+    }
+    if watch.va_ranges.is_empty() {
+        return None;
+    }
+    Some(InterpWatchScope(INTERP_PC.replace(Some(pc))))
+}
+
+#[inline]
+pub(crate) fn watch_interp_access(kind: &str, ea: u64, bytes: &[u8]) {
+    if let Some(pc) = INTERP_PC.get()
+        && !bytes.is_empty()
+        && let Some(watch) = watch_state()
+    {
+        watch.record_va(pc, "interp", kind, ea, bytes);
+    }
+}
+
+extern "C" fn watch_set_pc(_ctx: *mut BlockContext, pc: u64) {
+    WATCH_PC.set(pc);
+}
+
+/// DBT block-entry hook for the PC watch, emitted ahead of a block's
+/// first instruction; linked entries branch to that same body, so this
+/// fires once per block entry however the block was reached.
+extern "C" fn watch_pc_block_entry(_ctx: *mut BlockContext, pc: u64) {
+    if let Some(watch) = watch_state() {
+        watch.record_pc(pc, "dbt");
+    }
+}
+
+#[inline]
+fn watch_access(kind: &str, ea: u64, bytes: &[u8]) {
+    if let Some(watch) = watch_state() {
+        watch.record_va(WATCH_PC.get(), "dbt", kind, ea, bytes);
+    }
+}
+
+impl WatchState {
+    #[cold]
+    fn record_pc(&self, pc: u64, via: &str) {
+        use std::io::Write;
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.remaining.load(Relaxed) == 0
+            || !self.pc_ranges.iter().any(|r| r.contains(&pc))
+        {
+            return;
+        }
+        // Serialize reservations with output so the marker is always last.
+        let mut out = std::io::stderr().lock();
+        // Hold the seen set across reservation and output so concurrent
+        // entries at the same PC cannot both pass the dedup check.
+        let mut seen = self.pc_dedup.then(|| {
+            self.pc_seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        if let Some(seen) = &seen
+            && seen.contains(&pc)
+        {
+            self.pc_suppressed.fetch_add(1, Relaxed);
+            return;
+        }
+        let Ok(left) = self
+            .remaining
+            .try_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+        else {
+            return;
+        };
+        if let Some(seen) = &mut seen {
+            seen.insert(pc);
+        }
+        let _ = writeln!(out, "[watch-pc] pc={pc:#x} via={via}");
+        if left == 1 {
+            if self.pc_dedup {
+                let _ = writeln!(
+                    out,
+                    "[watch-pc] cap-reached suppressed={}",
+                    self.pc_suppressed.load(Relaxed)
+                );
+            } else {
+                let _ = writeln!(out, "[watch-pc] cap-reached");
+            }
+        }
+    }
+
+    #[cold]
+    fn record_va(&self, pc: u64, via: &str, kind: &str, ea: u64, bytes: &[u8]) {
+        use std::io::Write;
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.remaining.load(Relaxed) == 0 || !self.va_ranges.iter().any(|r| r.contains(&ea)) {
+            return;
+        }
+        // Serialize reservations with output so the marker is always last.
+        let mut out = std::io::stderr().lock();
+        let Ok(left) = self
+            .remaining
+            .try_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+        else {
+            return;
+        };
+        let hex = bytes
+            .iter()
+            .take(32)
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let _ = writeln!(
+            out,
+            "[watch-va] pc={pc:#x} kind={kind} size={} ea={ea:#x} bytes={hex} via={via}",
+            bytes.len()
+        );
+        if left == 1 {
+            let _ = writeln!(out, "[watch-va] cap-reached");
+        }
+    }
+}
+
+extern "C" fn watch_inline_load(_ctx: *mut BlockContext, ea: u64, value: u64, size: u64) -> u64 {
+    watch_access("load", ea, &value.to_le_bytes()[..size as usize]);
+    value
+}
+
+/// Number of fallback instruction classes in the opt-in histogram below.
+pub const FALLBACK_HISTOGRAM_CLASSES: usize = 15;
+
+/// Names of the fallback histogram classes, in index order.
+pub const FALLBACK_HISTOGRAM_NAMES: [&str; FALLBACK_HISTOGRAM_CLASSES] = [
+    "lock_atomic_rmw",
+    "mul_imul",
+    "div_idiv",
+    "shift_rotate",
+    "adc_sbb_mem",
+    "alu_narrow",
+    "packed_fp",
+    "scalar_fp_cvt_movmsk",
+    "simd_other",
+    "avx_broadcast_permute_fma_gather",
+    "string_ops",
+    "system_misc",
+    "ctrl_misc",
+    "vex_other",
+    "other",
+];
+
+/// Classify one instruction run through [`execute_helper`] for the opt-in
+/// fallback histogram (`XENORA_DBT_FALLBACK_HIST`). Pure match on the decoded
+/// form; the class order is the precedence order.
+fn fallback_class(insn: &Insn) -> usize {
+    if insn.lock {
+        return 0;
+    }
+    match insn.op {
+        Op::Mul | Op::Imul | Op::Imul2 | Op::Mulx => 1,
+        Op::Div | Op::Idiv => 2,
+        Op::Shl | Op::Shr | Op::Sar | Op::Rol | Op::Ror | Op::Rcl | Op::Rcr | Op::Shld
+        | Op::Shrd => 3,
+        Op::Adc | Op::Sbb if insn.memory().is_some() => 4,
+        Op::Add | Op::Sub | Op::Cmp | Op::And | Op::Or | Op::Xor | Op::Test | Op::Inc
+        | Op::Dec | Op::Neg | Op::Not | Op::Cmov if insn.size < 4 => 5,
+        Op::Cmpxchg if insn.memory().is_some() => 0,
+        Op::Xadd => 0,
+        Op::Movs | Op::Stos | Op::Lods | Op::Scas | Op::Cmps => 10,
+        Op::Pushfq | Op::Popfq | Op::Lahf | Op::Sahf | Op::Clc | Op::Stc | Op::Cmc | Op::Cld
+        | Op::Std | Op::Cpuid | Op::Rdtsc | Op::Rdtscp | Op::Fninit | Op::Fxsave
+        | Op::Fxrstor | Op::Ldmxcsr | Op::Stmxcsr | Op::Clzero => 11,
+        Op::Leave | Op::Loop | Op::Loopne | Op::Loope | Op::Jrcxz | Op::Pop => 12,
+        Op::Aesenc | Op::Aesenclast | Op::Aesdec | Op::Aesdeclast | Op::Aesimc
+        | Op::Aeskeygenassist | Op::Pclmulqdq => 8,
+        Op::Fmaddsub132p | Op::Fmsubadd132p | Op::Fmadd132p | Op::Fmsub132p | Op::Fmadd213p
+        | Op::Fmsub213p | Op::Fmadd231p | Op::Fmsub231p | Op::Fmaddsub213p | Op::Fmsubadd213p
+        | Op::Fmaddsub231p | Op::Fmsubadd231p | Op::Fmadd132s | Op::Fmsub132s | Op::Fmadd213s
+        | Op::Fmsub213s | Op::Fmadd231s | Op::Fmsub231s => 9,
+        Op::Vbroadcastss | Op::Vbroadcastsd | Op::Vbroadcastf128 | Op::Vbroadcasti128
+        | Op::Vpbroadcastb | Op::Vpbroadcastw | Op::Vpbroadcastd | Op::Vpbroadcastq | Op::Vinsertf128
+        | Op::Vextractf128 | Op::Vinserti128 | Op::Vextracti128 | Op::Vpermilps | Op::Vpermilpd
+        | Op::Vperm2f128 | Op::Vpermd | Op::Vpermps | Op::Vpermq | Op::Vpermpd | Op::Vperm2i128
+        | Op::Gatherdd | Op::Gatherdq | Op::Gatherqd | Op::Gatherqq | Op::Gatherdps
+        | Op::Gatherqps | Op::Gatherdpd | Op::Gatherqpd | Op::Pmaskmov | Op::Maskmovps
+        | Op::Maskmovpd | Op::Maskmovdqu => 9,
+        Op::Addss | Op::Addsd | Op::Subss | Op::Subsd | Op::Mulss | Op::Mulsd | Op::Divss
+        | Op::Divsd | Op::Minss | Op::Minsd | Op::Maxss | Op::Maxsd | Op::Sqrtss | Op::Sqrtsd
+        | Op::Cmpss | Op::Cmpsd | Op::Comiss | Op::Comisd | Op::Ucomiss | Op::Ucomisd
+        | Op::Cvtps2pd | Op::Cvtpd2ps | Op::Cvtss2sd | Op::Cvtsd2ss | Op::Cvtdq2ps
+        | Op::Cvtps2dq | Op::Cvttps2dq | Op::Cvttpd2dq | Op::Cvtdq2pd | Op::Cvtpd2dq
+        | Op::Cvtsi2ss | Op::Cvttss2si | Op::Cvtss2si | Op::Cvtsi2sd | Op::Cvttsd2si
+        | Op::Cvtsd2si | Op::Vcvtph2ps | Op::Vcvtps2ph | Op::Movmskps | Op::Movmskpd
+        | Op::Pmovmskb => 7,
+        Op::Addps | Op::Addpd | Op::Subps | Op::Subpd | Op::Mulps | Op::Mulpd | Op::Divps
+        | Op::Divpd | Op::Minps | Op::Minpd | Op::Maxps | Op::Maxpd | Op::Sqrtps | Op::Sqrtpd
+        | Op::Cmpps | Op::Cmppd | Op::Haddps | Op::Haddpd | Op::Addsubps | Op::Addsubpd
+        | Op::Testps | Op::Testpd => 6,
+        _ if insn.vex.is_some() => 13,
+        _ if insn.op.is_vector() => 8,
+        _ => 14,
+    }
+}
+
 /// State shared by the dispatcher and the blocks of one native call: the
 /// block it enters and every block reached from it through links.
 #[repr(C)]
@@ -55,6 +381,13 @@ struct BlockContext {
     /// A translated PAUSE or MWAITX, or a taken polling-loop backedge,
     /// ended this chain.
     wait_hint: u64,
+    /// Per-class fallback counts for this native call (see
+    /// [`fallback_class`]); only incremented when `fallback_hist_enabled`.
+    fallback_hist: [u32; FALLBACK_HISTOGRAM_CLASSES],
+    /// Whether the fallback histogram is collected for this call. Stamped
+    /// from the `XENORA_DBT_FALLBACK_HIST` latch at dispatch; when false the
+    /// histogram costs one predictable branch per helper instruction.
+    fallback_hist_enabled: bool,
 }
 
 const BLOCK_CTX_VECTOR_SCRATCH_OFFSET: u32 =
@@ -126,6 +459,8 @@ extern "C" fn write_u64_helper(ctx: *mut BlockContext, addr: u64, val: u64) {
         let mem = &mut *(*ctx).memory_ptr;
         if let Err(e) = mem.guest_write_u64(addr, val) {
             fault(ctx, ExitReason::MemoryFault(e));
+        } else {
+            watch_access("store", addr, &val.to_le_bytes());
         }
     }
 }
@@ -141,7 +476,10 @@ extern "C" fn read_u64_helper(ctx: *mut BlockContext, addr: u64) -> u64 {
         }
         let mem = &mut *(*ctx).memory_ptr;
         match mem.guest_read_u64(addr) {
-            Ok(v) => v,
+            Ok(v) => {
+                watch_access("load", addr, &v.to_le_bytes());
+                v
+            }
             Err(e) => {
                 fault(ctx, ExitReason::MemoryFault(e));
                 0
@@ -197,6 +535,8 @@ extern "C" fn read_u128_helper(ctx: *mut BlockContext, addr: u64) -> u128 {
     let mut bytes = [0; 16];
     if let Err(error) = memory.guest_read_bytes(addr, &mut bytes) {
         fault(ctx, ExitReason::MemoryFault(error));
+    } else {
+        watch_access("load", addr, &bytes);
     }
     u128::from_le_bytes(bytes)
 }
@@ -219,6 +559,8 @@ extern "C" fn write_u128_helper(ctx: *mut BlockContext, addr: u64, value: u128) 
     let memory = unsafe { &mut *(*ctx).memory_ptr };
     if let Err(error) = memory.guest_write_bytes(addr, &value.to_le_bytes()) {
         fault(ctx, ExitReason::MemoryFault(error));
+    } else {
+        watch_access("store", addr, &value.to_le_bytes());
     }
 }
 
@@ -244,6 +586,7 @@ extern "C" fn read_u256_helper(ctx: *mut BlockContext, addr: u64) {
         fault(ctx, ExitReason::MemoryFault(error));
         return;
     }
+    watch_access("load", addr, &bytes);
     let (halves, _) = bytes.as_chunks::<16>();
     unsafe { (*ctx).vector_scratch = [halves[0], halves[1]].map(u128::from_le_bytes) };
 }
@@ -270,6 +613,8 @@ extern "C" fn write_u256_helper(ctx: *mut BlockContext, addr: u64) {
     let memory = unsafe { &mut *(*ctx).memory_ptr };
     if let Err(error) = memory.guest_write_bytes(addr, &bytes) {
         fault(ctx, ExitReason::MemoryFault(error));
+    } else {
+        watch_access("store", addr, &bytes);
     }
 }
 
@@ -519,6 +864,9 @@ extern "C" fn execute_helper<const PRESERVE_EPOCH: bool>(
 ) {
     unsafe {
         (*ctx).helper_instructions += 1;
+        if (*ctx).fallback_hist_enabled {
+            (*ctx).fallback_hist[fallback_class(&*insn)] += 1;
+        }
         if !PRESERVE_EPOCH {
             // The shared semantics can store guest memory without passing
             // through the store helpers. Stop the chain unless the decoded
@@ -534,8 +882,14 @@ extern "C" fn execute_helper<const PRESERVE_EPOCH: bool>(
             }
         }
         // Preserving an epoch never re-enables a chain stopped by an earlier
-        // store. Fault and exit paths below always stop the chain.
-        match x86_exec::execute(&mut *cpu, &mut *(*ctx).memory_ptr, &*insn) {
+        // store. Fault and exit paths below always stop the chain. The
+        // fallback scope keeps the PC watch at DBT block-entry granularity
+        // for instructions run here (see `IN_DBT_FALLBACK`).
+        let outcome = {
+            let _fallback = DbtFallbackScope::enter();
+            x86_exec::execute(&mut *cpu, &mut *(*ctx).memory_ptr, &*insn)
+        };
+        match outcome {
             Ok(None) => {
                 // A Pause/Mwaitx that reached the shared semantics (they
                 // are normally lowered natively, where the emitter sets
@@ -574,6 +928,8 @@ extern "C" fn write_u16_helper(ctx: *mut BlockContext, addr: u64, val: u64) {
         let mem = &mut *(*ctx).memory_ptr;
         if let Err(e) = mem.guest_write_u16(addr, val as u16) {
             fault(ctx, ExitReason::MemoryFault(e));
+        } else {
+            watch_access("store", addr, &(val as u16).to_le_bytes());
         }
     }
 }
@@ -591,6 +947,8 @@ extern "C" fn write_u32_helper(ctx: *mut BlockContext, addr: u64, val: u64) {
         let mem = &mut *(*ctx).memory_ptr;
         if let Err(e) = mem.guest_write_u32(addr, val as u32) {
             fault(ctx, ExitReason::MemoryFault(e));
+        } else {
+            watch_access("store", addr, &(val as u32).to_le_bytes());
         }
     }
 }
@@ -606,7 +964,10 @@ extern "C" fn read_u32_helper(ctx: *mut BlockContext, addr: u64) -> u64 {
         }
         let mem = &mut *(*ctx).memory_ptr;
         match mem.guest_read_u32(addr) {
-            Ok(v) => u64::from(v),
+            Ok(v) => {
+                watch_access("load", addr, &v.to_le_bytes());
+                u64::from(v)
+            }
             Err(e) => {
                 fault(ctx, ExitReason::MemoryFault(e));
                 0
@@ -628,6 +989,8 @@ extern "C" fn write_u8_helper(ctx: *mut BlockContext, addr: u64, val: u64) {
         let mem = &mut *(*ctx).memory_ptr;
         if let Err(e) = mem.guest_write_u8(addr, val as u8) {
             fault(ctx, ExitReason::MemoryFault(e));
+        } else {
+            watch_access("store", addr, &(val as u8).to_le_bytes());
         }
     }
 }
@@ -643,7 +1006,10 @@ extern "C" fn read_u8_helper(ctx: *mut BlockContext, addr: u64) -> u64 {
         }
         let mem = &mut *(*ctx).memory_ptr;
         match mem.guest_read_u8(addr) {
-            Ok(v) => v as u64,
+            Ok(v) => {
+                watch_access("load", addr, &v.to_le_bytes());
+                v as u64
+            }
             Err(e) => {
                 fault(ctx, ExitReason::MemoryFault(e));
                 0
@@ -663,7 +1029,10 @@ extern "C" fn read_u16_helper(ctx: *mut BlockContext, addr: u64) -> u64 {
         }
         let mem = &mut *(*ctx).memory_ptr;
         match mem.guest_read_u16(addr) {
-            Ok(v) => v as u64,
+            Ok(v) => {
+                watch_access("load", addr, &v.to_le_bytes());
+                v as u64
+            }
             Err(e) => {
                 fault(ctx, ExitReason::MemoryFault(e));
                 0
@@ -719,12 +1088,13 @@ extern "C" fn fast_load_probe(ctx: *mut BlockContext, address: u64, size: u64) -
             // The span lies inside the dense allocation, so the unaligned
             // read is in bounds; guest and host are both little-endian.
             let ptr = host_base.add((address - guest_base) as usize);
-            return match size {
+            let value = match size {
                 1 => u64::from(ptr.read_unaligned()),
                 2 => u64::from((ptr as *const u16).read_unaligned()),
                 4 => u64::from((ptr as *const u32).read_unaligned()),
                 _ => (ptr as *const u64).read_unaligned(),
             };
+            return watch_inline_load(ctx, address, value, size);
         }
         // Not one dense readable span (unmapped, forbidden, guard, or
         // straddling regions): the checked guest read reproduces the
@@ -736,7 +1106,7 @@ extern "C" fn fast_load_probe(ctx: *mut BlockContext, address: u64, size: u64) -
             _ => mem.guest_read_u64(address),
         };
         match result {
-            Ok(value) => value,
+            Ok(value) => watch_inline_load(ctx, address, value, size),
             Err(e) => {
                 fault(ctx, ExitReason::MemoryFault(e));
                 0
@@ -783,6 +1153,8 @@ mod fast_load_probe_tests {
             fast_host_base: 0,
             fast_epoch: 0,
             wait_hint: 0,
+            fallback_hist: [0; FALLBACK_HISTOGRAM_CLASSES],
+            fallback_hist_enabled: false,
         }
     }
 

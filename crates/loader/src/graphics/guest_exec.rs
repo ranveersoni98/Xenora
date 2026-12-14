@@ -366,9 +366,19 @@ impl GraphicsContext {
         // Console topologies 6 (triangle fan), 17 (rectangles), 18 (line
         // loop), 19 (quads) and 20 (quad strip) execute as triangle lists
         // in Xenora's model (every draw path is triangle-list), matching
-        // larp's host lowering; other values stay rejected.
+        // larp's host lowering. Topology 5 (triangle strip) is recorded
+        // the same way; execution expands it to a triangle list at draw
+        // staging (see `triangle_strip_positions` below and the V44
+        // staging expansion), because a strip needs alternate winding
+        // and a different index order that a contiguous list draw
+        // cannot express. Other values stay rejected.
         match topology {
             4 => {}
+            5 => {
+                eprintln!(
+                    "[topology] console topology 5 (triangle strip) recorded for staging expansion"
+                );
+            }
             6 | 17 | 18 | 19 | 20 => {
                 eprintln!(
                     "[topology] console topology {topology} lowered to triangle list"
@@ -380,7 +390,33 @@ impl GraphicsContext {
         if cl.list_type != CommandListType::Direct {
             return Err(GraphicsError::Unsupported("topology requires direct list"));
         }
+        cl.commands.push(GraphicsCommand::SetPrimitiveTopology { topology });
         Ok(())
     }
 
+}
+
+/// Triangle-strip to triangle-list expansion as strip-relative vertex
+/// positions: triangle `i` (0-based) of a strip with `count` vertices
+/// is `(i, i+1, i+2)` for even `i` and `(i+1, i, i+2)` for odd `i`, so
+/// successive triangles keep the strip's winding (for example
+/// `(0,1,2), (2,1,3), (2,3,4)`). Fewer than three vertices form no
+/// triangle. There is no primitive-index restart: console list
+/// topology 5 is the plain triangle strip, and a guest that breaks a
+/// strip with a repeated vertex still expands correctly because the
+/// repeated positions make the seam triangles degenerate in the list
+/// exactly as in the strip.
+///
+/// Canonical home for the graphics module: the V44 staging expansion
+/// (`phoenix_v44_parts/impl_v44.rs`) and the D3D12 service layer
+/// (`services/d3d12_device/dxil.rs`, via a thin delegating wrapper)
+/// both use this one definition.
+pub(crate) fn triangle_strip_positions(count: u32) -> impl Iterator<Item = [u32; 3]> {
+    (0..count.saturating_sub(2)).map(|i| {
+        if i % 2 == 0 {
+            [i, i + 1, i + 2]
+        } else {
+            [i + 1, i, i + 2]
+        }
+    })
 }

@@ -470,7 +470,8 @@ impl GuestMemory {
     }
 
     /// Bytes mapped in total, held by dense virtual allocations, and held by
-    /// heap blocks. Dense-backed bytes of each kind are bounded by
+    /// dense heap blocks (sparse heap overflow blocks hold no dense bytes).
+    /// Dense-backed bytes of each kind are bounded by
     /// [`DYNAMIC_BUDGET`]; demand-backed XMem overflow regions hold no dense
     /// bytes and are accounted by the Wave50 logical/resident budgets (see
     /// `map_xmem_allocation_sized`).
@@ -595,6 +596,32 @@ impl GuestMemory {
             return Err(MemoryError::AllocationFailed);
         }
         let commit = heap_commit(size);
+        // Large heap blocks (movie frame buffers are tens of MiB per
+        // plane set) go demand-backed sparse, mirroring the XMem and
+        // VirtualAlloc overflow routes: the shared 64 MiB dense heap
+        // budget would otherwise answer null for any single block (or
+        // combination) above it. The region keeps `AllocationKind::Heap`
+        // and its exact requested size, so heap size queries, release
+        // and the sparse-resize branch in `resize_heap_allocation`
+        // behave exactly as for a dense block; untouched pages read
+        // zero and host bytes materialize on first nonzero write under
+        // the Wave50 resident cap. On sparse-pool exhaustion this falls
+        // through to the dense path, which budget-refuses as before.
+        const DENSE_DIRECT_MAX: u64 = 4 << 20;
+        if size > 0 && (commit as u64) > DENSE_DIRECT_MAX {
+            if let Ok(base) = self.find_dynamic_base_aligned(commit, alignment)
+                && self.insert_wave49_sparse_retagged(
+                    base,
+                    commit,
+                    MemoryPermissions::READ_WRITE,
+                    AllocationKind::Heap(heap),
+                )
+                .is_ok()
+            {
+                self.heap_exact_bytes.insert((heap, base), size);
+                return Ok(base);
+            }
+        }
         // A zero-size allocation commits nothing, so the free-span search
         // can hand back the base of a live same-heap block — and recording
         // the exact size there would overwrite that block's size. When
@@ -791,13 +818,19 @@ impl GuestMemory {
     /// descriptor-heap backing (`map_descriptor_backing_allocation`)
     /// inserts demand-backed HostCom regions that must not charge the
     /// dense HostCom budget, or later small COM vtable allocations would
-    /// be refused against bytes that hold no host storage. Heap and other
-    /// kinds are dense by construction and keep counting every region.
+    /// be refused against bytes that hold no host storage. Heap follows
+    /// the same dense-only rule for its own sparse overflow blocks
+    /// (`map_heap_allocation_aligned`): they hold no dense host bytes
+    /// and are bounded by the Wave50 logical pool instead. Other kinds
+    /// are dense by construction and keep counting every region.
     fn dynamic_bytes(&self, allocation: AllocationKind) -> usize {
         self.regions
             .iter()
             .filter(|region| match allocation {
-                AllocationKind::Heap(_) => matches!(region.allocation, AllocationKind::Heap(_)),
+                AllocationKind::Heap(_) => {
+                    matches!(region.allocation, AllocationKind::Heap(_))
+                        && matches!(region.data, RegionData::Dense(_))
+                }
                 AllocationKind::Virtual | AllocationKind::Xmem => {
                     matches!(
                         region.allocation,
@@ -871,6 +904,43 @@ impl GuestMemory {
             .ok_or(MemoryError::UnmappedAddress(base))?;
         let previous = self.regions[index].data.len();
         let commit = heap_commit(size);
+        // Demand-backed (sparse) heap block: `dense_mut` below would
+        // panic on it, and its length is not part of the dense byte
+        // total the budget check subtracts from. Shrinking inside the
+        // committed span only re-records the exact size (the slack
+        // stays mapped, as on the dense path); growing allocates a
+        // replacement block first, copies the live span across in
+        // bounded chunks, then releases the old block, so a failed
+        // growth leaves the original allocation untouched.
+        if matches!(self.regions[index].data, RegionData::Wave49 { .. }) {
+            if commit <= previous {
+                self.heap_exact_bytes.insert((heap, base), size);
+                return Ok(base);
+            }
+            if in_place_only {
+                return Err(MemoryError::AllocationFailed);
+            }
+            let destination =
+                self.map_heap_allocation_aligned(heap, size, ALLOCATION_GRANULARITY)?;
+            let copy_len = previous.min(commit);
+            let mut done = 0usize;
+            let mut chunk = [0u8; 65536];
+            let copy_result = (|| {
+                while done < copy_len {
+                    let n = (copy_len - done).min(chunk.len());
+                    self.read_bytes(base + done as u64, &mut chunk[..n])?;
+                    self.write_bytes(destination + done as u64, &chunk[..n])?;
+                    done += n;
+                }
+                Ok::<(), MemoryError>(())
+            })();
+            if copy_result.is_err() {
+                self.release_heap_allocation(heap, destination);
+                return Err(copy_result.unwrap_err());
+            }
+            self.release_heap_allocation(heap, base);
+            return Ok(destination);
+        }
         let other_bytes = self.dynamic_bytes(AllocationKind::Heap(heap)) - previous;
         if commit > MAX_DYNAMIC_BYTES - other_bytes {
             return Err(MemoryError::AllocationFailed);
@@ -1158,5 +1228,71 @@ mod xmem_budget_tests {
         assert_eq!(info.base, base);
         assert_eq!(info.allocation_base, base);
         assert_eq!(info.end, base + size as u64);
+    }
+
+    #[test]
+    fn heap_large_block_is_sparse_exact_sized_and_resizable() {
+        let mut memory = GuestMemory::new();
+        memory.wave50_limits = Some(Wave50Budget {
+            logical: 512 * 1024 * 1024,
+            resident: 64 * 1024 * 1024,
+        });
+        // A 32 MiB heap block (one 3840x2160-class plane set) routes
+        // demand-backed sparse instead of charging the 64 MiB dense
+        // heap budget, keeps its exact requested size, reads zero
+        // where untouched, and round-trips a written tail span.
+        let size = 0x200_0000usize;
+        let base = memory.map_heap_allocation(PROCESS_HEAP, size).unwrap();
+        assert_eq!(base % ALLOCATION_GRANULARITY, 0);
+        assert!(matches!(
+            region_data(&memory, base),
+            RegionData::Wave49 { .. }
+        ));
+        assert_eq!(memory.dynamic_bytes(AllocationKind::Heap(PROCESS_HEAP)), 0);
+        assert_eq!(memory.heap_allocation_size(PROCESS_HEAP, base), Some(size));
+        assert_eq!(memory.read_u64(base), Ok(0));
+        memory
+            .write_u64(base + size as u64 - 8, 0x1122_3344_5566_7788)
+            .unwrap();
+        assert_eq!(
+            memory.read_u64(base + size as u64 - 8),
+            Ok(0x1122_3344_5566_7788)
+        );
+        // The dense budget is not charged: a second large block fits.
+        let second = memory.map_heap_allocation(PROCESS_HEAP, size).unwrap();
+        assert_ne!(second, base);
+        // Shrink inside the committed span keeps the base and records
+        // the new exact size.
+        assert_eq!(
+            memory
+                .resize_heap_allocation(PROCESS_HEAP, base, 0x1000, false)
+                .unwrap(),
+            base
+        );
+        assert_eq!(memory.heap_allocation_size(PROCESS_HEAP, base), Some(0x1000));
+        // Growth past the span allocates anew and copies the live
+        // bytes, including the previously written tail.
+        let grown = memory
+            .resize_heap_allocation(PROCESS_HEAP, base, size + 0x1000, false)
+            .unwrap();
+        assert_ne!(grown, base);
+        assert_eq!(grown % ALLOCATION_GRANULARITY, 0);
+        assert_eq!(
+            memory.read_u64(grown + size as u64 - 8),
+            Ok(0x1122_3344_5566_7788)
+        );
+        assert_eq!(
+            memory.heap_allocation_size(PROCESS_HEAP, grown),
+            Some(size + 0x1000)
+        );
+        // In-place-only growth of a sparse block fails closed and
+        // leaves the block live.
+        assert!(memory
+            .resize_heap_allocation(PROCESS_HEAP, grown, size + 0x2000, true)
+            .is_err());
+        assert!(memory.release_heap_allocation(PROCESS_HEAP, grown));
+        assert!(!memory.release_heap_allocation(PROCESS_HEAP, grown));
+        assert!(memory.release_heap_allocation(PROCESS_HEAP, second));
+        assert_eq!(memory.wave50_xmem_usage(), (0, 0));
     }
 }

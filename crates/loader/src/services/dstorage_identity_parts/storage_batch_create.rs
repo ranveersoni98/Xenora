@@ -282,9 +282,17 @@
             if bytes.is_empty() {
                 return Ok(());
             }
-            // write_bytes re-resolves the whole span and copies only
-            // after every piece checks out (all-or-nothing), so the
-            // separate validate_access walk here was a pure rescan.
+            // Validate the whole span before landing (the queue-core
+            // contract: full destination validation precedes mutation).
+            // A host-side landing failure must not record a guest
+            // write fault: `write_bytes` sets `write_fault` on an
+            // unmapped span, which would misattribute this refused
+            // transfer as a faulting guest store; `validate_access`
+            // is the side-effect-free pre-check that fails the
+            // transfer with CIV_INVALIDARG instead.
+            memory
+                .validate_access(self.destination, bytes.len(), "write")
+                .map_err(|_| CIV_INVALIDARG)?;
             memory.write_bytes(self.destination, bytes).map_err(|_| CIV_INVALIDARG)
         }
     }
@@ -755,6 +763,13 @@
         /// episode starts at the first pending poll and is cleared
         /// when the entry completes, is re-enqueued, or is released.
         status_polls: BTreeMap<(u64, usize), PollEpisode>,
+        /// Lanes whose last drain ended staging/publish-deferred
+        /// (copies/markers/fences/events requeued still pending).
+        /// The held-batch watchdog retries these lanes on its 1 s
+        /// tick: a guest that parks INFINITE on the fence/event
+        /// behind a deferred publication makes no further DS call,
+        /// so without a host retry its wait would never complete.
+        deferred_lanes: BTreeMap<u64, Instant>,
     }
 
     impl State {
@@ -973,6 +988,29 @@
         pub(super) fn clear_status_poll(&mut self, status: u64, index: usize) {
             self.status_polls.remove(&(status, index));
         }
+
+        /// Record whether `queue`'s last drain deferred (requeued
+        /// still-pending commands). Called at every drain end: a
+        /// non-deferred drain clears the lane so the watchdog does
+        /// not retry work that already published.
+        pub(super) fn note_deferred_requeue(&mut self, queue: u64, deferred: bool) {
+            if deferred {
+                self.deferred_lanes.insert(queue, Instant::now());
+            } else {
+                self.deferred_lanes.remove(&queue);
+            }
+        }
+
+        /// Queues with a deferred drain awaiting watchdog retry.
+        pub(super) fn deferred_queues(&self) -> Vec<u64> {
+            self.deferred_lanes.keys().copied().collect()
+        }
+
+        /// Forget a lane's deferred flag (queue removed, cancelled
+        /// to empty, or a fresh lane reusing the guest address).
+        pub(super) fn forget_deferred(&mut self, queue: u64) {
+            self.deferred_lanes.remove(&queue);
+        }
     }
 
     /// Log lane state for lanes a held release touches: one
@@ -1104,6 +1142,9 @@
         return Ok(E_OUTOFMEMORY);
     };
         f.storage_batch.staging_scheduler.register_lane(p);
+        // A fresh lane reusing a guest address must not inherit a
+        // stale deferred-retry flag from its previous tenant.
+        f.storage_batch.forget_deferred(p);
         f.storage_batch.queues.insert(p,Lane{refs:1,identity,capacity:cap,memory_source:q(&b,0)==1,priority,name:q(&b,16),options,closed:false,commands:VecDeque::new(),bytes:0,first_failure:0});
         eprintln!("[DS-BATCH] queue={p:#x} source={} cap={cap} priority={priority} options={options:#x}",q(&b,0));Ok(0)
     }

@@ -32,8 +32,10 @@ pub struct GuestAudioDiagnostics {
     pub failures: u64,
     /// The native ring's real delivery/drop statistics, when open.
     pub native: Option<AudioDiagnostics>,
-    /// Why automatic CoreAudio selection fell back to offline capture, when
-    /// it did. Explicit `coreaudio` requests never fall back silently.
+    /// Why CoreAudio fell back to offline capture, when it did. Both
+    /// automatic and explicit `coreaudio` open failures degrade to
+    /// offline silent pacing; the reason is recorded here (and the
+    /// failure counted) instead of failing the guest.
     pub coreaudio_fallback: Option<&'static str>,
 }
 
@@ -87,9 +89,31 @@ impl GuestAudioOutput {
         Ok(())
     }
 
-    /// Apply a native-open outcome under the selection policy: an explicit
-    /// CoreAudio request fails loudly, while an automatic selection falls
-    /// back to offline capture with the reason recorded in diagnostics.
+    /// Degrade to offline silent pacing: stop requesting the native
+    /// device for this session, record why, and count the failure.
+    /// Rendering continues into the capture ring (which discards past
+    /// its bound), so started voices keep advancing SamplesPlayed and
+    /// BufferEnd callbacks fire on the normal pump schedule.
+    fn degrade_to_offline(&mut self, reason: &'static str) {
+        self.device_state = Some(false);
+        self.native_fallback = Some(reason);
+        self.diagnostics.failures = self.diagnostics.failures.saturating_add(1);
+    }
+
+    /// Apply a native-open outcome. Any open failure — automatic or an
+    /// explicit `XENORA_AUDIO_OUTPUT=coreaudio` request — degrades to
+    /// offline silent pacing instead of an error.
+    ///
+    /// Rationale (deliberate change from the earlier explicit-request
+    /// error): host-device absence is a host condition, not a
+    /// guest-visible device invalidation. Latching `DeviceInvalidated`
+    /// here destroys the mastering voice / refuses voice starts, which
+    /// freezes SamplesPlayed and stalls guests that pace video by
+    /// audio callbacks (the Bink sync-by-audio shape). Offline capture
+    /// keeps the pump rendering quanta and advancing buffers, with the
+    /// failure recorded loudly in diagnostics. `DeviceInvalidated`
+    /// remains reserved for loss of a device that opened and started
+    /// successfully (mid-stream), handled by `latch_native_failure`.
     fn accept_open_result(
         &mut self,
         result: Result<RealtimeAudio, xenora_audio::AudioError>,
@@ -99,13 +123,15 @@ impl GuestAudioOutput {
                 self.native = Some(native);
                 Ok(())
             }
-            Err(_) if self.native_automatic => {
-                self.device_state = Some(false);
-                self.native_fallback = Some("CoreAudio output unavailable; using offline capture");
-                self.diagnostics.failures = self.diagnostics.failures.saturating_add(1);
+            Err(_) => {
+                let reason = if self.native_automatic {
+                    "CoreAudio output unavailable; using offline capture"
+                } else {
+                    "CoreAudio output unavailable (explicit coreaudio request); using offline silent pacing"
+                };
+                self.degrade_to_offline(reason);
                 Ok(())
             }
-            Err(_) => Err(self.latch_native_failure("CoreAudio output could not be opened")),
         }
     }
 
@@ -116,30 +142,58 @@ impl GuestAudioOutput {
         if self.device_state == Some(true) && (self.native_finishing || self.native.is_none()) {
             return Err(Error::DeviceInvalidated("CoreAudio output is unavailable"));
         }
+        // A failure before the device ever started successfully degrades
+        // to offline silent pacing like an open failure (the quantum
+        // still lands in the capture ring below); only a failure after
+        // a successful start is a mid-stream loss and latches.
+        let mut degrade_reason: Option<&'static str> = None;
         if let Some(native) = self.native.as_mut() {
             let queue_was_empty = native.queued_frames() == 0;
             if native.push_interleaved(pcm).is_err() {
-                return Err(self.latch_native_failure("CoreAudio ring rejected audio"));
-            }
-            if !self.native_started && native.queued_frames() >= FRAMES_PER_QUANTUM * 2 {
-                if native.start().is_err() {
-                    return Err(self.latch_native_failure("CoreAudio output could not start"));
+                if self.native_started {
+                    return Err(self.latch_native_failure("CoreAudio ring rejected audio"));
                 }
-                self.native_started = true;
+                degrade_reason = Some(
+                    "CoreAudio output unavailable before starting; using offline silent pacing",
+                );
+            } else {
+                if !self.native_started && native.queued_frames() >= FRAMES_PER_QUANTUM * 2 {
+                    match native.start() {
+                        Ok(_) => self.native_started = true,
+                        Err(_) => {
+                            degrade_reason = Some(
+                                "CoreAudio output could not start; using offline silent pacing",
+                            );
+                        }
+                    }
+                }
+                if degrade_reason.is_none() {
+                    let diagnostics = native.diagnostics();
+                    self.diagnostics.native = Some(diagnostics);
+                    if self.native_started
+                        && self
+                            .observe_native_progress(
+                                diagnostics.rendered_frames,
+                                Instant::now(),
+                                queue_was_empty,
+                            )
+                            .is_err()
+                    {
+                        return Err(
+                            self.latch_native_failure("CoreAudio output stopped consuming audio")
+                        );
+                    }
+                }
             }
-            let diagnostics = native.diagnostics();
-            self.diagnostics.native = Some(diagnostics);
-            if self.native_started
-                && self
-                    .observe_native_progress(
-                        diagnostics.rendered_frames,
-                        Instant::now(),
-                        queue_was_empty,
-                    )
-                    .is_err()
-            {
-                return Err(self.latch_native_failure("CoreAudio output stopped consuming audio"));
+        }
+        if let Some(reason) = degrade_reason {
+            if let Some(native) = self.native.as_mut() {
+                self.diagnostics.native = Some(native.diagnostics());
             }
+            // Dropping the handle shuts the driver thread down (bounded
+            // by the audio crate's control timeout).
+            drop(self.native.take());
+            self.degrade_to_offline(reason);
         }
         self.diagnostics.mixed_frames = self
             .diagnostics
@@ -188,15 +242,29 @@ impl GuestAudioOutput {
         if self.native.as_ref().is_some_and(RealtimeAudio::is_finished) {
             let native = self.native.take().expect("finished native driver");
             self.diagnostics.native = Some(native.diagnostics());
-            if native.close().is_err() || !self.native_finishing {
-                self.native_failure
-                    .get_or_insert("CoreAudio output owner exited unexpectedly or failed to close");
-                self.diagnostics.failures = self.diagnostics.failures.saturating_add(1);
-            }
+            let was_started = self.native_started;
+            let finishing = self.native_finishing;
+            let close_failed = native.close().is_err();
             self.native_finishing = false;
             self.native_started = false;
             self.native_progress = None;
             self.drain_deadline = None;
+            if close_failed || !finishing {
+                if was_started {
+                    self.native_failure.get_or_insert(
+                        "CoreAudio output owner exited unexpectedly or failed to close",
+                    );
+                    self.diagnostics.failures = self.diagnostics.failures.saturating_add(1);
+                } else {
+                    // The owner exited before the device ever started
+                    // successfully: degrade like an open failure instead
+                    // of latching DeviceInvalidated (see
+                    // `accept_open_result`).
+                    self.degrade_to_offline(
+                        "CoreAudio output exited before starting; using offline silent pacing",
+                    );
+                }
+            }
         }
     }
 
@@ -427,20 +495,30 @@ impl XAudio2 {
         if self.output.native_finishing || self.output.native_failure.is_some() {
             return false;
         }
+        // A drain attempt on a device that never started successfully
+        // degrades to offline silent pacing below instead of latching;
+        // only a started device failing to drain is a mid-stream loss.
+        let mut degrade_pending = false;
         if let Some(native) = self.output.native.as_mut() {
             if native.queued_frames() > 0 {
                 self.output.native_progress = None;
-                let waiting = !drain_expired(&mut self.output.drain_deadline, Instant::now())
-                    && (self.output.native_started || native.start().is_ok());
+                let was_started = self.output.native_started;
+                let start_ok = was_started || native.start().is_ok();
+                let waiting =
+                    !drain_expired(&mut self.output.drain_deadline, Instant::now()) && start_ok;
                 if waiting {
                     self.output.native_started = true;
                     return true;
                 }
-                self.output
-                    .latch_native_failure("CoreAudio output failed to drain");
-                self.output.diagnostics.failures =
-                    self.output.diagnostics.failures.saturating_add(1);
-                return false;
+                if !was_started && !start_ok {
+                    degrade_pending = true;
+                } else {
+                    self.output
+                        .latch_native_failure("CoreAudio output failed to drain");
+                    self.output.diagnostics.failures =
+                        self.output.diagnostics.failures.saturating_add(1);
+                    return false;
+                }
             }
             // Keep the idle unit available for a guest that starts another
             // stream. Closing it here could race that stream's Start call.
@@ -454,6 +532,16 @@ impl XAudio2 {
                 }
                 self.output.native_started = false;
             }
+        }
+        if degrade_pending {
+            if let Some(native) = self.output.native.take() {
+                self.output.diagnostics.native = Some(native.diagnostics());
+                drop(native);
+            }
+            self.output.degrade_to_offline(
+                "CoreAudio output could not start to drain; using offline silent pacing",
+            );
+            return false;
         }
         self.output.drain_deadline = None;
         self.output.native_progress = None;
@@ -471,7 +559,11 @@ impl XAudio2 {
 /// - unset: prefer native CoreAudio automatically (`(true, true)`); if the
 ///   device cannot be opened, fall back to offline capture with a recorded
 ///   diagnostic instead of failing the guest.
-/// - `"coreaudio"`: explicit native request; open failures are errors.
+/// - `"coreaudio"`: explicit native request; an open failure degrades to
+///   offline silent pacing with a recorded diagnostic. Host-device
+///   absence is not a guest-visible invalidation (see
+///   `accept_open_result`); `DeviceInvalidated` is reserved for loss of
+///   a device after a successful start.
 /// - `"offline"`: explicit headless capture (deterministic tests).
 /// - anything else: invalid argument.
 fn resolve_backend(value: Option<&str>) -> Result<(bool, bool), Error> {
@@ -558,19 +650,44 @@ mod tests {
     }
 
     #[test]
-    fn explicit_open_failure_is_an_error_not_a_fallback() {
+    fn explicit_open_failure_degrades_to_offline_silent_pacing() {
+        // Deliberate change from the former pinning expectation
+        // (`explicit_open_failure_is_an_error_not_a_fallback`): a missing
+        // host device must not latch DeviceInvalidated, destroy the
+        // mastering voice, or refuse voice starts. Guests that pace
+        // video by audio callbacks (Bink sync-by-audio) stall when
+        // SamplesPlayed freezes, so an explicit request now degrades to
+        // offline capture exactly like automatic selection, with the
+        // louder explicit-request reason recorded. DeviceInvalidated is
+        // reserved for a device lost after a successful start, which
+        // `native_failure_is_latched_until_a_new_output_session` pins.
         let mut output = GuestAudioOutput {
             device_state: Some(true),
             native_automatic: false,
             ..Default::default()
         };
-        assert!(matches!(
-            output.accept_open_result(Err(xenora_audio::AudioError::DeviceUnavailable)),
-            Err(Error::DeviceInvalidated(
-                "CoreAudio output could not be opened"
-            ))
-        ));
-        assert_eq!(output.diagnostics().coreaudio_fallback, None);
+        output
+            .accept_open_result(Err(xenora_audio::AudioError::DeviceUnavailable))
+            .unwrap();
+        assert_eq!(output.device_state, Some(false));
+        assert!(output.native.is_none());
+        let diagnostics = output.diagnostics();
+        assert_eq!(diagnostics.failures, 1);
+        assert_eq!(
+            diagnostics.coreaudio_fallback,
+            Some(
+                "CoreAudio output unavailable (explicit coreaudio request); \
+                 using offline silent pacing"
+            )
+        );
+        // No latch: readiness succeeds and rendered quanta keep landing
+        // in the capture ring (silent pacing) instead of erroring, so
+        // started voices keep advancing on the normal pump schedule.
+        assert!(output.ensure_ready().is_ok());
+        let pcm = vec![0.0f32; FRAMES_PER_QUANTUM * 2];
+        output.submit(&pcm).unwrap();
+        assert_eq!(output.diagnostics().mixed_frames, FRAMES_PER_QUANTUM as u64);
+        assert_eq!(output.capture.len(), pcm.len());
     }
 
     #[test]

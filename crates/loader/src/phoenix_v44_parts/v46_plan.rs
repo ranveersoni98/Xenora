@@ -29,6 +29,10 @@ pub enum PhoenixV46SamplerSource {
     // exists, so draw resolution supplies the canonical point/clamp state
     // for the (unused) Metal sampler slot instead of a heap descriptor.
     LoadOnly,
+    // PHOENIX_XBOX_IMMEDIATE_SAMPLER: root-kind-4 sampler whose four
+    // SQ_IMG_SAMP words are immediate movs in the shader code, proven at
+    // this sampler SGPR quad by phoenix_immediate_sampler_words.
+    Immediate { words: [u32; 4] },
 }
 
 /// One proven dynamic sampler transfer, bound for the texture plan.
@@ -199,13 +203,141 @@ fn phoenix_v46_static_sampler(words: &[u32; 13]) -> Result<SamplerDesc, Graphics
             2 => [1.; 4],
             _ => return Err(GraphicsError::InvalidDescriptor),
         },
+        max_aniso_ratio_log2: words[5].clamp(1, 16).ilog2().min(4),
     };
     phoenix_v46_validate_sampler(&desc)?;
     Ok(desc)
 }
+
+/// PHOENIX_XBOX_IMMEDIATE_SAMPLER: decode the public SQ_IMG_SAMP_WORD0-3
+/// layout. Word 0: address modes x/y/z (bits 0-2/3-5/6-8), max anisotropy
+/// ratio log2 (bits 9-11; anisotropy = 1 << min(code, 4), codes 5-7 clamp
+/// to 16 — the native reference port beta `encode_gfx10_words`) and reduction
+/// (29-30; 1 = minimum, 2 = maximum). Word 1: min/max LOD (bits 0-11/
+/// 12-23, unsigned 4.8). Word 2: LOD bias (bits 0-13, signed 5.8),
+/// mag/min filters (20-21/22-23: point, linear, aniso point, aniso
+/// linear) and mip filter (26-27: none, point, linear). Word 3: border
+/// colour (30-31: transparent black, opaque black, opaque white,
+/// custom). The comparison function field (word 0 bits 12-14) belongs to
+/// the sampling instruction, not the sampler, and is not decoded.
+/// Validation stays with the caller (phoenix_v46_validate_sampler).
+fn phoenix_v46_immediate_sampler(words: &[u32; 4]) -> Result<SamplerDesc, GraphicsError> {
+    let bits = |word: u32, at: u32, n: u32| (word >> at) & ((1 << n) - 1);
+    // Console address modes 0..7: wrap, mirror, clamp, mirror-once, and
+    // the half-border variants collapsing to their nearest D3D12 modes;
+    // 6 is border.
+    let address = |m: u32| match m {
+        0 => D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+        1 => D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
+        2 => D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        3 => D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE,
+        4 => D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        5 => D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE,
+        6 => D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+        _ => D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE,
+    };
+    let (mag, min, mip) = (
+        bits(words[2], 20, 2),
+        bits(words[2], 22, 2),
+        bits(words[2], 26, 2),
+    );
+    let reduction = match bits(words[0], 29, 2) {
+        1 => 2,
+        2 => 3,
+        _ => 0,
+    };
+    let filter = if mag >= 2 || min >= 2 {
+        0x54 | u32::from(mip == 2)
+    } else {
+        (min & 1) << 4 | (mag & 1) << 2 | u32::from(mip == 2)
+    } | reduction << 7;
+    let lod = |v: u32| v as f32 / 256.0;
+    let (min_lod, max_lod) = if mip == 0 {
+        (0.0, 0.0)
+    } else {
+        (lod(bits(words[1], 0, 12)), lod(bits(words[1], 12, 12)))
+    };
+    let address_u = address(bits(words[0], 0, 3));
+    let address_v = address(bits(words[0], 3, 3));
+    let address_w = address(bits(words[0], 6, 3));
+    let border = bits(words[3], 30, 2);
+    if border == 3
+        && [address_u, address_v, address_w].contains(&D3D12_TEXTURE_ADDRESS_MODE_BORDER)
+    {
+        return Err(GraphicsError::Unsupported(
+            "V46 immediate sampler custom border colour",
+        ));
+    }
+    Ok(SamplerDesc {
+        filter,
+        address_u,
+        address_v,
+        address_w,
+        mip_lod_bias: ((bits(words[2], 0, 14) << 18) as i32 >> 18) as f32 / 256.0,
+        min_lod,
+        max_lod,
+        // Custom (3) with no border axis is never read; representable
+        // colours only, matching phoenix_v46_static_sampler.
+        border_color: match border {
+            1 => [0., 0., 0., 1.],
+            2 => [1., 1., 1., 1.],
+            _ => [0., 0., 0., 0.],
+        },
+        max_aniso_ratio_log2: bits(words[0], 9, 3),
+    })
+}
+/// Loud, capped trace of one proven immediate-sampler quad. The splash
+/// PS (slot86 capture 721, `phoenix-52185-721-PS-slot86.rdna`) materializes
+/// s[0:3] as `s_movk_i32 s0, 0x400` (0xb0000400 at 0x4c), `s_mov_b32 s1,
+/// 0x00c00000` (0x50), `s_mov_b32 s2, 0x18f00000` (0x58) and `s_mov_b32 s3,
+/// 0` (0x60), then samples with sampler field 0 (second MIMG dword
+/// 0x00010b02 at 0x6c). Decoding those words gives wrap/wrap/wrap,
+/// mag/min filter 3/3 with mip 2 (filter 0x55), anisotropy ratio code 2
+/// (x4), bias 0 and max LOD 12.0. Logging the raw words and decoded
+/// fields here makes the sampler state diagnosable from the run log.
+fn phoenix_v46_immediate_sampler_trace(
+    register: u32,
+    root_slot: u8,
+    sampler_sgpr: u8,
+    words: &[u32; 4],
+    desc: Option<&SamplerDesc>,
+    detail: &str,
+) {
+    static TRACE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if TRACE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+        let decoded = match desc {
+            Some(d) => format!(
+                "filter=0x{:x} address=[{},{},{}] mip_lod_bias={} min_lod={} max_lod={} border_color={:?} max_aniso_ratio_log2={} anisotropy={}",
+                d.filter,
+                d.address_u,
+                d.address_v,
+                d.address_w,
+                d.mip_lod_bias,
+                d.min_lod,
+                d.max_lod,
+                d.border_color,
+                d.max_aniso_ratio_log2,
+                if d.filter & 0x7f == 0x55 {
+                    1u32 << d.max_aniso_ratio_log2.min(4)
+                } else {
+                    1
+                }
+            ),
+            None => "undecoded".to_string(),
+        };
+        eprintln!(
+            "[PHOENIX-XBOX-IMMEDIATE-SAMPLER-PROBE] register={register} root_slot={root_slot} sampler_sgpr={sampler_sgpr} words=[0x{:08x},0x{:08x},0x{:08x},0x{:08x}] decoded={decoded} {detail}",
+            words[0], words[1], words[2], words[3]
+        );
+    }
+}
+
 fn phoenix_v46_validate_sampler(s: &SamplerDesc) -> Result<(), GraphicsError> {
-    // Ordinary non-comparison, non-anisotropic point/linear filters only.
-    if s.filter & !0x15 != 0
+    // D3D12 basic point/linear set plus anisotropic-linear (0x55),
+    // mirroring the metal StaticSamplerDesc precedent; the anisotropy
+    // ratio is ignored on non-anisotropic filters.
+    if !matches!(s.filter & 0x7f, 0 | 1 | 4 | 5 | 16 | 17 | 20 | 21 | 0x55)
+        || s.filter & !0x1ff != 0
         || s.mip_lod_bias != 0.
         || s.min_lod != 0.
         || s.max_lod.is_nan()
@@ -278,6 +410,7 @@ fn phoenix_v46_texture_plan(
     dynamic_srvs: &[PhoenixV70DynamicSrv],
     load_resources: &[u8],
     origin_of_used: &[Option<u8>],
+    immediate_samplers: &[(u8, [u32; 4])],
 ) -> Result<
     (
         Vec<xenora_shader::TextureBinding>,
@@ -405,15 +538,126 @@ fn phoenix_v46_texture_plan(
                     .iter()
                     .enumerate()
                     .filter(|(_, w)| w[10] == samp.register && matches!(w[12], 0 | 5));
-                let (index, words) = matches.next().ok_or_else(|| phoenix_v61_invalid())?;
-                if matches.next().is_some() {
-                    return Err(phoenix_v61_invalid());
-                }
-                phoenix_v46_static_sampler(words)?;
-                PhoenixV46SamplerSource::Static {
-                    index,
-                    register: words[10],
-                    space: words[11],
+                match matches.next() {
+                    Some((index, words)) => {
+                        if matches.next().is_some() {
+                            return Err(phoenix_v61_invalid());
+                        }
+                        phoenix_v46_static_sampler(words)?;
+                        PhoenixV46SamplerSource::Static {
+                            index,
+                            register: words[10],
+                            space: words[11],
+                        }
+                    }
+                    None => {
+                        // PHOENIX_XBOX_IMMEDIATE_SAMPLER: Xbox root-kind-4
+                        // samplers are immediate samplers whose four
+                        // SQ_IMG_SAMP words are `s_mov_b32` immediates in
+                        // the shader code at this sampler quad, proven by
+                        // phoenix_immediate_sampler_words. Decode them for
+                        // real; validation refuses what the host cannot
+                        // represent.
+                        let probe = std::env::var_os("XENORA_XBOX_DEFAULT_SAMPLER_PROBE")
+                            .is_some_and(|v| v != "0");
+                        let immediate_words = immediate_samplers
+                            .iter()
+                            .find(|(s, _)| *s == sampler)
+                            .map(|(_, words)| *words);
+                        if let Some(words) = immediate_words {
+                            match phoenix_v46_immediate_sampler(&words) {
+                                Ok(desc) => match phoenix_v46_validate_sampler(&desc) {
+                                    Ok(()) => {
+                                        if probe {
+                                            phoenix_v46_immediate_sampler_trace(
+                                                samp.register,
+                                                samp.root_slot,
+                                                sampler,
+                                                &words,
+                                                Some(&desc),
+                                                "validated; binding immediate sampler",
+                                            );
+                                        }
+                                        PhoenixV46SamplerSource::Immediate { words }
+                                    }
+                                    Err(e) => {
+                                        // Proven immediate words the host
+                                        // sampler contract cannot represent
+                                        // yet (e.g. the splash anisotropic
+                                        // filter 0x55): refuse by default;
+                                        // under the explicit probe env, bind
+                                        // the probe state loudly instead of
+                                        // losing the draw. The raw words are
+                                        // logged either way (capped) so the
+                                        // next run yields them.
+                                        let detail = if probe {
+                                            format!(
+                                                "immediate sampler refused validation ({e:?}); binding point/clamp probe"
+                                            )
+                                        } else {
+                                            format!(
+                                                "immediate sampler refused validation ({e:?}); probe off, refusing draw"
+                                            )
+                                        };
+                                        phoenix_v46_immediate_sampler_trace(
+                                            samp.register,
+                                            samp.root_slot,
+                                            sampler,
+                                            &words,
+                                            Some(&desc),
+                                            &detail,
+                                        );
+                                        if !probe {
+                                            return Err(e);
+                                        }
+                                        PhoenixV46SamplerSource::LoadOnly
+                                    }
+                                },
+                                Err(e) => {
+                                    let detail = if probe {
+                                        format!(
+                                            "immediate sampler decode refused ({e:?}); binding point/clamp probe"
+                                        )
+                                    } else {
+                                        format!(
+                                            "immediate sampler decode refused ({e:?}); probe off, refusing draw"
+                                        )
+                                    };
+                                    phoenix_v46_immediate_sampler_trace(
+                                        samp.register,
+                                        samp.root_slot,
+                                        sampler,
+                                        &words,
+                                        None,
+                                        &detail,
+                                    );
+                                    if !probe {
+                                        return Err(e);
+                                    }
+                                    PhoenixV46SamplerSource::LoadOnly
+                                }
+                            }
+                        } else if probe {
+                            // PHOENIX_XBOX_IMMEDIATE_SAMPLER_PROBE: env-gated
+                            // fallback binding the canonical point/clamp
+                            // state (the LoadOnly resolution) so a sampled
+                            // draw is not refused for sampler provenance
+                            // alone. Off by default: refusal is preserved.
+                            static PROBE_COUNT: std::sync::atomic::AtomicUsize =
+                                std::sync::atomic::AtomicUsize::new(0);
+                            if PROBE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                < 64
+                            {
+                                eprintln!(
+                                    "[PHOENIX-XBOX-IMMEDIATE-SAMPLER-PROBE] register={} root_slot={} sampler_sgpr={} no RTS0 static sampler and no proven immediate words for this quad (proven_immediate={immediate_samplers:?}); binding point/clamp probe",
+                                    samp.register, samp.root_slot, sampler
+                                );
+                            }
+                            PhoenixV46SamplerSource::LoadOnly
+                        } else {
+                            return Err(phoenix_v61_invalid());
+                        }
+                    }
                 }
             };
             identities.insert(mi);

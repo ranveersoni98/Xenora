@@ -18,6 +18,8 @@
 //! top-left. The sRGB variant uses the same bytes with a different transfer
 //! function, which is outside this decoder.
 
+use super::TextureError;
+
 /// Modes this decoder implements (Khronos/Microsoft numbering).
 pub const BC7_SUPPORTED_MODES: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
 
@@ -365,4 +367,15 @@ pub fn decode_bc7(block: [u8; 16]) -> [[u8; 4]; 16] {
         }
     }
     out
+}
+
+/// Expands one tightly packed BC7 level (DXGI_FORMAT_BC7_UNORM, 98) to
+/// row-major RGBA8 texels. Partial edge blocks are clipped to
+/// `width` × `height`; the byte count must match the packed block grid.
+pub fn decode_bc7_rgba8(
+    bytes: &[u8],
+    width: usize,
+    height: usize,
+) -> Result<Vec<u8>, TextureError> {
+    super::expand_blocks_to_rgba8(bytes, width, height, decode_bc7)
 }

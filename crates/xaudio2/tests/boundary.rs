@@ -642,10 +642,10 @@ fn engine_and_mastering_voice_creation_rules() {
     ));
     for (args, expect_ok) in [
         ((3u32, 48_000u32, 0u32, 0u64, 0u64), false), // three channels
-        ((2, 22_050, 0, 0, 0), false),                // unsupported rate
+        ((2, 22_050, 0, 0, 0), false),                // rate not a multiple of 100
+        ((2, 200_100, 0, 0, 0), false),               // rate above the maximum
         ((2, 48_000, 1, 0, 0), false),                // flags
-        ((2, 48_000, 0, 0x1000, 0), false),           // device id string
-        ((2, 48_000, 0, 0, 0x1000), false),           // effect chain
+        ((2, 48_000, 0, 0, 0x1000), false),           // effect chain stays refused
     ] {
         let (channels, rate, flags, device, effects) = args;
         let result = rt.create_mastering_voice(engine, channels, rate, flags, device, effects, 6);
@@ -655,6 +655,14 @@ fn engine_and_mastering_voice_creation_rules() {
             Err(Error::NotImplemented(_)) | Err(Error::InvalidArg(_))
         ));
     }
+    // A nonzero device id is accepted and ignored (one synthetic output
+    // device) and any valid multiple-of-100 mastering rate is accepted
+    // (the mixer resamples); effect chains above stay refused.
+    let master = rt
+        .create_mastering_voice(engine, 2, 32_000, 0, 0x1000, 0, 6)
+        .unwrap();
+    assert_eq!(rt.mastering_format(master).unwrap(), (2, 32_000));
+    rt.destroy_voice(master).unwrap();
     let master = rt.create_mastering_voice(engine, 0, 0, 0, 0, 0, 6).unwrap();
     // Defaults recorded by Xenora: 2 channels at 48 kHz.
     assert_eq!(rt.mastering_format(master).unwrap(), (2, 48_000));

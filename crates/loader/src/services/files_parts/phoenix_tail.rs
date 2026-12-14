@@ -130,6 +130,74 @@ mod phoenix_cxi_tests {
 
 
 #[cfg(test)]
+mod bink_movie_file_tests {
+    use super::*;
+    use crate::services::MockClock;
+    use crate::memory::MemoryPermissions;
+    use std::io::{Seek, SeekFrom, Write};
+
+    /// A streamed movie past 4 GiB opens with the hint-only flag/access
+    /// bits a streaming reader passes (SYNCHRONIZE beside GENERIC_READ,
+    /// FILE_SHARE_DELETE beside READ/WRITE sharing, SEQUENTIAL_SCAN),
+    /// and the legacy `SetFilePointer` high-word seek lands above
+    /// 4 GiB exactly: seek-from-begin into the second 4-GiB block,
+    /// read buffered, then seek-relative back by one block.
+    #[test]
+    fn streamed_movie_opens_with_hint_bits_and_legacy_seek_reads_above_4gib() {
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+        const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
+        let path = std::env::temp_dir().join(format!("xenora-bink-movie-{}-{}.bik", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
+        let mut host = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+        let _cleanup = Cleanup(path.clone());
+        let offset = 0x1_0000_0000u64;
+        host.write_all(&[0x5a;4096]).unwrap();
+        host.seek(SeekFrom::Start(offset)).unwrap();
+        host.write_all(&[0xa7;4096]).unwrap();
+        drop(host);
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        state.provision_asset_stream("movies/intro.bik", std::fs::File::open(&path).unwrap()).unwrap();
+
+        let mut mem = GuestMemory::new();
+        mem.map_region(0x1000, 0x4000, MemoryPermissions::READ_WRITE).unwrap();
+        let name: Vec<u8> = "C:\\movies\\intro.bik\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        mem.write_bytes(0x1000, &name).unwrap();
+        // GENERIC_READ|SYNCHRONIZE, share READ|WRITE|DELETE,
+        // SEQUENTIAL_SCAN|NORMAL, OPEN_EXISTING.
+        let h = create_file_typed(&state, 0, &mut mem, 0x1000, READ | SYNCHRONIZE, 7, 0, 3,
+            FILE_FLAG_SEQUENTIAL_SCAN | 0x80, 0, false).unwrap();
+        assert_ne!(h, INVALID_HANDLE, "hint-bit open refused: {:?}", state.last_error(0));
+        // A second RANDOM_ACCESS open of the same stream also admits.
+        let h2 = create_file_typed(&state, 0, &mut mem, 0x1000, READ, 7, 0, 3,
+            FILE_FLAG_RANDOM_ACCESS, 0, false).unwrap();
+        assert_ne!(h2, INVALID_HANDLE);
+        assert_ne!(h2, h);
+
+        // Legacy seek: FILE_BEGIN, distance 0x1_0000_0000 (high=1, low=0).
+        mem.write_u32(0x1108, 1).unwrap();
+        assert_eq!(set_file_pointer_typed(&state, &mut mem, 0, h, 0, 0x1108, 0).unwrap(), 0);
+        assert_eq!(mem.read_u32(0x1108).unwrap(), 1);
+        assert_eq!(read_write_file_typed(&state, 0, &mut mem, h, 0x2000, 4096, 0x1100, 0, false), Ok(1));
+        assert_eq!(mem.read_u32(0x1100).unwrap(), 4096);
+        assert_eq!(mem.read_u8(0x2000).unwrap(), 0xa7);
+        assert_eq!(mem.read_u8(0x2fff).unwrap(), 0xa7);
+        // Relative seek back one block (distance -4096: low 0xfffff000, high -1).
+        mem.write_u32(0x1108, u32::MAX).unwrap();
+        assert_eq!(set_file_pointer_typed(&state, &mut mem, 0, h, 0xffff_f000, 0x1108, 1).unwrap(), 0);
+        assert_eq!(mem.read_u32(0x1108).unwrap(), 1);
+        assert_eq!(read_write_file_typed(&state, 0, &mut mem, h, 0x2000, 4096, 0x1100, 0, false), Ok(1));
+        assert_eq!(mem.read_u8(0x2000).unwrap(), 0xa7);
+        // Buffered read through the second handle still starts at zero.
+        assert_eq!(read_write_file_typed(&state, 0, &mut mem, h2, 0x2000, 4096, 0x1100, 0, false), Ok(1));
+        assert_eq!(mem.read_u8(0x2000).unwrap(), 0x5a);
+    }
+}
+
+
+#[cfg(test)]
 mod phoenix_cxiii_tests {
     use super::*;
     use crate::services::MockClock;

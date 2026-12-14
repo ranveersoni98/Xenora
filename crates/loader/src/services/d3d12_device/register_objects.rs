@@ -14,16 +14,22 @@
 /// `FRAME_INTERVAL_DEFAULT_NS` is only the explicit
 /// `SetFrameIntervalX(0)` mapping (the sixtieth, larp semantics). It is
 /// NOT the lazy-init default: a clock created by a wait before any
-/// `SetFrameIntervalX` call uses `FRAME_INTERVAL_LAZY_DEFAULT_NS`, which
-/// derives from the scheduler's 30 Hz guest interval
-/// (`GUEST_FRAME_INTERVAL_US`) so guest ticks pace at the same rate the
-/// host display link presents at, instead of silently superseding half
-/// the frames in the mailbox.
+/// `SetFrameIntervalX` call uses [`frame_interval_lazy_default_ns`],
+/// which derives from the scheduler's selected guest interval
+/// (`guest_frame_interval_us()`, default 30 Hz, A/B-overridable via
+/// `XENORA_GUEST_FRAME_RATE_HZ`) so guest ticks pace at the same rate
+/// the host display link presents at, instead of silently superseding
+/// half the frames in the mailbox.
 const FRAME_INTERVAL_DEFAULT_NS: u64 = 16_667_000;
-/// Lazy-init interval (no `SetFrameIntervalX` yet): the scheduler's
-/// 30 Hz guest interval in nanoseconds (33,333,000 ns).
-const FRAME_INTERVAL_LAZY_DEFAULT_NS: u64 =
-    crate::scheduler::GUEST_FRAME_INTERVAL_US as u64 * 1_000;
+/// Lazy-init interval in nanoseconds (no `SetFrameIntervalX` yet): the
+/// scheduler's selected guest interval (`guest_frame_interval_us()`,
+/// the same OnceLock-latched value the present-window pins read). A
+/// runtime function, not a const, because the selected rate is
+/// env-gated; at the default 30 Hz this is byte-identical to the
+/// historical constant (33,333 us -> 33,333,000 ns).
+fn frame_interval_lazy_default_ns() -> u64 {
+    u64::from(crate::scheduler::guest_frame_interval_us()) * 1_000
+}
 
 /// Claim the single `[frame-interval]` log slot: true for the first
 /// caller only, so the handler logs the effective interval once instead
@@ -302,16 +308,34 @@ mod frame_interval_clock_tests {
     }
 
     #[test]
-    fn frame_interval_lazy_default_is_the_scheduler_30hz() {
+    fn frame_interval_lazy_default_is_the_scheduler_guest_rate() {
         // Lazy init (a wait before any SetFrameIntervalX) paces at the
-        // host scheduler's 30 Hz guest interval, not the sixtieth.
-        assert_eq!(FRAME_INTERVAL_LAZY_DEFAULT_NS, 33_333_000);
+        // host scheduler's selected guest interval, not the sixtieth.
+        // Pure derivation only (no env mutation / OnceLock dependence,
+        // mirroring `scheduler::guest_frame_rate_tests`): the parser
+        // selects the rate, `guest_frame_interval_us_for_rate` derives
+        // the truncated-microsecond interval, x1000 gives nanoseconds.
+        let ns_for = |raw: Option<&str>| {
+            u64::from(crate::scheduler::guest_frame_interval_us_for_rate(
+                crate::scheduler::parse_guest_frame_rate_hz(raw),
+            )) * 1_000
+        };
+        // Env-unset / invalid fall back to the historical default,
+        // byte-identical to the former const.
+        assert_eq!(ns_for(None), 33_333_000);
+        assert_eq!(ns_for(Some("bogus")), 33_333_000);
+        assert_eq!(ns_for(Some("30")), 33_333_000);
+        // A/B selection at 60 Hz follows the same truncated derivation.
+        assert_eq!(ns_for(Some("60")), 16_666_000);
+        // Runtime wiring: the lazy default reads the scheduler's latched
+        // selection (the same OnceLock value the present pins use), so
+        // it equals `guest_frame_interval_us() * 1_000` in this process.
         assert_eq!(
-            FRAME_INTERVAL_LAZY_DEFAULT_NS,
-            u64::from(crate::scheduler::GUEST_FRAME_INTERVAL_US) * 1_000
+            frame_interval_lazy_default_ns(),
+            u64::from(crate::scheduler::guest_frame_interval_us()) * 1_000
         );
-        let clock = FrameIntervalClock::started(0, FRAME_INTERVAL_LAZY_DEFAULT_NS);
-        assert_eq!(clock.interval_ns, 33_333_000);
+        let clock = FrameIntervalClock::started(0, frame_interval_lazy_default_ns());
+        assert_eq!(clock.interval_ns, frame_interval_lazy_default_ns());
         // Explicit lengths keep their larp mapping: 0 -> sixtieth,
         // 33333 us -> the scheduler's 30 Hz interval.
         assert_eq!(frame_interval_ns_from_length_us(0), 16_667_000);
@@ -1977,7 +2001,7 @@ pub(super) fn register_objects(
                             let mut clock =
                                 FRAME_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
                             let clock = clock.get_or_insert_with(|| {
-                                FrameIntervalClock::started(now_ns, FRAME_INTERVAL_LAZY_DEFAULT_NS)
+                                FrameIntervalClock::started(now_ns, frame_interval_lazy_default_ns())
                             });
                             clock.pending_wait(cpu.gs_base, kind, timeout_ms, flags, token_out)
                         };
@@ -1997,7 +2021,7 @@ pub(super) fn register_objects(
                             let mut clock =
                                 FRAME_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
                             let clock = clock.get_or_insert_with(|| {
-                                FrameIntervalClock::started(now_ns, FRAME_INTERVAL_LAZY_DEFAULT_NS)
+                                FrameIntervalClock::started(now_ns, frame_interval_lazy_default_ns())
                             });
                             clock.decision(kind, now_ns, timeout_ms, flags)
                         };
@@ -2023,7 +2047,7 @@ pub(super) fn register_objects(
                             let mut clock =
                                 FRAME_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
                             let clock = clock.get_or_insert_with(|| {
-                                FrameIntervalClock::started(now_ns, FRAME_INTERVAL_LAZY_DEFAULT_NS)
+                                FrameIntervalClock::started(now_ns, frame_interval_lazy_default_ns())
                             });
                             clock.store_pending(FramePendingWait {
                                 thread: cpu.gs_base,
@@ -2647,29 +2671,45 @@ pub(super) fn register_objects(
             },
         );
         list[8] = trampoline(registry, "ListGetType");
-        // R4 slot 14 (Dispatch): no compute-dispatch recording exists in
-        // graphics (GraphicsCommand has no Dispatch variant and there is
-        // no cmd_dispatch), so log the counts and fail closed rather than
-        // silently dropping the work. Handles.rs is outside this change.
+        // R4 slot 14 (Dispatch): COM `Dispatch(this, ThreadGroupCountX,
+        // ThreadGroupCountY, ThreadGroupCountZ)` — rcx is the list,
+        // rdx/r8/r9 are the group counts in x/y/z order (the arg order
+        // the former `[dispatch-unrecorded]` log read, matching
+        // `cmd_dispatch`'s `(x, y, z)` parameters). There is no pipeline
+        // argument: the pipeline is the bound state from the preceding
+        // pipeline bind (`ListDxilPipeline`'s Rdna2Pipeline branch
+        // records `SetRdna2Pipeline` on this list), resolved inside
+        // `cmd_dispatch_with_bound_pipeline`. A bound dispatch records
+        // the counts verbatim and execution counted-drops it (no compute
+        // executor exists); an unbound dispatch is counted and logged at
+        // record time, records nothing, and still answers success —
+        // submission continues. An unknown list object or a list that is
+        // not recording keeps the fault it had here before.
         let obs = Arc::clone(&objects);
+        let st = Arc::clone(state);
         registry.register_with_status(
             PRIVATE,
             "ListDispatch",
             ServiceStatus::Partial,
             move |a, _, _| {
-                let ty = {
+                let list_handle = {
                     let o = obs.lock().map_err(|_| FAULT)?;
-                    let l =
-                        o.0.get(&a.rcx)
-                            .filter(|x| x.kind == Kind::List)
-                            .ok_or(FAULT)?;
-                    l.cxx_list_desc.as_ref().map(|d| read32(d, 0))
+                    o.0.get(&a.rcx)
+                        .filter(|x| x.kind == Kind::List)
+                        .map(|x| x.handle)
+                        .ok_or(FAULT)?
                 };
-                eprintln!(
-                    "[dispatch-unrecorded] list={:#x} x={} y={} z={} desc_type={ty:?}",
-                    a.rcx, a.rdx as u32, a.r8 as u32, a.r9 as u32
-                );
-                Err(FAULT)
+                let (x, y, z) = (a.rdx as u32, a.r8 as u32, a.r9 as u32);
+                let mut g = st.graphics.lock().map_err(|_| FAULT)?;
+                g.cmd_dispatch_with_bound_pipeline(list_handle, x, y, z)
+                    .map_err(|e| {
+                        eprintln!(
+                            "[dispatch-record-rejected] list={:#x} groups=({x},{y},{z}) error={e:?}",
+                            a.rcx
+                        );
+                        FAULT
+                    })?;
+                Ok(0)
             },
         );
         list[14] = trampoline(registry, "ListDispatch");
@@ -2700,42 +2740,102 @@ pub(super) fn register_objects(
     // ExecuteIndirect: desktop/older console slot 59 here (larp list.rs:
     // 2942 METHODS 59; signature ABI list.rs:2458-2466), shifted to slot
     // 61 in the newer console layout (wired in cxx_vt below, larp
-    // list.rs:2970-2982, 3081-3083). No GraphicsCommand variant records
-    // an indirect execution (handles.rs GraphicsCommand has direct
-    // DrawInstanced/DrawIndexedInstanced but no Dispatch/ExecuteIndirect;
-    // same gap as ListDispatch above), and the argument/count buffers
-    // may be written by earlier GPU work (larp draw.rs:7105-7110), so a
-    // CPU-time snapshot would be wrong. Fail closed with a named
-    // diagnostic instead of the generic unsupported trap or a silent
-    // drop; recording needs an indirect command plus a GPU-side clamp
-    // (larp indirect.rs:1-19, bound_split split dispatch 445-473).
+    // list.rs:2970-2982, 3081-3083). COM ABI (verified from the former
+    // handler's reads, unchanged): rcx=this, rdx=signature,
+    // r8=max_count (u32), r9=arg_buffer, stack arg4=arg_offset,
+    // arg5=count_buffer (may be null), arg6=count_offset. There is no
+    // ExecuteIndirectX slot or trailing-flags ABI in-tree, so none is
+    // invented here: `flags` records verbatim as 0 from this ABI.
+    // The call records verbatim (`cmd_execute_indirect`, bound pipeline
+    // snapshot included) and answers success; argument/count bytes are
+    // read only at execution after prior work applied (GPU-side clamp
+    // remains future work, larp indirect.rs:1-19). Unknown list,
+    // signature or buffer objects keep the fail-closed fault.
     {
         let obs = Arc::clone(&objects);
+        let st = Arc::clone(state);
         registry.register_with_status(
             PRIVATE,
             "ListExecuteIndirect",
             ServiceStatus::Partial,
             move |a, _, m| {
-                let signature = {
-                    let o = obs.lock().map_err(|_| FAULT)?;
-                    if !o.0.get(&a.rcx).is_some_and(|v| v.kind == Kind::List) {
-                        return Err(FAULT);
-                    }
-                    o.0.get(&a.rdx)
-                        .filter(|v| v.kind == Kind::CommandSignature)
-                        .and_then(|v| v.clxxix_signature)
-                };
                 let arg_offset = a.get(4, m).map_err(ExitReason::MemoryFault)?;
-                let count_buffer = a.get(5, m).map_err(ExitReason::MemoryFault)?;
+                let count_ptr = a.get(5, m).map_err(ExitReason::MemoryFault)?;
                 let count_offset = a.get(6, m).map_err(ExitReason::MemoryFault)?;
-                eprintln!(
-                    "[execute-indirect-unsupported] slots=59/61 list={:#x} signature={:#x} signature_desc={signature:?} max={} arguments={:#x} offset={arg_offset:#x} count_buffer={count_buffer:#x} count_offset={count_offset:#x} reason=no-indirect-graphics-command",
-                    a.rcx,
-                    a.rdx,
-                    a.r8 as u32,
-                    a.r9,
-                );
-                Err(FAULT)
+                let (list_handle, signature, arg_buffer, count_buffer) = {
+                    let o = obs.lock().map_err(|_| FAULT)?;
+                    let list = o
+                        .0
+                        .get(&a.rcx)
+                        .filter(|v| v.kind == Kind::List)
+                        .ok_or(FAULT)?;
+                    let device = list_device(&o, a.rcx).ok_or(FAULT)?;
+                    let signature = o
+                        .0
+                        .get(&a.rdx)
+                        .filter(|v| v.kind == Kind::CommandSignature)
+                        .and_then(|v| v.clxxix_signature);
+                    let Some(signature) = signature else {
+                        eprintln!(
+                            "[execute-indirect-reject] slots=59/61 list={:#x} signature={:#x} max={} reason=no-validated-signature-desc",
+                            a.rcx,
+                            a.rdx,
+                            a.r8 as u32,
+                        );
+                        return Err(FAULT);
+                    };
+                    let resolve_buffer = |ptr: u64| {
+                        o.0.get(&ptr)
+                            .filter(|v| v.kind == Kind::Resource)
+                            .filter(|v| {
+                                v.resource
+                                    .as_ref()
+                                    .is_some_and(|r| r.device_ptr == device)
+                            })
+                            .map(|v| v.handle)
+                    };
+                    let Some(arg_buffer) = resolve_buffer(a.r9) else {
+                        eprintln!(
+                            "[execute-indirect-reject] slots=59/61 list={:#x} signature={:#x} arg_buffer={:#x} reason=unknown-or-foreign-arg-buffer",
+                            a.rcx, a.rdx, a.r9,
+                        );
+                        return Err(FAULT);
+                    };
+                    let count_buffer = if count_ptr == 0 {
+                        None
+                    } else {
+                        let Some(buffer) = resolve_buffer(count_ptr) else {
+                            eprintln!(
+                                "[execute-indirect-reject] slots=59/61 list={:#x} count_buffer={count_ptr:#x} reason=unknown-or-foreign-count-buffer",
+                                a.rcx,
+                            );
+                            return Err(FAULT);
+                        };
+                        Some((buffer, count_offset))
+                    };
+                    (list.handle, signature, arg_buffer, count_buffer)
+                };
+                st.graphics
+                    .lock()
+                    .map_err(|_| FAULT)?
+                    .cmd_execute_indirect(
+                        list_handle,
+                        signature,
+                        a.r8 as u32,
+                        arg_buffer,
+                        arg_offset,
+                        count_buffer,
+                        0,
+                    )
+                    .map_err(|e| {
+                        eprintln!(
+                            "[execute-indirect-record-rejected] slots=59/61 list={:#x} signature={signature:?} max={} error={e:?}",
+                            a.rcx,
+                            a.r8 as u32,
+                        );
+                        FAULT
+                    })?;
+                Ok(0)
             },
         );
         list[59] = trampoline(registry, "ListExecuteIndirect");
@@ -3027,9 +3127,8 @@ pub(super) fn register_objects(
             cxx_vt[slot] = trampoline(registry, name);
         }
         // R4 slot 61 (ExecuteIndirect), newer only: the >=59 shift puts
-        // it at 61 (larp list.rs:2973-2983, 3083); the handler registered
-        // with desktop slot 59 fails closed with a named diagnostic
-        // (no indirect GraphicsCommand exists yet).
+        // it at 61 (larp list.rs:2973-2983, 3083); same handler as
+        // desktop slot 59, now recording verbatim.
         cxx_vt[61] = trampoline(registry, "ListExecuteIndirect");
         // R4 slot 101 (DriverHintX), newer only: larp returns 0.
         {
@@ -3335,7 +3434,14 @@ pub(super) fn register_objects(
         "CreateRawSrvX",
         ServiceStatus::Partial,
         move |a, _, m| {
-            let enabled = std::env::var_os("XENORA_CXLIII_RAW_SRV").is_some_and(|v| v == "1");
+            // The console-only address-less SRV entry. Its bounded branches
+            // are each gated on the experimental XG layout policy and its
+            // placed-texture branch resolves a resource by exact object
+            // identity, so it is admitted under that same policy instead of
+            // trapping the whole session; the explicit override still forces
+            // it on alone.
+            let enabled = std::env::var_os("XENORA_CXLIII_RAW_SRV").is_some_and(|v| v == "1")
+                || super::xg_linear_computer::experimental_xg_enabled();
 
             cxliii_create_raw_srv_x(&cxliii_st, &cxliii_objects, a, m, enabled)
         },

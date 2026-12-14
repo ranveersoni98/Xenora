@@ -71,6 +71,15 @@ const DLL_PROCESS_ATTACH: u64 = 1;
 /// `DLL_PROCESS_DETACH`.
 const DLL_PROCESS_DETACH: u64 = 0;
 
+/// Whether a `DllMain` result is FALSE. `DllMain` returns a 32-bit BOOL and
+/// the upper RAX bits are unspecified, so only the low 32 bits decide: a
+/// FALSE in EAX with garbage above it is still a refused attach, and a
+/// TRUE in EAX with garbage above it is still a successful one. Mirrors
+/// the runtime-load path (`module_runtime_parts::load_task`).
+fn dllmain_returned_false(returned: u64) -> bool {
+    returned as u32 == 0
+}
+
 /// Guest address ranges reserved by the package harness.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PackageStartupLayout {
@@ -712,6 +721,34 @@ pub fn run_package_startup_with_entry_observer(
         .map_err(PackageStartupError::Memory)?;
     let relocations = relocate_module_batch(&images, &reservations, &mut memory)
         .map_err(PackageStartupError::Relocate)?;
+    // Register real `BinkOpen` entry RIPs at the actual mapped base, not
+    // only at the preferred base used at admission: the layout planner
+    // may have fallen back to another base in the arena. The wider watched
+    // set (per-frame exports plus the DLL entry point, RVAs derived from
+    // this image's own table/header) registers in the DBT set only.
+    for (index, node) in graph.modules().iter().enumerate() {
+        if node
+            .canonical_file_name
+            .eq_ignore_ascii_case(crate::module_store::BINK_REAL_MODULE)
+        {
+            let (bink_exports, bink_open_rvas) =
+                crate::module_store::bink_open_scan(node.exports.as_ref());
+            crate::module_store::register_bink_open_watch_rips(
+                reservations[index].base,
+                &bink_open_rvas,
+            );
+            let watched_rvas = crate::module_store::bink_watch_rvas(
+                node.exports.as_ref(),
+                images[index].pe.entry_point_rva,
+            );
+            crate::module_store::register_bink_watch_rips(reservations[index].base, &watched_rvas);
+            crate::module_store::log_bink_real_placed_once(
+                reservations[index].base,
+                &bink_exports,
+                watched_rvas.len(),
+            );
+        }
+    }
     let exceptions = register_module_exception_directories(&images, &reservations, &mut memory)
         .map_err(PackageStartupError::Exceptions)?;
 
@@ -834,6 +871,7 @@ pub fn run_package_startup_with_entry_observer(
                 &reservations,
                 layout.stack_top,
                 teb_base,
+                0,
                 &mut diagnostics.shutdown,
             );
             let detail = match rollback {
@@ -940,15 +978,59 @@ pub fn run_package_startup_with_entry_observer(
                     phase: InitializationPhase::DllMain,
                     address,
                     steps,
-                    outcome: if value == 0 {
+                    outcome: if dllmain_returned_false(value) {
                         InitializationOutcome::ReturnedZero
                     } else {
                         InitializationOutcome::Returned(value)
                     },
                 });
-                if value == 0 {
+                if metadata
+                    .file_name
+                    .eq_ignore_ascii_case(crate::module_store::BINK_REAL_MODULE)
+                {
+                    eprintln!(
+                        "[bink-dllmain] process-attach base={base:#x} returned={value} \
+                         low32={:#x} steps={steps}",
+                        value as u32
+                    );
+                }
+                if dllmain_returned_false(value) {
+                    // A refused attach is not a silent startup failure: the
+                    // refusing module still receives DLL_PROCESS_DETACH
+                    // (Microsoft's DllMain contract; the runtime-load path
+                    // does the same), then every previously attached module
+                    // detaches in reverse order, exactly as the
+                    // registration-failure rollback above. The detach
+                    // reserved argument is 0 here — the process is not
+                    // terminating, the load is being refused.
+                    eprintln!(
+                        "[dllmain] {} process-attach returned FALSE (rax={value:#x} \
+                         steps={steps}); sending PROCESS_DETACH and rolling back \
+                         attached modules",
+                        metadata.file_name
+                    );
+                    let mut rollback_attached = attached.clone();
+                    rollback_attached.push(order_index);
+                    let rollback = run_detach(
+                        &mut engine,
+                        &mut memory,
+                        &order,
+                        &rollback_attached,
+                        &reservations,
+                        layout.stack_top,
+                        teb_base,
+                        0,
+                        &mut diagnostics.shutdown,
+                    );
+                    let detail = match rollback {
+                        Ok(()) => format!("DllMain of {} returned FALSE", metadata.file_name),
+                        Err(error) => format!(
+                            "DllMain of {} returned FALSE; package rollback failed: {error}",
+                            metadata.file_name
+                        ),
+                    };
                     return Err(PackageStartupError::Initialization {
-                        detail: format!("DllMain of {} returned FALSE", metadata.file_name),
+                        detail,
                         diagnostics: Box::new(diagnostics),
                     });
                 }
@@ -1072,6 +1154,7 @@ pub fn run_package_startup_with_entry_observer(
         &reservations,
         layout.stack_top,
         teb_base,
+        1,
         &mut diagnostics.shutdown,
     ) {
         return Err(PackageStartupError::Initialization {
@@ -1550,6 +1633,7 @@ fn run_detach(
     reservations: &[ModuleReservation],
     stack_top: u64,
     teb_base: u64,
+    dll_main_reserved: u64,
     records: &mut Vec<InitializationRecord>,
 ) -> Result<(), String> {
     // Detach runs after the guest requested process exit, which latches the
@@ -1610,7 +1694,7 @@ fn run_detach(
                 address,
                 stack_top,
                 teb_base,
-                [base, DLL_PROCESS_DETACH, 1],
+                [base, DLL_PROCESS_DETACH, dll_main_reserved],
                 &mut cpu,
                 INITIALIZATION_STEP_BUDGET,
             );
@@ -1652,6 +1736,19 @@ mod package_catalog_cleanup_tests {
         DynamicModuleRegistration, register_dynamic_module, register_package_module,
     };
     use crate::services::{MockClock, register_standard_services};
+
+    /// A `DllMain` BOOL is decided by its low 32 bits only: FALSE in EAX
+    /// with garbage above it still refuses the attach, and TRUE in EAX
+    /// with garbage above it still succeeds. Testing the full RAX (the old
+    /// package-path check) misread both shapes.
+    #[test]
+    fn dllmain_attach_bool_is_low_32_bits_only() {
+        assert!(dllmain_returned_false(0));
+        assert!(dllmain_returned_false(0xdead_beef_0000_0000));
+        assert!(!dllmain_returned_false(1));
+        assert!(!dllmain_returned_false(0xdead_beef_0000_0001));
+        assert!(!dllmain_returned_false(u64::MAX));
+    }
 
     #[test]
     fn cleanup_retires_only_owned_images_and_tls_on_all_return_paths() {

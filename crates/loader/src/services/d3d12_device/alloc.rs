@@ -470,6 +470,17 @@ fn phoenix_v70_dxgi_format_mapping_distinct() {
         TextureFormat::from_dxgi(71),
         Some(TextureFormat::Bc1Unorm)
     ));
+    assert!(matches!(
+        TextureFormat::from_dxgi(77),
+        Some(TextureFormat::Bc3Unorm)
+    ));
+    assert!(matches!(
+        TextureFormat::from_dxgi(98),
+        Some(TextureFormat::Bc7Unorm)
+    ));
+    // BC3/BC7: ceil(w/4)*ceil(h/4)*16 packed bytes per level.
+    assert_eq!(TextureFormat::Bc3Unorm.level_size(8, 4), 2 * 1 * 16);
+    assert_eq!(TextureFormat::Bc7Unorm.level_size(5, 5), 2 * 2 * 16);
     assert!(
         matches!(
             TextureFormat::from_dxgi(24),

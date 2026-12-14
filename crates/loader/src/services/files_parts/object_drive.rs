@@ -77,15 +77,17 @@ impl super::ObjectState {
         let path = String::from_utf8_lossy(name)
             .replace('/', "\\")
             .to_lowercase();
-        // The `platform:` scheme anchors at the package root exactly as
-        // the kernel32 readers map it (`platform:/shaders/v2/x` names
-        // `shaders\v2\x`), so a CRT `fopen` through the scheme finds the
-        // same admitted assets; any other drive letter keeps the prefix
-        // stripping this entrance has always applied.
-        let platform_owned;
-        let path = if platform_rest(&path).is_some() {
-            platform_owned = platform_rooted(&path);
-            platform_owned.as_str()
+        // A device scheme (`platform:`, `xg:`) anchors at the package
+        // root exactly as the kernel32 readers map it
+        // (`platform:/shaders/v2/x` names `shaders\v2\x`,
+        // `xg:/xbs_splash.png` names `xbs_splash.png`), so a CRT `fopen`
+        // through the scheme finds the same admitted assets; any other
+        // drive letter keeps the prefix stripping this entrance has
+        // always applied.
+        let scheme_owned;
+        let path = if scheme_rest(&path).is_some() {
+            scheme_owned = scheme_rooted(&path);
+            scheme_owned.as_str()
         } else {
             match path.as_bytes() {
                 [letter, b':', ..] if letter.is_ascii_alphabetic() => &path[2..],

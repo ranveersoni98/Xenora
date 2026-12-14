@@ -398,7 +398,18 @@
             } else {
                 0
             };
-        if inherit || access & !supported != 0 {
+        if inherit {
+            return state.fail(context.teb, ERROR_NOT_SUPPORTED, 0);
+        }
+        // Mixed access (e.g. THREAD_ALL_ACCESS) grants the supported
+        // subset instead of failing outright: on Windows the caller
+        // holds the rights, and guest code caches the returned handle
+        // as a per-thread identity token (OpenThread(self) with
+        // ALL_ACCESS on the loader/event-bus path) -- a hard failure
+        // collapses that token to 0 on every thread. A request with
+        // NO supported bits still fails below (pinned behavior).
+        let granted = access & supported;
+        if granted == 0 && access != 0 {
             return state.fail(context.teb, ERROR_NOT_SUPPORTED, 0);
         }
         let mut thread = state.objects.lock().expect("guest object state");
@@ -406,15 +417,24 @@
             return state.fail(context.teb, ERROR_NOT_ENOUGH_MEMORY, 0);
         };
         let object = match worker {
-            Some(state) => GuestObject::Waitable { state, access },
-            None => GuestObject::Thread(access),
+            Some(state) => GuestObject::Waitable {
+                state,
+                access: granted,
+            },
+            None => GuestObject::Thread(granted),
         };
         thread.insert_handle(handle, object);
         Ok(handle)
     }
 
     pub fn get_thread_priority(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<i32> {
-        // Only the main thread has a priority; a worker must not change it.
+        // Pinned loader policy: the pseudo-handle's priority is the main
+        // thread's, so a worker calling through it is refused rather than
+        // reading or changing the main thread's value (see the
+        // duplicated-own-pseudo-handle test in runtime_threads.rs). Real
+        // handles are per-thread below: a worker handle read from any
+        // thread, and the main thread's OpenThread handle, each report
+        // their own thread's stored priority.
         if handle == CURRENT_THREAD && context.state.current_worker(context.teb).is_some() {
             return context.state.fail(
                 context.teb,
@@ -422,13 +442,15 @@
                 THREAD_PRIORITY_ERROR_RETURN as i32,
             );
         }
-        let thread = context.state.objects.lock().expect("guest object state");
-        if let Err(error) = thread.check_access(handle, THREAD_QUERY_RIGHTS) {
-            return context
-                .state
-                .fail(context.teb, error, THREAD_PRIORITY_ERROR_RETURN as i32);
-        }
-        Ok(thread.priority)
+        let state = context.state;
+        let thread = state.objects.lock().expect("guest object state");
+        let key = match thread.priority_thread(handle, state.thread_id, THREAD_QUERY_RIGHTS) {
+            Ok(key) => key,
+            Err(error) => {
+                return state.fail(context.teb, error, THREAD_PRIORITY_ERROR_RETURN as i32);
+            }
+        };
+        Ok(thread.thread_priorities.get(&key).copied().unwrap_or(0))
     }
 
     pub fn set_thread_priority(
@@ -436,22 +458,29 @@
         handle: u64,
         priority: i32,
     ) -> Outcome<bool> {
-        // Only the main thread has a priority; a worker must not change it.
+        // Pinned loader policy, as in `get_thread_priority`: a worker
+        // using the pseudo-handle must not change the main thread's
+        // priority. A real handle (CreateThread's `THREAD_ALL_ACCESS`
+        // waitable, an OpenThread/DuplicateHandle handle carrying
+        // `THREAD_SET_RIGHTS` = THREAD_SET_INFORMATION 0x20 |
+        // THREAD_SET_LIMITED_INFORMATION 0x400) sets that thread's own
+        // stored priority - the value is recorded, never scheduled on.
         if handle == CURRENT_THREAD && context.state.current_worker(context.teb).is_some() {
             return context.state.fail(context.teb, ERROR_NOT_SUPPORTED, false);
         }
         let state = context.state;
         let mut thread = state.objects.lock().expect("guest object state");
-        if let Err(error) = thread.check_access(handle, THREAD_SET_RIGHTS) {
-            return state.fail(context.teb, error, false);
-        }
+        let key = match thread.priority_thread(handle, state.thread_id, THREAD_SET_RIGHTS) {
+            Ok(key) => key,
+            Err(error) => return state.fail(context.teb, error, false),
+        };
         if matches!(priority, 0x0001_0000 | 0x0002_0000) {
             return state.fail(context.teb, ERROR_NOT_SUPPORTED, false);
         }
         if !matches!(priority, -15 | -2..=2 | 15) {
             return state.fail(context.teb, ERROR_INVALID_PARAMETER, false);
         }
-        thread.priority = priority;
+        thread.thread_priorities.insert(key, priority);
         Ok(true)
     }
 

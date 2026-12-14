@@ -543,6 +543,7 @@ fn emit_link_exit(
 const MAX_CHAINED_BACKEDGES_PER_DISPATCH: u64 = 4096;
 
 const RIP_OFFSET: u32 = std::mem::offset_of!(CpuState, rip) as u32;
+const DF_OFFSET: u32 = std::mem::offset_of!(CpuState, df) as u32;
 const FS_BASE_OFFSET: u32 = std::mem::offset_of!(CpuState, fs_base) as u32;
 const GS_BASE_OFFSET: u32 = std::mem::offset_of!(CpuState, gs_base) as u32;
 const FLAGS_OFFSET: u32 = std::mem::offset_of!(CpuState, flags) as u32;
@@ -634,6 +635,9 @@ pub fn is_native(insn: &Insn) -> bool {
     if !insn.lock && vex_vector_native(insn) {
         return true;
     }
+    if !insn.lock && matches!(insn.op, Op::Vzeroupper | Op::Vzeroall) {
+        return true;
+    }
     if insn.lock
         || (insn.vex.is_some()
             && !matches!(
@@ -671,6 +675,10 @@ pub fn is_native(insn: &Insn) -> bool {
         // local register lowering.
         Op::Cmpxchg => {
             matches!(insn.size, 1 | 2 | 4 | 8) && matches!(insn.rm, Some(RmOperand::Reg(_)))
+        }
+        Op::Mul | Op::Imul | Op::Imul2 => matches!(insn.size, 1 | 2 | 4 | 8),
+        Op::Xchg => {
+            insn.encoding == Encoding::OpReg || matches!(insn.rm, Some(RmOperand::Reg(_)))
         }
         Op::Crc32 => {
             crc32_native_available()
@@ -729,6 +737,20 @@ pub fn is_native(insn: &Insn) -> bool {
         | Op::Lfence
         | Op::Mfence
         | Op::Sfence
+        | Op::Pushfq
+        | Op::Popfq
+        | Op::Lahf
+        | Op::Sahf
+        | Op::Clc
+        | Op::Stc
+        | Op::Cmc
+        | Op::Cld
+        | Op::Std
+        | Op::Leave
+        | Op::Cwde
+        | Op::Cdq
+        | Op::Vzeroupper
+        | Op::Vzeroall
         | Op::Hlt => true,
         Op::Movaps
         | Op::Movups

@@ -273,6 +273,43 @@ pub(super) fn phoenix_v22_1d_mode(d: &[u8; 56]) -> Option<u32> {
     }
 }
 
+/// PHOENIX_V37: a full-size 2D sampled surface whose descriptor leaves the
+/// layout word at 0 ("driver's choice"), which is what the boot flow passes
+/// for the 1920x1080 RGBA8 splash image. The host is the driver here, so the
+/// answer is the explicit linear layout this file already implements: the
+/// suggestion returns 0x100 and creation accepts the same shape with 0, 1 or
+/// 0x100. Bounds mirror `parse_with_policy` and stay deliberately narrow:
+/// two-dimensional, a single array slice, more than one texel (the singleton
+/// 1x1 shapes keep their existing standard-tile policy), 1..=16384 in each
+/// dimension, an element format from the parser's subset, single sample, and
+/// the observed 0x300000 resource flag word. This is a host layout policy for
+/// linear textures, not a claim about console tiling or flag semantics
+/// (evidence class U).
+fn phoenix_v37_full_2d_linear_mode(d: &[u8; 56]) -> Option<u32> {
+    let w = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
+    let q = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
+    let h = |o: usize| u16::from_le_bytes(d[o..o + 2].try_into().unwrap());
+    if w(0) != 3
+        || !(1..=16384).contains(&q(16))
+        || !(1..=16384).contains(&w(24))
+        || (q(16) == 1 && w(24) == 1)
+        || h(28) != 1
+        || h(30) > 15
+        || !matches!(
+            w(32),
+            2 | 10 | 28 | 29 | 30 | 41 | 42 | 43 | 49 | 54 | 56 | 61 | 65 | 87 | 91
+        )
+        || w(36) != 1
+        || w(40) != 0
+        || w(48) != 0x300000
+        || !matches!(w(44), 0 | 1 | 0x100)
+        || !matches!(q(8), 0 | 4096 | 65536)
+    {
+        return None;
+    }
+    Some(0x100)
+}
+
 pub(super) fn phoenix_v4_surface_mode(d: &[u8; 56]) -> Option<u32> {
     if let Some(mode) = phoenix_v22_1d_mode(d) {
         return Some(mode);
@@ -287,6 +324,9 @@ pub(super) fn phoenix_v4_surface_mode(d: &[u8; 56]) -> Option<u32> {
         return Some(mode);
     }
     if let Some(mode) = phoenix_v36_linear_2d_mode(d) {
+        return Some(mode);
+    }
+    if let Some(mode) = phoenix_v37_full_2d_linear_mode(d) {
         return Some(mode);
     }
     let w = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
@@ -1165,6 +1205,64 @@ mod tests {
     }
 
     #[test]
+    fn phoenix_v37_full_2d_linear_splash_descriptor() {
+        use xenora_texture::SwizzleMode;
+        // Observed boot-splash shape: TEXTURE2D 1920x1080 RGBA8, one mip,
+        // one slice, layout word 0 ("driver's choice"), flags 0x300000.
+        let mut d = [0u8; 56];
+        d[0..4].copy_from_slice(&3u32.to_le_bytes());
+        d[16..24].copy_from_slice(&1920u64.to_le_bytes());
+        d[24..28].copy_from_slice(&1080u32.to_le_bytes());
+        d[28..30].copy_from_slice(&1u16.to_le_bytes());
+        d[30..32].copy_from_slice(&1u16.to_le_bytes());
+        d[32..36].copy_from_slice(&28u32.to_le_bytes());
+        d[36..40].copy_from_slice(&1u32.to_le_bytes());
+        d[48..52].copy_from_slice(&0x300000u32.to_le_bytes());
+
+        // The unknown layout word is answered with the linear host layout,
+        // and creation accepts exactly the same shape.
+        assert_eq!(phoenix_v4_surface_mode(&d), Some(0x100));
+        let (layout, mode) = parse_with_policy(&d, true).unwrap();
+        assert_eq!(mode, 0x100);
+        assert_eq!(layout.swizzle, SwizzleMode::Linear);
+        assert_eq!(layout.total_bytes, 1920 * 1080 * 4);
+        assert_eq!(layout.pitch, 1920 * 4);
+        assert_eq!(layout.alignment, 256);
+
+        // A guest may pass the suggestion back; both words stay admissible.
+        d[44..48].copy_from_slice(&0x100u32.to_le_bytes());
+        assert_eq!(phoenix_v4_surface_mode(&d), Some(0x100));
+        assert!(parse_with_policy(&d, true).is_ok());
+
+        // An explicit tile request is never silently replaced by linear.
+        d[44..48].copy_from_slice(&0x105u32.to_le_bytes());
+        assert_eq!(phoenix_v4_surface_mode(&d), None);
+        assert_eq!(parse_with_policy(&d, true), Err(UNSUPPORTED));
+
+        // Bounds keep the policy inside what the parser itself admits and
+        // leave every pre-existing shape on its own policy.
+        d[44..48].copy_from_slice(&0u32.to_le_bytes());
+        let mut bad = d;
+        bad[24..28].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(phoenix_v4_surface_mode(&bad), None);
+        let mut bad = d;
+        bad[28..30].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(phoenix_v4_surface_mode(&bad), None);
+        let mut bad = d;
+        bad[36..40].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(phoenix_v4_surface_mode(&bad), None);
+        let mut bad = d;
+        bad[48..52].copy_from_slice(&0x200000u32.to_le_bytes());
+        assert_eq!(phoenix_v4_surface_mode(&bad), None);
+        let mut single_texel = d;
+        single_texel[16..24].copy_from_slice(&1u64.to_le_bytes());
+        single_texel[24..28].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(phoenix_v4_surface_mode(&single_texel), Some(0x105));
+        // Strict admission (experimental policy off) still refuses the word.
+        assert_eq!(parse(&d), Err(UNSUPPORTED));
+    }
+
+    #[test]
     fn phoenix_experimental_xg_flags() {
         let mut d = [0u8; 56];
 
@@ -1261,6 +1359,18 @@ mod tests {
         }
         d[48..52].copy_from_slice(&0x300000u32.to_le_bytes());
         d[16..24].copy_from_slice(&2u64.to_le_bytes());
+        // PHOENIX_V37 answers a full-size 2D surface whose layout word is
+        // "driver's choice" with the explicit linear layout, so a 2x1 RGBA8
+        // surface is now a two-texel linear surface rather than a refusal.
+        let (two_by_one, mode) = parse_with_policy(&d, true).unwrap();
+        assert_eq!(mode, 0x100);
+        assert_eq!(two_by_one.swizzle, xenora_texture::SwizzleMode::Linear);
+        assert_eq!((two_by_one.pitch, two_by_one.alignment), (256, 256));
+        assert_eq!(two_by_one.total_bytes, 256);
+        // A multi-slice surface of the same shape stays outside the policy:
+        // array slices with a driver's-choice layout keep their own rules.
+        d[28..30].copy_from_slice(&2u16.to_le_bytes());
+        assert!(phoenix_v4_surface_mode(&d).is_none());
         assert!(parse_with_policy(&d, true).is_err());
     }
 

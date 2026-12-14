@@ -33,7 +33,10 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 use xenora_loader::cpu::{CpuState, ExecutionResult, ExitReason, Interpreter, Register};
-use xenora_loader::dbt::{DbtEngine, DbtMetrics, DbtProfileSnapshot, LinkMetrics};
+use xenora_loader::dbt::{
+    DbtEngine, DbtMetrics, DbtProfileSnapshot, FALLBACK_HISTOGRAM_CLASSES,
+    FALLBACK_HISTOGRAM_NAMES, LinkMetrics,
+};
 use xenora_loader::memory::{GuestMemory, MemoryPermissions};
 use xenora_loader::pe::{
     IMAGE_FILE_MACHINE_AMD64, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, PE32_PLUS_MAGIC, ParsedPe,
@@ -378,6 +381,16 @@ fn check(result: ExecutionResult, workload: &Workload, memory: &GuestMemory) {
     }
 }
 
+/// One metric snapshot bundle: DBT counters, link counters, native branch
+/// publications, and the per-class fallback histogram (all zero unless
+/// `XENORA_DBT_FALLBACK_HIST` was set for the process).
+type MetricCounts = (
+    DbtMetrics,
+    LinkMetrics,
+    usize,
+    [u64; FALLBACK_HISTOGRAM_CLASSES],
+);
+
 #[derive(Clone, Copy, Debug, Default)]
 struct DispatchSample {
     cache_hits: usize,
@@ -389,13 +402,18 @@ struct DispatchSample {
     link_fallbacks: usize,
     service_calls: usize,
     interpreter_fallbacks: usize,
+    fallback_histogram: [u64; FALLBACK_HISTOGRAM_CLASSES],
 }
 
 impl DispatchSample {
-    fn between(
-        old: (DbtMetrics, LinkMetrics, usize),
-        new: (DbtMetrics, LinkMetrics, usize),
-    ) -> Self {
+    fn between(old: MetricCounts, new: MetricCounts) -> Self {
+        let mut fallback_histogram = [0u64; FALLBACK_HISTOGRAM_CLASSES];
+        for (delta, (o, n)) in fallback_histogram
+            .iter_mut()
+            .zip(old.3.iter().zip(new.3.iter()))
+        {
+            *delta = n - o;
+        }
         Self {
             cache_hits: new.0.cache_hits - old.0.cache_hits,
             cache_misses: new.0.cache_misses - old.0.cache_misses,
@@ -406,6 +424,7 @@ impl DispatchSample {
             link_fallbacks: new.1.link_fallbacks - old.1.link_fallbacks,
             service_calls: new.0.service_calls - old.0.service_calls,
             interpreter_fallbacks: new.0.interpreter_fallbacks - old.0.interpreter_fallbacks,
+            fallback_histogram,
         }
     }
 
@@ -430,6 +449,18 @@ impl DispatchSample {
             self.service_calls,
             self.interpreter_fallbacks
         );
+        let nonzero: Vec<String> = FALLBACK_HISTOGRAM_NAMES
+            .iter()
+            .zip(self.fallback_histogram.iter())
+            .filter(|(_, count)| **count != 0)
+            .map(|(name, count)| format!("{name}={count}"))
+            .collect();
+        if !nonzero.is_empty() {
+            println!(
+                "{label}: fallback histogram (XENORA_DBT_FALLBACK_HIST): {}",
+                nonzero.join(", ")
+            );
+        }
     }
 
     fn json(self) -> String {
@@ -452,6 +483,16 @@ impl DispatchSample {
             (
                 "interpreter_fallbacks",
                 self.interpreter_fallbacks.to_string(),
+            ),
+            (
+                "fallback_histogram",
+                json_object(
+                    &FALLBACK_HISTOGRAM_NAMES
+                        .iter()
+                        .zip(self.fallback_histogram.iter())
+                        .map(|(name, count)| (*name, count.to_string()))
+                        .collect::<Vec<_>>(),
+                ),
             ),
         ])
     }
@@ -1499,7 +1540,12 @@ fn bench_dbt_hot_loop(
     assert_eq!(dbt.metrics.instructions_executed, workload.instructions);
     assert_eq!(dbt.metrics.cache_misses, dbt.metrics.blocks_compiled);
     let metrics = dbt.metrics;
-    let cold_counts = (metrics, dbt.link_metrics, dbt.native_branch_publications());
+    let cold_counts = (
+        metrics,
+        dbt.link_metrics,
+        dbt.native_branch_publications(),
+        dbt.fallback_histogram_snapshot(),
+    );
 
     prepare(workload, memory);
     let mut cpu = initial_cpu.clone();
@@ -1545,6 +1591,7 @@ fn bench_dbt_hot_loop(
                     dbt.metrics,
                     dbt.link_metrics,
                     dbt.native_branch_publications(),
+                    dbt.fallback_histogram_snapshot(),
                 ),
             ),
         ));
@@ -2471,7 +2518,12 @@ mod tests {
 
     #[test]
     fn dispatch_samples_measure_per_run_lookups_and_native_links() {
-        use super::{DbtMetrics, DispatchSample, LinkMetrics};
+        use super::{DbtMetrics, DispatchSample, FALLBACK_HISTOGRAM_CLASSES, LinkMetrics};
+        let mut before_hist = [0u64; FALLBACK_HISTOGRAM_CLASSES];
+        before_hist[1] = 40;
+        let mut after_hist = before_hist;
+        after_hist[1] = 47;
+        after_hist[6] = 3;
         let before = (
             DbtMetrics {
                 cache_hits: 10,
@@ -2483,6 +2535,7 @@ mod tests {
                 ..Default::default()
             },
             2,
+            before_hist,
         );
         let after = (
             DbtMetrics {
@@ -2495,6 +2548,7 @@ mod tests {
                 ..Default::default()
             },
             5,
+            after_hist,
         );
         let sample = DispatchSample::between(before, after);
         assert_eq!(sample.cache_hits, 6);
@@ -2502,6 +2556,8 @@ mod tests {
         assert_eq!(sample.cache_hit_rate(), Some(0.75));
         assert_eq!(sample.links_followed, 6);
         assert_eq!(sample.native_branch_publications, 3);
+        assert_eq!(sample.fallback_histogram[1], 7);
+        assert_eq!(sample.fallback_histogram[6], 3);
         assert_eq!(DispatchSample::default().cache_hit_rate(), None);
     }
 

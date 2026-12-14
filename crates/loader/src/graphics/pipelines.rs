@@ -406,6 +406,37 @@ impl GraphicsContext {
         if self.phoenix_v16_msaa.len() >= 128 {
             return Err(GraphicsError::Unsupported("MSAA resource budget"));
         }
+        // PHOENIX_V86: a guest placement over the span of a *borrowed*
+        // texture is a lifetime signal. Placements are exclusive, so the
+        // guest re-using that guest virtual address means the texture we
+        // borrowed from it is gone. Measured: the boot splash was borrowed at
+        // 0x1c5abf0000, then the title placed a 1280x720 MSAA resource at the
+        // same VA; the alias check below fired
+        // (`native=Unsupported("MSAA aliases ordinary resource")`), the call
+        // returned null, and the title asserted at RVA 0x1647d03
+        // (`test rax,rax ; jne ok ; int3`). Revoke the borrow instead of
+        // refusing the placement. A span owned by a real (non-borrowed)
+        // resource still refuses exactly as before. This scan runs before the
+        // MSAA registry loop below, which holds a borrow of `self`.
+        let mut revoke: Vec<GraphicsHandle> = Vec::new();
+        for (handle, res) in self.resources.iter() {
+            if res.device != device {
+                continue;
+            }
+            let Some(base) = res.guest_backing_addr else {
+                continue;
+            };
+            if base < end && desc.base < base.saturating_add(res.shadow_len) {
+                if res.guest_borrowed {
+                    revoke.push(*handle);
+                    continue;
+                }
+                return Err(GraphicsError::Unsupported("MSAA aliases ordinary resource"));
+            }
+        }
+        for handle in revoke {
+            self.revoke_guest_borrow(handle);
+        }
         let mut alias = None;
         let mut budget = 0u64;
         let mut spans = std::collections::HashSet::new();
@@ -427,18 +458,6 @@ impl GraphicsContext {
         }
         if alias.is_none() && budget.saturating_add(desc.bytes) > 256 * 1024 * 1024 {
             return Err(GraphicsError::Unsupported("MSAA heap budget"));
-        }
-        for res in self.resources.values() {
-            if res.device == device
-                && res.guest_backing_addr.is_some_and(|base| {
-                    base < end
-                        && base
-                            .checked_add(res.shadow_len)
-                            .is_none_or(|stop| desc.base < stop)
-                })
-            {
-                return Err(GraphicsError::Unsupported("MSAA aliases ordinary resource"));
-            }
         }
         let factory = self
             .phoenix_v16_msaa_factory

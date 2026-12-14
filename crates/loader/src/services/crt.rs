@@ -523,6 +523,7 @@ pub(super) fn crt_get_errno_typed(
 /// errno ENOMEM exactly as documented.
 pub(super) fn crt_malloc(memory: &mut GuestMemory, teb: u64, size: u64) -> Result<u64, ExitReason> {
     let result = memory.map_heap_allocation(PROCESS_HEAP, size.max(1) as usize);
+    crate::memory::trace_large_guest_allocation("crt-malloc", size, None, result.unwrap_or(0));
     allocation_result(memory, teb, result)
 }
 
@@ -534,10 +535,16 @@ pub(super) fn crt_calloc(
     count: u64,
     size: u64,
 ) -> Result<u64, ExitReason> {
-    let result = count
-        .checked_mul(size)
+    let total = count.checked_mul(size);
+    let result = total
         .ok_or(MemoryError::AllocationFailed)
         .and_then(|size| memory.map_heap_allocation(PROCESS_HEAP, size.max(1) as usize));
+    crate::memory::trace_large_guest_allocation(
+        "crt-calloc",
+        total.unwrap_or(u64::MAX),
+        None,
+        result.unwrap_or(0),
+    );
     allocation_result(memory, teb, result)
 }
 
@@ -551,6 +558,7 @@ pub(super) fn crt_realloc(
 ) -> Result<u64, ExitReason> {
     if address == 0 {
         let result = memory.map_heap_allocation(PROCESS_HEAP, size.max(1) as usize);
+        crate::memory::trace_large_guest_allocation("crt-realloc", size, None, result.unwrap_or(0));
         return allocation_result(memory, teb, result);
     }
     if size == 0 {
@@ -558,6 +566,7 @@ pub(super) fn crt_realloc(
         return Ok(0);
     }
     let result = memory.resize_heap_allocation(PROCESS_HEAP, address, size as usize, false);
+    crate::memory::trace_large_guest_allocation("crt-realloc", size, None, result.unwrap_or(0));
     allocation_result(memory, teb, result)
 }
 
@@ -597,6 +606,156 @@ pub(super) fn register_heap(registry: &mut ImportRegistry, state: &Arc<ServicesS
     registry.alias("api-ms-win-crt-heap-l1-1-0.dll", UCRT, "_expand");
     registry.alias(MSVCRT, UCRT, "_expand");
     registry.set_status(UCRT, "_expand", ServiceStatus::Partial);
+
+    // Over-aligned allocation: frame-buffer code asks for 64-byte (or
+    // wider) alignment through `_aligned_malloc`. The heap backing
+    // aligns every block to at least the 64 KiB allocation
+    // granularity, so power-of-two requests are honoured directly.
+    // A non-power-of-two alignment (or one below `sizeof(void*)`)
+    // answers null with EINVAL, and allocation failure answers null
+    // with ENOMEM, exactly as the CRT contract allows the guest to
+    // check; neither shape faults the calling thread.
+    registry.register_with_status(
+        UCRT,
+        "_aligned_malloc",
+        ServiceStatus::Partial,
+        |args, cpu, memory| aligned_allocation(memory, cpu.gs_base, args.rcx, args.rdx),
+    );
+    registry.register_with_status(
+        UCRT,
+        "_aligned_realloc",
+        ServiceStatus::Partial,
+        |args, cpu, memory| {
+            let alignment = args.get(2, memory).map_err(ExitReason::MemoryFault)?;
+            aligned_reallocation(memory, cpu.gs_base, args.rcx, args.rdx, alignment)
+        },
+    );
+    registry.register_with_status(
+        UCRT,
+        "_aligned_free",
+        ServiceStatus::Partial,
+        |args, _, memory| {
+            free(memory, args.rcx)?;
+            Ok(0)
+        },
+    );
+    registry.register_with_status(
+        UCRT,
+        "aligned_alloc",
+        ServiceStatus::Partial,
+        |args, cpu, memory| {
+            // C11 argument order is (alignment, size) and the size must
+            // be a multiple of the alignment.
+            let (alignment, size) = (args.rcx, args.rdx);
+            if alignment.is_power_of_two() && alignment >= 8 && size % alignment != 0 {
+                set_errno(memory, cpu.gs_base, EINVAL)?;
+                return Ok(0);
+            }
+            aligned_allocation(memory, cpu.gs_base, size, alignment)
+        },
+    );
+    for name in [
+        "_aligned_malloc",
+        "_aligned_realloc",
+        "_aligned_free",
+        "aligned_alloc",
+    ] {
+        registry.alias("api-ms-win-crt-heap-l1-1-0.dll", UCRT, name);
+        registry.alias(MSVCRT, UCRT, name);
+        registry.set_status(UCRT, name, ServiceStatus::Partial);
+    }
+}
+
+fn aligned_allocation(
+    memory: &mut GuestMemory,
+    teb: u64,
+    size: u64,
+    alignment: u64,
+) -> Result<u64, ExitReason> {
+    if alignment < 8 || !alignment.is_power_of_two() {
+        set_errno(memory, teb, EINVAL)?;
+        return Ok(0);
+    }
+    let result = memory.map_heap_allocation_aligned(PROCESS_HEAP, size.max(1) as usize, alignment);
+    crate::memory::trace_large_guest_allocation(
+        "crt-aligned-malloc",
+        size,
+        None,
+        result.unwrap_or(0),
+    );
+    allocation_result(memory, teb, result)
+}
+
+fn aligned_reallocation(
+    memory: &mut GuestMemory,
+    teb: u64,
+    address: u64,
+    size: u64,
+    alignment: u64,
+) -> Result<u64, ExitReason> {
+    if alignment < 8 || !alignment.is_power_of_two() {
+        set_errno(memory, teb, EINVAL)?;
+        return Ok(0);
+    }
+    if address == 0 {
+        return aligned_allocation(memory, teb, size, alignment);
+    }
+    if size == 0 {
+        free(memory, address)?;
+        return Ok(0);
+    }
+    let previous_size = memory.heap_allocation_size(PROCESS_HEAP, address);
+    let result = memory.resize_heap_allocation(PROCESS_HEAP, address, size as usize, false);
+    // A moved block lands on the heap's 64 KiB granularity, which only
+    // misaligns requests wider than that; copy such a block to a
+    // correctly aligned fresh allocation and release the moved one.
+    let result = match result {
+        Ok(base) if base % alignment != 0 => {
+            let fresh =
+                memory.map_heap_allocation_aligned(PROCESS_HEAP, size.max(1) as usize, alignment);
+            match fresh {
+                Ok(destination) => {
+                    let copy_len = previous_size.unwrap_or(0).min(size as usize);
+                    let mut done = 0usize;
+                    let mut chunk = [0u8; 65536];
+                    let mut copy_error = None;
+                    while done < copy_len {
+                        let n = (copy_len - done).min(chunk.len());
+                        if let Err(error) = memory.read_bytes(base + done as u64, &mut chunk[..n]) {
+                            copy_error = Some(error);
+                            break;
+                        }
+                        if let Err(error) =
+                            memory.write_bytes(destination + done as u64, &chunk[..n])
+                        {
+                            copy_error = Some(error);
+                            break;
+                        }
+                        done += n;
+                    }
+                    match copy_error {
+                        Some(error) => {
+                            memory.release_heap_allocation(PROCESS_HEAP, destination);
+                            Err(error)
+                        }
+                        None => {
+                            memory.release_heap_allocation(PROCESS_HEAP, base);
+                            Ok(destination)
+                        }
+                    }
+                }
+                Err(error) => Err(error),
+            }
+        }
+        other => other,
+    };
+    crate::memory::trace_large_guest_allocation(
+        "crt-aligned-realloc",
+        size,
+        None,
+        result.unwrap_or(0),
+    );
+    allocation_result(memory, teb, result)
 }
 
 fn free(memory: &mut GuestMemory, address: u64) -> Result<(), ExitReason> {
@@ -843,6 +1002,138 @@ fn errno_isolated_by_guest_teb_on_one_host_thread() {
     assert_eq!(memory.read_u32(second_slot).unwrap(), ENOMEM);
     assert_eq!(call("_errno", &mut first, &mut memory), first_slot);
     assert_eq!(memory.read_u32(first_slot).unwrap(), 23);
+}
+
+#[cfg(test)]
+#[test]
+fn aligned_malloc_family_honours_alignment_and_fails_null() {
+    use crate::cpu::{CpuState, Register};
+    use crate::import_table::ImportName;
+    use crate::services::MockClock;
+    use std::sync::Arc;
+
+    let mut registry = ImportRegistry::new();
+    super::register_standard_services(
+        &mut registry,
+        Arc::new(ServicesState::new(Arc::new(MockClock::new(0)))),
+    );
+    let mut memory = GuestMemory::new();
+    let mut cpu = CpuState {
+        gs_base: 0x10000,
+        ..CpuState::default()
+    };
+    let call =
+        |symbol: &str, regs: &[(Register, u64)], cpu: &mut CpuState, memory: &mut GuestMemory| {
+            for &(reg, value) in regs {
+                cpu.set(reg, value);
+            }
+            let service = registry
+                .resolve(UCRT, &ImportName::Name(symbol.to_owned()))
+                .unwrap();
+            (service.handler)(&Win64Args::new(cpu), cpu, memory).unwrap()
+        };
+
+    // 64-byte alignment request (the frame-buffer shape): honoured,
+    // contents round-trip, _aligned_free releases the exact block.
+    let block = call(
+        "_aligned_malloc",
+        &[(Register::Rcx, 100), (Register::Rdx, 64)],
+        &mut cpu,
+        &mut memory,
+    );
+    assert_ne!(block, 0);
+    assert_eq!(block % 64, 0);
+    memory.write_u64(block, 0xdead_beef_cafe_f00d).unwrap();
+    assert_eq!(memory.read_u64(block).unwrap(), 0xdead_beef_cafe_f00d);
+    assert_eq!(memory.heap_allocation_size(PROCESS_HEAP, block), Some(100));
+    let grown = call(
+        "_aligned_realloc",
+        &[
+            (Register::Rcx, block),
+            (Register::Rdx, 200),
+            (Register::R8, 64),
+        ],
+        &mut cpu,
+        &mut memory,
+    );
+    assert_eq!(grown % 64, 0);
+    assert_eq!(memory.heap_allocation_size(PROCESS_HEAP, grown), Some(200));
+    assert_eq!(memory.read_u64(grown).unwrap(), 0xdead_beef_cafe_f00d);
+    assert_eq!(
+        call(
+            "_aligned_free",
+            &[(Register::Rcx, grown)],
+            &mut cpu,
+            &mut memory
+        ),
+        0
+    );
+    assert_eq!(memory.heap_allocation_size(PROCESS_HEAP, grown), None);
+
+    // Invalid alignment answers null with EINVAL, never a fault.
+    let errno_slot = call("_errno", &[], &mut cpu, &mut memory);
+    assert_eq!(
+        call(
+            "_aligned_malloc",
+            &[(Register::Rcx, 64), (Register::Rdx, 3)],
+            &mut cpu,
+            &mut memory
+        ),
+        0
+    );
+    assert_eq!(memory.read_u32(errno_slot).unwrap(), EINVAL);
+
+    // aligned_alloc: (alignment, size); a non-multiple size is EINVAL.
+    assert_eq!(
+        call(
+            "aligned_alloc",
+            &[(Register::Rcx, 64), (Register::Rdx, 100)],
+            &mut cpu,
+            &mut memory
+        ),
+        0
+    );
+    let aligned = call(
+        "aligned_alloc",
+        &[(Register::Rcx, 64), (Register::Rdx, 128)],
+        &mut cpu,
+        &mut memory,
+    );
+    assert_ne!(aligned, 0);
+    assert_eq!(aligned % 64, 0);
+    assert_eq!(
+        call(
+            "_aligned_free",
+            &[(Register::Rcx, aligned)],
+            &mut cpu,
+            &mut memory
+        ),
+        0
+    );
+
+    // A multi-MiB aligned request takes the sparse heap route and
+    // still answers a usable, correctly aligned block.
+    let large = call(
+        "_aligned_malloc",
+        &[(Register::Rcx, 0x200_0000), (Register::Rdx, 64)],
+        &mut cpu,
+        &mut memory,
+    );
+    assert_ne!(large, 0);
+    assert_eq!(large % 64, 0);
+    assert_eq!(
+        memory.heap_allocation_size(PROCESS_HEAP, large),
+        Some(0x200_0000)
+    );
+    assert_eq!(
+        call(
+            "_aligned_free",
+            &[(Register::Rcx, large)],
+            &mut cpu,
+            &mut memory
+        ),
+        0
+    );
 }
 
 include!("crt_parts/utilities.rs");

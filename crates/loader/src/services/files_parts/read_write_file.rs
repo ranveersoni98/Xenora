@@ -196,6 +196,7 @@ pub(super) fn read_write_file_typed(
                     file.path
                 );
             }
+            trace_bink_file_io(&file.path, handle, position, count as u64, 0, false, true);
             return state.fail(teb, 38, 0); // ERROR_HANDLE_EOF
         }
         if transferred != 0 {
@@ -267,6 +268,15 @@ pub(super) fn read_write_file_typed(
                 file.path
             );
         }
+        trace_bink_file_io(
+            &file.path,
+            handle,
+            position,
+            count as u64,
+            transferred as u64,
+            false,
+            true,
+        );
         return Ok(1);
     }
     let overlapped_transfer = if overlapped == 0 {
@@ -446,6 +456,7 @@ pub(super) fn read_write_file_typed(
             .write_u32(transferred_out, transferred as u32)
             .map_err(ExitReason::MemoryFault)?;
     }
+    let was_overlapped = overlapped_transfer.is_some();
     if let Some((_, completion)) = overlapped_transfer {
         super::iocp::queue_file_completion(
             state,
@@ -458,5 +469,14 @@ pub(super) fn read_write_file_typed(
         file.position
             .store(position + transferred as u64, Ordering::Relaxed);
     }
+    trace_bink_file_io(
+        &file.path,
+        handle,
+        position,
+        count as u64,
+        transferred as u64,
+        writing,
+        was_overlapped,
+    );
     Ok(1)
 }

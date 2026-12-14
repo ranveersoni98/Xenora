@@ -313,13 +313,18 @@ fn install_asset_snapshot(state: &ServicesState) -> Result<(), Box<dyn Error>> {
 // `.bik` because the reference runtime's movie check recognises both
 // (`is_bink_video_wide` in its files module): Bink2 titles name their
 // movies `.bk2`, and skipping the extension would leave such a tree
-// with no admitted movie at all. Symlinks and non-regular files are not
-// followed, and no guest path is ever concatenated with a host path.
-// Descriptors are opened once, read-only; data is fetched by the existing
-// bounded ReadFile. The count mirrors the loader drive's file limit; the
-// loader bounds each file's length and the parent-directory count it
-// materialises, and the aggregate below is overflow-checked (streamed
-// descriptors copy no bytes, so the snapshot byte budgets do not apply).
+// with no admitted movie at all. Loose `.png` images are admitted too:
+// the boot flow opens the introductory splash by name through the Xbox
+// package scheme (`xg:/xbs_splash.png`), the file lies at the package
+// root as `xbs_splash.png`, and without it the splash lookup answers
+// "absent" and the title skips its own splash. Symlinks and non-regular
+// files are not followed, and no guest path is ever concatenated with a
+// host path. Descriptors are opened once, read-only; data is fetched by
+// the existing bounded ReadFile. The count mirrors the loader drive's
+// file limit; the loader bounds each file's length and the
+// parent-directory count it materialises, and the aggregate below is
+// overflow-checked (streamed descriptors copy no bytes, so the snapshot
+// byte budgets do not apply).
 const MAX_ASSET_STREAMS: usize = 256;
 
 fn asset_stream_guest_key(relative: &Path) -> Option<String> {
@@ -386,6 +391,7 @@ fn collect_asset_streams(root: &Path) -> Result<Vec<(String, PathBuf)>, Box<dyn 
                 && !lower.ends_with(".bk2")
                 && !lower.ends_with(".pso")
                 && !lower.ends_with(".hlsl")
+                && !lower.ends_with(".png")
                 && !under_shaders
             {
                 continue;
@@ -3269,6 +3275,7 @@ mod tests {
             "movies/nested/deep.BIK",
             "movies/clip.bk2",
             "movies/clip2.BK2",
+            "xbs_splash.png",
             "data/ignored.txt",
         ] {
             std::fs::write(root.join(relative), b"x").unwrap();
@@ -3287,6 +3294,7 @@ mod tests {
                 "movies\\intro.bik",
                 "movies\\nested\\deep.BIK",
                 "root.rpf",
+                "xbs_splash.png",
             ]
         );
     }

@@ -9,7 +9,10 @@ use std::{
     collections::BTreeMap,
     fmt,
     ops::Range,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 pub(crate) const ALLOCATION_GRANULARITY: u64 = 65_536;
@@ -287,6 +290,44 @@ fn clxviii_dynamic_budget(allocation: AllocationKind) -> usize {
 
 /// Host storage bound for each dynamic allocation kind.
 pub(crate) const DYNAMIC_BUDGET: u64 = MAX_DYNAMIC_BYTES as u64;
+
+/// Guest allocation requests above this size print one capped
+/// `[large-alloc]` line at the allocating service entry. Movie frame
+/// buffers (several planes of a 3840x2160 frame, tens of MiB per set)
+/// cross it, while ordinary loader churn does not; the caller PC, when
+/// the entry point can read it from the guest stack, names the
+/// allocating module (title image, Bink DLL, or a title allocator
+/// callback) in a run log after the fact.
+pub(crate) const LARGE_ALLOCATION_TRACE_THRESHOLD: u64 = 16 * 1024 * 1024;
+const LARGE_ALLOCATION_TRACE_CAP: u64 = 32;
+static LARGE_ALLOCATION_TRACES: AtomicU64 = AtomicU64::new(0);
+
+/// Print the capped large-allocation trace for one service allocation
+/// attempt. `result` is the guest base handed back, or 0 when the
+/// allocation failed: a failed multi-MiB request that the guest then
+/// dereferences is otherwise invisible in a run log (the heap services
+/// answer null, never a fault, so nothing else records the attempt).
+pub(crate) fn trace_large_guest_allocation(
+    service: &str,
+    size: u64,
+    caller_pc: Option<u64>,
+    result: u64,
+) {
+    if size <= LARGE_ALLOCATION_TRACE_THRESHOLD {
+        return;
+    }
+    if LARGE_ALLOCATION_TRACES.fetch_add(1, Ordering::Relaxed) >= LARGE_ALLOCATION_TRACE_CAP {
+        return;
+    }
+    match caller_pc {
+        Some(pc) => eprintln!(
+            "[large-alloc] service={service} size={size:#x} caller_pc={pc:#x} result={result:#x}"
+        ),
+        None => eprintln!(
+            "[large-alloc] service={service} size={size:#x} caller_pc=unavailable result={result:#x}"
+        ),
+    }
+}
 /// How many regions at the front of the table a lookup checks in order before
 /// it searches: a program's image and the first mappings are usually there,
 /// and a short scan is faster than a search over a small table. Four was the

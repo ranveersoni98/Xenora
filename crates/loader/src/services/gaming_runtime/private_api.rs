@@ -59,9 +59,10 @@ use super::ServicesState;
 use super::authored_dll_contract::EXPORTS;
 use crate::cpu::ExitReason;
 use crate::import_table::ImportName;
-use crate::imports::{ImportRegistry, MethodGuard, ServiceStatus, Win64Args};
+use crate::imports::{ImportRegistry, MethodGuard, ServiceHandler, ServiceStatus, Win64Args};
 use crate::memory::{GuestMemory, MemoryError};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const DLL: &str = "xgameruntime.dll";
@@ -862,6 +863,218 @@ fn trace(message: impl std::fmt::Display) {
     if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
         eprintln!("[runtime-private] {message}");
     }
+}
+
+/// Per-call logging for the user-device slots 3/4/5 and the game-UI
+/// player-picker slots 11-13, gated by `XENORA_XUSERDEV_LOG=1`.
+///
+/// The name deliberately avoids the `*_TRACE*` shape: the wr* watch
+/// scripts unset every `*_TRACE*` variable before launching the guest,
+/// which silently disabled earlier trace gates (the Bink audit could
+/// not tell whether picker slot 4 was ever exercised in wr104 because
+/// no per-slot line survived to the log); `_LOG` survives that strip.
+/// The gate latches in an atomic on first use, so with the variable
+/// unset each site costs one atomic load and changes no behaviour:
+/// formatting and the only guest-memory reads (reading back a
+/// handle/token the call itself just wrote) happen solely after the
+/// gate and the line cap admit the line, and an unreadable readback
+/// is reported as text instead of faulting the call. Entry and exit
+/// lines claim separately against a per-process cap of
+/// `XUSERDEV_LOG_MAX_LINES`; pointer arguments print as hex values.
+const XUSERDEV_LOG_MAX_LINES: usize = 512;
+/// 0 = unresolved, 1 = off, 2 = on.
+static XUSERDEV_LOG_STATE: AtomicU8 = AtomicU8::new(0);
+static XUSERDEV_LOG_LINES: AtomicUsize = AtomicUsize::new(0);
+
+fn xuserdev_log_value(value: Option<&std::ffi::OsStr>) -> bool {
+    value == Some(std::ffi::OsStr::new("1"))
+}
+
+fn xuserdev_log_enabled() -> bool {
+    match XUSERDEV_LOG_STATE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let enabled = xuserdev_log_value(std::env::var_os("XENORA_XUSERDEV_LOG").as_deref());
+            XUSERDEV_LOG_STATE.store(u8::from(enabled) + 1, Ordering::Relaxed);
+            enabled
+        }
+    }
+}
+
+/// Claim one log line: the gate is open and the cap is not reached.
+fn xuserdev_claim_line() -> bool {
+    xuserdev_log_enabled()
+        && XUSERDEV_LOG_LINES.fetch_add(1, Ordering::Relaxed) < XUSERDEV_LOG_MAX_LINES
+}
+
+fn xuserdev_emit(line: String) {
+    eprintln!("{line}");
+}
+
+/// Bind-time discriminator for user-device slots 3-5 and game-UI slots
+/// 11-13: one line per slot naming the serving path chosen at bind
+/// (`local`, `aliased`, `alias-unlogged`, or `fallback`). Binding runs
+/// unconditionally before guest execution on the synthetic-runtime
+/// path, so on a gated run these lines prove the gate variable was
+/// alive in the guest process and which path each slot took; their
+/// presence with no following `phase=entry` line then isolates a
+/// guest that never called the slot (as opposed to a dead gate or a
+/// fallback whose callback never runs).
+fn xuserdev_bind_line(class: &str, slot: u8, op: &str, path: &str) {
+    if xuserdev_claim_line() {
+        xuserdev_emit(format!(
+            "[xuserdev] phase=bind class={class} slot={slot} op={op} path={path}"
+        ));
+    }
+}
+
+fn xuserdev_rc(result: &Result<u64, ExitReason>) -> String {
+    match result {
+        Ok(rc) => format!("{rc:#x}"),
+        Err(reason) => format!("fault:{reason:?}"),
+    }
+}
+
+fn xuserdev_opt_ptr(value: Option<u64>) -> String {
+    value.map_or_else(|| "unreadable".to_owned(), |value| format!("{value:#x}"))
+}
+
+/// The token a register call just wrote through its out-pointer:
+/// reported only on the `S_OK` answer the named handler returns after
+/// storing the registration (`xuser::XUsers` registry membership
+/// itself is not observable from this module).
+fn xuserdev_written_token(
+    memory: &GuestMemory,
+    token_out: Option<u64>,
+    result: &Result<u64, ExitReason>,
+) -> String {
+    if !matches!(result, Ok(0)) {
+        return "none".to_owned();
+    }
+    match token_out {
+        Some(0) | None => "none".to_owned(),
+        Some(at) => memory
+            .read_u64(at)
+            .map_or_else(|_| "unreadable".to_owned(), |token| format!("{token:#x}")),
+    }
+}
+
+/// Drop `this` exactly as dispatch's method shift does for an aliased
+/// slot (`imports::method_arguments`, which is not exported): register
+/// arguments shift left, the first stack argument is read into r9 only
+/// when the handler takes a fifth argument (arity 4), other r9 values
+/// are cleared, and rsp advances one slot.
+fn xuserdev_shifted(
+    args: &Win64Args,
+    memory: &GuestMemory,
+    arity: u8,
+) -> Result<Win64Args, ExitReason> {
+    let r9 = if arity >= 4 {
+        args.get(4, memory).map_err(fault)?
+    } else {
+        0
+    };
+    Ok(Win64Args {
+        rcx: args.rdx,
+        rdx: args.r8,
+        r8: args.r9,
+        r9,
+        rsp: args
+            .rsp
+            .checked_add(8)
+            .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?,
+    })
+}
+
+/// Register user-device slot 4 or 5 as a logging wrapper around the
+/// named association handler, in place of `register_method_alias`:
+/// the alias shares the handler closure directly, leaving no host code
+/// of ours on the call to log the entry arguments or the issued token.
+/// The wrapper preserves the alias contract exactly — the same
+/// owned-object guard (`E_INVALIDARG` for a foreign object, before any
+/// stack read, as dispatch checks the guard before shifting), the
+/// same `xuserdev_shifted` argument shift, then the shared handler —
+/// so the only observable difference is the gated log lines. Callers
+/// keep the true alias for handlers dispatch treats specially
+/// (context/data services), which these two plain handlers are not.
+fn register_xuserdev_aliased_slot(
+    registry: &mut ImportRegistry,
+    name: &str,
+    status: ServiceStatus,
+    handler: ServiceHandler,
+    shared: Arc<Mutex<Inner>>,
+    slot: u8,
+    arity: u8,
+) {
+    registry.register_with_status(USER_DEVICE_SLOTS, name, status, move |args, cpu, memory| {
+        let entry = xuserdev_claim_line();
+        let token_out = if entry && slot == 4 {
+            args.get(4, memory).ok()
+        } else {
+            None
+        };
+        if entry {
+            if slot == 4 {
+                xuserdev_emit(format!(
+                    "[xuserdev] phase=entry class=user-device slot=4 op=register path=aliased \
+                         this={:#x} queue={:#x} context={:#x} callback={:#x} token_out={}",
+                    args.rcx,
+                    args.rdx,
+                    args.r8,
+                    args.r9,
+                    xuserdev_opt_ptr(token_out)
+                ));
+            } else {
+                xuserdev_emit(format!(
+                    "[xuserdev] phase=entry class=user-device slot=5 op=unregister path=aliased \
+                         this={:#x} token={:#x}",
+                    args.rcx, args.rdx
+                ));
+            }
+        }
+        if !owned(&shared, args.rcx) {
+            if xuserdev_claim_line() {
+                xuserdev_emit(format!(
+                    "[xuserdev] phase=exit class=user-device slot={slot} \
+                         op={} path=aliased rc={E_INVALIDARG:#x} guard=rejected-object",
+                    if slot == 4 { "register" } else { "unregister" }
+                ));
+            }
+            return Ok(E_INVALIDARG);
+        }
+        let shifted = match xuserdev_shifted(args, memory, arity) {
+            Ok(shifted) => shifted,
+            Err(reason) => {
+                if xuserdev_claim_line() {
+                    xuserdev_emit(format!(
+                        "[xuserdev] phase=exit class=user-device slot={slot} \
+                             op={} path=aliased rc=fault:{reason:?}",
+                        if slot == 4 { "register" } else { "unregister" }
+                    ));
+                }
+                return Err(reason);
+            }
+        };
+        let result = handler(&shifted, cpu, memory);
+        if xuserdev_claim_line() {
+            if slot == 4 {
+                xuserdev_emit(format!(
+                    "[xuserdev] phase=exit class=user-device slot=4 op=register path=aliased \
+                         rc={} token={}",
+                    xuserdev_rc(&result),
+                    xuserdev_written_token(memory, token_out, &result)
+                ));
+            } else {
+                xuserdev_emit(format!(
+                    "[xuserdev] phase=exit class=user-device slot=5 op=unregister path=aliased \
+                         rc={}",
+                    xuserdev_rc(&result)
+                ));
+            }
+        }
+        result
+    });
 }
 
 /// Whether an initialization rejection with this occurrence number (for one
@@ -2447,7 +2660,9 @@ fn offline_user_xuid(state_ref: &std::sync::Weak<ServicesState>) -> Result<u64, 
     };
     let mut users = state.xusers.lock().expect("XUser state");
     let handle = users.find_for_device_handle()?;
-    users.user(handle).and_then(super::super::xuser::synthetic_id)
+    users
+        .user(handle)
+        .and_then(super::super::xuser::synthetic_id)
 }
 
 /// Game-UI player-picker result count `(this, block, &u32 count)`:
@@ -4085,37 +4300,97 @@ impl PrivateRuntimeApi {
                     Ok(())
                 }
                 11 => {
+                    xuserdev_bind_line("game-ui", 11, "picker-async", "local");
                     let state_ref = state_ref.clone();
                     registry.register_with_status(
                         GAMEUI_SLOTS,
                         name,
                         ServiceStatus::Partial,
                         move |args, _, memory| {
-                            async_complete(&shared, &state_ref, args, memory, args.rdx)
+                            if xuserdev_claim_line() {
+                                xuserdev_emit(format!(
+                                    "[xuserdev] phase=entry class=game-ui slot=11 \
+                                     op=picker-async this={:#x} block={:#x} r8={:#x} r9={:#x}",
+                                    args.rcx, args.rdx, args.r8, args.r9
+                                ));
+                            }
+                            let result =
+                                async_complete(&shared, &state_ref, args, memory, args.rdx);
+                            if xuserdev_claim_line() {
+                                xuserdev_emit(format!(
+                                    "[xuserdev] phase=exit class=game-ui slot=11 \
+                                     op=picker-async rc={}",
+                                    xuserdev_rc(&result)
+                                ));
+                            }
+                            result
                         },
                     );
                     Ok(())
                 }
                 12 => {
+                    xuserdev_bind_line("game-ui", 12, "picker-count", "local");
                     let state_ref = state_ref.clone();
                     registry.register_with_status(
                         GAMEUI_SLOTS,
                         name,
                         ServiceStatus::Partial,
                         move |args, _, memory| {
-                            gameui_picker_count(&shared, &state_ref, args, memory)
+                            if xuserdev_claim_line() {
+                                xuserdev_emit(format!(
+                                    "[xuserdev] phase=entry class=game-ui slot=12 \
+                                     op=picker-count this={:#x} block={:#x} count_out={:#x}",
+                                    args.rcx, args.rdx, args.r8
+                                ));
+                            }
+                            let result = gameui_picker_count(&shared, &state_ref, args, memory);
+                            if xuserdev_claim_line() {
+                                xuserdev_emit(format!(
+                                    "[xuserdev] phase=exit class=game-ui slot=12 \
+                                     op=picker-count rc={}",
+                                    xuserdev_rc(&result)
+                                ));
+                            }
+                            result
                         },
                     );
                     Ok(())
                 }
                 13 => {
+                    xuserdev_bind_line("game-ui", 13, "picker-result", "local");
                     let state_ref = state_ref.clone();
                     registry.register_with_status(
                         GAMEUI_SLOTS,
                         name,
                         ServiceStatus::Partial,
                         move |args, _, memory| {
-                            gameui_picker_result(&shared, &state_ref, args, memory)
+                            let entry = xuserdev_claim_line();
+                            let used = if entry {
+                                args.get(4, memory).ok()
+                            } else {
+                                None
+                            };
+                            if entry {
+                                xuserdev_emit(format!(
+                                    "[xuserdev] phase=entry class=game-ui slot=13 \
+                                     op=picker-result this={:#x} block={:#x} \
+                                     buffer_count={:#x} buffer={:#x} used={}",
+                                    args.rcx,
+                                    args.rdx,
+                                    args.r8,
+                                    args.r9,
+                                    xuserdev_opt_ptr(used)
+                                ));
+                            }
+                            let result = gameui_picker_result(&shared, &state_ref, args, memory);
+                            if xuserdev_claim_line() {
+                                xuserdev_emit(format!(
+                                    "[xuserdev] phase=exit class=game-ui slot=13 \
+                                     op=picker-result rc={}",
+                                    xuserdev_rc(&result)
+                                ));
+                            }
+                            result
                         },
                     );
                     Ok(())
@@ -4910,11 +5185,19 @@ impl PrivateRuntimeApi {
         // Slots 3-5 (0x18/0x20/0x28) of the reference device vtable:
         // find-user-for-device (any device pairs with the offline
         // signed-in user, as on the reference "press A" screen), and
-        // association-changed register/unregister (token only; the
-        // callback never runs because the association never changes
-        // after that pairing). The reference vtable has no
-        // duplicate/close/compare slots — those are the main user
-        // vtable's slots 3-5, already served by the user class above.
+        // association-changed register/unregister. When the named
+        // `XUserRegisterForDeviceAssociationChanged` export is
+        // registered (the standard services), slots 4/5 alias it and
+        // its unregister companion exactly as the gamertag slot above
+        // aliases `XUserGetGamertag`: `register_method_alias` drops
+        // `this`, so the named handler stores `(queue, context,
+        // callback)` in the `XUsers` association registry and the
+        // callback is queued `(context, change)` when a noted device
+        // is associated at sign-in. Without the named exports the
+        // former token-only fallback remains (its callback never
+        // runs). The reference vtable has no duplicate/close/compare
+        // slots — those are the main user vtable's slots 3-5, already
+        // served by the user class above.
         let state_ref = self
             .inner
             .lock()
@@ -4929,34 +5212,180 @@ impl PrivateRuntimeApi {
             InterfaceClass::UserDevice,
             |registry, slot, name, shared| match slot {
                 3 => {
+                    xuserdev_bind_line("user-device", 3, "find", "local");
                     let state_ref = state_ref.clone();
                     registry.register_with_status(
                         USER_DEVICE_SLOTS,
                         name,
                         ServiceStatus::Partial,
                         move |args, _, memory| {
-                            user_find_for_device(&shared, &state_ref, args, memory)
+                            if xuserdev_claim_line() {
+                                xuserdev_emit(format!(
+                                    "[xuserdev] phase=entry class=user-device slot=3 op=find \
+                                     path=local this={:#x} device={:#x} out={:#x}",
+                                    args.rcx, args.rdx, args.r8
+                                ));
+                            }
+                            let result = user_find_for_device(&shared, &state_ref, args, memory);
+                            if xuserdev_claim_line() {
+                                let handle = match &result {
+                                    Ok(rc) if *rc == S_OK => memory.read_u64(args.r8).map_or_else(
+                                        |_| "unreadable".to_owned(),
+                                        |handle| format!("{handle:#x}"),
+                                    ),
+                                    _ => "none".to_owned(),
+                                };
+                                xuserdev_emit(format!(
+                                    "[xuserdev] phase=exit class=user-device slot=3 op=find \
+                                     path=local rc={} handle={}",
+                                    xuserdev_rc(&result),
+                                    handle
+                                ));
+                            }
+                            result
                         },
                     );
                     Ok(())
                 }
+                // Slot 4 (0x20): `(this, queue, context, callback,
+                // &token)` — the named export's four arguments after
+                // `this`, with `&token` on the first stack slot (the
+                // fallback's `register_token_at(..., 4)` token index).
+                // Aliased, the callback/context/queue reach the
+                // `XUsers` association registry instead of being
+                // discarded, so a title waiting on the association
+                // callback is woken when its device is associated.
+                // The aliased slot is served by the logging wrapper
+                // around the same named handler (see
+                // `register_xuserdev_aliased_slot`); a named handler
+                // dispatch treats specially (context/data service)
+                // keeps the true method alias, unlogged.
                 4 => {
-                    registry.register_with_status(
-                        USER_DEVICE_SLOTS,
-                        name,
-                        ServiceStatus::Partial,
-                        move |args, _, memory| register_token_at(&shared, args, memory, 4),
-                    );
-                    Ok(())
+                    let named = registry
+                        .binding(DLL, "XUserRegisterForDeviceAssociationChanged")
+                        .filter(|handler| !handler.context_service && !handler.data_import)
+                        .map(|handler| (Arc::clone(&handler.handler), handler.status));
+                    if let Some((handler, status)) = named {
+                        xuserdev_bind_line("user-device", 4, "register", "aliased");
+                        register_xuserdev_aliased_slot(
+                            registry, name, status, handler, shared, 4, 4,
+                        );
+                        Ok(())
+                    } else if registry
+                        .service_index(DLL, "XUserRegisterForDeviceAssociationChanged")
+                        .is_some()
+                    {
+                        xuserdev_bind_line("user-device", 4, "register", "alias-unlogged");
+                        let guard = object_guard(&shared);
+                        registry
+                            .register_method_alias(
+                                USER_DEVICE_SLOTS,
+                                name,
+                                DLL,
+                                "XUserRegisterForDeviceAssociationChanged",
+                                4,
+                                guard,
+                            )
+                            .map_err(|_| "interface slot registration conflict")?;
+                        Ok(())
+                    } else {
+                        xuserdev_bind_line("user-device", 4, "register", "fallback");
+                        registry.register_with_status(
+                            USER_DEVICE_SLOTS,
+                            name,
+                            ServiceStatus::Partial,
+                            move |args, _, memory| {
+                                let entry = xuserdev_claim_line();
+                                let token_out = if entry {
+                                    args.get(4, memory).ok()
+                                } else {
+                                    None
+                                };
+                                if entry {
+                                    xuserdev_emit(format!(
+                                        "[xuserdev] phase=entry class=user-device slot=4 \
+                                         op=register path=fallback this={:#x} queue={:#x} \
+                                         context={:#x} callback={:#x} token_out={}",
+                                        args.rcx,
+                                        args.rdx,
+                                        args.r8,
+                                        args.r9,
+                                        xuserdev_opt_ptr(token_out)
+                                    ));
+                                }
+                                let result = register_token_at(&shared, args, memory, 4);
+                                if xuserdev_claim_line() {
+                                    xuserdev_emit(format!(
+                                        "[xuserdev] phase=exit class=user-device slot=4 \
+                                         op=register path=fallback rc={} token={}",
+                                        xuserdev_rc(&result),
+                                        xuserdev_written_token(memory, token_out, &result)
+                                    ));
+                                }
+                                result
+                            },
+                        );
+                        Ok(())
+                    }
                 }
+                // Slot 5 (0x28): `(this, token)`, the named unregister's
+                // single argument after `this`. Aliased, it removes the
+                // registration (cancelling any queued delivery) that
+                // slot 4 stored, instead of leaving it live.
                 5 => {
-                    registry.register_with_status(
-                        USER_DEVICE_SLOTS,
-                        name,
-                        ServiceStatus::Partial,
-                        move |args, _, _| Ok(slot_unregister(&shared, args)),
-                    );
-                    Ok(())
+                    let named = registry
+                        .binding(DLL, "XUserUnregisterForDeviceAssociationChanged")
+                        .filter(|handler| !handler.context_service && !handler.data_import)
+                        .map(|handler| (Arc::clone(&handler.handler), handler.status));
+                    if let Some((handler, status)) = named {
+                        xuserdev_bind_line("user-device", 5, "unregister", "aliased");
+                        register_xuserdev_aliased_slot(
+                            registry, name, status, handler, shared, 5, 1,
+                        );
+                        Ok(())
+                    } else if registry
+                        .service_index(DLL, "XUserUnregisterForDeviceAssociationChanged")
+                        .is_some()
+                    {
+                        xuserdev_bind_line("user-device", 5, "unregister", "alias-unlogged");
+                        let guard = object_guard(&shared);
+                        registry
+                            .register_method_alias(
+                                USER_DEVICE_SLOTS,
+                                name,
+                                DLL,
+                                "XUserUnregisterForDeviceAssociationChanged",
+                                1,
+                                guard,
+                            )
+                            .map_err(|_| "interface slot registration conflict")?;
+                        Ok(())
+                    } else {
+                        xuserdev_bind_line("user-device", 5, "unregister", "fallback");
+                        registry.register_with_status(
+                            USER_DEVICE_SLOTS,
+                            name,
+                            ServiceStatus::Partial,
+                            move |args, _, _| {
+                                if xuserdev_claim_line() {
+                                    xuserdev_emit(format!(
+                                        "[xuserdev] phase=entry class=user-device slot=5 \
+                                         op=unregister path=fallback this={:#x} token={:#x}",
+                                        args.rcx, args.rdx
+                                    ));
+                                }
+                                let rc = slot_unregister(&shared, args);
+                                if xuserdev_claim_line() {
+                                    xuserdev_emit(format!(
+                                        "[xuserdev] phase=exit class=user-device slot=5 \
+                                         op=unregister path=fallback rc={rc:#x}"
+                                    ));
+                                }
+                                Ok(rc)
+                            },
+                        );
+                        Ok(())
+                    }
                 }
                 _ => {
                     register_stub_slot(registry, USER_DEVICE_SLOTS, name, shared);
@@ -6948,7 +7377,7 @@ mod tests {
 
     #[test]
     fn user_device_class_is_served_and_pairs_any_device_with_the_offline_user() {
-        let (_state, registry, _private, mut memory) = setup();
+        let (state, registry, _private, mut memory) = setup();
         let object = acquire_pair(&registry, &mut memory, &USER_DEVICE_CLASS, &USER_DEVICE_IID);
         assert_vtable_complete(&memory, object, USER_DEVICE_VTABLE_SLOTS);
         // Slot 3 (0x18) find-user-for-device: any device — here an
@@ -6981,11 +7410,165 @@ mod tests {
             dispatch_slot(&registry, &mut memory, object, 3, 0, 0, 0, 0),
             E_POINTER
         );
-        // Slot 4 (0x20) register association-changed: token only.
+        // Slot 4 (0x20) register association-changed:
+        // `(this, queue, context, callback, &token)`. With the named
+        // export registered (the standard services in `setup`), the
+        // slot aliases it, so a null callback is the named handler's
+        // `E_INVALIDARG` and a real `(queue, context, callback)` is
+        // stored in the `XUsers` association registry — not discarded
+        // behind a token-only stub.
         assert_eq!(
-            dispatch_slot(&registry, &mut memory, object, 4, 0, 0, 0, 0x10110),
+            dispatch_slot(&registry, &mut memory, object, 4, 0, 0xabc, 0, 0x10120),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, object, 4, 0, 0xabc, 0x5000, 0x10120),
             S_OK
         );
-        assert_ne!(memory.read_u64(0x10110).unwrap(), 0);
+        let token = memory.read_u64(0x10120).unwrap();
+        assert_ne!(token, 0);
+
+        // The stored callback fires on association: noting a device
+        // before sign-in only records it (no user to associate yet,
+        // nothing queued), then the named sign-in (`XUserAddResult`)
+        // associates the noted device and queues the delivery.
+        let port_empty = |state: &ServicesState| {
+            let mut queues = state.gdk_queues.lock().unwrap();
+            let queue = queues.ensure_process_queue();
+            queues.port_is_empty(queue, 1).unwrap()
+        };
+        assert!(
+            state
+                .xusers
+                .lock()
+                .unwrap()
+                .note_gamepad_device([7u8; 32])
+                .is_empty()
+        );
+        assert!(port_empty(&state));
+        let block = 0x10300;
+        let output = 0x10380;
+        memory.write_u64(block, 0).unwrap();
+        assert_eq!(
+            call(&registry, &mut memory, "XUserAddAsync", [0, block, 0, 0]),
+            S_OK
+        );
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                "XUserAddResult",
+                [block, output, 0, 0]
+            ),
+            S_OK
+        );
+        assert!(!port_empty(&state));
+
+        // Slot 5 (0x28) unregister association-changed: `(this,
+        // token)` aliases the named unregister, which removes the
+        // registration and cancels its still-queued delivery.
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, object, 5, token, 0, 0, 0),
+            1
+        );
+        assert!(port_empty(&state));
+    }
+
+    #[test]
+    fn xuserdev_log_gate_accepts_only_the_literal_one() {
+        assert!(xuserdev_log_value(Some(std::ffi::OsStr::new("1"))));
+        assert!(!xuserdev_log_value(Some(std::ffi::OsStr::new("0"))));
+        assert!(!xuserdev_log_value(Some(std::ffi::OsStr::new("true"))));
+        assert!(!xuserdev_log_value(None));
+    }
+
+    /// With the `[xuserdev]` gate forced on in-process, slots 3/4/5 and
+    /// game-UI slots 11-13 answer exactly as the unset-gate test above
+    /// (`user_device_class_is_served_and_pairs_any_device_with_the_
+    /// offline_user` and `gameui_player_picker_completes_with_the_
+    /// offline_user`) expects: the logging wrappers (including the
+    /// aliased-handler wrapper for slots 4/5) change no return value,
+    /// written handle/token, or picker result. The env gate latches on
+    /// first use process-wide, so the test drives the same atomic the
+    /// gate reads instead of mutating the environment; lines go to the
+    /// test capture, and the assertions are on returns only, so other
+    /// tests running in parallel during the forced-on window cannot
+    /// disturb them (their lines merely claim cap budget).
+    #[test]
+    fn xuserdev_logging_does_not_alter_slot_returns() {
+        XUSERDEV_LOG_STATE.store(2, Ordering::Relaxed);
+        XUSERDEV_LOG_LINES.store(0, Ordering::Relaxed);
+        let (_state, registry, _private, mut memory) = setup();
+        let object = acquire_pair(&registry, &mut memory, &USER_DEVICE_CLASS, &USER_DEVICE_IID);
+        assert_eq!(
+            dispatch_slot(
+                &registry,
+                &mut memory,
+                object,
+                3,
+                0xdead_0000,
+                0x10110,
+                0,
+                0
+            ),
+            S_OK
+        );
+        let paired = memory.read_u64(0x10110).unwrap();
+        assert_ne!(paired, 0);
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, object, 4, 0, 0xabc, 0, 0x10120),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, object, 4, 0, 0xabc, 0x5000, 0x10120),
+            S_OK
+        );
+        let token = memory.read_u64(0x10120).unwrap();
+        assert_ne!(token, 0);
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, object, 5, token, 0, 0, 0),
+            1
+        );
+        let ui_object = acquire_pair(&registry, &mut memory, &GAMEUI_CLASS, &GAMEUI_IID);
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, ui_object, 11, 0x10180, 0, 0, 0),
+            S_OK
+        );
+        assert_eq!(
+            dispatch_slot(
+                &registry,
+                &mut memory,
+                ui_object,
+                12,
+                0x10180,
+                0x10190,
+                0,
+                0
+            ),
+            S_OK
+        );
+        assert_eq!(memory.read_u32(0x10190).unwrap(), 1);
+        assert_eq!(
+            dispatch_slot(
+                &registry,
+                &mut memory,
+                ui_object,
+                13,
+                0x10180,
+                1,
+                0x10198,
+                0x101a0
+            ),
+            S_OK
+        );
+        assert_eq!(memory.read_u32(0x101a0).unwrap(), 1);
+        // The six bind lines (user-device 3/4/5, game-UI 11/12/13)
+        // claimed at `setup()` plus entry+exit lines for every
+        // dispatched call above (7 calls) claimed at least 20 lines.
+        assert!(
+            XUSERDEV_LOG_LINES.load(Ordering::Relaxed) >= 20,
+            "logging claims were not taken"
+        );
+        XUSERDEV_LOG_STATE.store(1, Ordering::Relaxed);
     }
 }

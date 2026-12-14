@@ -68,9 +68,14 @@ pub(super) fn heap_alloc_typed(
     {
         return Ok(0);
     }
-    Ok(memory
+    let result = memory
         .map_heap_allocation(handle, size.max(1) as usize)
-        .unwrap_or(0))
+        .unwrap_or(0);
+    // Typed handlers receive no CPU/stack, so the caller PC is
+    // unavailable here; the capped line still names the service, the
+    // requested size and the null-or-base answer for a >16 MiB attempt.
+    crate::memory::trace_large_guest_allocation("heap-alloc", size, None, result);
+    Ok(result)
 }
 
 /// HeapReAlloc resizes a live allocation of a public heap with the same
@@ -204,8 +209,14 @@ pub(super) fn global_alloc_typed(
         return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
     }
     match memory.map_heap_allocation(PROCESS_HEAP, size.max(1) as usize) {
-        Ok(address) => Ok(address),
-        Err(_) => state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0),
+        Ok(address) => {
+            crate::memory::trace_large_guest_allocation("global-alloc", size, None, address);
+            Ok(address)
+        }
+        Err(_) => {
+            crate::memory::trace_large_guest_allocation("global-alloc", size, None, 0);
+            state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0)
+        }
     }
 }
 

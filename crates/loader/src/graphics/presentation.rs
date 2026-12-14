@@ -801,17 +801,33 @@ fn compose_present_planes_or_base_owned(
 /// first. Shared by the sampled FRAME-CONTENT whole-frame line and the
 /// per-plane lines so both hash identically.
 fn present_plane_content_hash(pixels: &[u8]) -> (u64, bool) {
+    let (hash, varied, _) = present_plane_content_stats(pixels);
+    (hash, varied)
+}
+
+/// [`present_plane_content_hash`] plus the count of texels whose RGB
+/// channels are not all zero (alpha ignored, so opaque black
+/// `[0, 0, 0, 255]` counts as black). The hash/varied pair alone
+/// cannot tell a mostly-black frame with a small varied region from
+/// a fully painted one — the `f0db…` shape in wr111, where the
+/// presented plane hash matched the draw hash exactly yet captured
+/// frames were black — so the sampled traces carry this count too.
+/// Only computed on the sampled/trace-gated paths that call it, never
+/// as an unconditional per-present walk.
+fn present_plane_content_stats(pixels: &[u8]) -> (u64, bool, usize) {
     let mut hash = 0xcbf29ce484222325u64;
     let mut varied = false;
+    let mut nonblack = 0usize;
     if let Some(first) = pixels.get(..4) {
         for p in pixels.chunks_exact(4) {
             varied |= p != first;
+            nonblack += usize::from(p[0] | p[1] | p[2] != 0);
             for &b in p {
                 hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
             }
         }
     }
-    (hash, varied)
+    (hash, varied, nonblack)
 }
 
 /// Pixel conversion a present snapshot needs to reach the presenter's
@@ -876,6 +892,13 @@ fn present_pixel_conversion(
         }
         (Some(TextureFormat::Rgba16Float), 0 | 10) => Ok(C::Rgba16Float),
         (Some(TextureFormat::R8Unorm), 0 | 61) => Ok(C::R8),
+        // Block-compressed textures are sampled sources, never presentable
+        // planes: their packed blocks are not RGBA8 plane bytes, so name
+        // the refusal instead of the generic format/disagreement error.
+        (Some(TextureFormat::Bc1Unorm | TextureFormat::Bc3Unorm | TextureFormat::Bc7Unorm), _)
+        | (None, 71 | 77 | 98) => Err(
+            "block-compressed (BC1/BC3/BC7) texture is not a presentable plane; present an uncompressed format instead",
+        ),
         (Some(_), _) => Err("texture format unsupported at present (or dxgi_format disagrees)"),
         (None, 61) => Ok(C::R8),
         (None, 28 | 29) => Ok(C::Rgba8),
@@ -889,8 +912,12 @@ fn present_pixel_conversion(
 
 /// Convert native snapshot bytes to RGBA8 (`width`×`height` texels).
 /// Returns `None` when the byte length is not exactly the format's
-/// texel width times the texel count; admission checks this first, so a
-/// `None` here is a defensive guard, not an expected path.
+/// texel width times the texel count. Admission validates `shadow_len`
+/// against the extent, not the source length, so a bind-dropped shadow
+/// (`data` shorter than `shadow_len`) reaches here as an expected
+/// `None`; the present admission loop names that case (or recovers the
+/// drawn pixels from `last_presentation`) instead of treating it as a
+/// format failure.
 fn convert_present_plane_pixels(
     conversion: PresentPixelConversion,
     raw: &[u8],
@@ -935,6 +962,24 @@ fn convert_present_plane_pixels(
         }
     }
     Some(out)
+}
+
+/// [`convert_present_plane_pixels`] over an owned raw buffer: the RGBA8
+/// identity case returns the buffer itself instead of copying it into a
+/// second allocation (the live-guest read already produced a fresh
+/// buffer, so the identity convert was a wasted full-frame memcpy).
+/// Every other conversion delegates to the slice form unchanged.
+fn convert_present_plane_pixels_owned(
+    conversion: PresentPixelConversion,
+    raw: Vec<u8>,
+    width: usize,
+    height: usize,
+) -> Option<Vec<u8>> {
+    if conversion == PresentPixelConversion::Rgba8 {
+        let texels = width.checked_mul(height)?;
+        return (raw.len() == texels.checked_mul(4)?).then_some(raw);
+    }
+    convert_present_plane_pixels(conversion, &raw, width, height)
 }
 
 /// Decode one IEEE 754 binary16 value to `f32`.
@@ -1962,12 +2007,17 @@ impl GraphicsContext {
         // was asked to present, before admission filtering. The encoded
         // count logged alongside it is the admitted snapshot count.
         let requested_plane_count = planes.len();
-        // Frame boundary: release loader-held ABI prepared states so
-        // retained MTL pipeline states stay bounded by the Metal
-        // prepared cache cap instead of every pipeline ever compiled.
-        // This frame's draws already executed; next frame re-prepares
-        // from the retained MSL on demand.
-        self.release_abi_pipeline_prepared();
+        // Release loader-held ABI prepared states only when their
+        // charged bytes reach the registry budget (the same gate as
+        // `bump_rdna2_pipelines_version`): the dominant V44/V36 entries
+        // compile with `prepared: None`, so an unconditional release
+        // scanned every registered pipeline on each present and freed
+        // nothing. Handle death drops entries in
+        // `destroy_rdna2_pipeline`; released ABI states re-prepare
+        // from retained MSL/descriptor on next draw.
+        if self.rdna2_pipelines.prepared_bytes >= PipelineRegistry::BUDGET {
+            self.release_abi_pipeline_prepared();
+        }
         let q = self
             .queues
             .get(&queue)
@@ -2054,15 +2104,23 @@ impl GraphicsContext {
             present_resolved: bool,
             content_hash: u64,
             content_varied: bool,
+            content_nonblack: usize,
+            first_texel: [u8; 4],
+            source: &'static str,
             genuine_draw: bool,
             conversion: PresentPixelConversion,
         }
         // Sampled like the FRAME-CONTENT block below: hashing at snapshot
         // time (before a single-plane snapshot's pixels are taken for the
-        // presenter) only pays on the frames that will log it.
+        // presenter) only pays on the frames that will log it. The first
+        // eight presents are always sampled (in addition to seq 1 and
+        // every 120th) so the early-draw-to-present transition — wr111
+        // drew the splash quad into both planes in the first two frames
+        // and only the strip draw thereafter — is hashed at the snapshot
+        // hop instead of reading `sampled-skip` for exactly those frames.
         let frame_content_sampled = std::env::var_os("XENORA_PHOENIX_V36_8_FRAME_CONTENT")
             .is_some_and(|v| v == "1")
-            && matches!(self.present_sequence.checked_add(1), Some(seq) if seq == 1 || seq % 120 == 0);
+            && matches!(self.present_sequence.checked_add(1), Some(seq) if seq <= 8 || seq % 120 == 0);
         let now = monotonic_nanos();
         // larp selects the base on every guest plane, then shows nothing
         // when that plane's resource is not host-known (`queue::present`).
@@ -2154,14 +2212,41 @@ impl GraphicsContext {
                 continue;
             }
             let conversion = conversion.unwrap();
+            // Snapshot fields are captured before the conversion attempt
+            // so the dropped-shadow recovery below can re-materialize the
+            // shadow through `get_mut` without a live `r` borrow.
+            let snap_dxgi_format = r.dxgi_format;
+            let snap_texture_format = r.texture_format;
+            let snap_data_len = r.data.len();
+            let snap_shadow_len = r.shadow_len as usize;
+            let snap_draws = r.draw_count_since_present;
+            let snap_rendered_epoch = r.rendered_epoch;
+            let snap_presented_epoch = r.presented_epoch;
+            let snap_guest_write_epoch = r.guest_write_epoch;
+            let snap_presented_guest_epoch = r.presented_guest_epoch;
+            let snap_clear_epoch = r.phoenix_v36_4_clear_epoch;
+            let snap_last_submitted_ns = r.last_submitted_ns;
+            let snap_last_gpu_completed_ns = r.last_gpu_completed_ns;
+            let snap_render_produced = Self::resource_is_render_produced(r);
             // CPU-written planes: live-read guest bytes (the shadow is
             // creation-time zeros). Render-produced planes and the
             // no-memory (test) path keep shadow semantics.
-            let live_guest = matches!(memory, Some(_))
-                && effective_backing.is_some()
-                && !Self::resource_is_render_produced(r);
-            let raw_pixels: Vec<u8> = if live_guest {
-                let mut buf = vec![0u8; r.shadow_len as usize];
+            let live_guest =
+                matches!(memory, Some(_)) && effective_backing.is_some() && !snap_render_produced;
+            let genuine_draw = (snap_draws > 0
+                && snap_rendered_epoch > snap_presented_epoch
+                && snap_last_submitted_ns <= snap_last_gpu_completed_ns
+                && snap_last_gpu_completed_ns <= now)
+                || (live_guest && snap_guest_write_epoch > snap_presented_guest_epoch);
+            // Convert straight from the source bytes: the shadow path
+            // previously cloned `r.data` into `raw_pixels` and then copied
+            // it again into the converted allocation (two full-frame
+            // memcpy + allocation pairs per plane per present). The
+            // live-guest buffer moves through the identity conversion
+            // instead of being copied a second time.
+            let mut live_read_failed = false;
+            let converted = if live_guest {
+                let mut buf = vec![0u8; snap_shadow_len];
                 match Self::read_resource_with_backing(
                     r,
                     memory.expect("live_guest implies memory"),
@@ -2169,47 +2254,135 @@ impl GraphicsContext {
                     &mut buf,
                     effective_backing,
                 ) {
-                    Ok(()) => buf,
-                    Err(_) => r.data.clone(),
+                    Ok(()) => convert_present_plane_pixels_owned(conversion, buf, w, h),
+                    Err(_) => {
+                        live_read_failed = true;
+                        convert_present_plane_pixels(conversion, &r.data, w, h)
+                    }
                 }
             } else {
-                r.data.clone()
+                convert_present_plane_pixels(conversion, &r.data, w, h)
             };
-            let Some(pixels) = convert_present_plane_pixels(conversion, &raw_pixels, w, h) else {
+            // Dropped-shadow accounting: admission above validated
+            // `shadow_len` against the extent, but conversion validates
+            // the actual source length. A guest-backed plane bound
+            // through `bind_proven_guest_backing` (CLXVI display
+            // resources) has `data` cleared at bind while `shadow_len`
+            // is retained; a draw into such a plane does not
+            // re-materialize the shadow (the draw commit copies into
+            // `data` only when it is already full-length), so the
+            // shadow source converts as empty (wr105: handle 1037,
+            // 3840x2160 RGBA8, `data.len() = 0` vs
+            // `shadow_len = 3840*2160*4`). The drawn pixels survive in
+            // `last_presentation`, which `phoenix_v36_finish_list`
+            // publishes from the finished list's rendered output.
+            // Recover them only under fresh-draw evidence for this
+            // plane and an exact geometry/length match, then
+            // re-materialize the shadow so later presents and sampled
+            // reads see the same bytes through the shadow again.
+            let mut recovered_dropped_shadow = false;
+            let converted = if converted.is_none()
+                && conversion == PresentPixelConversion::Rgba8
+                && snap_data_len != snap_shadow_len
+                && snap_render_produced
+                && (snap_draws > 0 || snap_rendered_epoch > snap_presented_epoch)
+            {
+                let recovered = match self.last_presentation.lock() {
+                    Ok(pres) => (pres.width == w
+                        && pres.height == h
+                        && pres.draw_count > 0
+                        && pres.pixels.len() == snap_shadow_len)
+                        .then(|| pres.pixels.clone()),
+                    Err(_) => None,
+                };
+                recovered_dropped_shadow = recovered.is_some();
+                recovered
+            } else {
+                converted
+            };
+            let Some(pixels) = converted else {
+                let reason = if live_read_failed {
+                    "live guest read failed and shadow dropped (data shorter than shadow_len)"
+                } else if snap_data_len != snap_shadow_len {
+                    "shadow dropped at bind (data shorter than shadow_len); no shadow pixels to convert"
+                } else {
+                    "pixel conversion failed"
+                };
                 log_present_plane_rejection(
                     plane.resource,
-                    r.dxgi_format,
-                    r.texture_format,
-                    "pixel conversion failed",
+                    snap_dxgi_format,
+                    snap_texture_format,
+                    reason,
                 );
                 continue;
             };
+            if recovered_dropped_shadow {
+                if let Some(res) = self.resources.get_mut(&plane.resource)
+                    && res.data.len() != pixels.len()
+                {
+                    res.materialize_shadow();
+                    if res.data.len() == pixels.len() {
+                        res.data.copy_from_slice(&pixels);
+                    }
+                }
+                if present_log_once_new((
+                    plane.resource.to_u64(),
+                    u64::from(snap_dxgi_format),
+                    "dropped-shadow-recover",
+                )) {
+                    eprintln!(
+                        "[PHOENIX-PRESENT-DROPPED-SHADOW-RECOVER] handle={:?} size={}x{} draws={} rendered_epoch={} data_len={} shadow_len={}; presenting last_presentation pixels and re-materializing shadow (draw commit did not write the bind-dropped shadow)",
+                        plane.resource,
+                        w,
+                        h,
+                        snap_draws,
+                        snap_rendered_epoch,
+                        snap_data_len,
+                        snap_shadow_len
+                    );
+                }
+            }
             admitted.push(*plane);
-            let (content_hash, content_varied) = if frame_content_sampled {
-                present_plane_content_hash(&pixels)
+            let (content_hash, content_varied, content_nonblack) = if frame_content_sampled {
+                present_plane_content_stats(&pixels)
             } else {
-                (0, false)
+                (0, false, 0)
+            };
+            let first_texel: [u8; 4] = pixels.get(..4).and_then(|p| p.try_into().ok()).unwrap_or_default();
+            // Which byte source this snapshot was converted from, named
+            // on the sampled per-plane line so a black snapshot can be
+            // told apart by origin (host shadow after a draw commit,
+            // live guest bytes for a CPU-written plane, the
+            // dropped-shadow recovery, or the shadow fallback after a
+            // failed live read) without re-deriving it from epochs.
+            let source = if live_read_failed {
+                "shadow-after-live-read-failed"
+            } else if recovered_dropped_shadow {
+                "shadow-recovered"
+            } else if live_guest {
+                "live-guest"
+            } else {
+                "shadow"
             };
             snapshots.push(PlaneSnapshot {
                 handle: plane.resource,
                 width: w,
                 height: h,
                 pixels,
-                draws: r.draw_count_since_present,
-                rendered_epoch: r.rendered_epoch,
-                presented_epoch: r.presented_epoch,
-                guest_write_epoch: r.guest_write_epoch,
-                presented_guest_epoch: r.presented_guest_epoch,
-                clear_epoch: r.phoenix_v36_4_clear_epoch,
+                draws: snap_draws,
+                rendered_epoch: snap_rendered_epoch,
+                presented_epoch: snap_presented_epoch,
+                guest_write_epoch: snap_guest_write_epoch,
+                presented_guest_epoch: snap_presented_guest_epoch,
+                clear_epoch: snap_clear_epoch,
                 backing: effective_backing.unwrap_or(0),
                 present_resolved: false,
                 content_hash,
                 content_varied,
-                genuine_draw: (r.draw_count_since_present > 0
-                    && r.rendered_epoch > r.presented_epoch
-                    && r.last_submitted_ns <= r.last_gpu_completed_ns
-                    && r.last_gpu_completed_ns <= now)
-                    || (live_guest && r.guest_write_epoch > r.presented_guest_epoch),
+                content_nonblack,
+                first_texel,
+                source,
+                genuine_draw,
                 conversion,
             });
         }
@@ -2291,15 +2464,24 @@ impl GraphicsContext {
         // guest shape clears the display plane (draws=0, clear_epoch>0) and
         // draws the frame into a same-geometry retained target, issuing no
         // copy/resolve call anywhere in the stream. Present the last
-        // successful in-place draw's pixels for that clear-only plane,
-        // consuming the association exactly once. Any validation failure
-        // falls back to presenting the plane as-is.
+        // successful in-place draw's pixels for that clear-only plane
+        // (the selected base plane in a multi-plane present; overlays
+        // compose over the resolved base pixels below), consuming the
+        // association exactly once. Any validation failure falls back to
+        // presenting the plane as-is.
         //
         // Identity audit: the association is a single (handle, draw_seq)
         // slot stamped by the last successful in-place draw. Taking it at
-        // the first present that reaches this point — including a busy or
-        // multi-plane present, which cannot apply it — stops a draw from
-        // being bound to a plane presented frames later. Applying it still
+        // the first present that reaches this point — including a busy
+        // present, which cannot apply it — stops a draw from being bound
+        // to a plane presented frames later. A multi-plane present is
+        // eligible through its selected base plane: the validations below
+        // already key on `snapshots[base_index]` (clear-only, geometry,
+        // format, backing overlap, exact draw_seq), and the multi-plane
+        // composition below blends overlays over that same base snapshot,
+        // so resolving the base before composition applies the
+        // association in the present following the draw instead of
+        // expiring it unused. Applying it still
         // requires the entry found by handle to carry that exact draw_seq
         // (and still be the context's latest stamped draw), on this device,
         // non-depth, format 28, same geometry, with a unique backing base
@@ -2314,15 +2496,11 @@ impl GraphicsContext {
             .then(|| self.phoenix_v36_8_present_source.take())
             .flatten();
         if let Some((src_handle, seq)) = resolve_candidate {
-            if busy || planes.len() != 1 {
+            if busy {
                 eprintln!(
                     "[PHOENIX-V36.8-PRESENT-RESOLVE-REJECT] dst={:?} src={src_handle:?} draw_seq={seq} reason={}; presenting planes as-is (association consumed)",
                     snapshots[base_index].handle,
-                    if busy {
-                        "queue busy or work in flight"
-                    } else {
-                        "multi-plane present"
-                    }
+                    "queue busy or work in flight"
                 );
             } else {
                 let snapshot = &snapshots[base_index];
@@ -2421,23 +2599,39 @@ impl GraphicsContext {
                 }
                 match (raw, reject) {
                     (Some(bytes), _) => {
+                        // Move the readback allocation into the snapshot
+                        // and copy from there into the shadow: one
+                        // full-frame memcpy instead of copy-into-shadow
+                        // plus a clone into the snapshot. Final bytes in
+                        // both buffers are identical to the previous
+                        // order.
+                        let snapshot = &mut snapshots[base_index];
+                        let (dst_pre_hash, dst_pre_varied) =
+                            (snapshot.content_hash, snapshot.content_varied);
+                        snapshot.pixels = bytes;
+                        let byte_len = snapshot.pixels.len();
                         if let Some(r) = self.resources.get_mut(&dst) {
                             // A guest-backed plane's shadow may have been
                             // dropped at bind time; re-materialize it so
                             // the copy lands instead of panicking.
                             r.materialize_shadow();
-                            r.data.copy_from_slice(&bytes);
+                            r.data.copy_from_slice(&snapshot.pixels);
                         }
-                        let snapshot = &mut snapshots[base_index];
-                        let (dst_pre_hash, dst_pre_varied) =
-                            (snapshot.content_hash, snapshot.content_varied);
-                        snapshot.pixels = bytes.clone();
                         snapshot.draws += 1;
                         snapshot.genuine_draw = true;
                         snapshot.present_resolved = true;
+                        snapshot.source = "present-resolved";
+                        snapshot.first_texel = snapshot
+                            .pixels
+                            .get(..4)
+                            .and_then(|p| p.try_into().ok())
+                            .unwrap_or_default();
                         if frame_content_sampled {
-                            (snapshot.content_hash, snapshot.content_varied) =
-                                present_plane_content_hash(&bytes);
+                            (
+                                snapshot.content_hash,
+                                snapshot.content_varied,
+                                snapshot.content_nonblack,
+                            ) = present_plane_content_stats(&snapshot.pixels);
                         }
                         let (src_hash, src_varied) = if frame_content_sampled {
                             (snapshot.content_hash, snapshot.content_varied)
@@ -2445,8 +2639,7 @@ impl GraphicsContext {
                             (0, false)
                         };
                         eprintln!(
-                            "[PHOENIX-V36.8-PRESENT-RESOLVE] dst={dst:?} src={src_handle:?} src_base={src_base:#x} draw_seq={seq} samples={src_samples} bytes={} src_hash={src_hash:016x} src_varied={src_varied} dst_pre_hash={dst_pre_hash:016x} dst_pre_varied={dst_pre_varied} genuine_draw=true; experimental present-time association, no guest copy/resolve call",
-                            bytes.len()
+                            "[PHOENIX-V36.8-PRESENT-RESOLVE] dst={dst:?} src={src_handle:?} src_base={src_base:#x} draw_seq={seq} samples={src_samples} bytes={byte_len} src_hash={src_hash:016x} src_varied={src_varied} dst_pre_hash={dst_pre_hash:016x} dst_pre_varied={dst_pre_varied} genuine_draw=true; experimental present-time association, no guest copy/resolve call"
                         );
                     }
                     (None, reject) => {
@@ -2499,7 +2692,10 @@ impl GraphicsContext {
                     let live_now = matches!(memory, Some(_))
                         && effective_now != 0
                         && !Self::resource_is_render_produced(r);
-                    let raw_now: Vec<u8> = if live_now {
+                    // Same copy shape as admission: convert straight from
+                    // the source bytes, moving the live-guest buffer
+                    // through the identity conversion.
+                    let converted_now = if live_now {
                         let mut buf = vec![0u8; r.shadow_len as usize];
                         match Self::read_resource_with_backing(
                             r,
@@ -2508,19 +2704,29 @@ impl GraphicsContext {
                             &mut buf,
                             Some(effective_now),
                         ) {
-                            Ok(()) => buf,
-                            Err(_) => r.data.clone(),
+                            Ok(()) => convert_present_plane_pixels_owned(
+                                snapshot.conversion,
+                                buf,
+                                snapshot.width,
+                                snapshot.height,
+                            ),
+                            Err(_) => convert_present_plane_pixels(
+                                snapshot.conversion,
+                                &r.data,
+                                snapshot.width,
+                                snapshot.height,
+                            ),
                         }
                     } else {
-                        r.data.clone()
+                        convert_present_plane_pixels(
+                            snapshot.conversion,
+                            &r.data,
+                            snapshot.width,
+                            snapshot.height,
+                        )
                     };
-                    snapshot.pixels = convert_present_plane_pixels(
-                        snapshot.conversion,
-                        &raw_now,
-                        snapshot.width,
-                        snapshot.height,
-                    )
-                    .unwrap_or_else(|| snapshot.pixels.clone());
+                    snapshot.pixels =
+                        converted_now.unwrap_or_else(|| snapshot.pixels.clone());
                     snapshot.draws = r.draw_count_since_present;
                     snapshot.rendered_epoch = r.rendered_epoch;
                     snapshot.presented_epoch = r.presented_epoch;
@@ -2529,6 +2735,12 @@ impl GraphicsContext {
                     snapshot.clear_epoch = r.phoenix_v36_4_clear_epoch;
                     snapshot.backing = effective_now;
                     snapshot.present_resolved = false;
+                    snapshot.source = if live_now { "live-guest" } else { "shadow" };
+                    snapshot.first_texel = snapshot
+                        .pixels
+                        .get(..4)
+                        .and_then(|p| p.try_into().ok())
+                        .unwrap_or_default();
                     snapshot.genuine_draw = (r.draw_count_since_present > 0
                         && r.rendered_epoch > r.presented_epoch
                         && r.last_submitted_ns <= r.last_gpu_completed_ns
@@ -2536,8 +2748,11 @@ impl GraphicsContext {
                         || (live_now
                             && r.guest_write_epoch > r.presented_guest_epoch);
                     if frame_content_sampled {
-                        (snapshot.content_hash, snapshot.content_varied) =
-                            present_plane_content_hash(&snapshot.pixels);
+                        (
+                            snapshot.content_hash,
+                            snapshot.content_varied,
+                            snapshot.content_nonblack,
+                        ) = present_plane_content_stats(&snapshot.pixels);
                     }
                 }
             }
@@ -2660,11 +2875,16 @@ impl GraphicsContext {
         if std::env::var_os("XENORA_PHOENIX_V36_8_FRAME_CONTENT").is_some_and(|v| v == "1") {
             // Sampled: the serial FNV walk over a 4K frame costs tens of ms
             // on the guest thread (measured in the traced maintainer run).
-            // Hash seq 1 and every 120th frame; skipped frames say so.
-            if seq == 1 || seq % 120 == 0 {
-                let (hash, varied) = present_plane_content_hash(&pixels);
+            // Hash the first eight frames and every 120th frame; skipped
+            // frames say so. The first-eight arm matches the snapshot
+            // sampling above so the early splash frames are hashed at
+            // every hop instead of only at the draw.
+            if seq <= 8 || seq % 120 == 0 {
+                let (hash, varied, nonblack) = present_plane_content_stats(&pixels);
                 eprintln!(
-                    "[PHOENIX-V36.8-FRAME-CONTENT] hash={hash:016x} varied_pixels={varied} draws={total_draws}"
+                    "[PHOENIX-V36.8-FRAME-CONTENT] hash={hash:016x} varied_pixels={varied} draws={total_draws} nonblack_texels={nonblack} first_texel={:?} strided_level={}",
+                    pixels.get(..4),
+                    present_plane_strided_level(&pixels)
                 );
                 // Per-plane identity for the sampled frame: which handle
                 // actually supplied each plane, the epoch it was bound at
@@ -2679,7 +2899,7 @@ impl GraphicsContext {
                         snapshot.present_resolved,
                     );
                     eprintln!(
-                        "[PHOENIX-V36.8-FRAME-CONTENT-PLANE] seq={seq} plane={index} handle={:?} backing={:#x} rendered_epoch={} presented_epoch={} draws={} clear_epoch={} epoch_state={epoch_state} hash={:016x} varied_pixels={}",
+                        "[PHOENIX-V36.8-FRAME-CONTENT-PLANE] seq={seq} plane={index} handle={:?} backing={:#x} rendered_epoch={} presented_epoch={} draws={} clear_epoch={} epoch_state={epoch_state} hash={:016x} varied_pixels={} nonblack_texels={} first_texel={:?} strided_level={} source={}",
                         snapshot.handle,
                         snapshot.backing,
                         snapshot.rendered_epoch,
@@ -2688,6 +2908,10 @@ impl GraphicsContext {
                         snapshot.clear_epoch,
                         snapshot.content_hash,
                         snapshot.content_varied,
+                        snapshot.content_nonblack,
+                        snapshot.first_texel,
+                        plane_levels.get(index).map_or(0, |level| level.2),
+                        snapshot.source,
                     );
                     if epoch_state == "stale-repeat" {
                         eprintln!(
@@ -2708,7 +2932,7 @@ impl GraphicsContext {
         }
         // Per-present stderr line: sampled like FRAME-CONTENT above so
         // untraced steady-state presenting pays no formatting/IO cost.
-        if seq == 1 || seq % 120 == 0 {
+        if seq <= 8 || seq % 120 == 0 {
             eprintln!(
                 "[PHOENIX-V36.5-FRAME-EVIDENCE] sequence={seq} genuine_draw={genuine_draw} draws={total_draws} stale_epoch_planes={stale_planes:?}"
             );
@@ -2793,8 +3017,10 @@ impl GraphicsContext {
         if sync_interval > 4 {
             return Err(GraphicsError::Unsupported("invalid DXGI sync interval"));
         }
-        // Frame boundary release (see `present_display_planes`).
-        self.release_abi_pipeline_prepared();
+        // Budget-gated prepared release (see `present_display_planes`).
+        if self.rdna2_pipelines.prepared_bytes >= PipelineRegistry::BUDGET {
+            self.release_abi_pipeline_prepared();
+        }
         let sc = self
             .swapchains
             .get(&swapchain_id)
@@ -4209,6 +4435,26 @@ mod multiplane_present_tests {
     }
 
     #[test]
+    fn present_plane_stats_count_nonblack_rgb_texels() {
+        // Hand-derived: [0,0,0,255] is opaque black (not counted),
+        // [30,0,46,255] has nonzero RGB (counted), [0,0,0,0] is
+        // transparent black (not counted).
+        let pixels = [0, 0, 0, 255, 30, 0, 46, 255, 0, 0, 0, 0];
+        let (hash, varied, nonblack) = present_plane_content_stats(&pixels);
+        assert_eq!((hash, varied), present_plane_content_hash(&pixels));
+        assert!(varied);
+        assert_eq!(nonblack, 1);
+        // Uniform opaque black: hash equals the hash helper's, nothing
+        // varies, and no texel counts as non-black — the shape a
+        // varied=true hash alone cannot distinguish from a painted frame.
+        let black = [0, 0, 0, 255, 0, 0, 0, 255];
+        let (_, varied, nonblack) = present_plane_content_stats(&black);
+        assert!(!varied);
+        assert_eq!(nonblack, 0);
+        assert_eq!(present_plane_content_stats(&[]), (0xcbf29ce484222325, false, 0));
+    }
+
+    #[test]
     fn present_stale_epoch_snapshot_does_not_regress_presented_epoch() {
         // A plane whose snapshot rendered epoch is behind the epoch it
         // already presented (stale-repeat) is still presented as-is —
@@ -4364,7 +4610,7 @@ mod multiplane_present_tests {
     }
 
     #[test]
-    fn present_resolve_association_is_consumed_by_a_multiplane_present() {
+    fn present_resolve_multiplane_rejects_non_clear_only_base() {
         let _guard = PRESENT_RESOLVE_ENV_LOCK.lock().unwrap();
         let (mut g, queue, dst, src) = present_resolve_setup();
         let device = g.resources[&dst].device;
@@ -4386,13 +4632,58 @@ mod multiplane_present_tests {
         g.phoenix_v36_8_present_source = Some((src, 5));
         unsafe { std::env::set_var("XENORA_PHOENIX_V36_8_PRESENT_RESOLVE", "1") };
 
-        // A multi-plane present cannot apply the single-plane resolve; the
-        // stamp must expire here instead of binding a later present.
+        // A multi-plane present resolves through its selected base plane;
+        // here base selection picks the drawn HUD plane (fresh equal area
+        // over the demoted clear-only plane 0), which is not clear-only,
+        // so the usual validation rejects and consumes the stamp exactly
+        // once instead of binding a later present.
         g.present_display_planes(queue, &[plane(dst), plane(hud)])
             .unwrap();
         unsafe { std::env::remove_var("XENORA_PHOENIX_V36_8_PRESENT_RESOLVE") };
         assert!(g.phoenix_v36_8_present_source.is_none());
         assert_eq!(*seen.lock().unwrap(), vec![(vec![200u8; 16], 2, 2, 1)]);
+    }
+
+    #[test]
+    fn present_resolve_applies_to_base_plane_of_multiplane_present() {
+        let _guard = PRESENT_RESOLVE_ENV_LOCK.lock().unwrap();
+        let (mut g, queue, dst, src) = present_resolve_setup();
+        let device = g.resources[&dst].device;
+        // Transparent HUD overlay: composition leaves the base unchanged
+        // in either alpha mode, so the presented bytes prove the resolve.
+        let hud = presentable_plane(&mut g, device, 0x20000, 2, 2, &[0; 16], 1, 0, 1);
+        let seen = capturing_presenter(&mut g);
+        let plane = |guest_index, resource| PresentPlane {
+            guest_index,
+            token: 0,
+            count: 1,
+            resources_null: false,
+            resource,
+            colour_space: 0,
+        };
+        // Keep the clear-only dst (draws=0, clear_epoch=1 from the setup)
+        // as plane 0 base: a rendered epoch ahead of its presented epoch
+        // means it is not demotable, and the equal-area drawn HUD cannot
+        // displace it under the largest-drawn or fresh-equal-area rules
+        // (see `select_present_base_plane_with_rule`).
+        g.resources.get_mut(&dst).unwrap().rendered_epoch = 1;
+        g.phoenix_v36_8_draw_seq = 5;
+        g.phoenix_v16_msaa
+            .get_mut(&src)
+            .unwrap()
+            .phoenix_v36_8_draw_seq = 5;
+        g.phoenix_v36_8_present_source = Some((src, 5));
+        unsafe { std::env::set_var("XENORA_PHOENIX_V36_8_PRESENT_RESOLVE", "1") };
+
+        g.present_display_planes(queue, &[plane(0, dst), plane(1, hud)])
+            .unwrap();
+        unsafe { std::env::remove_var("XENORA_PHOENIX_V36_8_PRESENT_RESOLVE") };
+
+        // The stamped source bytes resolve the base plane before the HUD
+        // composes over it, and the association is consumed exactly once.
+        assert_eq!(*seen.lock().unwrap(), vec![(vec![77u8; 16], 2, 2, 1)]);
+        assert_eq!(g.resources[&dst].data, vec![77u8; 16]);
+        assert!(g.phoenix_v36_8_present_source.is_none());
     }
 
     #[test]
@@ -4473,6 +4764,18 @@ mod multiplane_present_tests {
         assert!(present_pixel_conversion(None, 90).is_err());
         assert!(present_pixel_conversion(None, 0).is_err());
         assert!(present_pixel_conversion(Some(TextureFormat::Bc1Unorm), 71).is_err());
+        // BC3/BC7 refuse by name, not by the generic wildcard message.
+        for (format, dxgi) in [
+            (TextureFormat::Bc3Unorm, 77),
+            (TextureFormat::Bc7Unorm, 98),
+        ] {
+            let reason = present_pixel_conversion(Some(format), dxgi).unwrap_err();
+            assert!(reason.contains("not a presentable plane"), "{reason}");
+            assert_eq!(
+                present_pixel_conversion(None, dxgi).unwrap_err(),
+                reason
+            );
+        }
         assert!(present_pixel_conversion(Some(TextureFormat::Rgba16Unorm), 11).is_err());
         assert!(present_pixel_conversion(Some(t), 10).is_err());
     }
@@ -4522,6 +4825,37 @@ mod multiplane_present_tests {
         // Exact-length guard.
         assert_eq!(convert_present_plane_pixels(C::Bgra8, &[0; 3], 1, 1), None);
         assert_eq!(convert_present_plane_pixels(C::Rgba8, &[0; 8], 1, 1), None);
+        // Owned form: RGBA8 identity passes the buffer through, other
+        // conversions delegate to the slice form byte-identically.
+        assert_eq!(
+            convert_present_plane_pixels_owned(C::Rgba8, vec![1, 2, 3, 4], 1, 1).unwrap(),
+            vec![1, 2, 3, 4]
+        );
+        assert_eq!(convert_present_plane_pixels_owned(C::Rgba8, vec![0; 8], 1, 1), None);
+        assert_eq!(
+            convert_present_plane_pixels_owned(C::Bgra8, vec![30, 20, 10, 255], 1, 1).unwrap(),
+            vec![10, 20, 30, 255]
+        );
+        // Reconstructed wr105 plane shape, scaled down: dxgi 28 identity
+        // over a 2x2 RGBA8 extent passes its exact bytes through, and
+        // the bind-dropped shadow (empty source where
+        // `shadow_len = 2*2*4`) is the length failure that used to
+        // surface as a generic conversion rejection at 3840x2160.
+        let quad: Vec<u8> = vec![
+            255, 0, 0, 255, //
+            0, 255, 0, 255, //
+            0, 0, 255, 255, //
+            255, 255, 255, 255,
+        ];
+        assert_eq!(
+            convert_present_plane_pixels(C::Rgba8, &quad, 2, 2).unwrap(),
+            quad
+        );
+        assert_eq!(convert_present_plane_pixels(C::Rgba8, &[], 2, 2), None);
+        assert_eq!(
+            convert_present_plane_pixels_owned(C::Rgba8, Vec::new(), 2, 2),
+            None
+        );
     }
 
     #[test]
@@ -4582,6 +4916,118 @@ mod multiplane_present_tests {
             vec![30, 20, 10, 255, 60, 50, 40, 255]
         );
         assert_eq!(g.resources[&rgb10].data, packed);
+    }
+
+    /// Scaled-down reconstruction of the wr105 handle-1037 shape: a
+    /// CLXVI-bound 2x2 RGBA8 plane (`shadow_len = 2*2*4`) whose shadow
+    /// was dropped at bind and never re-materialized by the draw, with
+    /// fresh draw evidence and matching `last_presentation` pixels.
+    /// Hand-derived expected frame: red, green, blue, white texels.
+    fn dropped_shadow_plane(g: &mut GraphicsContext, device: GraphicsHandle) -> GraphicsHandle {
+        let handle = g
+            .create_committed_resource(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Texture2D,
+                    width: 2,
+                    height: 2,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: true,
+                },
+                ResourceStates::UNORDERED_ACCESS,
+                None,
+            )
+            .unwrap();
+        g.clxvi_bind_guest_backing(handle, 0x10000).unwrap();
+        let resource = g.resources.get_mut(&handle).unwrap();
+        assert_eq!(resource.shadow_len, 16);
+        assert!(resource.data.is_empty(), "bind drops the shadow");
+        assert_eq!(resource.dxgi_format, 28);
+        resource.rendered_epoch = 1;
+        resource.draw_count_since_present = 1;
+        resource.last_submitted_ns = 1;
+        resource.last_gpu_completed_ns = 1;
+        handle
+    }
+
+    #[test]
+    fn present_recovers_dropped_shadow_render_produced_plane() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let queue = g
+            .create_command_queue(device, CommandListType::Direct)
+            .unwrap();
+        let handle = dropped_shadow_plane(&mut g, device);
+        let expected: Vec<u8> = vec![
+            255, 0, 0, 255, //
+            0, 255, 0, 255, //
+            0, 0, 255, 255, //
+            255, 255, 255, 255,
+        ];
+        {
+            let mut pres = g.last_presentation.lock().unwrap();
+            pres.width = 2;
+            pres.height = 2;
+            pres.pixels = expected.clone();
+            pres.draw_count = 1;
+            pres.backend = Some(GraphicsBackendId::MetalNative);
+        }
+        g.backend_id = GraphicsBackendId::MetalNative;
+        let seen = capturing_presenter(&mut g);
+        let plane = PresentPlane {
+            guest_index: 0,
+            token: 2,
+            count: 1,
+            resources_null: false,
+            resource: handle,
+            colour_space: 0,
+        };
+        g.present_display_planes(queue, &[plane]).unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![(expected.clone(), 2, 2, 1)]);
+        assert_eq!(g.present_sequence, 1);
+        // Recovery re-materializes the shadow with the presented bytes,
+        // so a repeat present (no new draw) now reads the shadow path.
+        assert_eq!(g.resources[&handle].data, expected);
+        assert_eq!(g.resources[&handle].presented_epoch, 1);
+        assert_eq!(g.resources[&handle].draw_count_since_present, 0);
+        g.present_display_planes(queue, &[plane]).unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(expected.clone(), 2, 2, 1), (expected, 2, 2, 2)]
+        );
+        assert_eq!(g.present_sequence, 2);
+    }
+
+    #[test]
+    fn present_rejects_dropped_shadow_plane_without_matching_last_presentation() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let queue = g
+            .create_command_queue(device, CommandListType::Direct)
+            .unwrap();
+        let handle = dropped_shadow_plane(&mut g, device);
+        // No drawn pixels to recover: `last_presentation` is empty, so
+        // the plane rejects (with the dropped-shadow reason) instead
+        // of presenting empty or stale bytes.
+        g.backend_id = GraphicsBackendId::MetalNative;
+        let seen = capturing_presenter(&mut g);
+        g.present_display_planes(
+            queue,
+            &[PresentPlane {
+                guest_index: 0,
+                token: 2,
+                count: 1,
+                resources_null: false,
+                resource: handle,
+                colour_space: 0,
+            }],
+        )
+        .unwrap();
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(g.present_sequence, 0);
+        assert_eq!(g.resources[&handle].presented_epoch, 0);
+        assert!(g.resources[&handle].data.is_empty());
     }
 
     #[test]

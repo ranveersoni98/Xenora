@@ -1937,10 +1937,10 @@ struct FenceStallState {
 static FENCE_POLL_ERROR_SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static FENCE_STALLS: Mutex<Vec<(String, FenceStallState)>> = Mutex::new(Vec::new());
 
-fn fence_stall_observe(key: &str, ready_any: bool) {
+fn fence_stall_observe(key: &str, ready_any: bool) -> bool {
     let report = {
         let Some(mut stalls) = FENCE_STALLS.try_lock().ok() else {
-            return;
+            return false;
         };
         if ready_any {
             stalls.retain(|(existing, _)| existing.as_str() != key);
@@ -1954,7 +1954,7 @@ fn fence_stall_observe(key: &str, ready_any: bool) {
                 Some(index) => index,
                 None => {
                     if stalls.len() >= FENCE_POLL_DIAG_CAP {
-                        return;
+                        return false;
                     }
                     stalls.push((
                         key.to_owned(),
@@ -1982,14 +1982,16 @@ fn fence_stall_observe(key: &str, ready_any: bool) {
     };
     if let Some((polls, elapsed_secs)) = report {
         eprintln!("[fence-stall] {key} polls={polls} elapsed_secs={elapsed_secs}");
+        return true;
     }
+    false
 }
 
 /// Record one fence poll that drained at least one ready event (`ready_any`)
 /// or none. A none streak emits one `[fence-stall]` line per streak once it
 /// exceeds the poll or elapsed threshold above.
-pub(super) fn note_fence_poll_outcome(key: &str, ready_any: bool) {
-    fence_stall_observe(key, ready_any);
+pub(super) fn note_fence_poll_outcome(key: &str, ready_any: bool) -> bool {
+    fence_stall_observe(key, ready_any)
 }
 
 /// Report a failed `poll_ready_fence_events` once per distinct key and error
@@ -2011,13 +2013,29 @@ pub(super) fn note_fence_poll_error(key: &str, error: &crate::graphics::Graphics
 }
 
 pub(super) fn poll_graphics_fence_events(state: &ServicesState) {
-    let polled = {
+    let (polled, pending) = {
         let mut graphics = state.graphics.lock().expect("guest graphics state");
-        graphics.poll_ready_fence_events()
+        let polled = graphics.poll_ready_fence_events();
+        // Sampled under the same lock: only a poll that found nothing can
+        // be a stall, and the pending registrations are what name it.
+        let pending = match &polled {
+            Ok(ready) if ready.is_empty() => graphics.pending_fence_event_summary(),
+            _ => Vec::new(),
+        };
+        (polled, pending)
     };
     let ready = match polled {
         Ok(ready) => {
-            note_fence_poll_outcome("events-poll", !ready.is_empty());
+            if note_fence_poll_outcome("events-poll", !ready.is_empty()) && !pending.is_empty() {
+                let detail = pending
+                    .iter()
+                    .map(|(fence, requested, completed, event)| {
+                        format!("fence={fence:#x} requested={requested} completed={completed} event={event:#x}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                eprintln!("[fence-stall-pending] {detail}");
+            }
             ready
         }
         Err(error) => {

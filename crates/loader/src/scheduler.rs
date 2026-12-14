@@ -2362,8 +2362,36 @@ impl Scheduler {
                             let lo = memory.read_u16(poolobj + 0x1a90).unwrap_or(0xffff);
                             let hi = memory.read_u16(poolobj + 0x1a92).unwrap_or(0xffff);
                             let cn = memory.read_u16(poolobj + 0x1a94).unwrap_or(0xffff);
+                            // Slot objects array at +0x1ab0 (slot-run
+                            // PE 0x144e53ef0 loads slot ptrs from
+                            // [poolobj+0x1ab0 + slot*8]): dump first 8
+                            // slot head fields (state +0xe0, word +0xf0,
+                            // slot id +0xce, queued +0xf8, flags +0xd8).
+                            let slots_ptr = memory.read_u64(poolobj + 0x1ab0).unwrap_or(0);
+                            let slots_dump = if slots_ptr != 0 {
+                                (0..8_u64)
+                                    .map(|i| {
+                                        let slot =
+                                            memory.read_u64(slots_ptr + i * 8).unwrap_or(0);
+                                        if slot == 0 {
+                                            return format!("{i}:null");
+                                        }
+                                        format!(
+                                            "{i}:{slot:#x}:e0={}:f0={:#x}:ce={:#x}:f8={}:d8={:#x}",
+                                            memory.read_u8(slot + 0xe0).unwrap_or(0xff),
+                                            memory.read_u32(slot + 0xf0).unwrap_or(u32::MAX),
+                                            memory.read_u16(slot + 0xce).unwrap_or(0xffff),
+                                            memory.read_u8(slot + 0xf8).unwrap_or(0xff),
+                                            memory.read_u32(slot + 0xd8).unwrap_or(u32::MAX),
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            } else {
+                                String::new()
+                            };
                             format!(
-                                "poolobj={poolobj:#x} st1850={st1850:#x} qcap={cap1860} qcnt={cnt1864} q=[{}] claimed=[{}] freebm=[{}] range={lo}..{hi} claimed_cnt={cn}",
+                                "poolobj={poolobj:#x} st1850={st1850:#x} qcap={cap1860} qcnt={cnt1864} q=[{}] claimed=[{}] freebm=[{}] range={lo}..{hi} claimed_cnt={cn} slots=[{slots_dump}]",
                                 queue.join(","),
                                 claimed.join(","),
                                 freebm.join(",")

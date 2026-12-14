@@ -685,15 +685,6 @@ fn compose_present_planes_with_alpha_mode(
         .map_err(|(error, _)| error)
 }
 
-/// `(value + 127) / 255` for `value <= 255 * 255` without a division:
-/// every caller multiplies two bytes, so the input range is bounded by
-/// 65025 (pinned exhaustively by `div255_round_is_exact` below).
-#[inline]
-fn div255_round(value: u32) -> u32 {
-    let t = value + 128;
-    (t + (t >> 8)) >> 8
-}
-
 /// [`compose_present_planes_with_alpha_mode`] over an owned base buffer,
 /// blended in place so the present path reuses the base snapshot's
 /// allocation instead of cloning it every frame. On a validation error
@@ -726,49 +717,36 @@ fn compose_present_planes_owned(
             return Err((GraphicsError::InvalidDescriptor, out));
         }
     }
+    // The blend loop stays in its branch-free form on purpose: a
+    // synthetic 1920x1080 microbench (4K overlay, both alpha modes)
+    // measured column-LUT and alpha-shortcut variants 1.3-2.5x slower
+    // than this loop on dense/mid-alpha overlays — the added branches
+    // stop the auto-vectorizer, and division by the constant 255 is
+    // already strength-reduced by the compiler. The shortcuts only won
+    // on mostly-transparent straight-alpha overlays, which is not the
+    // Series S premultiplied shape. The win kept here is allocation
+    // reuse (owned base in, no clone), not loop shape.
     for &(overlay_width, overlay_height, source) in overlays {
-        // Nearest-neighbour source column per destination column,
-        // computed once per overlay instead of one division per pixel
-        // (2M divisions per 1080p frame before this lookup).
-        let src_xs: Vec<u32> = (0..base_width)
-            .map(|dst_x| (dst_x * overlay_width / base_width) as u32)
-            .collect();
         for dst_y in 0..base_height {
             let src_y = dst_y * overlay_height / base_height;
-            let src_row = src_y * overlay_width * 4;
-            let dst_row = dst_y * base_width * 4;
-            for (dst_x, &src_x) in src_xs.iter().enumerate() {
-                let src_index = src_row + src_x as usize * 4;
-                let dst_index = dst_row + dst_x * 4;
+            for dst_x in 0..base_width {
+                let src_x = dst_x * overlay_width / base_width;
+                let src_index = (src_y * overlay_width + src_x) * 4;
+                let dst_index = (dst_y * base_width + dst_x) * 4;
                 let alpha = u32::from(source[src_index + 3]);
-                // Exact identities of the general blend below: under
-                // straight alpha, alpha 0 reproduces the destination
-                // (`(dst * 255 + 127) / 255 == dst`); under premultiplied
-                // alpha 0 still adds the source colour, so it takes the
-                // general path. Alpha 255 reproduces the source in both
-                // modes. Skipping also skips the divisions.
-                if alpha == 0 && !premultiplied {
-                    continue;
-                }
-                if alpha == 255 {
-                    out[dst_index..dst_index + 4]
-                        .copy_from_slice(&source[src_index..src_index + 4]);
-                    continue;
-                }
                 let inverse = 255 - alpha;
                 for channel in 0..3 {
                     let source_channel = u32::from(source[src_index + channel]);
                     let weighted = if premultiplied {
                         source_channel
                     } else {
-                        div255_round(source_channel * alpha)
+                        (source_channel * alpha + 127) / 255
                     };
-                    let blended =
-                        weighted + div255_round(u32::from(out[dst_index + channel]) * inverse);
+                    let blended = weighted
+                        + (u32::from(out[dst_index + channel]) * inverse + 127) / 255;
                     out[dst_index + channel] = blended.min(255) as u8;
                 }
-                let blended_alpha =
-                    alpha + div255_round(u32::from(out[dst_index + 3]) * inverse);
+                let blended_alpha = alpha + (u32::from(out[dst_index + 3]) * inverse + 127) / 255;
                 out[dst_index + 3] = blended_alpha.min(255) as u8;
             }
         }
@@ -3179,21 +3157,12 @@ mod multiplane_present_tests {
     }
 
     #[test]
-    fn div255_round_is_exact() {
-        // The fast path replaces `(value + 127) / 255` in the compose
-        // loop; every input there is a product of two bytes.
-        for value in 0..=255u32 * 255 {
-            assert_eq!(div255_round(value), (value + 127) / 255, "value={value}");
-        }
-    }
-
-    #[test]
-    fn compose_fast_path_matches_reference_loop() {
-        // The LUT/alpha-shortcut/div255 compose must stay byte-identical
-        // to the original per-pixel-division loop it replaced. Compare
-        // against that loop spelled out here over deterministic
-        // pseudo-random buffers at up-, down- and equal-scaled sizes,
-        // in both alpha modes, with alpha 0 and 255 texels forced in.
+    fn compose_owned_matches_reference_loop() {
+        // The owned-base compose (which the multi-plane present path
+        // uses) must stay byte-identical to the blend loop spelled out
+        // here. Compare over deterministic pseudo-random buffers at
+        // up-, down- and equal-scaled sizes, in both alpha modes, with
+        // alpha 0 and 255 texels forced in.
         fn reference(
             base_width: usize,
             base_height: usize,

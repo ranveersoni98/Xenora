@@ -71,6 +71,70 @@ const MAX_CACHED_PREPARED_PIPELINES: usize = 8192;
 /// above. A key whose own text exceeds this budget runs uncached.
 const MAX_CACHED_PREPARED_PIPELINE_KEY_BYTES: usize = 64 * 1024 * 1024;
 
+/// Bounded retry budget for acquiring the selected archive shard in
+/// normal (non fail-on-miss) mode: total try-lock attempts including
+/// the first, and the delays between them
+/// ([`selected_shard_retry_delay`]) sum to at most a few milliseconds.
+/// A single try-lock miss hands the build to compile-from-source with
+/// no archive search and no harvest, so a pipeline first prepared
+/// while its shard was transiently contended by a neighbour's short
+/// creation/harvest would never be persisted and, once evicted from
+/// the bounded cache above, would recompile from source on every
+/// re-prepare. Retrying briefly absorbs that transient contention;
+/// a shard held by a whole-shard serialization still exhausts the
+/// budget quickly and keeps the existing compile-from-source path.
+const SELECTED_SHARD_MAX_TRY_ATTEMPTS: usize = 10;
+
+/// Delay before retry `attempt` (0-based) of
+/// [`try_acquire_with_bounded_retry`]: yields for the first two
+/// retries (absorbs a neighbour finishing), then doubling sleeps
+/// capped at 800 µs. Pure and monotonic so tests can pin the bound.
+fn selected_shard_retry_delay(attempt: usize) -> std::time::Duration {
+    match attempt {
+        0 | 1 => std::time::Duration::ZERO,
+        _ => std::time::Duration::from_micros(100u64 << (attempt - 2).min(3)),
+    }
+}
+
+/// Try `acquire` up to [`SELECTED_SHARD_MAX_TRY_ATTEMPTS`] times,
+/// waiting [`selected_shard_retry_delay`] between attempts, returning
+/// the first acquired value or `None` when the budget is exhausted.
+fn try_acquire_with_bounded_retry<T>(
+    mut acquire: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    for attempt in 0..SELECTED_SHARD_MAX_TRY_ATTEMPTS {
+        if let Some(acquired) = acquire() {
+            return Some(acquired);
+        }
+        if attempt + 1 < SELECTED_SHARD_MAX_TRY_ATTEMPTS {
+            let delay = selected_shard_retry_delay(attempt);
+            if delay.is_zero() {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(delay);
+            }
+        }
+    }
+    None
+}
+
+/// Best-effort harvest of a successfully created pipeline into its
+/// selected shard, run *without* holding any search guard: one fresh
+/// try-lock, skipped when the shard is currently held (by a neighbour
+/// build or the writer serializing it). Harvesting is cross-run
+/// warming only -- creation has already succeeded, so a skipped or
+/// failed harvest cannot change the pipeline about to be returned
+/// (see `harvest_admission` in `archive.rs`); it must never fail the
+/// build or send it through the duplicate-creation fallback.
+fn harvest_selected_shard_best_effort(
+    shard: &crate::archive::PipelineBinaryArchive,
+    descriptor: &MTLRenderPipelineDescriptor,
+) {
+    if let Some(mut guard) = shard.try_lock_for_search() {
+        let _ = guard.add_render_pipeline_functions(descriptor);
+    }
+}
+
 /// Host-retained key text bytes of one prepared-pipeline entry.
 fn prepared_key_bytes(key: &PreparedPipelineKey) -> usize {
     key.msl.len() + key.entries[0].len() + key.entries[1].len()
@@ -378,10 +442,12 @@ impl NativeCompute {
                         // clone the shard handles (Arc clones sharing each
                         // shard's lock) and is dropped before creation;
                         // the selected shard's lock is then held across
-                        // lookup snapshot, creation, and harvest, while
-                        // builds hashing to other shards run in parallel.
+                        // lookup snapshot and creation, while builds
+                        // hashing to other shards run in parallel.
                         // Harvesting happens only after creation succeeds
-                        // (a failed creation must not poison the shard).
+                        // (a failed creation must not poison the shard),
+                        // after the search lock is released, best-effort
+                        // (see `harvest_selected_shard_best_effort`).
                         //
                         // Only the FNV-selected shard -- the one harvest
                         // would go to -- is attached for the search.
@@ -506,14 +572,17 @@ impl NativeCompute {
                             // creation completes.
                             //
                             // In normal (non fail-on-miss) mode the shard
-                            // lock is try-acquired, mirroring the compute
-                            // path (`compile_compute_pipeline_with_archives`):
-                            // a build that loses the race to another build
-                            // on the same shard, or to the archive writer
-                            // serializing that shard, creates without
+                            // lock is try-acquired with a bounded retry
+                            // (`try_acquire_with_bounded_retry`), mirroring
+                            // the compute path's non-blocking rule
+                            // (`compile_compute_pipeline_with_archives`):
+                            // transient contention from a neighbour's short
+                            // creation/harvest is absorbed by the retry,
+                            // while exhaustion (e.g. the archive writer
+                            // serializing the whole shard) creates without
                             // searching any archive instead of queueing
-                            // behind a whole-shard creation/serialization
-                            // (the serial compile gate seen during pipeline
+                            // behind the whole-shard serialization (the
+                            // serial compile gate seen during pipeline
                             // enumeration). The miss compiles from source
                             // and simply does not harvest. Strict
                             // fail-on-miss mode keeps the blocking lock so
@@ -523,7 +592,9 @@ impl NativeCompute {
                                 let mut search_guard = if fail_on_miss {
                                     Some(shard_handles[selected_shard].lock_for_search())
                                 } else {
-                                    shard_handles[selected_shard].try_lock_for_search()
+                                    try_acquire_with_bounded_retry(|| {
+                                        shard_handles[selected_shard].try_lock_for_search()
+                                    })
                                 };
                                 if let Some(guard) = search_guard.as_mut() {
                                     guard.record_render_lookup();
@@ -538,7 +609,8 @@ impl NativeCompute {
                                     None => descriptor.setBinaryArchives(None),
                                 }
 
-                                let contended = archives.is_none();
+                                let searched_selected = archives.is_some();
+                                let contended = !searched_selected;
                                 let mut archive_trace =
                                     crate::archive::BinaryArchiveTraceGuard::begin(
                                         "render_create",
@@ -559,18 +631,8 @@ impl NativeCompute {
                                             shard_handles.len()
                                         ),
                                     );
-                                let mut created =
+                                let created =
                                     create_pipeline(pipeline_options, &mut reflection);
-                                if created.is_ok()
-                                    && harvest_shard.is_some()
-                                    && let Some(guard) = search_guard.as_mut()
-                                {
-                                    if let Err(error) =
-                                        guard.add_render_pipeline_functions(&descriptor)
-                                    {
-                                        created = Err(error);
-                                    }
-                                }
                                 archive_trace.set_outcome(if created.is_ok() {
                                     "ok"
                                 } else {
@@ -578,7 +640,26 @@ impl NativeCompute {
                                 });
                                 drop(archive_trace);
                                 drop(archives);
+                                // Release the shard lock before harvesting:
+                                // holding it across creation *and* harvest
+                                // serializes every other build hashing to
+                                // this shard behind both, and a harvest
+                                // error must not discard an already-created
+                                // pipeline (harvest is warming only, so the
+                                // best-effort re-try-lock harvest below is
+                                // free to skip or fail without failing the
+                                // build or triggering the fallback's
+                                // duplicate creation).
                                 drop(search_guard);
+                                if created.is_ok()
+                                    && harvest_shard.is_some()
+                                    && searched_selected
+                                {
+                                    harvest_selected_shard_best_effort(
+                                        &shard_handles[selected_shard],
+                                        &descriptor,
+                                    );
+                                }
                                 created
                             };
                             // Legacy fallback: full search over every shard.
@@ -626,18 +707,8 @@ impl NativeCompute {
                                                 shard_handles.len()
                                             ),
                                         );
-                                    let mut created =
+                                    let created =
                                         create_pipeline(pipeline_options, &mut reflection);
-                                    if created.is_ok() && harvest_shard.is_some() {
-                                        if let Some((_, guard)) = guards
-                                            .iter_mut()
-                                            .find(|(index, _)| *index == selected_shard)
-                                            && let Err(error) =
-                                                guard.add_render_pipeline_functions(&descriptor)
-                                        {
-                                            created = Err(error);
-                                        }
-                                    }
                                     archive_trace.set_outcome(if created.is_ok() {
                                         "ok"
                                     } else {
@@ -645,7 +716,19 @@ impl NativeCompute {
                                     });
                                     drop(archive_trace);
                                     drop(archives);
+                                    // Harvest only after every shard lock
+                                    // is released (see the selected attempt
+                                    // above): harvesting while holding all
+                                    // shards blocks builds hashing to any
+                                    // of them, and a harvest failure must
+                                    // not discard the created pipeline.
                                     drop(guards);
+                                    if created.is_ok() && harvest_shard.is_some() {
+                                        harvest_selected_shard_best_effort(
+                                            &shard_handles[selected_shard],
+                                            &descriptor,
+                                        );
+                                    }
                                     result = created;
                                 }
                             }
@@ -961,5 +1044,66 @@ mod prepared_abi_slots_tests {
         assert!(pipeline.vertex_sampler_slots.is_empty());
         assert!(pipeline.fragment_texture_slots.is_empty());
         assert!(pipeline.fragment_sampler_slots.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod selected_shard_retry_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn bounded_retry_acquires_immediately_without_extra_attempts() {
+        let attempts = Cell::new(0);
+        let acquired = try_acquire_with_bounded_retry(|| {
+            attempts.set(attempts.get() + 1);
+            Some(7u32)
+        });
+        assert_eq!(acquired, Some(7));
+        assert_eq!(attempts.get(), 1);
+    }
+
+    #[test]
+    fn bounded_retry_absorbs_transient_contention_within_budget() {
+        let attempts = Cell::new(0);
+        let acquired = try_acquire_with_bounded_retry(|| {
+            let attempt = attempts.get() + 1;
+            attempts.set(attempt);
+            (attempt >= 3).then_some(attempt)
+        });
+        assert_eq!(acquired, Some(3));
+        assert_eq!(attempts.get(), 3);
+    }
+
+    #[test]
+    fn bounded_retry_exhausts_exactly_the_budget_then_gives_up() {
+        let attempts = Cell::new(0);
+        let acquired: Option<u32> = try_acquire_with_bounded_retry(|| {
+            attempts.set(attempts.get() + 1);
+            None
+        });
+        assert_eq!(acquired, None);
+        assert_eq!(attempts.get(), SELECTED_SHARD_MAX_TRY_ATTEMPTS);
+    }
+
+    #[test]
+    fn retry_delays_are_monotonic_and_total_stays_bounded() {
+        let delays: Vec<std::time::Duration> = (0..SELECTED_SHARD_MAX_TRY_ATTEMPTS - 1)
+            .map(selected_shard_retry_delay)
+            .collect();
+        assert!(
+            delays.windows(2).all(|pair| pair[0] <= pair[1]),
+            "delays must not shrink: {delays:?}"
+        );
+        let total: std::time::Duration = delays.iter().sum();
+        assert!(
+            total <= std::time::Duration::from_millis(4),
+            "worst-case added latency before compile-from-source must stay \
+             a few milliseconds, got {total:?}"
+        );
+        assert!(
+            delays.iter().all(|delay| *delay <= std::time::Duration::from_micros(800)),
+            "single retry sleep must stay capped: {delays:?}"
+        );
     }
 }

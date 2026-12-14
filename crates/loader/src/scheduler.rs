@@ -172,6 +172,16 @@ pub struct Scheduler {
     // transitive-holder tier is intentionally NOT capped here — its
     // repeat-pick semantics prevent a known InitOnce cycle class.
     last_releaser_pick: Mutex<Option<u32>>,
+    // Transitive-tier consecutive-pick streak and its env-gated cap
+    // (`XENORA_TRANSITIVE_CAP`, 0 = unlimited/default). When capped,
+    // after N consecutive picks via the transitive tier the next pick
+    // falls through to FIFO once and the streak resets — an experiment
+    // for the startup shape where the transitive head is main and the
+    // builder thread never gets a slice before main submits an empty
+    // guest graph and parks. Default off: the tier's repeat semantics
+    // prevent a known InitOnce cycle class (see `next_ready`).
+    transitive_streak: Mutex<u32>,
+    transitive_cap: u32,
     // Waiters `wake` completed and front-inserted since the last
     // `next_ready` pick, oldest first. The immediate pick must honor
     // that front-insertion ahead of the releaser boost: the boost
@@ -1413,6 +1423,11 @@ impl Scheduler {
             spin_tracks: Mutex::new(std::collections::BTreeMap::new()),
             releaser_boost: Mutex::new(None),
             last_releaser_pick: Mutex::new(None),
+            transitive_streak: Mutex::new(0),
+            transitive_cap: std::env::var("XENORA_TRANSITIVE_CAP")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
             wake_front_inserted: Mutex::new(Vec::new()),
             blocked_since_turn: Mutex::new(std::collections::BTreeMap::new()),
             forced_semaphore_turn: Mutex::new(std::collections::BTreeMap::new()),
@@ -1500,6 +1515,7 @@ impl Scheduler {
             .clear();
         self.spin_tracks.lock().expect("spin sampler").clear();
         *self.last_releaser_pick.lock().expect("releaser pick") = None;
+        *self.transitive_streak.lock().expect("transitive streak") = 0;
         self.blocked_since_turn
             .lock()
             .expect("blocked-since turns")
@@ -2309,6 +2325,10 @@ impl Scheduler {
                         let spin_packed = memory.read_u64(0x1571bfec0).unwrap_or(u64::MAX);
                         let spin_count = memory.read_u32(0x1571bfec0 + 0x10).unwrap_or(u32::MAX);
                         let spin_ts = memory.read_u64(0x1571bfec0 + 0x28).unwrap_or(0);
+                        // Main init gate byte (PE 0x145ea6930 returns
+                        // byte==2 at runtime 0x1571b9048; main's init
+                        // fn spins on it before calling submit).
+                        let gate_b = memory.read_u8(0x1571b9048).unwrap_or(0xff);
                         let handle_610 = memory.read_u64(owner + 0x610).unwrap_or(0);
                         let grp_c = memory.read_u32(owner + 0xc).unwrap_or(0);
                         // Classifier gate byte at +0x70 (vfunc result
@@ -2555,7 +2575,7 @@ impl Scheduler {
                             String::new()
                         };
                         Some(format!(
-                            "owner={owner:#x} words=[{words}] subs={subs} ring={ring:#x} head={ring_head} tail={ring_tail} mod={ring_mod} entry=[{ring_entry}] hash_cap={hash_cap} hash_used={hash_used} hash_base={hash_base:#x} keys=[{hash_keys}] nodes={nodes_ptr:#x} ncount={nodes_count} nodes=[{nodes_dump}] latches={latches_ptr:#x} lcount={latch_count} latch=[{latches_dump}] h610={handle_610:#x} grp_c={grp_c} b70={byte_70:#x} q5b0={qword_5b0:#x} q618={qword_618:#x} q620={qword_620:#x} vt48={vt48:#x} {pool_dump2} {task_dump} spin={spin_packed:#x}/{spin_count}@{spin_ts:#x} parents=[{parents_dump}] children=[{children_dump}]"
+                            "owner={owner:#x} words=[{words}] subs={subs} ring={ring:#x} head={ring_head} tail={ring_tail} mod={ring_mod} entry=[{ring_entry}] hash_cap={hash_cap} hash_used={hash_used} hash_base={hash_base:#x} keys=[{hash_keys}] nodes={nodes_ptr:#x} ncount={nodes_count} nodes=[{nodes_dump}] latches={latches_ptr:#x} lcount={latch_count} latch=[{latches_dump}] h610={handle_610:#x} grp_c={grp_c} b70={byte_70:#x} q5b0={qword_5b0:#x} q618={qword_618:#x} q620={qword_620:#x} vt48={vt48:#x} {pool_dump2} {task_dump} spin={spin_packed:#x}/{spin_count}@{spin_ts:#x} gate_b={gate_b:#x} parents=[{parents_dump}] children=[{children_dump}]"
                         ))
                     })
                 } else {
@@ -3255,10 +3275,21 @@ impl Scheduler {
         // boost every turn while any waiter stays long-blocked,
         // starving ready threads queued behind it (startup builder
         // starvation). The transitive tier keeps its repeat semantics.
-        let transitive = if long_blocked {
+        let transitive_raw = if long_blocked {
             self.transitive_holder(memory, turns)
         } else {
             None
+        };
+        // EXPERIMENT (env-gated, default off): cap consecutive
+        // transitive-tier picks so a resident head cannot monopolize
+        // picks indefinitely while a ready builder thread waits.
+        let transitive = if self.transitive_cap > 0
+            && *self.transitive_streak.lock().expect("transitive streak") >= self.transitive_cap
+        {
+            *self.transitive_streak.lock().expect("transitive streak") = 0;
+            None
+        } else {
+            transitive_raw
         };
         let last_releaser = *self.last_releaser_pick.lock().expect("releaser pick");
         let releaser_eff = if transitive.is_none() && releaser != last_releaser {
@@ -3282,6 +3313,14 @@ impl Scheduler {
         })?;
         if releaser_eff == Some(id) {
             *self.last_releaser_pick.lock().expect("releaser pick") = Some(id);
+        }
+        {
+            let mut streak = self.transitive_streak.lock().expect("transitive streak");
+            if transitive == Some(id) {
+                *streak = streak.saturating_add(1);
+            } else {
+                *streak = 0;
+            }
         }
         if self.cix_trace && turns % 100_000 == 0 {
             let tier = if front_woken.contains(&id) {

@@ -215,12 +215,11 @@ const GAMEUI_IID: [u8; 16] = [
     0xdf, 0x69, 0xf6, 0xea, 0x42, 0x55, 0x90, 0x45, 0x99, 0xa3, 0x8d, 0xc0, 0x61, 0xf8, 0x37, 0xcc,
 ];
 const GAMEUI_VTABLE_SLOTS: usize = 20;
-/// Synthetic XUID written as the picked-player entry. Picker entries are
-/// player XUIDs, which titles compare against `XUserGetId`, not user
-/// handles. This is the same value `XUserGetId` returns for the default
-/// fixture user in `xuser.rs` (`0x5845_4e4f_0000_0000 | local_id`, local
-/// id 1) — reuse that value here, do not write the handle.
-const GAMEUI_PICKER_SYNTHETIC_XUID: u64 = 0x5845_4e4f_0000_0001;
+/// Picker entries are player XUIDs, which titles compare against
+/// `XUserGetId`, not user handles. The picked XUID is derived from the
+/// signed-in user through `xuser::synthetic_id` (the same derivation
+/// `XUserGetId` uses) so the two agree for named profiles too, not
+/// only for the legacy fixture user.
 
 /// Game saves provider class (also asked for as its own interface id) and
 /// the 2026 interface id.
@@ -2440,6 +2439,17 @@ fn offline_user_handle(state_ref: &std::sync::Weak<ServicesState>) -> Result<u64
     users.find_for_device_handle()
 }
 
+/// The signed-in offline user's XUID, derived exactly as `XUserGetId`
+/// derives it (`xuser::synthetic_id`) so picker entries match.
+fn offline_user_xuid(state_ref: &std::sync::Weak<ServicesState>) -> Result<u64, u64> {
+    let Some(state) = state_ref.upgrade() else {
+        return Err(E_HANDLE);
+    };
+    let mut users = state.xusers.lock().expect("XUser state");
+    let handle = users.find_for_device_handle()?;
+    users.user(handle).and_then(super::super::xuser::synthetic_id)
+}
+
 /// Game-UI player-picker result count `(this, block, &u32 count)`:
 /// exactly one picked player, Xenora's signed-in offline user. A session
 /// with no local user answers the find failure instead of inventing one.
@@ -2480,18 +2490,17 @@ fn gameui_picker_result(
     if status != 0 {
         return Ok(status);
     }
-    if let Err(error) = offline_user_handle(state_ref) {
-        return Ok(error);
-    }
+    let xuid = match offline_user_xuid(state_ref) {
+        Ok(xuid) => xuid,
+        Err(error) => return Ok(error),
+    };
     let mut written: u32 = 0;
     if args.r8 > 0 {
         if args.r9 == 0 {
             return Ok(E_POINTER);
         }
         memory.check_write(args.r9, 8).map_err(fault)?;
-        memory
-            .write_u64(args.r9, GAMEUI_PICKER_SYNTHETIC_XUID)
-            .map_err(fault)?;
+        memory.write_u64(args.r9, xuid).map_err(fault)?;
         written = 1;
     }
     let used = args.get(4, memory).map_err(fault)?;
@@ -6257,7 +6266,8 @@ mod tests {
         // Picker entries are XUIDs (compared against `XUserGetId`), not
         // the user handle find-for-device returns.
         let expected_xuid: u64 = 0x5845_4e4f_0000_0001;
-        assert_eq!(expected_xuid, GAMEUI_PICKER_SYNTHETIC_XUID);
+        // Default fixture is the legacy profile, whose XUID derivation
+        // is the literal below (synthetic_id legacy branch, local id 1).
         assert_ne!(expected_xuid, handle);
         // Slot 11 (0x58) picker async completes at once; the prompt and
         // player-list arguments are not dereferenced offline.

@@ -50,7 +50,7 @@ fn host_user_directory() -> Option<LocalUserDirectory> {
     LocalUserDirectory::new(vec![fixture]).ok()
 }
 
-fn synthetic_id(user: &UserHandle) -> Result<u64, u64> {
+pub(super) fn synthetic_id(user: &UserHandle) -> Result<u64, u64> {
     let key = user.fixture_key().map_err(|_| E_HANDLE)?;
     if key == LEGACY_FIXTURE_KEY {
         return user
@@ -70,8 +70,9 @@ fn synthetic_id(user: &UserHandle) -> Result<u64, u64> {
 
 /// One `XUserRegisterForDeviceAssociationChanged` registration. The
 /// callback is invoked at most once per device for this registration:
-/// when the device is noted after sign-in, or when sign-in completes
-/// (`XUserAddResult`) after the device was already noted. The change
+/// when the device is noted after sign-in, when sign-in completes
+/// (`XUserAddResult`) after the device was already noted, or at
+/// registration time when both already happened. The change
 /// record handed to it carries `old_user = 0` (no prior user) and
 /// `new_user` = the signed-in local id. This deliberately departs from
 /// the reference offline services (larp-hle/macbox), which never fire
@@ -257,8 +258,9 @@ impl XUsers {
     /// been told about this device yet. Empty before any sign-in: there
     /// is no user to associate the device with. The per-registration
     /// `announced` sets keep each trigger point idempotent — a device is
-    /// announced to a registration at most once across both trigger
-    /// points (`note_gamepad_device` and the `XUserAddResult` sign-in).
+    /// announced to a registration at most once across all trigger
+    /// points (`note_gamepad_device`, the `XUserAddResult` sign-in, and
+    /// registration itself when both already happened).
     fn association_deliveries(&mut self, device_id: [u8; 32]) -> Vec<AssociationDelivery> {
         let Some(new_user) = self.signed_in_local_id else {
             return Vec::new();
@@ -314,8 +316,9 @@ impl XUsers {
 }
 
 /// Association delivery plumbing: triggers (`note_gamepad_device` after
-/// sign-in, and the `XUserAddResult` sign-in for an already-noted device)
-/// produce at most one delivery per registration per device. Write each
+/// sign-in, the `XUserAddResult` sign-in for an already-noted device, and
+/// registration when both already happened) produce at most one delivery
+/// per registration per device. Write each
 /// delivery's change record into its registration buffer and
 /// queue the callback on the registration's completion port (the process
 /// queue when the title registered with none), mirroring the XAsync
@@ -491,14 +494,25 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
             // associates it with the user: announce it to live
             // registrations (at most once per registration). Submission
             // takes the XUser lock again on failure, so drop it first.
-            let deliveries = match users
+            let (deliveries, signed_in) = match users
                 .user(handle)
                 .and_then(|user| user.local_id().map_err(|_| E_HANDLE))
             {
-                Ok(local_id) => users.note_signed_in(local_id),
-                Err(_) => Vec::new(),
+                Ok(local_id) => (users.note_signed_in(local_id), true),
+                Err(_) => (Vec::new(), false),
             };
             drop(users);
+            if signed_in {
+                // Populate the legacy XInput slot with the same neutral
+                // fallback stand-in GameInput enumerates, so the legacy
+                // stack does not report ERROR_DEVICE_NOT_CONNECTED for a
+                // pad the modern stack sees. Ensuring (rather than
+                // publishing zeros explicitly) leaves any real host pad
+                // publication untouched. Done before submitting
+                // association deliveries, so a callback that polls
+                // `XInputGetState` already observes the pad.
+                let _ = add_result.xinput_ensure_fallback_publication();
+            }
             submit_association_deliveries(&add_result, memory, deliveries);
             Ok(0)
         },
@@ -922,11 +936,12 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
     }
 
     // Device association: titles register `(queue, context, callback,
-    // &token)` here. Registration itself does not fire the callback; it
-    // is invoked at most once per device per registration, when a device
-    // is noted after sign-in or when sign-in follows an already-noted
-    // device (see `XUsers::association_deliveries`). The change record
-    // buffer is allocated per registration and released at unregister.
+    // &token)` here. The callback is invoked at most once per device per
+    // registration: when a device is noted after sign-in, when sign-in
+    // follows an already-noted device, or right here at registration
+    // when both already happened (see `XUsers::association_deliveries`).
+    // The change record buffer is allocated per registration and
+    // released at unregister.
     let register_association = std::sync::Arc::clone(state);
     registry.register_with_status(
         MODULE,
@@ -951,7 +966,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
                 memory.release_heap_allocation(PROCESS_HEAP, change_buffer);
                 return Err(ExitReason::MemoryFault(error));
             }
-            {
+            let deliveries = {
                 let mut users = register_association.xusers.lock().expect("XUser state");
                 users.association_callbacks.insert(
                     token,
@@ -963,7 +978,17 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
                         announced: BTreeSet::new(),
                     },
                 );
-            }
+                // Registration-time trigger: a registration created after
+                // the device was noted and the user signed in would
+                // otherwise receive nothing until a re-note. The shared
+                // announced set makes this fire at most once, and the
+                // already-announced registrations produce nothing.
+                match users.gamepad_device_id {
+                    Some(device_id) => users.association_deliveries(device_id),
+                    None => Vec::new(),
+                }
+            };
+            submit_association_deliveries(&register_association, memory, deliveries);
             Ok(0)
         },
     );
@@ -1589,9 +1614,10 @@ mod tests {
         assert_eq!(read_change(&memory, buffer), ([7u8; 32], 0, 1));
         assert!(!port_empty(&state));
 
-        // A second registration after sign-in fires nothing by itself,
-        // but re-noting the device announces it to that registration
-        // (and not again to the first, which was already told).
+        // A second registration after both the device note and sign-in
+        // fires its one delivery at registration time (old user none,
+        // new user local id 1) without waiting for a re-note; the first
+        // registration, already told, produces nothing new.
         let second_out = 0x1600;
         assert_eq!(
             call(
@@ -1609,21 +1635,17 @@ mod tests {
         assert_ne!(second_token, first_token);
         let second_buffer =
             state.xusers.lock().unwrap().association_callbacks[&second_token].change_buffer;
-        assert_eq!(read_change(&memory, second_buffer), ([0u8; 32], 0, 0));
-        // The first registration's delivery is still queued.
-        assert!(!port_empty(&state));
-        let deliveries = {
-            let deliveries = state.xusers.lock().unwrap().note_gamepad_device([7u8; 32]);
-            assert_eq!(deliveries.len(), 1);
-            assert_eq!(deliveries[0].token, second_token);
-            assert_eq!(deliveries[0].device_id, [7u8; 32]);
-            assert_eq!(deliveries[0].old_user, 0);
-            assert_eq!(deliveries[0].new_user, 1);
-            deliveries
-        };
-        submit_association_deliveries(&state, &mut memory, deliveries);
         assert_eq!(read_change(&memory, second_buffer), ([7u8; 32], 0, 1));
-        // Idempotent: the same device is not announced twice.
+        assert!(
+            state.xusers.lock().unwrap().association_callbacks[&second_token]
+                .announced
+                .contains(&[7u8; 32])
+        );
+        // The first registration's delivery is still queued, alongside
+        // the second registration's.
+        assert!(!port_empty(&state));
+        // Idempotent: re-noting the same device announces it to neither
+        // registration again.
         {
             let deliveries = state.xusers.lock().unwrap().note_gamepad_device([7u8; 32]);
             assert!(deliveries.is_empty());
@@ -2021,6 +2043,28 @@ mod tests {
             );
         }
 
+        // Same-block reuse: a completed native-offline op is reclaimable,
+        // so re-beginning the same stack block (the idiomatic retry
+        // shape) publishes the same terminal failure instead of wedging
+        // on E_INVALIDARG forever.
+        memory.write_u64(rsp + 72, 0x1580).unwrap();
+        assert_eq!(
+            call(
+                "XUserGetTokenAndSignatureAsync",
+                user,
+                0,
+                0x1900,
+                0x1a00,
+                rsp,
+                &mut memory
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            super::super::xasync::native_offline_status(&state, 0x1580),
+            E_TOKEN_FAILURE
+        );
+
         // Completion-port refusal stays terminal: fill the process
         // queue's completion port (32 pending routines, never
         // dispatched here), then a token begin and a sign-in whose
@@ -2183,5 +2227,209 @@ mod tests {
         assert_eq!(u64::from_le_bytes(bytes[40..48].try_into().unwrap()), 1);
         let retry = state.xusers.lock().unwrap().note_gamepad_device([7u8; 32]);
         assert!(retry.is_empty());
+    }
+
+    #[test]
+    fn late_registration_after_note_and_sign_in_gets_exactly_one_delivery() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        state.xusers.lock().unwrap().directory = Some(LocalUserDirectory::with_default_fixture());
+        let mut registry = ImportRegistry::new();
+        register(&mut registry, &state);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x3000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let call = |name, rcx, rdx, r8, r9, memory: &mut GuestMemory| {
+            let handler = &registry.binding(MODULE, name).unwrap().handler;
+            handler(
+                &Win64Args {
+                    rcx,
+                    rdx,
+                    r8,
+                    r9,
+                    rsp: 0,
+                },
+                &mut CpuState::new(0, 0),
+                memory,
+            )
+        };
+        let queue = state.gdk_queues.lock().unwrap().ensure_process_queue();
+        assert_ne!(queue, 0);
+        let port_empty = |state: &ServicesState| {
+            state
+                .gdk_queues
+                .lock()
+                .unwrap()
+                .port_is_empty(queue, 1)
+                .unwrap()
+        };
+
+        // Device noted before sign-in, then sign-in with no live
+        // registration: nothing is queued yet.
+        assert!(
+            state
+                .xusers
+                .lock()
+                .unwrap()
+                .note_gamepad_device([7u8; 32])
+                .is_empty()
+        );
+        let block = 0x1400;
+        let output = 0x1500;
+        memory.write_u64(block, 0).unwrap();
+        assert_eq!(call("XUserAddAsync", 0, block, 0, 0, &mut memory), Ok(0));
+        assert_eq!(
+            call("XUserAddResult", block, output, 0, 0, &mut memory),
+            Ok(0)
+        );
+        assert!(port_empty(&state));
+
+        // Registration created now fires exactly one delivery: the
+        // change record is written, the device is marked announced
+        // (a failed submission would clear the mark), and the callback
+        // is queued on the process queue.
+        let token_out = 0x1200;
+        assert_eq!(
+            call(
+                "XUserRegisterForDeviceAssociationChanged",
+                0,
+                0xabc,
+                0x5000,
+                token_out,
+                &mut memory
+            ),
+            Ok(0)
+        );
+        let token = memory.read_u64(token_out).unwrap();
+        assert_ne!(token, 0);
+        let buffer = state.xusers.lock().unwrap().association_callbacks[&token].change_buffer;
+        assert_ne!(buffer, 0);
+        let mut bytes = [0u8; ASSOCIATION_CHANGE_BYTES];
+        memory.read_bytes(buffer, &mut bytes).unwrap();
+        assert_eq!(&bytes[..32], &[7u8; 32]);
+        assert_eq!(u64::from_le_bytes(bytes[32..40].try_into().unwrap()), 0);
+        assert_eq!(u64::from_le_bytes(bytes[40..48].try_into().unwrap()), 1);
+        assert!(
+            state.xusers.lock().unwrap().association_callbacks[&token]
+                .announced
+                .contains(&[7u8; 32])
+        );
+        assert!(!port_empty(&state));
+
+        // Exactly once: re-noting the device produces no further
+        // delivery for this registration.
+        assert!(
+            state
+                .xusers
+                .lock()
+                .unwrap()
+                .note_gamepad_device([7u8; 32])
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn xinput_get_state_connected_after_sign_in_without_overwriting_a_real_pad() {
+        const ERROR_DEVICE_NOT_CONNECTED: u64 = 1167;
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        state.xusers.lock().unwrap().directory = Some(LocalUserDirectory::with_default_fixture());
+        let mut registry = ImportRegistry::new();
+        super::super::register_standard_services(&mut registry, Arc::clone(&state));
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x3000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let call = |module: &str, name: &str, rcx, rdx, memory: &mut GuestMemory| {
+            let handler = &registry.binding(module, name).unwrap().handler;
+            handler(
+                &Win64Args {
+                    rcx,
+                    rdx,
+                    r8: 0,
+                    r9: 0,
+                    rsp: 0,
+                },
+                &mut CpuState::new(0, 0),
+                memory,
+            )
+        };
+        let xinput_state = |index, out: u64, memory: &mut GuestMemory| {
+            call("xinput1_4.dll", "XInputGetState", index, out, memory)
+        };
+        let out = 0x1200;
+
+        // Before sign-in no slot is populated: the legacy stack reports
+        // the documented not-connected error and writes nothing.
+        memory.write_bytes(out, &[0xaa; 16]).unwrap();
+        assert_eq!(
+            xinput_state(0, out, &mut memory),
+            Ok(ERROR_DEVICE_NOT_CONNECTED)
+        );
+        let mut untouched = [0u8; 16];
+        memory.read_bytes(out, &mut untouched).unwrap();
+        assert_eq!(untouched, [0xaa; 16]);
+
+        // Sign-in populates the legacy slot with the neutral fallback
+        // pad (zero buttons, triggers and axes); other slots stay
+        // disconnected.
+        let block = 0x1400;
+        memory.write_u64(block, 0).unwrap();
+        assert_eq!(call(MODULE, "XUserAddAsync", 0, block, &mut memory), Ok(0));
+        assert_eq!(
+            call(MODULE, "XUserAddResult", block, 0x1500, &mut memory),
+            Ok(0)
+        );
+        assert_eq!(xinput_state(0, out, &mut memory), Ok(0));
+        let mut pad = [0u8; 16];
+        memory.read_bytes(out, &mut pad).unwrap();
+        assert_eq!(&pad[4..], &[0u8; 12]);
+        assert_eq!(
+            xinput_state(1, out, &mut memory),
+            Ok(ERROR_DEVICE_NOT_CONNECTED)
+        );
+
+        // A real host pad on slot 0 is never overwritten with zeros by
+        // the sign-in populate.
+        let real = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        real.xusers.lock().unwrap().directory = Some(LocalUserDirectory::with_default_fixture());
+        assert!(real.set_xinput_controller(
+            0,
+            Some(super::super::XInputControllerState {
+                buttons: 0x1000,
+                ..super::super::XInputControllerState::default()
+            }),
+        ));
+        let mut real_registry = ImportRegistry::new();
+        super::super::register_standard_services(&mut real_registry, Arc::clone(&real));
+        let real_memory = &mut memory;
+        let real_block = 0x1600;
+        real_memory.write_u64(real_block, 0).unwrap();
+        let real_call = |module: &str, name: &str, rcx, rdx, memory: &mut GuestMemory| {
+            let handler = &real_registry.binding(module, name).unwrap().handler;
+            handler(
+                &Win64Args {
+                    rcx,
+                    rdx,
+                    r8: 0,
+                    r9: 0,
+                    rsp: 0,
+                },
+                &mut CpuState::new(0, 0),
+                memory,
+            )
+        };
+        assert_eq!(
+            real_call(MODULE, "XUserAddAsync", 0, real_block, real_memory),
+            Ok(0)
+        );
+        assert_eq!(
+            real_call(MODULE, "XUserAddResult", real_block, 0x1700, real_memory),
+            Ok(0)
+        );
+        assert_eq!(
+            real_call("xinput1_4.dll", "XInputGetState", 0, out, real_memory),
+            Ok(0)
+        );
+        assert_eq!(real_memory.read_u16(out + 4).unwrap(), 0x1000);
     }
 }

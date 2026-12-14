@@ -763,34 +763,61 @@ mod phoenix_queue_completion_tests {
             0
         );
         assert_ne!(memory.read_u64(0x1200).unwrap(), 0);
-        // Larp semantics: the association callback NEVER fires (the
-        // modeled user/device association never changes); sign-in
-        // queues nothing on the completion port.
+        // Xenora semantics (departing from larp-hle never-fire): sign-in
+        // announces the already-noted device, queuing exactly one
+        // association delivery on the completion port.
+        assert_eq!(
+            state.gdk_queues.lock().unwrap().port_is_empty(queue, 1),
+            Some(false)
+        );
+
+        // Dispatching the completion port delivers that callback (entry
+        // is the registered callback, first arg its context); a second
+        // dispatch finds nothing left.
+        let start = registry
+            .start_callback_task(
+                MODULE,
+                &ImportName::Name("XTaskQueueDispatch".into()),
+                &Win64Args {
+                    rcx: queue,
+                    rdx: 1,
+                    r8: 0,
+                    r9: 0,
+                    rsp: 0x1800,
+                },
+                0,
+                &mut memory,
+                0,
+            )
+            .unwrap();
+        let CallbackStart::Call {
+            mut task,
+            entry,
+            args,
+        } = start
+        else {
+            panic!("expected association callback delivery on dispatch");
+        };
+        assert_eq!(entry, 0x3000);
+        assert_eq!(args[0], 0xabc);
+        // Dispatch may surface the guest callback as an additional Call
+        // step before the task returns; drain to Return(0), requiring
+        // every intermediate Call to target the registered callback.
+        let mut step = task.resume(0, 0, &mut memory).unwrap();
+        for _ in 0..4 {
+            match step {
+                // XTaskQueueDispatch returns BOOL: 1 when a callback ran.
+                CallbackStep::Return(_) => break,
+                CallbackStep::Call { entry, .. } => {
+                    assert_eq!(entry, 0x3000);
+                    step = task.resume(0, 0, &mut memory).unwrap();
+                }
+            }
+        }
         assert_eq!(
             state.gdk_queues.lock().unwrap().port_is_empty(queue, 1),
             Some(true)
         );
-
-        // Dispatching the completion port therefore delivers nothing.
-        assert!(matches!(
-            registry
-                .start_callback_task(
-                    MODULE,
-                    &ImportName::Name("XTaskQueueDispatch".into()),
-                    &Win64Args {
-                        rcx: queue,
-                        rdx: 1,
-                        r8: 0,
-                        r9: 0,
-                        rsp: 0x1800,
-                    },
-                    0,
-                    &mut memory,
-                    0,
-                )
-                .unwrap(),
-            CallbackStart::Return(0)
-        ));
         assert!(matches!(
             registry
                 .start_callback_task(
@@ -888,11 +915,11 @@ mod phoenix_queue_completion_tests {
                 .unwrap(),
             0
         );
-        // Never-fire semantics: sign-in queues no delivery, so the port
-        // is already empty before unregister.
+        // Sign-in announces the already-noted device: one delivery is
+        // pending on the port before unregister cancels it.
         assert_eq!(
             state.gdk_queues.lock().unwrap().port_is_empty(queue, 1),
-            Some(true)
+            Some(false)
         );
 
         assert_eq!(

@@ -2363,14 +2363,44 @@ impl Scheduler {
                             String::new()
                         };
                         let task_dump = if qword_618 != 0 {
+                            // Executor (PE 0x140063cd0) gates: mask
+                            // +0xe4 vs owner+0x5e, class +0xe1/+0xe2 vs
+                            // owner+0x70, dep vfunc *[depobj+0x50] where
+                            // depobj is task+0xe8; ready path stores
+                            // +0xf0=4 then calls *[task+0x50]. Dump dep
+                            // ptr, dep fn ptr, own fn ptr, flags +0xd8,
+                            // dependent array +0x78 (count +0x72), child
+                            // array +0x90 (count u16 +0x98).
+                            let dep = memory.read_u64(qword_618 + 0xe8).unwrap_or(0);
+                            let dep_fn = if dep != 0 {
+                                memory.read_u64(dep + 0x50).unwrap_or(0)
+                            } else {
+                                0
+                            };
+                            let own_fn = memory.read_u64(qword_618 + 0x50).unwrap_or(0);
+                            let dep72 = memory.read_u8(qword_618 + 0x72).unwrap_or(0xff);
+                            let deps: Vec<String> = (0..4_u64)
+                                .map(|i| {
+                                    memory.read_u64(qword_618 + 0x78 + i * 8).map_or_else(
+                                        |_| "?".to_owned(),
+                                        |w| format!("{w:#x}"),
+                                    )
+                                })
+                                .collect();
+                            let child_cnt =
+                                memory.read_u16(qword_618 + 0x98).unwrap_or(0xffff);
+                            let child_ptr = memory.read_u64(qword_618 + 0x90).unwrap_or(0);
                             format!(
-                                "task618={qword_618:#x}:e0={}:f0={:#x}:ce={:#x}:f4={}:f8={}:own80={:#x}",
+                                "task618={qword_618:#x}:e0={}:f0={:#x}:ce={:#x}:f4={}:f8={}:own80={:#x}:fn50={:#x}:dep={dep:#x}:dep_fn50={dep_fn:#x}:d8={:#x}:dep72={dep72}:deps=[{}]:child={child_ptr:#x}:child_cnt={child_cnt}",
                                 memory.read_u8(qword_618 + 0xe0).unwrap_or(0xff),
                                 memory.read_u32(qword_618 + 0xf0).unwrap_or(u32::MAX),
                                 memory.read_u16(qword_618 + 0xce).unwrap_or(0xffff),
                                 memory.read_u8(qword_618 + 0xf4).unwrap_or(0xff),
                                 memory.read_u8(qword_618 + 0xf8).unwrap_or(0xff),
                                 memory.read_u64(qword_618 + 0x80).unwrap_or(0),
+                                own_fn,
+                                memory.read_u32(qword_618 + 0xd8).unwrap_or(u32::MAX),
+                                deps.join(","),
                             )
                         } else {
                             String::new()

@@ -6,7 +6,7 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
-- Extended the wait-task dump with its pending count (`+0x8`), latch subobject (`+0x10`) word/handle (release vfunc PE `0x1421c3b60` decs subobject `+0x68`, signalling `+0x70` when old is `0x80000001`), and the dispatch ring global state (runtime `0x15764a8e8`: count `+0x10`, flag `+0x18`, packed head `+0x20`), to locate where the dispatch chain to the executor breaks. Diagnostics only, off by default.
+- Extended the wait-task dump with its pending count (`+0x8`), latch subobject (`+0x0`) word/handle (release vfunc PE `0x1421c3b60` decs subobject `+0x68`, signalling `+0x70` when old is `0x80000001`), and the dispatch ring global state (runtime `0x15764a8e8`: count `+0x10`, flag `+0x18`, packed head `+0x20`), to locate where the dispatch chain to the executor breaks. Diagnostics only, off by default.
 
 - Extended the graph-owner dump with the owner-vfunc scope spinlock global (packed holder/count qword at runtime `0x1571bfec0`, recursion count at `+0x10`, acquisition timestamp at `+0x28`; PE `0x1454f5080`/`0x1454f50f0`, called from vfunc `+0x20` at PE `0x1421b9230` on the executor ready path) to name whether executor workers block acquiring it. Diagnostics only, off by default.
 

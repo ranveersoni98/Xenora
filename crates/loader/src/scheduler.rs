@@ -17,7 +17,9 @@ use crate::graphics::GraphicsHandle;
 use crate::imports::ImportRegistry;
 use crate::memory::GuestMemory;
 use crate::services::ServicesState;
-use crate::services::threads::{RunState, THREAD_RETURN, ThreadNotification, prepare_worker_exit};
+use crate::services::threads::{
+    RunState, THREAD_RETURN, ThreadNotification, WaitProbe, prepare_worker_exit,
+};
 use std::sync::{Arc, Mutex};
 
 /// Default instructions a thread runs before the next one gets a turn.
@@ -316,7 +318,11 @@ pub struct Scheduler {
     // every turn while any early-parked waiter stays past
     // BLOCKED_BOOST_TURNS, monopolizing picks and starving ready
     // threads queued behind it (startup builder starvation: main
-    // submits an empty graph before the builder ever runs). The
+    // submits an empty graph before the builder ever runs). Any
+    // intervening non-releaser pick clears the record
+    // (`last_releaser_after_pick`), re-arming the boost: the
+    // no-repeat rule names consecutive releaser picks, not a thread
+    // that merely won the releaser tier once earlier. The
     // transitive-holder tier is intentionally NOT capped here — its
     // repeat-pick semantics prevent a known InitOnce cycle class.
     last_releaser_pick: Mutex<Option<u32>>,
@@ -1884,7 +1890,40 @@ impl Scheduler {
             .imports()
             .and_then(|registry| registry.module_catalog.get())
             .is_some_and(|modules| modules.notifying());
-        if !notifying
+        // Callback/threadpool-pump cadence (see `turn_pump_due`): both
+        // pumps are maximal host-side passes (worker refresh, waiter
+        // polling, completed-run delivery, worker spawns), so paying
+        // them on every turn makes their cost per guest instruction
+        // unbounded for poll slices that stop after a handful of
+        // instructions — the shape the graphics-pump gate below already
+        // amortizes. The readiness and deadline probes are lazy, like
+        // the graphics gate's: the interval leg short-circuits both,
+        // `nothing_ready` short-circuits each deadline helper, and each
+        // deadline helper runs only when its pump is otherwise denied.
+        // `nothing_ready` here is the pre-pump snapshot the pump gate
+        // needs; the graphics gate and `wake`'s forced flag below keep
+        // their own fresh post-pump probes, unchanged.
+        let pump_interval_due = report.turns % GRAPHICS_PUMP_TURN_INTERVAL == 0;
+        let pumps_nothing_ready = !notifying && !pump_interval_due && !self.has_ready();
+        let serialized_pump_due = !notifying
+            && turn_pump_due(
+                report.turns,
+                pumps_nothing_ready,
+                !pump_interval_due
+                    && !pumps_nothing_ready
+                    && crate::services::gdk_queue::serialized_deadline(&self.state)
+                        .is_some_and(|deadline| deadline <= self.state.clock.performance_count()),
+            );
+        let legacy_pump_due = !notifying
+            && turn_pump_due(
+                report.turns,
+                pumps_nothing_ready,
+                !pump_interval_due
+                    && !pumps_nothing_ready
+                    && crate::services::threadpool::legacy_deadline(&self.state)
+                        .is_some_and(|deadline| deadline <= self.state.clock.performance_count()),
+            );
+        if serialized_pump_due
             && let Err(reason) = crate::services::gdk_queue::pump_serialized_callback(
                 &self.state,
                 report.main.gs_base,
@@ -1897,7 +1936,7 @@ impl Scheduler {
                 rip: report.main.rip,
             });
         }
-        if !notifying
+        if legacy_pump_due
             && let Err(reason) =
                 crate::services::threadpool::pump_legacy(&self.state, report.main.gs_base, memory)
         {
@@ -3513,7 +3552,11 @@ impl Scheduler {
     /// and walk the chain of the longest-blocked waiter that has one.
     /// `None` when nobody has been blocked past
     /// [`BLOCKED_BOOST_TURNS`] turns — the edge build is skipped
-    /// entirely in that common case.
+    /// entirely in that common case. It is likewise skipped (inside
+    /// `deadlock_edges`) when no blocked waiter's probe kind can
+    /// contribute an edge at all: the resulting empty edge map is
+    /// exactly what the ungated build produced for such a set, so the
+    /// head — and every pick that reads it — is unchanged.
     fn transitive_holder(&self, memory: &GuestMemory, turns: usize) -> Option<u32> {
         let parked = {
             let parked = self.blocked_since_turn.lock().expect("blocked-since turns");
@@ -3574,11 +3617,14 @@ impl Scheduler {
         // one-turn releaser credit only when no chain head resolves
         // (acyclic-but-edgeless long waits included). Releaser
         // no-repeat: a credit naming the thread picked via this tier
-        // on the immediately preceding releaser pick is dropped —
-        // a thread signaling on most slices otherwise re-earns the
-        // boost every turn while any waiter stays long-blocked,
-        // starving ready threads queued behind it (startup builder
-        // starvation). The transitive tier keeps its repeat semantics.
+        // on the immediately preceding pick is dropped — a thread
+        // signaling on most slices otherwise re-earns the boost every
+        // turn while any waiter stays long-blocked, starving ready
+        // threads queued behind it (startup builder starvation). Any
+        // intervening non-releaser pick clears the record (see
+        // `last_releaser_pick` / `last_releaser_after_pick`), so the
+        // rule drops only consecutive releaser-tier repeats. The
+        // transitive tier keeps its repeat semantics.
         let transitive_raw = if long_blocked {
             self.transitive_holder(memory, turns)
         } else {
@@ -3596,11 +3642,7 @@ impl Scheduler {
             transitive_raw
         };
         let last_releaser = *self.last_releaser_pick.lock().expect("releaser pick");
-        let releaser_eff = if transitive.is_none() && releaser != last_releaser {
-            releaser
-        } else {
-            None
-        };
+        let releaser_eff = effective_releaser_credit(transitive, releaser, last_releaser);
         let effective = transitive.or(releaser_eff);
         let mut table = self.state.threads.lock().expect("guest thread table");
         // One-pick priority for waiters `wake` just completed and
@@ -3615,9 +3657,16 @@ impl Scheduler {
         let id = pick_ready(&table.queue, effective, &front_woken, |id| {
             table.threads.get(&id).is_some_and(|t| t.suspend == 0)
         })?;
-        if releaser_eff == Some(id) {
-            *self.last_releaser_pick.lock().expect("releaser pick") = Some(id);
-        }
+        // Tier of this pick, computed before the releaser record update
+        // below because the update keys on it: `last_releaser_after_pick`
+        // records the picked id only for a releaser-tier pick and clears
+        // the record on every other tier, re-arming the boost after any
+        // intervening non-releaser pick (front-woken, transitive, FIFO).
+        // A failed pick (`pick_ready` returned `None` above) is no pick
+        // and leaves the record untouched, as before.
+        let tier = tier_pick_for(id, &front_woken, transitive, releaser_eff);
+        *self.last_releaser_pick.lock().expect("releaser pick") =
+            last_releaser_after_pick(tier, id);
         {
             let mut streak = self.transitive_streak.lock().expect("transitive streak");
             if transitive == Some(id) {
@@ -3627,10 +3676,10 @@ impl Scheduler {
             }
         }
         // Unconditional tier counting (moved out of the trace gate):
-        // every successful pick bumps exactly one counter. The sampled
+        // every successful pick bumps exactly one counter (`tier` was
+        // computed above for the releaser-record update). The sampled
         // eprintln below stays gated, and no pick decision reads the
-        // counters, so this changes no behavior or ordering.
-        let tier = tier_pick_for(id, &front_woken, transitive, releaser_eff);
+        // counters, so recording changes no ordering.
         self.tier_pick_counters.record(tier);
         if self.cix_trace && turns % 100_000 == 0 {
             let tier = tier.as_str();
@@ -3752,13 +3801,15 @@ impl Scheduler {
         }
         let (live, waits) = {
             let table = self.state.threads.lock().expect("guest thread table");
-            let live: std::collections::BTreeSet<u32> = table.threads.keys().copied().collect();
             let mut waits: Vec<(u32, EdgeWait)> = Vec::new();
+            let mut has_edged = false;
             for (&id, thread) in &table.threads {
                 if thread.suspend != 0 || !matches!(thread.run, RunState::Blocked(_)) {
                     continue;
                 }
-                let wait = match table.wait_probe_snapshot(id, now) {
+                let probe = table.wait_probe_snapshot(id, now);
+                has_edged |= probe_has_edge(&probe);
+                let wait = match probe {
                     crate::services::threads::WaitProbe::Section { lock, teb } => {
                         Some(EdgeWait::Section { lock, teb })
                     }
@@ -3781,8 +3832,22 @@ impl Scheduler {
                     waits.push((id, wait));
                 }
             }
+            // The live-id set exists only for the owner cross-check
+            // below, which runs only when some wait can contribute an
+            // edge: with no edged probe kind (`probe_has_edge`) the set
+            // — and the whole owner/mirror build after it — is skipped
+            // and the empty map is returned, exactly what the ungated
+            // build produced for such a blocked set.
+            let live: std::collections::BTreeSet<u32> = if has_edged {
+                table.threads.keys().copied().collect()
+            } else {
+                std::collections::BTreeSet::new()
+            };
             (live, waits)
         };
+        if waits.is_empty() {
+            return std::collections::BTreeMap::new();
+        }
         // Owner named by the guest `OwningThread` mirror word at
         // `lock + DEADLOCK_CS_OWNER_OFFSET`, when readable and in
         // thread-id range. Shared by the section and condition arms.
@@ -4763,6 +4828,25 @@ fn graphics_pump_due(turns: usize, nothing_ready: bool) -> bool {
     nothing_ready || turns % GRAPHICS_PUMP_TURN_INTERVAL == 0
 }
 
+/// Whether `turn` pays a serialized-callback or legacy-threadpool pump
+/// this turn (see the call site in `turn`). Same cadence class as
+/// [`graphics_pump_due`], plus the pump's own deadline leg, mirroring
+/// the audio pump's self-gating in `schedule_audio_pump` (due work runs
+/// at its deadline, not a turn later): while guest threads can run,
+/// each pump runs at most once per [`GRAPHICS_PUMP_TURN_INTERVAL`]
+/// turns unless its deadline (`serialized_deadline` /
+/// `legacy_deadline`) is already due, so host-queued callbacks, worker
+/// spawns, and due timers are delivered within one bounded interval
+/// of slices — never indefinitely, because `turns` advances at every
+/// pick. When nothing can run the pumps are due every turn
+/// (`nothing_ready`): they are the last chance to deliver a callback,
+/// spawn a worker, or queue a due timer before `wake`'s forced pass
+/// and `idle` may sleep or declare deadlock, exactly as the
+/// pre-gating every-turn pumps did.
+fn turn_pump_due(turns: usize, nothing_ready: bool, deadline_due: bool) -> bool {
+    nothing_ready || deadline_due || turns % GRAPHICS_PUMP_TURN_INTERVAL == 0
+}
+
 /// Turns a thread must have been continuously blocked before the
 /// most-recent releaser's one-turn boost is honored (see `next_ready`).
 /// Well past the 32-turn wake-retry rate limit, so generation noise
@@ -4784,6 +4868,24 @@ fn any_long_blocked_in(parked: &std::collections::BTreeMap<u32, usize>, turns: u
     parked
         .values()
         .any(|&parked_turn| blocked_exceeds_boost(parked_turn, turns))
+}
+
+/// Whether a wait-probe snapshot can contribute a waits-for edge in
+/// `deadlock_edges`: only critical-section, condition-sleep, and
+/// `InitOnce` guard waits name an owner scheduler-side. Every other
+/// kind (`Ready`, `NotReady`, slim-lock, address waits) contributes no
+/// edge, so a blocked set whose probes are all of those kinds builds
+/// an empty edge map — `deadlock_edges` returns that map without the
+/// live-id set, guest-mirror reads, owner-accessor locks, or target
+/// formatting the edge build would otherwise pay per pick. The probe
+/// snapshot itself is the gate: it is non-consuming (see
+/// `WaitProbe`), and the gated build already took one per blocked
+/// thread, so gating adds no snapshot.
+fn probe_has_edge(probe: &WaitProbe) -> bool {
+    matches!(
+        probe,
+        WaitProbe::Section { .. } | WaitProbe::Condition { .. } | WaitProbe::InitOnce { .. }
+    )
 }
 
 /// Head of the waits-for chain starting at `waiter`: follow owner
@@ -4873,6 +4975,35 @@ fn tier_pick_for(
     } else {
         TierPick::Fifo
     }
+}
+
+/// The releaser credit honored at a pick: the one-turn credit only
+/// when no transitive head resolves and it does not name the thread
+/// picked via the releaser tier on the immediately preceding pick
+/// (`last_releaser_pick`, cleared by every non-releaser pick — see
+/// `last_releaser_after_pick`). Pure so the no-repeat/re-arm sequence
+/// is testable without a scheduler.
+fn effective_releaser_credit(
+    transitive: Option<u32>,
+    releaser: Option<u32>,
+    last_releaser_pick: Option<u32>,
+) -> Option<u32> {
+    if transitive.is_none() && releaser != last_releaser_pick {
+        releaser
+    } else {
+        None
+    }
+}
+
+/// Releaser-pick record after a successful pick: the picked id only
+/// when the pick came via the releaser tier, cleared on every other
+/// tier (front-woken, transitive, FIFO). Clearing on any non-releaser
+/// pick is the re-arm: without it a thread that won the releaser tier
+/// once can never win it again while the record survives, even after
+/// other threads have run in between. Pure; `next_ready` is the only
+/// caller.
+fn last_releaser_after_pick(tier: TierPick, picked: u32) -> Option<u32> {
+    matches!(tier, TierPick::Releaser).then_some(picked)
 }
 
 /// Unconditional tier-pick counters: bumped on every successful
@@ -4971,7 +5102,7 @@ fn pick_ready(
 mod wake_gate_tests {
     use super::{
         GRAPHICS_PUMP_TURN_INTERVAL, fence_values_changed, front_yield_rotates,
-        front_yield_streak_next, graphics_pump_due, pick_ready, ring_head_index,
+        front_yield_streak_next, graphics_pump_due, pick_ready, ring_head_index, turn_pump_due,
         wake_candidate_eligible, wake_event_probe_due, wake_may_dispatch, wake_probe_ready,
         wake_retry_due, wake_retry_rate_limited,
     };
@@ -5080,6 +5211,28 @@ mod wake_gate_tests {
         // whatever the turn count.
         for turns in 0..64 {
             assert!(graphics_pump_due(turns, true), "turns={turns}");
+        }
+    }
+
+    #[test]
+    fn callback_pumps_amortize_to_interval_deadline_or_idle() {
+        // Serialized-callback and legacy-threadpool pumps share the
+        // graphics cadence plus their own deadline leg (see
+        // `turn_pump_due`): while a thread can run and no deadline is
+        // due, a pump is paid only on interval turns.
+        for turns in 0..64 {
+            assert_eq!(
+                turn_pump_due(turns, false, false),
+                turns % GRAPHICS_PUMP_TURN_INTERVAL == 0,
+                "turns={turns}"
+            );
+            // Deadline due (work ready now, audio-pump style): due on
+            // every turn, interval or not.
+            assert!(turn_pump_due(turns, false, true), "turns={turns}");
+            // Nothing ready: due on every turn, so callback/worker
+            // delivery still precedes the forced wake pass and any
+            // deadlock declaration in `idle`, whatever the turn count.
+            assert!(turn_pump_due(turns, true, false), "turns={turns}");
         }
     }
 
@@ -5712,8 +5865,9 @@ mod boot_state_tests {
 #[cfg(test)]
 mod holder_boost_tests {
     use super::{
-        BLOCKED_BOOST_TURNS, any_long_blocked_in, blocked_exceeds_boost, blocked_turns,
-        front_yield_rotates, front_yield_streak_next, pick_ready,
+        BLOCKED_BOOST_TURNS, TierPick, any_long_blocked_in, blocked_exceeds_boost, blocked_turns,
+        effective_releaser_credit, front_yield_rotates, front_yield_streak_next,
+        last_releaser_after_pick, pick_ready, tier_pick_for,
     };
     use std::collections::{BTreeMap, VecDeque};
 
@@ -5805,6 +5959,92 @@ mod holder_boost_tests {
         );
         ready.retain(|&queued| queued != holder);
         assert_eq!(pick_ready(&ready, None, &[], |_| true), Some(spinner));
+    }
+
+    #[test]
+    fn releaser_no_repeat_rearms_after_any_non_releaser_pick() {
+        // Mirror of `next_ready`'s releaser composition at the pure
+        // level: effective credit (`effective_releaser_credit`), pick
+        // (`pick_ready`), tier classification (`tier_pick_for`), and
+        // the record update (`last_releaser_after_pick`).
+        fn pick(
+            last: &mut Option<u32>,
+            ready: &VecDeque<u32>,
+            front_woken: &[u32],
+            transitive: Option<u32>,
+            credit: Option<u32>,
+        ) -> (u32, TierPick) {
+            let effective_credit = effective_releaser_credit(transitive, credit, *last);
+            let effective = transitive.or(effective_credit);
+            let id = pick_ready(ready, effective, front_woken, |_| true).expect("a ready thread");
+            let tier = tier_pick_for(id, front_woken, transitive, effective_credit);
+            *last = last_releaser_after_pick(tier, id);
+            (id, tier)
+        }
+
+        let spinner = 1;
+        let holder = 2;
+        let mut last = None;
+        // Holder signals while a waiter is long-blocked: the boost
+        // picks it immediately (releaser tier) and records it.
+        let ready = queue(&[spinner, holder]);
+        assert_eq!(
+            pick(&mut last, &ready, &[], None, Some(holder)),
+            (holder, TierPick::Releaser)
+        );
+        assert_eq!(last, Some(holder));
+        // Holder signals again on its next slice: the identical credit
+        // is dropped by the no-repeat rule, FIFO runs the spinner, and
+        // that non-releaser pick clears the record.
+        assert_eq!(
+            pick(&mut last, &ready, &[], None, Some(holder)),
+            (spinner, TierPick::Fifo)
+        );
+        assert_eq!(last, None);
+        // Re-armed: the next identical credit is honored again instead
+        // of being dropped against the stale record.
+        assert_eq!(
+            pick(&mut last, &ready, &[], None, Some(holder)),
+            (holder, TierPick::Releaser)
+        );
+        assert_eq!(last, Some(holder));
+        // A front-woken pick of the holder is a non-releaser tier pick:
+        // it clears the record too (the holder ran, but not via the
+        // releaser boost), so a following credit is honored.
+        assert_eq!(
+            pick(
+                &mut last,
+                &queue(&[holder, spinner]),
+                &[holder],
+                None,
+                Some(holder)
+            ),
+            (holder, TierPick::FrontWoken)
+        );
+        assert_eq!(last, None);
+        assert_eq!(
+            effective_releaser_credit(None, Some(holder), last),
+            Some(holder)
+        );
+        // A transitive head still suppresses the credit outright, and
+        // a transitive pick clears the record like any non-releaser
+        // pick.
+        assert_eq!(
+            effective_releaser_credit(Some(spinner), Some(holder), None),
+            None
+        );
+        let mut last = Some(holder);
+        assert_eq!(
+            pick(
+                &mut last,
+                &queue(&[spinner, holder]),
+                &[],
+                Some(spinner),
+                Some(holder)
+            ),
+            (spinner, TierPick::Transitive)
+        );
+        assert_eq!(last, None);
     }
 
     #[test]
@@ -6233,8 +6473,9 @@ mod tier_pick_counter_tests {
 mod deadlock_cycle_tests {
     use super::{
         DEADLOCK_CYCLE_SNAPSHOTS, DeadlockCycleState, DeadlockEdge, find_waits_for_cycle,
-        pick_ready, transitive_holder_head, waits_for_chain_head,
+        pick_ready, probe_has_edge, transitive_holder_head, waits_for_chain_head,
     };
+    use crate::services::threads::{SrwMode, WaitProbe};
     use std::collections::{BTreeMap, VecDeque};
 
     fn edge(owner: u32, lock: u64) -> DeadlockEdge {
@@ -6409,6 +6650,57 @@ mod deadlock_cycle_tests {
             assert_eq!(transitive_holder_head(&edges, &parked, 256), None);
         }
         assert_eq!(pick_ready(&ready, None, &[], |_| true), Some(1));
+    }
+
+    #[test]
+    fn non_edged_probe_kinds_build_no_edges_and_no_transitive_head() {
+        // The `deadlock_edges` gate: only Section/Condition/InitOnce
+        // probes can contribute an edge. A blocked set of every other
+        // kind (ready, opaque not-ready, slim-lock, address) takes the
+        // no-edge path — empty map, no live-id set or owner build —
+        // which is behaviour-identical to the ungated build for such a
+        // set: no edges, so no chain head and no cycle.
+        let non_edged = [
+            WaitProbe::Ready,
+            WaitProbe::NotReady,
+            WaitProbe::Srw {
+                lock: 0x1000,
+                teb: 0x2000,
+                mode: SrwMode::Exclusive,
+                ticket: 1,
+            },
+            WaitProbe::Address {
+                address: 0x3000,
+                compare: [0; 8],
+                size: 4,
+            },
+        ];
+        for probe in &non_edged {
+            assert!(!probe_has_edge(probe), "probe={probe:?}");
+        }
+        let parked = BTreeMap::from([(1, 0_usize), (2, 0_usize)]);
+        assert_eq!(
+            transitive_holder_head(&BTreeMap::new(), &parked, 300),
+            None,
+            "the empty edge map the gated build returns resolves no head"
+        );
+        // Each edged kind passes the gate, so sets containing one still
+        // build edges exactly as before.
+        for probe in [
+            WaitProbe::Section {
+                lock: 0x1000,
+                teb: 0x2000,
+            },
+            WaitProbe::Condition {
+                variable: 0x4000,
+                lock: 0x1000,
+                teb: 0x2000,
+                deadline: None,
+            },
+            WaitProbe::InitOnce { once: 0x9000 },
+        ] {
+            assert!(probe_has_edge(&probe), "probe={probe:?}");
+        }
     }
 
     #[test]

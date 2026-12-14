@@ -36,10 +36,32 @@ fn query(
 
 // Turn every descriptor error into an ordered queue item. No guest bytes
 // are copied until submission, and an invalid request never pins a destination.
+/// Parse `XENORA_DS_POLL_RELEASE_MS`: a millisecond count, default
+/// 2000 when unset or unparsable (an explicit `0` is honored: the
+/// next poll is already due). Factored out of
+/// `held_page_poll_release` so the parse is testable without
+/// touching the process env or the once-cache.
+fn parse_ds_poll_release_ms(value: Option<&str>) -> Duration {
+    value
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map_or(Duration::from_secs(2), Duration::from_millis)
+}
+
 /// How long a status entry may be polled continuously pending before
 /// the poll releases the held page reads standing in front of its
-/// marker (oracle `POLLING`).
-const HELD_PAGE_POLL_RELEASE: Duration = Duration::from_secs(2);
+/// marker (oracle `POLLING`): `XENORA_DS_POLL_RELEASE_MS`, default
+/// 2 s, read once per process. This is the poll breaker only; the
+/// separate timed hold is `held_page_hold_delay`
+/// (`VICTORY_DSTORAGE_HOLD_MS`, storage_batch_create.rs) — either
+/// path can release, and both default to 2 s independently.
+fn held_page_poll_release() -> Duration {
+    static DELAY: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *DELAY.get_or_init(|| {
+        parse_ds_poll_release_ms(
+            std::env::var("XENORA_DS_POLL_RELEASE_MS").ok().as_deref(),
+        )
+    })
+}
 
 /// Boundary-trace gate for the DS wait-target discriminator
 /// (`XENORA_DS_REQUEST_TRACE`, the same gate as `[DS-REQUEST]` /
@@ -340,7 +362,8 @@ pub(super) fn register(
                     // mapped yet in its own submit path. The
                     // exception is the poll breaker: once the entry
                     // has been polled continuously pending for
-                    // HELD_PAGE_POLL_RELEASE (2 s), or a held batch
+                    // held_page_poll_release() (XENORA_DS_POLL_RELEASE_MS,
+                    // default 2 s), or a held batch
                     // in front of its marker has passed its timed
                     // hold (VICTORY_DSTORAGE_HOLD_MS, default 2 s),
                     // the poll releases everything through the
@@ -378,12 +401,13 @@ pub(super) fn register(
                         let now = Instant::now();
                         let (pending_for, polls, reported) =
                             f.storage_batch.note_status_poll(a.rcx, index, now);
-                        let poll_due = pending_for >= HELD_PAGE_POLL_RELEASE;
+                        let poll_release = held_page_poll_release();
+                        let poll_due = pending_for >= poll_release;
                         let hold = held_page_hold_delay();
                         // Candidate lanes are exactly those holding
                         // this entry's marker. A lane is due when
-                        // the poll breaker fires (2 s of continuous
-                        // pending polls, held keys or not) or when
+                        // the poll breaker fires (poll_release of
+                        // continuous pending polls, held keys or not) or when
                         // its held batch's timed hold expired
                         // (tracked per lane, not per transfer key).
                         // Prefix keys are still collected, but only
@@ -419,16 +443,17 @@ pub(super) fn register(
                         if !due_queues.is_empty() {
                             if !reported {
                                 log_held_lanes(&f, "a queue holds what the title polls for");
+                                let release_reason = if poll_due {
+                                    format!("poll>={}ms", poll_release.as_millis())
+                                } else {
+                                    "timed hold expired".to_string()
+                                };
                                 eprintln!(
                                     "[DS-HELD-RELEASE] status={:#x} index={index} polls={polls} \
                                      pending_ms={} reason={} queues={}",
                                     a.rcx,
                                     pending_for.as_millis(),
-                                    if poll_due {
-                                        "poll>2s"
-                                    } else {
-                                        "timed hold expired"
-                                    },
+                                    release_reason,
                                     due_queues
                                         .iter()
                                         .map(|queue| format!("{queue:#x}"))
@@ -882,8 +907,10 @@ fn spawn_held_watchdog(shared: &Arc<Mutex<Factory>>, state: &Arc<super::super::S
         let service = Arc::clone(state);
         let reported = REPORTED.get_or_init(|| Mutex::new(Default::default()));
         std::thread::spawn(move || {
-            // UTILITY QoS (as the file workers): a 1 s sleeping
-            // watchdog must not run at DEFAULT priority.
+            // UTILITY QoS (as the file workers): the 1 s sleep must
+            // not run at DEFAULT priority. The lock+drain section
+            // below promotes to DEFAULT via `DsWatchdogDrainGuard`
+            // and demotes back before the next sleep.
             apply_host_qos(QOS_CLASS_UTILITY);
             let reported = reported;
             loop {
@@ -897,6 +924,14 @@ fn spawn_held_watchdog(shared: &Arc<Mutex<Factory>>, state: &Arc<super::super::S
                         None => continue,
                     }
                 };
+                // Promote-on-wait for the lock+drain section only:
+                // this thread blocks on file workers and on the
+                // Factory mutex while draining, and the guard
+                // restores UTILITY before the next 1 s sleep. The
+                // marker also classifies worker jobs submitted by
+                // this drain as watchdog-triggered (workers stay
+                // at UTILITY for them; see `DsQosGuard`).
+                let _watchdog_drain = DsWatchdogDrainGuard::enter();
                 let mut f = match shared.lock() {
                     Ok(f) => f,
                     Err(poisoned) => poisoned.into_inner(),
@@ -1681,4 +1716,32 @@ fn ds_query_reports_capacity_minus_one_usable_slots() {
     memory.read_bytes(heap, &mut out).unwrap();
     assert_eq!(u16::from_le_bytes(out[32..34].try_into().unwrap()), 2);
     assert_eq!(u16::from_le_bytes(out[34..36].try_into().unwrap()), 3);
+}
+
+/// The poll-release breaker is env-tunable (`XENORA_DS_POLL_RELEASE_MS`)
+/// with the previous 2 s behavior as the default for unset and
+/// unparsable values; an explicit `0` is honored. The process env
+/// itself is not exercised here: `held_page_poll_release` reads it
+/// once via `OnceLock`, so only the pure parse is pinned.
+#[cfg(test)]
+#[test]
+fn ds_poll_release_ms_parse_defaults_to_2000_and_honors_values() {
+    assert_eq!(parse_ds_poll_release_ms(None), Duration::from_millis(2000));
+    assert_eq!(
+        parse_ds_poll_release_ms(Some("250")),
+        Duration::from_millis(250)
+    );
+    assert_eq!(
+        parse_ds_poll_release_ms(Some(" 1500 ")),
+        Duration::from_millis(1500)
+    );
+    assert_eq!(parse_ds_poll_release_ms(Some("0")), Duration::ZERO);
+    assert_eq!(
+        parse_ds_poll_release_ms(Some("junk")),
+        Duration::from_millis(2000)
+    );
+    assert_eq!(
+        parse_ds_poll_release_ms(Some("-5")),
+        Duration::from_millis(2000)
+    );
 }

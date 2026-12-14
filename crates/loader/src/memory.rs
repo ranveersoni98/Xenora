@@ -1019,21 +1019,65 @@ impl GuestMemory {
     /// reservation spans. Runtime module loading needs the true state of the
     /// address space, not the startup-only static list.
     pub(crate) fn occupied_intervals(&self) -> Vec<(u64, u64)> {
-        let mut intervals: Vec<(u64, u64)> = self
-            .regions
-            .iter()
-            .map(|region| (region.base, region.base + region.data.len() as u64))
-            .collect();
-        intervals.extend_from_slice(&self.module_reservations);
-        intervals.extend_from_slice(&self.wave48_sparse);
-        intervals.extend(self.virtual_reservations.iter().map(|r| (r.base, r.end)));
-        intervals.sort_unstable();
+        // Every source stream is already sorted by start address: regions
+        // by base (the table invariant in `memory_parts/access.rs`),
+        // module reservations sorted on insert, Wave48 holes kept sorted
+        // at every push/splice/assignment, and virtual reservations
+        // inserted by base. Merging the four sorted streams therefore
+        // yields the same start order as collecting and sorting, ends
+        // need not be sorted, so no collect-and-sort pass is needed.
+        let total = self.regions.len()
+            + self.module_reservations.len()
+            + self.wave48_sparse.len()
+            + self.virtual_reservations.len();
         // Coalesce overlapping and adjacent intervals into their union.
         // Committed module headers and sections lie inside their retained
         // reservation span by design, and the layout planner requires a
         // non-overlapping view of unusable memory.
-        let mut union: Vec<(u64, u64)> = Vec::with_capacity(intervals.len());
-        for (start, end) in intervals {
+        let mut union: Vec<(u64, u64)> = Vec::with_capacity(total);
+        let (mut region_index, mut module_index, mut wave48_index, mut virtual_index) =
+            (0, 0, 0, 0);
+        loop {
+            // Next smallest start among the stream heads; ties keep the
+            // earlier stream's head, which cannot change the union
+            // because equal starts coalesce by maximum end below.
+            let mut next: Option<(u64, u64)> = None;
+            let mut advance = 0u8;
+            if let Some(region) = self.regions.get(region_index) {
+                let candidate = (region.base, region.base + region.data.len() as u64);
+                if next.is_none_or(|current| candidate.0 < current.0) {
+                    next = Some(candidate);
+                    advance = 0;
+                }
+            }
+            if let Some(&candidate) = self.module_reservations.get(module_index)
+                && next.is_none_or(|current| candidate.0 < current.0)
+            {
+                next = Some(candidate);
+                advance = 1;
+            }
+            if let Some(&candidate) = self.wave48_sparse.get(wave48_index)
+                && next.is_none_or(|current| candidate.0 < current.0)
+            {
+                next = Some(candidate);
+                advance = 2;
+            }
+            if let Some(reservation) = self.virtual_reservations.get(virtual_index) {
+                let candidate = (reservation.base, reservation.end);
+                if next.is_none_or(|current| candidate.0 < current.0) {
+                    next = Some(candidate);
+                    advance = 3;
+                }
+            }
+            let Some((start, end)) = next else {
+                break;
+            };
+            match advance {
+                0 => region_index += 1,
+                1 => module_index += 1,
+                2 => wave48_index += 1,
+                _ => virtual_index += 1,
+            }
             match union.last_mut() {
                 Some((_, last_end)) if start <= *last_end => {
                     *last_end = (*last_end).max(end);

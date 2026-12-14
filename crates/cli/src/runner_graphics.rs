@@ -91,107 +91,6 @@ pub fn compile_sampled_shader() -> Result<String, Box<dyn Error>> {
     .msl)
 }
 
-// PHOENIX_V44_COMPILE_CACHE: exact-key memoization of
-// compile_graphics_with_stage_abi in the V44 closure below. The key holds
-// the full VS/PS bytes and every field of both stage ABIs, plus the two
-// env switches the lifter reads (XENORA_PHOENIX_V63_INTERP_M0 changes
-// acceptance, XENORA_DIAG_UNINITIALIZED_VGPR only diagnostics). Keys are
-// compared in full (Vec<u8> equality), never by hash alone. Bounded: at
-// PHOENIX_V44_COMPILE_CACHE_MAX entries the cache stops inserting.
-const PHOENIX_V44_COMPILE_CACHE_MAX: usize = 4096;
-fn phoenix_v44_compile_cache_u32(key: &mut Vec<u8>, value: u32) {
-    key.extend_from_slice(&value.to_le_bytes());
-}
-fn phoenix_v44_compile_cache_usize(key: &mut Vec<u8>, value: usize) {
-    key.extend_from_slice(&(value as u64).to_le_bytes());
-}
-fn phoenix_v44_compile_cache_bytes(key: &mut Vec<u8>, bytes: &[u8]) {
-    phoenix_v44_compile_cache_usize(key, bytes.len());
-    key.extend_from_slice(bytes);
-}
-fn phoenix_v44_compile_cache_abi(key: &mut Vec<u8>, abi: &xenora_shader::GraphicsAbi) {
-    use xenora_shader::{InputRate, VertexFormat};
-    phoenix_v44_compile_cache_usize(key, abi.vertex_buffers.len());
-    for b in &abi.vertex_buffers {
-        key.push(b.slot);
-        phoenix_v44_compile_cache_u32(key, b.stride);
-        key.push(match b.step_rate {
-            InputRate::PerVertex => 0,
-            InputRate::PerInstance => 1,
-        });
-    }
-    phoenix_v44_compile_cache_usize(key, abi.vertex_attributes.len());
-    for a in &abi.vertex_attributes {
-        key.push(a.vgpr);
-        key.push(a.buffer);
-        phoenix_v44_compile_cache_u32(key, a.offset);
-        key.push(match a.format {
-            VertexFormat::Float32 => 0,
-            VertexFormat::Float32x2 => 1,
-            VertexFormat::Float32x3 => 2,
-            VertexFormat::Float32x4 => 3,
-            VertexFormat::Uint32 => 4,
-            VertexFormat::Uint32x2 => 5,
-            VertexFormat::Uint32x3 => 6,
-            VertexFormat::Uint32x4 => 7,
-            VertexFormat::Unorm8x4 => 8,
-            VertexFormat::Uint8x4 => 9,
-            VertexFormat::Snorm8x4 => 10,
-            VertexFormat::Sint8x4 => 11,
-        });
-    }
-    phoenix_v44_compile_cache_usize(key, abi.constant_buffers.len());
-    for c in &abi.constant_buffers {
-        key.push(c.slot);
-        phoenix_v44_compile_cache_u32(key, c.size);
-    }
-    phoenix_v44_compile_cache_usize(key, abi.scalar_constants.len());
-    for c in &abi.scalar_constants {
-        key.push(c.sgpr);
-        key.push(c.slot);
-        phoenix_v44_compile_cache_u32(key, c.word);
-    }
-    phoenix_v44_compile_cache_usize(key, abi.scalar_buffers.len());
-    for b in &abi.scalar_buffers {
-        key.push(b.sgpr);
-        key.push(b.slot);
-    }
-    phoenix_v44_compile_cache_bytes(key, &abi.indexed_cbvs);
-    phoenix_v44_compile_cache_usize(key, abi.texture_bindings.len());
-    for t in &abi.texture_bindings {
-        key.push(t.resource);
-        key.push(t.sampler);
-        key.push(t.texture);
-        key.push(t.sampler_index);
-    }
-    phoenix_v44_compile_cache_usize(key, abi.descriptor_origin_slots.len());
-    for &(a, b, c) in &abi.descriptor_origin_slots {
-        key.push(a);
-        key.push(b);
-        key.push(c);
-    }
-}
-fn phoenix_v44_compile_cache_key(
-    vs: &[u8],
-    ps: &[u8],
-    va: &xenora_shader::GraphicsAbi,
-    pa: &xenora_shader::GraphicsAbi,
-) -> Vec<u8> {
-    // The closure below always compiles for Architecture::Gfx1030.
-    let mut key = Vec::new();
-    key.push(u8::from(
-        std::env::var_os("XENORA_PHOENIX_V63_INTERP_M0").is_some_and(|v| v == "1"),
-    ));
-    key.push(u8::from(
-        std::env::var_os("XENORA_DIAG_UNINITIALIZED_VGPR").is_some(),
-    ));
-    phoenix_v44_compile_cache_bytes(&mut key, vs);
-    phoenix_v44_compile_cache_bytes(&mut key, ps);
-    phoenix_v44_compile_cache_abi(&mut key, va);
-    phoenix_v44_compile_cache_abi(&mut key, pa);
-    key
-}
-
 pub type WindowFrameObserver = Arc<dyn Fn(&[u8], usize, usize, u64) + Send + Sync>;
 
 /// Observer for GPU-resident frames: invoked with the producer's own
@@ -828,17 +727,7 @@ impl BinaryArchiveSession {
                         return None;
                     }
                 };
-                // `current_shader_validation` is `pub(crate)` in xenora-metal, so
-                // obtain the latched mode through its public probe instead of
-                // duplicating the MTL_SHADER_VALIDATION parse: an empty in-memory
-                // archive carries the latched mode in `shader_validation()`.
-                let shader_validation = match gpu.create_binary_archive(None) {
-                    Ok(archive) => archive.shader_validation(),
-                    Err(error) => {
-                        eprintln!("[binary-archive] disabled: {error}");
-                        return None;
-                    }
-                };
+                let shader_validation = xenora_metal::archive::current_shader_validation();
                 cache
                     .join("metal-binary-archives")
                     .join(binary_archive_identity_dir(
@@ -866,9 +755,25 @@ impl BinaryArchiveSession {
             .iter()
             .map(|name| dir.join(name))
             .collect();
+        log_phase_footprint("binary-archive-before-attach");
         if let Err(error) = gpu.attach_binary_archives_from_paths(&shard_paths) {
             eprintln!("[binary-archive] disabled: {error}");
             return None;
+        }
+        let device = Arc::downgrade(gpu);
+        if let Err(error) = std::thread::Builder::new()
+            .name("archive-expiry".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    let Some(device) = device.upgrade() else {
+                        break;
+                    };
+                    device.trim_binary_archives(false);
+                }
+            })
+        {
+            eprintln!("[binary-archive] idle expiry unavailable: {error}");
         }
         log_phase_footprint("binary-archive-attach");
         gpu.enable_drawn_pipeline_manifest(dir.join("drawn-pipelines.txt"));
@@ -1183,9 +1088,12 @@ fn install_metal_backend(
     config: PresentationConfig,
     stats_out: Option<Arc<Mutex<Option<PresentationStats>>>>,
 ) -> Result<Option<BinaryArchiveSession>, Box<dyn Error>> {
+    log_phase_footprint("metal-backend-entry");
     let flat_msl = compile_rgba_shader()?;
     let sampled_msl = compile_sampled_shader()?;
+    log_phase_footprint("metal-before-device");
     let gpu = Arc::new(NativeCompute::new()?);
+    log_phase_footprint("metal-device-ready");
     let archive_session = BinaryArchiveSession::open(&gpu);
     if memory_ledger::is_active() {
         let device_owner = Arc::downgrade(&gpu);
@@ -1386,6 +1294,19 @@ fn install_metal_backend(
             )
         }))
     };
+    let pressure_cache = Arc::downgrade(&sampled_texture_cache);
+    let pressure_gpu = Arc::downgrade(&gpu);
+    graphics.set_graphics_pressure_handler(Arc::new(move || {
+        if let Some(cache) = pressure_cache.upgrade() {
+            let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            trim_sampled_texture_cache(&mut guard);
+        }
+        if let Some(gpu) = pressure_gpu.upgrade() {
+            gpu.clear_prepared_pipeline_cache();
+            gpu.trim_binary_archives(true);
+        }
+        xenora_metal::resources::relieve_idle_heap_residency();
+    }));
     let sampled_gpu = Arc::clone(&gpu);
     let sampled_profile = profile.clone();
     let sampled_cache = Arc::clone(&sampled_texture_cache);
@@ -1456,36 +1377,24 @@ fn install_metal_backend(
     );
 
     // Explicit-ABI guest pipelines: the compiler receives the pipeline's
-    // declared ABI, prepares the native Metal pipeline state, and the renderer
-    // binds exactly the streams the caller supplies.
+    // declared ABI. The renderer prepares Metal state on first use.
 
     // PHOENIX_V40_WAVE_RUNNER: the same real device owned by the hosted runner.
     let fragment_gpu = Arc::clone(&gpu);
     graphics.set_phoenix_v40_fragment_backend(move |code, snapshot, vgprs, interpolated| {
         phoenix_v40_native_fragment(&fragment_gpu, code, snapshot, vgprs, interpolated)
     });
-    let abi_compile_gpu = Arc::clone(&gpu);
     let abi_gpu = Arc::clone(&gpu);
     let abi_texture_cache = Arc::clone(&sampled_texture_cache);
     graphics.set_rdna2_abi_pipeline_backend(
         move |vs, ps, abi| {
             let compiled = compile_graphics_with_abi(Architecture::Gfx1030, vs, ps, abi)
                 .map_err(|err| GraphicsError::BackendError(format!("RDNA2 ABI compile: {err}")))?;
-            let prepared = abi_compile_gpu
-                .prepare_render_pipeline(&PreparedPipelineDesc::single_rgba8(
-                    compiled.msl.clone(),
-                    VERTEX_ENTRY_POINT,
-                    PIXEL_ENTRY_POINT,
-                ))
-                .map_err(backend_error)?;
             Ok(CompiledRdna2Pipeline {
                 uses_textures: compiled.msl.contains("texture2d<float>"),
                 msl: compiled.msl.into(),
-                prepared: Some(Arc::clone(&prepared) as Arc<dyn std::any::Any + Send + Sync>),
-                // No stored descriptor: this backend reconstructs its
-                // fixed single-RGBA8 descriptor from `msl` at draw time
-                // (see the ABI draw fallback), so the loader releases
-                // it via the ABI entry instead.
+                // The draw backend rebuilds the fixed RGBA8 descriptor from MSL.
+                prepared: None,
                 prepared_desc: None,
             })
         },
@@ -1657,52 +1566,47 @@ fn install_metal_backend(
 
     // PHOENIX_V44_EXPLICIT_NATIVE: translated explicit IA with exact
     // attachment formats and separately bound VS/PS streams.
-    let v44_compile_gpu = Arc::clone(&gpu);
     let v44_render_gpu = Arc::clone(&gpu);
     let v44_texture_cache = Arc::clone(&sampled_texture_cache);
-    // CompiledShader is not Clone, so hits share an Arc; the Metal prepare
-    // below still runs per call (its own cache dedups prepared pipelines).
-    let v44_compile_cache: Arc<
-        Mutex<std::collections::HashMap<Vec<u8>, Arc<xenora_shader::CompiledShader>>>,
-    > = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    // The shader compiler already memoizes the full stage pair and both ABIs.
+    // Avoid retaining a second copy of its keys, disassembly, IR and MSL here.
     graphics.set_phoenix_v44_attachment_backend(move |vs,ps,va,pa,attachments,depth| {
-        let cache_key=phoenix_v44_compile_cache_key(vs,ps,va,pa);
-        let cached=match v44_compile_cache.lock(){Ok(cache)=>cache.get(&cache_key).cloned(),Err(_)=>None};
-        let compiled=if let Some(compiled)=cached{compiled}else{
-            let compiled=Arc::new(xenora_shader::compile_graphics_with_stage_abi(Architecture::Gfx1030,vs,ps,va,pa)
-                .map_err(|e|GraphicsError::BackendError(format!("V44 explicit shader compile: {e}")))?);
-            if let Ok(mut cache)=v44_compile_cache.lock(){if cache.len()<PHOENIX_V44_COMPILE_CACHE_MAX{cache.insert(cache_key,Arc::clone(&compiled));}}
-            compiled
-        };
-        let mut desc=PreparedPipelineDesc::single_rgba8(compiled.msl.clone(),VERTEX_ENTRY_POINT,PIXEL_ENTRY_POINT);
+        let compiled=xenora_shader::compile_graphics_with_stage_abi(Architecture::Gfx1030,vs,ps,va,pa)
+            .map_err(|e|GraphicsError::BackendError(format!("V44 explicit shader compile: {e}")))?;
+        let mut desc=PreparedPipelineDesc::single_rgba8(compiled.msl,VERTEX_ENTRY_POINT,PIXEL_ENTRY_POINT);
         desc.color_formats = attachments.iter().map(|&(format, _)| phoenix_v44_render_target_format(format)).collect::<Result<_, _>>()?;
         desc.depth_format=xenora_metal::PreparedDepthFormat::from_dxgi(depth).ok_or(GraphicsError::InvalidDescriptor)?;
         desc.attachments = attachments.iter().map(|&(_, blend)| phoenix_v371_native_blend(blend)).collect::<Result<_, _>>()?;
-        let prepared=v44_compile_gpu.prepare_render_pipeline(&desc).map_err(backend_error)?;
-        let mut expected_t:Vec<_>=pa.texture_bindings.iter().map(|b|b.texture).collect();expected_t.sort_unstable();expected_t.dedup();
-        // Metal reflection only retains sampler arguments the compiled
-        // fragment actually samples with; bindings consumed only by
-        // texel loads (image_load) declare samplers the reflection drops.
-        // Compare against the used set the compiler recorded.
-        let expected_s:Vec<_>=compiled.used_sampler_slots.clone();
-        if prepared.fragment_texture_slots!=expected_t||prepared.fragment_sampler_slots!=expected_s||!prepared.vertex_texture_slots.is_empty()||!prepared.vertex_sampler_slots.is_empty(){
-            return Err(GraphicsError::BackendError(format!("V46 texture/sampler Metal reflection mismatch: fragment textures reflected={:?} expected={expected_t:?}; fragment samplers reflected={:?} expected={expected_s:?}; vertex textures={:?} vertex samplers={:?}",prepared.fragment_texture_slots,prepared.fragment_sampler_slots,prepared.vertex_texture_slots,prepared.vertex_sampler_slots)));
-        }
-        Ok(CompiledRdna2Pipeline{uses_textures:!expected_t.is_empty(),msl:compiled.msl.clone().into(),prepared:Some(prepared as Arc<dyn std::any::Any+Send+Sync>),prepared_desc:Some(desc.clone())})
+        let mut textures: Vec<_> = pa.texture_bindings.iter().map(|b| b.texture).collect();
+        textures.sort_unstable();
+        textures.dedup();
+        let uses_textures = !textures.is_empty();
+        // Loads can declare a sampler that Metal removes. Keep only slots
+        // the compiler actually used, including across cache eviction.
+        desc.expected_fragment_slots = Some((textures, compiled.used_sampler_slots));
+        Ok(CompiledRdna2Pipeline {
+            uses_textures,
+            msl: Arc::clone(&desc.msl),
+            prepared: None,
+            prepared_desc: Some(desc),
+        })
     },move |draw| {
-        // Loader releases prepared refs at the present boundary when a
-        // descriptor is stored (see `prepared_desc` above); re-prepare
-        // from it here — cache hit while the Metal cache retains the
-        // state, correct recompile otherwise, never a silent no-op.
-        let reprepared;
-        let prepared=match draw.prepared.and_then(|any|any.downcast_ref::<PreparedRenderPipeline>()){
-            Some(prepared)=>prepared,
-            None=>{
-                let desc=draw.prepared_desc.ok_or(GraphicsError::NativeMetalRequired)?;
-                reprepared=v44_render_gpu.prepare_render_pipeline(desc).map_err(backend_error)?;
-                &reprepared
-            }
-        };
+        let desc = draw.prepared_desc.ok_or(GraphicsError::NativeMetalRequired)?;
+        let (expected_t, expected_s) = desc.expected_fragment_slots.as_ref()
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        let pipeline = v44_render_gpu.prepare_render_pipeline(desc).map_err(backend_error)?;
+        let prepared = pipeline.as_ref();
+        if &prepared.fragment_texture_slots != expected_t
+            || &prepared.fragment_sampler_slots != expected_s
+            || !prepared.vertex_texture_slots.is_empty()
+            || !prepared.vertex_sampler_slots.is_empty()
+        {
+            return Err(GraphicsError::BackendError(format!(
+                "V46 texture/sampler Metal reflection mismatch: fragment textures reflected={:?} expected={expected_t:?}; fragment samplers reflected={:?} expected={expected_s:?}; vertex textures={:?} vertex samplers={:?}",
+                prepared.fragment_texture_slots, prepared.fragment_sampler_slots,
+                prepared.vertex_texture_slots, prepared.vertex_sampler_slots
+            )));
+        }
         let vertex:Vec<_>=draw.vertex_buffers.iter().map(|b|MetalBufferStream{slot:b.slot,bytes:&b.bytes}).collect();
         let constants:Vec<_>=draw.constant_buffers.iter().map(|b|MetalBufferStream{slot:b.slot,bytes:&b.bytes}).collect();
         let depth=if let Some(token)=draw.depth {
@@ -1764,7 +1668,6 @@ fn install_metal_backend(
     });
 
     // V36: compile the exact shader pair and use the prepared native cache.
-    let v36_compile_gpu = Arc::clone(&gpu);
     let v36_render_gpu = Arc::clone(&gpu);
     // Pending retained texture for the presenter closure: the
     // retained-target branch of the V36 renderer below publishes here
@@ -1813,7 +1716,7 @@ fn install_metal_backend(
             let compiled = v36::compile_with_topology(vs, ps, &v36::Abi::new(0), topology)
                 .map_err(|e| GraphicsError::BackendError(format!("V36 graphics compile: {e}")))?;
             let mut desc = PreparedPipelineDesc::single_rgba8(
-                compiled.msl.clone(),
+                compiled.msl,
                 v36::VERTEX_ENTRY,
                 v36::PIXEL_ENTRY,
             );
@@ -1830,34 +1733,14 @@ fn install_metal_backend(
                 .iter()
                 .map(|&(_, blend)| phoenix_v371_native_blend(blend))
                 .collect::<Result<_, _>>()?;
-            let prepared = v36_compile_gpu
-                .prepare_render_pipeline(&desc)
-                .map_err(backend_error)?;
-            if !prepared.vertex_buffer_slots.contains(&0)
-                || !prepared.vertex_buffer_slots.contains(&v36::FAULT_SLOT)
-            {
-                return Err(GraphicsError::BackendError(
-                    "V36 shader reflection disagrees with root/fault ABI".into(),
-                ));
-            }
             Ok(CompiledRdna2Pipeline {
                 uses_textures: false,
-                msl: compiled.msl.into(),
-                prepared: Some(prepared as Arc<dyn std::any::Any + Send + Sync>),
-                // Store the exact descriptor so the loader can release
-                // `prepared` at the present boundary and the draw
-                // closure below re-prepares from it (attachments/blend/
-                // depth formats are compile-time PSO state that the
-                // draw path cannot reconstruct on its own).
-                prepared_desc: Some(desc.clone()),
+                msl: Arc::clone(&desc.msl),
+                prepared: None,
+                prepared_desc: Some(desc),
             })
         },
         move |draw| {
-            // Loader releases prepared refs at the present boundary when
-            // a descriptor is stored (see `prepared_desc` at compile);
-            // re-prepare from it here — cache hit while the Metal cache
-            // retains the state, correct recompile otherwise, never a
-            // silent no-op draw.
             let reprepared;
             let prepared = match draw
                 .prepared
@@ -1873,6 +1756,13 @@ fn install_metal_backend(
                     &reprepared
                 }
             };
+            if !prepared.vertex_buffer_slots.contains(&0)
+                || !prepared.vertex_buffer_slots.contains(&xenora_shader::phoenix_v36_graphics::FAULT_SLOT)
+            {
+                return Err(GraphicsError::BackendError(
+                    "V36 shader reflection disagrees with root/fault ABI".into(),
+                ));
+            }
             if observe_texture {
                 // Even a rejected draw invalidates the previous candidate.
                 v36_pending_texture
@@ -3071,6 +2961,10 @@ fn advance_sampled_texture_frame(cache: &SampledTextureCacheHandle) {
     if !sampled_texture_retention_refused(allocated, recommended) {
         return;
     }
+    trim_sampled_texture_cache(&mut guard);
+}
+
+fn trim_sampled_texture_cache(guard: &mut SampledTextureCache) {
     let current_frame = guard.current_frame;
     let candidates: Vec<SampledTextureCandidate> = guard
         .order

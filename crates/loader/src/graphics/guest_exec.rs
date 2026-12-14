@@ -1,11 +1,44 @@
 impl GraphicsContext {
+    pub(crate) fn note_guest_submission(&mut self, queue: GraphicsHandle, lists: &[GraphicsHandle]) {
+        if let Some(q) = self.queues.get_mut(&queue) {
+            q.sent_lists.extend(lists.iter().copied());
+        }
+    }
+
+    pub(crate) fn note_guest_signal(&mut self, queue: GraphicsHandle, success: bool) {
+        if let Some(q) = self.queues.get_mut(&queue) {
+            if !success && !q.sent_lists.is_empty() {
+                eprintln!("[queue-submit] SENT queue={queue:?} lists={} trailing signal failed", q.sent_lists.len());
+                q.failed_signal_lists.extend(q.sent_lists.drain());
+            } else {
+                q.sent_lists.clear();
+            }
+        }
+    }
+
+    fn signal_failed_for(&self, list: GraphicsHandle) -> bool {
+        self.queues.values().any(|queue| queue.failed_signal_lists.contains(&list))
+    }
+
     pub(crate) fn phoenix_v27_execute_guest_lists(&mut self,queue:GraphicsHandle,lists:&[GraphicsHandle],memory:&mut GuestMemory)->Result<(),GraphicsError>{
         // PHOENIX_V36_MIXED_QUEUE is opt-in and default off. `cargo test`
         // cannot mutate the process environment safely in parallel, so the
         // routing decision is a parameter of the implementation below and
         // this wrapper only reads the variable.
-        let v36_mixed_queue=std::env::var_os("XENORA_PHOENIX_V36_MIXED_QUEUE").is_some_and(|v|v=="1");
-        self.phoenix_v27_execute_guest_lists_with(queue,lists,memory,v36_mixed_queue)
+        // Queue.Wait is a GPU dependency. A live guest must be able to
+        // submit the producer later, even when mixed scheduling is off.
+        let q = self.queues.get(&queue).ok_or(GraphicsError::InvalidQueueHandle)?;
+        if lists.is_empty() { return Ok(()); }
+        let ordered = !q.fence_waits.is_empty() || !q.pending_signals.is_empty()
+            || !q.phoenix_v33_jobs.is_empty() || !q.phoenix_v36_jobs.is_empty();
+        if ordered {
+            self.phoenix_v33_pump(memory)?;
+            self.phoenix_v36_pump(memory)?;
+            self.phoenix_v36_enqueue(queue, lists)?;
+            return self.phoenix_v36_pump(memory);
+        }
+        let mixed = std::env::var_os("XENORA_PHOENIX_V36_MIXED_QUEUE").is_some_and(|v| v == "1");
+        self.phoenix_v27_execute_guest_lists_with(queue, lists, memory, mixed)
     }
 
     /// Execute `lists` on `queue`. When `v36_mixed_queue` is set, full
@@ -22,7 +55,10 @@ impl GraphicsContext {
                 self.phoenix_v33_enqueue(queue,lists)?;
                 return self.phoenix_v33_pump(memory);
             }
-            if self.phoenix_v33_pending(queue){return Err(GraphicsError::Unsupported("V33 mixed list behind a suspended memory queue"));}
+            // A suspended V33 prefix owns this queue: enqueued V36 work
+            // behind it holds (the V36 step returns without progress
+            // while V33 jobs remain) and runs in order once it retires,
+            // instead of faulting this submission.
             self.phoenix_v36_pump(memory)?;
             self.phoenix_v36_enqueue(queue,lists)?;
             return self.phoenix_v36_pump(memory);
@@ -33,9 +69,11 @@ impl GraphicsContext {
                 self.phoenix_v33_enqueue(queue,lists)?;
                 return self.phoenix_v33_pump(memory);
             }
-            if self.phoenix_v33_pending(queue){return Err(GraphicsError::Unsupported("V33 mixed list behind a suspended memory queue"));}
+            // Non-memory-only lists behind a suspended V33 prefix fall
+            // through to the synchronous loop, whose execute path holds
+            // them on the cooperative tail in order (see submit_sync).
         }
-        if lists.len()>64{return Err(GraphicsError::Unsupported("more than 64 command lists per submission"));}
+        if lists.len()>MAX_SUBMISSION_LISTS{return Err(GraphicsError::Unsupported("more than 4096 command lists per submission"));}
         if !self.queues.contains_key(&queue){return Err(GraphicsError::InvalidQueueHandle);}
         for (i,&list) in lists.iter().enumerate(){self.preflight_command_submission(queue,list)?;if lists[..i].contains(&list){return Err(GraphicsError::Unsupported("duplicate command list"));}}
         let closure=self.backend.clone();let id=self.backend_id;
@@ -218,7 +256,7 @@ impl GraphicsContext {
         if bound {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
-        self.rdna2_pipelines.remove(&pipeline);
+        self.rdna2_pipelines.entries.remove(&pipeline);
         self.bump_rdna2_pipelines_version();
         Ok(())
     }
@@ -242,16 +280,18 @@ impl GraphicsContext {
     /// were released.
     pub fn release_abi_pipeline_prepared(&mut self) -> usize {
         let mut released = 0usize;
-        for entry in self.rdna2_pipelines.values_mut() {
-            let abi_reconstructible = entry.abi.is_some();
-            if let Some(compiled) = &mut entry.compiled
-                && (abi_reconstructible || compiled.can_reprepare())
-                && compiled.prepared.take().is_some()
-            {
+        self.rdna2_pipelines.prepared_bytes = 0;
+        for entry in self.rdna2_pipelines.entries.values_mut() {
+            if entry.compiled.as_ref().is_some_and(|c| {
+                c.prepared.is_some() && (entry.abi.is_some() || entry.phoenix_v36_graphics.is_some() || c.can_reprepare())
+            }) {
+                let compiled = Arc::make_mut(entry).compiled.as_mut().expect("checked above");
+                Arc::make_mut(compiled).prepared = None;
                 released += 1;
             }
         }
         if released > 0 {
+            self.rdna2_snapshot_cache = None;
             self.bump_rdna2_pipelines_version();
         }
         released

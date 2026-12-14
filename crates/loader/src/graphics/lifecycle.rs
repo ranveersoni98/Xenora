@@ -158,12 +158,13 @@ impl GraphicsContext {
                 .iter()
                 .any(|submission| submission.list == list)
         });
-        if in_flight || self.phoenix_v36_references_list(list) {
+        if in_flight || self.signal_failed_for(list) || self.phoenix_v36_references_list(list) {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
         self.command_lists.remove(&list);
         // The queue that submitted the list no longer holds it.
         for cmd_queue in self.queues.values_mut() {
+            cmd_queue.sent_lists.remove(&list);
             cmd_queue
                 .submitted_lists
                 .retain(|submitted| *submitted != list);

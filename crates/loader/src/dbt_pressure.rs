@@ -190,6 +190,37 @@ impl CachePressure {
     }
 }
 
+// Wake cache owners off the dispatch queue. Multiple pending warnings
+// coalesce without blocking the DBT observer on Metal or a guest lock.
+static CACHE_WAKE: OnceLock<std::sync::mpsc::SyncSender<()>> = OnceLock::new();
+type PressureCallback = dyn Fn() + Send + Sync;
+static CACHE_OWNERS: std::sync::Mutex<Vec<std::sync::Weak<PressureCallback>>> =
+    std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn register_cache_owner(owner: &std::sync::Arc<PressureCallback>) {
+    CACHE_WAKE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            while rx.recv().is_ok() {
+                let owners: Vec<_> = CACHE_OWNERS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .filter_map(std::sync::Weak::upgrade)
+                    .collect();
+                for owner in owners {
+                    owner();
+                }
+            }
+        });
+        tx
+    });
+    let mut owners = CACHE_OWNERS.lock().unwrap_or_else(|e| e.into_inner());
+    owners.retain(|x| x.strong_count() != 0);
+    owners.push(std::sync::Arc::downgrade(owner));
+    watch_host_pressure();
+}
+
 static OBSERVED: AtomicU64 = AtomicU64::new(0);
 static INSTALLED: OnceLock<bool> = OnceLock::new();
 
@@ -242,6 +273,11 @@ fn install_source() -> bool {
             // writes the snapshot, so no event can interleave these operations.
             let sample = current_pressure().record(pressure);
             OBSERVED.store(sample.0, Ordering::Relaxed);
+            if pressure >= Pressure::Warning
+                && let Some(tx) = CACHE_WAKE.get()
+            {
+                let _ = tx.try_send(());
+            }
         }
     }
 

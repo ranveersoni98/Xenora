@@ -331,6 +331,7 @@ unsafe impl<T> Send for SendSync<T> {}
 unsafe impl<T> Sync for SendSync<T> {}
 
 struct ArenaState {
+    resident: bool,
     device: SendSync<Retained<ProtocolObject<dyn MTLDevice>>>,
     /// Queue of the `NativeCompute` that created this arena. Retained so
     /// `Drop` can drain it (see the `Drop` impl) before ending residency.
@@ -447,6 +448,10 @@ impl ArenaState {
                 .ok_or_else(|| MetalError::new("heap bounds", "aligned offset overflowed"))?;
             let range_end = range.offset + range.len;
             if end <= range_end {
+                if !self.resident {
+                    self.residency_set.0.requestResidency();
+                    self.resident = true;
+                }
                 // Split the consumed range in place: rewrite its entry as
                 // the tail fragment (or the head fragment when the
                 // allocation reaches the range end) and insert at most the
@@ -551,13 +556,41 @@ impl Drop for ArenaState {
                 command.waitUntilCompleted();
             }
         });
-        self.residency_set.0.endResidency();
+        if self.resident {
+            self.residency_set.0.endResidency();
+        }
         self.residency_set.0.removeAllAllocations();
         self.residency_set.0.commit();
         // Release this heap's cumulative reservation exactly once: this
         // Drop runs once per ArenaState, however many Arc clones of the
         // surrounding HeapArena or placed-resource handles exist.
         release_live_heap_bytes(pooled_bytes_u64(self.capacity));
+    }
+}
+
+static ARENAS: Mutex<Vec<std::sync::Weak<Mutex<ArenaState>>>> = Mutex::new(Vec::new());
+
+/// End idle residency claims without releasing the heap or changing its
+/// membership. The next placement requests residency under the same lock.
+pub fn relieve_idle_heap_residency() {
+    let arenas: Vec<_> = ARENAS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .collect();
+    for arena in arenas {
+        let mut state = arena.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.resident && state.active_allocations() == 0 {
+            autoreleasepool(|_| {
+                if let Some(command) = state.queue.0.commandBuffer() {
+                    state.residency_set.0.endResidency();
+                    state.resident = false;
+                    command.commit();
+                    command.waitUntilCompleted();
+                }
+            });
+        }
     }
 }
 
@@ -679,6 +712,7 @@ impl HeapArena {
             }
 
             let state = ArenaState {
+                resident: true,
                 device: SendSync(Retained::from(device)),
                 queue: SendSync(Retained::from(compute.queue())),
                 heap: SendSync(heap),
@@ -696,9 +730,11 @@ impl HeapArena {
                 }],
                 live: BTreeMap::new(),
             };
-            Ok(Self {
-                state: Arc::new(Mutex::new(state)),
-            })
+            let state = Arc::new(Mutex::new(state));
+            let mut arenas = ARENAS.lock().unwrap_or_else(PoisonError::into_inner);
+            arenas.retain(|arena| arena.strong_count() != 0);
+            arenas.push(Arc::downgrade(&state));
+            Ok(Self { state })
         })
     }
 

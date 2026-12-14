@@ -407,9 +407,9 @@ fn phoenix_v36_2_barrier_group_rejects() {
 // Exact console flag semantics are unverified; ordered software submission
 // is an opt-in compatibility hypothesis, not a full frame-pacing contract.
 fn phoenix_v36_3_execute_flags(flags: u32, count: u64, token: u64, enabled: bool) -> bool {
-    // flags==3 batches may submit multiple lists (bounded by the 64-list
+    // flags==3 batches may submit multiple lists (bounded by the 4096-list
     // submission cap enforced downstream); token must be nonzero.
-    flags == 0 || (enabled && flags == 3 && (1..=64).contains(&count) && token != 0)
+    flags == 0 || (enabled && flags == 3 && (1..=crate::graphics::MAX_SUBMISSION_LISTS as u64).contains(&count) && token != 0)
 }
 fn phoenix_v36_3_execute_x(
     state: &ServicesState,
@@ -459,7 +459,10 @@ fn phoenix_v36_3_flag_admission() {
     assert!(!phoenix_v36_3_execute_flags(3, 1, 0, true));
     assert!(phoenix_v36_3_execute_flags(3, 2, 1, true));
     assert!(phoenix_v36_3_execute_flags(3, 64, 1, true));
-    assert!(!phoenix_v36_3_execute_flags(3, 65, 1, true));
+    assert!(phoenix_v36_3_execute_flags(3, 65, 1, true));
+    assert!(phoenix_v36_3_execute_flags(3, 88, 1, true));
+    assert!(phoenix_v36_3_execute_flags(3, 4096, 1, true));
+    assert!(!phoenix_v36_3_execute_flags(3, 4097, 1, true));
     assert!(!phoenix_v36_3_execute_flags(3, 0, 1, true));
 }
 

@@ -97,7 +97,7 @@ fn allocate_deferred_pipeline(
 // XDAT census and code unpacking for both stages before any state gate
 // was reached. The extraction is a pure function of (stage, container
 // bytes) -- it reads no guest memory, no live backend and no env opt-in
-// -- so an exact-content key is sound, following the V44 plan-cache
+// -- so a SHA-256 content key is sound, following the V44 plan-cache
 // precedent in `phoenix_v44_parts/plan_cache.rs`. Callers receive clones
 // and may truncate `program.code`, so a hit can never be poisoned by an
 // earlier caller's mutation. Only the extraction result is cached:
@@ -111,13 +111,7 @@ fn allocate_deferred_pipeline(
 // until the new entry fits, replacing the former stop-inserting at the
 // cap. An evicted entry is simply recomputed on its next attempt.
 const SLOT86_NUMERIC_CACHE_MAX: usize = 4096;
-/// Charged-byte budget for SLOT86_NUMERIC_CACHE. 256 MiB holds the few
-/// hundred distinct containers a boot enumerates (see above) even at
-/// ~0.5-1 MiB of key (full container) plus extracted code per entry,
-/// while capping the cache at ~3% of an 8 GiB base Apple Silicon
-/// unified-memory machine. The former count-only cap allowed
-/// 4096 entries of unbounded key/value size (multi-GiB worst case).
-const SLOT86_NUMERIC_CACHE_BYTE_BUDGET: usize = 256 * 1024 * 1024;
+const SLOT86_NUMERIC_CACHE_BYTE_BUDGET: usize = crate::graphics::GRAPHICS_CACHE_LIMIT;
 
 struct Slot86NumericCache {
     map: BTreeMap<
@@ -127,11 +121,13 @@ struct Slot86NumericCache {
     /// Summed charged bytes of all entries (key + value, see
     /// `slot86_numeric_cache_entry_bytes`); maintained on every
     /// insert/replace/evict so the budget check is O(1).
+    charge: crate::graphics::GraphicsCacheCharge,
     bytes: usize,
 }
 
 static SLOT86_NUMERIC_CACHE: Mutex<Slot86NumericCache> = Mutex::new(Slot86NumericCache {
     map: BTreeMap::new(),
+    charge: crate::graphics::GraphicsCacheCharge::new(),
     bytes: 0,
 });
 
@@ -167,7 +163,7 @@ fn slot86_numeric_cache_key(stage: crate::cci::ShaderStage, blob: &[u8]) -> Vec<
     key.push(0);
     key.extend_from_slice(&(blob.len() as u64).to_le_bytes());
     key.extend_from_slice(blob);
-    key
+    crate::graphics::graphics_cache_digest(&key)
 }
 
 fn slot86_numeric_cache_get(
@@ -194,15 +190,16 @@ fn slot86_numeric_cache_put(
         if let Some((old_bytes, _)) = cache.map.remove(&key) {
             cache.bytes = cache.bytes.saturating_sub(old_bytes);
         }
-        while !cache.map.is_empty()
-            && (cache.bytes.saturating_add(entry_bytes) > SLOT86_NUMERIC_CACHE_BYTE_BUDGET
-                || cache.map.len() >= SLOT86_NUMERIC_CACHE_MAX)
-        {
-            let (_, (evicted_bytes, _)) = cache
-                .map
-                .pop_first()
-                .expect("loop guard: map is non-empty");
-            cache.bytes = cache.bytes.saturating_sub(evicted_bytes);
+        loop {
+            let next = cache.bytes.saturating_add(entry_bytes);
+            if cache.map.len() < SLOT86_NUMERIC_CACHE_MAX && cache.charge.resize(next) {
+                break;
+            }
+            let Some((_, (evicted_bytes, _))) = cache.map.pop_first() else {
+                cache.charge.resize(0);
+                return;
+            };
+            cache.bytes -= evicted_bytes;
         }
         cache.map.insert(key, (entry_bytes, value));
         cache.bytes = cache.bytes.saturating_add(entry_bytes);
@@ -249,14 +246,7 @@ fn slot86_extract_numeric_cached(
 // only drops this dedup pointer; it never releases the COM object,
 // whose lifetime is governed by the guest's references.
 const SLOT86_PIPELINE_CACHE_MAX: usize = 4096;
-/// Charged-byte budget for SLOT86_PIPELINE_CACHE. The value is only a
-/// pointer/handle pair, so the charge is dominated by the key (full
-/// vertex+pixel code and derived spec): 256 MiB retains ~4096 typical
-/// ~64 KiB-key pipelines, or ~256 pipelines with ~1 MiB keys, and caps
-/// this cache at ~3% of an 8 GiB base Apple Silicon unified-memory
-/// machine. The former count-only cap allowed 4096 unbounded keys
-/// (multi-GiB worst case).
-const SLOT86_PIPELINE_CACHE_BYTE_BUDGET: usize = 256 * 1024 * 1024;
+const SLOT86_PIPELINE_CACHE_BYTE_BUDGET: usize = crate::graphics::GRAPHICS_CACHE_LIMIT;
 
 #[derive(Clone)]
 struct Slot86PipelineCacheEntry {
@@ -269,11 +259,13 @@ struct Slot86PipelineCache {
     /// Summed charged bytes of all entries (key + entry, see
     /// `slot86_pipeline_cache_entry_bytes`); maintained on every
     /// insert/replace/evict so the budget check is O(1).
+    charge: crate::graphics::GraphicsCacheCharge,
     bytes: usize,
 }
 
 static SLOT86_PIPELINE_CACHE: Mutex<Slot86PipelineCache> = Mutex::new(Slot86PipelineCache {
     map: BTreeMap::new(),
+    charge: crate::graphics::GraphicsCacheCharge::new(),
     bytes: 0,
 });
 
@@ -300,15 +292,16 @@ fn slot86_pipeline_cache_put(key: Vec<u8>, entry: Slot86PipelineCacheEntry) {
         if let Some((old_bytes, _)) = cache.map.remove(&key) {
             cache.bytes = cache.bytes.saturating_sub(old_bytes);
         }
-        while !cache.map.is_empty()
-            && (cache.bytes.saturating_add(entry_bytes) > SLOT86_PIPELINE_CACHE_BYTE_BUDGET
-                || cache.map.len() >= SLOT86_PIPELINE_CACHE_MAX)
-        {
-            let (_, (evicted_bytes, _)) = cache
-                .map
-                .pop_first()
-                .expect("loop guard: map is non-empty");
-            cache.bytes = cache.bytes.saturating_sub(evicted_bytes);
+        loop {
+            let next = cache.bytes.saturating_add(entry_bytes);
+            if cache.map.len() < SLOT86_PIPELINE_CACHE_MAX && cache.charge.resize(next) {
+                break;
+            }
+            let Some((_, (evicted_bytes, _))) = cache.map.pop_first() else {
+                cache.charge.resize(0);
+                return;
+            };
+            cache.bytes -= evicted_bytes;
         }
         cache.map.insert(key, (entry_bytes, entry));
         cache.bytes = cache.bytes.saturating_add(entry_bytes);
@@ -518,7 +511,7 @@ fn slot86_pipeline_cache_key(
             slot86_pso_cache_u32(&mut key, *value);
         }
     }
-    Some(key)
+    Some(crate::graphics::graphics_cache_digest(&key))
 }
 
 // SLOT86_RETRY_ON_BIND: first-use retry of a deferred pipeline, adapted

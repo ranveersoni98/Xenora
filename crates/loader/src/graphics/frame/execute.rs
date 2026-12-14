@@ -387,8 +387,10 @@ type Submitted = (
 
 /// A submitted list whose completion has not been observed yet.
 pub(super) struct PendingSubmission {
+    pub(super) list: GraphicsHandle,
     queue: GraphicsHandle,
-    fence: GraphicsHandle,
+    fence: Option<GraphicsHandle>,
+    writes_applied: bool,
     value: u64,
     submission: Box<dyn Submission>,
     writes: Vec<GuestWrite>,
@@ -401,8 +403,8 @@ impl PendingSubmission {
     }
 
     /// The fence and value the submission signals.
-    pub(super) fn signal(&self) -> (GraphicsHandle, u64) {
-        (self.fence, self.value)
+    pub(super) fn signal(&self) -> Option<GraphicsHandle> {
+        self.fence
     }
 
     pub(super) fn uses(&self, resource: GraphicsHandle) -> bool {
@@ -1136,11 +1138,22 @@ impl GraphicsContext {
     ) -> Result<(), FrameError> {
         self.frame_drain(memory)?;
         let plan = self.plan_list(queue, list, memory)?;
-        let (mut submission, writes, _) = self.submit_plan(queue, plan)?;
-        let results = submission
-            .wait(SYNCHRONOUS_TIMEOUT)?
-            .ok_or_else(|| FrameError::Backend("the submission did not complete".into()))?;
-        self.frame.stats.bytes_read_back += apply_writes(writes, &results, memory)?;
+        let (submission, writes, uses) = self.submit_plan(queue, plan)?;
+        self.frame.pending.push_back(PendingSubmission {
+            list,
+            queue,
+            fence: None,
+            value: 0,
+            writes_applied: false,
+            submission,
+            writes,
+            uses,
+        });
+        if !self.frame_collect(memory, SYNCHRONOUS_TIMEOUT, |g| !g.frame.pending.is_empty())? {
+            return Err(FrameError::Backend(
+                "the submission did not complete".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -1167,7 +1180,7 @@ impl GraphicsContext {
             .frame
             .pending
             .iter()
-            .filter(|item| item.fence == fence)
+            .filter(|item| item.fence == Some(fence))
             .map(|item| item.value)
             .max()
             .unwrap_or(0)
@@ -1184,8 +1197,10 @@ impl GraphicsContext {
         let plan = self.plan_list(queue, list, memory)?;
         let (submission, writes, uses) = self.submit_plan(queue, plan)?;
         self.frame.pending.push_back(PendingSubmission {
+            list,
             queue,
-            fence,
+            fence: Some(fence),
+            writes_applied: false,
             value,
             submission,
             writes,
@@ -1212,23 +1227,36 @@ impl GraphicsContext {
             let Some(front) = self.frame.pending.front_mut() else {
                 break;
             };
-            let waited = front
-                .submission
-                .wait(timeout.saturating_sub(started.elapsed()));
-            let results = match waited {
-                Ok(Some(results)) => results,
-                Ok(None) => return Ok(false),
-                Err(error) => {
-                    // A failed submission never signals.
-                    self.frame.pending.pop_front();
-                    return Err(error.into());
+            if !front.writes_applied {
+                let results = match front
+                    .submission
+                    .wait(timeout.saturating_sub(started.elapsed()))
+                {
+                    Ok(Some(results)) => results,
+                    Ok(None) => return Ok(false),
+                    Err(error) => {
+                        self.frame.pending.pop_front();
+                        return Err(error.into());
+                    }
+                };
+                let writes = std::mem::take(&mut front.writes);
+                match apply_writes(writes, &results, memory) {
+                    Ok(bytes) => self.frame.stats.bytes_read_back += bytes,
+                    Err(error) => {
+                        self.frame.pending.pop_front();
+                        return Err(error);
+                    }
                 }
-            };
-            let Some(done) = self.frame.pending.pop_front() else {
-                break;
-            };
-            self.frame.stats.bytes_read_back += apply_writes(done.writes, &results, memory)?;
-            self.signal_completed(done.fence, done.value)?;
+                front.writes_applied = true;
+            }
+            let (list, signal, value) = (front.list, front.fence, front.value);
+            if let Some(fence) = signal
+                && let Err(error) = self.signal_completed(fence, value)
+            {
+                eprintln!("[frame-submit] SENT list={list:?} signal failed: {error:?}");
+                return Err(error);
+            }
+            self.frame.pending.pop_front();
         }
         Ok(true)
     }
@@ -1320,7 +1348,7 @@ impl GraphicsContext {
                     .frame
                     .pending
                     .iter()
-                    .any(|item| item.fence == fence && item.value >= value)
+                    .any(|item| item.fence == Some(fence) && item.value >= value)
         };
         self.frame_collect(memory, timeout, reaching)?;
         let remaining = timeout

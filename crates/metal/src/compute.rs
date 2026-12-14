@@ -1172,8 +1172,9 @@ impl NativeCompute {
     /// initializes that counter to 0, so even a loaded archive counts only
     /// functions added during this session.
     ///
-    /// Lazy retention (S24): only the first shard is opened eagerly; the
-    /// remaining shards are deferred (`PipelineBinaryArchive::deferred`)
+    /// Shards open on their first pipeline cache miss. For comparison,
+    /// XENORA_DEFER_ARCHIVE_ZERO=0 opens shard zero eagerly. Other shards
+    /// use `PipelineBinaryArchive::deferred`
     /// and keep no resident `MTLBinaryArchive` object until the first
     /// search/harvest/save for that shard materializes it under that
     /// shard's lock. Attach still validates every path (leaf/size) up
@@ -1184,11 +1185,12 @@ impl NativeCompute {
         &self,
         paths: &[std::path::PathBuf],
     ) -> Result<(), MetalError> {
+        let defer_zero = std::env::var_os("XENORA_DEFER_ARCHIVE_ZERO").is_none_or(|v| v != "0");
         let results: Vec<_> = paths
             .iter()
             .enumerate()
             .map(|(index, path)| {
-                if index == 0 {
+                if index == 0 && !defer_zero {
                     self.create_binary_archive(Some(path))
                 } else {
                     crate::archive::PipelineBinaryArchive::deferred(&self.device, path)
@@ -1449,6 +1451,17 @@ impl NativeCompute {
                     *slot = true;
                 }
             }
+        }
+    }
+
+    /// Release cold file-backed archives. Never wait for an active build or
+    /// serialize an archive on the system pressure callback.
+    pub fn trim_binary_archives(&self, pressure: bool) {
+        let Ok(archives) = self.binary_archives.try_lock() else {
+            return;
+        };
+        for archive in archives.iter() {
+            archive.trim_if_idle(pressure);
         }
     }
 

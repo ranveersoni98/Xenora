@@ -2399,8 +2399,29 @@ impl Scheduler {
                             let child_cnt =
                                 memory.read_u16(qword_618 + 0x98).unwrap_or(0xffff);
                             let child_ptr = memory.read_u64(qword_618 + 0x90).unwrap_or(0);
+                            // Latch subobject at task+0x10 (release
+                            // vfunc PE 0x1421c3b60 decs latch word at
+                            // subobj+0x68, signalling handle at +0x70
+                            // when old==0x80000001) and dispatch ring
+                            // global (PE 0x14764a8e8, runtime
+                            // 0x15764a8e8: count +0x10, flag +0x18,
+                            // packed head qword +0x20) ticket state.
+                            let sub10 = memory.read_u64(qword_618 + 0x10).unwrap_or(0);
+                            let sub_latch = if sub10 != 0 {
+                                memory.read_u32(sub10 + 0x68).unwrap_or(u32::MAX)
+                            } else {
+                                0
+                            };
+                            let sub_handle = if sub10 != 0 {
+                                memory.read_u64(sub10 + 0x70).unwrap_or(0)
+                            } else {
+                                0
+                            };
+                            let ring_cnt = memory.read_u32(0x15764a8e8 + 0x10).unwrap_or(u32::MAX);
+                            let ring_flag = memory.read_u64(0x15764a8e8 + 0x18).unwrap_or(0);
+                            let ring_head = memory.read_u64(0x15764a8e8 + 0x20).unwrap_or(0);
                             format!(
-                                "task618={qword_618:#x}:e0={}:f0={:#x}:ce={:#x}:f4={}:f8={}:own80={:#x}:fn50={:#x}:dep={dep:#x}:dep_fn50={dep_fn:#x}:d8={:#x}:dep72={dep72}:deps=[{}]:child={child_ptr:#x}:child_cnt={child_cnt}",
+                                "task618={qword_618:#x}:e0={}:f0={:#x}:ce={:#x}:f4={}:f8={}:own80={:#x}:fn50={:#x}:dep={dep:#x}:dep_fn50={dep_fn:#x}:d8={:#x}:dep72={dep72}:deps=[{}]:child={child_ptr:#x}:child_cnt={child_cnt}:pend8={}:sub10={sub10:#x}:sub_latch={sub_latch:#010x}:sub_handle={sub_handle:#x}:ring_cnt={ring_cnt}:ring_flag={ring_flag:#x}:ring_head={ring_head:#x}",
                                 memory.read_u8(qword_618 + 0xe0).unwrap_or(0xff),
                                 memory.read_u32(qword_618 + 0xf0).unwrap_or(u32::MAX),
                                 memory.read_u16(qword_618 + 0xce).unwrap_or(0xffff),
@@ -2410,6 +2431,7 @@ impl Scheduler {
                                 own_fn,
                                 memory.read_u32(qword_618 + 0xd8).unwrap_or(u32::MAX),
                                 deps.join(","),
+                                memory.read_u16(qword_618 + 0x8).unwrap_or(0xffff),
                             )
                         } else {
                             String::new()

@@ -70,8 +70,8 @@ pub fn get_system_info(context: &mut ServiceContext<'_>, out: u64) -> Outcome<u6
     super::sysinfo::get_system_info_typed(context.state, context.memory, out)
 }
 
-pub fn get_active_processor_count(_context: &mut ServiceContext<'_>, group: u32) -> Outcome<u64> {
-    super::sysinfo::get_active_processor_count_typed(u64::from(group))
+pub fn get_active_processor_count(context: &mut ServiceContext<'_>, group: u32) -> Outcome<u64> {
+    super::sysinfo::get_active_processor_count_typed(context.state, u64::from(group))
 }
 
 pub fn get_system_time_precise_as_file_time(
@@ -85,8 +85,8 @@ pub fn get_system_time(context: &mut ServiceContext<'_>, out: u64) -> Outcome<u6
     super::sysinfo::get_system_time_typed(context.state, context.memory, out)
 }
 
-pub fn get_current_processor_number(_context: &mut ServiceContext<'_>) -> Outcome<u64> {
-    super::sysinfo::get_current_processor_number_typed()
+pub fn get_current_processor_number(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+    super::sysinfo::get_current_processor_number_typed(context.state)
 }
 
 pub fn get_logical_processor_information_ex(

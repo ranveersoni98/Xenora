@@ -1107,3 +1107,179 @@ mod selected_shard_retry_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod rotating_shard_probe_tests {
+    use super::*;
+
+    /// Distinct valid MSL per tag (a baked-in scalar keeps the compiled
+    /// pipeline distinct, so neither the prepared cache, the singleflight
+    /// registry, nor Metal's own pipeline-state cache can satisfy a later
+    /// probe from an earlier one).
+    fn probe_msl(tag: u32) -> String {
+        // Per-process salt in a comment: Metal's driver-level cache
+        // persists across processes keyed by source text, so unsalted
+        // reruns of this probe would measure cache hits, not compiles.
+        static SALT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let salt = SALT.get_or_init(|| {
+            format!(
+                "{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            )
+        });
+        let scale = 1.0f32 + tag as f32 * 0.001;
+        format!(
+            "// rotating-shard probe salt {salt} tag {tag}\n\
+             #include <metal_stdlib>\nusing namespace metal;\n\
+             struct VsOut {{ float4 position [[position]]; float4 color; }};\n\
+             vertex VsOut probe_vs(const device float4 *positions [[buffer(0)]], \
+             const device float4 *colors [[buffer(1)]], uint vid [[vertex_id]]) \
+             {{ VsOut out; out.position = positions[vid]; out.color = colors[vid]; \
+             return out; }}\n\
+             fragment float4 probe_ps(VsOut in [[stage_in]]) \
+             {{ return in.color * {scale:.4}; }}"
+        )
+    }
+
+    fn median_ms(mut samples: Vec<f64>) -> f64 {
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        if samples.is_empty() {
+            return f64::NAN;
+        }
+        samples[samples.len() / 2]
+    }
+
+    /// Hardware micro-probe for the MacBox-style rotating last-hit shard
+    /// search feasibility question (see the shard-selection comment on the
+    /// render build in this file): `MTLBinaryArchive` exposes no
+    /// search-only/contains operation -- the protocol is add/serialize
+    /// only -- so the only way to learn "is this pipeline in shard S"
+    /// without the in-tree prepared cache is a creation attempt. In
+    /// strict mode (`FailOnBinaryArchiveMiss`) a creation attempt against
+    /// a shard that does not hold the pipeline errors instead of
+    /// compiling, which is the candidate probe operation for rotation.
+    /// This probe times that miss attempt (one empty attached shard,
+    /// fail-on-miss on: every attempt must error) against the normal
+    /// single-shard build of an equivalent distinct pipeline
+    /// (fail-on-miss off: every attempt must succeed, compiling from
+    /// source). Both paths pay the same always-on MSL library compile in
+    /// `prepare_render_pipeline`, so the difference isolates Metal's
+    /// pipeline-state creation step. Rotating probes are only worth
+    /// building in if a miss attempt is far cheaper than a compile; if
+    /// they cost about the same, up to 8 probes per new pipeline would
+    /// multiply creation attempts for the common true-miss case and the
+    /// rotation design stays rejected. Timing only -- no timing
+    /// assertion, so it cannot flake on a loaded machine.
+    #[test]
+    #[ignore = "hardware timing probe; run explicitly with --ignored --nocapture"]
+    fn fail_on_miss_probe_cost_vs_compile_on_hardware() {
+        let Ok(gpu) = NativeCompute::new() else {
+            eprintln!("skipping rotating-shard probe: no Metal device");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "xenora-rotating-shard-probe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("shard-00.metallib");
+        gpu.attach_binary_archives_from_paths(std::slice::from_ref(&path))
+            .expect("attach one empty shard");
+
+        const TIMED: u32 = 16;
+        let run_mode = |fail_on_miss: bool, tag_base: u32| -> Vec<f64> {
+            gpu.set_fail_on_binary_archive_miss(fail_on_miss);
+            // Untimed warm-up so first-touch driver state is not charged
+            // to either mode.
+            for warm in 0..2u32 {
+                let desc = PreparedPipelineDesc::single_rgba8(
+                    probe_msl(tag_base + 500 + warm),
+                    "probe_vs",
+                    "probe_ps",
+                );
+                let result = gpu.prepare_render_pipeline(&desc);
+                if fail_on_miss {
+                    assert!(result.is_err(), "warm-up probe must miss: {result:?}");
+                } else {
+                    assert!(result.is_ok(), "warm-up build must succeed: {result:?}");
+                }
+            }
+            let mut samples_ms = Vec::with_capacity(TIMED as usize);
+            for i in 0..TIMED {
+                let desc = PreparedPipelineDesc::single_rgba8(
+                    probe_msl(tag_base + i),
+                    "probe_vs",
+                    "probe_ps",
+                );
+                let start = std::time::Instant::now();
+                let result = gpu.prepare_render_pipeline(&desc);
+                samples_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+                if fail_on_miss {
+                    assert!(
+                        result.is_err(),
+                        "empty-shard probe {i} must miss: {result:?}"
+                    );
+                } else {
+                    assert!(result.is_ok(), "normal build {i} must succeed: {result:?}");
+                }
+            }
+            samples_ms
+        };
+
+        // Fail-on-miss probes first, on tags no other mode has built, so
+        // Metal's own pipeline cache cannot turn a probe into a hit.
+        let probe = run_mode(true, 0);
+        let normal = run_mode(false, 1000);
+        gpu.set_fail_on_binary_archive_miss(false);
+        // Third mode: the shared MSL library compile alone, on its own
+        // tags. Subtracting its median from both totals above estimates
+        // the creation step each mode actually adds (miss-probe creation
+        // vs compile-from-source creation), which is the ratio a
+        // rotating design multiplies.
+        let compile_options = compile_options().expect("compile options");
+        let mut compile_only = Vec::with_capacity(TIMED as usize);
+        for warm in 0..2u32 {
+            let _ = gpu
+                .compile_library(&probe_msl(2500 + warm), &compile_options)
+                .expect("warm-up library compile");
+        }
+        for i in 0..TIMED {
+            let start = std::time::Instant::now();
+            let _ = gpu
+                .compile_library(&probe_msl(2000 + i), &compile_options)
+                .expect("library compile");
+            compile_only.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        let probe_median = median_ms(probe.clone());
+        let normal_median = median_ms(normal.clone());
+        let probe_mean: f64 = probe.iter().sum::<f64>() / probe.len() as f64;
+        let normal_mean: f64 = normal.iter().sum::<f64>() / normal.len() as f64;
+        let compile_median = median_ms(compile_only);
+        let probe_creation = probe_median - compile_median;
+        let normal_creation = normal_median - compile_median;
+        eprintln!(
+            "rotating-shard probe (n={TIMED} each, one empty shard, \
+             prepare_render_pipeline total incl. shared MSL compile): \
+             fail-on-miss probe median {probe_median:.3} ms mean {probe_mean:.3} ms | \
+             normal build median {normal_median:.3} ms mean {normal_mean:.3} ms | \
+             probe/normal median ratio {:.3}",
+            probe_median / normal_median
+        );
+        eprintln!(
+            "rotating-shard probe decomposition: MSL compile only median \
+             {compile_median:.3} ms | estimated creation step: fail-on-miss \
+             probe {probe_creation:.3} ms vs compile-from-source \
+             {normal_creation:.3} ms (creation ratio {:.3})",
+            probe_creation / normal_creation
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

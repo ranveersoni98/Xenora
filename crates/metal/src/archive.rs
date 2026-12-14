@@ -97,14 +97,30 @@ pub const ARCHIVE_AUTOSAVE_EVERY_ADDS: u64 = 32;
 /// disable further periodic saves for that shard object until reattach.
 pub const RENDER_ARCHIVE_AUTOSAVE_EVERY_ADDS: u64 = 512;
 
+/// Recorded adds at which a shard whose per-add size estimate has never
+/// been measured from a real serialization enqueues its first periodic
+/// save. Deliberately far below [`RENDER_ARCHIVE_AUTOSAVE_EVERY_ADDS`]:
+/// until that first measurement the only size estimate is the
+/// conservative prior ([`DEFAULT_BYTES_PER_ADD_ESTIMATE`]), and a first
+/// interval sized by a wrong prior is exactly how a shard serialized
+/// gigabytes before any save could measure the true average (v76: one
+/// shard wrote 2,198,543,056 bytes before the length validation refused
+/// it). Measuring after a handful of adds bounds that first write and
+/// replaces the prior with the measured average for the rest of the
+/// lineage. Local Xenora policy bound, not an Apple limit.
+pub(crate) const RENDER_ARCHIVE_UNMEASURED_AUTOSAVE_EVERY_ADDS: u64 = 8;
+
 /// Whether one render harvest should enqueue a periodic shard save.
 /// Pure decision table for [`PipelineBinaryArchive::maybe_enqueue_periodic_render_save`]:
 /// not disabled, a save path is registered, the shard has not failed or
-/// been serialized, no save is already pending, and at least
+/// been serialized, no save is already pending, and either at least
 /// [`RENDER_ARCHIVE_AUTOSAVE_EVERY_ADDS`] functions were recorded since
 /// the last successful save (the counter restarts at zero on the reopened
 /// replacement object, so `recorded_functions` here is always
-/// since-the-last-save by construction).
+/// since-the-last-save by construction) or, while the per-add estimate
+/// is still the unmeasured prior, at least
+/// [`RENDER_ARCHIVE_UNMEASURED_AUTOSAVE_EVERY_ADDS`] were recorded so the
+/// first measurement happens early.
 fn render_autosave_due(
     recorded_functions: u64,
     serialized: bool,
@@ -112,13 +128,16 @@ fn render_autosave_due(
     autosave_failed: bool,
     has_periodic_save_path: bool,
     autosave_disabled: bool,
+    bytes_per_add_measured: bool,
 ) -> bool {
     !autosave_disabled
         && has_periodic_save_path
         && !serialized
         && !save_pending
         && !autosave_failed
-        && recorded_functions >= RENDER_ARCHIVE_AUTOSAVE_EVERY_ADDS
+        && (recorded_functions >= RENDER_ARCHIVE_AUTOSAVE_EVERY_ADDS
+            || (!bytes_per_add_measured
+                && recorded_functions >= RENDER_ARCHIVE_UNMEASURED_AUTOSAVE_EVERY_ADDS))
 }
 
 /// Kill switch for periodic/autosave serialization, latched on first use
@@ -162,6 +181,114 @@ pub const MAX_PENDING_ARCHIVE_SAVES: usize = 64;
 /// can never exceed [`MAX_ARCHIVE_BYTES`] on save.
 pub(crate) const MAX_HARVESTED_FUNCTIONS_PER_SHARD: u64 = 4096;
 
+/// Initial per-add serialized-size estimate (bytes) used before this
+/// shard lineage has produced a measured save. Local Xenora policy prior,
+/// not an Apple-derived limit. The previous 128 KiB prior proved too
+/// low on v76: admission at that estimate allows at most
+/// `MAX_ARCHIVE_BYTES / 128 KiB` = 512 adds into an empty-base object,
+/// yet one shard's object serialized 2,198,543,056 bytes before
+/// [`validate_serialized_archive_len`] refused it -- a derived lower
+/// bound on that object's true average of about 4.3 MiB per add, over
+/// 33x the prior (fewer adds, or a nonzero base, only raise the bound).
+/// At 1 MiB this prior is 8x the previous one and is the largest round
+/// value that still lets the 32-add compute autosave fire within the
+/// harvest budget below on a first object (51 adds at the budget from
+/// an empty base); the render path instead measures after
+/// [`RENDER_ARCHIVE_UNMEASURED_AUTOSAVE_EVERY_ADDS`] adds. The first
+/// measured interval replaces this prior outright; after that the
+/// estimate only ever rises (see [`updated_bytes_per_add_estimate`]),
+/// so the prior governs only a lineage's first object. Residual risk,
+/// stated honestly: a first object whose true average far exceeds
+/// 1 MiB still overshoots on its first serialize -- bounded by the
+/// budget/admission arithmetic above instead of by the old prior --
+/// after which the oversize measurement raises the estimate
+/// monotonically for every later object in the lineage.
+pub(crate) const DEFAULT_BYTES_PER_ADD_ESTIMATE: u64 = 1024 * 1024;
+
+/// Estimated-size budget for admitting one more harvest (bytes):
+/// 80% of [`MAX_ARCHIVE_BYTES`]. Admission stops at this budget rather
+/// than at the bound itself so the last admitted add still leaves
+/// headroom for estimate error (a true average up to 1.25x the estimate
+/// still serializes within the bound), and the serialize-time pre-check
+/// keeps the full bound as its own refusal line. Local Xenora policy,
+/// not an Apple-derived limit.
+pub(crate) const HARVEST_SIZE_BUDGET_BYTES: u64 = MAX_ARCHIVE_BYTES * 4 / 5;
+
+/// Bounds for the adaptive per-add size estimate: a measured average can
+/// be near zero when Metal deduplicates re-added functions, and the
+/// floor keeps a minimum reserve per add; the ceiling is the archive
+/// bound itself, so a lineage whose measured average is huge admits no
+/// further adds at the harvest budget instead of clamping down to a
+/// lower estimate that would repeat the same oversize write every
+/// interval.
+const MIN_BYTES_PER_ADD_ESTIMATE: u64 = 48 * 1024;
+const MAX_BYTES_PER_ADD_ESTIMATE: u64 = MAX_ARCHIVE_BYTES;
+
+/// Estimated serialized length of one shard object: the bytes of the
+/// file it was opened from (`base_len`, zero for a fresh empty object)
+/// plus `recorded_functions` harvested since, at `bytes_per_add`
+/// estimated bytes each. Saturating throughout: adversarial counts
+/// estimate at `u64::MAX`, which every bound check refuses.
+fn serialized_size_estimate(base_len: u64, recorded_functions: u64, bytes_per_add: u64) -> u64 {
+    base_len.saturating_add(recorded_functions.saturating_mul(bytes_per_add))
+}
+
+/// Re-derives the per-add estimate from one measured serialization:
+/// `measured_len` bytes were written for an object opened from a
+/// `base_len`-byte file with `recorded_functions` adds since. The
+/// observed average gains half again plus a fixed slack for interval
+/// variance, clamped to the policy bounds above. With no recorded adds
+/// there is nothing to measure and the current estimate stands.
+///
+/// Monotonicity: the very first measurement of a lineage
+/// (`bytes_per_add_measured` false, i.e. `current` is still the
+/// conservative prior) replaces the prior outright, down as well as
+/// up, because the prior is a guess rather than evidence. Every later
+/// measurement can only raise the estimate: a cheap or deduplicated
+/// interval must never lower the reserve an earlier expensive interval
+/// proved necessary, or the next expensive interval would be admitted
+/// at the cheap interval's rate and overshoot again.
+fn updated_bytes_per_add_estimate(
+    current: u64,
+    bytes_per_add_measured: bool,
+    base_len: u64,
+    measured_len: u64,
+    recorded_functions: u64,
+) -> u64 {
+    if recorded_functions == 0 {
+        return current;
+    }
+    let observed = measured_len.saturating_sub(base_len) / recorded_functions;
+    let candidate = observed
+        .saturating_add(observed / 2)
+        .saturating_add(32 * 1024)
+        .clamp(MIN_BYTES_PER_ADD_ESTIMATE, MAX_BYTES_PER_ADD_ESTIMATE);
+    if bytes_per_add_measured {
+        current.max(candidate)
+    } else {
+        candidate
+    }
+}
+
+/// Folds one measured serialization of `state`'s current object into
+/// its per-add estimate (see [`updated_bytes_per_add_estimate`]) and
+/// latches the measured flag once a real interval has been measured.
+/// Used for both successful saves and oversize writes refused after
+/// the fact: the written length is evidence either way.
+fn apply_measured_bytes_per_add_estimate(state: &mut ArchiveState, measured_len: u64) {
+    let recorded_functions = state.stats.recorded_functions;
+    state.bytes_per_add_estimate = updated_bytes_per_add_estimate(
+        state.bytes_per_add_estimate,
+        state.bytes_per_add_measured,
+        state.base_len,
+        measured_len,
+        recorded_functions,
+    );
+    if recorded_functions > 0 {
+        state.bytes_per_add_measured = true;
+    }
+}
+
 /// Whether one harvest into a shard object should be admitted.
 ///
 /// An already-serialized object is refused first: `serialized` is latched
@@ -176,6 +303,23 @@ pub(crate) const MAX_HARVESTED_FUNCTIONS_PER_SHARD: u64 = 4096;
 /// refused further harvests (see that constant); skipping is
 /// correctness-neutral on both creation paths because creation already
 /// succeeded before harvest.
+///
+/// The count cap alone does not bound the serialized file: a shard
+/// object reopened from its just-saved file keeps every previously
+/// harvested function, so the file relevant to the next save is the
+/// base file's length plus this object's adds -- and at wr114 scale
+/// (tens of thousands of recorded adds in one enumeration) that file
+/// reached gigabytes in a single shard before any save validated its
+/// size, so the first save attempt wrote a multi-gigabyte temp file
+/// and was refused after the fact. Admission therefore also refuses a
+/// harvest whose estimated serialized length (see
+/// [`serialized_size_estimate`]) would exceed the harvest budget
+/// ([`HARVEST_SIZE_BUDGET_BYTES`], 80% of [`MAX_ARCHIVE_BYTES`]):
+/// the object stays saveable well inside the bound instead of growing
+/// past it, and functions that do not fit this shard lineage simply
+/// recompile next run, exactly like a harvest skipped at the count cap.
+/// Every refused harvest is counted by the callers in
+/// [`BinaryArchiveStats::skipped_harvests`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HarvestAdmission {
     Admit,
@@ -183,10 +327,21 @@ enum HarvestAdmission {
     SkipFull,
 }
 
-fn harvest_admission(serialized: bool, recorded_functions: u64) -> HarvestAdmission {
+fn harvest_admission(
+    serialized: bool,
+    recorded_functions: u64,
+    base_len: u64,
+    bytes_per_add: u64,
+) -> HarvestAdmission {
     if serialized {
         HarvestAdmission::SkipSerialized
-    } else if recorded_functions >= MAX_HARVESTED_FUNCTIONS_PER_SHARD {
+    } else if recorded_functions >= MAX_HARVESTED_FUNCTIONS_PER_SHARD
+        || serialized_size_estimate(
+            base_len,
+            recorded_functions.saturating_add(1),
+            bytes_per_add,
+        ) > HARVEST_SIZE_BUDGET_BYTES
+    {
         HarvestAdmission::SkipFull
     } else {
         HarvestAdmission::Admit
@@ -459,6 +614,12 @@ pub struct BinaryArchiveStats {
     pub render_lookups: u64,
     /// Number of functions explicitly added into this archive.
     pub recorded_functions: u64,
+    /// Number of harvests refused by admission (already-serialized
+    /// object, per-object count cap, or the estimated-size harvest
+    /// budget in [`harvest_admission`]). Each refusal is a skipped add,
+    /// correctness-neutral because creation already succeeded before
+    /// harvest; the function simply recompiles on a later run.
+    pub skipped_harvests: u64,
     /// Number of successful atomic saves performed via [`PipelineBinaryArchive::save_to_path`].
     pub save_count: u64,
     /// Number of asynchronous saves successfully enqueued for this shard
@@ -513,14 +674,22 @@ fn clone_archive_object(
         .clone()
 }
 
+/// Result of [`open_or_create_archive_object`]: the archive object,
+/// whether an existing file was loaded, and that file's length (zero
+/// when none was loaded) for the caller's size-estimate base.
+type OpenedArchiveObject = (Retained<ProtocolObject<dyn MTLBinaryArchive>>, bool, u64);
+
 /// Opens (or creates, when `path` is absent/`None`) one bare
-/// `MTLBinaryArchive` object, returning it and whether an existing file was
-/// loaded. Same leaf/size validation as [`PipelineBinaryArchive::open`].
+/// `MTLBinaryArchive` object, returning it, whether an existing file was
+/// loaded, and that file's length (zero when none was loaded) for the
+/// caller's size-estimate base. Same leaf/size validation as
+/// [`PipelineBinaryArchive::open`].
 fn open_or_create_archive_object(
     device: &ProtocolObject<dyn MTLDevice>,
     path: Option<&Path>,
-) -> Result<(Retained<ProtocolObject<dyn MTLBinaryArchive>>, bool), MetalError> {
+) -> Result<OpenedArchiveObject, MetalError> {
     let mut opened_existing = false;
+    let mut base_len = 0u64;
     autoreleasepool(|_| {
         let descriptor = MTLBinaryArchiveDescriptor::new();
         if let Some(archive_path) = path
@@ -539,6 +708,7 @@ fn open_or_create_archive_object(
             let url = path_to_file_url(archive_path, "open_or_create_archive")?;
             descriptor.setUrl(Some(&url));
             opened_existing = true;
+            base_len = meta.len();
         }
         let archive = device
             .newBinaryArchiveWithDescriptor_error(&descriptor)
@@ -548,7 +718,7 @@ fn open_or_create_archive_object(
                     error.localizedDescription().to_string(),
                 )
             })?;
-        Ok((archive, opened_existing))
+        Ok((archive, opened_existing, base_len))
     })
 }
 
@@ -580,8 +750,9 @@ fn ensure_archive_object(inner: &ArchiveInner, state: &mut ArchiveState) -> bool
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     match open_or_create_archive_object(&inner.device, source.as_deref()) {
-        Ok((archive, opened_existing)) => {
+        Ok((archive, opened_existing, base_len)) => {
             state.stats.opened_existing |= opened_existing;
+            state.base_len = base_len;
             *inner
                 .archive
                 .lock()
@@ -623,6 +794,10 @@ fn fold_stats_for_replacement(state: &mut ArchiveState) {
         .stats_base
         .recorded_functions
         .saturating_add(outgoing.recorded_functions);
+    state.stats_base.skipped_harvests = state
+        .stats_base
+        .skipped_harvests
+        .saturating_add(outgoing.skipped_harvests);
     state.stats_base.save_count = state
         .stats_base
         .save_count
@@ -690,9 +865,17 @@ fn apply_completed_periodic_save(inner: &ArchiveInner, state: &mut ArchiveState)
     };
     let saved_path = record.path.clone();
     match record.outcome {
-        Ok(_) => {
+        Ok(saved_len) => {
+            // The replacement's size-estimate base: the just-written
+            // file's length when the reopen succeeds, zero for the
+            // fresh-empty fallback below (the file's functions are not
+            // in that object).
+            let mut replacement_base_len = 0u64;
             let replacement = match reopen_archive_object(&inner.device, &record.path) {
-                Ok(fresh) => Some(fresh),
+                Ok(fresh) => {
+                    replacement_base_len = saved_len;
+                    Some(fresh)
+                }
                 Err(error) => {
                     eprintln!(
                         "xenora-metal: reopening just-saved binary archive at {} failed: \
@@ -715,6 +898,7 @@ fn apply_completed_periodic_save(inner: &ArchiveInner, state: &mut ArchiveState)
             if let Some(fresh) = replacement {
                 fold_stats_for_replacement(state);
                 state.serialized = false;
+                state.base_len = replacement_base_len;
                 *inner
                     .archive
                     .lock()
@@ -739,11 +923,19 @@ fn apply_completed_periodic_save(inner: &ArchiveInner, state: &mut ArchiveState)
             // on disk is intact (failed saves discard their temp file),
             // so install a fresh empty object instead of retaining the
             // full serialized archive in RAM with no persistence path.
-            // Periodic saves stay disabled via the latch above; the
-            // fresh object simply stops admitting harvests the same way.
+            // Periodic saves stay disabled via the latch above, but
+            // harvesting must resume on the fresh object: fold+reset
+            // the counters exactly like the success path, otherwise
+            // the stale `recorded_functions` keeps `harvest_admission`
+            // at SkipFull forever (fresh object, base 0, estimate from
+            // the failed save) and even the finish-time save is
+            // refused on the stale count -- the shard could never
+            // persist again within the session.
             if let Ok(fresh) = PipelineBinaryArchive::create_empty(&inner.device) {
                 let obj = clone_archive_object_from(&fresh.inner);
+                fold_stats_for_replacement(state);
                 state.serialized = false;
+                state.base_len = 0;
                 *inner
                     .archive
                     .lock()
@@ -800,6 +992,32 @@ struct ArchiveState {
     /// don't retry the Metal open on every build (one log line per
     /// session per shard). Cleared by `detach_loaded_object_keeping_path`.
     lazy_open_failed: bool,
+    /// Serialized length of the file this shard object was opened from
+    /// (zero for a fresh empty object): the base every size estimate
+    /// for this object grows from, because a reopened archive keeps
+    /// all previously harvested functions (see
+    /// [`serialized_size_estimate`]). Updated on materialization, on
+    /// self-replacement after a periodic save (successful reopen: the
+    /// written length; fresh-empty fallback: zero), and after a
+    /// successful inline save.
+    base_len: u64,
+    /// Adaptive per-add serialized-size estimate for this shard lineage
+    /// (see [`updated_bytes_per_add_estimate`]); survives in-place
+    /// self-replacements because it lives here rather than in the
+    /// folded telemetry.
+    bytes_per_add_estimate: u64,
+    /// Whether `bytes_per_add_estimate` has been replaced by a measured
+    /// interval at least once. While false the estimate is the
+    /// conservative prior and the first measurement may replace it in
+    /// either direction; once true, measurements only raise it (see
+    /// [`updated_bytes_per_add_estimate`]) and the render path stops
+    /// using the shortened unmeasured autosave interval. Note the
+    /// compute path replaces whole wrappers after a save
+    /// (`replace_archive_after_save` in `compute.rs`), which restarts
+    /// both fields at the prior; the conservative prior is what bounds
+    /// that path's first object, and no in-file state can survive a
+    /// caller-side wrapper swap.
+    bytes_per_add_measured: bool,
 }
 
 /// Shared inner of one binary-archive shard.
@@ -1178,14 +1396,15 @@ impl<'a> PipelineArchiveSearchGuard<'a> {
         // from the held state, so no re-lock is attempted. See
         // `enqueue_periodic_save_if_due`.
         if result.is_ok() {
-            let (recorded, serialized, failed) = (
+            let (recorded, serialized, failed, measured) = (
                 self.state.stats.recorded_functions,
                 self.state.serialized,
                 self.state.autosave_failed,
+                self.state.bytes_per_add_measured,
             );
             if self
                 .archive
-                .enqueue_periodic_save_if_due(recorded, serialized, failed)
+                .enqueue_periodic_save_if_due(recorded, serialized, failed, measured)
             {
                 self.state.autosave_failed = true;
             }
@@ -1202,9 +1421,14 @@ fn add_compute_function_locked(
     state: &mut ArchiveState,
     function: &ProtocolObject<dyn MTLFunction>,
 ) -> Result<(), MetalError> {
-    if harvest_admission(state.serialized, state.stats.recorded_functions)
-        != HarvestAdmission::Admit
+    if harvest_admission(
+        state.serialized,
+        state.stats.recorded_functions,
+        state.base_len,
+        state.bytes_per_add_estimate,
+    ) != HarvestAdmission::Admit
     {
+        state.stats.skipped_harvests = state.stats.skipped_harvests.saturating_add(1);
         return Ok(());
     }
     let identity = format!("{:p}", Retained::as_ptr(archive).cast::<std::ffi::c_void>());
@@ -1241,9 +1465,14 @@ fn add_render_pipeline_functions_locked(
     state: &mut ArchiveState,
     descriptor: &MTLRenderPipelineDescriptor,
 ) -> Result<(), MetalError> {
-    if harvest_admission(state.serialized, state.stats.recorded_functions)
-        != HarvestAdmission::Admit
+    if harvest_admission(
+        state.serialized,
+        state.stats.recorded_functions,
+        state.base_len,
+        state.bytes_per_add_estimate,
+    ) != HarvestAdmission::Admit
     {
+        state.stats.skipped_harvests = state.stats.skipped_harvests.saturating_add(1);
         return Ok(());
     }
     let mut trace = BinaryArchiveTraceGuard::begin(
@@ -1300,6 +1529,7 @@ impl PipelineBinaryArchive {
         let _signpost = SignpostInterval::begin(c"archive_create");
         let shader_validation = current_shader_validation();
         let mut opened_existing = false;
+        let mut base_len = 0u64;
         autoreleasepool(|_| {
             let descriptor = MTLBinaryArchiveDescriptor::new();
             if let Some(archive_path) = path
@@ -1318,6 +1548,7 @@ impl PipelineBinaryArchive {
                 let url = path_to_file_url(archive_path, "open_or_create_archive")?;
                 descriptor.setUrl(Some(&url));
                 opened_existing = true;
+                base_len = meta.len();
             }
 
             let archive = device
@@ -1343,6 +1574,7 @@ impl PipelineBinaryArchive {
                             archive_lookups: 0,
                             render_lookups: 0,
                             recorded_functions: 0,
+                            skipped_harvests: 0,
                             save_count: 0,
                             queued_saves: 0,
                             dropped_saves: 0,
@@ -1352,6 +1584,9 @@ impl PipelineBinaryArchive {
                         serialized: false,
                         completed_save: None,
                         lazy_open_failed: false,
+                        base_len,
+                        bytes_per_add_estimate: DEFAULT_BYTES_PER_ADD_ESTIMATE,
+                        bytes_per_add_measured: false,
                     }),
                     save_pending: AtomicBool::new(false),
                     queued_saves: AtomicU64::new(0),
@@ -1374,17 +1609,23 @@ impl PipelineBinaryArchive {
         device: &ProtocolObject<dyn MTLDevice>,
         path: &Path,
     ) -> Result<Self, MetalError> {
-        if let Some(meta) = inspect_leaf_path(path, "deferred_binary_archive")?
-            && meta.len() > MAX_ARCHIVE_BYTES
-        {
-            return Err(MetalError::new(
-                "deferred_binary_archive",
-                format!(
-                    "archive file ({} bytes) exceeds {}-byte bound",
-                    meta.len(),
-                    MAX_ARCHIVE_BYTES
-                ),
-            ));
+        // The existing file's length is the estimate base for when this
+        // shard materializes (see `ensure_archive_object`, which
+        // re-reads it then); validated against the bound here exactly
+        // like `open`.
+        let mut base_len = 0u64;
+        if let Some(meta) = inspect_leaf_path(path, "deferred_binary_archive")? {
+            if meta.len() > MAX_ARCHIVE_BYTES {
+                return Err(MetalError::new(
+                    "deferred_binary_archive",
+                    format!(
+                        "archive file ({} bytes) exceeds {}-byte bound",
+                        meta.len(),
+                        MAX_ARCHIVE_BYTES
+                    ),
+                ));
+            }
+            base_len = meta.len();
         }
         Ok(Self {
             inner: std::sync::Arc::new(ArchiveInner {
@@ -1401,6 +1642,9 @@ impl PipelineBinaryArchive {
                     serialized: false,
                     completed_save: None,
                     lazy_open_failed: false,
+                    base_len,
+                    bytes_per_add_estimate: DEFAULT_BYTES_PER_ADD_ESTIMATE,
+                    bytes_per_add_measured: false,
                 }),
                 save_pending: AtomicBool::new(false),
                 queued_saves: AtomicU64::new(0),
@@ -1433,7 +1677,12 @@ impl PipelineBinaryArchive {
             if done.path != path || done.outcome.is_err() {
                 return;
             }
+            let saved_len = match done.outcome {
+                Ok(bytes) => bytes,
+                Err(_) => return,
+            };
             state.completed_save = None;
+            state.base_len = saved_len;
             fold_stats_for_replacement(&mut state);
             state.serialized = false;
         }
@@ -1510,6 +1759,9 @@ impl PipelineBinaryArchive {
         stats.recorded_functions = stats
             .recorded_functions
             .saturating_add(state.stats_base.recorded_functions);
+        stats.skipped_harvests = stats
+            .skipped_harvests
+            .saturating_add(state.stats_base.skipped_harvests);
         stats.save_count = stats.save_count.saturating_add(state.stats_base.save_count);
         drop(state);
         stats.queued_saves = self.inner.queued_saves.load(Ordering::Relaxed);
@@ -1549,13 +1801,14 @@ impl PipelineBinaryArchive {
         let Ok(state) = self.inner.state.try_lock() else {
             return;
         };
-        let (recorded, serialized, failed) = (
+        let (recorded, serialized, failed, measured) = (
             state.stats.recorded_functions,
             state.serialized,
             state.autosave_failed,
+            state.bytes_per_add_measured,
         );
         drop(state);
-        self.enqueue_periodic_save_if_due(recorded, serialized, failed);
+        self.enqueue_periodic_save_if_due(recorded, serialized, failed, measured);
     }
 
     /// [`Self::maybe_enqueue_periodic_render_save`] for callers that
@@ -1570,6 +1823,7 @@ impl PipelineBinaryArchive {
         recorded_functions: u64,
         serialized: bool,
         autosave_failed: bool,
+        bytes_per_add_measured: bool,
     ) -> bool {
         let path = self
             .inner
@@ -1585,6 +1839,7 @@ impl PipelineBinaryArchive {
             autosave_failed,
             true,
             binary_archive_autosave_disabled(),
+            bytes_per_add_measured,
         );
         if !due {
             return false;
@@ -2145,6 +2400,51 @@ fn serialize_shard_to_path(inner: &ArchiveInner, path: &Path) -> Result<u64, Met
         drop(trace);
         return Err(error);
     }
+    // Nothing-to-serialize skip: an object opened from no file and
+    // harvested into never (base zero, no recorded adds) holds no
+    // functions, and Metal refuses `serializeToURL` on it outright
+    // ("Nothing to serialize", measured on device). Returning that
+    // error would abort the caller's sequential multi-shard save at
+    // the first unused shard and strand every later shard unsaved,
+    // so the skip reports zero bytes written, installs no file, and
+    // leaves the latch clear -- the next attach from this path
+    // simply opens a fresh empty archive, exactly as it would for an
+    // absent file today.
+    if state.base_len == 0 && state.stats.recorded_functions == 0 {
+        trace.set_outcome("skip_empty");
+        drop(trace);
+        return Ok(0);
+    }
+    // Size pre-check, before the latch and before `serializeToURL`
+    // ever writes the temp file (see [`serialized_size_estimate`]):
+    // a shard object whose estimated serialized length exceeds the
+    // per-shard bound is refused here instead of after Metal has
+    // written the full oversize file -- at wr114 scale that write was
+    // multi-gigabyte before [`validate_serialized_archive_len`]
+    // refused it. The refusal consumes nothing: the serialized latch
+    // stays clear and no temp file exists, so the error names the
+    // estimate, never the already-serialized object.
+    let estimate = serialized_size_estimate(
+        state.base_len,
+        state.stats.recorded_functions,
+        state.bytes_per_add_estimate,
+    );
+    if estimate > MAX_ARCHIVE_BYTES {
+        trace.set_outcome("rejected_oversize_estimate");
+        drop(trace);
+        return Err(MetalError::new(
+            "save_binary_archive",
+            format!(
+                "serialized archive estimate ({estimate} bytes: {} recorded functions at \
+                 {} bytes/function over a {}-byte base) exceeds {}-byte bound; \
+                 refusing to write oversize temp file",
+                state.stats.recorded_functions,
+                state.bytes_per_add_estimate,
+                state.base_len,
+                MAX_ARCHIVE_BYTES
+            ),
+        ));
+    }
     // Latch before the Metal call: from here on this object must
     // never be serialized again, even if serialization succeeds but
     // a later validation/sync/rename step fails.
@@ -2184,6 +2484,16 @@ fn serialize_shard_to_path(inner: &ArchiveInner, path: &Path) -> Result<u64, Met
     };
 
     if let Err(error) = validate_serialized_archive_len(written_len) {
+        // The estimate undershot the truth by enough to overshoot the
+        // bound: the written length is still a measurement, so fold
+        // it into the per-add estimate before discarding the temp
+        // file. The replacement object installed after this failure
+        // (see `apply_completed_periodic_save`) then admits harvests
+        // against the measured average instead of the prior that just
+        // proved too low.
+        if written_len > MAX_ARCHIVE_BYTES {
+            apply_measured_bytes_per_add_estimate(&mut state, written_len);
+        }
         let _ = fs::remove_file(&temp_path);
         return Err(error);
     }
@@ -2213,6 +2523,13 @@ fn serialize_shard_to_path(inner: &ArchiveInner, path: &Path) -> Result<u64, Met
     // Best-effort: make the rename itself durable where the filesystem
     // supports directory fsync.
     sync_parent_dir_best_effort(parent);
+    // Measure this interval before the caller replaces the object:
+    // the written length over the base it grew from re-derives the
+    // per-add estimate (see `updated_bytes_per_add_estimate`), and the
+    // written length becomes the base of whichever replacement object
+    // carries this lineage forward.
+    apply_measured_bytes_per_add_estimate(&mut state, written_len);
+    state.base_len = written_len;
     state.stats.save_count = state.stats.save_count.saturating_add(1);
     Ok(written_len)
 }
@@ -2453,46 +2770,243 @@ mod tests {
     use super::{
         ArchiveSaveEnqueue, ArchiveState, AsyncSaveQueue,
         BINARY_ARCHIVE_COMPILER_OPTIONS_FINGERPRINT, BINARY_ARCHIVE_LAYOUT_VERSION,
-        BinaryArchiveStats, CompletedArchiveSave, HarvestAdmission, MAX_ARCHIVE_BYTES,
-        MAX_ATTACHED_BINARY_ARCHIVES, MAX_HARVESTED_FUNCTIONS_PER_SHARD,
-        RENDER_ARCHIVE_AUTOSAVE_EVERY_ADDS, binary_archive_identity_dir, ensure_not_serialized,
+        BinaryArchiveStats, CompletedArchiveSave, DEFAULT_BYTES_PER_ADD_ESTIMATE,
+        HARVEST_SIZE_BUDGET_BYTES, HarvestAdmission, MAX_ARCHIVE_BYTES,
+        MAX_ATTACHED_BINARY_ARCHIVES, MAX_BYTES_PER_ADD_ESTIMATE,
+        MAX_HARVESTED_FUNCTIONS_PER_SHARD, MIN_BYTES_PER_ADD_ESTIMATE,
+        RENDER_ARCHIVE_AUTOSAVE_EVERY_ADDS, RENDER_ARCHIVE_UNMEASURED_AUTOSAVE_EVERY_ADDS,
+        apply_measured_bytes_per_add_estimate, binary_archive_identity_dir, ensure_not_serialized,
         fnv1a_64, fold_stats_for_replacement, harvest_admission, record_completed_save,
-        render_autosave_due, sanitize_device_slug, shard_file_names, shard_index,
-        validate_attached_archive_count, validate_serialized_archive_len,
+        render_autosave_due, sanitize_device_slug, serialized_size_estimate, shard_file_names,
+        shard_index, updated_bytes_per_add_estimate, validate_attached_archive_count,
+        validate_serialized_archive_len,
     };
 
     #[test]
     fn harvest_admission_refuses_serialized_and_full_objects() {
+        // A 1-byte estimate keeps the size bound out of these probes so
+        // the count and serialized refusals are exercised on their own.
+        let est = 1;
         // Admitted below the bound on a never-serialized object.
-        assert_eq!(harvest_admission(false, 0), HarvestAdmission::Admit);
+        assert_eq!(harvest_admission(false, 0, 0, est), HarvestAdmission::Admit);
         assert_eq!(
-            harvest_admission(false, MAX_HARVESTED_FUNCTIONS_PER_SHARD - 1),
+            harvest_admission(false, MAX_HARVESTED_FUNCTIONS_PER_SHARD - 1, 0, est),
             HarvestAdmission::Admit
         );
         // Refused at and past the per-object bound.
         assert_eq!(
-            harvest_admission(false, MAX_HARVESTED_FUNCTIONS_PER_SHARD),
+            harvest_admission(false, MAX_HARVESTED_FUNCTIONS_PER_SHARD, 0, est),
             HarvestAdmission::SkipFull
         );
         assert_eq!(
-            harvest_admission(false, u64::MAX),
+            harvest_admission(false, u64::MAX, 0, est),
             HarvestAdmission::SkipFull
         );
         // An already-serialized object is refused even when empty, and the
         // serialized refusal dominates the full refusal.
-        assert_eq!(harvest_admission(true, 0), HarvestAdmission::SkipSerialized);
         assert_eq!(
-            harvest_admission(true, MAX_HARVESTED_FUNCTIONS_PER_SHARD),
+            harvest_admission(true, 0, 0, est),
+            HarvestAdmission::SkipSerialized
+        );
+        assert_eq!(
+            harvest_admission(true, MAX_HARVESTED_FUNCTIONS_PER_SHARD, 0, est),
             HarvestAdmission::SkipSerialized
         );
     }
 
     #[test]
+    fn harvest_admission_refuses_at_estimated_size_bound() {
+        // The harvest budget is 80% of the archive bound, leaving
+        // headroom for estimate error on the last admitted add.
+        assert_eq!(HARVEST_SIZE_BUDGET_BYTES, MAX_ARCHIVE_BYTES * 4 / 5);
+        // At the default estimate, an empty-base shard admits exactly
+        // HARVEST_SIZE_BUDGET_BYTES / DEFAULT adds and refuses the next
+        // one: the object stays saveable well inside the bound instead
+        // of growing past it (the wr114/v76 overshoot this closes).
+        let capacity = HARVEST_SIZE_BUDGET_BYTES / DEFAULT_BYTES_PER_ADD_ESTIMATE;
+        assert_eq!(
+            harvest_admission(false, capacity - 1, 0, DEFAULT_BYTES_PER_ADD_ESTIMATE),
+            HarvestAdmission::Admit,
+            "the add that lands exactly on the budget is admitted"
+        );
+        assert_eq!(
+            harvest_admission(false, capacity, 0, DEFAULT_BYTES_PER_ADD_ESTIMATE),
+            HarvestAdmission::SkipFull,
+            "the add past the budget is refused"
+        );
+        // A reopened shard's base counts: with half the budget already
+        // on disk, only the remaining half admits new harvests.
+        let half = HARVEST_SIZE_BUDGET_BYTES / 2;
+        assert_eq!(
+            harvest_admission(false, 0, half, DEFAULT_BYTES_PER_ADD_ESTIMATE),
+            HarvestAdmission::Admit
+        );
+        assert_eq!(
+            harvest_admission(
+                false,
+                capacity / 2 + 1,
+                half,
+                DEFAULT_BYTES_PER_ADD_ESTIMATE
+            ),
+            HarvestAdmission::SkipFull
+        );
+        // A base already at the bound admits nothing.
+        assert_eq!(
+            harvest_admission(false, 0, MAX_ARCHIVE_BYTES, DEFAULT_BYTES_PER_ADD_ESTIMATE),
+            HarvestAdmission::SkipFull
+        );
+    }
+
+    #[test]
+    fn serialized_size_estimate_sums_base_and_saturates() {
+        assert_eq!(serialized_size_estimate(0, 0, 128 * 1024), 0);
+        assert_eq!(serialized_size_estimate(100, 3, 10), 130);
+        assert_eq!(
+            serialized_size_estimate(u64::MAX, u64::MAX, u64::MAX),
+            u64::MAX,
+            "adversarial counts saturate instead of wrapping under the bound"
+        );
+        assert_eq!(serialized_size_estimate(0, u64::MAX, 2), u64::MAX);
+    }
+
+    #[test]
+    fn updated_estimate_uses_measured_average_and_clamps() {
+        // No adds measured: the current estimate stands, measured or not.
+        assert_eq!(
+            updated_bytes_per_add_estimate(123, false, 1000, 5000, 0),
+            123
+        );
+        assert_eq!(
+            updated_bytes_per_add_estimate(123, true, 1000, 5000, 0),
+            123
+        );
+        // The first measurement replaces the prior outright: 512 adds
+        // grew the file by 512 * 64 KiB, observed 64 KiB gains half
+        // again plus 32 KiB slack = 128 KiB, even from a 1-byte prior.
+        assert_eq!(
+            updated_bytes_per_add_estimate(1, false, 0, 512 * 64 * 1024, 512),
+            128 * 1024
+        );
+        // A base offsets the measurement: only growth counts.
+        assert_eq!(
+            updated_bytes_per_add_estimate(1, false, 1_000_000, 1_000_000 + 100 * 1024 * 1024, 100),
+            1024 * 1024 + 512 * 1024 + 32 * 1024
+        );
+        // Near-zero observed growth (deduplicated adds) floors at the
+        // minimum, and a huge average ceilings at the maximum.
+        assert_eq!(
+            updated_bytes_per_add_estimate(1, false, 5000, 5000, 10),
+            MIN_BYTES_PER_ADD_ESTIMATE
+        );
+        assert_eq!(
+            updated_bytes_per_add_estimate(1, false, 0, u64::MAX / 2, 1),
+            MAX_BYTES_PER_ADD_ESTIMATE
+        );
+        // Once measured, the estimate is monotonic: a later cheap
+        // interval (candidate 128 KiB here) never lowers a 1 MiB
+        // estimate an earlier expensive interval established...
+        assert_eq!(
+            updated_bytes_per_add_estimate(1024 * 1024, true, 0, 512 * 64 * 1024, 512),
+            1024 * 1024
+        );
+        // ...but a later expensive interval still raises it.
+        assert_eq!(
+            updated_bytes_per_add_estimate(100, true, 0, 512 * 64 * 1024, 512),
+            128 * 1024
+        );
+    }
+
+    #[test]
+    fn measured_estimate_is_monotonic_and_admission_stays_in_budget() {
+        // Simulate two intervals on one lineage through the state
+        // helper the save paths use. Interval 1 is expensive: 8 adds
+        // grew the file by 8 * 4 MiB (the v76 order of magnitude), so
+        // the estimate becomes 4 MiB * 1.5 + 32 KiB and latches measured.
+        let mut state = ArchiveState {
+            last_search: Instant::now(),
+            stats: BinaryArchiveStats::default(),
+            stats_base: BinaryArchiveStats::default(),
+            autosave_failed: false,
+            serialized: false,
+            completed_save: None,
+            lazy_open_failed: false,
+            base_len: 0,
+            bytes_per_add_estimate: DEFAULT_BYTES_PER_ADD_ESTIMATE,
+            bytes_per_add_measured: false,
+        };
+        state.stats.recorded_functions = 8;
+        apply_measured_bytes_per_add_estimate(&mut state, 8 * 4 * 1024 * 1024);
+        let expensive = 4 * 1024 * 1024 + 2 * 1024 * 1024 + 32 * 1024;
+        assert_eq!(state.bytes_per_add_estimate, expensive);
+        assert!(state.bytes_per_add_measured, "first measurement latches");
+        // Interval 2 is cheap/deduplicated: the estimate must not fall.
+        state.base_len = 8 * 4 * 1024 * 1024;
+        state.stats.recorded_functions = 100;
+        let cheap_len = state.base_len + 100 * 1024;
+        apply_measured_bytes_per_add_estimate(&mut state, cheap_len);
+        assert_eq!(
+            state.bytes_per_add_estimate, expensive,
+            "a cheap interval never lowers the measured estimate"
+        );
+        // Admission at the monotonic estimate refuses exactly at the
+        // harvest budget from an empty base.
+        let estimate = state.bytes_per_add_estimate;
+        let capacity = HARVEST_SIZE_BUDGET_BYTES / estimate;
+        assert!(capacity >= 1, "at least one huge add still admits");
+        assert_eq!(
+            harvest_admission(false, capacity - 1, 0, estimate),
+            HarvestAdmission::Admit
+        );
+        assert_eq!(
+            harvest_admission(false, capacity, 0, estimate),
+            HarvestAdmission::SkipFull
+        );
+        assert!(
+            serialized_size_estimate(0, capacity, estimate) <= HARVEST_SIZE_BUDGET_BYTES,
+            "admitted estimate stays within the harvest budget"
+        );
+    }
+
+    #[test]
+    fn split_admission_keeps_every_shard_estimate_within_bound() {
+        // Synthetic stand-in for the build-path routing, which the
+        // production callers drive with `shard_index(fnv1a_64(key), N)`:
+        // 20,000 adds with distinct keys across 64 shards at the
+        // default estimate admit only while the target shard's total
+        // estimate stays within the harvest budget. One shard's budget
+        // (80% of 64 MiB) admits just 51 of these adds at the 1 MiB
+        // prior, so persistence at this scale requires the split across
+        // shards; every shard's estimate must remain saveable throughout.
+        let shard_count = MAX_ATTACHED_BINARY_ARCHIVES;
+        let mut recorded = vec![0u64; shard_count];
+        let mut admitted = 0u64;
+        for index in 0..20_000u64 {
+            let key = format!("synthetic-pipeline-{index}");
+            let shard = shard_index(fnv1a_64(&[key.as_bytes()]), shard_count);
+            if harvest_admission(false, recorded[shard], 0, DEFAULT_BYTES_PER_ADD_ESTIMATE)
+                == HarvestAdmission::Admit
+            {
+                recorded[shard] += 1;
+                admitted += 1;
+            }
+        }
+        for (shard, count) in recorded.iter().enumerate() {
+            assert!(
+                serialized_size_estimate(0, *count, DEFAULT_BYTES_PER_ADD_ESTIMATE)
+                    <= HARVEST_SIZE_BUDGET_BYTES,
+                "shard {shard} estimate exceeds the harvest budget"
+            );
+        }
+        assert!(admitted > 0, "some adds are admitted across the shard set");
+    }
+
+    #[test]
     fn render_autosave_due_requires_interval_and_clear_gates() {
         let interval = RENDER_ARCHIVE_AUTOSAVE_EVERY_ADDS;
-        // Due exactly at the interval with every gate clear.
+        // Due exactly at the interval with every gate clear (measured
+        // lineage, so only the long interval applies).
         assert!(render_autosave_due(
-            interval, false, false, false, true, false
+            interval, false, false, false, true, false, true
         ));
         assert!(render_autosave_due(
             interval * 4,
@@ -2500,38 +3014,63 @@ mod tests {
             false,
             false,
             true,
-            false
+            false,
+            true
         ));
         // Below the interval: not due (harvests since last save count up).
-        assert!(!render_autosave_due(0, false, false, false, true, false));
+        assert!(!render_autosave_due(
+            0, false, false, false, true, false, true
+        ));
         assert!(!render_autosave_due(
             interval - 1,
             false,
             false,
             false,
             true,
-            false
+            false,
+            true
         ));
         // Each gate suppresses the save on its own.
         assert!(
-            !render_autosave_due(interval, true, false, false, true, false),
+            !render_autosave_due(interval, true, false, false, true, false, true),
             "serialized"
         );
         assert!(
-            !render_autosave_due(interval, false, true, false, true, false),
+            !render_autosave_due(interval, false, true, false, true, false, true),
             "pending"
         );
         assert!(
-            !render_autosave_due(interval, false, false, true, true, false),
+            !render_autosave_due(interval, false, false, true, true, false, true),
             "failed"
         );
         assert!(
-            !render_autosave_due(interval, false, false, false, false, false),
+            !render_autosave_due(interval, false, false, false, false, false, true),
             "no path"
         );
         assert!(
-            !render_autosave_due(interval, false, false, false, true, true),
+            !render_autosave_due(interval, false, false, false, true, true, true),
             "kill switch"
+        );
+        // An unmeasured lineage (estimate still the prior) saves far
+        // earlier so its first true average is measured before a whole
+        // long interval can be admitted at the prior's rate.
+        let early = RENDER_ARCHIVE_UNMEASURED_AUTOSAVE_EVERY_ADDS;
+        assert!(
+            render_autosave_due(early, false, false, false, true, false, false),
+            "unmeasured lineage is due at the early interval"
+        );
+        assert!(
+            !render_autosave_due(early - 1, false, false, false, true, false, false),
+            "unmeasured lineage is not due below the early interval"
+        );
+        assert!(
+            !render_autosave_due(early, false, false, false, true, false, true),
+            "a measured lineage keeps the long interval"
+        );
+        // The gates still dominate the early path.
+        assert!(
+            !render_autosave_due(early, true, false, false, true, false, false),
+            "serialized suppresses the early save too"
         );
     }
 
@@ -2546,6 +3085,7 @@ mod tests {
                 archive_lookups: 3,
                 render_lookups: 700,
                 recorded_functions: 512,
+                skipped_harvests: 7,
                 save_count: 1,
                 queued_saves: 9,
                 dropped_saves: 2,
@@ -2555,6 +3095,9 @@ mod tests {
             serialized: true,
             completed_save: None,
             lazy_open_failed: false,
+            base_len: 0,
+            bytes_per_add_estimate: DEFAULT_BYTES_PER_ADD_ESTIMATE,
+            bytes_per_add_measured: false,
         };
         fold_stats_for_replacement(&mut state);
         assert_eq!(
@@ -2566,6 +3109,7 @@ mod tests {
         );
         assert_eq!(state.stats_base.render_lookups, 700);
         assert_eq!(state.stats_base.recorded_functions, 512);
+        assert_eq!(state.stats_base.skipped_harvests, 7);
         assert_eq!(state.stats_base.archive_lookups, 3);
         assert_eq!(state.stats_base.save_count, 1);
         // Queued/dropped are cumulative atomics, never folded into base.
@@ -2573,9 +3117,11 @@ mod tests {
         assert_eq!(state.stats_base.dropped_saves, 0);
         state.stats.render_lookups = 5;
         state.stats.recorded_functions = 512;
+        state.stats.skipped_harvests = 3;
         fold_stats_for_replacement(&mut state);
         assert_eq!(state.stats_base.render_lookups, 705);
         assert_eq!(state.stats_base.recorded_functions, 1024);
+        assert_eq!(state.stats_base.skipped_harvests, 10);
     }
 
     #[test]
@@ -2641,6 +3187,7 @@ mod tests {
         assert_eq!(stats.archive_lookups, 0);
         assert_eq!(stats.render_lookups, 0);
         assert_eq!(stats.recorded_functions, 0);
+        assert_eq!(stats.skipped_harvests, 0);
         assert_eq!(stats.save_count, 0);
         assert_eq!(stats.queued_saves, 0);
         assert_eq!(stats.dropped_saves, 0);
@@ -2662,6 +3209,9 @@ mod tests {
             serialized: false,
             completed_save: None,
             lazy_open_failed: false,
+            base_len: 0,
+            bytes_per_add_estimate: DEFAULT_BYTES_PER_ADD_ESTIMATE,
+            bytes_per_add_measured: false,
         };
         assert!(record_completed_save(
             &mut state,
@@ -2951,6 +3501,209 @@ mod tests {
                 .expect("cold kernel at the autosave boundary"),
             expected
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Device-level oversize pre-check: with the per-add estimate forced
+    /// past the bound (the wr114 shape, where one shard's cumulative
+    /// adds estimated to gigabytes), `save_to_path` must refuse before
+    /// `serializeToURL` writes anything -- no temp file, no target
+    /// file, and the serialized-once latch untouched, so restoring the
+    /// estimate lets the same object save successfully afterwards. A
+    /// second save on the saved object then hits the archive-level
+    /// already-serialized refusal (the CLI session guard prevents
+    /// reaching it at finish time; see `runner_graphics.rs`).
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[test]
+    fn oversize_estimate_refuses_before_writing_temp_on_device() {
+        use crate::compute::NativeCompute;
+
+        let dir = std::env::temp_dir().join(format!(
+            "xenora-oversize-precheck-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("shard-00.metallib");
+        let inputs = [7u32];
+        let kernel = "#include <metal_stdlib>\nusing namespace metal;\n\
+             kernel void k0(device const uint *input [[buffer(0)]], \
+             device uint *output [[buffer(1)]], \
+             uint index [[thread_position_in_grid]]) \
+             { output[index] = input[index] ^ 0x5a5a5a5au; }";
+
+        let ctx = NativeCompute::new().expect("Metal context should open");
+        ctx.attach_binary_archives_from_paths(std::slice::from_ref(&path))
+            .expect("attach archive from path");
+        assert_eq!(
+            ctx.run_words(kernel, "k0", &inputs)
+                .expect("run kernel into the shard"),
+            vec![7u32 ^ 0x5a5a_5a5a]
+        );
+        let mut archives = ctx.detach_binary_archives();
+        assert_eq!(archives.len(), 1);
+        let archive = &mut archives[0];
+
+        let saved_estimate = {
+            let mut state = archive.lock_state();
+            let saved = state.bytes_per_add_estimate;
+            state.bytes_per_add_estimate = u64::MAX / 2;
+            saved
+        };
+        let error = archive
+            .save_to_path(&path)
+            .expect_err("oversize estimate must refuse before writing");
+        assert!(
+            error.detail.contains("estimate"),
+            "refusal names the estimate: {error}"
+        );
+        assert!(
+            error
+                .detail
+                .contains("refusing to write oversize temp file"),
+            "refusal states no temp was written: {error}"
+        );
+        assert!(!path.exists(), "no target file was installed");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .expect("temp dir readable")
+            .filter_map(|entry| entry.ok())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no temp file left behind: {leftovers:?}"
+        );
+        assert!(
+            !archive.lock_state().serialized,
+            "pre-check refusal must not consume the one serialize"
+        );
+
+        archive.lock_state().bytes_per_add_estimate = saved_estimate;
+        let saved = archive
+            .save_to_path(&path)
+            .expect("restored estimate saves successfully");
+        assert!(saved > 0 && saved <= MAX_ARCHIVE_BYTES);
+        assert_eq!(
+            std::fs::metadata(&path).expect("archive file exists").len(),
+            saved
+        );
+        let second = archive
+            .save_to_path(&path)
+            .expect_err("archive-level second serialize is refused");
+        assert!(
+            second.detail.contains("already serialized"),
+            "second save names the latch: {second}"
+        );
+
+        let cold = NativeCompute::new().expect("second Metal context should open");
+        cold.attach_binary_archive(
+            cold.open_binary_archive(&path)
+                .expect("reopen saved archive"),
+        )
+        .expect("attach reopened archive");
+        assert_eq!(
+            cold.run_words(kernel, "k0", &inputs)
+                .expect("cold kernel runs from the persisted file"),
+            vec![7u32 ^ 0x5a5a_5a5a]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Device-level multi-shard round trip: eight distinct kernels
+    /// harvested across 64 attached shards (the production shard count)
+    /// save through `save_binary_archives` -- every written shard file
+    /// within the per-shard bound, never-used shards installing no file
+    /// at all (the documented empty-shard skip in
+    /// `serialize_shard_to_path`) -- and a cold context attached from
+    /// the same paths loads them back and runs every named kernel.
+    /// This exercises the split persistence the wr114 single-shard
+    /// overshoot prevented: no one shard file carries the whole set.
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[test]
+    fn multi_shard_save_and_cold_load_roundtrip_on_device() {
+        use crate::compute::NativeCompute;
+
+        let dir = std::env::temp_dir().join(format!(
+            "xenora-multishard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let paths: Vec<PathBuf> = shard_file_names(MAX_ATTACHED_BINARY_ARCHIVES)
+            .iter()
+            .map(|name| dir.join(name))
+            .collect();
+        let inputs = [3u32, 4];
+        let expected: Vec<u32> = inputs.iter().map(|v| v ^ 0x5a5a_5a5a).collect();
+        let kernel = |index: u32| {
+            format!(
+                "#include <metal_stdlib>\nusing namespace metal;\n\
+                 kernel void k{index}(device const uint *input [[buffer(0)]], \
+                 device uint *output [[buffer(1)]], \
+                 uint index [[thread_position_in_grid]]) \
+                 {{ output[index] = input[index] ^ 0x5a5a5a5au; }}"
+            )
+        };
+
+        let ctx = NativeCompute::new().expect("Metal context should open");
+        ctx.attach_binary_archives_from_paths(&paths)
+            .expect("attach 64 shards");
+        for index in 0..8_u32 {
+            assert_eq!(
+                ctx.run_words(&kernel(index), &format!("k{index}"), &inputs)
+                    .expect("run kernel into its shard"),
+                expected,
+                "build {index} succeeds"
+            );
+        }
+        let saved = ctx
+            .save_binary_archives(&paths)
+            .expect("finish save writes every shard");
+        assert_eq!(saved.len(), MAX_ATTACHED_BINARY_ARCHIVES);
+        assert!(
+            saved.iter().any(|bytes| *bytes > 0),
+            "at least one shard harvested a kernel and wrote a file: {saved:?}"
+        );
+        for (path, bytes) in paths.iter().zip(&saved) {
+            assert!(
+                *bytes <= MAX_ARCHIVE_BYTES,
+                "{} written within bound: {bytes}",
+                path.display()
+            );
+            if *bytes == 0 {
+                // Never-used shard: the empty-shard skip installs no
+                // file; the next attach from this path opens fresh.
+                assert!(
+                    !path.exists(),
+                    "{} unused shard installs no file",
+                    path.display()
+                );
+            } else {
+                assert_eq!(
+                    std::fs::metadata(path).expect("shard file exists").len(),
+                    *bytes,
+                    "{}",
+                    path.display()
+                );
+            }
+        }
+
+        let cold = NativeCompute::new().expect("second Metal context should open");
+        cold.attach_binary_archives_from_paths(&paths)
+            .expect("cold attach from saved paths");
+        for index in 0..8_u32 {
+            assert_eq!(
+                cold.run_words(&kernel(index), &format!("k{index}"), &inputs)
+                    .expect("cold kernel runs after load"),
+                expected,
+                "cold build {index} succeeds from the loaded shards"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

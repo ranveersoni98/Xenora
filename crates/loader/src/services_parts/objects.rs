@@ -98,7 +98,19 @@ type MappingViews = BTreeMap<u64, MappingViewEntry>;
 
 #[derive(Default)]
 struct ObjectState {
-    priority: i32,
+    /// Guest thread priorities by thread id (`THREAD_PRIORITY_NORMAL`, 0,
+    /// until set). Keyed by thread object, not by handle: every handle
+    /// naming one thread (CreateThread, OpenThread, DuplicateHandle
+    /// clones) shares an entry, and distinct threads never overwrite each
+    /// other. Main-thread handles (`GuestObject::Thread` and the
+    /// pseudo-handle) resolve to the main thread id in
+    /// `priority_thread`; worker handles key on their `Waitable::Thread`
+    /// id. Entries outlive a single handle close: thread ids are never
+    /// reused, so a stale entry cannot answer for a new thread, and other
+    /// handles to a live thread must keep seeing its priority. The
+    /// scheduler never reads this map (see scheduler.rs): a stored guest
+    /// priority deliberately does not affect quantum allocation.
+    thread_priorities: BTreeMap<u32, i32>,
     active_screen_buffer: u64,
     last_handle: u64,
     handles: BTreeMap<u64, GuestObject>,
@@ -258,15 +270,63 @@ impl ObjectState {
         child
     }
 
+    /// Granted rights and worker id behind a handle that names a thread.
+    /// `CreateThread`/`OpenThread`/`DuplicateHandle` name a worker thread
+    /// as `GuestObject::Waitable` over `Waitable::Thread` (with
+    /// `THREAD_ALL_ACCESS` from CreateThread, threads.rs), while the main
+    /// thread is named by `GuestObject::Thread`; mirror
+    /// `ServicesState::thread_rights` (threads.rs) and accept both. A
+    /// waitable of any other kind (event, mutex, ...) is not a thread
+    /// handle, whatever access bits it carries. The worker id is `None`
+    /// for the main thread's object.
+    fn handle_thread_rights(&self, handle: u64) -> Result<(u32, Option<u32>), u32> {
+        match self.handles.get(&handle) {
+            Some(GuestObject::Thread(access)) => Ok((*access, None)),
+            Some(GuestObject::Waitable { state, access }) => {
+                let worker_id = match &*state.lock().expect("guest waitable state") {
+                    events::Waitable::Thread { id, .. } => Some(*id),
+                    _ => None,
+                };
+                match worker_id {
+                    Some(id) => Ok((*access, Some(id))),
+                    None => Err(ERROR_INVALID_HANDLE),
+                }
+            }
+            _ => Err(ERROR_INVALID_HANDLE),
+        }
+    }
+
     fn check_access(&self, handle: u64, required: u32) -> Result<(), u32> {
         if handle == CURRENT_THREAD {
             return Ok(());
         }
-        match self.handles.get(&handle) {
-            Some(GuestObject::Thread(access)) if access & required != 0 => Ok(()),
-            Some(GuestObject::Thread(_)) => Err(ERROR_ACCESS_DENIED),
-            _ => Err(ERROR_INVALID_HANDLE),
+        let (access, _) = self.handle_thread_rights(handle)?;
+        if access & required != 0 {
+            Ok(())
+        } else {
+            Err(ERROR_ACCESS_DENIED)
         }
+    }
+
+    /// Thread id whose priority `handle` names, when the handle carries
+    /// any of `required` (the composite masks in `THREAD_QUERY_RIGHTS` /
+    /// `THREAD_SET_RIGHTS` pass on either bit, as on the main-thread
+    /// object). The pseudo-handle and main-thread handles resolve to
+    /// `main_thread_id`; worker handles resolve to their thread id.
+    fn priority_thread(
+        &self,
+        handle: u64,
+        main_thread_id: u32,
+        required: u32,
+    ) -> Result<u32, u32> {
+        if handle == CURRENT_THREAD {
+            return Ok(main_thread_id);
+        }
+        let (access, worker_id) = self.handle_thread_rights(handle)?;
+        if access & required == 0 {
+            return Err(ERROR_ACCESS_DENIED);
+        }
+        Ok(worker_id.unwrap_or(main_thread_id))
     }
 }
 
@@ -332,4 +392,196 @@ fn child_process_complete_bumps_wake_generation_for_parked_waiter() {
         "complete() must wake through the remembered hooks"
     );
     state.detach_scheduler(&mut memory, None);
+}
+
+#[cfg(test)]
+#[test]
+fn waitable_worker_handles_pass_priority_rights_per_thread() {
+    // CreateThread names a worker as Waitable::Thread with
+    // THREAD_ALL_ACCESS; OpenThread(main) names the main thread as
+    // GuestObject::Thread. Both shapes must pass the priority rights
+    // check, keyed to their own thread, and a non-thread waitable must
+    // not pass however many access bits it carries.
+    const MAIN_ID: u32 = 7;
+    const WORKER_ID: u32 = 9;
+    const OTHER_ID: u32 = 10;
+    let worker = || {
+        Arc::new(Mutex::new(events::Waitable::Thread {
+            id: WORKER_ID,
+            exit_code: None,
+        }))
+    };
+    let mut objects = ObjectState::default();
+    objects.insert_handle(
+        0x100,
+        GuestObject::Waitable {
+            state: worker(),
+            access: threads::THREAD_ALL_ACCESS,
+        },
+    );
+    objects.insert_handle(
+        0x104,
+        GuestObject::Waitable {
+            state: Arc::new(Mutex::new(events::Waitable::Thread {
+                id: OTHER_ID,
+                exit_code: None,
+            })),
+            access: threads::THREAD_ALL_ACCESS,
+        },
+    );
+    // OpenThread(worker, THREAD_QUERY_INFORMATION) shape.
+    objects.insert_handle(
+        0x108,
+        GuestObject::Waitable {
+            state: worker(),
+            access: 0x40,
+        },
+    );
+    objects.insert_handle(
+        0x10c,
+        GuestObject::Waitable {
+            state: Arc::new(Mutex::new(events::Waitable::Event {
+                manual_reset: true,
+                signaled: false,
+                pulse_epoch: 0,
+            })),
+            access: threads::THREAD_ALL_ACCESS,
+        },
+    );
+    // OpenThread(main, THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION).
+    objects.insert_handle(0x110, GuestObject::Thread(0x60));
+
+    assert_eq!(objects.check_access(0x100, THREAD_QUERY_RIGHTS), Ok(()));
+    assert_eq!(objects.check_access(0x100, THREAD_SET_RIGHTS), Ok(()));
+    assert_eq!(objects.check_access(0x108, THREAD_QUERY_RIGHTS), Ok(()));
+    assert_eq!(
+        objects.check_access(0x108, THREAD_SET_RIGHTS),
+        Err(ERROR_ACCESS_DENIED)
+    );
+    assert_eq!(
+        objects.check_access(0x10c, THREAD_QUERY_RIGHTS),
+        Err(ERROR_INVALID_HANDLE)
+    );
+    assert_eq!(
+        objects.check_access(0x999, THREAD_QUERY_RIGHTS),
+        Err(ERROR_INVALID_HANDLE)
+    );
+
+    assert_eq!(
+        objects.priority_thread(0x100, MAIN_ID, THREAD_SET_RIGHTS),
+        Ok(WORKER_ID)
+    );
+    assert_eq!(
+        objects.priority_thread(0x104, MAIN_ID, THREAD_SET_RIGHTS),
+        Ok(OTHER_ID)
+    );
+    assert_eq!(
+        objects.priority_thread(0x110, MAIN_ID, THREAD_SET_RIGHTS),
+        Ok(MAIN_ID)
+    );
+    assert_eq!(
+        objects.priority_thread(CURRENT_THREAD, MAIN_ID, THREAD_SET_RIGHTS),
+        Ok(MAIN_ID)
+    );
+    assert_eq!(
+        objects.priority_thread(0x108, MAIN_ID, THREAD_SET_RIGHTS),
+        Err(ERROR_ACCESS_DENIED)
+    );
+
+    // Storage is per thread object: setting one worker leaves the main
+    // thread and the other worker at the unset default.
+    objects.thread_priorities.insert(WORKER_ID, 2);
+    assert_eq!(objects.thread_priorities.get(&WORKER_ID), Some(&2));
+    assert_eq!(objects.thread_priorities.get(&MAIN_ID), None);
+    assert_eq!(objects.thread_priorities.get(&OTHER_ID), None);
+}
+
+#[cfg(test)]
+#[test]
+fn worker_handle_priority_round_trips_through_handlers() {
+    // The guest-visible handler path (the same entry points the runtime
+    // adapters call): a real CreateThread-shaped worker handle sets and
+    // reads back its own priority, the main thread's priority is
+    // untouched, and a query-only handle to the same worker is denied
+    // for setting (not mistaken for an invalid handle).
+    const WORKER_ID: u32 = 9;
+    const TEB: u64 = 0x3000;
+    let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+    let mut memory = GuestMemory::new();
+    {
+        let mut objects = state.objects.lock().expect("guest object state");
+        objects.insert_handle(
+            0x100,
+            GuestObject::Waitable {
+                state: Arc::new(Mutex::new(events::Waitable::Thread {
+                    id: WORKER_ID,
+                    exit_code: None,
+                })),
+                access: threads::THREAD_ALL_ACCESS,
+            },
+        );
+        objects.insert_handle(
+            0x104,
+            GuestObject::Waitable {
+                state: Arc::new(Mutex::new(events::Waitable::Thread {
+                    id: WORKER_ID,
+                    exit_code: None,
+                })),
+                access: 0x40, // THREAD_QUERY_INFORMATION only
+            },
+        );
+    }
+    let mut context = crate::runtime::ServiceContext {
+        state: &state,
+        teb: TEB,
+        memory: &mut memory,
+    };
+    assert_eq!(
+        crate::services::handlers::get_thread_priority(&mut context, 0x100),
+        Ok(0)
+    );
+    assert_eq!(
+        crate::services::handlers::set_thread_priority(&mut context, 0x100, 2),
+        Ok(true)
+    );
+    assert_eq!(
+        crate::services::handlers::get_thread_priority(&mut context, 0x100),
+        Ok(2)
+    );
+    // The second handle to the same worker sees the same stored value.
+    assert_eq!(
+        crate::services::handlers::get_thread_priority(&mut context, 0x104),
+        Ok(2)
+    );
+    // ...but cannot set it without THREAD_SET_INFORMATION.
+    assert_eq!(
+        crate::services::handlers::set_thread_priority(&mut context, 0x104, 1),
+        Ok(false)
+    );
+    assert_eq!(state.last_error(TEB), ERROR_ACCESS_DENIED);
+    // The main thread (pseudo-handle from this non-worker context) is
+    // independent: still at the default, and setting it does not move
+    // the worker's stored priority.
+    assert_eq!(
+        crate::services::handlers::get_thread_priority(&mut context, CURRENT_THREAD),
+        Ok(0)
+    );
+    assert_eq!(
+        crate::services::handlers::set_thread_priority(&mut context, CURRENT_THREAD, -1),
+        Ok(true)
+    );
+    assert_eq!(
+        crate::services::handlers::get_thread_priority(&mut context, CURRENT_THREAD),
+        Ok(-1)
+    );
+    assert_eq!(
+        crate::services::handlers::get_thread_priority(&mut context, 0x100),
+        Ok(2)
+    );
+    // Unknown handles keep the documented error return.
+    assert_eq!(
+        crate::services::handlers::get_thread_priority(&mut context, 0x999),
+        Ok(THREAD_PRIORITY_ERROR_RETURN as i32)
+    );
+    assert_eq!(state.last_error(TEB), ERROR_INVALID_HANDLE);
 }

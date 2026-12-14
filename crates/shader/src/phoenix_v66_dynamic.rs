@@ -31,6 +31,21 @@
 //! the host reads the dword from the same live snapshot it already binds
 //! for the stage. Loads through table roots (descriptor-heap memory, no
 //! such stream) and loads at unproven addresses stay rejected.
+//!
+//! A second memory form is admitted: a scalar buffer load through a
+//! descriptor quad *materialized by an earlier recorded transfer of this
+//! same pass* (the `s_load_dwordx4` above), where the quad's destination
+//! SGPR is not a table/compact root, the transfer was loop-invariant, and
+//! no write to any quad SGPR intervened (any SGPR effect, V58 transport
+//! tag, branch/backedge/header merge mismatch, or unknown-target clear
+//! drops the materialization fact; a second materialization of the same
+//! quad clears it instead of replacing it). The first loaded dword is
+//! recorded as a `Loaded` leaf rooted at the materialization destination
+//! SGPR and resolved through the same buffer-stream binding as the
+//! entry-pair form. This is the measured two-transfer chain shape: the
+//! first transfer materializes a descriptor into `s[4:7]`, a buffer load
+//! through that quad yields the next index's first leaf, and the second
+//! transfer consumes it.
 
 use crate::{phoenix_v47_graphics_extent, phoenix_v65_scalar_op};
 use xenora_decoder::{
@@ -241,6 +256,36 @@ fn v66_loaded_leaf(
     }))
 }
 
+/// Leaf for the first dword of a scalar buffer load through the descriptor
+/// quad at `base` that an earlier recorded transfer of this pass
+/// materialized there (see module docs). Mirrors [`v66_loaded_leaf`]: the
+/// quad must still be fully materialized and its base must not be one of
+/// the descriptor-table/sampler roots handed to this pass. The leaf is
+/// rooted at the materialization destination SGPR itself.
+fn v66_materialized_leaf(
+    base: u8,
+    byte_offset: u32,
+    prior_materialized: &[bool; 256],
+    table_roots: &[u8],
+    compact_roots: &[u8],
+) -> Option<PhoenixV66Index> {
+    // A buffer-load resource quad needs base+3 within the tracked SGPRs.
+    if byte_offset % 4 != 0 || base > 102 {
+        return None;
+    }
+    if table_roots.contains(&base) || compact_roots.contains(&base) {
+        return None;
+    }
+    let lo = usize::from(base);
+    if !prior_materialized[lo..lo + 4].iter().all(|m| *m) {
+        return None;
+    }
+    Some(PhoenixV66Index::leaf(PhoenixV66Step::Loaded {
+        root: base,
+        byte_offset,
+    }))
+}
+
 /// Sign-extension of the low `bits` of a proven value, as a left/right
 /// shift pair with the admitted SOP2 ops (identical 32-bit result).
 fn v66_sext(index: &PhoenixV66Index, bits: u32) -> Option<PhoenixV66Index> {
@@ -348,8 +393,11 @@ pub fn phoenix_v66_dynamic_table_loads(
     let mut out = Vec::new();
     // Each forward edge carries the facts true at the branch. A load in
     // either arm can use definitions local to that arm. At a join only
-    // facts common to every incoming path survive.
-    type Fact = (Option<PhoenixV66Index>, Option<u8>, bool);
+    // facts common to every incoming path survive. The fourth component
+    // is the materialized-quad fact (see module docs): this SGPR is part
+    // of a descriptor quad an earlier recorded transfer materialized and
+    // no write since has touched it.
+    type Fact = (Option<PhoenixV66Index>, Option<u8>, bool, bool);
     let mut incoming = std::collections::HashMap::<usize, Vec<Fact>>::new();
     let mut fallthrough = true;
     // V77-D loop support: index backward branches by header with the set
@@ -388,6 +436,7 @@ pub fn phoenix_v66_dynamic_table_loads(
             [Option<PhoenixV66Index>; 256],
             [Option<u8>; 256],
             [bool; 256],
+            [bool; 256],
         ),
     > = std::collections::HashMap::new();
     let mut value: [Option<PhoenixV66Index>; 256] = std::array::from_fn(|r| {
@@ -395,6 +444,7 @@ pub fn phoenix_v66_dynamic_table_loads(
     });
     let mut origin: [Option<u8>; 256] = std::array::from_fn(|r| (r <= 105).then_some(r as u8));
     let mut zero = [false; 256];
+    let mut materialized = [false; 256];
     let mut writer = [V66Writer::Entry; 256];
     // Provenance of VGPRs written by a plain `v_mov_b32` from a proven
     // scalar (or another such VGPR), consumed only by lane-0/lane-0 reads
@@ -414,12 +464,13 @@ pub fn phoenix_v66_dynamic_table_loads(
         if let Some(saved) = incoming.remove(&item.offset) {
             for (r, fact) in saved.into_iter().enumerate() {
                 if !fallthrough {
-                    (value[r], origin[r], zero[r]) = fact;
+                    (value[r], origin[r], zero[r], materialized[r]) = fact;
                     writer[r] = V66Writer::Unknown;
-                } else if (value[r], origin[r], zero[r]) != fact {
+                } else if (value[r], origin[r], zero[r], materialized[r]) != fact {
                     value[r] = None;
                     origin[r] = None;
                     zero[r] = false;
+                    materialized[r] = false;
                     writer[r] = V66Writer::Unknown;
                 }
             }
@@ -433,7 +484,7 @@ pub fn phoenix_v66_dynamic_table_loads(
         if loop_written.contains_key(&item.offset) {
             loop_snapshots
                 .entry(item.offset)
-                .or_insert((value, origin, zero));
+                .or_insert((value, origin, zero, materialized));
         }
         if let Some(target) = item.branch_target() {
             if target > item.offset {
@@ -441,8 +492,8 @@ pub fn phoenix_v66_dynamic_table_loads(
                 // distinct unresolved targets. Only s0..s105 carry facts.
                 if let Some(saved) = incoming.get_mut(&target) {
                     for (r, fact) in saved.iter_mut().enumerate() {
-                        if *fact != (value[r], origin[r], zero[r]) {
-                            *fact = (None, None, false);
+                        if *fact != (value[r], origin[r], zero[r], materialized[r]) {
+                            *fact = (None, None, false, false);
                         }
                     }
                 } else {
@@ -451,7 +502,9 @@ pub fn phoenix_v66_dynamic_table_loads(
                     }
                     incoming.insert(
                         target,
-                        (0..=105).map(|r| (value[r], origin[r], zero[r])).collect(),
+                        (0..=105)
+                            .map(|r| (value[r], origin[r], zero[r], materialized[r]))
+                            .collect(),
                     );
                 }
                 fallthrough = !matches!(item.instruction, Instruction::Branch { .. });
@@ -462,18 +515,20 @@ pub fn phoenix_v66_dynamic_table_loads(
                 // the body whose provenance changed since the header lose
                 // it; loop-invariant roots/indexes stay proven. An
                 // enclosing region remains open across the loop.
-                if let Some((header_value, header_origin, header_zero)) =
+                if let Some((header_value, header_origin, header_zero, header_materialized)) =
                     loop_snapshots.get(&target)
                 {
                     for r in 0..256 {
                         if written[r]
                             && (value[r] != header_value[r]
                                 || origin[r] != header_origin[r]
-                                || zero[r] != header_zero[r])
+                                || zero[r] != header_zero[r]
+                                || materialized[r] != header_materialized[r])
                         {
                             value[r] = None;
                             origin[r] = None;
                             zero[r] = false;
+                            materialized[r] = false;
                             writer[r] = V66Writer::Unknown;
                         }
                     }
@@ -483,6 +538,7 @@ pub fn phoenix_v66_dynamic_table_loads(
                             value[r] = None;
                             origin[r] = None;
                             zero[r] = false;
+                            materialized[r] = false;
                             writer[r] = V66Writer::Unknown;
                         }
                     }
@@ -492,10 +548,11 @@ pub fn phoenix_v66_dynamic_table_loads(
                 value = [None; 256];
                 origin = [None; 256];
                 zero = [false; 256];
+                materialized = [false; 256];
                 writer = [V66Writer::Unknown; 256];
                 vgpr = [None; 256];
                 for saved in incoming.values_mut() {
-                    saved.fill((None, None, false));
+                    saved.fill((None, None, false, false));
                 }
             }
         }
@@ -506,6 +563,12 @@ pub fn phoenix_v66_dynamic_table_loads(
             ScalarSource::Register(r) if r <= 105 => value[usize::from(r)],
             _ => None,
         };
+        // Set only in the recorded-transfer block below (after `out.push`)
+        // when every admission condition holds; the SGPR-effect application
+        // further down in this same iteration must not erase a quad set
+        // there, so it skips exactly this range. Every other SGPR write
+        // clears the fact in the generic clear below.
+        let mut just_materialized: Option<u8> = None;
         if let Instruction::NativeScalarPointerLoadReg {
             dst,
             base,
@@ -625,12 +688,36 @@ pub fn phoenix_v66_dynamic_table_loads(
                         index,
                         original,
                     });
+                    // Materialized-quad admission (module docs): only a
+                    // dwordx4 transfer into a non-root destination that is
+                    // not already materialized sets the fact. Any other
+                    // recorded transfer into this destination clears it.
+                    // `dst + dwords <= 106` was validated above, so the
+                    // quad range is in bounds when `dwords == 4`.
+                    let first_materialization = dwords == 4
+                        && (usize::from(dst)..usize::from(dst) + 4)
+                            .all(|r| !materialized[r]);
+                    if first_materialization
+                        && !table_roots.contains(&dst)
+                        && !compact_roots.contains(&dst)
+                    {
+                        for r in usize::from(dst)..usize::from(dst) + 4 {
+                            materialized[r] = true;
+                        }
+                        just_materialized = Some(dst);
+                    } else {
+                        for r in
+                            usize::from(dst)..(usize::from(dst) + usize::from(dwords)).min(256)
+                        {
+                            materialized[r] = false;
+                        }
+                    }
                 }
             }
         }
         // Apply this instruction's SGPR effect. Capture sources first.
-        let (prior, prior_origin, prior_zero, prior_vgpr, prior_writer) =
-            (value, origin, zero, vgpr, writer);
+        let (prior, prior_origin, prior_zero, prior_vgpr, prior_writer, prior_materialized) =
+            (value, origin, zero, vgpr, writer, materialized);
         match crate::phoenix_v56_sgpr_effect(item.instruction) {
             Some(Some((dst, n))) => {
                 let tag = v66_writer_tag(item.instruction, item.offset);
@@ -638,6 +725,13 @@ pub fn phoenix_v66_dynamic_table_loads(
                     value[r] = None;
                     origin[r] = None;
                     zero[r] = false;
+                    // Any SGPR write clears materialization, except the
+                    // quad this very transfer just materialized above.
+                    let just_set = just_materialized
+                        .is_some_and(|d| (usize::from(d)..usize::from(d) + 4).contains(&r));
+                    if !just_set {
+                        materialized[r] = false;
+                    }
                     writer[r] = tag;
                 }
                 match item.instruction {
@@ -739,7 +833,11 @@ pub fn phoenix_v66_dynamic_table_loads(
                     // is a `Loaded` leaf at the effective byte offset.
                     // This is the producer form behind the observed
                     // `s_buffer_load_dword s1, s[4:7], 0` → `s_lshl` →
-                    // dynamic-descriptor chain.
+                    // dynamic-descriptor chain. When the quad is not an
+                    // intact entry quad, fall back to the second admitted
+                    // form (module docs): a quad materialized by an
+                    // earlier recorded transfer of this pass, with the
+                    // same offset + constant-soffset math.
                     Instruction::ScalarBufferLoad {
                         dst,
                         resource,
@@ -781,7 +879,17 @@ pub fn phoenix_v66_dynamic_table_loads(
                                     )
                                 })
                         } else {
-                            None
+                            soff_const
+                                .and_then(|s| offset.checked_add(s))
+                                .and_then(|byte_offset| {
+                                    v66_materialized_leaf(
+                                        resource,
+                                        byte_offset,
+                                        &prior_materialized,
+                                        table_roots,
+                                        compact_roots,
+                                    )
+                                })
                         };
                     }
                     // Scalar load through an intact entry pair that is not a
@@ -854,6 +962,7 @@ pub fn phoenix_v66_dynamic_table_loads(
                             value[r] = None;
                             origin[r] = None;
                             zero[r] = false;
+                            materialized[r] = false;
                             writer[r] = tag;
                         }
                     }
@@ -906,6 +1015,7 @@ pub fn phoenix_v66_dynamic_table_loads(
                 value = [None; 256];
                 origin = [None; 256];
                 zero = [false; 256];
+                materialized = [false; 256];
                 writer = [v66_writer_tag(item.instruction, item.offset); 256];
                 vgpr = [None; 256];
             }
@@ -1434,6 +1544,100 @@ mod tests {
         // Through a table root the same load is heap memory: unproven.
         assert_eq!(
             phoenix_v66_dynamic_table_loads(&code, &[8, 16], &[]).unwrap_err(),
+            "V66 descriptor index is not a function of user data"
+        );
+    }
+
+    #[test]
+    fn materialized_descriptor_from_713_chain_feeds_second_transfer() {
+        // The measured 713 chain (phoenix-52185-713-PS-slot86.rdna):
+        // s_mov_b32 s2, s11 ; s_mov_b32 s11, 0 ; s_lshl_b32 s1, s9, 5 ;
+        // s_mov_b32 m0, s2 ; s_load_dwordx4 s[4:7], s[10:11], s1 offset:0
+        // (compact root s10, high word zeroed above) ;
+        // s_buffer_load_dword s1, s[4:7], 0 (through the quad the first
+        // transfer materialized) ; s_lshl_b32 s1, s1, 5 ;
+        // s_load_dwordx8 s[4:11], s[10:11], s1 offset:0.
+        let chain = [
+            0xbe82_030b,
+            0xbe8b_0380,
+            0x8f01_8509,
+            0xbefc_0302,
+            0xf408_0105,
+            0x0200_0000,
+            0xf420_0042,
+            0xfa00_0000,
+            0x8f01_8501,
+            0xf40c_0105,
+            0x0200_0000,
+        ];
+        let mut words = chain.to_vec();
+        words.extend_from_slice(&[0xbf8c_c07f, 0xbf81_0000]);
+        let t = phoenix_v66_dynamic_table_loads(&raw(&words), &[10], &[10]).unwrap();
+        assert_eq!(t.len(), 2);
+        assert_eq!(
+            (t[0].at, t[0].dst, t[0].dwords, t[0].root, t[0].offset),
+            (16, 4, 4, 10, 0)
+        );
+        assert_eq!(
+            t[0].index.steps(),
+            [
+                PhoenixV66Step::Entry(9),
+                PhoenixV66Step::Const(5),
+                PhoenixV66Step::Alu(ScalarAluOp::LshlB32),
+            ]
+        );
+        assert_eq!(
+            (t[1].at, t[1].dst, t[1].dwords, t[1].root, t[1].offset),
+            (36, 4, 8, 10, 0)
+        );
+        assert_eq!(
+            t[1].index.steps(),
+            [
+                PhoenixV66Step::Loaded {
+                    root: 4,
+                    byte_offset: 0
+                },
+                PhoenixV66Step::Const(5),
+                PhoenixV66Step::Alu(ScalarAluOp::LshlB32),
+            ]
+        );
+        // (b) An intervening write to a quad SGPR (s_mov_b32 s4, 0)
+        // clears the materialization: the buffer load is unproven and
+        // the second transfer's index is not a function of user data.
+        let mut words = chain[..6].to_vec();
+        words.push(0xbe84_0380);
+        words.extend_from_slice(&chain[6..]);
+        words.extend_from_slice(&[0xbf8c_c07f, 0xbf81_0000]);
+        assert_eq!(
+            phoenix_v66_dynamic_table_loads(&raw(&words), &[10], &[10]).unwrap_err(),
+            "V66 descriptor index is not a function of user data"
+        );
+        // (c) A second materialization of the same quad is rejected:
+        // it clears the fact instead of replacing it, so the buffer
+        // load that follows is unproven.
+        let mut words = chain[..6].to_vec();
+        words.extend_from_slice(&chain[4..6]);
+        words.extend_from_slice(&chain[6..]);
+        words.extend_from_slice(&[0xbf8c_c07f, 0xbf81_0000]);
+        assert_eq!(
+            phoenix_v66_dynamic_table_loads(&raw(&words), &[10], &[10]).unwrap_err(),
+            "V66 descriptor index is not a function of user data"
+        );
+        // (d) A join where only one arm materialized the quad keeps no
+        // materialization fact, and a materialization destination that
+        // is itself a table root is never admitted.
+        let mut words = chain[..4].to_vec();
+        words.push(0xbf86_0002); // s_cbranch_vccz to the buffer load
+        words.extend_from_slice(&chain[4..]);
+        words.extend_from_slice(&[0xbf8c_c07f, 0xbf81_0000]);
+        assert_eq!(
+            phoenix_v66_dynamic_table_loads(&raw(&words), &[10], &[10]).unwrap_err(),
+            "V66 descriptor index is not a function of user data"
+        );
+        let mut words = chain.to_vec();
+        words.extend_from_slice(&[0xbf8c_c07f, 0xbf81_0000]);
+        assert_eq!(
+            phoenix_v66_dynamic_table_loads(&raw(&words), &[10, 4], &[10]).unwrap_err(),
             "V66 descriptor index is not a function of user data"
         );
     }

@@ -276,6 +276,13 @@ pub struct GraphicsResource {
     pub desc: ResourceDesc,
     pub state: ResourceStates,
     pub guest_backing_addr: Option<u64>,
+    /// True when `guest_backing_addr` was bound by
+    /// [`GraphicsContext::bind_proven_guest_backing`], i.e. this texture is
+    /// a host mirror of guest bytes rather than a resource the guest owns.
+    /// A guest placement over that address revokes the borrow (the guest
+    /// reclaimed the VA); a placement over a guest-owned resource is still
+    /// refused. See `PHOENIX_V86` in `pipelines.rs`.
+    pub guest_borrowed: bool,
     pub data: Vec<u8>,
     /// Logical shadow size in bytes: the resource's capacity, set at
     /// creation to the allocated shadow size. `data.len()` equals this
@@ -524,10 +531,9 @@ impl GraphicsResource {
         if len == 0 || self.shadow_len == 0 {
             return false;
         }
-        let (Some(span_end), Some(write_end)) = (
-            base.checked_add(self.shadow_len),
-            address.checked_add(len),
-        ) else {
+        let (Some(span_end), Some(write_end)) =
+            (base.checked_add(self.shadow_len), address.checked_add(len))
+        else {
             return false;
         };
         if address < span_end && base < write_end {
@@ -1017,6 +1023,319 @@ fn descriptor_heap_guest_epoch_covers_plain_stores() {
 }
 
 #[test]
+fn cbv_create_seeds_console_guest_record_for_pooled_heap() {
+    let mut g = GraphicsContext::new();
+    let device = g.create_device().unwrap();
+    let resource = g
+        .create_committed_resource(
+            device,
+            ResourceDesc {
+                dimension: ResourceDimension::Buffer,
+                width: 4096,
+                height: 1,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format_rgba8: false,
+            },
+            ResourceStates::VERTEX_AND_CONSTANT_BUFFER,
+            Some(0x10000),
+        )
+        .unwrap();
+    // Pooled synthetic heap (no explicit guest cpu_base), slot 1.
+    let heap = g.create_descriptor_heap(device, 0, 4, true).unwrap();
+    let start = g.cpu_descriptor_handle_for_heap_start(heap).unwrap();
+    let dest = start.offset(1).unwrap();
+    g.create_constant_buffer_view(
+        resource,
+        &ConstantBufferViewDesc {
+            offset_bytes: 256,
+            size_bytes: 256,
+        },
+        dest,
+    )
+    .unwrap();
+    // Expected record derived from the parser layout in submit_sync.rs,
+    // written out literally here: addr 0x10000+256, stride 16, 256/16
+    // records, dword3 0x0002_403C, rest zero.
+    let mut expected = [0u8; 32];
+    expected[0..4].copy_from_slice(&0x10100u32.to_le_bytes());
+    expected[4..8].copy_from_slice(&(16u32 << 16).to_le_bytes());
+    expected[8..12].copy_from_slice(&16u32.to_le_bytes());
+    expected[12..16].copy_from_slice(&0x0002_403Cu32.to_le_bytes());
+    assert_eq!(g.descriptor_guest_record(dest), Some((dest.0, expected)));
+    let found = g.descriptor_heap(heap).unwrap();
+    assert_eq!(found.mirror_records.get(&1), Some(&expected));
+    assert_eq!(
+        g.descriptor_mirror_index
+            .get(&expected)
+            .map(Vec::as_slice),
+        Some([(heap.id, 1usize)].as_slice())
+    );
+    // Non-CBV descriptors and unencodable CBV shapes fabricate nothing.
+    let null_record = Descriptor::NullCbv.console_cbv_record(Some(0x10000));
+    assert_eq!(null_record, None);
+    let odd = Descriptor::Cbv {
+        resource,
+        offset: 0,
+        size: 260,
+    }
+    .console_cbv_record(Some(0x10000));
+    assert_eq!(odd, None);
+    let unbacked = Descriptor::Cbv {
+        resource,
+        offset: 0,
+        size: 256,
+    }
+    .console_cbv_record(None);
+    assert_eq!(unbacked, None);
+}
+
+#[test]
+fn srv_create_seeds_console_record_round_tripping_through_parser() {
+    let mut g = GraphicsContext::new();
+    let device = g.create_device().unwrap();
+    // 4x2 RGBA8 (DXGI 28) texture backed at a 256-aligned guest base.
+    let resource = g
+        .create_committed_texture2d(device, 4, 2, 28, ResourceStates::COMMON, Some(0x11000))
+        .unwrap();
+    let heap = g.create_descriptor_heap(device, 0, 4, true).unwrap();
+    let start = g.cpu_descriptor_handle_for_heap_start(heap).unwrap();
+    let dest = start.offset(1).unwrap();
+    g.create_shader_resource_view(
+        resource,
+        &ShaderResourceViewDesc {
+            format: 28,
+            view_dimension: SrvDimension::Texture2D,
+            most_detailed_mip: 0,
+            mip_levels: 1,
+        },
+        dest,
+    )
+    .unwrap();
+    let (_, record) = g.descriptor_guest_record(dest).unwrap();
+    // Expected packed T# built in the test from the parser's stated
+    // bit positions (submit_sync.rs phoenix_guest_record_srv):
+    // addr>>8 at bits 39:0, format 56 at 60:52, width-1=3 at 77:62,
+    // height-1=1 at 93:78, bit 95, 0xFAC at 107:96, type 9 at 127:124.
+    let mut packed: u128 = 0;
+    packed |= u128::from(0x11000u64 >> 8);
+    packed |= 56u128 << 52;
+    packed |= 3u128 << 62;
+    packed |= 1u128 << 78;
+    packed |= 1u128 << 95;
+    packed |= 0xFACu128 << 96;
+    packed |= 9u128 << 124;
+    let mut expected = [0u8; 32];
+    expected[0..16].copy_from_slice(&packed.to_le_bytes());
+    assert_eq!(record, expected);
+    // Round trip: the in-tree parser must read the encoding back as
+    // exactly this SRV (same resource by backing identity, level 0).
+    let parsed = g.phoenix_guest_record_srv(&record, heap.id);
+    assert!(matches!(
+        parsed,
+        Some(Descriptor::Srv {
+            resource: r,
+            format: TextureFormat::Rgba8Unorm,
+            level: 0,
+        }) if r == resource
+    ));
+    // Seeding via write_descriptor recorded the association.
+    let found = g.descriptor_heap(heap).unwrap();
+    assert_eq!(found.mirror_records.get(&1), Some(&expected));
+    // Refusals: misaligned address, zero/oversize extents fabricate nil.
+    assert_eq!(encode_console_srv_record(0x11001, 4, 2), None);
+    assert_eq!(encode_console_srv_record(0x11000, 0, 2), None);
+    assert_eq!(encode_console_srv_record(0x11000, 65537, 2), None);
+    assert_eq!(encode_console_srv_record(0, 4, 2), None);
+}
+
+#[test]
+fn placed_texture_srv_record_round_trips_and_literal_bytes_parse() {
+    // wr114 slot100: placed (phoenix_v16_msaa, not `resources`) DXGI28
+    // 3840x2160 at guest base 0x1c5d9a0000, single-sample, level 0.
+    let mut g = GraphicsContext::new();
+    let device = g.create_device().unwrap();
+    g.set_phoenix_v16_msaa_factory(|_, _| Ok(std::sync::Arc::new(1u32)));
+    let mut clear = [0u8; 20];
+    clear[..4].copy_from_slice(&28u32.to_le_bytes());
+    let placed = g
+        .create_phoenix_v16_msaa(
+            device,
+            PhoenixV16MsaaDesc {
+                base: 0x1c5d9a0000,
+                bytes: 33_226_752,
+                width: 3840,
+                height: 2160,
+                samples: 1,
+                mip_levels: 1,
+                depth: false,
+                clear,
+            },
+        )
+        .unwrap();
+    let heap = g.create_descriptor_heap(device, 0, 4, true).unwrap();
+    let start = g.cpu_descriptor_handle_for_heap_start(heap).unwrap();
+    g.create_shader_resource_view(
+        placed,
+        &ShaderResourceViewDesc {
+            format: 28,
+            view_dimension: SrvDimension::Texture2D,
+            most_detailed_mip: 0,
+            mip_levels: 1,
+        },
+        start,
+    )
+    .unwrap();
+    // Hand-packed expectation from the stated T# bit positions (not
+    // encoder-generated): addr>>8, format 56, width-1, height-1,
+    // bit 95, channel select 0xFAC, type 9.
+    let hand_pack = |format_code: u128| {
+        let mut packed: u128 = 0;
+        packed |= u128::from(0x1c5d9a0000u64 >> 8);
+        packed |= format_code << 52;
+        packed |= 3839u128 << 62;
+        packed |= 2159u128 << 78;
+        packed |= 1u128 << 95;
+        packed |= 0xFACu128 << 96;
+        packed |= 9u128 << 124;
+        let mut rec = [0u8; 32];
+        rec[0..16].copy_from_slice(&packed.to_le_bytes());
+        rec
+    };
+    let expected = hand_pack(56);
+    let (_, record) = g.descriptor_guest_record(start).unwrap();
+    assert_eq!(record, expected);
+    // The hand-packed literal bytes parse back by placed identity.
+    assert!(matches!(
+        g.phoenix_guest_record_srv(&expected, heap.id),
+        Some(Descriptor::Srv {
+            resource: r,
+            format: TextureFormat::Rgba8Unorm,
+            level: 0,
+        }) if r == placed
+    ));
+    // Unknown format code (57: no Table-45 code in-tree) refuses.
+    assert!(g.phoenix_guest_record_srv(&hand_pack(57), heap.id).is_none());
+    // A placed entry whose placement format is not DXGI28 refuses at
+    // the encoder (its SRV format is Rgba16Float, outside the gate).
+    let mut clear41 = [0u8; 20];
+    clear41[..4].copy_from_slice(&41u32.to_le_bytes());
+    let placed41 = g
+        .create_phoenix_v16_msaa(
+            device,
+            PhoenixV16MsaaDesc {
+                base: 0x1c5d9a0000 + 33_226_752,
+                bytes: 33_226_752,
+                width: 3840,
+                height: 2160,
+                samples: 1,
+                mip_levels: 1,
+                depth: false,
+                clear: clear41,
+            },
+        )
+        .unwrap();
+    let dest41 = start.offset(1).unwrap();
+    g.create_shader_resource_view(
+        placed41,
+        &ShaderResourceViewDesc {
+            format: 41,
+            view_dimension: SrvDimension::Texture2D,
+            most_detailed_mip: 0,
+            mip_levels: 1,
+        },
+        dest41,
+    )
+    .unwrap();
+    assert_eq!(g.descriptor_guest_record(dest41), None);
+}
+
+#[test]
+fn buffer_srv_create_seeds_private_record_with_literal_bytes() {
+    // Hand-specified expected bytes for the wr107 Slot70 shape:
+    // res600-backed raw view, addr 0x1d1d36de20, offset 0x5de20,
+    // 32 elements of 4 bytes. Written out literally (not derived
+    // from any decoder): d0 addr lo, d1 addr hi | stride 4<<16,
+    // d2 offset, d3 private tag (code 0), d4 count, d5 raw flag.
+    let expected: [u8; 32] = [
+        0x20, 0xde, 0x36, 0x1d, // dword0 addr lo
+        0x1d, 0x00, 0x04, 0x00, // dword1 addr hi=0x1d, stride 4
+        0x20, 0xde, 0x05, 0x00, // dword2 offset 0x5de20
+        0x31, 0x45, 0x42, 0x58, // dword3 tag 0x58424531 (code 0)
+        0x80, 0x00, 0x00, 0x00, // dword4 raw byte extent 128
+        0x01, 0x00, 0x00, 0x00, // dword5 flags: raw
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // dwords 6-7
+    ];
+    assert_eq!(
+        encode_xenora_buffer_srv_record(0x1d1d36de20, 0x5de20, BUFFER_SRV_FORMAT_RAW, 4, 32, true),
+        Some(expected)
+    );
+    // R16_UINT code 1: tag adds 1<<16 -> dword3 0x58434531 and
+    // dword4 carries the element count unchanged.
+    let r16 = encode_xenora_buffer_srv_record(
+        0x1d1d310000,
+        0x1000,
+        BUFFER_SRV_FORMAT_R16_UINT,
+        2,
+        7,
+        false,
+    )
+    .unwrap();
+    assert_eq!(&r16[12..16], &0x5843_4531u32.to_le_bytes());
+    assert_eq!(&r16[4..8], &(0x1d_u32 | (2 << 16)).to_le_bytes());
+    assert_eq!(&r16[16..20], &7u32.to_le_bytes());
+    // Refusals fabricate nothing.
+    assert_eq!(
+        encode_xenora_buffer_srv_record(0, 0, BUFFER_SRV_FORMAT_RAW, 4, 32, true),
+        None
+    );
+    assert_eq!(
+        encode_xenora_buffer_srv_record(1 << 48, 0, BUFFER_SRV_FORMAT_RAW, 4, 32, true),
+        None
+    );
+    assert_eq!(
+        encode_xenora_buffer_srv_record(0x10000, 0, 99, 4, 32, true),
+        None
+    );
+    assert_eq!(
+        encode_xenora_buffer_srv_record(0x10000, 0, BUFFER_SRV_FORMAT_RAW, 4, 0, true),
+        None
+    );
+
+    // End to end through creation: seeding associates the slot.
+    let mut g = GraphicsContext::new();
+    let device = g.create_device().unwrap();
+    let resource = g
+        .create_committed_resource(
+            device,
+            ResourceDesc {
+                dimension: ResourceDimension::Buffer,
+                width: 0x100000,
+                height: 1,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format_rgba8: false,
+            },
+            ResourceStates::VERTEX_AND_CONSTANT_BUFFER,
+            Some(0x1d1d310000),
+        )
+        .unwrap();
+    let heap = g.create_descriptor_heap(device, 0, 4, true).unwrap();
+    let start = g.cpu_descriptor_handle_for_heap_start(heap).unwrap();
+    let dest = start.offset(1).unwrap();
+    g.create_raw_buffer_shader_resource_view(resource, 0x5de20, 32, dest)
+        .unwrap();
+    // addr here is the resource backing 0x1d1d310000 (not the wr107
+    // view va), offset 0x5de20, count 32, raw: rebuild expected.
+    let mut expected2 = expected;
+    // 0x1d1d310000 lo32 = 0x1d310000
+    expected2[0..4].copy_from_slice(&0x1d31_0000u32.to_le_bytes());
+    assert_eq!(g.descriptor_guest_record(dest), Some((dest.0, expected2)));
+    let found = g.descriptor_heap(heap).unwrap();
+    assert_eq!(found.mirror_records.get(&1), Some(&expected2));
+}
+
+#[test]
 fn range_table_cache_reuses_when_unchanged_and_rebuilds_on_create_and_destroy() {
     use crate::memory::MemoryPermissions;
     let mut memory = GuestMemory::new();
@@ -1245,7 +1564,7 @@ pub(crate) const MAX_COM_DESCRIPTORS_PER_HEAP: u32 = 2_097_152;
 /// stored sparsely here. Larp's portable 1,000,000-view host layout ends
 /// the title's slots at 606,782 (1,000,000 less 2 and its 131,072 single
 /// plus 262,144 staged reserves); the 2^21 uncapped layout ends them at
-/// 1,703,934, which covers this request.
+/// 1,702,934, which covers this request.
 pub const OBSERVED_TITLE_DESCRIPTOR_HEAP_SLOTS: u32 = 1_245_184;
 /// Largest monotonic graphics handle id. Descriptor-heap creation already
 /// refuses ids at 2^31 (their synthetic handle bases would reach the GPU
@@ -1261,6 +1580,11 @@ const _: () = assert!(MAX_DESCRIPTORS_PER_HEAP < MAX_COM_DESCRIPTORS_PER_HEAP);
 /// Largest width and height of a texture that a shader resource view reads.
 pub const MAX_TEXTURE_DIMENSION: u32 = 64;
 pub const MAX_STANDARD_TILED_DIMENSION: u32 = 256;
+/// Largest width and height of a *linear* texture the loader will bind. A
+/// linear surface has no tile grid, so the standard-tile bound does not
+/// apply; this is the D3D12 Texture2D limit and the value the guest's own
+/// 1920-wide splash surface fits inside.
+pub const MAX_LINEAR_TEXTURE_DIMENSION: u32 = 16384;
 /// Most mip levels a committed 2D texture may have.
 pub const MAX_TEXTURE_MIP_LEVELS: u32 = 8;
 /// `GetDescriptorHandleIncrementSize` for both supported heap types. Guests
@@ -1274,6 +1598,10 @@ pub const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
 pub const DXGI_FORMAT_R32_UINT: u32 = 42;
 /// DXGI format code of `BC1_UNORM`.
 pub const DXGI_FORMAT_BC1_UNORM: u32 = 71;
+/// DXGI format code of `BC3_UNORM`.
+pub const DXGI_FORMAT_BC3_UNORM: u32 = 77;
+/// DXGI format code of `BC7_UNORM`.
+pub const DXGI_FORMAT_BC7_UNORM: u32 = 98;
 /// `D3D12_FILTER_MIN_MAG_MIP_POINT`.
 pub const D3D12_FILTER_MIN_MAG_MIP_POINT: u32 = 0;
 /// `D3D12_TEXTURE_ADDRESS_MODE_WRAP`: coordinates repeat with the period of
@@ -1409,7 +1737,8 @@ impl GpuDescriptorHandle {
 }
 
 /// Texel format of a texture a shader resource view reads. Rows are linear
-/// and tightly packed: four bytes per texel, or eight bytes per 4×4 block.
+/// and tightly packed: four bytes per texel, or eight bytes per 4×4 block
+/// (BC1), or sixteen bytes per 4×4 block (BC3/BC7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextureFormat {
     Rgba8Unorm,
@@ -1418,6 +1747,10 @@ pub enum TextureFormat {
     R8Uint,
     R32Uint,
     Bc1Unorm,
+    /// DXGI BC3_UNORM (77), 16 bytes per 4x4 block.
+    Bc3Unorm,
+    /// DXGI BC7_UNORM (98), 16 bytes per 4x4 block.
+    Bc7Unorm,
     /// DXGI R16G16B16A16_FLOAT (10), 8 bytes per texel (four half floats).
     Rgba16Float,
     /// DXGI R16G16_FLOAT (34), 4 bytes per texel (two half floats).
@@ -1495,8 +1828,20 @@ pub enum TextureFormat {
     /// DXGI R32_FLOAT_X8X24_TYPELESS (21), 8 bytes per texel: the typeless
     /// SRV companion of D32_FLOAT_S8X24_UINT (19) depth resources.
     R32FloatX8X24Typeless,
-    /// DXGI X32_TYPELESS_G8X24_UINT (22), the integer stencil plane of an
-    /// R32G8X24_TYPELESS resource. Shader loads remain unsupported.
+    /// DXGI X32_TYPELESS_G8X24_UINT (22), the stencil plane of an
+    /// R32G8X24_TYPELESS (19) / D32_FLOAT_S8X24_UINT (20) resource: an
+    /// 8-byte texel whose stencil byte is at offset 4 (the low byte of the
+    /// second dword). View-only: this format cannot be a standalone
+    /// texture's own format (see
+    /// [`TextureFormat::refuse_as_standalone_texture_format`]). Its
+    /// 24-bit-depth sibling DXGI X24_TYPELESS_G8_UINT (47, 4-byte texel,
+    /// stencil in the top byte) is not mapped by
+    /// [`TextureFormat::from_dxgi`]; see
+    /// [`TextureFormat::stencil_plane_layout`]. Shader loads read
+    /// component 1 (green) as the stencil value, with the other
+    /// components `(0, stencil, 0, 1)`; see the CPU expansion in
+    /// `graphics/decode_helpers.rs` and the Metal X32_Stencil8 view in
+    /// `xenora-metal`'s `resources.rs`.
     X32TypelessG8X24Uint,
 }
 
@@ -1510,6 +1855,8 @@ impl TextureFormat {
             62 => Some(Self::R8Uint),
             DXGI_FORMAT_R32_UINT => Some(Self::R32Uint),
             DXGI_FORMAT_BC1_UNORM => Some(Self::Bc1Unorm),
+            DXGI_FORMAT_BC3_UNORM => Some(Self::Bc3Unorm),
+            DXGI_FORMAT_BC7_UNORM => Some(Self::Bc7Unorm),
             10 => Some(Self::Rgba16Float),
             34 => Some(Self::Rg16Float),
             35 => Some(Self::Rg16Unorm),
@@ -1597,6 +1944,9 @@ impl TextureFormat {
                 width as usize * height as usize
             }
             Self::Bc1Unorm => width.div_ceil(4) as usize * height.div_ceil(4) as usize * 8,
+            Self::Bc3Unorm | Self::Bc7Unorm => {
+                width.div_ceil(4) as usize * height.div_ceil(4) as usize * 16
+            }
         }
     }
 
@@ -1619,6 +1969,53 @@ impl TextureFormat {
                 self.level_size(width, height)
             })
             .sum()
+    }
+
+    /// Whether this format is a stencil-plane *view* format:
+    /// `X32_TYPELESS_G8X24_UINT` (22) only. A view in this format reads
+    /// the stencil component (component 1, green) of a depth-stencil
+    /// resource; the underlying resource keeps a typeless or typed
+    /// depth-stencil format (19/20 for the 32-bit pair).
+    pub const fn is_stencil_plane_view_only(self) -> bool {
+        matches!(self, Self::X32TypelessG8X24Uint)
+    }
+
+    /// Refuse `X32_TYPELESS_G8X24_UINT` (22) as a standalone texture's
+    /// own format, mirroring the reference implementation's
+    /// `TextureInfo::desc` refusal (ScarlettMac #67): the format names
+    /// only the stencil plane of an `R32G8X24_TYPELESS` (19) /
+    /// `D32_FLOAT_S8X24_UINT` (20) resource, so a resource created with
+    /// format 22 as its own format has no defined depth component,
+    /// allocation size or typed view pairing. Every other format
+    /// passes unchanged. Resource-creation callers must invoke this on
+    /// the format they are about to store; the committed/placed
+    /// creation paths outside this file are the wiring sites.
+    pub fn refuse_as_standalone_texture_format(self) -> Result<(), GraphicsError> {
+        if self.is_stencil_plane_view_only() {
+            return Err(GraphicsError::Unsupported(
+                "X32_TYPELESS_G8X24_UINT (22) is a stencil-plane view format only and cannot be a standalone texture format; create an R32G8X24_TYPELESS (19) or D32_FLOAT_S8X24_UINT (20) depth-stencil resource and view its stencil plane",
+            ));
+        }
+        Ok(())
+    }
+
+    /// `(stencil byte offset, texel size)` for a stencil-plane SRV
+    /// format code: DXGI 22 (`X32_TYPELESS_G8X24_UINT`, 8-byte texel,
+    /// stencil at byte 4 — the low byte of the second dword, after the
+    /// 32-bit depth component) and DXGI 47 (`X24_TYPELESS_G8_UINT`,
+    /// 4-byte texel, stencil in the top byte, mirroring the in-tree
+    /// `D24_UNORM_S8_UINT` packing `depth | stencil << 24` in
+    /// `xenora-frame`'s `formats.rs`). Other codes return `None`.
+    /// DXGI 47 deliberately has no [`TextureFormat::from_dxgi`] mapping
+    /// yet: its sampled-read sizing lives outside this file, and
+    /// mapping it to the 8-byte DXGI-22 variant would misstate its
+    /// texel size everywhere `level_size` is consulted.
+    pub const fn stencil_plane_layout(dxgi_format: u32) -> Option<(usize, usize)> {
+        match dxgi_format {
+            22 => Some((4, 8)),
+            47 => Some((3, 4)),
+            _ => None,
+        }
     }
 }
 
@@ -1666,9 +2063,7 @@ impl SrvDimension {
     /// instead of paying decode/dispatch entry per cutscene frame.
     /// Every other dimension passes unchanged.
     #[allow(dead_code)] // wired by descriptor-creation callers outside this file
-    pub(crate) fn refuse_raytracing_acceleration_structure(
-        self,
-    ) -> Result<(), GraphicsError> {
+    pub(crate) fn refuse_raytracing_acceleration_structure(self) -> Result<(), GraphicsError> {
         if !matches!(self, Self::RaytracingAccelerationStructure) {
             return Ok(());
         }
@@ -1717,9 +2112,11 @@ fn handles_bvh_builder_refusal_is_counted_and_non_rt_passes() {
     assert!(matches!(err, GraphicsError::Unsupported(_)), "{err}");
     assert!(format!("{err}").contains("BVH builder"), "{err}");
     assert_eq!(bvh_builder_refusal_count(), before + 1);
-    assert!(SrvDimension::RaytracingAccelerationStructure
-        .refuse_raytracing_acceleration_structure()
-        .is_err());
+    assert!(
+        SrvDimension::RaytracingAccelerationStructure
+            .refuse_raytracing_acceleration_structure()
+            .is_err()
+    );
     assert_eq!(bvh_builder_refusal_count(), before + 2);
 }
 
@@ -1770,6 +2167,12 @@ pub struct SamplerDesc {
     /// black and opaque white. D3D12 ignores the colour when no axis uses
     /// border addressing.
     pub border_color: [f32; 4],
+    /// Raw SQ_IMG_SAMP word-0 bits 9-11: log2 of the maximum anisotropy
+    /// ratio (anisotropy = 1 << min(code, 4); codes 5-7 clamp to 16).
+    /// Read only by anisotropic filters; ignored otherwise. The heap
+    /// creation path still requires MaxAnisotropy == 1 — this field is
+    /// carried for the v46 immediate/static sampler paths.
+    pub max_aniso_ratio_log2: u32,
 }
 
 impl SamplerDesc {
@@ -1786,6 +2189,7 @@ impl SamplerDesc {
             min_lod: 0.0,
             max_lod: f32::MAX,
             border_color: [0.0; 4],
+            max_aniso_ratio_log2: 0,
         }
     }
 
@@ -2050,9 +2454,58 @@ impl RootSignature {
                     } else {
                         MAX_COM_DESCRIPTORS_PER_HEAP
                     };
-                    let offsets = Self::table_offsets_with_capacity(ranges, capacity)?;
+                    // Validate APPEND resolution and capacity in a first
+                    // allocation-free pass, mirroring
+                    // `table_offsets_with_capacity` error-for-error (same
+                    // checks, same order, same error values); the derivation
+                    // pass below recomputes each start from the cursor
+                    // instead of materialising an offsets Vec per table.
+                    {
+                        let mut cursor = 0u32;
+                        for range in ranges {
+                            let start = if range.offset == DESCRIPTOR_RANGE_OFFSET_APPEND {
+                                cursor
+                            } else {
+                                range.offset
+                            };
+                            if range.count == 0 {
+                                return Err(GraphicsError::Unsupported("empty descriptor range"));
+                            }
+                            if range.count > capacity {
+                                return Err(GraphicsError::DescriptorRangeBeyondCapacity {
+                                    start,
+                                    count: range.count,
+                                    capacity,
+                                });
+                            }
+                            let end = start.checked_add(range.count).ok_or(
+                                GraphicsError::DescriptorRangeBeyondCapacity {
+                                    start,
+                                    count: range.count,
+                                    capacity,
+                                },
+                            )?;
+                            if end > capacity {
+                                return Err(GraphicsError::DescriptorRangeBeyondCapacity {
+                                    start,
+                                    count: range.count,
+                                    capacity,
+                                });
+                            }
+                            cursor = end;
+                        }
+                    }
                     let pixel_visible = matches!(parameter_desc.visibility, 0 | 5);
-                    for (range, start) in ranges.iter().zip(offsets) {
+                    let mut cursor = 0u32;
+                    for range in ranges {
+                        let start = if range.offset == DESCRIPTOR_RANGE_OFFSET_APPEND {
+                            cursor
+                        } else {
+                            range.offset
+                        };
+                        cursor = start
+                            .checked_add(range.count)
+                            .expect("range extent validated in the pass above");
                         let kind = Self::range_kind(range.kind, !require_textured_pair)?;
                         // PHOENIX_GRAPHICS_BATCH_V5: DESCRIPTORS_VOLATILE is
                         // admitted as COM metadata for nonzero register spaces.
@@ -2381,6 +2834,167 @@ enum Descriptor {
         format: u32,
     },
     Sampler(SamplerDesc),
+}
+
+impl Descriptor {
+    /// The console CBV guest record for this descriptor, when it is a CBV
+    /// whose resource has guest base `resource_guest_base`: dword0 is the
+    /// address low word, dword1 packs the address high low 16 bits with a
+    /// stride of 16 in bits 16..30, dword2 is the size in 16-byte records,
+    /// and dword3 is `0x0002_403C`; the remaining dwords are zero. This is
+    /// the exact inverse of `phoenix_guest_record_cbv` in `submit_sync.rs`
+    /// (which cites the GDK reference layout), so a record encoded here
+    /// parses back to the same address and size there. Shapes that parser
+    /// rejects (zero address or size, size over 65536, size not a whole
+    /// number of 16-byte records) and every non-CBV descriptor encode to
+    /// `None`: no in-tree evidence pins their guest record layouts beyond
+    /// the narrow SRV parser shape, so no bytes are fabricated for them.
+    fn console_cbv_record(&self, resource_guest_base: Option<u64>) -> Option<[u8; 32]> {
+        let Descriptor::Cbv { offset, size, .. } = self else {
+            return None;
+        };
+        let addr = resource_guest_base?.checked_add(*offset)?;
+        encode_console_cbv_record(addr, *size)
+    }
+}
+
+/// Encode one console CBV guest record from a guest address and byte
+/// size (see [`Descriptor::console_cbv_record`] for the layout and its
+/// parser-inverse evidence). `pub(crate)` so the service layer, which
+/// owns the guest memory a `CreateCbv` destination names, writes the
+/// same bytes this layer seeds its re-mirror association with, instead
+/// of duplicating the layout. `None` for shapes the parser rejects.
+pub(crate) fn encode_console_cbv_record(addr: u64, size: u32) -> Option<[u8; 32]> {
+    if addr == 0 || size == 0 || size > 65536 || !size.is_multiple_of(16) {
+        return None;
+    }
+    let mut record = [0u8; 32];
+    record[0..4].copy_from_slice(&(addr as u32).to_le_bytes());
+    record[4..8].copy_from_slice(&(((addr >> 32) as u32 & 0xffff) | (16 << 16)).to_le_bytes());
+    record[8..12].copy_from_slice(&(size / 16).to_le_bytes());
+    record[12..16].copy_from_slice(&0x0002_403Cu32.to_le_bytes());
+    Some(record)
+}
+
+/// Encode one console texture-SRV guest record (T# dwords 0–3; dwords
+/// 4–7 zero) for the single shape `phoenix_guest_record_srv` in
+/// `submit_sync.rs` can parse back: a linear RGBA8 2D texture at guest
+/// base `addr` with extent `width`×`height`. The packing is that
+/// parser's exact inverse — base address field (`addr >> 8`) in bits
+/// 39:0, data format 56 in bits 60:52, `width-1` in bits 77:62,
+/// `height-1` in bits 93:78, bit 95 set, identity channel select
+/// `0xFAC` in bits 107:96, type 9 (2D) in bits 127:124, every other
+/// parser-checked bit zero. Shapes the parser would reject or
+/// misread (zero/misaligned/over-wide address, zero or over-65536
+/// extents) encode to `None`; the caller must not widen this to other
+/// formats or dimensions without a matching parser.
+pub(crate) fn encode_console_srv_record(
+    addr: u64,
+    width: u32,
+    height: u32,
+) -> Option<[u8; 32]> {
+    if addr == 0
+        || addr % 256 != 0
+        || addr >> 8 >= 1 << 40
+        || !(1..=65536).contains(&width)
+        || !(1..=65536).contains(&height)
+    {
+        return None;
+    }
+    let mut packed: u128 = 0;
+    packed |= u128::from(addr >> 8);
+    packed |= 56u128 << 52;
+    packed |= u128::from(width - 1) << 62;
+    packed |= u128::from(height - 1) << 78;
+    packed |= 1u128 << 95;
+    packed |= 0xFACu128 << 96;
+    packed |= 9u128 << 124;
+    let mut record = [0u8; 32];
+    record[0..16].copy_from_slice(&packed.to_le_bytes());
+    Some(record)
+}
+
+/// Format codes for the Xenora-private buffer-SRV record below, one
+/// per resource-backed buffer-SRV `Descriptor` variant, matching
+/// the landed parser (`phoenix_guest_record_buffer_srv` in
+/// `submit_sync.rs`).
+pub(crate) const BUFFER_SRV_FORMAT_RAW: u32 = 0;
+pub(crate) const BUFFER_SRV_FORMAT_R16_UINT: u32 = 1;
+pub(crate) const BUFFER_SRV_FORMAT_R32_UINT: u32 = 2;
+pub(crate) const BUFFER_SRV_FORMAT_R8_UINT: u32 = 3;
+/// Base dword3 tag of the Xenora-private buffer-SRV record. The
+/// parser checks low 16 bits and top byte and recovers the format
+/// code by `((dword3 >> 16) & 0xFF).wrapping_sub(0x42)`; see
+/// [`encode_xenora_buffer_srv_record`].
+pub(crate) const PRIVATE_BUFFER_SRV_TAG: u32 = 0x5842_4531;
+
+/// Encode one **Xenora-private** buffer-SRV guest record. This is
+/// deliberately NOT the console V# record: the only in-tree layout
+/// for buffer V#s (BareMetalVI `buffer_dword3`) is marked a guess, so
+/// no console encoding is claimed. The guest copies these bytes
+/// opaquely (plain-store transport, as with CBV/SRV records); the
+/// draw-time re-mirror parses them back with the exact inverse
+/// packing:
+///
+/// - dword0: resource guest backing address, low 32 bits.
+/// - dword1: address bits 32..48 in bits 0..16 (CBV packing), stride
+///   (element size in bytes; the structured view's own stride) in
+///   bits 16..30.
+/// - dword2: view byte offset within the resource guest backing.
+/// - dword3: `PRIVATE_BUFFER_SRV_TAG + (format_code << 16)`
+///   (addition, not OR — OR-ing code 0 and code 2 into tag byte
+///   `0x42` would collide; addition is invertible: the parser
+///   checks low 16 bits `0x4531` and top byte `0x58`, then
+///   `format_code = ((dword3 >> 16) & 0xFF).wrapping_sub(0x42)`).
+/// - dword4: extent — byte count for raw (element count × 4),
+///   element count for R32/R16/R8_UINT. Matches the landed parser.
+/// - dword5: flags; bit 0 set only for the raw format.
+/// - dwords 6–7: zero.
+///
+/// Collision analysis: the CBV parser requires dword3 ==
+/// `0x0002_403C` exactly; this record's dword3 low 16 bits are
+/// invariantly `0x4531`, so it never matches. The texture-SRV
+/// parser requires packed type bits 124..128 == 9 (dword3 bits
+/// 28..32); here those bits are `0x5` (top byte `0x58`), so it never
+/// parses as a texture SRV regardless of address/format bits.
+/// Refuses (`None`) zero or ≥2⁴⁸ addresses, offsets that do not fit
+/// u32, strides over the 14-bit field, zero counts, and unknown
+/// format codes — no bytes are fabricated for other shapes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_xenora_buffer_srv_record(
+    addr: u64,
+    offset_bytes: u64,
+    format_code: u32,
+    stride_bytes: u32,
+    count_elements: u32,
+    raw: bool,
+) -> Option<[u8; 32]> {
+    if addr == 0
+        || addr >> 48 != 0
+        || offset_bytes > u64::from(u32::MAX)
+        || stride_bytes > 0x3FFF
+        || count_elements == 0
+        || format_code > BUFFER_SRV_FORMAT_R8_UINT
+        || raw != (format_code == BUFFER_SRV_FORMAT_RAW)
+    {
+        return None;
+    }
+    let extent = if format_code == BUFFER_SRV_FORMAT_RAW {
+        count_elements.checked_mul(4)?
+    } else {
+        count_elements
+    };
+    let mut record = [0u8; 32];
+    record[0..4].copy_from_slice(&(addr as u32).to_le_bytes());
+    record[4..8].copy_from_slice(
+        &(((addr >> 32) as u32 & 0xffff) | (stride_bytes << 16)).to_le_bytes(),
+    );
+    record[8..12].copy_from_slice(&(offset_bytes as u32).to_le_bytes());
+    record[12..16]
+        .copy_from_slice(&PRIVATE_BUFFER_SRV_TAG.wrapping_add(format_code << 16).to_le_bytes());
+    record[16..20].copy_from_slice(&extent.to_le_bytes());
+    record[20..24].copy_from_slice(&(u32::from(raw)).to_le_bytes());
+    Some(record)
 }
 
 /// Large COM heaps reserve logical indices without materializing empty slots.
@@ -2750,6 +3364,213 @@ impl DescriptorHeap {
             .or_else(|| self.shared_byte_base())
             .unwrap_or(u64::from(self.handle.id) << 32)
     }
+
+    /// Guest address of `slot`'s 32-byte record: the CPU handle value
+    /// minted for this slot (`cpu_base + slot * increment` for explicitly
+    /// addressed heaps, the pooled or own synthetic byte base otherwise).
+    /// Whether that address is mapped in guest memory is the service
+    /// layer's concern (synthetic ranges are mapped best-effort at heap
+    /// creation in `heaps.rs`); this only computes the address.
+    fn guest_slot_address(&self, slot: usize) -> Option<u64> {
+        self.effective_cpu_base()
+            .checked_add(slot as u64 * u64::from(DESCRIPTOR_HANDLE_INCREMENT))
+    }
+}
+
+impl GraphicsContext {
+    /// `(guest address, 32-byte console record)` for the descriptor at
+    /// `dest`, when it has a console encoding: a CBV (see
+    /// [`Descriptor::console_cbv_record`]) or the narrow linear-RGBA8
+    /// level-0 texture SRV `encode_console_srv_record` inverts (ordinary
+    /// or placed backing, identical packing), or a
+    /// resource-backed buffer SRV in the Xenora-private format of
+    /// `encode_xenora_buffer_srv_record`. The
+    /// graphics layer holds no
+    /// guest memory, so the service layer that owns the calling guest
+    /// thread's memory writes these bytes at `Create*View` time; until
+    /// it does, a guest that copies the record out of this heap with
+    /// plain stores copies whatever bytes were already there. Returns
+    /// `None` for undecodable destinations and descriptors with no
+    /// evidenced encoding, never invented bytes.
+    pub(crate) fn descriptor_guest_record(
+        &self,
+        dest: CpuDescriptorHandle,
+    ) -> Option<(u64, [u8; 32])> {
+        let (handle, index) = self.decode_cpu_descriptor_handle(dest.0)?;
+        let heap = self.descriptor_heap(handle).ok()?;
+        let descriptor = heap.slots.get(index as usize)?;
+        let record = match descriptor {
+            Descriptor::Cbv { resource, .. } => {
+                let base = self
+                    .resources
+                    .get(&resource)
+                    .and_then(|res| res.guest_backing_addr);
+                descriptor.console_cbv_record(base)?
+            }
+            Descriptor::Srv {
+                resource,
+                format,
+                level,
+            } => {
+                // Only the parser's exact shape round-trips: RGBA8
+                // (the sole Table-45 format code in-tree, ref crate
+                // T_FORMAT_RGBA8_UNORM=56), level 0 (the parser always
+                // yields level 0), a single-slice 2D surface. Identity
+                // is by guest backing + extent + format, over both
+                // backing stores the parser searches: ordinary
+                // `resources` and placed entries in
+                // `phoenix_v16_msaa` (wr114 slot100: placed 3840x2160
+                // DXGI28 at 0x1c5d9a0000, whose record the guest copies
+                // into its rotating arena verbatim).
+                if !matches!(format, TextureFormat::Rgba8Unorm) || level != 0 {
+                    return None;
+                }
+                if let Some(res) = self.resources.get(&resource) {
+                    if res.desc.dimension != ResourceDimension::Texture2D
+                        || !matches!(res.texture_format, Some(TextureFormat::Rgba8Unorm))
+                    {
+                        return None;
+                    }
+                    let width = u32::try_from(res.desc.width).ok()?;
+                    encode_console_srv_record(res.guest_backing_addr?, width, res.desc.height)?
+                } else if let Some(entry) = self.phoenix_v16_msaa.get(&resource) {
+                    if entry.device != heap.device
+                        || entry.desc.depth
+                        || entry.desc.samples != 1
+                        || u32::from_le_bytes(entry.desc.clear[..4].try_into().unwrap()) != 28
+                    {
+                        return None;
+                    }
+                    encode_console_srv_record(
+                        entry.desc.base,
+                        u32::try_from(entry.desc.width).ok()?,
+                        u32::try_from(entry.desc.height).ok()?,
+                    )?
+                } else {
+                    return None;
+                }
+            }
+            // Xenora-private buffer-SRV records (see
+            // `encode_xenora_buffer_srv_record`): resource-backed
+            // buffer views only; sparse/non-owning variants carry no
+            // resource to resolve and refuse below.
+            Descriptor::RawBufferSrv {
+                resource,
+                _offset,
+                _element_count,
+            } => {
+                let base = self
+                    .resources
+                    .get(&resource)
+                    .and_then(|res| res.guest_backing_addr)?;
+                encode_xenora_buffer_srv_record(
+                    base,
+                    _offset,
+                    BUFFER_SRV_FORMAT_RAW,
+                    4,
+                    _element_count,
+                    true,
+                )?
+            }
+            Descriptor::R16UintBufferSrv {
+                resource,
+                _offset,
+                _element_count,
+            } => {
+                let base = self
+                    .resources
+                    .get(&resource)
+                    .and_then(|res| res.guest_backing_addr)?;
+                encode_xenora_buffer_srv_record(
+                    base,
+                    _offset,
+                    BUFFER_SRV_FORMAT_R16_UINT,
+                    2,
+                    _element_count,
+                    false,
+                )?
+            }
+            Descriptor::R32UintBufferSrv {
+                resource,
+                _offset,
+                _element_count,
+            } => {
+                let base = self
+                    .resources
+                    .get(&resource)
+                    .and_then(|res| res.guest_backing_addr)?;
+                encode_xenora_buffer_srv_record(
+                    base,
+                    _offset,
+                    BUFFER_SRV_FORMAT_R32_UINT,
+                    4,
+                    _element_count,
+                    false,
+                )?
+            }
+            Descriptor::R8UintBufferSrv {
+                resource,
+                _offset,
+                _element_count,
+            } => {
+                let base = self
+                    .resources
+                    .get(&resource)
+                    .and_then(|res| res.guest_backing_addr)?;
+                encode_xenora_buffer_srv_record(
+                    base,
+                    _offset,
+                    BUFFER_SRV_FORMAT_R8_UINT,
+                    1,
+                    _element_count,
+                    false,
+                )?
+            }
+            // StructuredBufferSrv refuses: the landed parser admits
+            // no format code beyond R8_UINT.
+            _ => return None,
+        };
+        let address = heap.guest_slot_address(index as usize)?;
+        Some((address, record))
+    }
+
+    /// Seed the draw-time re-mirror association for the descriptor just
+    /// written at `dest` with its encoded console record, so the verbatim
+    /// copy adoption (`descriptor_copy_source` in `submit_sync.rs`) can
+    /// resolve a plain-store copy of this slot's record even when the
+    /// source slot was never itself re-mirrored at a draw. Seeding does
+    /// not write guest memory (this layer has none); adoption still
+    /// verifies the source slot's live guest bytes read back equal to
+    /// the record, so a seeded entry whose bytes were never published
+    /// to guest memory can never lend its descriptor. Bounded like the
+    /// re-mirror's per-heap learn cap (`MAX_MIRRORED_SLOTS` in
+    /// `submit_sync.rs`): beyond it, new slots are left unseeded.
+    pub(crate) fn seed_descriptor_guest_record(&mut self, dest: CpuDescriptorHandle) {
+        let Some((_, record)) = self.descriptor_guest_record(dest) else {
+            return;
+        };
+        let Some((handle, index)) = self.decode_cpu_descriptor_handle(dest.0) else {
+            return;
+        };
+        let Some(heap) = self.descriptor_heaps.get_mut(&handle.id) else {
+            return;
+        };
+        if heap.handle != handle {
+            return;
+        }
+        if heap.mirror_records.len() >= 4096
+            && !heap.mirror_records.contains_key(&(index as usize))
+        {
+            return;
+        }
+        heap.mirror_records.insert(index as usize, record);
+        Self::mirror_index_insert(
+            &mut self.descriptor_mirror_index,
+            &record,
+            handle.id,
+            index as usize,
+        );
+    }
 }
 
 /// The texture a textured draw samples, as bound through its SRV table.
@@ -2954,6 +3775,7 @@ fn guest_write_epoch_bumps_only_on_backing_overlap() {
             },
             state: ResourceStates::COMMON,
             guest_backing_addr: backing,
+            guest_borrowed: false,
             data: vec![0; len],
             shadow_len: len as u64,
             texture_format: Some(TextureFormat::Rgba8Unorm),
@@ -3171,6 +3993,15 @@ pub enum GraphicsCommand {
         target: GraphicsHandle,
     },
     SetProvisionedDxilTopology,
+    /// Console command-list primitive topology (4 triangle list,
+    /// 5 triangle strip, 6 triangle fan, 17 rectangles, 18 line loop,
+    /// 19 quads, 20 quad strip). Recorded by
+    /// `cmd_set_primitive_topology`; execution tracks the latest value
+    /// as list state. Only topology 5 changes draw handling (strip
+    /// expansion at staging); the rest execute as triangle lists.
+    SetPrimitiveTopology {
+        topology: u32,
+    },
     DrawProvisionedDxilTriangle,
     ResourceBarrier {
         resource: GraphicsHandle,
@@ -3252,6 +4083,31 @@ pub enum GraphicsCommand {
         group_count_x: u32,
         group_count_y: u32,
         group_count_z: u32,
+    },
+    /// `ExecuteIndirect` (COM slots 59 desktop / 61 newer console):
+    /// the guest's call recorded verbatim. `signature` is the validated
+    /// single-argument descriptor `[stride, kind, node]` exactly as
+    /// `CreateCommandSignature` stored it (kinds 0 draw, 1 indexed draw,
+    /// 2 dispatch, 10 dispatch mesh, 105 console dispatch).
+    /// `arg_buffer`/`count_buffer` are the resolved buffer resources
+    /// (never their bytes): argument and count records may be written
+    /// by earlier GPU work, so they are read only at execution, in list
+    /// order after this list's queue waits and every preceding command
+    /// have applied (see `phoenix_v36_apply_execute_indirect`).
+    /// `bound_pipeline_snapshot` is the last pipeline bind recorded
+    /// before this call (`None` when none, or a provisioned-DXIL bind
+    /// was latest), mirroring `cmd_dispatch_with_bound_pipeline`.
+    /// `flags` is carried verbatim (0 from the verified slots 59/61
+    /// COM ABI, which has no flags argument); a nonzero value is a
+    /// loud counted drop at execution, never silently ignored.
+    ExecuteIndirect {
+        signature: [u32; 3],
+        max_count: u32,
+        arg_buffer: GraphicsHandle,
+        arg_offset: u64,
+        count_buffer: Option<(GraphicsHandle, u64)>,
+        flags: u32,
+        bound_pipeline_snapshot: Option<GraphicsHandle>,
     },
     /// Draw a triangle list through a pipeline created with explicit ABI
     /// metadata. The caller supplies the exact buffer streams the ABI names.
@@ -3386,6 +4242,11 @@ struct PhoenixV36ExecState {
     dxil_root: bool,
     dxil_target: Option<GraphicsHandle>,
     dxil_triangle: bool,
+    /// Latest console list topology (4 until a `SetPrimitiveTopology`
+    /// command applies, preserving the historical triangle-list
+    /// default for lists that never set one). 5 selects triangle-strip
+    /// expansion at draw staging.
+    primitive_topology: u32,
     active_rdna2_pipeline: Option<GraphicsHandle>,
 }
 
@@ -3423,6 +4284,7 @@ impl PhoenixV36ExecState {
             dxil_root: false,
             dxil_target: None,
             dxil_triangle: false,
+            primitive_topology: 4,
             active_rdna2_pipeline: None,
         }
     }

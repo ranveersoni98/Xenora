@@ -19,8 +19,45 @@ fn cvii_path(m: &GuestMemory, p: u64) -> Result<Option<Vec<u8>>, ExitReason> {
             let Ok(s) = String::from_utf16(&units) else { return Ok(None); };
             // This first slice serves existing ordinary root snapshots only.
             // No devices, arbitrary host paths, parent traversal or creation.
+            // Anchoring mirrors the kernel32/CRT entrances
+            // (`files_parts/paths.rs`): the `platform:`/`xg:` device
+            // schemes and any single-letter drive root at the volume
+            // root, a leading separator roots, and trailing separators
+            // trim - so every spelling the title's other file paths
+            // accept (`\movies\intro.bik`, `platform:/movies/intro.bik`,
+            // `xg:/movies/intro.bik`, `G:\movies.rpf`) opens here too
+            // instead of failing name validation on the scheme colon or
+            // the root anchor. A drive-relative `g:movies\intro.bik`
+            // resolves at the root: DirectStorage paths are
+            // package-relative and this adapter has no working
+            // directory. Segment validation below is unchanged, so
+            // dot segments, empty (doubled-separator) segments and
+            // characters outside the synthetic charset still refuse.
             let lower = s.replace('/', "\\").to_ascii_lowercase();
-            let key = lower.strip_prefix("c:\\").or_else(|| lower.strip_prefix("g:\\")).unwrap_or(&lower);
+            let key_owned = match lower
+                .strip_prefix("platform:")
+                .or_else(|| lower.strip_prefix("xg:"))
+            {
+                Some(rest) => rest
+                    .trim_start_matches('\\')
+                    .trim_end_matches('\\')
+                    .to_owned(),
+                None => {
+                    let body = if lower.len() >= 2
+                        && lower.as_bytes()[1] == b':'
+                        && lower.as_bytes()[0].is_ascii_alphabetic()
+                    {
+                        &lower[2..]
+                    } else {
+                        &lower
+                    };
+                    body.strip_prefix('\\')
+                        .unwrap_or(body)
+                        .trim_end_matches('\\')
+                        .to_owned()
+                }
+            };
+            let key = key_owned.as_str();
             // Subdirectory packs (e.g. pack\core_licenses\...) must
             // open: validate per segment, reject empty/dot segments
             // and any character outside the synthetic-FS charset.

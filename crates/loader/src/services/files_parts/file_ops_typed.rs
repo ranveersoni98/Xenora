@@ -294,13 +294,20 @@ pub(super) fn set_file_pointer_typed(
     } else {
         memory.read_u32(high_ptr).unwrap_or(0) as i32
     };
-    let distance = ((high_in as i64) << 32) | (low as i64 & 0xFFFF_FFFF);
-    let position = file.position.load(Ordering::Relaxed) as i64;
-    let length = objects
-        .files
-        .get(&file.path)
-        .map(|data| data.lock().expect("synthetic file").len() as i64)
-        .unwrap_or(0);
+    // i128 throughout: the current position and length are u64 values
+    // that are exact in i128 but wrap to negative in i64 once a seek
+    // has landed past i64::MAX (reachable through the Ex form's
+    // FILE_BEGIN distance), which previously turned a relative seek
+    // from such a position into a spurious negative-seek refusal.
+    let distance = i128::from((high_in as i64) << 32 | (low as i64 & 0xFFFF_FFFF));
+    let position = i128::from(file.position.load(Ordering::Relaxed));
+    let length = i128::from(
+        objects
+            .files
+            .get(&file.path)
+            .map(|data| data.lock().expect("synthetic file").len())
+            .unwrap_or(0),
+    );
     let base = match method as u32 {
         0 => 0,
         1 => position,
@@ -310,17 +317,18 @@ pub(super) fn set_file_pointer_typed(
     let Some(new_position) = base.checked_add(distance) else {
         return state.fail(teb, NEGATIVE_SEEK, u32::MAX as u64);
     };
-    if new_position < 0 {
+    let Ok(new_position_u64) = u64::try_from(new_position) else {
         return state.fail(teb, NEGATIVE_SEEK, u32::MAX as u64);
-    }
-    if file.no_buffering && new_position as u64 % CVIII_SECTOR != 0 {
+    };
+    if file.no_buffering && new_position_u64 % CVIII_SECTOR != 0 {
         return state.fail(teb, ERROR_INVALID_PARAMETER, u32::MAX as u64);
     }
-    file.position.store(new_position as u64, Ordering::Relaxed);
+    file.position.store(new_position_u64, Ordering::Relaxed);
     if high_ptr != 0 {
-        let _ = memory.write_u32(high_ptr, (new_position >> 32) as u32);
+        let _ = memory.write_u32(high_ptr, (new_position_u64 >> 32) as u32);
     }
-    Ok(new_position as u64 & 0xFFFF_FFFF)
+    trace_bink_file_seek(&file.path, handle, new_position_u64);
+    Ok(new_position_u64 & 0xFFFF_FFFF)
 }
 
 // Keep the documented ABI arguments explicit in the typed service bridge.
@@ -492,6 +500,7 @@ pub(super) fn set_file_pointer_ex_typed(
         return state.fail(teb, ERROR_NOACCESS, 0);
     }
     file.position.store(position, Ordering::Relaxed);
+    trace_bink_file_seek(&file.path, handle, position);
     Ok(1)
 }
 

@@ -74,6 +74,26 @@ impl GraphicsContext {
         Ok(())
     }
 
+    /// Pending Win32-event fence registrations and the values they are
+    /// waiting for, for the `[fence-stall]` diagnostic: a registration
+    /// whose fence never reaches `requested` is exactly what parks a guest
+    /// polling the event, so naming the fence/value/completed triple says
+    /// whether the missing signal is a queue that never executed or a
+    /// value nothing ever produced.
+    pub fn pending_fence_event_summary(&self) -> Vec<(u64, u64, u64, u64)> {
+        self.fence_events
+            .iter()
+            .map(|entry| {
+                let completed = self
+                    .fences
+                    .get(&entry.fence)
+                    .and_then(|fence| fence.completed_value().ok())
+                    .unwrap_or(u64::MAX);
+                (entry.fence.to_u64(), entry.value, completed, entry.event)
+            })
+            .collect()
+    }
+
     /// Register a Win32 event handle to signal when `fence` reaches `value`.
     /// Returns `Ok(true)` if the fence has already reached `value` (caller should
     /// signal the event handle immediately), or `Ok(false)` if queued.

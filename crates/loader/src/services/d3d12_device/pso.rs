@@ -219,6 +219,130 @@ fn slot86_extract_numeric_cached(
     result
 }
 
+// SLOT86_AUTHORED_PARSE_FAILURES: memoize `ConsoleShader::parse`
+// failures by content key. Guest containers here are numeric XDAT:
+// the authored (DXIL) parser fails per shader per creation -- tens
+// of thousands of PSO creations over a few hundred distinct
+// containers -- before the numeric-cached fallback above ever
+// runs. A success cannot be cached: `ConsoleShader<'a>` borrows
+// the blob. A failure is content-determined, though:
+// `ConsoleShader::parse` (`cci.rs:710`) is a pure function of
+// `(bytes, expected)` -- it calls only `DxbcContainer::parse`,
+// `DxilEnvelope::parse`, `XbchRecord::parse`, `parse_xr2s` and
+// `FssmMetadata::parse` on its inputs, and `cci.rs` contains no
+// `std::env`, filesystem, clock, randomness or static state -- so
+// identical `(stage, blob)` always yields the same `Err`, and
+// remembering the failure is semantically transparent (always-on,
+// no env gate). The key reuses `slot86_numeric_cache_key` (stage +
+// length + blob, digest via `graphics_cache_digest`): the same
+// content addressing as the numeric cache. On a memo hit the
+// caller feeds a synthesized `Err` into the exact branch a real
+// parse failure takes (numeric fallback, then the trace-only
+// diagnostics), so the only observable difference is the error
+// text in the trace-gated line that names the original parse
+// error. Bounded exactly like the numeric cache: an entry cap
+// plus a charged byte budget, evicting lexicographically-first
+// (`pop_first`) keys until the new key fits; an evicted failure
+// is simply re-parsed on its next attempt, and a poisoned lock
+// degrades to a miss, as in `slot86_numeric_cache_get`.
+const SLOT86_AUTHORED_PARSE_FAIL_MAX: usize = 4096;
+const SLOT86_AUTHORED_PARSE_FAIL_BYTE_BUDGET: usize = crate::graphics::GRAPHICS_CACHE_LIMIT;
+
+struct Slot86AuthoredParseFailures {
+    set: std::collections::BTreeSet<Vec<u8>>,
+    /// Summed key bytes of all remembered failures (each key is a
+    /// digest, so this tracks `set.len()` times the digest size);
+    /// maintained on every insert/evict so the budget check is O(1).
+    bytes: usize,
+}
+
+impl Slot86AuthoredParseFailures {
+    const fn new() -> Self {
+        Self {
+            set: std::collections::BTreeSet::new(),
+            bytes: 0,
+        }
+    }
+
+    fn contains(&self, key: &[u8]) -> bool {
+        self.set.contains(key)
+    }
+
+    fn insert(&mut self, key: Vec<u8>) {
+        self.insert_capped(
+            key,
+            SLOT86_AUTHORED_PARSE_FAIL_MAX,
+            SLOT86_AUTHORED_PARSE_FAIL_BYTE_BUDGET,
+        );
+    }
+
+    fn insert_capped(&mut self, key: Vec<u8>, max_entries: usize, byte_budget: usize) {
+        let entry_bytes = key.len();
+        // A key that alone exceeds the budget is never remembered
+        // (and must not evict useful entries trying to fit), and a
+        // zero entry cap remembers nothing; the caller still gets
+        // the freshly computed failure either way.
+        if entry_bytes > byte_budget || max_entries == 0 {
+            return;
+        }
+        if self.set.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(entry_bytes);
+        }
+        while self.set.len() >= max_entries || self.bytes.saturating_add(entry_bytes) > byte_budget
+        {
+            let Some(evicted) = self.set.pop_first() else {
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(evicted.len());
+        }
+        self.bytes = self.bytes.saturating_add(entry_bytes);
+        self.set.insert(key);
+    }
+}
+
+static SLOT86_AUTHORED_PARSE_FAILURES: Mutex<Slot86AuthoredParseFailures> =
+    Mutex::new(Slot86AuthoredParseFailures::new());
+
+fn slot86_authored_parse_failure_contains(key: &[u8]) -> bool {
+    match SLOT86_AUTHORED_PARSE_FAILURES.lock() {
+        Ok(failures) => failures.contains(key),
+        Err(_) => false,
+    }
+}
+
+fn slot86_authored_parse_remember_failure(key: Vec<u8>) {
+    if let Ok(mut failures) = SLOT86_AUTHORED_PARSE_FAILURES.lock() {
+        failures.insert(key);
+    }
+}
+
+/// Runs the authored parse unless this exact `(stage, blob)` is
+/// already remembered as a failure, in which case the parse is
+/// skipped and a synthesized `Err` is returned (see the cache
+/// comment above for why that is transparent). Only failures are
+/// remembered; a success is re-parsed per attempt because it
+/// borrows the caller's blob.
+fn slot86_console_shader_parse_memoized<'a>(
+    blob: &'a [u8],
+    expected: crate::cci::ShaderStage,
+    parse: impl FnOnce(
+        &'a [u8],
+        crate::cci::ShaderStage,
+    ) -> Result<crate::cci::ConsoleShader<'a>, crate::cci::CciError>,
+) -> Result<crate::cci::ConsoleShader<'a>, crate::cci::CciError> {
+    let key = slot86_numeric_cache_key(expected, blob);
+    if slot86_authored_parse_failure_contains(&key) {
+        return Err(crate::cci::CciError::Unsupported(
+            "authored parse failed for identical (stage, blob); memoized failure",
+        ));
+    }
+    let result = parse(blob, expected);
+    if result.is_err() {
+        slot86_authored_parse_remember_failure(key);
+    }
+    result
+}
+
 // SLOT86_PIPELINE_CACHE: exact-content dedup of successfully created
 // native pipelines. A guest creating the same (vertex, pixel, state)
 // pipeline repeatedly re-ran the full synchronous native compile per
@@ -509,6 +633,130 @@ fn slot86_pipeline_cache_key(
         let (depth, stencil) = depth_stencil.unwrap();
         for value in depth.iter().chain(stencil.iter()) {
             slot86_pso_cache_u32(&mut key, *value);
+        }
+    }
+    Some(crate::graphics::graphics_cache_digest(&key))
+}
+
+/// SLOT86_COMPILE_DEDUP: shed-only dedup key for background prewarm
+/// compiles, covering exactly the inputs the selected compile branch
+/// consumes -- not the whole guest `PipelineSpec`. The full-spec
+/// `slot86_pipeline_cache_key` above is the interchangeability key
+/// (sync reuse returns the very same COM object, promotion memoizes
+/// under it), so it must keep splitting on every field that reaches
+/// the stored entry. This key has the weaker job of deciding whether
+/// a creation-time background compile would merely duplicate an
+/// already-compiled pipeline: branch-selected consumed inputs only.
+///
+/// Measured motivation (wr102 log): 50,133 successful native
+/// creations (`[PHOENIX-V44-PSO]`) over 50,496 deferred guest
+/// creations spanning 116 distinct (VS, PS) census pairs, 283
+/// distinct (fetch-ABI, color-format) tuples, and 14 root
+/// signatures; 46,263 of 50,132 consecutive creation pairs share
+/// the identical fetch ABI and color. The full-spec key splits
+/// those repeats on fields the compile never reads: sample
+/// quality/mask (V44 gates them to constants), rasterizer fields
+/// (gated to constants, or unconsumed cull/front-face), topology
+/// and depth/stencil words on the V44 branch (stored in the entry
+/// plan, never passed to its compiler), render-target formats
+/// beyond the active count, and blend targets/fields beyond each
+/// active attachment's consumed bytes (`attachment_blend`). Each
+/// repeat therefore re-ran a full compile at creation, parked its
+/// handle, and fed `[SLOT86-PARKED-EVICT]` (46,043 lines) against
+/// 5 promotions.
+///
+/// Shedding by this key cannot change semantics: it gates only
+/// creation-time (non-priority) prewarm enqueues in
+/// `slot86_prewarm_try_enqueue`. A shed handle keeps its snapshot;
+/// its first bind enqueues on the priority lane (which bypasses
+/// the succeeded memo) and compiles fresh from its own snapshot,
+/// exactly as a never-prewarmed handle does today. Priority,
+/// screen, and used-pipeline enqueues are exempt from the shed;
+/// failures are never recorded. Branch selection mirrors
+/// `slot86_pipeline_cache_key` and, for path 2, the V44-explicit
+/// opt-in inside `phoenix_v36_create_graphics_pipeline` (env read
+/// at creation, as that key already does for the V36 env gate; the
+/// envs are process-static in practice).
+fn slot86_compile_dedup_key(
+    state_token: usize,
+    device: GraphicsHandle,
+    vertex_code: &[u8],
+    pixel_code: &[u8],
+    spec: &crate::graphics_pipeline::PipelineSpec,
+    numeric: &[crate::cci::PhoenixV3Program],
+    v36_root: Option<GraphicsHandle>,
+    depth_stencil: Option<([u32; 2], [u32; 7])>,
+) -> Option<Vec<u8>> {
+    let path: u8 = if numeric.len() == 2 && numeric.iter().any(|p| !p.record.wave32) {
+        if !(std::env::var_os("XENORA_PHOENIX_V36_GRAPHICS").is_some_and(|v| v == "1")
+            && numeric.iter().all(|p| !p.record.wave32)
+            && v36_root.is_some()
+            && depth_stencil.is_some())
+        {
+            return None;
+        }
+        2
+    } else if numeric.len() == 2 && numeric.iter().any(|p| !p.record.roots.is_empty()) {
+        1
+    } else {
+        0
+    };
+    let mut key = Vec::new();
+    slot86_pso_cache_usize(&mut key, state_token);
+    key.extend_from_slice(&device.to_u64().to_le_bytes());
+    key.push(path);
+    slot86_pso_cache_bytes(&mut key, vertex_code);
+    slot86_pso_cache_bytes(&mut key, pixel_code);
+    match path {
+        2 => {
+            // Both V36 sub-branches consume the census records (plan
+            // derivation / direct-root selection) and the root
+            // signature; keep the root handle (14 distinct root
+            // objects in the wr102 run, so it barely splits).
+            slot86_pso_cache_usize(&mut key, numeric.len());
+            for program in numeric {
+                slot86_pso_cache_record(&mut key, &program.record);
+            }
+            key.extend_from_slice(&v36_root.unwrap().to_u64().to_le_bytes());
+            slot86_pso_cache_abi(&mut key, &spec.abi);
+            let v44_explicit = std::env::var_os("XENORA_PHOENIX_V44_EXPLICIT")
+                .is_some_and(|v| v == "1")
+                && !spec.abi.vertex_buffers.is_empty();
+            slot86_pso_cache_bool(&mut key, v44_explicit);
+            if !v44_explicit {
+                // The generic V36 compiler takes the topology; the
+                // V44 compiler does not (it is only stored in the
+                // entry plan, which a bind-time compile rebuilds).
+                slot86_pso_cache_u32(&mut key, spec.topology.raw());
+            }
+            slot86_pso_cache_usize(&mut key, spec.render_targets.active().len());
+            for (index, format) in spec.render_targets.active().iter().enumerate() {
+                slot86_pso_cache_u32(&mut key, *format);
+                match crate::graphics_pipeline::attachment_blend(&spec.blend, index) {
+                    Some(bytes) => {
+                        key.push(1);
+                        key.extend_from_slice(&bytes);
+                    }
+                    None => key.push(0),
+                }
+            }
+            slot86_pso_cache_u32(&mut key, spec.depth_format);
+        }
+        1 => {
+            // V27 direct: derived ABI + plan are a function of the
+            // base ABI and both census records (see
+            // `phoenix_v27_create_direct_pipeline`).
+            slot86_pso_cache_abi(&mut key, &spec.abi);
+            slot86_pso_cache_usize(&mut key, numeric.len());
+            for program in numeric {
+                slot86_pso_cache_record(&mut key, &program.record);
+            }
+        }
+        _ => {
+            // `create_rdna2_pipeline_from_native` consumes only the
+            // device, both codes, and the ABI; the census records
+            // are not inputs to it.
+            slot86_pso_cache_abi(&mut key, &spec.abi);
         }
     }
     Some(crate::graphics::graphics_cache_digest(&key))
@@ -958,6 +1206,13 @@ struct Slot86DeferredRetrySnapshot {
     v36_root: Option<GraphicsHandle>,
     depth_stencil: Option<([u32; 2], [u32; 7])>,
     cache_key: Option<Vec<u8>>,
+    /// Shed-only prewarm dedup key (`slot86_compile_dedup_key`):
+    /// branch-consumed compile inputs only. Gates creation-time
+    /// background compiles (`active_cache_keys` /
+    /// `succeeded_cache_keys`); never used for COM-object reuse,
+    /// snapshot sharing, or the used-pipelines identity, which all
+    /// keep the exact `cache_key`/stable identity.
+    compile_key: Option<Vec<u8>>,
     lasting: bool,
     /// Screen/fullscreen-pass class (`slot86_retry_is_screen`):
     /// exempt from burst-tightened bind waits in `dxil.rs` and queued
@@ -965,6 +1220,13 @@ struct Slot86DeferredRetrySnapshot {
     /// lane. Classified once at snapshot creation from the parsed
     /// stream and the derived spec.
     screen: bool,
+}
+
+/// Prewarm dedup key for a snapshot: the compile-input key when the
+/// branch selection produced one, else the exact cache key (the
+/// pre-existing behavior for shapes with no compile key).
+fn slot86_snapshot_dedup_key(snapshot: &Slot86DeferredRetrySnapshot) -> Option<&Vec<u8>> {
+    snapshot.compile_key.as_ref().or(snapshot.cache_key.as_ref())
 }
 
 struct Slot86DeferredRetryEntry {
@@ -1069,6 +1331,15 @@ fn slot86_register_deferred_refused(objects: &Mutex<Objects>, pipeline: u64, rea
 static SLOT86_RETRY_SNAPSHOT_SHARING: Mutex<BTreeMap<Vec<u8>, Arc<Slot86DeferredRetrySnapshot>>> =
     Mutex::new(BTreeMap::new());
 
+/// `XENORA_PSO_PREWARM_USED_ONLY=1` gate for creation-time prewarm
+/// (see `slot86_register_deferred_retry`): latched once per process.
+fn slot86_prewarm_used_only() -> bool {
+    static USED_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *USED_ONLY.get_or_init(|| {
+        std::env::var_os("XENORA_PSO_PREWARM_USED_ONLY").is_some_and(|v| v == "1")
+    })
+}
+
 fn slot86_register_deferred_retry(
     objects: &Mutex<Objects>,
     pipeline: u64,
@@ -1149,7 +1420,19 @@ fn slot86_register_deferred_retry(
         // routes them to the dedicated screen lane (falling back to
         // this priority lane when no dedicated worker is running).
         let priority = shared.screen || slot86_used_pipelines_contains_snapshot(&shared);
-        slot86_prewarm_try_enqueue(objects, pipeline, shared, graphics, priority);
+        // Fast-cycle gate (`XENORA_PSO_PREWARM_USED_ONLY=1`): guest
+        // enumeration creates ~50k deferred pipelines of which a run
+        // draws from only a handful (v76: 26,610 registrations, 6 bind
+        // promotions, 22,504 parked-evicted undrawn -- >=144s of serial
+        // compile churn before first present). With the gate on, only
+        // screen/previously-used snapshots prewarm at creation; every
+        // other snapshot stays unclaimed in its retry entry and is
+        // enqueued on the priority lane by its first bind
+        // (`slot86_retry_deferred_on_bind`), exactly like a shed
+        // enqueue. Default off: creation-time prewarm unchanged.
+        if priority || !slot86_prewarm_used_only() {
+            slot86_prewarm_try_enqueue(objects, pipeline, shared, graphics, priority);
+        }
     }
 }
 
@@ -1197,6 +1480,10 @@ struct Slot86UsedPipelines {
     /// Order changes not yet flushed to the file (throttled writer).
     unsaved: usize,
     last_save: Option<Instant>,
+    /// When the current unsaved batch's first change was noted; the
+    /// 10-second flush rule measures from here, including before the
+    /// first flush of a run (see `slot86_used_flush_due`).
+    first_unsaved_at: Option<Instant>,
 }
 
 static SLOT86_USED_PIPELINES: Mutex<Slot86UsedPipelines> = Mutex::new(Slot86UsedPipelines {
@@ -1205,6 +1492,7 @@ static SLOT86_USED_PIPELINES: Mutex<Slot86UsedPipelines> = Mutex::new(Slot86Used
     loaded: false,
     unsaved: 0,
     last_save: None,
+    first_unsaved_at: None,
 });
 
 fn slot86_used_digest(cache_key: &[u8]) -> [u8; 32] {
@@ -1249,6 +1537,7 @@ impl Slot86UsedPipelines {
             loaded: false,
             unsaved: 0,
             last_save: None,
+            first_unsaved_at: None,
         }
     }
 
@@ -1427,12 +1716,85 @@ fn slot86_used_pipelines_contains_snapshot(snapshot: &Slot86DeferredRetrySnapsho
     used.set.contains(&digest)
 }
 
+/// Whether the throttled writer should flush at `now`: at least 64
+/// changes pending and (no save yet this run, or at least a second
+/// since the last), or any change pending for at least 10 s measured
+/// from the batch's first change. The first-flush case matters: a run
+/// that binds only a handful of pipelines (wr114 recorded five) never
+/// reached 64 changes, and the previous `last_save`-`None` branch
+/// ignored elapsed time entirely, so no flush ever fired and the file
+/// stayed absent -- the 10 s rule now measures from
+/// `first_unsaved_at` whether or not a save has happened yet.
+fn slot86_used_flush_due(used: &Slot86UsedPipelines, now: Instant) -> bool {
+    if used.unsaved == 0 {
+        return false;
+    }
+    let since_last = used
+        .last_save
+        .and_then(|at| now.checked_duration_since(at));
+    let since_first = used
+        .first_unsaved_at
+        .and_then(|at| now.checked_duration_since(at));
+    (used.unsaved >= 64
+        && since_last.is_none_or(|elapsed| elapsed >= Duration::from_secs(1)))
+        || since_first.is_some_and(|elapsed| elapsed >= Duration::from_secs(10))
+}
+
+/// Flushes the used list to `path` when changes are pending, resetting
+/// the dirty batch on success. Returns whether a write happened; a
+/// failure keeps the dirty batch for a later retry.
+fn slot86_flush_used_to(used: &mut Slot86UsedPipelines, path: &std::path::Path) -> bool {
+    if used.unsaved == 0 {
+        return false;
+    }
+    if slot86_used_save(path, &used.order).is_ok() {
+        used.unsaved = 0;
+        used.last_save = Some(Instant::now());
+        used.first_unsaved_at = None;
+        true
+    } else {
+        false
+    }
+}
+
+/// Finish-time flush of the used-pipeline list: writes any pending
+/// changes unconditionally, ignoring the mid-run throttle. Called by
+/// the CLI binary-archive session at `finish` (and its `Drop`
+/// backstop) so the cross-run priority hint persists even when a run
+/// bound fewer pipelines than the throttle's 64-change threshold.
+/// Best-effort and idempotent: with nothing pending (or the prewarm
+/// pool disabled, which records nothing) it writes nothing. A write
+/// (or a failed write, which keeps the pending batch) logs one line
+/// so a run log proves the hint persisted without inspecting the file.
+pub fn slot86_flush_used_pipelines() {
+    if !slot86_prewarm_enabled() {
+        return;
+    }
+    let mut used = SLOT86_USED_PIPELINES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    slot86_used_ensure_loaded(&mut used);
+    if let Some(path) = slot86_used_pipelines_path() {
+        let pending = used.unsaved;
+        if slot86_flush_used_to(&mut used, &path) {
+            eprintln!(
+                "[SLOT86-USED-FLUSH] flushed pending={pending} total={} path={}",
+                used.order.len(),
+                path.display()
+            );
+        } else if pending > 0 {
+            eprintln!(
+                "[SLOT86-USED-FLUSH] write failed pending={pending} retained path={}",
+                path.display()
+            );
+        }
+    }
+}
+
 /// Records a pipeline identity as most-recently used. Persistence is
-/// throttled: the dirty counter flushes only after 64 changes and at
-/// least a second since the last save, or after 10 s with any change
-/// pending -- never a whole-file rewrite per bind. The first flush in
-/// a run happens at 64 changes. Best-effort: a persistence failure
-/// keeps the dirty counter and never affects the caller.
+/// throttled (see `slot86_used_flush_due`) -- never a whole-file
+/// rewrite per bind. Best-effort: a persistence failure keeps the
+/// dirty counter and never affects the caller.
 fn slot86_note_used_identity(identity: &[u8]) {
     if !slot86_prewarm_enabled() {
         return;
@@ -1445,21 +1807,14 @@ fn slot86_note_used_identity(identity: &[u8]) {
     if !used.note(digest) {
         return;
     }
+    if used.unsaved == 0 {
+        used.first_unsaved_at = Some(Instant::now());
+    }
     used.unsaved += 1;
-    let due = match used.last_save {
-        None => used.unsaved >= 64,
-        Some(at) => {
-            (used.unsaved >= 64 && at.elapsed() >= Duration::from_secs(1))
-                || at.elapsed() >= Duration::from_secs(10)
-        }
-    };
-    if due {
-        if let Some(path) = slot86_used_pipelines_path() {
-            if slot86_used_save(&path, &used.order).is_ok() {
-                used.unsaved = 0;
-                used.last_save = Some(Instant::now());
-            }
-        }
+    if slot86_used_flush_due(&used, Instant::now())
+        && let Some(path) = slot86_used_pipelines_path()
+    {
+        let _ = slot86_flush_used_to(&mut used, &path);
     }
 }
 
@@ -1505,7 +1860,11 @@ fn slot86_note_used_snapshot(snapshot: &Slot86DeferredRetrySnapshot) {
 // compiles), a 512-job queue per lane, and at most one queued/running
 // compile per pipeline-cache key (the enumeration creates the same
 // content many times; distinct handles sharing a key queue their own
-// compile at bind once the active key frees). When the relevant lane
+// compile at bind once the active key frees). Past the first success
+// for a key, creation-time enqueues shed entirely (the key is
+// remembered in `succeeded_cache_keys`): a duplicate handle cannot
+// reuse the parked handle, so re-compiling it at creation only feeds
+// parked eviction; bind-requested enqueues still compile. When the relevant lane
 // is full the entry is left unclaimed, so shedding prewarm work
 // degrades to a loud bind drop and a later bind retry rather than
 // blocking creation. Parked-undrawn retention
@@ -1526,6 +1885,25 @@ fn slot86_note_used_snapshot(snapshot: &Slot86DeferredRetrySnapshot) {
 // bind waits out its bounded budget. Promotion only moves an
 // already-admitted job between lanes; claims, dedup, and shedding of
 // new enqueues are unchanged.
+//
+// Priority-lane QoS: a UTILITY worker that pops a priority-lane job
+// promotes itself to DEFAULT QoS for that compile, then demotes back
+// to UTILITY (see `slot86_prewarm_worker_loop`). A bind-waited compile
+// is latency-critical by definition -- the guest thread is blocked
+// poll-waiting on it inside its bounded budget (`dxil.rs`
+// `DXIL_BIND_WAIT_LONG`, 10 s for grace/screen/lasting binds) -- so
+// serving it at UTILITY while the waiter sleeps is a priority
+// inversion, the same defect the screen lane below fixes by
+// dedication. Promotion is preferred over a dedicated priority
+// worker here because it keeps the whole 2-6 UTILITY pool available
+// to a priority burst (one dedicated thread would serialize it
+// behind a single compile, the accepted cost only for the handful
+// of screen passes), needs no extra thread, condvar, or availability
+// fallback, and the demotion keeps later creation-only jobs on that
+// pooled thread at UTILITY. It is default-on with no env gate of its
+// own: `crate::tasks::apply_host_qos` already honors
+// `XENORA_HOST_QOS=0` (and is a no-op off macOS ARM64), so the global
+// host-QoS opt-out still applies.
 //
 // Screen lane: screen/fullscreen-class snapshots
 // (`slot86_retry_is_screen`, the present-path passes) get a third,
@@ -1558,8 +1936,13 @@ fn slot86_note_used_snapshot(snapshot: &Slot86DeferredRetrySnapshot) {
 const SLOT86_PREWARM_WORKERS_MIN: usize = 2;
 const SLOT86_PREWARM_WORKERS_MAX: usize = 6;
 const SLOT86_PREWARM_QUEUE_MAX: usize = 512;
+/// Cap on remembered successfully-compiled cache keys (see
+/// `succeeded_cache_keys` below); matches the snapshot-sharing cap.
+const SLOT86_PREWARM_SUCCEEDED_MAX: usize = 8192;
 
-/// Normal QoS for the dedicated screen worker: Apple's
+/// Normal QoS for the dedicated screen worker, and for a UTILITY
+/// worker promoted for one priority-lane compile (see the
+/// SLOT86_PREWARM_POOL priority-lane QoS note): Apple's
 /// `QOS_CLASS_DEFAULT` (`<sys/qos.h>`, 0x15), mirroring the
 /// BACKGROUND/UTILITY raw values `tasks.rs` spells out for
 /// `apply_host_qos`. Local to this file so the screen lane needs no
@@ -1608,6 +1991,20 @@ struct Slot86PrewarmInner {
     screen_queue: VecDeque<Slot86PrewarmJob>,
     /// Cache keys with a queued or running compile, for dedup.
     active_cache_keys: BTreeMap<Vec<u8>, ()>,
+    /// Cache keys whose background compile already succeeded once
+    /// this process. A later duplicate handle with such a key cannot
+    /// reuse the parked handle (two COM objects over one handle would
+    /// let the first final Release destroy it under the second), so
+    /// its creation-time compile is only a head start that parked
+    /// eviction usually destroys unused -- measured in record 80:
+    /// 46,042 `[SLOT86-PARKED-EVICT]` lines against 2 promotions, over
+    /// ~50k creations spanning only ~124 distinct VS/PS signature
+    /// pairs. Creation-time (non-priority) enqueues for these keys
+    /// shed here; a real bind still enqueues on the priority lane
+    /// (`priority == true` bypasses this memo) and compiles fresh for
+    /// its own COM object. Failures are never recorded: a transient
+    /// refusal (no backend yet) must not suppress later attempts.
+    succeeded_cache_keys: BTreeMap<Vec<u8>, ()>,
 }
 
 static SLOT86_PREWARM_INNER: Mutex<Slot86PrewarmInner> = Mutex::new(Slot86PrewarmInner {
@@ -1615,16 +2012,24 @@ static SLOT86_PREWARM_INNER: Mutex<Slot86PrewarmInner> = Mutex::new(Slot86Prewar
     priority_queue: VecDeque::new(),
     screen_queue: VecDeque::new(),
     active_cache_keys: BTreeMap::new(),
+    succeeded_cache_keys: BTreeMap::new(),
 });
 
 /// Pops the next UTILITY-pool job: priority lane first, then the
 /// normal lane. The screen lane is deliberately not popped here; it
-/// belongs exclusively to the dedicated screen worker.
-fn slot86_prewarm_pop_front(inner: &mut Slot86PrewarmInner) -> Option<Slot86PrewarmJob> {
-    inner
-        .priority_queue
-        .pop_front()
-        .or_else(|| inner.queue.pop_front())
+/// belongs exclusively to the dedicated screen worker. The returned
+/// flag is the popped job's lane origin (`true` = priority lane) so
+/// the worker can promote its QoS for exactly that compile (see the
+/// SLOT86_PREWARM_POOL priority-lane QoS note); it is a pure function
+/// of which lane was popped.
+fn slot86_prewarm_pop_front(
+    inner: &mut Slot86PrewarmInner,
+) -> Option<(Slot86PrewarmJob, bool)> {
+    if let Some(job) = inner.priority_queue.pop_front() {
+        Some((job, true))
+    } else {
+        inner.queue.pop_front().map(|job| (job, false))
+    }
 }
 
 /// Pops the next screen-lane job (dedicated worker only).
@@ -1762,8 +2167,15 @@ fn slot86_prewarm_try_enqueue(
     if lane_full {
         return false;
     }
-    if let Some(cache_key) = &snapshot.cache_key {
-        if inner.active_cache_keys.contains_key(cache_key) {
+    if let Some(dedup_key) = slot86_snapshot_dedup_key(&snapshot) {
+        if inner.active_cache_keys.contains_key(dedup_key) {
+            return false;
+        }
+        // Duplicate of an already-successfully-compiled key: shed the
+        // creation-time head start (see `succeeded_cache_keys`).
+        // Priority/screen enqueues are exempt: bind-requested work
+        // must compile for its own handle regardless.
+        if !priority && inner.succeeded_cache_keys.contains_key(dedup_key) {
             return false;
         }
     }
@@ -1788,8 +2200,8 @@ fn slot86_prewarm_try_enqueue(
             return false;
         }
     }
-    if let Some(cache_key) = &snapshot.cache_key {
-        inner.active_cache_keys.insert(cache_key.clone(), ());
+    if let Some(dedup_key) = slot86_snapshot_dedup_key(&snapshot) {
+        inner.active_cache_keys.insert(dedup_key.clone(), ());
     }
     let job = Slot86PrewarmJob {
         key,
@@ -1818,18 +2230,21 @@ fn slot86_prewarm_try_enqueue(
 /// condvar) share this loop and the job completion below.
 fn slot86_prewarm_worker_loop(screen_only: bool) {
     loop {
-        let job = {
+        let (job, priority_lane) = {
             let mut inner = SLOT86_PREWARM_INNER
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             loop {
+                // The screen lane is normalized to `false`: its
+                // dedicated worker already runs at DEFAULT QoS and
+                // must never be re-set by the priority promotion.
                 let popped = if screen_only {
-                    slot86_prewarm_pop_screen(&mut inner)
+                    slot86_prewarm_pop_screen(&mut inner).map(|job| (job, false))
                 } else {
                     slot86_prewarm_pop_front(&mut inner)
                 };
-                if let Some(job) = popped {
-                    break job;
+                if let Some(popped) = popped {
+                    break popped;
                 }
                 inner = if screen_only {
                     SLOT86_PREWARM_SCREEN_CV
@@ -1842,6 +2257,16 @@ fn slot86_prewarm_worker_loop(screen_only: bool) {
                 };
             }
         };
+        // Priority-lane promotion (see the SLOT86_PREWARM_POOL note):
+        // this UTILITY worker serves the bind-waited compile at
+        // DEFAULT QoS instead of UTILITY while the guest thread
+        // poll-waits on it. Demoted back to UTILITY after the job
+        // below, on both the success and panic paths, so pooled
+        // creation-only work keeps UTILITY placement. Default-on;
+        // `apply_host_qos` honors `XENORA_HOST_QOS=0`.
+        if priority_lane {
+            crate::tasks::apply_host_qos(SLOT86_QOS_CLASS_DEFAULT);
+        }
         // The screen worker is the screen lane's only consumer: a
         // panic here must not kill it and strand every queued screen
         // job with its claim held. Release the claim exactly like an
@@ -1849,16 +2274,16 @@ fn slot86_prewarm_worker_loop(screen_only: bool) {
         // (Backend panics are already caught inside the job; this
         // guards only the completion bookkeeping.)
         let key = job.key;
-        let cache_key = job.snapshot.cache_key.clone();
+        let dedup_key = slot86_snapshot_dedup_key(&job.snapshot).cloned();
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| slot86_prewarm_run_job(job)))
             .is_err()
         {
             slot86_note_retry_failure(key, Instant::now());
-            if let Some(cache_key) = &cache_key {
+            if let Some(dedup_key) = &dedup_key {
                 let mut inner = SLOT86_PREWARM_INNER
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                inner.active_cache_keys.remove(cache_key);
+                inner.active_cache_keys.remove(dedup_key);
             }
             if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
                 eprintln!(
@@ -1866,6 +2291,13 @@ fn slot86_prewarm_worker_loop(screen_only: bool) {
                     key.1
                 );
             }
+        }
+        if priority_lane {
+            // Reached on the ordinary-completion and caught-panic
+            // paths alike: restore this pooled thread to UTILITY so
+            // the promotion above never leaks into later
+            // creation-only jobs (or its condvar wait).
+            crate::tasks::apply_host_qos(crate::tasks::QOS_CLASS_UTILITY);
         }
     }
 }
@@ -1915,16 +2347,33 @@ fn slot86_prewarm_run_job(job: Slot86PrewarmJob) {
         slot86_evict_excess_parked();
     }
     if failed && std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+        // The error text is the whole point: without it a compile failure is
+        // indistinguishable from a guard refusal, and the list whose draws it
+        // suppresses stays black with no stated cause. Record: 79 logged
+        // "background compilation refused" for one pipeline 1,024+ times and
+        // every draw in that list was dropped.
+        let reason = match &compiled {
+            Ok(_) => String::new(),
+            Err(err) => format!("err={err:?}"),
+        };
         eprintln!(
-            "[SLOT86-PREWARM] pipeline={:#x} background compilation refused; bind retries within guard rules",
+            "[SLOT86-PREWARM] pipeline={:#x} background compilation failed; bind retries within guard rules {reason}",
             job.key.1
         );
     }
-    if let Some(cache_key) = &job.snapshot.cache_key {
+    if let Some(dedup_key) = slot86_snapshot_dedup_key(&job.snapshot) {
         let mut inner = SLOT86_PREWARM_INNER
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        inner.active_cache_keys.remove(cache_key);
+        inner.active_cache_keys.remove(dedup_key);
+        if !failed {
+            while inner.succeeded_cache_keys.len() >= SLOT86_PREWARM_SUCCEEDED_MAX
+                && !inner.succeeded_cache_keys.contains_key(dedup_key)
+            {
+                inner.succeeded_cache_keys.pop_first();
+            }
+            inner.succeeded_cache_keys.insert(dedup_key.clone(), ());
+        }
     }
 }
 
@@ -2045,7 +2494,24 @@ fn slot86_evict_excess_parked() {
                         .is_some_and(|current| Arc::ptr_eq(current, &snapshot))
             });
             if still_parked {
-                retries.remove(&key);
+                // PHOENIX_V84: an undrawn pipeline whose prewarm result
+                // lands beyond the parked-undrawn bound keeps its retry
+                // entry and snapshot; only the compiled handle is released.
+                // Removing the whole entry made the guest's next bind of
+                // that pipeline a permanent refusal ("no retry snapshot
+                // recorded"), which suppressed the list and dropped its
+                // draws -- measured: 1991 `[SLOT86-PARKED-EVICT]` lines and
+                // a `[PHOENIX-RECT] draw-dropped-suppressed` in record 73.
+                // With the snapshot retained, the next bind re-queues a
+                // compile (a binary-archive hit, the archive is enabled) and
+                // the pipeline stays recoverable instead of becoming a
+                // permanent hole. The bound this pass exists for -- live
+                // parked handles -- is still enforced, because the handle
+                // is destroyed and cleared here.
+                if let Some(entry) = retries.get_mut(&key) {
+                    entry.prewarmed = None;
+                    entry.parked_seq = None;
+                }
             }
             still_parked
         };
@@ -2054,7 +2520,7 @@ fn slot86_evict_excess_parked() {
             evicted += 1;
             if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
                 eprintln!(
-                    "[SLOT86-PARKED-EVICT] pipeline={:#x} parked_seq={seq} evicted oldest undrawn beyond bound {SLOT86_PARKED_MAX}; its next bind is refused (no retry snapshot recorded)",
+                    "[SLOT86-PARKED-EVICT] pipeline={:#x} parked_seq={seq} released compiled handle beyond bound {SLOT86_PARKED_MAX}; retry snapshot kept so the next bind re-queues a compile",
                     key.1
                 );
             }
@@ -2732,7 +3198,11 @@ fn slot86_create_pipeline_state(
     let mut rejected = false;
     let mut numeric = Vec::new();
     for (expected, blob) in &shaders {
-        match crate::cci::ConsoleShader::parse(blob, *expected) {
+        match slot86_console_shader_parse_memoized(
+            blob,
+            *expected,
+            crate::cci::ConsoleShader::parse,
+        ) {
             Ok(parsed) => {
                 if trace {
                     eprintln!(
@@ -3199,6 +3669,18 @@ fn slot86_create_pipeline_state(
         v36_root_signature,
         pipeline_depth_stencil,
     );
+    // SLOT86_COMPILE_DEDUP: shed-only key over the inputs the
+    // selected compile branch actually consumes (see its doc).
+    let pipeline_compile_key = slot86_compile_dedup_key(
+        std::ptr::addr_of!(*state) as usize,
+        dev_handle,
+        vertex_code,
+        pixel_code,
+        &spec,
+        &numeric,
+        v36_root_signature,
+        pipeline_depth_stencil,
+    );
     if let Some(key) = &pipeline_cache_key {
         if let Some(entry) = slot86_pipeline_cache_get(key) {
             let reused = {
@@ -3314,6 +3796,7 @@ fn slot86_create_pipeline_state(
                 v36_root: v36_root_signature,
                 depth_stencil: pipeline_depth_stencil,
                 cache_key: pipeline_cache_key.clone(),
+                compile_key: pipeline_compile_key.clone(),
                 lasting,
                 screen,
             };
@@ -3489,6 +3972,7 @@ fn slot86_create_pipeline_state(
                 v36_root: v36_root_signature,
                 depth_stencil: pipeline_depth_stencil,
                 cache_key: pipeline_cache_key.clone(),
+                compile_key: pipeline_compile_key.clone(),
                 lasting,
                 screen,
             };
@@ -3744,6 +4228,168 @@ mod pso_tests {
             slot86_numeric_cache_key(crate::cci::ShaderStage::Vertex, b"pso-cache-test-err");
         slot86_numeric_cache_put(err_key.clone(), Err("synthetic"));
         assert_eq!(slot86_numeric_cache_get(&err_key), Some(Err("synthetic")));
+    }
+
+    #[test]
+    fn pso_authored_parse_failure_memo_skips_repeat_parse() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let attempts = Rc::new(Cell::new(0usize));
+        let failing = |attempts: Rc<Cell<usize>>| {
+            move |_blob: &[u8], _stage: crate::cci::ShaderStage| {
+                attempts.set(attempts.get() + 1);
+                Err(crate::cci::CciError::Unsupported("synthetic parse failure"))
+            }
+        };
+        let blob_a = b"pso-authored-memo-test-a";
+        let blob_b = b"pso-authored-memo-test-b";
+
+        // First attempt runs the parse and is remembered as a failure.
+        let first = slot86_console_shader_parse_memoized(
+            blob_a,
+            crate::cci::ShaderStage::Vertex,
+            failing(attempts.clone()),
+        );
+        assert_eq!(
+            first,
+            Err(crate::cci::CciError::Unsupported("synthetic parse failure"))
+        );
+        assert_eq!(attempts.get(), 1);
+
+        // Identical (stage, blob): the memo serves the failure and
+        // the parse never runs again.
+        let second = slot86_console_shader_parse_memoized(
+            blob_a,
+            crate::cci::ShaderStage::Vertex,
+            failing(attempts.clone()),
+        );
+        assert_eq!(attempts.get(), 1, "memo hit must skip the parse");
+        assert!(matches!(
+            second,
+            Err(crate::cci::CciError::Unsupported(msg)) if msg.contains("memoized")
+        ));
+
+        // A distinct blob, and the same blob at a distinct stage,
+        // are distinct keys: both are attempted.
+        assert!(
+            slot86_console_shader_parse_memoized(
+                blob_b,
+                crate::cci::ShaderStage::Vertex,
+                failing(attempts.clone()),
+            )
+            .is_err()
+        );
+        assert_eq!(attempts.get(), 2, "distinct blob must be attempted");
+        assert!(
+            slot86_console_shader_parse_memoized(
+                blob_a,
+                crate::cci::ShaderStage::Pixel,
+                failing(attempts.clone()),
+            )
+            .is_err()
+        );
+        assert_eq!(attempts.get(), 3, "distinct stage must be attempted");
+
+        // Successes borrow the blob and are never memoized.
+        let successes = Rc::new(Cell::new(0usize));
+        let succeeding = |attempts: Rc<Cell<usize>>| {
+            move |_blob: &[u8], stage: crate::cci::ShaderStage| {
+                attempts.set(attempts.get() + 1);
+                Ok(crate::cci::ConsoleShader {
+                    stage,
+                    shader_model: 0,
+                    dxil_version: 0,
+                    metadata: None,
+                    native: Vec::new(),
+                    entry_tags: Vec::new(),
+                })
+            }
+        };
+        let blob_ok = b"pso-authored-memo-test-ok";
+        assert!(
+            slot86_console_shader_parse_memoized(
+                blob_ok,
+                crate::cci::ShaderStage::Vertex,
+                succeeding(successes.clone()),
+            )
+            .is_ok()
+        );
+        assert!(
+            slot86_console_shader_parse_memoized(
+                blob_ok,
+                crate::cci::ShaderStage::Vertex,
+                succeeding(successes.clone()),
+            )
+            .is_ok()
+        );
+        assert_eq!(successes.get(), 2, "success must be re-parsed per attempt");
+        assert!(!slot86_authored_parse_failure_contains(
+            &slot86_numeric_cache_key(crate::cci::ShaderStage::Vertex, blob_ok)
+        ));
+
+        // The real parser goes through the same wrapper: garbage
+        // fails, is remembered, and the repeat is the memo's Err.
+        let garbage = b"pso-authored-memo-test-garbage-not-a-container";
+        assert!(
+            slot86_console_shader_parse_memoized(
+                garbage,
+                crate::cci::ShaderStage::Vertex,
+                crate::cci::ConsoleShader::parse,
+            )
+            .is_err()
+        );
+        assert!(slot86_authored_parse_failure_contains(
+            &slot86_numeric_cache_key(crate::cci::ShaderStage::Vertex, garbage)
+        ));
+        let repeat = slot86_console_shader_parse_memoized(
+            garbage,
+            crate::cci::ShaderStage::Vertex,
+            crate::cci::ConsoleShader::parse,
+        );
+        assert!(matches!(
+            repeat,
+            Err(crate::cci::CciError::Unsupported(msg)) if msg.contains("memoized")
+        ));
+    }
+
+    #[test]
+    fn pso_authored_parse_failure_cache_caps_evict() {
+        let key = |byte: u8| vec![byte; 32];
+
+        // Entry cap: inserting past the cap evicts the
+        // lexicographically-first key (`pop_first`), mirroring
+        // `slot86_numeric_cache_put`.
+        let mut failures = Slot86AuthoredParseFailures::new();
+        failures.insert_capped(key(0), 2, usize::MAX);
+        failures.insert_capped(key(1), 2, usize::MAX);
+        assert_eq!(failures.set.len(), 2);
+        assert_eq!(failures.bytes, 64);
+        // Re-inserting a remembered key does not double-charge.
+        failures.insert_capped(key(1), 2, usize::MAX);
+        assert_eq!(failures.set.len(), 2);
+        assert_eq!(failures.bytes, 64);
+        failures.insert_capped(key(2), 2, usize::MAX);
+        assert!(
+            !failures.contains(&key(0)),
+            "lexicographically-first key evicted at the entry cap"
+        );
+        assert!(failures.contains(&key(1)) && failures.contains(&key(2)));
+        assert_eq!(failures.bytes, 64);
+
+        // Byte budget binds the same way.
+        let mut budgeted = Slot86AuthoredParseFailures::new();
+        budgeted.insert_capped(key(3), usize::MAX, 40);
+        budgeted.insert_capped(key(4), usize::MAX, 40);
+        assert!(!budgeted.contains(&key(3)));
+        assert!(budgeted.contains(&key(4)));
+        assert_eq!(budgeted.bytes, 32);
+
+        // A key larger than the whole budget is never remembered
+        // and evicts nothing trying to fit.
+        budgeted.insert_capped(vec![9u8; 41], usize::MAX, 40);
+        assert!(budgeted.contains(&key(4)));
+        assert_eq!(budgeted.bytes, 32);
     }
 
     #[test]
@@ -4784,6 +5430,7 @@ mod pso_tests {
             other.device_ptr ^= 0xffff;
             other.dev_handle = GraphicsHandle::NULL;
             other.cache_key = Some(vec![9, 9, 9]);
+            other.compile_key = Some(vec![7, 7, 7]);
             assert_eq!(
                 slot86_used_identity(&other),
                 slot86_used_identity(&snapshot),
@@ -4804,6 +5451,7 @@ mod pso_tests {
             priority_queue: VecDeque::from([make_job(103)]),
             screen_queue: VecDeque::from([make_job(104)]),
             active_cache_keys: BTreeMap::new(),
+            succeeded_cache_keys: BTreeMap::new(),
         };
         // The screen lane is not popped by the UTILITY pop: only the
         // dedicated screen worker takes it (checked below).
@@ -4812,13 +5460,18 @@ mod pso_tests {
             (0, 104),
             "screen job is served by the dedicated screen worker"
         );
-        assert_eq!(
-            slot86_prewarm_pop_front(&mut inner).unwrap().key,
-            (0, 103),
-            "priority job runs before queued prewarm jobs"
+        let (job, priority_lane) = slot86_prewarm_pop_front(&mut inner).unwrap();
+        assert_eq!(job.key, (0, 103), "priority job runs before queued prewarm jobs");
+        assert!(
+            priority_lane,
+            "priority-lane pop is tagged so its worker promotes to DEFAULT QoS"
         );
-        assert_eq!(slot86_prewarm_pop_front(&mut inner).unwrap().key, (0, 101));
-        assert_eq!(slot86_prewarm_pop_front(&mut inner).unwrap().key, (0, 102));
+        let (job, priority_lane) = slot86_prewarm_pop_front(&mut inner).unwrap();
+        assert_eq!(job.key, (0, 101));
+        assert!(!priority_lane, "normal-lane pop stays at UTILITY QoS");
+        let (job, priority_lane) = slot86_prewarm_pop_front(&mut inner).unwrap();
+        assert_eq!(job.key, (0, 102));
+        assert!(!priority_lane, "normal-lane pop stays at UTILITY QoS");
         assert!(slot86_prewarm_pop_front(&mut inner).is_none());
 
         // Bind-time promotion moves a still-queued normal job behind
@@ -4828,6 +5481,7 @@ mod pso_tests {
             priority_queue: VecDeque::new(),
             screen_queue: VecDeque::new(),
             active_cache_keys: BTreeMap::new(),
+            succeeded_cache_keys: BTreeMap::new(),
         };
         assert!(slot86_prewarm_promote_in(&mut inner, &(0, 202)));
         assert!(
@@ -4838,9 +5492,15 @@ mod pso_tests {
             !slot86_prewarm_promote_in(&mut inner, &(0, 999)),
             "unknown key (e.g. already running) is a no-op"
         );
-        assert_eq!(slot86_prewarm_pop_front(&mut inner).unwrap().key, (0, 202));
-        assert_eq!(slot86_prewarm_pop_front(&mut inner).unwrap().key, (0, 201));
-        assert_eq!(slot86_prewarm_pop_front(&mut inner).unwrap().key, (0, 203));
+        let (job, priority_lane) = slot86_prewarm_pop_front(&mut inner).unwrap();
+        assert_eq!(job.key, (0, 202));
+        assert!(priority_lane, "bind-promoted job pops as priority lane");
+        let (job, priority_lane) = slot86_prewarm_pop_front(&mut inner).unwrap();
+        assert_eq!(job.key, (0, 201));
+        assert!(!priority_lane);
+        let (job, priority_lane) = slot86_prewarm_pop_front(&mut inner).unwrap();
+        assert_eq!(job.key, (0, 203));
+        assert!(!priority_lane);
     }
 
     #[test]
@@ -4916,6 +5576,77 @@ mod pso_tests {
         assert_eq!(capped.order.front(), Some(&digest_of(8192)));
         assert_eq!(capped.order.back(), Some(&digest_of(1)));
         assert!(!capped.set.contains(&digest_of(0)));
+    }
+
+    #[test]
+    fn pso_used_flush_due_covers_first_flush_before_64_changes() {
+        // The wr114 shape: a handful of binds, no save yet this run.
+        // The 10 s rule measures from the batch's first change even
+        // with `last_save` still `None`, so the file appears during a
+        // long run instead of only at 64 changes.
+        let now = Instant::now();
+        let mut used = Slot86UsedPipelines::new();
+        assert!(!slot86_used_flush_due(&used, now), "nothing pending");
+        used.unsaved = 5;
+        used.first_unsaved_at = Some(now);
+        assert!(
+            !slot86_used_flush_due(&used, now),
+            "pending only moments, below both thresholds"
+        );
+        assert!(
+            slot86_used_flush_due(&used, now + Duration::from_secs(10)),
+            "10 s since the first change flushes even below 64 changes"
+        );
+        // 64 changes with no prior save flush immediately.
+        used.unsaved = 64;
+        used.first_unsaved_at = Some(now);
+        assert!(slot86_used_flush_due(&used, now));
+        // After a save 0.5 s ago, 64 more changes still wait out the
+        // one-second spacing; at 1 s they flush.
+        used.last_save = Some(now);
+        assert!(!slot86_used_flush_due(&used, now + Duration::from_millis(500)));
+        assert!(slot86_used_flush_due(&used, now + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn pso_used_flush_to_writes_below_threshold_and_resets_batch() {
+        // The finish-time flush path (`slot86_flush_used_pipelines`
+        // resolves the real path; under test the same helper runs
+        // against an explicit temp path): three pending changes --
+        // far below the 64-change throttle -- write the file and
+        // reset the batch, and a second flush with nothing pending
+        // writes nothing.
+        let digest_a = slot86_used_digest(b"flush-key-a");
+        let digest_b = slot86_used_digest(b"flush-key-b");
+        let mut used = Slot86UsedPipelines::new();
+        assert!(used.note(digest_a));
+        assert!(used.note(digest_b));
+        used.unsaved = 2;
+        used.first_unsaved_at = Some(Instant::now());
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("xenora-pso-flush-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(SLOT86_USED_PIPELINES_FILE);
+
+        assert!(slot86_flush_used_to(&mut used, &path), "pending batch writes");
+        assert_eq!(used.unsaved, 0);
+        assert!(used.first_unsaved_at.is_none());
+        assert!(used.last_save.is_some());
+        assert_eq!(
+            slot86_used_load(&path),
+            used.order,
+            "flushed file round-trips the pending order"
+        );
+        assert!(
+            !slot86_flush_used_to(&mut used, &path),
+            "nothing pending: second flush is a no-op"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

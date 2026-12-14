@@ -439,6 +439,7 @@ pub fn execute(
     memory: &mut GuestMemory,
     insn: &Insn,
 ) -> Result<Option<ExitReason>, ExitReason> {
+    let _watch = crate::dbt::watch_instruction(insn.rip);
     let size = insn.size;
     let mut next = insn.next_rip();
     match insn.op {

@@ -201,6 +201,8 @@ fn emit_values(stage: &StageIr, ir: &mut String, msl: &mut String) {
             Op::F32Sqrt(a)=>(format!("sqrt.f32 {a}"),format!("sqrt({a})")),
             Op::F32Cos(a)=>(format!("cos.f32 {a}"),format!("cos({a})")),
             Op::F32Sin(a)=>(format!("sin.f32 {a}"),format!("sin({a})")),
+            Op::F32Exp2(a)=>(format!("exp2.f32 {a}"),format!("exp2({a})")),
+            Op::F32Log2(a)=>(format!("log2.f32 {a}"),format!("log2({a})")),
             Op::F32ClampUnit(a)=>(format!("clamp.unit.f32 {a}"),format!("(isnan({a}) ? 0.0f : clamp({a}, 0.0f, 1.0f))")),
             Op::F32Predicate(op,a,b)=>{
                 use xenora_decoder::VectorCompareOp::*;
@@ -383,9 +385,18 @@ fn emit_values(stage: &StageIr, ir: &mut String, msl: &mut String) {
             } => {
                 let operands = format!("tex{texture_index}, samp{sampler_index}, ({u}, {v})");
                 let (description, level) = match lod {
+                    // PHOENIX_V46_EXPLICIT_LOD: the guest LOD is clamped to
+                    // the uploaded texture's mip range. The V46 upload is a
+                    // single SRV-selected level, so this yields level 0 —
+                    // exact for a single-level guest view (the splash/UI
+                    // shape), and the same single-mip approximation implicit
+                    // sampling already makes on this path. The unclamped
+                    // LOD value remains named in the IR description.
                     Some(value) => (
                         format!("sample_l.2d.f32 {operands}, {value}"),
-                        value.to_string(),
+                        format!(
+                            "(isnan({value}) ? 0.0f : clamp({value}, 0.0f, float(tex{texture_index}.get_num_mip_levels() - 1u)))"
+                        ),
                     ),
                     None => (format!("sample_lz.2d.f32 {operands}"), String::from("0.0f")),
                 };
@@ -1197,6 +1208,47 @@ mod emit_scalar_alu_missing_ops_tests {
         // Descriptor width is bits 22:16 of the second operand.
         let (_, msl) = emit_one(ScalarAluOp::BfeU32);
         assert!(msl.contains(">> 16u) & 127u"), "{msl}");
+    }
+}
+
+#[cfg(test)]
+mod emit_sample_lod_clamp_tests {
+    use super::*;
+
+    fn emit_sample(explicit: bool) -> (String, String) {
+        let mut stage = StageIr::default();
+        let u = stage.push(Some(0), Op::Constant(0x3e80_0000));
+        let v = stage.push(Some(4), Op::Constant(0x3f00_0000));
+        let lod = explicit.then(|| stage.push(Some(8), Op::Constant(0)));
+        stage.push(
+            Some(12),
+            Op::Sample2d {
+                lod,
+                u,
+                v,
+                texture_index: 2,
+                sampler_index: 1,
+            },
+        );
+        let (mut ir, mut msl) = (String::new(), String::new());
+        emit_values(&stage, &mut ir, &mut msl);
+        (ir, msl)
+    }
+
+    #[test]
+    fn explicit_lod_is_clamped_to_the_uploaded_mip_range() {
+        let (ir, msl) = emit_sample(true);
+        assert!(ir.contains("sample_l.2d.f32"), "{ir}");
+        assert!(
+            msl.contains(
+                "level((isnan(t2) ? 0.0f : clamp(t2, 0.0f, float(tex2.get_num_mip_levels() - 1u))))"
+            ),
+            "{msl}"
+        );
+        let (ir, msl) = emit_sample(false);
+        assert!(ir.contains("sample_lz.2d.f32"), "{ir}");
+        assert!(msl.contains("level(0.0f)"), "{msl}");
+        assert!(!msl.contains("clamp("), "{msl}");
     }
 }
 

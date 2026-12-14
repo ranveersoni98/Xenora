@@ -8,8 +8,8 @@
 //! sees it, and a call that cannot report an error writes nothing.
 
 use super::xaudio2::{
-    E_NOINTERFACE, IID_IUNKNOWN, IID_IXAUDIO2, Kind, Method, Object, fault, read_guid, read_struct,
-    write_pointer,
+    E_NOINTERFACE, IID_IUNKNOWN, IID_IXAUDIO2, Kind, Method, Object, fault, note_create_refusal,
+    read_guid, read_struct, write_pointer,
 };
 use crate::cpu::{CpuState, ExitReason};
 use crate::imports::Win64Args;
@@ -214,6 +214,18 @@ fn create_source_voice(
     let out = args.rdx;
     let format_address = args.r8;
     let flags = args.r9 as u32;
+    // Capped entry trace before the stack-argument reads (which fault on
+    // an unreadable guest stack by the established service contract), so
+    // a creation reached from a guest sound-system open is attributable
+    // in the run log even when a later argument faults.
+    static TRACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let traced = TRACED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if traced < 16 {
+        eprintln!(
+            "[xaudio2] IXAudio2.CreateSourceVoice entry #{traced} this={this:#x} out={out:#x} \
+             format={format_address:#x} flags={flags:#x}"
+        );
+    }
     let max_ratio = f32::from_bits(args.get(4, memory).map_err(fault)? as u32);
     let callback = args.get(5, memory).map_err(fault)?;
     let send_list = args.get(6, memory).map_err(fault)?;
@@ -222,6 +234,7 @@ fn create_source_voice(
         return Ok(E_POINTER as u64);
     }
     let mut xaudio2 = state.xaudio2();
+    xaudio2.diagnostics.voice_creates += 1;
     let Some(engine) = xaudio2.engine_of(this) else {
         xaudio2.diagnostics.invalid_call += 1;
         return Ok(XAUDIO2_E_INVALID_CALL as u64);
@@ -261,10 +274,9 @@ fn create_source_voice(
         Ok(format) => format,
         Err(error) => {
             // Only an unmodelled codec is a not-implemented refusal; a
-            // malformed format is an invalid argument.
-            if matches!(error, xenora_xaudio2::Error::NotImplemented(_)) {
-                xaudio2.diagnostics.not_implemented += 1;
-            }
+            // malformed format is an invalid argument. Both are counted
+            // under their named counters.
+            note_create_refusal(&mut xaudio2.diagnostics, error);
             return Ok(error.hresult() as u64);
         }
     };
@@ -274,7 +286,10 @@ fn create_source_voice(
     }
     let sends = match xaudio2.read_sends(memory, send_list) {
         Ok(sends) => sends,
-        Err(error) => return Ok(error.hresult() as u64),
+        Err(error) => {
+            note_create_refusal(&mut xaudio2.diagnostics, error);
+            return Ok(error.hresult() as u64);
+        }
     };
     let voice = match xaudio2.runtime.create_source_voice(
         engine,
@@ -286,15 +301,20 @@ fn create_source_voice(
         effect_chain,
     ) {
         Ok(voice) => voice,
-        Err(error) => return Ok(error.hresult() as u64),
+        Err(error) => {
+            note_create_refusal(&mut xaudio2.diagnostics, error);
+            return Ok(error.hresult() as u64);
+        }
     };
     if callback != 0
         && let Err(error) = xaudio2.runtime.set_source_callbacks(voice, true)
     {
+        note_create_refusal(&mut xaudio2.diagnostics, error);
         let _ = xaudio2.runtime.destroy_voice(voice);
         return Ok(error.hresult() as u64);
     }
     if let Err(error) = xaudio2.runtime.set_output_voices(voice, sends.as_deref()) {
+        note_create_refusal(&mut xaudio2.diagnostics, error);
         let _ = xaudio2.runtime.destroy_voice(voice);
         return Ok(error.hresult() as u64);
     }
@@ -337,11 +357,23 @@ fn create_submix_voice(
     let out = args.rdx;
     let channels = args.r8 as u32;
     let sample_rate = args.r9 as u32;
+    // Capped entry trace before the stack-argument reads; see
+    // `create_source_voice`.
+    static TRACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let traced = TRACED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if traced < 16 {
+        eprintln!(
+            "[xaudio2] IXAudio2.CreateSubmixVoice entry #{traced} this={:#x} out={out:#x} \
+             channels={channels} sample_rate={sample_rate}",
+            args.rcx
+        );
+    }
     let flags = args.get(4, memory).map_err(fault)? as u32;
     let stage = args.get(5, memory).map_err(fault)? as u32;
     let send_list = args.get(6, memory).map_err(fault)?;
     let effect_chain = args.get(7, memory).map_err(fault)?;
     let mut xaudio2 = state.xaudio2();
+    xaudio2.diagnostics.voice_creates += 1;
     let Some(engine) = xaudio2.engine_of(args.rcx) else {
         xaudio2.diagnostics.invalid_call += 1;
         return Ok(XAUDIO2_E_INVALID_CALL as u64);
@@ -360,7 +392,10 @@ fn create_submix_voice(
     }
     let sends = match xaudio2.read_sends(memory, send_list) {
         Ok(sends) => sends,
-        Err(error) => return Ok(error.hresult() as u64),
+        Err(error) => {
+            note_create_refusal(&mut xaudio2.diagnostics, error);
+            return Ok(error.hresult() as u64);
+        }
     };
     let voice =
         match xaudio2
@@ -368,9 +403,13 @@ fn create_submix_voice(
             .create_submix_voice(engine, channels, sample_rate, flags, stage)
         {
             Ok(voice) => voice,
-            Err(error) => return Ok(error.hresult() as u64),
+            Err(error) => {
+                note_create_refusal(&mut xaudio2.diagnostics, error);
+                return Ok(error.hresult() as u64);
+            }
         };
     if let Err(error) = xaudio2.runtime.set_output_voices(voice, sends.as_deref()) {
+        note_create_refusal(&mut xaudio2.diagnostics, error);
         let _ = xaudio2.runtime.destroy_voice(voice);
         return Ok(error.hresult() as u64);
     }
@@ -411,6 +450,18 @@ fn create_mastering_voice(
     let out = args.rdx;
     let channels = args.r8 as u32;
     let sample_rate = args.r9 as u32;
+    // Capped entry trace before the stack-argument reads; see
+    // `create_source_voice`. The register arguments name the requested
+    // mastering shape a guest sound-system open asks for (for example a
+    // channel count outside the modelled mono/stereo/5.1 set).
+    static TRACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let traced = TRACED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if traced < 16 {
+        eprintln!(
+            "[xaudio2] IXAudio2.CreateMasteringVoice entry #{traced} this={this:#x} out={out:#x} \
+             channels={channels} sample_rate={sample_rate}"
+        );
+    }
     let flags = args.get(4, memory).map_err(fault)? as u32;
     let device = args.get(5, memory).map_err(fault)?;
     let effect_chain = args.get(6, memory).map_err(fault)?;
@@ -419,6 +470,7 @@ fn create_mastering_voice(
         return Ok(E_POINTER as u64);
     }
     let mut xaudio2 = state.xaudio2();
+    xaudio2.diagnostics.voice_creates += 1;
     let Some(engine) = xaudio2.engine_of(this) else {
         xaudio2.diagnostics.invalid_call += 1;
         return Ok(XAUDIO2_E_INVALID_CALL as u64);
@@ -441,9 +493,13 @@ fn create_mastering_voice(
         stream_category,
     ) {
         Ok(voice) => voice,
-        Err(error) => return Ok(error.hresult() as u64),
+        Err(error) => {
+            note_create_refusal(&mut xaudio2.diagnostics, error);
+            return Ok(error.hresult() as u64);
+        }
     };
     if let Err(error) = xaudio2.prepare_output() {
+        note_create_refusal(&mut xaudio2.diagnostics, error);
         let _ = xaudio2.runtime.destroy_voice(voice);
         return Ok(error.hresult() as u64);
     }
@@ -737,5 +793,27 @@ mod callback_performance_tests {
         let diagnostics = state.xaudio2().diagnostics;
         assert_eq!(diagnostics.invalid_call, 1);
         assert_eq!(diagnostics.pointer, 1);
+    }
+
+    #[test]
+    fn mastering_creation_refusal_is_counted_not_silent() {
+        let (state, mut memory, cpu) = setup();
+        // An eight-channel mastering request is outside the modelled
+        // mono/stereo/5.1 set: the call reports E_NOTIMPL, nulls the out
+        // pointer, and lands under both the entry and refusal counters —
+        // never a silent success a sound-system open could mistake for a
+        // live voice.
+        memory.write_bytes(SCRATCH, &[0xAA; 8]).unwrap();
+        assert_eq!(
+            create_mastering_voice(&state, &mut memory, &args(ENGINE, SCRATCH, 8), &cpu).unwrap(),
+            E_NOTIMPL as u64
+        );
+        let mut out = [0u8; 8];
+        memory.read_bytes(SCRATCH, &mut out).unwrap();
+        assert_eq!(out, [0u8; 8]);
+        let diagnostics = state.xaudio2().diagnostics;
+        assert_eq!(diagnostics.voice_creates, 1);
+        assert_eq!(diagnostics.not_implemented, 1);
+        assert_eq!(diagnostics.invalid_arg, 0);
     }
 }

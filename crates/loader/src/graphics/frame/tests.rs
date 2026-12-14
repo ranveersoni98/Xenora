@@ -1593,7 +1593,9 @@ fn synchronous_execute_queues_behind_a_running_async_submission() {
     // asynchronous submission instead of waiting for a full drain first.
     assert_eq!(
         rig.execute(second),
-        Err(FrameError::Backend("the submission did not complete".into()))
+        Err(FrameError::Backend(
+            "the submission did not complete".into()
+        ))
     );
     assert_eq!(rig.graphics.frame_pending_submissions(), 2);
     assert_eq!(rig.graphics.frame_execution_stats().submissions, 2);
@@ -1605,14 +1607,20 @@ fn synchronous_execute_queues_behind_a_running_async_submission() {
             .expect("readback");
         f32::from_le_bytes(bytes)
     };
-    assert_eq!((word(&rig, 0), word(&rig, 256)), (0.0, 0.0), "nothing applied yet");
+    assert_eq!(
+        (word(&rig, 0), word(&rig, 256)),
+        (0.0, 0.0),
+        "nothing applied yet"
+    );
     open.store(true, Ordering::Relaxed);
     rig.graphics.frame_poll(&mut rig.memory).expect("poll");
     assert_eq!((word(&rig, 0), word(&rig, 256)), (1.0, 0.5));
     assert_eq!(rig.completed(fence), 1);
     assert_eq!(rig.graphics.frame_pending_submissions(), 0);
     assert_eq!(rig.graphics.frame_execution_stats().bytes_read_back, 32);
-    rig.graphics.frame_reset_command_list(second).expect("retired");
+    rig.graphics
+        .frame_reset_command_list(second)
+        .expect("retired");
 }
 
 #[test]

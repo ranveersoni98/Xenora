@@ -405,6 +405,7 @@ fn emit_fault_diagnostics(phase: &str, reason: &ExitReason, cpu: &CpuState, memo
         cpu.rip
     );
     eprintln!("{}", guest_fault_context(cpu, memory));
+    print_guest_call_chain(cpu, memory);
     // Known crash-offset classifier (semantics ported from larp's
     // KNOWN_ENDS table, wording adapted to Xenora): only for the main
     // image, only for the boot-relevant RVAs below. Unknown offsets
@@ -472,6 +473,77 @@ fn emit_fault_diagnostics(phase: &str, reason: &ExitReason, cpu: &CpuState, memo
     eprintln!("[service-provenance] count={}", ring.len());
     for (idx, entry) in ring.iter().enumerate() {
         eprintln!("[service-provenance] [{idx}] {entry}");
+    }
+}
+
+/// Image-relative offset of `pc` for the report, or `-` when no main image is
+/// known or it does not cover the address.
+fn guest_rva_text(memory: &GuestMemory, pc: u64) -> String {
+    crate::cpu::guest_image_rva(memory, pc).map_or_else(|| "-".into(), |rva| format!("{rva:#x}"))
+}
+
+/// `.pdata` function span covering `pc` for the report, or `-` for leaf code
+/// and addresses in no registered image.
+fn guest_span_text(memory: &GuestMemory, pc: u64) -> String {
+    crate::cpu::guest_function_span(memory, pc).map_or_else(
+        || "-".into(),
+        |(begin, end)| format!("[{begin:#x},{end:#x})"),
+    )
+}
+
+/// Report the bounded guest caller chain for a fault: which guest function
+/// faulted and which return addresses led to it.
+///
+/// The walk is [`crate::cpu::guest_call_chain`]; this only formats it. The
+/// caller reaches it from `emit_fault_diagnostics` after the trace gate, so a
+/// run without fault diagnostics neither walks the stack, reads guest memory
+/// for it nor allocates for it. Frames produced by `.pdata` unwind metadata
+/// are labelled `src=unwind`; the qword-at-RSP fallback is `src=leaf` because
+/// a function without unwind data may keep locals below its return address.
+/// When the walk stops before its depth cap, `[guest-callscan]` lists stack
+/// qwords that are exactly the end of a `call` instruction — candidates only,
+/// since the qword may be stale.
+fn print_guest_call_chain(cpu: &CpuState, memory: &GuestMemory) {
+    let chain = crate::cpu::guest_call_chain(cpu, memory);
+    eprintln!(
+        "[guest-callchain] count={} stop={} rip={:#x} rva={} fn={}",
+        chain.frames.len(),
+        chain.stop,
+        cpu.rip,
+        guest_rva_text(memory, cpu.rip),
+        guest_span_text(memory, cpu.rip),
+    );
+    for (index, frame) in chain.frames.iter().enumerate() {
+        eprintln!(
+            "[guest-callchain] [{}] ret={:#x} rva={} fn={} rsp={:#x} src={}",
+            index + 1,
+            frame.return_address,
+            guest_rva_text(memory, frame.return_address),
+            guest_span_text(memory, frame.return_address),
+            frame.frame_rsp,
+            if frame.from_unwind_metadata {
+                "unwind"
+            } else {
+                "leaf"
+            },
+        );
+    }
+    if chain.scan.is_empty() {
+        return;
+    }
+    eprintln!(
+        "[guest-callscan] count={} note=call-preceded-qwords-unproven",
+        chain.scan.len()
+    );
+    for (index, candidate) in chain.scan.iter().enumerate() {
+        eprintln!(
+            "[guest-callscan] [{}] ret={:#x} rva={} fn={} slot={:#x}",
+            index + 1,
+            candidate.return_address,
+            guest_rva_text(memory, candidate.return_address),
+            guest_span_text(memory, candidate.return_address),
+            candidate.stack_slot,
+        );
     }
 }
 

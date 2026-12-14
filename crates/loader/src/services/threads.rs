@@ -4,9 +4,11 @@
 //!
 //! A guest thread is a CPU context, a guarded stack and a TEB. It is not a host
 //! thread: [`crate::scheduler`] runs one guest thread at a time on one host
-//! thread. Without an attached scheduler `CreateThread` reports
-//! `ERROR_NOT_SUPPORTED`, no thread object exists, and waits behave as they do
-//! for a single thread.
+//! thread. `CreateThread` also succeeds while no scheduler is attached: the
+//! new thread is queued and runs at the next attach (attach does not clear
+//! pre-existing thread entries), matching the reference loaders, which spawn
+//! title threads unconditionally. Waits without an attached scheduler behave
+//! as they do for a single thread.
 
 use super::events::{INFINITE, SYNCHRONIZE, TICKS_PER_MILLI, Waitable, force_semaphore_token};
 use super::{
@@ -55,6 +57,35 @@ fn note_thread_cap_refusal(live: usize, teb: u64) -> u64 {
 fn thread_cap_log_due(refusals: u64) -> bool {
     refusals <= 200 || refusals % 1_000 == 0
 }
+
+/// Offset of `address` inside `range` (`(base, size)`), when it lies in the
+/// half-open image range. The discriminator for the `[bink-thread]` traces:
+/// a thread whose start PC is inside the real `Bink2Scarlett.dll` image is a
+/// DLL-created decode worker, whatever the title-side entry that named it.
+fn bink_range_rva(range: (u64, u64), address: u64) -> Option<u64> {
+    address
+        .checked_sub(range.0)
+        .filter(|offset| *offset < range.1)
+}
+
+/// Whether the `n`-th (1-based) Bink-range thread event earns a `[bink-thread]`
+/// line: the first 64, then every 256th. A run creates at most a few dozen
+/// such threads, so the create/exit pair for every one of them is logged at
+/// the counts a real run produces, while a pathological respawn loop stays
+/// bounded.
+fn bink_thread_trace_due(n: u64) -> bool {
+    n <= 64 || n % 256 == 0
+}
+
+/// Advance one `[bink-thread]` event counter and report (count, due).
+fn bink_thread_trace_tick(counter: &AtomicU64) -> (u64, bool) {
+    let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    (n, bink_thread_trace_due(n))
+}
+
+static BINK_THREAD_CREATE_TRACE: AtomicU64 = AtomicU64::new(0);
+static BINK_THREAD_REFUSED_TRACE: AtomicU64 = AtomicU64::new(0);
+static BINK_THREAD_EXIT_TRACE: AtomicU64 = AtomicU64::new(0);
 /// Stack of a thread created with a zero size.
 pub const DEFAULT_STACK: u64 = 256 * 1024;
 const MAX_STACK: u64 = 8 * 1024 * 1024;
@@ -218,6 +249,11 @@ pub(crate) enum RunState {
 
 pub(crate) struct GuestThread {
     pub(crate) teb: u64,
+    /// Start routine the thread was created with (`main.rip` for the main
+    /// thread). Kept after the first slice so thread-create/exit traces can
+    /// name threads whose start PC lies inside a placed image (the real
+    /// `Bink2Scarlett.dll` decode workers) long after `cpu` moved on.
+    pub(crate) start: u64,
     static_tls_array: Option<u64>,
     /// Taken by the scheduler while the thread runs.
     pub(crate) cpu: Option<CpuState>,
@@ -1165,6 +1201,7 @@ impl ServicesState {
             self.thread_id,
             GuestThread {
                 teb: main.gs_base,
+                start: main.rip,
                 static_tls_array: main
                     .gs_base
                     .checked_add(crate::startup::TEB_TLS_POINTER)
@@ -1391,6 +1428,25 @@ impl ServicesState {
         for base in thread.allocations {
             memory.release_thread_region(base);
         }
+        // Capped exit trace pairing the `[bink-thread] create` line: this is
+        // the point the thread object is signalled, so a guest
+        // `WaitForSingleObject(thread, INFINITE)` join (the DLL's
+        // stop-and-join sequence) completes right after it. Diagnostic only.
+        if let Some(range) = self.bink_image_range(memory)
+            && let Some(rva) = bink_range_rva(range, thread.start)
+        {
+            let (n, due) = bink_thread_trace_tick(&BINK_THREAD_EXIT_TRACE);
+            if due {
+                eprintln!(
+                    "[bink-thread] exit id={id} start={:#x} rva={rva:#x} teb={:#x} code={} range={:#x}+{:#x} n={n}",
+                    thread.start,
+                    thread.teb,
+                    thread.exit.unwrap_or(code),
+                    range.0,
+                    range.1
+                );
+            }
+        }
         self.hooks.signal();
     }
 
@@ -1549,6 +1605,47 @@ impl ServicesState {
         thread.slot.map(|_| Arc::clone(&thread.object))
     }
 
+    /// Actual mapped range `(base, size)` of a placed real
+    /// `Bink2Scarlett.dll`, derived at the moment of the call: the base is the
+    /// module catalog's entry for the name, and the size is the retained
+    /// complete-image span `GuestMemory` recorded for that exact base. Never
+    /// a hardcoded preferred base — placement may fall back within the arena.
+    /// `None` when no real image is placed (fallback-fixture and synthetic
+    /// runs), in which case the `[bink-thread]` traces stay silent instead
+    /// of matching some unrelated module that happens to contain a start PC.
+    fn bink_image_range(&self, memory: &GuestMemory) -> Option<(u64, u64)> {
+        let catalog = {
+            let table = self.threads.lock().expect("guest thread table");
+            table.module_catalog.clone()
+        };
+        let normalized = crate::module_graph::normalize_module_reference("bink2scarlett.dll");
+        let base = catalog.get()?.handle_for_normalized(&normalized)?;
+        let (span_base, size) = memory.phoenix_xxxvi_resource_image_span(base)?;
+        (span_base == base && size > 0).then_some((span_base, size))
+    }
+
+    /// Capped trace for a `CreateThread` refusal whose start PC is inside the
+    /// placed real Bink image. The refusal itself is unchanged; the line only
+    /// separates "the DLL never spawned" from "the spawn was refused here"
+    /// (non-null security attributes or unmodelled creation flags) in a run
+    /// log, which the silent `ERROR_NOT_SUPPORTED`/`ERROR_INVALID_PARAMETER`
+    /// answers otherwise hide.
+    fn trace_bink_create_refused(&self, memory: &GuestMemory, start: u64, reason: &str) {
+        let Some(range) = self.bink_image_range(memory) else {
+            return;
+        };
+        let Some(rva) = bink_range_rva(range, start) else {
+            return;
+        };
+        let (n, due) = bink_thread_trace_tick(&BINK_THREAD_REFUSED_TRACE);
+        if due {
+            eprintln!(
+                "[bink-thread] create-refused reason={reason} start={start:#x} rva={rva:#x} range={:#x}+{:#x} n={n}",
+                range.0, range.1
+            );
+        }
+    }
+
     pub(super) fn create_thread(
         &self,
         teb: u64,
@@ -1574,6 +1671,11 @@ impl ServicesState {
         else {
             return self.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
         };
+        // Real-Bink range for the create trace, resolved before the
+        // object/table locks below (the helper takes the thread-table lock
+        // briefly on its own). `None` on every path without a placed real
+        // Bink image, which silences the trace there.
+        let bink_range = self.bink_image_range(memory);
         let mut objects = self.objects.lock().expect("guest object state");
         let mut table = self.threads.lock().expect("guest thread table");
         let handle = objects.next_handle();
@@ -1660,6 +1762,7 @@ impl ServicesState {
             id,
             GuestThread {
                 teb: base + TEB_OFFSET,
+                start: request.start,
                 static_tls_array: Some(base + TEB_OFFSET + TEB_SIZE),
                 cpu: Some(cpu),
                 run: RunState::Ready,
@@ -1676,6 +1779,31 @@ impl ServicesState {
             },
         );
         table.queue.push_back(id);
+        // Capped lifecycle trace for DLL-created decode workers: a start PC
+        // inside the placed real Bink image (derived above, never a
+        // hardcoded base). `requested` is the guest's `dwStackSize` before
+        // the default/granule rounding `stack` carries, so a run log shows
+        // both what the DLL asked for and what was committed. Diagnostic
+        // only; the create itself is unchanged.
+        let bink_rva = bink_range
+            .and_then(|range| bink_range_rva(range, request.start).map(|rva| (range, rva)));
+        drop(table);
+        drop(objects);
+        if let Some((range, rva)) = bink_rva {
+            let (n, due) = bink_thread_trace_tick(&BINK_THREAD_CREATE_TRACE);
+            if due {
+                eprintln!(
+                    "[bink-thread] create id={id} start={:#x} rva={rva:#x} param={:#x} requested_stack={:#x} stack={stack:#x} suspended={} handle={handle:#x} teb={:#x} range={:#x}+{:#x} n={n}",
+                    request.start,
+                    request.parameter,
+                    request.stack,
+                    u32::from(request.suspended),
+                    base + TEB_OFFSET,
+                    range.0,
+                    range.1
+                );
+            }
+        }
         Ok(handle)
     }
 
@@ -1977,10 +2105,17 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             reservation: flags & STACK_SIZE_PARAM_IS_A_RESERVATION != 0,
             id_output: arg(5)?,
         };
-        if !s.hooks.is_attached() || attributes != 0 {
+        // A detached caller (e.g. a DLL spawning its decode workers during
+        // load, before the first scheduler attach) still gets a real thread:
+        // `create_thread` queues it Ready/suspended and the next attach runs
+        // it. Refusing here made such spawns fail with ERROR_NOT_SUPPORTED
+        // even though the thread table and queue already support them.
+        if attributes != 0 {
+            s.trace_bink_create_refused(memory, request.start, "attributes");
             return s.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
         }
         if flags & !(CREATE_SUSPENDED | STACK_SIZE_PARAM_IS_A_RESERVATION) != 0 {
+            s.trace_bink_create_refused(memory, request.start, "flags");
             return s.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
         }
         s.create_thread(cpu.gs_base, memory, &request)
@@ -2107,6 +2242,107 @@ mod tests {
     }
 
     #[test]
+    fn detached_create_thread_queues_for_next_attach() {
+        // A DLL absent a scheduler (load-time spawn) still gets a real
+        // thread object; it is queued Ready and survives the next attach,
+        // which inserts the main thread without clearing existing entries.
+        let state = ServicesState::new(Arc::new(super::super::MockClock::new(0)));
+        let mut memory = GuestMemory::new();
+        assert!(!state.hooks.is_attached());
+        let handle = state
+            .create_thread(
+                0x3000,
+                &mut memory,
+                &ThreadRequest {
+                    stack: 0,
+                    start: 0x1000,
+                    parameter: 0,
+                    suspended: false,
+                    reservation: false,
+                    id_output: 0,
+                },
+            )
+            .unwrap();
+        assert_ne!(handle, 0);
+        let worker_id = {
+            let table = state.threads.lock().unwrap();
+            let (id, worker) = table
+                .threads
+                .iter()
+                .find(|(_, thread)| thread.slot.is_some())
+                .expect("detached worker is recorded");
+            assert!(matches!(worker.run, RunState::Ready));
+            assert!(table.queue.contains(id));
+            *id
+        };
+        let mut main = CpuState::new(0x1000, 0x2000);
+        main.gs_base = 0x3000;
+        state.attach_scheduler(&main, &memory).unwrap();
+        let table = state.threads.lock().unwrap();
+        assert!(table.threads.contains_key(&worker_id), "worker survives attach");
+        assert!(table.queue.contains(&worker_id), "worker stays queued");
+        drop(table);
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn bink_range_rva_is_half_open_and_trace_due_is_capped() {
+        // Synthetic placed-image range only (never a real run's base): the
+        // half-open rule keeps a start PC at the first byte past the image
+        // from counting as a Bink worker.
+        let range = (0x1_0000_0000u64, 0x44000u64);
+        assert_eq!(bink_range_rva(range, 0x1_0000_0000), Some(0));
+        assert_eq!(
+            bink_range_rva(range, 0x1_0000_0000 + 0x43fff),
+            Some(0x43fff)
+        );
+        assert_eq!(bink_range_rva(range, 0x1_0000_0000 + 0x44000), None);
+        assert_eq!(bink_range_rva(range, 0x1_0000_0000 - 1), None);
+        assert_eq!(bink_range_rva(range, 0), None);
+        // Cap: first 64 events log, then every 256th.
+        assert!(bink_thread_trace_due(1));
+        assert!(bink_thread_trace_due(64));
+        assert!(!bink_thread_trace_due(65));
+        assert!(!bink_thread_trace_due(255));
+        assert!(bink_thread_trace_due(256));
+        assert!(!bink_thread_trace_due(257));
+        assert!(bink_thread_trace_due(512));
+    }
+
+    #[test]
+    fn bink_range_is_none_without_a_placed_real_image() {
+        // No catalog entry and no retained span: the derivation must refuse
+        // rather than guess a base, so synthetic/fixture runs stay silent.
+        let state = ServicesState::new(Arc::new(super::super::MockClock::new(0)));
+        let mut memory = GuestMemory::new();
+        assert_eq!(state.bink_image_range(&memory), None);
+        // The created worker still records its start routine for the exit
+        // trace, even though no trace fires without a placed Bink image.
+        let handle = state
+            .create_thread(
+                0x3000,
+                &mut memory,
+                &ThreadRequest {
+                    stack: 0,
+                    start: 0x1000,
+                    parameter: 0,
+                    suspended: false,
+                    reservation: false,
+                    id_output: 0,
+                },
+            )
+            .unwrap();
+        assert_ne!(handle, 0);
+        let table = state.threads.lock().unwrap();
+        let worker = table
+            .threads
+            .values()
+            .find(|thread| thread.slot.is_some())
+            .expect("worker recorded");
+        assert_eq!(worker.start, 0x1000);
+    }
+
+    #[test]
     fn thread_cap_refusal_is_counted_and_sampled() {
         // Sampling predicate: first 200 refusals log, then every 1,000th.
         assert!(thread_cap_log_due(1));
@@ -2134,6 +2370,7 @@ mod tests {
                     id,
                     GuestThread {
                         teb: 0xF000 + index as u64 * 0x1000,
+                        start: 0,
                         static_tls_array: None,
                         cpu: None,
                         run: RunState::Ready,
@@ -3101,6 +3338,7 @@ mod tests {
                     id,
                     GuestThread {
                         teb: 0xF000 + u64::from(index) * 0x1000,
+                        start: 0,
                         static_tls_array: None,
                         cpu: None,
                         run: RunState::Ready,

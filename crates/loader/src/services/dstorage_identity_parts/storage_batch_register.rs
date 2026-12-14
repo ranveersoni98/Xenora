@@ -41,6 +41,25 @@ fn query(
 /// marker (oracle `POLLING`).
 const HELD_PAGE_POLL_RELEASE: Duration = Duration::from_secs(2);
 
+/// Boundary-trace gate for the DS wait-target discriminator
+/// (`XENORA_DS_REQUEST_TRACE`, the same gate as `[DS-REQUEST]` /
+/// `[DS-DRAIN]`): enqueue-kind, Submit-composition, fence-signal and
+/// pending-poll lines naming the exact signal a guest waits on.
+/// Cached: the status-poll path can run per guest spin iteration.
+/// Total emitted lines are capped by `ds_trace_budget` so a traced
+/// run cannot flood the log through a hot poll/enqueue loop.
+fn ds_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("XENORA_DS_REQUEST_TRACE").is_some())
+}
+
+static DS_TRACE_LINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const DS_TRACE_LINE_CAP: u64 = 16_384;
+
+fn ds_trace_budget() -> bool {
+    DS_TRACE_LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < DS_TRACE_LINE_CAP
+}
+
 fn request(
     f: &mut Factory,
     memory: &GuestMemory,
@@ -140,7 +159,7 @@ fn request(
     };
     if std::env::var_os("XENORA_DS_REQUEST_TRACE").is_some() {
         eprintln!(
-            "[DS-REQUEST] memory={mem} zlib={zlib} bcpack={bcpack} intermediate={intermediate} offset={offset:#x} input={input} output={output}"
+            "[DS-REQUEST] queue={queue:#x} page={page_destination} memory={mem} zlib={zlib} bcpack={bcpack} intermediate={intermediate} offset={offset:#x} input={input} output={output}"
         );
     }
     Ok((
@@ -369,13 +388,34 @@ pub(super) fn register(
                         // (tracked per lane, not per transfer key).
                         // Prefix keys are still collected, but only
                         // to forget them after a published release.
-                        let due_queues: Vec<u64> = queues_holding_marker(&f, a.rcx, index)
-                            .into_iter()
+                        let marker_queues = queues_holding_marker(&f, a.rcx, index);
+                        let due_queues: Vec<u64> = marker_queues
+                            .iter()
+                            .copied()
                             .filter(|&queue| {
                                 poll_due
                                     || f.storage_batch.held_page_expired(queue, hold, now)
                             })
                             .collect();
+                        // Wait-target discriminator: a guest polling
+                        // PENDING forever is otherwise invisible (the
+                        // breaker below logs only when a marker queue
+                        // is due). One line per poll episode start,
+                        // then every 100k polls, naming how many
+                        // queues hold this entry's marker (0 = the
+                        // guest polls a status nobody enqueued).
+                        if ds_trace_enabled()
+                            && (polls == 1 || polls % 100_000 == 0)
+                            && ds_trace_budget()
+                        {
+                            eprintln!(
+                                "[DS-POLL-PENDING] status={:#x} index={index} polls={polls} pending_ms={} marker_queues={} due_queues={}",
+                                a.rcx,
+                                pending_for.as_millis(),
+                                marker_queues.len(),
+                                due_queues.len(),
+                            );
+                        }
                         if !due_queues.is_empty() {
                             if !reported {
                                 log_held_lanes(&f, "a queue holds what the title polls for");
@@ -627,7 +667,12 @@ pub(super) fn register(
                                 }
                                 Command::Copy(transfer)
                             }
-                            Err(hr) => Command::Failed { hr, tag: q(&b, 56) },
+                            Err(hr) => {
+                                if ds_trace_enabled() && ds_trace_budget() {
+                                    eprintln!("[DS-ENQUEUE-FAILED] queue={p:#x} hr={hr:#x} tag={:#x}", q(&b, 56));
+                                }
+                                Command::Failed { hr, tag: q(&b, 56) }
+                            }
                         }
                     }
                     4 => {
@@ -642,6 +687,9 @@ pub(super) fn register(
                         // A re-enqueued entry starts a fresh continuous
                         // pending-poll episode.
                         queued_poll_to_clear = Some((a.rdx, i));
+                        if ds_trace_enabled() && ds_trace_budget() {
+                            eprintln!("[DS-ENQUEUE-STATUS] queue={p:#x} status={:#x} index={i}", a.rdx);
+                        }
                         Command::Marker(a.rdx, i)
                     }
                     5 => {
@@ -649,10 +697,16 @@ pub(super) fn register(
                         if fence != 0 && value != u64::MAX
                             && fence_handlers.is_some_and(|h| h.retain(fence, m))
                         {
+                            if ds_trace_enabled() && ds_trace_budget() {
+                                eprintln!("[DS-ENQUEUE-FENCE] queue={p:#x} fence={fence:#x} value={value}");
+                            }
                             Command::SignalFence(fence, value)
                         } else {
                             static WARN: std::sync::Once = std::sync::Once::new();
                             WARN.call_once(|| eprintln!("[DS-FENCE] skipped unavailable fence {fence:#x} on queue {p:#x}"));
+                            if ds_trace_enabled() && ds_trace_budget() {
+                                eprintln!("[DS-ENQUEUE-FENCE] queue={p:#x} fence={fence:#x} value={value} result=skipped");
+                            }
                             Command::SkippedFence
                         }
                     }
@@ -666,6 +720,34 @@ pub(super) fn register(
                                 _ => None,
                             }).collect()
                         });
+                        if ds_trace_enabled() && ds_trace_budget() {
+                            let lane = f.storage_batch.queues.get(&p);
+                            let queued = lane.map_or(0, |lane| lane.commands.len());
+                            let copies = lane.map_or(0, |lane| {
+                                lane.commands
+                                    .iter()
+                                    .filter(|command| matches!(command, Command::Copy(_)))
+                                    .count()
+                            });
+                            let fences_n = lane.map_or(0, |lane| {
+                                lane.commands
+                                    .iter()
+                                    .filter(|command| {
+                                        matches!(
+                                            command,
+                                            Command::SignalFence(..) | Command::SkippedFence
+                                        )
+                                    })
+                                    .count()
+                            });
+                            let events_n = lane.map_or(0, |lane| {
+                                lane.commands
+                                    .iter()
+                                    .filter(|command| matches!(command, Command::SetEvent(_)))
+                                    .count()
+                            });
+                            eprintln!("[DS-SUBMIT] queue={p:#x} queued={queued} copies={copies} markers={} fences={fences_n} events={events_n}", markers.len());
+                        }
                         drain(&mut f, m, p, false, &service)?;
                         // Only a drain that actually emptied the
                         // lane (markers published, nothing requeued
@@ -675,10 +757,16 @@ pub(super) fn register(
                         if lane_is_empty(&f, p) {
                             f.storage_batch.clear_held_pages(p);
                         }
+                        let markers_total = markers.len();
+                        let mut markers_published = 0usize;
                         for (status, index) in markers {
                             if marker_published_on_lane(&f, p, status, index) {
+                                markers_published += 1;
                                 f.storage_batch.clear_status_poll(status, index);
                             }
+                        }
+                        if ds_trace_enabled() && ds_trace_budget() {
+                            eprintln!("[DS-SUBMIT-DONE] queue={p:#x} held={} markers_published={markers_published}/{markers_total}", f.storage_batch.queues.get(&p).map_or(0, |lane| lane.commands.len()));
                         }
                         return Ok(0)
                     }
@@ -697,12 +785,18 @@ pub(super) fn register(
                         // Cancelled copies are no longer held reads;
                         // drop the batch clock if none remain queued.
                         f.storage_batch.forget_held_page_if_none_queued(p);
+                        if lane_is_empty(&f, p) {
+                            f.storage_batch.forget_deferred(p);
+                        }
                         return Ok(0)
                     }
                     12 => {
                         let Ok(event) = retain_event(&service, a.rdx) else {return Ok(CIV_INVALIDARG)};
                         if std::env::var_os("XENORA_EVENT_TRACE").is_some_and(|v| v == "1") {
                             eprintln!("[event-trace] DS QueueSetEvent queue={p:#x} handle={:#x} event_ptr={:p}", a.rdx, event);
+                        }
+                        if ds_trace_enabled() && ds_trace_budget() {
+                            eprintln!("[DS-ENQUEUE-EVENT] queue={p:#x} handle={:#x} event_ptr={:p}", a.rdx, event);
                         }
                         Command::SetEvent(event)
                     }
@@ -768,7 +862,11 @@ fn capture_watchdog_memory(m: &GuestMemory) {
 /// Spawn the held-batch watchdog once per process (mirroring the
 /// oracle's independent release thread): every second, expire held
 /// PAGE_DESTINATION batches past the hold delay and drain them,
-/// whether or not the guest makes another DS call. This matters
+/// whether or not the guest makes another DS call. The same tick
+/// retries lanes whose last drain ended staging/publish-deferred
+/// (`[DS-DEFER-RETRY]`): a deferred fence/event/marker publication
+/// strands a guest parked INFINITE on that signal, because no
+/// further DS call from it will ever retry the drain. This matters
 /// when the guest main thread parks INFINITE on an event the DS
 /// completion should set: no poll/Query/Enqueue would ever recur
 /// to evaluate the timed release, and the event would never fire.
@@ -805,13 +903,15 @@ fn spawn_held_watchdog(shared: &Arc<Mutex<Factory>>, state: &Arc<super::super::S
                 };
                 let hold = held_page_hold_delay();
                 let now = Instant::now();
+                let deferred = f.storage_batch.deferred_queues();
                 let due: Vec<u64> = f
                     .storage_batch
                     .queues
                     .iter()
                     .filter(|(queue, lane)| {
                         !lane.closed
-                            && f.storage_batch.held_page_expired(**queue, hold, now)
+                            && (f.storage_batch.held_page_expired(**queue, hold, now)
+                                || deferred.contains(queue))
                     })
                     .map(|(queue, _)| *queue)
                     .collect();
@@ -830,6 +930,11 @@ fn spawn_held_watchdog(shared: &Arc<Mutex<Factory>>, state: &Arc<super::super::S
                             "[DS-HELD-RELEASE] queue={queue:#x} reason=watchdog timed hold expired"
                         );
                     }
+                    if deferred.contains(&queue) {
+                        eprintln!(
+                            "[DS-DEFER-RETRY] queue={queue:#x} reason=watchdog retrying deferred drain"
+                        );
+                    }
                     match drain(&mut f, &mut memory, queue, false, &service) {
                         Ok(()) => {
                             drained_any = true;
@@ -837,9 +942,12 @@ fn spawn_held_watchdog(shared: &Arc<Mutex<Factory>>, state: &Arc<super::super::S
                                 f.storage_batch.clear_held_pages(queue);
                             }
                         }
-                        Err(error) => eprintln!(
-                            "[DS-HELD-RELEASE] queue={queue:#x} watchdog release failed ({error:?}); held reads stay queued"
-                        ),
+                        Err(error) => {
+                            f.storage_batch.forget_deferred(queue);
+                            eprintln!(
+                                "[DS-HELD-RELEASE] queue={queue:#x} watchdog release failed ({error:?}); held reads stay queued"
+                            );
+                        }
                     }
                 }
                 if drained_any {

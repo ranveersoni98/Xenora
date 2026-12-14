@@ -454,13 +454,22 @@ impl GraphicsContext {
                 (3, 0) if u.descriptor_words == 4 => {
                     // Buffer (structured/raw) SRV read by s_buffer_load: the
                     // used record's 4 descriptor dwords distinguish it from
-                    // the 8-dword sampled-texture SRVs the texture plan
+                    // the 8-dword sampled-textured SRVs the texture plan
                     // consumes. Provenance is the matching table root plus
-                    // a kind-0 range in the bound root signature declaring
-                    // this register; the quad is bound as a scalar-buffer
-                    // snapshot like a table CBV, and draw-time resolution
-                    // checks the actual heap descriptor kind at this slot
-                    // (a texture SRV there rejects).
+                    // the native slot computation; the quad is bound as a
+                    // scalar-buffer snapshot like a table CBV, and draw-time
+                    // resolution checks the actual heap descriptor kind at
+                    // this slot (a texture SRV there rejects).
+                    //
+                    // V88 (macbox-gdk oracle, emit/lower.rs used_kind +
+                    // heap_index): binding identity is (table root, SGPR,
+                    // table_offset_dwords) only. RTS0 space-1 registers and
+                    // FSSM used-record registers are different numberings, so
+                    // revalidating the register against declared ranges
+                    // refused every pipeline of this shape (record 80: 661x;
+                    // splash root declares only a CBV range, no kind-0
+                    // range exists to match). Draw-time heap-kind checks
+                    // remain the enforcement point.
                     if indexed.contains(&u.user_data) {
                         return Err(phoenix_v44_unsupported(&format!(
                             "V46 indexed buffer SRV load is unproven sgpr={} register={} stride={}",
@@ -488,27 +497,42 @@ impl GraphicsContext {
                         .get(parameter)
                         .ok_or(GraphicsError::InvalidDescriptor)?;
                     let Binding::Table(ranges) = &p.binding else {
-                        return Err(GraphicsError::InvalidDescriptor);
+                        return Err(phoenix_v88_invalid(
+                            "buf-srv-not-table",
+                            format!(
+                                "stage={} register={} root_slot={} binding={:?}",
+                                record.slot, u.register, u.root_slot, p.binding
+                            ),
+                        ));
                     };
                     let r = phoenix_v46_matching_root(record, u)?;
                     if !matches!(r.words, 1 | 2) {
                         return Err(phoenix_v61_invalid());
                     }
-                    if !ranges.iter().any(|range| {
-                        range.kind == 0
-                            && matches!(range.flags, 0 | 1)
-                            && u.register >= range.register
-                            && u.register - range.register < range.count
-                    }) {
-                        return Err(GraphicsError::InvalidDescriptor);
-                    }
-                    let offset = phoenix_v64_native_slot(
+                    let offset = match phoenix_v64_native_slot(
                         layout,
                         parameter,
                         u.table_offset_dwords,
                         visibility,
                         false,
-                    )?;
+                    ) {
+                        Ok(offset) => offset,
+                        Err(GraphicsError::InvalidDescriptor) => {
+                            return Err(phoenix_v88_invalid(
+                                "buf-srv-slot",
+                                format!(
+                                    "stage={} register={} dw={} visibility={} param_visibility={:?} ranges={:?}",
+                                    record.slot,
+                                    u.register,
+                                    u.table_offset_dwords,
+                                    visibility,
+                                    p.visibility,
+                                    ranges
+                                ),
+                            ));
+                        }
+                        Err(other) => return Err(other),
+                    };
                     phoenix_v64_trace(record.slot, u, offset);
                     if is_dynamic_scalar {
                         Self::phoenix_v44_push_binding(
@@ -932,6 +956,10 @@ impl GraphicsContext {
             .map_err(GraphicsError::Unsupported)?;
         let ploads =
             xenora_shader::phoenix_v70_load_resources(pixel).map_err(GraphicsError::Unsupported)?;
+        // PHOENIX_XBOX_IMMEDIATE_SAMPLER: proven immediate sampler quads
+        // in the PS code, keyed by sampler SGPR quad.
+        let p_immediate_samplers = xenora_shader::phoenix_immediate_sampler_words(pixel)
+            .map_err(GraphicsError::Unsupported)?;
         // 4-dword buffer SRVs bound by the stage as scalar buffers are not
         // sampled resources: remove exactly those used entries (with their
         // origin indices remapped) from the record handed to the texture
@@ -966,6 +994,7 @@ impl GraphicsContext {
             &vdynamic_srvs,
             &vloads,
             &vs_texture_origins,
+            &[],
         )
         .map_err(|e| phoenix_v61_context("VS texture plan", vs, layout, e))?;
         let (ps_texture_record, ps_texture_origins) = without_bound_buffer_srvs(ps, &p, &porigins);
@@ -977,6 +1006,7 @@ impl GraphicsContext {
             &pdynamic_srvs,
             &ploads,
             &ps_texture_origins,
+            &p_immediate_samplers,
         )
         .map_err(|e| phoenix_v61_context("PS texture plan", ps, layout, e))?;
         p.descriptor_origin_slots.extend(texture_origin_slots);
@@ -1263,10 +1293,12 @@ impl GraphicsContext {
         );
         self.bump_rdna2_pipelines_version();
         self.milestone_pipelines_created = self.milestone_pipelines_created.saturating_add(1);
-        eprintln!(
-            "[PHOENIX-V44-PSO] registered explicit pipeline handle={} color={color}",
-            handle.to_u64()
-        );
+        if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+            eprintln!(
+                "[PHOENIX-V44-PSO] registered explicit pipeline handle={} color={color}",
+                handle.to_u64()
+            );
+        }
         Ok(handle)
     }
 
@@ -1317,8 +1349,55 @@ impl GraphicsContext {
         if bytes as usize > window {
             return Err(GraphicsError::InvalidDescriptor);
         }
+        // Snapshot source selection mirrors presentation's live-guest
+        // read (`presentation.rs`): the effective guest backing (bound
+        // address, or a proven whole-resource mapping) is live-read;
+        // only a resource with neither is read from its host shadow.
+        // For buffers the proven-mapping arm never fires today
+        // (`proven_mapped_guest_backing` is Texture2D-only), so this is
+        // the bound address exactly as `read_resource` used, spelled
+        // through the one shared definition instead of the field.
+        // Capacity inside the read is `max(data.len(), shadow_len)`, so
+        // a bind-dropped shadow (empty `data`, retained `shadow_len`)
+        // still live-reads instead of erroring or zeroing.
+        let backing = self.effective_guest_backing_addr(handle);
         let mut out = vec![0; window];
-        Self::read_resource(r, memory, offset, &mut out[..bytes as usize])?;
+        Self::read_resource_with_backing(r, memory, offset, &mut out[..bytes as usize], backing)?;
+        // Capped loud trace (wr109 follow-up): wr108/wr109 present
+        // all-zero frames while draws execute, and the pixel shader
+        // multiplies its interpolated colour by 16 bytes at CBV+0x20.
+        // No log line recorded the constant bytes actually snapshotted,
+        // so a zero tint could not be attributed to the guest bytes at
+        // the CBV offset, the shadow, or a wrong source. This line
+        // names all three for the next run; `tint` is the +0x20 window
+        // when the snapshot covers it.
+        {
+            static SNAPSHOT_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let enabled =
+                *SNAPSHOT_TRACE.get_or_init(|| std::env::var_os("XENORA_SLOT86_TRACE").is_some());
+            if enabled {
+                static SNAPSHOT_COUNT: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                if SNAPSHOT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 256 {
+                    let copied = &out[..bytes as usize];
+                    let nonzero = copied.iter().filter(|b| **b != 0).count();
+                    let head = &copied[..copied.len().min(32)];
+                    let tint = (copied.len() >= 48)
+                        .then(|| format!("{:02x?}", &copied[32..48]))
+                        .unwrap_or_else(|| "-".into());
+                    let source = match backing {
+                        Some(addr) => format!("backing@{addr:#x}"),
+                        None => "shadow".into(),
+                    };
+                    eprintln!(
+                        "[PHOENIX-V44-CBV-SNAPSHOT] resource={} offset={offset} bytes={bytes} nonzero={nonzero} source={source} first32={head:02x?} tint32_48=[{tint}] data_len={} shadow_len={}",
+                        handle.id,
+                        r.data.len(),
+                        r.shadow_len,
+                    );
+                }
+            }
+        }
         Ok(out)
     }
     fn phoenix_v44_constants(
@@ -1386,6 +1465,19 @@ impl GraphicsContext {
         let mut streams = Vec::with_capacity(plan.bindings.len());
         let mut deferred = Vec::with_capacity(plan.bindings.len());
         for b in &plan.bindings {
+            // Diagnostic: name the binding being resolved so a draw-time
+            // InvalidDescriptor can be attributed to one source (the last
+            // binding logged before the reject). Trace-gated, throttled.
+            if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                static CONST_TRACE: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                if CONST_TRACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 256 {
+                    eprintln!(
+                        "[PHOENIX-V44-CONST] metal={} vis={} bytes={} source={:?}",
+                        b.metal, b.visibility, b.bytes, b.source
+                    );
+                }
+            }
             let table_offset = phoenix_v44_check_binding(layout, b)?;
             let bytes = match b.source {
                 // Resolved below, once every root-constant stream exists.
@@ -1453,15 +1545,21 @@ impl GraphicsContext {
                         // real bytes (at most 64 KiB) and never read neighbouring
                         // guest memory; the shader bounds-checks the window.
                         let (handle, off) = self.translate_gpu_address(device, addr, 4)?;
-                        let len = self
+                        // Capacity is `max(data.len(), shadow_len)`, the
+                        // same definition the snapshot read below uses
+                        // (`read_resource_with_backing`): a bind-dropped
+                        // shadow has empty `data` but the full logical
+                        // span is guest-readable, so sizing the window
+                        // from `data.len()` alone refused it outright.
+                        let res = self
                             .resources
                             .get(&handle)
-                            .ok_or(GraphicsError::InvalidResourceHandle)?
-                            .data
-                            .len();
-                        let available = u32::try_from(len.saturating_sub(off).min(65536))
-                            .map_err(|_| GraphicsError::InvalidDescriptor)?
-                            & !3;
+                            .ok_or(GraphicsError::InvalidResourceHandle)?;
+                        let capacity = (res.data.len() as u64).max(res.shadow_len);
+                        let available =
+                            u32::try_from(capacity.saturating_sub(off as u64).min(65536))
+                                .map_err(|_| GraphicsError::InvalidDescriptor)?
+                                & !3;
                         if available == 0 || b.bytes != 65536 {
                             return Err(GraphicsError::InvalidDescriptor);
                         }
@@ -1502,7 +1600,7 @@ impl GraphicsContext {
                             descriptor_offset: table_offset
                                 .ok_or(GraphicsError::InvalidDescriptor)?,
                         },
-                        Some(heap_id),
+                        None,
                     )?;
                     match d {
                         Descriptor::Cbv {
@@ -1565,6 +1663,133 @@ impl GraphicsContext {
                 }
                 PhoenixV44Source::TableCbv { parameter, .. }
                 | PhoenixV44Source::NativeTableCbv { parameter, .. } => {
+                    if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                        static CBV_ENTRY_TRACE: std::sync::atomic::AtomicUsize =
+                            std::sync::atomic::AtomicUsize::new(0);
+                        let trace_seq = CBV_ENTRY_TRACE
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if trace_seq < 64 {
+                            let decoded = st.bindings.tables[parameter]
+                                .and_then(|h| self.decode_gpu_descriptor_handle(h.0));
+                            eprintln!(
+                                "[PHOENIX-V44-CBV-ENTRY] parameter={parameter} srv_heap={:?} sampler_heap={:?} table_base={:?} decoded={decoded:?}",
+                                st.bindings.srv_heap,
+                                st.bindings.sampler_heap,
+                                st.bindings.tables[parameter]
+                            );
+                            if let Some((h, idx)) = decoded {
+                                let slot_kind = self
+                                    .descriptor_heaps
+                                    .get(&h.id)
+                                    .map(|heap| match heap.slots.get(idx as usize) {
+                                        Some(Descriptor::Cbv { size, .. }) => {
+                                            format!("Cbv size={size}")
+                                        }
+                                        Some(Descriptor::Srv { .. }) => "Srv".into(),
+                                        Some(Descriptor::NullCbv) => "NullCbv".into(),
+                                        Some(other) => format!("{other:?}"),
+                                        None => "EMPTY".into(),
+                                    })
+                                    .unwrap_or_else(|| "no-heap".into());
+                                let mut rec = [0u8; 32];
+                                let read_ok = self
+                                    .descriptor_heaps
+                                    .get(&h.id)
+                                    .and_then(|heap| heap.cpu_base)
+                                    .map(|base| {
+                                        memory
+                                            .read_bytes(
+                                                base + u64::from(idx) * 32,
+                                                &mut rec,
+                                            )
+                                            .is_ok()
+                                    })
+                                    .unwrap_or(false);
+                                eprintln!(
+                                    "[PHOENIX-V44-CBV-SLOT] heap={} slot={} host={} read_ok={} record={rec:02x?}",
+                                    h.id, idx, slot_kind, read_ok
+                                );
+                                if let Some(heap1047) = self
+                                    .descriptor_heaps
+                                    .get(&1047)
+                                {
+                                    eprintln!(
+                                        "[PHOENIX-V44-CBV-1047] slot18={:?}",
+                                        heap1047.slots.get(18)
+                                    );
+                                }
+                                {
+                                    let mut shown = 0usize;
+                                    for heap in self.descriptor_heaps.values() {
+                                        for slot_idx in 0..heap.slots.len() {
+                                            if let Some(slot @ Descriptor::Cbv { .. }) =
+                                                heap.slots.get(slot_idx)
+                                            {
+                                                if shown < 64 {
+                                                    eprintln!(
+                                                        "[PHOENIX-V44-CBV-ANY] heap={} slot={} {slot:?}",
+                                                        heap.handle.id, slot_idx
+                                                    );
+                                                }
+                                                shown += 1;
+                                            }
+                                        }
+                                    }
+                                    eprintln!("[PHOENIX-V44-CBV-ANY-COUNT] total={shown}");
+                                }
+                                if let Some(cpu_base) = self
+                                    .descriptor_heaps
+                                    .get(&h.id)
+                                    .and_then(|heap| heap.cpu_base)
+                                {
+                                    for near in idx.saturating_sub(8192)..idx + 8192 {
+                                        let mut crec = [0u8; 32];
+                                        if memory
+                                            .read_bytes(
+                                                cpu_base + u64::from(near) * 32,
+                                                &mut crec,
+                                            )
+                                            .is_ok()
+                                            && crec[12..16] == [0x3c, 0x40, 0x02, 0x00]
+                                        {
+                                            eprintln!(
+                                                "[PHOENIX-V44-CBV-TAG] heap={} slot={} record={crec:02x?}",
+                                                h.id, near
+                                            );
+                                        }
+                                    }
+                                    for near in idx.saturating_sub(2)..idx + 18 {
+                                        let mut nrec = [0u8; 32];
+                                        if memory
+                                            .read_bytes(
+                                                cpu_base + u64::from(near) * 32,
+                                                &mut nrec,
+                                            )
+                                            .is_ok()
+                                            && !nrec.iter().all(|b| *b == 0)
+                                        {
+                                            eprintln!(
+                                                "[PHOENIX-V44-CBV-NEAR] heap={} slot={} record={nrec:02x?}",
+                                                h.id, near
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            if trace_seq == 0 {
+                                for heap in self.descriptor_heaps.values() {
+                                    eprintln!(
+                                        "[PHOENIX-V44-CBV-POOL] heap={} range_base={:?} len={} cpu_base={:?} type={:?}",
+                                        heap.handle.id,
+                                        heap.range_base,
+                                        heap.slots.len(),
+                                        heap.cpu_base,
+                                        heap.heap_type
+                                    );
+                                }
+                            }
+                        }
+                    }
                     let heap_id = st
                         .bindings
                         .srv_heap
@@ -1583,8 +1808,24 @@ impl GraphicsContext {
                             descriptor_offset: table_offset
                                 .ok_or(GraphicsError::InvalidDescriptor)?,
                         },
-                        Some(heap_id),
+                        None,
                     )?;
+                    if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                        static CBV_TRACE: std::sync::atomic::AtomicUsize =
+                            std::sync::atomic::AtomicUsize::new(0);
+                        if CBV_TRACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                            let kind = match &d {
+                                Descriptor::Cbv { size, .. } => format!("Cbv size={size}"),
+                                Descriptor::Srv { .. } => "Srv".into(),
+                                Descriptor::Sampler(_) => "Sampler".into(),
+                                other => format!("{other:?}"),
+                            };
+                            eprintln!(
+                                "[PHOENIX-V44-CBV] parameter={parameter} heap={heap_id} table_base={:?} desc={kind}",
+                                st.bindings.tables[parameter]
+                            );
+                        }
+                    }
                     match d {
                         Descriptor::Cbv {
                             resource,
@@ -1690,7 +1931,7 @@ impl GraphicsContext {
                     parameter,
                     descriptor_offset: slot,
                 },
-                Some(heap_id),
+                None,
             )?;
             let Descriptor::Cbv {
                 resource,
@@ -1700,18 +1941,27 @@ impl GraphicsContext {
             else {
                 return Err(GraphicsError::InvalidDescriptor);
             };
-            if size == 0 || size > 65536 || size < required_bytes || b.bytes != 65536 {
+            if size == 0 || size < required_bytes || b.bytes != 65536 {
                 return Err(GraphicsError::InvalidDescriptor);
             }
-            // Only actual view bytes; the shader bounds-checks the window.
+            // Size the window from the resolved descriptor extent instead
+            // of rejecting views over 64 KiB: the window covers every
+            // required byte (`size >= required_bytes` above) plus the
+            // legacy 64 KiB slack, but never the whole view, so an
+            // oversize guest CBV does not force an unbounded per-draw
+            // copy. At or below 64 KiB this is exactly the old window
+            // (copy `size`, zero-padded to 65536); a read outside the
+            // resource still fails loud in `phoenix_v44_buffer_window`.
+            let window_len = (required_bytes as usize).max(65536);
+            let copy_bytes = (size as usize).min(window_len);
             let window = self.phoenix_v44_buffer_window(
                 memory,
                 device,
                 resource,
                 usize::try_from(view).map_err(|_| GraphicsError::InvalidDescriptor)?,
-                size,
+                u32::try_from(copy_bytes).map_err(|_| GraphicsError::InvalidDescriptor)?,
                 ResourceStates::VERTEX_AND_CONSTANT_BUFFER.0,
-                65536,
+                window_len,
             )?;
             // Cached per process (submit_sync.rs census pattern): this
             // runs per draw, and a per-draw `var_os` locks the environment.
@@ -1723,13 +1973,55 @@ impl GraphicsContext {
                     std::sync::atomic::AtomicUsize::new(0);
                 if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
                     eprintln!(
-                        "[PHOENIX-V66-DYNAMIC-DRAW] parameter={parameter} index={value:#x} byte={byte:#x} slot={slot} size={size}"
+                        "[PHOENIX-V66-DYNAMIC-DRAW] parameter={parameter} index={value:#x} byte={byte:#x} slot={slot} size={size} window={window_len} copy={copy_bytes}"
                     );
                 }
             }
             streams[i].bytes = window;
         }
         Ok(streams)
+    }
+
+    /// Expand triangle-strip vertex ids to triangle-list ids via
+    /// `triangle_strip_positions`: raw ids `[a, b, c, d, ...]` become
+    /// `[a, b, c, c, b, d, ...]`. Fewer than three ids expand to none.
+    /// Repeated ids (degenerate strip seams) stay repeated, so seam
+    /// triangles remain degenerate in the list.
+    fn expand_strip_vertex_ids(ids: &[usize]) -> Vec<usize> {
+        // Draw callers cap the raw count at 65535 before staging; a
+        // longer slice would map only its first `u32::MAX` ids.
+        let count = u32::try_from(ids.len()).unwrap_or(u32::MAX);
+        let mut out = Vec::with_capacity(ids.len().saturating_sub(2) * 3);
+        for [a, b, c] in triangle_strip_positions(count) {
+            out.push(ids[a as usize]);
+            out.push(ids[b as usize]);
+            out.push(ids[c as usize]);
+        }
+        out
+    }
+
+    /// Decode one index from the bound view and apply the signed base
+    /// vertex (single-index form of `resolve_triangle_indices`, for
+    /// triangle-strip staging, which resolves every raw index before
+    /// expanding or copying any vertex).
+    fn resolve_single_index(
+        memory: &GuestMemory,
+        (index_res, index_offset, format): (&GraphicsResource, usize, IndexFormat),
+        (at, base_vertex): (u32, i32),
+    ) -> Result<usize, GraphicsError> {
+        let size = format.size();
+        let mut raw = [0u8; 4];
+        let first = (at as usize)
+            .checked_mul(size)
+            .and_then(|bytes| bytes.checked_add(index_offset))
+            .ok_or(GraphicsError::IndexOutOfRange)?;
+        Self::read_resource(index_res, memory, first, &mut raw[..size])?;
+        let index = match format {
+            IndexFormat::R16Uint => u32::from(u16::from_le_bytes(raw[..2].try_into().unwrap())),
+            IndexFormat::R32Uint => u32::from_le_bytes(raw),
+        };
+        usize::try_from(i64::from(index) + i64::from(base_vertex))
+            .map_err(|_| GraphicsError::IndexOutOfRange)
     }
 
     /// Complete rectangle-list vertices to a triangle list, input space.
@@ -1981,6 +2273,130 @@ impl GraphicsContext {
         )
     }
 
+    /// Loud, capped trace for a V44 draw that resolved its constant
+    /// (and sampled) views but then failed before completing. On the
+    /// wr105 fault the last line before `InvalidDescriptor` was the
+    /// CBV resolution, with no sampled-fail, draw-reject or completion
+    /// trace in between, so every silent post-resolution exit in
+    /// `phoenix_v44_draw_explicit_impl` names itself here. The error
+    /// itself is returned unchanged by every caller.
+    fn phoenix_v44_postconst_fail_trace(check: &str, detail: String) {
+        static TRACE_COUNT: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        if TRACE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+            eprintln!("[PHOENIX-V44-POSTCONST-FAIL] check={check} {detail}");
+        }
+    }
+
+    /// Capped hash of one V44 render output (the V44 analogue of the
+    /// V36-only `PHOENIX-DIAG-DRAW-CONTENT`): varied output here means
+    /// the draw itself produced content and any black frame is
+    /// downstream (commit/present); uniform output here localises the
+    /// loss to staging, depth, blend or sampling upstream.
+    fn phoenix_v44_pixels_trace(pixels: &[u8], color: u32, vertices: u32) {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if seq > 6 && seq % 120 != 0 {
+            return;
+        }
+        let mut hash = 0xcbf29ce484222325u64;
+        let mut varied = false;
+        let mut nonzero = 0usize;
+        if let Some(first) = pixels.get(..4) {
+            for p in pixels.chunks_exact(4) {
+                varied |= p != first;
+                nonzero += usize::from(p.iter().any(|&b| b != 0));
+            }
+        }
+        for &b in pixels {
+            hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
+        }
+        eprintln!(
+            "[PHOENIX-V44-DRAW-CONTENT] seq={seq} color={color} vertices={vertices} hash={hash:016x} varied={varied} nonzero_texels={nonzero} first_texel={:?} bytes={}",
+            pixels.get(..4),
+            pixels.len()
+        );
+    }
+
+    /// Admission for the single-target presentable RGBA8 (DXGI 28)
+    /// branch of `phoenix_v44_draw_explicit_impl`. Mirrors the
+    /// predecessor V36 single-target guard in
+    /// `phoenix_v36_draw_pulling` (pipelines.rs): a guest-backed
+    /// target is admitted because the branch only seeds the renderer
+    /// from the host shadow and commits through
+    /// `phoenix_v36_commit_draw`, which materializes a dropped
+    /// shadow before writing the frame into it; a render-produced
+    /// plane is then presented from that shadow (presentation never
+    /// substitutes guest bytes for a render-produced resource).
+    /// Capacity is `max(data.len(), shadow_len)`, so a bind-dropped
+    /// shadow (empty `data`, full `shadow_len`) is admitted with a
+    /// zero seed exactly as the predecessor admitted it, while a
+    /// target whose logical shadow is genuinely short still refuses.
+    /// The wr106 fault was this guard rejecting resource 1036 (every
+    /// term passing except a former `guest_backing_addr.is_some()`
+    /// term that the predecessor never had).
+    fn phoenix_v44_color28_target_ok(
+        r: &GraphicsResource,
+        device: GraphicsHandle,
+        viewport: (usize, usize),
+        total: usize,
+        swizzled: bool,
+    ) -> bool {
+        r.device == device
+            && r.dxgi_format == 28
+            && r.texture_format == Some(TextureFormat::Rgba8Unorm)
+            && r.state == ResourceStates::RENDER_TARGET
+            && r.desc.dimension == ResourceDimension::Texture2D
+            && r.desc.depth_or_array_size == 1
+            && r.desc.mip_levels == 1
+            && r.desc.width == viewport.0 as u64
+            && r.desc.height as usize == viewport.1
+            && (r.data.len() as u64).max(r.shadow_len) as usize >= total
+            && !swizzled
+    }
+
+    /// Admission for the retained-token (MSAA-registry) form of the
+    /// color28 branch below. Placed resources created through
+    /// `create_phoenix_v16_msaa` live only in `phoenix_v16_msaa`, never
+    /// in `resources`, so the ordinary-resource lookup above cannot
+    /// admit them; the predecessor V36 retained RGBA path
+    /// (`phoenix_v36_draw_pulling`, pipelines.rs) admits the same
+    /// shape from that registry. Terms mirror that predecessor
+    /// (device, format 28 from the placement clear word, single
+    /// sample, one mip, viewport extent, full capacity, live placed
+    /// span) plus the byte-exact token read/write callbacks' own
+    /// 4096-per-dimension bound (`phoenix_v370_read_color` /
+    /// `phoenix_v370_write_bgra` refuse larger textures), so an
+    /// over-bound token refuses here with a trace instead of failing
+    /// inside the backend. `span_ok` is the caller's physical-span
+    /// or sparse-backing proof for the placement, kept as a parameter
+    /// so this predicate stays pure like its sibling above. The
+    /// wr108 fault was this shape reaching the branch: resource
+    /// 27800 (3840x2160, format 28) existed only as a retained token,
+    /// `resources.get` missed, and the silent `InvalidResourceHandle`
+    /// killed the guest thread.
+    fn phoenix_v44_color28_msaa_target_ok(
+        e: &PhoenixV16MsaaEntry,
+        device: GraphicsHandle,
+        viewport: (usize, usize),
+        total: usize,
+        swizzled: bool,
+        span_ok: bool,
+    ) -> bool {
+        e.device == device
+            && u32::from_le_bytes(e.desc.clear[..4].try_into().unwrap()) == 28
+            && !e.desc.depth
+            && e.desc.samples == 1
+            && e.desc.mip_levels == 1
+            && e.desc.width == viewport.0
+            && e.desc.height == viewport.1
+            && e.desc.bytes as usize >= total
+            && viewport.0 <= 4096
+            && viewport.1 <= 4096
+            && span_ok
+            && !swizzled
+    }
+
     /// `memory_mut` is non-null only on the Live submit path. SAFETY for
     /// callers: the pointer is derived from the caller's exclusive
     /// `&mut GuestMemory`; all reads through `memory` complete before
@@ -2003,9 +2419,27 @@ impl GraphicsContext {
             .as_ref()
             .ok_or(GraphicsError::InvalidDescriptor)?;
         let abi = entry.abi.as_ref().ok_or(GraphicsError::InvalidDescriptor)?;
-        if entry.device != device || count == 0 || count % 3 != 0 || count > 65535 {
+        // Console list topology 5 (triangle strip) arrives with its
+        // raw vertex/index count and expands to `(count - 2) * 3`
+        // list vertices at staging below; every other topology keeps
+        // the complete-triangle count gate. The expanded count is
+        // held to the same 65535 cap as a list count.
+        let strip = st.primitive_topology == 5;
+        if entry.device != device
+            || count == 0
+            || count > 65535
+            || (!strip && count % 3 != 0)
+            || (strip && count < 3)
+            || (strip && (count - 2).checked_mul(3).is_none_or(|n| n > 65535))
+        {
             return Err(GraphicsError::InvalidDescriptor);
         }
+        if strip && plan.topology == crate::pipeline_stream::PrimitiveTopology::RectList {
+            return Err(GraphicsError::Unsupported(
+                "V44 triangle-strip with RectList pipeline",
+            ));
+        }
+        let out_count = if strip { (count - 2) * 3 } else { count };
         let vb = abi
             .vertex_buffers
             .first()
@@ -2014,13 +2448,26 @@ impl GraphicsContext {
         if stride == 0 || st.vertex_stride < stride {
             return Err(GraphicsError::InvalidDescriptor);
         }
-        let vh = st
-            .vertex_resource
-            .ok_or(GraphicsError::InvalidResourceHandle)?;
-        let vr = self
-            .resources
-            .get(&vh)
-            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        let vh = st.vertex_resource.ok_or_else(|| {
+            Self::phoenix_v44_postconst_fail_trace(
+                "vertex_resource_unbound",
+                format!(
+                    "target={:?} viewport={:?} color={} count={count}",
+                    st.target_handle, st.viewport, plan.color
+                ),
+            );
+            GraphicsError::InvalidResourceHandle
+        })?;
+        let vr = self.resources.get(&vh).ok_or_else(|| {
+            Self::phoenix_v44_postconst_fail_trace(
+                "vertex_resource_missing",
+                format!(
+                    "vertex={vh:?} target={:?} viewport={:?} color={}",
+                    st.target_handle, st.viewport, plan.color
+                ),
+            );
+            GraphicsError::InvalidResourceHandle
+        })?;
         if vr.device != device
             || vr.desc.dimension != ResourceDimension::Buffer
             || st.target_handle == Some(vh)
@@ -2030,19 +2477,34 @@ impl GraphicsContext {
         {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
-        // Gather into the exact-sized staging buffer. The non-indexed path
-        // streams the id range directly instead of materialising an `ids`
-        // Vec (same reads, same order, same checked end); the indexed path
-        // still resolves every index before copying any vertex, so its
-        // error order is unchanged.
+        // Gather into the exact-sized staging buffer. The non-indexed list
+        // path streams the id range directly instead of materialising an
+        // `ids` Vec (same reads, same order, same checked end); the indexed
+        // path still resolves every index before copying any vertex, so its
+        // error order is unchanged. Strip draws (either path) resolve
+        // every raw id, expand it with `expand_strip_vertex_ids`, then
+        // copy in expanded order (same reads per id, duplicates re-read).
         let vertices = if let Some((start, base)) = indexed {
-            let (ih, offset, format) = st
-                .index_buffer
-                .ok_or(GraphicsError::InvalidResourceHandle)?;
-            let ir = self
-                .resources
-                .get(&ih)
-                .ok_or(GraphicsError::InvalidResourceHandle)?;
+            let (ih, offset, format) = st.index_buffer.ok_or_else(|| {
+                Self::phoenix_v44_postconst_fail_trace(
+                    "index_buffer_unbound",
+                    format!(
+                        "target={:?} viewport={:?} color={} count={count}",
+                        st.target_handle, st.viewport, plan.color
+                    ),
+                );
+                GraphicsError::InvalidResourceHandle
+            })?;
+            let ir = self.resources.get(&ih).ok_or_else(|| {
+                Self::phoenix_v44_postconst_fail_trace(
+                    "index_resource_missing",
+                    format!(
+                        "index={ih:?} target={:?} viewport={:?} color={}",
+                        st.target_handle, st.viewport, plan.color
+                    ),
+                );
+                GraphicsError::InvalidResourceHandle
+            })?;
             if ir.device != device
                 || ir.desc.dimension != ResourceDimension::Buffer
                 || st.target_handle == Some(ih)
@@ -2052,20 +2514,57 @@ impl GraphicsContext {
             {
                 return Err(GraphicsError::ResourceLifetimeViolation);
             }
-            let mut ids = Vec::with_capacity(count as usize);
-            for t in 0..count / 3 {
-                ids.extend(Self::resolve_triangle_indices(
-                    memory,
-                    (ir, offset, format),
-                    (
-                        start
-                            .checked_add(t * 3)
-                            .ok_or(GraphicsError::IndexOutOfRange)?,
-                        base,
-                    ),
-                )?);
+            let ids = if strip {
+                let mut raw_ids = Vec::with_capacity(count as usize);
+                for k in 0..count {
+                    raw_ids.push(Self::resolve_single_index(
+                        memory,
+                        (ir, offset, format),
+                        (
+                            start
+                                .checked_add(k)
+                                .ok_or(GraphicsError::IndexOutOfRange)?,
+                            base,
+                        ),
+                    )?);
+                }
+                Self::expand_strip_vertex_ids(&raw_ids)
+            } else {
+                let mut ids = Vec::with_capacity(count as usize);
+                for t in 0..count / 3 {
+                    ids.extend(Self::resolve_triangle_indices(
+                        memory,
+                        (ir, offset, format),
+                        (
+                            start
+                                .checked_add(t * 3)
+                                .ok_or(GraphicsError::IndexOutOfRange)?,
+                            base,
+                        ),
+                    )?);
+                }
+                ids
+            };
+            let n = (out_count as usize)
+                .checked_mul(stride)
+                .filter(|n| *n <= 64 * 1024 * 1024)
+                .ok_or(GraphicsError::InvalidDescriptor)?;
+            let mut vertices = vec![0; n];
+            for (id, dest) in ids.into_iter().zip(vertices.chunks_exact_mut(stride)) {
+                let off = id
+                    .checked_mul(st.vertex_stride)
+                    .and_then(|n| n.checked_add(st.vertex_offset))
+                    .ok_or(GraphicsError::IndexOutOfRange)?;
+                Self::read_resource(vr, memory, off, dest)?;
             }
-            let n = (count as usize)
+            vertices
+        } else if strip {
+            let end = first
+                .checked_add(count)
+                .ok_or(GraphicsError::IndexOutOfRange)?;
+            let raw_ids: Vec<usize> = (first..end).map(|i| i as usize).collect();
+            let ids = Self::expand_strip_vertex_ids(&raw_ids);
+            let n = (out_count as usize)
                 .checked_mul(stride)
                 .filter(|n| *n <= 64 * 1024 * 1024)
                 .ok_or(GraphicsError::InvalidDescriptor)?;
@@ -2102,7 +2601,7 @@ impl GraphicsContext {
         // space is the same for shaders linear in their inputs (the
         // full-screen and tiled-lighting rectangles this pipeline shape
         // is used for). Unknown attribute components keep vertex 0's bytes.
-        let mut draw_count = count;
+        let mut draw_count = out_count;
         let vertices = if plan.topology == crate::pipeline_stream::PrimitiveTopology::RectList {
             let expanded = Self::expand_rect_vertices(&vertices, stride, &abi.vertex_attributes)
                 .ok_or(GraphicsError::InvalidDescriptor)?;
@@ -2127,10 +2626,28 @@ impl GraphicsContext {
         }];
         let constants = self
             .phoenix_v44_constants(st, plan, device, memory)
-            .map_err(|e| phoenix_v64_draw_error("live constant views", e))?;
+            .map_err(|e| {
+                Self::phoenix_v44_postconst_fail_trace(
+                    "constants",
+                    format!(
+                        "err={e:?} target={:?} viewport={:?} color={} depth={}",
+                        st.target_handle, st.viewport, plan.color, plan.depth
+                    ),
+                );
+                phoenix_v64_draw_error("live constant views", e)
+            })?;
         let sampled = self
             .phoenix_v46_sampled(st, plan, device, memory, &constants)
-            .map_err(|e| phoenix_v64_draw_error("live sampled views", e))?;
+            .map_err(|e| {
+                Self::phoenix_v44_postconst_fail_trace(
+                    "sampled",
+                    format!(
+                        "err={e:?} target={:?} viewport={:?} color={} depth={}",
+                        st.target_handle, st.viewport, plan.color, plan.depth
+                    ),
+                );
+                phoenix_v64_draw_error("live sampled views", e)
+            })?;
         let mut textures = Vec::with_capacity(sampled.len());
         let mut samplers = Vec::with_capacity(sampled.len());
         for (t, s, format, w, h, bytes, hash, desc) in &sampled {
@@ -2151,7 +2668,13 @@ impl GraphicsContext {
         }
         let (w, h) = st.viewport;
         let color_bpp = crate::graphics_pipeline::phoenix_v36_6_color_bpp(plan.color)
-            .ok_or(GraphicsError::InvalidDescriptor)?;
+            .ok_or_else(|| {
+                Self::phoenix_v44_postconst_fail_trace(
+                    "color_bpp",
+                    format!("color={} viewport={:?}", plan.color, st.viewport),
+                );
+                GraphicsError::InvalidDescriptor
+            })?;
         let total = w
             .checked_mul(h)
             .and_then(|n| n.checked_mul(color_bpp))
@@ -2175,14 +2698,180 @@ impl GraphicsContext {
             ],
             st.viewport,
             memory,
-        )?;
-        let target = st
-            .target_handle
-            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        )
+        .map_err(|e| {
+            Self::phoenix_v44_postconst_fail_trace(
+                "depth_for_draw",
+                format!(
+                    "err={e:?} plan_depth={} depth_target={:?} depth_state={:?} stencil={:?} viewport={:?} target={:?}",
+                    plan.depth, st.depth_target, plan.depth_state, plan.stencil, st.viewport, st.target_handle
+                ),
+            );
+            e
+        })?;
+        let target = st.target_handle.ok_or_else(|| {
+            Self::phoenix_v44_postconst_fail_trace(
+                "target_handle_unbound",
+                format!(
+                    "viewport={:?} color={} depth={} depth_target={:?}",
+                    st.viewport, plan.color, plan.depth, st.depth_target
+                ),
+            );
+            GraphicsError::InvalidResourceHandle
+        })?;
         let (prepared, prepared_desc) = match entry.compiled.as_ref() {
             Some(c) => (c.prepared.as_ref(), c.prepared_desc.as_ref()),
             None => (None, None),
         };
+        // Capped draw-input trace: the wr110 log proved the sampled
+        // texture and PS tint but logged no VB bytes, bound IA state,
+        // depth state or blend state for this draw, so UV collapse,
+        // depth rejection and a zero write mask were indistinguishable
+        // from the log alone. Decodes the first three staged (post-RECT)
+        // vertices through the pipeline ABI attributes.
+        {
+            static V44_INPUT_SEQ: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            let seq = V44_INPUT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if seq <= 4 || seq % 120 == 0 {
+                use xenora_shader::VertexFormat;
+                let staged = &vertices[0].bytes;
+                let mut decoded = String::new();
+                for vi in 0..(draw_count as usize).min(3) {
+                    let base = vi * stride;
+                    if base + stride > staged.len() {
+                        break;
+                    }
+                    let v = &staged[base..base + stride];
+                    let mut parts = String::new();
+                    for attr in abi
+                        .vertex_attributes
+                        .iter()
+                        .filter(|a| a.buffer == 0)
+                    {
+                        let at = attr.offset as usize;
+                        let width = attr.format.byte_width() as usize;
+                        if at + width > stride {
+                            continue;
+                        }
+                        let raw = &v[at..at + width];
+                        let value = match attr.format {
+                            VertexFormat::Float32
+                            | VertexFormat::Float32x2
+                            | VertexFormat::Float32x3
+                            | VertexFormat::Float32x4 => raw
+                                .chunks_exact(4)
+                                .map(|c| {
+                                    f32::from_le_bytes([c[0], c[1], c[2], c[3]]).to_string()
+                                })
+                                .collect::<Vec<_>>()
+                                .join(","),
+                            VertexFormat::Unorm8x4 => raw
+                                .iter()
+                                .map(|b| format!("{:.4}", f32::from(*b) / 255.0))
+                                .collect::<Vec<_>>()
+                                .join(","),
+                            VertexFormat::Snorm8x4 => raw
+                                .iter()
+                                .map(|b| (*b as i8).to_string())
+                                .collect::<Vec<_>>()
+                                .join(","),
+                            VertexFormat::Uint32
+                            | VertexFormat::Uint32x2
+                            | VertexFormat::Uint32x3
+                            | VertexFormat::Uint32x4 => raw
+                                .chunks_exact(4)
+                                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]).to_string())
+                                .collect::<Vec<_>>()
+                                .join(","),
+                            VertexFormat::Uint8x4 => raw
+                                .iter()
+                                .map(|b| b.to_string())
+                                .collect::<Vec<_>>()
+                                .join(","),
+                            VertexFormat::Sint8x4 => raw
+                                .iter()
+                                .map(|b| (*b as i8).to_string())
+                                .collect::<Vec<_>>()
+                                .join(","),
+                        };
+                        parts.push_str(&format!(
+                            " vgpr{}@{at}({:?})=[{value}]",
+                            attr.vgpr, attr.format
+                        ));
+                    }
+                    decoded.push_str(&format!(" v{vi}:{parts};"));
+                }
+                let sampler_sources: Vec<String> = plan
+                    .textures
+                    .iter()
+                    .map(|t| format!("{:?}", t.sampler_source))
+                    .collect();
+                let resolved_samplers: Vec<String> = samplers
+                    .iter()
+                    .map(|s| {
+                        format!(
+                            "slot{} filter={:#x} addr=[{},{},{}] bias={} lod=[{}..{}] aniso_log2={} border={:?}",
+                            s.slot,
+                            s.desc.filter,
+                            s.desc.address_u,
+                            s.desc.address_v,
+                            s.desc.address_w,
+                            s.desc.mip_lod_bias,
+                            s.desc.min_lod,
+                            s.desc.max_lod,
+                            s.desc.max_aniso_ratio_log2,
+                            s.desc.border_color
+                        )
+                    })
+                    .collect();
+                eprintln!(
+                    "[PHOENIX-V44-DRAW-INPUT] seq={seq} vb={vh:?} backing={:?} data_len={} shadow_len={} bound_stride={} bound_offset={} abi_stride={stride} count={count} first={first} indexed={} strip={strip} topology={:?} expanded={draw_count} staged_bytes={} target={:?} viewport={:?} clear={:?} pending_clear={} first_vertex_raw={:02x?}",
+                    vr.guest_backing_addr,
+                    vr.data.len(),
+                    vr.shadow_len,
+                    st.vertex_stride,
+                    st.vertex_offset,
+                    indexed.is_some(),
+                    plan.topology,
+                    staged.len(),
+                    st.target_handle,
+                    st.viewport,
+                    st.clear_color,
+                    st.pending_clear,
+                    staged.get(..stride).unwrap_or(&[])
+                );
+                eprintln!("[PHOENIX-V44-VB] seq={seq} decoded:{decoded}");
+                eprintln!(
+                    "[PHOENIX-V44-DRAW-STATE] seq={seq} plan_depth={} depth_state={:?} stencil={:?} depth_target={:?} depth_token={} prepared_depth_format={:?} attachments={:?} blend_factor={:?} quad_mask={:#x} depth_bounds={:?} stencil_ref={} textures={:?} sampler_sources={sampler_sources:?} samplers={resolved_samplers:?}",
+                    plan.depth,
+                    plan.depth_state,
+                    plan.stencil,
+                    st.depth_target,
+                    depth.is_some(),
+                    prepared_desc.map(|d| d.depth_format),
+                    prepared_desc.map(|d| &d.attachments),
+                    st.blend_factor,
+                    st.quad_mask,
+                    st.depth_bounds,
+                    st.stencil_reference,
+                    textures
+                        .iter()
+                        .map(|t| {
+                            format!(
+                                "slot{} {:?} {}x{} bytes={} hash={:?}",
+                                t.slot,
+                                t.format,
+                                t.width,
+                                t.height,
+                                t.bytes.len(),
+                                t.content_hash
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
         let renderer = self
             .phoenix_v44_renderer
             .clone()
@@ -2207,10 +2896,28 @@ impl GraphicsContext {
             })
         };
         let render = |initial: Option<&[u8]>| {
-            let mut outputs = invoke(initial, &[])?;
+            let mut outputs = invoke(initial, &[]).map_err(|e| {
+                Self::phoenix_v44_postconst_fail_trace(
+                    "renderer_invoke",
+                    format!(
+                        "err={e:?} vertices={draw_count} textures={} samplers={} color={} depth={} viewport={:?}",
+                        textures.len(),
+                        samplers.len(),
+                        plan.color,
+                        plan.depth,
+                        st.viewport
+                    ),
+                );
+                e
+            })?;
             if outputs.len() != 1 {
+                Self::phoenix_v44_postconst_fail_trace(
+                    "renderer_outputs_len",
+                    format!("outputs={} color={}", outputs.len(), plan.color),
+                );
                 return Err(GraphicsError::InvalidDescriptor);
             }
+            Self::phoenix_v44_pixels_trace(&outputs[0], plan.color, draw_count);
             Ok(outputs.remove(0))
         };
         if !plan.additional_formats.is_empty() || st.additional[0].is_some() {
@@ -2220,7 +2927,7 @@ impl GraphicsContext {
             // SAFETY: see phoenix_v44_draw_explicit_impl doc; all reads
             // through `memory` above completed before this commit.
             let memory_mut_ref = (!memory_mut.is_null()).then(|| unsafe { &mut *memory_mut });
-            return self.render_color_set_with_guest_memory(
+            let result = self.render_color_set_with_guest_memory(
                 st,
                 device,
                 target,
@@ -2245,10 +2952,40 @@ impl GraphicsContext {
                         stencil: plan.stencil,
                         stencil_reference,
                     })
+                    .map_err(|e| {
+                        Self::phoenix_v44_postconst_fail_trace(
+                            "additional_renderer_invoke",
+                            format!(
+                                "err={e:?} seeds={} color={} depth={}",
+                                seeds.len(),
+                                plan.color,
+                                plan.depth
+                            ),
+                        );
+                        e
+                    })
                 },
             );
+            if let Err(e) = &result {
+                Self::phoenix_v44_postconst_fail_trace(
+                    "additional_color_set",
+                    format!(
+                        "err={e:?} additional_formats={:?} additional0={:?} target={target:?} viewport={viewport:?}",
+                        plan.additional_formats, st.additional[0]
+                    ),
+                );
+            }
+            return result;
         } else if plan.color == 87 {
-            let r = self.phoenix_v370_color_entry(target, 87)?;
+            let r = self.phoenix_v370_color_entry(target, 87).map_err(|e| {
+                Self::phoenix_v44_postconst_fail_trace(
+                    "color87_entry",
+                    format!(
+                        "err={e:?} target={target:?} viewport={w}x{h} total={total}",
+                    ),
+                );
+                e
+            })?;
             if r.device != device
                 || r.state != ResourceStates::RENDER_TARGET
                 || r.phoenix_v368_clear_mask & 4 == 0
@@ -2295,10 +3032,17 @@ impl GraphicsContext {
             // without the RGBA8 presentable commit. The target must
             // carry the plan's DXGI format (loud reject otherwise).
             let pixels = {
-                let r = self
-                    .resources
-                    .get(&target)
-                    .ok_or(GraphicsError::InvalidResourceHandle)?;
+                let r = self.resources.get(&target).ok_or_else(|| {
+                    Self::phoenix_v44_postconst_fail_trace(
+                        "target_missing_raw",
+                        format!(
+                            "target={target:?} viewport={w}x{h} color={} total={total} retained={}",
+                            plan.color,
+                            self.phoenix_v16_msaa.contains_key(&target),
+                        ),
+                    );
+                    GraphicsError::InvalidResourceHandle
+                })?;
                 if r.device != device
                     || r.dxgi_format != plan.color
                     || r.state != ResourceStates::RENDER_TARGET
@@ -2318,36 +3062,76 @@ impl GraphicsContext {
             if pixels.len() != total {
                 return Err(GraphicsError::InvalidDescriptor);
             }
-            let r = self
-                .resources
-                .get_mut(&target)
-                .ok_or(GraphicsError::InvalidResourceHandle)?;
+            let r = self.resources.get_mut(&target).ok_or_else(|| {
+                Self::phoenix_v44_postconst_fail_trace(
+                    "target_missing_raw_write",
+                    format!(
+                        "target={target:?} viewport={w}x{h} color={} total={total} retained={}",
+                        plan.color,
+                        self.phoenix_v16_msaa.contains_key(&target),
+                    ),
+                );
+                GraphicsError::InvalidResourceHandle
+            })?;
             r.data.copy_from_slice(&pixels);
             st.rendered_output = None;
             st.pending_clear = false;
             st.phoenix_v18_attachment_work = true;
-        } else {
-            let r = self
-                .resources
-                .get(&target)
-                .ok_or(GraphicsError::InvalidResourceHandle)?;
-            if r.device != device
-                || r.dxgi_format != 28
-                || r.texture_format != Some(TextureFormat::Rgba8Unorm)
-                || r.state != ResourceStates::RENDER_TARGET
-                || r.desc.dimension != ResourceDimension::Texture2D
-                || r.desc.depth_or_array_size != 1
-                || r.desc.mip_levels != 1
-                || r.desc.width != w as u64
-                || r.desc.height as usize != h
-                || r.data.len() != total
-                || r.guest_backing_addr.is_some()
-                || self.swizzle_modes.contains_key(&target)
-            {
+        } else if let Some(r) = self.resources.get(&target) {
+            if !Self::phoenix_v44_color28_target_ok(
+                r,
+                device,
+                (w, h),
+                total,
+                self.swizzle_modes.contains_key(&target),
+            ) {
+                Self::phoenix_v44_postconst_fail_trace(
+                    "target_guard_color28",
+                    format!(
+                        "target={target:?} device_ok={} dxgi={} texture_format={:?} state={:#x} dimension={:?} array={} mips={} dims={}x{} viewport={w}x{h} data_len={} shadow_len={} total={total} guest_backing={:?} swizzle={}",
+                        r.device == device,
+                        r.dxgi_format,
+                        r.texture_format,
+                        r.state.0,
+                        r.desc.dimension,
+                        r.desc.depth_or_array_size,
+                        r.desc.mip_levels,
+                        r.desc.width,
+                        r.desc.height,
+                        r.data.len(),
+                        r.shadow_len,
+                        r.guest_backing_addr,
+                        self.swizzle_modes.contains_key(&target),
+                    ),
+                );
                 return Err(GraphicsError::InvalidDescriptor);
             }
-            let pixels = render((!st.pending_clear).then_some(r.data.as_slice()))?;
+            // Seed from the host shadow, mirroring the V36 pulling
+            // predecessor: a bind-dropped shadow (empty `data`, full
+            // `shadow_len`, guest-backed) reads as zeros rather than
+            // passing a short initial slice to the renderer. The
+            // guard above pinned desc dims == viewport, so the shadow
+            // row pitch equals the viewport pitch and a contiguous
+            // copy of the available prefix is exact.
+            let initial;
+            let seed = if st.pending_clear {
+                None
+            } else {
+                let mut buf = vec![0u8; total];
+                let n = r.data.len().min(total);
+                buf[..n].copy_from_slice(&r.data[..n]);
+                initial = buf;
+                Some(initial.as_slice())
+            };
+            let pixels = render(seed)?;
             if pixels.len() != total {
+                Self::phoenix_v44_postconst_fail_trace(
+                    "pixels_len_color28",
+                    format!(
+                        "pixels={} total={total} target={target:?} viewport={w}x{h}",
+                        pixels.len()
+                    ),
+                );
                 return Err(GraphicsError::InvalidDescriptor);
             }
             Self::phoenix_v36_commit_draw(
@@ -2361,6 +3145,162 @@ impl GraphicsContext {
                 &pixels,
                 &vec![true; w * h],
             )?;
+        } else {
+            // Retained-token target: placed resources created through
+            // `create_phoenix_v16_msaa` live only in `phoenix_v16_msaa`,
+            // never in `resources`, so the lookup above misses by
+            // construction (wr108: target 27800, whose scoped-UAV
+            // barrier refusals at recording time show the same miss
+            // while the predecessor V36 retained path drew into its
+            // token in the same list). Seed from the token, render,
+            // and write the exact bytes back through the token write
+            // callback (byte-exact for RGBA8 tokens; the callback name
+            // is the fmt87 wiring's, the Metal write itself copies
+            // bytes verbatim). A target in neither table keeps the
+            // former `InvalidResourceHandle`, now traced instead of
+            // silent.
+            let Some(e) = self.phoenix_v16_msaa.get(&target) else {
+                Self::phoenix_v44_postconst_fail_trace(
+                    "target_missing_color28",
+                    format!(
+                        "target={target:?} in_resources=false in_msaa=false viewport={w}x{h} total={total} color={}",
+                        plan.color
+                    ),
+                );
+                return Err(GraphicsError::InvalidResourceHandle);
+            };
+            let span_ok = memory.cxxviii_is_physical_span(e.desc.base, e.desc.bytes)
+                || memory
+                    .clxxvii_sparse_backing(e.desc.base, e.desc.bytes)
+                    .is_some();
+            let aliased = self.phoenix_v16_msaa.iter().any(|(key, x)| {
+                *key != target && x.device == device && x.desc.base == e.desc.base
+            });
+            if aliased
+                || !Self::phoenix_v44_color28_msaa_target_ok(
+                    e,
+                    device,
+                    (w, h),
+                    total,
+                    self.swizzle_modes.contains_key(&target),
+                    span_ok,
+                )
+            {
+                Self::phoenix_v44_postconst_fail_trace(
+                    "target_guard_color28_msaa",
+                    format!(
+                        "target={target:?} device_ok={} fmt={} depth={} samples={} mips={} dims={}x{} viewport={w}x{h} bytes={} total={total} span_ok={span_ok} aliased={aliased} swizzle={} state={:#x}",
+                        e.device == device,
+                        u32::from_le_bytes(e.desc.clear[..4].try_into().unwrap()),
+                        e.desc.depth,
+                        e.desc.samples,
+                        e.desc.mip_levels,
+                        e.desc.width,
+                        e.desc.height,
+                        e.desc.bytes,
+                        self.swizzle_modes.contains_key(&target),
+                        e.state.0,
+                    ),
+                );
+                return Err(GraphicsError::InvalidDescriptor);
+            }
+            let token = e.token.clone();
+            let initial;
+            let seed = if st.pending_clear {
+                None
+            } else {
+                let read = self.phoenix_v369_alpha_read.as_ref().ok_or_else(|| {
+                    Self::phoenix_v44_postconst_fail_trace(
+                        "color28_msaa_read_unavailable",
+                        format!("target={target:?} viewport={w}x{h} total={total}"),
+                    );
+                    GraphicsError::NativeMetalRequired
+                })?;
+                let bytes = read(&token).map_err(|err| {
+                    Self::phoenix_v44_postconst_fail_trace(
+                        "color28_msaa_read",
+                        format!(
+                            "err={err:?} target={target:?} viewport={w}x{h} total={total}"
+                        ),
+                    );
+                    err
+                })?;
+                if bytes.len() != total {
+                    Self::phoenix_v44_postconst_fail_trace(
+                        "color28_msaa_read_len",
+                        format!(
+                            "read={} total={total} target={target:?} viewport={w}x{h}",
+                            bytes.len()
+                        ),
+                    );
+                    return Err(GraphicsError::InvalidDescriptor);
+                }
+                initial = bytes;
+                Some(initial.as_slice())
+            };
+            let pixels = render(seed)?;
+            if pixels.len() != total {
+                Self::phoenix_v44_postconst_fail_trace(
+                    "pixels_len_color28_msaa",
+                    format!(
+                        "pixels={} total={total} target={target:?} viewport={w}x{h}",
+                        pixels.len()
+                    ),
+                );
+                return Err(GraphicsError::InvalidDescriptor);
+            }
+            let changed = seed.is_some_and(|s| s != pixels.as_slice());
+            let write = self.phoenix_v370_bgra_write.as_ref().ok_or_else(|| {
+                Self::phoenix_v44_postconst_fail_trace(
+                    "color28_msaa_write_unavailable",
+                    format!("target={target:?} viewport={w}x{h} total={total}"),
+                );
+                GraphicsError::NativeMetalRequired
+            })?;
+            write(&token, &pixels).map_err(|err| {
+                Self::phoenix_v44_postconst_fail_trace(
+                    "color28_msaa_write",
+                    format!("err={err:?} target={target:?} viewport={w}x{h} total={total}"),
+                );
+                err
+            })?;
+            // Present-resolve stamp, mirroring the predecessor's
+            // retained-token draw (pipelines.rs): later present
+            // association keys on this sequence, not on the shadow
+            // commit below (which has no resource to write).
+            self.phoenix_v36_8_draw_seq = self.phoenix_v36_8_draw_seq.saturating_add(1);
+            let draw_seq = self.phoenix_v36_8_draw_seq;
+            if let Some(entry) = self.phoenix_v16_msaa.get_mut(&target) {
+                entry.phoenix_v36_8_draw_seq = draw_seq;
+            }
+            self.phoenix_v36_8_present_source = Some((target, draw_seq));
+            Self::phoenix_v36_commit_draw(
+                &mut self.resources,
+                st.viewport,
+                st.scissor,
+                st.clear_color,
+                st.target_handle,
+                &mut st.rendered_output,
+                &mut st.pending_clear,
+                &pixels,
+                &vec![true; w * h],
+            )
+            .map_err(|err| {
+                Self::phoenix_v44_postconst_fail_trace(
+                    "commit_color28_msaa",
+                    format!("err={err:?} target={target:?} viewport={w}x{h} total={total}"),
+                );
+                err
+            })?;
+            static COLOR28_RETAINED_SEQ: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            let rseq = COLOR28_RETAINED_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if rseq <= 8 || rseq % 120 == 0 {
+                eprintln!(
+                    "[PHOENIX-V44-COLOR28-RETAINED] seq={rseq} target={target:?} vertices={count} viewport={w}x{h} pending_clear={} changed={changed}",
+                    seed.is_none()
+                );
+            }
         }
         st.draw_count += 1;
         static V44_DRAW_SEQ: std::sync::atomic::AtomicUsize =
@@ -2375,5 +3315,752 @@ impl GraphicsContext {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod strip_expansion_tests {
+    use super::*;
+
+    /// Hand-derived indexed expansion: raw ids `[a, b, c, d]` are the
+    /// strip triangles `(a, b, c)` and `(c, b, d)`; a six-id strip
+    /// adds `(c, d, e)` and `(e, d, f)`.
+    #[test]
+    fn indexed_strip_ids_expand_with_alternate_winding() {
+        assert_eq!(
+            GraphicsContext::expand_strip_vertex_ids(&[10, 20, 30, 40]),
+            vec![10, 20, 30, 30, 20, 40]
+        );
+        assert_eq!(
+            GraphicsContext::expand_strip_vertex_ids(&[10, 20, 30, 40, 50, 60]),
+            vec![10, 20, 30, 30, 20, 40, 30, 40, 50, 50, 40, 60]
+        );
+    }
+
+    /// Non-indexed staging feeds the same expansion the consecutive
+    /// id range `first..first+count` (here first=5, count=4).
+    #[test]
+    fn non_indexed_strip_range_ids_expand_in_place() {
+        let raw: Vec<usize> = (5..9).collect();
+        assert_eq!(
+            GraphicsContext::expand_strip_vertex_ids(&raw),
+            vec![5, 6, 7, 7, 6, 8]
+        );
+    }
+
+    /// A repeated id (a degenerate strip seam) stays repeated, so
+    /// the seam triangle remains degenerate in the list; the next
+    /// triangle keeps the strip's following connectivity.
+    #[test]
+    fn degenerate_repeated_vertex_is_preserved() {
+        assert_eq!(
+            GraphicsContext::expand_strip_vertex_ids(&[7, 7, 9, 11]),
+            vec![7, 7, 9, 9, 7, 11]
+        );
+    }
+
+    /// Fewer than three ids form no triangle (the submit_sync V44
+    /// branches no-op such draws before staging); exactly three ids
+    /// are the single list triangle unchanged.
+    #[test]
+    fn fewer_than_three_ids_expand_to_none() {
+        assert!(GraphicsContext::expand_strip_vertex_ids(&[]).is_empty());
+        assert!(GraphicsContext::expand_strip_vertex_ids(&[1]).is_empty());
+        assert!(GraphicsContext::expand_strip_vertex_ids(&[1, 2]).is_empty());
+        assert_eq!(
+            GraphicsContext::expand_strip_vertex_ids(&[4, 5, 6]),
+            vec![4, 5, 6]
+        );
+    }
+}
+
+#[cfg(test)]
+mod color28_target_guard_tests {
+    use super::*;
+
+    const DEVICE: GraphicsHandle = GraphicsHandle {
+        id: 2,
+        generation: 1,
+    };
+
+    /// Hand-built color28 target mirroring the wr106 fault print
+    /// (resource 1036: 3840x2160, state 0x4, guest-backed at
+    /// 0x304610000, full-length shadow), parametrized for the
+    /// reject cases.
+    fn color28_resource(
+        width: u64,
+        height: u32,
+        data_len: usize,
+        shadow_len: u64,
+        dxgi_format: u32,
+        texture_format: Option<TextureFormat>,
+        guest_backing_addr: Option<u64>,
+    ) -> GraphicsResource {
+        GraphicsResource {
+            handle: GraphicsHandle {
+                id: 1036,
+                generation: 1,
+            },
+            device: DEVICE,
+            desc: ResourceDesc {
+                dimension: ResourceDimension::Texture2D,
+                width,
+                height,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format_rgba8: true,
+            },
+            state: ResourceStates::RENDER_TARGET,
+            guest_backing_addr,
+            guest_borrowed: false,
+            data: vec![0; data_len],
+            shadow_len,
+            texture_format,
+            rendered_epoch: 0,
+            guest_write_epoch: 0,
+            phoenix_v36_4_clear_epoch: 1,
+            presented_epoch: 0,
+            presented_guest_epoch: 0,
+            draw_count_since_present: 0,
+            explicit_clear_since_present: false,
+            last_submitted_ns: 0,
+            last_gpu_completed_ns: 0,
+            dxgi_format,
+        }
+    }
+
+    fn ok(r: &GraphicsResource, viewport: (usize, usize), total: usize, swizzled: bool) -> bool {
+        GraphicsContext::phoenix_v44_color28_target_ok(r, DEVICE, viewport, total, swizzled)
+    }
+
+    /// The wr106 fault: every sub-condition passed except the former
+    /// guest-backing term. The guest-backed 3840x2160 target must now
+    /// be admitted, as the predecessor V36 path admitted it.
+    #[test]
+    fn wr106_guest_backed_3840x2160_target_is_admitted() {
+        let total = 3840 * 2160 * 4;
+        let r = color28_resource(
+            3840,
+            2160,
+            total,
+            total as u64,
+            28,
+            Some(TextureFormat::Rgba8Unorm),
+            Some(0x304610000),
+        );
+        assert!(ok(&r, (3840, 2160), total, false));
+    }
+
+    #[test]
+    fn genuinely_bad_targets_still_refuse() {
+        // Dims mismatch against the viewport.
+        let r = color28_resource(
+            1920,
+            2160,
+            32,
+            32,
+            28,
+            Some(TextureFormat::Rgba8Unorm),
+            None,
+        );
+        assert!(!ok(&r, (3840, 2160), 3840 * 2160 * 4, false));
+        // Data short without backing: logical shadow genuinely short.
+        let total = 4 * 2 * 4;
+        let r = color28_resource(
+            4,
+            2,
+            0,
+            0,
+            28,
+            Some(TextureFormat::Rgba8Unorm),
+            None,
+        );
+        assert!(!ok(&r, (4, 2), total, false));
+        // Wrong DXGI format.
+        let r = color28_resource(
+            4,
+            2,
+            total,
+            total as u64,
+            87,
+            Some(TextureFormat::Rgba8Unorm),
+            None,
+        );
+        assert!(!ok(&r, (4, 2), total, false));
+    }
+
+    #[test]
+    fn dropped_shadow_and_unbacked_targets_keep_predecessor_semantics() {
+        let total = 4 * 2 * 4;
+        // Bind-dropped guest-backed shadow (empty data, full
+        // shadow_len): admitted with a zero seed, as the
+        // predecessor admitted it.
+        let r = color28_resource(
+            4,
+            2,
+            0,
+            total as u64,
+            28,
+            Some(TextureFormat::Rgba8Unorm),
+            Some(0x10000),
+        );
+        assert!(ok(&r, (4, 2), total, false));
+        // Ordinary unbacked full shadow stays admitted.
+        let r = color28_resource(
+            4,
+            2,
+            total,
+            total as u64,
+            28,
+            Some(TextureFormat::Rgba8Unorm),
+            None,
+        );
+        assert!(ok(&r, (4, 2), total, false));
+        // Swizzled target still refuses.
+        assert!(!ok(&r, (4, 2), total, true));
+    }
+}
+
+#[cfg(test)]
+mod color28_msaa_target_tests {
+    use super::*;
+
+    const DEVICE: GraphicsHandle = GraphicsHandle {
+        id: 2,
+        generation: 1,
+    };
+
+    fn msaa_entry(
+        fmt: u32,
+        samples: usize,
+        width: usize,
+        height: usize,
+        bytes: u64,
+    ) -> PhoenixV16MsaaEntry {
+        let mut clear = [0u8; 20];
+        clear[..4].copy_from_slice(&fmt.to_le_bytes());
+        PhoenixV16MsaaEntry {
+            device: DEVICE,
+            desc: PhoenixV16MsaaDesc {
+                base: 0x10000,
+                bytes,
+                width,
+                height,
+                samples,
+                mip_levels: 1,
+                depth: false,
+                clear,
+            },
+            token: Arc::new(1u32),
+            state: ResourceStates::RENDER_TARGET,
+            phoenix_v368_clear_mask: 0,
+            phoenix_v36_8_draw_seq: 0,
+        }
+    }
+
+    fn ok(
+        e: &PhoenixV16MsaaEntry,
+        viewport: (usize, usize),
+        total: usize,
+        swizzled: bool,
+        span_ok: bool,
+    ) -> bool {
+        GraphicsContext::phoenix_v44_color28_msaa_target_ok(
+            e,
+            DEVICE,
+            viewport,
+            total,
+            swizzled,
+            span_ok,
+        )
+    }
+
+    /// The wr108 retained shape: a 3840x2160 format-28 token with full
+    /// capacity and a live span is admitted; every broken term refuses.
+    #[test]
+    fn wr108_retained_3840x2160_token_is_admitted_and_bad_terms_refuse() {
+        let total = 3840 * 2160 * 4;
+        let e = msaa_entry(28, 1, 3840, 2160, total as u64);
+        assert!(ok(&e, (3840, 2160), total, false, true));
+        // No live placed span.
+        assert!(!ok(&e, (3840, 2160), total, false, false));
+        // Swizzled.
+        assert!(!ok(&e, (3840, 2160), total, true, true));
+        // Wrong format word.
+        let e = msaa_entry(87, 1, 3840, 2160, total as u64);
+        assert!(!ok(&e, (3840, 2160), total, false, true));
+        // Multisample token is not the single-sample presentable shape.
+        let e = msaa_entry(28, 4, 3840, 2160, total as u64);
+        assert!(!ok(&e, (3840, 2160), total, false, true));
+        // Short capacity.
+        let e = msaa_entry(28, 1, 3840, 2160, (total - 4) as u64);
+        assert!(!ok(&e, (3840, 2160), total, false, true));
+        // Extent mismatch against the viewport.
+        let e = msaa_entry(28, 1, 1920, 2160, total as u64);
+        assert!(!ok(&e, (3840, 2160), total, false, true));
+        // The token read/write callbacks refuse >4096 per dimension.
+        let e = msaa_entry(28, 1, 8192, 2, (8192 * 2 * 4) as u64);
+        assert!(!ok(&e, (8192, 2), 8192 * 2 * 4, false, true));
+    }
+
+    struct DrawHarness {
+        g: GraphicsContext,
+        entry: Rdna2PipelineEntry,
+        st: PhoenixV36ExecState,
+        memory: GuestMemory,
+        device: GraphicsHandle,
+        written: Arc<std::sync::Mutex<Vec<u8>>>,
+        seen_initial: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+    }
+
+    /// A 2x2 color28 V44 draw whose target is either a retained token
+    /// (wr108 shape: absent from `resources`, present in
+    /// `phoenix_v16_msaa`) or a handle in neither table. The token's
+    /// placement span is a real scatter-mapped physical span, as in
+    /// the memory scatter tests, so the span term passes for the
+    /// same reason it passes on the live path.
+    fn harness(target_is_msaa: bool) -> DrawHarness {
+        const PAGE: u64 = 65536;
+        const ADDRESSES: u64 = 0x100000;
+        const TOKENS: u64 = 0x110000;
+        const COUNT: u64 = 0x11f000;
+        let mut memory = GuestMemory::new();
+        memory.wave48_configure_gpu_va(4).unwrap();
+        memory
+            .map_region(
+                ADDRESSES,
+                0x20000,
+                crate::memory::MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        memory.write_u64(COUNT, 1).unwrap();
+        assert_eq!(memory.cxiv_allocate_pages(0x280, COUNT, TOKENS), Ok(1));
+        let span_base = memory.wave48_reserve_gpu_va(0, 2 * PAGE).unwrap() + PAGE;
+        memory.write_u64(ADDRESSES, span_base).unwrap();
+        assert_eq!(memory.phoenix_scatter_map(ADDRESSES, 1, TOKENS), Ok(()));
+        assert!(memory.cxxviii_is_physical_span(span_base, 16));
+
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let root = g
+            .create_com_root_signature_model(
+                device,
+                Rts0RootSignature {
+                    version: 2,
+                    flags: 0,
+                    static_samplers: vec![],
+                    parameters: vec![],
+                },
+            )
+            .unwrap();
+        let vb = g
+            .create_committed_resource(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Buffer,
+                    width: 48,
+                    height: 1,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: false,
+                },
+                ResourceStates::VERTEX_AND_CONSTANT_BUFFER,
+                None,
+            )
+            .unwrap();
+        for (i, b) in g.resources.get_mut(&vb).unwrap().data.iter_mut().enumerate() {
+            *b = (i + 1) as u8;
+        }
+        let target = if target_is_msaa {
+            g.set_phoenix_v16_msaa_factory(|_, _| Ok(Arc::new(1u32)));
+            let mut clear = [0u8; 20];
+            clear[..4].copy_from_slice(&28u32.to_le_bytes());
+            let target = g
+                .create_phoenix_v16_msaa(
+                    device,
+                    PhoenixV16MsaaDesc {
+                        base: span_base,
+                        bytes: 16,
+                        width: 2,
+                        height: 2,
+                        samples: 1,
+                        mip_levels: 1,
+                        depth: false,
+                        clear,
+                    },
+                )
+                .unwrap();
+            // The wr108 precondition: the token lives outside
+            // `resources`, so the ordinary lookup misses it.
+            assert!(!g.resources.contains_key(&target));
+            target
+        } else {
+            GraphicsHandle {
+                id: 9999,
+                generation: 1,
+            }
+        };
+        let seen_initial = Arc::new(std::sync::Mutex::new(None));
+        let seen = Arc::clone(&seen_initial);
+        g.set_phoenix_v44_attachment_backend(
+            |_, _, _, _, _, _| Err(GraphicsError::Unsupported("unused in test")),
+            move |draw| {
+                *seen.lock().unwrap() = draw.initial.map(|b| b.to_vec());
+                Ok(vec![vec![3u8; draw.viewport.0 * draw.viewport.1 * 4]])
+            },
+        );
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let written2 = Arc::clone(&written);
+        g.set_phoenix_v369_alpha_read(|_| Ok(vec![9u8; 16]));
+        g.set_phoenix_v370_bgra_write(move |_, bytes| {
+            *written2.lock().unwrap() = bytes.to_vec();
+            Ok(())
+        });
+        let entry = Rdna2PipelineEntry {
+            device,
+            compiled: None,
+            abi: Some(GraphicsAbi::synthetic()),
+            phoenix_v27_roots: None,
+            phoenix_v36_graphics: None,
+            phoenix_v44: Some(PhoenixV44Plan {
+                topology: crate::pipeline_stream::PrimitiveTopology::Triangle,
+                root,
+                bindings: vec![],
+                textures: vec![],
+                color: 28,
+                additional_formats: vec![],
+                depth: 0,
+                depth_state: [8, 0],
+                stencil: [0; 7],
+            }),
+        };
+        let mut st = PhoenixV36ExecState::new();
+        st.vertex_resource = Some(vb);
+        st.vertex_stride = 16;
+        st.target_handle = Some(target);
+        st.viewport = (2, 2);
+        st.pending_clear = false;
+        st.bindings.root_signature = Some((root, g.root_signatures[&root].clone()));
+        DrawHarness {
+            g,
+            entry,
+            st,
+            memory,
+            device,
+            written,
+            seen_initial,
+        }
+    }
+
+    #[test]
+    fn retained_token_color28_draw_completes_and_writes_token() {
+        let mut h = harness(true);
+        h.g.phoenix_v44_draw_explicit(
+            &mut h.st,
+            &h.entry,
+            &mut h.memory,
+            h.device,
+            3,
+            0,
+            None,
+        )
+        .unwrap();
+        // Seed came from the token read callback, pixels went back
+        // through the token write callback, and the draw counted.
+        assert_eq!(*h.seen_initial.lock().unwrap(), Some(vec![9u8; 16]));
+        assert_eq!(*h.written.lock().unwrap(), vec![3u8; 16]);
+        assert_eq!(h.st.draw_count, 1);
+        assert_eq!(h.st.rendered_output, Some(((2, 2), vec![3u8; 16])));
+        let target = h.st.target_handle.unwrap();
+        assert_eq!(h.g.phoenix_v36_8_present_source, Some((target, 1)));
+        assert_eq!(h.g.phoenix_v16_msaa[&target].phoenix_v36_8_draw_seq, 1);
+    }
+
+    #[test]
+    fn target_in_neither_table_still_refuses_invalid_resource_handle() {
+        let mut h = harness(false);
+        let result = h.g.phoenix_v44_draw_explicit(
+            &mut h.st,
+            &h.entry,
+            &mut h.memory,
+            h.device,
+            3,
+            0,
+            None,
+        );
+        assert!(matches!(
+            result,
+            Err(GraphicsError::InvalidResourceHandle)
+        ));
+        assert_eq!(h.st.draw_count, 0);
+    }
+}
+
+#[cfg(test)]
+mod cbv_snapshot_source_tests {
+    use super::*;
+
+    fn buffer_desc(bytes: u64) -> ResourceDesc {
+        ResourceDesc {
+            dimension: ResourceDimension::Buffer,
+            width: bytes,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format_rgba8: false,
+        }
+    }
+
+    /// Hand-derived 96-byte CBV image mirroring the wr109 shape (a
+    /// 96-byte view whose pixel shader reads a colour at +0x20): the
+    /// first 32 bytes are 0x11, the tint at +0x20 is four 1.0f32
+    /// (0x3f800000 LE), the tail is 0x22.
+    fn hand_cbv() -> [u8; 96] {
+        let mut cbv = [0x22u8; 96];
+        cbv[..32].fill(0x11);
+        for word in cbv[32..48].chunks_exact_mut(4) {
+            word.copy_from_slice(&1.0f32.to_le_bytes());
+        }
+        cbv
+    }
+
+    #[test]
+    fn guest_backed_dropped_shadow_snapshot_live_reads_guest_bytes() {
+        const BASE: u64 = 0x10000;
+        const SIZE: u64 = 4096;
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(
+                BASE,
+                SIZE as usize,
+                crate::memory::MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let cbv = hand_cbv();
+        memory.write_bytes(BASE + 64, &cbv).unwrap();
+
+        // Placed-buffer shape (wr109 resource 600): committed with a
+        // bound guest address and a full-length zero shadow.
+        let h = g
+            .create_committed_resource(
+                device,
+                buffer_desc(SIZE),
+                ResourceStates::COMMON,
+                Some(BASE),
+            )
+            .unwrap();
+        // Bind-dropped shadow class: bytes cleared, logical length
+        // retained. A shadow-reading snapshot would return zeros (or
+        // error); the snapshot must live-read the guest bytes.
+        g.resources.get_mut(&h).unwrap().data.clear();
+        assert!(g.resources[&h].data.is_empty());
+        assert_eq!(g.resources[&h].shadow_len, SIZE);
+        assert_eq!(g.effective_guest_backing_addr(h), Some(BASE));
+
+        let snapshot = g
+            .phoenix_v44_buffer(
+                &memory,
+                device,
+                h,
+                64,
+                96,
+                ResourceStates::VERTEX_AND_CONSTANT_BUFFER.0,
+            )
+            .unwrap();
+        assert_eq!(snapshot, cbv);
+        assert_eq!(&snapshot[32..48], &1.0f32.to_le_bytes().repeat(4));
+    }
+
+    #[test]
+    fn unbacked_snapshot_reads_shadow_bytes() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let memory = GuestMemory::new();
+        let h = g
+            .create_committed_resource(device, buffer_desc(4096), ResourceStates::COMMON, None)
+            .unwrap();
+        let cbv = hand_cbv();
+        g.resources.get_mut(&h).unwrap().data[64..160].copy_from_slice(&cbv);
+        assert_eq!(g.effective_guest_backing_addr(h), None);
+
+        let snapshot = g
+            .phoenix_v44_buffer(
+                &memory,
+                device,
+                h,
+                64,
+                96,
+                ResourceStates::VERTEX_AND_CONSTANT_BUFFER.0,
+            )
+            .unwrap();
+        assert_eq!(snapshot, cbv);
+    }
+
+    /// Hand-built dynamic-CBV draw state mirroring
+    /// `phoenix_v66_dynamic_descriptor_resolves_live_slot`: slot 3 is a
+    /// 131072-byte CBV view at offset 256 (over the old 64 KiB reject),
+    /// slot 4 is a 32-byte view at the same offset. Root constant 2
+    /// selects slot 3, root constant 3 selects slot 4.
+    fn dynamic_cbv_setup(
+        required_bytes: u32,
+    ) -> (
+        GraphicsContext,
+        GraphicsHandle,
+        PhoenixV36ExecState,
+        PhoenixV44Plan,
+        GuestMemory,
+        GraphicsHandle,
+    ) {
+        PHOENIX_V64_TEST_ENABLED.with(|c| c.set(true));
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let root = phoenix_v66_test_layout(&mut g, device);
+        let heap = g.create_descriptor_heap(device, 0, 16, true).unwrap();
+        let buffer = g
+            .create_committed_resource(
+                device,
+                buffer_desc(256 + 131072),
+                ResourceStates::VERTEX_AND_CONSTANT_BUFFER,
+                None,
+            )
+            .unwrap();
+        for (i, b) in g
+            .resources
+            .get_mut(&buffer)
+            .unwrap()
+            .data
+            .iter_mut()
+            .enumerate()
+        {
+            *b = (i % 253) as u8 + 1;
+        }
+        // Hand-built slots: `create_constant_buffer_view` caps view
+        // size at 65536, so an oversize descriptor is written directly
+        // to exercise the resolve-time dynamic arm.
+        g.descriptor_heaps
+            .get_mut(&heap.id)
+            .unwrap()
+            .slots
+            .set(
+                3,
+                Some(Descriptor::Cbv {
+                    resource: buffer,
+                    offset: 256,
+                    size: 131072,
+                }),
+            )
+            .unwrap();
+        g.descriptor_heaps
+            .get_mut(&heap.id)
+            .unwrap()
+            .slots
+            .set(
+                4,
+                Some(Descriptor::Cbv {
+                    resource: buffer,
+                    offset: 256,
+                    size: 32,
+                }),
+            )
+            .unwrap();
+        let mut st = PhoenixV36ExecState::new();
+        st.bindings.root_signature = Some((root, g.root_signatures[&root].clone()));
+        st.bindings.srv_heap = Some(heap.id);
+        st.bindings.tables[1] = Some(g.gpu_descriptor_handle_for_heap_start(heap).unwrap());
+        st.bindings.table_revisions[1] = Some(g.descriptor_heaps[&heap.id].revision);
+        st.bindings.root_constants.insert(0, vec![2, 0, 0, 0]);
+        st.bindings
+            .phoenix_v44_written
+            .entry(0)
+            .or_default()
+            .insert(0);
+        let code: Vec<u8> = PHOENIX_V66_TEST_PROGRAM
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let t = xenora_shader::phoenix_v66_dynamic_table_loads(&code, &[16], &[]).unwrap();
+        let index = t[0]
+            .index
+            .bind_entries(|r| (r == 2).then_some((1, 0)))
+            .unwrap();
+        let plan = PhoenixV44Plan {
+            topology: crate::pipeline_stream::PrimitiveTopology::Triangle,
+            root,
+            bindings: vec![
+                PhoenixV44Binding {
+                    metal: 1,
+                    bytes: 4,
+                    visibility: 5,
+                    source: PhoenixV44Source::Constants {
+                        parameter: 0,
+                        register: 0,
+                        space: 0,
+                        first: 0,
+                    },
+                },
+                PhoenixV44Binding {
+                    metal: 2,
+                    bytes: 65536,
+                    visibility: 5,
+                    source: PhoenixV44Source::NativeTableCbvDynamic {
+                        parameter: 1,
+                        offset: 0x20,
+                        index,
+                        required_bytes,
+                    },
+                },
+            ],
+            textures: Vec::new(),
+            color: 28,
+            additional_formats: Vec::new(),
+            depth: 0,
+            depth_state: [8, 0],
+            stencil: [0; 7],
+        };
+        (g, device, st, plan, GuestMemory::new(), buffer)
+    }
+
+    #[test]
+    fn dynamic_cbv_oversize_view_resolves_and_snapshots() {
+        let (g, device, st, plan, memory, buffer) = dynamic_cbv_setup(48);
+        let streams = g
+            .phoenix_v44_constants(&st, &plan, device, &memory)
+            .unwrap();
+        let window = &streams[1].bytes;
+        assert_eq!(window.len(), 65536);
+        assert_eq!(&window[..48], &g.resources[&buffer].data[256..304]);
+        assert_eq!(&window[..], &g.resources[&buffer].data[256..256 + 65536]);
+        // A required extent beyond the legacy window sizes the window
+        // to that extent instead of rejecting the draw.
+        let mut wide = plan.clone();
+        if let PhoenixV44Source::NativeTableCbvDynamic {
+            ref mut required_bytes,
+            ..
+        } = wide.bindings[1].source
+        {
+            *required_bytes = 70000;
+        }
+        let streams = g
+            .phoenix_v44_constants(&st, &wide, device, &memory)
+            .unwrap();
+        let window = &streams[1].bytes;
+        assert_eq!(window.len(), 70000);
+        assert_eq!(&window[..], &g.resources[&buffer].data[256..256 + 70000]);
+        PHOENIX_V64_TEST_ENABLED.with(|c| c.set(false));
+    }
+
+    #[test]
+    fn dynamic_cbv_undersize_view_still_rejects() {
+        let (g, device, mut st, plan, memory, _buffer) = dynamic_cbv_setup(48);
+        // Root constant 3 selects slot 4, whose 32-byte view is below
+        // the 48 required bytes: refuse, never substitute a neighbour.
+        st.bindings.root_constants.insert(0, vec![3, 0, 0, 0]);
+        assert!(
+            g.phoenix_v44_constants(&st, &plan, device, &memory)
+                .is_err()
+        );
+        PHOENIX_V64_TEST_ENABLED.with(|c| c.set(false));
     }
 }

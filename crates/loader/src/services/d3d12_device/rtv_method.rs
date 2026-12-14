@@ -249,6 +249,51 @@ fn rtv_method(
                 );
             }
 
+            if trace && result.is_ok() {
+                static CBV_RECORD_TRACE: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                if CBV_RECORD_TRACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 256 {
+                    let mut record = [0u8; 32];
+                    let readable = m.read_bytes(a.r8, &mut record).is_ok();
+                    eprintln!(
+                        "[PHOENIX-CBV-SOURCE-RECORD] dest={:#x} slot={slot:?} readable={readable} record={record:02x?}",
+                        a.r8
+                    );
+                }
+            }
+
+            // PHOENIX-CBV-GUEST-RECORD: on the console, CreateCbv writes the
+            // hardware descriptor record into the destination heap slot's
+            // guest memory, and titles transport it to their bound heap with
+            // a plain-store copy from that address (no CopyDescriptors call
+            // reaches this device in the splash flow: wr102 shows 11 sampler
+            // copies total and zero CBV copies, while the bound cursor slot
+            // in heap 601 reads all-zero guest bytes). Encode the same
+            // 16-byte console record the draw-time parser
+            // (`phoenix_guest_record_cbv`, submit_sync) accepts: dwords 0-1
+            // address, dword2 size in 16-byte units, dword3 0x0002_403C; the
+            // remaining dwords are zero. This is the layout of
+            // `Descriptor::console_cbv_record` in handles.rs, inlined here
+            // because that helper is module-private to handles.rs; deduplicate
+            // by widening its visibility when that file is next touched.
+            // A destination VA that guest memory cannot write (synthetic
+            // test handles) keeps the successful host-slot creation and logs
+            // the failure instead of faulting the guest call.
+            if result.is_ok() && a.rdx != 0 && !explicit_null && va != 0 && size % 16 == 0 {
+                let mut record = [0u8; 32];
+                record[0..4].copy_from_slice(&(va as u32).to_le_bytes());
+                record[4..8]
+                    .copy_from_slice(&(((va >> 32) as u32 & 0xffff) | (16 << 16)).to_le_bytes());
+                record[8..12].copy_from_slice(&(size / 16).to_le_bytes());
+                record[12..16].copy_from_slice(&0x0002_403Cu32.to_le_bytes());
+                if let Err(e) = m.write_bytes(a.r8, &record) {
+                    eprintln!(
+                        "[PHOENIX-CBV-RECORD-WRITE] dest={:#x} slot={slot:?} va={va:#x} size={size} err={e:?}",
+                        a.r8
+                    );
+                }
+            }
+
             result.map_err(|_| FAULT)?;
             Ok(0)
         }
@@ -734,6 +779,13 @@ fn rtv_method(
                     result.as_ref().err().copied().unwrap_or("ok")
                 );
             }
+            // Publish the encoded console SRV record into the
+            // destination slot's guest memory (see
+            // `write_srv_guest_record` in views.rs); shapes without a
+            // parser-proven encoding publish nothing.
+            if result.is_ok() {
+                write_srv_guest_record(state, m, a.r9, slot, "PHOENIX-SRV-RECORD-WRITE");
+            }
             result.map_err(|_| FAULT)?;
             Ok(0)
         }
@@ -1004,6 +1056,7 @@ fn rtv_method(
                     f32::from_bits(read32(&raw, 36)),
                     f32::from_bits(read32(&raw, 40)),
                 ],
+                max_aniso_ratio_log2: 0,
             };
             state
                 .graphics
@@ -1014,6 +1067,16 @@ fn rtv_method(
             Ok(0)
         }
         "CopyDescriptorsSimple" => {
+            if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                static CDS_TRACE: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                if CDS_TRACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                    eprintln!(
+                        "[PHOENIX-CDS-RAW] dst_raw={:#x} src_raw={:#x} count={}",
+                        a.r8, a.r9, a.rdx
+                    );
+                }
+            }
             let ty = a.get(4, m).map_err(ExitReason::MemoryFault)? as u32;
             let count = a.rdx as u32;
             if !o.0.get(&a.rcx).is_some_and(|x| x.kind == Kind::Device) {
@@ -1083,6 +1146,16 @@ fn rtv_method(
             let src_sizes_ptr = a.get(6, m).map_err(ExitReason::MemoryFault)?;
             let ty = a.get(7, m).map_err(ExitReason::MemoryFault)? as u32;
             let num_dst = a.rdx as u32 as usize;
+            if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                static CD_TRACE: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                if CD_TRACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                    eprintln!(
+                        "[PHOENIX-CD-RAW] ty={ty} num_dst={num_dst} num_src={num_src} dst_starts={:#x} src_starts={:#x} dst_sizes={:#x} src_sizes={:#x}",
+                        a.r8, src_starts_ptr, a.r9, src_sizes_ptr
+                    );
+                }
+            }
             if !o.0.get(&a.rcx).is_some_and(|x| x.kind == Kind::Device)
                 || !matches!(ty, 0 | 1 | 2 | 3)
             {

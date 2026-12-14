@@ -135,9 +135,15 @@ impl Runtime {
         effect_chain: u64,
         stream_category: u32,
     ) -> Result<VoiceId, Error> {
-        if flags != 0 || device_id != 0 || effect_chain != 0 {
+        // One synthetic output device exists in this runtime, so any
+        // device id is accepted and ignored rather than refused: a
+        // guest naming a device must not fail engine boot for a host
+        // detail Xenora does not model. Flags and effect chains stay
+        // honest refusals because neither is modelled.
+        let _ = device_id;
+        if flags != 0 || effect_chain != 0 {
             return Err(Error::NotImplemented(
-                "mastering voice flags, device id and effect chains are not implemented",
+                "mastering voice flags and effect chains are not implemented",
             ));
         }
         let channels = match channels {
@@ -150,15 +156,15 @@ impl Runtime {
             }
             _ => return Err(Error::InvalidArg("the channel count is out of range")),
         };
+        // Any valid mastering rate is accepted: the mixer resamples
+        // between the source rate, the mastering (bus) rate and the
+        // fixed 48 kHz output rate, so no rate needs its own model.
         let sample_rate = match sample_rate {
             0 => 48_000,
-            44_100 | 48_000 => sample_rate,
             rate if (XAUDIO2_MIN_SAMPLE_RATE..=XAUDIO2_MAX_SAMPLE_RATE).contains(&rate)
                 && rate % XAUDIO2_QUANTUM_DENOMINATOR == 0 =>
             {
-                return Err(Error::NotImplemented(
-                    "only 44100 and 48000 hertz mastering voices are modelled",
-                ));
+                rate
             }
             _ => return Err(Error::InvalidArg("the sample rate is out of range")),
         };

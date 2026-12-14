@@ -24,14 +24,15 @@ pub mod tiling;
 mod upload;
 
 pub use bc::{
-    decode_bc2, decode_bc3, decode_bc4_snorm, decode_bc4_unorm, decode_bc5_snorm, decode_bc5_unorm,
+    decode_bc2, decode_bc3, decode_bc3_rgba8, decode_bc4_snorm, decode_bc4_unorm, decode_bc5_snorm,
+    decode_bc5_unorm,
 };
 
 pub use bc6h::{
     BC6H_SUPPORTED_MODES, Bc6hError, bc6h_mode, decode_bc6h_sfloat, decode_bc6h_ufloat,
 };
 
-pub use bc7::{BC7_SUPPORTED_MODES, bc7_mode, decode_bc7};
+pub use bc7::{BC7_SUPPORTED_MODES, bc7_mode, decode_bc7, decode_bc7_rgba8};
 
 pub use footprint::{
     BcCopyAlignment, BcFootprint, BcFormat, BcTextureDesc, BcTextureLayout, PackedBcUpload,
@@ -251,6 +252,53 @@ pub fn decode_bc1(block: [u8; BLOCK_BYTES]) -> [[u8; 4]; 16] {
     }
     let indices = u32::from_le_bytes([i, j, k, l]);
     std::array::from_fn(|texel| palette[((indices >> (2 * texel)) & 3) as usize])
+}
+
+/// Expands tightly packed 4×4 blocks to row-major RGBA8 texels, clipping
+/// texels outside `width` × `height` at partial edge blocks. The input must
+/// hold exactly `ceil(width / 4) * ceil(height / 4)` blocks.
+pub(crate) fn expand_blocks_to_rgba8<const BLOCK: usize>(
+    bytes: &[u8],
+    width: usize,
+    height: usize,
+    decode: fn([u8; BLOCK]) -> [[u8; 4]; 16],
+) -> Result<Vec<u8>, TextureError> {
+    if width == 0 || height == 0 {
+        return Err(TextureError::InvalidLayout);
+    }
+    let blocks_wide = width.div_ceil(4);
+    let blocks_high = height.div_ceil(4);
+    let expected = blocks_wide
+        .checked_mul(blocks_high)
+        .and_then(|blocks| blocks.checked_mul(BLOCK))
+        .ok_or(TextureError::SizeOverflow)?;
+    if bytes.len() != expected {
+        return Err(TextureError::InvalidByteLength);
+    }
+    let out_len = width
+        .checked_mul(height)
+        .and_then(|texels| texels.checked_mul(4))
+        .ok_or(TextureError::SizeOverflow)?;
+    let mut texels = Vec::new();
+    texels
+        .try_reserve_exact(out_len)
+        .map_err(|_| TextureError::AllocationFailed)?;
+    texels.resize(out_len, 0);
+    for (block_index, block) in bytes.as_chunks::<BLOCK>().0.iter().enumerate() {
+        let decoded = decode(*block);
+        let (bx, by) = (
+            (block_index % blocks_wide) * 4,
+            (block_index / blocks_wide) * 4,
+        );
+        for (i, texel) in decoded.iter().enumerate() {
+            let (x, y) = (bx + i % 4, by + i / 4);
+            if x < width && y < height {
+                let at = (y * width + x) * 4;
+                texels[at..at + 4].copy_from_slice(texel);
+            }
+        }
+    }
+    Ok(texels)
 }
 
 fn rgb565(color: u16) -> [u8; 4] {

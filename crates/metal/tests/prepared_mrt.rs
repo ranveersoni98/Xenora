@@ -282,7 +282,7 @@ fragment float4 composite(float4 p [[position]],
 }
 "#;
     let gpu = NativeCompute::new().expect("Metal device required for mixed MRT test");
-    let mut desc = PreparedPipelineDesc::single_rgba8(MSL.into(), "fullscreen", "produce");
+    let mut desc = PreparedPipelineDesc::single_rgba8(MSL, "fullscreen", "produce");
     desc.color_formats = [29, 28, 28, 28, 28]
         .map(|dxgi| PreparedRenderTargetFormat::from_dxgi(dxgi).unwrap())
         .to_vec();

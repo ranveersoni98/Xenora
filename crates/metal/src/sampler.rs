@@ -73,6 +73,7 @@ impl MetalSampler {
             descriptor.setMinFilter(min_filter);
             descriptor.setMagFilter(mag_filter);
             descriptor.setMipFilter(mip_filter);
+            descriptor.setMaxAnisotropy(desc.max_anisotropy as usize);
             descriptor.setSAddressMode(s_address);
             descriptor.setTAddressMode(t_address);
             descriptor.setRAddressMode(MTLSamplerAddressMode::ClampToEdge);

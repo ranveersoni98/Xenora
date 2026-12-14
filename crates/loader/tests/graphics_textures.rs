@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use xenora_loader::graphics::{
     CommandListType, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, DESCRIPTOR_RANGE_OFFSET_APPEND,
-    DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DescriptorRange, DescriptorRangeType,
+    DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DescriptorRange,
+    DescriptorRangeType,
     ExecutionOutcome, GraphicsBackendId, GraphicsContext, GraphicsError, GraphicsHandle,
     ResourceDesc, ResourceDimension, ResourceStates, RootParameter, RootSignatureDesc, SamplerDesc,
     ShaderResourceViewDesc, ShaderVisibility, SrvDimension, TextureFormat,
@@ -76,6 +77,38 @@ fn bc1_expected() -> Vec<u8> {
     }
     texels
 }
+
+/// One hand-built BC3 block (16 bytes): alpha endpoints 255, 0 with 3-bit
+/// indices 0..7 packed LSB-first twice, colour endpoints green 0x07E0 and
+/// red 0xF800 with 2-bit indices 0,1,2,3 repeating. Taken from the texture
+/// crate's hand-derived vectors (`crates/texture/tests/bc_formats.rs`,
+/// `BC3_LITERAL`), where the expected texels below are worked by hand from
+/// the Microsoft/Khronos formulas, not from the production decoder.
+const BC3_LITERAL: [u8; 16] = [
+    255, 0, 0x88, 0xC6, 0xFA, 0x88, 0xC6, 0xFA, 0xE0, 0x07, 0x00, 0xF8, 0xE4, 0xE4, 0xE4, 0xE4,
+];
+
+/// Hand-computed texels of `BC3_LITERAL`: colour palette (0,255,0),
+/// (255,0,0), (85,170,0), (170,85,0); alpha palette
+/// [255, 0, 218, 182, 145, 109, 72, 36].
+const BC3_HAND_TEXELS: [[u8; 4]; 16] = [
+    [0, 255, 0, 255],
+    [255, 0, 0, 0],
+    [85, 170, 0, 218],
+    [170, 85, 0, 182],
+    [0, 255, 0, 145],
+    [255, 0, 0, 109],
+    [85, 170, 0, 72],
+    [170, 85, 0, 36],
+    [0, 255, 0, 255],
+    [255, 0, 0, 0],
+    [85, 170, 0, 218],
+    [170, 85, 0, 182],
+    [0, 255, 0, 145],
+    [255, 0, 0, 109],
+    [85, 170, 0, 72],
+    [170, 85, 0, 36],
+];
 
 /// A fullscreen triangle: position float4, then texture coordinate float4.
 /// Over an N×N viewport the pixel centre `(x + 0.5, y + 0.5)` gets
@@ -530,6 +563,44 @@ fn software_textured_draw_decodes_bc1() {
     }
 }
 
+/// BC3 mirror of `software_textured_draw_decodes_bc1`: a 4x4 BC3 texture in
+/// the otherwise-empty SRV slot 3, drawn into a 4x4 viewport, must reproduce
+/// the hand-computed texels of the single literal block.
+#[test]
+fn software_textured_draw_decodes_bc3() {
+    let mut rig = rig();
+    let addr = TEX_ADDR + 0x3000;
+    rig.memory
+        .map_region_with_data(addr, 0x1000, MemoryPermissions::READ_ONLY, &BC3_LITERAL)
+        .unwrap();
+    let texture = rig
+        .ctx
+        .create_committed_texture2d(
+            rig.device,
+            4,
+            4,
+            DXGI_FORMAT_BC3_UNORM,
+            ResourceStates::COMMON,
+            Some(addr),
+        )
+        .unwrap();
+    let dest = rig
+        .ctx
+        .cpu_descriptor_handle_for_heap_start(rig.srv_heap)
+        .unwrap()
+        .offset(3)
+        .unwrap();
+    rig.ctx
+        .create_shader_resource_view(texture, &srv_desc(DXGI_FORMAT_BC3_UNORM), dest)
+        .unwrap();
+    let outcome = run(&mut rig, srv(3)).expect("BC3 textured draw");
+    assert_eq!((outcome.width, outcome.height), (4, 4));
+    let expected: Vec<u8> = BC3_HAND_TEXELS.as_flattened().to_vec();
+    assert_eq!(outcome.pixels, expected);
+    // The shared BC3 decoder agrees with the hand-derived block.
+    assert_eq!(xenora_texture::decode_bc3(BC3_LITERAL), BC3_HAND_TEXELS);
+}
+
 #[test]
 fn unsupported_objects_fail_at_creation() {
     let mut rig = rig();
@@ -575,6 +646,18 @@ fn unsupported_objects_fail_at_creation() {
         )
         .map(drop),
         "6x6 BC1 texture",
+    );
+    unsupported(
+        ctx.create_committed_texture2d(
+            device,
+            6,
+            6,
+            DXGI_FORMAT_BC3_UNORM,
+            ResourceStates::COMMON,
+            None,
+        )
+        .map(drop),
+        "6x6 BC3 texture",
     );
     unsupported(
         ctx.create_committed_texture2d(
@@ -1800,6 +1883,9 @@ fn mip_chains_and_view_levels_are_bounded() {
         (16, 3, DXGI_FORMAT_BC1_UNORM, true),
         // Level 3 of a 16 by 16 BC1 texture is 2 by 2.
         (16, 4, DXGI_FORMAT_BC1_UNORM, false),
+        (16, 3, DXGI_FORMAT_BC3_UNORM, true),
+        // Level 3 of a 16 by 16 BC3 texture is 2 by 2.
+        (16, 4, DXGI_FORMAT_BC3_UNORM, false),
     ] {
         assert_eq!(
             create(&mut rig, size, levels, format).is_ok(),

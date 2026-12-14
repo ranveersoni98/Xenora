@@ -59,9 +59,15 @@ pub enum ComputeOutputMemory {
 
 #[derive(Clone, Debug)]
 pub struct CompiledShader {
-    pub disassembly: String,
-    pub ir: String,
-    pub msl: String,
+    // Shared text payloads: a cache hit or a pipeline creation clones
+    // this struct per pipeline (tens of thousands of times during a
+    // guest PSO enumeration burst), and with `String` fields every
+    // clone copied all three texts. `Arc<str>` makes the clone three
+    // refcount bumps, mirroring `PreparedPipelineDesc::msl` and
+    // `CompiledRdna2Pipeline::msl` in the loader/metal crates.
+    pub disassembly: std::sync::Arc<str>,
+    pub ir: std::sync::Arc<str>,
+    pub msl: std::sync::Arc<str>,
     /// Compute output memory contract. Graphics pipelines have no compute output.
     pub compute_output: Option<ComputeOutputMemory>,
     /// Fragment sampler slots actually consumed by sampled operations,
@@ -78,29 +84,69 @@ pub struct CompiledShader {
 /// environment switches the lifter reads, so recompiling the same shader
 /// for many pipelines (a title may build tens of thousands of pipelines
 /// from far fewer distinct shaders) reuses the first result byte-for-byte.
-/// Only successful translations are kept, the map is bounded (cleared when
-/// full), and the compile itself runs outside the lock.
-const TRANSLATION_CACHE_CAP: usize = 2048;
+/// Only successful translations are kept, and the compile itself runs
+/// outside the lock.
+///
+/// Keys are 32-byte SHA-256 digests of the inputs, computed by streaming
+/// the bytes through the hasher at the call sites. The former key was the
+/// concatenated input `Vec<u8>` itself: every lookup copied the full
+/// shader bytes into a fresh allocation and SipHash-hashed all of them
+/// inside the `HashMap`, and every retained entry kept its own key copy
+/// alive for the process life. A digest lookup hashes 32 bytes, and a
+/// retained entry holds no byte copy (the same digest-key pattern the
+/// loader's plan/slot86 caches already use).
+///
+/// Retention is bounded by charged bytes (key + the three shared texts,
+/// which are retained once per entry regardless of clones) plus an entry
+/// cap as a secondary guard. When full, arbitrary entries are evicted
+/// down to a quarter below the budget instead of clearing the whole map:
+/// the former clear-all at 2048 entries discarded every hot translation
+/// at once, so a working set modestly larger than the cap (the guest
+/// enumerates ~50k pipelines from a few thousand distinct shader/ABI
+/// pairs) paid a full decode/lift/emit recompile per pipeline on nearly
+/// every pass instead of reusing the first translation.
+const TRANSLATION_CACHE_MAX_ENTRIES: usize = 8192;
+const TRANSLATION_CACHE_BYTE_BUDGET: usize = 256 * 1024 * 1024;
 
-static TRANSLATION_CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<Vec<u8>, CompiledShader>>> =
-    std::sync::OnceLock::new();
-
-fn translation_cache() -> &'static std::sync::Mutex<HashMap<Vec<u8>, CompiledShader>> {
-    TRANSLATION_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+/// `(charged_bytes, translation)` per digest key.
+struct TranslationCache {
+    map: HashMap<[u8; 32], (usize, CompiledShader)>,
+    bytes: usize,
 }
 
-/// Append the lifter-read environment switches to a cache key: `lift`
-/// accepts different instruction forms depending on them, so a key without
-/// them could serve a translation made under other settings.
-fn push_translation_cache_env(key: &mut Vec<u8>) {
+static TRANSLATION_CACHE: std::sync::OnceLock<std::sync::Mutex<TranslationCache>> =
+    std::sync::OnceLock::new();
+
+fn translation_cache() -> &'static std::sync::Mutex<TranslationCache> {
+    TRANSLATION_CACHE.get_or_init(|| {
+        std::sync::Mutex::new(TranslationCache {
+            map: HashMap::new(),
+            bytes: 0,
+        })
+    })
+}
+
+fn translation_cache_charge(shader: &CompiledShader) -> usize {
+    32usize
+        .saturating_add(shader.disassembly.len())
+        .saturating_add(shader.ir.len())
+        .saturating_add(shader.msl.len())
+        .saturating_add(shader.used_sampler_slots.len())
+}
+
+/// Feed the lifter-read environment switches into a cache-key hasher:
+/// `lift` accepts different instruction forms depending on them, so a key
+/// without them could serve a translation made under other settings.
+fn push_translation_cache_env(hasher: &mut sha2::Sha256) {
+    use sha2::Digest;
     for name in ["XENORA_PHOENIX_V63_INTERP_M0", "XENORA_SLOT86_TRACE"] {
         match std::env::var_os(name) {
             Some(value) => {
-                key.push(1);
-                key.extend_from_slice(&(value.len() as u32).to_le_bytes());
-                key.extend(value.as_encoded_bytes());
+                hasher.update([1u8]);
+                hasher.update((value.len() as u32).to_le_bytes());
+                hasher.update(value.as_encoded_bytes());
             }
-            None => key.push(0),
+            None => hasher.update([0u8]),
         }
     }
 }
@@ -231,13 +277,15 @@ impl Drop for ShaderTranslateSignpost {
 }
 
 fn cached_translation(
-    key: Vec<u8>,
+    key: [u8; 32],
     compile: impl FnOnce() -> Result<CompiledShader, CompileError>,
 ) -> Result<CompiledShader, CompileError> {
     {
         let cache = translation_cache();
-        let map = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(shader) = map.get(&key) {
+        let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, shader)) = cache.map.get(&key) {
+            // Cheap now: the three texts are `Arc<str>`, so the clone
+            // under the lock is three refcount bumps, not three copies.
             return Ok(shader.clone());
         }
     }
@@ -248,13 +296,36 @@ fn cached_translation(
         let _signpost = ShaderTranslateSignpost::begin(c"shader_translate");
         compile()?
     };
-    {
+    let charge = translation_cache_charge(&shader);
+    // An entry that alone exceeds the budget is never cached; its
+    // caller still gets the freshly compiled result, as on a miss.
+    if charge <= TRANSLATION_CACHE_BYTE_BUDGET {
         let cache = translation_cache();
-        let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if map.len() >= TRANSLATION_CACHE_CAP {
-            map.clear();
+        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((old_bytes, _)) = cache.map.remove(&key) {
+            cache.bytes = cache.bytes.saturating_sub(old_bytes);
         }
-        map.insert(key, shader.clone());
+        // Evict arbitrary entries (hash iteration order) until the new
+        // entry fits with headroom: partial eviction keeps the hot
+        // majority instead of the former clear-all at the cap. The
+        // budget and cap both bound retained memory; an entry is only
+        // ever skipped (never served wrongly) when they cannot fit it.
+        while cache.bytes.saturating_add(charge) > TRANSLATION_CACHE_BYTE_BUDGET
+            || cache.map.len() >= TRANSLATION_CACHE_MAX_ENTRIES
+        {
+            let Some(victim) = cache.map.keys().next().copied() else {
+                break;
+            };
+            let (evicted_bytes, _) = cache
+                .map
+                .remove(&victim)
+                .expect("victim key taken from the same map");
+            cache.bytes = cache.bytes.saturating_sub(evicted_bytes);
+        }
+        if cache.bytes.saturating_add(charge) <= TRANSLATION_CACHE_BYTE_BUDGET {
+            cache.bytes = cache.bytes.saturating_add(charge);
+            cache.map.insert(key, (charge, shader.clone()));
+        }
     }
     Ok(shader)
 }
@@ -1655,6 +1726,38 @@ fn wave64_graphics_admits_compressed_high_targets() {
     );
 }
 
+/// True when a Gfx1030 graphics stage contains a texture-read instruction
+/// (`image_sample*`, `image_gather4*` or `image_load`).
+///
+/// The V36 Wave64 graphics compiler does not model texture sampling: its
+/// emit has no arm for those forms and rejects them as "not admitted", so a
+/// pipeline whose stages contain one can never bind through that route. The
+/// caller that chooses between the V36 route and the RDNA2 lifter uses this
+/// predicate to pick the lifter, which does emit `texture2d<float,
+/// access::sample>` reads and the matching `.sample(...)` calls.
+///
+/// A decode failure reports `false`: this is a routing hint, not a
+/// validation, and the compile that follows must surface the real
+/// diagnostic rather than be pre-empted by this check.
+pub fn graphics_code_samples_image(code: &[u8]) -> bool {
+    let Ok((_, decoded)) = decode_native_graphics(Architecture::Gfx1030, code) else {
+        return false;
+    };
+    decoded.iter().any(|d| {
+        matches!(
+            d.instruction,
+            Instruction::ImageSampleLz { .. }
+                | Instruction::ImageSampleL { .. }
+                | Instruction::ImageSampleB { .. }
+                | Instruction::ImageSampleD { .. }
+                | Instruction::ImageGather4 { .. }
+                | Instruction::ImageLoad { .. }
+                | Instruction::NativeImageSample2d { .. }
+                | Instruction::NativeImageSample2dArray { .. }
+        )
+    })
+}
+
 pub fn phoenix_v33b_graphics_code(code: &[u8], wave32: bool) -> Result<&[u8], &'static str> {
     let (code, decoded) = decode_native_graphics(Architecture::Gfx1030, code)?;
     if wave32 {
@@ -1674,11 +1777,30 @@ pub fn phoenix_v33b_graphics_code(code: &[u8], wave32: bool) -> Result<&[u8], &'
                 dst: 124,
                 src: ScalarSource::Register(10 | 12 | 14),
             } => std::env::var_os("XENORA_PHOENIX_V63_INTERP_M0").is_some_and(|v| v == "1"),
+            // V88: EXEC_LO restore from an ordinary SGPR (`s_mov_b32
+            // exec_lo, s9`, splash PS prologue at offset 28). The lifter
+            // admits it only when no EXEC branch consumes the mask later
+            // in the stage; the gate admits the shape here.
+            Instruction::ScalarUnary {
+                op: ScalarUnaryOp::MovB32,
+                dst: 124,
+                src: ScalarSource::Register(0..=105),
+            } => true,
             // V77-D: s_and_b64 vcc, exec, cmp_pair (masklogic-to-VCC) is
             // lane-local at full EXEC; the lifter enforces that the other
             // operand is the most recent mixed compare destination.
             Instruction::NativeMaskLogic {
                 dst: 106, op: 0, ..
+            } => true,
+            // s_andn2_b64 vcc, exec, vcc (word 0x8aea6a7e at 709-PS
+            // offset 3952 / 711-PS offset 3896): the lifter inverts
+            // lane_vcc at full EXEC; only this exact proven shape is
+            // admitted (reversed operands stay rejected).
+            Instruction::NativeMaskLogic {
+                dst: 106,
+                src0: 126,
+                src1: 106,
+                op: 3,
             } => true,
             // V77-D: exec-save s_andn2_b64 saved, exec, cmp_pair: the
             // lifter records exec-derived mask provenance for the restore
@@ -1721,6 +1843,8 @@ pub fn phoenix_v33b_graphics_code(code: &[u8], wave32: bool) -> Result<&[u8], &'
                         | xenora_decoder::VectorCompareOp::CmpNlgF32
                         | xenora_decoder::VectorCompareOp::CmpOF32
                         | xenora_decoder::VectorCompareOp::CmpUF32
+                        | xenora_decoder::VectorCompareOp::CmpEqU32
+                        | xenora_decoder::VectorCompareOp::CmpNeU32
                 ) =>
             {
                 source_ok(src0)
@@ -1731,6 +1855,11 @@ pub fn phoenix_v33b_graphics_code(code: &[u8], wave32: bool) -> Result<&[u8], &'
             Instruction::NativeSqrtF32 { src, .. } => source_ok(src),
             Instruction::NativeCosF32 { src, .. } => source_ok(src),
             Instruction::NativeSinF32 { src, .. } => source_ok(src),
+            // Lane-local unary exp2 (AMD v_exp_f32 is 2^x), same class as
+            // rcp/sqrt/cos/sin above; the lifter lowers it identically.
+            Instruction::NativeExpF32 { src, .. } => source_ok(src),
+            // Lane-local unary log2 (AMD v_log_f32), same class.
+            Instruction::NativeLogF32 { src, .. } => source_ok(src),
             // PHOENIX_V70_READFIRSTLANE: admitted by the gate; the lifter
             // additionally proves the source lane-uniform (or the wave
             // compilers execute the true lane-0 read).
@@ -1782,6 +1911,16 @@ pub fn phoenix_v33b_graphics_code(code: &[u8], wave32: bool) -> Result<&[u8], &'
             Instruction::NativeMaskLogic {
                 dst: 126, op: 0, ..
             } => true,
+            // s_andn2_b64 exec, s[0:1], exec (word 0x8afe7e00 at
+            // 709-PS offset 4048 / 711-PS offset 3992): only this
+            // exact proven shape; the lifter requires saved-mask
+            // provenance for s[0:1] and combines predicates.
+            Instruction::NativeMaskLogic {
+                dst: 126,
+                src0: 0,
+                src1: 126,
+                op: 3,
+            } => true,
             // PHOENIX_V81_GENERIC_MASKLOGIC: aligned ordinary-pair logic
             // (the measured guest PS shape is s_or_b64 s[0:1], s[0:1],
             // s[2:3] combining two saved-mask pairs). The graphics lifter
@@ -1826,7 +1965,16 @@ pub fn phoenix_v33b_graphics_code(code: &[u8], wave32: bool) -> Result<&[u8], &'
                 src0,
                 src1,
             } => {
-                phoenix_v65_scalar_op(op)
+                // V88: `s_cselect_b32` needs SCC carried in, which the
+                // generic `Op::ScalarAlu` lowering does not model, so it
+                // stays out of `phoenix_v65_scalar_op`. The graphics lifter
+                // has a dedicated arm for it that requires SCC to be bound
+                // and emits `Op::LaneSelect`, so the Wave64 gate admits it
+                // here and only here. Record 80 measured 204 pipelines
+                // refused with "V33B Wave64 graphics requires native wave
+                // execution" solely for `s_cselect_b32 s0, -1, 0`.
+                (phoenix_v65_scalar_op(op)
+                    || op == xenora_decoder::ScalarAluOp::CselectB32)
                     && [src0, src1].into_iter().all(|s| {
                         matches!(
                             s,
@@ -1948,7 +2096,69 @@ fn phoenix_v33b_graphics_wave_gate() {
         .into_iter()
         .flat_map(u32::to_le_bytes)
         .collect();
-    assert!(phoenix_v33b_graphics_code(&compare, false).is_err());
+    // V88: v_cmp_eq_u32 VCC feed is admitted — the lifter lowers it via
+    // Op::IntEquality (u32 bit-pattern compare) into lane_vcc.
+    assert!(phoenix_v33b_graphics_code(&compare, false).is_ok());
+    // v_exp_f32 (2^x, lane-local): the exact words at the first exp in
+    // each splash PS variant — 0x7e284b14 (`v_exp_f32 v20, v20`) at
+    // offset 3116 of the 709 PS and 0x7e2c4b16 (`v_exp_f32 v22, v22`)
+    // at offset 3060 of the 711 PS in the phoenix-shaders.VvD1Vk
+    // capture. Both are VGPR-self sources, the shape the gate admits.
+    let exp709: Vec<u8> = [0x7e28_4b14u32, 0xbf810000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    assert!(phoenix_v33b_graphics_code(&exp709, false).is_ok());
+    let exp711: Vec<u8> = [0x7e2c_4b16u32, 0xbf810000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    assert!(phoenix_v33b_graphics_code(&exp711, false).is_ok());
+    // v_log_f32 (log2, lane-local): the exact words at the first log
+    // after the andn2 site in each variant — 0x7e044f02
+    // (`v_log_f32 v2, v2`) at offset 4012 of the 709 PS and
+    // 0x7e084f04 (`v_log_f32 v4, v4`) at offset 3956 of the 711 PS.
+    let log709: Vec<u8> = [0x7e04_4f02u32, 0xbf810000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    assert!(phoenix_v33b_graphics_code(&log709, false).is_ok());
+    let log711: Vec<u8> = [0x7e08_4f04u32, 0xbf810000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    assert!(phoenix_v33b_graphics_code(&log711, false).is_ok());
+    // s_andn2_b64 vcc, exec, vcc: the exact measured words at
+    // 709-PS offsets 3948/3952 (v_cmp_eq_u32 vcc, 1, v22; 0x8aea6a7e,
+    // followed in the shader by s_cbranch_vccnz at 3956) — the 711 PS
+    // carries the identical masklogic word at 3896. The lifter inverts
+    // lane_vcc (EXEC & ~VCC at full EXEC); the reversed-operand form
+    // (0x8a6a7e6a: dst vcc, src0 vcc, src1 exec) is not the proven
+    // shape and stays rejected.
+    let andn2_vcc: Vec<u8> = [0x7d84_16c1u32, 0x8aea_6a7e, 0xbf810000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    assert!(phoenix_v33b_graphics_code(&andn2_vcc, false).is_ok());
+    let andn2_rev: Vec<u8> = [0x8a6a_7e6au32, 0xbf810000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    assert!(phoenix_v33b_graphics_code(&andn2_rev, false).is_err());
+    // s_andn2_b64 exec, s[0:1], exec: exact measured word 0x8afe7e00
+    // at 709-PS offset 4048 / 711-PS offset 3992. The constructed
+    // sibling 0x8afe0200 (src1 field 126 -> 2, not measured) stays
+    // rejected: only the exact proven shape is admitted.
+    let andn2_exec: Vec<u8> = [0x8afe_7e00u32, 0xbf810000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    assert!(phoenix_v33b_graphics_code(&andn2_exec, false).is_ok());
+    let andn2_exec_sibling: Vec<u8> = [0x8afe_0200u32, 0xbf810000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    assert!(phoenix_v33b_graphics_code(&andn2_exec_sibling, false).is_err());
     // V77-D: masklogic-to-VCC and the null move admit under Wave64.
     let masklogic: Vec<u8> = [0x87ea007eu32, 0xbf810000]
         .into_iter()
@@ -2015,8 +2225,15 @@ pub mod phoenix_v35_wave;
 
 // PHOENIX_V46_FIRST_DRAW_RECOVERY
 /// Census actual image sample operand pairs for the typed stage ABI. The
-/// current resource upload path is a single selected mip; explicit arbitrary
-/// LOD and other image instructions remain outside this contract.
+/// current resource upload path is a single selected mip; explicit LOD
+/// (`image_sample_l`) is admitted under that same contract: the lifter
+/// carries the address-tuple LOD (coord+2) into the emitted `level(...)`
+/// (see `Sample2d` in graphics_parts/lift.rs and emit.rs, which clamps it
+/// to the uploaded texture's mip range), and the loader still uploads
+/// exactly the SRV-selected level as a one-mip texture, exactly as for
+/// level-zero and implicit samples. No mip chain, base level or LOD bias
+/// is invented here: the sampler LOD range stays the loader's
+/// `phoenix_v46_validate_sampler` contract (bias 0, min LOD 0).
 pub fn phoenix_v46_sample_pairs(code: &[u8]) -> Result<Vec<(u8, u8)>, &'static str> {
     if code.is_empty() || code.len() > 1024 * 1024 || code.len() % 4 != 0 {
         return Err("V46 shader extent");
@@ -2034,13 +2251,13 @@ pub fn phoenix_v46_sample_pairs(code: &[u8]) -> Result<Vec<(u8, u8)>, &'static s
             Instruction::ImageSampleLz {
                 resource, sampler, ..
             }
+            | Instruction::ImageSampleL {
+                resource, sampler, ..
+            }
             | Instruction::NativeImageSample2d {
                 resource, sampler, ..
             } => {
                 pairs.insert((resource, sampler));
-            }
-            Instruction::ImageSampleL { .. } => {
-                return Err("V46 explicit LOD requires a full mip-view contract");
             }
             Instruction::EndProgram => ended = true,
             _ => {}
@@ -3828,6 +4045,179 @@ pub fn phoenix_v63_timed_sample_span(
     Ok(sampled)
 }
 
+/// PHOENIX_XBOX_IMMEDIATE_SAMPLER: proven immediate sampler quads. Xbox
+/// root-kind-4 samplers carry their four SQ_IMG_SAMP words as immediate
+/// `s_mov_b32` writes in the shader code, not as host-bound descriptors.
+/// A quad is reported only when all four dwords are known at an image
+/// sample instruction: straight-line `s_mov_b32` immediates (or copies of
+/// proven SGPRs) since the last control-flow instruction or transport
+/// tag. Any other SGPR write clears provenance; two different proven
+/// quads for the same sampler base poison the entry (mutually exclusive
+/// arms would need two slots, which the texture plan does not model).
+pub fn phoenix_immediate_sampler_words(
+    code: &[u8],
+) -> Result<Vec<(u8, [u32; 4])>, &'static str> {
+    let mut values: [Option<u32>; 106] = [None; 106];
+    let mut out: Vec<(u8, [u32; 4])> = Vec::new();
+    let mut poisoned: Vec<u8> = Vec::new();
+    // Streamed decode like the lifter: guest code carries undecodable
+    // padding after s_endpgm (0xbf9f0000 runs), so whole-stream decode
+    // would refuse programs the lifter accepts.
+    let mut offset = 0;
+    while offset < code.len() {
+        let n = xenora_decoder::decode_at(Architecture::Gfx1030, code, offset)
+            .map_err(|_| "immediate sampler decode")?;
+        offset += usize::from(n.byte_len);
+        if matches!(n.instruction, Instruction::EndProgram) {
+            break;
+        }
+        match n.instruction {
+            Instruction::ImageSampleLz { sampler, .. }
+            | Instruction::ImageSampleL { sampler, .. }
+            | Instruction::ImageSampleB { sampler, .. }
+            | Instruction::ImageSampleD { sampler, .. }
+            | Instruction::ImageGather4 { sampler, .. }
+            | Instruction::NativeImageSample2d { sampler, .. }
+            | Instruction::NativeImageSample2dArray { sampler, .. } => {
+                let base = usize::from(sampler);
+                if base + 4 <= 106 && !poisoned.contains(&sampler) {
+                    if let [Some(a), Some(b), Some(c), Some(d)] = values[base..base + 4] {
+                        let words = [a, b, c, d];
+                        match out.iter().find(|(s, _)| *s == sampler) {
+                            Some((_, existing)) if *existing != words => {
+                                poisoned.push(sampler);
+                            }
+                            Some(_) => {}
+                            None => out.push((sampler, words)),
+                        }
+                    }
+                }
+                continue;
+            }
+            Instruction::Branch { .. }
+            | Instruction::BranchSccZero { .. }
+            | Instruction::BranchSccNonzero { .. }
+            | Instruction::BranchExecZero { .. }
+            | Instruction::BranchExecNonzero { .. }
+            | Instruction::BranchVccZero { .. }
+            | Instruction::BranchVccNonzero { .. } => {
+                values = [None; 106];
+                continue;
+            }
+            _ => {}
+        }
+        let prior = values;
+        match phoenix_v56_sgpr_effect(n.instruction) {
+            Some(Some((dst, count))) => {
+                let lo = usize::from(dst).min(106);
+                let hi = (lo + usize::from(count)).min(106);
+                for slot in &mut values[lo..hi] {
+                    *slot = None;
+                }
+                if let Instruction::ScalarUnary {
+                    op: ScalarUnaryOp::MovB32,
+                    dst,
+                    src,
+                } = n.instruction
+                {
+                    if dst <= 105 {
+                        values[usize::from(dst)] = match src {
+                            ScalarSource::Immediate(bits) => Some(bits),
+                            ScalarSource::Register(r) if r <= 105 => prior[usize::from(r)],
+                            _ => None,
+                        };
+                    }
+                }
+                if let Instruction::ScalarImmediate {
+                    op: xenora_decoder::ScalarImmediateOp::MovkI32,
+                    dst,
+                    simm16,
+                } = n.instruction
+                {
+                    if dst <= 105 {
+                        values[usize::from(dst)] = Some(i32::from(simm16 as i16) as u32);
+                    }
+                }
+            }
+            Some(None) => {
+                if let Instruction::ScalarNop { cycles } = n.instruction {
+                    if cycles & 0xf000 == 0x8000 {
+                        let lo = usize::from((cycles & 127) as u8).min(106);
+                        let hi = (lo + usize::from(((cycles >> 7) & 31) as u8)).min(106);
+                        for slot in &mut values[lo..hi] {
+                            *slot = None;
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    out.retain(|(s, _)| !poisoned.contains(s));
+    Ok(out)
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_immediate_sampler_words_scan() {
+    // s_mov_b32 s8, 0x92; s_mov_b32 s9, 0; s_mov_b32 s10, 0; s_mov_b32 s11, 0;
+    // image_sample_lz v[12:15], v[2:3], s[12:19], s[8:11]; s_endpgm
+    let words = [
+        0xbe8803ffu32,
+        0x00000092,
+        0xbe890380,
+        0xbe8a0380,
+        0xbe8b0380,
+        0xf09c0f08,
+        0x00430c02,
+        0xbf810000,
+    ];
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    assert_eq!(
+        phoenix_immediate_sampler_words(&code).unwrap(),
+        vec![(8, [0x92, 0, 0, 0])]
+    );
+    // A branch between the movs and the sample clears provenance.
+    let mut branched = words[..5].to_vec();
+    branched.push(0xbf880002); // s_cbranch_execz
+    branched.extend_from_slice(&words[5..]);
+    let code: Vec<u8> = branched.into_iter().flat_map(u32::to_le_bytes).collect();
+    assert!(phoenix_immediate_sampler_words(&code).unwrap().is_empty());
+    // A sample before any proving mov reports nothing.
+    let code: Vec<u8> = words[5..]
+        .iter()
+        .copied()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    assert!(phoenix_immediate_sampler_words(&code).unwrap().is_empty());
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "local rdna decode helper: set XENORA_DEBUG_RDNA to a capture .rdna path"]
+fn phoenix_debug_dump_rdna() {
+    let path = std::env::var("XENORA_DEBUG_RDNA").expect("XENORA_DEBUG_RDNA set");
+    let code = std::fs::read(&path).expect("rdna readable");
+    eprintln!("file={path} bytes={}", code.len());
+    eprintln!(
+        "immediate samplers: {:?}",
+        phoenix_immediate_sampler_words(&code)
+    );
+    let mut offset = 0;
+    while offset < code.len() {
+        match xenora_decoder::decode_at(Architecture::Gfx1030, &code, offset) {
+            Ok(n) => {
+                eprintln!("{:#06x}: {}", n.offset, n.instruction);
+                offset += usize::from(n.byte_len);
+            }
+            Err(e) => {
+                eprintln!("decode error at {:#x}: {e}", e.offset);
+                break;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn phoenix_v65_descriptor_census() {
@@ -3840,4 +4230,38 @@ fn phoenix_v65_descriptor_census() {
     assert!(fixed.is_empty());
     assert_eq!(dynamic.into_iter().collect::<Vec<_>>(), vec![0]);
     assert!(phoenix_v45_descriptor_loads(&code).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v46_sample_pairs_admit_explicit_lod() {
+    // image_sample_l v[12:15], v[2:4], s[4:11], s[0:3] dmask:0xf (the
+    // slot86 splash/UI PS encoding); s_endpgm. The census must return the
+    // (resource, sampler) pair exactly as for level-zero samples: the
+    // lifter carries coord+2 as the LOD operand and the emitter clamps it
+    // to the uploaded texture's mip range.
+    let explicit: Vec<u8> = [0xf090_0f08u32, 0x0001_0c02, 0xbf81_0000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    assert_eq!(phoenix_v46_sample_pairs(&explicit).unwrap(), vec![(4, 0)]);
+    // image_sample_lz v[12:15], v[2:3], s[4:11], s[0:3] dmask:0xf; s_endpgm
+    // keeps the same pair admission.
+    let level_zero: Vec<u8> = [0xf09c_0f08u32, 0x0001_0c02, 0xbf81_0000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    assert_eq!(phoenix_v46_sample_pairs(&level_zero).unwrap(), vec![(4, 0)]);
+    // The implicit NSA form of the sibling splash PS (image_sample
+    // v11, [2, 3], s4, s0 dmask:0xf) keeps the same admission.
+    let implicit: Vec<u8> = [0xf080_0f08u32, 0x0001_0b02, 0xbf81_0000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    assert_eq!(phoenix_v46_sample_pairs(&implicit).unwrap(), vec![(4, 0)]);
+    // The extent/end contract is unchanged: instruction bytes after the
+    // terminator padding rule still reject.
+    let mut unterminated = explicit.clone();
+    unterminated.truncate(8);
+    assert!(phoenix_v46_sample_pairs(&unterminated).is_err());
 }

@@ -456,7 +456,7 @@ pub fn validate_graphics_abi(abi: &GraphicsAbi) -> Result<(), CompileError> {
             return fail("V60 indexed CBV snapshot must be 64 KiB");
         }
     }
-    for (index, binding) in abi.texture_bindings.iter().enumerate() {
+    for binding in &abi.texture_bindings {
         if binding.texture > 31 || binding.sampler_index > 31 {
             return fail("texture or sampler slot exceeds 31");
         }
@@ -526,6 +526,8 @@ enum Op {
     F32Sqrt(Value),       // PHOENIX_V70_SQRT
     F32Cos(Value),        // V77-D: v_cos_f32 (radians)
     F32Sin(Value),        // V77-D: v_sin_f32 (radians)
+    F32Exp2(Value),       // AMD v_exp_f32: 2^x, lane-local
+    F32Log2(Value),       // AMD v_log_f32: log2(x), lane-local
     /// PHOENIX_V71_OMOD: VOP3 CLAMP output modifier (applied after OMOD):
     /// clamp to [0,1] with NaN -> 0, matching AMD float clamp semantics.
     F32ClampUnit(Value),
@@ -736,24 +738,36 @@ pub fn compile_graphics_with_stage_abi_and_enabled_color_targets(
 ) -> Result<CompiledShader, CompileError> {
     // Memoized like the compute path (see `cached_translation`): pipelines
     // routinely recompile the same stage bytecode under the same ABI.
-    let mut key = Vec::with_capacity(vertex.len() + pixel.len() + 256);
-    key.extend_from_slice(format!("{architecture:?}").as_bytes());
-    key.push(0);
-    key.extend_from_slice(&(vertex.len() as u32).to_le_bytes());
-    key.extend_from_slice(vertex);
-    key.extend_from_slice(&(pixel.len() as u32).to_le_bytes());
-    key.extend_from_slice(pixel);
-    push_graphics_abi_cache_key(vertex_abi, &mut key);
-    push_graphics_abi_cache_key(pixel_abi, &mut key);
+    // The key is a SHA-256 digest streamed over the inputs (the ABI
+    // serializations are small retained buffers fed in length-prefixed);
+    // no concatenated copy of the shader bytes is built. See
+    // `TranslationCache` in lib.rs for why digest keys replace the
+    // former full-bytes `Vec<u8>` keys.
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(format!("{architecture:?}").as_bytes());
+    hasher.update([0u8]);
+    hasher.update((vertex.len() as u32).to_le_bytes());
+    hasher.update(vertex);
+    hasher.update((pixel.len() as u32).to_le_bytes());
+    hasher.update(pixel);
+    let mut abi_key = Vec::new();
+    push_graphics_abi_cache_key(vertex_abi, &mut abi_key);
+    hasher.update((abi_key.len() as u32).to_le_bytes());
+    hasher.update(&abi_key);
+    abi_key.clear();
+    push_graphics_abi_cache_key(pixel_abi, &mut abi_key);
+    hasher.update((abi_key.len() as u32).to_le_bytes());
+    hasher.update(&abi_key);
     match enabled_color_targets {
-        None => key.push(0),
+        None => hasher.update([0u8]),
         Some(mask) => {
-            key.push(1);
-            key.push(mask);
+            hasher.update([1u8]);
+            hasher.update([mask]);
         }
     }
-    push_translation_cache_env(&mut key);
-    cached_translation(key, || {
+    push_translation_cache_env(&mut hasher);
+    cached_translation(hasher.finalize().into(), || {
         compile_graphics_with_stage_abi_and_enabled_color_targets_uncached(
             architecture,
             vertex,
@@ -1231,9 +1245,9 @@ fn compile_graphics_with_stage_abi_and_enabled_color_targets_uncached(
     used_sampler_slots.sort_unstable();
     used_sampler_slots.dedup();
     Ok(CompiledShader {
-        disassembly,
-        ir,
-        msl,
+        disassembly: disassembly.into(),
+        ir: ir.into(),
+        msl: msl.into(),
         compute_output: None,
         used_sampler_slots,
     })
@@ -1359,15 +1373,17 @@ pub fn compile_graphics_with_stage_abi_and_cb_shader_mask(
         pixel_abi,
         Some(decoded.enabled_color_targets),
     )?;
-    compiled.ir.insert_str(
-        0,
-        &format!(
-            "; CB_SHADER_MASK raw=0x{:08x} enabled_targets=0b{:04b} \
-             partial_channel_targets=0b{:04b} (row-enable routing applied; \
-             per-channel suppression not applied)\n",
-            decoded.raw, decoded.enabled_color_targets, decoded.partial_channel_targets
-        ),
-    );
+    // Copy-on-write: the cached translation shares this `Arc`, and
+    // this header line is per-call, so it must never reach the cache.
+    compiled.ir = std::sync::Arc::from(format!(
+        "; CB_SHADER_MASK raw=0x{:08x} enabled_targets=0b{:04b} \
+         partial_channel_targets=0b{:04b} (row-enable routing applied; \
+         per-channel suppression not applied)\n{}",
+        decoded.raw,
+        decoded.enabled_color_targets,
+        decoded.partial_channel_targets,
+        compiled.ir
+    ));
     Ok(compiled)
 }
 
@@ -1602,7 +1618,11 @@ mod sparse_mrt_tests {
             via_cb.ir
         );
         // The IR differs from the target-mask entry point only by that record.
-        assert!(via_cb.ir.ends_with(&via_target_mask.ir), "{}", via_cb.ir);
+        assert!(
+            via_cb.ir.ends_with(&*via_target_mask.ir),
+            "{}",
+            via_cb.ir
+        );
     }
 
     #[test]

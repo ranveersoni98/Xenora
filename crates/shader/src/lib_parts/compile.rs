@@ -247,15 +247,18 @@ pub fn compile_with(
     bytes: &[u8],
     options: CompileOptions,
 ) -> Result<CompiledShader, CompileError> {
-    let mut key = Vec::with_capacity(bytes.len() + 24);
-    key.extend_from_slice(format!("{architecture:?}").as_bytes());
-    key.push(0);
-    key.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-    key.extend_from_slice(bytes);
-    key.push(u8::from(options.fold_constants));
-    key.push(u8::from(options.eliminate_common_subexpressions));
-    push_translation_cache_env(&mut key);
-    cached_translation(key, || {
+    // Stream the inputs through the digest hasher instead of building
+    // a concatenated key copy: see `TranslationCache` in lib.rs.
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(format!("{architecture:?}").as_bytes());
+    hasher.update([0u8]);
+    hasher.update((bytes.len() as u32).to_le_bytes());
+    hasher.update(bytes);
+    hasher.update([u8::from(options.fold_constants)]);
+    hasher.update([u8::from(options.eliminate_common_subexpressions)]);
+    push_translation_cache_env(&mut hasher);
+    cached_translation(hasher.finalize().into(), || {
         compile_with_uncached(architecture, bytes, options)
     })
 }
@@ -1700,9 +1703,9 @@ fn compile_with_uncached(
     }
     msl.push_str("}\n");
     Ok(CompiledShader {
-        disassembly,
-        ir,
-        msl,
+        disassembly: disassembly.into(),
+        ir: ir.into(),
+        msl: msl.into(),
         compute_output: Some(output_memory),
         used_sampler_slots: Vec::new(),
     })

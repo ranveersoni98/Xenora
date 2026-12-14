@@ -176,7 +176,11 @@ pub struct PreparedPipelineDesc {
 impl PreparedPipelineDesc {
     /// Construct a default single-RGBA8Unorm pipeline description for compiled MSL.
     #[must_use]
-    pub fn single_rgba8(msl: String, vertex_entry: &str, fragment_entry: &str) -> Self {
+    pub fn single_rgba8(
+        msl: impl Into<std::sync::Arc<str>>,
+        vertex_entry: &str,
+        fragment_entry: &str,
+    ) -> Self {
         Self {
             msl: msl.into(),
             expected_fragment_slots: None,

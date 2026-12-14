@@ -42,12 +42,35 @@ impl Emitter<'_> {
         self.asm.blr(X4);
     }
 
+    fn watch_pc(&mut self, insn: &Insn) {
+        if va_watch_enabled() {
+            self.asm.load_imm_64(X1, insn.rip);
+            self.call_helper(watch_set_pc as *const () as u64);
+        }
+    }
+
+    /// PC-watch block entry, emitted only ahead of a block's first
+    /// instruction (`completed == 0` at both call sites in `translate.rs`).
+    /// A link branches to the block body, which starts at that first
+    /// instruction's code, so linked and dispatcher entries alike pass
+    /// through this call exactly once per entry.
+    fn block_entry_watch(&mut self, insn: &Insn) {
+        if pc_watch_enabled() {
+            self.asm.load_imm_64(X1, insn.rip);
+            self.call_helper(watch_pc_block_entry as *const () as u64);
+        }
+    }
+
     fn guard(&mut self, insn: &Insn, completed: usize) {
         emit_fault_guard(self.asm, &mut self.fault_guards, completed, insn.rip);
     }
 
     /// Execute through the shared semantics.
     fn call_semantics(&mut self, insn: &Insn, completed: usize) {
+        if completed == 0 {
+            self.block_entry_watch(insn);
+        }
+        self.watch_pc(insn);
         // CLWB fast path (BetterXen #899 patches CLWB to NOP on the first
         // VEH trap, cutting 2M+ traps to 4): the shared semantics only
         // reads one byte at the effective address, SeqCst-fences, and
@@ -304,6 +327,16 @@ impl Emitter<'_> {
                 4 => asm.ldr_uoff_32(xd, X14, 0),
                 _ => asm.ldr_uoff_64(xd, X14, 0),
             }
+            if va_watch_enabled() {
+                // X1 still holds the EA. Return the actual loaded value
+                // through X0 without re-reading guest memory.
+                asm.mov_reg_64(X2, xd);
+                asm.movz_64(X3, u16::from(size), 0);
+                asm.mov_reg_64(X0, X20);
+                asm.load_imm_64(X4, watch_inline_load as *const () as u64);
+                asm.blr(X4);
+                asm.mov_reg_64(xd, X0);
+            }
             done_branch = asm.current_offset();
             asm.b(0);
             miss_label = asm.current_offset();
@@ -380,6 +413,16 @@ impl Emitter<'_> {
     /// Store the guest flags of `X11 = X9 op X10` after [`Self::compute`].
     /// Store the flags in `live` that `op` writes. A flag outside `live` is
     /// overwritten later in the block before anything can observe it.
+    /// `acc |= guest_flag_byte << bit`. `acc` must be X2 or X9 (never the
+    /// X10/X11 scratch this uses).
+    fn pack_flag(&mut self, acc: u8, flag_offset: u32, bit: u8) {
+        self.asm.ldrb_uoff(X10, X19, flag_offset);
+        self.asm.tst_reg_32(X10, X10);
+        self.asm.load_imm_64(X11, 1u64 << bit);
+        self.asm.csel_64(X10, X11, XZR, Condition::Ne);
+        self.asm.orr_reg_64(acc, acc, X10);
+    }
+
     fn store_flags(&mut self, op: Op, wide: bool, live: u8) {
         let asm = &mut *self.asm;
         let logical = matches!(op, Op::And | Op::Or | Op::Xor | Op::Test);
@@ -694,6 +737,170 @@ impl Emitter<'_> {
         // writing the accumulator image first and the destination second
         // therefore leaves the required source value in the shared register.
         self.store_rm(insn, X11, completed);
+    }
+
+    /// Sign-extend the low `size` bytes of `xd` to 64 bits (no-op at size 8).
+    fn sign_extend_operand(&mut self, xd: u8, size: u8) {
+        match size {
+            1 => self.asm.sxtb_64(xd, xd),
+            2 => self.asm.sxth_64(xd, xd),
+            4 => self.asm.sxtw_64(xd, xd),
+            _ => {}
+        }
+    }
+
+    /// Lower MUL/IMUL (one-operand `RDX:RAX` forms) and IMUL2 (two-operand
+    /// register destination). X9 is the ModRM operand; X10 is the accumulator
+    /// or the register operand (or the immediate, for the three-operand
+    /// IMUL2 encoding, where the destination register is `insn.reg`).
+    /// Only CF/OF are written, and only when live (`flags_written` is 9):
+    /// overflow of the unsigned high half, or of the signed high half against
+    /// the sign extension of the low half — the same rule the shared
+    /// semantics apply (`x86_exec` Mul/Imul arms).
+    fn mul(&mut self, insn: &Insn, completed: usize, live: u8) {
+        let two_operand = insn.op == Op::Imul2;
+        let signed = insn.op == Op::Imul || two_operand;
+        let bits = 8 * u32::from(insn.size);
+        self.load_rm(X9, insn, completed);
+        self.zero_extend(X9, insn.size);
+        if signed {
+            self.sign_extend_operand(X9, insn.size);
+        }
+        if two_operand && insn.encoding == Encoding::RegRmImm {
+            self.asm.load_imm_64(X10, insn.imm);
+        } else if two_operand {
+            self.load_reg(X10, insn.reg);
+        } else {
+            self.load_reg(
+                X10,
+                RegOperand {
+                    index: 0,
+                    high: false,
+                },
+            );
+        }
+        self.zero_extend(X10, insn.size);
+        if signed {
+            self.sign_extend_operand(X10, insn.size);
+        }
+        self.asm.mul_64(X11, X10, X9);
+        self.asm.umulh_64(X12, X10, X9);
+        if signed {
+            // SMULH correction: subtract a factor when the other is negative.
+            self.asm.mov_reg_64(X13, X10);
+            self.asm.tst_reg_64(X9, X9);
+            self.asm.csel_64(X13, X10, XZR, Condition::Mi);
+            self.asm.mov_reg_64(X14, X9);
+            self.asm.tst_reg_64(X10, X10);
+            self.asm.csel_64(X14, X9, XZR, Condition::Mi);
+            self.asm.sub_reg_64(X12, X12, X13);
+            self.asm.sub_reg_64(X12, X12, X14);
+        }
+        // X13 = the high half at the operand width. At size 8 it is the
+        // 64-bit high product in X12; below 8 the widened product fits in
+        // X11, so the high half is its shift by the operand width. The
+        // one-operand forms always need it for the RDX write; IMUL2 needs
+        // it only for the overflow flags.
+        let need_high = !two_operand || live & (CF_BIT | OF_BIT) != 0;
+        if need_high {
+            if insn.size == 8 {
+                self.asm.mov_reg_64(X13, X12);
+            } else if signed {
+                self.asm.movz_64(X15, u16::try_from(bits).unwrap(), 0);
+                self.asm.asrv(X13, X11, X15, true);
+                let mask = if insn.size == 4 {
+                    0xFFFF_FFFF
+                } else if insn.size == 2 {
+                    0xFFFF
+                } else {
+                    0xFF
+                };
+                self.asm.load_imm_64(X14, mask);
+                self.asm.and_reg_64(X13, X13, X14);
+            } else {
+                self.asm.lsr_imm_64(X13, X11, bits as u8);
+                let mask = if insn.size == 4 {
+                    0xFFFF_FFFF
+                } else if insn.size == 2 {
+                    0xFFFF
+                } else {
+                    0xFF
+                };
+                self.asm.load_imm_64(X14, mask);
+                self.asm.and_reg_64(X13, X13, X14);
+            }
+        }
+        if live & (CF_BIT | OF_BIT) != 0 {
+            if signed {
+                // X14 = the sign fill at the operand width: all ones when the
+                // low half is negative, else zero. Overflow is the masked
+                // high half differing from it (the shared semantics' rule).
+                match insn.size {
+                    8 => {
+                        self.asm.lsr_imm_64(X14, X11, 63);
+                        self.asm.sub_reg_64(X14, XZR, X14);
+                    }
+                    4 => {
+                        self.asm.ubfx_bit_32(X14, X11, 31);
+                        self.asm.sub_reg_64(X14, XZR, X14);
+                        self.asm.load_imm_64(X15, 0xFFFF_FFFF);
+                        self.asm.and_reg_64(X14, X14, X15);
+                    }
+                    2 => {
+                        self.asm.ubfx_bit_32(X14, X11, 15);
+                        self.asm.sub_reg_64(X14, XZR, X14);
+                        self.asm.load_imm_64(X15, 0xFFFF);
+                        self.asm.and_reg_64(X14, X14, X15);
+                    }
+                    _ => {
+                        self.asm.ubfx_bit_32(X14, X11, 7);
+                        self.asm.sub_reg_64(X14, XZR, X14);
+                        self.asm.load_imm_64(X15, 0xFF);
+                        self.asm.and_reg_64(X14, X14, X15);
+                    }
+                }
+                self.asm.cmp_reg_64(X13, X14);
+            } else {
+                self.asm.tst_reg_64(X13, X13);
+            }
+            // The overflow bit goes in X15: X13 still holds the high half
+            // the one-operand forms store into RDX below.
+            self.asm.cset_32(X15, Condition::Ne);
+            self.asm.strb_uoff(X15, X19, CF);
+            self.asm.strb_uoff(X15, X19, OF);
+        }
+        if two_operand {
+            self.store_reg(insn.reg, insn.size, X11);
+        } else if insn.size == 1 {
+            // The 8-bit product lands in AX.
+            self.store_reg(
+                RegOperand {
+                    index: 0,
+                    high: false,
+                },
+                2,
+                X11,
+            );
+        } else {
+            // RDX first: store_reg uses X13 as scratch, and X13 holds the
+            // high half until it is stored.
+            self.store_reg(
+                RegOperand {
+                    index: 2,
+                    high: false,
+                },
+                insn.size,
+                X13,
+            );
+            self.store_reg(
+                RegOperand {
+                    index: 0,
+                    high: false,
+                },
+                insn.size,
+                X11,
+            );
+        }
     }
 
     /// Load a 16-byte memory operand into X0 (low) and X1 (high).
@@ -1548,8 +1755,194 @@ impl Emitter<'_> {
 
     /// Lower an instruction accepted by [`is_native`].
     fn lower(&mut self, insn: &Insn, completed: usize, live: u8) {
+        if completed == 0 {
+            self.block_entry_watch(insn);
+        }
+        if matches!(insn.rm, Some(RmOperand::Mem(_)))
+            || matches!(insn.op, Op::Push | Op::Pop | Op::Call | Op::Ret)
+        {
+            self.watch_pc(insn);
+        }
         let flags = live & insn.op.flags_written() != 0;
         match insn.op {
+            Op::Vzeroupper | Op::Vzeroall => {
+                self.asm.neon3(NEON_EOR, 31, 31, 31);
+                if insn.op == Op::Vzeroall {
+                    for i in 0..16u8 {
+                        self.asm.str_q_uoff(31, X19, xmm_offset(i));
+                    }
+                }
+                for i in 0..16u8 {
+                    self.asm.str_q_uoff(31, X19, ymm_high_offset(i));
+                }
+            }
+            Op::Clc => self.asm.strb_uoff(XZR, X19, CF),
+            Op::Stc => {
+                self.asm.movz_64(X9, 1, 0);
+                self.asm.strb_uoff(X9, X19, CF);
+            }
+            Op::Cmc => {
+                self.asm.ldrb_uoff(X9, X19, CF);
+                self.asm.movz_64(X10, 1, 0);
+                self.asm.eor_reg_64(X9, X9, X10);
+                self.asm.strb_uoff(X9, X19, CF);
+            }
+            Op::Cld => self.asm.strb_uoff(XZR, X19, DF_OFFSET),
+            Op::Std => {
+                self.asm.movz_64(X9, 1, 0);
+                self.asm.strb_uoff(X9, X19, DF_OFFSET);
+            }
+            Op::Lahf => {
+                self.asm.movz_64(X9, 2, 0);
+                self.pack_flag(X9, SF, 7);
+                self.pack_flag(X9, ZF, 6);
+                self.pack_flag(X9, AF, 4);
+                self.pack_flag(X9, PF, 2);
+                self.pack_flag(X9, CF, 0);
+                self.store_reg(
+                    RegOperand {
+                        index: 0,
+                        high: true,
+                    },
+                    1,
+                    X9,
+                );
+            }
+            Op::Sahf => {
+                self.load_reg(
+                    X9,
+                    RegOperand {
+                        index: 0,
+                        high: true,
+                    },
+                );
+                for (bit, offset) in [(7, SF), (6, ZF), (4, AF), (2, PF), (0, CF)] {
+                    self.asm.ubfx_bit_32(X10, X9, bit);
+                    self.asm.strb_uoff(X10, X19, offset);
+                }
+            }
+            Op::Pushfq => {
+                self.asm.movz_64(X2, 2, 0);
+                self.pack_flag(X2, CF, 0);
+                self.pack_flag(X2, PF, 2);
+                self.pack_flag(X2, AF, 4);
+                self.pack_flag(X2, ZF, 6);
+                self.pack_flag(X2, SF, 7);
+                self.pack_flag(X2, DF_OFFSET, 10);
+                self.pack_flag(X2, OF, 11);
+                self.push(insn, completed);
+            }
+            Op::Popfq => {
+                self.read_stack(insn, completed);
+                for (bit, offset) in [
+                    (0, CF),
+                    (2, PF),
+                    (4, AF),
+                    (6, ZF),
+                    (7, SF),
+                    (11, OF),
+                    (10, DF_OFFSET),
+                ] {
+                    self.asm.ubfx_bit_32(X10, X0, bit);
+                    self.asm.strb_uoff(X10, X19, offset);
+                }
+                self.release_stack(8);
+            }
+            Op::Leave => {
+                self.load_reg(
+                    X9,
+                    RegOperand {
+                        index: Register::Rbp as u8,
+                        high: false,
+                    },
+                );
+                // X9 is caller-saved across the helper call; park the frame
+                // in X21 (the only guest value kept across helpers) first.
+                self.asm.mov_reg_64(X21, X9);
+                self.asm.mov_reg_64(X1, X9);
+                self.call_helper(load_helper(8));
+                self.guard(insn, completed);
+                self.asm.add_imm_64(X10, X21, 8);
+                self.asm.mov_reg_64(X21, X0);
+                self.store_reg(
+                    RegOperand {
+                        index: Register::Rsp as u8,
+                        high: false,
+                    },
+                    8,
+                    X10,
+                );
+                self.store_reg(
+                    RegOperand {
+                        index: Register::Rbp as u8,
+                        high: false,
+                    },
+                    8,
+                    X21,
+                );
+            }
+            Op::Cwde => {
+                self.load_reg(
+                    X9,
+                    RegOperand {
+                        index: 0,
+                        high: false,
+                    },
+                );
+                match insn.size {
+                    2 => self.asm.sxtb_32(X10, X9),
+                    4 => self.asm.sxth_32(X10, X9),
+                    _ => self.asm.sxtw_64(X10, X9),
+                }
+                self.store_reg(
+                    RegOperand {
+                        index: 0,
+                        high: false,
+                    },
+                    insn.size,
+                    X10,
+                );
+            }
+            Op::Cdq => {
+                self.load_reg(
+                    X9,
+                    RegOperand {
+                        index: 0,
+                        high: false,
+                    },
+                );
+                if insn.size == 8 {
+                    self.asm.lsr_imm_64(X10, X9, 63);
+                } else {
+                    self.asm.ubfx_bit_32(X10, X9, 8 * insn.size - 1);
+                }
+                self.asm.sub_reg_64(X10, XZR, X10);
+                self.store_reg(
+                    RegOperand {
+                        index: 2,
+                        high: false,
+                    },
+                    insn.size,
+                    X10,
+                );
+            }
+            Op::Xchg => {
+                if insn.encoding == Encoding::OpReg {
+                    let accumulator = RegOperand {
+                        index: 0,
+                        high: false,
+                    };
+                    self.load_reg(X9, accumulator);
+                    self.load_reg(X10, insn.reg);
+                    self.store_reg(accumulator, insn.size, X10);
+                    self.store_reg(insn.reg, insn.size, X9);
+                } else {
+                    self.load_rm(X9, insn, completed);
+                    self.load_reg(X10, insn.reg);
+                    self.store_reg(insn.reg, insn.size, X9);
+                    self.store_rm(insn, X10, completed);
+                }
+            }
             Op::Pause | Op::Mwaitx => {
                 // PAUSE is a host spin-loop hint: emit ARM64 YIELD
                 // (HINT #1) before ending the block. The block exit
@@ -1621,6 +2014,7 @@ impl Emitter<'_> {
                 self.asm.mvn_64(X11, X9);
                 self.store_rm(insn, X11, completed);
             }
+            Op::Mul | Op::Imul | Op::Imul2 => self.mul(insn, completed, live),
             Op::Cmpxchg => self.cmpxchg(insn, completed, live),
             Op::Mov => match insn.encoding {
                 Encoding::RmReg => {

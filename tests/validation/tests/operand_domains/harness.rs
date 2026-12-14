@@ -137,7 +137,10 @@ fn check_metal_with_output(cases: &[Case], zeroed: bool) -> (Failures, usize) {
     for case in cases {
         match compile(Architecture::Gfx1030, &case.code) {
             Ok(compiled) => {
-                let key = (compiled.msl, case.input.clone());
+                // `CompiledShader` shares its MSL through an `Arc<str>`
+                // (cache copies are cheap); this harness keys maps by
+                // owned `String`, so take the one owned copy here.
+                let key = (compiled.msl.to_string(), case.input.clone());
                 programs.insert(key.clone());
                 keys.push(Some(key));
             }

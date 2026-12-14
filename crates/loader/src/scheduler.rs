@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 /// Default instructions a thread runs before the next one gets a turn.
 pub const DEFAULT_QUANTUM: usize = 1024;
 
-/// Single source of truth for the 30 Hz guest frame interval. The title
+/// Single source of truth for the guest frame interval. The title
 /// derives its menu/video/sim interval from its display-rate table at
 /// 30 fps -> 33,333 us (`title_frame_us`/`title_interval_us` in the
 /// longroad oracle evidence, `artifacts/oracle/longroad/crates/
@@ -31,33 +31,58 @@ pub const DEFAULT_QUANTUM: usize = 1024;
 /// interval AND the simulation's shortest step (`1 / rate`), so changing
 /// the present rate without the sim site runs the game at 2x speed. Every
 /// Xenora clock site that touches a guest frame must derive from these
-/// constants, never a local literal:
+/// values, never a local literal:
 ///
 /// - (a) Present pacing: `crates/cli/src/present_window.rs` — the legacy
-///   loop's `FRAME_PERIOD` wait grid and the `CAMetalDisplayLink`
-///   `CAFrameRateRange` (min = max = preferred = 30 Hz) both read these.
+///   loop's frame-period wait grid and the `CAMetalDisplayLink`
+///   `CAFrameRateRange` (min = max = preferred = the selected rate) both
+///   read [`guest_frame_rate_hz`] / [`guest_frame_interval`].
 /// - (b) Scheduler time injection: this file's `idle` sleeps on the
 ///   injected `ServicesState::clock` to the next wait deadline, and guest
 ///   `QueryPerformanceCounter`/filetime reads come from that same clock
 ///   in 100 ns ticks (`PERFORMANCE_FREQUENCY` = 10,000,000), so one guest
-///   frame is `GUEST_FRAME_INTERVAL_TICKS_100NS` ticks. The scheduler
+///   frame is [`guest_frame_interval_ticks_100ns`] ticks. The scheduler
 ///   quantum above is instructions, not time, and never quantizes guest
 ///   time to a different step.
 /// - (c) Fixed-step loops: none in this file advance guest simulation by
 ///   a fixed step (the 500 ms watchdog feed and 10 ms slow-turn threshold
-///   below are host diagnostics only). The present window's
-///   `FRAME_PERIOD` grid is the only host fixed-step loop deriving from
-///   this interval; the title's own minimum sim step stays guest-side.
+///   below are host diagnostics only). The present window's frame-period
+///   grid is the only host fixed-step loop deriving from this interval;
+///   the title's own minimum sim step stays guest-side.
+///
+/// The selected rate defaults to 30 Hz and can be overridden for A/B
+/// measurement with `XENORA_GUEST_FRAME_RATE_HZ` (see
+/// [`GUEST_FRAME_RATE_HZ_ENV_VAR`]); with the variable unset the selected
+/// rate and derived interval are identical to the historical constants
+/// below (30 Hz -> 33,333 us -> 333,330 ticks), so default behaviour is
+/// unchanged. The `GUEST_FRAME_*` constants remain as the default values
+/// for the rare const context that cannot read the environment; runtime
+/// pacing sites must use the accessors so both pins follow the one
+/// selected value.
 pub const GUEST_FRAME_RATE_HZ: u32 = 30;
 
-/// Guest frame interval in microseconds: the title table's truncated
-/// `1_000_000 / 30` at 30 fps, on both 60 Hz and 120 Hz displays.
+/// Default guest frame rate when `XENORA_GUEST_FRAME_RATE_HZ` is unset or
+/// invalid: the historical 30 Hz.
+pub const DEFAULT_GUEST_FRAME_RATE_HZ: u32 = GUEST_FRAME_RATE_HZ;
+
+/// Environment variable overriding the guest frame rate for A/B runs
+/// (parsed once via [`guest_frame_rate_hz`]).
+pub const GUEST_FRAME_RATE_HZ_ENV_VAR: &str = "XENORA_GUEST_FRAME_RATE_HZ";
+
+/// Inclusive bounds for a valid `XENORA_GUEST_FRAME_RATE_HZ` value.
+pub const GUEST_FRAME_RATE_HZ_MIN: u32 = 1;
+pub const GUEST_FRAME_RATE_HZ_MAX: u32 = 240;
+
+/// Guest frame interval in microseconds at the default rate: the title
+/// table's truncated `1_000_000 / 30` at 30 fps, on both 60 Hz and 120 Hz
+/// displays.
 pub const GUEST_FRAME_INTERVAL_US: u32 = 33_333;
 
 /// `GUEST_FRAME_INTERVAL_US` in the injected clock's 100 ns ticks.
 pub const GUEST_FRAME_INTERVAL_TICKS_100NS: u64 = 333_330;
 
-/// `GUEST_FRAME_INTERVAL_US` as a `Duration` for host-side pacing.
+/// `GUEST_FRAME_INTERVAL_US` as a `Duration` for host-side pacing at the
+/// default rate.
 pub const GUEST_FRAME_INTERVAL: std::time::Duration =
     std::time::Duration::from_micros(GUEST_FRAME_INTERVAL_US as u64);
 
@@ -65,7 +90,130 @@ const _: () = {
     assert!(GUEST_FRAME_INTERVAL_US == 1_000_000 / GUEST_FRAME_RATE_HZ);
     assert!(GUEST_FRAME_INTERVAL_TICKS_100NS == GUEST_FRAME_INTERVAL_US as u64 * 10);
     assert!(GUEST_FRAME_INTERVAL.as_micros() == GUEST_FRAME_INTERVAL_US as u128);
+    assert!(DEFAULT_GUEST_FRAME_RATE_HZ == GUEST_FRAME_RATE_HZ);
 };
+
+/// Parse a raw `XENORA_GUEST_FRAME_RATE_HZ` value: `None`/empty yields
+/// the default ([`DEFAULT_GUEST_FRAME_RATE_HZ`]), a trimmed integer in
+/// `1..=240` yields itself, and anything else (zero, out of range,
+/// negative, fractional, non-numeric, overflowing) also yields the
+/// default. Pure, so unit tests can pin the validation without touching
+/// the process environment or the parse-once latch.
+pub fn parse_guest_frame_rate_hz(raw: Option<&str>) -> u32 {
+    let Some(raw) = raw else {
+        return DEFAULT_GUEST_FRAME_RATE_HZ;
+    };
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return DEFAULT_GUEST_FRAME_RATE_HZ;
+    }
+    match raw.parse::<u32>() {
+        Ok(hz) if (GUEST_FRAME_RATE_HZ_MIN..=GUEST_FRAME_RATE_HZ_MAX).contains(&hz) => hz,
+        _ => DEFAULT_GUEST_FRAME_RATE_HZ,
+    }
+}
+
+/// Guest frame interval in microseconds for `hz`, truncated exactly as
+/// the title table truncates (`1_000_000 / 30` = 33,333 at the default;
+/// likewise 16,666 at 60 Hz). A zero rate (unreachable through
+/// [`parse_guest_frame_rate_hz`]) yields the default interval instead of
+/// dividing by zero.
+pub fn guest_frame_interval_us_for_rate(hz: u32) -> u32 {
+    let hz = if hz == 0 {
+        DEFAULT_GUEST_FRAME_RATE_HZ
+    } else {
+        hz
+    };
+    1_000_000 / hz
+}
+
+/// Guest frame interval in 100 ns ticks for `hz`
+/// ([`guest_frame_interval_us_for_rate`] microseconds, x10).
+pub fn guest_frame_interval_ticks_100ns_for_rate(hz: u32) -> u64 {
+    u64::from(guest_frame_interval_us_for_rate(hz)) * 10
+}
+
+static GUEST_FRAME_RATE_HZ_SELECTED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+/// The selected guest frame rate in Hz, parsed once from
+/// `XENORA_GUEST_FRAME_RATE_HZ` ([`GUEST_FRAME_RATE_HZ_ENV_VAR`]) and
+/// latched for the process lifetime, so every pin (scheduler interval,
+/// present-window frame grid, display-link range) derives from the same
+/// value. Unset/empty/invalid values select the default 30 Hz; the
+/// chosen rate is logged loudly on first use, and an invalid value logs
+/// a warning naming the fallback. This is an A/B measurement gate only:
+/// no rate has been measured to present better than another.
+pub fn guest_frame_rate_hz() -> u32 {
+    *GUEST_FRAME_RATE_HZ_SELECTED.get_or_init(|| {
+        let raw = std::env::var_os(GUEST_FRAME_RATE_HZ_ENV_VAR)
+            .map(|value| value.to_string_lossy().into_owned());
+        let selected = parse_guest_frame_rate_hz(raw.as_deref());
+        let interval_us = guest_frame_interval_us_for_rate(selected);
+        match raw.as_deref() {
+            None => eprintln!(
+                "[guest-frame-rate] {} unset; selected default {} Hz interval_us={} interval_ticks_100ns={}",
+                GUEST_FRAME_RATE_HZ_ENV_VAR,
+                selected,
+                interval_us,
+                u64::from(interval_us) * 10,
+            ),
+            Some(raw_value) if raw_value.trim().is_empty() => eprintln!(
+                "[guest-frame-rate] {}='' (empty); selected default {} Hz interval_us={} interval_ticks_100ns={}",
+                GUEST_FRAME_RATE_HZ_ENV_VAR,
+                selected,
+                interval_us,
+                u64::from(interval_us) * 10,
+            ),
+            Some(raw_value) => {
+                let valid = raw_value
+                    .trim()
+                    .parse::<u32>()
+                    .is_ok_and(|hz| (GUEST_FRAME_RATE_HZ_MIN..=GUEST_FRAME_RATE_HZ_MAX).contains(&hz));
+                if valid {
+                    eprintln!(
+                        "[guest-frame-rate] {}={:?} selected {} Hz interval_us={} interval_ticks_100ns={}",
+                        GUEST_FRAME_RATE_HZ_ENV_VAR,
+                        raw_value,
+                        selected,
+                        interval_us,
+                        u64::from(interval_us) * 10,
+                    );
+                } else {
+                    eprintln!(
+                        "[guest-frame-rate] WARNING: invalid {} value {:?} (expected integer {}..={} Hz); falling back to default {} Hz interval_us={} interval_ticks_100ns={}",
+                        GUEST_FRAME_RATE_HZ_ENV_VAR,
+                        raw_value,
+                        GUEST_FRAME_RATE_HZ_MIN,
+                        GUEST_FRAME_RATE_HZ_MAX,
+                        selected,
+                        interval_us,
+                        u64::from(interval_us) * 10,
+                    );
+                }
+            }
+        }
+        selected
+    })
+}
+
+/// Selected guest frame interval in microseconds
+/// ([`guest_frame_rate_hz`] through [`guest_frame_interval_us_for_rate`]).
+/// Identical to [`GUEST_FRAME_INTERVAL_US`] at the default rate.
+pub fn guest_frame_interval_us() -> u32 {
+    guest_frame_interval_us_for_rate(guest_frame_rate_hz())
+}
+
+/// Selected guest frame interval in 100 ns ticks. Identical to
+/// [`GUEST_FRAME_INTERVAL_TICKS_100NS`] at the default rate.
+pub fn guest_frame_interval_ticks_100ns() -> u64 {
+    guest_frame_interval_ticks_100ns_for_rate(guest_frame_rate_hz())
+}
+
+/// Selected guest frame interval as a `Duration` for host-side pacing.
+/// Identical to [`GUEST_FRAME_INTERVAL`] at the default rate.
+pub fn guest_frame_interval() -> std::time::Duration {
+    std::time::Duration::from_micros(u64::from(guest_frame_interval_us()))
+}
 
 /// Why scheduling stopped.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -182,6 +330,11 @@ pub struct Scheduler {
     // prevent a known InitOnce cycle class (see `next_ready`).
     transitive_streak: Mutex<u32>,
     transitive_cap: u32,
+    // Unconditional tier-pick counters (see `TierPickCounters`):
+    // incremented on every successful `next_ready` pick whether or not
+    // `cix_trace` is on, and dumped on the milestone line by
+    // `cix_snapshot`. Nothing in the pick logic reads them back.
+    tier_pick_counters: TierPickCounters,
     // Waiters `wake` completed and front-inserted since the last
     // `next_ready` pick, oldest first. The immediate pick must honor
     // that front-insertion ahead of the releaser boost: the boost
@@ -573,14 +726,27 @@ impl StallState {
 ///   so nothing can decrement the armed latch. This fires on the first
 ///   snapshot the conjunction holds (already >= 1s at the periodic
 ///   cadence); no persistence count is required for B.
+/// - Condition C (`GraphPlateau`): `graph_outstanding` reads exactly
+///   the same nonzero value for [`GRAPH_PLATEAU_SNAPSHOTS`] consecutive
+///   snapshots while the +0x48 latch is armed — the 123-node plateau
+///   shape conditions A/B are blind to (the count neither reaches zero
+///   nor is the +0x608 global necessarily persisted). Any change of
+///   value, zero, unreadable (`None`), or a disarmed latch ends the
+///   episode. The marker is `[xenora-graph-plateau]`, strictly
+///   diagnostic like the other two: it never signals, consumes, or
+///   wakes anything (this state takes only snapshot scalars, so it
+///   cannot reach the scheduler, services, or stall-breaker at all).
 ///
 /// An episode is a run of consecutive snapshots satisfying one
 /// condition; each condition dumps at most once per episode and re-arms
-/// only after a snapshot where its condition does not hold. Unreadable
-/// fields (`None`) never satisfy a condition. Purely diagnostic: no
-/// scheduling decision reads this state.
+/// only after a snapshot where its condition does not hold. Conditions
+/// are checked in the order Global, GraphZero, GraphPlateau, so
+/// GraphZero keeps its existing precedence. Unreadable fields (`None`)
+/// never satisfy a condition. Purely diagnostic: no scheduling
+/// decision reads this state.
 const LATCH_STALL_GLOBAL_VALUE: u32 = 0x8000_0001;
 const LATCH_STALL_SNAPSHOTS: usize = 10;
+const GRAPH_PLATEAU_SNAPSHOTS: usize = LATCH_STALL_SNAPSHOTS;
 const LATCH_ARMED_BIT: u32 = 0x8000_0000;
 
 fn graph_latch_armed(graph_latch48: Option<u32>) -> bool {
@@ -593,6 +759,9 @@ struct LatchStallState {
     global_dumped: bool,
     graph_run: usize,
     graph_dumped: bool,
+    plateau_value: Option<u32>,
+    plateau_run: usize,
+    plateau_dumped: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -601,17 +770,26 @@ enum LatchStallKind {
     Global,
     /// `graph_outstanding == 0` while the +0x48 latch is armed.
     GraphZero,
+    /// The same nonzero `graph_outstanding` persisted while the +0x48
+    /// latch is armed.
+    GraphPlateau,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LatchStallSummary {
     kind: LatchStallKind,
     /// Consecutive snapshots satisfying the firing condition (`>=
-    /// LATCH_STALL_SNAPSHOTS` for `Global`, 1 for `GraphZero`).
+    /// LATCH_STALL_SNAPSHOTS` for `Global`/`GraphPlateau`, 1 for
+    /// `GraphZero`).
     snapshots: usize,
     latch_global: Option<u32>,
     graph_outstanding: Option<u32>,
     graph_latch48: Option<u32>,
+    /// Owner node-list count (`u16` at owner+0x90), hoisted by
+    /// `cix_snapshot` under the trap gate for the plateau marker.
+    graph_nodes_count: Option<u16>,
+    /// Owner latch-array count (at owner+0xa8), hoisted likewise.
+    graph_latch_count: Option<u32>,
 }
 
 impl LatchStallState {
@@ -626,6 +804,8 @@ impl LatchStallState {
         latch_global: Option<u32>,
         graph_outstanding: Option<u32>,
         graph_latch48: Option<u32>,
+        graph_nodes_count: Option<u16>,
+        graph_latch_count: Option<u32>,
     ) -> Option<LatchStallSummary> {
         let global_holds = latch_global == Some(LATCH_STALL_GLOBAL_VALUE);
         if global_holds {
@@ -641,6 +821,29 @@ impl LatchStallState {
             self.graph_run = 0;
             self.graph_dumped = false;
         }
+        // Plateau: the exact nonzero outstanding value persists while
+        // armed. A changed value starts a fresh run (and re-arms the
+        // one-shot); zero/`None`/disarmed ends the episode entirely.
+        let plateau_holds = match graph_outstanding {
+            Some(value) if value > 0 && graph_latch_armed(graph_latch48) => {
+                if self.plateau_value == Some(value) {
+                    self.plateau_run = self.plateau_run.saturating_add(1);
+                } else {
+                    self.plateau_value = Some(value);
+                    self.plateau_run = 1;
+                    self.plateau_dumped = false;
+                }
+                true
+            }
+            _ => {
+                self.plateau_value = None;
+                self.plateau_run = 0;
+                self.plateau_dumped = false;
+                false
+            }
+        };
+        // Precedence, unchanged for the existing conditions and with
+        // GraphPlateau last: Global, then GraphZero, then GraphPlateau.
         if global_holds && !self.global_dumped && self.global_run >= LATCH_STALL_SNAPSHOTS {
             self.global_dumped = true;
             return Some(LatchStallSummary {
@@ -649,6 +852,8 @@ impl LatchStallState {
                 latch_global,
                 graph_outstanding,
                 graph_latch48,
+                graph_nodes_count,
+                graph_latch_count,
             });
         }
         if graph_holds && !self.graph_dumped {
@@ -659,6 +864,20 @@ impl LatchStallState {
                 latch_global,
                 graph_outstanding,
                 graph_latch48,
+                graph_nodes_count,
+                graph_latch_count,
+            });
+        }
+        if plateau_holds && !self.plateau_dumped && self.plateau_run >= GRAPH_PLATEAU_SNAPSHOTS {
+            self.plateau_dumped = true;
+            return Some(LatchStallSummary {
+                kind: LatchStallKind::GraphPlateau,
+                snapshots: self.plateau_run,
+                latch_global,
+                graph_outstanding,
+                graph_latch48,
+                graph_nodes_count,
+                graph_latch_count,
             });
         }
         None
@@ -675,7 +894,7 @@ impl LatchStallState {
 /// prints them memory-only as `guest_words=[v1,v2,...]` on the heartbeat
 /// line. Invalid or overflowing entries are skipped individually;
 /// unreadable addresses degrade to `unknown` in place, never a fault.
-const GUEST_WATCH_WORDS_MAX: usize = 8;
+const GUEST_WATCH_WORDS_MAX: usize = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GuestWatchWordKind {
@@ -1151,6 +1370,59 @@ const WATCHDOG_FEED_INTERVAL: std::time::Duration = std::time::Duration::from_mi
 /// host-dominated ("host busy") for feed condition (a).
 const WATCHDOG_SLOW_TURN: std::time::Duration = std::time::Duration::from_millis(10);
 
+/// One loud startup line naming this binary's build time, so a run log can
+/// be told apart from a stale-binary run after a dirty-tree rebuild. The
+/// mechanism is the running executable's own file mtime
+/// (`std::fs::metadata` on `current_exe`, read at runtime):
+/// `CARGO_PKG_*` build env vars carry no timestamp, a build-script git
+/// hash would mean touching build files, and shelling out to `git` at
+/// runtime is not acceptable in the loader, so no source-revision hash is
+/// printed — the exe path plus mtime is the provenance this run can
+/// honestly claim. Printed once per process, before the first turn.
+fn print_build_provenance() {
+    static PRINTED: std::sync::Once = std::sync::Once::new();
+    PRINTED.call_once(|| {
+        let exe = std::env::current_exe();
+        let stamp = exe
+            .as_ref()
+            .ok()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|mtime| mtime.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs(), d.subsec_nanos()));
+        match (exe, stamp) {
+            (Ok(exe), Some((secs, nanos))) => eprintln!(
+                "[build] exe={} mtime={} unix={secs}.{nanos:09}",
+                exe.display(),
+                format_unix_utc(secs)
+            ),
+            (Ok(exe), None) => eprintln!("[build] exe={} mtime=unavailable", exe.display()),
+            (Err(error), _) => {
+                eprintln!("[build] exe mtime unavailable: current_exe failed: {error}")
+            }
+        }
+    });
+}
+
+/// Format seconds since the Unix epoch as `YYYY-MM-DD HH:MM:SS UTC`
+/// (civil-from-days; the loader carries no date/time dependency).
+fn format_unix_utc(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let tod = secs % 86_400;
+    let (hour, minute, second) = (tod / 3_600, (tod % 3_600) / 60, tod % 60);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
+}
+
 /// Resolve the title watchdog heartbeat VA for this run: `main_image`
 /// base plus the verified offset, only when the trap instruction at
 /// `+0x23cf683` matches this build byte for byte (the same gate as
@@ -1428,6 +1700,7 @@ impl Scheduler {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0),
+            tier_pick_counters: TierPickCounters::default(),
             wake_front_inserted: Mutex::new(Vec::new()),
             blocked_since_turn: Mutex::new(std::collections::BTreeMap::new()),
             forced_semaphore_turn: Mutex::new(std::collections::BTreeMap::new()),
@@ -1488,6 +1761,7 @@ impl Scheduler {
         main: &CpuState,
         budget: usize,
     ) -> Result<ScheduleReport, ExitReason> {
+        print_build_provenance();
         let main_id = self.state.attach_scheduler(main, memory)?;
         let mut report = ScheduleReport {
             outcome: Outcome::BudgetExhausted,
@@ -1516,6 +1790,7 @@ impl Scheduler {
         self.spin_tracks.lock().expect("spin sampler").clear();
         *self.last_releaser_pick.lock().expect("releaser pick") = None;
         *self.transitive_streak.lock().expect("transitive streak") = 0;
+        self.tier_pick_counters.reset();
         self.blocked_since_turn
             .lock()
             .expect("blocked-since turns")
@@ -2133,6 +2408,12 @@ impl Scheduler {
                 // outstanding graph-node count (zero at the submit gate
                 // `0x14509b412` means nothing was enqueued), +0x48 is the
                 // graph lifecycle latch armed by the previous-graph wait.
+                // The node-list count (`u16` at +0x90, walked from the
+                // ptrs at +0x88 by the submit body) and the latch-array
+                // count (at +0xa8, ptrs at +0x98) ride along so the
+                // graph-plateau marker carries them without enabling
+                // the env-gated owner dump below; both are cheap scalar
+                // reads under this same trap gate at snapshot cadence.
                 let graph_fields_watch = latch_global.and_then(|cell| {
                     let owner = memory.read_u64(cell).ok()?;
                     if owner == 0 {
@@ -2141,6 +2422,8 @@ impl Scheduler {
                     Some((
                         memory.read_u32(owner + 0xB0).ok(),
                         memory.read_u32(owner + 0x48).ok(),
+                        memory.read_u16(owner + 0x90).ok(),
+                        memory.read_u32(owner + 0xa8).ok(),
                     ))
                 });
                 // Optional graph-owner field dump (diagnostic): the owner
@@ -2744,8 +3027,10 @@ impl Scheduler {
             let stream_peak = streaming
                 .peak
                 .map_or_else(|| "unknown".to_owned(), |bytes| bytes.to_string());
-            let graph_outstanding = graph_fields_watch.and_then(|(out, _)| out);
-            let graph_latch48 = graph_fields_watch.and_then(|(_, latch)| latch);
+            let graph_outstanding = graph_fields_watch.and_then(|(out, _, _, _)| out);
+            let graph_latch48 = graph_fields_watch.and_then(|(_, latch, _, _)| latch);
+            let graph_nodes_count = graph_fields_watch.and_then(|(_, _, nodes, _)| nodes);
+            let graph_latch_count = graph_fields_watch.and_then(|(_, _, _, latches)| latches);
             eprintln!(
                 "[phoenix-cix] heartbeat={value} quit_byte={quit} jobs_outstanding={jobs} jobs_word={jobs_word} jobs_flag={jobs_flag} splash_open={splash_open} splash_ptr={splash_ptr} boot_mgr_ptr={boot_mgr_ptr} boot_flow={boot_flow} boot_mgr_words=[{boot_mgr_words}] streaming_starved={streaming_starved} stream_used={stream_used} stream_budget={stream_budget} stream_peak={stream_peak} latch_watch={latch_watch:x?} latch_global={latch_global_watch:x?} graph_outstanding={graph_outstanding:x?} graph_latch48={graph_latch48:x?} ring_count={ring_count:x?} ring_head_vtable={ring_head_vtable:x?} guest_words=[{guest_words}] graph_owner_dump={graph_owner_dump_str} pool_dump={pool_dump_str}",
                 graph_owner_dump_str = graph_owner_dump.as_deref().unwrap_or("none"),
@@ -2803,18 +3088,35 @@ impl Scheduler {
                 latch_global_watch,
                 graph_outstanding,
                 graph_latch48,
+                graph_nodes_count,
+                graph_latch_count,
             ) {
                 let condition = match summary.kind {
                     LatchStallKind::Global => "latch_global_persisted",
                     LatchStallKind::GraphZero => "graph_outstanding_zero_latched",
+                    LatchStallKind::GraphPlateau => "graph_outstanding_plateau",
                 };
-                eprintln!(
-                    "[xenora-latch-stall] phase={phase} condition={condition} snapshots={} latch_global={:x?} graph_outstanding={:x?} graph_latch48={:x?} qpc={now}",
-                    summary.snapshots,
-                    summary.latch_global,
-                    summary.graph_outstanding,
-                    summary.graph_latch48,
-                );
+                if summary.kind == LatchStallKind::GraphPlateau {
+                    // Plateau marker: diagnostic only, like the latch
+                    // alarm — nothing signaled, consumed, or woken.
+                    eprintln!(
+                        "[xenora-graph-plateau] phase={phase} condition={condition} snapshots={} latch_global={:x?} graph_outstanding={:x?} graph_latch48={:x?} graph_nodes_count={:x?} graph_latch_count={:x?} qpc={now}",
+                        summary.snapshots,
+                        summary.latch_global,
+                        summary.graph_outstanding,
+                        summary.graph_latch48,
+                        summary.graph_nodes_count,
+                        summary.graph_latch_count,
+                    );
+                } else {
+                    eprintln!(
+                        "[xenora-latch-stall] phase={phase} condition={condition} snapshots={} latch_global={:x?} graph_outstanding={:x?} graph_latch48={:x?} qpc={now}",
+                        summary.snapshots,
+                        summary.latch_global,
+                        summary.graph_outstanding,
+                        summary.graph_latch48,
+                    );
+                }
             }
         } else if self.cix_trace {
             if self.stall_s > 0 {
@@ -2833,8 +3135,10 @@ impl Scheduler {
             Some((_, _, jobs, _, _, _, _, _, _, _, _, _, _, _, _)) => jobs.to_string(),
             None => "unavailable".to_owned(),
         };
+        let tier_picks = self.tier_pick_counters.snapshot();
         eprintln!(
-            "[phoenix-cix] milestone phase={phase} presents={presents} pipelines_created={pipelines_created} pipelines_after_first_present={pipelines_after_first_present} draws={draws} storage_completed={storage_completed} storage_failed={storage_failed} jobs_outstanding={jobs_outstanding} bink_open_calls={bink_open_calls}"
+            "[phoenix-cix] milestone phase={phase} presents={presents} pipelines_created={pipelines_created} pipelines_after_first_present={pipelines_after_first_present} draws={draws} storage_completed={storage_completed} storage_failed={storage_failed} jobs_outstanding={jobs_outstanding} bink_open_calls={bink_open_calls} tier_picks_front_woken={} tier_picks_transitive={} tier_picks_releaser={} tier_picks_fifo={}",
+            tier_picks.front_woken, tier_picks.transitive, tier_picks.releaser, tier_picks.fifo,
         );
         crate::host_memory::log_phase_footprint_first_storage(storage_completed);
         eprintln!(
@@ -3322,16 +3626,14 @@ impl Scheduler {
                 *streak = 0;
             }
         }
+        // Unconditional tier counting (moved out of the trace gate):
+        // every successful pick bumps exactly one counter. The sampled
+        // eprintln below stays gated, and no pick decision reads the
+        // counters, so this changes no behavior or ordering.
+        let tier = tier_pick_for(id, &front_woken, transitive, releaser_eff);
+        self.tier_pick_counters.record(tier);
         if self.cix_trace && turns % 100_000 == 0 {
-            let tier = if front_woken.contains(&id) {
-                "front-woken"
-            } else if transitive == Some(id) {
-                "transitive"
-            } else if releaser_eff == Some(id) {
-                "releaser"
-            } else {
-                "fifo"
-            };
+            let tier = tier.as_str();
             eprintln!(
                 "[phoenix-cix-pick] turns={turns} tier={tier} id={id} queue={} releaser={releaser:?} transitive={transitive:?} last_releaser={last_releaser:?}",
                 table.queue.len()
@@ -3966,6 +4268,30 @@ impl Scheduler {
                 .notification = Some(notification);
         }
         self.state.hooks.take_switch();
+        // Retry any writeback spans the previous slice's post-slice drain
+        // deferred on graphics-lock contention (`try_lock` in
+        // `drain_bink_writeback_spans` leaves them queued) BEFORE this
+        // slice executes guest code — a PresentX later in this slice
+        // then snapshots against the fed/bumped plane instead of the
+        // pre-writeback backing. Cheap peek when the queue is empty.
+        // Limit (documented, not fixed here): spans queued by a
+        // writeback return *during* this slice still drain only at
+        // slice end below, because PresentX is a host service executed
+        // inside `run_slice`; closing that intra-slice case needs a
+        // drain at the PresentX service entry (outside this file).
+        let pre_bumped = crate::cpu::drain_bink_writeback_spans(&self.state.graphics, memory);
+        if !pre_bumped.is_empty() {
+            static BINK_PRE_DRAIN_LOGGED: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let n = BINK_PRE_DRAIN_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 8 {
+                eprintln!(
+                    "[bink-writeback-drain] bumped_handles={} thread={id} (pre-slice drain #{})",
+                    pre_bumped.len(),
+                    n + 1
+                );
+            }
+        }
         let result = crate::graphics::GraphicsContext::with_guest_write_epochs(
             &self.state.graphics,
             memory,
@@ -3979,7 +4305,19 @@ impl Scheduler {
         // effective-backing range) takes its epoch bump from the
         // drained span instead. Cheap peek when the queue is empty —
         // see `drain_bink_writeback_spans`.
-        let _ = crate::cpu::drain_bink_writeback_spans(&self.state.graphics);
+        let bumped = crate::cpu::drain_bink_writeback_spans(&self.state.graphics, memory);
+        if !bumped.is_empty() {
+            static BINK_DRAIN_LOGGED: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let n = BINK_DRAIN_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 8 {
+                eprintln!(
+                    "[bink-writeback-drain] bumped_handles={} thread={id} (drain #{})",
+                    bumped.len(),
+                    n + 1
+                );
+            }
+        }
         // Sample before the exit-reason match consumes the flag: any signal
         // this slice made may complete another thread's wait next turn.
         self.note_signal_if_requested();
@@ -4493,6 +4831,106 @@ fn transitive_holder_head(
     })
 }
 
+/// Which `next_ready` priority tier produced a pick, in the same
+/// precedence the pick itself applies. The string form is the
+/// `[phoenix-cix-pick]` tier label, kept identical to the pre-counter
+/// sampled log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TierPick {
+    FrontWoken,
+    Transitive,
+    Releaser,
+    Fifo,
+}
+
+impl TierPick {
+    fn as_str(self) -> &'static str {
+        match self {
+            TierPick::FrontWoken => "front-woken",
+            TierPick::Transitive => "transitive",
+            TierPick::Releaser => "releaser",
+            TierPick::Fifo => "fifo",
+        }
+    }
+}
+
+/// Tier of a successful pick of `id`: front-woken first (a just-woken
+/// waiter's recheck outranks every boost), then the transitive holder,
+/// then the releaser credit, otherwise plain FIFO. Pure so the
+/// classification the counters record is testable without a scheduler.
+fn tier_pick_for(
+    id: u32,
+    front_woken: &[u32],
+    transitive: Option<u32>,
+    releaser_eff: Option<u32>,
+) -> TierPick {
+    if front_woken.contains(&id) {
+        TierPick::FrontWoken
+    } else if transitive == Some(id) {
+        TierPick::Transitive
+    } else if releaser_eff == Some(id) {
+        TierPick::Releaser
+    } else {
+        TierPick::Fifo
+    }
+}
+
+/// Unconditional tier-pick counters: bumped on every successful
+/// `next_ready` pick whether or not `cix_trace` is on (the sampled
+/// `[phoenix-cix-pick]` eprintln stays gated), and dumped on the
+/// milestone line by `cix_snapshot`. Atomics keep the bump lock-free
+/// beside the thread-table lock the pick already holds; nothing in
+/// the pick logic ever reads these back, so recording one cannot
+/// change scheduling order or behavior.
+#[derive(Default)]
+struct TierPickCounters {
+    front_woken: std::sync::atomic::AtomicU64,
+    transitive: std::sync::atomic::AtomicU64,
+    releaser: std::sync::atomic::AtomicU64,
+    fifo: std::sync::atomic::AtomicU64,
+}
+
+/// Point-in-time copy of [`TierPickCounters`] for the milestone line.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct TierPickSnapshot {
+    front_woken: u64,
+    transitive: u64,
+    releaser: u64,
+    fifo: u64,
+}
+
+impl TierPickCounters {
+    fn record(&self, tier: TierPick) {
+        let counter = match tier {
+            TierPick::FrontWoken => &self.front_woken,
+            TierPick::Transitive => &self.transitive,
+            TierPick::Releaser => &self.releaser,
+            TierPick::Fifo => &self.fifo,
+        };
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> TierPickSnapshot {
+        TierPickSnapshot {
+            front_woken: self.front_woken.load(std::sync::atomic::Ordering::Relaxed),
+            transitive: self.transitive.load(std::sync::atomic::Ordering::Relaxed),
+            releaser: self.releaser.load(std::sync::atomic::Ordering::Relaxed),
+            fifo: self.fifo.load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    fn reset(&self) {
+        for counter in [
+            &self.front_woken,
+            &self.transitive,
+            &self.releaser,
+            &self.fifo,
+        ] {
+            counter.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 /// Ready-queue pick: a front-woken waiter (completed by `wake` and
 /// front-inserted this pass, oldest first) first when queued and
 /// runnable, then the boosted thread when it is queued and runnable,
@@ -4907,6 +5345,18 @@ mod stall_tests {
         assert_eq!(parse_stall_threshold_s(true, Some("7")), 7);
         assert_eq!(parse_stall_threshold_s(true, Some("junk")), 20);
         assert_eq!(parse_stall_threshold_s(true, Some("-3")), 20);
+    }
+
+    #[test]
+    fn build_provenance_time_formats_epoch_and_leap_day() {
+        assert_eq!(super::format_unix_utc(0), "1970-01-01 00:00:00 UTC");
+        // 2024-02-29 12:34:56 UTC.
+        assert_eq!(
+            super::format_unix_utc(1_709_210_096),
+            "2024-02-29 12:34:56 UTC"
+        );
+        // Day rollover and a pre-2000 date (2000-01-01 00:00:00 UTC).
+        assert_eq!(super::format_unix_utc(946_684_800), "2000-01-01 00:00:00 UTC");
     }
 
     #[test]
@@ -5386,8 +5836,8 @@ mod holder_boost_tests {
 #[cfg(test)]
 mod latch_stall_tests {
     use super::{
-        LATCH_STALL_GLOBAL_VALUE, LATCH_STALL_SNAPSHOTS, LatchStallKind, LatchStallState,
-        graph_latch_armed,
+        GRAPH_PLATEAU_SNAPSHOTS, LATCH_STALL_GLOBAL_VALUE, LATCH_STALL_SNAPSHOTS, LatchStallKind,
+        LatchStallState, graph_latch_armed,
     };
 
     const ARMED: u32 = 0x8000_0000;
@@ -5406,12 +5856,12 @@ mod latch_stall_tests {
         let mut state = LatchStallState::default();
         for _ in 0..LATCH_STALL_SNAPSHOTS - 1 {
             assert_eq!(
-                state.observe(Some(LATCH_STALL_GLOBAL_VALUE), Some(3), Some(0)),
+                state.observe(Some(LATCH_STALL_GLOBAL_VALUE), Some(3), Some(0), None, None),
                 None
             );
         }
         let summary = state
-            .observe(Some(LATCH_STALL_GLOBAL_VALUE), Some(3), Some(0))
+            .observe(Some(LATCH_STALL_GLOBAL_VALUE), Some(3), Some(0), None, None)
             .expect("armed global persisted for 10 snapshots");
         assert_eq!(summary.kind, LatchStallKind::Global);
         assert_eq!(summary.snapshots, LATCH_STALL_SNAPSHOTS);
@@ -5420,21 +5870,24 @@ mod latch_stall_tests {
         assert_eq!(summary.graph_latch48, Some(0));
         // One-shot per episode: still persisted, no second marker.
         assert_eq!(
-            state.observe(Some(LATCH_STALL_GLOBAL_VALUE), Some(3), Some(0)),
+            state.observe(Some(LATCH_STALL_GLOBAL_VALUE), Some(3), Some(0), None, None),
             None
         );
         // A different counter value ends the episode; a fresh
         // persistence run dumps again.
-        assert_eq!(state.observe(Some(0x8000_0000), Some(3), Some(0)), None);
+        assert_eq!(
+            state.observe(Some(0x8000_0000), Some(3), Some(0), None, None),
+            None
+        );
         for _ in 0..LATCH_STALL_SNAPSHOTS - 1 {
             assert_eq!(
-                state.observe(Some(LATCH_STALL_GLOBAL_VALUE), Some(3), Some(0)),
+                state.observe(Some(LATCH_STALL_GLOBAL_VALUE), Some(3), Some(0), None, None),
                 None
             );
         }
         assert!(
             state
-                .observe(Some(LATCH_STALL_GLOBAL_VALUE), Some(3), Some(0))
+                .observe(Some(LATCH_STALL_GLOBAL_VALUE), Some(3), Some(0), None, None)
                 .is_some()
         );
     }
@@ -5443,23 +5896,27 @@ mod latch_stall_tests {
     fn zero_graph_outstanding_while_armed_dumps_immediately_once() {
         let mut state = LatchStallState::default();
         // Unarmed latch / nonzero outstanding / unreadable: no episode.
-        assert_eq!(state.observe(None, Some(0), Some(0)), None);
-        assert_eq!(state.observe(None, Some(0), Some(1)), None);
-        assert_eq!(state.observe(None, Some(1), Some(ARMED)), None);
-        assert_eq!(state.observe(None, None, Some(ARMED)), None);
-        assert_eq!(state.observe(None, Some(0), None), None);
+        assert_eq!(state.observe(None, Some(0), Some(0), None, None), None);
+        assert_eq!(state.observe(None, Some(0), Some(1), None, None), None);
+        assert_eq!(state.observe(None, Some(1), Some(ARMED), None, None), None);
+        assert_eq!(state.observe(None, None, Some(ARMED), None, None), None);
+        assert_eq!(state.observe(None, Some(0), None, None, None), None);
         let summary = state
-            .observe(None, Some(0), Some(ARMED))
+            .observe(None, Some(0), Some(ARMED), None, None)
             .expect("zero outstanding while the graph latch is armed");
         assert_eq!(summary.kind, LatchStallKind::GraphZero);
         assert_eq!(summary.snapshots, 1);
         assert_eq!(summary.graph_outstanding, Some(0));
         assert_eq!(summary.graph_latch48, Some(ARMED));
         // Still holding: no second marker this episode.
-        assert_eq!(state.observe(None, Some(0), Some(ARMED)), None);
+        assert_eq!(state.observe(None, Some(0), Some(ARMED), None, None), None);
         // Work enqueued ends the episode; zero-while-armed again dumps.
-        assert_eq!(state.observe(None, Some(2), Some(ARMED)), None);
-        assert!(state.observe(None, Some(0), Some(ARMED)).is_some());
+        assert_eq!(state.observe(None, Some(2), Some(ARMED), None, None), None);
+        assert!(
+            state
+                .observe(None, Some(0), Some(ARMED), None, None)
+                .is_some()
+        );
     }
 
     #[test]
@@ -5467,7 +5924,7 @@ mod latch_stall_tests {
         let mut state = LatchStallState::default();
         for _ in 0..LATCH_STALL_SNAPSHOTS - 1 {
             assert_eq!(
-                state.observe(Some(LATCH_STALL_GLOBAL_VALUE), Some(0), Some(0)),
+                state.observe(Some(LATCH_STALL_GLOBAL_VALUE), Some(0), Some(0), None, None),
                 None
             );
         }
@@ -5475,15 +5932,300 @@ mod latch_stall_tests {
         // Counter restarted: the interrupted run no longer counts.
         for _ in 0..LATCH_STALL_SNAPSHOTS - 1 {
             assert_eq!(
-                state.observe(Some(LATCH_STALL_GLOBAL_VALUE), Some(0), Some(0)),
+                state.observe(Some(LATCH_STALL_GLOBAL_VALUE), Some(0), Some(0), None, None),
                 None
             );
         }
         assert!(
             state
-                .observe(Some(LATCH_STALL_GLOBAL_VALUE), Some(0), Some(0))
+                .observe(Some(LATCH_STALL_GLOBAL_VALUE), Some(0), Some(0), None, None)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn graph_plateau_dumps_once_after_ten_unchanged_snapshots() {
+        let mut state = LatchStallState::default();
+        for _ in 0..GRAPH_PLATEAU_SNAPSHOTS - 1 {
+            assert_eq!(
+                state.observe(None, Some(123), Some(ARMED), Some(140), Some(9)),
+                None
+            );
+        }
+        let summary = state
+            .observe(None, Some(123), Some(ARMED), Some(140), Some(9))
+            .expect("nonzero outstanding unchanged while armed for 10 snapshots");
+        assert_eq!(summary.kind, LatchStallKind::GraphPlateau);
+        assert_eq!(summary.snapshots, GRAPH_PLATEAU_SNAPSHOTS);
+        assert_eq!(summary.graph_outstanding, Some(123));
+        assert_eq!(summary.graph_latch48, Some(ARMED));
+        assert_eq!(summary.graph_nodes_count, Some(140));
+        assert_eq!(summary.graph_latch_count, Some(9));
+        // One-shot per episode: still unchanged, no second marker.
+        assert_eq!(
+            state.observe(None, Some(123), Some(ARMED), Some(140), Some(9)),
+            None
+        );
+    }
+
+    #[test]
+    fn graph_plateau_resets_when_outstanding_changes() {
+        let mut state = LatchStallState::default();
+        for _ in 0..GRAPH_PLATEAU_SNAPSHOTS - 1 {
+            assert_eq!(
+                state.observe(None, Some(123), Some(ARMED), None, None),
+                None
+            );
+        }
+        // A changed value restarts the run at one, so the interrupted
+        // 123 run never reaches the threshold.
+        assert_eq!(
+            state.observe(None, Some(124), Some(ARMED), None, None),
+            None
+        );
+        for _ in 0..GRAPH_PLATEAU_SNAPSHOTS - 2 {
+            assert_eq!(
+                state.observe(None, Some(124), Some(ARMED), None, None),
+                None
+            );
+        }
+        let summary = state
+            .observe(None, Some(124), Some(ARMED), None, None)
+            .expect("124 persisted for a fresh 10-snapshot run");
+        assert_eq!(summary.kind, LatchStallKind::GraphPlateau);
+        assert_eq!(summary.graph_outstanding, Some(124));
+        // Changing back re-arms the one-shot for the new value.
+        for _ in 0..GRAPH_PLATEAU_SNAPSHOTS - 1 {
+            assert_eq!(
+                state.observe(None, Some(123), Some(ARMED), None, None),
+                None
+            );
+        }
+        assert_eq!(
+            state
+                .observe(None, Some(123), Some(ARMED), None, None)
+                .expect("123 persisted again after the change")
+                .kind,
+            LatchStallKind::GraphPlateau
+        );
+    }
+
+    #[test]
+    fn graph_plateau_never_fires_for_none_unarmed_or_zero() {
+        // Unreadable outstanding never satisfies the plateau.
+        let mut state = LatchStallState::default();
+        for _ in 0..GRAPH_PLATEAU_SNAPSHOTS + 2 {
+            assert_eq!(state.observe(None, None, Some(ARMED), None, None), None);
+        }
+        // A disarmed latch (absent, zero, or any value without the
+        // arm bit) never satisfies it either.
+        for latch48 in [None, Some(0), Some(1), Some(0x7fff_ffff)] {
+            let mut state = LatchStallState::default();
+            for _ in 0..GRAPH_PLATEAU_SNAPSHOTS + 2 {
+                assert_eq!(state.observe(None, Some(123), latch48, None, None), None);
+            }
+        }
+        // Zero outstanding is GraphZero territory (fires once), never
+        // a plateau, however long it persists.
+        let mut state = LatchStallState::default();
+        let mut kinds = Vec::new();
+        for _ in 0..GRAPH_PLATEAU_SNAPSHOTS + 2 {
+            if let Some(summary) = state.observe(None, Some(0), Some(ARMED), None, None) {
+                kinds.push(summary.kind);
+            }
+        }
+        assert_eq!(kinds, vec![LatchStallKind::GraphZero]);
+        // An unreadable snapshot interrupts a plateau run: the count
+        // restarts from the next readable value.
+        let mut state = LatchStallState::default();
+        for _ in 0..GRAPH_PLATEAU_SNAPSHOTS - 1 {
+            assert_eq!(
+                state.observe(None, Some(123), Some(ARMED), None, None),
+                None
+            );
+        }
+        assert_eq!(state.observe(None, None, Some(ARMED), None, None), None);
+        for _ in 0..GRAPH_PLATEAU_SNAPSHOTS - 1 {
+            assert_eq!(
+                state.observe(None, Some(123), Some(ARMED), None, None),
+                None
+            );
+        }
+        assert_eq!(
+            state
+                .observe(None, Some(123), Some(ARMED), None, None)
+                .expect("plateau re-earned after the interruption")
+                .kind,
+            LatchStallKind::GraphPlateau
+        );
+    }
+
+    #[test]
+    fn graph_zero_keeps_precedence_over_plateau() {
+        let mut state = LatchStallState::default();
+        for _ in 0..GRAPH_PLATEAU_SNAPSHOTS - 1 {
+            assert_eq!(
+                state.observe(None, Some(123), Some(ARMED), None, None),
+                None
+            );
+        }
+        // The tenth snapshot reads zero while armed: GraphZero fires
+        // (precedence preserved), and the plateau run resets with it.
+        let summary = state
+            .observe(None, Some(0), Some(ARMED), None, None)
+            .expect("zero outstanding while armed");
+        assert_eq!(summary.kind, LatchStallKind::GraphZero);
+        for _ in 0..GRAPH_PLATEAU_SNAPSHOTS - 1 {
+            assert_eq!(
+                state.observe(None, Some(123), Some(ARMED), None, None),
+                None
+            );
+        }
+        assert_eq!(
+            state
+                .observe(None, Some(123), Some(ARMED), None, None)
+                .expect("plateau only after a fresh full run")
+                .kind,
+            LatchStallKind::GraphPlateau
+        );
+    }
+
+    #[test]
+    fn graph_plateau_is_diagnostic_only_and_consumes_no_other_episode() {
+        // Safety proof: `observe` takes only snapshot scalars — no
+        // `&Scheduler`, services, guest memory, or wake generation —
+        // so firing cannot signal, consume, or wake anything, and
+        // cannot reach the stall-breaker or watchdog feeder. The
+        // behavioral half: after a plateau marker, the other
+        // conditions still fire on their own episodes (plateau
+        // consumed neither one's one-shot credit) and plateau itself
+        // does not repeat.
+        let mut state = LatchStallState::default();
+        for _ in 0..GRAPH_PLATEAU_SNAPSHOTS - 1 {
+            assert_eq!(
+                state.observe(None, Some(123), Some(ARMED), None, None),
+                None
+            );
+        }
+        assert_eq!(
+            state
+                .observe(None, Some(123), Some(ARMED), None, None)
+                .expect("plateau fired")
+                .kind,
+            LatchStallKind::GraphPlateau
+        );
+        assert_eq!(
+            state.observe(None, Some(123), Some(ARMED), None, None),
+            None
+        );
+        // The armed latch was not consumed by the plateau marker:
+        // zero-while-armed still dumps GraphZero immediately after.
+        assert_eq!(
+            state
+                .observe(None, Some(0), Some(ARMED), None, None)
+                .expect("graph-zero still fires after plateau")
+                .kind,
+            LatchStallKind::GraphZero
+        );
+        // Nor was the global condition's credit consumed.
+        assert_eq!(state.observe(None, Some(0), Some(0), None, None), None);
+        for _ in 0..LATCH_STALL_SNAPSHOTS - 1 {
+            assert_eq!(
+                state.observe(Some(LATCH_STALL_GLOBAL_VALUE), Some(0), Some(0), None, None),
+                None
+            );
+        }
+        assert_eq!(
+            state
+                .observe(Some(LATCH_STALL_GLOBAL_VALUE), Some(0), Some(0), None, None)
+                .expect("global still fires after plateau")
+                .kind,
+            LatchStallKind::Global
+        );
+    }
+
+    #[test]
+    fn reset_clears_plateau_episode() {
+        let mut state = LatchStallState::default();
+        for _ in 0..GRAPH_PLATEAU_SNAPSHOTS - 1 {
+            assert_eq!(
+                state.observe(None, Some(123), Some(ARMED), None, None),
+                None
+            );
+        }
+        state.reset();
+        for _ in 0..GRAPH_PLATEAU_SNAPSHOTS - 1 {
+            assert_eq!(
+                state.observe(None, Some(123), Some(ARMED), None, None),
+                None
+            );
+        }
+        assert_eq!(
+            state
+                .observe(None, Some(123), Some(ARMED), None, None)
+                .expect("plateau after a fresh run post-reset")
+                .kind,
+            LatchStallKind::GraphPlateau
+        );
+    }
+}
+
+#[cfg(test)]
+mod tier_pick_counter_tests {
+    use super::{TierPick, TierPickCounters, TierPickSnapshot, tier_pick_for};
+
+    #[test]
+    fn tier_classification_keeps_pick_precedence() {
+        // Front-woken outranks every boost, transitive outranks the
+        // releaser credit, and anything else is FIFO — the same order
+        // `next_ready`/`pick_ready` apply, so the recorded tier names
+        // the tier that actually produced the pick.
+        assert_eq!(
+            tier_pick_for(9, &[8, 9], Some(9), Some(9)),
+            TierPick::FrontWoken
+        );
+        assert_eq!(
+            tier_pick_for(9, &[8], Some(9), Some(9)),
+            TierPick::Transitive
+        );
+        assert_eq!(tier_pick_for(9, &[8], None, Some(9)), TierPick::Releaser);
+        assert_eq!(tier_pick_for(9, &[8], None, None), TierPick::Fifo);
+        assert_eq!(tier_pick_for(9, &[], Some(8), Some(8)), TierPick::Fifo);
+    }
+
+    #[test]
+    fn tier_labels_match_the_existing_pick_log() {
+        assert_eq!(TierPick::FrontWoken.as_str(), "front-woken");
+        assert_eq!(TierPick::Transitive.as_str(), "transitive");
+        assert_eq!(TierPick::Releaser.as_str(), "releaser");
+        assert_eq!(TierPick::Fifo.as_str(), "fifo");
+    }
+
+    #[test]
+    fn counters_record_each_tier_independently_and_reset() {
+        // The counter type carries no trace flag: recording is
+        // unconditional (that is the point of moving it out of the
+        // `cix_trace` gate), and a reset run starts from zero.
+        let counters = TierPickCounters::default();
+        assert_eq!(counters.snapshot(), TierPickSnapshot::default());
+        counters.record(TierPick::FrontWoken);
+        counters.record(TierPick::FrontWoken);
+        counters.record(TierPick::Transitive);
+        counters.record(TierPick::Releaser);
+        counters.record(TierPick::Fifo);
+        counters.record(TierPick::Fifo);
+        counters.record(TierPick::Fifo);
+        assert_eq!(
+            counters.snapshot(),
+            TierPickSnapshot {
+                front_woken: 2,
+                transitive: 1,
+                releaser: 1,
+                fifo: 3,
+            }
+        );
+        counters.reset();
+        assert_eq!(counters.snapshot(), TierPickSnapshot::default());
     }
 }
 
@@ -5750,5 +6492,84 @@ mod guest_watch_words_tests {
         let words = parse_guest_watch_words(Some(&raw));
         assert_eq!(words.len(), GUEST_WATCH_WORDS_MAX);
         assert_eq!(words.last().unwrap().address, 0x1000 + 7 * 8);
+    }
+}
+
+#[cfg(test)]
+mod guest_frame_rate_tests {
+    use super::{
+        DEFAULT_GUEST_FRAME_RATE_HZ, GUEST_FRAME_INTERVAL, GUEST_FRAME_INTERVAL_TICKS_100NS,
+        GUEST_FRAME_INTERVAL_US, GUEST_FRAME_RATE_HZ, GUEST_FRAME_RATE_HZ_MAX,
+        GUEST_FRAME_RATE_HZ_MIN, guest_frame_interval_ticks_100ns_for_rate,
+        guest_frame_interval_us_for_rate, parse_guest_frame_rate_hz,
+    };
+
+    #[test]
+    fn unset_or_empty_selects_the_default_30hz() {
+        assert_eq!(DEFAULT_GUEST_FRAME_RATE_HZ, 30);
+        assert_eq!(parse_guest_frame_rate_hz(None), DEFAULT_GUEST_FRAME_RATE_HZ);
+        assert_eq!(parse_guest_frame_rate_hz(Some("")), 30);
+        assert_eq!(parse_guest_frame_rate_hz(Some("  ")), 30);
+        // The default derivation is the historical constant set, so the
+        // env-unset behaviour is byte-identical to before the override.
+        assert_eq!(
+            guest_frame_interval_us_for_rate(30),
+            GUEST_FRAME_INTERVAL_US
+        );
+        assert_eq!(guest_frame_interval_us_for_rate(30), 33_333);
+        assert_eq!(
+            guest_frame_interval_ticks_100ns_for_rate(30),
+            GUEST_FRAME_INTERVAL_TICKS_100NS
+        );
+        assert_eq!(guest_frame_interval_ticks_100ns_for_rate(30), 333_330);
+        assert_eq!(
+            std::time::Duration::from_micros(u64::from(guest_frame_interval_us_for_rate(30))),
+            GUEST_FRAME_INTERVAL
+        );
+    }
+
+    #[test]
+    fn valid_values_in_range_are_selected() {
+        assert_eq!(
+            parse_guest_frame_rate_hz(Some("1")),
+            GUEST_FRAME_RATE_HZ_MIN
+        );
+        assert_eq!(parse_guest_frame_rate_hz(Some("30")), GUEST_FRAME_RATE_HZ);
+        assert_eq!(parse_guest_frame_rate_hz(Some("60")), 60);
+        assert_eq!(parse_guest_frame_rate_hz(Some(" 120 ")), 120);
+        assert_eq!(
+            parse_guest_frame_rate_hz(Some("240")),
+            GUEST_FRAME_RATE_HZ_MAX
+        );
+        // Truncated title-table derivation, same convention as 30 Hz.
+        assert_eq!(guest_frame_interval_us_for_rate(60), 16_666);
+        assert_eq!(guest_frame_interval_ticks_100ns_for_rate(60), 166_660);
+        assert_eq!(guest_frame_interval_us_for_rate(1), 1_000_000);
+        assert_eq!(guest_frame_interval_us_for_rate(240), 4_166);
+    }
+
+    #[test]
+    fn invalid_values_fall_back_to_the_default() {
+        for raw in [
+            "0",
+            "241",
+            "-30",
+            "30.0",
+            "60hz",
+            "abc",
+            "999999999999999999999",
+        ] {
+            assert_eq!(
+                parse_guest_frame_rate_hz(Some(raw)),
+                DEFAULT_GUEST_FRAME_RATE_HZ,
+                "raw={raw:?}"
+            );
+        }
+        // Zero never reaches the division through the parser, and the
+        // derivation helper guards it explicitly.
+        assert_eq!(
+            guest_frame_interval_us_for_rate(0),
+            guest_frame_interval_us_for_rate(DEFAULT_GUEST_FRAME_RATE_HZ)
+        );
     }
 }

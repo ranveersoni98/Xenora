@@ -148,6 +148,26 @@ fn phoenix_v61_invalid() -> GraphicsError {
     GraphicsError::InvalidDescriptor
 }
 
+/// V88: like [`phoenix_v61_invalid`], but for the many bare
+/// `InvalidDescriptor` sites in the stage planner that carry no message at
+/// all. Record 80 measured 661 `InvalidDescriptor` PSO refusals with no
+/// stated cause; this names the site plus the layout facts needed to judge
+/// it, without changing which pipelines are admitted.
+fn phoenix_v88_invalid(site: &str, detail: String) -> GraphicsError {
+    static SEEN: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+        let key = format!("{site} {detail}");
+        if let Ok(mut seen) = SEEN.lock()
+            && seen.len() < 128
+            && seen.insert(key.clone())
+        {
+            eprintln!("[PHOENIX-V88-INVALID] {key}");
+        }
+    }
+    GraphicsError::InvalidDescriptor
+}
+
 fn phoenix_v61_context(
     label: &str,
     record: &crate::cci::NativeRecordCensus,

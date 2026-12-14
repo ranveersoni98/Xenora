@@ -587,12 +587,16 @@ mod tests {
                 .0,
             0x20_000
         );
+        // Pooled form: this first heap gets shared range base 0, and an
+        // explicit guest CPU base does not change the GPU form (see
+        // `DescriptorHeap::range_base` in handles.rs and
+        // `decode_gpu_descriptor_handle` in recording.rs).
         assert_eq!(
             graphics
                 .gpu_descriptor_handle_for_heap_start(heap)
                 .unwrap()
                 .0,
-            GPU_DESCRIPTOR_SPACE | u64::from(heap.id) << 32
+            GPU_DESCRIPTOR_SPACE
         );
         assert_eq!(graphics.descriptor_handle_increment_size(0).unwrap(), 32);
         assert_eq!(
@@ -1372,6 +1376,7 @@ fn phoenix_v368_sampler(words: &[u32; 21]) -> Result<SamplerDesc, GraphicsError>
         min_lod: 0.0,
         max_lod: if words[3] == 0 { 0.0 } else { max },
         border_color,
+        max_aniso_ratio_log2: 0,
     })
 }
 #[cfg(test)]
@@ -1459,9 +1464,21 @@ mod phoenix_clxxxiii_tests {
         ]
     }
 
-    fn sampler_heap_dest(heap: GraphicsHandle, slot: u32) -> CpuDescriptorHandle {
+    /// Destination handle for `slot` of a live sampler heap, minted the
+    /// documented way: pooled heaps mint CPU handles at their shared
+    /// byte base (`cpu_descriptor_handle_for_heap_start`), and the
+    /// `id << 32` own-space form exists only for fallback heaps that
+    /// found no pooled range (handles.rs `DescriptorHeap::range_base` /
+    /// `effective_cpu_base`). Hand-building `id << 32` for a pooled heap
+    /// no longer decodes.
+    fn sampler_heap_dest(
+        g: &GraphicsContext,
+        heap: GraphicsHandle,
+        slot: u32,
+    ) -> CpuDescriptorHandle {
         CpuDescriptorHandle(
-            (u64::from(heap.id) << 32) + u64::from(slot) * u64::from(DESCRIPTOR_HANDLE_INCREMENT),
+            g.cpu_descriptor_handle_for_heap_start(heap).unwrap().0
+                + u64::from(slot) * u64::from(DESCRIPTOR_HANDLE_INCREMENT),
         )
     }
 
@@ -1538,7 +1555,7 @@ mod phoenix_clxxxiii_tests {
             CLXXXIII_OBSERVED_SAMPLER,
             1,
             1,
-            sampler_heap_dest(heap, 0),
+            sampler_heap_dest(&g, heap, 0),
         )
         .unwrap();
         g.clxxxiii_create_console_sampler(
@@ -1546,7 +1563,7 @@ mod phoenix_clxxxiii_tests {
             CLXXXIII_OBSERVED_SAMPLER_SLOT_1,
             1,
             2,
-            sampler_heap_dest(heap, 1),
+            sampler_heap_dest(&g, heap, 1),
         )
         .unwrap();
 
@@ -1589,7 +1606,7 @@ mod phoenix_clxxxiii_tests {
             CLXXXIII_OBSERVED_SAMPLER_SLOT_1,
             1,
             2,
-            sampler_heap_dest(heap, 0),
+            sampler_heap_dest(&g, heap, 0),
         )
         .unwrap();
         let slots = &g.descriptor_heaps.get(&heap.id).unwrap().slots;
@@ -1621,7 +1638,7 @@ mod phoenix_clxxxiii_tests {
                 CLXXXIII_OBSERVED_SAMPLER,
                 1,
                 1,
-                sampler_heap_dest(cbv_heap, 0),
+                sampler_heap_dest(&g, cbv_heap, 0),
             ),
             Err(GraphicsError::InvalidDescriptor),
         ));
@@ -1633,21 +1650,26 @@ mod phoenix_clxxxiii_tests {
                 CLXXXIII_OBSERVED_SAMPLER,
                 1,
                 3,
-                sampler_heap_dest(heap, 0),
+                sampler_heap_dest(&g, heap, 0),
             ),
             Err(GraphicsError::Unsupported(
                 "unverified console sampler arguments"
             )),
         ));
 
-        // Destination slot beyond the heap capacity.
+        // Destination slot beyond the heap capacity. Pooled ranges are
+        // contiguous (heap slots 0-1, cbv_heap 2-3, other_heap 4-5) and
+        // cross-range arithmetic resolves to the owning heap, so slot 2
+        // from `heap` would alias cbv_heap slot 0 instead of being
+        // undecodable; shared index 6 is the first index past every
+        // live pooled range.
         assert!(matches!(
             g.clxxxiii_create_console_sampler(
                 device,
                 CLXXXIII_OBSERVED_SAMPLER,
                 1,
                 1,
-                sampler_heap_dest(heap, 2),
+                sampler_heap_dest(&g, heap, 6),
             ),
             Err(GraphicsError::InvalidDescriptor),
         ));
@@ -1659,7 +1681,7 @@ mod phoenix_clxxxiii_tests {
                 CLXXXIII_OBSERVED_SAMPLER,
                 1,
                 1,
-                CpuDescriptorHandle(u64::from(heap.id) << 32 | 5,),
+                CpuDescriptorHandle(g.cpu_descriptor_handle_for_heap_start(heap).unwrap().0 + 5),
             ),
             Err(GraphicsError::InvalidDescriptor),
         ));
@@ -1671,7 +1693,7 @@ mod phoenix_clxxxiii_tests {
                 CLXXXIII_OBSERVED_SAMPLER,
                 1,
                 1,
-                sampler_heap_dest(other_heap, 0),
+                sampler_heap_dest(&g, other_heap, 0),
             ),
             Err(GraphicsError::Unsupported(
                 "descriptor heap and viewed resource belong to different devices"
@@ -1688,25 +1710,21 @@ mod phoenix_clxxxiii_tests {
                 CLXXXIII_OBSERVED_SAMPLER,
                 1,
                 1,
-                sampler_heap_dest(heap, 0),
+                sampler_heap_dest(&g, heap, 0),
             ),
             Err(GraphicsError::InvalidDeviceHandle),
         ));
 
-        // Unknown destination heap.
+        // Unknown destination heap. There is no minted base to read, so
+        // hand-craft the undecodable own-space value for a heap id that
+        // does not exist.
         assert!(matches!(
             g.clxxxiii_create_console_sampler(
                 device,
                 CLXXXIII_OBSERVED_SAMPLER,
                 1,
                 1,
-                sampler_heap_dest(
-                    GraphicsHandle {
-                        id: u32::MAX,
-                        generation: 0
-                    },
-                    0
-                ),
+                CpuDescriptorHandle(u64::from(u32::MAX) << 32),
             ),
             Err(GraphicsError::InvalidDescriptor),
         ));
@@ -1747,7 +1765,7 @@ mod phoenix_clxxxiii_tests {
                 &CLXXXIII_OBSERVED_SAMPLER,
                 1,
                 5,
-                sampler_heap_dest(heap, 0),
+                sampler_heap_dest(&g, heap, 0),
             )
             .as_deref(),
             Some("argument 5 0x5 is outside 1..=4")
@@ -1757,7 +1775,7 @@ mod phoenix_clxxxiii_tests {
                 &CLXXXIII_OBSERVED_SAMPLER_SLOT_1,
                 1,
                 2,
-                sampler_heap_dest(heap, 1),
+                sampler_heap_dest(&g, heap, 1),
             ),
             None
         );
@@ -2196,7 +2214,7 @@ fn phoenix_v17_msaa_srv_lifetime() {
 
 #[cfg(test)]
 #[test]
-fn stencil_plane_srv_keeps_integer_format_and_refuses_colour_sampling() {
+fn stencil_plane_srv_decodes_stencil_into_green_channel() {
     let mut graphics = GraphicsContext::new();
     let device = graphics.create_device().unwrap();
     graphics.set_phoenix_v16_msaa_factory(|_, alias| {
@@ -2235,8 +2253,18 @@ fn stencil_plane_srv_keeps_integer_format_and_refuses_colour_sampling() {
         TextureFormat::from_dxgi(22),
         Some(TextureFormat::X32TypelessG8X24Uint)
     );
-    let bytes = [0u8; 32];
-    assert!(matches!(
+    // Hand-built packed depth-stencil texels: [depth dword LE]
+    // [stencil byte 4][3 padding bytes]. Depth/padding bytes differ
+    // from the stencil byte in every texel so a wrong offset fails.
+    // The stencil-plane view decodes to RGBA8 with the stencil in the
+    // green channel (component 1): (0, stencil, 0, 255) per texel.
+    let bytes: [u8; 32] = [
+        0x00, 0x00, 0x80, 0x3f, 0xab, 0xa1, 0xa2, 0xa3,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff,
+        0x11, 0x22, 0x33, 0x44, 0xff, 0x00, 0x00, 0x00,
+        0xff, 0xff, 0xff, 0xff, 0x17, 0x99, 0x88, 0x77,
+    ];
+    assert_eq!(
         decode_texture(&TextureView {
             format: TextureFormat::X32TypelessG8X24Uint,
             width: 2,
@@ -2244,8 +2272,13 @@ fn stencil_plane_srv_keeps_integer_format_and_refuses_colour_sampling() {
             bytes: &bytes,
             content_hash: None,
         }),
-        Err(GraphicsError::Unsupported(_))
-    ));
+        Ok(vec![
+            0, 0xab, 0, 255,
+            0, 0x00, 0, 255,
+            0, 0xff, 0, 255,
+            0, 0x17, 0, 255,
+        ])
+    );
 }
 
 #[cfg(test)]
@@ -4654,4 +4687,281 @@ fn phoenix_v43_stage_roots_are_independent() {
         GraphicsContext::phoenix_v43_direct_plan(&code, &code, &vs, &bad, &GraphicsAbi::default())
             .is_err()
     );
+}
+
+#[cfg(test)]
+mod phoenix_v80_address_srv_reuse_tests {
+    use super::*;
+
+    /// An address-less SRV whose base word is the guest VA of a texture the
+    /// guest already placed must sample that placed texture. The borrowed
+    /// path cannot be used there (a fresh shadow over the same span aliases
+    /// live guest backing and the alias proof refuses it), so the view is
+    /// expected to resolve the placed resource instead of failing.
+    #[test]
+    fn phoenix_v80_address_srv_reuses_placed_texture() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let mut m = GuestMemory::new();
+        m.map_region(0x40000, 0x20000, crate::memory::MemoryPermissions::READ_WRITE)
+            .unwrap();
+
+        let desc = ResourceDesc {
+            dimension: ResourceDimension::Texture2D,
+            width: 256,
+            height: 128,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format_rgba8: true,
+        };
+        let placed = g
+            .create_committed_resource(device, desc.clone(), ResourceStates::COMMON, Some(0x40000))
+            .unwrap();
+
+        let heap = g.create_descriptor_heap(device, 0, 1, true).unwrap();
+        let dest = g.cpu_descriptor_handle_for_heap_start(heap).unwrap();
+        g.create_address_texture_srv(
+            device,
+            &m,
+            0x40000,
+            256,
+            128,
+            TextureFormat::Rgba8Unorm,
+            false,
+            dest,
+        )
+        .unwrap();
+
+        // Reuse, not a shadow: the placed resource keeps the span and no
+        // borrowed handle was recorded for the reaper to destroy.
+        assert_eq!(
+            g.resources.get(&placed).and_then(|r| r.guest_backing_addr),
+            Some(0x40000)
+        );
+        assert!(g.address_r8_resources.is_empty());
+
+        // A span no live resource owns still goes through the borrowed path
+        // and is recorded there, which keeps the reuse from widening it.
+        m.map_region(0x100000, 0x20000, crate::memory::MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let heap2 = g.create_descriptor_heap(device, 0, 1, true).unwrap();
+        let dest2 = g.cpu_descriptor_handle_for_heap_start(heap2).unwrap();
+        g.create_address_texture_srv(
+            device,
+            &m,
+            0x100000,
+            256,
+            128,
+            TextureFormat::Rgba8Unorm,
+            false,
+            dest2,
+        )
+        .unwrap();
+        assert_eq!(g.address_r8_resources.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod phoenix_v81_linear_borrow_tests {
+    use super::*;
+
+    /// The guest's splash surface: 1920x1080 RGBA8, `layout=0x100` (linear),
+    /// row pitch 7680, 8,294,400 bytes. The standard borrowed path is
+    /// `Block4KBS` and capped at 256 texels, so it refuses this outright
+    /// (measured: `reject reason=base-or-extent … max=256`). The linear path
+    /// must admit it and read the guest bytes as the identity mapping.
+    #[test]
+    fn phoenix_v81_linear_1920x1080_srv_reads_guest_bytes() {
+        const BASE: u64 = 0x2000_0000;
+        const ROW: u64 = 1920 * 4;
+        const BYTES: u64 = ROW * 1080;
+
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let mut m = GuestMemory::new();
+        m.map_region(BASE, BYTES as usize, crate::memory::MemoryPermissions::READ_WRITE)
+            .unwrap();
+
+        // One opaque pixel in the last row: a linear read must find it there.
+        let last = [7u8, 8, 9, 255];
+        let at = BASE + BYTES - 4;
+        m.write_bytes(at, &last).unwrap();
+
+        let heap = g.create_descriptor_heap(device, 0, 1, true).unwrap();
+        let dest = g.cpu_descriptor_handle_for_heap_start(heap).unwrap();
+        g.create_address_texture_srv(
+            device,
+            &m,
+            BASE,
+            1920,
+            1080,
+            TextureFormat::Rgba8Unorm,
+            true,
+            dest,
+        )
+        .unwrap();
+
+        // Admitted through the borrowed path, not refused.
+        assert!(!g.address_r8_resources.is_empty());
+        let handle = *g.address_r8_resources.last().unwrap();
+        let (format, w, h, pixels) = g
+            .read_sampled_texture_level(handle, &m, TextureFormat::Rgba8Unorm, 0)
+            .unwrap();
+        assert_eq!((format, w, h), (TextureFormat::Rgba8Unorm, 1920, 1080));
+        assert_eq!(pixels.len() as u64, BYTES);
+        assert_eq!(&pixels[pixels.len() - 4..], &last);
+        // Identity mapping: the first pixel of the span is the first texel.
+        assert_eq!(&pixels[..4], &[0, 0, 0, 0]);
+
+        // A surface whose tight pitch needs 256-byte rounding is refused
+        // rather than read with the wrong stride (1921 x 4 = 7684).
+        let heap2 = g.create_descriptor_heap(device, 0, 1, true).unwrap();
+        let dest2 = g.cpu_descriptor_handle_for_heap_start(heap2).unwrap();
+        assert!(
+            g.create_address_texture_srv(
+                device,
+                &m,
+                BASE,
+                1921,
+                1,
+                TextureFormat::Rgba8Unorm,
+                true,
+                dest2,
+            )
+            .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod phoenix_v86_placed_over_borrow_tests {
+    use super::*;
+
+    fn msaa_desc(base: u64) -> PhoenixV16MsaaDesc {
+        PhoenixV16MsaaDesc {
+            base,
+            bytes: 0x390000,
+            width: 1280,
+            height: 720,
+            samples: 4,
+            mip_levels: 1,
+            depth: false,
+            clear: [0; 20],
+        }
+    }
+
+    /// A guest placement at the virtual address of a *borrowed* texture is
+    /// a lifetime signal: placements are exclusive, so the guest re-using
+    /// that address means the bytes the texture was borrowed from are gone.
+    /// Live evidence (record 76/77): the boot splash was borrowed at
+    /// `0x1c5abf0000`, the title then placed a 1280x720 MSAA resource at the
+    /// same VA, the refusal returned null and the title asserted at RVA
+    /// `0x1647d03`. The placement must release the borrow, not fail.
+    #[test]
+    fn phoenix_v86_placement_releases_borrowed_texture() {
+        const BASE: u64 = 0x2000_0000;
+        const BYTES: u64 = 1920 * 4 * 1080;
+
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let mut m = GuestMemory::new();
+        m.map_region(BASE, BYTES as usize, crate::memory::MemoryPermissions::READ_WRITE)
+            .unwrap();
+
+        let heap = g.create_descriptor_heap(device, 0, 1, true).unwrap();
+        let dest = g.cpu_descriptor_handle_for_heap_start(heap).unwrap();
+        g.create_address_texture_srv(
+            device,
+            &m,
+            BASE,
+            1920,
+            1080,
+            TextureFormat::Rgba8Unorm,
+            true,
+            dest,
+        )
+        .unwrap();
+        assert_eq!(g.address_r8_resources.len(), 1);
+        let borrowed = g.address_r8_resources[0];
+
+        g.set_phoenix_v16_msaa_factory(|_, alias| {
+            Ok(alias.cloned().unwrap_or_else(|| Arc::new(7u32)))
+        });
+        let placed = g.create_phoenix_v16_msaa(device, msaa_desc(BASE)).unwrap();
+
+        // The borrow was revoked (not destroyed: its descriptor slot still
+        // references it) and the placement succeeded.
+        assert!(
+            g.address_r8_resources.is_empty(),
+            "borrowed texture should be revoked by the placement"
+        );
+        let res = g
+            .resources
+            .get(&borrowed)
+            .expect("revoked borrow stays alive for existing descriptors");
+        assert_eq!(res.guest_backing_addr, None);
+        assert!(!res.guest_borrowed);
+        assert_eq!(res.data.len() as u64, res.shadow_len);
+        assert!(g.phoenix_v16_msaa.contains_key(&placed));
+    }
+
+    /// A span owned by a real (non-borrowed) guest resource still refuses the
+    /// placement. Only a borrowed mirror is revoked; silently aliasing two
+    /// live resources would corrupt both.
+    #[test]
+    fn phoenix_v86_placement_still_refuses_owned_span() {
+        const BASE: u64 = 0x2100_0000;
+
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let handle = GraphicsHandle {
+            id: 99_001,
+            generation: 1,
+        };
+        let len = 192 * 108 * 4;
+        g.resources.insert(
+            handle,
+            GraphicsResource {
+                handle,
+                device,
+                desc: ResourceDesc {
+                    dimension: ResourceDimension::Texture2D,
+                    width: 192,
+                    height: 108,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: true,
+                },
+                state: ResourceStates::COMMON,
+                guest_backing_addr: Some(BASE),
+                guest_borrowed: false,
+                data: vec![0; len],
+                shadow_len: len as u64,
+                texture_format: Some(TextureFormat::Rgba8Unorm),
+                rendered_epoch: 0,
+                guest_write_epoch: 0,
+                phoenix_v36_4_clear_epoch: 0,
+                presented_epoch: 0,
+                presented_guest_epoch: 0,
+                draw_count_since_present: 0,
+                explicit_clear_since_present: false,
+                last_submitted_ns: 0,
+                last_gpu_completed_ns: 0,
+                dxgi_format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            },
+        );
+        g.set_phoenix_v16_msaa_factory(|_, alias| {
+            Ok(alias.cloned().unwrap_or_else(|| Arc::new(9u32)))
+        });
+        assert_eq!(
+            g.create_phoenix_v16_msaa(device, msaa_desc(BASE)),
+            Err(GraphicsError::Unsupported("MSAA aliases ordinary resource"))
+        );
+        // The guest-owned claim is untouched.
+        assert_eq!(
+            g.resources[&handle].guest_backing_addr,
+            Some(BASE),
+            "a refused placement must not revoke a guest-owned resource"
+        );
+    }
 }

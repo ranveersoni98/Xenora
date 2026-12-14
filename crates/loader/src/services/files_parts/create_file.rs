@@ -21,6 +21,17 @@ pub(super) fn create_file_typed(
     let open_reparse = flags & 0x0020_0000 != 0;
     let overlapped = flags & FILE_FLAG_OVERLAPPED != 0;
     let no_buffering = flags & CVIII_NO_BUFFERING != 0;
+    // Movie opens trace at entry, before every gate below, so a movie
+    // attempt refused by the access/flags/share gates still prints the
+    // exact combination that was refused (see `trace_bink_file_open`).
+    trace_bink_file_open(state, memory, path_ptr, narrow, access, share, disposition, flags);
+    // SYNCHRONIZE (0x0010_0000, the wait right the event services use)
+    // carries no enforceable meaning on a file object here - files are
+    // not waitable objects in this model - so it is stripped instead of
+    // refusing the whole open; the READ/WRITE rights it rides beside
+    // are unchanged, and a SYNCHRONIZE-only open behaves like the
+    // already-accepted zero-access open.
+    let access = access & !0x0010_0000;
     // This bounded implementation serves only synchronous read-only existing
     // regular files. Unsupported combinations remain explicit failures.
     if no_buffering && (access != READ || disposition != 3 || overlapped
@@ -33,9 +44,17 @@ pub(super) fn create_file_typed(
         // no-op on Windows itself, the machine models no backup
         // privilege, and directories refuse on their own path below.
         || template != 0
-        || !matches!(flags & !(0x0220_0000 | FILE_FLAG_OVERLAPPED | CVIII_NO_BUFFERING), 0 | 0x80)
+        // FILE_FLAG_SEQUENTIAL_SCAN (0x0800_0000) and
+        // FILE_FLAG_RANDOM_ACCESS (0x1000_0000) are cache hints with no
+        // modeled semantics on this drive (there is no host cache to
+        // hint), so they are accepted beside the other stripped flags
+        // instead of refusing an otherwise servable open; the
+        // FILE_SHARE_DELETE share bit (4) is likewise accepted - the
+        // sharing comparisons below map only the READ/WRITE share bits,
+        // exactly as they already did for share 3.
+        || !matches!(flags & !(0x0220_0000 | 0x1800_0000 | FILE_FLAG_OVERLAPPED | CVIII_NO_BUFFERING), 0 | 0x80)
         || access & !(READ | WRITE | WRITE_ATTRIBUTES) != 0
-        || share & !3 != 0
+        || share & !7 != 0
     {
         return state.fail(teb, ERROR_NOT_SUPPORTED, INVALID_HANDLE);
     }

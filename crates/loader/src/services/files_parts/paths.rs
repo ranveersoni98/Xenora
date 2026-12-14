@@ -18,29 +18,41 @@ fn rooted_drive_name(path: &str) -> String {
     }
 }
 
-/// The `platform:` scheme a title builds for its package-relative data
-/// (`platform:/shaders/v2`, then a file name appended): the scheme names
-/// the volume root exactly as a rooted drive does, so `platform:/x`,
-/// `platform:\x`, `platform://x` and the slash-less `platform:x` all
-/// anchor at the root instead of resolving against the working
-/// directory. The match is ASCII case-insensitive (the readers already
-/// lowercase, but direct callers need not). Only the exact scheme is
-/// stripped: `platformx:/x` keeps its colon and stays the invalid name
-/// it was. Leading and trailing separators of the remainder collapse
-/// into the single root anchor, so a trailing slash on the directory
-/// form (`platform:/shaders/v2/`) still names the directory; interior
-/// double separators keep the rejection they have everywhere else, and
-/// dot segments resolve lexically at the root, so no `..` climbs out of
-/// the volume.
-fn platform_rest(path: &str) -> Option<&str> {
-    path.as_bytes()
-        .get(..9)
-        .filter(|prefix| prefix.eq_ignore_ascii_case(b"platform:"))
-        .map(|_| &path[9..])
+/// Device prefixes that name the package (asset) volume root. A title
+/// spells that one root more than one way: `platform:/...` for its
+/// package data, and `xg:/...` for its Xbox package resources - the
+/// introductory splash image the boot flow opens is
+/// `xg:/xbs_splash.png`, admitted beside the executable as
+/// `xbs_splash.png`. Only these exact schemes (ASCII case-insensitive)
+/// anchor at the root; any other `<word>:` prefix keeps its colon and
+/// stays the invalid name it was, so a misspelt scheme never silently
+/// resolves to a file (`platformx:/x` is still rejected).
+const DEVICE_SCHEMES: [&str; 2] = ["platform:", "xg:"];
+
+/// The device scheme a title builds for its package-relative data
+/// (`platform:/shaders/v2`, `xg:/xbs_splash.png`): the scheme names the
+/// volume root exactly as a rooted drive does, so `xg:/x`, `xg:\x`,
+/// `xg://x` and the slash-less `xg:x` all anchor at the root instead of
+/// resolving against the working directory. The match is ASCII
+/// case-insensitive (the readers already lowercase, but direct callers
+/// need not). Only an exact scheme from [`DEVICE_SCHEMES`] is stripped.
+/// Leading and trailing separators of the remainder collapse into the
+/// single root anchor, so a trailing slash on the directory form
+/// (`platform:/shaders/v2/`) still names the directory; interior double
+/// separators keep the rejection they have everywhere else, and dot
+/// segments resolve lexically at the root, so no `..` climbs out of the
+/// volume.
+fn scheme_rest(path: &str) -> Option<&str> {
+    DEVICE_SCHEMES.iter().find_map(|scheme| {
+        path.as_bytes()
+            .get(..scheme.len())
+            .filter(|prefix| prefix.eq_ignore_ascii_case(scheme.as_bytes()))
+            .map(|_| &path[scheme.len()..])
+    })
 }
 
-fn platform_rooted(path: &str) -> String {
-    let rest = platform_rest(path).unwrap_or(path).replace('/', "\\");
+fn scheme_rooted(path: &str) -> String {
+    let rest = scheme_rest(path).unwrap_or(path).replace('/', "\\");
     let rest = rest.trim_start_matches('\\').trim_end_matches('\\');
     if rest.is_empty() {
         "\\".to_owned()
@@ -50,10 +62,142 @@ fn platform_rooted(path: &str) -> String {
 }
 
 fn rooted_scheme_name(path: &str) -> String {
-    if platform_rest(path).is_some() {
-        platform_rooted(path)
+    if scheme_rest(path).is_some() {
+        scheme_rooted(path)
     } else {
         rooted_drive_name(path)
+    }
+}
+
+/// Opt-in diagnostic: `XENORA_FILE_PATH_TRACE=1` logs every guest path the
+/// file entrances read - after separator folding and case folding, before
+/// root anchoring - with the key it anchors to. Bounded: the first 64
+/// reads, then every 256th, plus every read whose path names a splash (the
+/// boot flow's `xg:/xbs_splash.png` lookup is what this exists for). Off by
+/// default; the disabled path is one atomic load per read.
+fn trace_guest_path(path: &str, rooted: &str) {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+    static PROBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
+    if !ENABLED.load(Ordering::Relaxed) {
+        let probed = *PROBED.get_or_init(|| {
+            matches!(
+                std::env::var_os("XENORA_FILE_PATH_TRACE")
+                    .as_deref()
+                    .and_then(|value| value.to_str()),
+                Some("1") | Some("true")
+            )
+        });
+        if !probed {
+            return;
+        }
+        ENABLED.store(true, Ordering::Relaxed);
+    }
+    let total = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+    if total <= 64 || total % 256 == 0 || path.contains("splash") {
+        eprintln!("[file-path] n={total} raw={path:?} rooted={rooted:?}");
+    }
+}
+
+/// Movie paths the `[bink-file]` traces below filter on: a `.bik`/`.bk2`
+/// movie, the `movies\` directory, or the movies archive itself. Paths
+/// here are the drive's resolved bare keys (already separator-folded and
+/// case-folded), except the open-attempt trace, which filters on the
+/// reader's rooted form before resolving - both spellings end/contain
+/// the same fragments.
+fn is_movie_path(path: &str) -> bool {
+    path.ends_with(".bik")
+        || path.ends_with(".bk2")
+        || path == "movies.rpf"
+        || path.starts_with("movies\\")
+        || path.starts_with("\\movies\\")
+}
+
+/// Capped movie-open attempt trace. A buffered `CreateFile` on a movie
+/// path otherwise leaves no line in a run log at all (only the
+/// no-buffering branch in `create_file_typed` and `GetFileAttributes`
+/// print, and only under `XENORA_MODULE_TRACE`): the wr114 log shows
+/// the `.rpf` probes through those two accidental windows and no movie
+/// open at all. This trace runs at `create_file_typed` entry, before
+/// the access/flags gates, so an attempt refused there still prints
+/// the exact access/share/disposition/flags that were refused; an
+/// attempt line with no following `[bink-file] read` line is an open
+/// that never produced a handle the guest could read through.
+/// Unconditional but path-filtered and capped (first 64 movie opens),
+/// so the next run needs no new environment variable to discriminate.
+fn trace_bink_file_open(
+    state: &ServicesState,
+    memory: &GuestMemory,
+    path_ptr: u64,
+    narrow: bool,
+    access: u32,
+    share: u32,
+    disposition: u32,
+    flags: u32,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
+    let read = if narrow {
+        read_guest_path_a(memory, path_ptr)
+    } else {
+        read_guest_path(memory, path_ptr)
+    };
+    let Ok(Some(raw)) = read else {
+        return;
+    };
+    if !is_movie_path(&raw) {
+        return;
+    }
+    let path = resolve_bare_path(state, &raw).unwrap_or(raw);
+    let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 64 {
+        eprintln!(
+            "[bink-file] open path={path:?} access={access:#010x} share={share} disposition={disposition} flags={flags:#010x} narrow={narrow}"
+        );
+    }
+}
+
+/// Capped movie transfer trace (reads and writes): `offset` is the
+/// 64-bit file offset the transfer read or wrote at, `transferred`
+/// the bytes it placed. First 32 movie transfers, then every 256th.
+fn trace_bink_file_io(
+    path: &str,
+    handle: u64,
+    offset: u64,
+    requested: u64,
+    transferred: u64,
+    writing: bool,
+    overlapped: bool,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
+    if !is_movie_path(path) {
+        return;
+    }
+    let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 32 || n % 256 == 0 {
+        eprintln!(
+            "[bink-file] {} handle={handle:#x} path={path:?} offset={offset:#x} requested={requested} transferred={transferred} overlapped={overlapped}",
+            if writing { "write" } else { "read" }
+        );
+    }
+}
+
+/// Capped movie seek trace: the 64-bit position a successful
+/// `SetFilePointer`/`SetFilePointerEx` landed on. First 32 movie
+/// seeks, then every 256th.
+fn trace_bink_file_seek(path: &str, handle: u64, position: u64) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
+    if !is_movie_path(path) {
+        return;
+    }
+    let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 32 || n % 256 == 0 {
+        eprintln!(
+            "[bink-file] seek handle={handle:#x} path={path:?} position={position:#x}"
+        );
     }
 }
 
@@ -86,7 +230,9 @@ fn read_guest_path(memory: &GuestMemory, address: u64) -> Result<Option<String>,
             // than collapsing into the relative `foo` - which would
             // resolve against the working directory and stop resolving
             // the moment the process leaves its start directory (#1342).
-            return Ok(Some(rooted_scheme_name(&path)));
+            let rooted = rooted_scheme_name(&path);
+            trace_guest_path(&path, &rooted);
+            return Ok(Some(rooted));
         }
         units.push(unit);
     }
@@ -176,11 +322,11 @@ fn resolve_bare_path_from(cwd: &str, name: &str) -> Option<String> {
     // drive, whatever the working directory is; the rooted form keeps
     // the shape validation below (interior double separators and the
     // like stay rejected) while the scheme's own leading and trailing
-    // separators collapse in `platform_rooted`.
-    let platform_owned;
-    let body: &str = if platform_rest(&stripped).is_some() {
-        platform_owned = platform_rooted(&stripped);
-        &platform_owned
+    // separators collapse in `scheme_rooted`.
+    let scheme_owned;
+    let body: &str = if scheme_rest(&stripped).is_some() {
+        scheme_owned = scheme_rooted(&stripped);
+        &scheme_owned
     } else {
         drive_letter_rest(&stripped).unwrap_or(&stripped)
     };
@@ -267,7 +413,9 @@ fn read_guest_path_a(memory: &GuestMemory, address: u64) -> Result<Option<String
             // than collapsing into the relative `foo` - which would
             // resolve against the working directory and stop resolving
             // the moment the process leaves its start directory (#1342).
-            return Ok(Some(rooted_scheme_name(&path)));
+            let rooted = rooted_scheme_name(&path);
+            trace_guest_path(&path, &rooted);
+            return Ok(Some(rooted));
         }
         bytes.push(byte);
     }
@@ -432,5 +580,81 @@ mod drive_letter_tests {
         assert_eq!(resolve_bare_path_from("sub", "platformx:/shaders"), None);
         narrow_at(&mut memory, 0x1400, "platformx:/shaders");
         assert_eq!(guest_path_a(&memory, 0x1400).expect("read"), None);
+    }
+
+    /// The introductory splash the boot flow opens is addressed through
+    /// the Xbox package scheme: `xg:/xbs_splash.png`, resolved against
+    /// the package (volume) root exactly as `platform:` data is. Before
+    /// the scheme was recognised the colon survived into the key, name
+    /// validation rejected it, and the splash lookup answered "absent"
+    /// on a run whose asset root did hold the file.
+    #[test]
+    fn xg_scheme_anchors_at_the_volume_root() {
+        let mut memory = mapped_memory();
+        narrow_at(&mut memory, 0x1000, "xg:/xbs_splash.png");
+        assert_eq!(
+            read_guest_path_a(&memory, 0x1000).expect("read"),
+            Some("\\xbs_splash.png".to_owned())
+        );
+        assert_eq!(
+            guest_path_a(&memory, 0x1000).expect("read"),
+            Some("xbs_splash.png".to_owned())
+        );
+        wide_at(&mut memory, 0x1100, "XG:\\XBS_Splash.PNG");
+        assert_eq!(
+            read_guest_path(&memory, 0x1100).expect("read"),
+            Some("\\xbs_splash.png".to_owned())
+        );
+        assert_eq!(
+            guest_path(&memory, 0x1100).expect("read"),
+            Some("xbs_splash.png".to_owned())
+        );
+        // The scheme anchors wherever the working directory is, and the
+        // slash-less spelling roots as well.
+        assert_eq!(
+            resolve_bare_path_from("sub", "xg:/xbs_splash.png"),
+            Some("xbs_splash.png".to_owned())
+        );
+        assert_eq!(
+            resolve_bare_path_from("sub", "xg:xbs_splash.png"),
+            Some("xbs_splash.png".to_owned())
+        );
+        assert_eq!(
+            resolve_bare_path_from("", "xg:\\data\\x.rpf"),
+            Some("data\\x.rpf".to_owned())
+        );
+        // Only the exact scheme maps: a near-miss keeps its colon and
+        // stays the invalid name it always was.
+        assert_eq!(resolve_bare_path_from("sub", "xgx:/xbs_splash.png"), None);
+        assert_eq!(resolve_bare_path_from("sub", "xgsub:/x"), None);
+    }
+
+    /// The `[bink-file]` trace filter matches the movie spellings in
+    /// both forms it is applied to (resolved bare keys and the readers'
+    /// rooted forms) and nothing else: ordinary archives and shaders
+    /// stay untraced.
+    #[test]
+    fn movie_path_filter_matches_movie_spellings_only() {
+        use super::is_movie_path;
+        for path in [
+            "movies\\intro.bik",
+            "\\movies\\intro.bik",
+            "intro.bik",
+            "media\\a.bk2",
+            "movies.rpf",
+            "movies\\intro.bk2",
+        ] {
+            assert!(is_movie_path(path), "expected movie path: {path:?}");
+        }
+        for path in [
+            "levels.rpf",
+            "data\\levels.rpf",
+            "movies2\\intro.bik.bak",
+            "shaders\\v2\\tex.pso",
+            "xbs_splash.png",
+            "notmovies.rpf",
+        ] {
+            assert!(!is_movie_path(path), "expected non-movie path: {path:?}");
+        }
     }
 }

@@ -866,6 +866,16 @@ fn current_reading(
     // device it never handed out (macbox gameinput current_reading),
     // while a known-but-disconnected device keeps DISCONNECTED below.
     let Ok(target) = device_filter(s, device) else {
+        if gi_log() {
+            static GI_READ_INVALID_N: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let n = GI_READ_INVALID_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 32 {
+                eprintln!(
+                    "[gameinput-log] GetCurrentReading INVALID unknown-device n={n} device={device:#x} filter={filter:#x}"
+                );
+            }
+        }
         return Ok(INVALID);
     };
     if filter == 0 {
@@ -918,9 +928,29 @@ fn current_reading(
         None => host.xinput_publication(None),
     };
     if connection.is_some() && publication.is_none() {
+        if gi_log() {
+            static GI_READ_DISC_N: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let n = GI_READ_DISC_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 32 {
+                eprintln!(
+                    "[gameinput-log] GetCurrentReading DISCONNECTED n={n} device={device:#x} filter={filter:#x}"
+                );
+            }
+        }
         return Ok(DISCONNECTED);
     }
     let Some(publication) = publication.filter(|_| filter & GAMEPAD != 0) else {
+        if gi_log() {
+            static GI_READ_NOTFOUND_N: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let n = GI_READ_NOTFOUND_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 32 {
+                eprintln!(
+                    "[gameinput-log] GetCurrentReading READING_NOT_FOUND n={n} device={device:#x} filter={filter:#x}"
+                );
+            }
+        }
         return Ok(READING_NOT_FOUND);
     };
     if std::env::var_os("XENORA_GAMEINPUT_TRACE").is_some_and(|v| v == "1") {
@@ -929,6 +959,16 @@ fn current_reading(
         if publication.gamepad.buttons != 0 || n % 600 == 0 {
             eprintln!(
                 "[gameinput-trace] GetCurrentReading n={n} device={device:#x} filter={filter:#x} buttons={:#x} ts={}",
+                publication.gamepad.buttons, publication.timestamp
+            );
+        }
+    }
+    if gi_log() && publication.gamepad.buttons != 0 {
+        static GI_POLL_LOG_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = GI_POLL_LOG_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n < 64 {
+            eprintln!(
+                "[gameinput-log] GetCurrentReading ok n={n} device={device:#x} filter={filter:#x} buttons={:#x} ts={}",
                 publication.gamepad.buttons, publication.timestamp
             );
         }
@@ -1219,6 +1259,32 @@ fn transition_diff(known: &BTreeSet<usize>, current: &BTreeSet<usize>) -> Vec<(u
         .collect()
 }
 
+/// Capped `[xuserdev]` device-note trace, gated by the same
+/// `XENORA_XUSERDEV_LOG=1` discriminator as the private-API slot
+/// traces (the `_LOG` name survives the wr* watch scripts' `*_TRACE*`
+/// strip that silences `XENORA_GAMEINPUT_TRACE`). A nonzero delivery
+/// count means a user was already signed in when the device was
+/// noted; zero means the note was recorded for the later sign-in
+/// trigger (or there are no live registrations).
+const XUSERDEV_NOTE_MAX_LINES: usize = 16;
+static XUSERDEV_NOTE_LINES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn device_note_trace_line(device_id: &[u8; 32], deliveries: usize) -> String {
+    let lo = u64::from_le_bytes(device_id[..8].try_into().unwrap_or([0; 8]));
+    format!(
+        "[xuserdev] phase=device-note source=gameinput device_id_lo={lo:#018x} deliveries={deliveries}"
+    )
+}
+
+fn trace_device_note(device_id: [u8; 32], deliveries: usize) {
+    if std::env::var_os("XENORA_XUSERDEV_LOG").is_some_and(|v| v == "1")
+        && XUSERDEV_NOTE_LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            < XUSERDEV_NOTE_MAX_LINES
+    {
+        eprintln!("{}", device_note_trace_line(&device_id, deliveries));
+    }
+}
+
 /// Note a gamepad device with the user services: the device becomes the
 /// signed-in user's device, which live `XUserRegisterForDeviceAssociationChanged`
 /// registrations hear on their queues (titles mark the controller connected
@@ -1228,6 +1294,7 @@ fn note_gamepad_association(host: &ServicesState, m: &mut GuestMemory, device_id
         let mut users = host.xusers.lock().expect("XUser state");
         users.note_gamepad_device(device_id)
     };
+    trace_device_note(device_id, deliveries.len());
     super::xuser::submit_association_deliveries(host, m, deliveries);
 }
 
@@ -1380,6 +1447,12 @@ fn materialize_transitions(
             .map(|(&token, reg)| (token, reg.context, reg.callback))
             .collect();
         if targets.is_empty() {
+            if gi_log() {
+                eprintln!(
+                    "[gameinput-log] materialize key={key} connected={connected} device={device:#x} targets=0 callbacks={} (connect consumed silently)",
+                    s.callbacks.len()
+                );
+            }
             continue;
         }
         if let Some(dev) = s.devices.get_mut(&device) {
@@ -1420,6 +1493,14 @@ fn poll_transitions(
     materialize_transitions(s, host, m, vtables);
 }
 
+/// Strip-surviving GameInput diagnostic gate (`_LOG`, not `_TRACE`, so
+/// the watch-script `*_TRACE*` unset does not remove it). Capped lines
+/// under this gate distinguish silent slot-0 materialization from a
+/// guest that never polls (picker diagnosis).
+fn gi_log() -> bool {
+    std::env::var_os("XENORA_GAMEINPUT_LOG").is_some_and(|v| v == "1")
+}
+
 /// Adopt (slot-9 registration) or refresh the fallback stand-in: when
 /// no real pad publication exists, publish the neutral slot-0 stand-in
 /// unless slot 0 is host-driven, and record it in the known-connected
@@ -1435,6 +1516,18 @@ fn ensure_fallback_standin(
     s.fallback_standin = true;
     let publications = host.xinput_publications();
     if publications.iter().any(|p| !p.fallback) {
+        if gi_log() {
+            static GI_STANDIN_REAL_N: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let n = GI_STANDIN_REAL_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 16 {
+                eprintln!(
+                    "[gameinput-log] ensure_fallback_standin real-pad-return n={n} publications={} known0={}",
+                    publications.len(),
+                    s.known_connected.contains_key(&FALLBACK_KEY)
+                );
+            }
+        }
         if publications.iter().any(|p| p.fallback) {
             // Withdraw the stand-in publication, but leave its
             // known/observed keys in place: the next transition poll's
@@ -1450,9 +1543,20 @@ fn ensure_fallback_standin(
     if !publications.iter().any(|p| p.fallback)
         && host.xinput_ensure_fallback_publication().is_none()
     {
+        if gi_log() {
+            eprintln!("[gameinput-log] ensure_fallback_standin ensure-none-return");
+        }
         return;
     }
     if s.known_connected.contains_key(&FALLBACK_KEY) {
+        if gi_log() {
+            static GI_STANDIN_KNOWN_N: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let n = GI_STANDIN_KNOWN_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 16 {
+                eprintln!("[gameinput-log] ensure_fallback_standin known-hit-return n={n}");
+            }
+        }
         return;
     }
     if let Some(publication) = host.xinput_publication_slot(0)
@@ -1467,6 +1571,12 @@ fn ensure_fallback_standin(
         // The stand-in is adopted without a poll transition, so note it
         // with the user services here as a connect would.
         if let Some(device_id) = s.devices.get(&device).map(|dev| dev.id) {
+            if gi_log() {
+                eprintln!(
+                    "[gameinput-log] ensure_fallback_standin adopted device={device:#x} id={:?}",
+                    device_id
+                );
+            }
             note_gamepad_association(host, m, device_id);
         }
     }
@@ -2177,6 +2287,14 @@ fn register_callback_inner(
                 deliveries.len()
             );
         }
+        if gi_log() {
+            eprintln!(
+                "[gameinput-log] enumeration slot9 deliveries={} callback={callback:#x} enum={enumeration} kind={:#x} status={:#x} specified={specified:#x}",
+                deliveries.len(),
+                a.r8 as u32,
+                a.r9 as u32
+            );
+        }
     }
     Ok((0, deliveries, enumeration))
 }
@@ -2511,6 +2629,12 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
                 return Ok(POINTER);
             }
             let mut s = shared.lock().expect("GameInput state");
+            if gi_log() {
+                eprintln!(
+                    "[gameinput-log] GameInputCreate out={:#x} existing_address={:#x} refs={}",
+                    a.rcx, s.address, s.refs
+                );
+            }
             s.validate_output(m, a.rcx, 8)?;
             if s.address == 0 {
                 let address = match m.map_heap_allocation(PROCESS_HEAP, OBJECT_SIZE) {
@@ -2564,6 +2688,18 @@ mod tests {
         assert_eq!(enumeration_mode(1), EnumerationMode::Async);
         assert_eq!(enumeration_mode(2), EnumerationMode::Sync);
         assert_eq!(enumeration_mode(u32::MAX), EnumerationMode::Sync);
+    }
+
+    #[test]
+    fn device_note_trace_line_names_the_note_and_delivery_count() {
+        let mut id = [0u8; 32];
+        id[..8].copy_from_slice(&0x0123_4567_89ab_cdefu64.to_le_bytes());
+        assert_eq!(
+            device_note_trace_line(&id, 0),
+            "[xuserdev] phase=device-note source=gameinput \
+             device_id_lo=0x0123456789abcdef deliveries=0"
+        );
+        assert!(device_note_trace_line(&id, 2).ends_with("deliveries=2"));
     }
 
     #[test]

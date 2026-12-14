@@ -21,7 +21,7 @@
 //! XInput slot 0: the window loop records held key codes in
 //! [`SharedState`] (`record_key`), the poll thread maps them with
 //! [`pressed_keys_to_xinput`] (the `xenora-input` default bindings:
-//! WASD left stick, Enter/Space A, arrows D-pad, Tab Start) and
+//! WASD left stick, Enter/Space A, arrows D-pad, Esc Start, Tab Back) and
 //! publishes through the same setter, so a guest polling
 //! XInput/GameInput sees keyboard input with no guest keyboard
 //! service. `off` (the default) starts no thread.
@@ -262,14 +262,15 @@ pub fn key_edges(prev: Option<&RawPad>, cur: &RawPad) -> Vec<KeyEdge> {
 /// physical key position so it does not depend on the keyboard layout:
 /// `W`/`A`/`S`/`D` drive the left stick at full deflection, with
 /// diagonals normalized to unit length and opposite directions
-/// cancelling; Return and Space press A; Escape and Delete press B;
-/// `X` and `Y` press the X and Y buttons; the arrow keys press the
-/// D-pad; `Q`/`E` are the left/right shoulders; `Z`/`C` are full left/
-/// right triggers; Tab is Start, `V` is Back, and the left/right Shift
-/// keys are the left/right thumb-stick clicks. The Guide button and
-/// the right stick have no key binding and stay neutral. Unbound keys
-/// (including the present window's `1`/`2`/`F` shortcuts) and repeated
-/// key codes change nothing. The default configuration has no stick
+/// cancelling; Return and Space press A; Escape presses Start and
+/// Delete presses B; `X` and `Y` press the X and Y buttons; the arrow
+/// keys press the D-pad; `Q`/`E` are the left/right shoulders; `Z`/`C`
+/// are full left/right triggers; Tab and `V` are Back, and the
+/// left/right Shift keys plus `F`/`H` are the left/right thumb-stick
+/// clicks; `I`/`J`/`K`/`L` drive the right stick. The Guide button has
+/// no key binding and stays neutral. Unbound keys (including the
+/// present window's `1`/`2` shortcuts) and repeated key codes change
+/// nothing. The default configuration has no stick
 /// ramp, so the snapshot does not depend on time.
 #[must_use]
 pub fn pressed_keys_to_xinput(pressed: &[u16]) -> XInputControllerState {
@@ -978,7 +979,7 @@ pub fn start(
     if mode == ControllerMode::Keyboard {
         eprintln!(
             "[controller] keyboard mode: physical keyboard publishes to guest XInput slot 0 \
-             (Enter/Space=A, WASD=left stick, arrows=D-pad, Tab=Start); \
+             (Enter/Space=A, WASD=left stick, arrows=D-pad, Esc=Start, Tab=Back); \
              physical pads still post synthetic Mac key events to this window only \
              (use --controller auto for guest gamepads)"
         );
@@ -1513,7 +1514,8 @@ mod tests {
         use xenora_input::buttons;
         use xenora_input::keyboard::keycode;
 
-        // Menu advancement: Enter (and Space) press A, Tab presses Start.
+        // Menu advancement: Enter (and Space) press A, Esc presses
+        // Start, and Tab presses Back (the `xenora-input` defaults).
         assert_eq!(
             pressed_keys_to_xinput(&[keycode::RETURN]).buttons,
             buttons::A
@@ -1523,8 +1525,12 @@ mod tests {
             buttons::A
         );
         assert_eq!(
-            pressed_keys_to_xinput(&[keycode::TAB]).buttons,
+            pressed_keys_to_xinput(&[keycode::ESCAPE]).buttons,
             buttons::START
+        );
+        assert_eq!(
+            pressed_keys_to_xinput(&[keycode::TAB]).buttons,
+            buttons::BACK
         );
 
         // Arrow keys press the D-pad bits.
@@ -1559,12 +1565,15 @@ mod tests {
             keycode::ANSI_V,
             keycode::SHIFT,
             keycode::RIGHT_SHIFT,
+            keycode::ANSI_F,
+            keycode::ANSI_H,
             keycode::ANSI_Z,
             keycode::ANSI_C,
         ]);
         assert_eq!(
             rest.buttons,
-            buttons::B
+            buttons::START
+                | buttons::B
                 | buttons::X
                 | buttons::Y
                 | buttons::LEFT_SHOULDER
@@ -1574,14 +1583,27 @@ mod tests {
                 | buttons::RIGHT_THUMB
         );
         assert_eq!((rest.left_trigger, rest.right_trigger), (255, 255));
-        // No right-stick keys exist, and Guide is never bound.
+        // No right-stick keys are held in this set (IJKL below), and
+        // Guide is never bound.
         assert_eq!((rest.right_x, rest.right_y), (0, 0));
         assert_eq!(rest.buttons & buttons::GUIDE, 0);
 
-        // Unbound keys (keycode 0x03 is physical F, the window's
-        // fullscreen toggle) and repeats change nothing.
+        // IJKL drives the right stick; F/H alone are the thumb clicks.
+        let right_up = pressed_keys_to_xinput(&[keycode::ANSI_I]);
+        assert_eq!((right_up.right_x, right_up.right_y), (0, 32767));
         assert_eq!(
-            pressed_keys_to_xinput(&[0x03, 0x03]),
+            pressed_keys_to_xinput(&[keycode::ANSI_F]).buttons,
+            buttons::LEFT_THUMB
+        );
+        assert_eq!(
+            pressed_keys_to_xinput(&[keycode::ANSI_H]).buttons,
+            buttons::RIGHT_THUMB
+        );
+
+        // Unbound keys (keycode 0x0B is physical B) and repeats change
+        // nothing.
+        assert_eq!(
+            pressed_keys_to_xinput(&[0x0B, 0x0B]),
             pressed_keys_to_xinput(&[])
         );
         assert_eq!(
@@ -1601,18 +1623,20 @@ mod tests {
 
         shared.record_key(keycode::RETURN, true);
         shared.record_key(keycode::SPACE, true);
-        // A repeat key-down is a no-op, and key-up releases only its key.
+        // A repeat key-down is a no-op, and key-up releases only its
+        // key. The extra held key is 0x0B (physical B), which is
+        // unbound, so the guest snapshot stays A-only while it is held.
         shared.record_key(keycode::RETURN, true);
-        shared.record_key(0x03, true);
+        shared.record_key(0x0B, true);
         assert_eq!(
             shared.pressed_keys(),
-            vec![0x03, keycode::RETURN, keycode::SPACE]
+            vec![0x0B, keycode::RETURN, keycode::SPACE]
         );
         assert_eq!(shared.keyboard_xinput_state().buttons, buttons::A);
 
         shared.record_key(keycode::RETURN, false);
         shared.record_key(keycode::SPACE, false);
-        assert_eq!(shared.pressed_keys(), vec![0x03]);
+        assert_eq!(shared.pressed_keys(), vec![0x0B]);
         assert_eq!(shared.keyboard_xinput_state().buttons, 0);
     }
 

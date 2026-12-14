@@ -560,4 +560,26 @@ mod tests {
         assert!(translator.key_up(keycode::KP_ENTER, 8));
         assert_eq!(translator.state(8).buttons, 0);
     }
+
+    #[test]
+    fn tab_is_back_and_f_is_left_thumb_click_by_default() {
+        // Pinned against the guest bit widths in `crate::pad::buttons`
+        // (START 0x0010, BACK 0x0020, LEFT_THUMB 0x0040): Tab drives
+        // Back/View, Esc drives Start, and F/H are the thumb-stick
+        // clicks alongside the Shift keys. The CLI virtual-pad tests
+        // mirror these defaults.
+        let mut translator = KeyboardTranslator::new(KeyboardConfig::default());
+        assert!(translator.key_down(keycode::TAB, 0));
+        assert_eq!(translator.state(0).buttons, buttons::BACK);
+        assert_eq!(translator.state(0).buttons & buttons::START, 0);
+        assert!(translator.key_up(keycode::TAB, 1));
+        assert!(translator.key_down(keycode::ESCAPE, 1));
+        assert_eq!(translator.state(1).buttons, buttons::START);
+        assert!(translator.key_up(keycode::ESCAPE, 2));
+        assert!(translator.key_down(keycode::ANSI_F, 2));
+        assert_eq!(translator.state(2).buttons, buttons::LEFT_THUMB);
+        assert!(translator.key_up(keycode::ANSI_F, 3));
+        assert!(translator.key_down(keycode::ANSI_H, 3));
+        assert_eq!(translator.state(3).buttons, buttons::RIGHT_THUMB);
+    }
 }

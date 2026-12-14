@@ -1647,7 +1647,12 @@ fn drain_lane_scoped(
                             // Landings queued before this signal must be
                             // visible to any waiter the signal releases.
                             match handlers.signal(fence, value, m) {
-                                Ok(0) => stats.fence_signaled += 1,
+                                Ok(0) => {
+                                    stats.fence_signaled += 1;
+                                    if ds_trace_enabled() && ds_trace_budget() {
+                                        eprintln!("[DS-FENCE-SIGNAL] queue={p:#x} fence={fence:#x} value={value}");
+                                    }
+                                }
                                 Ok(signal_hr) => {
                                     stats.fence_failed += 1;
                                     eprintln!(
@@ -1673,7 +1678,12 @@ fn drain_lane_scoped(
                             break 'drain;
                         }
                     }
-                    None => stats.fence_failed += 1,
+                    None => {
+                        stats.fence_failed += 1;
+                        if ds_trace_enabled() && ds_trace_budget() {
+                            eprintln!("[DS-FENCE-SIGNAL] queue={p:#x} fence={fence:#x} value={value} result=no-handlers");
+                        }
+                    }
                 }
             }
             PipeItem::SetEvent(event) if !abort => {
@@ -1694,23 +1704,20 @@ fn drain_lane_scoped(
                 *signaled = true;
                 drop(event);
                 service.hooks.signal();
+                service.hooks.bump_wake_generation();
             }
-            // Abort path: the copies ahead of this event are
-            // cancelled unlanded and their status (if any) reports
-            // ABORT, but the event itself still signals — a waiter
-            // parked on it must wake to observe the abort instead
-            // of hanging forever. (Staging/publish deferrals never
-            // drop this command: the requeue paths above put it
-            // back at the lane head for the next drain.)
-            PipeItem::SetEvent(event) => {
+            // Abort path (Close / final Release): the copies ahead
+            // of this event are cancelled unlanded and their status
+            // (if any) reports ABORT, and the event marker is
+            // discarded without signaling — closing a queue discards
+            // unsubmitted event markers without signaling them
+            // (docs/runtime/directstorage.md), so the abort is
+            // observed through the status entry, never through a
+            // spurious event signal. (Staging/publish deferrals
+            // never drop this command: the requeue paths above put
+            // it back at the lane head for the next drain.)
+            PipeItem::SetEvent(_event) => {
                 landings.discard();
-                let mut event = event.lock().expect("guest waitable state");
-                let Waitable::Event { signaled, .. } = &mut *event else {
-                    unreachable!("only validated events can be enqueued");
-                };
-                *signaled = true;
-                drop(event);
-                service.hooks.signal();
             }
         }
     }
@@ -1924,6 +1931,12 @@ fn drain_lane_scoped(
             },
         ),
     );
+    // A deferred drain leaves commands requeued still pending; the
+    // held-batch watchdog retries flagged lanes on its 1 s tick so a
+    // guest parked on the deferred fence/event/marker completes
+    // without making another DS call. An abort clears the flag.
+    f.storage_batch
+        .note_deferred_requeue(p, !abort && (staging_deferred || publish_deferred));
     // Preserve failures across submits until a status marker consumes them.
     if !abort {
         f.storage_batch

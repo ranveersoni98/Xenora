@@ -9,6 +9,49 @@ static DROPPED_COMPUTE_DISPATCHES: std::sync::atomic::AtomicU64 =
 /// saturating at `u64::MAX`.
 static DROPPED_COMPUTE_GROUPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Guest dispatches dropped at *record* time because no pipeline was
+/// bound on the list (`cmd_dispatch_with_bound_pipeline`
+/// `Unbound` outcome; a bound pipeline is required before anything is
+/// recorded — the BetterXen `bx_console_dispatch_bound` lesson: an
+/// unbound dispatch must never vanish without lineage). Counted
+/// separately from the execution drops above because these never
+/// reach execution: the guest call succeeds, nothing is recorded, and
+/// submission continues. See `note_record_time_unbound_dispatch`.
+static UNBOUND_COMPUTE_DISPATCHES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Sum of the requested group counts of those unbound-at-record
+/// dispatches, saturating at `u64::MAX`.
+static UNBOUND_COMPUTE_GROUPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// `ExecuteIndirect` records expanded into draw/dispatch commands at
+/// execution (`phoenix_v36_apply_execute_indirect`). Counted per
+/// record submitted to the existing apply paths, never silent.
+static EXECUTE_INDIRECT_EXPANDED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// `ExecuteIndirect` calls counted-dropped whole at execution
+/// (unbound/mismatched pipeline snapshot, nonzero flags, mesh or
+/// unknown kind, unreadable buffers). Each is logged sampled with
+/// its reason; the counters are the per-call evidence record.
+static EXECUTE_INDIRECT_DROPPED_CALLS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Indirect records not expanded because the effective count exceeded
+/// [`EXECUTE_INDIRECT_MAX_EXPANSIONS`]. Counted and logged (first
+/// truncation always prints), never a silent truncation.
+static EXECUTE_INDIRECT_TRUNCATED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+static EXECUTE_INDIRECT_LOG_COUNT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Most indirect records one `ExecuteIndirect` expands at execution.
+/// Beyond this the excess is counted-truncated (loud, sampled log),
+/// not expanded and not silently dropped.
+pub(crate) const EXECUTE_INDIRECT_MAX_EXPANSIONS: usize = 4096;
+
 /// Dropped dispatches *attributable to the guest `XboxBvhBuilder.dll`
 /// builder compute*, counted separately from the generic compute drops
 /// above, with the reason recorded in the `[compute-dispatch-dropped]`
@@ -30,9 +73,11 @@ static DROPPED_COMPUTE_GROUPS: std::sync::atomic::AtomicU64 = std::sync::atomic:
 /// fixture path builds a CPU `XBVH` blob; the CLXIX opaque-constructor
 /// path stores a builder sidecar and its build-family methods reject
 /// that object before any dispatch exists) — while the guest
-/// `ListDispatch` entry point still faults unrecorded
-/// (`[dispatch-unrecorded]` in `register_objects.rs`) instead of
-/// calling `cmd_dispatch`. A reading of 0 therefore means "no
+/// `ListDispatch` entry point now records through
+/// `cmd_dispatch_with_bound_pipeline` against the bound pipeline
+/// (unbound dispatches counted separately at record time, see
+/// `UNBOUND_COMPUTE_DISPATCHES`) and still carries no builder
+/// provenance. A reading of 0 therefore means "no
 /// builder-originated dispatch reached execution", not "builder work
 /// ran". The only correct increment site is a future provenance tag
 /// recorded with the dispatch at record time (`cmd_dispatch` in
@@ -72,6 +117,12 @@ fn submit_sync_log_sample(counter: &'static std::sync::atomic::AtomicU64) -> Opt
     (n == 1 || n % 120 == 0).then_some(n)
 }
 
+/// Whether a TABLE-BIND trace index wrapped: `cur` dropped below the
+/// previous traced/sampled index `prev`.
+fn table_bind_wrap_detected(prev: usize, cur: usize) -> bool {
+    cur < prev
+}
+
 /// Whether the V36.4 display-clear scope is enabled by the launch-time
 /// `XENORA_PHOENIX_V36_4_DISPLAY_CLEAR=1` toggle, read once per process.
 /// A per-command `var_os` locks the process environment and allocates on
@@ -100,6 +151,84 @@ impl GraphicsContext {
     #[allow(dead_code)] // reporting/test API; no production caller yet
     pub(crate) fn dropped_compute_group_count() -> u64 {
         DROPPED_COMPUTE_GROUPS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many guest dispatches were counted-dropped at record time
+    /// because no pipeline was bound on their list (see
+    /// `UNBOUND_COMPUTE_DISPATCHES`).
+    #[allow(dead_code)] // reporting/test API; no production caller yet
+    pub(crate) fn dropped_unbound_compute_dispatch_count() -> u64 {
+        UNBOUND_COMPUTE_DISPATCHES.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Total requested groups across those unbound-at-record
+    /// dispatches, saturating at `u64::MAX`.
+    #[allow(dead_code)] // reporting/test API; no production caller yet
+    pub(crate) fn dropped_unbound_compute_group_count() -> u64 {
+        UNBOUND_COMPUTE_GROUPS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Count and sampled-log one record-time unbound dispatch drop:
+    /// the guest `Dispatch` named no pipeline because none was bound
+    /// on the list, so `cmd_dispatch_with_bound_pipeline` recorded
+    /// nothing. The counters are the per-dispatch evidence record;
+    /// the `[compute-dispatch-unbound]` line prints on the first drop
+    /// and every 120th thereafter (the `submit_sync_log_sample`
+    /// shape), carrying the running totals. Callers pass only
+    /// nonzero-work dispatches (a zero dimension asks for no work and
+    /// is not counted, mirroring the execution arm).
+    /// Indirect records expanded at execution so far.
+    #[allow(dead_code)]
+    pub(crate) fn execute_indirect_expanded_count() -> u64 {
+        EXECUTE_INDIRECT_EXPANDED.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// `ExecuteIndirect` calls counted-dropped whole at execution.
+    #[allow(dead_code)]
+    pub(crate) fn execute_indirect_dropped_count() -> u64 {
+        EXECUTE_INDIRECT_DROPPED_CALLS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Indirect records counted-truncated by the expansion cap.
+    #[allow(dead_code)]
+    pub(crate) fn execute_indirect_truncated_count() -> u64 {
+        EXECUTE_INDIRECT_TRUNCATED.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn note_execute_indirect_dropped(list: GraphicsHandle, reason: &str, detail: &str) {
+        let total =
+            EXECUTE_INDIRECT_DROPPED_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if total == 1 || total % 120 == 0 {
+            eprintln!(
+                "[execute-indirect-dropped] list={list:?} reason={reason} {detail} total_dropped={total} total_expanded={} total_truncated={}",
+                EXECUTE_INDIRECT_EXPANDED.load(std::sync::atomic::Ordering::Relaxed),
+                EXECUTE_INDIRECT_TRUNCATED.load(std::sync::atomic::Ordering::Relaxed),
+            );
+        }
+    }
+
+    pub(crate) fn note_record_time_unbound_dispatch(
+        list: GraphicsHandle,
+        group_counts: [u32; 3],
+    ) {
+        let total = UNBOUND_COMPUTE_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let requested_groups = group_counts
+            .iter()
+            .map(|&n| u128::from(n))
+            .product::<u128>();
+        let groups_added = u64::try_from(requested_groups).unwrap_or(u64::MAX);
+        let _ = UNBOUND_COMPUTE_GROUPS.try_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |current| Some(current.saturating_add(groups_added)),
+        );
+        if total == 1 || total % 120 == 0 {
+            eprintln!(
+                "[compute-dispatch-unbound] list={list:?} groups={group_counts:?} requested_groups={requested_groups} total_unbound={total} total_groups_unbound={} reason=no-bound-pipeline; nothing recorded, guest call succeeds, submission continues",
+                UNBOUND_COMPUTE_GROUPS.load(std::sync::atomic::Ordering::Relaxed),
+            );
+        }
     }
 
     /// How many *builder-attributable* dispatches execution has
@@ -559,6 +688,37 @@ impl GraphicsContext {
                     continue;
                 }
                 if record.iter().all(|byte| *byte == 0) {
+                    // A bound-table base slot that is host-empty and reads
+                    // all-zero is the splash failure shape (wr102): the
+                    // guest record copy never landed, or landed at a VA
+                    // this read does not model. Trace the VA and its
+                    // allocation owner so the next run can tell a missing
+                    // record write from a wrong-VA read. No adoption is
+                    // attempted: zero bytes name no source slot.
+                    if std::env::var_os("XENORA_SLOT86_TRACE").is_some()
+                        && table_bases
+                            .iter()
+                            .any(|&(_, th, bi)| th == heap_id && slot == bi)
+                        && self
+                            .descriptor_heaps
+                            .get(&heap_id)
+                            .is_some_and(|h| h.slots.get(slot).is_none())
+                    {
+                        static ZERO_RECORD_TRACE: std::sync::atomic::AtomicUsize =
+                            std::sync::atomic::AtomicUsize::new(0);
+                        if ZERO_RECORD_TRACE
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                            < 32
+                        {
+                            eprintln!(
+                                "[PHOENIX-V44-RECORD-ZERO] heap={heap_id} slot={slot} va={address:#x} regions={:?}",
+                                memory.overlapping_region_summaries(
+                                    address,
+                                    address + 32,
+                                )
+                            );
+                        }
+                    }
                     continue;
                 }
                 let mirrored = self
@@ -570,7 +730,95 @@ impl GraphicsContext {
                     None => {
                         // First observation: learn live bytes against the
                         // slot's current host descriptor.
-                        if let Some(heap) = self.descriptor_heaps.get_mut(&heap_id)
+                        // PHOENIX_V44_GUEST_RECORD_PARSE: a guest-store-only
+                        // descriptor (Xbox heap span, no device write) leaves
+                        // the host slot empty, and learn-only would never
+                        // fill it. Parse console CBV records (dword3 ==
+                        // CONSTANT_DWORD3 0x2403C; address in dwords 0-1,
+                        // 16-byte records in dword2) into a host CBV so the
+                        // draw resolves the live slot. Unrecognized records
+                        // keep the learn-only behavior below.
+                        // Verbatim-copy adoption first (the wr104 shape: a
+                        // shim-pattern record copied from a seeded source
+                        // slot parses as neither CBV nor SRV, but exactly
+                        // matches a source whose live guest bytes still
+                        // read back equal — `descriptor_copy_source`
+                        // verifies both, so no aliasing is invented).
+                        // Tag-parse fills second for records no source
+                        // slot lends (guest-store-only descriptors).
+                        let host_empty = self
+                            .descriptor_heaps
+                            .get(&heap_id)
+                            .is_some_and(|h| h.slots.get(slot).is_none());
+                        let mut resolved = false;
+                        if host_empty
+                            && let Some(descriptor) =
+                                self.descriptor_copy_source(&record, heap_id, slot, memory)
+                        {
+                            if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                                static COPY_FILL_TRACE: std::sync::atomic::AtomicUsize =
+                                    std::sync::atomic::AtomicUsize::new(0);
+                                if COPY_FILL_TRACE
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                    < 64
+                                {
+                                    eprintln!(
+                                        "[PHOENIX-V44-RECORD-FILLED] branch=first-copy heap={heap_id} slot={slot} kind={descriptor:?}"
+                                    );
+                                }
+                            }
+                            if let Some(heap) = self.descriptor_heaps.get_mut(&heap_id) {
+                                let _ = heap.slots.set(slot, Some(descriptor));
+                                heap.revision = heap.revision.saturating_add(1);
+                                heap.guest_write_epoch =
+                                    heap.guest_write_epoch.saturating_add(1);
+                            }
+                            heap_changed = true;
+                            resolved = true;
+                        }
+                        if !resolved
+                            && self.phoenix_try_fill_guest_record(
+                                heap_id,
+                                slot,
+                                &record,
+                                table_bases
+                                    .iter()
+                                    .any(|&(_, th, bi)| th == heap_id && slot == bi),
+                                "first",
+                            )
+                        {
+                            heap_changed = true;
+                            resolved = true;
+                        }
+                        if std::env::var_os("XENORA_SLOT86_TRACE").is_some()
+                            && self
+                                .descriptor_heaps
+                                .get(&heap_id)
+                                .is_some_and(|h| h.slots.get(slot).is_none())
+                            && table_bases
+                                .iter()
+                                .any(|&(_, th, bi)| th == heap_id && slot == bi)
+                        {
+                            static RECORD_TRACE: std::sync::atomic::AtomicUsize =
+                                std::sync::atomic::AtomicUsize::new(0);
+                            if RECORD_TRACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                < 32
+                            {
+                                eprintln!(
+                                    "[PHOENIX-V44-RECORD] heap={heap_id} slot={slot} record={record:02x?}"
+                                );
+                            }
+                        }
+                        // Learn against the slot's host descriptor, or
+                        // settle a record this pass resolved. A host-empty
+                        // record neither adoption nor parse resolved stays
+                        // unlearned: the next draw re-enters first
+                        // observation and retries (a source slot may be
+                        // seeded, or the backing resource created, by
+                        // then) instead of settling on the unchanged-retry
+                        // path alone.
+                        if (!host_empty || resolved)
+                            && let Some(heap) = self.descriptor_heaps.get_mut(&heap_id)
                             && (heap.mirror_records.len() < MAX_MIRRORED_SLOTS
                                 || heap.mirror_records.contains_key(&slot))
                         {
@@ -583,36 +831,91 @@ impl GraphicsContext {
                             );
                         }
                     }
-                    Some(previous) if previous == record => {}
+                    Some(previous) if previous == record => {
+                        // Unchanged since learn, but the host slot may
+                        // still be empty: the record was learned before
+                        // its backing resource existed, so the first-
+                        // observation parse failed then. Retry the fill.
+                        if self.phoenix_try_fill_guest_record(
+                            heap_id,
+                            slot,
+                            &record,
+                            table_bases
+                                .iter()
+                                .any(|&(_, th, bi)| th == heap_id && slot == bi),
+                            "unchanged",
+                        ) {
+                            heap_changed = true;
+                        }
+                    }
                     Some(previous) => {
                         // Changed by a plain store no device call reported.
                         // Re-resolve by verbatim copy from a mirrored
                         // source slot whose guest bytes still match.
-                        let adopted = self.descriptor_copy_source(&record, heap_id, slot, memory);
+                        let adopted = self
+                            .descriptor_copy_source(&record, heap_id, slot, memory)
+                            .or_else(|| self.phoenix_guest_record_cbv(&record, heap_id))
+                            .or_else(|| {
+                                if self.descriptor_heaps.get(&heap_id).is_some_and(|h| {
+                                    h.heap_type != DescriptorHeapType::Sampler
+                                }) {
+                                    self.phoenix_guest_record_srv(&record, heap_id).or_else(
+                                        || {
+                                            self.phoenix_guest_record_buffer_srv(
+                                                &record, heap_id,
+                                            )
+                                        },
+                                    )
+                                } else {
+                                    None
+                                }
+                            });
+                        if adopted.is_none() {
+                            // Unresolved change: do not settle the new
+                            // bytes as the mirror record. The previous
+                            // mirror entry (and its index entry) stays, so
+                            // the next draw re-enters this branch and
+                            // retries resolution even if the bytes are
+                            // unchanged since — a source slot may be
+                            // seeded, or the backing resource created, by
+                            // then. The stale host slot is kept (never
+                            // cleared on failure); only the invalidation
+                            // below lands, via revision/epoch.
+                            Self::phoenix_trace_unparsed(
+                                heap_id,
+                                slot,
+                                &record,
+                                "changed",
+                                table_bases
+                                    .iter()
+                                    .any(|&(_, th, bi)| th == heap_id && slot == bi),
+                            );
+                        }
                         let heap = self
                             .descriptor_heaps
                             .get_mut(&heap_id)
                             .expect("heap checked above still lives");
-                        heap.mirror_records.insert(slot, record);
-                        // The slot's bytes changed under the old index
-                        // entry: forget the previous record, index the new.
-                        Self::mirror_index_forget(
-                            &mut self.descriptor_mirror_index,
-                            &previous,
-                            heap_id,
-                            slot,
-                        );
-                        Self::mirror_index_insert(
-                            &mut self.descriptor_mirror_index,
-                            &record,
-                            heap_id,
-                            slot,
-                        );
-                        heap.revision = heap.revision.saturating_add(1);
-                        heap.guest_write_epoch = heap.guest_write_epoch.saturating_add(1);
                         if let Some(descriptor) = adopted {
+                            heap.mirror_records.insert(slot, record);
+                            // The slot's bytes changed under the old index
+                            // entry: forget the previous record, index the
+                            // new. Only a resolved record settles.
+                            Self::mirror_index_forget(
+                                &mut self.descriptor_mirror_index,
+                                &previous,
+                                heap_id,
+                                slot,
+                            );
+                            Self::mirror_index_insert(
+                                &mut self.descriptor_mirror_index,
+                                &record,
+                                heap_id,
+                                slot,
+                            );
                             let _ = heap.slots.set(slot, Some(descriptor));
                         }
+                        heap.revision = heap.revision.saturating_add(1);
+                        heap.guest_write_epoch = heap.guest_write_epoch.saturating_add(1);
                         heap_changed = true;
                     }
                 }
@@ -657,6 +960,309 @@ impl GraphicsContext {
     /// bytes are indexed only after this lookup), but excluding it
     /// explicitly keeps that invariant local, mirroring the reference
     /// model's per-slot key check at publish time.
+    /// PHOENIX_V44_GUEST_RECORD_PARSE: parse a console constant-buffer
+    /// descriptor record (32 bytes in a guest heap span) into a host CBV.
+    /// Layout (GDK reference, cross-checked in the BareMetalVI oracle's
+    /// `guest_descriptor::buffer_words`): dword0 = address low, dword1 =
+    /// address high (low 16 bits) | stride (16) << 16, dword2 = record
+    /// count (16-byte units), dword3 = 0x0002_403C for constant buffers.
+    /// Returns None for any other record shape.
+    fn phoenix_guest_record_cbv(
+        &self,
+        record: &[u8; 32],
+        heap_id: u32,
+    ) -> Option<Descriptor> {
+        let word = |i: usize| u32::from_le_bytes(record[i * 4..i * 4 + 4].try_into().unwrap());
+        if word(3) != 0x0002_403C {
+            return None;
+        }
+        let addr = u64::from(word(0)) | u64::from(word(1) & 0xffff) << 32;
+        let size = u64::from(word(2)) * 16;
+        if addr == 0 || size == 0 || size > 65536 {
+            return None;
+        }
+        let device = self.descriptor_heaps.get(&heap_id)?.device;
+        let (resource, offset) = self.translate_gpu_address(device, addr, size).ok()?;
+        Some(Descriptor::Cbv {
+            resource,
+            offset: offset as u64,
+            size: size as u32,
+        })
+    }
+
+    /// PHOENIX_V44_GUEST_RECORD_PARSE: parse a console image SRV record
+    /// (T# dwords 0-3 of a 32-byte guest heap record; dwords 4-7 are the
+    /// S# sampler quad, ignored here). Layout per the RDNA2 reference
+    /// validator in xenora-ref (`texture_sampling.rs`, guide Table 45):
+    /// the four dwords pack into a little-endian u128 with the base
+    /// address in bits 39:0 (address bits 47:8, so byte address = field
+    /// << 8), data format in bits 60:52 (56 = 8_8_8_8_UNORM), width-1 in
+    /// bits 77:62, height-1 in bits 93:78, channel select in bits 107:96
+    /// (identity = 0xFAC), and type in bits 127:124 (9 = 2D). v1 admits
+    /// only the linear RGBA8 2D shape (format code 56 is the sole
+    /// Table-45 code in-tree; the ref crate defines no others) and
+    /// resolves the resource by guest backing identity (same
+    /// device/VA/extent/format) over both `resources` and placed
+    /// `phoenix_v16_msaa` entries (wr114 slot100: placed 3840x2160
+    /// DXGI28, resolved to the highest handle id like
+    /// `phoenix_v79_resolve_placed_texture_base`). Anything else
+    /// returns None (learn-only).
+    fn phoenix_guest_record_srv(
+        &self,
+        record: &[u8; 32],
+        heap_id: u32,
+    ) -> Option<Descriptor> {
+        let packed = u128::from_le_bytes(record[0..16].try_into().unwrap());
+        let field = |lo: u32, hi: u32| -> u128 {
+            (packed >> lo) & ((1u128 << (hi - lo + 1)) - 1)
+        };
+        if field(124, 127) != 9 || field(52, 60) != 56 {
+            return None;
+        }
+        if field(40, 51) != 0
+            || field(61, 61) != 0
+            || field(94, 94) != 0
+            || field(95, 95) != 1
+            || field(96, 107) != 0xFAC
+            || field(108, 111) != 0
+            || field(116, 120) != 0
+            || field(121, 123) != 0
+        {
+            return None;
+        }
+        let addr = field(0, 39) << 8;
+        if addr == 0 || addr >= 1 << 64 {
+            return None;
+        }
+        let base = addr as u64;
+        let width = (field(62, 77) + 1) as u32;
+        let height = (field(78, 93) + 1) as u32;
+        let device = self.descriptor_heaps.get(&heap_id)?.device;
+        let resource = self
+            .resources
+            .values()
+            .find(|r| {
+                r.device == device
+                    && r.guest_backing_addr == Some(base)
+                    && r.desc.dimension == ResourceDimension::Texture2D
+                    && r.desc.width == u64::from(width)
+                    && r.desc.height == height
+                    && r.texture_format == Some(TextureFormat::Rgba8Unorm)
+            })
+            .map(|r| r.handle)
+            .or_else(|| {
+                // Placed single-sample entries (wr114 slot100): same
+                // backing/extent/format identity over
+                // `phoenix_v16_msaa`; ambiguity (identical re-placement
+                // at one VA) takes the highest handle id, mirroring
+                // `phoenix_v79_resolve_placed_texture_base`.
+                self.phoenix_v16_msaa
+                    .iter()
+                    .filter(|(_handle, e)| {
+                        e.device == device
+                            && e.desc.base == base
+                            && !e.desc.depth
+                            && e.desc.samples == 1
+                            && e.desc.width == width as usize
+                            && e.desc.height == height as usize
+                            && u32::from_le_bytes(e.desc.clear[..4].try_into().unwrap()) == 28
+                    })
+                    .max_by_key(|(handle, _)| handle.id)
+                    .map(|(handle, _)| *handle)
+            })?;
+        Some(Descriptor::Srv {
+            resource,
+            format: TextureFormat::Rgba8Unorm,
+            level: 0,
+        })
+    }
+
+    /// Parse a Xenora-private buffer-SRV guest record (32 bytes) into a
+    /// host buffer-view descriptor. This is the exact inverse of
+    /// `encode_xenora_buffer_srv_record` in `handles.rs`: dword0 =
+    /// resource backing address bits 31:0, dword1 = address bits
+    /// 32..48 in bits 0..16 | stride in bits 16..30, dword2 = view
+    /// offset (byte offset for codes 0-3; first element for
+    /// structured; encoder refuses code 4), dword3 = `PRIVATE_BUFFER_SRV_TAG` **plus**
+    /// `format_code << 16` (addition, not OR — see the encoder's
+    /// collision analysis; the inverse checks low16 `0x4531` and top
+    /// byte `0x58`, then `format_code = ((dword3 >> 16) & 0xFF)
+    /// .wrapping_sub(0x42)`), dword4 = byte extent for raw, element
+    /// count for the typed kinds,
+    /// dword5 = flags (exactly 1 for raw, else 0), dwords 6-7 zero.
+    /// Format codes are the `BUFFER_SRV_FORMAT_*` constants in
+    /// `handles.rs`: RAW=0, R16_UINT=1, R32_UINT=2, R8_UINT=3,
+    /// STRUCTURED=4. This format is Xenora-private, NOT a console V#
+    /// record (the console layout in-tree is a marked guess); the guest
+    /// only copies these bytes opaquely. The resource is resolved by
+    /// guest backing identity (same search style as
+    /// `phoenix_guest_record_srv`: same device,
+    /// `guest_backing_addr == Some(base)`, Buffer dimension, view
+    /// extent within the resource). Fail-closed `None` otherwise.
+    fn phoenix_guest_record_buffer_srv(
+        &self,
+        record: &[u8; 32],
+        heap_id: u32,
+    ) -> Option<Descriptor> {
+        let word = |i: usize| u32::from_le_bytes(record[i * 4..i * 4 + 4].try_into().unwrap());
+        let tag_word = word(3);
+        if tag_word & 0xffff != PRIVATE_BUFFER_SRV_TAG & 0xffff || tag_word >> 24 != 0x58 {
+            return None;
+        }
+        let format_code = ((tag_word >> 16) & 0xff).wrapping_sub(0x42);
+        if format_code > BUFFER_SRV_FORMAT_R8_UINT || word(6) != 0 || word(7) != 0 {
+            return None;
+        }
+        let is_raw = format_code == BUFFER_SRV_FORMAT_RAW;
+        if word(5) != u32::from(is_raw) {
+            return None;
+        }
+        let stride = (word(1) >> 16) & 0x3fff;
+        let addr = u64::from(word(0)) | u64::from(word(1) & 0xffff) << 32;
+        let offset = u64::from(word(2));
+        if addr == 0 || word(4) == 0 {
+            return None;
+        }
+        let element_bytes: u64 = match format_code {
+            BUFFER_SRV_FORMAT_RAW | BUFFER_SRV_FORMAT_R32_UINT => 4,
+            BUFFER_SRV_FORMAT_R16_UINT => 2,
+            _ => 1, // BUFFER_SRV_FORMAT_R8_UINT (range checked above)
+        };
+        if u64::from(stride) != element_bytes || offset % element_bytes != 0 {
+            return None;
+        }
+        // Landed encoder semantics: raw dword4 is a BYTE extent (the
+        // descriptor stores 4-byte element counts), typed kinds carry
+        // an element count. Structured (code 4) is refused above — the
+        // encoder refuses it too (`format_code > R8` in handles.rs).
+        let (element_count, extent_bytes) = if is_raw {
+            if word(4) % 4 != 0 {
+                return None;
+            }
+            (word(4) / 4, u64::from(word(4)))
+        } else {
+            (
+                word(4),
+                u64::from(word(4)).checked_mul(element_bytes)?,
+            )
+        };
+        let end = offset.checked_add(extent_bytes)?;
+        let device = self.descriptor_heaps.get(&heap_id)?.device;
+        let resource = self
+            .resources
+            .values()
+            .find(|r| {
+                r.device == device
+                    && r.guest_backing_addr == Some(addr)
+                    && r.desc.dimension == ResourceDimension::Buffer
+                    && end <= r.desc.width
+            })
+            .map(|r| r.handle)?;
+        Some(match format_code {
+            BUFFER_SRV_FORMAT_RAW => Descriptor::RawBufferSrv {
+                resource,
+                _offset: offset,
+                _element_count: element_count,
+            },
+            BUFFER_SRV_FORMAT_R16_UINT => Descriptor::R16UintBufferSrv {
+                resource,
+                _offset: offset,
+                _element_count: element_count,
+            },
+            BUFFER_SRV_FORMAT_R32_UINT => Descriptor::R32UintBufferSrv {
+                resource,
+                _offset: offset,
+                _element_count: element_count,
+            },
+            _ => Descriptor::R8UintBufferSrv {
+                resource,
+                _offset: offset,
+                _element_count: element_count,
+            },
+        })
+    }
+
+    /// PHOENIX_V44_GUEST_RECORD_PARSE: fill an empty host slot from a
+    /// guest-store record when it parses as a console CBV or image SRV.
+    /// Returns true when the slot was filled (revision/epoch bumped).
+    /// Used on first observation and on unchanged records — a record
+    /// learned before its backing resource existed parses only later.
+    /// `[PHOENIX-V44-RECORD-UNPARSED]` trace for a resolution failure,
+    /// labelled by the remirror branch that failed (`first`, `unchanged`,
+    /// or `changed`) so a run distinguishes a first-observation miss from
+    /// a changed-record miss. Capped like the other record traces.
+    fn phoenix_trace_unparsed(
+        heap_id: u32,
+        slot: usize,
+        record: &[u8; 32],
+        branch: &str,
+        trace_record: bool,
+    ) {
+        if trace_record && std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+            static RECORD_FAIL_TRACE: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            if RECORD_FAIL_TRACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+                eprintln!(
+                    "[PHOENIX-V44-RECORD-UNPARSED] branch={branch} heap={heap_id} slot={slot} record={record:02x?}"
+                );
+            }
+        }
+    }
+
+    fn phoenix_try_fill_guest_record(
+        &mut self,
+        heap_id: u32,
+        slot: usize,
+        record: &[u8; 32],
+        trace_record: bool,
+        branch: &str,
+    ) -> bool {
+        let Some(heap) = self.descriptor_heaps.get(&heap_id) else {
+            return false;
+        };
+        if heap.slots.get(slot).is_some() {
+            return false;
+        }
+        let is_sampler_heap = heap.heap_type == DescriptorHeapType::Sampler;
+        let descriptor = self
+            .phoenix_guest_record_cbv(record, heap_id)
+            .or_else(|| {
+                if is_sampler_heap {
+                    None
+                } else {
+                    self.phoenix_guest_record_srv(record, heap_id)
+                        .or_else(|| self.phoenix_guest_record_buffer_srv(record, heap_id))
+                }
+            });
+        let Some(descriptor) = descriptor else {
+            Self::phoenix_trace_unparsed(heap_id, slot, record, branch, trace_record);
+            return false;
+        };
+        if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+            static FILL_TRACE: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            if FILL_TRACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                let kind = match &descriptor {
+                    Descriptor::Cbv { .. } => "Cbv",
+                    Descriptor::Srv { .. } => "Srv",
+                    Descriptor::RawBufferSrv { .. } => "RawBufferSrv",
+                    Descriptor::R32UintBufferSrv { .. } => "R32UintBufferSrv",
+                    Descriptor::R16UintBufferSrv { .. } => "R16UintBufferSrv",
+                    Descriptor::R8UintBufferSrv { .. } => "R8UintBufferSrv",
+                    _ => "other",
+                };
+                eprintln!("[PHOENIX-V44-RECORD-FILLED] heap={heap_id} slot={slot} kind={kind}");
+            }
+        }
+        let Some(heap) = self.descriptor_heaps.get_mut(&heap_id) else {
+            return false;
+        };
+        let _ = heap.slots.set(slot, Some(descriptor));
+        heap.revision = heap.revision.saturating_add(1);
+        heap.guest_write_epoch = heap.guest_write_epoch.saturating_add(1);
+        true
+    }
+
     fn descriptor_copy_source(
         &self,
         record: &[u8; 32],
@@ -730,10 +1336,23 @@ impl GraphicsContext {
         if offset > u32::MAX as u64 {
             return None;
         }
+        // The canonical handle must use the heap's minted GPU byte base:
+        // pooled heaps carry `shared_byte_base()` (the shared slot index),
+        // not `heap_id << 32`. Minting the own-space form for a pooled
+        // heap stored a handle `decode_gpu_descriptor_handle` refuses at
+        // the draw (its own-space branch requires `range_base.is_none()`),
+        // so a console CPU-form bind to a pooled heap never resolved.
+        let byte_base = self
+            .descriptor_heaps
+            .get(&heap_id)
+            .and_then(|heap| heap.shared_byte_base())
+            .unwrap_or(u64::from(heap_id) << 32);
         Some((
             heap_id,
             index,
-            GpuDescriptorHandle(GPU_DESCRIPTOR_SPACE | u64::from(heap_id) << 32 | offset),
+            GpuDescriptorHandle(
+                GPU_DESCRIPTOR_SPACE | byte_base.checked_add(offset)?,
+            ),
         ))
     }
 
@@ -771,6 +1390,14 @@ impl GraphicsContext {
             GraphicsCommand::CopyResource { dst, src } => *dst == resource || *src == resource,
             GraphicsCommand::CopyBufferToTextureMip { dst, src, .. } => {
                 *dst == resource || *src == resource
+            }
+            GraphicsCommand::ExecuteIndirect {
+                arg_buffer,
+                count_buffer,
+                ..
+            } => {
+                *arg_buffer == resource
+                    || count_buffer.is_some_and(|(buffer, _)| buffer == resource)
             }
             _ => false,
         }
@@ -811,6 +1438,16 @@ impl GraphicsContext {
             | GraphicsCommand::CopyBufferToTextureMip { dst, src, .. } => {
                 push(*dst);
                 push(*src);
+            }
+            GraphicsCommand::ExecuteIndirect {
+                arg_buffer,
+                count_buffer,
+                ..
+            } => {
+                push(*arg_buffer);
+                if let Some((buffer, _)) = count_buffer {
+                    push(*buffer);
+                }
             }
             _ => {}
         }
@@ -1324,6 +1961,9 @@ impl GraphicsContext {
                 width: usize,
                 height: usize,
             },
+            SetPrimitiveTopology {
+                topology: u32,
+            },
             SetScissorRect {
                 left: i32,
                 top: i32,
@@ -1348,6 +1988,15 @@ impl GraphicsContext {
             SetGraphicsRootShaderResourceView {
                 root_parameter_index: u32,
                 buffer_location: u64,
+            },
+            ExecuteIndirect {
+                signature: [u32; 3],
+                max_count: u32,
+                arg_buffer: GraphicsHandle,
+                arg_offset: u64,
+                count_buffer: Option<(GraphicsHandle, u64)>,
+                flags: u32,
+                bound_pipeline_snapshot: Option<GraphicsHandle>,
             },
         }
         // One lookup for the length, the payload extraction and — only on
@@ -1421,6 +2070,9 @@ impl GraphicsContext {
                     width: *width,
                     height: *height,
                 }),
+                GraphicsCommand::SetPrimitiveTopology { topology } => {
+                    Some(CopyPayload::SetPrimitiveTopology { topology: *topology })
+                }
                 GraphicsCommand::SetScissorRect {
                     left,
                     top,
@@ -1465,6 +2117,23 @@ impl GraphicsContext {
                     root_parameter_index: *root_parameter_index,
                     buffer_location: *buffer_location,
                 }),
+                GraphicsCommand::ExecuteIndirect {
+                    signature,
+                    max_count,
+                    arg_buffer,
+                    arg_offset,
+                    count_buffer,
+                    flags,
+                    bound_pipeline_snapshot,
+                } => Some(CopyPayload::ExecuteIndirect {
+                    signature: *signature,
+                    max_count: *max_count,
+                    arg_buffer: *arg_buffer,
+                    arg_offset: *arg_offset,
+                    count_buffer: *count_buffer,
+                    flags: *flags,
+                    bound_pipeline_snapshot: *bound_pipeline_snapshot,
+                }),
                 _ => None,
             };
             let cloned_command = payload.is_none().then(|| cmd.clone());
@@ -1500,7 +2169,13 @@ impl GraphicsContext {
                 } => {
                     if let Some(r) = self.phoenix_v16_msaa.get_mut(&resource) {
                         if r.state != before {
-                            return Err(GraphicsError::ResourceLifetimeViolation);
+                            // Never abort the list (and its trailing fence
+                            // signal) over a shadow-state mismatch: adopt
+                            // the guest-asserted after-state, loudly.
+                            eprintln!(
+                                "[barrier-widen] msaa resource={resource:?} state {:?} != before {before:?}; adopting after {after:?}",
+                                r.state
+                            );
                         }
                         r.state = after;
                         st.phoenix_v18_attachment_work = true;
@@ -1511,20 +2186,36 @@ impl GraphicsContext {
                         }
                         return Ok(true);
                     }
-                    let res = self
-                        .resources
-                        .get_mut(&resource)
-                        .ok_or(GraphicsError::InvalidResourceHandle)?;
-                    if res.state != before && before != ResourceStates::COMMON {
-                        return Err(GraphicsError::ResourceLifetimeViolation);
+                    match self.resources.get_mut(&resource) {
+                        Some(res) => {
+                            if res.state != before && before != ResourceStates::COMMON {
+                                // Shadow drift: adopt the guest-asserted
+                                // after-state and continue — aborting here
+                                // strands the list's trailing fence signal.
+                                eprintln!(
+                                    "[barrier-widen] resource={resource:?} state {:?} != before {before:?}; adopting after {after:?}",
+                                    res.state
+                                );
+                            }
+                            res.state = after;
+                        }
+                        None => {
+                            eprintln!(
+                                "[barrier-drop] resource={resource:?} not found at execution; transition {before:?}->{after:?} dropped, execution continues"
+                            );
+                        }
                     }
-                    res.state = after;
                 }
                 CopyPayload::UavBarrier { resource } => {
-                    if let Some(handle) = resource {
-                        self.resources
-                            .get(&handle)
-                            .ok_or(GraphicsError::InvalidResourceHandle)?;
+                    if let Some(handle) = resource
+                        && !self.resources.contains_key(&handle)
+                    {
+                        // Refuse the name, keep the ordering: widen scoped
+                        // to global (a no-op check at execution today) and
+                        // never abort the list over a barrier refusal.
+                        eprintln!(
+                            "[uav-barrier-widen] scoped resource={handle:?} not found at execution; widened to global UAV barrier"
+                        );
                     }
                 }
                 CopyPayload::SetRenderTargets {
@@ -1559,6 +2250,9 @@ impl GraphicsContext {
                 }
                 CopyPayload::SetViewport { width, height } => {
                     st.viewport = (width, height);
+                }
+                CopyPayload::SetPrimitiveTopology { topology } => {
+                    st.primitive_topology = topology;
                 }
                 CopyPayload::SetScissorRect {
                     left,
@@ -1624,6 +2318,28 @@ impl GraphicsContext {
                     st.bindings
                         .root_srvs
                         .insert(root_parameter_index as usize, buffer_location);
+                }
+                CopyPayload::ExecuteIndirect {
+                    signature,
+                    max_count,
+                    arg_buffer,
+                    arg_offset,
+                    count_buffer,
+                    flags,
+                    bound_pipeline_snapshot,
+                } => {
+                    self.phoenix_v36_apply_execute_indirect(
+                        ctx,
+                        st,
+                        signature,
+                        max_count,
+                        arg_buffer,
+                        arg_offset,
+                        count_buffer,
+                        flags,
+                        bound_pipeline_snapshot,
+                        command_index,
+                    )?;
                 }
             }
             // Timestamp deferral: a state-bind can be the last command
@@ -1695,6 +2411,278 @@ impl GraphicsContext {
         Ok(())
     }
 
+    /// Whether every used root parameter in `bindings` holds the kind
+    /// of view its root-signature parameter declares: bound tables
+    /// only on `Binding::Table` parameters, root constants only on
+    /// `Binding::Constants`, CBVs only on descriptor kind 2 and SRVs
+    /// only on descriptor kind 3 (the kind codes the root-bind arms
+    /// in `phoenix_v36_apply_command_at` enforce). Any root binding
+    /// held without a bound root signature is incompatible. This is
+    /// a structural lineage guard for the dispatch bound-check (the
+    /// BetterXen `bx_console_dispatch_bound` lesson: a wrong-kind
+    /// view must never let a dispatch vanish silently); descriptor
+    /// *contents* inside bound tables are not re-resolved here — the
+    /// bind-time liveness check (`check_table_descriptors_live`)
+    /// still owns that, and no compute executor resolves dispatch
+    /// roots yet.
+    fn dispatch_root_kinds_compatible(bindings: &TableBindings) -> bool {
+        let parameter = |index: usize| {
+            bindings
+                .root_signature
+                .as_ref()
+                .and_then(|(_, layout)| layout.model.parameters.get(index))
+                .map(|parameter| &parameter.binding)
+        };
+        bindings
+            .tables
+            .iter()
+            .enumerate()
+            .all(|(index, table)| {
+                table.is_none()
+                    || matches!(parameter(index), Some(Binding::Table(_)))
+            })
+            && bindings
+                .root_constants
+                .keys()
+                .all(|&index| matches!(parameter(index), Some(Binding::Constants { .. })))
+            && bindings.root_cbvs.keys().all(|&index| {
+                matches!(
+                    parameter(index),
+                    Some(Binding::Descriptor { kind: 2, .. })
+                )
+            })
+            && bindings.root_srvs.keys().all(|&index| {
+                matches!(
+                    parameter(index),
+                    Some(Binding::Descriptor { kind: 3, .. })
+                )
+            })
+    }
+
+    /// Execution arm for a recorded `GraphicsCommand::ExecuteIndirect`:
+    /// fenced readback expansion.
+    ///
+    /// Fence argument (why reading guest bytes here is safe in this
+    /// architecture, and its exact scope): lists execute strictly in
+    /// order on this path. The synchronous executor pumps the
+    /// cooperative queues, holds the submission while fence waits are
+    /// unmet, and applies queue waits (native waits block on the
+    /// shared event) before the first command; the cooperative pump
+    /// likewise applies waits before its front job and suspends at an
+    /// unmet memory wait. Every preceding command in this list has
+    /// already applied when this arm runs, so a prior copy into the
+    /// argument/count buffer is visible in its shadow and, for
+    /// guest-backed buffers, in live guest memory. No async GPU
+    /// producer exists in-tree today: compute dispatch is a counted
+    /// drop and draws/copies complete synchronously on this path, so
+    /// there is no outstanding GPU write to fence against beyond the
+    /// queue/memory waits above. Non-goal (named): a future async
+    /// compute executor must complete its fence before this read;
+    /// GPU-side clamp/indirect encoding is also future work.
+    ///
+    /// Expansion reuses the existing apply paths verbatim by
+    /// recursion: each record becomes `DrawInstanced`,
+    /// `DrawIndexedInstanced`, or (kinds 2 and 105) `Dispatch` naming
+    /// the snapshot pipeline, applied with this command's index so
+    /// draw-constant resolution sees the constants bound before the
+    /// indirect call. The snapshot must equal the executing bound
+    /// pipeline or the whole call is a loud counted drop, mirroring
+    /// `phoenix_v36_apply_dispatch`'s bound check. Kind 10 (mesh) has
+    /// no executor here and type 105's flags are unknown: both are
+    /// counted drops (flags whenever nonzero, any kind), never
+    /// silently reinterpreted. Effective count is
+    /// `min(max_count, count_buffer)` when a count buffer is present,
+    /// capped at [`EXECUTE_INDIRECT_MAX_EXPANSIONS`] with counted
+    /// truncation. All records are read before any expands, so an
+    /// unreadable buffer drops the whole call with nothing partial.
+    /// Errors from the expanded draws themselves propagate exactly as
+    /// direct draws do.
+    #[allow(clippy::too_many_arguments)]
+    fn phoenix_v36_apply_execute_indirect(
+        &mut self,
+        ctx: &mut PhoenixV36ExecCtx<'_>,
+        st: &mut PhoenixV36ExecState,
+        signature: [u32; 3],
+        max_count: u32,
+        arg_buffer: GraphicsHandle,
+        arg_offset: u64,
+        count_buffer: Option<(GraphicsHandle, u64)>,
+        flags: u32,
+        bound_pipeline_snapshot: Option<GraphicsHandle>,
+        command_index: usize,
+    ) -> Result<(), GraphicsError> {
+        let list = ctx.list;
+        let [stride, kind, _node] = signature;
+        let record_bytes: usize = match kind {
+            0 => 16,
+            1 => 20,
+            2 | 10 | 105 => 12,
+            _ => {
+                Self::note_execute_indirect_dropped(
+                    list,
+                    "unknown-signature-kind",
+                    &format!("kind={kind} signature={signature:?}"),
+                );
+                return Ok(());
+            }
+        };
+        if flags != 0 {
+            Self::note_execute_indirect_dropped(
+                list,
+                "indirect-flags-nonzero",
+                &format!("kind={kind} flags={flags:#x}; flags semantics unknown, work not run"),
+            );
+            return Ok(());
+        }
+        let Some(pipeline) = bound_pipeline_snapshot else {
+            Self::note_execute_indirect_dropped(
+                list,
+                "no-bound-pipeline-snapshot",
+                &format!("kind={kind} max={max_count}"),
+            );
+            return Ok(());
+        };
+        if st.active_rdna2_pipeline != Some(pipeline) {
+            Self::note_execute_indirect_dropped(
+                list,
+                "bound-pipeline-mismatch",
+                &format!(
+                    "kind={kind} snapshot={pipeline:?} active={:?}",
+                    st.active_rdna2_pipeline
+                ),
+            );
+            return Ok(());
+        }
+        if kind == 10 {
+            Self::note_execute_indirect_dropped(
+                list,
+                "dispatch-mesh-no-executor",
+                &format!("kind=10 max={max_count}; mesh indirect has no V36 executor"),
+            );
+            return Ok(());
+        }
+        if stride < record_bytes as u32 || stride % 4 != 0 {
+            Self::note_execute_indirect_dropped(
+                list,
+                "invalid-stride",
+                &format!("kind={kind} stride={stride}"),
+            );
+            return Ok(());
+        }
+        // Fenced readback: live guest memory for guest-backed buffers
+        // (effective backing), else the shadow prior commands wrote.
+        let memory = ctx.memory_access.read();
+        let read_u32s = |this: &Self,
+                         buffer: GraphicsHandle,
+                         offset: u64,
+                         words: &mut [u8]|
+         -> Result<(), GraphicsError> {
+            let res = this
+                .resources
+                .get(&buffer)
+                .ok_or(GraphicsError::InvalidResourceHandle)?;
+            if res.device != ctx.device || res.desc.dimension != ResourceDimension::Buffer {
+                return Err(GraphicsError::InvalidDescriptor);
+            }
+            let at = usize::try_from(offset).map_err(|_| GraphicsError::IndexOutOfRange)?;
+            Self::read_resource_with_backing(
+                res,
+                memory,
+                at,
+                words,
+                this.effective_guest_backing_addr(buffer),
+            )
+        };
+        let mut effective = u64::from(max_count);
+        if let Some((buffer, offset)) = count_buffer {
+            let mut raw = [0u8; 4];
+            if let Err(error) = read_u32s(self, buffer, offset, &mut raw) {
+                Self::note_execute_indirect_dropped(
+                    list,
+                    "count-buffer-unreadable",
+                    &format!("buffer={buffer:?} offset={offset:#x} error={error:?}"),
+                );
+                return Ok(());
+            }
+            effective = effective.min(u64::from(u32::from_le_bytes(raw)));
+        }
+        let to_expand = effective.min(EXECUTE_INDIRECT_MAX_EXPANSIONS as u64) as usize;
+        let truncated = effective.saturating_sub(to_expand as u64);
+        if truncated > 0 {
+            let kept = EXECUTE_INDIRECT_TRUNCATED.fetch_add(
+                truncated,
+                std::sync::atomic::Ordering::Relaxed,
+            ) + truncated;
+            if let Some(n) = submit_sync_log_sample(&EXECUTE_INDIRECT_LOG_COUNT) {
+                eprintln!(
+                    "[execute-indirect-truncated] count={n} list={list:?} kind={kind} effective={effective} expanded={to_expand} truncated_this_call={truncated} total_truncated={kept} cap={EXECUTE_INDIRECT_MAX_EXPANSIONS}; excess not expanded"
+                );
+            }
+        }
+        if to_expand == 0 {
+            return Ok(());
+        }
+        self.remirror_bound_descriptor_tables(&mut st.bindings, memory);
+        let stride = stride as usize;
+        let mut records: Vec<[u32; 5]> = Vec::with_capacity(to_expand);
+        let mut raw = vec![0u8; stride];
+        for i in 0..to_expand {
+            let at = arg_offset
+                .checked_add((i as u64).checked_mul(stride as u64).ok_or(GraphicsError::IndexOutOfRange)?)
+                .ok_or(GraphicsError::IndexOutOfRange)?;
+            if let Err(error) = read_u32s(self, arg_buffer, at, &mut raw) {
+                Self::note_execute_indirect_dropped(
+                    list,
+                    "arg-buffer-unreadable",
+                    &format!("record={i} buffer={arg_buffer:?} offset={at:#x} error={error:?}; nothing expanded"),
+                );
+                return Ok(());
+            }
+            let mut words = [0u32; 5];
+            for (slot, chunk) in words.iter_mut().zip(raw.chunks_exact(4)) {
+                *slot = u32::from_le_bytes(chunk.try_into().expect("4-byte chunk"));
+            }
+            records.push(words);
+        }
+        for words in &records {
+            let expanded = match kind {
+                0 => GraphicsCommand::DrawInstanced {
+                    vertex_count_per_instance: words[0],
+                    instance_count: words[1],
+                    start_vertex_location: words[2],
+                    start_instance_location: words[3],
+                },
+                1 => GraphicsCommand::DrawIndexedInstanced {
+                    index_count_per_instance: words[0],
+                    instance_count: words[1],
+                    start_index_location: words[2],
+                    base_vertex_location: words[3] as i32,
+                    start_instance_location: words[4],
+                },
+                // Kinds 2 and 105: dispatch arguments only. Type 105
+                // (console DispatchX indirect) is treated as plain
+                // group counts; its per-call flags are the recorded
+                // `flags` field handled above, never guessed here.
+                _ => GraphicsCommand::Dispatch {
+                    pipeline,
+                    group_count_x: words[0],
+                    group_count_y: words[1],
+                    group_count_z: words[2],
+                },
+            };
+            self.phoenix_v36_apply_command(ctx, st, &expanded, command_index)?;
+            EXECUTE_INDIRECT_EXPANDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(n) = submit_sync_log_sample(&EXECUTE_INDIRECT_LOG_COUNT) {
+            eprintln!(
+                "[execute-indirect-expanded] count={n} list={list:?} kind={kind} max={max_count} effective={effective} expanded={to_expand} total_expanded={} total_dropped={} reason=fenced-readback-expanded",
+                EXECUTE_INDIRECT_EXPANDED.load(std::sync::atomic::Ordering::Relaxed),
+                EXECUTE_INDIRECT_DROPPED_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+            );
+        }
+        Ok(())
+    }
+
     /// Execution arm for a recorded `GraphicsCommand::Dispatch`.
     ///
     /// There is still no compute executor to run: a compute PSO created
@@ -1719,9 +2707,23 @@ impl GraphicsContext {
     ///
     /// The pipeline must still exist and belong to the executing device:
     /// unknown or foreign pipelines fail closed exactly as a state-bind
-    /// would, and are not counted as drops. A dispatch requesting zero
-    /// groups in any dimension asks for no work, so it is a true no-op
-    /// and is not counted either.
+    /// would, and are not counted as drops (that error semantics is
+    /// preserved unchanged). A dispatch requesting zero groups in any
+    /// dimension asks for no work, so it is a true no-op and is not
+    /// counted either.
+    ///
+    /// Bound-check (before the no-executor drop): the replayed bound
+    /// pipeline (`st.active_rdna2_pipeline`) must be this dispatch's
+    /// recorded pipeline, and the used root parameters must hold
+    /// kind-compatible views
+    /// ([`Self::dispatch_root_kinds_compatible`]). A dispatch failing
+    /// either check is a counted drop (`unbound-pipeline` /
+    /// `root-param-kind-mismatch` in the same sampled log line and
+    /// counters), never an execution error and never silent:
+    /// submission continues exactly as for the generic drop. This
+    /// mirrors the record-time bound check in
+    /// `cmd_dispatch_with_bound_pipeline`, which drops (and counts)
+    /// a guest dispatch with no bound pipeline before recording.
     ///
     /// Builder attribution: this arm cannot tell a guest
     /// `XboxBvhBuilder.dll` builder dispatch from any other dropped
@@ -1754,6 +2756,8 @@ impl GraphicsContext {
         ctx: &PhoenixV36ExecCtx<'_>,
         pipeline: GraphicsHandle,
         group_counts: [u32; 3],
+        bound_pipeline: Option<GraphicsHandle>,
+        bindings: &TableBindings,
     ) -> Result<(), GraphicsError> {
         let entry = ctx
             .rdna2_pipelines_snapshot
@@ -1776,7 +2780,12 @@ impl GraphicsContext {
             .iter()
             .filter(|part| part.groups.iter().all(|&n| n != 0))
             .count();
-        let reason = if entry.compiled.is_none() {
+        let root_kinds_ok = Self::dispatch_root_kinds_compatible(bindings);
+        let reason = if bound_pipeline != Some(pipeline) {
+            "unbound-pipeline"
+        } else if !root_kinds_ok {
+            "root-param-kind-mismatch"
+        } else if entry.compiled.is_none() {
             "no-compiled-program"
         } else {
             "pipeline-has-no-compute-program"
@@ -1795,7 +2804,7 @@ impl GraphicsContext {
         // (carrying the running totals) instead of once per dispatch.
         if total_dropped == 1 || total_dropped % 120 == 0 {
             eprintln!(
-                "[compute-dispatch-dropped] list={:?} pipeline={pipeline:?} groups={group_counts:?} requested_groups={requested_groups} split_parts={runnable_parts} parts={parts:?} total_dropped={total_dropped} total_groups_dropped={} reason={reason} bvh_builder_dropped={} bvh_builder_origin=unattributable-at-this-layer; no compute executor exists yet, work not run",
+                "[compute-dispatch-dropped] list={:?} pipeline={pipeline:?} groups={group_counts:?} requested_groups={requested_groups} split_parts={runnable_parts} parts={parts:?} total_dropped={total_dropped} total_groups_dropped={} bound_pipeline={bound_pipeline:?} root_kinds_ok={root_kinds_ok} reason={reason} bvh_builder_dropped={} bvh_builder_origin=unattributable-at-this-layer; no compute executor exists yet, work not run",
                 ctx.list,
                 DROPPED_COMPUTE_GROUPS.load(std::sync::atomic::Ordering::Relaxed),
                 // Separate builder counter (see DROPPED_BVH_BUILDER_DISPATCHES):
@@ -1833,6 +2842,7 @@ impl GraphicsContext {
             GraphicsCommand::DrawInstanced { .. }
                 | GraphicsCommand::DrawIndexedInstanced { .. }
                 | GraphicsCommand::Dispatch { .. }
+                | GraphicsCommand::ExecuteIndirect { .. }
                 | GraphicsCommand::DrawAbiGeometry { .. }
         ) {
             self.remirror_bound_descriptor_tables(&mut st.bindings, memory);
@@ -1904,6 +2914,34 @@ impl GraphicsContext {
                     ctx,
                     *pipeline,
                     [*group_count_x, *group_count_y, *group_count_z],
+                    st.active_rdna2_pipeline,
+                    &st.bindings,
+                )?;
+            }
+            GraphicsCommand::ExecuteIndirect {
+                signature,
+                max_count,
+                arg_buffer,
+                arg_offset,
+                count_buffer,
+                flags,
+                bound_pipeline_snapshot,
+            } => {
+                // Production lists reach the helper through the
+                // CopyPayload arm in `phoenix_v36_apply_command_at`;
+                // this arm is the same helper for direct callers,
+                // exactly as `Dispatch` is applied here.
+                self.phoenix_v36_apply_execute_indirect(
+                    ctx,
+                    st,
+                    *signature,
+                    *max_count,
+                    *arg_buffer,
+                    *arg_offset,
+                    *count_buffer,
+                    *flags,
+                    *bound_pipeline_snapshot,
+                    command_index,
                 )?;
             }
             GraphicsCommand::DrawProvisionedDxilTriangle => {
@@ -2206,6 +3244,9 @@ impl GraphicsContext {
                     | TextureFormat::R8Snorm
                     | TextureFormat::R8Sint => lw as usize,
                     TextureFormat::Bc1Unorm => lw.div_ceil(4) as usize * 8,
+                    TextureFormat::Bc3Unorm | TextureFormat::Bc7Unorm => {
+                        lw.div_ceil(4) as usize * 16
+                    }
                 };
                 let row_count = match format {
                     TextureFormat::Rgba8Unorm
@@ -2251,6 +3292,9 @@ impl GraphicsContext {
                     | TextureFormat::R32FloatX8X24Typeless
                     | TextureFormat::X32TypelessG8X24Uint => lh as usize,
                     TextureFormat::Bc1Unorm => lh.div_ceil(4) as usize,
+                    TextureFormat::Bc3Unorm | TextureFormat::Bc7Unorm => {
+                        lh.div_ceil(4) as usize
+                    }
                 };
                 let row_pitch = *row_pitch as usize;
                 if row_pitch < min_row_bytes || row_count == 0 {
@@ -2476,6 +3520,44 @@ impl GraphicsContext {
                 // Filled descriptors must still view a live resource at bind
                 // time; a stale slot faults here instead of at the GPU.
                 self.check_table_descriptors_live(heap, ranges, index)?;
+                if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                    // First 1024 binds log as before; past the cap, log only
+                    // wrap transitions (index below the last traced/sampled
+                    // index) and every 216th bind, so bind progression past
+                    // ~present 1007 stays visible without flooding. Diagnostic
+                    // only: no effect on the bind itself below.
+                    static TABLE_BIND_TRACE: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(0);
+                    static TABLE_BIND_LAST_INDEX: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(usize::MAX);
+                    static TABLE_BIND_WRAP_COUNT: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(0);
+                    let bind =
+                        TABLE_BIND_TRACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    let prev = TABLE_BIND_LAST_INDEX.load(std::sync::atomic::Ordering::Relaxed);
+                    let is_wrap =
+                        prev != usize::MAX && table_bind_wrap_detected(prev, index);
+                    if is_wrap {
+                        let wraps =
+                            TABLE_BIND_WRAP_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                + 1;
+                        eprintln!(
+                            "[PHOENIX-V44-TABLE-BIND-WRAP] bind={bind} from={prev} to={index} wraps={wraps}"
+                        );
+                    }
+                    let sampled = bind % 216 == 0;
+                    if bind <= 1024 || sampled {
+                        eprintln!(
+                            "[PHOENIX-V44-TABLE-BIND] parameter={} raw={:#x} heap={heap_id} index={index} canonical={canonical_base:?} ranges={}",
+                            *root_parameter_index as usize,
+                            base.0,
+                            ranges.len()
+                        );
+                    }
+                    if is_wrap || bind <= 1024 || sampled {
+                        TABLE_BIND_LAST_INDEX.store(index, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
                 let parameter = *root_parameter_index as usize;
                 st.bindings.tables[parameter] = Some(canonical_base);
                 st.bindings.table_revisions[parameter] = Some(heap.revision);
@@ -2535,13 +3617,21 @@ impl GraphicsContext {
                     if *instance_count != 1 || *start_instance_location != 0 {
                         return Err(GraphicsError::Unsupported("V44 instance subset"));
                     }
+                    // Triangle strips pass their raw index count to
+                    // staging, which expands it; lists keep the
+                    // complete-triangle truncation.
+                    let count = if st.primitive_topology == 5 {
+                        *index_count_per_instance
+                    } else {
+                        *index_count_per_instance / 3 * 3
+                    };
                     match &mut ctx.memory_access {
                         PhoenixV27Memory::Live(m) => self.phoenix_v44_draw_explicit(
                             st,
                             &entry,
                             m,
                             ctx.device,
-                            *index_count_per_instance / 3 * 3,
+                            count,
                             0,
                             Some((*start_index_location, *base_vertex_location)),
                         )?,
@@ -2550,7 +3640,7 @@ impl GraphicsContext {
                             &entry,
                             m,
                             ctx.device,
-                            *index_count_per_instance / 3 * 3,
+                            count,
                             0,
                             Some((*start_index_location, *base_vertex_location)),
                         )?,
@@ -2589,6 +3679,19 @@ impl GraphicsContext {
                         );
                     }
                     return Ok(true);
+                }
+                // Non-V44 executors below draw triangle lists only. A
+                // longer strip reaching them must fail loudly instead
+                // of being recorded with the wrong triangle order; a
+                // null-instance or <3-index draw still draws nothing,
+                // and a 3-index strip is the one list triangle.
+                if st.primitive_topology == 5
+                    && *instance_count != 0
+                    && *index_count_per_instance > 3
+                {
+                    return Err(GraphicsError::Unsupported(
+                        "triangle-strip indexed draws are not expanded outside V44",
+                    ));
                 }
                 if let Some(entry) = st
                     .active_rdna2_pipeline
@@ -2974,13 +4077,21 @@ impl GraphicsContext {
                     if *instance_count != 1 || *start_instance_location != 0 {
                         return Err(GraphicsError::Unsupported("V44 instance subset"));
                     }
+                    // Triangle strips pass their raw vertex count to
+                    // staging, which expands it; lists keep the
+                    // complete-triangle truncation.
+                    let count = if st.primitive_topology == 5 {
+                        *vertex_count_per_instance
+                    } else {
+                        *vertex_count_per_instance / 3 * 3
+                    };
                     match &mut ctx.memory_access {
                         PhoenixV27Memory::Live(m) => self.phoenix_v44_draw_explicit(
                             st,
                             &entry,
                             m,
                             ctx.device,
-                            *vertex_count_per_instance / 3 * 3,
+                            count,
                             *start_vertex_location,
                             None,
                         )?,
@@ -2989,7 +4100,7 @@ impl GraphicsContext {
                             &entry,
                             m,
                             ctx.device,
-                            *vertex_count_per_instance / 3 * 3,
+                            count,
                             *start_vertex_location,
                             None,
                         )?,
@@ -3028,6 +4139,19 @@ impl GraphicsContext {
                         );
                     }
                     return Ok(true);
+                }
+                // Non-V44 executors below draw triangle lists only. A
+                // longer strip reaching them must fail loudly instead
+                // of being recorded with the wrong triangle order; a
+                // null-instance or <3-vertex draw still draws nothing,
+                // and a 3-vertex strip is the one list triangle.
+                if st.primitive_topology == 5
+                    && *instance_count != 0
+                    && *vertex_count_per_instance > 3
+                {
+                    return Err(GraphicsError::Unsupported(
+                        "triangle-strip draws are not expanded outside V44",
+                    ));
                 }
                 if let Some(entry) = st
                     .active_rdna2_pipeline
@@ -3507,6 +4631,33 @@ impl GraphicsContext {
                 "backend returned a frame with the wrong extent".to_string(),
             ));
         }
+        // Capped commit-source trace: the `pixels` argument is the only
+        // byte source this commit copies from (the fast path copies it
+        // into the reused frame buffer, the slow path blends covered
+        // texels from it) — there is no token or prior-frame re-read.
+        // Hashing it (and the shadow after writeback, below) on the
+        // first eight targeted commits and every 120th thereafter
+        // proves that seam per draw instead of inferring it from the
+        // next present's sampled hash. Steady-state commits pay one
+        // atomic increment when a target is bound, nothing more.
+        static COMMIT_SOURCE_TRACE_SEQ: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let commit_trace_n = target_handle.map(|_| {
+            COMMIT_SOURCE_TRACE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+        });
+        let commit_trace = commit_trace_n.is_some_and(|n| n <= 8 || n % 120 == 0);
+        if commit_trace {
+            let (hash, varied, nonblack) = present_plane_content_stats(&pixels[..total]);
+            eprintln!(
+                "[PHOENIX-COMMIT-SOURCE] seq={} target={:?} hash={hash:016x} varied={varied} nonblack_texels={nonblack} first_texel={:?} pending_clear={} scissor={:?} coverage_all={} source=pixels-arg",
+                commit_trace_n.unwrap_or(0),
+                target_handle,
+                pixels.get(..4),
+                *pending_clear,
+                scissor,
+                coverage.is_none_or(|c| c.iter().all(|covered| *covered)),
+            );
+        }
         let mut target = target_handle.and_then(|handle| resources.get_mut(&handle));
         let target_width = target.as_ref().and_then(|resource| {
             let width = resource.desc.width as usize;
@@ -3552,6 +4703,15 @@ impl GraphicsContext {
             *pending_clear = false;
             if let Some(resource) = target {
                 if let Some(width) = target_width {
+                    // A bind-dropped shadow (guest-backed plane whose
+                    // `data` was cleared at bind, `shadow_len` retained)
+                    // must re-materialize before the frame copy:
+                    // `copy_rgba_rows` into an empty dst is a no-op and
+                    // the drawn pixels would survive only in
+                    // `rendered_output`, lost to later shadow reads.
+                    if resource.data.len() as u64 != resource.shadow_len {
+                        resource.materialize_shadow();
+                    }
                     // Equal widths make the row loop a row-per-memcpy of the
                     // same bytes; one contiguous copy is the same pixels.
                     if width == viewport.0 && resource.data.len() >= total {
@@ -3561,6 +4721,19 @@ impl GraphicsContext {
                     }
                 } else if resource.data.len() >= total {
                     resource.data[..total].copy_from_slice(&frame);
+                }
+                if commit_trace {
+                    let written = total.min(resource.data.len());
+                    let (hash, varied, nonblack) =
+                        present_plane_content_stats(&resource.data[..written]);
+                    eprintln!(
+                        "[PHOENIX-COMMIT-WRITEBACK] seq={} target={:?} hash={hash:016x} varied={varied} nonblack_texels={nonblack} first_texel={:?} data_len={} shadow_len={} bytes_hashed={written} path=fast",
+                        commit_trace_n.unwrap_or(0),
+                        target_handle,
+                        resource.data.get(..4),
+                        resource.data.len(),
+                        resource.shadow_len,
+                    );
                 }
             }
             *rendered_output = Some((viewport, frame));
@@ -3582,6 +4755,12 @@ impl GraphicsContext {
         };
         if let Some(resource) = &mut target {
             if let Some(width) = target_width {
+                // Dropped-shadow re-materialization as in the fast-path
+                // writeback: the seed read/fill below must see the
+                // plane's logical previous contents (zero-fill).
+                if resource.data.len() as u64 != resource.shadow_len {
+                    resource.materialize_shadow();
+                }
                 if *pending_clear {
                     for texel in resource.data.chunks_exact_mut(4) {
                         texel.copy_from_slice(&clear_color);
@@ -3626,6 +4805,11 @@ impl GraphicsContext {
         }
         if let Some(resource) = target {
             if let Some(width) = target_width {
+                // As at the fast-path writeback (no-op when the seed
+                // site above already re-materialized).
+                if resource.data.len() as u64 != resource.shadow_len {
+                    resource.materialize_shadow();
+                }
                 if width == viewport.0 && resource.data.len() >= total {
                     resource.data[..total].copy_from_slice(&frame[..total]);
                 } else {
@@ -3633,6 +4817,19 @@ impl GraphicsContext {
                 }
             } else if resource.data.len() >= total {
                 resource.data[..total].copy_from_slice(&frame);
+            }
+            if commit_trace {
+                let written = total.min(resource.data.len());
+                let (hash, varied, nonblack) =
+                    present_plane_content_stats(&resource.data[..written]);
+                eprintln!(
+                    "[PHOENIX-COMMIT-WRITEBACK] seq={} target={:?} hash={hash:016x} varied={varied} nonblack_texels={nonblack} first_texel={:?} data_len={} shadow_len={} bytes_hashed={written} path=slow",
+                    commit_trace_n.unwrap_or(0),
+                    target_handle,
+                    resource.data.get(..4),
+                    resource.data.len(),
+                    resource.shadow_len,
+                );
             }
         }
         *rendered_output = Some((viewport, frame));
@@ -3739,6 +4936,165 @@ impl GraphicsContext {
             height,
             draw_count: st.draw_count,
         })
+    }
+}
+
+#[cfg(test)]
+mod draw_commit_dropped_shadow_tests {
+    use super::*;
+
+    /// Draw-commit writeback into a bind-dropped shadow (CLXVI display
+    /// plane shape): `data` cleared at bind with `shadow_len` retained,
+    /// as in wr105 handle 1037 scaled down to 2x2.
+    #[test]
+    fn commit_draw_materializes_dropped_shadow_before_writeback() {
+        // Hand-derived 2x2 RGBA8 frame: red, green / blue, white.
+        const QUAD: [u8; 16] = [
+            255, 0, 0, 255, //
+            0, 255, 0, 255, //
+            0, 0, 255, 255, //
+            255, 255, 255, 255,
+        ];
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let handle = g
+            .create_committed_resource(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Texture2D,
+                    width: 2,
+                    height: 2,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: true,
+                },
+                ResourceStates::UNORDERED_ACCESS,
+                None,
+            )
+            .unwrap();
+        g.clxvi_bind_guest_backing(handle, 0x10000).unwrap();
+        {
+            let r = &g.resources[&handle];
+            assert_eq!(r.shadow_len, 16);
+            assert!(r.data.is_empty(), "bind drops the shadow");
+            assert_eq!(r.dxgi_format, 28);
+        }
+        let mut rendered_output = None;
+        let mut pending_clear = false;
+        GraphicsContext::phoenix_v36_commit_draw(
+            &mut g.resources,
+            (2, 2),
+            None,
+            [0, 0, 0, 0],
+            Some(handle),
+            &mut rendered_output,
+            &mut pending_clear,
+            &QUAD,
+            &[true; 4],
+        )
+        .unwrap();
+        // The commit itself re-materialized the shadow and landed the
+        // frame there; no present-time recovery is needed afterwards.
+        {
+            let r = &g.resources[&handle];
+            assert_eq!(r.data.len() as u64, r.shadow_len);
+            assert_eq!(r.data.as_slice(), QUAD.as_slice());
+        }
+        assert_eq!(rendered_output, Some(((2, 2), QUAD.to_vec())));
+        // `phoenix_v36_finish_list` stamps these fields at list
+        // completion; set them as it would, then present: the shadow
+        // path must deliver the committed bytes and advance
+        // `presented_epoch` as before.
+        {
+            let r = g.resources.get_mut(&handle).unwrap();
+            r.rendered_epoch = 1;
+            r.draw_count_since_present = 1;
+            r.last_submitted_ns = 1;
+            r.last_gpu_completed_ns = 1;
+        }
+        let queue = g
+            .create_command_queue(device, CommandListType::Direct)
+            .unwrap();
+        g.backend_id = GraphicsBackendId::MetalNative;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = std::sync::Arc::clone(&seen);
+        g.set_native_presenter(move |pixels, width, height, sequence| {
+            captured
+                .lock()
+                .unwrap()
+                .push((pixels.to_vec(), width, height, sequence));
+            Ok(())
+        });
+        g.present_display_planes(
+            queue,
+            &[PresentPlane {
+                guest_index: 0,
+                token: 2,
+                count: 1,
+                resources_null: false,
+                resource: handle,
+                colour_space: 0,
+            }],
+        )
+        .unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![(QUAD.to_vec(), 2, 2, 1)]);
+        assert_eq!(g.resources[&handle].presented_epoch, 1);
+        assert_eq!(g.resources[&handle].data.as_slice(), QUAD.as_slice());
+    }
+
+    /// Slow path (scissor admits only the top-left texel): the seed
+    /// read must see the dropped plane's logical previous contents
+    /// (zero-fill), so uncovered texels stay zero rather than taking
+    /// the clear colour, and the writeback still lands full-length.
+    #[test]
+    fn commit_draw_scissored_materializes_dropped_shadow_seed() {
+        const QUAD: [u8; 16] = [
+            255, 0, 0, 255, //
+            0, 255, 0, 255, //
+            0, 0, 255, 255, //
+            255, 255, 255, 255,
+        ];
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let handle = g
+            .create_committed_resource(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Texture2D,
+                    width: 2,
+                    height: 2,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: true,
+                },
+                ResourceStates::UNORDERED_ACCESS,
+                None,
+            )
+            .unwrap();
+        g.clxvi_bind_guest_backing(handle, 0x10000).unwrap();
+        assert!(g.resources[&handle].data.is_empty());
+        let mut rendered_output = None;
+        let mut pending_clear = false;
+        GraphicsContext::phoenix_v36_commit_draw(
+            &mut g.resources,
+            (2, 2),
+            Some((0, 0, 1, 1)),
+            [9, 9, 9, 9],
+            Some(handle),
+            &mut rendered_output,
+            &mut pending_clear,
+            &QUAD,
+            &[true; 4],
+        )
+        .unwrap();
+        let r = &g.resources[&handle];
+        assert_eq!(r.data.len() as u64, r.shadow_len);
+        // Only (0,0) is inside the scissor; the rest keep the plane's
+        // previous (zero) contents.
+        assert_eq!(
+            r.data.as_slice(),
+            [255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0].as_slice()
+        );
     }
 }
 
@@ -4113,6 +5469,330 @@ mod root_binding_tests {
         assert_eq!(bindings.table_revisions[0], Some(3));
     }
 
+    /// First observation of a bound slot must try verbatim-copy adoption
+    /// before tag-parse: a shim-pattern record (neither console CBV nor
+    /// SRV shape) copied from a seeded source slot resolves at the first
+    /// draw that binds it, with the source's live bytes verified equal.
+    /// (wr104 shape: record at the bound slot is a verbatim copy of a
+    /// source slot's guest bytes and parses as nothing.)
+    #[test]
+    fn first_observation_verbatim_copy_adopts_seeded_source() {
+        use crate::memory::MemoryPermissions;
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let tex_a = g
+            .create_committed_resource(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Texture2D,
+                    width: 64,
+                    height: 64,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: true,
+                },
+                ResourceStates::COMMON,
+                None,
+            )
+            .unwrap();
+        let src = g
+            .create_com_descriptor_heap_at(device, 0, 4, true, Some(0x20_000))
+            .unwrap();
+        let dst = g
+            .create_com_descriptor_heap_at(device, 0, 4, true, Some(0x21_000))
+            .unwrap();
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x20_000, 0x2000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let srv = ShaderResourceViewDesc {
+            format: 28,
+            view_dimension: SrvDimension::Texture2D,
+            most_detailed_mip: 0,
+            mip_levels: 1,
+        };
+        // Unparseable shim-pattern record: word3 is not the CBV tag and
+        // the packed SRV type field is not 9, so only verbatim adoption
+        // can resolve a copy of it.
+        let record = [0xa5u8; 32];
+        memory.write_bytes(0x20_000, &record).unwrap();
+        g.create_shader_resource_view(
+            tex_a,
+            &srv,
+            g.cpu_descriptor_handle_for_heap_start(src).unwrap(),
+        )
+        .unwrap();
+        // Destination slot 0: host-empty, guest bytes already the copy.
+        memory.write_bytes(0x21_000, &record).unwrap();
+        assert!(
+            g.descriptor_heaps
+                .get(&dst.id)
+                .is_some_and(|h| h.slots.get(0).is_none()),
+            "precondition: dst slot 0 starts host-empty"
+        );
+        let bindings_for = |g: &GraphicsContext, heap: GraphicsHandle| {
+            let mut bindings = TableBindings::default();
+            bindings.srv_heap = Some(heap.id);
+            bindings.tables[0] = Some(g.gpu_descriptor_handle_for_heap_start(heap).unwrap());
+            bindings.table_revisions[0] = Some(g.descriptor_heap_revision(heap).unwrap());
+            bindings
+        };
+        // Learn/seed the source slot against its host descriptor.
+        let mut src_bindings = bindings_for(&g, src);
+        g.remirror_bound_descriptor_tables(&mut src_bindings, &memory);
+        // First observation at the destination adopts the seeded source.
+        let mut dst_bindings = bindings_for(&g, dst);
+        g.remirror_bound_descriptor_tables(&mut dst_bindings, &memory);
+        let resolved = g
+            .resolve_table(
+                &dst_bindings,
+                RequiredTableBinding {
+                    parameter: 0,
+                    descriptor_offset: 0,
+                },
+                Some(dst.id),
+            )
+            .unwrap();
+        assert!(
+            matches!(resolved, Descriptor::Srv { resource, .. } if resource == tex_a),
+            "first-observation verbatim copy must adopt the seeded source: {resolved:?}"
+        );
+        assert_eq!(g.descriptor_heap_revision(dst).unwrap(), 1);
+        assert_eq!(g.descriptor_heap_guest_epoch(dst), Some(1));
+    }
+
+    /// An unresolved changed record must not settle: the previous mirror
+    /// record stays, the stale host slot is kept (never cleared), and the
+    /// next draw retries resolution even though the guest bytes are
+    /// unchanged since the failed pass — succeeding once a seeded source
+    /// for those exact bytes exists.
+    #[test]
+    fn unresolved_changed_record_retries_next_draw() {
+        use crate::memory::MemoryPermissions;
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let mut texture = |g: &mut GraphicsContext| {
+            g.create_committed_resource(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Texture2D,
+                    width: 64,
+                    height: 64,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: true,
+                },
+                ResourceStates::COMMON,
+                None,
+            )
+            .unwrap()
+        };
+        let tex_a = texture(&mut g);
+        let tex_b = texture(&mut g);
+        let dst = g
+            .create_com_descriptor_heap_at(device, 0, 4, true, Some(0x21_000))
+            .unwrap();
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x20_000, 0x2000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let srv = ShaderResourceViewDesc {
+            format: 28,
+            view_dimension: SrvDimension::Texture2D,
+            most_detailed_mip: 0,
+            mip_levels: 1,
+        };
+        let record_a = [0x5au8; 32];
+        let record_b = [0xa5u8; 32];
+        memory.write_bytes(0x21_000, &record_a).unwrap();
+        g.create_shader_resource_view(
+            tex_b,
+            &srv,
+            g.cpu_descriptor_handle_for_heap_start(dst).unwrap(),
+        )
+        .unwrap();
+        let bindings_for = |g: &GraphicsContext, heap: GraphicsHandle| {
+            let mut bindings = TableBindings::default();
+            bindings.srv_heap = Some(heap.id);
+            bindings.tables[0] = Some(g.gpu_descriptor_handle_for_heap_start(heap).unwrap());
+            bindings.table_revisions[0] = Some(g.descriptor_heap_revision(heap).unwrap());
+            bindings
+        };
+        let resolve_dst = |g: &GraphicsContext, bindings: &TableBindings| {
+            g.resolve_table(
+                bindings,
+                RequiredTableBinding {
+                    parameter: 0,
+                    descriptor_offset: 0,
+                },
+                Some(dst.id),
+            )
+            .unwrap()
+        };
+        let mut dst_bindings = bindings_for(&g, dst);
+        g.remirror_bound_descriptor_tables(&mut dst_bindings, &memory);
+        assert_eq!(
+            g.descriptor_heaps
+                .get(&dst.id)
+                .and_then(|h| h.mirror_records.get(&0)),
+            Some(&record_a),
+            "precondition: record A learned"
+        );
+
+        // Plain-store an unresolvable record B (no source, no parse).
+        memory.write_bytes(0x21_000, &record_b).unwrap();
+        g.remirror_bound_descriptor_tables(&mut dst_bindings, &memory);
+        assert_eq!(
+            g.descriptor_heaps
+                .get(&dst.id)
+                .and_then(|h| h.mirror_records.get(&0)),
+            Some(&record_a),
+            "unresolved change must not settle: previous mirror record stays"
+        );
+        assert!(
+            matches!(resolve_dst(&g, &dst_bindings), Descriptor::Srv { resource, .. } if resource == tex_b),
+            "stale host slot is kept on resolution failure"
+        );
+        assert_eq!(g.descriptor_heap_revision(dst).unwrap(), 2);
+
+        // Seed record B at a source slot (device create + learn pass).
+        let src = g
+            .create_com_descriptor_heap_at(device, 0, 4, true, Some(0x20_000))
+            .unwrap();
+        memory.write_bytes(0x20_000, &record_b).unwrap();
+        g.create_shader_resource_view(tex_a, &srv, CpuDescriptorHandle(0x20_000))
+            .unwrap();
+        let mut src_bindings = bindings_for(&g, src);
+        g.remirror_bound_descriptor_tables(&mut src_bindings, &memory);
+
+        // Bytes unchanged since the failed pass: retry must re-enter the
+        // changed branch (previous mirror A != B) and now adopt.
+        g.remirror_bound_descriptor_tables(&mut dst_bindings, &memory);
+        assert!(
+            matches!(resolve_dst(&g, &dst_bindings), Descriptor::Srv { resource, .. } if resource == tex_a),
+            "retry on the next draw must adopt once a seeded source exists"
+        );
+        assert_eq!(
+            g.descriptor_heaps
+                .get(&dst.id)
+                .and_then(|h| h.mirror_records.get(&0)),
+            Some(&record_b),
+            "successful resolution settles record B"
+        );
+        assert_eq!(g.descriptor_heap_revision(dst).unwrap(), 3);
+        // Settled: a further pass over unchanged bytes changes nothing.
+        g.remirror_bound_descriptor_tables(&mut dst_bindings, &memory);
+        assert_eq!(g.descriptor_heap_revision(dst).unwrap(), 3);
+    }
+
+    /// Xenora-private buffer-SRV record parsing (wr107 shape): literal
+    /// bytes packed by hand per the agreed encoder spec — deliberately
+    /// NOT built by calling any encoder, so a packing change on either
+    /// side fails here. Positive raw record resolves by backing
+    /// identity; wrong tag and truncated extent fail closed; the CBV
+    /// and texture-SRV parsers must reject the same bytes (no collision
+    /// in the CBV → SRV → buffer-SRV try order).
+    #[test]
+    fn guest_record_buffer_srv_parses_private_raw_and_typed_records() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let buf = g
+            .create_committed_resource(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Buffer,
+                    width: 0x10_0000,
+                    height: 1,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: false,
+                },
+                ResourceStates::COMMON,
+                Some(0x1d1d_310000),
+            )
+            .unwrap();
+        let heap = g
+            .create_com_descriptor_heap_at(device, 0, 4, true, Some(0x20_000))
+            .unwrap();
+        // Raw: backing base 0x1d1d310000, stride 4, offset 0x5de20,
+        // code 0, 32 elements, flags raw. Literal packing mirrors
+        // `encode_xenora_buffer_srv_record` in handles.rs (tag added,
+        // not ORed: dword3 = 0x58424531 for code 0).
+        let raw_record: [u8; 32] = [
+            0x00, 0x00, 0x31, 0x1d, // dword0: addr low 0x1d310000
+            0x1d, 0x00, 0x04, 0x00, // dword1: addr hi 0x1d | stride 4<<16
+            0x20, 0xde, 0x05, 0x00, // dword2: offset 0x5de20
+            0x31, 0x45, 0x42, 0x58, // dword3: 0x58424531 + 0<<16
+            0x80, 0x00, 0x00, 0x00, // dword4: 128-byte extent (= 32 elements)
+            0x01, 0x00, 0x00, 0x00, // dword5: raw flag
+            0x00, 0x00, 0x00, 0x00, // dword6
+            0x00, 0x00, 0x00, 0x00, // dword7
+        ];
+        assert!(g.phoenix_guest_record_cbv(&raw_record, heap.id).is_none());
+        assert!(g.phoenix_guest_record_srv(&raw_record, heap.id).is_none());
+        assert!(
+            matches!(
+                g.phoenix_guest_record_buffer_srv(&raw_record, heap.id),
+                Some(Descriptor::RawBufferSrv {
+                    resource,
+                    _offset: 0x5de20,
+                    _element_count: 32,
+                }) if resource == buf
+            ),
+            "raw private record must parse to RawBufferSrv(buf, 0x5de20, 32)"
+        );
+        // End to end through the try-fill that remirror branches call.
+        assert!(g.phoenix_try_fill_guest_record(heap.id, 0, &raw_record, false, "first"));
+        assert!(matches!(
+            g.descriptor_heaps.get(&heap.id).and_then(|h| h.slots.get(0)),
+            Some(Descriptor::RawBufferSrv {
+                resource,
+                _offset: 0x5de20,
+                _element_count: 32,
+            }) if resource == buf
+        ));
+
+        // Typed R8: code 3 (dword3 = 0x58424531 + 3<<16 = 0x58454531),
+        // flags 0, count 64 elements at offset 0x100, stride 1.
+        let r8_record: [u8; 32] = [
+            0x00, 0x00, 0x31, 0x1d, 0x1d, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x31, 0x45,
+            0x45, 0x58, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        assert!(matches!(
+            g.phoenix_guest_record_buffer_srv(&r8_record, heap.id),
+            Some(Descriptor::R8UintBufferSrv {
+                resource,
+                _offset: 0x100,
+                _element_count: 64,
+            }) if resource == buf
+        ));
+
+        // Structured code 4: the landed encoder refuses it
+        // (`format_code > R8`), so the parser refuses it too.
+        let structured_record: [u8; 32] = [
+            0x00, 0x00, 0x31, 0x1d, 0x1d, 0x00, 0x20, 0x00, 0x10, 0x00, 0x00, 0x00, 0x31, 0x45,
+            0x46, 0x58, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        assert!(g
+            .phoenix_guest_record_buffer_srv(&structured_record, heap.id)
+            .is_none());
+
+        // Wrong tag (low16 0x4532) fails closed.
+        let mut bad_tag = raw_record;
+        bad_tag[12] = 0x32;
+        assert!(g.phoenix_guest_record_buffer_srv(&bad_tag, heap.id).is_none());
+
+        // Truncated extent: offset 0xffff0 + 128 bytes exceeds the
+        // 0x100000-wide backing resource.
+        let mut truncated = raw_record;
+        truncated[8..12].copy_from_slice(&0xffff0u32.to_le_bytes());
+        assert!(g
+            .phoenix_guest_record_buffer_srv(&truncated, heap.id)
+            .is_none());
+    }
+
     /// One table check probes each distinct live resource once, however
     /// many slots repeat it; dead handles are never cached, and a full
     /// cache falls back to probing (correct, just uncached) instead of
@@ -4434,6 +6114,28 @@ mod root_binding_tests {
         assert_eq!(submit_sync_log_sample(counter), None);
     }
 
+    /// Wrap detection fires only on a decrease: rising or equal indices
+    /// are progression, a 215 -> 0 step in a 216-cycle is a wrap.
+    #[test]
+    fn table_bind_wrap_detected_only_on_decrease() {
+        assert!(!table_bind_wrap_detected(0, 0));
+        assert!(!table_bind_wrap_detected(10, 11));
+        assert!(!table_bind_wrap_detected(10, 10));
+        assert!(table_bind_wrap_detected(215, 0));
+        assert!(table_bind_wrap_detected(1, 0));
+
+        let mut prev = 0usize;
+        let mut wraps = 0usize;
+        for i in 0..(216 * 3) {
+            let cur = i % 216;
+            if table_bind_wrap_detected(prev, cur) {
+                wraps += 1;
+            }
+            prev = cur;
+        }
+        assert_eq!(wraps, 2);
+    }
+
     /// The display-clear toggle is a process singleton: repeated reads
     /// return the cached value instead of re-locking the environment.
     #[test]
@@ -4570,6 +6272,47 @@ mod dispatch_counted_drop_tests {
         assert_eq!(
             GraphicsContext::dropped_compute_dispatch_count(),
             before + 1
+        );
+
+        // Bound-check phases (kept in this one test: the dropped
+        // counters are process-wide, so a second test asserting exact
+        // deltas on them would race this one). The phases above ran
+        // with no pipeline bound on the executing state
+        // (`active_rdna2_pipeline == None`), i.e. the unbound case:
+        // counted drop, not a fault.
+        //
+        // Bound pipeline matches, but a used root parameter holds a
+        // CBV view with no bound root signature to declare it: a
+        // kind-incompatible lineage, still a counted drop.
+        let bound_cmd = GraphicsCommand::Dispatch {
+            pipeline,
+            group_count_x: 2,
+            group_count_y: 1,
+            group_count_z: 1,
+        };
+        let mut st = PhoenixV36ExecState::new();
+        st.active_rdna2_pipeline = Some(pipeline);
+        st.bindings.root_cbvs.insert(0, 0x1000);
+        assert!(
+            g.phoenix_v36_apply_command(&mut ctx, &mut st, &bound_cmd, 0)
+                .unwrap()
+        );
+        assert_eq!(
+            GraphicsContext::dropped_compute_dispatch_count(),
+            before + 2
+        );
+
+        // Bound pipeline matches and no used root parameters are held:
+        // the generic no-compute-executor counted drop.
+        let mut st = PhoenixV36ExecState::new();
+        st.active_rdna2_pipeline = Some(pipeline);
+        assert!(
+            g.phoenix_v36_apply_command(&mut ctx, &mut st, &bound_cmd, 0)
+                .unwrap()
+        );
+        assert_eq!(
+            GraphicsContext::dropped_compute_dispatch_count(),
+            before + 3
         );
     }
 }
@@ -4951,5 +6694,283 @@ mod timestamp_deferred_tests {
         assert!((before..=after).contains(&m.read_u64(0x10008).unwrap()));
         assert_eq!(m.read_u32(0x10010 + 62 * 4).unwrap(), 1062);
         assert_eq!(g.queue_retired_submissions(q).unwrap(), 1);
+    }
+}
+
+#[cfg(test)]
+mod execute_indirect_tests {
+    use super::*;
+
+    const ARG: u64 = 0x10000;
+    const COUNT: u64 = 0x30000;
+
+    struct Fx {
+        g: GraphicsContext,
+        ctx: PhoenixV36ExecCtx<'static>,
+        pipeline: GraphicsHandle,
+        mem: &'static mut GuestMemory,
+    }
+
+    fn fixture() -> Fx {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let pipeline = g.allocate_handle();
+        g.rdna2_pipelines.insert(
+            pipeline,
+            Rdna2PipelineEntry {
+                phoenix_v44: None,
+                phoenix_v36_graphics: None,
+                phoenix_v27_roots: None,
+                device,
+                compiled: None,
+                abi: None,
+            },
+        );
+        g.bump_rdna2_pipelines_version();
+        let alloc = g
+            .create_command_allocator(device, CommandListType::Direct)
+            .unwrap();
+        let list = g
+            .create_command_list(device, alloc, CommandListType::Direct)
+            .unwrap();
+        let queue = g
+            .create_command_queue(device, CommandListType::Direct)
+            .unwrap();
+        let buffer_desc = |width: u64| ResourceDesc {
+            dimension: ResourceDimension::Buffer,
+            width,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format_rgba8: false,
+        };
+        let vb = g
+            .create_committed_resource(
+                device,
+                buffer_desc(256),
+                ResourceStates::VERTEX_AND_CONSTANT_BUFFER,
+                None,
+            )
+            .unwrap();
+        let verts: [[f32; 4]; 3] = [
+            [-0.5, -0.5, 0.0, 1.0],
+            [0.5, -0.5, 0.0, 1.0],
+            [0.0, 0.5, 0.0, 1.0],
+        ];
+        let mut vb_data = Vec::new();
+        for v in verts {
+            for x in v {
+                vb_data.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        g.resources.get_mut(&vb).unwrap().data = vb_data;
+        let ib = g
+            .create_committed_resource(
+                device,
+                buffer_desc(256),
+                ResourceStates::INDEX_BUFFER,
+                None,
+            )
+            .unwrap();
+        g.resources.get_mut(&ib).unwrap().data =
+            [0u16, 1, 2].iter().flat_map(|i| i.to_le_bytes()).collect();
+        let arg = g
+            .create_committed_resource(
+                device,
+                buffer_desc(0x20000),
+                ResourceStates::COMMON,
+                Some(ARG),
+            )
+            .unwrap();
+        let count = g
+            .create_committed_resource(device, buffer_desc(256), ResourceStates::COMMON, Some(COUNT))
+            .unwrap();
+        let _ = (arg, count);
+        let mem: &'static mut GuestMemory = Box::leak(Box::new(GuestMemory::new()));
+        mem.map_region(ARG, 0x21000, crate::memory::MemoryPermissions::READ_WRITE)
+            .unwrap();
+        // SAFETY (test fixture): `mem` is leaked for the process and
+        // never freed; the shared handle only reads it while the
+        // owning `Fx` writes between applies (one fixture per test,
+        // no concurrent access to its guest memory).
+        let mem_ro: &'static GuestMemory = unsafe { &*std::ptr::from_ref(mem) };
+        let ctx = PhoenixV36ExecCtx {
+            queue,
+            list,
+            device,
+            list_type: CommandListType::Direct,
+            memory_access: PhoenixV27Memory::ReadOnly(mem_ro),
+            backend_renderer: None,
+            textured_renderer: None,
+            backend_id: GraphicsBackendId::SoftwareReference,
+            rdna2_backend: None,
+            rdna2_geometry_backend: None,
+            rdna2_pipelines_snapshot: g.rdna2_pipelines_snapshot_arc(),
+        };
+        // Stash buffer handles in the list-state factory below via ctx list resources:
+        // arg/count/vb/ib are rediscovered by creation order in state().
+        Fx { g, ctx, pipeline, mem }
+    }
+
+    impl Fx {
+        fn buffers(&self) -> (GraphicsHandle, GraphicsHandle, GraphicsHandle, GraphicsHandle) {
+            // Resources in creation order: vb, ib, arg, count (device entries filtered).
+            let mut vbs: Vec<GraphicsHandle> = self
+                .g
+                .resources
+                .iter()
+                .filter(|(_, r)| r.desc.dimension == ResourceDimension::Buffer)
+                .map(|(h, _)| *h)
+                .collect();
+            vbs.sort_by_key(|h| h.id);
+            (vbs[0], vbs[1], vbs[2], vbs[3])
+        }
+        fn state(&self) -> PhoenixV36ExecState {
+            let (vb, ib, _, _) = self.buffers();
+            let mut st = PhoenixV36ExecState::new();
+            st.active_rdna2_pipeline = Some(self.pipeline);
+            st.vertex_resource = Some(vb);
+            st.vertex_stride = 16;
+            st.index_buffer = Some((ib, 0, IndexFormat::R16Uint));
+            st
+        }
+        fn write_words(&mut self, at: u64, words: &[u32]) {
+            for (i, w) in words.iter().enumerate() {
+                let addr = at + 4 * i as u64;
+                let old = self.mem.read_u32(addr).unwrap_or(0);
+                let _ = old;
+                self.mem.write_u32(addr, *w).unwrap();
+            }
+        }
+        fn apply(&mut self, st: &mut PhoenixV36ExecState, cmd: GraphicsCommand) -> bool {
+            self.g
+                .phoenix_v36_apply_command(&mut self.ctx, st, &cmd, 0)
+                .unwrap()
+        }
+        fn indirect(
+            &self,
+            signature: [u32; 3],
+            max_count: u32,
+            count_buffer: Option<(GraphicsHandle, u64)>,
+            flags: u32,
+            snapshot: Option<GraphicsHandle>,
+        ) -> GraphicsCommand {
+            let (_, _, arg, _) = self.buffers();
+            GraphicsCommand::ExecuteIndirect {
+                signature,
+                max_count,
+                arg_buffer: arg,
+                arg_offset: 0,
+                count_buffer,
+                flags,
+                bound_pipeline_snapshot: snapshot,
+            }
+        }
+    }
+
+    #[test]
+    fn indirect_expansion_count_flags_unbound_and_cap() {
+        // Single test for the process-wide indirect counters (exact
+        // deltas would race a parallel indirect test).
+        let mut fx = fixture();
+        let (_, _, _, count) = fx.buffers();
+        let expanded0 = GraphicsContext::execute_indirect_expanded_count();
+        let dropped0 = GraphicsContext::execute_indirect_dropped_count();
+        let truncated0 = GraphicsContext::execute_indirect_truncated_count();
+        let mut st = fx.state();
+
+        // Hand-derived: two {3 verts, 1 instance, 0, 0} draw records.
+        fx.write_words(ARG, &[3, 1, 0, 0, 3, 1, 0, 0]);
+        let cmd = fx.indirect([16, 0, 0], 2, None, 0, Some(fx.pipeline));
+        assert!(fx.apply(&mut st, cmd));
+        assert_eq!(st.draw_count, 2);
+        assert_eq!(
+            GraphicsContext::execute_indirect_expanded_count(),
+            expanded0 + 2
+        );
+
+        // Count buffer clamps max 10 to the written 1.
+        fx.write_words(COUNT, &[1]);
+        fx.write_words(ARG, &[3, 1, 0, 0]);
+        st.draw_count = 0;
+        let cmd = fx.indirect([16, 0, 0], 10, Some((count, 0)), 0, Some(fx.pipeline));
+        assert!(fx.apply(&mut st, cmd));
+        assert_eq!(st.draw_count, 1);
+        assert_eq!(
+            GraphicsContext::execute_indirect_expanded_count(),
+            expanded0 + 3
+        );
+
+        // Nonzero flags: loud counted drop, nothing drawn.
+        st.draw_count = 0;
+        let cmd = fx.indirect([16, 0, 0], 1, None, 1, Some(fx.pipeline));
+        assert!(fx.apply(&mut st, cmd));
+        assert_eq!(st.draw_count, 0);
+        assert_eq!(
+            GraphicsContext::execute_indirect_dropped_count(),
+            dropped0 + 1
+        );
+
+        // No bound pipeline snapshot: loud counted drop.
+        let cmd = fx.indirect([16, 0, 0], 1, None, 0, None);
+        assert!(fx.apply(&mut st, cmd));
+        assert_eq!(st.draw_count, 0);
+        assert_eq!(
+            GraphicsContext::execute_indirect_dropped_count(),
+            dropped0 + 2
+        );
+
+        // Cap: 4097 records expand exactly 4096, one counted-truncated.
+        let words: Vec<u32> = [3u32, 1, 0, 0].repeat(4097);
+        fx.write_words(ARG, &words);
+        let cmd = fx.indirect(
+            [16, 0, 0],
+            4097,
+            None,
+            0,
+            Some(fx.pipeline),
+        );
+        assert!(fx.apply(&mut st, cmd));
+        assert_eq!(st.draw_count, EXECUTE_INDIRECT_MAX_EXPANSIONS);
+        assert_eq!(
+            GraphicsContext::execute_indirect_expanded_count(),
+            expanded0 + 3 + EXECUTE_INDIRECT_MAX_EXPANSIONS as u64
+        );
+        assert_eq!(
+            GraphicsContext::execute_indirect_truncated_count(),
+            truncated0 + 1
+        );
+    }
+
+    #[test]
+    fn indirect_indexed_and_kind_variants() {
+        let mut fx = fixture();
+        let mut st = fx.state();
+        // One indexed record {3 indices, 1 instance, 0, base 0, 0}.
+        fx.write_words(ARG, &[3, 1, 0, 0, 0]);
+        let cmd = fx.indirect([20, 1, 0], 1, None, 0, Some(fx.pipeline));
+        assert!(fx.apply(&mut st, cmd));
+        assert_eq!(st.draw_count, 1);
+
+        // Type 105 routes to the dispatch arm; zero groups is its no-op.
+        st.draw_count = 0;
+        fx.write_words(ARG, &[0, 1, 1]);
+        let cmd = fx.indirect([12, 105, 0], 1, None, 0, Some(fx.pipeline));
+        assert!(fx.apply(&mut st, cmd));
+        assert_eq!(st.draw_count, 0);
+
+        // Mesh kind 10: counted drop at execution, nothing drawn.
+        fx.write_words(ARG, &[1, 1, 1]);
+        let cmd = fx.indirect([12, 10, 0], 1, None, 0, Some(fx.pipeline));
+        assert!(fx.apply(&mut st, cmd));
+        assert_eq!(st.draw_count, 0);
+
+        // Snapshot/active mismatch: counted drop, nothing drawn.
+        let other = fx.pipeline;
+        st.active_rdna2_pipeline = None;
+        fx.write_words(ARG, &[3, 1, 0, 0]);
+        let cmd = fx.indirect([16, 0, 0], 1, None, 0, Some(other));
+        assert!(fx.apply(&mut st, cmd));
+        assert_eq!(st.draw_count, 0);
     }
 }

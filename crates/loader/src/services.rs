@@ -48,7 +48,7 @@ mod crt_wformat;
 mod crt_wide;
 mod cxx;
 mod cxx_abi;
-mod d3d12_device;
+pub mod d3d12_device;
 mod d3d12_xs_fixture;
 mod d3d_root_blob;
 mod datetime;

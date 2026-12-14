@@ -18,10 +18,13 @@
 // (`phoenix_v36_apply_dispatch`), but no compute program exists for it
 // to run — compute PSO creation in the service layer records a
 // deferred pipeline wrapping a null graphics handle and compiles
-// nothing, and the guest `ListDispatch` slot does not call
-// `cmd_dispatch` at all today (it logs `[dispatch-unrecorded]` and
-// faults) — so the arm counted-drops the dispatch with a per-drop
-// diagnostic instead of running it. `ExecuteIndirect` is likewise
+// nothing, and a guest dispatch reaches the arm only when a bound
+// pipeline was recorded for it (the `ListDispatch` slot resolves the
+// last `SetRdna2Pipeline` on the list via
+// `cmd_dispatch_with_bound_pipeline`; unbound dispatches are counted
+// at record time instead of being recorded) — so the arm
+// counted-drops the dispatch with a per-drop diagnostic instead of
+// running it. `ExecuteIndirect` is likewise
 // unsupported. Metal itself does not impose the 65,535 cap, so the
 // split below is *not* a claim that Metal needs it: it preserves the
 // exact argument arithmetic a future executor must apply if it
@@ -99,7 +102,69 @@ pub fn split_compute_dispatch(
         }
     })
 }
+
+/// Console `DispatchX` flag bit (0x20, `USE_THREAD_DIMENSIONS` per
+/// Xbox/AMD PM4 research): the dispatch arguments are thread counts,
+/// not thread-group counts.
+///
+/// No `DispatchX` service slot exists in-tree today (grep of
+/// `crates/loader/src/services` finds no `DispatchX` entry; the only
+/// in-tree mentions are unrelated DBT comments), so no caller feeds
+/// flags through this yet — this constant and
+/// [`console_dispatchx_groups`] are the conversion a future slot must
+/// use instead of recording thread counts as groups.
+pub const CONSOLE_DISPATCHX_USE_THREAD_DIMENSIONS: u32 = 0x20;
+
+/// Convert console `DispatchX` dimensions to thread-group counts.
+///
+/// Without [`CONSOLE_DISPATCHX_USE_THREAD_DIMENSIONS`] the dimensions
+/// are already group counts and pass through verbatim. With the bit
+/// set they are thread counts, converted per axis by ceiling division
+/// by that axis's PSO numthreads (`ceil(count / threads)`, so a
+/// partial final group still runs: 100 threads at 32 threads/group is
+/// 4 groups). Unknown numthreads (`None`) or a zero numthreads axis
+/// fails closed with `None`: the caller must not record the dispatch
+/// (counted-drop and log instead), never guess a group size. The
+/// converted counts are ordinary group counts afterwards, so a
+/// >65,535-group result lands in the same verbatim recording and
+/// [`split_compute_dispatch`] execution arithmetic as `Dispatch`.
+pub fn console_dispatchx_groups(
+    counts: [u32; 3],
+    flags: u32,
+    numthreads: Option<[u32; 3]>,
+) -> Option<[u32; 3]> {
+    if flags & CONSOLE_DISPATCHX_USE_THREAD_DIMENSIONS == 0 {
+        return Some(counts);
+    }
+    let threads = numthreads?;
+    if threads.iter().any(|&n| n == 0) {
+        return None;
+    }
+    let mut groups = [0u32; 3];
+    for axis in 0..3 {
+        let ceil = (u64::from(counts[axis]) + u64::from(threads[axis]) - 1)
+            / u64::from(threads[axis]);
+        groups[axis] = u32::try_from(ceil).ok()?;
+    }
+    Some(groups)
+}
 // === END PHOENIX-COMPUTE-SPLIT REGION (arguments) ===
+
+/// Outcome of [`GraphicsContext::cmd_dispatch_with_bound_pipeline`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoundDispatchOutcome {
+    /// A `Dispatch` command naming the bound pipeline was recorded
+    /// with the guest's verbatim group counts.
+    Recorded,
+    /// No pipeline was bound on the list (no recorded
+    /// `SetRdna2Pipeline`, or a provisioned-DXIL pipeline bind was the
+    /// latest pipeline bind): nothing was recorded. A nonzero dispatch
+    /// was counted and logged at record time by
+    /// `GraphicsContext::note_record_time_unbound_dispatch`; a
+    /// zero-group dispatch is a no-op and is not counted, mirroring
+    /// the execution arm.
+    Unbound,
+}
 
 /// Unrestricted depth bounds: every fragment depth in `[0.0, 1.0]` passes,
 /// which is the default recorded by `cmd_set_depth_bounds` callers and the
@@ -552,6 +617,21 @@ impl GraphicsContext {
         num_bytes: u64,
         live: bool,
     ) -> Result<(), GraphicsError> {
+        // PHOENIX-DMA-COPY-TRACE: buffer-region copies record and execute
+        // without any log line, so a DMA transport into a descriptor-heap
+        // guest span (e.g. resource 600 at the rotating CBV cursor offset)
+        // cannot be excluded from a run log alone. Log every recorded copy
+        // under the same gate as the descriptor-copy traces.
+        if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+            static DMA_COPY_TRACE: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            if DMA_COPY_TRACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 256 {
+                eprintln!(
+                    "[PHOENIX-DMACOPY] list={} dst={} dst_offset={} src={} src_offset={} bytes={} live={}",
+                    list.id, dst.id, dst_offset, src.id, src_offset, num_bytes, live
+                );
+            }
+        }
         let cmd_list = self
             .command_lists
             .get_mut(&list)
@@ -909,6 +989,164 @@ impl GraphicsContext {
         Ok(())
     }
 
+    /// Record a guest `Dispatch` (COM `ID3D12CommandList::Dispatch`:
+    /// thread-group counts only, no pipeline argument) against the
+    /// pipeline currently bound on `list`.
+    ///
+    /// The bound pipeline is the last pipeline bind recorded on the
+    /// list, mirroring how the bound state reads at execution: a
+    /// recorded `SetRdna2Pipeline` supplies the pipeline;
+    /// `SetProvisionedDxilPipeline` is a bind too, but it names no
+    /// `Rdna2PipelineEntry`, so a dispatch after only that bind is
+    /// unbound here. Outcomes:
+    ///
+    /// * bound: delegates to [`Self::cmd_dispatch`] (same device and
+    ///   recording validation, counts recorded verbatim, unsplit) and
+    ///   returns [`BoundDispatchOutcome::Recorded`];
+    /// * unbound: records nothing and returns
+    ///   [`BoundDispatchOutcome::Unbound`]. A dispatch asking for work
+    ///   (no zero dimension) is counted and logged at record time via
+    ///   [`Self::note_record_time_unbound_dispatch`] — never a silent
+    ///   drop, and never an error: the guest call succeeds and the
+    ///   rest of the list still records and submits. A zero-group
+    ///   dispatch asks for no work and is not counted, mirroring the
+    ///   execution arm in `submit_sync.rs`;
+    /// * unknown list or a list that is not recording: the same
+    ///   `GraphicsError` [`Self::cmd_dispatch`] returns.
+    pub fn cmd_dispatch_with_bound_pipeline(
+        &mut self,
+        list: GraphicsHandle,
+        group_count_x: u32,
+        group_count_y: u32,
+        group_count_z: u32,
+    ) -> Result<BoundDispatchOutcome, GraphicsError> {
+        let bound = {
+            let cl = self
+                .command_lists
+                .get(&list)
+                .ok_or(GraphicsError::InvalidCommandListHandle)?;
+            if !cl.is_recording {
+                return Err(GraphicsError::CommandListNotRecording);
+            }
+            Self::bound_pipeline_bind(&cl.commands)
+        };
+        let Some(pipeline) = bound.flatten() else {
+            if group_count_x != 0 && group_count_y != 0 && group_count_z != 0 {
+                Self::note_record_time_unbound_dispatch(
+                    list,
+                    [group_count_x, group_count_y, group_count_z],
+                );
+            }
+            return Ok(BoundDispatchOutcome::Unbound);
+        };
+        self.cmd_dispatch(list, pipeline, group_count_x, group_count_y, group_count_z)?;
+        Ok(BoundDispatchOutcome::Recorded)
+    }
+
+    /// Last pipeline bind recorded on `commands`, as an outer `Some`
+    /// when any pipeline bind exists: `Some(Some(pipeline))` for an
+    /// Rdna2 bind, `Some(None)` when a provisioned-DXIL bind was
+    /// latest (it names no `Rdna2PipelineEntry`). Shared by the bound
+    /// dispatch and bound indirect snapshots so both read the same
+    /// bound state the executor replays.
+    fn bound_pipeline_bind(commands: &[GraphicsCommand]) -> Option<Option<GraphicsHandle>> {
+        commands.iter().rev().find_map(|command| match command {
+            GraphicsCommand::SetRdna2Pipeline { pipeline } => Some(Some(*pipeline)),
+            GraphicsCommand::SetProvisionedDxilPipeline { .. } => Some(None),
+            _ => None,
+        })
+    }
+
+    /// Minimum stride (record bytes) for an admitted single-argument
+    /// indirect signature kind, mirroring `clxxix_command_bytes` in
+    /// `services/d3d12_device/query_signature.rs` (the only in-tree
+    /// layout evidence): 0 draw 16, 1 indexed draw 20, 2 dispatch 12,
+    /// 105 console dispatch 12, 10 dispatch mesh 12.
+    fn indirect_record_bytes(kind: u32) -> Option<u32> {
+        match kind {
+            0 => Some(16),
+            1 => Some(20),
+            2 | 10 | 105 => Some(12),
+            _ => None,
+        }
+    }
+
+    /// Record a guest `ExecuteIndirect` verbatim (COM slots 59/61:
+    /// `this, signature, max_count, arg_buffer, arg_offset,
+    /// count_buffer, count_offset`). No argument or count bytes are
+    /// read here: they may be written by earlier GPU work, so a
+    /// CPU-time snapshot would be wrong. Execution reads them in list
+    /// order (see `handles.rs` / `submit_sync.rs`).
+    ///
+    /// `signature` is the stored descriptor `[stride, kind, node]`;
+    /// only the single-argument kinds admitted at creation
+    /// (`indirect_record_bytes`) record. Multi-argument/root-signature
+    /// signatures cannot reach here: creation refuses them, and their
+    /// record layout is not provable in-tree, so none is invented.
+    /// Buffer resources must exist, belong to the list's device and be
+    /// buffers. The bound pipeline snapshot is the last recorded
+    /// pipeline bind (`None` if none or a DXIL bind was latest); an
+    /// unbound snapshot still records (the call is void like
+    /// `Dispatch`) and execution counted-drops it loudly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cmd_execute_indirect(
+        &mut self,
+        list: GraphicsHandle,
+        signature: [u32; 3],
+        max_count: u32,
+        arg_buffer: GraphicsHandle,
+        arg_offset: u64,
+        count_buffer: Option<(GraphicsHandle, u64)>,
+        flags: u32,
+    ) -> Result<(), GraphicsError> {
+        let [stride, kind, _node] = signature;
+        let cl = self
+            .command_lists
+            .get(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if !cl.is_recording {
+            return Err(GraphicsError::CommandListNotRecording);
+        }
+        let device = cl.device;
+        let bound_pipeline_snapshot = Self::bound_pipeline_bind(&cl.commands).flatten();
+        let Some(record_bytes) = Self::indirect_record_bytes(kind) else {
+            return Err(GraphicsError::Unsupported(
+                "execute-indirect signature kind is not a single-argument admitted kind",
+            ));
+        };
+        if stride < record_bytes || stride % 4 != 0 {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        for buffer in std::iter::once(arg_buffer).chain(count_buffer.map(|(b, _)| b)) {
+            let res = self
+                .resources
+                .get(&buffer)
+                .ok_or(GraphicsError::InvalidResourceHandle)?;
+            if res.device != device {
+                return Err(GraphicsError::Unsupported(
+                    "indirect buffer belongs to another device",
+                ));
+            }
+            if res.desc.dimension != ResourceDimension::Buffer {
+                return Err(GraphicsError::InvalidDescriptor);
+            }
+        }
+        let cl = self
+            .command_lists
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        cl.commands.push(GraphicsCommand::ExecuteIndirect {
+            signature,
+            max_count,
+            arg_buffer,
+            arg_offset,
+            count_buffer,
+            flags,
+            bound_pipeline_snapshot,
+        });
+        Ok(())
+    }
+
     /// Create a committed single-level 2D texture (`CreateCommittedResource`
     /// with a texture format). `format` is a DXGI code: `R8G8B8A8_UNORM` (28)
     /// or `BC1_UNORM` (71). BC1 sizes must be multiples of four.
@@ -961,15 +1199,19 @@ impl GraphicsContext {
         if mip_levels == 0 || mip_levels > MAX_TEXTURE_MIP_LEVELS.min(full_chain) {
             return Err(GraphicsError::Unsupported("mip levels"));
         }
-        if format == TextureFormat::Bc1Unorm
-            && (0..mip_levels).any(|level| {
-                let (width, height) = TextureFormat::level_extent(width, height, level);
-                !width.is_multiple_of(4) || !height.is_multiple_of(4)
-            })
-        {
-            return Err(GraphicsError::Unsupported(
-                "BC1 size not a multiple of four",
-            ));
+        if matches!(
+            format,
+            TextureFormat::Bc1Unorm | TextureFormat::Bc3Unorm | TextureFormat::Bc7Unorm
+        ) && (0..mip_levels).any(|level| {
+            let (width, height) = TextureFormat::level_extent(width, height, level);
+            !width.is_multiple_of(4) || !height.is_multiple_of(4)
+        }) {
+            return Err(GraphicsError::Unsupported(match format {
+                TextureFormat::Bc1Unorm => "BC1 size not a multiple of four",
+                TextureFormat::Bc3Unorm => "BC3 size not a multiple of four",
+                TextureFormat::Bc7Unorm => "BC7 size not a multiple of four",
+                _ => "BC size not a multiple of four",
+            }));
         }
         let handle = self.allocate_handle();
         self.resources.insert(
@@ -987,6 +1229,7 @@ impl GraphicsContext {
                 },
                 state: initial_state,
                 guest_backing_addr: guest_addr,
+                guest_borrowed: false,
                 data: vec![0; format.level_offset(width, height, mip_levels)],
                 shadow_len: format.level_offset(width, height, mip_levels) as u64,
                 texture_format: Some(format),
@@ -1005,6 +1248,8 @@ impl GraphicsContext {
                     TextureFormat::R8Uint => 62,
                     TextureFormat::R32Uint => DXGI_FORMAT_R32_UINT,
                     TextureFormat::Bc1Unorm => DXGI_FORMAT_BC1_UNORM,
+                    TextureFormat::Bc3Unorm => DXGI_FORMAT_BC3_UNORM,
+                    TextureFormat::Bc7Unorm => DXGI_FORMAT_BC7_UNORM,
                     TextureFormat::Rgba16Float => 10,
                     TextureFormat::Rg16Float => 34,
                     TextureFormat::Rg16Unorm => 35,
@@ -1309,6 +1554,20 @@ impl GraphicsContext {
         src_index: u32,
         count: u32,
     ) -> Result<(), GraphicsError> {
+        if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+            static COPYDESC_TRACE: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            if COPYDESC_TRACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 256 {
+                let src_kind = self
+                    .descriptor_heaps
+                    .get(&src_heap.id)
+                    .and_then(|h| h.slots.get(src_index as usize));
+                eprintln!(
+                    "[PHOENIX-COPYDESC] dst=({}, {}) src=({}, {}) count={} src_kind={:?}",
+                    dst_heap.id, dst_index, src_heap.id, src_index, count, src_kind
+                );
+            }
+        }
         let source = self.descriptor_heap(src_heap)?;
         let source_len = source.slots.len();
         let source_type = source.heap_type;
@@ -1406,6 +1665,22 @@ impl GraphicsContext {
         &mut self,
         copies: &[(GraphicsHandle, u32, GraphicsHandle, u32)],
     ) -> Result<(), GraphicsError> {
+        if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+            static COPYMULTI_TRACE: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            for &(dh, di, sh, si) in copies {
+                if COPYMULTI_TRACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 256 {
+                    let src_kind = self
+                        .descriptor_heaps
+                        .get(&sh.id)
+                        .and_then(|h| h.slots.get(si as usize));
+                    eprintln!(
+                        "[PHOENIX-COPYMULTI] dst=({}, {}) src=({}, {}) src_kind={:?}",
+                        dh.id, di, sh.id, si, src_kind
+                    );
+                }
+            }
+        }
         if copies.is_empty() {
             return Ok(());
         }
@@ -1507,15 +1782,22 @@ impl GraphicsContext {
         }
         let shared = bare / u64::from(DESCRIPTOR_HANDLE_INCREMENT);
         if bare >> 32 == 0 {
+            // Live pooled ranges can overlap when a destroyed maximal
+            // heap's range is reused by a later heap while a stale heap
+            // still spans it; the segment with the largest range base at
+            // or below the shared index is the current owner. (Observed
+            // live: a table base in heap 1047 slot 18 decoded into heap
+            // 601 slot 401272 by first-match iteration.)
             return self
                 .descriptor_heaps
                 .values()
-                .find(|heap| {
+                .filter(|heap| {
                     heap.range_base.is_some_and(|base| {
                         let base = u64::from(base);
                         shared >= base && shared < base + heap.slots.len() as u64
                     })
                 })
+                .max_by_key(|heap| heap.range_base.unwrap())
                 .map(|heap| {
                     (
                         heap.handle,
@@ -1554,13 +1836,18 @@ impl GraphicsContext {
             && value.is_multiple_of(u64::from(DESCRIPTOR_HANDLE_INCREMENT))
         {
             let shared = value / u64::from(DESCRIPTOR_HANDLE_INCREMENT);
-            if let Some(heap) = self.descriptor_heaps.values().find(|heap| {
-                heap.cpu_base.is_none()
-                    && heap.range_base.is_some_and(|base| {
-                        let base = u64::from(base);
-                        shared >= base && shared < base + heap.slots.len() as u64
-                    })
-            }) {
+            if let Some(heap) = self
+                .descriptor_heaps
+                .values()
+                .filter(|heap| {
+                    heap.cpu_base.is_none()
+                        && heap.range_base.is_some_and(|base| {
+                            let base = u64::from(base);
+                            shared >= base && shared < base + heap.slots.len() as u64
+                        })
+                })
+                .max_by_key(|heap| heap.range_base.unwrap())
+            {
                 return Some((
                     heap.handle,
                     (shared - u64::from(heap.range_base.unwrap())) as u32,
@@ -1618,6 +1905,22 @@ impl GraphicsContext {
             );
         }
         heap.revision = heap.revision.saturating_add(1);
+        // SRV seeding (CBV seeding lives in its contract fn): associate
+        // the slot with its encoded record so a plain-store copy of the
+        // published record adopts this descriptor at the draw. Covers
+        // texture SRVs (console encoding) and resource-backed buffer
+        // SRVs (Xenora-private encoding); no-op for shapes with no
+        // evidenced encoding.
+        if matches!(
+            descriptor,
+            Descriptor::Srv { .. }
+                | Descriptor::RawBufferSrv { .. }
+                | Descriptor::R16UintBufferSrv { .. }
+                | Descriptor::R32UintBufferSrv { .. }
+                | Descriptor::R8UintBufferSrv { .. }
+        ) {
+            self.seed_descriptor_guest_record(dest);
+        }
         Ok(())
     }
 
@@ -3067,7 +3370,16 @@ impl GraphicsContext {
                 size: desc.size_bytes,
             },
             Some(device),
-        )
+        )?;
+        // Seed the re-mirror association with the encoded console record
+        // (handles.rs). This layer holds no guest memory, so it cannot
+        // publish the record bytes themselves; the service layer that
+        // owns the guest thread's memory writes them via
+        // `descriptor_guest_record`. Seeding alone only makes a later
+        // plain-store copy of this slot adoptable once its guest bytes
+        // actually read back equal.
+        self.seed_descriptor_guest_record(dest);
+        Ok(())
     }
 
     /// `CreateUnorderedAccessView` into a `CBV_SRV_UAV` heap slot.
@@ -3953,6 +4265,205 @@ mod dispatch_recording_tests {
         );
         assert!(g.command_lists[&list].commands.is_empty());
     }
+
+    #[test]
+    fn bound_dispatch_records_pipeline_and_verbatim_counts() {
+        // The guest `ListDispatch` shape: counts only, pipeline from
+        // the last recorded pipeline bind on the list.
+        let mut g = GraphicsContext::new();
+        let (list, pipeline, _, _) = setup(&mut g);
+        g.cmd_set_pipeline_state(list, pipeline).unwrap();
+        assert_eq!(
+            g.cmd_dispatch_with_bound_pipeline(list, 129_600, 1, 1),
+            Ok(BoundDispatchOutcome::Recorded)
+        );
+        assert_eq!(g.command_lists[&list].commands.len(), 2);
+        assert!(matches!(
+            g.command_lists[&list].commands.last(),
+            Some(GraphicsCommand::Dispatch {
+                pipeline: named,
+                group_count_x: 129_600,
+                group_count_y: 1,
+                group_count_z: 1,
+            }) if *named == pipeline
+        ));
+    }
+
+    #[test]
+    fn unbound_dispatch_is_counted_drop_not_error_and_records_nothing() {
+        let mut g = GraphicsContext::new();
+        let (list, pipeline, _, _) = setup(&mut g);
+        let before = GraphicsContext::dropped_unbound_compute_dispatch_count();
+        let groups_before = GraphicsContext::dropped_unbound_compute_group_count();
+
+        // No pipeline bound: success (no fault), nothing recorded,
+        // counted once with its 2*3*4 requested groups.
+        assert_eq!(
+            g.cmd_dispatch_with_bound_pipeline(list, 2, 3, 4),
+            Ok(BoundDispatchOutcome::Unbound)
+        );
+        assert!(g.command_lists[&list].commands.is_empty());
+        assert_eq!(
+            GraphicsContext::dropped_unbound_compute_dispatch_count(),
+            before + 1
+        );
+        assert_eq!(
+            GraphicsContext::dropped_unbound_compute_group_count(),
+            groups_before + 24
+        );
+
+        // Zero groups asks for no work: still unbound, not counted.
+        assert_eq!(
+            g.cmd_dispatch_with_bound_pipeline(list, 0, 1, 1),
+            Ok(BoundDispatchOutcome::Unbound)
+        );
+        assert_eq!(
+            GraphicsContext::dropped_unbound_compute_dispatch_count(),
+            before + 1
+        );
+
+        // A provisioned-DXIL bind as the latest pipeline bind names no
+        // Rdna2 pipeline, so an earlier Rdna2 bind does not revive it.
+        g.cmd_set_pipeline_state(list, pipeline).unwrap();
+        g.command_lists
+            .get_mut(&list)
+            .unwrap()
+            .commands
+            .push(GraphicsCommand::SetProvisionedDxilPipeline { id: 0 });
+        let recorded = g.command_lists[&list].commands.len();
+        assert_eq!(
+            g.cmd_dispatch_with_bound_pipeline(list, 1, 1, 1),
+            Ok(BoundDispatchOutcome::Unbound)
+        );
+        assert_eq!(g.command_lists[&list].commands.len(), recorded);
+
+        // Unknown and closed lists keep the cmd_dispatch errors.
+        assert_eq!(
+            g.cmd_dispatch_with_bound_pipeline(GraphicsHandle::NULL, 1, 1, 1),
+            Err(GraphicsError::InvalidCommandListHandle)
+        );
+        g.close_command_list(list).unwrap();
+        assert_eq!(
+            g.cmd_dispatch_with_bound_pipeline(list, 1, 1, 1),
+            Err(GraphicsError::CommandListNotRecording)
+        );
+    }
+}
+
+#[cfg(test)]
+mod execute_indirect_recording_tests {
+    use super::*;
+
+    fn buffer(g: &mut GraphicsContext, device: GraphicsHandle) -> GraphicsHandle {
+        g.create_committed_resource(
+            device,
+            ResourceDesc {
+                dimension: ResourceDimension::Buffer,
+                width: 4096,
+                height: 1,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format_rgba8: false,
+            },
+            ResourceStates::COMMON,
+            None,
+        )
+        .unwrap()
+    }
+
+    fn setup(g: &mut GraphicsContext) -> (GraphicsHandle, GraphicsHandle) {
+        let device = g.create_device().unwrap();
+        let pipeline = g.allocate_handle();
+        g.rdna2_pipelines.insert(
+            pipeline,
+            Rdna2PipelineEntry {
+                phoenix_v44: None,
+                phoenix_v36_graphics: None,
+                phoenix_v27_roots: None,
+                device,
+                compiled: None,
+                abi: None,
+            },
+        );
+        g.bump_rdna2_pipelines_version();
+        let alloc = g
+            .create_command_allocator(device, CommandListType::Direct)
+            .unwrap();
+        let list = g
+            .create_command_list(device, alloc, CommandListType::Direct)
+            .unwrap();
+        (list, pipeline)
+    }
+
+    #[test]
+    fn execute_indirect_records_verbatim_with_bound_snapshot() {
+        let mut g = GraphicsContext::new();
+        let (list, pipeline) = setup(&mut g);
+        let device = g.command_lists[&list].device;
+        let args = buffer(&mut g, device);
+        let count = buffer(&mut g, device);
+        g.cmd_set_pipeline_state(list, pipeline).unwrap();
+        g.cmd_execute_indirect(list, [20, 1, 0], 7, args, 32, Some((count, 8)), 0)
+            .unwrap();
+        assert!(matches!(
+            g.command_lists[&list].commands.last(),
+            Some(GraphicsCommand::ExecuteIndirect {
+                signature: [20, 1, 0],
+                max_count: 7,
+                arg_buffer,
+                arg_offset: 32,
+                count_buffer: Some((count_buffer, 8)),
+                flags: 0,
+                bound_pipeline_snapshot: Some(snapshot),
+            }) if *arg_buffer == args && *count_buffer == count && *snapshot == pipeline
+        ));
+
+        // No pipeline bound yet on a fresh list: snapshot is None, the
+        // call still records (execution counted-drops it loudly).
+        let mut g2 = GraphicsContext::new();
+        let (list2, _) = setup(&mut g2);
+        let device2 = g2.command_lists[&list2].device;
+        let args2 = buffer(&mut g2, device2);
+        g2.cmd_execute_indirect(list2, [12, 105, 0], 3, args2, 0, None, 5)
+            .unwrap();
+        assert!(matches!(
+            g2.command_lists[&list2].commands.last(),
+            Some(GraphicsCommand::ExecuteIndirect {
+                signature: [12, 105, 0],
+                flags: 5,
+                bound_pipeline_snapshot: None,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn execute_indirect_rejects_unadmitted_shapes() {
+        let mut g = GraphicsContext::new();
+        let (list, _) = setup(&mut g);
+        let device = g.command_lists[&list].device;
+        let args = buffer(&mut g, device);
+        // Unknown kind (multi-arg layouts have no in-tree record layout).
+        assert!(
+            g.cmd_execute_indirect(list, [16, 99, 0], 1, args, 0, None, 0)
+                .is_err()
+        );
+        // Stride below the kind's record size.
+        assert!(
+            g.cmd_execute_indirect(list, [12, 0, 0], 1, args, 0, None, 0)
+                .is_err()
+        );
+        // Unknown arg buffer.
+        assert!(g
+            .cmd_execute_indirect(list, [16, 0, 0], 1, GraphicsHandle::NULL, 0, None, 0)
+            .is_err());
+        assert!(g.command_lists[&list].commands.is_empty());
+        g.close_command_list(list).unwrap();
+        assert_eq!(
+            g.cmd_execute_indirect(list, [16, 0, 0], 1, args, 0, None, 0),
+            Err(GraphicsError::CommandListNotRecording)
+        );
+    }
 }
 
 // === PHOENIX-COMPUTE-SPLIT REGION (tests) ===
@@ -4074,6 +4585,67 @@ mod compute_dispatch_split_tests {
             Err(GraphicsError::CommandListNotRecording)
         );
         assert_eq!(g.command_lists[&list].commands.len(), 1);
+    }
+
+    #[test]
+    fn dispatchx_thread_dimensions_convert_by_ceiling_division() {
+        // Hand-derived: 100 threads at 32 threads/group needs
+        // ceil(100/32) = 4 groups (3 full groups cover 96 threads, the
+        // 4th runs the tail); 1 thread needs 1 group on each other axis.
+        assert_eq!(
+            console_dispatchx_groups(
+                [100, 1, 1],
+                CONSOLE_DISPATCHX_USE_THREAD_DIMENSIONS,
+                Some([32, 32, 32]),
+            ),
+            Some([4, 1, 1])
+        );
+        // Exact multiples convert exactly; zero threads stay zero groups.
+        assert_eq!(
+            console_dispatchx_groups(
+                [64, 0, 33],
+                CONSOLE_DISPATCHX_USE_THREAD_DIMENSIONS,
+                Some([32, 32, 32]),
+            ),
+            Some([2, 0, 2])
+        );
+        // Without the flag the dimensions are already group counts,
+        // verbatim, and numthreads is not consulted.
+        assert_eq!(
+            console_dispatchx_groups([100, 1, 1], 0, None),
+            Some([100, 1, 1])
+        );
+        // With the flag, unknown numthreads fails closed, as does a zero
+        // numthreads axis: the caller must not record the dispatch.
+        assert_eq!(
+            console_dispatchx_groups(
+                [100, 1, 1],
+                CONSOLE_DISPATCHX_USE_THREAD_DIMENSIONS,
+                None,
+            ),
+            None
+        );
+        assert_eq!(
+            console_dispatchx_groups(
+                [100, 1, 1],
+                CONSOLE_DISPATCHX_USE_THREAD_DIMENSIONS,
+                Some([32, 0, 32]),
+            ),
+            None
+        );
+        // A converted result is an ordinary group count afterwards: a
+        // 129,600-group result lands in the same split arithmetic
+        // `cmd_dispatch` records verbatim (4 * 32,400 threads at 32 per
+        // group is the 129,600-group shape from the tests above).
+        let groups = console_dispatchx_groups(
+            [4_147_200, 32, 32],
+            CONSOLE_DISPATCHX_USE_THREAD_DIMENSIONS,
+            Some([32, 32, 32]),
+        )
+        .unwrap();
+        assert_eq!(groups, [129_600, 1, 1]);
+        let parts = split_compute_dispatch(groups[0], groups[1], groups[2]);
+        assert_eq!(xs(&parts)[..2], [65_535, 64_065]);
     }
 }
 // === END PHOENIX-COMPUTE-SPLIT REGION (tests) ===

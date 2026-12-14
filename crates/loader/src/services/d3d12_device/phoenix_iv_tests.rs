@@ -982,6 +982,18 @@ mod phoenix_iv_tests {
         raw[32..36].copy_from_slice(&1u32.to_le_bytes());
         raw[24..28].copy_from_slice(&0u32.to_le_bytes());
         assert!(cxliii_parse_raw_srv(&raw).is_none());
+
+        // PHOENIX_V82: the boot flow was measured creating the same
+        // 32-element R32 raw view at a second base with extension word
+        // 0x3ff, which the earlier predicate refused. The word is not
+        // interpreted, so it parses exactly like 0 and 0xffff; a value
+        // outside the observed set still refuses.
+        raw[24..28].copy_from_slice(&32u32.to_le_bytes());
+        raw[36..40].copy_from_slice(&0x3ffu32.to_le_bytes());
+        raw[40..48].copy_from_slice(&0x1d1d36de20u64.to_le_bytes());
+        assert_eq!(cxliii_parse_raw_srv(&raw), Some((0x1d1d36de20, 0, 32)));
+        raw[36..40].copy_from_slice(&0x3feu32.to_le_bytes());
+        assert!(cxliii_parse_raw_srv(&raw).is_none());
     }
 
     #[test]

@@ -1135,6 +1135,59 @@ fn phoenix_v59_masks_lift(){
 
 #[cfg(test)]
 #[test]
+fn phoenix_exec_pending_materializes_intervening_writes(){
+    // Measured 709-PS sequence (offsets in comments): maskpair save,
+    // v_cmpx_lt_f32 sets EXEC, pure-VGPR chain under the pending
+    // predicate, s_andn2_b64 exec,s[0:1],exec flips it, one more
+    // masked write, EXEC restore. Intervening writes must lift as
+    // LaneSelect(pending, old, new) so predicate-off lanes keep the
+    // pre-cmpx value; the exported v2 is the complement-phase write
+    // selected by the andn2 combined predicate.
+    let words=|ws:&[u32]|ws.iter().flat_map(|w|w.to_le_bytes()).collect::<Vec<_>>();
+    let code=words(&[
+        0x0e0402f2, // (prologue) v_mov_b32 v2, 1.0
+        0x0e0802f2, // (prologue) v_mov_b32 v4, 1.0
+        0xbe80047e, // @4000 s_mov_b64 s[0:1], exec
+        0x7c2204ff, 0x3b4d2e1c, // @4004 v_cmpx_lt_f32 lit, v4
+        0x7e044f02, // @4012 v_log_f32 v2, v2
+        0xbe8203ff, 0x3f870a3d, // @4016 s_mov_b32 s2, lit
+        0x0e0404ff, 0x3ed55555, // @4024 v_mov_b32 v2, lit
+        0x7e044b02, // @4032 v_exp_f32 v2, v2
+        0xd54b0002, 0x03fc0502, 0xbd6147ae, // @4036 v_fma_f32 v2, v2, s2, lit (12B)
+        0x8afe7e00, // @4048 s_andn2_b64 exec, s[0:1], exec
+        0x0e0404ff, 0x414eb852, // @4052 v_mov_b32 v2, lit
+        0xbefe0400, // @4060 s_mov_b64 exec, s[0:1]
+        0xf8001c0f, 0x00000202, // exp mrt0, v2, v2 (done)
+        0xbf810000,
+    ]);
+    let nodes=xenora_decoder::decode(Architecture::Gfx1030,&code).unwrap();
+    let ir=lift(Stage::Pixel,&nodes,code.len(),&GraphicsAbi::default(),false).unwrap();
+    let pred_idx=ir.values.iter().position(|(_,o)|matches!(o,Op::F32Predicate(xenora_decoder::VectorCompareOp::CmpLtF32,_,_))).expect("cmpx predicate");
+    assert!(ir.values.iter().any(|(_,o)|matches!(o,Op::LaneSelect(p,_,_) if p.0==pred_idx)),"intervening write materialized on cmpx predicate: {:?}",ir.values);
+    // The complement-phase write (@4052 literal) is selected by the
+    // andn2 combined predicate (a MinF32 binary), and the exported
+    // color carries that same selected value.
+    assert!(ir.values.iter().any(|(_,o)|matches!(o,Op::LaneSelect(p,_,n)
+        if matches!(ir.values[p.0].1,Op::Binary(Binary::Vector(xenora_decoder::VectorBinary::MinF32),_,_))
+        && (matches!(ir.values[n.0].1,Op::Constant(0x414eb852))
+            || matches!(&ir.values[n.0].1,Op::IntegerBinary(_,a,b) if matches!(ir.values[a.0].1,Op::Constant(0x414eb852)) || matches!(ir.values[b.0].1,Op::Constant(0x414eb852)))))),"complement-phase select structure: {:?}",ir.values);
+    let exported=ir.colors[0].as_ref().expect("color export");
+    assert!(matches!(&ir.values[exported.values[0].0].1,Op::ExportHalf(v,false) if matches!(ir.values[v.0].1,Op::LaneSelect(..))),"exported v2 is the materialized select: {:?}",ir.values[exported.values[0].0].1);
+    // Negative: an intervening write whose destination has no
+    // pre-bound value rejects (no invented zero). Constructed log
+    // word 0x7e124f04 = v_log_f32 v9, v4 (dst9 never defined).
+    let bad=words(&[0x0e0802f2,0x7c2204ff,0x3b4d2e1c,0x7e124f04,0xbf880002,0xbf800000,0xbf800000,0xf8001c0f,0x00000404,0xbf810000]);
+    let bad_nodes=xenora_decoder::decode(Architecture::Gfx1030,&bad).unwrap();
+    assert!(lift(Stage::Pixel,&bad_nodes,bad.len(),&GraphicsAbi::default(),false).is_err(),"unbound intervening write must reject");
+    // Negative: an EXEC-pair writer that is not a consumer breaks
+    // immediacy (s_mov_b32 s126, 0 between compare and branch).
+    let bad2=words(&[0x0e0802f2,0x7da40704,0xbefe0380,0xbf880002,0xbf800000,0xbf800000,0xf800180f,0x04040404,0xbf810000]);
+    let bad2_nodes=xenora_decoder::decode(Architecture::Gfx1030,&bad2).unwrap();
+    assert!(lift(Stage::Pixel,&bad2_nodes,bad2.len(),&GraphicsAbi::default(),false).is_err(),"EXEC writer while pending must reject");
+}
+
+#[cfg(test)]
+#[test]
 fn phoenix_v60_indexed_cbv_lift(){
     let abi=GraphicsAbi{constant_buffers:vec![ConstantBuffer{slot:1,size:65536}],scalar_buffers:vec![ScalarBuffer{sgpr:0,slot:1}],indexed_cbvs:vec![0],..GraphicsAbi::default()};
     let n=|offset,byte_len,instruction|DecodedInstruction{offset,byte_len,instruction};

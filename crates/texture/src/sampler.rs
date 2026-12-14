@@ -64,6 +64,8 @@ pub enum SamplerError {
     InvalidTextureDimensions,
     /// Texture mip count is zero.
     InvalidTextureMipCount,
+    /// Maximum anisotropy is outside 1..=16.
+    InvalidMaxAnisotropy,
 }
 
 impl fmt::Display for SamplerError {
@@ -75,6 +77,7 @@ impl fmt::Display for SamplerError {
             Self::MipOutOfBounds => write!(f, "selected mip or lod exceeds texture mip count"),
             Self::InvalidTextureDimensions => write!(f, "invalid texture dimensions"),
             Self::InvalidTextureMipCount => write!(f, "texture mip count must be at least 1"),
+            Self::InvalidMaxAnisotropy => write!(f, "max_anisotropy must be between 1 and 16"),
         }
     }
 }
@@ -129,6 +132,9 @@ pub struct SamplerDesc {
     /// The colour read outside the texture when an address mode reads the
     /// border.
     pub border_color: BorderColor,
+    /// Maximum anisotropy samples (1..=16); read by anisotropic filters
+    /// only, 1 (isotropic) otherwise.
+    pub max_anisotropy: u32,
 }
 
 impl Default for SamplerDesc {
@@ -150,6 +156,7 @@ impl SamplerDesc {
             max_lod: f32::MAX,
             explicit_mip: None,
             border_color: BorderColor::TransparentBlack,
+            max_anisotropy: 1,
         }
     }
 
@@ -174,6 +181,9 @@ impl SamplerDesc {
             || self.min_lod > self.max_lod
         {
             return Err(SamplerError::InvalidLodRange);
+        }
+        if !(1..=16).contains(&self.max_anisotropy) {
+            return Err(SamplerError::InvalidMaxAnisotropy);
         }
         Ok(())
     }

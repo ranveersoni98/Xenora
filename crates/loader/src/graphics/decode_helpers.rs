@@ -203,10 +203,159 @@ fn phoenix_v70_rgba16f_fast_matches_scalar_all_half_patterns() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn stencil_x32_view_reads_byte4_of_each_packed_texel() {
+    // Hand-built D32S8/X32 texels: [depth dword LE][stencil][3 pad].
+    // Depth and padding bytes are all distinct from the stencil byte so
+    // a wrong offset fails. Expected values are hand-derived:
+    // (0, stencil, 0, 255) per texel.
+    let bytes: [u8; 32] = [
+        0x00, 0x00, 0x80, 0x3f, 0x00, 0xa1, 0xa2, 0xa3,
+        0x00, 0x00, 0x00, 0x00, 0xab, 0xff, 0xff, 0xff,
+        0x11, 0x22, 0x33, 0x44, 0xff, 0x00, 0x00, 0x00,
+        0xff, 0xff, 0xff, 0xff, 0x17, 0x99, 0x88, 0x77,
+    ];
+    let expected = vec![
+        0, 0x00, 0, 255,
+        0, 0xab, 0, 255,
+        0, 0xff, 0, 255,
+        0, 0x17, 0, 255,
+    ];
+    assert_eq!(decode_x32_stencil_rgba8(&bytes), expected);
+    assert_eq!(
+        decode_texture(&TextureView {
+            format: TextureFormat::X32TypelessG8X24Uint,
+            width: 2,
+            height: 2,
+            bytes: &bytes,
+            content_hash: None,
+        }),
+        Ok(expected)
+    );
+    // A trailing partial texel is ignored, like the other decoders.
+    assert_eq!(decode_x32_stencil_rgba8(&bytes[..bytes.len() - 3]).len(), 3 * 4);
+}
+
+#[cfg(test)]
+#[test]
+fn stencil_x24_view_reads_top_byte_of_each_packed_texel() {
+    // Hand-built X24 texels: [depth low24 LE][stencil in top byte].
+    let bytes: [u8; 8] = [0x01, 0x02, 0x03, 0xab, 0xff, 0x00, 0x7f, 0x2a];
+    let expected = vec![0, 0xab, 0, 255, 0, 0x2a, 0, 255];
+    assert_eq!(decode_x24_stencil_rgba8(&bytes), expected);
+    // The same bytes through the reference renderer (DXGI-47 layout
+    // sharing the X32 variant; see `stencil_plane_layout`).
+    assert_eq!(
+        decode_texture(&TextureView {
+            format: TextureFormat::X32TypelessG8X24Uint,
+            width: 2,
+            height: 1,
+            bytes: &bytes,
+            content_hash: None,
+        }),
+        Ok(expected)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn stencil_plane_format_refusals_and_console_120_absence() {
+    // Layout table: DXGI 22 -> byte 4 of 8; DXGI 47 -> byte 3 of 4.
+    assert_eq!(TextureFormat::stencil_plane_layout(22), Some((4, 8)));
+    assert_eq!(TextureFormat::stencil_plane_layout(47), Some((3, 4)));
+    assert_eq!(TextureFormat::stencil_plane_layout(28), None);
+    assert_eq!(
+        TextureFormat::from_dxgi(22),
+        Some(TextureFormat::X32TypelessG8X24Uint)
+    );
+    // Format-as-texture refusal: X32 is a stencil-plane view format
+    // only (mirrors ScarlettMac `TextureInfo::desc`); ordinary formats
+    // are unaffected.
+    assert!(TextureFormat::X32TypelessG8X24Uint.is_stencil_plane_view_only());
+    assert!(!TextureFormat::Rgba8Unorm.is_stencil_plane_view_only());
+    match TextureFormat::X32TypelessG8X24Uint.refuse_as_standalone_texture_format() {
+        Err(GraphicsError::Unsupported(reason)) => {
+            assert!(reason.contains("view format only"), "{reason}");
+            assert!(reason.contains("standalone texture"), "{reason}");
+        }
+        other => panic!("expected Unsupported refusal, got {other:?}"),
+    }
+    assert!(TextureFormat::Rgba8Unorm.refuse_as_standalone_texture_format().is_ok());
+    // Console format 120 has no pc_format mapping in this tree's
+    // `from_dxgi` table; it is reported absent rather than invented
+    // (the documented DXGI 118 D16_UNORM_S8_UINT pairing in the
+    // ScarlettMac #67 diff is not a mapping for console 120).
+    assert_eq!(TextureFormat::from_dxgi(120), None);
+    assert_eq!(TextureFormat::stencil_plane_layout(120), None);
+}
+
+/// Stencil-plane texels to RGBA8 bytes: component 1 (green) carries the
+/// stencil byte, the other components are `(0, stencil, 0, 255)`,
+/// matching the DXGI/Metal sampled result for a stencil-only view
+/// (`(0, G, 0, 1)` as floats). Only the stencil byte of each texel is
+/// read; the depth component and any padding are ignored, never
+/// reinterpreted as colour. A trailing partial texel is ignored, as in
+/// the other decoders in this file.
+fn decode_stencil_plane_rgba8(bytes: &[u8], texel_size: usize, stencil_offset: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len() / texel_size * 4);
+    for texel in bytes.chunks_exact(texel_size) {
+        out.extend_from_slice(&[0, texel[stencil_offset], 0, 255]);
+    }
+    out
+}
+
+/// DXGI 22 (`X32_TYPELESS_G8X24_UINT`) stencil-plane texels to RGBA8:
+/// 8 bytes per texel, stencil at byte 4 (low byte of the second dword;
+/// see [`TextureFormat::stencil_plane_layout`]).
+pub fn decode_x32_stencil_rgba8(bytes: &[u8]) -> Vec<u8> {
+    decode_stencil_plane_rgba8(bytes, 8, 4)
+}
+
+/// DXGI 47 (`X24_TYPELESS_G8_UINT`) stencil-plane texels to RGBA8:
+/// 4 bytes per texel, stencil in the top byte (byte 3).
+pub fn decode_x24_stencil_rgba8(bytes: &[u8]) -> Vec<u8> {
+    decode_stencil_plane_rgba8(bytes, 4, 3)
+}
+
+/// Stencil-plane view bytes to RGBA8, selecting the texel layout from
+/// the actual byte length: 4 bytes per texel is the DXGI-47 layout
+/// (stencil at byte 3), anything else is treated as the 8-byte DXGI-22
+/// layout (stencil at byte 4, trailing partial texel ignored). This is
+/// the selection the CPU reference renderer and the native sampled
+/// paths share, so a stencil sample reads the same green component on
+/// every route.
+pub fn decode_stencil_view_rgba8(bytes: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let texels = (width as usize).checked_mul(height as usize);
+    let is_x24 = texels
+        .and_then(|n| n.checked_mul(4))
+        .is_some_and(|expected| expected == bytes.len())
+        && !texels
+            .and_then(|n| n.checked_mul(8))
+            .is_some_and(|expected| expected == bytes.len());
+    if is_x24 {
+        decode_x24_stencil_rgba8(bytes)
+    } else {
+        decode_x32_stencil_rgba8(bytes)
+    }
+}
+
 /// Row-major RGBA8 texels of a bound texture level.
 fn decode_texture(texture: &TextureView<'_>) -> Result<Vec<u8>, GraphicsError> {
     let (width, height) = (texture.width as usize, texture.height as usize);
-    if texture.bytes.len() != texture.format.level_size(texture.width, texture.height) {
+    // A stencil-plane view reaches here in the DXGI-22 variant even for
+    // the 4-byte DXGI-47 texel layout (see
+    // `TextureFormat::stencil_plane_layout`); accept either texel size
+    // for it and let the arm below dispatch on the actual byte length.
+    // Every other format keeps the exact level-size check.
+    let x24_stencil_bytes = texture.format == TextureFormat::X32TypelessG8X24Uint
+        && width
+            .checked_mul(height)
+            .and_then(|texels| texels.checked_mul(4))
+            .is_some_and(|expected| expected == texture.bytes.len());
+    if texture.bytes.len() != texture.format.level_size(texture.width, texture.height)
+        && !x24_stencil_bytes
+    {
         return Err(GraphicsError::InvalidDescriptor);
     }
     match texture.format {
@@ -334,8 +483,15 @@ fn decode_texture(texture: &TextureView<'_>) -> Result<Vec<u8>, GraphicsError> {
         TextureFormat::R32FloatX8X24Typeless => Err(GraphicsError::Unsupported(
             "typeless depth companion (R32_FLOAT_X8X24) texture sampling in the RGBA8 reference renderer",
         )),
-        TextureFormat::X32TypelessG8X24Uint => Err(GraphicsError::Unsupported(
-            "stencil plane (X32_TYPELESS_G8X24_UINT) shader load in the RGBA8 reference renderer",
+        // Stencil plane: component 1 (green) is the stencil byte of each
+        // packed depth-stencil texel; depth and padding bytes never
+        // become colour. The 8-byte form is DXGI 22 (stencil at byte
+        // 4); a 4-byte buffer is the DXGI 47 layout sharing this variant
+        // (stencil at byte 3, see the length check above).
+        TextureFormat::X32TypelessG8X24Uint => Ok(decode_stencil_view_rgba8(
+            texture.bytes,
+            texture.width,
+            texture.height,
         )),
         TextureFormat::Bc1Unorm => {
             let blocks_wide = width.div_ceil(4);
@@ -353,5 +509,17 @@ fn decode_texture(texture: &TextureView<'_>) -> Result<Vec<u8>, GraphicsError> {
             }
             Ok(texels)
         }
+        TextureFormat::Bc3Unorm => xenora_texture::decode_bc3_rgba8(
+            texture.bytes,
+            texture.width as usize,
+            texture.height as usize,
+        )
+        .map_err(|_| GraphicsError::InvalidDescriptor),
+        TextureFormat::Bc7Unorm => xenora_texture::decode_bc7_rgba8(
+            texture.bytes,
+            texture.width as usize,
+            texture.height as usize,
+        )
+        .map_err(|_| GraphicsError::InvalidDescriptor),
     }
 }

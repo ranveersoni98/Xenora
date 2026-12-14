@@ -54,6 +54,18 @@ fn xmem_allocate(
     mem.map_xmem_allocation(alloc_addr, aligned_size, MemoryPermissions::READ_WRITE)
 }
 
+/// Guest return address of a service call: the word at the entry stack
+/// pointer, when it is readable. Names the allocating code (title
+/// image, Bink DLL, or a title allocator callback calling back into a
+/// heap service) for the capped large-allocation trace.
+fn xmem_caller_pc(args: &crate::imports::Win64Args, mem: &GuestMemory) -> Option<u64> {
+    if mem.can_read(args.rsp, 8) {
+        mem.read_u64(args.rsp).ok()
+    } else {
+        None
+    }
+}
+
 /// The guest keyboard stand-in behind the `user32` key-state services below.
 ///
 /// Xenora captures no physical keyboard: host keys reach the guest only as
@@ -547,7 +559,14 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
         // Attribute alignment (bits 24-28) and the 32-bit-address bit (33)
         // are honoured by the shared placement helper; memory-type and
         // page-size bits remain unmodelled (dense host-backed pages).
-        Ok(xmem_allocate(mem, &s.next_alloc_addr, aligned_size, attr, false).unwrap_or(0))
+        let result = xmem_allocate(mem, &s.next_alloc_addr, aligned_size, attr, false).unwrap_or(0);
+        crate::memory::trace_large_guest_allocation(
+            "xmem-alloc",
+            aligned_size as u64,
+            xmem_caller_pc(args, mem),
+            result,
+        );
+        Ok(result)
     };
     registry.register("xmem.dll", "XMemAlloc", handler);
     registry.set_status("xmem.dll", "XMemAlloc", ServiceStatus::Partial);
@@ -599,10 +618,10 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
             else {
                 return Ok(0);
             };
-            if std::env::var_os("XENORA_CLXVI_RESOURCE_ARENA").is_some_and(|v| v == "1") {
+            let result = if std::env::var_os("XENORA_CLXVI_RESOURCE_ARENA").is_some_and(|v| v == "1") {
                 let usage = mem.usage();
 
-                let result = xmem_allocate(
+                let mapped = xmem_allocate(
                     mem,
                     &xmem_s.next_alloc_addr,
                     aligned_size,
@@ -610,7 +629,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
                     true,
                 );
 
-                return Ok(match result {
+                match mapped {
                     Ok(base) => {
                         eprintln!(
                             "[CLXVII] XMemAllocDefault mapped base={base:#x} size={aligned_size:#x} attr={attr:#x} usage_before={usage:?}"
@@ -623,11 +642,18 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
                         );
                         0
                     }
-                });
-            }
-
-            Ok(xmem_allocate(mem, &xmem_s.next_alloc_addr, aligned_size, attr, false)
-                .unwrap_or(0))
+                }
+            } else {
+                xmem_allocate(mem, &xmem_s.next_alloc_addr, aligned_size, attr, false)
+                    .unwrap_or(0)
+            };
+            crate::memory::trace_large_guest_allocation(
+                "xmem-alloc-default",
+                aligned_size as u64,
+                xmem_caller_pc(args, mem),
+                result,
+            );
+            Ok(result)
         },
     );
     let xmem_s = state.clone();
@@ -896,6 +922,16 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
             eprintln!(
                 "[xmem-alloc] addr={:#x} size={:#x} type={:#x} attr={:#x} protect={:#x}",
                 a.rcx, a.rdx, a.r8, a.r9, fifth
+            );
+            // Entry trace for the capped large-allocation log: the
+            // branch shapes below log their own outcomes and several
+            // return early, so the result field stays 0 ("at entry")
+            // here and the caller PC is the new information.
+            crate::memory::trace_large_guest_allocation(
+                "xmem-virtual-alloc-entry",
+                a.rdx,
+                xmem_caller_pc(a, m),
+                0,
             );
 
             if std::env::var_os("XENORA_CXXVI_PLACEHOLDERS").is_some()

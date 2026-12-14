@@ -282,6 +282,11 @@ fn list_batch3_method(
         }
         "ListDrawIndexed" => {
             let list = o.0.get(&a.rcx).ok_or(FAULT)?;
+            // Triangle-strip draws record with their raw index count;
+            // the recorded `SetPrimitiveTopology` state expands them
+            // at staging. Counted below, after the suppression check
+            // decides this draw is recorded at all.
+            let strip_topology = dxil_list_is_strip_topology(a.rcx);
             // Same rectangle classification as `ListDxilDraw` (dxil.rs):
             // counts follow the list's most recent topology, routing and
             // the drop line below are unchanged.
@@ -299,6 +304,13 @@ fn list_batch3_method(
                 }
                 eprintln!("[PHOENIX-LIST-DRAW-DROP] indexed=true pipeline_suppressed={} target_suppressed={}", list.dxil_suppressed, list.multi_target);
                 return Ok(0);
+            }
+            if strip_topology {
+                dxil_strip_draw_recorded(
+                    a.rcx,
+                    true,
+                    u32::try_from(a.rdx).unwrap_or(u32::MAX),
+                );
             }
             let start_instance = a.get(5, m).map_err(ExitReason::MemoryFault)? as u32;
             let base_vertex = a.get(4, m).map_err(ExitReason::MemoryFault)? as i32;

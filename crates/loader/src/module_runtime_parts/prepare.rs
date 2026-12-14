@@ -469,6 +469,31 @@ pub(crate) fn prepare_runtime_module_load(
         Ok(done) => {
             // Release the snapshot before building the result records.
             drop(before);
+            // Register real `BinkOpen` entry RIPs at the actual mapped
+            // base of each freshly placed image, not only at the
+            // preferred base used at admission: the layout planner may
+            // have fallen back to another base in the arena. Doing this
+            // only on the `Ok` arm keeps a rolled-back load from
+            // registering watches for an image that was never placed.
+            for (index, node) in graph.modules().iter().enumerate() {
+                if fresh.contains(&index)
+                    && node
+                        .canonical_file_name
+                        .eq_ignore_ascii_case(crate::module_store::BINK_REAL_MODULE)
+                {
+                    crate::module_store::register_bink_open_watch_rips(
+                        bases[index],
+                        &crate::module_store::bink_open_scan(node.exports.as_ref()).1,
+                    );
+                    crate::module_store::register_bink_watch_rips(
+                        bases[index],
+                        &crate::module_store::bink_watch_rvas(
+                            node.exports.as_ref(),
+                            images[index].pe.entry_point_rva,
+                        ),
+                    );
+                }
+            }
             done
         }
         Err(error) => {

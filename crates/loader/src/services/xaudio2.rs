@@ -76,8 +76,16 @@ pub struct Diagnostics {
     pub pointer: u64,
     /// Calls that reported XAUDIO2_E_INVALID_CALL.
     pub invalid_call: u64,
+    /// Calls that reported E_INVALIDARG.
+    pub invalid_arg: u64,
     /// Calls that wrote nothing because they cannot report an error.
     pub silent: u64,
+    /// `XAudio2Create`/`XAudio2CreateWithVersionInfo` entries reached.
+    pub creates: u64,
+    /// `CreateSourceVoice`/`CreateSubmixVoice`/`CreateMasteringVoice`
+    /// entries that passed the stack-argument reads, counted whether the
+    /// creation then succeeded or reported an HRESULT.
+    pub voice_creates: u64,
 }
 
 /// The XAudio2 objects one guest process owns.
@@ -449,6 +457,22 @@ pub(crate) fn fault(error: MemoryError) -> ExitReason {
     ExitReason::MemoryFault(error)
 }
 
+/// Counts one refused creation under the counter its HRESULT names, so a
+/// refused voice creation during a guest sound-system open is visible in
+/// `xaudio2_call_diagnostics` and never a silent success. Errors with no
+/// dedicated counter (`E_OUTOFMEMORY`, device invalidated) are counted by
+/// the caller's entry counter only.
+pub(crate) fn note_create_refusal(diagnostics: &mut Diagnostics, error: xenora_xaudio2::Error) {
+    use xenora_xaudio2::Error;
+    match error {
+        Error::NotImplemented(_) => diagnostics.not_implemented += 1,
+        Error::Pointer(_) => diagnostics.pointer += 1,
+        Error::InvalidCall(_) => diagnostics.invalid_call += 1,
+        Error::InvalidArg(_) => diagnostics.invalid_arg += 1,
+        Error::OutOfMemory(_) | Error::DeviceInvalidated(_) => {}
+    }
+}
+
 /// Creates the engine a guest asked for and hands the guest its pointer.
 pub(crate) fn create_engine(
     state: &ServicesState,
@@ -458,17 +482,39 @@ pub(crate) fn create_engine(
     processor: u32,
     version: u32,
 ) -> u64 {
+    let mut xaudio2 = state.xaudio2();
+    xaudio2.diagnostics.creates += 1;
+    let create_no = xaudio2.diagnostics.creates;
+    // Capped entry trace (the first 16 creations): a guest sound-system
+    // open reaches this entry only through a bound `xaudio2_9.dll` import
+    // (named, or ordinal 1 from the real Bink DLL), and the trace is the
+    // run-log discriminator between "never reached" and "reached and
+    // refused". Every entry is counted above regardless of the cap.
+    if create_no <= 16 {
+        eprintln!(
+            "[xaudio2] XAudio2Create entry #{create_no} ppv={out:#x} flags={flags:#x} \
+             processor={processor:#x} version={version:#x}"
+        );
+    }
     if out == 0 {
         return E_POINTER as u64;
     }
-    let mut xaudio2 = state.xaudio2();
     if !write_pointer(memory, out, 0) {
         xaudio2.diagnostics.pointer += 1;
         return E_POINTER as u64;
     }
     let engine = match xaudio2.runtime.create_engine(flags, processor) {
         Ok(engine) => engine,
-        Err(error) => return error.hresult() as u64,
+        Err(error) => {
+            note_create_refusal(&mut xaudio2.diagnostics, error);
+            if create_no <= 16 {
+                eprintln!(
+                    "[xaudio2] XAudio2Create entry #{create_no} refused result={:#x} ({error})",
+                    error.hresult()
+                );
+            }
+            return error.hresult() as u64;
+        }
     };
     let vtable = xaudio2.engine_vtable;
     let Some(address) = xaudio2.allocate(memory, &vtable) else {
@@ -494,6 +540,9 @@ pub(crate) fn create_engine(
         let _ = xaudio2.runtime.release_engine(engine);
         xaudio2.diagnostics.pointer += 1;
         return E_POINTER as u64;
+    }
+    if create_no <= 16 {
+        eprintln!("[xaudio2] XAudio2Create entry #{create_no} created engine={address:#x}");
     }
     S_OK as u64
 }
@@ -581,5 +630,51 @@ mod callback_guard_tests {
         xaudio2.leave_callback(TEB, voice);
         xaudio2.leave_engine_callback(TEB, engine);
         assert!(!xaudio2.callback_from_thread(TEB));
+    }
+}
+
+#[cfg(test)]
+mod create_trace_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+    use std::sync::Arc;
+
+    const OUT: u64 = 0x5000;
+
+    #[test]
+    fn create_entries_are_counted_and_refusals_name_their_counter() {
+        let state = Arc::new(ServicesState::new(Arc::new(
+            crate::services::MockClock::new(0),
+        )));
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(OUT, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+
+        // A nonzero engine flag is an honest E_NOTIMPL refusal: the out
+        // pointer is nulled, the entry is counted, and the refusal lands
+        // under its named counter instead of passing silently.
+        memory.write_u64(OUT, 0xAAAA).unwrap();
+        assert_eq!(
+            create_engine(&state, &mut memory, OUT, 1, 1, 0),
+            xenora_xaudio2::hresult::E_NOTIMPL as u64
+        );
+        assert_eq!(memory.read_u64(OUT).unwrap(), 0);
+        // A null out pointer is counted as an entry too.
+        assert_eq!(
+            create_engine(&state, &mut memory, 0, 0, 1, 0),
+            E_POINTER as u64
+        );
+        // A well-formed creation succeeds and writes a live engine.
+        assert_eq!(
+            create_engine(&state, &mut memory, OUT, 0, 1, 0),
+            S_OK as u64
+        );
+        assert_ne!(memory.read_u64(OUT).unwrap(), 0);
+
+        let diagnostics = state.xaudio2_call_diagnostics();
+        assert_eq!(diagnostics.creates, 3);
+        assert_eq!(diagnostics.not_implemented, 1);
+        assert_eq!(diagnostics.pointer, 0);
     }
 }

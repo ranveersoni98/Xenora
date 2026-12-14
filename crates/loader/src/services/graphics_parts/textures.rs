@@ -1,5 +1,11 @@
 fn guest_sampled_texture_format(format: u32) -> bool {
-    matches!(format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_BC1_UNORM)
+    matches!(
+        format,
+        DXGI_FORMAT_R8G8B8A8_UNORM
+            | DXGI_FORMAT_BC1_UNORM
+            | DXGI_FORMAT_BC3_UNORM
+            | DXGI_FORMAT_BC7_UNORM
+    )
 }
 
 /// Create a sampled RGBA8 or BC1 texture whose tightly packed data are the

@@ -201,7 +201,7 @@ pub fn sampling_shader() -> Result<String, String> {
         include_bytes!("../../../fixtures/rdna2/x9-varying-vs.bin"),
         pixel,
     )
-    .map(|shader| shader.msl)
+    .map(|shader| shader.msl.to_string())
     .map_err(|error| format!("translate the sampling stages: {error}"))
 }
 

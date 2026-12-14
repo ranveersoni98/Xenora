@@ -41,6 +41,43 @@
         assert_eq!((open.handler)(&args,&mut CpuState::new(0,0),&mut m),Ok(E_NOINTERFACE));
         assert_eq!(m.read_u64(out).unwrap(),0);
     }
+    /// DirectStorage file paths anchor like the kernel32/CRT entrances:
+    /// rooted, drive-prefixed, relative, `platform:` and `xg:` spellings
+    /// of one movie all name the same volume-relative key, while an
+    /// unknown scheme, dot segments and doubled separators still refuse.
+    #[test]
+    fn cvii_path_anchors_movie_spellings_at_the_volume_root() {
+        let mut m=GuestMemory::new();
+        let scratch=m.map_heap_allocation(PROCESS_HEAP,512).unwrap();
+        let write_wide=|m:&mut GuestMemory,text:&str|{
+            let units:Vec<u8>=text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+            m.write_bytes(scratch,&units).unwrap();
+            scratch
+        };
+        let decode=|bytes:&[u8]|{
+            String::from_utf16(&bytes.chunks_exact(2).map(|c|u16::from_le_bytes([c[0],c[1]])).take_while(|&u|u!=0).collect::<Vec<_>>()).unwrap()
+        };
+        for (text,key) in [
+            ("movies\\intro.bik","movies\\intro.bik"),
+            ("\\movies\\intro.bik","movies\\intro.bik"),
+            ("G:\\movies\\intro.bik","movies\\intro.bik"),
+            ("g:/movies/intro.bik","movies\\intro.bik"),
+            ("platform:/movies/intro.bik","movies\\intro.bik"),
+            ("PLATFORM:\\MOVIES\\INTRO.BIK","movies\\intro.bik"),
+            ("xg:/movies/intro.bik","movies\\intro.bik"),
+            ("c:movies\\intro.bik","movies\\intro.bik"),
+            ("movies.rpf","movies.rpf"),
+            ("G:/sample.rpf","sample.rpf"),
+        ] {
+            let at=write_wide(&mut m,text);
+            let got=cvii_path(&m,at).unwrap().unwrap_or_else(||panic!("{text} refused"));
+            assert_eq!(decode(&got),format!("c:\\{key}"),"{text}");
+        }
+        for text in ["platformx:/movies/intro.bik","movies\\..\\intro.bik","\\\\movies\\intro.bik","","movies\\\\intro.bik"] {
+            let at=write_wide(&mut m,text);
+            assert_eq!(cvii_path(&m,at).unwrap(),None,"{text}");
+        }
+    }
     #[test]
     fn civ_staging_clamps_nonzero_sizes() {
         let mut f = Factory::default();

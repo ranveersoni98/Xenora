@@ -4,7 +4,8 @@
 //! never used to produce them.
 
 use xenora_texture::{
-    decode_bc2, decode_bc3, decode_bc4_snorm, decode_bc4_unorm, decode_bc5_snorm, decode_bc5_unorm,
+    TextureError, decode_bc2, decode_bc3, decode_bc3_rgba8, decode_bc4_snorm, decode_bc4_unorm,
+    decode_bc5_snorm, decode_bc5_unorm,
 };
 
 /// Packs sixteen 3-bit indices bit by bit, texel 0 in the lowest bit.
@@ -187,6 +188,76 @@ fn bc3_uses_bc4_style_alpha_and_four_colour_block() {
     for t in 0..16 {
         assert_eq!(out[t][3], alpha[t]);
     }
+}
+
+/// Hand-computed texels for `BC3_LITERAL` below. Colour endpoints are
+/// green 0x07E0 -> (0,255,0) and red 0xF800 -> (255,0,0); the four-colour
+/// palette is therefore (0,255,0), (255,0,0), (85,170,0), (170,85,0) by
+/// ((2a+b)/3, (a+2b)/3) truncated. Alpha endpoints 255 > 0 give the
+/// eight-value palette [255, 0, 218, 182, 145, 109, 72, 36] by
+/// ((7-k)*255)/7 truncated for k = 1..6. Colour indices cycle 0..3 and
+/// alpha indices cycle 0..7, texel 0 first.
+const BC3_HAND_TEXELS: [[u8; 4]; 16] = [
+    [0, 255, 0, 255],
+    [255, 0, 0, 0],
+    [85, 170, 0, 218],
+    [170, 85, 0, 182],
+    [0, 255, 0, 145],
+    [255, 0, 0, 109],
+    [85, 170, 0, 72],
+    [170, 85, 0, 36],
+    [0, 255, 0, 255],
+    [255, 0, 0, 0],
+    [85, 170, 0, 218],
+    [170, 85, 0, 182],
+    [0, 255, 0, 145],
+    [255, 0, 0, 109],
+    [85, 170, 0, 72],
+    [170, 85, 0, 36],
+];
+
+/// Literal BC3 block: alpha endpoints 255, 0 with 3-bit indices 0..7 packed
+/// LSB-first twice (0x88, 0xC6, 0xFA per eight texels), then colour endpoints
+/// 0x07E0 and 0xF800 (little-endian) with 2-bit indices 0,1,2,3 repeating
+/// (byte 0b11_10_01_00 = 0xE4 per four texels).
+const BC3_LITERAL: [u8; 16] = [
+    255, 0, 0x88, 0xC6, 0xFA, 0x88, 0xC6, 0xFA, 0xE0, 0x07, 0x00, 0xF8, 0xE4, 0xE4, 0xE4, 0xE4,
+];
+
+#[test]
+fn bc3_literal_block_decodes_hand_computed_texels() {
+    assert_eq!(decode_bc3(BC3_LITERAL), BC3_HAND_TEXELS);
+}
+
+#[test]
+fn bc3_image_expansion_clips_edge_blocks_and_rejects_bad_lengths() {
+    // Second block: alpha endpoints both 128 and every alpha index 0, colour
+    // endpoints both blue 0x001F and every colour index 0, so every kept
+    // texel is (0, 0, 255, 128).
+    let blue: [u8; 16] = [128, 128, 0, 0, 0, 0, 0, 0, 0x1F, 0, 0x1F, 0, 0, 0, 0, 0];
+    let mut bytes = BC3_LITERAL.to_vec();
+    bytes.extend_from_slice(&blue);
+    // A 5x3 image is two blocks wide and one block high; texels at x = 4
+    // come from the second block and rows below y = 2 are clipped away.
+    let mut expected = Vec::new();
+    for y in 0..3 {
+        for x in 0..5 {
+            expected.extend_from_slice(if x < 4 {
+                &BC3_HAND_TEXELS[y * 4 + x]
+            } else {
+                &[0, 0, 255, 128]
+            });
+        }
+    }
+    assert_eq!(decode_bc3_rgba8(&bytes, 5, 3), Ok(expected));
+    assert_eq!(
+        decode_bc3_rgba8(&bytes[..31], 5, 3),
+        Err(TextureError::InvalidByteLength)
+    );
+    assert_eq!(
+        decode_bc3_rgba8(&bytes, 0, 3),
+        Err(TextureError::InvalidLayout)
+    );
 }
 
 #[test]

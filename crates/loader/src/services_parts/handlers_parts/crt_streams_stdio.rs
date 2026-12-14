@@ -933,9 +933,10 @@
         {
             return failure(context, EINVAL);
         }
-        if !context.state.hooks.is_attached() {
-            return failure(context, ENOMEM);
-        }
+        // Detached callers (DLLs spawning workers during load, before the
+        // first scheduler attach) still get a real thread: `create_thread`
+        // queues it Ready/suspended and the next attach runs it. Mirrors the
+        // CreateThread detached fix in services/threads.rs.
         let request = threads::ThreadRequest {
             stack: stack_size,
             start,

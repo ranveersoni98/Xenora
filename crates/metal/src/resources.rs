@@ -18,12 +18,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::sel;
-use objc2_foundation::NSString;
+use objc2_foundation::{NSRange, NSString};
 use objc2_metal::{
     MTLAllocation, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder,
     MTLCommandQueue, MTLDevice, MTLHeap, MTLHeapDescriptor, MTLHeapType, MTLOrigin, MTLPixelFormat,
-    MTLPurgeableState, MTLRegion, MTLResidencySet, MTLResidencySetDescriptor, MTLResource,
-    MTLResourceOptions, MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
+    MTLLibrary, MTLPurgeableState, MTLRegion, MTLResidencySet, MTLResidencySetDescriptor,
+    MTLResource,
+    MTLResourceOptions, MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor,
+    MTLTextureSwizzle, MTLTextureSwizzleChannels, MTLTextureUsage,
 };
 use xenora_texture::{
     AddressMode, BorderColor, FilterMode, SamplerDesc as TextureSamplerDesc, SamplerError,
@@ -2040,6 +2042,228 @@ impl PhoenixV16Msaa {
         }
         Ok(t)
     }
+
+    /// Stencil-only view of this retained depth-stencil texture:
+    /// an `X32_Stencil8` texture view sharing the same storage, swizzled
+    /// so a sample reads `(0, stencil, 0, 1)` — component 1 (green) is
+    /// the stencil value, matching the DXGI `X32_TYPELESS_G8X24_UINT`
+    /// (22) / `X24_TYPELESS_G8_UINT` (47) stencil SRV semantics and the
+    /// loader's CPU expansion. View-only: the view is never written
+    /// through this API (no stencil twin/UAV support). Refuses loudly
+    /// when the retained texture is not a sole-owner single-sample
+    /// `Depth32Float_Stencil8` texture, or when Metal returns nil for
+    /// the view on this device.
+    pub fn phoenix_v368_stencil_view(
+        &self,
+    ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, MetalError> {
+        let texture = self.phoenix_v368_depth_texture()?;
+        let swizzle =
+            phoenix_stencil_view_plan(texture.pixelFormat(), MTLPixelFormat::X32_Stencil8)?;
+        // SAFETY: level and slice ranges are exactly `(0, 1)`, inside
+        // this live single-sample 2D texture, and the view shares its
+        // storage without outliving it (the caller retains `self`).
+        let view = unsafe {
+            texture.newTextureViewWithPixelFormat_textureType_levels_slices_swizzle(
+                MTLPixelFormat::X32_Stencil8,
+                objc2_metal::MTLTextureType::Type2D,
+                NSRange::new(0, 1),
+                NSRange::new(0, 1),
+                swizzle,
+            )
+        }
+        .ok_or_else(|| {
+            MetalError::new(
+                "V36.8 stencil view",
+                "Metal returned nil for an X32_Stencil8 view of a Depth32Float_Stencil8 texture; the stencil SRV cannot be created on this device",
+            )
+        })?;
+        Ok(view)
+    }
+
+    /// `R8Uint` view of this depth-stencil texture as a stencil read:
+    /// always refused, before any Metal view call. Metal does not
+    /// expose the stencil plane (bits 32..40 of a
+    /// `Depth32Float_Stencil8` texel) through an `R8Uint` view:
+    /// creating that view is rejected as incompatible (on the measured
+    /// host it aborts validation rather than returning nil). Use
+    /// [`Self::phoenix_v368_stencil_view`] instead. The refusal is
+    /// returned, never faked with a depth read.
+    pub fn phoenix_v368_r8uint_stencil_view(
+        &self,
+    ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, MetalError> {
+        let texture = self.phoenix_v368_depth_texture()?;
+        match phoenix_stencil_view_plan(texture.pixelFormat(), MTLPixelFormat::R8Uint) {
+            Ok(_) => Err(MetalError::new(
+                "V36.8 stencil view",
+                "R8Uint stencil view unexpectedly planned; refusing to guess",
+            )),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Plain (unswizzled) `X32_Stencil8` view for WRITES through the
+    /// stencil plane. Hardware-probed 2026-12-14 (ignored
+    /// `stencil_uav_write_probe_on_hardware`): writing
+    /// `uint4(0xCD, 0, 0, 1)` as `texture2d<uint, access::write>` at
+    /// texel (0,0) of a 0xAB-cleared `Depth32Float_Stencil8` parent
+    /// read back `(205, 0, 0, 1)` through this same plain view, so the
+    /// write channel is red with NO swizzle. The sampling swizzle
+    /// ([`phoenix_stencil_view_swizzle`], `(0, stencil, 0, 1)`) is a
+    /// read transform and is deliberately not applied here: writing
+    /// through a swizzled view is unprobed and is not guessed at.
+    /// Direct writes are therefore possible and no R8Uint stencil twin
+    /// (nor barrier sync against one) is created. Refuses loudly when
+    /// the retained texture is not a sole-owner single-sample
+    /// `Depth32Float_Stencil8`, or when Metal returns nil.
+    pub fn phoenix_v368_stencil_uav_view(
+        &self,
+    ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, MetalError> {
+        let texture = self.phoenix_v368_depth_texture()?;
+        // Same live single-sample 2D texture as the SRV view; the
+        // caller retains `self`, so the view cannot outlive storage.
+        texture.newTextureViewWithPixelFormat(MTLPixelFormat::X32_Stencil8)
+            .ok_or_else(|| {
+                MetalError::new(
+                    "V36.8 stencil UAV view",
+                    "Metal returned nil for a plain X32_Stencil8 view of a Depth32Float_Stencil8 texture; stencil UAV writes cannot be created on this device",
+                )
+            })
+    }
+}
+
+/// Swizzle for an `X32_Stencil8` stencil view: the sampled result is
+/// `(0, stencil, 0, 1)`, i.e. green (component 1) carries the stencil
+/// value, as DXGI stencil-plane SRVs (`X32_TYPELESS_G8X24_UINT` (22),
+/// `X24_TYPELESS_G8_UINT` (47)) specify. The stencil lives in the
+/// view's *red* source channel — measured on hardware (see the
+/// ignored `stencil_view_samples_stencil_on_hardware` test: a stencil
+/// clear of 0xAB reads back as uint `(171, 0, 0, 1)` through the plain
+/// view) — so this swizzle is `(Zero, Red, Zero, One)`, not
+/// `(Zero, Green, Zero, One)`. Note the sampled float bits are the raw
+/// stencil byte, not a normalized `stencil / 255`: an `X32_Stencil8`
+/// view is an integer-typed source, and float-typed shader access
+/// would need the loader's RGBA8 expansion instead.
+#[must_use]
+pub fn phoenix_stencil_view_swizzle() -> MTLTextureSwizzleChannels {
+    MTLTextureSwizzleChannels {
+        red: MTLTextureSwizzle::Zero,
+        green: MTLTextureSwizzle::Red,
+        blue: MTLTextureSwizzle::Zero,
+        alpha: MTLTextureSwizzle::One,
+    }
+}
+
+/// Plan a stencil-plane view of a depth-stencil texture. Pure, for
+/// unit tests: the only supported pairing is a
+/// `Depth32Float_Stencil8` parent viewed as `X32_Stencil8`, returning
+/// [`phoenix_stencil_view_swizzle`]. An `R8Uint` view of the
+/// depth-stencil parent is refused with the exact reason (Metal does
+/// not map the stencil bits through an `R8Uint` view); every other
+/// parent/view pairing is refused by name.
+pub fn phoenix_stencil_view_plan(
+    parent: MTLPixelFormat,
+    view: MTLPixelFormat,
+) -> Result<MTLTextureSwizzleChannels, MetalError> {
+    if parent == MTLPixelFormat::Depth32Float_Stencil8 && view == MTLPixelFormat::X32_Stencil8 {
+        return Ok(phoenix_stencil_view_swizzle());
+    }
+    if parent == MTLPixelFormat::Depth32Float_Stencil8 && view == MTLPixelFormat::R8Uint {
+        return Err(MetalError::new(
+            "V36.8 stencil view",
+            "Metal does not expose the stencil plane of a Depth32Float_Stencil8 texture as R8Uint: creating an R8Uint view of a Depth32Float_Stencil8 texture is rejected as an incompatible texture view (measured on this host: Metal aborts validation with 'source texture pixelFormat (Depth32Float_Stencil8) not compatible with texture view pixelFormat (R8Uint)'), so stencil bits 32..40 cannot be read that way; use an X32_Stencil8 view with swizzle (0, stencil, 0, 1) instead",
+        ));
+    }
+    Err(MetalError::new(
+        "V36.8 stencil view",
+        format!(
+            "unsupported stencil view pairing: parent pixel format {:?} viewed as {:?}; only Depth32Float_Stencil8 viewed as X32_Stencil8 is supported",
+            parent, view
+        ),
+    ))
+}
+
+/// Refusal for placing a stencil-plane view format (DXGI 22
+/// `X32_TYPELESS_G8X24_UINT` / 47 `X24_TYPELESS_G8_UINT`) as a
+/// standalone texture's own format in
+/// [`NativeCompute::phoenix_v370_place_typed`], mirroring the
+/// reference implementation's `TextureInfo::desc` refusal
+/// (ScarlettMac #67). `depth == true` is the DXGI 20
+/// `D32_FLOAT_S8X24_UINT` placement and is never refused here; every
+/// non-depth-stencil format passes unchanged (`None`).
+#[must_use]
+pub fn phoenix_standalone_stencil_placement_refusal(
+    format: u32,
+    depth: bool,
+) -> Option<&'static str> {
+    if depth {
+        return None;
+    }
+    match format {
+        22 => Some(
+            "X32_TYPELESS_G8X24_UINT (22) is a stencil-plane view format only and cannot be placed as a standalone texture; place an R32G8X24_TYPELESS (19) / D32_FLOAT_S8X24_UINT (20) depth-stencil texture and view its stencil plane as X32_Stencil8",
+        ),
+        47 => Some(
+            "X24_TYPELESS_G8_UINT (47) is a stencil-plane view format only and cannot be placed as a standalone texture; place a D24_UNORM_S8_UINT (45) depth-stencil texture and view its stencil plane instead",
+        ),
+        _ => None,
+    }
+}
+
+/// Packed-texel byte offset of the stencil byte for a stencil-plane
+/// view format: DXGI 22 (`X32_TYPELESS_G8X24_UINT`, stencil at byte 4
+/// of each 8-byte texel) and DXGI 47 (`X24_TYPELESS_G8_UINT`, stencil
+/// at byte 3 of each 4-byte texel) — the same layouts
+/// `TextureFormat::stencil_plane_layout` / the CPU
+/// `decode_stencil_view_rgba8` use in the loader. Pure, for unit tests.
+#[must_use]
+pub fn phoenix_stencil_shadow_offset(format: u32, texel: usize) -> Option<usize> {
+    match format {
+        22 => texel.checked_mul(8)?.checked_add(4),
+        47 => texel.checked_mul(4)?.checked_add(3),
+        _ => None,
+    }
+}
+
+/// Apply stencil UAV writes `(texel_index, stencil_byte)` to a CPU
+/// shadow of packed depth-stencil texels: every write's stencil byte
+/// lands at [`phoenix_stencil_shadow_offset`] and no other byte moves
+/// (depth bytes are never touched). The whole batch is validated
+/// before any byte is written — an out-of-bounds texel or a
+/// non-stencil-plane format refuses with the shadow unchanged, never
+/// a partial apply. Returns the number of writes applied; the loader
+/// caller bumps its guest-write epoch for the resource when this
+/// returns `Ok(n > 0)` (the epoch lives loader-side, not in this
+/// crate). Pure, for unit tests.
+pub fn phoenix_apply_stencil_shadow_writes(
+    shadow: &mut [u8],
+    format: u32,
+    writes: &[(usize, u8)],
+) -> Result<usize, MetalError> {
+    let mut offsets = Vec::with_capacity(writes.len());
+    for &(texel, _) in writes {
+        let offset = phoenix_stencil_shadow_offset(format, texel).ok_or_else(|| {
+            MetalError::new(
+                "V36.8 stencil shadow",
+                format!(
+                    "format {format} is not a stencil-plane format (22/47); cannot sync stencil UAV writes into a CPU shadow"
+                ),
+            )
+        })?;
+        if offset >= shadow.len() {
+            return Err(MetalError::new(
+                "V36.8 stencil shadow",
+                format!(
+                    "stencil texel {texel} byte offset {offset} is outside the {}-byte shadow; no writes applied",
+                    shadow.len()
+                ),
+            ));
+        }
+        offsets.push(offset);
+    }
+    for (&offset, &(_, byte)) in offsets.iter().zip(writes.iter()) {
+        shadow[offset] = byte;
+    }
+    Ok(writes.len())
 }
 impl NativeCompute {
     pub fn phoenix_v16_place_msaa(
@@ -2102,6 +2326,12 @@ impl NativeCompute {
         // down: the byte is identical, but it reads back through the R
         // channel (`phoenix_v369_read_alpha`), not alpha — a classified
         // storage reinterpretation, unlike the 28/29 distinction.
+        // Stencil-plane view formats (22/47) are refused by name as a
+        // standalone texture's own format before the generic whitelist
+        // below, mirroring the reference `TextureInfo::desc` refusal.
+        if let Some(reason) = phoenix_standalone_stencil_placement_refusal(format, depth) {
+            return Err(MetalError::new("V37.0 placement", reason));
+        }
         if !matches!(
             (depth, samples, format),
             (true, _, 20)
@@ -2262,7 +2492,20 @@ impl NativeCompute {
         }
         desc.setStorageMode(MTLStorageMode::Private);
         desc.setResourceOptions(MTLResourceOptions::StorageModePrivate);
-        desc.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+        // Depth-stencil placements also carry ShaderWrite: the
+        // hardware probe that proved plain X32_Stencil8 UAV writes
+        // (`stencil_uav_write_probe_on_hardware`) ran with ShaderWrite
+        // usage on the parent, and a view bound as a write texture
+        // without it is unprobed.
+        desc.setUsage(
+            MTLTextureUsage::RenderTarget
+                | MTLTextureUsage::ShaderRead
+                | if depth {
+                    MTLTextureUsage::ShaderWrite
+                } else {
+                    MTLTextureUsage::empty()
+                },
+        );
         let req = device.heapTextureSizeAndAlignWithDescriptor(&desc);
         if req.size == 0
             || !req.align.is_power_of_two()
@@ -2443,6 +2686,132 @@ impl NativeCompute {
 // PHOENIX_FIRST_LIGHT_V18
 
 impl NativeCompute {
+    /// Write stencil bytes at explicit texel coordinates of a retained
+    /// depth-stencil placement through its plain `X32_Stencil8` UAV
+    /// view ([`PhoenixV16Msaa::phoenix_v368_stencil_uav_view`]):
+    /// a synchronous compute dispatch (`texture2d<uint, access::write>`,
+    /// red channel = stencil byte, hardware-probed) waited to
+    /// completion before returning, so the writes are visible to the
+    /// next render-pass use of the same placement. Depth texels are
+    /// never written by this kernel. `writes` are `(x, y, stencil)`;
+    /// the batch is fully bounds-checked before dispatch (a coordinate
+    /// outside the texture or an empty batch refuses without touching
+    /// the GPU). The pipeline is compiled per call: this is the
+    /// synchronous prototype slice, not a cached hot path. CPU-shadow
+    /// sync for the same writes is
+    /// [`phoenix_apply_stencil_shadow_writes`] (loader-side epoch bump
+    /// remains the caller's).
+    pub fn phoenix_v368_write_stencil_texels(
+        &self,
+        resource: &PhoenixV16Msaa,
+        writes: &[(u32, u32, u8)],
+    ) -> Result<(), MetalError> {
+        use objc2_metal::{MTLComputeCommandEncoder, MTLLibrary};
+        if writes.is_empty() || writes.len() > 65536 {
+            return Err(MetalError::new(
+                "V36.8 stencil UAV write",
+                format!(
+                    "write batch of {} texels is empty or over the 65536 bound",
+                    writes.len()
+                ),
+            ));
+        }
+        let (width, height) = {
+            let texture = resource.phoenix_v368_depth_texture()?;
+            (texture.width() as u64, texture.height() as u64)
+        };
+        for &(x, y, _) in writes {
+            if u64::from(x) >= width || u64::from(y) >= height {
+                return Err(MetalError::new(
+                    "V36.8 stencil UAV write",
+                    format!(
+                        "texel ({x}, {y}) is outside the {width}x{height} depth-stencil texture; no writes dispatched"
+                    ),
+                ));
+            }
+        }
+        let view = resource.phoenix_v368_stencil_uav_view()?;
+        autoreleasepool(|_| {
+            const MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void xenora_stencil_write(texture2d<uint, access::write> t [[texture(0)]], device const uint* w [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
+    t.write(uint4(w[tid * 4 + 2], 0, 0, 1), uint2(w[tid * 4], w[tid * 4 + 1]));
+}
+"#;
+            let lib = self
+                .device()
+                .newLibraryWithSource_options_error(&NSString::from_str(MSL), None)
+                .map_err(|e| {
+                    MetalError::new(
+                        "V36.8 stencil UAV write",
+                        format!("kernel compile failed: {}", e.localizedDescription()),
+                    )
+                })?;
+            let function = lib.newFunctionWithName(&NSString::from_str("xenora_stencil_write"))
+                .ok_or_else(|| {
+                    MetalError::new("V36.8 stencil UAV write", "kernel function missing")
+                })?;
+            let pipeline = self
+                .device()
+                .newComputePipelineStateWithFunction_error(&function)
+                .map_err(|e| {
+                    MetalError::new(
+                        "V36.8 stencil UAV write",
+                        format!("pipeline creation failed: {}", e.localizedDescription()),
+                    )
+                })?;
+            let byte_len = writes.len() * 16;
+            let buffer = self
+                .device()
+                .newBufferWithLength_options(byte_len, MTLResourceOptions::StorageModeShared)
+                .ok_or_else(|| {
+                    MetalError::new("V36.8 stencil UAV write", "staging buffer allocation")
+                })?;
+            {
+                let words: Vec<u32> = writes
+                    .iter()
+                    .flat_map(|&(x, y, s)| [x, y, u32::from(s), 0])
+                    .collect();
+                // SAFETY: `buffer` is Shared with `byte_len` bytes and
+                // `words` holds exactly `writes.len() * 4` u32s.
+                unsafe {
+                    copy_nonoverlapping(
+                        NonNull::from(words.as_slice()).cast::<u8>().as_ptr(),
+                        buffer.contents().cast::<u8>().as_ptr(),
+                        byte_len,
+                    );
+                }
+            }
+            let cmd = self
+                .queue()
+                .commandBuffer()
+                .ok_or_else(|| MetalError::new("V36.8 stencil UAV write", "command buffer"))?;
+            let enc = cmd
+                .computeCommandEncoder()
+                .ok_or_else(|| MetalError::new("V36.8 stencil UAV write", "compute encoder"))?;
+            enc.setComputePipelineState(&pipeline);
+            unsafe {
+                enc.setTexture_atIndex(Some(&view), 0);
+                enc.setBuffer_offset_atIndex(Some(&buffer), 0, 0);
+            }
+            enc.dispatchThreads_threadsPerThreadgroup(
+                MTLSize {
+                    width: writes.len(),
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: writes.len().min(256),
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            enc.endEncoding();
+            crate::compute::complete_command(&cmd)
+        })
+    }
+
     /// Resolve the contents of the retained RGBA8 MSAA texture into a real
     /// single-sample shared texture. Preserve the source samples.
     pub fn phoenix_v368_resolve_rgba8(
@@ -2711,8 +3080,8 @@ pub struct StaticSamplerDesc {
     /// in `xenora_texture::SamplerDesc`.
     pub mip_lod_bias: f32,
     /// Maximum anisotropy samples, 1..=16. Only an anisotropic filter reads
-    /// it; a Metal sampler created from the converted descriptor cannot
-    /// hold it.
+    /// it; the converted descriptor carries it (clamped) for anisotropic
+    /// filters and 1 otherwise.
     pub max_anisotropy: u32,
     /// `D3D12_COMPARISON_FUNC`, 1..=8. Only a comparison filter reads it.
     pub comparison: u32,
@@ -2821,10 +3190,10 @@ impl StaticSamplerDesc {
     /// target descriptor has no W axis, as in the loader's own conversions.
     ///
     /// Fields Metal cannot represent fail closed rather than being dropped:
-    /// a nonzero LOD bias, an anisotropic filter above one sample,
-    /// a comparison or reduction filter, and a custom border colour read
-    /// by a border axis. A comparison function or anisotropy above one on
-    /// a filter that does not read them is ignored, as D3D12 ignores it.
+    /// a nonzero LOD bias, a comparison or reduction filter, and a custom
+    /// border colour read by a border axis. An anisotropy above one on
+    /// a filter that does not read it is ignored (converted to 1), as
+    /// D3D12 ignores it.
     /// A negative minimum LOD clamps to zero, since no mip level lies
     /// below zero.
     ///
@@ -2849,9 +3218,11 @@ impl StaticSamplerDesc {
         if self.filter & 0x40 != 0 {
             return Err(unsupported("comparison sampler filter"));
         }
-        if self.filter & 0x7f == 0x15 && self.max_anisotropy > 1 {
-            return Err(unsupported("anisotropy above one sample"));
-        }
+        let max_anisotropy = if matches!(self.filter & 0x7f, 0x54 | 0x55) {
+            self.max_anisotropy.clamp(1, 16)
+        } else {
+            1
+        };
         if self.mip_lod_bias != 0.0 {
             return Err(unsupported("nonzero MipLODBias"));
         }
@@ -2898,6 +3269,7 @@ impl StaticSamplerDesc {
             max_lod: self.max_lod,
             explicit_mip: None,
             border_color,
+            max_anisotropy,
         };
         desc.validate()
             .map_err(|err| MetalError::new("static sampler", err.to_string()))?;
@@ -2960,6 +3332,7 @@ struct SamplerCacheKey {
     min_lod_bits: u32,
     max_lod_bits: u32,
     explicit_mip: Option<u32>,
+    max_anisotropy: u32,
 }
 
 fn filter_code(filter: FilterMode) -> u8 {
@@ -3035,6 +3408,7 @@ impl SamplerCacheKey {
             min_lod_bits: lod_bits(desc.min_lod),
             max_lod_bits: lod_bits(desc.max_lod),
             explicit_mip: desc.explicit_mip,
+            max_anisotropy: desc.max_anisotropy,
         })
     }
 
@@ -3050,6 +3424,7 @@ impl SamplerCacheKey {
             max_lod: f32::from_bits(self.max_lod_bits),
             explicit_mip: self.explicit_mip,
             border_color: border_color(self.border_color),
+            max_anisotropy: self.max_anisotropy,
         }
     }
 }
@@ -3347,6 +3722,8 @@ mod sampler_tests {
         // A negative minimum LOD clamps to level zero.
         assert_eq!(desc.min_lod, 0.0);
         assert_eq!(desc.max_lod, 3.0);
+        // Trilinear (0x15) does not read MaxAnisotropy: it converts to 1.
+        assert_eq!(desc.max_anisotropy, 1);
 
         let point = StaticSamplerDesc::from_words(static_words(0))
             .expect("valid static sampler")
@@ -3360,10 +3737,6 @@ mod sampler_tests {
     #[test]
     fn sampler_static_conversion_rejects_unrepresentable_fields() {
         let mut cases: Vec<[u32; 13]> = Vec::new();
-        // Anisotropic filtering above one sample.
-        let mut w = static_words(0x15);
-        w[5] = 4;
-        cases.push(w);
         // Comparison anisotropic filter.
         let mut w = static_words(0x55);
         w[5] = 4;
@@ -3440,6 +3813,17 @@ mod sampler_tests {
             key_for(&TextureSamplerDesc::nearest_clamp())
         );
         assert_eq!(key_for(&explicit).desc().explicit_mip, Some(2));
+    }
+
+    #[test]
+    fn sampler_cache_key_distinguishes_anisotropy() {
+        let iso = TextureSamplerDesc::nearest_clamp();
+        assert_eq!(iso.max_anisotropy, 1);
+        let mut aniso4 = iso;
+        aniso4.max_anisotropy = 4;
+        assert_ne!(key_for(&aniso4), key_for(&iso));
+        assert_eq!(key_for(&aniso4).desc().max_anisotropy, 4);
+        assert_eq!(key_for(&iso).desc().max_anisotropy, 1);
     }
 
     #[test]
@@ -3657,5 +4041,675 @@ mod sampler_tests {
         assert!(heap_cumulative_admits(&busy, 0, gib));
         assert!(!heap_cumulative_admits(&busy, 0, 2 * gib));
         assert!(heap_cumulative_admits(&busy, 0, 0));
+    }
+}
+
+#[cfg(test)]
+mod stencil_view_tests {
+    use super::*;
+
+    #[test]
+    fn stencil_view_plan_is_x32_with_green_stencil_swizzle() {
+        // `(0, stencil, 0, 1)`: green (component 1) carries stencil.
+        let swizzle = phoenix_stencil_view_plan(
+            MTLPixelFormat::Depth32Float_Stencil8,
+            MTLPixelFormat::X32_Stencil8,
+        )
+        .expect("Depth32Float_Stencil8 -> X32_Stencil8 view is supported");
+        assert_eq!(swizzle.red, MTLTextureSwizzle::Zero);
+        // Stencil is the view's red source channel (measured: uint
+        // read of a 0xAB-cleared view is `(171, 0, 0, 1)`), so the
+        // swizzle placing it in sampled green selects Red.
+        assert_eq!(swizzle.green, MTLTextureSwizzle::Red);
+        assert_eq!(swizzle.blue, MTLTextureSwizzle::Zero);
+        assert_eq!(swizzle.alpha, MTLTextureSwizzle::One);
+        assert_eq!(swizzle, phoenix_stencil_view_swizzle());
+    }
+
+    #[test]
+    fn stencil_view_plan_refuses_r8uint_with_exact_reason() {
+        let error = phoenix_stencil_view_plan(
+            MTLPixelFormat::Depth32Float_Stencil8,
+            MTLPixelFormat::R8Uint,
+        )
+        .expect_err("R8Uint view of a depth-stencil texture must refuse");
+        assert!(error.detail.contains("R8Uint"), "{}", error.detail);
+        assert!(error.detail.contains("X32_Stencil8"), "{}", error.detail);
+        assert!(
+            error.detail.contains("stencil bits 32..40"),
+            "{}",
+            error.detail
+        );
+    }
+
+    #[test]
+    fn stencil_view_plan_refuses_other_pairings() {
+        for (parent, view) in [
+            (MTLPixelFormat::RGBA8Unorm, MTLPixelFormat::X32_Stencil8),
+            (
+                MTLPixelFormat::Depth32Float_Stencil8,
+                MTLPixelFormat::R8Unorm,
+            ),
+            (MTLPixelFormat::X32_Stencil8, MTLPixelFormat::X32_Stencil8),
+        ] {
+            assert!(
+                phoenix_stencil_view_plan(parent, view).is_err(),
+                "parent {parent:?} view {view:?} must refuse"
+            );
+        }
+    }
+
+    #[test]
+    fn standalone_stencil_format_placement_refusals() {
+        // DXGI 22/47 as a standalone texture's own format refuse by name.
+        for format in [22, 47] {
+            let reason =
+                phoenix_standalone_stencil_placement_refusal(format, false).expect("refused");
+            assert!(reason.contains("view format only"), "{reason}");
+            assert!(reason.contains("standalone texture"), "{reason}");
+        }
+        // The DXGI 20 depth placement and ordinary colour formats pass.
+        assert_eq!(phoenix_standalone_stencil_placement_refusal(20, true), None);
+        assert_eq!(
+            phoenix_standalone_stencil_placement_refusal(28, false),
+            None
+        );
+        assert_eq!(
+            phoenix_standalone_stencil_placement_refusal(19, false),
+            None
+        );
+    }
+
+    #[test]
+    fn stencil_shadow_writes_land_at_packed_offsets_only() {
+        // DXGI 22: 8-byte texels [depth dword][stencil at byte 4][pad x3].
+        let mut shadow22 = [
+            0x00, 0x00, 0x80, 0x3f, 0x00, 0xa1, 0xa2, 0xa3, 0x11, 0x22, 0x33, 0x44, 0xab, 0x00,
+            0x00, 0x00,
+        ];
+        assert_eq!(phoenix_stencil_shadow_offset(22, 1), Some(12));
+        assert_eq!(
+            phoenix_apply_stencil_shadow_writes(&mut shadow22, 22, &[(1, 0x77)])
+                .expect("in-bounds write applies"),
+            1
+        );
+        assert_eq!(shadow22[12], 0x77, "texel 1 stencil byte (offset 4)");
+        assert_eq!(shadow22[4], 0x00, "texel 0 stencil untouched");
+        assert_eq!(&shadow22[8..12], &[0x11, 0x22, 0x33, 0x44], "depth untouched");
+        // DXGI 47: 4-byte texels, stencil at byte 3.
+        let mut shadow47 = [0x01, 0x02, 0x03, 0xab, 0xff, 0x00, 0x7f, 0x2a];
+        assert_eq!(phoenix_stencil_shadow_offset(47, 1), Some(7));
+        assert_eq!(
+            phoenix_apply_stencil_shadow_writes(&mut shadow47, 47, &[(0, 0x5a)])
+                .expect("in-bounds write applies"),
+            1
+        );
+        assert_eq!(shadow47[3], 0x5a, "texel 0 stencil byte (offset 3)");
+        assert_eq!(shadow47[7], 0x2a, "texel 1 stencil untouched");
+        assert_eq!(&shadow47[0..3], &[0x01, 0x02, 0x03], "depth untouched");
+    }
+
+    #[test]
+    fn stencil_shadow_writes_refuse_wholesale_on_bad_batch() {
+        let mut shadow = [0u8; 16];
+        // Out-of-bounds texel: nothing in the batch applies.
+        let error = phoenix_apply_stencil_shadow_writes(&mut shadow, 22, &[(0, 0x77), (9, 0x78)])
+            .expect_err("out-of-bounds texel must refuse");
+        assert!(error.detail.contains("no writes applied"), "{}", error.detail);
+        assert_eq!(shadow, [0u8; 16], "partial apply must never happen");
+        // Non-stencil-plane format and offset overflow refuse by name.
+        assert!(phoenix_apply_stencil_shadow_writes(&mut shadow, 28, &[(0, 1)]).is_err());
+        assert_eq!(phoenix_stencil_shadow_offset(28, 0), None);
+        assert_eq!(phoenix_stencil_shadow_offset(22, usize::MAX), None);
+        assert_eq!(phoenix_stencil_shadow_offset(47, usize::MAX), None);
+    }
+
+    /// Hardware verification (ignored by default): clear a
+    /// `Depth32Float_Stencil8` texture to depth 0.5 / stencil 0xAB and
+    /// assert the `X32_Stencil8` view semantics the plan above encodes
+    /// — the view is created, an integer read is `(0xAB, 0, 0, 1)`
+    /// (stencil in the red source channel), and the planned swizzle
+    /// places those bits in sampled green. Measured first as a probe
+    /// on 2026-12-14 (macOS 27.3): plain float sample was
+    /// bits `(171, 0, 0, 1)`, swizzle `(Zero, Green, Zero, One)` gave
+    /// green 0, swizzle `(Zero, Red, Zero, One)` gave green bits 171.
+    /// Run explicitly:
+    /// `cargo test -p xenora-metal stencil_view_samples_stencil_on_hardware -- --ignored --nocapture`
+    #[test]
+    #[ignore = "hardware verification; run explicitly with --ignored --nocapture"]
+    fn stencil_view_samples_stencil_on_hardware() {
+        use objc2_metal::{MTLComputeCommandEncoder, MTLLibrary, MTLTextureSwizzleChannels as Swz};
+        let gpu = NativeCompute::new().expect("native Metal device");
+        let device = gpu.device();
+        // Depth32Float_Stencil8 texture, cleared depth 0.5 stencil 0xAB.
+        let desc = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                MTLPixelFormat::Depth32Float_Stencil8,
+                4,
+                4,
+                false,
+            )
+        };
+        desc.setStorageMode(MTLStorageMode::Shared);
+        desc.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+        let ds = device
+            .newTextureWithDescriptor(&desc)
+            .expect("DS texture allocation");
+        {
+            use objc2_metal::{MTLLoadAction, MTLRenderPassDescriptor, MTLStoreAction};
+            let pass = MTLRenderPassDescriptor::renderPassDescriptor();
+            let da = pass.depthAttachment();
+            da.setTexture(Some(&ds));
+            da.setLoadAction(MTLLoadAction::Clear);
+            da.setClearDepth(0.5);
+            da.setStoreAction(MTLStoreAction::Store);
+            let sa = pass.stencilAttachment();
+            sa.setTexture(Some(&ds));
+            sa.setLoadAction(MTLLoadAction::Clear);
+            sa.setClearStencil(0xab);
+            sa.setStoreAction(MTLStoreAction::Store);
+            let cmd = gpu.queue().commandBuffer().expect("command buffer");
+            let enc = cmd
+                .renderCommandEncoderWithDescriptor(&pass)
+                .expect("render encoder");
+            enc.endEncoding();
+            crate::compute::complete_command(&cmd).expect("clear completes");
+        }
+        // NOTE: an R8Uint/R8Unorm/Stencil8 view of this texture is not
+        // attempted here: on this host Metal aborts the process with
+        // "source texture pixelFormat (Depth32Float_Stencil8) not
+        // compatible with texture view pixelFormat (R8Uint)" instead
+        // of returning nil, which is exactly why the R8Uint stencil
+        // view is refused before any Metal call in the real API.
+        for (name, fmt) in [("X32_Stencil8", MTLPixelFormat::X32_Stencil8)] {
+            match ds.newTextureViewWithPixelFormat(fmt) {
+                Some(v) => println!(
+                    "probe view {name}: created format={:?} swizzle={:?}",
+                    v.pixelFormat(),
+                    v.swizzle()
+                ),
+                None => println!("probe view {name}: nil (Metal refused)"),
+            }
+        }
+        // Compute-sample candidate views into RGBA32Float/RGBA32Uint.
+        const MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void probe_f(texture2d<float> t [[texture(0)]], texture2d<float, access::write> o [[texture(1)]], uint2 gid [[thread_position_in_grid]]) {
+    sampler s(address::clamp_to_edge, filter::nearest);
+    o.write(t.sample(s, float2(0.0), level(0.0)), gid);
+}
+kernel void probe_u(texture2d<uint> t [[texture(0)]], texture2d<uint, access::write> o [[texture(1)]], uint2 gid [[thread_position_in_grid]]) {
+    o.write(t.read(gid), gid);
+}
+"#;
+        let lib = device
+            .newLibraryWithSource_options_error(&NSString::from_str(MSL), None)
+            .expect("probe library");
+        let pipeline = |kernel: &str| {
+            let f = lib
+                .newFunctionWithName(&NSString::from_str(kernel))
+                .expect("probe function");
+            device
+                .newComputePipelineStateWithFunction_error(&f)
+                .map_err(|e| e.localizedDescription().to_string())
+        };
+        let out_tex = |fmt: MTLPixelFormat| {
+            let d = unsafe {
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    fmt, 1, 1, false,
+                )
+            };
+            d.setStorageMode(MTLStorageMode::Shared);
+            d.setUsage(MTLTextureUsage::ShaderWrite);
+            device.newTextureWithDescriptor(&d).expect("out texture")
+        };
+        let run_f = |label: &str, tex: &ProtocolObject<dyn MTLTexture>| -> Option<[f32; 4]> {
+            let ps = match pipeline("probe_f") {
+                Ok(ps) => ps,
+                Err(e) => {
+                    println!("probe sample {label}: pipeline error {e}");
+                    return None;
+                }
+            };
+            let out = out_tex(MTLPixelFormat::RGBA32Float);
+            let cmd = gpu.queue().commandBuffer().expect("command buffer");
+            let enc = cmd.computeCommandEncoder().expect("compute encoder");
+            enc.setComputePipelineState(&ps);
+            unsafe {
+                enc.setTexture_atIndex(Some(tex), 0);
+                enc.setTexture_atIndex(Some(&out), 1);
+            }
+            enc.dispatchThreads_threadsPerThreadgroup(
+                MTLSize {
+                    width: 1,
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 1,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            enc.endEncoding();
+            match crate::compute::complete_command(&cmd) {
+                Ok(()) => {
+                    let mut vals = [0f32; 4];
+                    unsafe {
+                        out.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                            NonNull::new(vals.as_mut_ptr().cast::<c_void>()).unwrap(),
+                            16,
+                            MTLRegion {
+                                origin: objc2_metal::MTLOrigin { x: 0, y: 0, z: 0 },
+                                size: MTLSize {
+                                    width: 1,
+                                    height: 1,
+                                    depth: 1,
+                                },
+                            },
+                            0,
+                        )
+                    };
+                    println!("probe sample {label}: float4={vals:?}");
+                    Some(vals)
+                }
+                Err(e) => {
+                    println!("probe sample {label}: command error {e:?}");
+                    None
+                }
+            }
+        };
+        let run_u = |label: &str, tex: &ProtocolObject<dyn MTLTexture>| -> Option<[u32; 4]> {
+            let ps = match pipeline("probe_u") {
+                Ok(ps) => ps,
+                Err(e) => {
+                    println!("probe read {label}: pipeline error {e}");
+                    return None;
+                }
+            };
+            let out = out_tex(MTLPixelFormat::RGBA32Uint);
+            let cmd = gpu.queue().commandBuffer().expect("command buffer");
+            let enc = cmd.computeCommandEncoder().expect("compute encoder");
+            enc.setComputePipelineState(&ps);
+            unsafe {
+                enc.setTexture_atIndex(Some(tex), 0);
+                enc.setTexture_atIndex(Some(&out), 1);
+            }
+            enc.dispatchThreads_threadsPerThreadgroup(
+                MTLSize {
+                    width: 1,
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 1,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            enc.endEncoding();
+            match crate::compute::complete_command(&cmd) {
+                Ok(()) => {
+                    let mut vals = [0u32; 4];
+                    unsafe {
+                        out.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                            NonNull::new(vals.as_mut_ptr().cast::<c_void>()).unwrap(),
+                            16,
+                            MTLRegion {
+                                origin: objc2_metal::MTLOrigin { x: 0, y: 0, z: 0 },
+                                size: MTLSize {
+                                    width: 1,
+                                    height: 1,
+                                    depth: 1,
+                                },
+                            },
+                            0,
+                        )
+                    };
+                    println!("probe read {label}: uint4={vals:?}");
+                    Some(vals)
+                }
+                Err(e) => {
+                    println!("probe read {label}: command error {e:?}");
+                    None
+                }
+            }
+        };
+        let view = |fmt: MTLPixelFormat, swizzle: Option<Swz>| match swizzle {
+            None => ds.newTextureViewWithPixelFormat(fmt),
+            Some(swizzle) => unsafe {
+                ds.newTextureViewWithPixelFormat_textureType_levels_slices_swizzle(
+                    fmt,
+                    objc2_metal::MTLTextureType::Type2D,
+                    NSRange::new(0, 1),
+                    NSRange::new(0, 1),
+                    swizzle,
+                )
+            },
+        };
+        let plain = view(MTLPixelFormat::X32_Stencil8, None)
+            .expect("X32_Stencil8 view of Depth32Float_Stencil8 is created");
+        // Integer read: stencil (0xAB) is the red source channel.
+        assert_eq!(run_u("X32 plain", &plain), Some([0xab, 0, 0, 1]));
+        // Planned swizzle (public API under test): sampled green bits
+        // carry the stencil byte, red/blue are zero, alpha bits are 1.
+        // Float-typed access passes the byte through as raw bits, not
+        // normalized to [0, 1] (see `phoenix_stencil_view_swizzle`).
+        let swizzled = view(
+            MTLPixelFormat::X32_Stencil8,
+            Some(phoenix_stencil_view_swizzle()),
+        )
+        .expect("swizzled X32_Stencil8 view is created");
+        let sampled = run_f("X32 planned swizzle", &swizzled).expect("float sample completes");
+        assert_eq!(
+            sampled.map(f32::to_bits),
+            [0, 0xab, 0, 1],
+            "expected (0, stencil, 0, 1) as float bits, got {sampled:?}"
+        );
+        // R8Uint/R8Unorm views are not attempted (see the view-loop
+        // note): Metal aborts on the incompatible view instead of
+        // returning nil on this host.
+    }
+
+    /// Hardware probe (ignored, run explicitly): can a compute kernel
+    /// WRITE through an `X32_Stencil8` view of a
+    /// `Depth32Float_Stencil8` texture as `texture2d<uint, access::write>`?
+    /// This decides whether stencil UAV writes go direct or need an
+    /// R8Uint twin synced at barriers. Clears stencil to 0xAB, writes
+    /// 0xCD at texel (0,0) through the plain (unswizzled) view, then
+    /// reads texel (0,0) back through the same view as uint. A write
+    /// that lands reads `(0xCD, 0, 0, 1)`; a silently dropped write
+    /// reads `(0xAB, 0, 0, 1)`. Max writability is probed: the parent
+    /// descriptor carries `ShaderWrite` usage. Run explicitly:
+    /// `cargo test -p xenora-metal stencil_uav_write_probe_on_hardware -- --ignored --nocapture`
+    #[test]
+    #[ignore = "hardware probe; run explicitly with --ignored --nocapture"]
+    fn stencil_uav_write_probe_on_hardware() {
+        use objc2_metal::{MTLComputeCommandEncoder, MTLLibrary};
+        let gpu = NativeCompute::new().expect("native Metal device");
+        let device = gpu.device();
+        let desc = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                MTLPixelFormat::Depth32Float_Stencil8,
+                4,
+                4,
+                false,
+            )
+        };
+        desc.setStorageMode(MTLStorageMode::Shared);
+        desc.setUsage(
+            MTLTextureUsage::RenderTarget
+                | MTLTextureUsage::ShaderRead
+                | MTLTextureUsage::ShaderWrite,
+        );
+        let ds = device
+            .newTextureWithDescriptor(&desc)
+            .expect("DS texture allocation");
+        {
+            use objc2_metal::{MTLLoadAction, MTLRenderPassDescriptor, MTLStoreAction};
+            let pass = MTLRenderPassDescriptor::renderPassDescriptor();
+            let da = pass.depthAttachment();
+            da.setTexture(Some(&ds));
+            da.setLoadAction(MTLLoadAction::Clear);
+            da.setClearDepth(0.5);
+            da.setStoreAction(MTLStoreAction::Store);
+            let sa = pass.stencilAttachment();
+            sa.setTexture(Some(&ds));
+            sa.setLoadAction(MTLLoadAction::Clear);
+            sa.setClearStencil(0xab);
+            sa.setStoreAction(MTLStoreAction::Store);
+            let cmd = gpu.queue().commandBuffer().expect("command buffer");
+            let enc = cmd
+                .renderCommandEncoderWithDescriptor(&pass)
+                .expect("render encoder");
+            enc.endEncoding();
+            crate::compute::complete_command(&cmd).expect("clear completes");
+        }
+        let view = ds
+            .newTextureViewWithPixelFormat(MTLPixelFormat::X32_Stencil8)
+            .expect("X32_Stencil8 view of Depth32Float_Stencil8 is created");
+        println!(
+            "probe-write view: created format={:?} usage={:?}",
+            view.pixelFormat(),
+            view.usage()
+        );
+        const MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void probe_wr(texture2d<uint, access::write> t [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    t.write(uint4(0xCD, 0, 0, 1), gid);
+}
+kernel void probe_rd(texture2d<uint> t [[texture(0)]], texture2d<uint, access::write> o [[texture(1)]], uint2 gid [[thread_position_in_grid]]) {
+    o.write(t.read(gid), gid);
+}
+"#;
+        let lib = device
+            .newLibraryWithSource_options_error(&NSString::from_str(MSL), None)
+            .expect("probe library");
+        let pipeline = |kernel: &str| {
+            let f = lib
+                .newFunctionWithName(&NSString::from_str(kernel))
+                .expect("probe function");
+            device
+                .newComputePipelineStateWithFunction_error(&f)
+                .map_err(|e| e.localizedDescription().to_string())
+        };
+        // Write dispatch through the X32 view at texel (0,0) only.
+        match pipeline("probe_wr") {
+            Err(e) => println!("probe-write: pipeline error {e}"),
+            Ok(ps) => {
+                let cmd = gpu.queue().commandBuffer().expect("command buffer");
+                let enc = cmd.computeCommandEncoder().expect("compute encoder");
+                enc.setComputePipelineState(&ps);
+                unsafe {
+                    enc.setTexture_atIndex(Some(&view), 0);
+                }
+                enc.dispatchThreads_threadsPerThreadgroup(
+                    MTLSize {
+                        width: 1,
+                        height: 1,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: 1,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+                enc.endEncoding();
+                match crate::compute::complete_command(&cmd) {
+                    Ok(()) => println!("probe-write: dispatch completed ok"),
+                    Err(e) => println!("probe-write: command error {e:?}"),
+                }
+            }
+        }
+        // Read back texel (0,0) through the same plain view.
+        let ps = pipeline("probe_rd").expect("read pipeline");
+        let out_desc = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                MTLPixelFormat::RGBA32Uint,
+                1,
+                1,
+                false,
+            )
+        };
+        out_desc.setStorageMode(MTLStorageMode::Shared);
+        out_desc.setUsage(MTLTextureUsage::ShaderWrite);
+        let out = device
+            .newTextureWithDescriptor(&out_desc)
+            .expect("out texture");
+        let cmd = gpu.queue().commandBuffer().expect("command buffer");
+        let enc = cmd.computeCommandEncoder().expect("compute encoder");
+        enc.setComputePipelineState(&ps);
+        unsafe {
+            enc.setTexture_atIndex(Some(&view), 0);
+            enc.setTexture_atIndex(Some(&out), 1);
+        }
+        enc.dispatchThreads_threadsPerThreadgroup(
+            MTLSize {
+                width: 1,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 1,
+                height: 1,
+                depth: 1,
+            },
+        );
+        enc.endEncoding();
+        crate::compute::complete_command(&cmd).expect("readback dispatch completes");
+        let mut vals = [0u32; 4];
+        unsafe {
+            out.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                NonNull::new(vals.as_mut_ptr().cast::<c_void>()).unwrap(),
+                16,
+                MTLRegion {
+                    origin: objc2_metal::MTLOrigin { x: 0, y: 0, z: 0 },
+                    size: MTLSize {
+                        width: 1,
+                        height: 1,
+                        depth: 1,
+                    },
+                },
+                0,
+            )
+        };
+        println!(
+            "probe-write readback texel(0,0) via X32 plain view: uint4={vals:?} (0xAB=171 means write did not land, 0xCD=205 means write landed)"
+        );
+        assert_eq!(
+            vals,
+            [0xcd, 0, 0, 1],
+            "X32_Stencil8 UAV write probe: expected written stencil 0xCD at texel (0,0)"
+        );
+    }
+
+    /// Hardware verification of the production write slice (ignored):
+    /// place a retained DS texture, clear it (depth 0.5 / stencil
+    /// 0xAB), write stencil 0x5A at texel (2,1) through
+    /// `phoenix_v368_write_stencil_texels`, then read back (a) the
+    /// stencil at (2,1) through a plain uint view — expect 0x5A —
+    /// (b) a neighbouring texel (0,0) — expect the cleared 0xAB, and
+    /// (c) the depth at (2,1) through the parent — expect 0.5
+    /// unchanged. Run explicitly:
+    /// `cargo test -p xenora-metal stencil_uav_write_fn_on_hardware -- --ignored --nocapture`
+    #[test]
+    #[ignore = "hardware verification; run explicitly with --ignored --nocapture"]
+    fn stencil_uav_write_fn_on_hardware() {
+        use objc2_metal::{MTLComputeCommandEncoder, MTLLibrary};
+        let gpu = NativeCompute::new().expect("native Metal device");
+        // 4x4 single-sample DS: DXGI 20 tags the placement depth.
+        let placed = gpu
+            .phoenix_v370_place_typed(4, 4, 1, true, 8 * 16, None, 20, 1)
+            .expect("DS placement");
+        gpu.phoenix_v18_clear_msaa(&placed, None, Some(0.5), Some(0xab))
+            .expect("DS clear");
+        gpu.phoenix_v368_write_stencil_texels(&placed, &[(2, 1, 0x5a)])
+            .expect("stencil UAV write dispatch");
+        let device = gpu.device();
+        const MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void rd_stencil(texture2d<uint> t [[texture(0)]], texture2d<uint, access::write> o [[texture(1)]], uint2 gid [[thread_position_in_grid]]) {
+    uint2 c = gid.x == 0 ? uint2(2, 1) : uint2(0, 0);
+    o.write(t.read(c), gid);
+}
+kernel void rd_depth(texture2d<float> t [[texture(0)]], texture2d<float, access::write> o [[texture(1)]], uint2 gid [[thread_position_in_grid]]) {
+    o.write(t.read(uint2(2, 1), 0), gid);
+}
+"#;
+        let lib = device
+            .newLibraryWithSource_options_error(&NSString::from_str(MSL), None)
+            .expect("readback library");
+        let out_tex = |fmt: MTLPixelFormat| {
+            let d = unsafe {
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    fmt, 2, 1, false,
+                )
+            };
+            d.setStorageMode(MTLStorageMode::Shared);
+            d.setUsage(MTLTextureUsage::ShaderWrite);
+            device.newTextureWithDescriptor(&d).expect("out texture")
+        };
+        let run = |kernel: &str, src: &ProtocolObject<dyn MTLTexture>, fmt: MTLPixelFormat| {
+            let f = lib
+                .newFunctionWithName(&NSString::from_str(kernel))
+                .expect("readback function");
+            let ps = device
+                .newComputePipelineStateWithFunction_error(&f)
+                .expect("readback pipeline");
+            let out = out_tex(fmt);
+            let cmd = gpu.queue().commandBuffer().expect("command buffer");
+            let enc = cmd.computeCommandEncoder().expect("compute encoder");
+            enc.setComputePipelineState(&ps);
+            unsafe {
+                enc.setTexture_atIndex(Some(src), 0);
+                enc.setTexture_atIndex(Some(&out), 1);
+            }
+            enc.dispatchThreads_threadsPerThreadgroup(
+                MTLSize {
+                    width: 2,
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 2,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            enc.endEncoding();
+            crate::compute::complete_command(&cmd).expect("readback dispatch");
+            out
+        };
+        let stencil_view = placed
+            .phoenix_v368_stencil_uav_view()
+            .expect("plain X32 UAV view");
+        let stencil_out = run("rd_stencil", &stencil_view, MTLPixelFormat::RGBA32Uint);
+        let mut stencil = [0u32; 8];
+        unsafe {
+            stencil_out.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                NonNull::new(stencil.as_mut_ptr().cast::<c_void>()).unwrap(),
+                32,
+                MTLRegion {
+                    origin: objc2_metal::MTLOrigin { x: 0, y: 0, z: 0 },
+                    size: MTLSize {
+                        width: 2,
+                        height: 1,
+                        depth: 1,
+                    },
+                },
+                0,
+            )
+        };
+        println!(
+            "write-fn readback: texel(2,1)={:?} texel(0,0)={:?}",
+            &stencil[0..4],
+            &stencil[4..8]
+        );
+        assert_eq!(&stencil[0..4], &[0x5a, 0, 0, 1], "written stencil at (2,1)");
+        assert_eq!(&stencil[4..8], &[0xab, 0, 0, 1], "neighbour keeps clear");
+        let depth_tex = placed.phoenix_v368_depth_texture().expect("parent DS");
+        let depth_out = run("rd_depth", depth_tex, MTLPixelFormat::RGBA32Float);
+        let mut depth = [0f32; 8];
+        unsafe {
+            depth_out.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                NonNull::new(depth.as_mut_ptr().cast::<c_void>()).unwrap(),
+                32,
+                MTLRegion {
+                    origin: objc2_metal::MTLOrigin { x: 0, y: 0, z: 0 },
+                    size: MTLSize {
+                        width: 2,
+                        height: 1,
+                        depth: 1,
+                    },
+                },
+                0,
+            )
+        };
+        println!("write-fn depth readback at (2,1): {:?}", &depth[0..4]);
+        assert_eq!(depth[0], 0.5, "depth at written texel unchanged");
     }
 }

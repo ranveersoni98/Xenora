@@ -1873,18 +1873,42 @@ fn native_open(
     Ok(addr)
 }
 
+/// Combined-counter line for the first fallback-fixture open: the
+/// fixture count (`bink_open_calls` in `ServicesState`) beside the
+/// real-image hit count from `module_store`, so one grep shows which
+/// path served the open. The real count stays 0 here by construction
+/// (this closure only runs on the fixture path); its value on the
+/// real path is observable only via the scheduler milestone line.
+fn bink_open_fixture_log_line(fixture_calls: u64, real_hits: u64) -> String {
+    format!(
+        "[bink-open] path=fixture bink_open_calls={fixture_calls} bink_real_open_hits={real_hits}"
+    )
+}
+
 fn wave48_register(
     registry: &mut ImportRegistry,
     runtime: &Arc<ServicesState>,
     shared: &Arc<Mutex<State>>,
 ) {
+    let first_open_logged = Arc::new(std::sync::atomic::AtomicBool::new(false));
     for (name, with_options) in [("BinkOpen", false), ("BinkOpenWithOptions", true)] {
         let shared = Arc::clone(shared);
         let runtime = Arc::clone(runtime);
+        let first_open_logged = Arc::clone(&first_open_logged);
         registry.register_with_status(WAVE37_DLL, name, ServiceStatus::Partial, move |a, _, m| {
-            runtime
+            let fixture_calls = runtime
                 .bink_open_calls
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            if !first_open_logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!(
+                    "{}",
+                    bink_open_fixture_log_line(
+                        fixture_calls,
+                        crate::module_store::bink_real_open_hits()
+                    )
+                );
+            }
             let mut s = shared.lock().map_err(|_| W48_LIMIT)?;
             Ok(native_open(
                 &mut s,
@@ -2972,6 +2996,18 @@ mod tests {
             registry
                 .resolve(DLL, &ImportName::Name("OpenMemory".to_owned()))
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn bink_open_fixture_log_line_reports_both_counter_paths() {
+        assert_eq!(
+            bink_open_fixture_log_line(1, 0),
+            "[bink-open] path=fixture bink_open_calls=1 bink_real_open_hits=0"
+        );
+        assert_eq!(
+            bink_open_fixture_log_line(7, 3),
+            "[bink-open] path=fixture bink_open_calls=7 bink_real_open_hits=3"
         );
     }
 }

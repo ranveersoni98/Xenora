@@ -90,8 +90,16 @@ fn cxliii_parse_raw_srv(raw: &[u8; 48]) -> Option<(u64, u64, u32)> {
         || mapping != 5768
         || stride != 0
         || flags != 1
-        // PHOENIX_GRAPHICS_BATCH_V3: observed raw views use both extension values.
-        || !matches!(extension, 0 | 0xffff)
+        // PHOENIX_GRAPHICS_BATCH_V3: observed raw views use both extension
+        // values (0 and 0xffff).
+        // PHOENIX_V82: the boot flow was then measured creating the *same*
+        // 32-element R32 raw view twice, once with extension 0
+        // (base 0x1d1d34de20, admitted) and once with 0x3ff
+        // (base 0x1d1d36de20), which the old predicate refused. The word is
+        // not interpreted anywhere below — the view is defined entirely by
+        // the base, first element and count — so the admitted set is the
+        // three values actually observed, and no bit meaning is claimed.
+        || !matches!(extension, 0 | 0xffff | 0x3ff)
         || count == 0
         || base == 0
         || base % 16 != 0
@@ -694,13 +702,29 @@ fn cxliii_create_raw_srv_x(
                     read64(&raw, 16) as u32,
                     read32(&raw, 24),
                     format,
+                    // PHOENIX_V81: `mode` 0x100 is the linear class; a linear
+                    // guest surface has no tile grid, so it takes the linear
+                    // borrowed path instead of the 256-texel tiled one.
+                    mode == 0x100,
                     CpuDescriptorHandle(a.r9),
                 )
-                .map_err(|_| "borrowed sampled texture SRV rejected")?;
+                .map_err(|e| {
+                    eprintln!(
+                        "[V6-SRV-REJECT] base={base:#x} {}x{} fmt={format:?} bytes={bytes} mode={mode:#x} err={e:?}",
+                        read64(&raw, 16) as u32,
+                        read32(&raw, 24)
+                    );
+                    "borrowed sampled texture SRV rejected"
+                })?;
 
             eprintln!(
                 "[PHOENIX-V6-SRV] format={format:?} base={base:#x} bytes={bytes} mode={mode:#x} slot={slot:?}"
             );
+
+            // Publish the encoded console record for the admitted
+            // RGBA8 shape (no-op for other formats); see
+            // `write_srv_guest_record`.
+            write_srv_guest_record(state, m, a.r9, Some(slot), "PHOENIX-SRV-RECORD-WRITE");
 
             return Ok(());
         }
@@ -1059,24 +1083,22 @@ fn cxliii_create_raw_srv_x(
                 return None;
             }
 
-            if typed || read32(&view_desc, 36) == 0 {
-                let capacity = info.width.min(info.bytes as u64);
-
-                let relative = clxxvi_buffer_relative_offset(
-                    parent_base,
-                    capacity,
-                    base,
-                    width,
-                    offset,
-                    bytes,
-                )?;
-
-                Some((obj.handle, relative))
-            } else if parent_base == base && info.width == width && end <= info.bytes as u64 {
-                Some((obj.handle, offset))
-            } else {
-                None
-            }
+            // PHOENIX_V83: a buffer view whose `extension` word is nonzero
+            // names a window inside a live placed buffer, exactly like the
+            // extension-zero form. The boot flow was measured creating the
+            // same 32-element R32 raw view twice: base 0x1d1d34de20 with
+            // extension 0 (which resolved to a placed buffer handle) and base
+            // 0x1d1d36de20 with extension 0x3ff, 0x20000 bytes further into
+            // the same allocation. Requiring the view base to equal the
+            // resource base refused the second one with "no matching live
+            // placed buffer" while the span was live and readable. Resolve
+            // every buffer view by bounded relative offset instead: the
+            // window has to lie inside the placed buffer's capacity, which is
+            // a real bound and not an assumption about the extension word.
+            let capacity = info.width.min(info.bytes as u64);
+            let relative =
+                clxxvi_buffer_relative_offset(parent_base, capacity, base, width, offset, bytes)?;
+            Some((obj.handle, relative))
         });
 
         let candidate = candidates.next();
@@ -1220,6 +1242,11 @@ fn cxliii_create_raw_srv_x(
             eprintln!(
                 "[CLXXVI] typed buffer resolved handle={handle:?} base={base:#x} relative_offset={resource_offset} bytes={bytes}"
             );
+        } else if trace {
+            eprintln!(
+                "[CXLIII-BUF] raw buffer resolved handle={handle:?} base={base:#x} relative_offset={resource_offset:#x} count={count} bytes={bytes} ext_word={:#x}",
+                read32(&view_desc, 36)
+            );
         }
 
         if !m.cxxviii_is_physical_span(base, width) {
@@ -1274,11 +1301,64 @@ fn cxliii_create_raw_srv_x(
         Ok(())
     })();
 
-    if trace {
+    // Publish the encoded record for buffer SRVs installed above
+    // (raw/typed/R8 Slot70 branches) into the destination slot's
+    // guest memory, mirroring CreateCbv/CreateSrv(texture): the guest
+    // plain-store copies it to its bound heap (wr107: memcpy from
+    // this dest into heap601 cursor slots). Buffer kinds use the
+    // Xenora-private format; texture kinds with a console encoding
+    // publish that instead (branches that already wrote keep the
+    // same bytes). No-op for shapes with no evidenced encoding.
+    if result.is_ok() {
+        let slot = {
+            let o = objects.lock().unwrap();
+            decode_view_heap_slot(&o, state, a.rcx, a.r9)
+        };
+        write_srv_guest_record(
+            state,
+            m,
+            a.r9,
+            slot,
+            "PHOENIX-BUF-SRV-RECORD-WRITE",
+        );
+    }
+
+    if trace && result.is_ok() {
+        static SRV_RECORD_TRACE: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        if SRV_RECORD_TRACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 256 {
+            let mut record = [0u8; 32];
+            let readable = m.read_bytes(a.r9, &mut record).is_ok();
+            eprintln!(
+                "[PHOENIX-SRV-SOURCE-RECORD] dest={:#x} readable={readable} record={record:02x?}",
+                a.r9
+            );
+        }
+    }
+
+    // A refused raw SRV traps the session, so the reason is evidence, not
+    // noise: print it (with the descriptor words the admission read) on every
+    // failure even when the verbose descriptor trace is off.
+    if trace || result.is_err() {
         eprintln!(
             "[CXLIII] Slot70 resource_desc={:#x} view_desc={:#x} dest={:#x} result={result:?}",
             a.rdx, a.r8, a.r9
         );
+        if result.is_err() {
+            let mut res = [0u8; 52];
+            let mut view = [0u8; 48];
+            let res_ok = m.read_bytes(a.rdx, &mut res).is_ok();
+            let view_ok = m.read_bytes(a.r8, &mut view).is_ok();
+            eprintln!(
+                "[CXLIII-REJECT] resource_readable={res_ok} view_readable={view_ok} res={:08x?} view={:08x?}",
+                (0..13)
+                    .map(|i| read32(&res, i * 4))
+                    .collect::<Vec<_>>(),
+                (0..12)
+                    .map(|i| read32(&view, i * 4))
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 
     result.map_err(|_| FAULT)?;
@@ -1399,6 +1479,38 @@ fn resolve_vertex_buffer_view(
     }
     Err(VertexBufferResolveError::NoBackingContainsRange)
 }
+/// Publish the encoded console SRV record for a just-created
+/// descriptor into guest memory at its destination slot address,
+/// mirroring the CreateCbv record write in `rtv_method.rs`: on the
+/// console the driver writes the hardware record into the heap slot,
+/// and titles transport it to their bound heap with a plain-store
+/// copy from that address. Only descriptors with a parser-proven
+/// encoding publish anything (`descriptor_guest_record` in
+/// handles.rs returns `None` for every other shape — raw/typed
+/// buffer SRVs, placed-resource SRVs, non-RGBA8 or nonzero-level
+/// views — so no layout is ever fabricated here). A write failure
+/// keeps the successful host-slot creation and logs loudly instead
+/// of faulting the guest call.
+fn write_srv_guest_record(
+    state: &ServicesState,
+    m: &mut GuestMemory,
+    dest: u64,
+    slot: Option<(GraphicsHandle, u32)>,
+    label: &'static str,
+) {
+    let record = {
+        let graphics = state.graphics.lock().unwrap();
+        graphics.descriptor_guest_record(CpuDescriptorHandle(dest))
+    };
+    if let Some((addr, record)) = record {
+        if let Err(e) = m.write_bytes(addr, &record) {
+            eprintln!(
+                "[{label}] dest={dest:#x} slot={slot:?} err={e:?}"
+            );
+        }
+    }
+}
+
 fn decode_view_heap_slot(
     o: &Objects,
     state: &ServicesState,
@@ -1577,6 +1689,56 @@ fn stencil_srv_resource_compatible(
     resource_format == 19 && dimension == ResourceDimension::Texture2D && samples == Some(1)
 }
 
+// Stencil-plane UAV admission (prototype slice): a Texture2D UAV whose
+// view format is a stencil-plane format — DXGI 22
+// `X32_TYPELESS_G8X24_UINT` (`MipSlice`/`PlaneSlice` 0/1 over the
+// R32G8X24_TYPELESS (19) carrier) or DXGI 47 `X24_TYPELESS_G8_UINT`
+// (plane 1 over the D24 carrier: typeless 46, or its typed form 45
+// `D24_UNORM_S8_UINT`) — over a single-sample Texture2D resource.
+// Direct writes through a plain Metal `X32_Stencil8` view were
+// hardware-probed writable (see `stencil_uav_write_probe_on_hardware`
+// in xenora-metal), so no R8Uint twin is created and no barrier sync
+// against a twin is needed. Everything else — other formats, plane 0,
+// buffers, multisample resources — keeps the existing refusal: an
+// error string naming the exact failing leg, never a guessed
+// admission. NOTE: the `CreateUav` service arm that must consult this
+// helper lives in `rtv_method.rs` (outside this change's file set);
+// until that arm is wired, creating such a UAV still installs the
+// generic format-less `Descriptor::Uav` and no stencil write reaches
+// the Metal slice above.
+fn stencil_uav_admission(
+    view_format: u32,
+    plane_slice: u32,
+    resource_format: u32,
+    dimension: ResourceDimension,
+    samples: Option<u32>,
+) -> Result<(), &'static str> {
+    let carrier_ok = match view_format {
+        22 => resource_format == 19,
+        47 => resource_format == 46 || resource_format == 45,
+        _ => {
+            return Err(
+                "stencil UAV requires a stencil-plane view format (DXGI 22 or 47)",
+            )
+        }
+    };
+    if plane_slice != 1 {
+        return Err("stencil UAV requires plane slice 1 (the stencil plane)");
+    }
+    if dimension != ResourceDimension::Texture2D {
+        return Err("stencil UAV requires a Texture2D resource");
+    }
+    if samples != Some(1) {
+        return Err("stencil UAV requires a single-sample resource");
+    }
+    if !carrier_ok {
+        return Err(
+            "stencil UAV carrier format does not match the stencil-plane view format",
+        );
+    }
+    Ok(())
+}
+
 // V77-D P0 (maintainer PE run, phoenix-v76-after-3098.log): the second
 // CreateDsv on the single-sample R32G8X24_TYPELESS placed depth resource
 // faulted the guest after its plane-one stencil SRV succeeded. The V36.8
@@ -1700,5 +1862,30 @@ mod descriptor_window_tests {
         // reject instead of zero-filling fields it never read.
         assert!(read_uav_fields(&memory, 0x21000, 0).is_err());
         assert!(read_uav_fields(&memory, 0x21000, 9).is_err());
+    }
+
+    #[test]
+    fn stencil_uav_admission_accepts_only_plane_one_typeless_ds() {
+        let tex2d = ResourceDimension::Texture2D;
+        // DXGI 22 over its R32G8X24_TYPELESS (19) carrier, plane 1.
+        assert!(stencil_uav_admission(22, 1, 19, tex2d, Some(1)).is_ok());
+        // DXGI 47 over the D24 carriers (typeless 46 / typed 45), plane 1.
+        assert!(stencil_uav_admission(47, 1, 46, tex2d, Some(1)).is_ok());
+        assert!(stencil_uav_admission(47, 1, 45, tex2d, Some(1)).is_ok());
+        // Every other leg refuses by name.
+        for (view, plane, carrier, dim, samples) in [
+            (22, 0, 19, tex2d, Some(1)),                          // depth plane
+            (22, 1, 20, tex2d, Some(1)),                          // typed carrier for 22
+            (47, 1, 19, tex2d, Some(1)),                          // mismatched carrier
+            (28, 1, 19, tex2d, Some(1)),                          // colour format
+            (22, 1, 19, ResourceDimension::Buffer, Some(1)),      // buffer
+            (22, 1, 19, tex2d, Some(4)),                          // multisample
+            (22, 1, 19, tex2d, None),                             // unknown samples
+        ] {
+            assert!(
+                stencil_uav_admission(view, plane, carrier, dim, samples).is_err(),
+                "view={view} plane={plane} carrier={carrier} dim={dim:?} samples={samples:?} must refuse"
+            );
+        }
     }
 }

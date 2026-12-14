@@ -14,6 +14,7 @@ use crate::memory::{GuestMemory, MemoryError, PROCESS_HEAP};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 use xenora_profile::{GamertagComponent, GuestProfileStore, LocalUserDirectory, UserHandle};
 
 const MODULE: &str = "xgameruntime.dll";
@@ -58,6 +59,16 @@ pub(super) fn synthetic_id(user: &UserHandle) -> Result<u64, u64> {
             .map(|local| 0x5845_4e4f_0000_0000 | local)
             .map_err(|_| E_HANDLE);
     }
+    // The derivation is a pure function of the fixture key, but it is
+    // recomputed on every XUserGetId/find poll; memoize by key (bounded:
+    // fixture keys are a fixed, tiny set).
+    static CACHE: OnceLock<Mutex<BTreeMap<String, u64>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Ok(map) = cache.lock()
+        && let Some(id) = map.get(key.as_str())
+    {
+        return Ok(*id);
+    }
     let mut hash = Sha256::new();
     hash.update(b"xenora/local-profile-user-id/v1\0");
     hash.update(key.as_bytes());
@@ -65,7 +76,13 @@ pub(super) fn synthetic_id(user: &UserHandle) -> Result<u64, u64> {
     // Reserve a distinct prefix for host-selected synthetic identities.
     let mut bytes = [0xd5; 8];
     bytes[1..].copy_from_slice(&digest[..7]);
-    Ok(u64::from_be_bytes(bytes))
+    let id = u64::from_be_bytes(bytes);
+    if let Ok(mut map) = cache.lock()
+        && map.len() < 64
+    {
+        map.insert(key.to_owned(), id);
+    }
+    Ok(id)
 }
 
 /// One `XUserRegisterForDeviceAssociationChanged` registration. The
@@ -139,6 +156,36 @@ impl Default for XUsers {
             gamepad_device_id: None,
         }
     }
+}
+
+/// Capped `[xuserdev]` traces for the two association triggers that
+/// live only in this module (the `XUserAddResult` sign-in and the
+/// delivery submission shared by all three triggers), gated by the
+/// same `XENORA_XUSERDEV_LOG=1` discriminator as the private-API slot
+/// traces. The private-API wrappers cannot observe the named-export
+/// sign-in path or the queue submission, and `signed_in_local_id` /
+/// `gamepad_device_id` have no accessor for them, so these lines are
+/// emitted here; they change no behaviour.
+const XUSERDEV_ASSOC_MAX_LINES: usize = 32;
+static XUSERDEV_ASSOC_LINES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn xuserdev_assoc_claim() -> bool {
+    std::env::var_os("XENORA_XUSERDEV_LOG").is_some_and(|v| v == "1")
+        && XUSERDEV_ASSOC_LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            < XUSERDEV_ASSOC_MAX_LINES
+}
+
+fn sign_in_trace_line(local_id: u64, device_noted: bool, deliveries: usize) -> String {
+    format!(
+        "[xuserdev] phase=sign-in local_id={local_id} device_noted={device_noted} deliveries={deliveries}"
+    )
+}
+
+fn association_delivery_trace_line(token: u64, new_user: u64, queued: bool) -> String {
+    format!(
+        "[xuserdev] phase=association-delivery token={token} new_user={new_user} queued={queued}"
+    )
 }
 
 impl XUsers {
@@ -298,10 +345,17 @@ impl XUsers {
     /// registrations that have not heard about it yet.
     fn note_signed_in(&mut self, local_id: u64) -> Vec<AssociationDelivery> {
         self.signed_in_local_id = Some(local_id);
-        match self.gamepad_device_id {
+        let deliveries = match self.gamepad_device_id {
             Some(device_id) => self.association_deliveries(device_id),
             None => Vec::new(),
+        };
+        if xuserdev_assoc_claim() {
+            eprintln!(
+                "{}",
+                sign_in_trace_line(local_id, self.gamepad_device_id.is_some(), deliveries.len())
+            );
         }
+        deliveries
     }
 
     /// Undo one delivery's announced mark after its submission failed
@@ -370,6 +424,12 @@ pub(super) fn submit_association_deliveries(
                 }
                 None => false,
             };
+        if xuserdev_assoc_claim() {
+            eprintln!(
+                "{}",
+                association_delivery_trace_line(delivery.token, delivery.new_user, queued)
+            );
+        }
         if queued {
             scheduled_any = true;
         } else {
@@ -1116,6 +1176,26 @@ mod tests {
     use crate::memory::MemoryPermissions;
     use crate::services::MockClock;
     use std::sync::Arc;
+
+    #[test]
+    fn xuserdev_trace_lines_name_sign_in_and_delivery_outcomes() {
+        assert_eq!(
+            sign_in_trace_line(7, true, 2),
+            "[xuserdev] phase=sign-in local_id=7 device_noted=true deliveries=2"
+        );
+        assert_eq!(
+            sign_in_trace_line(7, false, 0),
+            "[xuserdev] phase=sign-in local_id=7 device_noted=false deliveries=0"
+        );
+        assert_eq!(
+            association_delivery_trace_line(3, 7, true),
+            "[xuserdev] phase=association-delivery token=3 new_user=7 queued=true"
+        );
+        assert_eq!(
+            association_delivery_trace_line(3, 7, false),
+            "[xuserdev] phase=association-delivery token=3 new_user=7 queued=false"
+        );
+    }
 
     #[test]
     fn user_async_and_duplicate_fail_without_losing_results_or_handles() {

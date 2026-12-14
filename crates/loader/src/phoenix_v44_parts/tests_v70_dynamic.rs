@@ -191,7 +191,7 @@ fn phoenix_v70_dynamic_sampler_plan_and_refusals() {
     let pairs = xenora_shader::phoenix_v46_sample_pairs(&relocated).unwrap();
     assert_eq!(pairs, vec![(4, 0)]);
     let (tabi, plan, _) =
-        phoenix_v46_texture_plan(&rrecord, layout, &pairs, &bound, &[], &[], &origins).unwrap();
+        phoenix_v46_texture_plan(&rrecord, layout, &pairs, &bound, &[], &[], &origins, &[]).unwrap();
     assert_eq!(tabi.len(), 1);
     assert!(matches!(
         plan[0].source,
@@ -210,13 +210,13 @@ fn phoenix_v70_dynamic_sampler_plan_and_refusals() {
     ));
     let both_arms = [bound[0], bound[0]];
     let (_, shared, _) = phoenix_v46_texture_plan(
-        &rrecord, layout, &pairs, &both_arms, &[], &[], &origins,
+        &rrecord, layout, &pairs, &both_arms, &[], &[], &origins, &[],
     ).unwrap();
     assert_eq!(shared, plan);
     let mut conflicting = both_arms;
     conflicting[1].offset += 16;
     assert!(phoenix_v46_texture_plan(
-        &rrecord, layout, &pairs, &conflicting, &[], &[], &origins,
+        &rrecord, layout, &pairs, &conflicting, &[], &[], &origins, &[],
     ).is_err());
     // An unclaimed dynamic sampler transfer is refused, never dropped.
     let mut extra = bound.clone();
@@ -225,7 +225,7 @@ fn phoenix_v70_dynamic_sampler_plan_and_refusals() {
         ..bound[0]
     });
     assert!(
-        phoenix_v46_texture_plan(&rrecord, layout, &pairs, &extra, &[], &[], &origins).is_err()
+        phoenix_v46_texture_plan(&rrecord, layout, &pairs, &extra, &[], &[], &origins, &[]).is_err()
     );
     // Producer-consumer audit: overwriting the compact high word with a
     // nonzero value destroys the proof; the load is left untouched and
@@ -498,6 +498,7 @@ fn phoenix_v70_dynamic_srv_plan_and_refusals() {
         &bound_srvs,
         &[],
         &origins,
+        &[],
     )
     .unwrap();
     assert_eq!(tabi.len(), 1);
@@ -532,7 +533,8 @@ fn phoenix_v70_dynamic_srv_plan_and_refusals() {
             &bound_samplers,
             &extra,
             &[],
-            &origins
+            &origins,
+            &[]
         )
         .is_err()
     );
@@ -547,7 +549,8 @@ fn phoenix_v70_dynamic_srv_plan_and_refusals() {
             &bound_samplers,
             &bound_srvs,
             &[],
-            &origins
+            &origins,
+            &[]
         )
         .is_err()
     );

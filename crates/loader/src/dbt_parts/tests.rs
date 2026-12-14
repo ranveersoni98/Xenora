@@ -3992,7 +3992,7 @@
     }
 
     #[test]
-    fn pushfq_and_popfq_run_on_the_dbt_shared_semantics() {
+    fn pushfq_and_popfq_run_natively() {
         let mut cpu = link_cpu();
         cpu.flags = RFlags {
             cf: true,
@@ -4019,7 +4019,7 @@
                 linking,
             );
             assert_eq!(got, expected, "PUSHFQ with linking {linking}");
-            assert_eq!(engine.metrics.interpreter_fallbacks, 1);
+            assert_eq!(engine.metrics.interpreter_fallbacks, 0);
         }
 
         // PUSHFQ; POPFQ; HLT. The modelled status flags and DF round-trip, and
@@ -4042,7 +4042,7 @@
                 linking,
             );
             assert_eq!(got, expected, "POPFQ with linking {linking}");
-            assert_eq!(engine.metrics.interpreter_fallbacks, 2);
+            assert_eq!(engine.metrics.interpreter_fallbacks, 0);
         }
     }
 
@@ -4796,10 +4796,14 @@
             crate::cpu::BinkPlaneSpan {
                 address: PLANE0_BUFFER,
                 len: 1,
+                pitch: 0,
+                plane: 0,
             },
             crate::cpu::BinkPlaneSpan {
                 address: PLANE3_BUFFER,
                 len: 1,
+                pitch: 0,
+                plane: 3,
             },
         ];
         for run in 0..2 {
@@ -4862,5 +4866,384 @@
             graphics.lock().unwrap().guest_write_epoch(texture),
             Some(1),
             "DBT helper store counts in the guest-write epoch scope"
+        );
+    }
+
+    #[test]
+    fn watch_va_fixture() {
+        if std::env::var_os("XENORA_WATCH_FIXTURE_CHILD").is_some() {
+            let (mut engine, mut cpu, mut memory) = fixture(&[
+                0x8b, 0x03,                   // mov eax,[rbx] (probe)
+                0x8b, 0x0b,                   // mov ecx,[rbx] (inline hit)
+                0x89, 0x4b, 0x20,             // mov [rbx+32],ecx
+                0x8b, 0x43, 0x04,             // mov eax,[rbx+4] (outside ranges)
+                0xc5, 0xfe, 0x6f, 0x03,       // vmovdqu ymm0,[rbx]
+                0xc5, 0xfe, 0x7f, 0x43, 0x20, // vmovdqu [rbx+32],ymm0
+                0x8b, 0x03, 0xf4,             // mov eax,[rbx] (past cap), hlt
+            ]);
+            let mut data = [0u8; 64];
+            for (i, byte) in data[..32].iter_mut().enumerate() {
+                *byte = i as u8;
+            }
+            memory.map_region_with_data(0x4000, 64, MemoryPermissions::READ_WRITE, &data).unwrap();
+            cpu.set(Register::Rbx, 0x4000);
+            engine.set_profiling(true);
+            assert_eq!(engine.run(&mut cpu, &mut memory, 16).exit_reason, ExitReason::Halt);
+            // One probe, one scalar store and two vector helpers. The
+            // three remaining scalar loads must hit the inline cache.
+            assert_eq!(engine.profile().guest_memory_helper_calls, 4);
+            let mut copied = [0; 32];
+            memory.read_bytes(0x4020, &mut copied).unwrap();
+            assert_eq!(copied, data[..32]);
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "dbt::tests::watch_va_fixture", "--nocapture"])
+            .env("XENORA_WATCH_FIXTURE_CHILD", "1")
+            .env("XENORA_WATCH_VA", "0x3fff:0x4000,0x4020:0x4020")
+            .env("XENORA_WATCH_CAP", "5")
+            .output().unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        eprint!("{stderr}");
+        assert!(output.status.success(), "{stderr}");
+        let lines: Vec<_> = stderr.lines().filter(|s| s.starts_with("[watch-va]")).collect();
+        assert_eq!(lines, [
+            "[watch-va] coverage=dbt-inline,dbt-probe,dbt-helpers interp=covered (including fallback) transfers=successful-only cap=5",
+            "[watch-va] pc=0x1000 kind=load size=4 ea=0x4000 bytes=00010203 via=dbt",
+            "[watch-va] pc=0x1002 kind=load size=4 ea=0x4000 bytes=00010203 via=dbt",
+            "[watch-va] pc=0x1004 kind=store size=4 ea=0x4020 bytes=00010203 via=dbt",
+            "[watch-va] pc=0x100a kind=load size=32 ea=0x4000 bytes=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f via=dbt",
+            "[watch-va] pc=0x100e kind=store size=32 ea=0x4020 bytes=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f via=dbt",
+            "[watch-va] cap-reached",
+        ]);
+    }
+
+    #[test]
+    fn fallback_histogram_counts_div_shift_and_native_mul() {
+        if std::env::var_os("XENORA_DBT_FALLBACK_HIST_CHILD").is_some() {
+            assert_eq!(FALLBACK_HISTOGRAM_NAMES[1], "mul_imul");
+            assert_eq!(FALLBACK_HISTOGRAM_NAMES[2], "div_idiv");
+            assert_eq!(FALLBACK_HISTOGRAM_NAMES[3], "shift_rotate");
+            // DIV still runs through the shared semantics: one fallback,
+            // counted in the div_idiv class.
+            let (mut engine, mut cpu, mut memory) = fixture(&[
+                0xB8, 0x2A, 0, 0, 0, // mov eax, 42
+                0x31, 0xD2, // xor edx, edx
+                0xB9, 3, 0, 0, 0, // mov ecx, 3
+                0xF7, 0xF1, // div ecx
+                0xF4,
+            ]);
+            assert_eq!(engine.run(&mut cpu, &mut memory, 16).exit_reason, ExitReason::Halt);
+            assert_eq!(engine.metrics.interpreter_fallbacks, 1);
+            let div_hist = engine.fallback_histogram_snapshot();
+            assert_eq!(div_hist[2], 1);
+            // SHL by immediate still falls back: one shift_rotate count.
+            let (mut engine, mut cpu, mut memory) = fixture(&[
+                0xB8, 1, 0, 0, 0, // mov eax, 1
+                0xC1, 0xE0, 3, // shl eax, 3
+                0xF4,
+            ]);
+            assert_eq!(engine.run(&mut cpu, &mut memory, 16).exit_reason, ExitReason::Halt);
+            assert_eq!(engine.metrics.interpreter_fallbacks, 1);
+            let shift_hist = engine.fallback_histogram_snapshot();
+            assert_eq!(shift_hist[3], 1);
+            // MUL is native now: no fallback and no mul_imul histogram count.
+            let (mut engine, mut cpu, mut memory) = fixture(&[
+                0xB8, 3, 0, 0, 0, // mov eax, 3
+                0xB9, 4, 0, 0, 0, // mov ecx, 4
+                0xF7, 0xE1, // mul ecx
+                0xF4,
+            ]);
+            assert_eq!(engine.run(&mut cpu, &mut memory, 16).exit_reason, ExitReason::Halt);
+            assert_eq!(engine.metrics.interpreter_fallbacks, 0);
+            let mul_hist = engine.fallback_histogram_snapshot();
+            assert_eq!(mul_hist[1], 0);
+            eprintln!(
+                "[fallback-hist] div={} shift={} mul={}",
+                div_hist[2], shift_hist[3], mul_hist[1]
+            );
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "dbt::tests::fallback_histogram_counts_div_shift_and_native_mul",
+                "--nocapture",
+            ])
+            .env("XENORA_DBT_FALLBACK_HIST_CHILD", "1")
+            .env("XENORA_DBT_FALLBACK_HIST", "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        eprint!("{stderr}");
+        assert!(output.status.success(), "{stderr}");
+        assert!(stderr.contains("[fallback-hist] div=1 shift=1 mul=0"), "{stderr}");
+    }
+
+    #[test]
+    fn watch_va_interpreter_and_fallback() {
+        if std::env::var_os("XENORA_WATCH_INTERP_CHILD").is_some() {
+            // Split both operands across mappings. The final load faults
+            // after two mapped bytes and must not produce a partial event.
+            let (_, mut cpu, mut memory) = fixture(&[
+                0x8b, 0x03,             // mov eax,[rbx]
+                0x89, 0x43, 0x04,       // mov [rbx+4],eax
+                0x8b, 0x43, 0x06,       // mov eax,[rbx+6]
+            ]);
+            for (i, pair) in [[1, 2], [3, 4], [0, 0], [0, 0]].iter().enumerate() {
+                memory.map_region_with_data(
+                    0x4000 + 2 * i as u64, 2, MemoryPermissions::READ_WRITE, pair,
+                ).unwrap();
+            }
+            cpu.set(Register::Rbx, 0x4000);
+            let outcome = crate::cpu::Interpreter::new(cpu, &mut memory, 8).run();
+            assert!(matches!(outcome.exit_reason, ExitReason::MemoryFault(_)));
+            // Host reads after the error must not inherit the faulting PC.
+            assert_eq!(memory.read_u32(0x4004).unwrap(), 0x04030201);
+
+            let (mut engine, mut cpu, mut memory) = fixture(&[
+                0x8b, 0x03,                   // native mov eax,[rbx]
+                0xa5,                         // fallback movsd
+                0xf0, 0x83, 0x43, 0x04, 0x01, // fallback lock add dword [rbx+4],1
+                0x8b, 0x43, 0x04,             // native load past cap
+                0xf4,
+            ]);
+            memory.map_region_with_data(
+                0x4000, 8, MemoryPermissions::READ_WRITE, &[5, 6, 7, 8, 0, 0, 0, 0],
+            ).unwrap();
+            cpu.set(Register::Rbx, 0x4000);
+            cpu.set(Register::Rsi, 0x4000);
+            cpu.set(Register::Rdi, 0x4004);
+            let outcome = engine.run(&mut cpu, &mut memory, 16);
+            assert_eq!(outcome.exit_reason, ExitReason::Halt);
+            assert_eq!(engine.metrics.interpreter_fallbacks, 2);
+            assert_eq!(cpu.get(Register::Rax), 0x08070606);
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "dbt::tests::watch_va_interpreter_and_fallback", "--nocapture"])
+            .env("XENORA_WATCH_INTERP_CHILD", "1")
+            .env("XENORA_WATCH_VA", "0x4000:0x400f")
+            .env("XENORA_WATCH_CAP", "7")
+            .output().unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        eprint!("{stderr}");
+        assert!(output.status.success(), "{stderr}");
+        let lines: Vec<_> = stderr.lines().filter(|s| s.starts_with("[watch-va]")).collect();
+        assert_eq!(lines, [
+            "[watch-va] coverage=dbt-inline,dbt-probe,dbt-helpers interp=covered (including fallback) transfers=successful-only cap=7",
+            "[watch-va] pc=0x1000 kind=load size=4 ea=0x4000 bytes=01020304 via=interp",
+            "[watch-va] pc=0x1002 kind=store size=4 ea=0x4004 bytes=01020304 via=interp",
+            "[watch-va] pc=0x1000 kind=load size=4 ea=0x4000 bytes=05060708 via=dbt",
+            "[watch-va] pc=0x1002 kind=load size=4 ea=0x4000 bytes=05060708 via=interp",
+            "[watch-va] pc=0x1002 kind=store size=4 ea=0x4004 bytes=05060708 via=interp",
+            "[watch-va] pc=0x1003 kind=load size=4 ea=0x4004 bytes=05060708 via=interp",
+            "[watch-va] pc=0x1003 kind=store size=4 ea=0x4004 bytes=06060708 via=interp",
+            "[watch-va] cap-reached",
+        ]);
+    }
+
+    /// `mov ecx,3; L: call sub; sub ecx,1; jnz L; hlt; sub: add eax,1; ret`
+    /// at ENTRY, with a stack mapped for the calls.
+    fn watch_pc_fixture() -> (DbtEngine, CpuState, GuestMemory) {
+        let code = [
+            0xB9, 0x03, 0x00, 0x00, 0x00, // mov ecx, 3
+            0xE8, 0x06, 0x00, 0x00, 0x00, // call sub (ENTRY+0x10)
+            0x83, 0xE9, 0x01,             // sub ecx, 1
+            0x75, 0xF6,                   // jnz call site
+            0xF4,                         // hlt
+            0x83, 0xC0, 0x01,             // sub: add eax, 1
+            0xC3,                         // ret
+        ];
+        let (engine, mut cpu, mut memory) = fixture(&code);
+        memory
+            .map_region_with_data(0x8000, 0x1000, MemoryPermissions::READ_WRITE, &[0u8; 0x1000])
+            .unwrap();
+        cpu.set(Register::Rsp, 0x8800);
+        (engine, cpu, memory)
+    }
+
+    #[test]
+    fn watch_pc_dbt_block_entries_and_dedup() {
+        if std::env::var_os("XENORA_WATCH_PC_CHILD").is_some() {
+            let (mut engine, mut cpu, mut memory) = watch_pc_fixture();
+            assert_eq!(engine.run(&mut cpu, &mut memory, 64).exit_reason, ExitReason::Halt);
+            assert_eq!(cpu.get(Register::Rax), 3);
+            assert_eq!(cpu.get(Register::Rcx), 0);
+            return;
+        }
+
+        // Block entries for the fixture above, in execution order: the
+        // entry block, the subroutine (re-entered per call), the loop
+        // tail, the call site, and finally the halt block.
+        let entries = ["0x1000", "0x1010", "0x100a", "0x1005", "0x1010", "0x100a", "0x1005", "0x1010", "0x100a", "0x100f"];
+        let pc_lines = |pcs: &[&str]| {
+            pcs.iter().map(|pc| format!("[watch-pc] pc={pc} via=dbt")).collect::<Vec<_>>()
+        };
+        let unique: Vec<&str> = ["0x1000", "0x1010", "0x100a", "0x1005", "0x100f"].to_vec();
+        let cases: Vec<(&str, Option<&str>, Vec<String>)> = vec![
+            (
+                "100",
+                None,
+                std::iter::once("[watch-pc] coverage=dbt=block-entry interp=per-instruction fallback-inside-dbt=block-entry-only mid-block-dbt=uncovered cap=100 dedup=off".to_string())
+                    .chain(pc_lines(&entries))
+                    .collect(),
+            ),
+            (
+                "100",
+                Some("1"),
+                std::iter::once("[watch-pc] coverage=dbt=block-entry interp=per-instruction fallback-inside-dbt=block-entry-only mid-block-dbt=uncovered cap=100 dedup=on".to_string())
+                    .chain(pc_lines(&unique))
+                    .collect(),
+            ),
+            (
+                "5",
+                Some("1"),
+                std::iter::once("[watch-pc] coverage=dbt=block-entry interp=per-instruction fallback-inside-dbt=block-entry-only mid-block-dbt=uncovered cap=5 dedup=on".to_string())
+                    .chain(pc_lines(&unique))
+                    .chain(std::iter::once("[watch-pc] cap-reached suppressed=5".to_string()))
+                    .collect(),
+            ),
+        ];
+        for (cap, dedup, want) in cases {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", "dbt::tests::watch_pc_dbt_block_entries_and_dedup", "--nocapture"])
+                .env("XENORA_WATCH_PC_CHILD", "1")
+                .env("XENORA_WATCH_PC", "0x1000:0x1013")
+                .env("XENORA_WATCH_CAP", cap)
+                .env_remove("XENORA_WATCH_VA")
+                .env_remove("XENORA_WATCH_PC_DEDUP");
+            if let Some(dedup) = dedup {
+                command.env("XENORA_WATCH_PC_DEDUP", dedup);
+            }
+            let output = command.output().unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            eprint!("{stderr}");
+            assert!(output.status.success(), "{stderr}");
+            let lines: Vec<&str> = stderr.lines().filter(|s| s.starts_with("[watch-pc]")).collect();
+            assert_eq!(lines, want.iter().map(String::as_str).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn watch_pc_interpreter_instructions() {
+        if std::env::var_os("XENORA_WATCH_PC_INTERP_CHILD").is_some() {
+            let (_, cpu, mut memory) = watch_pc_fixture();
+            let outcome = crate::cpu::Interpreter::new(cpu, &mut memory, 64).run();
+            assert_eq!(outcome.exit_reason, ExitReason::Halt);
+            assert_eq!(outcome.final_state.get(Register::Rax), 3);
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "dbt::tests::watch_pc_interpreter_instructions", "--nocapture"])
+            .env("XENORA_WATCH_PC_INTERP_CHILD", "1")
+            .env("XENORA_WATCH_PC", "0x1010:0x1013,0x1000:0x100f")
+            .env("XENORA_WATCH_CAP", "100")
+            .env_remove("XENORA_WATCH_VA")
+            .env_remove("XENORA_WATCH_PC_DEDUP")
+            .output().unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        eprint!("{stderr}");
+        assert!(output.status.success(), "{stderr}");
+        let lines: Vec<_> = stderr.lines().filter(|s| s.starts_with("[watch-pc]")).collect();
+        let mut want = vec!["[watch-pc] coverage=dbt=block-entry interp=per-instruction fallback-inside-dbt=block-entry-only mid-block-dbt=uncovered cap=100 dedup=off".to_string()];
+        for pc in [
+            "0x1000", "0x1005", "0x1010", "0x1013", "0x100a", "0x100d",
+            "0x1005", "0x1010", "0x1013", "0x100a", "0x100d",
+            "0x1005", "0x1010", "0x1013", "0x100a", "0x100d", "0x100f",
+        ] {
+            want.push(format!("[watch-pc] pc={pc} via=interp"));
+        }
+        assert_eq!(lines, want.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn watch_pc_shared_cap_with_va() {
+        if std::env::var_os("XENORA_WATCH_PC_SHARED_CHILD").is_some() {
+            // mov ecx,3; L: mov eax,[rbx]; sub ecx,1; jnz L;
+            // mov edx,[rbx]; hlt
+            let (mut engine, mut cpu, mut memory) = fixture(&[
+                0xB9, 0x03, 0x00, 0x00, 0x00,
+                0x8B, 0x03,
+                0x83, 0xE9, 0x01,
+                0x75, 0xF9,
+                0x8B, 0x13,
+                0xF4,
+            ]);
+            memory.map_region_with_data(
+                0x4000, 4, MemoryPermissions::READ_WRITE, &[1, 2, 3, 4],
+            ).unwrap();
+            cpu.set(Register::Rbx, 0x4000);
+            assert_eq!(engine.run(&mut cpu, &mut memory, 64).exit_reason, ExitReason::Halt);
+            assert_eq!(cpu.get(Register::Rdx), 0x0403_0201);
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "dbt::tests::watch_pc_shared_cap_with_va", "--nocapture"])
+            .env("XENORA_WATCH_PC_SHARED_CHILD", "1")
+            .env("XENORA_WATCH_VA", "0x4000:0x4003")
+            .env("XENORA_WATCH_PC", "0x1000:0x100e")
+            .env("XENORA_WATCH_CAP", "7")
+            .env_remove("XENORA_WATCH_PC_DEDUP")
+            .output().unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        eprint!("{stderr}");
+        assert!(output.status.success(), "{stderr}");
+        // One shared budget of 7: three block entries before the loop
+        // block, three loads and the final block entry spend it; the
+        // load in that last block is then suppressed, and exactly one
+        // cap-reached marker (either prefix) is printed in total.
+        assert_eq!(stderr.matches("cap-reached").count(), 1, "{stderr}");
+        let lines: Vec<_> = stderr
+            .lines()
+            .filter(|s| s.starts_with("[watch-va]") || s.starts_with("[watch-pc]"))
+            .collect();
+        assert_eq!(lines, [
+            "[watch-va] coverage=dbt-inline,dbt-probe,dbt-helpers interp=covered (including fallback) transfers=successful-only cap=7",
+            "[watch-pc] coverage=dbt=block-entry interp=per-instruction fallback-inside-dbt=block-entry-only mid-block-dbt=uncovered cap=7 dedup=off",
+            "[watch-pc] pc=0x1000 via=dbt",
+            // The loop-body loads are forced to the shared semantics, so
+            // their EA events keep the existing fallback `via=interp`
+            // label while their PCs stay at DBT block-entry granularity.
+            "[watch-va] pc=0x1005 kind=load size=4 ea=0x4000 bytes=01020304 via=interp",
+            "[watch-pc] pc=0x1005 via=dbt",
+            "[watch-va] pc=0x1005 kind=load size=4 ea=0x4000 bytes=01020304 via=interp",
+            "[watch-pc] pc=0x1005 via=dbt",
+            "[watch-va] pc=0x1005 kind=load size=4 ea=0x4000 bytes=01020304 via=interp",
+            "[watch-pc] pc=0x100c via=dbt",
+            "[watch-pc] cap-reached",
+        ]);
+    }
+
+    #[test]
+    fn watch_pc_unset_env_silent() {
+        if std::env::var_os("XENORA_WATCH_PC_UNSET_CHILD").is_some() {
+            let (mut engine, mut cpu, mut memory) = watch_pc_fixture();
+            assert_eq!(engine.run(&mut cpu, &mut memory, 64).exit_reason, ExitReason::Halt);
+            let (_, cpu, mut memory) = watch_pc_fixture();
+            let outcome = crate::cpu::Interpreter::new(cpu, &mut memory, 64).run();
+            assert_eq!(outcome.exit_reason, ExitReason::Halt);
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "dbt::tests::watch_pc_unset_env_silent", "--nocapture"])
+            .env("XENORA_WATCH_PC_UNSET_CHILD", "1")
+            .env_remove("XENORA_WATCH_VA")
+            .env_remove("XENORA_WATCH_PC")
+            .env_remove("XENORA_WATCH_PC_DEDUP")
+            .env_remove("XENORA_WATCH_CAP")
+            .output().unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        eprint!("{stderr}");
+        assert!(output.status.success(), "{stderr}");
+        assert!(
+            !stderr.lines().any(|s| s.starts_with("[watch-pc]") || s.starts_with("[watch-va]")),
+            "unset watch env must be silent:\n{stderr}"
         );
     }

@@ -70,6 +70,7 @@ fn register_wsa_events(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     drop(objects);
                     if signaled {
                         set.hooks.signal();
+                        set.hooks.bump_wake_generation();
                     }
                     Ok(1)
                 })();

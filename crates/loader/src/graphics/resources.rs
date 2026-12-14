@@ -1,3 +1,25 @@
+/// Plane addresses already logged by `feed_bink_plane` (entry, bound and
+/// unresolved outcomes are logged once per address per process). Bounded:
+/// past the cap, further addresses are fed without logging.
+static BINK_FEED_ENTRY_LOGGED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<u64>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+static BINK_FEED_BOUND_LOGGED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<u64>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+static BINK_FEED_UNRESOLVED_LOGGED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<u64>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+const BINK_FEED_LOG_CAP: usize = 1024;
+
+fn bink_feed_log_once(
+    registry: &std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<u64>>>,
+    address: u64,
+) -> bool {
+    let mut seen = registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    seen.len() < BINK_FEED_LOG_CAP && seen.insert(address)
+}
+
 impl GraphicsContext {
     /// Create command allocator (`ID3D12Device::CreateCommandAllocator`).
     pub fn create_command_allocator(
@@ -164,6 +186,7 @@ impl GraphicsContext {
                 .get_mut(&resource)
                 .expect("resource checked above");
             res.guest_backing_addr = Some(address);
+            res.guest_borrowed = true;
             // Sampled reads of a guest-backed resource live-read guest
             // memory (see `read_resource_with_backing`), so the host
             // shadow copy is dead weight: drop it and keep only the
@@ -178,6 +201,35 @@ impl GraphicsContext {
         }
         self.bump_range_table_version();
         Ok(())
+    }
+
+    /// End a borrowed texture's claim on guest addresses without destroying
+    /// the texture.
+    ///
+    /// PHOENIX_V86: `destroy_resource` cannot be used here. The guest wrote
+    /// descriptor slots that still reference the borrowed texture, so a
+    /// destroy is refused with `ResourceLifetimeViolation` and the claim
+    /// stays in place — measured in record 76/77, where the splash borrow at
+    /// `0x1c5abf0000` survived a placement over that VA and the placement
+    /// was refused. The guest has reclaimed the span (placements are
+    /// exclusive), so the mirrored bytes are gone by definition. The handle
+    /// stays valid for the descriptors already pointing at it, and its
+    /// shadow is materialised so later reads see a full-size (zero) surface
+    /// instead of an empty one.
+    pub(crate) fn revoke_guest_borrow(&mut self, resource: GraphicsHandle) {
+        {
+            let Some(res) = self.resources.get_mut(&resource) else {
+                return;
+            };
+            if !res.guest_borrowed {
+                return;
+            }
+            res.guest_backing_addr = None;
+            res.guest_borrowed = false;
+            res.materialize_shadow();
+        }
+        self.address_r8_resources.retain(|&h| h != resource);
+        self.bump_range_table_version();
     }
 
     /// The guest base of a whole-resource GPU-address mapping, when exactly
@@ -237,6 +289,210 @@ impl GraphicsContext {
         address: u64,
     ) -> Result<(), GraphicsError> {
         self.bind_proven_guest_backing(resource, address, 65536)
+    }
+
+    /// Feed one Bink writeback plane address: when an exact-base GPU
+    /// reservation at `address` maps (offset 0) a single-mip Texture2D
+    /// with format R8/RGBA8 that has no proven guest backing, the
+    /// reservation size is exactly the Block4KBS tiled size for its
+    /// extent, and the whole span is readable in `memory`, record
+    /// `SwizzleMode::Block4KBS`, grow the logical shadow to the range
+    /// size, and bind the plane buffer as proven guest backing (16-byte
+    /// alignment). Sampled reads then live-read and detile guest memory
+    /// instead of the linear creation shadow. Returns the bound handle;
+    /// `None` when no candidate qualifies (already-backed planes are a
+    /// silent no-op; an address with no exact-base range, a mapped
+    /// candidate that fails a gate, or a failed bind is logged once per
+    /// address as unresolved, and a successful bind logs once per
+    /// address as bound).
+    ///
+    /// `pitch`/`plane` are the writeback descriptor's pitch (+12) and
+    /// slot index, carried for diagnostics only: the first feed of each
+    /// address logs one capped `[bink-feed] entry` line with them plus
+    /// the candidate resource's recorded format/dxgi/dims/range size
+    /// (all `None`/`0` when no exact-base range exists), so a run log
+    /// shows the plane's real shape before any gate rejects it. Format
+    /// admission mirrors `present_pixel_conversion`'s byte-width table
+    /// for the two shapes sampled detile consumes: typed
+    /// `R8Unorm`/`Rgba8Unorm`/`Rgba8UnormSrgb`, plus the
+    /// `texture_format: None` raw shapes stamped with DXGI 61 (R8) or
+    /// 28/29 (RGBA8) — previously those stamped shapes rejected here
+    /// while presentation admitted them.
+    ///
+    /// Deviation from the literal record-then-bind order: the shadow is
+    /// resized to the range size before `bind_proven_guest_backing`,
+    /// because that gate derives the proven span from `data.len()` and
+    /// then clears `data` itself — clearing first would bind a zero
+    /// span. The end state is the specified one (`shadow_len == range
+    /// size`, `data` empty, swizzle recorded, backing bound); on bind
+    /// failure the prior swizzle/shadow/data are restored.
+    pub(crate) fn feed_bink_plane(
+        &mut self,
+        memory: &GuestMemory,
+        address: u64,
+        pitch: u32,
+        plane: u64,
+    ) -> Option<GraphicsHandle> {
+        use xenora_texture::{ElementLayout, SwizzleMode, TiledSurfaceDesc, TiledSurfaceLayout};
+
+        let unresolved = |reason: &str| {
+            if bink_feed_log_once(&BINK_FEED_UNRESOLVED_LOGGED, address) {
+                eprintln!("[bink-feed] unresolved address={address:#x} reason={reason}");
+            }
+            None
+        };
+
+        // Capped entry trace (once per address): the candidate shape as
+        // recorded, before any gate below rejects it. A missing range,
+        // unmapped range or missing resource reports format=None /
+        // dxgi_format=0 / dims=unknown with the range size still shown
+        // when a reservation exists, so the first feed line in a run
+        // log discriminates "no GPU texture backed this plane" from
+        // "backed, but format/dims/size rejected it".
+        if bink_feed_log_once(&BINK_FEED_ENTRY_LOGGED, address) {
+            let range = self.gpu_addresses.ranges.get(&address);
+            let (format, dxgi_format, dims, range_size) = match range {
+                Some(range) => {
+                    let res = range
+                        .mapped
+                        .and_then(|(handle, _)| self.resources.get(&handle));
+                    match res {
+                        Some(res) => (
+                            res.texture_format,
+                            res.dxgi_format,
+                            format!("{}x{}", res.desc.width, res.desc.height),
+                            range.size,
+                        ),
+                        None => (None, 0, "unknown".to_string(), range.size),
+                    }
+                }
+                None => (None, 0, "unknown".to_string(), 0),
+            };
+            eprintln!(
+                "[bink-feed] entry address={address:#x} plane={plane} pitch={pitch} \
+                 format={format:?} dxgi_format={dxgi_format} dims={dims} range_size={range_size}"
+            );
+        }
+
+        // Exact-base GPU range; reservations are keyed by base.
+        let Some(range) = self.gpu_addresses.ranges.get(&address).copied() else {
+            return unresolved("no exact-base GPU range for plane address");
+        };
+        let Some((handle, offset)) = range.mapped.filter(|(_, offset)| *offset == 0) else {
+            return unresolved("exact-base range is not mapped at offset 0");
+        };
+        let Some(res) = self.resources.get(&handle) else {
+            return unresolved("mapped resource is missing");
+        };
+        if res.guest_backing_addr.is_some() || self.effective_guest_backing_addr(handle).is_some() {
+            // Already guest-backed (bound, or proven whole-resource
+            // mapping): nothing to feed, and not an unresolved plane.
+            return None;
+        }
+        // Byte widths mirror `present_pixel_conversion` (presentation.rs)
+        // for the shapes sampled detile consumes (R8/RGBA8 SRV formats):
+        // typed R8/RGBA8 including the sRGB variant, plus the
+        // `texture_format: None` raw shapes whose stamped dxgi_format is
+        // 61 (R8) or 28/29 (RGBA8). BGRA-stamped shapes (87/91) stay
+        // unresolved: no BGRA `TextureFormat`/SRV format exists in-tree
+        // for sampled detile to consume. Note binding a stamped/sRGB
+        // shape here does not make it sampleable — sampled reads gate
+        // separately on `texture_format` and SRV format downstream.
+        let element_bytes = match res.texture_format {
+            Some(TextureFormat::R8Unorm) => 1,
+            Some(TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb) => 4,
+            None if res.dxgi_format == 61 => 1,
+            None if matches!(res.dxgi_format, 28 | 29) => 4,
+            _ => return unresolved("texture format is not R8/RGBA8"),
+        };
+        let width = match u32::try_from(res.desc.width) {
+            Ok(width) if width > 0 && res.desc.height > 0 => width,
+            _ => return unresolved("texture extent is empty or unrepresentable"),
+        };
+        if res.desc.dimension != ResourceDimension::Texture2D
+            || res.desc.mip_levels != 1
+            || res.desc.depth_or_array_size != 1
+        {
+            return unresolved("texture is not single-mip Texture2D");
+        }
+        if range.device != res.device {
+            return unresolved("range device does not own the resource");
+        }
+        if Self::resource_is_render_produced(res) {
+            return unresolved("texture is render-produced");
+        }
+        let layout = match TiledSurfaceLayout::new(TiledSurfaceDesc {
+            width: width as usize,
+            height: res.desc.height as usize,
+            element: match ElementLayout::from_bytes(element_bytes) {
+                Ok(element) => element,
+                Err(_) => return unresolved("element layout is unsupported"),
+            },
+            swizzle: SwizzleMode::Block4KBS,
+            pipe_bank_xor: 0,
+        }) {
+            Ok(layout) => layout,
+            Err(_) => return unresolved("Block4KBS tiled layout is unsupported"),
+        };
+        if range.size != layout.tiled_byte_len() as u64 {
+            return unresolved("range size is not the Block4KBS tiled size");
+        }
+        let Ok(range_usize) = usize::try_from(range.size) else {
+            return unresolved("range size is unrepresentable");
+        };
+        if memory.validate_access(address, range_usize, "read").is_err() {
+            return unresolved("plane span is not readable in guest memory");
+        }
+
+        // Mutate under rollback: resize the shadow to the proven span so
+        // the bind gate adopts it (see the deviation note above), record
+        // the swizzle, then bind; the bind clears `data` on success.
+        let prior_swizzle = self.swizzle_modes.get(&handle).copied();
+        let (prior_shadow_len, mut prior_data) = {
+            let res = self.resources.get_mut(&handle).expect("resource checked above");
+            (res.shadow_len, std::mem::take(&mut res.data))
+        };
+        let mut grown = Vec::new();
+        if grown.try_reserve_exact(range_usize).is_err() {
+            let res = self.resources.get_mut(&handle).expect("resource checked above");
+            res.data = prior_data;
+            res.shadow_len = prior_shadow_len;
+            return unresolved("tiled shadow allocation failed");
+        }
+        grown.resize(range_usize, 0);
+        {
+            let res = self.resources.get_mut(&handle).expect("resource checked above");
+            res.data = grown;
+            res.shadow_len = range.size;
+        }
+        self.swizzle_modes.insert(handle, SwizzleMode::Block4KBS);
+        match self.bind_proven_guest_backing(handle, address, 16) {
+            Ok(()) => {
+                if bink_feed_log_once(&BINK_FEED_BOUND_LOGGED, address) {
+                    eprintln!(
+                        "[bink-feed] bound address={address:#x} handle={:#x} bytes={}",
+                        handle.to_u64(),
+                        range.size
+                    );
+                }
+                Some(handle)
+            }
+            Err(error) => {
+                match prior_swizzle {
+                    Some(swizzle) => {
+                        self.swizzle_modes.insert(handle, swizzle);
+                    }
+                    None => {
+                        self.swizzle_modes.remove(&handle);
+                    }
+                }
+                let res = self.resources.get_mut(&handle).expect("resource checked above");
+                res.data = prior_data;
+                res.shadow_len = prior_shadow_len;
+                let reason = format!("proven bind refused: {error}");
+                unresolved(&reason)
+            }
+        }
     }
 
     pub fn create_committed_resource(
@@ -313,6 +569,8 @@ impl GraphicsContext {
                 TextureFormat::R8Uint => 62,
                 TextureFormat::R32Uint => DXGI_FORMAT_R32_UINT,
                 TextureFormat::Bc1Unorm => DXGI_FORMAT_BC1_UNORM,
+                TextureFormat::Bc3Unorm => DXGI_FORMAT_BC3_UNORM,
+                TextureFormat::Bc7Unorm => DXGI_FORMAT_BC7_UNORM,
                 TextureFormat::Rgba16Float => 10,
                 TextureFormat::Rg16Float => 34,
                 TextureFormat::Rg16Unorm => 35,
@@ -367,6 +625,7 @@ impl GraphicsContext {
                 desc,
                 state: initial_state,
                 guest_backing_addr: guest_addr,
+                guest_borrowed: false,
                 data: shadow,
                 shadow_len: size as u64,
                 texture_format,
@@ -511,5 +770,167 @@ impl GraphicsContext {
             }
             Err(err) => Err(err),
         }
+    }
+}
+
+#[cfg(test)]
+mod bink_feed_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+    use xenora_texture::{ElementLayout, SwizzleMode, TiledSurfaceDesc, TiledSurfaceLayout};
+
+    const BASE: u64 = 0x10_0000;
+
+    /// Committed single-mip R8 texture (linear shadow) with only a
+    /// tiled-size GPU range mapped at its base: the range is inserted
+    /// directly because `map_gpu_address` refuses a mapping larger than
+    /// the linear shadow — that size mismatch is exactly why the plane
+    /// has no proven backing before the feed.
+    fn r8_with_tiled_range() -> (GraphicsContext, GraphicsHandle, TiledSurfaceLayout) {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let h = g
+            .create_committed_resource_with_texture_format(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Texture2D,
+                    width: 8,
+                    height: 8,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: false,
+                },
+                Some(TextureFormat::R8Unorm),
+                ResourceStates::COMMON,
+                None,
+            )
+            .unwrap();
+        let layout = TiledSurfaceLayout::new(TiledSurfaceDesc {
+            width: 8,
+            height: 8,
+            element: ElementLayout::from_bytes(1).unwrap(),
+            swizzle: SwizzleMode::Block4KBS,
+            pipe_bank_xor: 0,
+        })
+        .unwrap();
+        g.reserve_gpu_address(device, BASE, layout.tiled_byte_len() as u64)
+            .unwrap();
+        g.gpu_addresses
+            .ranges
+            .get_mut(&BASE)
+            .unwrap()
+            .mapped = Some((h, 0));
+        assert_eq!(g.effective_guest_backing_addr(h), None);
+        (g, h, layout)
+    }
+
+    #[test]
+    fn feed_binds_tiled_range_and_sampled_reads_detile_guest_writes() {
+        let (mut g, h, layout) = r8_with_tiled_range();
+        let mut m = GuestMemory::new();
+        m.map_region(BASE, 0x1_0000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+
+        // Guest writes the tiled plane before any feed.
+        let linear1: Vec<u8> = (0..64u32).map(|i| (i * 3 + 1) as u8).collect();
+        m.write_bytes(BASE, &layout.tile_from_linear(&linear1).unwrap())
+            .unwrap();
+
+        assert_eq!(g.feed_bink_plane(&m, BASE, 8, 0), Some(h));
+        assert_eq!(g.swizzle_modes[&h], SwizzleMode::Block4KBS);
+        assert_eq!(
+            g.resources[&h].shadow_len,
+            layout.tiled_byte_len() as u64
+        );
+        assert!(g.resources[&h].data.is_empty());
+        assert_eq!(g.effective_guest_backing_addr(h), Some(BASE));
+
+        let hash1 = GraphicsContext::sampled_texture_content_hash(&linear1);
+        let read1 = g
+            .read_sampled_texture_level_hashed(h, &m, TextureFormat::R8Unorm, 0)
+            .unwrap();
+        assert_eq!(read1.0 .3, linear1);
+        assert_eq!(read1.1, hash1);
+
+        // Second guest write changes the sampled bytes and hash; the
+        // already-bound plane is fed again as a no-op.
+        let linear2: Vec<u8> = (0..64u32).map(|i| 200u8.wrapping_sub(i as u8)).collect();
+        m.write_bytes(BASE, &layout.tile_from_linear(&linear2).unwrap())
+            .unwrap();
+        assert_eq!(g.feed_bink_plane(&m, BASE, 8, 0), None);
+        let read2 = g
+            .read_sampled_texture_level_hashed(h, &m, TextureFormat::R8Unorm, 0)
+            .unwrap();
+        assert_eq!(read2.0 .3, linear2);
+        assert_ne!(read2.1, hash1);
+    }
+
+    #[test]
+    fn feed_unmapped_address_is_noop() {
+        let (mut g, h, _layout) = r8_with_tiled_range();
+        let m = GuestMemory::new();
+        assert_eq!(g.feed_bink_plane(&m, 0xDEAD_0000, 0, 0), None);
+        assert_eq!(g.effective_guest_backing_addr(h), None);
+        assert!(!g.swizzle_modes.contains_key(&h));
+    }
+
+    /// The `texture_format: None` raw shape stamped DXGI 61 (R8) —
+    /// admitted by `present_pixel_conversion` — must feed like the typed
+    /// `Some(R8Unorm)` shape: the tiled-size range binds and sampled
+    /// reads detile. Also pins the sRGB typed shape (element bytes 4).
+    #[test]
+    fn feed_binds_dxgi_stamped_r8_and_srgb_rgba8() {
+        // (None, 61) R8.
+        let (mut g, h, layout) = r8_with_tiled_range();
+        {
+            let res = g.resources.get_mut(&h).unwrap();
+            res.texture_format = None;
+            res.dxgi_format = 61;
+        }
+        let mut m = GuestMemory::new();
+        m.map_region(BASE, 0x1_0000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let linear: Vec<u8> = (0..64u32).map(|i| (i * 5 + 2) as u8).collect();
+        m.write_bytes(BASE, &layout.tile_from_linear(&linear).unwrap())
+            .unwrap();
+        assert_eq!(g.feed_bink_plane(&m, BASE, 8, 0), Some(h));
+        assert_eq!(g.effective_guest_backing_addr(h), Some(BASE));
+        // Consumer limit (pinned, not a feed failure): sampled reads
+        // also require `texture_format == Some(SRV format)`
+        // (`textured_execute.rs` sampled-level gate), so a stamped
+        // `None` shape binds here but is not yet sampleable; the typed
+        // shape in `feed_binds_tiled_range_...` above is the sampled path.
+        assert_eq!(
+            g.read_sampled_texture_level_hashed(h, &m, TextureFormat::R8Unorm, 0),
+            Err(GraphicsError::InvalidDescriptor)
+        );
+        let _ = &linear;
+
+        // Some(Rgba8UnormSrgb) 4-byte element: bind succeeds on the
+        // tiled-size range (sampled detile gates on the SRV format,
+        // which is the caller's Rgba8Unorm here, not the stamped one).
+        let (mut g, h, layout) = r8_with_tiled_range();
+        {
+            let res = g.resources.get_mut(&h).unwrap();
+            res.texture_format = Some(TextureFormat::Rgba8UnormSrgb);
+            res.dxgi_format = 29;
+        }
+        // Rebuild the range at the RGBA8 tiled size for the 8x8 extent.
+        let rgba_layout = TiledSurfaceLayout::new(TiledSurfaceDesc {
+            width: 8,
+            height: 8,
+            element: ElementLayout::from_bytes(4).unwrap(),
+            swizzle: SwizzleMode::Block4KBS,
+            pipe_bank_xor: 0,
+        })
+        .unwrap();
+        g.gpu_addresses
+            .ranges
+            .get_mut(&BASE)
+            .unwrap()
+            .size = rgba_layout.tiled_byte_len() as u64;
+        assert_eq!(g.feed_bink_plane(&m, BASE, 32, 0), Some(h));
+        assert_eq!(g.effective_guest_backing_addr(h), Some(BASE));
+        let _ = layout;
     }
 }

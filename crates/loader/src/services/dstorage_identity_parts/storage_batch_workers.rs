@@ -62,7 +62,7 @@ const MAX_RETAINED_DECODED_BUFFERS: usize = 64;
 /// Upper bound on file workers, env-configured or default. The drain's
 /// per-slot arrays are sized by this constant, so the default count
 /// below must never exceed it.
-const MAX_FILE_WORKERS: usize = 6;
+const MAX_FILE_WORKERS: usize = 12;
 type ReadSource = super::super::files::PhoenixReadSource;
 
 #[derive(Clone, Copy, Default)]
@@ -744,7 +744,11 @@ mod worker_copy_tests {
             FileWorkerConfig::Parallel(6)
         ));
         assert!(matches!(
-            FileWorkerConfig::parse("7"),
+            FileWorkerConfig::parse("12"),
+            FileWorkerConfig::Parallel(12)
+        ));
+        assert!(matches!(
+            FileWorkerConfig::parse("13"),
             FileWorkerConfig::Invalid
         ));
         assert!(matches!(

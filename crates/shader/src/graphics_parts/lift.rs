@@ -866,6 +866,114 @@ fn lift(
         // registers). Waits/nops and scalar-pipe writes that avoid the
         // EXEC pair do not disturb EXEC (their predicate stays in SSA);
         // only an instruction that can touch EXEC breaks immediacy.
+        // EXEC-masked lane materialization: pure-VGPR writes (no SGPR
+        // effect, no VCC/EXEC/SCC/memory/control effect — the
+        // relocation exec-neutral criterion at lib.rs V58, narrowed
+        // here to value-writing classes only) may execute while a
+        // predicate is pending; the post-match pass below selects
+        // each intervening VGPR write as LaneSelect(pending, old,
+        // new), mirroring the frame merge at the loop top. A second
+        // EXEC compare overwrites the pending predicate outright.
+        // MaskLogic/MaskPair consumer shapes that rewrite
+        // exec_predicate from their saved-mask operands are exempt
+        // only in the exact forms their arms handle below; every
+        // other EXEC-pair writer still breaks immediacy.
+        let pure_vgpr_write = decoded[pc - 1].branch_target().is_none()
+            && (matches!(
+                instruction,
+                Instruction::MoveB32 { .. }
+                    | Instruction::VectorUnary { .. }
+                    | Instruction::VectorSwap { .. }
+                    | Instruction::VectorUnaryVop3 { .. }
+                    | Instruction::VectorIntegerMixedVop3 { .. }
+                    | Instruction::VectorIntegerTernaryVop3 { .. }
+                    | Instruction::VectorAluVop3 { .. }
+                    | Instruction::VectorBinaryMixedVop3 { .. }
+                    | Instruction::VectorBinaryVop3 { .. }
+                    | Instruction::VectorCndmaskVop3 { .. }
+                    | Instruction::VectorFloatAluVop3 { .. }
+                    | Instruction::NativeBinaryF32Vop3 { .. }
+                    | Instruction::VectorF16AluVop3 { .. }
+                    | Instruction::VectorLdexpF16Vop3 { .. }
+                    | Instruction::VectorPackF16Vop3 { .. }
+                    | Instruction::VectorF16TernaryVop3 { .. }
+                    | Instruction::VectorTernaryVop3 { .. }
+                    | Instruction::VectorPackedVop3 { .. }
+                    | Instruction::VectorPackedMadVop3 { .. }
+                    | Instruction::VectorPackedDotVop3 { .. }
+                    | Instruction::VectorPackedFloatVop3 { .. }
+                    | Instruction::VectorPackedFloatTernaryVop3 { .. }
+                    | Instruction::NativeFmacF32 { .. }
+                    | Instruction::NativeFmaF32 { .. }
+                    | Instruction::NativeFloatTriple { .. }
+                    | Instruction::NativeFloatTripleMixed { .. }
+                    | Instruction::NativeExpF32 { .. }
+                    | Instruction::NativeLogF32 { .. }
+                    | Instruction::NativeRcpF32 { .. }
+                    | Instruction::NativeSqrtF32 { .. }
+                    | Instruction::NativeCosF32 { .. }
+                    | Instruction::NativeSinF32 { .. }
+                    | Instruction::NativeBufferLoad4Offset { .. }
+                    | Instruction::NativeBufferLoad3 { .. }
+                    | Instruction::BufferLoad { .. }
+                    | Instruction::TypedBufferLoad { .. }
+                    | Instruction::FlatLoadDword { .. }
+                    | Instruction::FlatLoadDwordx4 { .. }
+                    | Instruction::GlobalLoadDword { .. }
+                    | Instruction::GlobalLoadDwordx4 { .. }
+                    | Instruction::ScratchLoadUbyte { .. }
+                    | Instruction::ScratchLoadSbyte { .. }
+                    | Instruction::ScratchLoadUshort { .. }
+                    | Instruction::ScratchLoadSshort { .. }
+                    | Instruction::ScratchLoadDword { .. }
+                    | Instruction::ScratchLoadDwordx2 { .. }
+                    | Instruction::ScratchLoadDwordx3 { .. }
+                    | Instruction::ScratchLoadDwordx4 { .. }
+                    | Instruction::ImageLoad { .. }
+                    | Instruction::ImageLoadMip { .. }
+                    | Instruction::ImageGetResInfo { .. }
+                    | Instruction::ImageSampleLz { .. }
+                    | Instruction::ImageSampleL { .. }
+                    | Instruction::NativeImageSample2d { .. }
+                    | Instruction::NativeImageSample2dArray { .. }
+                    | Instruction::NativeSampleArrayL { .. }
+                    | Instruction::NativeGather4Lz { .. }
+                    | Instruction::Interpolate { .. }
+                    | Instruction::InterpolateMove { .. }
+            ) || matches!(instruction, Instruction::VectorAlu { op, .. } if !op.writes_vcc()));
+        let second_cmpx = matches!(
+            instruction,
+            Instruction::NativeCmpxEqU32 { .. }
+                | Instruction::NativeCmpxEqU32Mixed { .. }
+                | Instruction::NativeCmpxF32 { .. }
+        );
+        let exec_consumer = matches!(
+            instruction,
+            Instruction::NativeMaskLogic {
+                dst: 126,
+                src0: 0,
+                src1: 126,
+                op: 3,
+            } | Instruction::NativeMaskLogic {
+                dst: 126,
+                op: 0,
+                ..
+            }
+        ) || matches!(
+            instruction,
+            Instruction::NativeMaskPair {
+                dst: 126,
+                src,
+                wqm: false,
+            } if src <= 104
+        ) || matches!(
+            instruction,
+            Instruction::NativeMaskPair {
+                dst,
+                src: 126,
+                wqm: false,
+            } if dst <= 104 && dst % 2 == 0
+        );
         if exec_predicate.is_some()
             && !matches!(
                 instruction,
@@ -880,6 +988,9 @@ fn lift(
             )
             && !matches!(instruction, Instruction::ScalarNop { cycles } if cycles < 0x8000)
             && !scalar_write_preserves_exec(instruction)
+            && !pure_vgpr_write
+            && !second_cmpx
+            && !exec_consumer
         {
             return Err(error(
                 "V70 EXEC-setting compare must be consumed by an immediate BranchExecZero or BranchExecNonzero",
@@ -938,6 +1049,10 @@ fn lift(
         {
             return Err(error("V51 WQM not restored before export or termination"));
         }
+        // EXEC-masked lane materialization snapshot: the pending
+        // predicate and VGPR values before this instruction, used by
+        // the post-match pass to select intervening writes.
+        let exec_snapshot = exec_predicate.map(|p| (p, registers));
         match instruction {
             // PHOENIX_V70_EXEC_REGION: EXEC-setting compares. The mixed
             // form compares a vector/scalar source against a VGPR; the
@@ -1140,6 +1255,40 @@ fn lift(
                 if lane_vcc.is_none() {
                     return Err(error("V70 masklogic-to-VCC without a compare predicate"));
                 }
+            }
+            // s_andn2_b64 vcc, exec, vcc (measured word 0x8aea6a7e at
+            // 709-PS offset 3952 / 711-PS offset 3896, right after
+            // v_cmp_eq_u32 and before s_cbranch_vccnz): op 3 is Andn2,
+            // so per 64-bit half VCC = EXEC & ~VCC (generic arm and
+            // phoenix_v36_wave pair-logic emit agree). At full EXEC
+            // the per-lane predicate inverts (1 - pred, like the
+            // exec-save arm's mask-pair predicate). The hardware form
+            // also defines SCC, which is not modeled here (generic
+            // arm precedent): clear it so a later SCC consumer
+            // rejects instead of reading a stale predicate.
+            Instruction::NativeMaskLogic {
+                dst: 106,
+                src0: 126,
+                src1: 106,
+                op: 3,
+            } if !exporting => {
+                if synthetic || stage != Stage::Pixel || exec_predicate.is_some() {
+                    return Err(error(
+                        "andn2 masklogic-to-VCC outside full-EXEC pixel context",
+                    ));
+                }
+                let pred = lane_vcc
+                    .ok_or_else(|| error("andn2 masklogic-to-VCC without a compare predicate"))?;
+                let one = ir.push(None, Op::Constant(0x3f800000));
+                lane_vcc = Some(ir.push(
+                    Some(offset),
+                    Op::Binary(
+                        Binary::Vector(xenora_decoder::VectorBinary::SubF32),
+                        one,
+                        pred,
+                    ),
+                ));
+                scc_value = None;
             }
             Instruction::BranchVccZero { target } | Instruction::BranchVccNonzero { target } => {
                 let invert = matches!(instruction, Instruction::BranchVccNonzero { .. });
@@ -1344,7 +1493,73 @@ fn lift(
                 if saved > 104 || saved % 2 != 0 || !saved_exec[usize::from(saved) / 2] {
                     return Err(error("V53 EXEC AND lacks original mask provenance"));
                 }
+                // While an EXEC predicate is pending this AND
+                // rewrites EXEC := saved & EXEC_old; combine on the
+                // float predicates (generic arm op0 idiom: AND is
+                // MinF32 on 0.0/1.0 values). Without a pending
+                // predicate the restore keeps the existing behavior.
+                if let Some(old) = exec_predicate {
+                    let saved_pred = mask_pair_predicate[usize::from(saved) / 2]
+                        .ok_or_else(|| error("V53 EXEC AND without predicate provenance"))?;
+                    exec_predicate = Some(ir.push(
+                        Some(offset),
+                        Op::Binary(
+                            Binary::Vector(xenora_decoder::VectorBinary::MinF32),
+                            old,
+                            saved_pred,
+                        ),
+                    ));
+                }
                 exec_expanded = false;
+            }
+            // s_andn2_b64 exec, s[0:1], exec (measured word
+            // 0x8afe7e00 at 709-PS offset 4048 / 711-PS offset 3992):
+            // EXEC := saved_pair & ~EXEC_old. The saved pair carries
+            // no scalar data (poisoned by the exec-save arm); its
+            // per-lane value is mask_pair_predicate[0], proven by
+            // saved_exec[0] like the restore arm above. The old EXEC
+            // predicate is the pending exec_predicate, or 1.0 at
+            // full EXEC. Combination mirrors the generic arm's op3
+            // predicate combo: min(pa, 1 - pb). SCC is not modeled
+            // (generic-arm precedent): clear it rather than leave a
+            // stale predicate.
+            Instruction::NativeMaskLogic {
+                dst: 126,
+                src0: 0,
+                src1: 126,
+                op: 3,
+            } if !exporting => {
+                if synthetic || stage != Stage::Pixel {
+                    return Err(error("V53 andn2 EXEC requires pixel ABI"));
+                }
+                if !saved_exec[0] {
+                    return Err(error("V53 andn2 EXEC lacks saved-mask provenance"));
+                }
+                let pa = mask_pair_predicate[0]
+                    .ok_or_else(|| error("V53 andn2 EXEC without predicate provenance"))?;
+                let pb = match exec_predicate {
+                    Some(p) => p,
+                    None => ir.push(Some(offset), Op::Constant(0x3f800000)),
+                };
+                let one = ir.push(None, Op::Constant(0x3f800000));
+                let nb = ir.push(
+                    Some(offset),
+                    Op::Binary(
+                        Binary::Vector(xenora_decoder::VectorBinary::SubF32),
+                        one,
+                        pb,
+                    ),
+                );
+                let combined = ir.push(
+                    Some(offset),
+                    Op::Binary(
+                        Binary::Vector(xenora_decoder::VectorBinary::MinF32),
+                        pa,
+                        nb,
+                    ),
+                );
+                exec_predicate = Some(combined);
+                scc_value = None;
             }
             // V77-D: exec-derived mask save (observed s_andn2_b64
             // saved, exec, cmp_pair): the destination pair keeps no
@@ -1562,6 +1777,22 @@ fn lift(
                     if src > 104 || src % 2 != 0 || !saved_exec[usize::from(src) / 2] {
                         return Err(error("V51 EXEC restore without original-mask proof"));
                     }
+                    // While an EXEC predicate is pending the restore
+                    // overwrites EXEC with the saved pair's predicate.
+                    // A saved full-EXEC pair is stored by the save arm
+                    // as the constant-1.0 predicate; restoring it
+                    // clears the pending state back to full EXEC.
+                    if exec_predicate.is_some() {
+                        let saved_pred = mask_pair_predicate[usize::from(src) / 2]
+                            .ok_or_else(|| {
+                                error("V51 EXEC restore without predicate provenance")
+                            })?;
+                        exec_predicate =
+                            match ir.values.get(saved_pred.0).map(|(_, op)| op) {
+                                Some(Op::Constant(0x3f800000)) => None,
+                                _ => Some(saved_pred),
+                            };
+                    }
                     exec_expanded = false;
                 } else if src == 126 && !exec_expanded && dst <= 104 && dst % 2 == 0 {
                     let d = usize::from(dst);
@@ -1626,8 +1857,13 @@ fn lift(
                         return Err(error("V51 saved EXEC overlaps pending or typed resource"));
                     }
                     saved_exec[d / 2] = true;
-                    mask_pair_predicate[d / 2] =
-                        Some(ir.push(Some(offset), Op::Constant(0x3f800000)));
+                    // The saved pair carries the current EXEC value:
+                    // the pending predicate while one is outstanding,
+                    // else the full-EXEC constant.
+                    mask_pair_predicate[d / 2] = Some(match exec_predicate {
+                        Some(p) => p,
+                        None => ir.push(Some(offset), Op::Constant(0x3f800000)),
+                    });
                     for r in d..d + 2 {
                         scalar_values[r] = None;
                         scalar_immediate[r] = None;
@@ -2001,6 +2237,29 @@ fn lift(
                     return Err(error("V63 M0 has no supported interpolation consumer"));
                 }
             }
+            // V88: EXEC_LO restore (`s_mov_b32 exec_lo, sN`) with no EXEC
+            // branch consumer later in the stage. The per-lane SSA model
+            // executes every lane unconditionally, so an unconsumed EXEC
+            // write is a no-op here; a later EXEC branch keeps the honest
+            // refusal via the branch's own unbound-EXEC errors.
+            Instruction::ScalarUnary {
+                op: xenora_decoder::ScalarUnaryOp::MovB32,
+                dst: 124,
+                src: xenora_decoder::ScalarSource::Register(source),
+            } if source <= 105 => {
+                if scalar_pending[usize::from(source)] {
+                    return Err(error("V88 EXEC move reads pending SGPR"));
+                }
+                if decoded[pc + 1..].iter().any(|n| {
+                    matches!(
+                        n.instruction,
+                        Instruction::BranchExecZero { .. }
+                            | Instruction::BranchExecNonzero { .. }
+                    )
+                }) {
+                    return Err(error("V88 EXEC move consumed by later EXEC branch"));
+                }
+            }
             Instruction::ScalarUnary {
                 op: xenora_decoder::ScalarUnaryOp::MovB32,
                 dst,
@@ -2043,6 +2302,25 @@ fn lift(
                 scalar_from_buffer[d] = from_buffer;
                 scalar_computed[d] = computed;
                 scalar_unknown[d] = unknown;
+            }
+            // V88 (splash PS byte 0x4c): `s_movk_i32` materializes a sign-
+            // extended 16-bit immediate; guest shaders use it to build the
+            // first dword of an immediate sampler quad.
+            Instruction::ScalarImmediate { op, dst, simm16 } => {
+                let d = usize::from(dst);
+                if d > 105 || scalar_pending[d] {
+                    return Err(error("V88 scalar immediate invalid or pending destination"));
+                }
+                match op {
+                    xenora_decoder::ScalarImmediateOp::MovkI32 => {
+                        scalar_values[d] = None;
+                        scalar_immediate[d] = Some(i32::from(simm16 as i16) as u32);
+                        scalar_from_buffer[d] = false;
+                        scalar_computed[d] = None;
+                        scalar_unknown[d] = false;
+                    }
+                    _ => return Err(error("V88 scalar immediate op unsupported")),
+                }
             }
             Instruction::ScalarCompare { op, src0, src1 } => {
                 // V77-D SCC: 32-bit equality compares produce the SCC SSA
@@ -3280,6 +3558,71 @@ fn lift(
                 };
                 registers[usize::from(dst)] = Some(value);
             }
+            // AMD v_exp_f32 is 2^x (exp2), lane-local like rcp/sqrt above.
+            Instruction::NativeExpF32 { dst, src } => {
+                if synthetic || pixel_reserved(dst) {
+                    return Err(error("exp requires explicit ABI and nonreserved destination"));
+                }
+                let a = match src {
+                    VectorSource::Register(r) => read(r)?,
+                    VectorSource::Immediate(bits) => ir.push(Some(offset), Op::Constant(bits)),
+                    VectorSource::Scalar(r) if r <= 105 => {
+                        let r = usize::from(r);
+                        if scalar_pending[r] {
+                            return Err(error("exp reads pending scalar"));
+                        }
+                        if let Some(value) = scalar_computed[r] {
+                            value
+                        } else if let Some(bits) = scalar_immediate[r] {
+                            ir.push(Some(offset), Op::Constant(bits))
+                        } else {
+                            let Some((slot, word)) = scalar_values[r] else {
+                                return Err(error("exp reads unbound scalar"));
+                            };
+                            if scalar_from_buffer[r] {
+                                ir.push(Some(offset), Op::BufferLoad { slot, word })
+                            } else {
+                                ir.push(Some(offset), Op::UniformConstant { slot, word })
+                            }
+                        }
+                    }
+                    _ => return Err(error("exp unsupported source")),
+                };
+                registers[usize::from(dst)] = Some(ir.push(Some(offset), Op::F32Exp2(a)));
+            }
+            // AMD v_log_f32 is log2(x), lane-local like exp2 above
+            // (native_v15/native_wave64 both emit MSL log2).
+            Instruction::NativeLogF32 { dst, src } => {
+                if synthetic || pixel_reserved(dst) {
+                    return Err(error("log requires explicit ABI and nonreserved destination"));
+                }
+                let a = match src {
+                    VectorSource::Register(r) => read(r)?,
+                    VectorSource::Immediate(bits) => ir.push(Some(offset), Op::Constant(bits)),
+                    VectorSource::Scalar(r) if r <= 105 => {
+                        let r = usize::from(r);
+                        if scalar_pending[r] {
+                            return Err(error("log reads pending scalar"));
+                        }
+                        if let Some(value) = scalar_computed[r] {
+                            value
+                        } else if let Some(bits) = scalar_immediate[r] {
+                            ir.push(Some(offset), Op::Constant(bits))
+                        } else {
+                            let Some((slot, word)) = scalar_values[r] else {
+                                return Err(error("log reads unbound scalar"));
+                            };
+                            if scalar_from_buffer[r] {
+                                ir.push(Some(offset), Op::BufferLoad { slot, word })
+                            } else {
+                                ir.push(Some(offset), Op::UniformConstant { slot, word })
+                            }
+                        }
+                    }
+                    _ => return Err(error("log unsupported source")),
+                };
+                registers[usize::from(dst)] = Some(ir.push(Some(offset), Op::F32Log2(a)));
+            }
             // PHOENIX_V70_READFIRSTLANE: v_readfirstlane_b32 sDst, src takes
             // lane 0's source value in every lane; the destination is an
             // SGPR, not a VGPR. In this per-lane lifter that is exactly the
@@ -3329,6 +3672,55 @@ fn lift(
                 scalar_from_buffer[d] = false;
                 scalar_computed[d] = Some(value);
                 scalar_unknown[d] = false;
+            }
+            // V88: integer equality compares (`v_cmp_eq_u32`/`v_cmp_neq_u32`,
+            // e.g. `v_cmp_eq_u32 vcc, -1, v11`) feed VCC exactly like the
+            // float compares below, but compare as u32 bit patterns via
+            // Op::IntEquality (float equality would mishandle NaN payloads
+            // and signed zero in the operand bit patterns).
+            Instruction::VectorCompare { op, src0, src1 }
+                if matches!(
+                    op,
+                    xenora_decoder::VectorCompareOp::CmpEqU32
+                        | xenora_decoder::VectorCompareOp::CmpNeU32
+                ) =>
+            {
+                let a = match src0 {
+                    VectorSource::Register(r) => read(r)?,
+                    VectorSource::Immediate(bits) => ir.push(Some(offset), Op::Constant(bits)),
+                    VectorSource::Scalar(r) if r <= 105 => {
+                        let r = usize::from(r);
+                        if scalar_pending[r] {
+                            return Err(error("compare reads pending scalar"));
+                        }
+                        if let Some(value) = scalar_computed[r] {
+                            value
+                        } else if let Some(bits) = scalar_immediate[r] {
+                            ir.push(Some(offset), Op::Constant(bits))
+                        } else {
+                            let Some((slot, word)) = scalar_values[r] else {
+                                return Err(error("compare reads unbound scalar"));
+                            };
+                            if scalar_from_buffer[r] {
+                                ir.push(Some(offset), Op::BufferLoad { slot, word })
+                            } else {
+                                ir.push(Some(offset), Op::UniformConstant { slot, word })
+                            }
+                        }
+                    }
+                    _ => return Err(error("unsupported compare source")),
+                };
+                let b = read(src1)?;
+                let eq = ir.push(Some(offset), Op::IntEquality(a, b));
+                lane_vcc = Some(if matches!(op, xenora_decoder::VectorCompareOp::CmpEqU32) {
+                    eq
+                } else {
+                    let one = ir.push(None, Op::Constant(0x3f80_0000));
+                    ir.push(
+                        Some(offset),
+                        Op::Binary(Binary::Vector(xenora_decoder::VectorBinary::SubF32), one, eq),
+                    )
+                });
             }
             Instruction::VectorCompare { op, src0, src1 }
                 if matches!(
@@ -4057,17 +4449,33 @@ fn lift(
                     (usize::from(resource), 8usize),
                     (usize::from(sampler), 4usize),
                 ] {
-                    if base + count > scalar_values.len()
-                        || scalar_values[base..base + count]
+                    if base + count > scalar_values.len() {
+                        return Err(error("V46 sampled descriptor overwritten or pending"));
+                    }
+                    // PHOENIX_XBOX_IMMEDIATE_SAMPLER: a sampler quad (count
+                    // 4) whose dwords are all proven immediates at this
+                    // point — s_mov_b32/s_movk writes in this shader, with
+                    // no computed or pending state — is consumed as
+                    // immediate sampler words, not refused as an overwritten
+                    // descriptor. The resource span keeps the strict check.
+                    let immediate_sampler = count == 4
+                        && (base..base + count).all(|r| scalar_immediate[r].is_some())
+                        && (base..base + count).all(|r| {
+                            scalar_values[r].is_none()
+                                && scalar_computed[r].is_none()
+                                && !scalar_pending[r]
+                        });
+                    if !immediate_sampler
+                        && (scalar_values[base..base + count]
                             .iter()
                             .any(Option::is_some)
-                        || scalar_immediate[base..base + count]
-                            .iter()
-                            .any(Option::is_some)
-                        || scalar_computed[base..base + count]
-                            .iter()
-                            .any(Option::is_some)
-                        || scalar_pending[base..base + count].iter().any(|v| *v)
+                            || scalar_immediate[base..base + count]
+                                .iter()
+                                .any(Option::is_some)
+                            || scalar_computed[base..base + count]
+                                .iter()
+                                .any(Option::is_some)
+                            || scalar_pending[base..base + count].iter().any(|v| *v))
                     {
                         return Err(error("V46 sampled descriptor overwritten or pending"));
                     }
@@ -4147,17 +4555,33 @@ fn lift(
                     (usize::from(resource), 8usize),
                     (usize::from(sampler), 4usize),
                 ] {
-                    if base + count > scalar_values.len()
-                        || scalar_values[base..base + count]
+                    if base + count > scalar_values.len() {
+                        return Err(error("V46 sampled descriptor overwritten or pending"));
+                    }
+                    // PHOENIX_XBOX_IMMEDIATE_SAMPLER: a sampler quad (count
+                    // 4) whose dwords are all proven immediates at this
+                    // point — s_mov_b32/s_movk writes in this shader, with
+                    // no computed or pending state — is consumed as
+                    // immediate sampler words, not refused as an overwritten
+                    // descriptor. The resource span keeps the strict check.
+                    let immediate_sampler = count == 4
+                        && (base..base + count).all(|r| scalar_immediate[r].is_some())
+                        && (base..base + count).all(|r| {
+                            scalar_values[r].is_none()
+                                && scalar_computed[r].is_none()
+                                && !scalar_pending[r]
+                        });
+                    if !immediate_sampler
+                        && (scalar_values[base..base + count]
                             .iter()
                             .any(Option::is_some)
-                        || scalar_immediate[base..base + count]
-                            .iter()
-                            .any(Option::is_some)
-                        || scalar_computed[base..base + count]
-                            .iter()
-                            .any(Option::is_some)
-                        || scalar_pending[base..base + count].iter().any(|v| *v)
+                            || scalar_immediate[base..base + count]
+                                .iter()
+                                .any(Option::is_some)
+                            || scalar_computed[base..base + count]
+                                .iter()
+                                .any(Option::is_some)
+                            || scalar_pending[base..base + count].iter().any(|v| *v))
                     {
                         return Err(error("V46 sampled descriptor overwritten or pending"));
                     }
@@ -4214,17 +4638,33 @@ fn lift(
                     (usize::from(resource), 8usize),
                     (usize::from(sampler), 4usize),
                 ] {
-                    if base + count > scalar_values.len()
-                        || scalar_values[base..base + count]
+                    if base + count > scalar_values.len() {
+                        return Err(error("V46 sampled descriptor overwritten or pending"));
+                    }
+                    // PHOENIX_XBOX_IMMEDIATE_SAMPLER: a sampler quad (count
+                    // 4) whose dwords are all proven immediates at this
+                    // point — s_mov_b32/s_movk writes in this shader, with
+                    // no computed or pending state — is consumed as
+                    // immediate sampler words, not refused as an overwritten
+                    // descriptor. The resource span keeps the strict check.
+                    let immediate_sampler = count == 4
+                        && (base..base + count).all(|r| scalar_immediate[r].is_some())
+                        && (base..base + count).all(|r| {
+                            scalar_values[r].is_none()
+                                && scalar_computed[r].is_none()
+                                && !scalar_pending[r]
+                        });
+                    if !immediate_sampler
+                        && (scalar_values[base..base + count]
                             .iter()
                             .any(Option::is_some)
-                        || scalar_immediate[base..base + count]
-                            .iter()
-                            .any(Option::is_some)
-                        || scalar_computed[base..base + count]
-                            .iter()
-                            .any(Option::is_some)
-                        || scalar_pending[base..base + count].iter().any(|v| *v)
+                            || scalar_immediate[base..base + count]
+                                .iter()
+                                .any(Option::is_some)
+                            || scalar_computed[base..base + count]
+                                .iter()
+                                .any(Option::is_some)
+                            || scalar_pending[base..base + count].iter().any(|v| *v))
                     {
                         return Err(error("V46 sampled descriptor overwritten or pending"));
                     }
@@ -4596,6 +5036,37 @@ fn lift(
                 return Err(error(
                     "instruction is unsupported at this point in the graphics stage",
                 ));
+            }
+        }
+        // EXEC-masked lane materialization: if this instruction ran
+        // under a still-pending EXEC predicate (not consumed by a
+        // BranchExec, overwritten by a second compare, or rewritten
+        // by a mask consumer), every VGPR it wrote takes the
+        // pre-instruction value on predicate-off lanes, exactly the
+        // frame merge convention above (LaneSelect(pred, old, new)
+        // emits pred ? new : old). A write with no pre-bound value
+        // rejects rather than inventing one.
+        if let Some((pred0, before)) = exec_snapshot {
+            if exec_predicate == Some(pred0) {
+                for r in 0..256 {
+                    if registers[r] != before[r] {
+                        match (before[r], registers[r]) {
+                            (Some(old), Some(new)) if old != new => {
+                                registers[r] = Some(ir.push(
+                                    Some(offset),
+                                    Op::LaneSelect(pred0, old, new),
+                                ));
+                                uniform_vgpr[r] = false;
+                            }
+                            (Some(_), Some(_)) => {}
+                            _ => {
+                                return Err(error(
+                                    "EXEC-masked write lacks pre-bound VGPR value",
+                                ))
+                            }
+                        }
+                    }
+                }
             }
         }
         if let Some((wdst, wspan)) = write_span {

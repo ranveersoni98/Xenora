@@ -33,7 +33,15 @@ Windows or Xbox hardware or compatibility with commercial games is claimed.
 The guest imports `XAudio2Create` or `XAudio2CreateWithVersionInfo` from
 `xaudio2_9.dll`. The loader creates objects and their vtables in the guest
 address space, resolves the handles with generation checks, and retains
-voice tombstones until the engine is released. `IUnknown` methods belong
+voice tombstones until the engine is released. The public export list's
+ordinal 1 is also bound to `XAudio2Create`: a guest DLL that imports
+`xaudio2_9.dll` by ordinal only (as the title's Bink movie DLL does)
+binds its import slot to the same handler through the ordinary
+service-resolution key. Creation entries are traced (`[xaudio2] … entry`,
+first 16 per method) and counted (`Diagnostics::creates` /
+`voice_creates`, with refusals under their named counters), so a run log
+distinguishes "sound-system open never reached XAudio2" from "reached
+and refused with an HRESULT". `IUnknown` methods belong
 only to the engine. The public vtable sizes are 13 entries for `IXAudio2`,
 19 for `IXAudio2Voice` and `IXAudio2SubmixVoice`, 29 for
 `IXAudio2SourceVoice`, and 20 for `IXAudio2MasteringVoice`.

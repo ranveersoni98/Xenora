@@ -200,7 +200,7 @@ fn phoenix_v46_sample_plan_static_and_dynamic() {
         used: u,
     };
     let (abi, plan, _) =
-        phoenix_v46_texture_plan(&r, layout, &[(0, 8), (12, 20)], &[], &[], &[], &[]).unwrap();
+        phoenix_v46_texture_plan(&r, layout, &[(0, 8), (12, 20)], &[], &[], &[], &[], &[]).unwrap();
     assert_eq!(abi.len(), 2);
     assert_eq!(plan[1].texture, 1);
     assert!(matches!(
@@ -219,16 +219,97 @@ fn phoenix_v46_sample_plan_static_and_dynamic() {
             ..
         }
     ));
-    assert!(phoenix_v46_texture_plan(&r, layout, &[(0, 8)], &[], &[], &[], &[]).is_err());
+    assert!(phoenix_v46_texture_plan(&r, layout, &[(0, 8)], &[], &[], &[], &[], &[]).is_err());
+    // PHOENIX_XBOX_IMMEDIATE_SAMPLER: with no RTS0 static sampler matching
+    // register 3, proven immediate words at the sampler quad (first pair
+    // sampler SGPR 8) bind as Immediate instead of refusing.
+    g.root_signatures
+        .get_mut(&h)
+        .unwrap()
+        .model
+        .static_samplers
+        .clear();
+    let layout = &g.root_signatures[&h];
+    let (_, plan, _) = phoenix_v46_texture_plan(
+        &r,
+        layout,
+        &[(0, 8), (12, 20)],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[(8, [0x92, 0, 0, 0])],
+    )
+    .unwrap();
+    assert!(matches!(
+        plan[0].sampler_source,
+        PhoenixV46SamplerSource::Immediate { words: [0x92, 0, 0, 0] }
+    ));
     let mut bad = r.clone();
     bad.used[0].register = 99;
     assert!(
-        phoenix_v46_texture_plan(&bad, layout, &[(0, 8), (12, 20)], &[], &[], &[], &[]).is_err()
+        phoenix_v46_texture_plan(&bad, layout, &[(0, 8), (12, 20)], &[], &[], &[], &[], &[]).is_err()
     );
     let mut bad = r.clone();
     bad.roots[0].user_data = 4;
     assert!(
-        phoenix_v46_texture_plan(&bad, layout, &[(0, 8), (12, 20)], &[], &[], &[], &[]).is_err()
+        phoenix_v46_texture_plan(&bad, layout, &[(0, 8), (12, 20)], &[], &[], &[], &[], &[]).is_err()
     );
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v46_immediate_sampler_decode() {
+    // Published SQ_IMG_SAMP example vectors: point/mip-point with
+    // wrap/mirror/clamp addressing, 0.5 LOD bias, LOD 1.0..5.25 and an
+    // opaque-white border; the bias/LOD range put it outside the V46
+    // sampler contract, so validation refuses even though decoding is
+    // exact.
+    let point =
+        phoenix_v46_immediate_sampler(&[0x3088, 0x0054_0100, 0x1400_0080, 0x8000_0000]).unwrap();
+    assert_eq!(point.filter, 0);
+    assert_eq!(
+        [point.address_u, point.address_v, point.address_w],
+        [1, 2, 3]
+    );
+    assert_eq!(point.mip_lod_bias, 0.5);
+    assert_eq!(point.min_lod, 1.0);
+    assert_eq!(point.max_lod, 5.25);
+    assert_eq!(point.border_color, [1., 1., 1., 1.]);
+    assert!(phoenix_v46_validate_sampler(&point).is_err());
+    let aniso =
+        phoenix_v46_immediate_sampler(&[0x369E, 0x00FF_F000, 0x18F0_3E00, 0x8000_0000]).unwrap();
+    assert_eq!(aniso.filter, 0x55);
+    assert_eq!(
+        [aniso.address_u, aniso.address_v, aniso.address_w],
+        [4, 5, 3]
+    );
+    assert_eq!(aniso.mip_lod_bias, -2.0);
+    // Word0 0x369E bits 9-11 = 3 (anisotropy x8); validation still refuses
+    // this vector on its nonzero LOD bias, not on the filter.
+    assert_eq!(aniso.max_aniso_ratio_log2, 3);
+    assert!(phoenix_v46_validate_sampler(&aniso).is_err());
+    // Splash PS vector: wrap x3, aniso-linear/mip-linear, ratio code 2
+    // (x4), bias 0, LOD 0..12.0 — validates as-is.
+    let splash =
+        phoenix_v46_immediate_sampler(&[0x400, 0x00c0_0000, 0x18f0_0000, 0]).unwrap();
+    assert_eq!(splash.filter, 0x55);
+    assert_eq!(
+        [splash.address_u, splash.address_v, splash.address_w],
+        [1, 1, 1]
+    );
+    assert_eq!(splash.max_aniso_ratio_log2, 2);
+    assert_eq!(splash.mip_lod_bias, 0.0);
+    assert_eq!(splash.min_lod, 0.0);
+    assert_eq!(splash.max_lod, 12.0);
+    assert!(phoenix_v46_validate_sampler(&splash).is_ok());
+    // All-clamp point/no-mip words validate as-is.
+    let clamp = phoenix_v46_immediate_sampler(&[0x92, 0, 0, 0]).unwrap();
+    assert_eq!(clamp.filter, 0);
+    assert_eq!(
+        [clamp.address_u, clamp.address_v, clamp.address_w],
+        [3, 3, 3]
+    );
+    assert!(phoenix_v46_validate_sampler(&clamp).is_ok());
 }
 

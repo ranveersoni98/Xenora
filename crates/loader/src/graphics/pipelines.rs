@@ -173,9 +173,21 @@ impl PipelineRegistry {
         let charge = value.msl.len().saturating_add(std::mem::size_of::<CompiledRdna2Pipeline>())
             .saturating_add(std::mem::size_of::<(u64, (std::sync::Weak<CompiledRdna2Pipeline>, usize))>());
         if charge <= Self::BUDGET {
-            if self.charged + charge > Self::BUDGET {
-                self.shared.clear();
-                self.charged = 0;
+            // Evict only enough `Weak` dedup entries to fit the new one.
+            // Clearing the whole index discarded every hot pipeline's
+            // sharing at once: the next identical pipeline then built a
+            // fresh `CompiledRdna2Pipeline` (and re-prepared from source)
+            // instead of reusing the retained Arc. Entries are `Weak`, so
+            // eviction cannot free a pipeline a live handle still holds.
+            while self.charged + charge > Self::BUDGET {
+                let Some(victim) = self.shared.keys().next().cloned() else {
+                    break;
+                };
+                let (_, evicted) = self
+                    .shared
+                    .remove(&victim)
+                    .expect("victim key taken from the same map");
+                self.charged = self.charged.saturating_sub(evicted);
             }
             if let Some((_, old)) = self.shared.insert(key, (Arc::downgrade(&value), charge)) {
                 self.charged -= old;
@@ -3599,6 +3611,39 @@ mod pipeline_snapshot_tests {
         let second = ctx.rdna2_pipelines_snapshot_arc();
         assert_eq!(Arc::as_ptr(&second), first_arc);
         assert!(second[&a].abi.is_some());
+    }
+
+    #[test]
+    fn intern_evicts_partially_instead_of_clearing_the_shared_index() {
+        fn compiled(msl: String) -> CompiledRdna2Pipeline {
+            CompiledRdna2Pipeline {
+                msl: Arc::from(msl.as_str()),
+                uses_textures: false,
+                prepared: None,
+                prepared_desc: None,
+            }
+        }
+        // Distinct ~16 KiB MSL payloads: crossing the 32 MiB intern budget
+        // takes ~2,000 interns. The returned Arcs are dropped so only the
+        // registry's charge accounting (Weak entries) retains the cost.
+        let mut registry = PipelineRegistry::default();
+        let padding = "x".repeat(16 * 1024);
+        for i in 0..2_100u32 {
+            drop(registry.intern(compiled(format!("{i:08}{padding}"))));
+        }
+        // Under the old wholesale `shared.clear()` the index held only the
+        // entries interned since the last clear (a handful); partial
+        // eviction keeps it near the budget.
+        assert!(
+            registry.shared.len() > 1_000,
+            "shared index was cleared wholesale: len={}",
+            registry.shared.len()
+        );
+        assert!(registry.charged <= PipelineRegistry::BUDGET);
+        // The most recent intern is retained and hits on an identical value.
+        let held = registry.intern(compiled(format!("{:08}{padding}", 2099)));
+        let again = registry.intern(compiled(format!("{:08}{padding}", 2099)));
+        assert!(Arc::ptr_eq(&held, &again));
     }
 
     #[test]

@@ -267,7 +267,22 @@ Their inserts nevertheless store nothing into the outer
 buckets: their holder is the inner object at `C+0x50`, not the
 outer table gate 1 searches, so the recursion cannot supply
 the missing outer `0xdf7b0ec5` payload regardless of its
-record tags (still unobserved). The four payloads therefore come from
+record tags (still unobserved). Decoding the enumerator
+completion path (`0x14074c9e0`) shows the four payloads are
+its sign/tombstone insert stores (tag bytes `0x12`/`0x7d`/
+`0x55`/`0x42` = the four observed keys masked to 7 bits; w52),
+one per entry 2–5, after which that call returns the slot
+object to the worker (`0x14407d310`). Xenora's `memcpy` service
+bounce-buffers through a host buffer (overlap-safe), ruling
+out copy-overlap corruption of the builder output. Entry 1's
+cursor count (dword at `[child+4]`, tag-0x75 path reads it at
+`0x14037be6a`) is 0 under DBT (w42), while under the
+interpreter entry 1 never reaches either count load and only
+the four tag-0x75 executions for entries 2–5 appear (w59) —
+an engine divergence at exactly the missing entry, confounded
+by differing heap layouts, so whether the zero is
+guest-faithful static data or a DBT builder mistranslation is
+still open. The four payloads therefore come from
 the cursor builder's own resolved-object path, one per
 type-16 entry 2–5, leaving entry 1 (child count `<= 0`) and
 the type-12 entry (wrapper mode-0 recursion) as the two

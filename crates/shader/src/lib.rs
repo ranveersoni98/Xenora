@@ -1973,8 +1973,7 @@ pub fn phoenix_v33b_graphics_code(code: &[u8], wave32: bool) -> Result<&[u8], &'
                 // here and only here. Record 80 measured 204 pipelines
                 // refused with "V33B Wave64 graphics requires native wave
                 // execution" solely for `s_cselect_b32 s0, -1, 0`.
-                (phoenix_v65_scalar_op(op)
-                    || op == xenora_decoder::ScalarAluOp::CselectB32)
+                (phoenix_v65_scalar_op(op) || op == xenora_decoder::ScalarAluOp::CselectB32)
                     && [src0, src1].into_iter().all(|s| {
                         matches!(
                             s,
@@ -2301,7 +2300,8 @@ pub fn phoenix_v70_load_resources(code: &[u8]) -> Result<Vec<u8>, &'static str> 
 // PHOENIX_V47_SHADER_EXECUTION
 /// Normalize only instruction-boundary termination followed by known padding.
 /// An end-program bit pattern inside a literal is not a terminator. A branch
-/// into discarded storage is rejected by the decoder's boundary validation.
+/// into discarded storage is rejected by branch-target validation against
+/// decoded instruction boundaries.
 /// No unsupported instruction inside the executable prefix is skipped.
 pub fn phoenix_v47_graphics_extent(code: &[u8]) -> Result<&[u8], &'static str> {
     decode_native_graphics(Architecture::Gfx1030, code).map(|(extent, _)| extent)
@@ -2315,6 +2315,7 @@ fn decode_native_graphics(
         return Err("V47 invalid graphics code extent");
     }
     let mut offset = 0usize;
+    let mut decoded: Vec<DecodedInstruction> = Vec::new();
     while offset < code.len() {
         let node = xenora_decoder::decode_at(architecture, code, offset).map_err(|e| {
             if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
@@ -2333,6 +2334,7 @@ fn decode_native_graphics(
             phoenix_v52_census_report("EXTENT", code);
             "V47 graphics instruction decode"
         })?;
+        decoded.push(node);
         offset = offset
             .checked_add(usize::from(node.byte_len))
             .filter(|n| *n <= code.len() && *n > offset)
@@ -2346,10 +2348,22 @@ fn decode_native_graphics(
             if !padding {
                 return Err("V47 nonpadding bytes after end program");
             }
-            let decoded = xenora_decoder::decode(architecture, &code[..offset]).map_err(|e| {
-                phoenix_v47_decode_report(&e, offset);
-                "V47 graphics branch or decode validation"
-            })?;
+            // Branch-target validation formerly performed by the second
+            // full decode, in the same order over the same nodes.
+            for decoded_instruction in &decoded {
+                if let Some(target) = decoded_instruction.branch_target()
+                    && decoded
+                        .binary_search_by_key(&target, |item| item.offset)
+                        .is_err()
+                {
+                    let error = DecodeError {
+                        offset: decoded_instruction.offset,
+                        kind: xenora_decoder::DecodeErrorKind::InvalidBranchTarget { target },
+                    };
+                    phoenix_v47_decode_report(&error, offset);
+                    return Err("V47 graphics branch or decode validation");
+                }
+            }
             if offset != code.len() && std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
                 phoenix_v47_report(format!(
                     "[PHOENIX-V47-EXTENT] executable={offset} allocation={} padding={}",
@@ -4054,9 +4068,7 @@ pub fn phoenix_v63_timed_sample_span(
 /// tag. Any other SGPR write clears provenance; two different proven
 /// quads for the same sampler base poison the entry (mutually exclusive
 /// arms would need two slots, which the texture plan does not model).
-pub fn phoenix_immediate_sampler_words(
-    code: &[u8],
-) -> Result<Vec<(u8, [u32; 4])>, &'static str> {
+pub fn phoenix_immediate_sampler_words(code: &[u8]) -> Result<Vec<(u8, [u32; 4])>, &'static str> {
     let mut values: [Option<u32>; 106] = [None; 106];
     let mut out: Vec<(u8, [u32; 4])> = Vec::new();
     let mut poisoned: Vec<u8> = Vec::new();

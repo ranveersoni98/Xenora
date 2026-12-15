@@ -1924,92 +1924,313 @@ pub(super) fn signal_event_handle(state: &ServicesState, handle: u64) -> bool {
 // in this module `poll_ready_fence_events` exposes only ready Win32 event
 // handles, not the pending fence, so the stall key there is site-scoped; the
 // D3D12 command-method sites pass their queue/fence handles explicitly.
+//
+// Keys are small integers `(site, fence)` into fixed static slot arrays:
+// call sites must not `format!` a String per poll (QueueExecute /
+// QueueSignal / FenceCompleted run per guest command). The watchdog as a
+// whole is opt-in behind a cached OnceLock gate (modelled on
+// `dxil_drop_trace_enabled` in `d3d12_device/dxil.rs`): with diagnostics
+// off, the keyed helpers return immediately having touched no lock and no
+// allocation. The legacy `&str` shims below remain only so not-yet-migrated
+// call sites in `d3d12_device/command_method.rs` (outside this change's
+// scope) still compile; they hash the caller's string into the same
+// integer slots instead of storing it.
 const FENCE_POLL_DIAG_CAP: usize = 64;
 const FENCE_STALL_POLL_THRESHOLD: u64 = 1_000_000;
 const FENCE_STALL_ELAPSED: std::time::Duration = std::time::Duration::from_secs(30);
 
-struct FenceStallState {
-    first_not_ready: std::time::Instant,
-    polls: u64,
-    reported: bool,
+/// Fence-poll watchdog site tags: the `site` half of a `(site, fence)` key.
+pub(super) const FENCE_POLL_SITE_EVENTS: u8 = 0;
+pub(super) const FENCE_POLL_SITE_QUEUE_EXECUTE: u8 = 1;
+pub(super) const FENCE_POLL_SITE_QUEUE_SIGNAL: u8 = 2;
+pub(super) const FENCE_POLL_SITE_FENCE_COMPLETED: u8 = 3;
+pub(super) const FENCE_POLL_SITE_FENCE_SIGNAL: u8 = 4;
+/// Hash of a legacy `&str` key, for the unmigrated `&str` shims below.
+pub(super) const FENCE_POLL_SITE_LEGACY: u8 = 5;
+
+/// Cached fence-poll-watchdog gate: `XENORA_FENCE_POLL_TRACE` set, or the
+/// existing `XENORA_EVENT_TRACE=1` gate for this module. Parsed once, so
+/// the hot poll path pays one OnceLock load when diagnostics are off.
+fn fence_poll_diag_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("XENORA_FENCE_POLL_TRACE").is_some() || event_trace_enabled()
+    })
 }
 
-static FENCE_POLL_ERROR_SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
-static FENCE_STALLS: Mutex<Vec<(String, FenceStallState)>> = Mutex::new(Vec::new());
+#[derive(Clone, Copy)]
+struct FenceStallSlot {
+    site: u8,
+    occupied: bool,
+    reported: bool,
+    fence: u64,
+    first_not_ready: Option<std::time::Instant>,
+    polls: u64,
+}
 
-fn fence_stall_observe(key: &str, ready_any: bool) -> bool {
-    let report = {
-        let Some(mut stalls) = FENCE_STALLS.try_lock().ok() else {
-            return false;
-        };
-        if ready_any {
-            stalls.retain(|(existing, _)| existing.as_str() != key);
-            None
-        } else {
-            let now = std::time::Instant::now();
-            let index = match stalls
-                .iter()
-                .position(|(existing, _)| existing.as_str() == key)
-            {
-                Some(index) => index,
-                None => {
-                    if stalls.len() >= FENCE_POLL_DIAG_CAP {
-                        return false;
-                    }
-                    stalls.push((
-                        key.to_owned(),
-                        FenceStallState {
-                            first_not_ready: now,
-                            polls: 0,
-                            reported: false,
-                        },
-                    ));
-                    stalls.len() - 1
-                }
-            };
-            let entry = &mut stalls[index].1;
-            entry.polls = entry.polls.saturating_add(1);
-            let elapsed = entry.first_not_ready.elapsed();
-            if !entry.reported
-                && (entry.polls > FENCE_STALL_POLL_THRESHOLD || elapsed > FENCE_STALL_ELAPSED)
-            {
-                entry.reported = true;
-                Some((entry.polls, elapsed.as_secs()))
-            } else {
-                None
-            }
+impl FenceStallSlot {
+    const EMPTY: Self = Self {
+        site: 0,
+        occupied: false,
+        reported: false,
+        fence: 0,
+        first_not_ready: None,
+        polls: 0,
+    };
+
+    fn matches(&self, site: u8, fence: u64) -> bool {
+        self.occupied && self.site == site && self.fence == fence
+    }
+}
+
+static FENCE_STALL_SLOTS: Mutex<[FenceStallSlot; FENCE_POLL_DIAG_CAP]> =
+    Mutex::new([FenceStallSlot::EMPTY; FENCE_POLL_DIAG_CAP]);
+
+#[derive(Clone, Copy)]
+struct FencePollErrorSlot {
+    site: u8,
+    occupied: bool,
+    fence: u64,
+    error_hash: u64,
+}
+
+impl FencePollErrorSlot {
+    const EMPTY: Self = Self {
+        site: 0,
+        occupied: false,
+        fence: 0,
+        error_hash: 0,
+    };
+
+    fn matches(&self, site: u8, fence: u64, error_hash: u64) -> bool {
+        self.occupied && self.site == site && self.fence == fence && self.error_hash == error_hash
+    }
+}
+
+static FENCE_POLL_ERROR_SLOTS: Mutex<[FencePollErrorSlot; FENCE_POLL_DIAG_CAP]> =
+    Mutex::new([FencePollErrorSlot::EMPTY; FENCE_POLL_DIAG_CAP]);
+
+/// Allocation-free FNV-1a 64-bit hash, used only inside this diagnostic
+/// (legacy-key hashing and error dedupe). Collisions merely merge two
+/// diagnostic keys in the capped slot arrays; nothing guest-visible is
+/// keyed by it.
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    fnv1a_64_continue(0xcbf2_9ce4_8422_2325, bytes)
+}
+
+/// `fmt::Write` sink that FNV-1a-hashes everything written to it, so a
+/// `GraphicsError`'s `Debug` text can be deduped without formatting a
+/// String for it.
+struct Fnv1aHasher(u64);
+
+impl std::fmt::Write for Fnv1aHasher {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.0 = fnv1a_64_continue(self.0, text.as_bytes());
+        Ok(())
+    }
+}
+
+fn fnv1a_64_continue(mut hash: u64, bytes: &[u8]) -> u64 {
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+fn graphics_error_hash(error: &crate::graphics::GraphicsError) -> u64 {
+    use std::fmt::Write as _;
+    let mut hasher = Fnv1aHasher(0xcbf2_9ce4_8422_2325);
+    let _ = write!(hasher, "{error:?}");
+    hasher.0
+}
+
+/// Log label for a `(site, fence)` key, built only on the report/first-error
+/// path (once per streak / distinct error), never per poll. Shapes track
+/// the previous `format!` keys as closely as the integer key allows: the
+/// variable tail (signalled value, executed list handles) is not part of
+/// the key and is no longer shown.
+fn fence_poll_site_label(site: u8, fence: u64) -> String {
+    match site {
+        FENCE_POLL_SITE_EVENTS => "events-poll".to_owned(),
+        FENCE_POLL_SITE_QUEUE_EXECUTE => format!("QueueExecute queue={fence:#x}"),
+        FENCE_POLL_SITE_QUEUE_SIGNAL => format!("QueueSignal fence={fence:#x}"),
+        FENCE_POLL_SITE_FENCE_COMPLETED => format!("FenceCompleted fence={fence:#x}"),
+        FENCE_POLL_SITE_FENCE_SIGNAL => format!("FenceSignal fence={fence:#x}"),
+        FENCE_POLL_SITE_LEGACY => format!("fence-poll key={fence:#x}"),
+        _ => format!("fence-poll site={site} fence={fence:#x}"),
+    }
+}
+
+/// One watchdog step over a slot array. `now` is a parameter so tests can
+/// drive the 30s threshold without sleeping. Returns `(polls,
+/// elapsed_secs)` exactly once per not-ready streak, when the poll count
+/// exceeds 1M or the streak exceeds 30s (unchanged thresholds).
+fn fence_stall_observe_slots(
+    slots: &mut [FenceStallSlot],
+    site: u8,
+    fence: u64,
+    ready_any: bool,
+    now: std::time::Instant,
+) -> Option<(u64, u64)> {
+    if ready_any {
+        if let Some(slot) = slots.iter_mut().find(|slot| slot.matches(site, fence)) {
+            *slot = FenceStallSlot::EMPTY;
         }
+        return None;
+    }
+    let index = match slots.iter().position(|slot| slot.matches(site, fence)) {
+        Some(index) => index,
+        None => match slots.iter().position(|slot| !slot.occupied) {
+            Some(index) => {
+                slots[index] = FenceStallSlot {
+                    site,
+                    occupied: true,
+                    reported: false,
+                    fence,
+                    first_not_ready: Some(now),
+                    polls: 0,
+                };
+                index
+            }
+            None => return None,
+        },
+    };
+    let entry = &mut slots[index];
+    entry.polls = entry.polls.saturating_add(1);
+    let first = entry.first_not_ready.unwrap_or(now);
+    let elapsed = now
+        .checked_duration_since(first)
+        .unwrap_or(std::time::Duration::ZERO);
+    if !entry.reported
+        && (entry.polls > FENCE_STALL_POLL_THRESHOLD || elapsed > FENCE_STALL_ELAPSED)
+    {
+        entry.reported = true;
+        Some((entry.polls, elapsed.as_secs()))
+    } else {
+        None
+    }
+}
+
+/// Insert `(site, fence, error_hash)` into the error-dedupe slots;
+/// returns true only for the first occurrence (and only while a slot is
+/// free), mirroring the previous capped `Vec<String>` dedupe.
+fn fence_poll_error_fresh(
+    slots: &mut [FencePollErrorSlot],
+    site: u8,
+    fence: u64,
+    error_hash: u64,
+) -> bool {
+    if slots
+        .iter()
+        .any(|slot| slot.matches(site, fence, error_hash))
+    {
+        return false;
+    }
+    match slots.iter().position(|slot| !slot.occupied) {
+        Some(index) => {
+            slots[index] = FencePollErrorSlot {
+                site,
+                occupied: true,
+                fence,
+                error_hash,
+            };
+            true
+        }
+        None => false,
+    }
+}
+
+/// Record one fence poll that drained at least one ready event (`ready_any`)
+/// or none, keyed by small integers `(site, fence)`. A none streak emits
+/// one `[fence-stall]` line per streak once it exceeds the poll or elapsed
+/// threshold above. Returns true only on the poll that reports. No-ops
+/// (returning false) while the watchdog gate is off.
+pub(super) fn note_fence_poll_outcome_keyed(site: u8, fence: u64, ready_any: bool) -> bool {
+    if !fence_poll_diag_enabled() {
+        return false;
+    }
+    let report = {
+        let mut slots = match FENCE_STALL_SLOTS.try_lock() {
+            Ok(slots) => slots,
+            Err(_) => return false,
+        };
+        fence_stall_observe_slots(
+            &mut *slots,
+            site,
+            fence,
+            ready_any,
+            std::time::Instant::now(),
+        )
     };
     if let Some((polls, elapsed_secs)) = report {
-        eprintln!("[fence-stall] {key} polls={polls} elapsed_secs={elapsed_secs}");
+        eprintln!(
+            "[fence-stall] {} polls={polls} elapsed_secs={elapsed_secs}",
+            fence_poll_site_label(site, fence)
+        );
         return true;
     }
     false
 }
 
-/// Record one fence poll that drained at least one ready event (`ready_any`)
-/// or none. A none streak emits one `[fence-stall]` line per streak once it
-/// exceeds the poll or elapsed threshold above.
-pub(super) fn note_fence_poll_outcome(key: &str, ready_any: bool) -> bool {
-    fence_stall_observe(key, ready_any)
-}
-
-/// Report a failed `poll_ready_fence_events` once per distinct key and error
-/// kind (up to the cap), and count the poll as not-ready for stall purposes.
-/// The caller keeps its previous behaviour of treating the poll as empty.
-pub(super) fn note_fence_poll_error(key: &str, error: &crate::graphics::GraphicsError) {
-    let dedupe = format!("{key}|{error:?}");
-    let fresh = match FENCE_POLL_ERROR_SEEN.try_lock() {
-        Ok(mut seen) if seen.len() < FENCE_POLL_DIAG_CAP && !seen.contains(&dedupe) => {
-            seen.push(dedupe);
-            true
-        }
-        _ => false,
+/// Report a failed `poll_ready_fence_events` once per distinct `(site,
+/// fence)` key and error kind (up to the cap), and count the poll as
+/// not-ready for stall purposes. The caller keeps its previous behaviour
+/// of treating the poll as empty.
+pub(super) fn note_fence_poll_error_keyed(
+    site: u8,
+    fence: u64,
+    error: &crate::graphics::GraphicsError,
+) {
+    if !fence_poll_diag_enabled() {
+        return;
+    }
+    let fresh = {
+        let mut seen = match FENCE_POLL_ERROR_SLOTS.try_lock() {
+            Ok(seen) => seen,
+            Err(_) => return,
+        };
+        fence_poll_error_fresh(&mut *seen, site, fence, graphics_error_hash(error))
     };
     if fresh {
-        eprintln!("[fence-poll-error] {key} error={error:?}");
+        eprintln!(
+            "[fence-poll-error] {} error={error:?}",
+            fence_poll_site_label(site, fence)
+        );
     }
-    fence_stall_observe(key, false);
+    note_fence_poll_outcome_keyed(site, fence, false);
+}
+
+fn legacy_poll_key(key: &str) -> (u8, u64) {
+    if key == "events-poll" {
+        (FENCE_POLL_SITE_EVENTS, 0)
+    } else {
+        (FENCE_POLL_SITE_LEGACY, fnv1a_64(key.as_bytes()))
+    }
+}
+
+/// Record one fence poll by legacy string key. Compatibility shim for the
+/// not-yet-migrated `d3d12_device/command_method.rs` call sites, which
+/// still `format!` their key before calling; new call sites should use
+/// [`note_fence_poll_outcome_keyed`] with a `FENCE_POLL_SITE_*` tag and a
+/// queue/fence handle so no String is built per poll.
+pub(super) fn note_fence_poll_outcome(key: &str, ready_any: bool) -> bool {
+    if !fence_poll_diag_enabled() {
+        return false;
+    }
+    let (site, fence) = legacy_poll_key(key);
+    note_fence_poll_outcome_keyed(site, fence, ready_any)
+}
+
+/// Legacy-`&str` counterpart of [`note_fence_poll_error_keyed`]; see
+/// [`note_fence_poll_outcome`] for why this shim exists.
+pub(super) fn note_fence_poll_error(key: &str, error: &crate::graphics::GraphicsError) {
+    if !fence_poll_diag_enabled() {
+        return;
+    }
+    let (site, fence) = legacy_poll_key(key);
+    note_fence_poll_error_keyed(site, fence, error)
 }
 
 pub(super) fn poll_graphics_fence_events(state: &ServicesState) {
@@ -2026,7 +2247,9 @@ pub(super) fn poll_graphics_fence_events(state: &ServicesState) {
     };
     let ready = match polled {
         Ok(ready) => {
-            if note_fence_poll_outcome("events-poll", !ready.is_empty()) && !pending.is_empty() {
+            if note_fence_poll_outcome_keyed(FENCE_POLL_SITE_EVENTS, 0, !ready.is_empty())
+                && !pending.is_empty()
+            {
                 let detail = pending
                     .iter()
                     .map(|(fence, requested, completed, event)| {
@@ -2039,7 +2262,7 @@ pub(super) fn poll_graphics_fence_events(state: &ServicesState) {
             ready
         }
         Err(error) => {
-            note_fence_poll_error("events-poll", &error);
+            note_fence_poll_error_keyed(FENCE_POLL_SITE_EVENTS, 0, &error);
             Vec::new()
         }
     };
@@ -3459,6 +3682,137 @@ mod tests {
         assert!(counts.contains_key(&(0, 0x2)));
         // The production cap must stay a small fixed bound.
         assert_eq!(EVENT_TRACE_MAX_KEYS, 4096);
+    }
+
+    #[test]
+    fn fence_stall_slots_report_once_per_streak_on_polls_or_elapsed() {
+        let t0 = std::time::Instant::now();
+        let mut slots = [FenceStallSlot::EMPTY; 4];
+        // Poll-count threshold: report only strictly past 1M polls, once.
+        assert_eq!(
+            fence_stall_observe_slots(&mut slots, FENCE_POLL_SITE_FENCE_COMPLETED, 0x10, false, t0),
+            None
+        );
+        let slot = slots
+            .iter_mut()
+            .find(|slot| slot.matches(FENCE_POLL_SITE_FENCE_COMPLETED, 0x10))
+            .unwrap();
+        slot.polls = FENCE_STALL_POLL_THRESHOLD;
+        assert_eq!(
+            fence_stall_observe_slots(&mut slots, FENCE_POLL_SITE_FENCE_COMPLETED, 0x10, false, t0),
+            Some((FENCE_STALL_POLL_THRESHOLD + 1, 0))
+        );
+        // Same streak does not report again.
+        assert_eq!(
+            fence_stall_observe_slots(&mut slots, FENCE_POLL_SITE_FENCE_COMPLETED, 0x10, false, t0),
+            None
+        );
+        // A ready poll clears the streak; the next none streak restarts.
+        assert_eq!(
+            fence_stall_observe_slots(&mut slots, FENCE_POLL_SITE_FENCE_COMPLETED, 0x10, true, t0),
+            None
+        );
+        assert!(
+            !slots
+                .iter()
+                .any(|slot| slot.matches(FENCE_POLL_SITE_FENCE_COMPLETED, 0x10))
+        );
+        // Elapsed threshold: 30s alone (few polls) also reports, once.
+        assert_eq!(
+            fence_stall_observe_slots(&mut slots, FENCE_POLL_SITE_FENCE_COMPLETED, 0x10, false, t0),
+            None
+        );
+        assert_eq!(
+            fence_stall_observe_slots(
+                &mut slots,
+                FENCE_POLL_SITE_FENCE_COMPLETED,
+                0x10,
+                false,
+                t0 + std::time::Duration::from_secs(31)
+            ),
+            Some((2, 31))
+        );
+        // Distinct (site, fence) keys occupy distinct slots; at the cap a
+        // new key is skipped counting rather than evicting an old one.
+        let mut tiny = [FenceStallSlot::EMPTY; 2];
+        fence_stall_observe_slots(&mut tiny, FENCE_POLL_SITE_EVENTS, 0, false, t0);
+        fence_stall_observe_slots(&mut tiny, FENCE_POLL_SITE_QUEUE_SIGNAL, 0x20, false, t0);
+        assert_eq!(
+            fence_stall_observe_slots(&mut tiny, FENCE_POLL_SITE_FENCE_SIGNAL, 0x30, false, t0),
+            None
+        );
+        assert!(
+            !tiny
+                .iter()
+                .any(|slot| slot.matches(FENCE_POLL_SITE_FENCE_SIGNAL, 0x30))
+        );
+        // Production thresholds/bounds are the audited values.
+        assert_eq!(FENCE_STALL_POLL_THRESHOLD, 1_000_000);
+        assert_eq!(FENCE_STALL_ELAPSED, std::time::Duration::from_secs(30));
+        assert_eq!(FENCE_POLL_DIAG_CAP, 64);
+    }
+
+    #[test]
+    fn fence_poll_error_slots_dedupe_and_cap_and_labels_are_stable() {
+        let mut slots = [FencePollErrorSlot::EMPTY; 2];
+        assert!(fence_poll_error_fresh(
+            &mut slots,
+            FENCE_POLL_SITE_EVENTS,
+            0,
+            7
+        ));
+        assert!(!fence_poll_error_fresh(
+            &mut slots,
+            FENCE_POLL_SITE_EVENTS,
+            0,
+            7
+        ));
+        assert!(fence_poll_error_fresh(
+            &mut slots,
+            FENCE_POLL_SITE_EVENTS,
+            0,
+            8
+        ));
+        // Full: a third distinct error is not fresh (and not stored).
+        assert!(!fence_poll_error_fresh(
+            &mut slots,
+            FENCE_POLL_SITE_EVENTS,
+            0,
+            9
+        ));
+        // Same error under a different fence is a different key, but the
+        // array is full here so it still cannot be stored.
+        assert!(!fence_poll_error_fresh(
+            &mut slots,
+            FENCE_POLL_SITE_EVENTS,
+            1,
+            7
+        ));
+
+        assert_eq!(
+            fence_poll_site_label(FENCE_POLL_SITE_EVENTS, 0),
+            "events-poll"
+        );
+        assert_eq!(
+            fence_poll_site_label(FENCE_POLL_SITE_FENCE_COMPLETED, 0x1a2b),
+            "FenceCompleted fence=0x1a2b"
+        );
+        assert_eq!(
+            fence_poll_site_label(FENCE_POLL_SITE_QUEUE_EXECUTE, 0x10),
+            "QueueExecute queue=0x10"
+        );
+        // Legacy shim: the one literal it can still name exactly, and a
+        // stable allocation-free hash for everything else.
+        assert_eq!(legacy_poll_key("events-poll"), (FENCE_POLL_SITE_EVENTS, 0));
+        assert_eq!(
+            legacy_poll_key("QueueSignal fence=0x1"),
+            legacy_poll_key("QueueSignal fence=0x1")
+        );
+        assert_ne!(
+            legacy_poll_key("QueueSignal fence=0x1"),
+            legacy_poll_key("QueueSignal fence=0x2")
+        );
+        assert_eq!(fnv1a_64(b""), 0xcbf2_9ce4_8422_2325);
     }
 
     #[test]

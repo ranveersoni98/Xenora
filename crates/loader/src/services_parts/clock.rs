@@ -82,3 +82,266 @@ impl Clock for SystemClock {
         windows_secs * WINDOWS_TICK + (nanos / 100)
     }
 }
+
+/// Environment variable that opts in to scaled guest clocks; see [`ScaledClock`].
+pub const CLOCK_SLOW_ENV_VAR: &str = "XENORA_CLOCK_SLOW";
+
+fn sanitize_clock_factor(factor: f64) -> f64 {
+    if factor.is_finite() && factor > 0.0 {
+        factor
+    } else {
+        1.0
+    }
+}
+
+/// Parse a `XENORA_CLOCK_SLOW` value. Absent, empty, unparseable,
+/// non-finite or non-positive values all mean the identity factor `1.0`;
+/// `1.0` itself is likewise the identity.
+fn parse_clock_slow_factor(raw: Option<&str>) -> f64 {
+    raw.and_then(|value| value.trim().parse::<f64>().ok())
+        .map(sanitize_clock_factor)
+        .unwrap_or(1.0)
+}
+
+fn scale_elapsed_ticks(elapsed: u64, factor: f64) -> u64 {
+    let factor = sanitize_clock_factor(factor);
+    if factor == 1.0 {
+        return elapsed;
+    }
+    // The float-to-int cast saturates, so huge elapsed/factor products stop
+    // at `u64::MAX` instead of wrapping.
+    (elapsed as f64 * factor) as u64
+}
+
+fn scaled_sleep_duration(intervals: u64, factor: f64) -> std::time::Duration {
+    let factor = sanitize_clock_factor(factor);
+    if factor == 1.0 {
+        // Exactly the trait-default sleep duration.
+        return std::time::Duration::from_nanos(intervals.saturating_mul(100));
+    }
+    std::time::Duration::from_nanos((intervals.saturating_mul(100) as f64 / factor) as u64)
+}
+
+/// Opt-in scaled wrapper clock, driven by `XENORA_CLOCK_SLOW`.
+///
+/// The variable holds a finite factor `> 0` by which elapsed guest time is
+/// multiplied: both `performance_count` and `now_filetime` advance at
+/// `factor` times the inner clock's rate, and `sleep` really waits for the
+/// requested guest interval divided by `factor`, so sleeps, deadlines and
+/// elapsed readings stay mutually consistent. A factor below `1` (for
+/// example `0.1`) slows the guest-visible clocks down tenfold while sleeps
+/// take ten times longer in real time; a factor above `1` speeds them up.
+/// Absent, empty, unparseable, non-finite or non-positive values, and an
+/// explicit `1.0`, all select the identity factor: readings and sleep
+/// durations then match the inner clock exactly, with no behaviour change.
+///
+/// The wrapper captures its own origin — the inner readings at construction
+/// — and scales only the elapsed time since then, re-anchored to those
+/// origin readings. It deliberately does not scale the inner clock's
+/// absolute performance count (for [`SystemClock`] that is the
+/// process-global origin used by the trait default): doing so would shift
+/// the guest-visible origin whenever a scaled clock replaces a running one.
+/// Scaling the elapsed span keeps both readings continuous at construction
+/// for every factor, and exact identities at factor `1.0`. Elapsed spans
+/// use saturating subtraction, so a backwards wall-clock step in the inner
+/// filetime freezes the scaled reading instead of reversing it.
+pub struct ScaledClock<C = SystemClock> {
+    inner: C,
+    factor: f64,
+    perf_origin: u64,
+    filetime_origin: u64,
+}
+
+impl<C> ScaledClock<C> {
+    /// Wrap `inner` with an explicit `factor` (sanitized per the rules on
+    /// [`ScaledClock`]), capturing the origin readings used for scaling.
+    pub fn new(inner: C, factor: f64) -> Self
+    where
+        C: Clock,
+    {
+        Self {
+            perf_origin: inner.performance_count(),
+            filetime_origin: inner.now_filetime(),
+            inner,
+            factor: sanitize_clock_factor(factor),
+        }
+    }
+
+    /// Wrap `inner` with the factor from `XENORA_CLOCK_SLOW` (identity when
+    /// the variable is absent or invalid; see [`ScaledClock`]).
+    pub fn from_env(inner: C) -> Self
+    where
+        C: Clock,
+    {
+        let factor =
+            parse_clock_slow_factor(std::env::var(CLOCK_SLOW_ENV_VAR).ok().as_deref());
+        Self::new(inner, factor)
+    }
+
+    /// The sanitized scaling factor in effect.
+    pub fn factor(&self) -> f64 {
+        self.factor
+    }
+}
+
+impl ScaledClock<SystemClock> {
+    /// [`ScaledClock::from_env`] over the host system clock.
+    pub fn system_from_env() -> Self {
+        Self::from_env(SystemClock)
+    }
+}
+
+impl<C: Clock> Clock for ScaledClock<C> {
+    fn now_filetime(&self) -> u64 {
+        self.filetime_origin.saturating_add(scale_elapsed_ticks(
+            self.inner.now_filetime().saturating_sub(self.filetime_origin),
+            self.factor,
+        ))
+    }
+
+    fn performance_count(&self) -> u64 {
+        self.perf_origin
+            .saturating_add(scale_elapsed_ticks(
+                self.inner
+                    .performance_count()
+                    .saturating_sub(self.perf_origin),
+                self.factor,
+            ))
+            .min(MAX_PERFORMANCE_COUNT)
+    }
+
+    /// Really sleep for `intervals / factor` (see [`ScaledClock`]); this
+    /// always waits in real time, even around a deterministic inner clock.
+    fn sleep(&self, intervals: u64) {
+        std::thread::sleep(scaled_sleep_duration(intervals, self.factor));
+    }
+}
+
+#[cfg(test)]
+mod scaled_clock_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    const TICKS_PER_SECOND: u64 = 10_000_000;
+    // 1970-01-01 as a FILETIME tick count; any fixed base works for scaling.
+    const BASE_FILETIME: u64 = 116_444_736_000_000_000;
+
+    #[test]
+    fn clock_slow_factor_parsing() {
+        assert_eq!(parse_clock_slow_factor(None), 1.0);
+        for raw in ["", " ", "abc", "0", "0.0", "-1", "-0.5", "NaN", "inf", "-inf"] {
+            assert_eq!(parse_clock_slow_factor(Some(raw)), 1.0, "{raw:?}");
+        }
+        assert_eq!(parse_clock_slow_factor(Some("1")), 1.0);
+        assert_eq!(parse_clock_slow_factor(Some("1.0")), 1.0);
+        assert_eq!(parse_clock_slow_factor(Some("0.5")), 0.5);
+        assert_eq!(parse_clock_slow_factor(Some(" 0.25 ")), 0.25);
+        assert_eq!(parse_clock_slow_factor(Some("2")), 2.0);
+        assert_eq!(parse_clock_slow_factor(Some("1e3")), 1000.0);
+    }
+
+    #[test]
+    fn scaled_clock_factor_one_is_identity() {
+        let mut inner = MockClock::new(BASE_FILETIME);
+        // Start the inner clock away from zero so the captured origin — not
+        // zero — is what an identity wrapper must reproduce.
+        inner.advance(7 * TICKS_PER_SECOND);
+        let scaled = ScaledClock::new(inner, 1.0);
+        assert_eq!(scaled.factor(), 1.0);
+        assert_eq!(scaled.performance_count(), 7 * TICKS_PER_SECOND);
+        assert_eq!(
+            scaled.now_filetime(),
+            BASE_FILETIME + 7 * TICKS_PER_SECOND
+        );
+
+        scaled.inner.advance(3 * TICKS_PER_SECOND);
+        assert_eq!(scaled.performance_count(), 10 * TICKS_PER_SECOND);
+        assert_eq!(
+            scaled.now_filetime(),
+            BASE_FILETIME + 10 * TICKS_PER_SECOND
+        );
+
+        // Invalid explicit factors sanitize to the same identity.
+        for factor in [0.0, -2.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                ScaledClock::new(MockClock::new(0), factor).factor(),
+                1.0,
+                "{factor}"
+            );
+        }
+    }
+
+    #[test]
+    fn scaled_clock_scales_both_readings_and_stays_monotonic() {
+        let mut inner = MockClock::new(BASE_FILETIME);
+        inner.advance(7 * TICKS_PER_SECOND);
+        let slow = ScaledClock::new(inner, 0.5);
+
+        // Anchored at construction: no jump in either reading.
+        assert_eq!(slow.performance_count(), 7 * TICKS_PER_SECOND);
+        assert_eq!(slow.now_filetime(), BASE_FILETIME + 7 * TICKS_PER_SECOND);
+
+        slow.inner.advance(TICKS_PER_SECOND);
+        let first_perf = slow.performance_count();
+        let first_filetime = slow.now_filetime();
+        assert_eq!(first_perf, 7 * TICKS_PER_SECOND + TICKS_PER_SECOND / 2);
+        assert_eq!(
+            first_filetime,
+            BASE_FILETIME + 7 * TICKS_PER_SECOND + TICKS_PER_SECOND / 2
+        );
+
+        slow.inner.advance(TICKS_PER_SECOND);
+        assert!(slow.performance_count() > first_perf);
+        assert!(slow.now_filetime() > first_filetime);
+        assert_eq!(slow.performance_count(), 8 * TICKS_PER_SECOND);
+
+        let fast = ScaledClock::new(MockClock::new(BASE_FILETIME), 2.0);
+        fast.inner.advance(TICKS_PER_SECOND);
+        assert_eq!(fast.performance_count(), 2 * TICKS_PER_SECOND);
+        assert_eq!(fast.now_filetime(), BASE_FILETIME + 2 * TICKS_PER_SECOND);
+    }
+
+    #[test]
+    fn scaling_and_sleep_helpers() {
+        assert_eq!(scale_elapsed_ticks(TICKS_PER_SECOND, 0.5), 5_000_000);
+        assert_eq!(scale_elapsed_ticks(TICKS_PER_SECOND, 2.0), 20_000_000);
+        assert_eq!(scale_elapsed_ticks(999, 1.0), 999);
+        assert_eq!(scale_elapsed_ticks(u64::MAX, 1.0), u64::MAX);
+        assert_eq!(scale_elapsed_ticks(u64::MAX, 2.0), u64::MAX);
+
+        // 1_000_000 ticks is 100 ms of guest time.
+        assert_eq!(
+            scaled_sleep_duration(1_000_000, 10.0),
+            Duration::from_millis(10)
+        );
+        // 100_000 ticks is 10 ms; at factor 0.1 it really waits 100 ms.
+        assert_eq!(
+            scaled_sleep_duration(100_000, 0.1),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            scaled_sleep_duration(123_456, 1.0),
+            Duration::from_nanos(123_456 * 100)
+        );
+        assert_eq!(scaled_sleep_duration(0, 0.5), Duration::ZERO);
+    }
+
+    #[test]
+    fn scaled_sleep_really_sleeps_dilated_duration() {
+        // 100 ms of guest time at factor 10 really sleeps about 10 ms:
+        // well under the undilated 100 ms, without returning immediately.
+        let fast = ScaledClock::new(SystemClock, 10.0);
+        let started = Instant::now();
+        fast.sleep(1_000_000);
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(5), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(90), "{elapsed:?}");
+
+        // 2 ms of guest time at factor 0.1 really sleeps about 20 ms.
+        let slow = ScaledClock::new(SystemClock, 0.1);
+        let started = Instant::now();
+        slow.sleep(20_000);
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(15), "{elapsed:?}");
+    }
+}

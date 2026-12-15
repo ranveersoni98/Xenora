@@ -45,6 +45,233 @@ const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 const CVIII_NO_BUFFERING: u32 = 0x2000_0000;
 const CVIII_SECTOR: u64 = 4096;
 
+// ---- Opt-in host-backed persistence for one guest subtree ----
+//
+// When `XENORA_GUEST_DRIVE_ROOT` names an absolute host directory, files
+// a guest writes under `C:\data\7952987A\` on the synthetic drive also
+// persist to `<root>/data/7952987A/` on the host, mirroring the
+// `XENORA_SAVE_ROOT` pattern of `xgamesave.rs`: an unset or non-absolute
+// value disables the feature entirely and the drive stays purely
+// in-memory, exactly as before. Today only that one subtree (the guest
+// Win32 settings file lives there) is persisted; every other guest path
+// keeps the ephemeral behaviour, so enabling the variable cannot leak
+// other synthetic files onto the host.
+//
+// Writes go through on each successful Win32 `WriteFile` and CRT
+// `drive_write`, and again on `FlushFileBuffers`; a host file left by an
+// earlier run is seeded into the synthetic drive at `CreateFile` open.
+// Sizes stay bounded by the synthetic drive's own limits: a host file
+// larger than `MAX_BYTES` is neither seeded nor written, and seeding
+// obeys the drive's file and directory counts like any guest creation.
+// Host writes are atomic (a temporary sibling renamed over the target)
+// and best-effort: a failed host write never fails the guest write,
+// whose synthetic-drive result has already been decided. Deletion,
+// rename, `SetEndOfFile` truncation and CRT-open seeding are not
+// mirrored by this slice; a later write or flush re-persists the file.
+const GUEST_DRIVE_ROOT_ENV: &str = "XENORA_GUEST_DRIVE_ROOT";
+const PERSISTED_GUEST_DIR: &str = "data\\7952987a";
+const PERSISTED_GUEST_PREFIX: &str = "data\\7952987a\\";
+static GUEST_DRIVE_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// The host root `value` selects, mirroring `XGameSaves::default`: only
+/// an absolute path counts; anything else is no persistence at all.
+fn guest_drive_root_from_var(value: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
+    let path = std::path::PathBuf::from(value?);
+    path.is_absolute().then_some(path)
+}
+
+fn guest_drive_root() -> Option<std::path::PathBuf> {
+    guest_drive_root_from_var(std::env::var_os(GUEST_DRIVE_ROOT_ENV))
+}
+
+/// Whether a resolved synthetic-drive key (lowercase, backslash-folded)
+/// names a file inside the persisted subtree.
+fn is_persisted_guest_key(key: &str) -> bool {
+    key.starts_with(PERSISTED_GUEST_PREFIX)
+}
+
+/// The host path a persisted guest key maps to, or `None` outside the
+/// subtree. The literal `7952987A` component keeps the host spelling the
+/// guest path carries; every remaining component is re-validated here
+/// even though resolved drive keys already passed `valid_key`, so no
+/// component can climb out of the host root.
+fn persisted_host_path(root: &std::path::Path, key: &str) -> Option<std::path::PathBuf> {
+    if !is_persisted_guest_key(key) {
+        return None;
+    }
+    let mut path = root.to_path_buf();
+    path.push("data");
+    path.push("7952987A");
+    for component in key[PERSISTED_GUEST_PREFIX.len()..].split('\\') {
+        if component.is_empty()
+            || matches!(component, "." | "..")
+            || component.contains('/')
+            || component.contains('\0')
+        {
+            return None;
+        }
+        path.push(component);
+    }
+    Some(path)
+}
+
+/// Write `bytes` as the host image of one persisted guest file,
+/// creating the host subtree as needed. The rename over the target is
+/// the only publication step, so a reader never sees a partial file.
+fn write_persisted_host_file(root: &std::path::Path, key: &str, bytes: &[u8]) -> bool {
+    use std::io::Write as _;
+    if bytes.len() > MAX_BYTES {
+        return false;
+    }
+    let Some(host) = persisted_host_path(root, key) else {
+        return false;
+    };
+    let Some(parent) = host.parent() else {
+        return false;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    let Some(file_name) = host.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let sequence = GUEST_DRIVE_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let mut temp = parent.to_path_buf();
+    temp.push(format!(
+        ".{file_name}.xenora-tmp-{}-{sequence}",
+        std::process::id()
+    ));
+    let written = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    if written.is_err() || std::fs::rename(&temp, &host).is_err() {
+        let _ = std::fs::remove_file(&temp);
+        return false;
+    }
+    true
+}
+
+/// Persist the current synthetic content of `key` below `root`.
+/// Streamed (host-admitted, metadata-only) files are never persisted:
+/// their bytes do not live on the synthetic drive to begin with.
+fn persist_guest_file(root: &std::path::Path, objects: &super::ObjectState, key: &str) -> bool {
+    if !is_persisted_guest_key(key) || objects.cxiii_streams.contains_key(key) {
+        return false;
+    }
+    let Some(bytes) = objects.drive_file_bytes(key) else {
+        return false;
+    };
+    write_persisted_host_file(root, key, &bytes)
+}
+
+/// `persist_guest_file` below the environment-selected root, when one
+/// is selected at all. The prefix check runs first, so paths outside
+/// the subtree cost no environment lookup.
+fn persist_guest_file_from_env(objects: &super::ObjectState, key: &str) -> bool {
+    if !is_persisted_guest_key(key) {
+        return false;
+    }
+    let Some(root) = guest_drive_root() else {
+        return false;
+    };
+    persist_guest_file(&root, objects, key)
+}
+
+/// Create `dir` and any missing ancestors as synthetic directories,
+/// bounded by the drive's directory count. False when a component is
+/// already a file or link, or the count is exhausted.
+fn ensure_drive_dirs(objects: &mut super::ObjectState, dir: &str) -> bool {
+    if dir.is_empty() {
+        return true;
+    }
+    let mut prefix = String::new();
+    for component in dir.split('\\') {
+        if !prefix.is_empty() {
+            prefix.push('\\');
+        }
+        prefix.push_str(component);
+        if objects.directories.contains(&prefix) {
+            continue;
+        }
+        if objects.files.contains_key(&prefix)
+            || objects.hardlinks.contains_key(&prefix)
+            || objects.symlinks.contains_key(&prefix)
+            || !objects.drive_create_dir(&prefix)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Seed one persisted guest file from its host image when the synthetic
+/// drive does not hold the name yet: an existing entry always wins for
+/// the rest of the run, exactly as the in-memory file a guest already
+/// wrote must not be replaced by the older host copy.
+fn seed_persisted_guest_file(root: &std::path::Path, objects: &mut super::ObjectState, key: &str) {
+    if !is_persisted_guest_key(key)
+        || objects.files.contains_key(key)
+        || objects.hardlinks.contains_key(key)
+        || objects.symlinks.contains_key(key)
+        || objects.directories.contains(key)
+    {
+        return;
+    }
+    let Some(host) = persisted_host_path(root, key) else {
+        return;
+    };
+    let Ok(metadata) = std::fs::metadata(&host) else {
+        return;
+    };
+    if !metadata.is_file() || metadata.len() > MAX_BYTES as u64 {
+        return;
+    }
+    let Ok(bytes) = std::fs::read(&host) else {
+        return;
+    };
+    if bytes.len() > MAX_BYTES || !ensure_drive_dirs(objects, parent(key)) {
+        return;
+    }
+    if objects.drive_create(key) && objects.drive_write(key, 0, &bytes) != Some(true) {
+        objects.drive_remove(key);
+    }
+}
+
+/// Seed one persisted subtree directory (`data`, or
+/// `data\7952987a`) when its host image exists, so a directory open or
+/// attributes query for it answers as it would against the host tree.
+fn seed_persisted_guest_dir(root: &std::path::Path, objects: &mut super::ObjectState, key: &str) {
+    let host = if key == PERSISTED_GUEST_DIR {
+        root.join("data").join("7952987A")
+    } else {
+        root.join("data")
+    };
+    if host.is_dir() {
+        ensure_drive_dirs(objects, key);
+    }
+}
+
+/// The `CreateFile` open hook: seed `key` (a file inside the persisted
+/// subtree, or one of its two directories) from the host root the
+/// environment selects. A no-op when persistence is off.
+fn seed_guest_path_from_env(objects: &mut super::ObjectState, key: &str) {
+    if is_persisted_guest_key(key) {
+        if let Some(root) = guest_drive_root() {
+            seed_persisted_guest_file(&root, objects, key);
+        }
+    } else if key == "data" || key == PERSISTED_GUEST_DIR {
+        if let Some(root) = guest_drive_root() {
+            seed_persisted_guest_dir(&root, objects, key);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct OpenFile {
     pub(super) path: String,
@@ -208,3 +435,286 @@ include!("files_parts/file_ops_typed.rs");
 include!("files_parts/tests.rs");
 
 include!("files_parts/phoenix_tail.rs");
+
+#[cfg(test)]
+mod guest_drive_persistence_tests {
+    use super::super::ObjectState;
+    use super::{
+        DriveEntry, MAX_BYTES, create_directory_typed, create_file_typed, flush_file_buffers_typed,
+        guest_drive_root_from_var, is_persisted_guest_key, persist_guest_file, persisted_host_path,
+        read_write_file_typed, seed_persisted_guest_file,
+    };
+    use crate::memory::{GuestMemory, MemoryPermissions};
+    use crate::services::{MockClock, ServicesState};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_root(label: &str) -> PathBuf {
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "xenora-guest-drive-{label}-{}-{sequence}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    struct Cleanup(PathBuf);
+
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Serialises the one test that sets `XENORA_GUEST_DRIVE_ROOT` for
+    /// the whole (parallel) test process; the variable is restored on
+    /// drop, including on a panic unwind.
+    static ENV_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+    struct GuestDriveEnvGuard(Option<std::ffi::OsString>);
+
+    impl GuestDriveEnvGuard {
+        fn set(root: &Path) -> Self {
+            let previous = std::env::var_os("XENORA_GUEST_DRIVE_ROOT");
+            // SAFETY: guarded by ENV_LOCK for the guard's lifetime; no
+            // other test in this module reads the variable concurrently.
+            unsafe {
+                std::env::set_var("XENORA_GUEST_DRIVE_ROOT", root);
+            }
+            Self(previous)
+        }
+    }
+
+    impl Drop for GuestDriveEnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: same ENV_LOCK discipline as `set`.
+            unsafe {
+                match &self.0 {
+                    Some(value) => std::env::set_var("XENORA_GUEST_DRIVE_ROOT", value),
+                    None => std::env::remove_var("XENORA_GUEST_DRIVE_ROOT"),
+                }
+            }
+        }
+    }
+
+    fn mapped_memory() -> GuestMemory {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x3000, MemoryPermissions::READ_WRITE)
+            .expect("map guest memory");
+        memory
+    }
+
+    fn narrow_at(memory: &mut GuestMemory, address: u64, text: &str) {
+        memory
+            .write_bytes(address, text.as_bytes())
+            .expect("write path");
+        memory
+            .write_u8(address + text.len() as u64, 0)
+            .expect("path terminator");
+    }
+
+    /// The root selection mirrors the XGameSave rule: unset, empty or
+    /// relative values select nothing (persistence stays off), and the
+    /// host mapping admits only files inside the one subtree, with no
+    /// component able to climb out of it.
+    #[test]
+    fn guest_drive_root_selection_and_host_mapping() {
+        assert_eq!(guest_drive_root_from_var(None), None);
+        assert_eq!(
+            guest_drive_root_from_var(Some(std::ffi::OsString::new())),
+            None
+        );
+        assert_eq!(
+            guest_drive_root_from_var(Some("relative/root".into())),
+            None
+        );
+        assert_eq!(
+            guest_drive_root_from_var(Some("/tmp/xenora-root".into())),
+            Some(PathBuf::from("/tmp/xenora-root"))
+        );
+
+        assert!(is_persisted_guest_key("data\\7952987a\\settings.ini"));
+        assert!(!is_persisted_guest_key("data\\7952987a"));
+        assert!(!is_persisted_guest_key("data\\other\\settings.ini"));
+        assert!(!is_persisted_guest_key("settings.ini"));
+
+        let root = Path::new("/tmp/xenora-root");
+        assert_eq!(
+            persisted_host_path(root, "data\\7952987a\\settings.ini"),
+            Some(PathBuf::from("/tmp/xenora-root/data/7952987A/settings.ini"))
+        );
+        assert_eq!(
+            persisted_host_path(root, "data\\7952987a\\sub\\note.txt"),
+            Some(PathBuf::from("/tmp/xenora-root/data/7952987A/sub/note.txt"))
+        );
+        assert_eq!(
+            persisted_host_path(root, "data\\7952987a\\..\\evil.ini"),
+            None
+        );
+        assert_eq!(persisted_host_path(root, "data\\other\\x.ini"), None);
+        assert_eq!(persisted_host_path(root, "data\\7952987a"), None);
+    }
+
+    /// Write in one synthetic drive, persist below an explicit host
+    /// root, and seed a fresh drive from that host image: the seeded
+    /// bytes are the written bytes.
+    #[test]
+    fn persisted_guest_file_round_trips_through_the_host_root() {
+        let root = temp_root("roundtrip");
+        let _cleanup = Cleanup(root.clone());
+        let key = "data\\7952987a\\settings.ini";
+        let payload: &[u8] = b"accepted=1\n";
+
+        let mut objects = ObjectState::default();
+        assert!(objects.drive_create_dir("data"));
+        assert!(objects.drive_create_dir("data\\7952987a"));
+        assert!(objects.drive_create(key));
+        assert_eq!(objects.drive_write(key, 0, payload), Some(true));
+        assert!(persist_guest_file(&root, &objects, key));
+        assert_eq!(
+            std::fs::read(root.join("data").join("7952987A").join("settings.ini")).unwrap(),
+            payload
+        );
+
+        let mut fresh = ObjectState::default();
+        seed_persisted_guest_file(&root, &mut fresh, key);
+        assert_eq!(fresh.drive_entry("data"), DriveEntry::Directory);
+        assert_eq!(fresh.drive_entry("data\\7952987a"), DriveEntry::Directory);
+        assert_eq!(fresh.drive_file_bytes(key).as_deref(), Some(payload));
+
+        // A path outside the persisted subtree is never written to the
+        // host, even when the caller asks explicitly.
+        assert!(objects.drive_create("data\\other.ini"));
+        assert_eq!(
+            objects.drive_write("data\\other.ini", 0, b"nope"),
+            Some(true)
+        );
+        assert!(!persist_guest_file(&root, &objects, "data\\other.ini"));
+        assert!(!root.join("data").join("other.ini").exists());
+
+        // A host file past the synthetic drive's byte bound is refused
+        // rather than truncated into the drive.
+        let big_key = "data\\7952987a\\big.ini";
+        let big_host = persisted_host_path(&root, big_key).expect("persisted key");
+        std::fs::write(&big_host, vec![0u8; MAX_BYTES + 1]).unwrap();
+        let mut fresh = ObjectState::default();
+        seed_persisted_guest_file(&root, &mut fresh, big_key);
+        assert_eq!(fresh.drive_file_bytes(big_key), None);
+    }
+
+    /// The production wiring end to end, through the typed services the
+    /// registrations call: one run creates the directories, writes the
+    /// settings file and flushes it; a second, fresh run opens the same
+    /// path with OPEN_EXISTING — which only succeeds because the open
+    /// seeded the host image — and reads the written bytes back.
+    #[test]
+    fn guest_drive_file_round_trips_through_typed_services() {
+        let _lock = ENV_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let root = temp_root("typed");
+        let _cleanup = Cleanup(root.clone());
+        let _env = GuestDriveEnvGuard::set(&root);
+        let payload: &[u8] = b"accepted=1\n";
+
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut memory = mapped_memory();
+        narrow_at(&mut memory, 0x1000, "C:\\data");
+        assert_eq!(
+            create_directory_typed(&state, &mut memory, 0, 0x1000, 0, true),
+            Ok(1)
+        );
+        narrow_at(&mut memory, 0x1040, "C:\\data\\7952987A");
+        assert_eq!(
+            create_directory_typed(&state, &mut memory, 0, 0x1040, 0, true),
+            Ok(1)
+        );
+        narrow_at(&mut memory, 0x1080, "C:\\data\\7952987A\\settings.ini");
+        let handle = create_file_typed(
+            &state,
+            0,
+            &mut memory,
+            0x1080,
+            0x4000_0000, // GENERIC_WRITE
+            3,           // FILE_SHARE_READ | FILE_SHARE_WRITE
+            0,
+            2, // CREATE_ALWAYS
+            0,
+            0,
+            true,
+        )
+        .expect("CreateFileA CREATE_ALWAYS");
+        assert_ne!(handle, u64::MAX);
+        memory.write_bytes(0x1200, payload).expect("write payload");
+        assert_eq!(
+            read_write_file_typed(
+                &state,
+                0,
+                &mut memory,
+                handle,
+                0x1200,
+                payload.len() as u32,
+                0x1240,
+                0,
+                true,
+            ),
+            Ok(1)
+        );
+        assert_eq!(
+            memory.read_u32(0x1240).expect("bytes written"),
+            payload.len() as u32
+        );
+        assert_eq!(flush_file_buffers_typed(&state, 0, handle), Ok(1));
+        assert_eq!(
+            std::fs::read(root.join("data").join("7952987A").join("settings.ini")).unwrap(),
+            payload
+        );
+        drop(state);
+
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut memory = mapped_memory();
+        narrow_at(&mut memory, 0x1080, "C:\\data\\7952987A\\settings.ini");
+        let handle = create_file_typed(
+            &state,
+            0,
+            &mut memory,
+            0x1080,
+            0x8000_0000, // GENERIC_READ
+            3,
+            0,
+            3, // OPEN_EXISTING: succeeds only from the seeded host image
+            0,
+            0,
+            true,
+        )
+        .expect("CreateFileA OPEN_EXISTING on the seeded file");
+        assert_ne!(handle, u64::MAX);
+        assert_eq!(
+            read_write_file_typed(
+                &state,
+                0,
+                &mut memory,
+                handle,
+                0x1200,
+                payload.len() as u32,
+                0x1240,
+                0,
+                false,
+            ),
+            Ok(1)
+        );
+        let mut read_back = vec![0u8; payload.len()];
+        memory
+            .read_bytes(0x1200, &mut read_back)
+            .expect("read back");
+        assert_eq!(read_back.as_slice(), payload);
+    }
+}

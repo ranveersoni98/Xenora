@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::ptr::{NonNull, copy_nonoverlapping};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
@@ -1436,14 +1436,16 @@ pub struct PhoenixV16Msaa {
     heap_budget: Arc<LiveHeapBytesGuard>,
     _texture: SendSync<Retained<ProtocolObject<dyn MTLTexture>>>,
     bytes: usize,
-    // Idle standalone staging resources for the synchronous readback, upload
-    // and resolve paths on `NativeCompute` below. See `PhoenixStagingPool`.
+    // Idle pooled resolve textures for the synchronous resolve path on
+    // `NativeCompute` below (staging buffers use the process-global pool;
+    // see `GLOBAL_STAGING_BUFFER_POOL`). See `PhoenixStagingPool`.
     staging_pool: Mutex<PhoenixStagingPool>,
 }
 
-/// Bounds on idle staging buffers retained by one [`PhoenixV16Msaa`]. A single
-/// entry can be 64 MiB (4096x4096 RGBA8), so the byte bound, not the count
-/// bound, is what limits large entries.
+/// Bounds on idle staging buffers retained by the process-global buffer
+/// pool (see `GLOBAL_STAGING_BUFFER_POOL` below); the texture bounds apply
+/// per [`PhoenixV16Msaa`]. A single entry can be 64 MiB (4096x4096 RGBA8),
+/// so the byte bound, not the count bound, is what limits large entries.
 const MAX_POOLED_STAGING_BUFFERS: usize = 4;
 const MAX_POOLED_STAGING_BYTES: usize = 128 * 1024 * 1024;
 /// Low-water marks for the staging pools (half the high-water bounds
@@ -1561,6 +1563,27 @@ fn staging_buffer_eviction_count(sizes_oldest_first: &[usize], incoming_bytes: u
     count
 }
 
+/// Index of the pooled buffer a checkout of `byte_len` takes: the
+/// smallest pooled buffer on the same device whose length covers
+/// `byte_len` (best fit, so a buffer returned at the largest extent seen
+/// so far serves smaller later readbacks/uploads instead of forcing a
+/// fresh allocation), earliest on ties, or `None` when no pooled buffer
+/// on that device is large enough. Entries are `(device_id, byte_len)`
+/// in pool order. Pure, for unit tests.
+fn staging_buffer_checkout_index(
+    entries: impl Iterator<Item = (u64, usize)>,
+    device_id: u64,
+    byte_len: usize,
+) -> Option<usize> {
+    entries
+        .enumerate()
+        .filter(|(_, (entry_device, entry_len))| {
+            *entry_device == device_id && *entry_len >= byte_len
+        })
+        .min_by_key(|(_, (_, entry_len))| *entry_len)
+        .map(|(index, _)| index)
+}
+
 /// Indices (oldest-first extents) a pooled-texture return must evict
 /// when the pool is at its cap: oldest non-pinned textures until one
 /// pooled texture (the low-water mark) remains for the incoming one
@@ -1633,9 +1656,14 @@ struct PooledStagingTexture {
 /// An object is returned to the pool only after the command buffer that used
 /// it completed (`complete_command`), so no pooled object is ever aliased by
 /// in-flight GPU work; every error path drops its checkout unpooled, exactly
-/// as before this pool existed. Reuse is keyed by creating device and exact
-/// size (buffers) or extent (textures): a `NativeCompute` on another device
-/// always misses. Contents are fully overwritten before reuse is read back:
+/// as before this pool existed. Reuse is keyed by creating device and
+/// smallest sufficient size (buffers, see
+/// [`staging_buffer_checkout_index`]) or exact extent (textures): a
+/// `NativeCompute` on another device always misses. Buffers live in the
+/// process-global pool (`GLOBAL_STAGING_BUFFER_POOL`) so a staging buffer
+/// returned by one placement serves later calls on any other placement on
+/// the same device; resolve textures stay pooled per placement. Contents
+/// are fully overwritten before reuse is read back:
 /// uploads rewrite every tight row byte, readbacks read only blit-written
 /// rows, and resolves overwrite every texel before `getBytes`.
 ///
@@ -1659,6 +1687,31 @@ struct PhoenixStagingPool {
     buffer_bytes: usize,
     textures: Vec<PooledStagingTexture>,
     texture_bytes: usize,
+}
+
+/// Process-global idle staging-buffer pool, shared by every
+/// [`PhoenixV16Msaa`] placement (its texture side stays empty; resolve
+/// textures are pooled per placement in `PhoenixV16Msaa::staging_pool`).
+/// Buffer checkout is best-fit by length on the creating device (see
+/// [`staging_buffer_checkout_index`]), so the pool is effectively sized
+/// by the largest extent returned so far and smaller later calls reuse
+/// it instead of allocating. The pool lock is held only for the
+/// checkout/return push-pop, never across GPU work or completion, and a
+/// buffer is returned only after its command buffer completed (see
+/// [`PhoenixStagingPool`]), so no pooled buffer is ever aliased by
+/// in-flight GPU work. Entries carry their one global-budget reservation
+/// exactly as per-placement buffers did.
+static GLOBAL_STAGING_BUFFER_POOL: Mutex<PhoenixStagingPool> = Mutex::new(PhoenixStagingPool {
+    buffers: Vec::new(),
+    buffer_bytes: 0,
+    textures: Vec::new(),
+    texture_bytes: 0,
+});
+
+fn lock_global_staging_buffers() -> MutexGuard<'static, PhoenixStagingPool> {
+    GLOBAL_STAGING_BUFFER_POOL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 impl PhoenixStagingPool {
@@ -1766,9 +1819,19 @@ impl PhoenixStagingPool {
         device_id: u64,
         byte_len: usize,
     ) -> Option<Retained<ProtocolObject<dyn MTLBuffer>>> {
-        let index = self.buffers.iter().position(|entry| {
-            entry.device_id == device_id && entry.buffer.0.length() == byte_len
-        })?;
+        // Best fit: the smallest pooled buffer on this device covering
+        // `byte_len` (`entry.bytes` is the buffer length recorded at
+        // return). Reusing an oversized buffer is safe: upload and
+        // readback callers only touch the first `byte_len` bytes through
+        // their row strides, and the whole buffer returns to the pool
+        // afterwards at its original length.
+        let index = staging_buffer_checkout_index(
+            self.buffers
+                .iter()
+                .map(|entry| (entry.device_id, entry.bytes)),
+            device_id,
+            byte_len,
+        )?;
         let entry = self.buffers.swap_remove(index);
         self.buffer_bytes = self.buffer_bytes.saturating_sub(entry.bytes);
         release_global_pooled(pooled_bytes_u64(entry.bytes));
@@ -1968,19 +2031,20 @@ impl PhoenixV16Msaa {
         device_id: u64,
         byte_len: usize,
     ) -> Option<Retained<ProtocolObject<dyn MTLBuffer>>> {
-        self.staging_pool
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take_buffer(device_id, byte_len)
+        // Buffers are pooled process-globally (see
+        // `GLOBAL_STAGING_BUFFER_POOL`), not per placement, so a buffer
+        // returned by any placement serves the next checkout on this
+        // device; `self` only identifies the caller's placement.
+        let _ = self;
+        lock_global_staging_buffers().take_buffer(device_id, byte_len)
     }
 
-    /// Return a staging buffer whose command buffer has completed. The pool
-    /// lock is held only for the push, never across GPU work or completion.
+    /// Return a staging buffer whose command buffer has completed to the
+    /// process-global buffer pool. The pool lock is held only for the
+    /// push, never across GPU work or completion.
     fn put_staging_buffer(&self, device_id: u64, buffer: Retained<ProtocolObject<dyn MTLBuffer>>) {
-        self.staging_pool
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .put_buffer(device_id, buffer);
+        let _ = self;
+        lock_global_staging_buffers().put_buffer(device_id, buffer);
     }
 
     fn take_staging_texture(
@@ -2008,26 +2072,33 @@ impl PhoenixV16Msaa {
             .put_texture(device_id, width, height, texture);
     }
 
-    /// Drop every idle pooled staging buffer and texture held by this
-    /// placement, releasing their bytes against the process-global
-    /// pooled-staging budget. Intended as the memory-pressure hook for
-    /// this pool: objects checked out by an in-flight staging operation
-    /// are not in the pool and are unaffected. Contents are rewritten
-    /// before any reuse, so purging is semantics-preserving.
+    /// Drop every idle pooled staging object reachable from this
+    /// placement: its own pooled resolve textures and every idle buffer
+    /// in the process-global buffer pool, releasing their bytes against
+    /// the process-global pooled-staging budget. Intended as the
+    /// memory-pressure hook for these pools: objects checked out by an
+    /// in-flight staging operation are not in a pool and are unaffected.
+    /// Contents are rewritten before any reuse, so purging is
+    /// semantics-preserving. The two locks are taken sequentially, never
+    /// held together.
     pub fn purge_staging_pool(&self) {
         self.staging_pool
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .purge();
+        lock_global_staging_buffers().purge();
     }
 
-    /// Idle pooled staging bytes held by this placement alone.
+    /// Idle pooled staging bytes attributable to this placement: its own
+    /// pooled resolve textures plus the process-global idle buffer pool.
     #[must_use]
     pub fn staging_pool_bytes(&self) -> u64 {
-        self.staging_pool
+        let own = self
+            .staging_pool
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .pooled_bytes()
+            .pooled_bytes();
+        own.saturating_add(lock_global_staging_buffers().pooled_bytes())
     }
 
     pub(crate) fn phoenix_v368_depth_texture(
@@ -2871,7 +2942,14 @@ kernel void xenora_stencil_write(texture2d<uint, access::write> t [[texture(0)]]
                 .ok_or_else(|| MetalError::new("V36.8 resolve", "render encoder"))?;
             enc.endEncoding();
             crate::compute::complete_command(&cmd)?;
-            let mut pixels = vec![0u8; w * h * 4];
+            // Read into uninitialized capacity: `getBytes` writes every
+            // byte of the tightly packed `w * h * 4` region (extents are
+            // validated to at most 4096 per dimension above, so the
+            // product cannot overflow), so no zero-fill pass over the
+            // result allocation.
+            let byte_len = w * h * 4;
+            let mut pixels = Vec::with_capacity(byte_len);
+            let spare = &mut pixels.spare_capacity_mut()[..byte_len];
             let region = MTLRegion {
                 origin: MTLOrigin { x: 0, y: 0, z: 0 },
                 size: MTLSize {
@@ -2880,14 +2958,19 @@ kernel void xenora_stencil_write(texture2d<uint, access::write> t [[texture(0)]]
                     depth: 1,
                 },
             };
+            // SAFETY: `spare` has exactly `byte_len` initialized-capacity
+            // bytes and the region is the whole single-mip RGBA8 texture
+            // with tight rows, so the copy stays within both spans.
             unsafe {
                 dst.getBytes_bytesPerRow_fromRegion_mipmapLevel(
-                    NonNull::from(pixels.as_mut_slice()).cast(),
+                    NonNull::new(spare.as_mut_ptr().cast()).expect("non-null readback buffer"),
                     w * 4,
                     region,
                     0,
                 );
             }
+            // SAFETY: `getBytes` initialized all `byte_len` bytes above.
+            unsafe { pixels.set_len(byte_len) };
             source.put_staging_texture(device_id, w, h, dst);
             Ok(pixels)
         })
@@ -3946,6 +4029,49 @@ mod sampler_tests {
         );
         // Both pinned: nothing evictable, incoming return is dropped.
         assert!(staging_texture_eviction_indices(&[(256, 256), (128, 128)]).is_empty());
+    }
+
+    #[test]
+    fn staging_buffer_checkout_is_smallest_sufficient_on_device() {
+        // (device, byte_len) in pool order: an oversized buffer returned
+        // by an earlier large readback serves smaller later calls, but
+        // the smallest sufficient one on the same device wins, so a
+        // large buffer is not burned on a small checkout while a
+        // fitting one sits idle; undersized and other-device entries
+        // never match.
+        let entries = [(1, 4096), (1, 1024), (2, 2048), (1, 2048)];
+        assert_eq!(
+            staging_buffer_checkout_index(entries.into_iter(), 1, 1024),
+            Some(1)
+        );
+        assert_eq!(
+            staging_buffer_checkout_index(entries.into_iter(), 1, 1500),
+            Some(3)
+        );
+        assert_eq!(
+            staging_buffer_checkout_index(entries.into_iter(), 1, 4096),
+            Some(0)
+        );
+        assert_eq!(
+            staging_buffer_checkout_index(entries.into_iter(), 1, 4097),
+            None
+        );
+        assert_eq!(
+            staging_buffer_checkout_index(entries.into_iter(), 2, 1500),
+            Some(2)
+        );
+        assert_eq!(
+            staging_buffer_checkout_index(entries.into_iter(), 2, 4096),
+            None
+        );
+        // Ties resolve to the earliest pooled entry, and an empty pool
+        // (or zero-length checkout against no entries) misses.
+        let tied = [(7, 2048), (7, 2048)];
+        assert_eq!(
+            staging_buffer_checkout_index(tied.into_iter(), 7, 1),
+            Some(0)
+        );
+        assert_eq!(staging_buffer_checkout_index([].into_iter(), 7, 1), None);
     }
 
     #[test]

@@ -888,9 +888,8 @@ impl ThreadTable {
         // thread's rip/wait state).
         static DUMP_CALLS: AtomicU64 = AtomicU64::new(0);
         static DUMP_FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let force = *DUMP_FORCE.get_or_init(|| {
-            std::env::var_os("XENORA_CIX_DUMP_FORCE").is_some_and(|v| v == "1")
-        });
+        let force = *DUMP_FORCE
+            .get_or_init(|| std::env::var_os("XENORA_CIX_DUMP_FORCE").is_some_and(|v| v == "1"));
         let call = DUMP_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
         if !force && call > 200 && call % 10_000 != 0 {
             return;
@@ -2286,7 +2285,10 @@ mod tests {
         main.gs_base = 0x3000;
         state.attach_scheduler(&main, &memory).unwrap();
         let table = state.threads.lock().unwrap();
-        assert!(table.threads.contains_key(&worker_id), "worker survives attach");
+        assert!(
+            table.threads.contains_key(&worker_id),
+            "worker survives attach"
+        );
         assert!(table.queue.contains(&worker_id), "worker stays queued");
         drop(table);
         state.detach_scheduler(&mut memory, None);

@@ -24,8 +24,9 @@ pub mod tiling;
 mod upload;
 
 pub use bc::{
-    decode_bc2, decode_bc3, decode_bc3_rgba8, decode_bc4_snorm, decode_bc4_unorm, decode_bc5_snorm,
-    decode_bc5_unorm,
+    decode_bc2, decode_bc3, decode_bc3_rgba8, decode_bc4_snorm, decode_bc4_snorm_r8,
+    decode_bc4_unorm, decode_bc4_unorm_r8, decode_bc5_snorm, decode_bc5_snorm_rg8,
+    decode_bc5_unorm, decode_bc5_unorm_rg8,
 };
 
 pub use bc6h::{

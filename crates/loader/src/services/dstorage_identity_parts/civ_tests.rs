@@ -31,7 +31,9 @@
         assert!(state.objects.lock().unwrap().handles.contains_key(&h));
         cvii_close(&state,h);
         assert_eq!(call(&reg,&mut m,PRIVATE,"FileAddRef",file,0,0),Ok(2));
-        assert_eq!(call(&reg,&mut m,PRIVATE,"SetStagingBufferSize",factory,0,0),Ok(CIV_INVALIDARG));
+        // A file is open but nothing has submitted yet: the staging
+        // size (here the zero release) is still resizeable.
+        assert_eq!(call(&reg,&mut m,PRIVATE,"SetStagingBufferSize",factory,0,0),Ok(0));
         assert_eq!(call(&reg,&mut m,PRIVATE,"FileClose",file,0,0),Ok(0));
         assert_eq!(call(&reg,&mut m,PRIVATE,"FileGetHandle",file,0,0),Ok(CVII_HANDLE));
         assert_eq!(call(&reg,&mut m,PRIVATE,"FileRelease",file,0,0),Ok(1));
@@ -91,6 +93,25 @@
         assert_eq!(f.staging_size,16*CIV_MIB);
         assert_eq!(civ_staging(&mut f,0),0);
         assert_eq!(f.staging_size,0);
+    }
+    #[test]
+    fn civ_staging_allowed_with_open_file_until_first_submit_latches() {
+        let mut f = Factory::default();
+        // An open file alone must not lock the staging size: the
+        // guest prologue opens files before sizing staging.
+        f.files.insert(0x1000, CviiFile { refs: 1, handle: None, path: Vec::new(), pinned: None });
+        assert!(!f.storage_batch.has_submitted());
+        assert_eq!(civ_staging(&mut f, (32 * CIV_MIB) as u32), 0);
+        assert_eq!(f.staging_size, 32 * CIV_MIB);
+        assert_eq!(f.storage_batch.staging_budget(), 32 * CIV_MIB as u64);
+        // The first submit latches the size: every later resize is
+        // refused and leaves size and budget untouched.
+        f.storage_batch.note_guest_submit();
+        assert!(f.storage_batch.has_submitted());
+        assert_eq!(civ_staging(&mut f, (16 * CIV_MIB) as u32), CIV_INVALIDARG);
+        assert_eq!(civ_staging(&mut f, 0), CIV_INVALIDARG);
+        assert_eq!(f.staging_size, 32 * CIV_MIB);
+        assert_eq!(f.storage_batch.staging_budget(), 32 * CIV_MIB as u64);
     }
     #[test]
     fn civ_factory_identity_and_vtable() {

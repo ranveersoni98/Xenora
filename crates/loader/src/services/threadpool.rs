@@ -339,21 +339,13 @@ impl ThreadpoolState {
     /// latch shape (its producer runs at the end of the waiting
     /// callback). Nested same-object instances on this thread each
     /// contribute one association, so all of them are excluded.
-    fn associated_excluding_self(
-        &self,
-        teb: u64,
-        object: CallbackObject,
-        total: u32,
-    ) -> u32 {
-        let own = self
-            .callback_instances
-            .get(&teb)
-            .map_or(0, |stack| {
-                stack
-                    .iter()
-                    .filter(|instance| instance.object == object && instance.associated)
-                    .count()
-            });
+    fn associated_excluding_self(&self, teb: u64, object: CallbackObject, total: u32) -> u32 {
+        let own = self.callback_instances.get(&teb).map_or(0, |stack| {
+            stack
+                .iter()
+                .filter(|instance| instance.object == object && instance.associated)
+                .count()
+        });
         total.saturating_sub(own as u32)
     }
 
@@ -1176,8 +1168,7 @@ fn start_work_wait(
         .map_or((0, 0), |work| (work.pending, work.associated));
     // Self-exclusion: a callback waiting on its own object must not
     // park on its own association (see `associated_excluding_self`).
-    let associated =
-        tp.associated_excluding_self(teb, CallbackObject::Work(work), associated);
+    let associated = tp.associated_excluding_self(teb, CallbackObject::Work(work), associated);
     if associated > 0 {
         // Associated callbacks (pool workers spawned by the pump, or
         // another waiter draining inline) own this object's callbacks
@@ -1346,12 +1337,11 @@ fn start_timer_wait(
     }
     // Self-exclusion: a callback waiting on its own timer must not
     // park on its own association (see `associated_excluding_self`).
-    let associated = tp
-        .associated_excluding_self(
-            teb,
-            CallbackObject::Timer(timer),
-            tp.timers.get(&timer).map_or(0, |timer| timer.associated),
-        );
+    let associated = tp.associated_excluding_self(
+        teb,
+        CallbackObject::Timer(timer),
+        tp.timers.get(&timer).map_or(0, |timer| timer.associated),
+    );
     if associated > 0 {
         // An associated pool worker (or another waiter) owns the
         // callbacks; block and retry instead of draining inline beside

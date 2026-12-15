@@ -102,6 +102,98 @@ pub fn decode_bc5_snorm(block: [u8; 16]) -> [[i8; 2]; 16] {
     std::array::from_fn(|t| [r[t], g[t]])
 }
 
+/// Expands tightly packed BC4/BC5 blocks to row-major channel values,
+/// clipping texels outside `width` × `height` at partial edge blocks. The
+/// input must hold exactly `ceil(width / 4) * ceil(height / 4)` blocks.
+fn expand_channel_blocks<const BLOCK: usize, const CHANNELS: usize, T: Copy + Default>(
+    bytes: &[u8],
+    width: usize,
+    height: usize,
+    decode: impl Fn([u8; BLOCK]) -> [[T; CHANNELS]; 16],
+) -> Result<Vec<T>, TextureError> {
+    if width == 0 || height == 0 {
+        return Err(TextureError::InvalidLayout);
+    }
+    let blocks_wide = width.div_ceil(4);
+    let blocks_high = height.div_ceil(4);
+    let expected = blocks_wide
+        .checked_mul(blocks_high)
+        .and_then(|blocks| blocks.checked_mul(BLOCK))
+        .ok_or(TextureError::SizeOverflow)?;
+    if bytes.len() != expected {
+        return Err(TextureError::InvalidByteLength);
+    }
+    let out_len = width
+        .checked_mul(height)
+        .and_then(|texels| texels.checked_mul(CHANNELS))
+        .ok_or(TextureError::SizeOverflow)?;
+    let mut texels = Vec::new();
+    texels
+        .try_reserve_exact(out_len)
+        .map_err(|_| TextureError::AllocationFailed)?;
+    texels.resize(out_len, T::default());
+    for (block_index, block) in bytes.as_chunks::<BLOCK>().0.iter().enumerate() {
+        let decoded = decode(*block);
+        let (bx, by) = (
+            (block_index % blocks_wide) * 4,
+            (block_index / blocks_wide) * 4,
+        );
+        for (i, texel) in decoded.iter().enumerate() {
+            let (x, y) = (bx + i % 4, by + i / 4);
+            if x < width && y < height {
+                let at = (y * width + x) * CHANNELS;
+                texels[at..at + CHANNELS].copy_from_slice(texel);
+            }
+        }
+    }
+    Ok(texels)
+}
+
+/// Expands one tightly packed BC4 UNORM level (DXGI_FORMAT_BC4_UNORM, 80)
+/// to row-major R8 values. Partial edge blocks are clipped to
+/// `width` × `height`; the byte count must match the packed block grid.
+pub fn decode_bc4_unorm_r8(
+    bytes: &[u8],
+    width: usize,
+    height: usize,
+) -> Result<Vec<u8>, TextureError> {
+    expand_channel_blocks(bytes, width, height, |block| {
+        decode_bc4_unorm(block).map(|v| [v])
+    })
+}
+
+/// Expands one tightly packed BC4 SNORM level (DXGI_FORMAT_BC4_SNORM, 81)
+/// to row-major signed R8 values.
+pub fn decode_bc4_snorm_r8(
+    bytes: &[u8],
+    width: usize,
+    height: usize,
+) -> Result<Vec<i8>, TextureError> {
+    expand_channel_blocks(bytes, width, height, |block| {
+        decode_bc4_snorm(block).map(|v| [v])
+    })
+}
+
+/// Expands one tightly packed BC5 UNORM level (DXGI_FORMAT_BC5_UNORM, 83)
+/// to row-major RG8 values (red block first, then green, per 16-byte block).
+pub fn decode_bc5_unorm_rg8(
+    bytes: &[u8],
+    width: usize,
+    height: usize,
+) -> Result<Vec<u8>, TextureError> {
+    expand_channel_blocks(bytes, width, height, decode_bc5_unorm)
+}
+
+/// Expands one tightly packed BC5 SNORM level (DXGI_FORMAT_BC5_SNORM, 84)
+/// to row-major signed RG8 values.
+pub fn decode_bc5_snorm_rg8(
+    bytes: &[u8],
+    width: usize,
+    height: usize,
+) -> Result<Vec<i8>, TextureError> {
+    expand_channel_blocks(bytes, width, height, decode_bc5_snorm)
+}
+
 /// Four-colour BC1-style palette, forced regardless of endpoint order.
 fn colour_block(block: &[u8; 8]) -> [[u8; 4]; 16] {
     let first = u16::from_le_bytes([block[0], block[1]]);

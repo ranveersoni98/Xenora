@@ -1936,16 +1936,17 @@ fn run_program(
             .requested()
             .then(|| Arc::new(controller_input::SharedState::new()));
         let controller_inner = controller_shared.clone();
-        return crate::present_window::run_with_window_config(
+        return crate::present_window::run_with_window_config_and_texture_observer(
             config,
             controller_shared,
-            move |observer, _stop| {
+            move |observer, texture_observer, _stop| {
                 run_program_inner(
                     &options,
                     steps,
                     wall,
                     &reporter,
                     Some(observer),
+                    Some(texture_observer),
                     controller_inner,
                 )
                 .map_err(|error| error.to_string())
@@ -1982,9 +1983,9 @@ fn run_program(
                 let _ = stdout.flush();
             },
         );
-        return run_program_inner(&options, steps, wall, reporter, Some(observer), None);
+        return run_program_inner(&options, steps, wall, reporter, Some(observer), None, None);
     }
-    run_program_inner(&options, steps, wall, reporter, None, None)
+    run_program_inner(&options, steps, wall, reporter, None, None, None)
 }
 
 impl Options {
@@ -2011,6 +2012,7 @@ fn run_program_inner(
     wall: Option<Duration>,
     reporter: &Reporter,
     window_observer: Option<graphics::WindowFrameObserver>,
+    window_texture_observer: Option<graphics::WindowTextureFrameObserver>,
     controller_shared: Option<Arc<controller_input::SharedState>>,
 ) -> Result<ExitCode, Box<dyn Error>> {
     check_module_counts(options)
@@ -2314,10 +2316,21 @@ fn run_program_inner(
     let presentation_stats = Arc::new(Mutex::new(None));
     let mut binary_archive_session = None;
     if let Some(graphics::Backend::Metal) = options.graphics_backend {
-        binary_archive_session = graphics::install_metal_with_archive_session(
+        // Both observers are passed on the present-window path: the
+        // texture observer carries a matching retained target with
+        // zero CPU copies, and the pixel observer remains the
+        // fallback for every present the producer cannot supply a
+        // matching texture for (see `present_route` in
+        // runner_graphics.rs). The --pixels and headless paths pass
+        // no texture observer, so they are unchanged. Keeping the
+        // pixel observer installed also leaves `synchronous_fences`
+        // false exactly as the pixel-only window path already had
+        // it -- installing the texture observer adds no fence flip.
+        binary_archive_session = graphics::install_metal_with_archive_session_and_texture_observer(
             &state,
             None,
             window_observer,
+            window_texture_observer,
             presentation_config,
             Some(Arc::clone(&presentation_stats)),
         )

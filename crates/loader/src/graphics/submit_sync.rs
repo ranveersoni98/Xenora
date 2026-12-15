@@ -47,6 +47,19 @@ static EXECUTE_INDIRECT_TRUNCATED: std::sync::atomic::AtomicU64 =
 static EXECUTE_INDIRECT_LOG_COUNT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Kind-2/105 indirect records whose group counts were materialized
+/// (owned snapshot taken from the fenced CPU readback in
+/// `phoenix_v36_apply_execute_indirect`, before any expansion applies)
+/// and ask for work: every axis nonzero, mirroring the dispatch arm's
+/// zero-group no-op rule. Materialization is not execution: each such
+/// record still enters `phoenix_v36_apply_dispatch` and is
+/// counted-dropped there today (see its missing-ABI inventory).
+/// Counts only work-bearing records, so a zero-group indirect record
+/// (which asks for no work and is not counted anywhere else either)
+/// does not move it.
+static INDIRECT_DISPATCH_ARGS_MATERIALIZED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Most indirect records one `ExecuteIndirect` expands at execution.
 /// Beyond this the excess is counted-truncated (loud, sampled log),
 /// not expanded and not silently dropped.
@@ -137,6 +150,72 @@ fn phoenix_v36_4_display_clear_enabled() -> bool {
     })
 }
 
+/// Whether the launch-time `XENORA_GUEST_COMPUTE=1` guest-compute
+/// attempt switch is on, read once per process (same singleton shape
+/// as the display-clear toggle above). Default off.
+///
+/// Honest scope of the switch today: there is still no compute
+/// executor, so enabling it does NOT run any guest dispatch. It only
+/// changes the dispatch arm's counted-drop reason (and log field) to
+/// `guest-compute-env-on-no-executor-missing-abi` when the dispatch
+/// is otherwise bound/root-compatible, making an env-on run's log a
+/// discriminator for "attempt requested, blocked on the missing ABI
+/// inventory in `phoenix_v36_apply_dispatch`". Work stays dropped and
+/// counted exactly as with the switch off; nothing is executed or
+/// fabricated behind it.
+fn guest_compute_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("XENORA_GUEST_COMPUTE").is_some_and(|v| v == "1")
+    })
+}
+
+/// Counted-drop reason for a work-bearing dispatch, pure so the
+/// precedence is unit-testable without touching the process env
+/// singleton or the process-wide counters. Bound/root lineage faults
+/// outrank the env-on missing-ABI reason, which outranks the generic
+/// no-compiled-program reasons: with `XENORA_GUEST_COMPUTE=1` a
+/// bound, root-compatible dispatch names the missing executor ABI
+/// instead of the compiled-program state it would never reach.
+/// Materialize kind-2/105 indirect dispatch group counts from
+/// already-read records into owned `[u32; 3]` snapshots (first three
+/// words per record); empty for draw kinds. Pure: the caller reads
+/// every record before expansion (the fence argument in
+/// `phoenix_v36_apply_execute_indirect`), so the snapshot never
+/// re-reads the arg buffer.
+fn materialize_indirect_dispatch_args(kind: u32, records: &[[u32; 5]]) -> Vec<[u32; 3]> {
+    match kind {
+        2 | 105 => records.iter().map(|words| [words[0], words[1], words[2]]).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether materialized group counts ask for work: every axis
+/// nonzero, mirroring the dispatch arm's zero-group no-op rule
+/// (a zero product asks for no work and is not counted anywhere).
+fn dispatch_args_ask_for_work(groups: &[u32; 3]) -> bool {
+    groups.iter().all(|&n| n != 0)
+}
+
+fn guest_compute_dispatch_drop_reason(
+    guest_compute_env: bool,
+    bound_matches: bool,
+    root_kinds_ok: bool,
+    has_compiled: bool,
+) -> &'static str {
+    if !bound_matches {
+        "unbound-pipeline"
+    } else if !root_kinds_ok {
+        "root-param-kind-mismatch"
+    } else if guest_compute_env {
+        "guest-compute-env-on-no-executor-missing-abi"
+    } else if !has_compiled {
+        "no-compiled-program"
+    } else {
+        "pipeline-has-no-compute-program"
+    }
+}
+
 impl GraphicsContext {
     /// How many recorded compute dispatches execution has counted-dropped
     /// so far in this process (no compute executor exists yet; see
@@ -193,6 +272,15 @@ impl GraphicsContext {
     #[allow(dead_code)]
     pub(crate) fn execute_indirect_truncated_count() -> u64 {
         EXECUTE_INDIRECT_TRUNCATED.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Work-bearing kind-2/105 indirect dispatch records whose group
+    /// counts were materialized from the fenced CPU readback (see
+    /// `INDIRECT_DISPATCH_ARGS_MATERIALIZED`). Materialized, not
+    /// executed: each entered the dispatch arm's counted drop.
+    #[allow(dead_code)]
+    pub(crate) fn indirect_dispatch_args_materialized_count() -> u64 {
+        INDIRECT_DISPATCH_ARGS_MATERIALIZED.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn note_execute_indirect_dropped(list: GraphicsHandle, reason: &str, detail: &str) {
@@ -2479,6 +2567,15 @@ impl GraphicsContext {
     /// queue/memory waits above. Non-goal (named): a future async
     /// compute executor must complete its fence before this read;
     /// GPU-side clamp/indirect encoding is also future work.
+    /// Dispatch-arg materialization: for kinds 2/105 the group counts
+    /// are snapshotted into owned `[u32; 3]` values after every record
+    /// is read and before any expansion applies (below), so no
+    /// expanded dispatch re-reads the arg buffer; work-bearing
+    /// snapshots are counted in `INDIRECT_DISPATCH_ARGS_MATERIALIZED`.
+    /// That snapshot is faithful to the buffer's current bytes only —
+    /// args an earlier dropped compute dispatch would have produced
+    /// stay pre-dispatch bytes, and their dispatches stay counted
+    /// drops in `phoenix_v36_apply_dispatch` (never fabricated work).
     ///
     /// Expansion reuses the existing apply paths verbatim by
     /// recursion: each record becomes `DrawInstanced`,
@@ -2644,7 +2741,22 @@ impl GraphicsContext {
             }
             records.push(words);
         }
-        for words in &records {
+        // Dispatch-arg materialization (fence argument above): every
+        // record is already read, so snapshot kind-2/105 group counts
+        // into owned values before any expansion applies. The
+        // expansion loop consumes only this snapshot for dispatches —
+        // it never re-reads the arg buffer mid-expansion, so a later
+        // record cannot observe bytes an earlier expansion changed.
+        // Work-bearing snapshots (every axis nonzero) are counted;
+        // zero-group snapshots keep the dispatch arm's no-op rule.
+        let dispatch_args = materialize_indirect_dispatch_args(kind, &records);
+        for groups in &dispatch_args {
+            if dispatch_args_ask_for_work(groups) {
+                INDIRECT_DISPATCH_ARGS_MATERIALIZED
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        for (index, words) in records.iter().enumerate() {
             let expanded = match kind {
                 0 => GraphicsCommand::DrawInstanced {
                     vertex_count_per_instance: words[0],
@@ -2659,25 +2771,31 @@ impl GraphicsContext {
                     base_vertex_location: words[3] as i32,
                     start_instance_location: words[4],
                 },
-                // Kinds 2 and 105: dispatch arguments only. Type 105
-                // (console DispatchX indirect) is treated as plain
-                // group counts; its per-call flags are the recorded
-                // `flags` field handled above, never guessed here.
-                _ => GraphicsCommand::Dispatch {
-                    pipeline,
-                    group_count_x: words[0],
-                    group_count_y: words[1],
-                    group_count_z: words[2],
-                },
+                // Kinds 2 and 105: dispatch arguments from the
+                // materialized snapshot only (never a buffer re-read).
+                // Type 105 (console DispatchX indirect) is treated as
+                // plain group counts; its per-call flags are the
+                // recorded `flags` field handled above, never guessed
+                // here.
+                _ => {
+                    let groups = dispatch_args[index];
+                    GraphicsCommand::Dispatch {
+                        pipeline,
+                        group_count_x: groups[0],
+                        group_count_y: groups[1],
+                        group_count_z: groups[2],
+                    }
+                }
             };
             self.phoenix_v36_apply_command(ctx, st, &expanded, command_index)?;
             EXECUTE_INDIRECT_EXPANDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(n) = submit_sync_log_sample(&EXECUTE_INDIRECT_LOG_COUNT) {
             eprintln!(
-                "[execute-indirect-expanded] count={n} list={list:?} kind={kind} max={max_count} effective={effective} expanded={to_expand} total_expanded={} total_dropped={} reason=fenced-readback-expanded",
+                "[execute-indirect-expanded] count={n} list={list:?} kind={kind} max={max_count} effective={effective} expanded={to_expand} total_expanded={} total_dropped={} total_dispatch_args_materialized={} reason=fenced-readback-expanded",
                 EXECUTE_INDIRECT_EXPANDED.load(std::sync::atomic::Ordering::Relaxed),
                 EXECUTE_INDIRECT_DROPPED_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+                INDIRECT_DISPATCH_ARGS_MATERIALIZED.load(std::sync::atomic::Ordering::Relaxed),
             );
         }
         Ok(())
@@ -2724,6 +2842,51 @@ impl GraphicsContext {
     /// mirrors the record-time bound check in
     /// `cmd_dispatch_with_bound_pipeline`, which drops (and counts)
     /// a guest dispatch with no bound pipeline before recording.
+    ///
+    /// Env-gated attempt classification (`XENORA_GUEST_COMPUTE=1`,
+    /// default off; [`guest_compute_enabled`]): a bound,
+    /// root-compatible dispatch then drops with reason
+    /// `guest-compute-env-on-no-executor-missing-abi` (pure precedence
+    /// in [`guest_compute_dispatch_drop_reason`]) and the log line
+    /// carries `guest_compute_env=true`. It executes nothing — there
+    /// is no executor behind the switch yet — so the counted drop is
+    /// unchanged; the switch only makes env-on runs self-describing.
+    ///
+    /// Structured TODO — exact missing guest-compute ABI (verified by
+    /// grep at this revision; no item below exists in-tree today):
+    /// 1. PSO stage + shader retention: `Rdna2PipelineEntry`
+    ///    (`handles.rs`) has no stage field and no compute shader
+    ///    bytes; its `compiled` is a graphics VS/PS program, and a
+    ///    compute PSO from the service layer is deferred there with a
+    ///    null graphics handle. Needed: a compute pipeline entry
+    ///    carrying stage, numthreads, shader bytes and its compiled
+    ///    compute program.
+    /// 2. Root UAV binding: `TableBindings` (`handles.rs`) holds
+    ///    `root_cbvs`/`root_srvs`/tables/root constants but no
+    ///    `root_uavs`, and no `SetGraphicsRootUnorderedAccessView`
+    ///    record/apply arm exists here (only CBV kind 2 and SRV
+    ///    kind 3 arms). Needed: record + apply + kind check for root
+    ///    UAV parameters, with the UAV descriptor kind code proven
+    ///    from the root-signature model in-tree, not assumed.
+    /// 3. Guest-program ABI in the shader crate: the Wave64 kernel
+    ///    (`phoenix_v36_wave::Abi`/`RuntimeWaveAbi`) takes explicit
+    ///    per-invocation VGPR rows, uniform SGPR words and immutable
+    ///    region snapshots (at most 65,536 invocations; output is a
+    ///    register/position/vertex export). Needed: group/thread IDs
+    ///    (`SV_GroupID`/`SV_DispatchThreadID` equivalents), a
+    ///    numthreads-to-invocations mapping from item 1, and
+    ///    CBV/SRV/UAV root-to-register mapping. No guest-program ABI
+    ///    for compute exists in `crates/shader` today.
+    /// 4. Metal compute encode + completion (lives in `crates/metal`,
+    ///    out of scope for this slice): a compute pipeline state and
+    ///    `dispatchThreads` encode for the materialized groups, UAV
+    ///    writeback into resource shadow/guest backing, and a
+    ///    completion token the CPU-side indirect read in
+    ///    `phoenix_v36_apply_execute_indirect` must await before
+    ///    materializing args a GPU dispatch produced (its fence
+    ///    argument today relies on dispatches being dropped).
+    /// Until items 1–4 land, every work-bearing dispatch — direct or
+    /// materialized from indirect args — stays a counted drop.
     ///
     /// Builder attribution: this arm cannot tell a guest
     /// `XboxBvhBuilder.dll` builder dispatch from any other dropped
@@ -2781,15 +2944,18 @@ impl GraphicsContext {
             .filter(|part| part.groups.iter().all(|&n| n != 0))
             .count();
         let root_kinds_ok = Self::dispatch_root_kinds_compatible(bindings);
-        let reason = if bound_pipeline != Some(pipeline) {
-            "unbound-pipeline"
-        } else if !root_kinds_ok {
-            "root-param-kind-mismatch"
-        } else if entry.compiled.is_none() {
-            "no-compiled-program"
-        } else {
-            "pipeline-has-no-compute-program"
-        };
+        // Env-gated attempt classification only: with
+        // `XENORA_GUEST_COMPUTE=1` a bound/root-compatible dispatch
+        // names the missing executor ABI (see the TODO inventory in
+        // this arm's doc comment). Nothing executes either way — the
+        // counted drop below is unchanged.
+        let guest_compute_env = guest_compute_enabled();
+        let reason = guest_compute_dispatch_drop_reason(
+            guest_compute_env,
+            bound_pipeline == Some(pipeline),
+            root_kinds_ok,
+            entry.compiled.is_some(),
+        );
         let total_dropped =
             DROPPED_COMPUTE_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let groups_added = u64::try_from(requested_groups).unwrap_or(u64::MAX);
@@ -2804,7 +2970,7 @@ impl GraphicsContext {
         // (carrying the running totals) instead of once per dispatch.
         if total_dropped == 1 || total_dropped % 120 == 0 {
             eprintln!(
-                "[compute-dispatch-dropped] list={:?} pipeline={pipeline:?} groups={group_counts:?} requested_groups={requested_groups} split_parts={runnable_parts} parts={parts:?} total_dropped={total_dropped} total_groups_dropped={} bound_pipeline={bound_pipeline:?} root_kinds_ok={root_kinds_ok} reason={reason} bvh_builder_dropped={} bvh_builder_origin=unattributable-at-this-layer; no compute executor exists yet, work not run",
+                "[compute-dispatch-dropped] list={:?} pipeline={pipeline:?} groups={group_counts:?} requested_groups={requested_groups} split_parts={runnable_parts} parts={parts:?} total_dropped={total_dropped} total_groups_dropped={} bound_pipeline={bound_pipeline:?} root_kinds_ok={root_kinds_ok} guest_compute_env={guest_compute_env} reason={reason} bvh_builder_dropped={} bvh_builder_origin=unattributable-at-this-layer; no compute executor exists yet, work not run",
                 ctx.list,
                 DROPPED_COMPUTE_GROUPS.load(std::sync::atomic::Ordering::Relaxed),
                 // Separate builder counter (see DROPPED_BVH_BUILDER_DISPATCHES):
@@ -3025,11 +3191,14 @@ impl GraphicsContext {
                     return Err(GraphicsError::InvalidDescriptor);
                 }
                 let fmt = r.dxgi_format;
-                self.resources
-                    .get_mut(target)
-                    .unwrap()
-                    .data
-                    .copy_from_slice(&raw);
+                let raw_len = raw.len();
+                // Lengths are equal (checked above), so move the owned
+                // clear buffer in place of the old contents instead of
+                // copying the full frame; the replaced allocation drops here.
+                drop(std::mem::replace(
+                    &mut self.resources.get_mut(target).unwrap().data,
+                    raw,
+                ));
                 if st.target_handle == Some(*target) {
                     st.pending_clear = false;
                     st.rendered_output = None;
@@ -3037,8 +3206,7 @@ impl GraphicsContext {
                 st.phoenix_v18_attachment_work = true;
                 if let Some(n) = submit_sync_log_sample(&RAW_CLEAR_LOG_COUNT) {
                     eprintln!(
-                        "[PHOENIX-V36.6-RAW-CLEAR] count={n} target={target:?} format={fmt} bytes={}",
-                        raw.len()
+                        "[PHOENIX-V36.6-RAW-CLEAR] count={n} target={target:?} format={fmt} bytes={raw_len}"
                     );
                 }
             }
@@ -4659,19 +4827,24 @@ impl GraphicsContext {
             );
         }
         let mut target = target_handle.and_then(|handle| resources.get_mut(&handle));
-        let target_width = target.as_ref().and_then(|resource| {
+        let target_extent = target.as_ref().and_then(|resource| {
             let width = resource.desc.width as usize;
+            let height = resource.desc.height as usize;
             (resource.texture_format == Some(TextureFormat::Rgba8Unorm)
                 && width != 0
-                && resource.desc.height != 0)
-                .then_some(width)
+                && height != 0)
+                .then_some((width, height))
         });
+        let target_width = target_extent.map(|(width, _)| width);
         // Fast path: when the effective scissor admits the whole viewport
         // and every texel is covered, the seeded frame contents are dead
         // — every texel is overwritten by `pixels` — so skip the seed
-        // copy/fill and the per-texel loop. The one case that must keep
-        // the seed is a pending clear with a live target: texels outside
-        // the writeback intersection still have to become the clear color.
+        // copy/fill and the per-texel loop. A pending clear with a live
+        // target must keep the seed only when texels outside the
+        // writeback intersection still have to become the clear color:
+        // when the viewport extent equals the target extent there are
+        // no such texels (the scissor admits the whole viewport and
+        // coverage is all/none), so the fast path is safe there too.
         let scissor_covers_viewport = match scissor {
             None => true,
             Some((left, top, right, bottom)) => {
@@ -4682,7 +4855,7 @@ impl GraphicsContext {
             }
         };
         let all_covered = scissor_covers_viewport
-            && (!*pending_clear || target.is_none())
+            && (!*pending_clear || target.is_none() || target_extent == Some(viewport))
             && coverage.is_none_or(|c| c.iter().all(|covered| *covered));
         if all_covered {
             // Native draws return an owned framebuffer. Move it into the
@@ -4777,32 +4950,48 @@ impl GraphicsContext {
             }
         }
         *pending_clear = false;
-        // Row-major walk with running coordinates: the same texels the
-        // historical per-texel `%`/`/` decomposition selected, without
-        // two divisions per covered texel when a scissor is bound.
-        let mut x: i64 = 0;
-        let mut y: i64 = 0;
-        for index in 0..viewport.0 * viewport.1 {
-            let covered = coverage.is_none_or(|c| c[index]);
-            // A pixel is written only when it is covered and inside
-            // the scissor rectangle, when the list set one.
-            let in_scissor = match scissor {
-                None => true,
-                Some((left, top, right, bottom)) => {
-                    x >= i64::from(left)
-                        && x < i64::from(right)
-                        && y >= i64::from(top)
-                        && y < i64::from(bottom)
+        // Row-range form of the historical per-texel walk: intersect the
+        // scissor with each viewport row, then copy each contiguous
+        // covered run within that intersection in one `copy_from_slice`.
+        // The same texels are selected (covered and in-scissor, when the
+        // list set a scissor); seed texels outside a run stay untouched.
+        for y in 0..viewport.1 {
+            let (mut x_start, mut x_end) = (0usize, viewport.0);
+            if let Some((left, top, right, bottom)) = scissor {
+                let y = y as i64;
+                if y < i64::from(top) || y >= i64::from(bottom) {
+                    continue;
                 }
-            };
-            if covered && in_scissor {
-                let offset = index * 4;
-                frame[offset..offset + 4].copy_from_slice(&pixels[offset..offset + 4]);
+                x_start = i64::from(left).clamp(0, viewport.0 as i64) as usize;
+                x_end = i64::from(right).clamp(0, viewport.0 as i64) as usize;
+                if x_start >= x_end {
+                    continue;
+                }
             }
-            x += 1;
-            if x as usize == viewport.0 {
-                x = 0;
-                y += 1;
+            let row_offset = y * viewport.0 * 4;
+            match coverage {
+                None => {
+                    let start = row_offset + x_start * 4;
+                    let end = row_offset + x_end * 4;
+                    frame[start..end].copy_from_slice(&pixels[start..end]);
+                }
+                Some(covered) => {
+                    let mut run_start: Option<usize> = None;
+                    for x in x_start..=x_end {
+                        let is_covered = x < x_end && covered[y * viewport.0 + x];
+                        match (run_start, is_covered) {
+                            (None, true) => run_start = Some(x),
+                            (Some(start), false) => {
+                                let byte_start = row_offset + start * 4;
+                                let byte_end = row_offset + x * 4;
+                                frame[byte_start..byte_end]
+                                    .copy_from_slice(&pixels[byte_start..byte_end]);
+                                run_start = None;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
             }
         }
         if let Some(resource) = target {
@@ -6349,6 +6538,60 @@ mod dispatch_counted_drop_tests {
             GraphicsContext::dropped_compute_dispatch_count(),
             before + 3
         );
+    }
+
+    #[test]
+    fn indirect_dispatch_args_materialize_as_owned_snapshots() {
+        // Pure snapshot semantics (no counters touched, so this
+        // cannot race the sole-toucher counter tests above or in
+        // `execute_indirect_tests`): kinds 2/105 snapshot the first
+        // three words per record; draw kinds snapshot nothing.
+        let records = [[2u32, 1, 1, 99, 99], [3, 1, 1, 0, 0], [0, 1, 1, 0, 0]];
+        let expected = vec![[2, 1, 1], [3, 1, 1], [0, 1, 1]];
+        assert_eq!(materialize_indirect_dispatch_args(2, &records), expected);
+        assert_eq!(materialize_indirect_dispatch_args(105, &records), expected);
+        assert!(materialize_indirect_dispatch_args(0, &records).is_empty());
+        assert!(materialize_indirect_dispatch_args(1, &records).is_empty());
+        // Work-bearing = every axis nonzero (the dispatch arm's
+        // zero-product no-op rule); the third record asks for none.
+        let asked: Vec<bool> = expected.iter().map(|g| dispatch_args_ask_for_work(g)).collect();
+        assert_eq!(asked, vec![true, true, false]);
+    }
+
+    #[test]
+    fn guest_compute_drop_reason_precedence_is_pure() {
+        // Bound/root lineage faults outrank the env-on reason; the
+        // env-on reason outranks compiled-program state; env-off
+        // keeps the historical reasons verbatim.
+        assert_eq!(
+            guest_compute_dispatch_drop_reason(true, false, false, false),
+            "unbound-pipeline"
+        );
+        assert_eq!(
+            guest_compute_dispatch_drop_reason(true, true, false, true),
+            "root-param-kind-mismatch"
+        );
+        assert_eq!(
+            guest_compute_dispatch_drop_reason(true, true, true, false),
+            "guest-compute-env-on-no-executor-missing-abi"
+        );
+        assert_eq!(
+            guest_compute_dispatch_drop_reason(true, true, true, true),
+            "guest-compute-env-on-no-executor-missing-abi"
+        );
+        assert_eq!(
+            guest_compute_dispatch_drop_reason(false, true, true, false),
+            "no-compiled-program"
+        );
+        assert_eq!(
+            guest_compute_dispatch_drop_reason(false, true, true, true),
+            "pipeline-has-no-compute-program"
+        );
+    }
+
+    #[test]
+    fn guest_compute_flag_is_a_stable_singleton_read() {
+        assert_eq!(guest_compute_enabled(), guest_compute_enabled());
     }
 }
 

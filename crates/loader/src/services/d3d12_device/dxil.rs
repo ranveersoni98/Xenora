@@ -508,9 +508,11 @@ static DXIL_DRAW_DROPS: std::sync::atomic::AtomicUsize = std::sync::atomic::Atom
 /// unpromoted when that long wait expired (the pipeline is then
 /// re-queued for its next bind by
 /// `slot86_requeue_screen_after_pending_drop` in `pso.rs`, loudly,
-/// never silently); `DRAWS_DROPPED` counts draws arriving on a list
-/// whose suppressed state came from such a pending screen bind
-/// (recognized through `DXIL_PENDING_SCREEN_BY_LIST` below).
+/// never silently); `DRAWS_DROPPED` counts draws dropped for such a
+/// pending screen bind -- on a whole-list-suppressed list or, for a
+/// pending-expiry bind, on the per-draw pending path
+/// (`DXIL_PENDING_DROP_BY_LIST` below) -- recognized through
+/// `DXIL_PENDING_SCREEN_BY_LIST` below.
 /// Counters always advance; log lines are sampled (first occurrence
 /// and every 1024th per counter) and unconditional, unlike the
 /// trace-gated drop lines above, so a screen pending-drop is
@@ -589,6 +591,116 @@ fn dxil_pipeline_is_screen(objects: &Mutex<Objects>, pipeline: u64) -> bool {
                 .is_some_and(|snapshot| snapshot.screen)
         })
         .unwrap_or(false)
+}
+
+/// Whether a compile is in flight for this pipeline right now (its
+/// retry entry's claim is held by a prewarm worker or a bind-time
+/// retry), snapshot at the bind-drop decision. Same lock discipline
+/// as `dxil_pipeline_is_screen`: brief registry lock, no Objects
+/// lock held by the caller.
+fn dxil_pipeline_compile_in_flight(objects: &Mutex<Objects>, pipeline: u64) -> bool {
+    let key = slot86_deferred_retry_key(objects, pipeline);
+    SLOT86_DEFERRED_RETRIES
+        .lock()
+        .map(|retries| retries.get(&key).is_some_and(|entry| entry.in_flight))
+        .unwrap_or(false)
+}
+
+/// Per-draw pending-drop accounting (`DXIL_PENDING_DRAW_DROPS`):
+/// draws dropped because this list bound a pipeline whose compile
+/// was still pending when its bind wait expired. Counted on every
+/// such draw (the counter always advances); the log line is the
+/// trace-gated sampled `[PHOENIX-LIST-DRAW-DROP]` line, exactly as
+/// for whole-list suppressed draws. Screen-class pending draws are
+/// additionally counted loudly in `DXIL_SCREEN_DRAWS_DROPPED` by the
+/// draw path (see `DXIL_PENDING_SCREEN_BY_LIST` above).
+static DXIL_PENDING_DRAW_DROPS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// List -> pipeline whose bind expired still pending-compile (see
+/// `dxil_bind_drop_is_per_draw_pending`). Unlike the diagnostic-only
+/// pending-screen map, this record routes draws: `ListDxilDraw`
+/// (below, same file) drops a draw while its list's record names a
+/// pipeline that is still a deferred `DxilPipeline` on the list's
+/// device, instead of recording it against whatever pipeline state
+/// preceded the failed bind. It never sets `list.dxil_suppressed`,
+/// so draws bound to other (compiled) pipelines on the same list
+/// after a successful rebind record normally -- every successful
+/// bind clears the record, and a stale record (pipeline promoted,
+/// released, or reused) is filtered out and cleared at the draw.
+/// Bounded like the pending-screen map (cleared at 512 lists).
+///
+/// Follow-up outside this file (not edited here, by scope):
+/// `ListDrawIndexed` in `list_batch.rs` (its
+/// `list.dxil_suppressed || list.multi_target` check) must also
+/// drop while `dxil_pending_drop(list)` names a still-deferred
+/// pipeline, or indexed draws for a pending pipeline would record
+/// against stale state until that check lands. Until then the
+/// whole-list flag remains set for every non-pending refusal, and
+/// only the pending-expiry path is per-draw.
+static DXIL_PENDING_DROP_BY_LIST: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+
+fn dxil_note_pending_drop(list: u64, pipeline: u64) {
+    let mut map = DXIL_PENDING_DROP_BY_LIST.lock().unwrap();
+    if map.len() >= 512 && !map.contains_key(&list) {
+        map.clear();
+    }
+    map.insert(list, pipeline);
+}
+
+fn dxil_clear_pending_drop(list: u64) {
+    DXIL_PENDING_DROP_BY_LIST.lock().unwrap().remove(&list);
+}
+
+fn dxil_pending_drop(list: u64) -> Option<u64> {
+    DXIL_PENDING_DROP_BY_LIST
+        .lock()
+        .unwrap()
+        .get(&list)
+        .copied()
+}
+
+/// Whether a non-promoted bind outcome is a pending-compile expiry
+/// whose drop scope is only draws for that pipeline (per-draw, via
+/// `DXIL_PENDING_DROP_BY_LIST`), rather than a terminal-for-this-
+/// attempt refusal that suppresses the whole list
+/// (`list.dxil_suppressed`, as before). Pure over the outcome plus
+/// the snapshot signals at the drop decision (`in_flight`: a compile
+/// claim is held right now; `screen`: the snapshot classifies the
+/// pipeline screen) so the table is unit-tested without compiles.
+///
+/// - `BudgetExhausted`: pending retry admission at the deadline
+///   (or the same-present skip) -- per-draw for every class.
+/// - `RefusedRecent` with a compile in flight: the wait expired
+///   still pending-compile -- per-draw. With nothing in flight it
+///   is the timestamp guard after a failed compile, which spent no
+///   wait on a live compile -- whole-list, as before. Screen binds
+///   reach `RefusedRecent` as a return only at their long-wait
+///   deadline (the guard is waited out, see
+///   `dxil_retry_should_wait`), so for screen it is always a
+///   pending expiry -- per-draw.
+/// - `Failed` for the screen class likewise returns only at the
+///   long-wait deadline (re-queued there) -- per-draw. An ordinary
+///   failed compile is terminal for this attempt -- whole-list.
+/// - `RefusedPermanent` is never pending -- whole-list, even if a
+///   compile claim somehow still reads in flight.
+///
+/// The `in_flight` snapshot is taken at the drop decision, after
+/// the wait loop returns: a compile that lands (prewarms) in the
+/// gap reads as not-in-flight and falls back to the conservative
+/// whole-list suppression for `RefusedRecent`, never to recording
+/// against stale pipeline state. The next bind promotes it.
+fn dxil_bind_drop_is_per_draw_pending(
+    outcome: &Slot86RetryOutcome,
+    in_flight: bool,
+    screen: bool,
+) -> bool {
+    match outcome {
+        Slot86RetryOutcome::BudgetExhausted => true,
+        Slot86RetryOutcome::RefusedRecent => in_flight || screen,
+        Slot86RetryOutcome::Failed(_) => screen,
+        Slot86RetryOutcome::RefusedPermanent(_) | Slot86RetryOutcome::Promoted(_) => false,
+    }
 }
 /// Restricting `OMSetDepthBounds` calls recorded by
 /// `dxil_depth_bounds_method` below. The bounds are recorded on the list
@@ -871,18 +983,44 @@ fn dxil_depth_bounds_method(
 ///   window is keyed on the same present count snapshot as grace
 ///   below, so a contended read (0) keys the window on 0 until an
 ///   uncontended snapshot observes a newer present.
-/// - Startup grace: the long wait also applies while the bind-wait
-///   ordinal is within the first 300 waits entered this process AND
-///   the graphics present counter (`milestone_counters`, a process-wide
-///   present sequence readable from `ServicesState`) is below 300.
-///   Either signal ending grace tightens the budget: the 300-wait
-///   bound covers workloads that bind many deferred pipelines before
-///   their first present, and the 300-present bound covers steady
-///   presenting workloads with few deferred binds. If the present
-///   counter cannot be read without blocking (graphics lock contended
-///   by an in-flight compile), it reads as 0 and the bind-count bound
-///   alone governs -- the waiter-count tightening below still applies
-///   once that bound is passed.
+/// - Startup grace, frame-aware: the long wait also applies while
+///   the bind-wait ordinal is within the first 300 waits entered this
+///   process AND the graphics present counter (`milestone_counters`,
+///   a process-wide present/pipelines-created/draws snapshot readable
+///   from `ServicesState`) is below 300, until the first large frame
+///   is observed (below). Passing either legacy bound no longer ends
+///   grace by itself when a pipeline-creation burst is still
+///   unpresented: an extended grace keeps the long wait while no
+///   large frame has been observed, a burst of at least
+///   `DXIL_BIND_WAIT_GRACE_BURST_PIPELINES` pipelines has been
+///   created since the last observed present (the burst is still
+///   being presented/bound), and the absolute caps
+///   (`DXIL_BIND_WAIT_GRACE_ABS_BINDS` waits,
+///   `DXIL_BIND_WAIT_GRACE_ABS_PRESENTS` presents) have not been
+///   passed. The 300-present bound used to be a cliff: hundreds of
+///   tiny prologue/loading presents ended grace mid-burst even
+///   though no real frame had presented yet. Frame size is judged
+///   from the same milestone snapshot observed at bind entry
+///   (`DxilBurstGraceTracker` below): a frame is large when the
+///   finalized-draws delta since the previous bind observation,
+///   averaged over the presents that advanced in between, reaches
+///   `DXIL_LARGE_FRAME_DRAWS_PER_PRESENT`. That averaging is a
+///   snapshot-cadence approximation (like the scheduler's milestone
+///   batch split): binds between presents observe each present
+///   closely, while a long bind-free run dilutes one large frame
+///   into the average -- the absolute caps still bound that case.
+///   Once a large frame is observed, grace (legacy and extended)
+///   ends at once: startup is over, compiles should be warm, and
+///   ordinary binds tighten even if the legacy counts are low. The
+///   absolute caps are the no-infinite-wait bound for a workload
+///   that presents only small frames and keeps creating pipelines
+///   forever: after them, binds tighten regardless of burst or
+///   frame size. If the milestone counters cannot be read without
+///   blocking (graphics lock contended by an in-flight compile),
+///   presents reads as 0 for the other snapshot uses and the tracker
+///   is not advanced on that entry -- its last large-frame/burst
+///   verdict is reused, and the bind-count bounds alone govern any
+///   change until an uncontended snapshot lands.
 /// - After grace, ordinary graphics binds get 25 ms while quiet
 ///   (at most 8 concurrent bind waiters, snapshot at entry) and 10 ms
 ///   in a burst (more than 8 concurrent waiters).
@@ -904,16 +1042,39 @@ fn dxil_depth_bounds_method(
 ///   a failed inline compile records no miss here, since the
 ///   timestamp guard in `pso.rs` already spaces its retry.
 ///
-/// Exhausting the budget preserves the pre-existing semantics exactly:
-/// the loop returns the same `RefusedRecent`/`BudgetExhausted` outcome
-/// it would have returned at the old deadline, and the caller records
-/// the deferred drop, suppresses this list's draws for this frame, and
-/// the next bind retries. Only the wait length changes.
+/// Exhausting the budget preserves the outcome contract: the loop
+/// returns the same `RefusedRecent`/`BudgetExhausted` outcome it
+/// would have returned at the old deadline, and the caller records
+/// the deferred drop (counted loudly either way). The drop scope is
+/// split by outcome kind (see `dxil_bind_drop_is_per_draw_pending`
+/// below): a wait that expired still pending-compile (or still
+/// waiting for retry admission) drops only draws for that pipeline
+/// on this list (`DXIL_PENDING_DROP_BY_LIST`, consumed by
+/// `ListDxilDraw` in this file; the indexed-draw consumer in
+/// `list_batch.rs` is the documented follow-up site), leaving the
+/// list's other draws recorded. Terminal refusals for this attempt
+/// (permanent refusal, the timestamp guard with nothing in flight,
+/// a failed ordinary compile) keep the pre-existing whole-list
+/// suppression, so a previous pipeline can never leak into those
+/// draws. The next bind retries in every case.
 const DXIL_BIND_WAIT_LONG: std::time::Duration = std::time::Duration::from_secs(10);
 const DXIL_BIND_WAIT_QUIET: std::time::Duration = std::time::Duration::from_millis(25);
 const DXIL_BIND_WAIT_BURST: std::time::Duration = std::time::Duration::from_millis(10);
 const DXIL_BIND_WAIT_GRACE_BINDS: u64 = 300;
 const DXIL_BIND_WAIT_GRACE_PRESENTS: u64 = 300;
+/// Absolute caps for the extended frame-aware burst grace (see the
+/// policy above): 10x the legacy bounds, still finite, so a workload
+/// that never presents a large frame and never stops creating
+/// pipelines eventually tightens to the quiet/burst budgets.
+const DXIL_BIND_WAIT_GRACE_ABS_BINDS: u64 = 3000;
+const DXIL_BIND_WAIT_GRACE_ABS_PRESENTS: u64 = 3000;
+/// Pipelines that must have been created since the last observed
+/// present for the creation burst to count as still unpresented.
+const DXIL_BIND_WAIT_GRACE_BURST_PIPELINES: u64 = 32;
+/// Average finalized draws per present (over the presents that
+/// advanced between two bind observations) at or above which the
+/// intervening frame(s) count as the first large frame.
+const DXIL_LARGE_FRAME_DRAWS_PER_PRESENT: u64 = 256;
 const DXIL_BIND_WAIT_BURST_WAITERS: usize = 8;
 /// Shared screen-wait window between two presents (see the policy
 /// above): establishes once per present count, not once per bind.
@@ -937,18 +1098,126 @@ fn dxil_bind_wait_budget(
     concurrent_waiters: usize,
     lasting: bool,
     screen: bool,
+    large_frame_seen: bool,
+    burst_unpresented: bool,
 ) -> std::time::Duration {
     if lasting || screen {
         return DXIL_BIND_WAIT_LONG;
     }
-    if bind_ordinal <= DXIL_BIND_WAIT_GRACE_BINDS && presents < DXIL_BIND_WAIT_GRACE_PRESENTS {
-        return DXIL_BIND_WAIT_LONG;
+    // First large frame presented: startup grace is over at once,
+    // legacy and extended alike (see the policy above).
+    if !large_frame_seen {
+        if bind_ordinal <= DXIL_BIND_WAIT_GRACE_BINDS && presents < DXIL_BIND_WAIT_GRACE_PRESENTS {
+            return DXIL_BIND_WAIT_LONG;
+        }
+        // Extended burst grace: a creation burst is still being
+        // presented/bound and no large frame has landed yet. The
+        // absolute caps keep this finite (no infinite long waits).
+        if burst_unpresented
+            && bind_ordinal <= DXIL_BIND_WAIT_GRACE_ABS_BINDS
+            && presents <= DXIL_BIND_WAIT_GRACE_ABS_PRESENTS
+        {
+            return DXIL_BIND_WAIT_LONG;
+        }
     }
     if concurrent_waiters > DXIL_BIND_WAIT_BURST_WAITERS {
         DXIL_BIND_WAIT_BURST
     } else {
         DXIL_BIND_WAIT_QUIET
     }
+}
+
+/// Frame-aware-grace observation state over `milestone_counters`
+/// snapshots taken at bind-wait entry. `observe` returns
+/// `(large_frame_seen, burst_unpresented)` for the budget pick;
+/// `current` re-reads the last verdict without advancing (used when
+/// the graphics lock was contended and no snapshot was taken).
+#[derive(Default)]
+struct DxilBurstGraceTracker {
+    /// Last observed `(presents, pipelines_created, draws)`.
+    prev: Option<(u64, u64, u64)>,
+    /// `pipelines_created` baseline of the last observed present:
+    /// creations above it are the still-unpresented burst. Set to the
+    /// previous observation's count when presents advance (creations
+    /// between that observation and now may partly have been
+    /// presented by the intervening small frame -- an approximation
+    /// in the grace-extending direction, bounded by the absolute
+    /// caps and the large-frame cutoff).
+    pipelines_at_last_present: u64,
+    large_frame_seen: bool,
+}
+
+impl DxilBurstGraceTracker {
+    fn burst_unpresented(&self, pipelines_created: u64) -> bool {
+        pipelines_created.saturating_sub(self.pipelines_at_last_present)
+            >= DXIL_BIND_WAIT_GRACE_BURST_PIPELINES
+    }
+
+    fn observe(&mut self, presents: u64, pipelines_created: u64, draws: u64) -> (bool, bool) {
+        let Some((prev_presents, prev_pipelines, prev_draws)) = self.prev else {
+            // First observation: a burst created before any present
+            // is entirely unpresented; after presents have begun, a
+            // first snapshot cannot attribute earlier creations.
+            self.pipelines_at_last_present = if presents == 0 { 0 } else { pipelines_created };
+            self.prev = Some((presents, pipelines_created, draws));
+            return (
+                self.large_frame_seen,
+                self.burst_unpresented(pipelines_created),
+            );
+        };
+        if presents < prev_presents || pipelines_created < prev_pipelines || draws < prev_draws {
+            // Counter regression (new graphics context): rebaseline
+            // like a fresh tracker, as the scheduler's milestone
+            // snapshot does.
+            self.large_frame_seen = false;
+            self.pipelines_at_last_present = if presents == 0 { 0 } else { pipelines_created };
+            self.prev = Some((presents, pipelines_created, draws));
+            return (
+                self.large_frame_seen,
+                self.burst_unpresented(pipelines_created),
+            );
+        }
+        if presents > prev_presents {
+            let delta_presents = presents - prev_presents;
+            let delta_draws = draws - prev_draws;
+            if delta_draws >= DXIL_LARGE_FRAME_DRAWS_PER_PRESENT.saturating_mul(delta_presents) {
+                self.large_frame_seen = true;
+            }
+            self.pipelines_at_last_present = prev_pipelines;
+        }
+        self.prev = Some((presents, pipelines_created, draws));
+        (
+            self.large_frame_seen,
+            self.burst_unpresented(pipelines_created),
+        )
+    }
+
+    fn current(&self) -> (bool, bool) {
+        let burst = self
+            .prev
+            .is_some_and(|(_, pipelines, _)| self.burst_unpresented(pipelines));
+        (self.large_frame_seen, burst)
+    }
+}
+
+static DXIL_BURST_GRACE: Mutex<DxilBurstGraceTracker> = Mutex::new(DxilBurstGraceTracker {
+    prev: None,
+    pipelines_at_last_present: 0,
+    large_frame_seen: false,
+});
+
+fn dxil_observe_burst_grace(presents: u64, pipelines_created: u64, draws: u64) -> (bool, bool) {
+    DXIL_BURST_GRACE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .observe(presents, pipelines_created, draws)
+}
+
+fn dxil_current_burst_grace() -> (bool, bool) {
+    DXIL_BURST_GRACE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .current()
 }
 
 /// Cap on per-pipeline present counts recorded after a tightened
@@ -1139,9 +1408,9 @@ impl Drop for DxilBindWaiterGuard {
 /// needs brief Objects/graphics locks to promote) until the object is
 /// promoted, a retry attempt runs to a definite outcome, or the
 /// bounded deadline from `dxil_bind_wait_budget` passes (10 s during
-/// startup grace and for lasting/screen pipelines, 25/10 ms for ordinary
-/// binds after grace; a screen bind's deadline is additionally capped
-/// by the shared inter-present window; see the policy above). The deadline bounds a
+/// startup/burst grace and for lasting/screen pipelines, 25/10 ms for
+/// ordinary binds after grace; a screen bind's deadline is additionally
+/// capped by the shared inter-present window; see the policy above). The deadline bounds a
 /// pathological hang (a compiling thread that never finishes) and,
 /// after grace, keeps one slow compile from parking the binding guest
 /// thread while the frame continues without this draw; permanent
@@ -1195,6 +1464,10 @@ fn dxil_retry_deferred_waiting(
     // an in-flight compile holding the graphics lock must not extend
     // this wait before its deadline even starts, so a contended read
     // falls back to 0 and the bind-count bound alone governs grace.
+    // A successful read also advances the frame-aware grace tracker
+    // (large-frame / unpresented-burst verdicts, see the policy); a
+    // contended read leaves the tracker untouched and reuses its
+    // last verdict.
     let (_waiter_guard, bind_ordinal, concurrent_waiters) = DxilBindWaiterGuard::enter();
     let (lasting, screen) = SLOT86_DEFERRED_RETRIES
         .lock()
@@ -1207,14 +1480,28 @@ fn dxil_retry_deferred_waiting(
                 })
         })
         .unwrap_or((false, false));
-    let presents = state
+    let milestones = state
         .graphics
         .try_lock()
-        .map(|g| g.milestone_counters().0)
-        .unwrap_or(0);
+        .map(|g| g.milestone_counters())
+        .ok();
+    let presents = milestones.map(|m| m.0).unwrap_or(0);
+    let (large_frame_seen, burst_unpresented) = match milestones {
+        Some((p, pipelines_created, draws)) => {
+            dxil_observe_burst_grace(p, pipelines_created, draws)
+        }
+        None => dxil_current_burst_grace(),
+    };
     let entered = std::time::Instant::now();
-    let budget =
-        dxil_bind_wait_budget(bind_ordinal, presents, concurrent_waiters, lasting, screen);
+    let budget = dxil_bind_wait_budget(
+        bind_ordinal,
+        presents,
+        concurrent_waiters,
+        lasting,
+        screen,
+        large_frame_seen,
+        burst_unpresented,
+    );
     let mut deadline = entered + budget;
     // Same-present skip (see the policy): evaluated once at entry.
     // It never bypasses the loop's first poll -- promotion of a
@@ -1424,6 +1711,7 @@ fn dxil_method(
             };
             if kind == Kind::Rdna2Pipeline {
                 dxil_clear_pending_screen(a.rcx);
+                dxil_clear_pending_drop(a.rcx);
                 let list = o.0.get_mut(&a.rcx).unwrap();
                 list.dxil_mode = false;
                 list.dxil_suppressed = false;
@@ -1448,15 +1736,32 @@ fn dxil_method(
             // a compiled `Rdna2Pipeline` and binds normally below; every
             // refusal (permanently refused at creation, refused recently
             // under the timestamp guard, shared budget spent, or the
-            // retry compilation itself refused) drops the bind exactly
-            // as before -- nothing is recorded for this list, so its
-            // draws drop this frame and the guest keeps running.
+            // retry compilation itself refused) drops the bind, counted
+            // loudly, and nothing is recorded for the refused pipeline.
+            // Scope splits by outcome (see
+            // `dxil_bind_drop_is_per_draw_pending`): a pending-compile
+            // expiry drops only draws for this pipeline on this list,
+            // terminal-for-this-attempt refusals suppress the whole
+            // list as before. The guest keeps running either way.
             let Some(id) = dxil_pipeline else {
                 drop(o);
                 // Wait out a merely-being-made pipeline (another thread
                 // compiling, or the shared retry window spent) instead
                 // of dropping this bind: see dxil_retry_deferred_waiting.
                 let outcome = dxil_retry_deferred_waiting(state, objects, a.rcx, a.rdx, device);
+                // Drop-scope signals before the outcome is consumed
+                // and before re-taking the Objects lock: the registry
+                // lock is taken briefly with no Objects lock held (the
+                // waiting loop's lock order). `in_flight` is the
+                // snapshot at this drop decision (see
+                // `dxil_bind_drop_is_per_draw_pending` for the
+                // landed-in-the-gap fallback).
+                let pipeline_is_screen = dxil_pipeline_is_screen(objects, a.rdx);
+                let per_draw_pending = dxil_bind_drop_is_per_draw_pending(
+                    &outcome,
+                    dxil_pipeline_compile_in_flight(objects, a.rdx),
+                    pipeline_is_screen,
+                );
                 let (promoted, reason) = match outcome {
                     Slot86RetryOutcome::Promoted(handle) => {
                         (Some(handle), "retry succeeded".to_owned())
@@ -1475,10 +1780,7 @@ fn dxil_method(
                         (None, format!("retry compilation refused: {reason}"))
                     }
                 };
-                // Screen lookup before re-taking the Objects lock:
-                // the registry lock is taken briefly with no Objects
-                // lock held (the waiting loop's lock order).
-                let screen_pending = promoted.is_none() && dxil_pipeline_is_screen(objects, a.rdx);
+                let screen_pending = promoted.is_none() && pipeline_is_screen;
                 let mut o = objects.lock().unwrap();
                 if let Some(handle) = promoted {
                     let promoted_live = o.0.get(&a.rdx).is_some_and(|p| {
@@ -1488,6 +1790,7 @@ fn dxil_method(
                     });
                     if promoted_live {
                         dxil_clear_pending_screen(a.rcx);
+                        dxil_clear_pending_drop(a.rcx);
                         let list = o.0.get_mut(&a.rcx).unwrap();
                         list.dxil_mode = false;
                         list.dxil_suppressed = false;
@@ -1505,9 +1808,14 @@ fn dxil_method(
                 } else {
                     reason
                 };
+                let drop_scope = if per_draw_pending && promoted.is_none() {
+                    "per-draw-pending"
+                } else {
+                    "whole-list"
+                };
                 dxil_drop_trace(&DXIL_DEFERRED_BIND_DROPS, |total| {
                     format!(
-                        "[SLOT86-DEFERRED-BIND] list={:#x} pipeline={:#x} dropped reason={reason} total={total}",
+                        "[SLOT86-DEFERRED-BIND] list={:#x} pipeline={:#x} dropped scope={drop_scope} reason={reason} total={total}",
                         a.rcx, a.rdx
                     )
                 });
@@ -1527,17 +1835,36 @@ fn dxil_method(
                 // its long wait (counted loudly in
                 // `dxil_retry_deferred_waiting` and re-queued there
                 // for its next bind) is remembered against this list
-                // so its suppressed draws below are attributed to
-                // the screen class.
+                // so its dropped draws below are attributed to the
+                // screen class.
                 if screen_pending {
                     dxil_note_pending_screen(a.rcx, a.rdx);
                 }
                 let list = o.0.get_mut(&a.rcx).unwrap();
                 list.dxil_mode = false;
-                list.dxil_suppressed = true;
+                if per_draw_pending && promoted.is_none() {
+                    // Pending-compile expiry: drop only draws for this
+                    // pipeline on this list. Do NOT set
+                    // `dxil_suppressed` -- that flag kills every draw
+                    // on the list until a successful rebind, including
+                    // draws bound to other compiled pipelines. The
+                    // per-draw record is consumed by `ListDxilDraw`
+                    // below (this file); `ListDrawIndexed` in
+                    // `list_batch.rs` needs the same check as the
+                    // documented follow-up (see `DXIL_PENDING_DROP_BY_LIST`).
+                    dxil_note_pending_drop(a.rcx, a.rdx);
+                    list.dxil_suppressed = false;
+                } else {
+                    // Terminal for this attempt: whole-list suppression
+                    // exactly as before, superseding any earlier
+                    // per-draw pending record for this list.
+                    dxil_clear_pending_drop(a.rcx);
+                    list.dxil_suppressed = true;
+                }
                 return Ok(0);
             };
             dxil_clear_pending_screen(a.rcx);
+            dxil_clear_pending_drop(a.rcx);
             let list = o.0.get_mut(&a.rcx).unwrap();
             list.dxil_mode = true;
             list.dxil_suppressed = false;
@@ -1766,6 +2093,45 @@ fn dxil_method(
             if rect_topology {
                 dxil_rect_count(&DXIL_RECT_DRAWS_ATTEMPTED, "draw-attempted", a.rcx);
             }
+            // Per-draw pending drop (see `DXIL_PENDING_DROP_BY_LIST`):
+            // this list's last deferred bind expired still
+            // pending-compile, so a draw arriving now is for that
+            // pipeline. Drop only this draw, counted loudly, instead
+            // of recording it against whatever pipeline state preceded
+            // the failed bind. The list is not whole-list suppressed,
+            // so a later successful bind records normally again; the
+            // record is cleared by every successful bind (above) and
+            // filtered/cleared here when the pipeline is no longer a
+            // deferred pipeline on this device.
+            let pending_recorded = dxil_pending_drop(a.rcx);
+            let pending_pipeline = pending_recorded.filter(|&pipeline| {
+                o.0.get(&pipeline)
+                    .is_some_and(|p| p.kind == Kind::DxilPipeline && p.parent == Some(device))
+            });
+            if pending_recorded.is_some() && pending_pipeline.is_none() {
+                dxil_clear_pending_drop(a.rcx);
+            }
+            if let Some(pipeline) = pending_pipeline {
+                if rect_topology {
+                    dxil_rect_count(&DXIL_RECT_DRAWS_DROPPED, "draw-dropped-pending", a.rcx);
+                }
+                if dxil_pending_screen(a.rcx) == Some(pipeline) {
+                    dxil_screen_draw_count(
+                        &DXIL_SCREEN_DRAWS_DROPPED,
+                        "draw-pending-drop",
+                        a.rcx,
+                        pipeline,
+                        "screen pipeline pending-compile; pipeline queued for next bind",
+                    );
+                }
+                dxil_drop_trace(&DXIL_PENDING_DRAW_DROPS, |total| {
+                    format!(
+                        "[PHOENIX-LIST-DRAW-DROP] list={:#x} reason=pending-pipeline-bind-expiry pipeline={pipeline:#x} total={total}",
+                        a.rcx
+                    )
+                });
+                return Ok(0);
+            }
             if dxil_suppressed || multi_target {
                 if rect_topology {
                     dxil_rect_count(&DXIL_RECT_DRAWS_DROPPED, "draw-dropped-suppressed", a.rcx);
@@ -1926,11 +2292,11 @@ mod bind_wait_budget_tests {
         // Compute/bake class: never tightened, at any ordinal, present
         // count, or waiter burst.
         assert_eq!(
-            dxil_bind_wait_budget(1, 0, 1, true, false),
+            dxil_bind_wait_budget(1, 0, 1, true, false, true, true),
             DXIL_BIND_WAIT_LONG
         );
         assert_eq!(
-            dxil_bind_wait_budget(100_000, 100_000, 999, true, false),
+            dxil_bind_wait_budget(100_000, 100_000, 999, true, false, true, true),
             DXIL_BIND_WAIT_LONG
         );
     }
@@ -1941,19 +2307,19 @@ mod bind_wait_budget_tests {
         // burst-tightened -- the long wait holds at any ordinal,
         // present count, or waiter burst, quiet or bursting.
         assert_eq!(
-            dxil_bind_wait_budget(1, 0, 1, false, true),
+            dxil_bind_wait_budget(1, 0, 1, false, true, true, true),
             DXIL_BIND_WAIT_LONG
         );
         assert_eq!(
-            dxil_bind_wait_budget(301, 300, 9, false, true),
+            dxil_bind_wait_budget(301, 300, 9, false, true, true, true),
             DXIL_BIND_WAIT_LONG
         );
         assert_eq!(
-            dxil_bind_wait_budget(100_000, 100_000, 999, false, true),
+            dxil_bind_wait_budget(100_000, 100_000, 999, false, true, true, true),
             DXIL_BIND_WAIT_LONG
         );
         assert_eq!(
-            dxil_bind_wait_budget(100_000, 100_000, 999, true, true),
+            dxil_bind_wait_budget(100_000, 100_000, 999, true, true, true, true),
             DXIL_BIND_WAIT_LONG
         );
     }
@@ -1963,41 +2329,201 @@ mod bind_wait_budget_tests {
         // First 300 waits with fewer than 300 presents: grace, even in
         // a waiter burst (tightening is a post-grace policy).
         assert_eq!(
-            dxil_bind_wait_budget(1, 0, 1, false, false),
+            dxil_bind_wait_budget(1, 0, 1, false, false, false, false),
             DXIL_BIND_WAIT_LONG
         );
         assert_eq!(
-            dxil_bind_wait_budget(300, 299, 99, false, false),
+            dxil_bind_wait_budget(300, 299, 99, false, false, false, false),
             DXIL_BIND_WAIT_LONG
         );
     }
 
     #[test]
     fn grace_ends_on_either_signal_and_then_quiet_or_burst_applies() {
-        // Bind-count bound passed (presents still 0): tightened.
+        // Bind-count bound passed (presents still 0, no unpresented
+        // burst): tightened.
         assert_eq!(
-            dxil_bind_wait_budget(301, 0, 8, false, false),
+            dxil_bind_wait_budget(301, 0, 8, false, false, false, false),
             Duration::from_millis(25)
         );
         assert_eq!(
-            dxil_bind_wait_budget(301, 0, 9, false, false),
+            dxil_bind_wait_budget(301, 0, 9, false, false, false, false),
             Duration::from_millis(10)
         );
-        // Present-count bound reached first (few deferred binds):
-        // tightened the same way.
+        // Present-count bound reached first (few deferred binds, no
+        // burst): tightened the same way -- the old 300-present cliff
+        // now applies only without a still-unpresented burst (next test).
         assert_eq!(
-            dxil_bind_wait_budget(1, 300, 8, false, false),
+            dxil_bind_wait_budget(1, 300, 8, false, false, false, false),
             Duration::from_millis(25)
         );
         assert_eq!(
-            dxil_bind_wait_budget(1, 300, 9, false, false),
+            dxil_bind_wait_budget(1, 300, 9, false, false, false, false),
             Duration::from_millis(10)
         );
         // Boundary: exactly 8 concurrent waiters is quiet, not burst.
         assert_eq!(
-            dxil_bind_wait_budget(10_000, 10_000, 8, false, false),
+            dxil_bind_wait_budget(10_000, 10_000, 8, false, false, false, false),
             Duration::from_millis(25)
         );
+    }
+
+    #[test]
+    fn burst_grace_survives_the_present_cliff_until_a_large_frame_or_the_caps() {
+        // Past both legacy bounds (300 binds / 300 presents) with a
+        // creation burst still unpresented and no large frame yet:
+        // the long wait holds -- the 300-present cliff no longer
+        // ends grace mid-burst, even in a waiter burst.
+        assert_eq!(
+            dxil_bind_wait_budget(301, 300, 99, false, false, false, true),
+            DXIL_BIND_WAIT_LONG
+        );
+        assert_eq!(
+            dxil_bind_wait_budget(1, 301, 99, false, false, false, true),
+            DXIL_BIND_WAIT_LONG
+        );
+        // At the absolute caps the burst grace still holds; one past
+        // either cap it ends (no infinite wait), quiet/burst applies.
+        assert_eq!(
+            dxil_bind_wait_budget(3000, 3000, 9, false, false, false, true),
+            DXIL_BIND_WAIT_LONG
+        );
+        assert_eq!(
+            dxil_bind_wait_budget(3001, 3000, 8, false, false, false, true),
+            Duration::from_millis(25)
+        );
+        assert_eq!(
+            dxil_bind_wait_budget(3000, 3001, 9, false, false, false, true),
+            Duration::from_millis(10)
+        );
+        // First large frame observed: grace ends at once, legacy and
+        // extended alike, even at low legacy counts with a burst live.
+        assert_eq!(
+            dxil_bind_wait_budget(1, 1, 8, false, false, true, true),
+            Duration::from_millis(25)
+        );
+        assert_eq!(
+            dxil_bind_wait_budget(301, 300, 9, false, false, true, true),
+            Duration::from_millis(10)
+        );
+        assert_eq!(DXIL_BIND_WAIT_GRACE_ABS_BINDS, 3000);
+        assert_eq!(DXIL_BIND_WAIT_GRACE_ABS_PRESENTS, 3000);
+    }
+
+    #[test]
+    fn burst_tracker_keeps_grace_through_small_presents_and_ends_at_a_large_frame() {
+        let mut tracker = DxilBurstGraceTracker::default();
+        // Pre-present creation burst on the first observation.
+        assert_eq!(tracker.observe(0, 0, 0), (false, false));
+        assert_eq!(tracker.observe(0, 31, 0), (false, false));
+        assert_eq!(tracker.observe(0, 32, 0), (false, true));
+        // Many small presents, each still creating a burst chunk:
+        // never large (2 draws/present), burst stays unpresented.
+        let mut pipelines = 32u64;
+        let mut draws = 0u64;
+        for present in 1..=400u64 {
+            pipelines += 100;
+            draws += 2;
+            assert_eq!(
+                tracker.observe(present, pipelines, draws),
+                (false, true),
+                "present={present}"
+            );
+        }
+        // One large present (300 finalized draws) ends grace; the
+        // tracker keeps reporting it on later small presents. (No
+        // new pipelines arrived at this observation, so the burst
+        // excess over the new baseline is zero.)
+        assert_eq!(tracker.observe(401, pipelines, draws + 300), (true, false));
+        assert_eq!(tracker.current(), (true, false));
+        // A steady trickle after a present is not a burst.
+        let mut steady = DxilBurstGraceTracker::default();
+        assert_eq!(steady.observe(10, 1000, 5000), (false, false));
+        assert_eq!(steady.observe(11, 1001, 5002), (false, false));
+        // Several presents between observations average out: 10 tiny
+        // frames (10 draws total) are not large; one 300-draw frame
+        // observed singly is.
+        let mut averaged = DxilBurstGraceTracker::default();
+        assert_eq!(averaged.observe(0, 0, 0), (false, false));
+        assert_eq!(averaged.observe(10, 0, 10), (false, false));
+        assert_eq!(averaged.observe(11, 0, 310), (true, false));
+        // Counter regression (new context) rebaselines and clears
+        // the large-frame verdict.
+        assert_eq!(averaged.observe(0, 5, 0), (false, false));
+    }
+
+    #[test]
+    fn pending_expiry_drops_per_draw_terminal_refusals_suppress_the_list() {
+        use Slot86RetryOutcome as O;
+        // Wait expired still pending-compile (in flight) or still
+        // waiting for retry admission: per-draw only.
+        assert!(dxil_bind_drop_is_per_draw_pending(
+            &O::RefusedRecent,
+            true,
+            false
+        ));
+        assert!(dxil_bind_drop_is_per_draw_pending(
+            &O::BudgetExhausted,
+            false,
+            false
+        ));
+        assert!(dxil_bind_drop_is_per_draw_pending(
+            &O::BudgetExhausted,
+            true,
+            true
+        ));
+        // Screen binds return these only at their long-wait deadline
+        // (guard/failed outcomes are waited out): pending expiry.
+        assert!(dxil_bind_drop_is_per_draw_pending(
+            &O::RefusedRecent,
+            false,
+            true
+        ));
+        assert!(dxil_bind_drop_is_per_draw_pending(
+            &O::Failed("refused".into()),
+            false,
+            true
+        ));
+        // Timestamp guard with nothing in flight and an ordinary
+        // failed compile: terminal for this attempt, whole-list.
+        assert!(!dxil_bind_drop_is_per_draw_pending(
+            &O::RefusedRecent,
+            false,
+            false
+        ));
+        assert!(!dxil_bind_drop_is_per_draw_pending(
+            &O::Failed("refused".into()),
+            true,
+            false
+        ));
+        // Permanent refusal and promotion are never per-draw pending
+        // drops, even with a claim reading in flight / screen class.
+        assert!(!dxil_bind_drop_is_per_draw_pending(
+            &O::RefusedPermanent("nope".into()),
+            true,
+            true
+        ));
+        assert!(!dxil_bind_drop_is_per_draw_pending(
+            &O::Promoted(GraphicsHandle::NULL),
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn pending_drop_map_tracks_and_clears_per_list() {
+        const LIST: u64 = 0xf000_0031;
+        const PIPELINE: u64 = 0xf000_0032;
+        dxil_clear_pending_drop(LIST);
+        assert_eq!(dxil_pending_drop(LIST), None);
+        dxil_note_pending_drop(LIST, PIPELINE);
+        assert_eq!(dxil_pending_drop(LIST), Some(PIPELINE));
+        // A later pending bind on the same list replaces the record;
+        // a successful bind (or terminal refusal) clears it.
+        dxil_note_pending_drop(LIST, PIPELINE + 1);
+        assert_eq!(dxil_pending_drop(LIST), Some(PIPELINE + 1));
+        dxil_clear_pending_drop(LIST);
+        assert_eq!(dxil_pending_drop(LIST), None);
     }
 
     #[test]

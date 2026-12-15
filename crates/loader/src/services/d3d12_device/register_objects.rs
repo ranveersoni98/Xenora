@@ -2745,9 +2745,39 @@ pub(super) fn register_objects(
     // list.rs:2970-2982, 3081-3083). COM ABI (verified from the former
     // handler's reads, unchanged): rcx=this, rdx=signature,
     // r8=max_count (u32), r9=arg_buffer, stack arg4=arg_offset,
-    // arg5=count_buffer (may be null), arg6=count_offset. There is no
-    // ExecuteIndirectX slot or trailing-flags ABI in-tree, so none is
-    // invented here: `flags` records verbatim as 0 from this ABI.
+    // arg5=count_buffer (may be null), arg6=count_offset.
+    //
+    // ExecuteIndirectX (prologue audit #3, item 2): NOT registered.
+    // A tree-wide search finds the name only in comments in this
+    // file and in the CHANGELOG entry recording that no such slot
+    // is admitted;
+    // unlike slots 59/61 above (and the evidenced X slots wired in
+    // `cxx_vt` below, e.g. CopyTextureRegionX/CopyResourceX at
+    // 85/83 and 86/84), nothing in-tree evidences an
+    // ExecuteIndirectX vtable slot number in either layout, nor
+    // its trailing-flags ABI (stack position, width, or semantics).
+    // Guessing a slot adjacent to 59/61 would misbind an unrelated
+    // guest call, so no `cxx_vt` entry and no handler are created
+    // here. Required to revisit: a cited slot in both layouts (or
+    // newer-only, stated which), the full argument list including
+    // the flags word, and confirmation of whether nonzero flags
+    // keep the existing counted-drop arm below or gain semantics.
+    // Until then `flags` records verbatim as 0 from this ABI.
+    //
+    // Mesh kind 10 and nonzero flags (item 3): unchanged. A mesh
+    // signature admitted at creation records here exactly like
+    // kinds 0/1/2/105 and counted-drops at execution
+    // (`dispatch-mesh-no-executor`); a nonzero recorded flags word
+    // likewise counted-drops (`indirect-flags-nonzero`), never
+    // silently ignored -- both arms live in
+    // `graphics/submit_sync.rs` and are not altered here. This
+    // handler passes flags=0 because slots 59/61 have no flags
+    // argument, so the nonzero arm is unreachable from COM until
+    // an evidenced X ABI supplies the word. Multi-argument/root-
+    // bound signatures likewise cannot reach here: creation
+    // refuses them (see `query_signature.rs`), so they have no
+    // validated descriptor for the lookup below.
+    //
     // The call records verbatim (`cmd_execute_indirect`, bound pipeline
     // snapshot included) and answers success; argument/count bytes are
     // read only at execution after prior work applied (GPU-side clamp
@@ -3130,7 +3160,10 @@ pub(super) fn register_objects(
         }
         // R4 slot 61 (ExecuteIndirect), newer only: the >=59 shift puts
         // it at 61 (larp list.rs:2973-2983, 3083); same handler as
-        // desktop slot 59, now recording verbatim.
+        // desktop slot 59, now recording verbatim. No
+        // ExecuteIndirectX slot is wired beside it: its slot number
+        // and trailing-flags ABI are not evidenced in-tree (see the
+        // slot-59 note above).
         cxx_vt[61] = trampoline(registry, "ListExecuteIndirect");
         // R4 slot 101 (DriverHintX), newer only: larp returns 0.
         {

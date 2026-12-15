@@ -249,6 +249,10 @@ extern "C" fn watch_inline_load(_ctx: *mut BlockContext, ea: u64, value: u64, si
     value
 }
 
+extern "C" fn watch_inline_store(_ctx: *mut BlockContext, ea: u64, value: u64, size: u64) {
+    watch_access("store", ea, &value.to_le_bytes()[..size as usize]);
+}
+
 /// Number of fallback instruction classes in the opt-in histogram below.
 pub const FALLBACK_HISTOGRAM_CLASSES: usize = 15;
 
@@ -368,12 +372,16 @@ struct BlockContext {
     vector_scratch: [u128; 2],
     /// Single-entry inline-load cache: the one dense region
     /// `[fast_guest_base, fast_guest_end)` last proven readable by
-    /// [`fast_load_probe`], its host base pointer, and the block epoch the
-    /// proof was made in. Translated loads compare against these words and
-    /// load directly on a hit; see [`fast_load_probe`] for why the host
-    /// pointer stays valid for the rest of the epoch. Zero-initialised, which
-    /// can never match: a real epoch is never 0 or [`STOPPED_EPOCH`], and the
-    /// empty range rejects every address.
+    /// [`fast_load_probe`] (or writable by [`fast_store_probe`]), its host
+    /// base pointer, and the block epoch the proof was made in. Translated
+    /// loads compare against these words and load directly on a hit; see
+    /// [`fast_load_probe`] for why the host pointer stays valid for the
+    /// rest of the epoch. For inline stores bit 63 of `fast_host_base`
+    /// ([`FAST_WRITABLE_BIT`], defined with the emitter) additionally marks
+    /// the region proven writable in this epoch: a load refill overwrites
+    /// the whole word and so clears the mark, and a hit store requires it.
+    /// Zero-initialised, which can never match: a real epoch is never 0 or
+    /// [`STOPPED_EPOCH`], and the empty range rejects every address.
     fast_guest_base: u64,
     fast_guest_end: u64,
     fast_host_base: u64,
@@ -1083,6 +1091,10 @@ extern "C" fn fast_load_probe(ctx: *mut BlockContext, address: u64, size: u64) -
         {
             (*ctx).fast_guest_base = guest_base;
             (*ctx).fast_guest_end = guest_end;
+            // A load proof is not a write proof: overwriting the whole word
+            // clears [`FAST_WRITABLE_BIT`], so an inline store to this span
+            // must take the store probe/helper until a successful store
+            // re-marks it.
             (*ctx).fast_host_base = host_base as u64;
             (*ctx).fast_epoch = (*ctx).epoch;
             // The span lies inside the dense allocation, so the unaligned
@@ -1111,6 +1123,107 @@ extern "C" fn fast_load_probe(ctx: *mut BlockContext, address: u64, size: u64) -
                 fault(ctx, ExitReason::MemoryFault(e));
                 0
             }
+        }
+    }
+}
+
+/// Host base pointer and guest span of the single dense region that wholly
+/// contains `[address, address + size)` and is proven writable for it: the
+/// writable analogue of [`GuestMemory::dense_read_span`], built from the
+/// primitives this module may use. `dense_read_span` supplies the one dense
+/// non-guard region containing the span (and its backing pointer);
+/// `can_write` then re-walks the resolver for exactly that span, whose
+/// first piece is that same region, so a successful check proves the
+/// pointer returned is the backing a checked write would land on. A
+/// write-only dense region fails the read half and returns `None` here:
+/// the caller then takes the checked fallback, which writes it correctly,
+/// just without caching an inline proof. Sparse, guard, straddling and
+/// read-only spans likewise return `None`.
+fn dense_write_span(
+    memory: &GuestMemory,
+    address: u64,
+    size: u64,
+) -> Option<(*const u8, u64, u64)> {
+    let (host_base, guest_base, guest_end) = memory.dense_read_span(address, size)?;
+    let size = usize::try_from(size).ok()?;
+    memory
+        .can_write(address, size)
+        .then_some((host_base, guest_base, guest_end))
+}
+
+/// Probe and store for an eligible inline scalar store (see
+/// `Emitter::emit_inline_store`): the emitted code has already computed the
+/// effective address in X1 and the value in X2 and missed the
+/// epoch/writable/span/code-hull check, so this helper performs the access
+/// exactly as the `write_u*_helper` for `size` would — same helper-call
+/// accounting, same already-recorded-exit shortcut, same canonical-address
+/// fault, [`note_store`] before the write (so a store touching a cached
+/// code page stops the epoch before anything is cached or marked), and on
+/// any failure the same `ExitReason::MemoryFault` naming the same first
+/// bad byte. When the whole span lies in one writable dense region (see
+/// [`dense_write_span`]) and the epoch is live, it fills the cached-region
+/// words in the current epoch with the writable mark set in
+/// `fast_host_base` bit 63, writes the bytes in place through the host
+/// pointer, and reports the store to the counted guest-write scope
+/// exactly as the checked write path does. Every other shape takes the
+/// checked guest write unchanged and caches nothing, so a faulting or
+/// non-dense store can never leave an inline proof behind. The emitted
+/// code re-stamps the mark after a successful return (see
+/// `Emitter::emit_store_writable_mark`); the mark set here covers the
+/// store that filled the cache.
+///
+/// `value` arrives in X2 and `size` in X3 (1, 2, 4 or 8). The argument
+/// order mirrors the ordinary store helpers' `(ctx, address, value)` with
+/// the width appended, as in [`fast_load_probe`]'s `(ctx, address, size)`.
+extern "C" fn fast_store_probe(ctx: *mut BlockContext, address: u64, value: u64, size: u64) {
+    debug_assert!(matches!(size, 1 | 2 | 4 | 8));
+    unsafe {
+        note_guest_memory_call(ctx);
+        if (*ctx).exit_reason.is_some() {
+            return;
+        }
+        if !check_guest_address(ctx, address, size as u8) {
+            return;
+        }
+        note_store(ctx, address, size);
+        let mem = &mut *(*ctx).memory_ptr;
+        if (*ctx).epoch != STOPPED_EPOCH
+            && let Some((host_base, guest_base, guest_end)) =
+                dense_write_span(mem, address, size)
+        {
+            (*ctx).fast_guest_base = guest_base;
+            (*ctx).fast_guest_end = guest_end;
+            (*ctx).fast_host_base = (host_base as u64) | FAST_WRITABLE_BIT;
+            (*ctx).fast_epoch = (*ctx).epoch;
+            // The span lies inside the dense allocation, so the unaligned
+            // write is in bounds; guest and host are both little-endian.
+            let ptr = host_base.add((address - guest_base) as usize);
+            match size {
+                1 => (ptr as *mut u8).write_unaligned(value as u8),
+                2 => (ptr as *mut u16).write_unaligned(value as u16),
+                4 => (ptr as *mut u32).write_unaligned(value as u32),
+                _ => (ptr as *mut u64).write_unaligned(value),
+            }
+            // The checked write paths report successful stores to the
+            // counted guest-write scope from inside `GuestMemory`; this
+            // in-place write bypasses them, so report it here.
+            crate::graphics::note_cpu_store(mem, address, size as usize);
+            watch_inline_store(ctx, address, value, size);
+            return;
+        }
+        // Not one dense writable span (unmapped, read-only, guard, sparse,
+        // straddling regions, a stopped epoch, or a code-page touch the
+        // `note_store` above just stopped): the checked guest write
+        // reproduces the ordinary store helper's fault exactly.
+        let result = match size {
+            1 => mem.guest_write_u8(address, value as u8),
+            2 => mem.guest_write_u16(address, value as u16),
+            4 => mem.guest_write_u32(address, value as u32),
+            _ => mem.guest_write_u64(address, value),
+        };
+        match result {
+            Ok(()) => watch_inline_store(ctx, address, value, size),
+            Err(e) => fault(ctx, ExitReason::MemoryFault(e)),
         }
     }
 }
@@ -1257,6 +1370,178 @@ mod fast_load_probe_tests {
         assert_eq!(fast_load_probe(&mut ctx, 0x2000, 1), 9);
         assert_eq!(ctx.fast_epoch, 0);
         assert_eq!(ctx.exit_reason, None);
+    }
+
+    #[test]
+    fn store_probe_writes_marks_writable_and_caches_the_span() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(
+                0x2000,
+                16,
+                MemoryPermissions::READ_WRITE,
+                &[0u8; 16],
+            )
+            .unwrap();
+        // The writable span proof covers the whole dense region.
+        let (host_base, guest_base, guest_end) =
+            dense_write_span(&memory, 0x2002, 4).expect("dense writable span");
+        assert_eq!((guest_base, guest_end), (0x2000, 0x2010));
+        assert!(!host_base.is_null());
+
+        let mut ctx = ctx_for(&mut memory);
+        fast_store_probe(&mut ctx, 0x2002, 0xAABB_CCDD, 4);
+        assert_eq!(ctx.faulted, 0);
+        assert_eq!(ctx.exit_reason, None);
+        assert_eq!(ctx.guest_memory_calls, 1);
+        assert_eq!(ctx.fast_guest_base, 0x2000);
+        assert_eq!(ctx.fast_guest_end, 0x2010);
+        assert_eq!(ctx.fast_epoch, 7);
+        assert_ne!(ctx.fast_host_base & FAST_WRITABLE_BIT, 0);
+        assert_ne!(ctx.fast_host_base & !FAST_WRITABLE_BIT, 0);
+        assert_eq!(memory.read_u32(0x2002).unwrap(), 0xAABB_CCDD);
+
+        // A later load refill of the same span clears the writable mark:
+        // the refill overwrites the whole host-base word.
+        assert_eq!(fast_load_probe(&mut ctx, 0x2002, 4), 0xAABB_CCDD);
+        assert_eq!(ctx.fast_host_base & FAST_WRITABLE_BIT, 0);
+    }
+
+    #[test]
+    fn store_probe_write_only_region_writes_without_caching() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(
+                0x2000,
+                16,
+                MemoryPermissions {
+                    read: false,
+                    write: true,
+                    execute: false,
+                },
+            )
+            .unwrap();
+        // No read proof, hence no dense write span to cache; the checked
+        // fallback must still land the store.
+        assert!(dense_write_span(&memory, 0x2000, 4).is_none());
+        let mut ctx = ctx_for(&mut memory);
+        fast_store_probe(&mut ctx, 0x2000, 0x1122_3344_5566_7788, 8);
+        assert_eq!(ctx.faulted, 0);
+        assert_eq!(ctx.exit_reason, None);
+        assert_eq!(ctx.fast_epoch, 0);
+        assert_eq!(ctx.fast_host_base & FAST_WRITABLE_BIT, 0);
+        assert_eq!(
+            memory.read_u64_bypass(0x2000).unwrap(),
+            0x1122_3344_5566_7788
+        );
+    }
+
+    #[test]
+    fn store_probe_faults_exactly_like_the_store_helpers() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(
+                0x2000,
+                16,
+                MemoryPermissions::READ_ONLY,
+                &[7u8; 16],
+            )
+            .unwrap();
+        memory
+            .map_region(0x3000, 4, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_u32(0x3000, 0xDEAD_BEEF).unwrap();
+        let mut ctx = ctx_for(&mut memory);
+
+        // Unmapped: the fault names the access address.
+        fast_store_probe(&mut ctx, 0x9000, 1, 8);
+        assert_eq!(ctx.faulted, 1);
+        assert_eq!(
+            ctx.exit_reason,
+            Some(ExitReason::MemoryFault(
+                MemoryError::UnmappedAddress(0x9000)
+            ))
+        );
+        assert_eq!(ctx.fast_epoch, 0);
+
+        // Writable span straddling the end of the 4-byte region at 0x3000:
+        // the fault names the first byte past the region and the first
+        // piece is left untouched, as the resolver checks the whole span.
+        ctx.exit_reason = None;
+        ctx.faulted = 0;
+        fast_store_probe(&mut ctx, 0x3002, 0xFFFF_FFFF, 4);
+        assert_eq!(
+            ctx.exit_reason,
+            Some(ExitReason::MemoryFault(
+                MemoryError::UnmappedAddress(0x3004)
+            ))
+        );
+        assert_eq!(memory.read_u32(0x3000).unwrap(), 0xDEAD_BEEF);
+        assert_eq!(ctx.fast_host_base & FAST_WRITABLE_BIT, 0);
+
+        // Read-only region: a permission fault naming "write", no mark.
+        ctx.exit_reason = None;
+        ctx.faulted = 0;
+        fast_store_probe(&mut ctx, 0x2000, 1, 4);
+        assert_eq!(
+            ctx.exit_reason,
+            Some(ExitReason::MemoryFault(
+                MemoryError::PermissionViolation {
+                    address: 0x2000,
+                    required: "write",
+                }
+            ))
+        );
+        assert_eq!(ctx.fast_epoch, 0);
+        assert_eq!(memory.read_u32(0x2000).unwrap(), 0x0707_0707);
+    }
+
+    #[test]
+    fn store_probe_never_caches_or_marks_in_a_stopped_epoch() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(
+                0x2000,
+                16,
+                MemoryPermissions::READ_WRITE,
+                &[9u8; 16],
+            )
+            .unwrap();
+        let mut ctx = ctx_for(&mut memory);
+        ctx.epoch = STOPPED_EPOCH;
+        fast_store_probe(&mut ctx, 0x2000, 0x34, 1);
+        // The store itself still runs through the checked fallback.
+        assert_eq!(ctx.exit_reason, None);
+        assert_eq!(memory.read_u8(0x2000).unwrap(), 0x34);
+        assert_eq!(ctx.fast_epoch, 0);
+        assert_eq!(ctx.fast_host_base & FAST_WRITABLE_BIT, 0);
+    }
+
+    #[test]
+    fn store_probe_to_a_code_page_stops_the_epoch_without_marking() {
+        let code_page_runs = [(0x2, 0x3)];
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(
+                0x2000,
+                16,
+                MemoryPermissions::READ_WRITE,
+                &[0u8; 16],
+            )
+            .unwrap();
+        let mut ctx = ctx_for(&mut memory);
+        ctx.code_start = 0x2000;
+        ctx.code_end = 0x2010;
+        ctx.code_pages = code_page_runs.as_ptr();
+        ctx.code_page_runs = code_page_runs.len();
+        fast_store_probe(&mut ctx, 0x2000, 0xAABB_CCDD, 4);
+        // The store lands (self-modifying code is architecturally a plain
+        // store), but the epoch stops before any cache/mark is installed,
+        // exactly as `note_store` stops it for the store helpers.
+        assert_eq!(memory.read_u32(0x2000).unwrap(), 0xAABB_CCDD);
+        assert_eq!(ctx.epoch, STOPPED_EPOCH);
+        assert_eq!(ctx.fast_epoch, 0);
+        assert_eq!(ctx.fast_host_base & FAST_WRITABLE_BIT, 0);
     }
 
     fn decode_one(code: &[u8]) -> Insn {

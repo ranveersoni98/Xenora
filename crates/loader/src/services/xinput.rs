@@ -95,6 +95,15 @@ struct Slot {
     state: XInputControllerState,
     published_at_us: u64,
     publication_ordinal: u64,
+    /// Highest publication ordinal handed to the guest by a successful
+    /// read (`XInputGetState` / GameInput gamepad readings) for this
+    /// slot. `0` means never read: publication ordinals start at 1.
+    /// Monotonic per slot — a backward temporal/adjacent GameInput
+    /// walk to an older reading never moves it backwards, and a
+    /// disconnect does not reset it (the next publication carries a
+    /// higher ordinal, so a stale ack still reads as unread). The
+    /// 128-per-slot publication history is unaffected.
+    last_read_ordinal: u64,
     vibration_sequence: u32,
     vibration_supported: bool,
     battery: Option<XInputBatteryState>,
@@ -208,6 +217,18 @@ impl Slots {
             history.pop_front();
         }
         history.push_back(publication);
+    }
+
+    /// Record that the guest successfully read the publication with
+    /// `ordinal` on `index`: advance the slot's read ack to at least
+    /// that ordinal. Never moves backwards (see `Slot::last_read_ordinal`).
+    fn mark_read(&mut self, index: usize, ordinal: u64) {
+        let slot = &mut self.controllers[index];
+        slot.last_read_ordinal = slot.last_read_ordinal.max(ordinal);
+    }
+
+    fn last_read_ordinal(&self, index: usize) -> u64 {
+        self.controllers[index].last_read_ordinal
     }
 }
 
@@ -395,6 +416,49 @@ impl ServicesState {
         })
     }
 
+    /// The highest publication ordinal the guest has actually read
+    /// (acknowledged) for `slot` through a successful `XInputGetState`
+    /// (including the ordinal-100 `GetStateEx` form) or a successful
+    /// GameInput gamepad reading handed out by `publish_reading`
+    /// (`GetCurrentReading`, and the next/previous/temporal walks that
+    /// share it). Publication alone does not advance it: it stays at
+    /// the previously read ordinal when a changed snapshot is
+    /// published, until the guest reads again, and an unchanged
+    /// republication carries the same publication ordinal, so the ack
+    /// does not change either. It never moves backwards on a walk to
+    /// an older reading, and it persists across a disconnect (the next
+    /// publication's higher ordinal then shows as unread).
+    ///
+    /// `0` means the guest has never successfully read this slot (the
+    /// first publication ordinal is 1) and is also returned for a slot
+    /// index outside the documented 0..4 range. Keyboard GameInput
+    /// readings carry no slot and do not advance any slot's ack.
+    pub fn last_read_ordinal(&self, slot: u32) -> u64 {
+        if slot >= XUSER_MAX_COUNT {
+            return 0;
+        }
+        self.xinput.lock().unwrap().last_read_ordinal(slot as usize)
+    }
+
+    /// Alias for [`ServicesState::last_read_ordinal`] matching the
+    /// `xinput_*` prefix of the other host-side slot accessors
+    /// (`xinput_vibration`, `set_xinput_controller`).
+    pub fn xinput_last_read_ordinal(&self, slot: u32) -> u64 {
+        self.last_read_ordinal(slot)
+    }
+
+    /// Record a successful guest read of publication `ordinal` on
+    /// `slot` (a usize slot index, as used by `XInputPublication`).
+    /// GameInput's `publish_reading` calls this once the reading has
+    /// been handed to the guest; `XInputGetState` records through
+    /// `Slots::mark_read` directly after its write succeeds.
+    pub(super) fn xinput_mark_read(&self, slot: usize, ordinal: u64) {
+        if slot as u32 >= XUSER_MAX_COUNT {
+            return;
+        }
+        self.xinput.lock().unwrap().mark_read(slot, ordinal);
+    }
+
     /// Read the latest vibration command accepted for a slot. The sequence
     /// increments for every accepted command, including repeated motor values.
     pub fn xinput_vibration(&self, index: u32) -> Option<(u32, u16, u16, bool)> {
@@ -567,8 +631,17 @@ fn get_state(
     if index >= XUSER_MAX_COUNT || output == 0 || !memory.can_write(output, XINPUT_STATE_BYTES) {
         return ERROR_BAD_ARGUMENTS;
     }
-    let Some((packet, state)) = slots.lock().unwrap().controllers[index as usize].get() else {
-        return ERROR_DEVICE_NOT_CONNECTED;
+    let (packet, state, read_ordinal) = {
+        let slots = slots.lock().unwrap();
+        let slot = &slots.controllers[index as usize];
+        let Some((packet, state)) = slot.get() else {
+            return ERROR_DEVICE_NOT_CONNECTED;
+        };
+        // Capture the publication ordinal under the same lock as the
+        // snapshot, so the read ack below names exactly the
+        // publication the guest was handed — never a newer one a
+        // racing host publication may install before the write.
+        (packet, state, slot.publication_ordinal)
     };
     // Microsoft documents neutral gamepad data while disabled but does not
     // define the packet number. Xenora chooses zero because the visible state
@@ -588,6 +661,14 @@ fn get_state(
     {
         return ERROR_BAD_ARGUMENTS;
     }
+    // The guest now holds this publication: acknowledge it (including
+    // the guide-masked and disabled-neutralized views, which are
+    // still reads of this publication). A failed write above, a
+    // disconnected slot, or rejected arguments never reach here.
+    slots
+        .lock()
+        .unwrap()
+        .mark_read(index as usize, read_ordinal);
     0
 }
 
@@ -1621,6 +1702,127 @@ mod tests {
             call(&registry, &mut memory, "xinputuap.dll", 0, 0x1200),
             u64::from(ERROR_DEVICE_NOT_CONNECTED)
         );
+    }
+
+    #[test]
+    fn last_read_ordinal_advances_only_on_change_and_tracks_guest_reads() {
+        let (state, registry) = fixture();
+        let mut memory = writable_memory();
+        // Never read: 0 for every slot and for out-of-range indices,
+        // through both accessor names.
+        for slot in 0..4 {
+            assert_eq!(state.last_read_ordinal(slot), 0, "slot={slot}");
+            assert_eq!(state.xinput_last_read_ordinal(slot), 0, "slot={slot}");
+        }
+        assert_eq!(state.last_read_ordinal(4), 0);
+        assert_eq!(state.last_read_ordinal(u32::MAX), 0);
+
+        let a = XInputControllerState {
+            buttons: 0x1000,
+            ..XInputControllerState::default()
+        };
+        assert!(state.set_xinput_controller(0, Some(a)));
+        let first = state.xinput_publication_slot(0).unwrap();
+        assert_eq!(first.ordinal, 1, "first publication ordinal");
+        assert_eq!(
+            state.last_read_ordinal(0),
+            0,
+            "publishing alone is not a read"
+        );
+
+        assert_eq!(call(&registry, &mut memory, "xinput1_4.dll", 0, 0x1200), 0);
+        assert_eq!(state.last_read_ordinal(0), first.ordinal);
+        assert_eq!(state.xinput_last_read_ordinal(0), first.ordinal);
+
+        // Unchanged republication: the publication ordinal does not
+        // move, and re-reading it leaves the ack where it was.
+        assert!(state.set_xinput_controller(0, Some(a)));
+        assert_eq!(
+            state.xinput_publication_slot(0).unwrap().ordinal,
+            first.ordinal
+        );
+        assert_eq!(call(&registry, &mut memory, "xinput1_4.dll", 0, 0x1200), 0);
+        assert_eq!(state.last_read_ordinal(0), first.ordinal);
+
+        // Changed snapshot: the publication ordinal advances, but the
+        // ack stays behind until the guest actually reads again.
+        let b = XInputControllerState {
+            buttons: 0x2000,
+            ..XInputControllerState::default()
+        };
+        assert!(state.set_xinput_controller(0, Some(b)));
+        let second = state.xinput_publication_slot(0).unwrap();
+        assert_eq!(second.ordinal, first.ordinal + 1);
+        assert_eq!(state.last_read_ordinal(0), first.ordinal);
+
+        // Failed reads do not acknowledge the new publication.
+        assert_eq!(
+            call(&registry, &mut memory, "xinput1_4.dll", 0, 0x1ff1),
+            u64::from(ERROR_BAD_ARGUMENTS)
+        );
+        assert_eq!(
+            call(&registry, &mut memory, "xinput1_4.dll", 4, 0x1200),
+            u64::from(ERROR_BAD_ARGUMENTS)
+        );
+        let mut read_only = GuestMemory::new();
+        read_only
+            .map_region(0x1000, 0x1000, MemoryPermissions::READ_ONLY)
+            .unwrap();
+        assert_eq!(
+            call(&registry, &mut read_only, "xinput1_4.dll", 0, 0x1200),
+            u64::from(ERROR_BAD_ARGUMENTS)
+        );
+        assert_eq!(
+            state.last_read_ordinal(0),
+            first.ordinal,
+            "no failed read may ack"
+        );
+
+        assert_eq!(call(&registry, &mut memory, "xinput1_4.dll", 0, 0x1200), 0);
+        assert_eq!(state.last_read_ordinal(0), second.ordinal);
+
+        // Acks are per slot: publishing and reading slot 1 leaves
+        // slot 0's ack untouched, and slot 1's ack starts at 0.
+        assert!(state.set_xinput_controller(1, Some(a)));
+        let slot1 = state.xinput_publication_slot(1).unwrap();
+        assert_eq!(slot1.ordinal, second.ordinal + 1);
+        assert_eq!(state.last_read_ordinal(1), 0);
+        assert_eq!(call(&registry, &mut memory, "xinput1_4.dll", 1, 0x1200), 0);
+        assert_eq!(state.last_read_ordinal(1), slot1.ordinal);
+        assert_eq!(state.last_read_ordinal(0), second.ordinal);
+
+        // The ack persists across a disconnect; a failed read while
+        // disconnected does not move it, and the reconnected slot's
+        // new publication (same bytes, new episode) is unread until
+        // the guest reads it.
+        assert!(state.set_xinput_controller(0, None));
+        assert_eq!(state.last_read_ordinal(0), second.ordinal);
+        assert_eq!(
+            call(&registry, &mut memory, "xinput1_4.dll", 0, 0x1200),
+            u64::from(ERROR_DEVICE_NOT_CONNECTED)
+        );
+        assert_eq!(state.last_read_ordinal(0), second.ordinal);
+        assert!(state.set_xinput_controller(0, Some(b)));
+        let reconnected = state.xinput_publication_slot(0).unwrap();
+        assert_eq!(reconnected.ordinal, slot1.ordinal + 1);
+        assert_eq!(state.last_read_ordinal(0), second.ordinal);
+        assert_eq!(call(&registry, &mut memory, "xinput1_4.dll", 0, 0x1200), 0);
+        assert_eq!(state.last_read_ordinal(0), reconnected.ordinal);
+
+        // The ordinal-100 GetStateEx form is the same read surface:
+        // it acknowledges the publication it hands out too.
+        let c = XInputControllerState {
+            buttons: 0x4000,
+            ..XInputControllerState::default()
+        };
+        assert!(state.set_xinput_controller(0, Some(c)));
+        let third = state.xinput_publication_slot(0).unwrap();
+        assert_eq!(state.last_read_ordinal(0), reconnected.ordinal);
+        assert_eq!(
+            call_state_ex(&registry, &mut memory, "xinput1_4.dll", 0, 0x1200),
+            Some(0)
+        );
+        assert_eq!(state.last_read_ordinal(0), third.ordinal);
     }
 
     #[test]

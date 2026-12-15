@@ -68,7 +68,9 @@
         assert_eq!(m.read_u16(info+10).unwrap(),2);
         assert_eq!(m.read_u64(info+24).unwrap(),0x80);
         assert_eq!(m.read_u16(info+34).unwrap(),8192);
-        assert_eq!(invoke(&mut m,PRIVATE,"SetStagingBufferSize",f,0,0,0),Ok(CIV_INVALIDARG));
+        // Queues exist but nothing has submitted yet: resizing the
+        // staging size (here the zero release) is still allowed.
+        assert_eq!(invoke(&mut m,PRIVATE,"SetStagingBufferSize",f,0,0,0),Ok(0));
         for handle in queues {
             assert_eq!(
                 invoke(&mut m,PRIVATE,"QueueRelease",handle,0,0,0),

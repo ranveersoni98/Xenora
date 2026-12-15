@@ -104,7 +104,18 @@ repeated live traces, no fix claimed). Next steps: trace which
 registration adapter should insert the fifth entry and why its
 found-object resolution or caller never fires, and confirm the
 `packcache:/install.dat` contents Xenora delivers match the
-archive bytes.
+archive bytes. Follow-up same night: the driver helper's phase
+sync (`0x1423ca960`) is *not* early-exited — the activation
+registry global (`0x149c3b740`) is populated once at startup and
+its state word leaves `-1` — but its phases poll phase semaphore
+handle `0x774` (global `[0x14a210cf8]`, created by `0x145ca7b50`
+alongside siblings) with zero-timeout waits thousands of times
+without a single release in any traced run. The blocking-wait
+stub for that handle is `0x1423ceeb0`; its only direct caller is
+the phase-completion path at `0x1423cf730`. Which producer should
+release the semaphore (and which Xenora service return it hinges
+on) is the next trace target; it is likely the same dispatch
+supply break as the graph freeze above, seen from the other side.
 
 ## Remaining work
 

@@ -201,7 +201,14 @@ the array at inner `+0x18` (`0x1c0153a0d0`) is builder output
 records (stride `0x30`, hash-like dwords), not a bucket array:
 no store-helper payloads and no `df7b0ec5` bytes land there
 during the fill. So the type-12 recursion's missing payload
-is not simply filed under a different bucket base.
+is not simply filed under a different bucket base. On the graph
+side, linker (`0x141903010`) callers census to the builder
+flag-walk cluster at `0x141ecb4c2`…`0x141ecbe0d` plus thunks at
+`0x140146e3a`…, and owner-global (`0x149844898`) references are
+submit/init calls only; no writer of the owner
+dependency-source fields was found in that census, consistent
+with the earlier finding that the dep-append path never fires
+for coupled nodes.
 Decoding the enumerator (`0x1409305d0` case 3 →
 `0x144ff08a0`, next-method `0x14074c9c0` →
 `0x14074c9e0`) shows it searches a holder hash table by

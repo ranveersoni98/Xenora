@@ -1166,6 +1166,168 @@ struct Barrier146Entry {
     scoped_uav: bool,
 }
 
+/// Refusal-suppression state for the slot-146 plan/apply paths below.
+///
+/// Measured root cause of the `[BARRIER146-LARP] scoped UAV ... refused:
+/// InvalidResourceHandle` flood (live `w2-nokeys.log`): the guest's
+/// 3840x2160 fmt28 render target is a *placed* resource
+/// (`CreatePlacedResourceX` at guest base `0x1c5d9a0000`, log line 7765;
+/// handle `{id: 1166, generation: 1}` from its first refusal at line
+/// 7885). Placement keeps native textures out of the generic
+/// `resources` store on purpose (`create_phoenix_v16_msaa`,
+/// pipelines.rs:572 "Keep these native textures OUT of the
+/// single-sample resource store") in the separate `phoenix_v16_msaa`
+/// registry, while `cmd_uav_barrier` (recording.rs:290) validates only
+/// against `resources` — unlike `cmd_resource_barrier`, which has an
+/// explicit `phoenix_v16_msaa` branch. So the Objects lookup in
+/// `barrier146_larp_plan` succeeds (no `unregistered resource` lines in
+/// the log) and every frame's scoped call deterministically refuses;
+/// the handle is live (it is the MSAA target, sampled-placed and
+/// present-resolve source in the same frames), not stale, and ids are
+/// never recycled (handles.rs:35-45), so generation/recycling cannot
+/// explain it. Tens of thousands of refusals for id 1166 were counted
+/// in the log during inspection and still growing. The established handler's global UAV
+/// barrier is already recorded for these calls, so a refused scoped
+/// barrier records nothing either way today.
+///
+/// This state makes that deterministic refusal cheap without changing
+/// any recorded command: the first refusal for a (context, handle)
+/// pair logs once and is remembered; later calls re-probe live generic
+/// membership (`resource_bytes`, the same map `cmd_uav_barrier`
+/// checks) and skip the call only while the handle is still absent
+/// from `resources`, so a handle that ever becomes generic is recorded
+/// again (and cleared). The proper root-cause fix belongs to the
+/// graphics layer — a `phoenix_v16_msaa` branch in `cmd_uav_barrier`
+/// (and the matching execution widen check in submit_sync.rs) —
+/// which is outside this file's BARRIER146 section; until then the
+/// scoped ordering for placed resources remains exactly what it is
+/// today: covered by the call-wide global barrier only. Plan-side and
+/// transition refusals are log-once per key (the calls/reads still
+/// run, so a later-valid plan or transition still records).
+/// Context-address keying follows the sampled-hash registry precedent
+/// (handles.rs `TexHashRegistry`): a key miss only re-logs/re-probes,
+/// it can never make a recorded stream differ.
+const BARRIER146_REFUSAL_CAP: usize = 4096;
+
+struct Barrier146RefusalState {
+    scoped_refused: std::collections::HashSet<(usize, GraphicsHandle)>,
+    logged: std::collections::HashSet<(u8, u64, u64)>,
+}
+
+impl Barrier146RefusalState {
+    fn new() -> Self {
+        Self {
+            scoped_refused: std::collections::HashSet::new(),
+            logged: std::collections::HashSet::new(),
+        }
+    }
+
+    fn clear_at_cap(&mut self) {
+        if self.scoped_refused.len() + self.logged.len() >= BARRIER146_REFUSAL_CAP {
+            self.scoped_refused.clear();
+            self.logged.clear();
+        }
+    }
+
+    /// True only the first time this (context, handle) is noted refused.
+    fn scoped_note(&mut self, context: usize, handle: GraphicsHandle) -> bool {
+        if !self.scoped_refused.contains(&(context, handle)) {
+            self.clear_at_cap();
+        }
+        self.scoped_refused.insert((context, handle))
+    }
+
+    fn scoped_known(&self, context: usize, handle: GraphicsHandle) -> bool {
+        self.scoped_refused.contains(&(context, handle))
+    }
+
+    fn scoped_clear(&mut self, context: usize, handle: GraphicsHandle) {
+        self.scoped_refused.remove(&(context, handle));
+    }
+
+    /// True only the first time this log key is seen.
+    fn log_first(&mut self, tag: u8, a: u64, b: u64) -> bool {
+        if !self.logged.contains(&(tag, a, b)) {
+            self.clear_at_cap();
+        }
+        self.logged.insert((tag, a, b))
+    }
+}
+
+static BARRIER146_REFUSAL_STATE: std::sync::LazyLock<Mutex<Barrier146RefusalState>> =
+    std::sync::LazyLock::new(|| Mutex::new(Barrier146RefusalState::new()));
+
+fn barrier146_refusal_state() -> std::sync::MutexGuard<'static, Barrier146RefusalState> {
+    BARRIER146_REFUSAL_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Log tags for `log_first` keys (kept distinct so different refusal
+/// shapes at the same pointer each log once).
+const BARRIER146_LOG_GROUP_UNREADABLE: u8 = 1;
+const BARRIER146_LOG_GROUP_READ_FAILED: u8 = 2;
+const BARRIER146_LOG_HEADERS_LAYOUT: u8 = 3;
+const BARRIER146_LOG_RECORD_UNREADABLE: u8 = 4;
+const BARRIER146_LOG_RECORD_READ_FAILED: u8 = 5;
+const BARRIER146_LOG_BAD_RESOURCE_PTR: u8 = 6;
+const BARRIER146_LOG_UNREGISTERED: u8 = 7;
+const BARRIER146_LOG_LIST_NOT_FOUND: u8 = 8;
+const BARRIER146_LOG_TRANSITION_REFUSED: u8 = 9;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Barrier146ScopedOutcome {
+    /// Scoped barrier recorded (or coalesced as a consecutive duplicate).
+    Recorded,
+    /// First `InvalidResourceHandle` refusal for this handle: logged.
+    RefusedLogged,
+    /// `InvalidResourceHandle` refusal already logged for this handle.
+    RefusedSuppressed,
+    /// Known-refused handle still absent from the generic store: the
+    /// call was skipped (it provably records nothing) and not logged.
+    SkippedKnownRefused,
+    /// A non-handle refusal (e.g. list not recording): logged as before.
+    OtherErrorLogged,
+}
+
+/// Record one enhanced scoped UAV barrier, suppressing repeats of the
+/// deterministic placed-resource refusal described on
+/// [`Barrier146RefusalState`]. Valid (generic-store) resources always
+/// go through `cmd_uav_barrier` exactly as before.
+fn barrier146_record_scoped_uav(
+    g: &mut crate::graphics::GraphicsContext,
+    list: GraphicsHandle,
+    resource: GraphicsHandle,
+) -> Barrier146ScopedOutcome {
+    let context = std::ptr::from_ref(&*g) as usize;
+    let known = barrier146_refusal_state().scoped_known(context, resource);
+    if known && g.resource_bytes(resource).is_err() {
+        return Barrier146ScopedOutcome::SkippedKnownRefused;
+    }
+    match g.cmd_uav_barrier(list, Some(resource)) {
+        Ok(()) => {
+            if known {
+                barrier146_refusal_state().scoped_clear(context, resource);
+            }
+            Barrier146ScopedOutcome::Recorded
+        }
+        Err(GraphicsError::InvalidResourceHandle) => {
+            if barrier146_refusal_state().scoped_note(context, resource) {
+                eprintln!(
+                    "[BARRIER146-LARP] scoped UAV resource={resource:?} refused: InvalidResourceHandle; repeats for this handle suppressed (not in generic resource store: placed/MSAA resource or stale handle; global barrier already recorded)"
+                );
+                Barrier146ScopedOutcome::RefusedLogged
+            } else {
+                Barrier146ScopedOutcome::RefusedSuppressed
+            }
+        }
+        Err(e) => {
+            eprintln!("[BARRIER146-LARP] scoped UAV resource={resource:?} refused: {e:?}");
+            Barrier146ScopedOutcome::OtherErrorLogged
+        }
+    }
+}
+
 /// Build the larp-layout plan for one slot-146 call without recording
 /// anything. All-or-nothing: any unreadable array, unaligned/null
 /// pointer, unknown group kind, or resource pointer that is not a
@@ -1184,19 +1346,37 @@ fn barrier146_larp_plan(
         || a.r8 == 0
         || !m.can_read(a.r8, count as usize * BARRIER146_GROUP_HEADER_LEN)
     {
-        eprintln!(
-            "[BARRIER146-LARP] group array unreadable count={count} groups={:#x}; global-only",
-            a.r8
-        );
+        if barrier146_refusal_state().log_first(
+            BARRIER146_LOG_GROUP_UNREADABLE,
+            a.r8,
+            u64::from(count),
+        ) {
+            eprintln!(
+                "[BARRIER146-LARP] group array unreadable count={count} groups={:#x}; global-only",
+                a.r8
+            );
+        }
         return Vec::new();
     }
     let mut headers = vec![0u8; count as usize * BARRIER146_GROUP_HEADER_LEN];
     if m.read_bytes(a.r8, &mut headers).is_err() {
-        eprintln!("[BARRIER146-LARP] group array read failed; global-only");
+        if barrier146_refusal_state().log_first(
+            BARRIER146_LOG_GROUP_READ_FAILED,
+            a.r8,
+            u64::from(count),
+        ) {
+            eprintln!("[BARRIER146-LARP] group array read failed; global-only");
+        }
         return Vec::new();
     }
     let Some(groups) = barrier146_parse_group_headers(&headers, count as usize) else {
-        eprintln!("[BARRIER146-LARP] headers not in larp layout (kind,count,ptr); global-only");
+        if barrier146_refusal_state().log_first(
+            BARRIER146_LOG_HEADERS_LAYOUT,
+            a.r8,
+            u64::from(count),
+        ) {
+            eprintln!("[BARRIER146-LARP] headers not in larp layout (kind,count,ptr); global-only");
+        }
         return Vec::new();
     };
     let o = match objects.lock() {
@@ -1212,16 +1392,28 @@ fn barrier146_larp_plan(
         };
         let len = records as usize * record_len;
         if !m.can_read(ptr, len) {
-            eprintln!(
-                "[BARRIER146-LARP] record array unreadable kind={kind} records={records} ptr={ptr:#x}; global-only"
-            );
+            if barrier146_refusal_state().log_first(
+                BARRIER146_LOG_RECORD_UNREADABLE,
+                ptr,
+                u64::from(kind),
+            ) {
+                eprintln!(
+                    "[BARRIER146-LARP] record array unreadable kind={kind} records={records} ptr={ptr:#x}; global-only"
+                );
+            }
             return Vec::new();
         }
         let mut raw = vec![0u8; len];
         if m.read_bytes(ptr, &mut raw).is_err() {
-            eprintln!(
-                "[BARRIER146-LARP] record array read failed kind={kind} ptr={ptr:#x}; global-only"
-            );
+            if barrier146_refusal_state().log_first(
+                BARRIER146_LOG_RECORD_READ_FAILED,
+                ptr,
+                u64::from(kind),
+            ) {
+                eprintln!(
+                    "[BARRIER146-LARP] record array read failed kind={kind} ptr={ptr:#x}; global-only"
+                );
+            }
             return Vec::new();
         }
         for j in 0..records as usize {
@@ -1239,9 +1431,15 @@ fn barrier146_larp_plan(
                 (None, barrier146_buffer_scoped(sync), res_ptr)
             };
             if res_ptr == 0 || res_ptr & 7 != 0 {
-                eprintln!(
-                    "[BARRIER146-LARP] bad resource pointer kind={kind} record={j} ptr={res_ptr:#x}; global-only"
-                );
+                if barrier146_refusal_state().log_first(
+                    BARRIER146_LOG_BAD_RESOURCE_PTR,
+                    res_ptr,
+                    u64::from(kind),
+                ) {
+                    eprintln!(
+                        "[BARRIER146-LARP] bad resource pointer kind={kind} record={j} ptr={res_ptr:#x}; global-only"
+                    );
+                }
                 return Vec::new();
             }
             let Some(handle) =
@@ -1249,9 +1447,15 @@ fn barrier146_larp_plan(
                     .filter(|x| x.kind == Kind::Resource)
                     .map(|x| x.handle)
             else {
-                eprintln!(
-                    "[BARRIER146-LARP] unregistered resource kind={kind} record={j} ptr={res_ptr:#x}; global-only"
-                );
+                if barrier146_refusal_state().log_first(
+                    BARRIER146_LOG_UNREGISTERED,
+                    res_ptr,
+                    u64::from(kind),
+                ) {
+                    eprintln!(
+                        "[BARRIER146-LARP] unregistered resource kind={kind} record={j} ptr={res_ptr:#x}; global-only"
+                    );
+                }
                 return Vec::new();
             };
             entries.push(Barrier146Entry {
@@ -1286,10 +1490,12 @@ fn barrier146_apply_larp_plan(
             .map(|x| x.handle)
     };
     let Some(list) = list else {
-        eprintln!(
-            "[BARRIER146-LARP] list {:#x} not found; plan dropped",
-            a.rcx
-        );
+        if barrier146_refusal_state().log_first(BARRIER146_LOG_LIST_NOT_FOUND, a.rcx, 0) {
+            eprintln!(
+                "[BARRIER146-LARP] list {:#x} not found; plan dropped",
+                a.rcx
+            );
+        }
         return;
     };
     let mut g = match state.graphics.lock() {
@@ -1299,19 +1505,19 @@ fn barrier146_apply_larp_plan(
     for entry in entries {
         if let Some((before, after)) = entry.transition
             && let Err(e) = g.cmd_resource_barrier(list, entry.resource, before, after)
+            && barrier146_refusal_state().log_first(
+                BARRIER146_LOG_TRANSITION_REFUSED,
+                entry.resource.to_u64(),
+                (u64::from(before.0) << 32) | u64::from(after.0),
+            )
         {
             eprintln!(
                 "[BARRIER146-LARP] transition resource={:?} {before:?}->{after:?} refused: {e:?}; scoped ordering still recorded",
                 entry.resource
             );
         }
-        if entry.scoped_uav
-            && let Err(e) = g.cmd_uav_barrier(list, Some(entry.resource))
-        {
-            eprintln!(
-                "[BARRIER146-LARP] scoped UAV resource={:?} refused: {e:?}",
-                entry.resource
-            );
+        if entry.scoped_uav {
+            barrier146_record_scoped_uav(&mut g, list, entry.resource);
         }
     }
 }
@@ -1646,6 +1852,129 @@ mod barrier146_larp_tests {
         assert_eq!(plan[0].resource, handle);
         assert_eq!(plan[0].transition, None);
         assert!(plan[0].scoped_uav);
+    }
+
+    #[test]
+    fn barrier146_refusal_state_notes_once_and_clears() {
+        let mut state = Barrier146RefusalState::new();
+        let handle = GraphicsHandle {
+            id: 9101,
+            generation: 1,
+        };
+        assert!(!state.scoped_known(0xAA00, handle));
+        assert!(state.scoped_note(0xAA00, handle), "first note logs");
+        assert!(!state.scoped_note(0xAA00, handle), "repeat is suppressed");
+        assert!(state.scoped_known(0xAA00, handle));
+        assert!(
+            !state.scoped_known(0xBB00, handle),
+            "a different context is a different key"
+        );
+        let other = GraphicsHandle {
+            id: 9102,
+            generation: 1,
+        };
+        assert!(state.scoped_note(0xAA00, other), "a different handle logs");
+        state.scoped_clear(0xAA00, handle);
+        assert!(!state.scoped_known(0xAA00, handle));
+        assert!(
+            state.scoped_note(0xAA00, handle),
+            "after a clear the next refusal logs again"
+        );
+        // Log-once keys: same key once, a different tag or key again.
+        assert!(state.log_first(BARRIER146_LOG_UNREGISTERED, 0x31000, 1));
+        assert!(!state.log_first(BARRIER146_LOG_UNREGISTERED, 0x31000, 1));
+        assert!(state.log_first(BARRIER146_LOG_BAD_RESOURCE_PTR, 0x31000, 1));
+        assert!(state.log_first(BARRIER146_LOG_UNREGISTERED, 0x32000, 1));
+    }
+
+    #[test]
+    fn barrier146_scoped_uav_placed_refusal_skips_and_generic_records() {
+        use crate::graphics::{GraphicsContext, PhoenixV16MsaaDesc};
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let alloc = g
+            .create_command_allocator(device, CommandListType::Direct)
+            .unwrap();
+        let list = g
+            .create_command_list(device, alloc, CommandListType::Direct)
+            .unwrap();
+        // Placed resource: lives in the phoenix_v16_msaa registry only,
+        // never in the generic `resources` store cmd_uav_barrier checks
+        // (the live id-1166 shape). The first scoped call refuses and
+        // logs; repeats skip the call entirely.
+        g.set_phoenix_v16_msaa_factory(|_, _| Ok(std::sync::Arc::new(1u32)));
+        let mut clear = [0u8; 20];
+        clear[..4].copy_from_slice(&28u32.to_le_bytes());
+        let placed = g
+            .create_phoenix_v16_msaa(
+                device,
+                PhoenixV16MsaaDesc {
+                    base: 0x20000,
+                    bytes: 4096,
+                    width: 64,
+                    height: 64,
+                    samples: 1,
+                    mip_levels: 1,
+                    depth: false,
+                    clear,
+                },
+            )
+            .unwrap();
+        let first = barrier146_record_scoped_uav(&mut g, list, placed);
+        assert!(
+            matches!(
+                first,
+                Barrier146ScopedOutcome::RefusedLogged
+                    | Barrier146ScopedOutcome::SkippedKnownRefused
+            ),
+            "placed first call refuses (or was already noted): {first:?}"
+        );
+        assert_eq!(
+            barrier146_record_scoped_uav(&mut g, list, placed),
+            Barrier146ScopedOutcome::SkippedKnownRefused,
+            "placed repeat must not re-attempt or re-log"
+        );
+        assert_eq!(
+            barrier146_record_scoped_uav(&mut g, list, placed),
+            Barrier146ScopedOutcome::SkippedKnownRefused
+        );
+        // A generic-store resource records exactly as before, every time.
+        let generic = g
+            .create_committed_resource(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Buffer,
+                    width: 256,
+                    height: 1,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: false,
+                },
+                ResourceStates::COMMON,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            barrier146_record_scoped_uav(&mut g, list, generic),
+            Barrier146ScopedOutcome::Recorded
+        );
+        assert_eq!(
+            barrier146_record_scoped_uav(&mut g, list, generic),
+            Barrier146ScopedOutcome::Recorded,
+            "generic resources are never skipped"
+        );
+        // An unknown handle (neither store) refuses like the placed one:
+        // first attempt logs or is suppressed, then repeats skip. Its id
+        // cannot collide with a live allocation in this context.
+        let unknown = GraphicsHandle {
+            id: 9103,
+            generation: 1,
+        };
+        let _ = barrier146_record_scoped_uav(&mut g, list, unknown);
+        assert_eq!(
+            barrier146_record_scoped_uav(&mut g, list, unknown),
+            Barrier146ScopedOutcome::SkippedKnownRefused
+        );
     }
 }
 

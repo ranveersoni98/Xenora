@@ -141,17 +141,18 @@ fn harvest_selected_shard_best_effort(
 /// (`probe_hit`) already found its functions there, so re-adding them
 /// via `addRenderPipelineFunctions` would be redundant work that also
 /// burns harvest admission and inflates `recorded_functions`. The
-/// remaining conjuncts are the pre-existing gates: creation succeeded,
-/// the selected shard was actually searched (`searched_selected`, false
-/// only for a contended shard), and strict fail-on-miss mode (which
-/// sets `harvest_shard` to `None`) never harvests.
+/// remaining conjuncts are the pre-existing gates: creation succeeded
+/// and strict fail-on-miss mode (which sets `harvest_shard` to `None`)
+/// never harvests. A contended shard is no longer a gate: the source
+/// build runs outside the shard lock, and the harvest itself is a
+/// fresh try-lock (`harvest_selected_shard_best_effort`), so a shard
+/// still contended at harvest time simply skips that attempt.
 fn selected_attempt_needs_harvest(
     created_ok: bool,
     probe_hit: bool,
     harvest_shard: Option<usize>,
-    searched_selected: bool,
 ) -> bool {
-    created_ok && !probe_hit && harvest_shard.is_some() && searched_selected
+    created_ok && !probe_hit && harvest_shard.is_some()
 }
 
 /// Host-retained key text bytes of one prepared-pipeline entry.
@@ -431,6 +432,60 @@ impl NativeCompute {
                 let prepared = autoreleasepool(
                     |_| -> Result<PreparedRenderPipeline, MetalError> {
                         let options = compile_options()?;
+                        // Snapshot the archive set and select this
+                        // pipeline's shard before compiling MSL, under
+                        // only the short global `binary_archives` lock,
+                        // which is dropped immediately: the clones share
+                        // each shard's own lock, and no shard lock (and
+                        // no miss-build permit) is held across the
+                        // `compile_library` below or permit waits later.
+                        // The probe creation itself must follow the
+                        // library compile -- a probe descriptor needs the
+                        // compiled `MTLFunction`s Metal searches the
+                        // archive by, and `MTLBinaryArchive` exposes no
+                        // search-only operation -- but that probe runs
+                        // permit-free under a short try-lock (see the
+                        // selected attempt below), and a probe miss drops
+                        // the lock before its permit wait and source
+                        // build. In strict fail-on-miss mode harvesting
+                        // is skipped entirely (`harvest_shard == None`):
+                        // adding functions before creation would make the
+                        // creation search hit what was just added, masking
+                        // a missing persisted archive entry (the exact
+                        // condition FailOnBinaryArchiveMiss detects).
+                        let fail_on_miss = self.fail_on_binary_archive_miss();
+                        let shard_handles: Vec<crate::archive::PipelineBinaryArchive> = {
+                            let guard = self
+                                .binary_archives
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.iter().cloned().collect()
+                        };
+                        let archive_shard_hash = prepared_key_hash(&key);
+                        let selected_shard = (!shard_handles.is_empty()).then(|| {
+                            crate::archive::shard_index(
+                                archive_shard_hash,
+                                shard_handles.len(),
+                            )
+                        });
+                        let harvest_shard = if fail_on_miss {
+                            None
+                        } else {
+                            selected_shard
+                        };
+                        if !shard_handles.is_empty() {
+                            let shader_validation =
+                                crate::archive::current_shader_validation();
+                            if shard_handles
+                                .iter()
+                                .any(|archive| archive.shader_validation() != shader_validation)
+                            {
+                                return Err(MetalError::new(
+                                    "prepare_render_pipeline",
+                                    "attached binary archive validation mode does not match MTL_SHADER_VALIDATION",
+                                ));
+                            }
+                        }
                         let library = self.compile_library(&desc.msl, &options)?;
                         let vertex = find_function(&library, &desc.entries[0])?;
                         let fragment = find_function(&library, &desc.entries[1])?;
@@ -456,31 +511,36 @@ impl NativeCompute {
                         // Binary-archive discipline: MTLBinaryArchive
                         // documents no thread safety for concurrent
                         // add/serialize/lookup, so each shard carries its
-                        // own lock (see `archive.rs`). The global
-                        // `binary_archives` mutex is held only below to
-                        // clone the shard handles (Arc clones sharing each
-                        // shard's lock) and is dropped before creation;
-                        // the selected shard's lock is then held across
-                        // lookup snapshot and creation, while builds
-                        // hashing to other shards run in parallel.
+                        // own lock (see `archive.rs`). The shard handles
+                        // were snapshotted above, before the library
+                        // compile, under only the short global
+                        // `binary_archives` lock, long dropped. The
+                        // selected shard's lock is now held only across
+                        // the permit-free probe creation (the archive
+                        // lookup snapshot); the lock is released and the
+                        // archives detached before any miss-build permit
+                        // wait or source compile, so neither blocks other
+                        // builds hashing to this shard, while builds
+                        // hashing to other shards always ran in parallel.
                         // Harvesting happens only after creation succeeds
                         // (a failed creation must not poison the shard),
-                        // after the search lock is released, best-effort
-                        // (see `harvest_selected_shard_best_effort`).
+                        // after the search lock is released, via a fresh
+                        // best-effort try-lock (see
+                        // `harvest_selected_shard_best_effort`).
                         //
                         // Only the FNV-selected shard -- the one harvest
                         // would go to -- is attached for the search.
                         // Attaching every shard (16 with the sharded cache)
                         // made each creation linearly scan all of them.
-                        // Legacy fallback: if the selected-shard creation
+                        // Legacy fallback: if the selected-shard attempt
                         // fails (in fail-on-miss mode, an entry persisted
                         // into a different shard by an older layout errors
                         // there), retry once searching every shard, locking
-                        // all of them in attach order. In normal mode a
-                        // selected-shard miss is silent and simply
-                        // re-homes the entry into the selected shard on
-                        // harvest. A single-shard attach has no distinct
-                        // fallback and returns the first error.
+                        // all of them in attach order for the probe. In
+                        // normal mode a selected-shard miss is silent and
+                        // simply re-homes the entry into the selected
+                        // shard on harvest. A single-shard attach has no
+                        // distinct fallback and returns the first error.
                         //
                         // No autosave on this path: serializing a whole
                         // shard inline rewrites the entire archive file
@@ -489,7 +549,6 @@ impl NativeCompute {
                         // enumeration. The finish-time
                         // `save_binary_archives` (runner) persists each
                         // shard once instead.
-                        let archive_shard_hash = prepared_key_hash(&key);
                         // Reflection is requested only when no ABI slots
                         // were supplied, or when cross-checking supplied
                         // slots against Metal (env opt-in, or any debug
@@ -504,20 +563,6 @@ impl NativeCompute {
                             MTLPipelineOption::BindingInfo
                         } else {
                             MTLPipelineOption::None
-                        };
-                        // In strict fail-on-miss mode harvesting is
-                        // skipped entirely: adding functions before
-                        // creation would make the creation search hit
-                        // what was just added, masking a missing
-                        // persisted archive entry (the exact condition
-                        // FailOnBinaryArchiveMiss exists to detect).
-                        let fail_on_miss = self.fail_on_binary_archive_miss();
-                        let shard_handles: Vec<crate::archive::PipelineBinaryArchive> = {
-                            let guard = self
-                                .binary_archives
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            guard.iter().cloned().collect()
                         };
                         let create_pipeline = |options: MTLPipelineOption,
                                                reflection: &mut Option<
@@ -539,13 +584,16 @@ impl NativeCompute {
                         };
 
                         // Binary-archive trace (XENORA_BINARY_ARCHIVE_TRACE=1):
-                        // each attempt's interval starts just before Metal
-                        // creation and is dropped just after its harvest, so
-                        // it spans exactly that attempt's shard-lock-held
-                        // section. Nested add_render intervals on this thread
-                        // are expected; any such interval for the same shard
-                        // from another thread overlapping this one would mean
-                        // the shard lock was not held across creation.
+                        // each attempt's interval starts just before its
+                        // probe creation and is dropped just after the
+                        // probe outcome, so it spans exactly that attempt's
+                        // shard-lock-held probe section (the miss-build
+                        // that follows a probe miss runs outside the lock
+                        // and is not part of this interval). Nested
+                        // add_render intervals on this thread are expected;
+                        // any such interval for the same shard from another
+                        // thread overlapping a probe interval would mean
+                        // the shard lock was not held across the probe.
                         let mut reflection: Option<
                             Retained<MTLAutoreleasedRenderPipelineReflection>,
                         > = None;
@@ -565,25 +613,10 @@ impl NativeCompute {
                             drop(archive_trace);
                             created
                         } else {
-                            let shader_validation = crate::archive::current_shader_validation();
-                            if shard_handles
-                                .iter()
-                                .any(|archive| archive.shader_validation() != shader_validation)
-                            {
-                                return Err(MetalError::new(
-                                    "prepare_render_pipeline",
-                                    "attached binary archive validation mode does not match MTL_SHADER_VALIDATION",
-                                ));
-                            }
-                            let selected_shard = crate::archive::shard_index(
-                                archive_shard_hash,
-                                shard_handles.len(),
-                            );
-                            let harvest_shard = if fail_on_miss {
-                                None
-                            } else {
-                                Some(selected_shard)
-                            };
+                            // `selected_shard`/`harvest_shard` were computed
+                            // from the pre-compile snapshot above.
+                            let selected_shard = selected_shard
+                                .expect("a non-empty shard snapshot selects a shard");
                             let mut pipeline_options = base_pipeline_options;
                             if fail_on_miss {
                                 pipeline_options |= MTLPipelineOption::FailOnBinaryArchiveMiss;
@@ -593,7 +626,8 @@ impl NativeCompute {
                             // descriptor's `binaryArchives` property is a
                             // `copy` property (MTLRenderPipeline.h), and
                             // `archives` additionally stays alive until
-                            // creation completes.
+                            // the probe creation completes; it is detached
+                            // again before any outside-lock source build.
                             //
                             // In normal (non fail-on-miss) mode the shard
                             // lock is try-acquired with a bounded retry
@@ -606,12 +640,14 @@ impl NativeCompute {
                             // serializing the whole shard) creates without
                             // searching any archive instead of queueing
                             // behind the whole-shard serialization. The
-                            // miss compiles from source (under the
-                            // miss-build semaphore; see the probe below)
-                            // and simply does not harvest. Strict
-                            // fail-on-miss mode keeps the blocking lock so
-                            // a persisted entry behind a contended shard
-                            // still satisfies the strict check.
+                            // miss compiles from source outside the shard
+                            // lock (under the miss-build semaphore, which
+                            // is likewise only waited on outside the lock;
+                            // see the probe below) and harvests afterwards
+                            // via a fresh try-lock. Strict fail-on-miss
+                            // mode keeps the blocking lock so a persisted
+                            // entry behind a contended shard still
+                            // satisfies the strict check.
                             let mut result = {
                                 let mut search_guard = if fail_on_miss {
                                     Some(shard_handles[selected_shard].lock_for_search())
@@ -633,8 +669,7 @@ impl NativeCompute {
                                     None => descriptor.setBinaryArchives(None),
                                 }
 
-                                let searched_selected = archives.is_some();
-                                let contended = !searched_selected;
+                                let contended = archives.is_none();
                                 let mut archive_trace =
                                     crate::archive::BinaryArchiveTraceGuard::begin(
                                         "render_create",
@@ -657,20 +692,21 @@ impl NativeCompute {
                                     );
                                 // PSO gate split (normal mode, shard
                                 // searched): probe with
-                                // `FailOnBinaryArchiveMiss` and no permit —
+                                // `FailOnBinaryArchiveMiss` and no permit --
                                 // an archive hit loads the pipeline and stays
                                 // unthrottled. Any probe error (miss, or an
-                                // unrelated failure the retry reproduces
-                                // deterministically) builds from source under
-                                // the miss-build semaphore, still holding this
-                                // shard's lock (permit acquisition is always
-                                // shard-lock → semaphore, never the reverse).
-                                // Strict fail-on-miss mode keeps its single
-                                // probe-only creation unchanged, and a
-                                // contended shard (normal mode only, since
-                                // strict mode locks blocking) compiles from
-                                // source under the semaphore with nothing
-                                // searched.
+                                // unrelated failure the source build below
+                                // reproduces deterministically) builds from
+                                // source outside this shard's lock: the
+                                // guard is dropped and the archives detached
+                                // first, so the miss-build permit wait and
+                                // the source compile never run under the
+                                // shard lock. Strict fail-on-miss mode keeps
+                                // its single probe-only creation unchanged,
+                                // and a contended shard (normal mode only,
+                                // since strict mode locks blocking) skips
+                                // the probe and builds from source outside
+                                // the lock with nothing searched.
                                 //
                                 // A probe hit means the selected shard
                                 // already holds these functions, so the
@@ -680,40 +716,38 @@ impl NativeCompute {
                                 // pipeline compiled from source on this
                                 // attempt harvests.
                                 let mut probe_hit = false;
-                                let created = if fail_on_miss {
-                                    create_pipeline(pipeline_options, &mut reflection)
+                                let probed = if fail_on_miss {
+                                    Some(create_pipeline(pipeline_options, &mut reflection))
                                 } else if contended {
-                                    let _miss_permit =
-                                        crate::archive::acquire_miss_build_permit();
-                                    create_pipeline(pipeline_options, &mut reflection)
+                                    None
                                 } else {
-                                    match create_pipeline(
+                                    Some(create_pipeline(
                                         pipeline_options
                                             | MTLPipelineOption::FailOnBinaryArchiveMiss,
                                         &mut reflection,
-                                    ) {
-                                        Ok(pipeline) => {
-                                            probe_hit = true;
-                                            Ok(pipeline)
-                                        }
-                                        Err(_) => {
-                                            let _miss_permit =
-                                                crate::archive::acquire_miss_build_permit();
-                                            create_pipeline(pipeline_options, &mut reflection)
-                                        }
-                                    }
+                                    ))
                                 };
-                                archive_trace.set_outcome(if created.is_ok() {
-                                    "ok"
-                                } else {
-                                    "err"
+                                archive_trace.set_outcome(match &probed {
+                                    Some(Ok(_)) => "ok",
+                                    Some(Err(_)) => "err",
+                                    None => "skip",
                                 });
                                 drop(archive_trace);
                                 drop(archives);
-                                // Release the shard lock before harvesting:
-                                // holding it across creation *and* harvest
-                                // serializes every other build hashing to
-                                // this shard behind both, and a harvest
+                                // Release the shard lock (and detach the
+                                // archives) before the miss-build permit
+                                // wait and source build: holding it across
+                                // the permit wait and the from-source
+                                // creation serialized every other build
+                                // hashing to this shard behind the slowest
+                                // of them. The detached source build is
+                                // the same creation the probe just missed,
+                                // so it needs no archive search; a probe
+                                // error that was not a miss reproduces
+                                // deterministically here. Strict mode
+                                // (probe already carries
+                                // FailOnBinaryArchiveMiss) keeps its error
+                                // and never builds from source. A harvest
                                 // error must not discard an already-created
                                 // pipeline (harvest is warming only, so the
                                 // best-effort re-try-lock harvest below is
@@ -724,11 +758,23 @@ impl NativeCompute {
                                 // selected shard already holds the
                                 // functions this attempt loaded.
                                 drop(search_guard);
+                                descriptor.setBinaryArchives(None);
+                                let created = match probed {
+                                    Some(Ok(pipeline)) => {
+                                        probe_hit = true;
+                                        Ok(pipeline)
+                                    }
+                                    Some(Err(error)) if fail_on_miss => Err(error),
+                                    _ => {
+                                        let _miss_permit =
+                                            crate::archive::acquire_miss_build_permit();
+                                        create_pipeline(base_pipeline_options, &mut reflection)
+                                    }
+                                };
                                 if selected_attempt_needs_harvest(
                                     created.is_ok(),
                                     probe_hit,
                                     harvest_shard,
-                                    searched_selected,
                                 ) {
                                     harvest_selected_shard_best_effort(
                                         &shard_handles[selected_shard],
@@ -783,18 +829,24 @@ impl NativeCompute {
                                             ),
                                         );
                                     // Reached only after the selected-shard
-                                    // creation already failed; in normal
-                                    // mode this retry is a miss/error build,
-                                    // so it takes a miss-build permit (strict
-                                    // fail-on-miss keeps its probe-only form).
-                                    let created = if fail_on_miss {
-                                        create_pipeline(pipeline_options, &mut reflection)
+                                    // attempt already failed. Probe every
+                                    // shard permit-free under their locks
+                                    // (strict fail-on-miss keeps its
+                                    // probe-only form); a normal-mode probe
+                                    // miss drops every lock and detaches the
+                                    // archives before its miss-build permit
+                                    // wait and source build, exactly as in
+                                    // the selected attempt above.
+                                    let probed = if fail_on_miss {
+                                        Some(create_pipeline(pipeline_options, &mut reflection))
                                     } else {
-                                        let _miss_permit =
-                                            crate::archive::acquire_miss_build_permit();
-                                        create_pipeline(pipeline_options, &mut reflection)
+                                        Some(create_pipeline(
+                                            pipeline_options
+                                                | MTLPipelineOption::FailOnBinaryArchiveMiss,
+                                            &mut reflection,
+                                        ))
                                     };
-                                    archive_trace.set_outcome(if created.is_ok() {
+                                    archive_trace.set_outcome(if matches!(probed, Some(Ok(_))) {
                                         "ok"
                                     } else {
                                         "err"
@@ -808,6 +860,19 @@ impl NativeCompute {
                                     // of them, and a harvest failure must
                                     // not discard the created pipeline.
                                     drop(guards);
+                                    descriptor.setBinaryArchives(None);
+                                    let created = match probed {
+                                        Some(Ok(pipeline)) => Ok(pipeline),
+                                        Some(Err(error)) if fail_on_miss => Err(error),
+                                        _ => {
+                                            let _miss_permit =
+                                                crate::archive::acquire_miss_build_permit();
+                                            create_pipeline(
+                                                base_pipeline_options,
+                                                &mut reflection,
+                                            )
+                                        }
+                                    };
                                     if created.is_ok() && harvest_shard.is_some() {
                                         harvest_selected_shard_best_effort(
                                             &shard_handles[selected_shard],
@@ -1377,22 +1442,25 @@ mod probe_hit_harvest_tests {
     /// The harvest gate: only a miss-build harvests. A probe hit already
     /// found the functions in the selected shard, so it must skip the
     /// redundant `addRenderPipelineFunctions`; the pre-existing gates
-    /// (creation failed, strict fail-on-miss, contended shard) still
-    /// suppress the harvest on their own.
+    /// (creation failed, strict fail-on-miss) still suppress the harvest
+    /// on their own. A contended shard no longer suppresses it: the
+    /// source build runs outside the shard lock and the harvest is a
+    /// fresh try-lock, which skips itself while the shard stays contended.
     #[test]
     fn only_miss_build_harvests() {
         // Miss-build that searched its shard: harvest.
-        assert!(selected_attempt_needs_harvest(true, false, Some(0), true));
+        assert!(selected_attempt_needs_harvest(true, false, Some(0)));
         // Probe hit: skip, even though every other gate passes.
-        assert!(!selected_attempt_needs_harvest(true, true, Some(0), true));
+        assert!(!selected_attempt_needs_harvest(true, true, Some(0)));
         // Creation failed: never harvest (harvest must not poison the shard).
-        assert!(!selected_attempt_needs_harvest(false, false, Some(0), true));
+        assert!(!selected_attempt_needs_harvest(false, false, Some(0)));
         // Strict fail-on-miss mode (`harvest_shard == None`): never harvest.
-        assert!(!selected_attempt_needs_harvest(true, false, None, true));
-        // Contended shard (nothing searched): never harvest.
-        assert!(!selected_attempt_needs_harvest(true, false, Some(0), false));
+        assert!(!selected_attempt_needs_harvest(true, false, None));
+        // Contended probe (nothing searched): harvest is still attempted
+        // after the outside-lock source build, via its own try-lock.
+        assert!(selected_attempt_needs_harvest(true, false, Some(0)));
         // Combined negatives stay negative.
-        assert!(!selected_attempt_needs_harvest(false, true, None, false));
+        assert!(!selected_attempt_needs_harvest(false, true, None));
     }
 
     /// On hardware: the first prepare of a pipeline miss-builds and

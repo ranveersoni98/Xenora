@@ -370,18 +370,26 @@ struct BlockContext {
     /// code fills it before a store helper writes it. One helper call checks
     /// and transfers the whole operand, so a fault leaves no half written.
     vector_scratch: [u128; 2],
-    /// Single-entry inline-load cache: the one dense region
-    /// `[fast_guest_base, fast_guest_end)` last proven readable by
-    /// [`fast_load_probe`] (or writable by [`fast_store_probe`]), its host
-    /// base pointer, and the block epoch the proof was made in. Translated
-    /// loads compare against these words and load directly on a hit; see
+    /// Emitter-visible mirror of the dense-span cache, holding the span
+    /// most recently proven by [`fast_load_probe`] or [`fast_store_probe`]:
+    /// `[fast_guest_base, fast_guest_end)`, its host base pointer, and the
+    /// block epoch the proof was made in. The emitted inline checks compare
+    /// against these words and access directly on a hit; see
     /// [`fast_load_probe`] for why the host pointer stays valid for the
-    /// rest of the epoch. For inline stores bit 63 of `fast_host_base`
-    /// ([`FAST_WRITABLE_BIT`], defined with the emitter) additionally marks
-    /// the region proven writable in this epoch: a load refill overwrites
-    /// the whole word and so clears the mark, and a hit store requires it.
-    /// Zero-initialised, which can never match: a real epoch is never 0 or
-    /// [`STOPPED_EPOCH`], and the empty range rejects every address.
+    /// rest of the epoch. The probes keep the full multi-entry cache in
+    /// [`FAST_SPAN_CACHE`] (8 direct-mapped slots with independent
+    /// load/store proofs) and mirror every hit or refill into these words,
+    /// so a load of one span no longer evicts another span's proof — only
+    /// the mirror moves. Bit 63 of `fast_host_base`
+    /// ([`FAST_WRITABLE_BIT`], defined with the emitter) marks the mirrored
+    /// region proven writable in this epoch; a hit store requires it, and a
+    /// load *refill* (a fresh read proof) overwrites the whole word and so
+    /// clears the mark, while a load *hit* on an entry keeps that entry's
+    /// own writable proof. Zero-initialised, which can never match: a real
+    /// epoch is never 0 or [`STOPPED_EPOCH`], and the empty range rejects
+    /// every address. `fast_epoch == 0` also marks a fresh context, which
+    /// the probes use to drop probe-cache entries left by an earlier call
+    /// on this thread (see [`fast_span_cache_reset_if_fresh`]).
     fast_guest_base: u64,
     fast_guest_end: u64,
     fast_host_base: u64,
@@ -1049,16 +1057,170 @@ extern "C" fn read_u16_helper(ctx: *mut BlockContext, addr: u64) -> u64 {
     }
 }
 
+/// Slots in the probes' multi-entry dense-span cache. Direct-mapped by
+/// guest page, small enough that every slot stays in L1 beside the block
+/// context on the probe path.
+const FAST_SPAN_SLOTS: usize = 8;
+
+/// One dense-span proof in [`FAST_SPAN_CACHE`]: a guest span
+/// `[guest_base, guest_end)` inside one dense region, the region's host
+/// base pointer (bit 63 set iff a store in `epoch` proved the span
+/// writable, exactly as in the emitter-visible mirror), the epoch the
+/// proof was made in, and the identity of the native call's block context.
+/// Zero (`EMPTY`) never matches: epochs are never 0 and an empty span
+/// rejects every address.
+#[derive(Clone, Copy)]
+struct FastSpanSlot {
+    guest_base: u64,
+    guest_end: u64,
+    host_base: u64,
+    epoch: u64,
+    ctx: u64,
+}
+
+impl FastSpanSlot {
+    const EMPTY: Self = Self {
+        guest_base: 0,
+        guest_end: 0,
+        host_base: 0,
+        epoch: 0,
+        ctx: 0,
+    };
+}
+
+thread_local! {
+    /// The probes' dense-span cache, one array per executing thread (a
+    /// native call never migrates threads, and helpers only ever run on
+    /// the thread executing the block). Entries are served only to the
+    /// context and epoch that filled them, and a fresh context
+    /// (`fast_epoch == 0`, before its first dense proof) drops the whole
+    /// array, so an entry can never outlive the call that proved it even
+    /// when a later call reuses the same context address at the same
+    /// epoch. A nested call on this thread may clear the outer call's
+    /// entries; the outer call then simply re-proves them (a miss costs
+    /// the resolver walk, never a wrong pointer). `UnsafeCell`, not
+    /// `Cell`: a lookup must copy out one 40-byte slot, not the whole
+    /// array, and the array is only ever touched from this thread's
+    /// probes, never re-entrantly during an access.
+    static FAST_SPAN_CACHE: std::cell::UnsafeCell<[FastSpanSlot; FAST_SPAN_SLOTS]> =
+        const { std::cell::UnsafeCell::new([FastSpanSlot::EMPTY; FAST_SPAN_SLOTS]) };
+}
+
+/// The slot an access to `address` is cached in: by guest page, so spans
+/// in the same region share an entry, and the alternating code/stack/heap
+/// pages of an executing guest do not evict each other as the single
+/// emitter-visible entry did. Only a hash — a collision replaces the slot
+/// and the next access re-proves it through the resolver.
+#[inline]
+fn fast_span_slot_index(address: u64) -> usize {
+    let page = (address >> 12) as usize;
+    (page ^ (page >> 3)) & (FAST_SPAN_SLOTS - 1)
+}
+
+/// Drop every probe-cache entry when `ctx` is fresh (its emitter-visible
+/// `fast_epoch` is still the zero initialiser, i.e. no dense span has been
+/// proven yet in this native call). Called at the top of both probes, so
+/// entries from an earlier call on this thread are gone before the first
+/// lookup of a new call; mid-call this is a single predictable branch
+/// because a proven span leaves `fast_epoch` at the live epoch.
+#[inline]
+fn fast_span_cache_reset_if_fresh(ctx: *mut BlockContext) {
+    unsafe {
+        if (*ctx).fast_epoch == 0 {
+            FAST_SPAN_CACHE.with(|cache| unsafe {
+                *cache.get() = [FastSpanSlot::EMPTY; FAST_SPAN_SLOTS]
+            });
+        }
+    }
+}
+
+/// The cached proof for `[address, address + size)` if the slot for
+/// `address` holds this call's span in this call's epoch (and, when
+/// `need_writable`, its writable mark): the region's untagged host base,
+/// guest span, and the tagged host word (so a load hit can mirror the
+/// entry's writable proof into the emitter-visible words). This is the
+/// probe-side analogue of the emitted inline check, with the same
+/// validity argument as [`fast_load_probe`]'s: within one epoch no helper
+/// can move a dense region's bytes, and any path that could stops the
+/// epoch first, which the epoch equality here then rejects.
+#[inline]
+fn fast_span_lookup(
+    ctx: *mut BlockContext,
+    address: u64,
+    size: u64,
+    need_writable: bool,
+) -> Option<(*const u8, u64, u64, u64)> {
+    unsafe {
+        let epoch = (*ctx).epoch;
+        if epoch == STOPPED_EPOCH {
+            return None;
+        }
+        let slot = FAST_SPAN_CACHE.with(|cache| unsafe {
+            (*cache.get())[fast_span_slot_index(address)]
+        });
+        if slot.ctx != ctx as u64 || slot.epoch != epoch {
+            return None;
+        }
+        if need_writable && slot.host_base & FAST_WRITABLE_BIT == 0 {
+            return None;
+        }
+        let span = slot.guest_end.checked_sub(slot.guest_base)?;
+        let offset = address.checked_sub(slot.guest_base)?;
+        if offset.checked_add(size).is_none_or(|end| end > span) {
+            return None;
+        }
+        Some((
+            (slot.host_base & !FAST_WRITABLE_BIT) as *const u8,
+            slot.guest_base,
+            slot.guest_end,
+            slot.host_base,
+        ))
+    }
+}
+
+/// Record a fresh proof for `address`'s slot and mirror it into the
+/// emitter-visible words (so repeated accesses to the most recent span
+/// hit inline with no helper call at all). `tagged_host_base` carries the
+/// writable mark exactly when the proof is a store proof. Callers hold a
+/// live epoch; the mirrored `fast_epoch` is that epoch.
+#[inline]
+fn fast_span_remember(
+    ctx: *mut BlockContext,
+    address: u64,
+    guest_base: u64,
+    guest_end: u64,
+    tagged_host_base: u64,
+) {
+    unsafe {
+        let epoch = (*ctx).epoch;
+        (*ctx).fast_guest_base = guest_base;
+        (*ctx).fast_guest_end = guest_end;
+        (*ctx).fast_host_base = tagged_host_base;
+        (*ctx).fast_epoch = epoch;
+        FAST_SPAN_CACHE.with(|cache| unsafe {
+            (*cache.get())[fast_span_slot_index(address)] = FastSpanSlot {
+                guest_base,
+                guest_end,
+                host_base: tagged_host_base,
+                epoch,
+                ctx: ctx as u64,
+            }
+        });
+    }
+}
+
 /// Probe and load for an eligible inline scalar load (see
 /// `Emitter::emit_inline_load`): the emitted code has already computed the
 /// effective address in X1 and missed the cached-region check, so this helper
 /// performs the access exactly as the `read_u*_helper` for `size` would —
 /// same helper-call accounting, same already-recorded-exit shortcut, same
 /// canonical-address fault, and on any failure the same
-/// `ExitReason::MemoryFault` naming the same first bad byte — and fills the
-/// cached-region words when the whole span lies in one readable, non-guard
-/// dense region. The next load from that region in this epoch then needs no
-/// call at all.
+/// `ExitReason::MemoryFault` naming the same first bad byte — and records
+/// the span in the probe cache ([`FAST_SPAN_CACHE`]), mirroring it into the
+/// cached-region words, when the whole span lies in one readable, non-guard
+/// dense region. A later call for any cached span is then an array lookup
+/// instead of a resolver walk, and a repeat of the most recent span needs
+/// no call at all.
 ///
 /// The cached host pointer stays valid until the epoch changes. Within one
 /// epoch no helper can move a dense region's bytes: store helpers write dense
@@ -1084,19 +1246,31 @@ extern "C" fn fast_load_probe(ctx: *mut BlockContext, address: u64, size: u64) -
         if !check_guest_address(ctx, address, size as u8) {
             return 0;
         }
+        fast_span_cache_reset_if_fresh(ctx);
         let mem = &mut *(*ctx).memory_ptr;
-        if (*ctx).epoch != STOPPED_EPOCH
-            && let Some((host_base, guest_base, guest_end)) =
-                mem.dense_read_span(address, size)
-        {
-            (*ctx).fast_guest_base = guest_base;
-            (*ctx).fast_guest_end = guest_end;
-            // A load proof is not a write proof: overwriting the whole word
-            // clears [`FAST_WRITABLE_BIT`], so an inline store to this span
-            // must take the store probe/helper until a successful store
-            // re-marks it.
-            (*ctx).fast_host_base = host_base as u64;
-            (*ctx).fast_epoch = (*ctx).epoch;
+        // A probe-cache hit mirrors the entry (keeping its writable proof,
+        // if any) into the emitter-visible words; a miss falls back to the
+        // resolver and records the fresh *read* proof, whose untagged host
+        // word carries no writable mark, so an inline store to this span
+        // must still take the store probe until a successful store
+        // re-marks it. Other slots' entries are untouched either way.
+        let resolved = if (*ctx).epoch == STOPPED_EPOCH {
+            None
+        } else {
+            match fast_span_lookup(ctx, address, size, false) {
+                Some((host_base, guest_base, guest_end, tagged)) => {
+                    fast_span_remember(ctx, address, guest_base, guest_end, tagged);
+                    Some((host_base, guest_base))
+                }
+                None => mem.dense_read_span(address, size).map(
+                    |(host_base, guest_base, guest_end)| {
+                        fast_span_remember(ctx, address, guest_base, guest_end, host_base as u64);
+                        (host_base, guest_base)
+                    },
+                ),
+            }
+        };
+        if let Some((host_base, guest_base)) = resolved {
             // The span lies inside the dense allocation, so the unaligned
             // read is in bounds; guest and host are both little-endian.
             let ptr = host_base.add((address - guest_base) as usize);
@@ -1186,15 +1360,36 @@ extern "C" fn fast_store_probe(ctx: *mut BlockContext, address: u64, value: u64,
             return;
         }
         note_store(ctx, address, size);
+        fast_span_cache_reset_if_fresh(ctx);
         let mem = &mut *(*ctx).memory_ptr;
-        if (*ctx).epoch != STOPPED_EPOCH
-            && let Some((host_base, guest_base, guest_end)) =
-                dense_write_span(mem, address, size)
-        {
-            (*ctx).fast_guest_base = guest_base;
-            (*ctx).fast_guest_end = guest_end;
-            (*ctx).fast_host_base = (host_base as u64) | FAST_WRITABLE_BIT;
-            (*ctx).fast_epoch = (*ctx).epoch;
+        // A writable probe-cache hit reuses this slot's store proof (the
+        // [`note_store`] above already re-ran the exact code-page test, so
+        // a code-page store has stopped the epoch and misses here); a miss
+        // re-proves writability through [`dense_write_span`] and records
+        // the tagged entry. Either way only this address's slot changes.
+        let resolved = if (*ctx).epoch == STOPPED_EPOCH {
+            None
+        } else {
+            match fast_span_lookup(ctx, address, size, true) {
+                Some((host_base, guest_base, guest_end, tagged)) => {
+                    fast_span_remember(ctx, address, guest_base, guest_end, tagged);
+                    Some((host_base, guest_base))
+                }
+                None => dense_write_span(mem, address, size).map(
+                    |(host_base, guest_base, guest_end)| {
+                        fast_span_remember(
+                            ctx,
+                            address,
+                            guest_base,
+                            guest_end,
+                            (host_base as u64) | FAST_WRITABLE_BIT,
+                        );
+                        (host_base, guest_base)
+                    },
+                ),
+            }
+        };
+        if let Some((host_base, guest_base)) = resolved {
             // The span lies inside the dense allocation, so the unaligned
             // write is in bounds; guest and host are both little-endian.
             let ptr = host_base.add((address - guest_base) as usize);
@@ -1401,10 +1596,227 @@ mod fast_load_probe_tests {
         assert_ne!(ctx.fast_host_base & !FAST_WRITABLE_BIT, 0);
         assert_eq!(memory.read_u32(0x2002).unwrap(), 0xAABB_CCDD);
 
-        // A later load refill of the same span clears the writable mark:
-        // the refill overwrites the whole host-base word.
+        // A later load of the same span hits its slot and keeps the slot's
+        // writable proof in the mirrored word (only a fresh read *refill*
+        // of an unproven span overwrites the word untagged).
         assert_eq!(fast_load_probe(&mut ctx, 0x2002, 4), 0xAABB_CCDD);
+        assert_ne!(ctx.fast_host_base & FAST_WRITABLE_BIT, 0);
+        assert!(fast_span_lookup(&mut ctx, 0x2002, 4, true).is_some());
+    }
+
+    #[test]
+    fn alternating_spans_keep_independent_load_and_store_proofs() {
+        let mut memory = GuestMemory::new();
+        for base in [0x2000u64, 0x3000, 0x4000] {
+            memory
+                .map_region_with_data(base, 16, MemoryPermissions::READ_WRITE, &[0u8; 16])
+                .unwrap();
+        }
+        // Distinct pages land in distinct slots.
+        assert_ne!(fast_span_slot_index(0x2000), fast_span_slot_index(0x3000));
+        assert_ne!(fast_span_slot_index(0x2000), fast_span_slot_index(0x4000));
+        assert_ne!(fast_span_slot_index(0x3000), fast_span_slot_index(0x4000));
+
+        let mut ctx = ctx_for(&mut memory);
+        fast_store_probe(&mut ctx, 0x2000, 0x1111_1111_1111_1111, 8);
+        fast_store_probe(&mut ctx, 0x3000, 0x2222_2222_2222_2222, 8);
+        assert!(fast_span_lookup(&mut ctx, 0x2000, 8, true).is_some());
+        assert!(fast_span_lookup(&mut ctx, 0x3000, 8, true).is_some());
+
+        // Loads of each span hit their own slots and disturb neither
+        // slot's writable proof (the single-entry cache cleared the other
+        // span's proof on every refill).
+        assert_eq!(fast_load_probe(&mut ctx, 0x3000, 8), 0x2222_2222_2222_2222);
+        assert_eq!(fast_load_probe(&mut ctx, 0x2000, 8), 0x1111_1111_1111_1111);
+        assert!(fast_span_lookup(&mut ctx, 0x2000, 8, true).is_some());
+        assert!(fast_span_lookup(&mut ctx, 0x3000, 8, true).is_some());
+
+        // A fresh read proof for a third span mirrors untagged (no write
+        // proof of its own) but leaves the first two slots' proofs intact.
+        assert_eq!(fast_load_probe(&mut ctx, 0x4000, 8), 0);
+        assert!(fast_span_lookup(&mut ctx, 0x4000, 8, false).is_some());
+        assert!(fast_span_lookup(&mut ctx, 0x4000, 8, true).is_none());
         assert_eq!(ctx.fast_host_base & FAST_WRITABLE_BIT, 0);
+        assert!(fast_span_lookup(&mut ctx, 0x2000, 8, true).is_some());
+        assert!(fast_span_lookup(&mut ctx, 0x3000, 8, true).is_some());
+
+        // A store through the first span's retained proof lands correctly.
+        fast_store_probe(&mut ctx, 0x2000, 0x3333_3333_3333_3333, 8);
+        assert_eq!(ctx.faulted, 0);
+        assert_eq!(memory.read_u64(0x2000).unwrap(), 0x3333_3333_3333_3333);
+        assert_eq!(memory.read_u64(0x3000).unwrap(), 0x2222_2222_2222_2222);
+    }
+
+    #[test]
+    fn colliding_spans_evict_and_reprove_without_wrong_bytes() {
+        let mut memory = GuestMemory::new();
+        for base in [0x2000u64, 0xB000] {
+            memory
+                .map_region_with_data(base, 16, MemoryPermissions::READ_WRITE, &[0u8; 16])
+                .unwrap();
+        }
+        // 0x2000 (page 2) and 0xB000 (page 11) hash to the same slot.
+        assert_eq!(fast_span_slot_index(0x2000), fast_span_slot_index(0xB000));
+
+        let mut ctx = ctx_for(&mut memory);
+        fast_store_probe(&mut ctx, 0x2000, 0xAAAA_AAAA_AAAA_AAAA, 8);
+        fast_store_probe(&mut ctx, 0xB000, 0xBBBB_BBBB_BBBB_BBBB, 8);
+        assert!(fast_span_lookup(&mut ctx, 0x2000, 8, true).is_none());
+        assert!(fast_span_lookup(&mut ctx, 0xB000, 8, true).is_some());
+
+        // The evicted span re-proves through the resolver and reads its
+        // own bytes, never the colliding span's.
+        assert_eq!(fast_load_probe(&mut ctx, 0x2000, 8), 0xAAAA_AAAA_AAAA_AAAA);
+        fast_store_probe(&mut ctx, 0xB000, 0xCCCC_CCCC_CCCC_CCCC, 8);
+        assert_eq!(memory.read_u64(0x2000).unwrap(), 0xAAAA_AAAA_AAAA_AAAA);
+        assert_eq!(memory.read_u64(0xB000).unwrap(), 0xCCCC_CCCC_CCCC_CCCC);
+    }
+
+    #[test]
+    fn fresh_context_drops_the_previous_calls_entries() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(0x2000, 16, MemoryPermissions::READ_WRITE, &[9u8; 16])
+            .unwrap();
+        let mut ctx = ctx_for(&mut memory);
+        fast_store_probe(&mut ctx, 0x2000, 0x1111_1111_1111_1111, 8);
+        assert!(fast_span_lookup(&mut ctx, 0x2000, 8, true).is_some());
+
+        // A new native call arrives with a zero-initialised context; its
+        // first probe drops every entry the previous call left behind, so
+        // the old context can no longer be served proofs.
+        let mut fresh = ctx_for(&mut memory);
+        fast_span_cache_reset_if_fresh(&mut fresh);
+        assert!(fast_span_lookup(&mut ctx, 0x2000, 8, true).is_none());
+        assert_eq!(fast_load_probe(&mut fresh, 0x2000, 8), 0x1111_1111_1111_1111);
+    }
+
+    /// Opt-in timing for the probe-cache hit against the resolver paths it
+    /// replaces, in a deep region table. Run in release on an idle host:
+    ///
+    /// ```text
+    /// cargo test --release -p xenora-loader --lib fast_span_lookup_timing -- --ignored --nocapture
+    /// ```
+    ///
+    /// Every sample is checked: alternating accesses across eight cached
+    /// spans must return each span's own value throughout.
+    #[test]
+    #[ignore = "manual dense-span probe timing run; release build on an otherwise idle host"]
+    fn fast_span_lookup_timing() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let accesses = 65_536usize;
+        let samples = 9usize;
+        let mut memory = GuestMemory::new();
+        for index in 0..1024u64 {
+            memory
+                .map_region(0x100_0000 + index * 0x2000, 4096, MemoryPermissions::READ_WRITE)
+                .unwrap();
+        }
+        let targets: Vec<u64> = (0..8u64)
+            .map(|index| 0x100_0000 + 1024 * 0x2000 + index * 0x1000)
+            .collect();
+        let mut slots: Vec<usize> = targets.iter().map(|&at| fast_span_slot_index(at)).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        assert_eq!(slots.len(), targets.len(), "targets must not collide");
+        for (index, &base) in targets.iter().enumerate() {
+            memory
+                .map_region_with_data(base, 4096, MemoryPermissions::READ_WRITE, &[0u8; 4096])
+                .unwrap();
+            memory.write_u64(base, 0x1000 + index as u64).unwrap();
+        }
+
+        let mut ctx = ctx_for(&mut memory);
+        for &base in &targets {
+            fast_store_probe(&mut ctx, base, 0x1000 + (base / 0x1000 % 8), 8);
+        }
+        // Re-stamp distinct values through the checked path so each span
+        // holds `0x1000 + index` for the read loops below.
+        for (index, &base) in targets.iter().enumerate() {
+            memory.write_u64(base, 0x1000 + index as u64).unwrap();
+        }
+        let ctx_ptr = &mut ctx as *mut BlockContext;
+
+        let median = |label: &str, mut run: Box<dyn FnMut() -> u64>| {
+            let mut timings = Vec::with_capacity(samples);
+            for sample in 0..samples + 2 {
+                let started = Instant::now();
+                let checked = run();
+                let elapsed = started.elapsed();
+                let _ = black_box(checked);
+                if sample >= 2 {
+                    timings.push(elapsed.as_nanos() as f64 / accesses as f64);
+                }
+            }
+            timings.sort_by(f64::total_cmp);
+            println!(
+                "fast-span op={label} accesses={accesses} samples={samples} median_ns_per_access={:.3}",
+                timings[timings.len() / 2]
+            );
+        };
+
+        let expected_read: u64 = (0..accesses)
+            .map(|step| 0x1000u64 + (step & 7) as u64)
+            .sum();
+        median(
+            "probe_lookup_hit_read",
+            Box::new(|| {
+                let mut sum = 0u64;
+                for step in 0..accesses {
+                    let base = black_box(targets[step & 7]);
+                    let (host, guest_base, _, _) =
+                        fast_span_lookup(ctx_ptr, base, 8, true).expect("probe hit");
+                    sum += unsafe {
+                        (host.add((base - guest_base) as usize) as *const u64).read_unaligned()
+                    };
+                }
+                assert_eq!(sum, expected_read);
+                sum
+            }),
+        );
+        median(
+            "dense_read_span_resolver",
+            Box::new(|| {
+                let mut sum = 0u64;
+                for step in 0..accesses {
+                    let base = black_box(targets[step & 7]);
+                    let (host, guest_base, _) =
+                        memory.dense_read_span(base, 8).expect("dense span");
+                    sum += unsafe {
+                        (host.add((base - guest_base) as usize) as *const u64).read_unaligned()
+                    };
+                }
+                assert_eq!(sum, expected_read);
+                sum
+            }),
+        );
+        median(
+            "dense_write_span_resolver",
+            Box::new(|| {
+                let mut found = 0u64;
+                for step in 0..accesses {
+                    let base = black_box(targets[step & 7]);
+                    if dense_write_span(&memory, base, 8).is_some() {
+                        found += 1;
+                    }
+                }
+                assert_eq!(found, accesses as u64);
+                found
+            }),
+        );
+        median(
+            "store_probe_alternating",
+            Box::new(|| {
+                for step in 0..accesses {
+                    let base = black_box(targets[step & 7]);
+                    fast_store_probe(ctx_ptr, base, step as u64, 8);
+                }
+                assert_eq!(ctx.faulted, 0);
+                accesses as u64
+            }),
+        );
     }
 
     #[test]

@@ -1321,3 +1321,73 @@ fn deletion_cleanup_error_reports_that_the_active_snapshot_is_gone() {
     );
     assert!(!archive.exists());
 }
+
+#[test]
+fn opening_a_missing_root_creates_it_and_persists_the_first_commit() {
+    // Unlike `TempRoot`, this path (including its parents) does not
+    // exist yet: `SaveProvider::open` must create the whole namespace,
+    // the first commit must publish a private snapshot file below it,
+    // and a fresh provider must read the committed blob back. This is
+    // the shape of a first-ever guest run against the default
+    // `~/Documents/Rockstar Games/GTA VI/saves` root once the service
+    // layer opens a session below it.
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::SeqCst);
+    let root = std::env::temp_dir().join(format!(
+        "xenora-save-missing-{}-{nanos}-{sequence}",
+        std::process::id()
+    ));
+    let nested = root.join("saves").join("sessions").join("player-one");
+    assert!(!root.exists());
+
+    let provider = SaveProvider::open_with_default_quota(&nested).unwrap();
+    assert!(nested.is_dir());
+    let container = provider.create_container("slot").unwrap();
+    let mut update = container.create_update().unwrap();
+    update.write_blob("state", b"first-run").unwrap();
+    update.submit().unwrap();
+
+    let snapshot = snapshot_file_in(&nested);
+    assert!(snapshot.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&snapshot).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "snapshot file must stay private to the owner"
+        );
+    }
+
+    let reopened = SaveProvider::open_with_default_quota(&nested).unwrap();
+    assert_eq!(
+        reopened
+            .create_container("slot")
+            .unwrap()
+            .read_blob("state")
+            .unwrap(),
+        b"first-run"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+fn snapshot_file_in(root: &std::path::Path) -> PathBuf {
+    let mut stack = vec![root.join("containers")];
+    while let Some(directory) = stack.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path
+                .file_name()
+                .is_some_and(|name| name == "container.xnsv")
+            {
+                return path;
+            }
+        }
+    }
+    panic!("snapshot file not found below {root:?}")
+}

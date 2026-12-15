@@ -323,3 +323,178 @@ fn check_file_batch(config: phoenix_storage_batch::FileWorkerConfig) {
         Ok(0)
     );
 }
+
+/// Cohort cap interaction: with a 2-worker cohort and six plain
+/// file copies ahead of one status marker, copies past the second
+/// can only start after a worker slot frees (prime-after-release
+/// in the drain loop), and the marker behind all six must still
+/// publish — completions beyond the cohort cap are not stranded
+/// behind it, and the guest poll then observes the completion.
+#[cfg(unix)]
+#[test]
+fn phoenix_stream_parallel_beyond_cohort_marker_publishes() {
+    let state = Arc::new(super::super::ServicesState::new(Arc::new(
+        super::super::MockClock::new(0),
+    )));
+    let mut reg = ImportRegistry::new();
+    register_configured(
+        &mut reg,
+        true,
+        Arc::clone(&state),
+        phoenix_storage_batch::FileWorkerConfig::Parallel(2),
+    );
+    let mut m = GuestMemory::new();
+    let scratch = m.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
+    let run = |m: &mut GuestMemory, dll: &str, name: &str, args: [u64; 4]| {
+        let b = reg.binding(dll, name).unwrap();
+        (b.handler)(
+            &Win64Args {
+                rcx: args[0],
+                rdx: args[1],
+                r8: args[2],
+                r9: args[3],
+                rsp: scratch + 0x500,
+            },
+            &mut CpuState::new(0, 0),
+            m,
+        )
+    };
+    let chunks: Vec<[u8; 8]> = (0..6u8)
+        .map(|index| {
+            let text = format!("chunk-{index:02}");
+            let mut chunk = [0u8; 8];
+            chunk.copy_from_slice(&text.as_bytes()[..8]);
+            chunk
+        })
+        .collect();
+    let mut bytes = Vec::new();
+    for chunk in &chunks {
+        bytes.extend_from_slice(chunk);
+    }
+    let name = format!("phoenix-stream-beyondcohort-{}.rpf", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    let mut host = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    std::io::Write::write_all(&mut host, &bytes).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    state.provision_asset_stream("fixture.bin", file).unwrap();
+    m.write_bytes(scratch, &UNKNOWN).unwrap();
+    assert_eq!(
+        run(
+            &mut m,
+            DLL,
+            "DStorageGetFactory",
+            [scratch, scratch + 0x40, 0, 0]
+        ),
+        Ok(0)
+    );
+    let factory = m.read_u64(scratch + 0x40).unwrap();
+    let path: Vec<u8> = "fixture.bin"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    m.write_bytes(scratch + 0x80, &path).unwrap();
+    assert_eq!(
+        run(
+            &mut m,
+            PRIVATE,
+            "FactorySlot4",
+            [factory, scratch + 0x80, scratch, scratch + 0x48]
+        ),
+        Ok(0)
+    );
+    let file = m.read_u64(scratch + 0x48).unwrap();
+    let mut desc = [0u8; 32];
+    desc[8..10].copy_from_slice(&16u16.to_le_bytes());
+    desc[24] = 1;
+    m.write_bytes(scratch + 0x100, &desc).unwrap();
+    assert_eq!(
+        run(
+            &mut m,
+            PRIVATE,
+            "FactorySlot10",
+            [factory, scratch + 0x100, scratch, scratch + 0x50]
+        ),
+        Ok(0)
+    );
+    let queue = m.read_u64(scratch + 0x50).unwrap();
+    m.write_u64(scratch + 0x500 + 40, scratch + 0x58).unwrap();
+    assert_eq!(
+        run(&mut m, PRIVATE, "FactorySlot5", [factory, 2, 0, scratch]),
+        Ok(0)
+    );
+    let status = m.read_u64(scratch + 0x58).unwrap();
+    let target = |index: u64| scratch + 0x300 + index * 16;
+    for index in 0..6u64 {
+        let mut request = [0u8; 72];
+        for (at, value) in [(8, target(index)), (32, file), (40, index * 8)] {
+            request[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        request[24..28].copy_from_slice(&8u32.to_le_bytes());
+        request[48..52].copy_from_slice(&8u32.to_le_bytes());
+        m.write_bytes(scratch + 0x180, &request).unwrap();
+        assert_eq!(
+            run(
+                &mut m,
+                PRIVATE,
+                "QueueEnqueueRequest",
+                [queue, scratch + 0x180, 0, 0]
+            ),
+            Ok(0)
+        );
+    }
+    assert_eq!(
+        run(
+            &mut m,
+            PRIVATE,
+            "QueueEnqueueStatus",
+            [queue, status, 0, 0]
+        ),
+        Ok(0)
+    );
+    for index in 0..6u64 {
+        assert_eq!(m.read_u64(target(index)).unwrap(), 0);
+    }
+    assert_eq!(
+        run(&mut m, PRIVATE, "QueueSubmit", [queue, 0, 0, 0]),
+        Ok(0)
+    );
+    for (index, expected) in chunks.iter().enumerate() {
+        let mut actual = [0u8; 8];
+        m.read_bytes(target(index as u64), &mut actual).unwrap();
+        assert_eq!(&actual, expected);
+    }
+    assert_eq!(
+        state
+            .storage_completed
+            .load(std::sync::atomic::Ordering::Relaxed),
+        6
+    );
+    assert_eq!(
+        state
+            .storage_failed
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    assert_eq!(
+        run(&mut m, PRIVATE, "StatusIsComplete", [status, 0, 0, 0]),
+        Ok(1)
+    );
+    assert_eq!(
+        run(&mut m, PRIVATE, "StatusGetHResult", [status, 0, 0, 0]),
+        Ok(0)
+    );
+    assert_eq!(
+        run(&mut m, PRIVATE, "StatusRelease", [status, 0, 0, 0]),
+        Ok(0)
+    );
+    assert_eq!(
+        run(&mut m, PRIVATE, "QueueRelease", [queue, 0, 0, 0]),
+        Ok(0)
+    );
+}

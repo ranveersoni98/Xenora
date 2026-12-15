@@ -1134,7 +1134,10 @@
     fn dbt_pressure_preserves_current_epoch_when_inactive_pages_can_be_advised() {
         use crate::dbt_pressure::Pressure;
 
-        let (_, initial, mut memory) = fixture(&[0x04, 1, 0xF4]);
+        // div rcx; hlt -- register-only shared semantics (still a
+        // fallback; 8-bit ADD became native with the narrow-ALU
+        // lowering). RAX holds the dividend, RCX the divisor.
+        let (_, initial, mut memory) = fixture(&[0x48, 0xF7, 0xF1, 0xF4]);
         let mut engine = DbtEngine::new_with_native_branch_publication(4 * JIT_MIB).unwrap();
         // A large prior epoch leaves written pages behind after ordinary
         // recycling. Its padding is never entered.
@@ -1184,7 +1187,8 @@
         // interfere with the test.
         engine.simulated_pressure = [(warning, now)].into();
         let mut cpu = initial.clone();
-        cpu.set(Register::Rax, 41);
+        cpu.set(Register::Rax, 84);
+        cpu.set(Register::Rcx, 2);
         let hits = engine.metrics.cache_hits;
         let outcome = engine.run(&mut cpu, &mut memory, 100);
         assert_eq!(outcome.exit_reason, ExitReason::Halt);
@@ -1209,7 +1213,8 @@
 
         engine.simulated_pressure = [(critical, now)].into();
         let mut cpu = initial;
-        cpu.set(Register::Rax, 41);
+        cpu.set(Register::Rax, 84);
+        cpu.set(Register::Rcx, 2);
         let rebuilt = engine.run(&mut cpu, &mut memory, 100);
         assert_eq!(rebuilt.exit_reason, outcome.exit_reason);
         assert_eq!(rebuilt.instructions_executed, outcome.instructions_executed);
@@ -1224,11 +1229,11 @@
     fn decode_scratch_survives_retry_without_overwriting_helper_operands() {
         let code = [
             0xB8, 7, 0, 0, 0, 0xF4, // mov eax, 7; hlt
-            0x04, 1, 0xF4, // shared ADD AL, 1; hlt
+            0x48, 0xF7, 0xF1, 0xF4, // shared div rcx; hlt
             0x90, 0x48, 0xB8, 1, // nop; truncated mov rax, imm64
         ];
         let helper = ENTRY + 6;
-        let retry = ENTRY + 9;
+        let retry = ENTRY + 10;
         let tail = ENTRY + code.len() as u64;
         let (mut engine, _, mut memory) = fixture(&code);
         engine
@@ -1278,7 +1283,8 @@
         assert_eq!(engine.decode_scratch.as_ptr(), scratch);
 
         let mut cpu = CpuState::new(helper, 0);
-        cpu.set(Register::Rax, 41);
+        cpu.set(Register::Rax, 84);
+        cpu.set(Register::Rcx, 2);
         let hits = engine.metrics.cache_hits;
         let result = engine.run(&mut cpu, &mut memory, 100);
         assert_eq!(result.exit_reason, ExitReason::Halt);
@@ -1292,19 +1298,21 @@
     #[test]
     fn only_shared_semantics_blocks_keep_decoded_instructions() {
         // A linkable native block with a checked read, followed by a block whose
-        // 8-bit ADD calls the shared semantics with an instruction pointer.
+        // register-only DIV calls the shared semantics with an instruction
+        // pointer (8-bit ADD is native now). RCX=2 preset: 41 / 2 = 20.
         let code = [
-            0x48, 0x8B, 0x05, 0x05, 0, 0, 0, // mov rax, [rip + 5]
+            0x48, 0x8B, 0x05, 0x06, 0, 0, 0, // mov rax, [rip + 6]
             0xEB, 0x00, // jmp to the next instruction
-            0x04, 0x01, // add al, 1
+            0x48, 0xF7, 0xF1, // div rcx
             0xF4, // hlt
             41, 0, 0, 0, 0, 0, 0, 0, // data
         ];
-        let (mut engine, initial, mut memory) = fixture(&code);
+        let (mut engine, mut initial, mut memory) = fixture(&code);
+        initial.set(Register::Rcx, 2);
         let expected =
             interpreted_with_cpu(initial.clone(), &code, MemoryPermissions::READ_EXECUTE, 100);
         assert_eq!(expected.exit_reason, ExitReason::Halt);
-        assert_eq!(expected.final_state.get(Register::Rax), 42);
+        assert_eq!(expected.final_state.get(Register::Rax), 20);
         for _ in 0..2 {
             let mut cpu = initial.clone();
             let actual = engine.run(&mut cpu, &mut memory, 100);
@@ -1312,7 +1320,7 @@
             assert_eq!(actual.final_state, expected.final_state);
             assert_eq!(actual.instructions_executed, 4);
             let profile = engine.profile();
-            assert_eq!(profile.cached_source_bytes, 12);
+            assert_eq!(profile.cached_source_bytes, 13);
             assert_eq!(profile.retained_instruction_bytes, 2 * size_of::<Insn>());
         }
         assert_eq!(engine.metrics.blocks_compiled, 2);
@@ -3064,9 +3072,9 @@
         assert_eq!(state.get(Register::Rax), 0xCAFE_BABE);
         assert!(state.flags.zf);
 
-        // Memory destinations and locked forms deliberately remain on the
-        // shared semantics until guest memory has an atomic backing design.
-        let bytes = [0x0F, 0xB1, 0x08];
+        // Memory cmpxchg is native now (locked-RMW CAS path). DIV
+        // keeps the shared semantics (no native lowering yet).
+        let bytes = [0xF7, 0x30]; // div dword [rax]
         let memory_insn = decode(ENTRY, |address| {
             bytes.get((address - ENTRY) as usize).copied().ok_or(())
         })
@@ -4604,7 +4612,9 @@
         // agree with both reference engines while preserving the epoch.
         let mut code = vec![0xB9, 10, 0, 0, 0];
         let head = ENTRY + code.len() as u64;
-        code.extend_from_slice(&[0x04, 0x01, 0x48, 0x83, 0xE9, 0x01, 0x75]);
+        // div rcx (register-only shared semantics, epoch preserved):
+        // quotient 0 for RAX=0 dividends, RCX divisor untouched.
+        code.extend_from_slice(&[0x48, 0xF7, 0xF1, 0x48, 0x83, 0xE9, 0x01, 0x75]);
         let next = ENTRY + code.len() as u64 + 1;
         code.push(rel8(next, head));
         code.push(0xF4);
@@ -5222,7 +5232,7 @@
             let (mut engine, mut cpu, mut memory) = fixture(&[
                 0x8b, 0x03,                   // native mov eax,[rbx]
                 0xa5,                         // fallback movsd
-                0xf0, 0x83, 0x43, 0x04, 0x01, // fallback lock add dword [rbx+4],1
+                0xf0, 0x83, 0x43, 0x04, 0x01, // native lock add dword [rbx+4],1 (locked-RMW CAS path)
                 0x8b, 0x43, 0x04,             // native load past cap
                 0xf4,
             ]);
@@ -5234,7 +5244,7 @@
             cpu.set(Register::Rdi, 0x4004);
             let outcome = engine.run(&mut cpu, &mut memory, 16);
             assert_eq!(outcome.exit_reason, ExitReason::Halt);
-            assert_eq!(engine.metrics.interpreter_fallbacks, 2);
+            assert_eq!(engine.metrics.interpreter_fallbacks, 1);
             assert_eq!(cpu.get(Register::Rax), 0x08070606);
             return;
         }
@@ -5256,8 +5266,8 @@
             "[watch-va] pc=0x1000 kind=load size=4 ea=0x4000 bytes=05060708 via=dbt",
             "[watch-va] pc=0x1002 kind=load size=4 ea=0x4000 bytes=05060708 via=interp",
             "[watch-va] pc=0x1002 kind=store size=4 ea=0x4004 bytes=05060708 via=interp",
-            "[watch-va] pc=0x1003 kind=load size=4 ea=0x4004 bytes=05060708 via=interp",
-            "[watch-va] pc=0x1003 kind=store size=4 ea=0x4004 bytes=06060708 via=interp",
+            "[watch-va] pc=0x1003 kind=load size=4 ea=0x4004 bytes=05060708 via=dbt",
+            "[watch-va] pc=0x1003 kind=store size=4 ea=0x4004 bytes=06060708 via=dbt",
             "[watch-va] cap-reached",
         ]);
     }
@@ -5463,4 +5473,64 @@
             !stderr.lines().any(|s| s.starts_with("[watch-pc]") || s.starts_with("[watch-va]")),
             "unset watch env must be silent:\n{stderr}"
         );
+    }
+
+    /// The slice-start hook snapshot (`BlockEntryHooks`) must keep the
+    /// block-entry hooks firing at the same RIPs as the former per-block
+    /// env/atomic reads: with `XENORA_FORCE_INTRO_SPLASH=1` the DBT loop
+    /// clears the skip byte at the splash-driver block entry even with
+    /// an empty watch-RIP list (the regression intro-splash forcing was
+    /// decoupled from the watch list for), and the latched-off Bink and
+    /// predicate gates snapshot as disabled. Runs in a child process so
+    /// the process-wide env latches start unset and the child env alone
+    /// decides the capture.
+    #[test]
+    fn dbt_hook_snapshot_gates_block_entry_hooks() {
+        const IMAGE_BASE: u64 = 0x1500_0000;
+        const DRIVER_RVA: u64 = 0x81b_270;
+        const SKIP_RVA: u64 = 0x684_841e;
+        if std::env::var_os("XENORA_HOOK_SNAPSHOT_CHILD").is_some() {
+            let hooks = BlockEntryHooks::capture();
+            assert!(hooks.intro_splash_force, "XENORA_FORCE_INTRO_SPLASH=1 must arm the snapshot");
+            assert!(!hooks.bink_writeback_watch, "XENORA_BINK_WRITEBACK_WATCH=0 must disarm the snapshot");
+            assert!(!hooks.predicate_trace, "unset XENORA_PREDICATE_TRACE must leave the snapshot disarmed");
+
+            let driver = IMAGE_BASE + DRIVER_RVA;
+            let skip = IMAGE_BASE + SKIP_RVA;
+            let mut memory = GuestMemory::new();
+            // `nop; hlt` at the splash driver entry.
+            memory
+                .map_region_with_data(driver, 2, MemoryPermissions::READ_EXECUTE, &[0x90, 0xF4])
+                .unwrap();
+            memory
+                .map_region(skip & !0xfff, 0x1000, MemoryPermissions::READ_WRITE)
+                .unwrap();
+            memory.write_bytes(skip, &[1]).unwrap();
+            memory.main_image = Some(crate::memory::MainImage {
+                base: IMAGE_BASE,
+                size: 0x0690_0000,
+                entry_point: driver,
+            });
+            let mut cpu = CpuState::new(driver, 0);
+            let mut engine = DbtEngine::new(64 * 1024).unwrap();
+            assert_eq!(engine.run(&mut cpu, &mut memory, 4).exit_reason, ExitReason::Halt);
+            assert_eq!(
+                memory.read_u8(skip),
+                Ok(0),
+                "the driver block entry must clear the skip byte through the snapshot gate"
+            );
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "dbt::tests::dbt_hook_snapshot_gates_block_entry_hooks", "--nocapture"])
+            .env("XENORA_HOOK_SNAPSHOT_CHILD", "1")
+            .env("XENORA_FORCE_INTRO_SPLASH", "1")
+            .env("XENORA_BINK_WRITEBACK_WATCH", "0")
+            .env_remove("XENORA_PREDICATE_TRACE")
+            .env_remove("XENORA_WATCH_RIPS")
+            .output().unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        eprint!("{stderr}");
+        assert!(output.status.success(), "{stderr}");
     }

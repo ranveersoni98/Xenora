@@ -12,6 +12,7 @@ use super::{
 use crate::cpu::ExitReason;
 use crate::memory::{GuestMemory, MemoryError};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 const CREATE_EVENT_MANUAL_RESET: u32 = 0x0001;
@@ -89,6 +90,60 @@ pub(super) struct SemaphoreName {
     text: String,
 }
 
+/// Fixed number of lock-free poll-trace counter slots. A guest can poll
+/// `WaitForSingleObject(h, 0)` tens of thousands of times while spinning,
+/// so this diagnostic must never take a lock (or grow a map) on that
+/// path: a global `Mutex<BTreeMap>` here contended on the hottest guest
+/// wait and grew by one entry per distinct handle. Handles sharing a
+/// slot after folding share one counter, so a colliding handle may miss
+/// its early lines or report the merged count; that approximation is
+/// confined to this diagnostic's sampling, never to wait semantics.
+const POLL_TRACE_SLOTS: usize = 4096;
+static POLL_TRACE_COUNTS: [AtomicU64; POLL_TRACE_SLOTS] =
+    [const { AtomicU64::new(0) }; POLL_TRACE_SLOTS];
+
+/// Cached `XENORA_POLL_TRACE=1` gate: `0` unknown, `1` off, `2` on. The
+/// settled-off path is a single relaxed atomic load (plus the caller's
+/// timeout compare); concurrent cold initializers compute the same
+/// environment value and store the same byte, so the race is benign.
+static POLL_TRACE_ENABLED: AtomicU8 = AtomicU8::new(0);
+
+fn poll_trace_enabled() -> bool {
+    match POLL_TRACE_ENABLED.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let enabled = std::env::var_os("XENORA_POLL_TRACE").is_some_and(|value| value == "1");
+            POLL_TRACE_ENABLED.store(if enabled { 2 } else { 1 }, Ordering::Relaxed);
+            enabled
+        }
+    }
+}
+
+/// Slot for `handle` in a counter array of `slots` entries: high bits are
+/// folded down so large/arbitrary handles still spread, while the small
+/// sequential handles this emulator mints keep distinct low slots.
+fn poll_trace_slot(handle: u64, slots: usize) -> usize {
+    debug_assert!(slots > 0);
+    let folded = handle ^ (handle >> 16) ^ (handle >> 32) ^ (handle >> 48);
+    (folded % slots as u64) as usize
+}
+
+/// Advance `handle`'s slot counter and return its new value. One relaxed
+/// `fetch_add`; no lock is taken or held, so this cannot contend with, or
+/// impose a lock order on, the object-table lock taken when a poll is due.
+fn poll_trace_next_count(counters: &[AtomicU64], handle: u64) -> u64 {
+    counters[poll_trace_slot(handle, counters.len())]
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_add(1)
+}
+
+/// Sampling predicate, unchanged from the locked-map version: the first
+/// three polls of a counter, then every thousandth.
+fn poll_trace_due(count: u64) -> bool {
+    count <= 3 || count % 1000 == 0
+}
+
 /// `XENORA_POLL_TRACE=1` names the object a zero-timeout poll examines.
 ///
 /// A guest that busy-waits with `WaitForSingleObject(h, 0)` never parks,
@@ -98,26 +153,22 @@ pub(super) struct SemaphoreName {
 /// so a wait that is never signalled points at the object that is not
 /// being signalled. Repeat lines are bounded; the first three polls and
 /// then every thousandth show whether the state is frozen or moving.
+/// With the trace unset this is the timeout compare plus one relaxed
+/// atomic load; when set, it is one relaxed `fetch_add` on the handle's
+/// slot and only a due poll ever takes the object-table lock.
 fn trace_polled_object(state: &ServicesState, handle: u64, teb: u64, timeout: u32) {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    let enabled = *ENABLED.get_or_init(|| {
-        std::env::var_os("XENORA_POLL_TRACE").is_some_and(|value| value == "1")
-    });
-    if !enabled || timeout != 0 {
+    if timeout != 0 || !poll_trace_enabled() {
         return;
     }
-    static POLLS: OnceLock<Mutex<BTreeMap<u64, u64>>> = OnceLock::new();
-    let polls = POLLS.get_or_init(|| Mutex::new(BTreeMap::new()));
-    let count = {
-        let mut polls = polls.lock().expect("poll trace counts");
-        *polls.entry(handle).and_modify(|seen| *seen += 1).or_insert(1)
-    };
-    if count > 3 && count % 1000 != 0 {
+    let count = poll_trace_next_count(&POLL_TRACE_COUNTS, handle);
+    if !poll_trace_due(count) {
         return;
     }
     let objects = state.objects.lock().expect("guest object state");
     let described = match objects.handles.get(&handle) {
-        Some(GuestObject::Waitable { state: waitable, .. }) => {
+        Some(GuestObject::Waitable {
+            state: waitable, ..
+        }) => {
             let ptr = Arc::as_ptr(waitable) as u64;
             let waitable = waitable.lock().expect("guest waitable state");
             let body = match &*waitable {
@@ -675,6 +726,7 @@ pub(super) fn wait_for_single(
         &format!("timeout={timeout}"),
     );
     trace_polled_object(state, handle, teb, timeout);
+    trace_handle_range("wait", handle, teb, &format!("timeout={timeout}"));
     // Alertable waits use the ordinary object-wait path (queued APCs are
     // not delivered by them yet; refusing outright would fail the guest
     // call instead of blocking until signal/timeout).
@@ -1604,6 +1656,39 @@ pub(super) fn open_semaphore_typed(
     insert_waitable_handle(&mut objects, state, teb, object, access)
 }
 
+/// `XENORA_HANDLE_TRACE_RANGE=0xLO-0xHI`: log every wait/release on
+/// handles in the range (bounded per handle), for tracing one guest
+/// futex/semaphore family end to end (who waits, who releases, who
+/// holds). Disabled cost: one cached env parse + range compare.
+fn handle_trace_wanted(handle: u64) -> bool {
+    static RANGE: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+    let range = RANGE.get_or_init(|| {
+        let raw = std::env::var("XENORA_HANDLE_TRACE_RANGE").ok()?;
+        let (lo, hi) = raw.split_once('-')?;
+        let parse = |s: &str| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+        Some((parse(lo)?, parse(hi)?))
+    });
+    match range {
+        Some((lo, hi)) => (*lo..=*hi).contains(&handle),
+        None => false,
+    }
+}
+
+fn trace_handle_range(kind: &str, handle: u64, teb: u64, detail: &str) {
+    if !handle_trace_wanted(handle) {
+        return;
+    }
+    static COUNTS: OnceLock<Mutex<BTreeMap<u64, u64>>> = OnceLock::new();
+    let counts = COUNTS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let n = {
+        let mut counts = counts.lock().expect("handle trace counts");
+        *counts.entry(handle).and_modify(|c| *c += 1).or_insert(1)
+    };
+    if n <= 200 || n % 1000 == 0 {
+        eprintln!("[handle-trace] {kind} handle={handle:#x} teb={teb:#x} n={n} {detail}");
+    }
+}
+
 pub(super) fn release_semaphore_typed(
     state: &Arc<ServicesState>,
     memory: &mut GuestMemory,
@@ -1638,6 +1723,12 @@ pub(super) fn release_semaphore_typed(
         return state.fail(teb, ERROR_NOACCESS, 0);
     }
     *count += amount;
+    trace_handle_range(
+        "release",
+        handle,
+        teb,
+        &format!("amount={amount} count_now={count} ptr={waitable_ptr:#x}"),
+    );
     // Sampled release trace: first 200 per kind, then every 10,000th.
     if event_trace_wanted(EVENT_TRACE_RELEASE_SEMAPHORE, 0, move || vec![waitable_ptr]) {
         eprintln!(
@@ -3970,6 +4061,45 @@ mod tests {
         let handle = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
         assert_eq!(handle, 0);
         assert_eq!(state.last_error(TEST_TEB), ERROR_NOT_ENOUGH_MEMORY);
+    }
+
+    #[test]
+    fn poll_trace_slots_preserve_first_three_and_every_thousandth() {
+        // Sampling predicate unchanged from the former locked-map version.
+        for count in [1, 2, 3, 1000, 2000] {
+            assert!(poll_trace_due(count), "count {count} should be due");
+        }
+        for count in [4, 5, 999, 1001] {
+            assert!(!poll_trace_due(count), "count {count} should not be due");
+        }
+
+        // Slot index stays in range for arbitrary handles, pseudo-handles
+        // included, but needs no locking or allocation to compute.
+        for handle in [0, 1, 0x774, 0xFFFF_FFFF, u64::MAX] {
+            assert!(poll_trace_slot(handle, POLL_TRACE_SLOTS) < POLL_TRACE_SLOTS);
+        }
+
+        // An 8-slot array stands in for the production table: handles
+        // 0x10 and 0x11 land in distinct slots and count independently.
+        let counters: Vec<AtomicU64> = (0..8).map(|_| AtomicU64::new(0)).collect();
+        assert_eq!(poll_trace_next_count(&counters, 0x10), 1);
+        assert_eq!(poll_trace_next_count(&counters, 0x10), 2);
+        assert_eq!(poll_trace_next_count(&counters, 0x10), 3);
+        assert_eq!(poll_trace_next_count(&counters, 0x10), 4);
+        assert!(!poll_trace_due(4));
+        assert_eq!(poll_trace_next_count(&counters, 0x11), 1);
+
+        // The bounded-table approximation: 0x18 folds to 0x10's slot, so
+        // it advances (and reports) that slot's merged counter.
+        assert_eq!(poll_trace_next_count(&counters, 0x18), 5);
+
+        // Driving the slot to 1000 lands exactly on the next due poll.
+        let mut count = 5;
+        for _ in 5..1000 {
+            count = poll_trace_next_count(&counters, 0x10);
+        }
+        assert_eq!(count, 1000);
+        assert!(poll_trace_due(count));
     }
 }
 

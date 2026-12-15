@@ -503,6 +503,15 @@ enum Op {
     },
     Constant(u32),
     Interpolate(u8, u8),
+    /// Flat (P0, first-vertex) read of an attribute that is also read with
+    /// perspective interpolation. Produced only by the link-stage split
+    /// rewrite in
+    /// [`compile_graphics_with_stage_abi_and_enabled_color_targets_uncached`]
+    /// (the lifter emits mode-agnostic `Interpolate` for both read forms);
+    /// emitted against the split `<attribute>_flat` stage-in field, which
+    /// the vertex stage writes with the same values as the perspective
+    /// field.
+    InterpolateFlat(u8, u8),
     /// PHOENIX_V70_BARYCENTRIC: pixel VGPR0/1 hardware barycentric inputs
     /// (component 0 = I, 1 = J). Seeded at lift entry so direct reads of
     /// v0/v1 resolve instead of failing as uninitialized. Component order
@@ -663,7 +672,10 @@ impl StageIr {
 /// coordinates. Adjacent interpolation pairs for PARAM0 lower to Metal's
 /// center-perspective interpolation under this ABI. Single-phase P0
 /// parameter reads (`v_interp_mov_f32`, selector 2) lower to flat
-/// interpolation of that attribute. Vertex FP32 addition and
+/// interpolation of that attribute. An attribute read both ways (one per
+/// shader, the documented content shape) is split: the original field
+/// stays center-perspective and a flat copy at `locn8` carries the same
+/// vertex values; at most one attribute may split. Vertex FP32 addition and
 /// multiplication use separate operations and require the backend's safe and
 /// precise Metal math modes.
 pub fn compile_graphics(
@@ -887,7 +899,7 @@ fn compile_graphics_with_stage_abi_and_enabled_color_targets_uncached(
         })
     };
     let (vertex_decoded, vertex) = compile_stage(Stage::Vertex, vertex, vertex_abi)?;
-    let (pixel_decoded, pixel) = compile_stage(Stage::Pixel, pixel, pixel_abi)?;
+    let (pixel_decoded, mut pixel) = compile_stage(Stage::Pixel, pixel, pixel_abi)?;
     let position = vertex.position.as_ref().ok_or(CompileError::GraphicsLink {
         reason: "vertex stage requires a POS0 export",
     })?;
@@ -967,11 +979,22 @@ fn compile_graphics_with_stage_abi_and_enabled_color_targets_uncached(
     }
     // Flat single-phase reads (v_interp_mov_f32 P0, the first-vertex
     // parameter) interpolate flat; p1/p2 pairs interpolate with
-    // perspective correction. The same attribute must not be read both
-    // ways: one Metal qualifier cannot describe it. (No SPI/interp-mode
-    // record is plumbed into this compiler: GraphicsAbi carries no such
-    // field, so the read form in the pixel stream is the mode signal
-    // available here.)
+    // perspective correction. One Metal stage-in field carries one
+    // qualifier, so an attribute read both ways cannot stay a single
+    // field. Split it instead (duplicate the attribute at the vertex
+    // stage with its original values, the BareMetalVI shape): the
+    // original PARAM field stays center-perspective for the p1/p2
+    // reads, and a `<index>_flat` copy at the spare locn8 carries the
+    // identical float4 with Metal `flat` for the P0 reads. Metal flat
+    // interpolation yields the first vertex's value, matching the P0
+    // first-vertex semantics the flat-only path already relies on, so
+    // no value changes. Only one attribute may split — locn8 is the
+    // single spare slot — so a second split attribute is refused
+    // loudly rather than approximated. (No SPI/interp-mode record is
+    // plumbed into this compiler: GraphicsAbi carries no such field,
+    // so the read form in the pixel stream is the mode signal
+    // available here.) With no split present nothing below runs and
+    // the emitted shader is byte-identical to the historical form.
     let mut flat_attributes = 0u16;
     let mut perspective_attributes = 0u16;
     for node in &pixel_decoded {
@@ -989,10 +1012,59 @@ fn compile_graphics_with_stage_abi_and_enabled_color_targets_uncached(
             _ => {}
         }
     }
-    if flat_attributes & perspective_attributes != 0 {
+    let split_attributes = flat_attributes & perspective_attributes;
+    let split_attribute: Option<u8> = if split_attributes == 0 {
+        None
+    } else if split_attributes.is_power_of_two() {
+        Some(split_attributes.trailing_zeros() as u8)
+    } else {
         return Err(CompileError::GraphicsLink {
-            reason: "pixel attribute is read with both flat and perspective interpolation",
+            reason: "pixel attribute is read with both flat and perspective interpolation for multiple attributes; flat/perspective split lowering supports a single attribute",
         });
+    };
+    if let Some(split) = split_attribute {
+        // The lifter cannot tell the two read forms apart (both push
+        // `Op::Interpolate` at the P0-move / second-phase offset), so
+        // re-derive each split attribute read's mode from the decoded
+        // stream at the op's own offset: only a P0 move for this
+        // attribute and component becomes `InterpolateFlat`; a
+        // second-phase pair stays perspective. Any other producer (or
+        // a missing offset) is refused rather than guessed.
+        for (offset, op) in &mut pixel.values {
+            let Op::Interpolate(attribute, component) = *op else {
+                continue;
+            };
+            if attribute != split {
+                continue;
+            }
+            let at_offset = offset.and_then(|offset| {
+                pixel_decoded
+                    .iter()
+                    .find(|node| node.offset == offset)
+                    .map(|node| node.instruction)
+            });
+            match at_offset {
+                Some(Instruction::InterpolateMove {
+                    parameter: 2,
+                    attribute: move_attribute,
+                    component: move_component,
+                    ..
+                }) if move_attribute == split && move_component == component => {
+                    *op = Op::InterpolateFlat(attribute, component);
+                }
+                Some(Instruction::Interpolate {
+                    phase: InterpolationPhase::Second,
+                    attribute: pair_attribute,
+                    component: pair_component,
+                    ..
+                }) if pair_attribute == split && pair_component == component => {}
+                _ => {
+                    return Err(CompileError::GraphicsLink {
+                        reason: "split flat/perspective attribute read has no matching P0 move or interpolation pair at its offset",
+                    });
+                }
+            }
+        }
     }
     let interpolates = interpolated_attributes != 0;
     let uses_barycentric = pixel
@@ -1089,7 +1161,12 @@ fn compile_graphics_with_stage_abi_and_enabled_color_targets_uncached(
             // qualifier; all others keep center-perspective. Syntax
             // verified against the on-machine Metal compiler, which
             // accepts `[[user(locnN), flat]]` on a stage-in varying.
-            let qualifier = if flat_attributes & (1 << index) != 0 {
+            // A split attribute's original field stays perspective; its
+            // flat copy below (identical values, written by the vertex
+            // stage) takes the flat qualifier at the spare locn8.
+            let qualifier = if split_attribute == Some(index as u8) {
+                "center_perspective"
+            } else if flat_attributes & (1 << index) != 0 {
                 "flat"
             } else {
                 "center_perspective"
@@ -1098,6 +1175,10 @@ fn compile_graphics_with_stage_abi_and_enabled_color_targets_uncached(
                 msl,
                 "    float4 parameter{index} [[user(locn{index}), {qualifier}]];"
             );
+            if split_attribute == Some(index as u8) {
+                let _ =
+                    writeln!(msl, "    float4 parameter{index}_flat [[user(locn8), flat]];");
+            }
         }
     }
     let _ = write!(msl, "}};\n\n");
@@ -1143,6 +1224,13 @@ fn compile_graphics_with_stage_abi_and_enabled_color_targets_uncached(
             let target = format!("param{index}");
             let field = format!("output.parameter{index}");
             emit_export(parameter, &target, &field, &mut ir, &mut msl);
+            if split_attribute == Some(index as u8) {
+                // Split copy: the same export values, so the flat
+                // field's first-vertex value is the original P0 value.
+                let flat_target = format!("param{index}_flat");
+                let flat_field = format!("output.parameter{index}_flat");
+                emit_export(parameter, &flat_target, &flat_field, &mut ir, &mut msl);
+            }
         }
     }
     msl.push_str("    return output;\n}\n\nstruct PixelOutput {\n");
@@ -1676,6 +1764,187 @@ mod sparse_mrt_tests {
         assert!(
             empty.to_string().contains("CB_SHADER_MASK is empty"),
             "{empty}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod flat_perspective_split_tests {
+    use super::{CompileError, GraphicsAbi, compile_graphics_with_stage_abi};
+    use crate::Architecture;
+
+    // EXP encodings: target index in bits 4.., enable 0xf, DONE bit 11,
+    // VM bit 12. POS0 = target 12 + DONE; PARAMn = target 32 + n;
+    // MRT0 DONE+VM = target 0 + DONE + VM.
+    const END: u32 = 0xbf81_0000;
+    const POS0: [u32; 2] = [0xf800_08cf, 0x0302_0100];
+    const PARAM0: [u32; 2] = [0xf800_020f, 0x0706_0504];
+    const PARAM1: [u32; 2] = [0xf800_021f, 0x0706_0504];
+    const MRT0_DONE: u32 = 0xf800_180f;
+
+    // v_interp_mov_f32 forms: base | dst<<18 | attr<<10 | comp<<8 | coord,
+    // with the P0 selector base 0xc802_0000 (flat read, coord field 2),
+    // the p1 base 0xc800_0000 (coord 0) and the p2 base 0xc801_0000
+    // (coord 1).
+    const fn interp_move(dst: u32, attr: u32) -> u32 {
+        0xc802_0000 | dst << 18 | attr << 10 | 2
+    }
+    const fn interp_p1(dst: u32, attr: u32) -> u32 {
+        0xc800_0000 | dst << 18 | attr << 10
+    }
+    const fn interp_p2(dst: u32, attr: u32) -> u32 {
+        0xc801_0000 | dst << 18 | attr << 10 | 1
+    }
+
+    fn bytes(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|word| word.to_le_bytes()).collect()
+    }
+
+    fn vertex(params: &[u32]) -> Vec<u8> {
+        let mut words = POS0.to_vec();
+        words.extend_from_slice(params);
+        words.push(END);
+        bytes(&words)
+    }
+
+    fn pixel(body: &[u32], sources: u32) -> Vec<u8> {
+        let mut words = body.to_vec();
+        words.push(MRT0_DONE);
+        words.push(sources);
+        words.push(END);
+        bytes(&words)
+    }
+
+    fn compile(
+        vertex: &[u8],
+        pixel: &[u8],
+    ) -> Result<crate::CompiledShader, CompileError> {
+        let synthetic = GraphicsAbi::synthetic();
+        compile_graphics_with_stage_abi(
+            Architecture::Gfx1030,
+            vertex,
+            pixel,
+            &synthetic,
+            &synthetic,
+        )
+    }
+
+    #[test]
+    fn attribute_read_flat_and_perspective_splits_into_two_fields() {
+        // PARAM0 read flat into v8 (P0 move) and with perspective into
+        // v9 (p1/p2 pair); both feed the single MRT0 export.
+        let ps = pixel(
+            &[interp_move(8, 0), interp_p1(9, 0), interp_p2(9, 0)],
+            0x0809_0908,
+        );
+        let compiled = compile(&vertex(&PARAM0), &ps).expect("split shader compiles");
+        assert!(
+            compiled
+                .msl
+                .contains("float4 parameter0 [[user(locn0), center_perspective]]"),
+            "{}",
+            compiled.msl
+        );
+        assert!(
+            compiled
+                .msl
+                .contains("float4 parameter0_flat [[user(locn8), flat]]"),
+            "{}",
+            compiled.msl
+        );
+        assert!(compiled.msl.contains("input.parameter0[0]"), "{}", compiled.msl);
+        assert!(
+            compiled.msl.contains("input.parameter0_flat[0]"),
+            "{}",
+            compiled.msl
+        );
+        // The vertex stage writes the identical values to both fields.
+        let perspective = compiled
+            .msl
+            .lines()
+            .find(|line| line.contains("output.parameter0 ="))
+            .expect("perspective field written");
+        let flat = compiled
+            .msl
+            .lines()
+            .find(|line| line.contains("output.parameter0_flat ="))
+            .expect("flat field written");
+        assert_eq!(
+            perspective.split('=').nth(1),
+            flat.split('=').nth(1),
+            "split copies carry identical values"
+        );
+        assert!(
+            compiled.ir.contains("interpolate.flat.f32 attr0[0]"),
+            "{}",
+            compiled.ir
+        );
+        assert!(
+            compiled
+                .ir
+                .contains("interpolate.center_perspective.f32 attr0[0]"),
+            "{}",
+            compiled.ir
+        );
+        assert!(compiled.ir.contains("export.f32x4 param0_flat,"), "{}", compiled.ir);
+    }
+
+    #[test]
+    fn flat_only_and_perspective_only_outputs_are_unchanged() {
+        let flat_only = pixel(&[interp_move(8, 0)], 0x0808_0808);
+        let compiled = compile(&vertex(&PARAM0), &flat_only).expect("flat-only compiles");
+        assert!(
+            compiled
+                .msl
+                .contains("float4 parameter0 [[user(locn0), flat]]"),
+            "{}",
+            compiled.msl
+        );
+        assert!(!compiled.msl.contains("_flat"), "{}", compiled.msl);
+        assert!(!compiled.msl.contains("locn8"), "{}", compiled.msl);
+        assert!(compiled.msl.contains("input.parameter0[0]"), "{}", compiled.msl);
+
+        let perspective_only = pixel(&[interp_p1(9, 0), interp_p2(9, 0)], 0x0909_0909);
+        let compiled =
+            compile(&vertex(&PARAM0), &perspective_only).expect("perspective-only compiles");
+        assert!(
+            compiled
+                .msl
+                .contains("float4 parameter0 [[user(locn0), center_perspective]]"),
+            "{}",
+            compiled.msl
+        );
+        assert!(!compiled.msl.contains("_flat"), "{}", compiled.msl);
+        assert!(!compiled.msl.contains("locn8"), "{}", compiled.msl);
+        assert!(compiled.msl.contains("input.parameter0[0]"), "{}", compiled.msl);
+    }
+
+    #[test]
+    fn two_split_attributes_are_refused_loudly() {
+        // PARAM0 and PARAM1 are each read both flat and perspective.
+        let ps = pixel(
+            &[
+                interp_move(8, 0),
+                interp_move(10, 1),
+                interp_p1(9, 0),
+                interp_p2(9, 0),
+                interp_p1(11, 1),
+                interp_p2(11, 1),
+            ],
+            0x0b0a_0908,
+        );
+        let mut params = PARAM0.to_vec();
+        params.extend_from_slice(&PARAM1);
+        let error = compile(&vertex(&params), &ps).unwrap_err();
+        assert!(
+            matches!(error, CompileError::GraphicsLink { .. }),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("both flat and perspective interpolation for multiple attributes"),
+            "{error}"
         );
     }
 }

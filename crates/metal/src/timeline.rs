@@ -5,9 +5,33 @@
 //! The scheduler is deliberately small: it orders trusted command encoding
 //! already validated by callers; it does not interpret guest commands and it
 //! is not a benchmark or display-timing claim.
+//!
+//! ## Submission sentinel and queue replacement
+//!
+//! Every submission ends with a tiny sentinel blit: an 8-byte copy of
+//! the submission's timeline value from a CPU-written shared source
+//! slot into the matching read-back slot of a per-queue sentinel
+//! buffer pair (one blit per batch, before the fence signals). A
+//! command buffer that reaches a terminal state without its mark
+//! having landed is suspect: the work may have faulted, or the GPU may
+//! have ended the whole queue, in which case every later buffer —
+//! and every waiter — would freeze forever. Retirement therefore
+//! flags the queue suspect, and the next wait/collect path runs a
+//! lone probe buffer on that queue: if the probe's own mark lands the
+//! queue is alive (only the faulted buffer failed); if it does not
+//! land within the probe timeout the queue is replaced with a fresh
+//! `MTLCommandQueue`, still-pending submissions on the old generation
+//! fail explicitly, and a [`MetalTimelineReplacement`] is recorded for
+//! the presenter to drain via
+//! [`MetalTimeline::take_queue_replacements`] and rebuild its
+//! swapchain against the new queue generation. Fence completion
+//! semantics are unchanged: the epoch chains and status-poll
+//! retirement still decide completion exactly as before; the sentinel
+//! is additive evidence used only to detect and recover from a
+//! GPU-ended queue.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
@@ -16,7 +40,10 @@ use std::time::{Duration, Instant};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
-use objc2_metal::{MTLCommandBuffer, MTLCommandQueue, MTLDevice, MTLSharedEvent};
+use objc2_metal::{
+    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
+    MTLCommandQueue, MTLDevice, MTLResourceOptions, MTLSharedEvent,
+};
 
 use crate::compute::{MetalError, NativeCompute, check_command_status, is_terminal};
 
@@ -186,6 +213,9 @@ pub enum MetalTimelineQueue {
 }
 
 impl MetalTimelineQueue {
+    /// Every queue lane, in slot order.
+    pub const ALL: [Self; 3] = [Self::Compute, Self::Render, Self::Copy];
+
     /// Stable Metal label for this queue, set at creation so
     /// Instruments/Metal traces can attribute GPU time per timeline
     /// lane instead of three anonymous queues. Labels carry no
@@ -199,6 +229,179 @@ impl MetalTimelineQueue {
             Self::Copy => "xenora.timeline.copy",
         }
     }
+}
+
+/// Number of sentinel mark slots per queue. It equals the in-flight
+/// bound, which is what makes the ring safe: slot reuse for value `v`
+/// happens only when `v - SENTINEL_SLOTS` is no longer pending (a full
+/// window of 16 pending submissions blocks the reservation that would
+/// reuse a live slot), and non-pending means its command buffer
+/// reached a terminal state, so the GPU is finished with that slot.
+pub const SENTINEL_SLOTS: usize = MAX_TIMELINE_IN_FLIGHT;
+
+/// Sentinel slot reserved for lone queue-health probes; submission
+/// marks never use it.
+const SENTINEL_PROBE_SLOT: usize = SENTINEL_SLOTS;
+
+/// How long a lone probe may take to land its mark before the queue is
+/// declared GPU-ended. Matches the one-second wait bound elsewhere in
+/// this scheduler; a probe only runs after a submission already
+/// terminated without its mark, so the queue has already faulted once.
+const SENTINEL_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Probe wait slice: bounds how often the probe re-checks mark/status
+/// when its wake event is unavailable, and the worst-case delay
+/// before a terminal-without-mark probe is noticed. An alive probe
+/// wakes via its signaled event immediately, not at slice expiry.
+const SENTINEL_POLL_MS: u64 = 5;
+
+/// Ring slot a submission value's sentinel mark uses.
+const fn sentinel_slot_for(value: u64) -> usize {
+    // Values start at one; value 0 is the reserved never-signalled
+    // predecessor and never encodes a sentinel.
+    (value.wrapping_sub(1) as usize) % SENTINEL_SLOTS
+}
+
+/// Whether a terminal submission's missing mark flags its queue for a
+/// lone probe. Any terminal buffer whose end-of-submission copy did
+/// not land is suspect, whether the buffer completed or errored: the
+/// probe, not this check, decides whether the queue is dead.
+const fn sentinel_suspect(mark_landed: bool) -> bool {
+    !mark_landed
+}
+
+/// Outcome of one lone probe of a suspect queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SentinelProbeOutcome {
+    /// The probe mark landed: the queue executed work after the
+    /// suspect submission, so it is alive.
+    Alive,
+    /// The probe terminated in error or timed out without its mark:
+    /// the queue no longer executes anything and must be replaced.
+    Dead,
+    /// The probe could not even be encoded (allocation failure);
+    /// nothing was learned, so the queue stays suspect for a later try.
+    Unknown,
+}
+
+const fn sentinel_probe_outcome(
+    mark_landed: bool,
+    terminal_error: bool,
+    timed_out: bool,
+) -> SentinelProbeOutcome {
+    if mark_landed {
+        SentinelProbeOutcome::Alive
+    } else if terminal_error || timed_out {
+        SentinelProbeOutcome::Dead
+    } else {
+        SentinelProbeOutcome::Unknown
+    }
+}
+
+/// Whether a submission on the current generation must encode the
+/// GPU wait for its predecessor. The first value of a generation
+/// (after queue replacement) has no same-generation predecessor: its
+/// predecessor belonged to the dead queue and its pending entries
+/// were failed explicitly at replacement, so waiting for it would
+/// park the new queue on a signal that can never come.
+const fn predecessor_wait_needed(value: u64, generation_first_value: u64) -> bool {
+    value > generation_first_value
+}
+
+/// Per-queue sentinel buffers: a CPU-written shared source ring and a
+/// GPU-written shared read-back ring, one 8-byte mark per slot. The
+/// probe slot rides at the end of both rings.
+struct QueueSentinel {
+    source: Retained<ProtocolObject<dyn MTLBuffer>>,
+    readback: Retained<ProtocolObject<dyn MTLBuffer>>,
+}
+
+impl QueueSentinel {
+    fn new(
+        device: &ProtocolObject<dyn MTLDevice>,
+        queue: MetalTimelineQueue,
+    ) -> Result<Self, MetalError> {
+        let bytes = (SENTINEL_SLOTS + 1) * size_of::<u64>();
+        let source = device
+            .newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared)
+            .ok_or_else(|| {
+                MetalError::new(
+                    "timeline sentinel",
+                    format!("shared sentinel source allocation failed for {queue:?}"),
+                )
+            })?;
+        let readback = device
+            .newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared)
+            .ok_or_else(|| {
+                MetalError::new(
+                    "timeline sentinel",
+                    format!("shared sentinel readback allocation failed for {queue:?}"),
+                )
+            })?;
+        let sentinel = Self { source, readback };
+        // Buffer contents are not promised zeroed; clear every slot on
+        // the CPU before any GPU copy can target it, so a missing mark
+        // reads as 0 and can never alias a real submission value
+        // (values start at one) or a probe mark.
+        for slot in 0..=SENTINEL_SLOTS {
+            sentinel.write_readback(slot, 0);
+            sentinel.write_source(slot, 0);
+        }
+        Ok(sentinel)
+    }
+
+    fn word_ptr(buffer: &ProtocolObject<dyn MTLBuffer>, slot: usize) -> Option<*mut u64> {
+        let base = buffer.contents().cast::<u64>().as_ptr();
+        (!base.is_null()).then(|| {
+            // SAFETY: slots are bounded by the ring allocation above
+            // (`new` sizes both buffers for `SENTINEL_SLOTS + 1` words
+            // and every caller passes a slot inside that ring).
+            unsafe { base.add(slot) }
+        })
+    }
+
+    fn write_source(&self, slot: usize, mark: u64) {
+        if let Some(ptr) = Self::word_ptr(&self.source, slot) {
+            // SAFETY: `ptr` is the shared source slot for this queue;
+            // per-queue submission encoding is serialized by the queue
+            // order lock, and the ring invariant (see
+            // `SENTINEL_SLOTS`) guarantees the GPU is no longer reading
+            // this slot for an earlier submission. Shared storage is
+            // coherent without `didModifyRange` (that call is only
+            // valid for managed buffers).
+            unsafe { ptr.write(mark) };
+        }
+    }
+
+    fn write_readback(&self, slot: usize, mark: u64) {
+        if let Some(ptr) = Self::word_ptr(&self.readback, slot) {
+            // SAFETY: same slot bounds as `write_source`; the read-back
+            // ring is written by the CPU only before the queue's first
+            // use or while holding the queue order lock for a probe.
+            unsafe { ptr.write(mark) };
+        }
+    }
+
+    fn read_readback(&self, slot: usize) -> Option<u64> {
+        Self::word_ptr(&self.readback, slot).map(|ptr| {
+            // SAFETY: slot within the ring allocation; shared memory
+            // reads are coherent with the completed blit.
+            unsafe { ptr.read() }
+        })
+    }
+
+    fn mark_landed(&self, slot: usize, mark: u64) -> bool {
+        self.read_readback(slot) == Some(mark)
+    }
+}
+
+/// A queue that was replaced after its lone probe failed to land.
+/// `generation` is the new queue's generation (the original queue is
+/// generation 0). Presenters drain these to rebuild their swapchain
+/// instead of waiting forever on the dead queue generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MetalTimelineReplacement {
+    pub queue: MetalTimelineQueue,
+    pub generation: u64,
 }
 
 /// A dependency on a value already submitted to this scheduler. Values are
@@ -239,6 +442,9 @@ struct TimelineEntry {
     result: Option<Result<MetalTimelineCompletion, MetalError>>,
     queue: MetalTimelineQueue,
     value: u64,
+    /// Queue generation the submission was committed on; replacement
+    /// fails only still-pending entries of the replaced generation.
+    generation: u64,
     submitted_at: Instant,
     pending: bool,
     abandoned: bool,
@@ -255,17 +461,90 @@ struct TimelineState {
     next_submission: u64,
     next_values: [u64; 3],
     entries: BTreeMap<u64, TimelineEntry>,
+    /// Ids of entries whose `pending` flag is set — the retirement
+    /// frontier. Invariant: `pending_ids` is exactly
+    /// `{id | entries[id].pending}`; maintained at reservation,
+    /// encode-failure removal, retirement conversion and generation
+    /// failure. Bounded by [`MAX_TIMELINE_IN_FLIGHT`] (the reservation
+    /// check refuses a 17th pending entry), so retiring visits at most
+    /// that many entries no matter how many completed results are
+    /// still awaiting collection. Completed entries are never scanned
+    /// by retirement: an abandoned entry's removal happens at the
+    /// moment it becomes removable — `release` removes a
+    /// result-bearing entry directly, generation failure removes the
+    /// abandoned entries it fails, and retirement removes an abandoned
+    /// entry in the same call that converts it — so no non-pending
+    /// abandoned entry can linger for a later scan to clean up.
+    pending_ids: BTreeSet<u64>,
+    /// Scratch lists reused across retirements (state-lock held, so no
+    /// per-call allocation for the common empty case).
+    retire_converted: Vec<u64>,
+    retire_remove: Vec<u64>,
+    suspect_generations_scratch: Vec<(usize, u64)>,
+    suspect_signals_scratch: Vec<(MetalTimelineQueue, u64)>,
     chains: [FenceEpochChain<TimelineEvent>; 3],
+    /// Current queue generation per queue (original queue is 0);
+    /// bumped on sentinel-driven replacement.
+    queue_generation: [u64; 3],
+    /// First timeline value reserved on the current generation per
+    /// queue; that submission encodes no predecessor wait.
+    generation_first_value: [u64; 3],
+    /// A terminal submission missed its sentinel mark on the current
+    /// generation; a lone probe is owed before the queue is trusted.
+    sentinel_suspect: [bool; 3],
+    /// A probe of the current generation is running outside the state
+    /// lock (claimed under it), so concurrent collectors do not probe
+    /// the same queue twice.
+    probing: [bool; 3],
+    /// Replacements not yet drained by the presenter.
+    replacements_pending: Vec<MetalTimelineReplacement>,
 }
 
 impl TimelineState {
     fn in_flight(&self) -> usize {
-        self.entries.values().filter(|entry| entry.pending).count()
+        // O(1): the pending frontier (see `pending_ids`).
+        self.pending_ids.len()
     }
 
     fn chain_mut(&mut self, queue: MetalTimelineQueue) -> &mut FenceEpochChain<TimelineEvent> {
         &mut self.chains[queue_slot(queue)]
     }
+}
+
+/// Fail every still-pending entry of `queue` on `generation` after its
+/// queue was replaced: those buffers were committed to a queue that no
+/// longer executes, so collection must return an explicit error
+/// instead of timing out forever. Entries that already retired keep
+/// their result; other queues and generations are untouched. Abandoned
+/// entries that just gained a result are removed, matching the retire
+/// path. Pure over the entry map so the transition is testable without
+/// a Metal device.
+fn fail_pending_generation(
+    entries: &mut BTreeMap<u64, TimelineEntry>,
+    queue: MetalTimelineQueue,
+    generation: u64,
+    make_error: impl Fn() -> MetalError,
+) -> Vec<u64> {
+    let mut remove = Vec::new();
+    let mut failed = Vec::new();
+    for (&id, entry) in entries.iter_mut() {
+        if entry.queue != queue || entry.generation != generation || !entry.pending {
+            continue;
+        }
+        entry.pending = false;
+        entry.command = None;
+        entry.result = Some(Err(make_error()));
+        failed.push(id);
+        if entry.abandoned {
+            remove.push(id);
+        }
+    }
+    for id in remove {
+        entries.remove(&id);
+    }
+    // Ids whose pending flag flipped, so the caller can prune the
+    // retirement frontier (`pending_ids`) to match.
+    failed
 }
 
 /// A shared event usable as one epoch of a [`FenceEpochChain`].
@@ -565,9 +844,13 @@ impl<E: TimelineSharedEvent> FenceEpochChain<E> {
 pub struct MetalTimeline {
     scheduler: u64,
     device: Retained<ProtocolObject<dyn MTLDevice>>,
-    compute_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    render_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    copy_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    /// Current queue object per lane. Behind a mutex so a GPU-ended
+    /// queue can be replaced (see the module sentinel section) while
+    /// other lanes keep submitting; clones are taken for encoding so
+    /// no lock is held across a command-buffer encode.
+    queues: Mutex<[Retained<ProtocolObject<dyn MTLCommandQueue>>; 3]>,
+    sentinels: [QueueSentinel; 3],
+    probe_counter: AtomicU64,
     compute_order: Mutex<()>,
     render_order: Mutex<()>,
     copy_order: Mutex<()>,
@@ -624,12 +907,30 @@ impl NativeCompute {
                 FenceEpochChain::new(events.next().expect("three events"), 0),
             ];
             let mut queues = queues.into_iter();
+            let device = self.device();
+            let mut sentinels = Vec::with_capacity(3);
+            for queue in [
+                MetalTimelineQueue::Compute,
+                MetalTimelineQueue::Render,
+                MetalTimelineQueue::Copy,
+            ] {
+                sentinels.push(QueueSentinel::new(device, queue)?);
+            }
+            let mut sentinels = sentinels.into_iter();
             Ok(MetalTimeline {
                 scheduler,
-                device: Retained::from(self.device()),
-                compute_queue: queues.next().expect("three queues"),
-                render_queue: queues.next().expect("three queues"),
-                copy_queue: queues.next().expect("three queues"),
+                device: Retained::from(device),
+                queues: Mutex::new([
+                    queues.next().expect("three queues"),
+                    queues.next().expect("three queues"),
+                    queues.next().expect("three queues"),
+                ]),
+                sentinels: [
+                    sentinels.next().expect("three sentinels"),
+                    sentinels.next().expect("three sentinels"),
+                    sentinels.next().expect("three sentinels"),
+                ],
+                probe_counter: AtomicU64::new(1),
                 compute_order: Mutex::default(),
                 render_order: Mutex::default(),
                 copy_order: Mutex::default(),
@@ -637,7 +938,17 @@ impl NativeCompute {
                     next_submission: 0,
                     next_values: [0; 3],
                     entries: BTreeMap::new(),
+                    pending_ids: BTreeSet::new(),
+                    retire_converted: Vec::new(),
+                    retire_remove: Vec::new(),
+                    suspect_generations_scratch: Vec::new(),
+                    suspect_signals_scratch: Vec::new(),
                     chains,
+                    queue_generation: [0; 3],
+                    generation_first_value: [1; 3],
+                    sentinel_suspect: [false; 3],
+                    probing: [false; 3],
+                    replacements_pending: Vec::new(),
                 }),
             })
         })
@@ -671,6 +982,11 @@ impl MetalTimeline {
     /// potentially unbounded CPU hold does not sit at background
     /// priority on a default/utility submitter. See
     /// `ensure_timeline_submit_thread_qos` for provenance and limits.
+    ///
+    /// Every submission also encodes the sentinel copy-mark described
+    /// in the module docs after the caller's work and before the fence
+    /// signals; a queue flagged suspect by a missing mark is probed
+    /// (and replaced if dead) before this submission commits.
     pub fn submit<F>(
         &self,
         queue: MetalTimelineQueue,
@@ -694,6 +1010,15 @@ impl MetalTimeline {
         // wait cannot form a cycle. Signaled values are monotonic, so a
         // dependency observed satisfied here stays satisfied at encode time.
         self.wait_for_dependencies_on_cpu(waits)?;
+
+        // Resolve any queue a terminal submission left suspect (missing
+        // sentinel mark) before committing this submission to a queue:
+        // a lone probe either clears the suspicion or replaces the
+        // GPU-ended queue, so new work never encodes onto a dead queue
+        // and freezes. No-op (one state-lock check) when nothing is
+        // suspect. Probing happens here, before the order lock below,
+        // because the probe itself takes that lock.
+        let _ = self.run_suspect_probes();
 
         // Hold the selected queue's ordering mutex until commit. Values are
         // scalar and monotonic, so same-queue reservation order must also be
@@ -727,6 +1052,7 @@ impl MetalTimeline {
                     return Err(MetalError::new("timeline", "reserved timeline value"));
                 }
                 state.next_values[slot] = value;
+                let generation = state.queue_generation[slot];
                 state.entries.insert(
                     id,
                     TimelineEntry {
@@ -734,11 +1060,13 @@ impl MetalTimeline {
                         result: None,
                         queue,
                         value,
+                        generation,
                         submitted_at: Instant::now(),
                         pending: true,
                         abandoned: false,
                     },
                 );
+                state.pending_ids.insert(id);
                 (id, value)
             };
 
@@ -749,7 +1077,11 @@ impl MetalTimeline {
                 Ok(result) => result,
                 Err(payload) => {
                     self.signal_failed_reservation(queue, value);
-                    self.state().entries.remove(&id);
+                    {
+                        let mut state = self.state();
+                        state.entries.remove(&id);
+                        state.pending_ids.remove(&id);
+                    }
                     resume_unwind(payload);
                 }
             };
@@ -774,6 +1106,7 @@ impl MetalTimeline {
                 }
                 Err(error) => {
                     state.entries.remove(&id);
+                    state.pending_ids.remove(&id);
                     drop(state);
                     self.signal_failed_reservation(queue, value);
                     Err(error)
@@ -806,8 +1139,17 @@ impl MetalTimeline {
     /// landed epoch value, so a rewound or repeated epoch reports its new
     /// cycle's progress instead of a previous cycle's raw signaled value.
     pub fn completed_value(&self, queue: MetalTimelineQueue) -> u64 {
+        {
+            let mut state = self.state();
+            self.retire_locked(&mut state);
+        }
+        // A faulted queue is only ever flagged suspect by retirement;
+        // polling completed values must also drive the lone probe (or
+        // the presenter polling here would never see the replacement
+        // and would spin on a dead generation forever). Healthy path:
+        // no suspects, one extra state-lock check.
+        let _ = self.run_suspect_probes();
         let mut state = self.state();
-        self.retire_locked(&mut state);
         state.chain_mut(queue).completed()
     }
 
@@ -969,6 +1311,12 @@ impl MetalTimeline {
                 }
                 state.chain_mut(queue).encode_wait(value)
             };
+            // Retirement may have flagged this (or another) queue
+            // suspect: probe it now, outside the state lock. A dead
+            // queue is replaced and this entry fails explicitly, so
+            // the next loop iteration collects the error instead of
+            // burning the whole budget on a queue that never runs.
+            let _ = self.run_suspect_probes();
             if started.elapsed() >= budget {
                 return Ok(None);
             }
@@ -1017,6 +1365,19 @@ impl MetalTimeline {
     /// the waited value is still pending.
     fn dependency_satisfied(&self, wait: &MetalTimelineDependency) -> bool {
         let mut state = self.state();
+        // A producer entry that already retired with an error never
+        // satisfies a dependency, even if the chain later jumps past
+        // its value (a replacement generation signalling in place).
+        // While the entry is retained this keeps the CPU hold aimed
+        // at the blocker check, which reports the producer's error.
+        if let Some(entry) = state
+            .entries
+            .values()
+            .find(|entry| entry.queue == wait.queue && entry.value == wait.value)
+            && matches!(entry.result, Some(Err(_)))
+        {
+            return false;
+        }
         state.chain_mut(wait.queue).wait_satisfied(wait.value)
     }
 
@@ -1072,9 +1433,17 @@ impl MetalTimeline {
     where
         F: FnOnce(&ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), MetalError>,
     {
-        let command = self.queue(queue).commandBuffer().ok_or_else(|| {
+        let queue_object = self.queue_clone(queue);
+        let command = queue_object.commandBuffer().ok_or_else(|| {
             MetalError::new("commandBuffer", "timeline command buffer creation failed")
         })?;
+        // Sentinel source mark for this submission. Written before the
+        // callback runs; the ring invariant (see `SENTINEL_SLOTS`)
+        // guarantees the GPU has finished reading this slot for the
+        // submission 16 values earlier. The matching read-back is
+        // checked at retirement (see `retire_locked`).
+        let sentinel = &self.sentinels[queue_slot(queue)];
+        sentinel.write_source(sentinel_slot_for(value), value);
         // Metal does not expose a D3D-style queue timestamp command outside a
         // command buffer, and independent command buffers may overlap after
         // their start order is established. A scalar timeline must nevertheless
@@ -1092,7 +1461,13 @@ impl MetalTimeline {
         let (wait_targets, signal_targets) = {
             let mut state = self.state();
             let mut wait_targets = Vec::new();
-            if let Some(target) = state.chain_mut(queue).encode_wait(value - 1) {
+            // The first value of a generation encodes no predecessor
+            // wait: its predecessor died with the replaced queue (see
+            // `predecessor_wait_needed`).
+            let generation_first = state.generation_first_value[queue_slot(queue)];
+            if predecessor_wait_needed(value, generation_first)
+                && let Some(target) = state.chain_mut(queue).encode_wait(value - 1)
+            {
                 wait_targets.push(target);
             }
             for wait in waits {
@@ -1109,6 +1484,30 @@ impl MetalTimeline {
             command.encodeWaitForEvent_value((*event).as_ref(), *raw);
         }
         encode(&command)?;
+        // End-of-submission sentinel: one 8-byte blit per batch. It is
+        // encoded after the caller's work and before the fence signals,
+        // so a landed signal implies the mark copy executed before it —
+        // and a terminal buffer without the mark is exactly the
+        // GPU-ended-queue signature the probe exists to adjudicate.
+        {
+            let slot = sentinel_slot_for(value);
+            let blit = command.blitCommandEncoder().ok_or_else(|| {
+                MetalError::new("timeline sentinel", "blit encoder creation failed")
+            })?;
+            // SAFETY: both buffers are this queue's sentinel pair, sized
+            // for `SENTINEL_SLOTS + 1` words; `slot` is a submission ring
+            // slot; the copy is exactly one word within both buffers.
+            unsafe {
+                blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                    &sentinel.source,
+                    slot * size_of::<u64>(),
+                    &sentinel.readback,
+                    slot * size_of::<u64>(),
+                    size_of::<u64>(),
+                );
+            }
+            blit.endEncoding();
+        }
         for (event, raw) in &signal_targets {
             command.encodeSignalEvent_value((*event).as_ref(), *raw);
         }
@@ -1116,12 +1515,24 @@ impl MetalTimeline {
     }
 
     fn retire_locked(&self, state: &mut TimelineState) {
-        let mut remove = Vec::new();
-        for (&id, entry) in &mut state.entries {
+        // Visit only the pending frontier (at most
+        // `MAX_TIMELINE_IN_FLIGHT` ids): completed entries awaiting
+        // collection are not retirement candidates, and abandoned
+        // entries are removed at the moment they become removable
+        // (see `pending_ids`), never by a later full-map scan.
+        state.retire_converted.clear();
+        state.retire_remove.clear();
+        state.suspect_generations_scratch.clear();
+        state.suspect_signals_scratch.clear();
+        for &id in &state.pending_ids {
+            let Some(entry) = state.entries.get_mut(&id) else {
+                // Frontier/entry mismatch cannot arise from the
+                // maintenance sites above; prune defensively so the
+                // frontier self-heals instead of leaking the id.
+                state.retire_converted.push(id);
+                continue;
+            };
             if !entry.pending {
-                if entry.abandoned && entry.result.is_some() {
-                    remove.push(id);
-                }
                 continue;
             }
             let Some(command) = entry.command.as_ref() else {
@@ -1144,24 +1555,67 @@ impl MetalTimeline {
                     wait_seconds: 0.0,
                 }
             });
+            // Sentinel check: a terminal buffer whose end-of-submission
+            // mark did not land flags its (current-generation) queue
+            // suspect for a lone probe. The result above is unchanged —
+            // the probe only decides queue replacement, never rewrites
+            // this submission's own outcome.
+            let slot = queue_slot(entry.queue);
+            let mark_landed =
+                self.sentinels[slot].mark_landed(sentinel_slot_for(entry.value), entry.value);
+            if sentinel_suspect(mark_landed) {
+                // Applied after the entry loop: `queue_generation` is
+                // read there to avoid borrowing `state` twice.
+                state
+                    .suspect_generations_scratch
+                    .push((slot, entry.generation));
+                // A terminal buffer whose mark did not land may also
+                // have lost its encoded fence signal (the faulted
+                // buffer never reached encodeSignalEvent): release
+                // fence waiters by CPU-signaling the chain to this
+                // value below. The submission's own result above
+                // stays an explicit error for its collector.
+                state
+                    .suspect_signals_scratch
+                    .push((entry.queue, entry.value));
+            }
             entry.pending = false;
             entry.command = None;
             entry.result = Some(result);
+            state.retire_converted.push(id);
             if entry.abandoned {
-                remove.push(id);
+                state.retire_remove.push(id);
             }
         }
-        for id in remove {
+        // Index loops over Copy elements: no borrow of the scratch
+        // fields is held while the other fields are mutated.
+        for index in 0..state.retire_converted.len() {
+            let id = state.retire_converted[index];
+            state.pending_ids.remove(&id);
+        }
+        for index in 0..state.retire_remove.len() {
+            let id = state.retire_remove[index];
             state.entries.remove(&id);
+        }
+        for index in 0..state.suspect_generations_scratch.len() {
+            let (slot, generation) = state.suspect_generations_scratch[index];
+            if generation == state.queue_generation[slot] {
+                state.sentinel_suspect[slot] = true;
+            }
+        }
+        for index in 0..state.suspect_signals_scratch.len() {
+            let (queue, value) = state.suspect_signals_scratch[index];
+            let _ = state
+                .chain_mut(queue)
+                .cpu_signal(value, || self.device.newSharedEvent());
         }
     }
 
-    fn queue(&self, queue: MetalTimelineQueue) -> &ProtocolObject<dyn MTLCommandQueue> {
-        match queue {
-            MetalTimelineQueue::Compute => &self.compute_queue,
-            MetalTimelineQueue::Render => &self.render_queue,
-            MetalTimelineQueue::Copy => &self.copy_queue,
-        }
+    fn queue_clone(
+        &self,
+        queue: MetalTimelineQueue,
+    ) -> Retained<ProtocolObject<dyn MTLCommandQueue>> {
+        self.queues.lock().unwrap_or_else(PoisonError::into_inner)[queue_slot(queue)].clone()
     }
 
     fn order_lock(&self, queue: MetalTimelineQueue) -> &Mutex<()> {
@@ -1174,6 +1628,246 @@ impl MetalTimeline {
 
     fn state(&self) -> MutexGuard<'_, TimelineState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Current generation of `queue` (the original queue is 0). A
+    /// presenter that caches the generation it built its swapchain
+    /// against rebuilds when this changes; replacements are also
+    /// drained explicitly via [`Self::take_queue_replacements`].
+    pub fn queue_generation(&self, queue: MetalTimelineQueue) -> u64 {
+        self.state().queue_generation[queue_slot(queue)]
+    }
+
+    /// Drain queue replacements recorded since the last call, in the
+    /// order they happened. Empty when every queue is on the
+    /// generation the caller already built against.
+    pub fn take_queue_replacements(&self) -> Vec<MetalTimelineReplacement> {
+        std::mem::take(&mut self.state().replacements_pending)
+    }
+
+    /// Run lone sentinel probes for every queue currently flagged
+    /// suspect (a terminal submission missed its mark) and return the
+    /// replacements made. Waits/collects and submissions run this
+    /// automatically; presenters that only poll [`Self::completed_value`]
+    /// get the same recovery there. On the healthy path this is one
+    /// state-lock check.
+    pub fn check_suspect_queues(&self) -> Vec<MetalTimelineReplacement> {
+        self.run_suspect_probes()
+    }
+
+    /// Probe every suspect queue once and replace the dead ones.
+    /// Suspects are claimed under the state lock (`probing` flag) so
+    /// concurrent collectors probe a queue at most once; the probe
+    /// itself runs outside the state lock under that queue's order
+    /// lock. Lock order is order → state → queues throughout.
+    fn run_suspect_probes(&self) -> Vec<MetalTimelineReplacement> {
+        let claimed: Vec<(MetalTimelineQueue, u64)> = {
+            let mut state = self.state();
+            let mut claimed = Vec::new();
+            for queue in MetalTimelineQueue::ALL {
+                let slot = queue_slot(queue);
+                if state.sentinel_suspect[slot] && !state.probing[slot] {
+                    state.probing[slot] = true;
+                    claimed.push((queue, state.queue_generation[slot]));
+                }
+            }
+            claimed
+        };
+        let mut replacements = Vec::new();
+        for (queue, generation) in claimed {
+            let slot = queue_slot(queue);
+            match self.probe_queue(queue, generation) {
+                SentinelProbeOutcome::Alive => {
+                    let mut state = self.state();
+                    if state.queue_generation[slot] == generation {
+                        state.probing[slot] = false;
+                        state.sentinel_suspect[slot] = false;
+                    }
+                }
+                SentinelProbeOutcome::Unknown => {
+                    let mut state = self.state();
+                    if state.queue_generation[slot] == generation {
+                        // Stay suspect: a later wait/submit retries.
+                        state.probing[slot] = false;
+                    }
+                }
+                SentinelProbeOutcome::Dead => match self.replace_queue(queue, generation) {
+                    Some(replacement) => replacements.push(replacement),
+                    None => {
+                        let mut state = self.state();
+                        if state.queue_generation[slot] == generation {
+                            state.probing[slot] = false;
+                        }
+                    }
+                },
+            }
+        }
+        replacements
+    }
+
+    /// Encode and commit one lone sentinel blit on `queue`'s current
+    /// queue object and wait (bounded) for its mark. Runs under the
+    /// queue order lock so no submission can commit to the old queue
+    /// between the generation check and the probe commit; the poll
+    /// itself waits only on the probe buffer and read-back memory.
+    fn probe_queue(&self, queue: MetalTimelineQueue, generation: u64) -> SentinelProbeOutcome {
+        let slot = queue_slot(queue);
+        let _order = self
+            .order_lock(queue)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        {
+            let state = self.state();
+            if state.queue_generation[slot] != generation || !state.sentinel_suspect[slot] {
+                // Another collector already resolved this generation.
+                return SentinelProbeOutcome::Alive;
+            }
+        }
+        let sentinel = &self.sentinels[slot];
+        let mark = 0x5EED_5EED_0000_0000 | self.probe_counter.fetch_add(1, Ordering::Relaxed);
+        sentinel.write_source(SENTINEL_PROBE_SLOT, mark);
+        sentinel.write_readback(SENTINEL_PROBE_SLOT, 0);
+        let queue_object = self.queue_clone(queue);
+        let Some(command) = queue_object.commandBuffer() else {
+            return SentinelProbeOutcome::Unknown;
+        };
+        let Some(blit) = command.blitCommandEncoder() else {
+            return SentinelProbeOutcome::Unknown;
+        };
+        // SAFETY: probe slot is inside the sentinel ring allocation;
+        // the copy is exactly one word in both buffers, and no other
+        // writer touches the probe slot (probes are serialized by the
+        // queue order lock and claimed once per generation).
+        unsafe {
+            blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                &sentinel.source,
+                SENTINEL_PROBE_SLOT * size_of::<u64>(),
+                &sentinel.readback,
+                SENTINEL_PROBE_SLOT * size_of::<u64>(),
+                size_of::<u64>(),
+            );
+        }
+        blit.endEncoding();
+        // Wake-up for an alive probe: signal a fresh shared event
+        // after the blit (same encode order as submissions), so the
+        // poll below returns the moment the mark lands instead of at
+        // the next sleep slice. The loop's mark/status/timeout checks
+        // are unchanged — a signaled event can only follow a landed
+        // blit, and a terminal-without-mark probe still exits via the
+        // status check within one slice. Allocation failure falls
+        // back to the sleep poll.
+        let wake_event = self.device.newSharedEvent();
+        if let Some(event) = &wake_event {
+            command.encodeSignalEvent_value(event.as_ref(), 1);
+        }
+        command.commit();
+        let started = Instant::now();
+        loop {
+            if sentinel.mark_landed(SENTINEL_PROBE_SLOT, mark) {
+                return SentinelProbeOutcome::Alive;
+            }
+            let status = command.status();
+            if is_terminal(status) {
+                // Terminal without the mark: the probe buffer itself
+                // was the only work, so the queue executed nothing (or
+                // errored executing it).
+                return sentinel_probe_outcome(
+                    false,
+                    status == MTLCommandBufferStatus::Error
+                        || status == MTLCommandBufferStatus::Completed,
+                    false,
+                );
+            }
+            let remaining = SENTINEL_PROBE_TIMEOUT.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return sentinel_probe_outcome(false, false, true);
+            }
+            match &wake_event {
+                Some(event) => {
+                    let millis = u64::try_from(remaining.as_millis())
+                        .unwrap_or(0)
+                        .min(SENTINEL_POLL_MS);
+                    event.waitUntilSignaledValue_timeoutMS(1, millis);
+                }
+                None => std::thread::sleep(Duration::from_millis(SENTINEL_POLL_MS).min(remaining)),
+            }
+        }
+    }
+
+    /// Replace `queue`'s generation-`generation` queue object with a
+    /// fresh one, fail its still-pending submissions explicitly, and
+    /// record the replacement for the presenter. Returns `None` when
+    /// the generation already changed (another collector replaced it
+    /// first). The fresh queue is allocated before the state lock so
+    /// the lock is held only to swap references and fail entries.
+    fn replace_queue(
+        &self,
+        queue: MetalTimelineQueue,
+        generation: u64,
+    ) -> Option<MetalTimelineReplacement> {
+        let slot = queue_slot(queue);
+        let created = autoreleasepool(|_| {
+            let created = self.device.newCommandQueue()?;
+            created.setLabel(Some(&NSString::from_str(queue.label())));
+            Some(created)
+        })?;
+        let new_generation = generation.checked_add(1)?;
+        let mut state = self.state();
+        if state.queue_generation[slot] != generation {
+            return None;
+        }
+        {
+            let mut queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+            queues[slot] = created;
+        }
+        state.queue_generation[slot] = new_generation;
+        state.generation_first_value[slot] = state.next_values[slot].saturating_add(1);
+        state.sentinel_suspect[slot] = false;
+        state.probing[slot] = false;
+        let replacement = MetalTimelineReplacement {
+            queue,
+            generation: new_generation,
+        };
+        state.replacements_pending.push(replacement);
+        // Guest fence waits registered values on this queue's chain
+        // for submissions that will now never execute: failing the
+        // entries alone leaves those waits parked forever (the
+        // shared events they poll are only signaled by the dead
+        // queue's command buffers). CPU-signal the chain to the
+        // highest failed value so fence-event polls release their
+        // waiters; the submissions themselves still fail explicitly
+        // to their collectors below.
+        let max_failed = state
+            .entries
+            .values()
+            .filter(|e| e.queue == queue && e.generation == generation && e.pending)
+            .map(|e| e.value)
+            .max();
+        if let Some(value) = max_failed {
+            let _ = state
+                .chain_mut(queue)
+                .cpu_signal(value, || self.device.newSharedEvent());
+        }
+        let failed_ids = fail_pending_generation(&mut state.entries, queue, generation, || {
+            MetalError::new(
+                "timeline queue replaced",
+                format!(
+                    "{queue:?} queue generation {generation} stopped executing work \
+                     (sentinel probe landed no mark); failing this submission instead \
+                     of waiting forever"
+                ),
+            )
+        });
+        for id in failed_ids {
+            state.pending_ids.remove(&id);
+        }
+        drop(state);
+        eprintln!(
+            "[timeline] {queue:?} queue generation {generation} ended (sentinel probe \
+             landed no mark); replaced with generation {new_generation} — presenter \
+             should rebuild its swapchain"
+        );
+        Some(replacement)
     }
 }
 
@@ -1332,8 +2026,11 @@ mod tests {
         DEPENDENCY_POLL_MS, FenceEpochChain, MAX_TIMELINE_DEPENDENCIES, MetalError,
         MetalTimelineDependency, MetalTimelineQueue, QOS_CLASS_BACKGROUND, QOS_CLASS_DEFAULT,
         QOS_CLASS_UNSPECIFIED, QOS_CLASS_USER_INITIATED, QOS_CLASS_USER_INTERACTIVE,
-        QOS_CLASS_UTILITY, TimelineSharedEvent, first_not_satisfied, hold_dependencies_on_cpu,
-        timeline_submit_qos_promotion, validate_timeline_dependencies,
+        QOS_CLASS_UTILITY, SENTINEL_PROBE_SLOT, SENTINEL_SLOTS, SentinelProbeOutcome,
+        TimelineEntry, TimelineSharedEvent, fail_pending_generation, first_not_satisfied,
+        hold_dependencies_on_cpu, predecessor_wait_needed, sentinel_probe_outcome,
+        sentinel_slot_for, sentinel_suspect, timeline_submit_qos_promotion,
+        validate_timeline_dependencies,
     };
 
     fn dependency(scheduler: u64, value: u64) -> MetalTimelineDependency {
@@ -1816,5 +2513,150 @@ mod tests {
             .expect("next submission signals after the failed reservation");
         gpu_land(&signals);
         assert_eq!(chain.completed(), 2);
+    }
+
+    #[test]
+    fn sentinel_slots_ring_over_in_flight_window_and_probe_is_separate() {
+        // One full in-flight window occupies distinct slots; the next
+        // value reuses slot 0 only after that window must have retired.
+        let slots: Vec<usize> = (1..=SENTINEL_SLOTS as u64).map(sentinel_slot_for).collect();
+        let mut distinct = slots.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(
+            distinct.len(),
+            SENTINEL_SLOTS,
+            "window slots must be distinct"
+        );
+        assert_eq!(sentinel_slot_for(SENTINEL_SLOTS as u64 + 1), slots[0]);
+        assert_eq!(SENTINEL_SLOTS, super::MAX_TIMELINE_IN_FLIGHT);
+        assert_eq!(SENTINEL_PROBE_SLOT, SENTINEL_SLOTS);
+        assert!(!slots.contains(&SENTINEL_PROBE_SLOT));
+    }
+
+    #[test]
+    fn sentinel_suspect_and_probe_outcome_table() {
+        // Landed mark: never suspect. Missing mark: always suspect —
+        // retirement cannot distinguish a faulted buffer from a dead
+        // queue, which is exactly what the lone probe decides.
+        assert!(!sentinel_suspect(true));
+        assert!(sentinel_suspect(false));
+        use SentinelProbeOutcome::*;
+        // Probe landed: alive, whatever else was observed.
+        assert_eq!(sentinel_probe_outcome(true, false, false), Alive);
+        assert_eq!(sentinel_probe_outcome(true, true, false), Alive);
+        assert_eq!(sentinel_probe_outcome(true, false, true), Alive);
+        // Probe terminal without mark, or timed out without mark: dead.
+        assert_eq!(sentinel_probe_outcome(false, true, false), Dead);
+        assert_eq!(sentinel_probe_outcome(false, false, true), Dead);
+        assert_eq!(sentinel_probe_outcome(false, true, true), Dead);
+        // Neither landed, terminal, nor timed out is not a verdict.
+        assert_eq!(sentinel_probe_outcome(false, false, false), Unknown);
+    }
+
+    #[test]
+    fn predecessor_wait_skips_only_the_first_value_of_a_generation() {
+        // Generation starting at value 5 (values 1..=4 died with the
+        // replaced queue): only value 5 skips its predecessor wait.
+        assert!(!predecessor_wait_needed(5, 5));
+        assert!(predecessor_wait_needed(6, 5));
+        assert!(predecessor_wait_needed(100, 5));
+        // Original generation shape: value 1 waits on reserved value 0
+        // (already satisfied), later values wait on their predecessor.
+        assert!(!predecessor_wait_needed(1, 1));
+        assert!(predecessor_wait_needed(2, 1));
+        // Simulation of the replacement transition over a fake chain:
+        // old generation signalled 4 then died with 5 unlanded; value 5
+        // on the new generation signals in place with no wait, and
+        // values after it chain normally again.
+        let mut chain = fake_chain(0);
+        let signals = chain
+            .encode_signal(4, || panic!("in-place signal must not allocate"))
+            .expect("old generation signals 4");
+        gpu_land(&signals);
+        assert_eq!(chain.completed(), 4);
+        assert!(
+            !predecessor_wait_needed(5, 5),
+            "new generation skips the dead wait"
+        );
+        let signals = chain
+            .encode_signal(5, || panic!("in-place signal must not allocate"))
+            .expect("new generation first signal advances in place");
+        gpu_land(&signals);
+        assert_eq!(chain.completed(), 5);
+        assert!(predecessor_wait_needed(6, 5));
+        assert!(chain.wait_satisfied(5));
+    }
+
+    fn test_entry(
+        queue: MetalTimelineQueue,
+        value: u64,
+        generation: u64,
+        pending: bool,
+        abandoned: bool,
+    ) -> TimelineEntry {
+        TimelineEntry {
+            command: None,
+            result: None,
+            queue,
+            value,
+            generation,
+            submitted_at: std::time::Instant::now(),
+            pending,
+            abandoned,
+        }
+    }
+
+    #[test]
+    fn queue_replacement_fails_only_pending_entries_of_the_dead_generation() {
+        // No Metal device: entries here carry no command buffers; the
+        // generation-failure transition is pure entry-map state.
+        let mut entries: std::collections::BTreeMap<u64, TimelineEntry> =
+            std::collections::BTreeMap::new();
+        entries.insert(1, test_entry(MetalTimelineQueue::Render, 7, 0, true, false));
+        entries.insert(2, test_entry(MetalTimelineQueue::Render, 8, 0, true, true));
+        entries.insert(3, test_entry(MetalTimelineQueue::Render, 9, 1, true, false));
+        entries.insert(
+            4,
+            test_entry(MetalTimelineQueue::Compute, 3, 0, true, false),
+        );
+        // Entry 5 already retired on the dead generation: untouched.
+        let mut retired = test_entry(MetalTimelineQueue::Render, 6, 0, false, false);
+        retired.result = Some(Err(MetalError::new("waitUntilCompleted", "gpu fault")));
+        entries.insert(5, retired);
+
+        fail_pending_generation(&mut entries, MetalTimelineQueue::Render, 0, || {
+            MetalError::new("timeline queue replaced", "dead generation")
+        });
+
+        // Pending dead-generation entries fail explicitly...
+        let failed = entries.get(&1).expect("collected entry retained");
+        assert!(!failed.pending);
+        assert_eq!(
+            failed
+                .result
+                .as_ref()
+                .expect("result set")
+                .as_ref()
+                .expect_err("failed")
+                .operation,
+            "timeline queue replaced"
+        );
+        // ...the abandoned one is removed (retire-path cleanup)...
+        assert!(!entries.contains_key(&2));
+        // ...other generations and queues stay pending...
+        assert!(entries[&3].pending && entries[&3].result.is_none());
+        assert!(entries[&4].pending && entries[&4].result.is_none());
+        // ...and the already-retired entry keeps its original error.
+        assert_eq!(
+            entries[&5]
+                .result
+                .as_ref()
+                .expect("result kept")
+                .as_ref()
+                .expect_err("original error kept")
+                .operation,
+            "waitUntilCompleted"
+        );
     }
 }

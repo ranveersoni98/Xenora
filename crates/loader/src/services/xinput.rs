@@ -230,6 +230,23 @@ impl Slots {
     fn last_read_ordinal(&self, index: usize) -> u64 {
         self.controllers[index].last_read_ordinal
     }
+
+    /// `(current publication ordinal, last-read ordinal)` for a slot,
+    /// taken under one lock so the pair is consistent: the current
+    /// ordinal is `0` while the slot is disconnected (never published
+    /// counts as disconnected), while the read ack keeps its persisted
+    /// value across a disconnect.
+    fn ordinals(&self, index: usize) -> (u64, u64) {
+        let slot = &self.controllers[index];
+        (
+            if slot.connected {
+                slot.publication_ordinal
+            } else {
+                0
+            },
+            slot.last_read_ordinal,
+        )
+    }
 }
 
 impl Slot {
@@ -445,6 +462,26 @@ impl ServicesState {
     /// (`xinput_vibration`, `set_xinput_controller`).
     pub fn xinput_last_read_ordinal(&self, slot: u32) -> u64 {
         self.last_read_ordinal(slot)
+    }
+
+    /// The slot's `(current publication ordinal, last-read ordinal)`
+    /// pair, read atomically under the slot lock. Hosts that publish
+    /// scripted/synthetic presses (the CLI controller poll thread)
+    /// use the pair to hold a press published down until the guest's
+    /// read ack reaches the ordinal of the publication that carried
+    /// the press (`last_read >= current` at capture, and thereafter
+    /// `last_read >= captured current`), instead of guessing a fixed
+    /// hold window. The current ordinal is `0` while the slot is
+    /// disconnected, so a caller must not treat `0` as captured.
+    /// Out-of-range slots return `(0, 0)`. See
+    /// [`ServicesState::last_read_ordinal`] for ack semantics.
+    /// O(1) and allocation-free (one lock, two integer reads), so
+    /// poll threads may sample it every tick.
+    pub fn xinput_ordinals(&self, slot: u32) -> (u64, u64) {
+        if slot >= XUSER_MAX_COUNT {
+            return (0, 0);
+        }
+        self.xinput.lock().unwrap().ordinals(slot as usize)
     }
 
     /// Record a successful guest read of publication `ordinal` on
@@ -1823,6 +1860,56 @@ mod tests {
             Some(0)
         );
         assert_eq!(state.last_read_ordinal(0), third.ordinal);
+    }
+
+    #[test]
+    fn xinput_ordinals_reports_current_and_read_together() {
+        let (state, registry) = fixture();
+        let mut memory = writable_memory();
+        // Never published: current 0 (not captured), ack 0. Out-of-range
+        // slots read as (0, 0) through the same accessor.
+        for slot in 0..4 {
+            assert_eq!(state.xinput_ordinals(slot), (0, 0), "slot={slot}");
+        }
+        assert_eq!(state.xinput_ordinals(4), (0, 0));
+        assert_eq!(state.xinput_ordinals(u32::MAX), (0, 0));
+
+        let a = XInputControllerState {
+            buttons: 0x1000,
+            ..XInputControllerState::default()
+        };
+        assert!(state.set_xinput_controller(0, Some(a)));
+        let first = state.xinput_publication_slot(0).unwrap();
+        assert_eq!(state.xinput_ordinals(0), (first.ordinal, 0));
+
+        // Publishing alone does not ack; a guest read moves only the
+        // read half of the pair.
+        assert_eq!(call(&registry, &mut memory, "xinput1_4.dll", 0, 0x1200), 0);
+        assert_eq!(state.xinput_ordinals(0), (first.ordinal, first.ordinal));
+
+        // A changed publication advances current ahead of the ack
+        // until the guest reads again — the gap a scripted-press
+        // latch waits on.
+        let b = XInputControllerState {
+            buttons: 0x2000,
+            ..XInputControllerState::default()
+        };
+        assert!(state.set_xinput_controller(0, Some(b)));
+        let second = state.xinput_publication_slot(0).unwrap();
+        assert_eq!(state.xinput_ordinals(0), (second.ordinal, first.ordinal));
+
+        // Disconnect: current reads 0 (nothing captured) while the
+        // ack persists; reconnecting (a changed publication) shows
+        // the new current still ahead of the persisted ack.
+        assert!(state.set_xinput_controller(0, None));
+        assert_eq!(state.xinput_ordinals(0), (0, first.ordinal));
+        assert!(state.set_xinput_controller(0, Some(b)));
+        let reconnected = state.xinput_publication_slot(0).unwrap();
+        assert_eq!(
+            state.xinput_ordinals(0),
+            (reconnected.ordinal, first.ordinal)
+        );
+        assert_eq!(state.xinput_ordinals(1), (0, 0), "slot 1 untouched");
     }
 
     #[test]

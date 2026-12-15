@@ -206,6 +206,7 @@ fn pixel_format(format: Format) -> MTLPixelFormat {
         Format::D32Float => MTLPixelFormat::Depth32Float,
         // Apple GPUs have no 24-bit depth format.
         Format::D24UnormS8Uint => MTLPixelFormat::Depth32Float_Stencil8,
+        Format::D32FloatS8X24Uint => MTLPixelFormat::Depth32Float_Stencil8,
     }
 }
 

@@ -3,6 +3,9 @@
 //! Process startup for trusted, original PE32+ fixtures.
 
 use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use crate::dbt::DbtMetrics;
 use crate::tls::{TlsError, setup_tls_avoiding};
@@ -188,7 +191,7 @@ pub fn run_synthetic_startup_scheduled_with_budget(
         imports,
         entry_budget,
         mapped_image_budget,
-        Some(state.as_ref()),
+        Some(&state),
         observe,
         #[cfg(test)]
         |_| {},
@@ -267,7 +270,7 @@ pub fn run_synthetic_startup_interpreted_scheduled(
         imports,
         entry_budget,
         crate::pe::DEFAULT_MAPPED_IMAGE_BUDGET,
-        Some(state.as_ref()),
+        Some(&state),
         observe,
         #[cfg(test)]
         |_| {},
@@ -462,6 +465,78 @@ impl Drop for GuestExecutionQosGuard {
     }
 }
 
+/// RAII startup-window elevation for the loader worker pools
+/// (DirectStorage, PSO prewarm, task queues), complementing
+/// [`GuestExecutionQosGuard`]'s promotion of this calling thread.
+/// While a window is active, `tasks::apply_host_qos` floors
+/// BACKGROUND/UTILITY pool requests at DEFAULT (see
+/// `tasks::startup_qos_floor`), so guest `THREAD_PRIORITY_IDLE` work
+/// and compile bursts do not starve at idle QoS during startup; the
+/// guest-visible priority stays recorded verbatim and cooperative
+/// scheduling is unchanged.
+///
+/// The window releases on the steady-world signal — 30 distinct
+/// advancing presents with at least 100 milestone draws, or the
+/// 3600-present fallback — sampled from the existing graphics
+/// milestone counters by a watcher thread at a 50 ms cadence (no new
+/// counters, no spinning; the scheduler's own milestone snapshots use
+/// the same source). Drop stops the watcher, joins it, and ends the
+/// window, so every return path of `run_startup_with` releases the
+/// floor. Runs without scheduler state (unscheduled synthetic
+/// startup) have no counters to sample: the window then falls back to
+/// the guard's whole-run lifetime. Package startup (`package.rs`)
+/// does not go through `run_startup_with` and does not begin a window
+/// here.
+struct StartupQosElevationGuard {
+    generation: u64,
+    stop: Arc<AtomicBool>,
+    watcher: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StartupQosElevationGuard {
+    fn begin(state: Option<&Arc<crate::services::ServicesState>>) -> Self {
+        let generation = crate::tasks::begin_startup_qos_elevation();
+        let stop = Arc::new(AtomicBool::new(false));
+        let watcher = state.and_then(|state| {
+            let state = Arc::clone(state);
+            let stop = Arc::clone(&stop);
+            std::thread::Builder::new()
+                .name("xenora-startup-qos".into())
+                .spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(50));
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let counters = match state.graphics.lock() {
+                            Ok(graphics) => graphics.milestone_counters(),
+                            Err(_) => continue,
+                        };
+                        if crate::tasks::note_startup_frame(generation, counters.0, counters.2) {
+                            break;
+                        }
+                    }
+                })
+                .ok()
+        });
+        Self {
+            generation,
+            stop,
+            watcher,
+        }
+    }
+}
+
+impl Drop for StartupQosElevationGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(watcher) = self.watcher.take() {
+            let _ = watcher.join();
+        }
+        crate::tasks::end_startup_qos_elevation(self.generation);
+    }
+}
+
 /// The shared startup, with the entry point left to the caller to run.
 #[allow(clippy::too_many_arguments)]
 fn run_startup_with(
@@ -470,7 +545,7 @@ fn run_startup_with(
     mut imports: ImportRegistry,
     entry_budget: usize,
     mapped_image_budget: u64,
-    scheduler_state: Option<&crate::services::ServicesState>,
+    scheduler_state: Option<&Arc<crate::services::ServicesState>>,
     mut observe: impl FnMut(StartupEvent),
     #[cfg(test)] mut stage_finished: impl FnMut(StartupStage),
     run_entry: impl FnOnce(
@@ -485,6 +560,11 @@ fn run_startup_with(
     // USER_INITIATED for the run and restore on return; see
     // `GuestExecutionQosGuard`.
     let _guest_qos = GuestExecutionQosGuard::promote();
+    // Elevate the loader worker pools for the startup window (see
+    // `StartupQosElevationGuard`). Declared after `_guest_qos` so it
+    // drops first: the guest-thread QoS restore below then runs with
+    // the elevation floor already lifted and restores exactly.
+    let _startup_elevation = StartupQosElevationGuard::begin(scheduler_state);
     if !layout.stack_top.is_multiple_of(16) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -979,6 +1059,25 @@ mod tests {
         }
     }
 
+    /// The elevation guard begins a tasks.rs startup window and ends
+    /// it on drop, including with no scheduler state to watch (the
+    /// unscheduled synthetic path). The steady-world tracker itself is
+    /// pinned in `tasks.rs`; this only pins the guard's begin/drop
+    /// pairing on this thread.
+    #[test]
+    fn startup_qos_elevation_guard_begins_and_ends_window_on_drop() {
+        let generation = {
+            let guard = StartupQosElevationGuard::begin(None);
+            assert!(crate::tasks::startup_qos_elevation_active());
+            guard.generation
+        };
+        assert_ne!(generation, 0);
+        // A fresh window after the drop gets a new generation.
+        let next = crate::tasks::begin_startup_qos_elevation();
+        assert_ne!(next, generation);
+        crate::tasks::end_startup_qos_elevation(next);
+    }
+
     #[test]
     fn lxxxiv_single_image_publishes_independent_worker_static_tls() {
         use crate::services::{MockClock, ServicesState, register_standard_services};
@@ -1007,7 +1106,7 @@ mod tests {
             imports,
             1_000,
             crate::pe::DEFAULT_MAPPED_IMAGE_BUDGET,
-            Some(state.as_ref()),
+            Some(&state),
             |_| {},
             |_| {},
             |engine, cpu, memory, budget| {

@@ -1,5 +1,55 @@
     struct Status { refs: u32, identity: [u8;16], values: Vec<u64> }
 
+    /// Lock-free publication mirror for one status array: one atomic
+    /// cell per entry, published with a Release store from the drain
+    /// finish path (`marker` in storage_batch_drain.rs) and observed
+    /// with an Acquire load. The plain `Status::values` shadow above
+    /// stays the Factory-lock-held canonical copy (the register poll
+    /// handler reads it there); this mirror is what a poller holding
+    /// the `Arc` handle observes without taking the Factory lock.
+    /// Created at status creation, lazily on first publication for
+    /// statuses inserted without one, and removed from the map when
+    /// the last status reference drops (cloned handles keep the
+    /// final values readable).
+    type StatusPublication = Arc<[std::sync::atomic::AtomicU64]>;
+
+    fn make_status_mirror(values: &[u64]) -> StatusPublication {
+        Arc::from(
+            values
+                .iter()
+                .map(|value| std::sync::atomic::AtomicU64::new(*value))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// Read one entry from a publication handle with an Acquire
+    /// load: no Factory lock, no allocation. `None` for an
+    /// out-of-range index (the locked read reports the same shape
+    /// as a completed invalid-argument entry; see
+    /// `status_is_complete_atomic`).
+    // Lock-free poll entry points: production wiring (a poller that
+    // clones the handle once and loads without the Factory lock)
+    // lands with the register-side poll handler; exercised by the
+    // drain tests today.
+    #[allow(dead_code)]
+    pub(super) fn status_value_atomic(
+        publication: &StatusPublication,
+        index: usize,
+    ) -> Option<u64> {
+        publication
+            .get(index)
+            .map(|cell| cell.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Whether the entry has left `PENDING`, observed lock-free
+    /// from a publication handle (`None` out of range).
+    pub(super) fn status_is_complete_atomic(
+        publication: &StatusPublication,
+        index: usize,
+    ) -> Option<bool> {
+        status_value_atomic(publication, index).map(|value| value != PENDING)
+    }
+
     // PHOENIX_STREAM_BATCH_V1: a request owns its file backing until it is
     // completed/cancelled. The destination is validated again at submission.
     enum Source {
@@ -756,6 +806,11 @@
     #[derive(Default)]
     pub(super) struct State {
         statuses: BTreeMap<u64, Status>,
+        /// Lock-free publication mirrors per status array address
+        /// (see `StatusPublication`): kept in sync with the plain
+        /// shadow by `publish_status_atomic` (drain finish) and by
+        /// `clear_status_poll` (enqueue reset / completion paths).
+        status_mirrors: BTreeMap<u64, StatusPublication>,
         pub(super) queues: BTreeMap<u64, Lane>,
         file_workers: FileWorkerConfig,
         workers: Option<FileWorkers>,
@@ -772,6 +827,13 @@
         /// episode starts at the first pending poll and is cleared
         /// when the entry completes, is re-enqueued, or is released.
         status_polls: BTreeMap<(u64, usize), PollEpisode>,
+        /// `(status, index)` entries whose current completion a
+        /// guest poll has observed at least once (see
+        /// `note_status_observed`): the guest-observed leg of the
+        /// `XENORA_DS_REQUEST_TRACE` discriminator. Cleared when the
+        /// entry is re-enqueued, its array is created, or its last
+        /// reference drops, so a reused address starts a fresh epoch.
+        status_observed: std::collections::BTreeSet<(u64, usize)>,
         /// Lanes whose last drain ended staging/publish-deferred
         /// (copies/markers/fences/events requeued still pending).
         /// The held-batch watchdog retries these lanes on its 1 s
@@ -986,6 +1048,32 @@
                 .collect()
         }
 
+        /// Earliest held-batch expiry (`since + hold`) among lanes
+        /// that still queue a held copy, for the watchdog's adaptive
+        /// tick (`ds_watchdog_delay`): the watchdog sleeps until
+        /// this instant instead of polling on a fixed period, so a
+        /// batch releases promptly at expiry without an idle spin.
+        /// Clocks whose lane queues no held copy any more (the
+        /// structural count decides, as in `held_page_expired`) are
+        /// skipped; the count scan runs only for clocks in expiry
+        /// order until the first valid one, once per watchdog tick.
+        /// `None` when no lane holds a batch clock with queued held
+        /// copies.
+        pub(super) fn next_held_expiry(&self, hold: Duration) -> Option<Instant> {
+            let mut expiries: Vec<(Instant, u64)> = self
+                .held_pages
+                .iter()
+                .filter_map(|(queue, held)| {
+                    held.since.checked_add(hold).map(|expiry| (expiry, *queue))
+                })
+                .collect();
+            expiries.sort_unstable();
+            expiries
+                .into_iter()
+                .find(|(_, queue)| self.held_page_count(*queue) > 0)
+                .map(|(expiry, _)| expiry)
+        }
+
         /// Drops the batch clock when no held page read remains
         /// queued on `queue` (after a published release or a
         /// cancel), so a later batch starts a fresh hold window.
@@ -1040,8 +1128,107 @@
 
         /// Clears `(status, index)`'s poll episode: the entry
         /// completed, was re-enqueued, or its held reads were released.
+        /// Also syncs the lock-free mirror cell from the plain
+        /// shadow: every plain mutation the register handlers make
+        /// (enqueue reset to `PENDING`, a completed entry read back
+        /// after a release drain) funnels through here, so mirror
+        /// observers see the same value the locked poller reads.
         pub(super) fn clear_status_poll(&mut self, status: u64, index: usize) {
             self.status_polls.remove(&(status, index));
+            let Some(plain) = self
+                .statuses
+                .get(&status)
+                .and_then(|st| st.values.get(index).copied())
+            else {
+                return;
+            };
+            // Common case (mirror created at status creation): store
+            // through the mapped handle without cloning the `Arc` —
+            // this runs on every enqueue-status burst.
+            match self.status_mirrors.get(&status) {
+                Some(mirror) => {
+                    if let Some(cell) = mirror.get(index) {
+                        cell.store(plain, std::sync::atomic::Ordering::Release);
+                    }
+                }
+                None => {
+                    if let Some(mirror) = self.ensure_status_mirror(status)
+                        && let Some(cell) = mirror.get(index)
+                    {
+                        cell.store(plain, std::sync::atomic::Ordering::Release);
+                    }
+                }
+            }
+        }
+
+        /// The lock-free publication handle for `status`, cloned
+        /// under the Factory lock: the caller may then poll entry
+        /// completion with `status_value_atomic` /
+        /// `status_is_complete_atomic` without taking the Factory
+        /// lock again. `None` when no mirror exists yet (the first
+        /// `publish_status_atomic` / `clear_status_poll` creates
+        /// one from the plain shadow).
+        #[allow(dead_code)]
+        pub(super) fn status_publication_handle(
+            &self,
+            status: u64,
+        ) -> Option<StatusPublication> {
+            self.status_mirrors.get(&status).cloned()
+        }
+
+        /// Return `status`'s mirror, creating it from the plain
+        /// shadow on first use. `None` when the status array itself
+        /// does not exist.
+        pub(super) fn ensure_status_mirror(
+            &mut self,
+            status: u64,
+        ) -> Option<StatusPublication> {
+            if let Some(mirror) = self.status_mirrors.get(&status) {
+                return Some(Arc::clone(mirror));
+            }
+            let mirror = {
+                let st = self.statuses.get(&status)?;
+                make_status_mirror(&st.values)
+            };
+            self.status_mirrors.insert(status, Arc::clone(&mirror));
+            Some(mirror)
+        }
+
+        /// Publish one completed entry (`hr`, or `ABORT`) to the
+        /// lock-free mirror with a Release store, from the drain
+        /// finish path. The plain shadow write in `marker` follows
+        /// under the same Factory lock, so the two never disagree
+        /// for a locked reader; a lock-free observer sees the
+        /// completion as soon as this store lands. In-order
+        /// first-failure semantics are unchanged: `marker` is only
+        /// reached after every earlier command on the lane ran, with
+        /// the lane's first failure already folded into `hr`.
+        pub(super) fn publish_status_atomic(&mut self, status: u64, index: usize, hr: u64) {
+            // Finish path: one map lookup + one Release store, no
+            // `Arc` clone and no allocation in the common case
+            // (mirror created at status creation); the lazy-create
+            // branch runs only for directly-inserted statuses.
+            match self.status_mirrors.get(&status) {
+                Some(mirror) => {
+                    if let Some(cell) = mirror.get(index) {
+                        cell.store(hr, std::sync::atomic::Ordering::Release);
+                    }
+                }
+                None => {
+                    if let Some(mirror) = self.ensure_status_mirror(status)
+                        && let Some(cell) = mirror.get(index)
+                    {
+                        cell.store(hr, std::sync::atomic::Ordering::Release);
+                    }
+                }
+            }
+        }
+
+        /// Forget `status`'s mirror map entry (last reference
+        /// dropped with the status array). Cloned handles keep the
+        /// cells — and the final published values — alive.
+        pub(super) fn forget_status_mirror(&mut self, status: u64) {
+            self.status_mirrors.remove(&status);
         }
 
         /// Record whether `queue`'s last drain deferred (requeued
@@ -1065,6 +1252,29 @@
         /// to empty, or a fresh lane reusing the guest address).
         pub(super) fn forget_deferred(&mut self, queue: u64) {
             self.deferred_lanes.remove(&queue);
+        }
+
+        /// Records that a guest poll observed `(status, index)` at
+        /// its current completion; returns true only for the first
+        /// observation since the entry was last reset (enqueue,
+        /// creation, or final drop), which is when the trace logs
+        /// `[DS-STATUS-OBSERVED]`. The set is capped: at the bound
+        /// it clears wholesale (a later poll may re-log — sampled,
+        /// never wrong values, because the logged hr is read live).
+        pub(super) fn note_status_observed(&mut self, status: u64, index: usize) -> bool {
+            const MAX_TRACKED_STATUS_OBSERVED: usize = 16_384;
+            if self.status_observed.len() >= MAX_TRACKED_STATUS_OBSERVED {
+                self.status_observed.clear();
+            }
+            self.status_observed.insert((status, index))
+        }
+
+        /// Forgets `(status, index)`'s observed mark: the entry was
+        /// re-enqueued (reset to PENDING), its array was created at
+        /// this address, or its last reference dropped — the next
+        /// completion here is a new epoch a poll may log again.
+        pub(super) fn forget_status_observed(&mut self, status: u64, index: usize) {
+            self.status_observed.remove(&(status, index));
         }
     }
 
@@ -1151,7 +1361,15 @@
         return Ok(E_OUTOFMEMORY);
     }
         let Some(p)=publish(m,out,entries)? else{return Ok(E_OUTOFMEMORY)};
-        f.storage_batch.statuses.insert(p,Status{refs:1,identity,values:vec![0;a.rdx as usize]});
+        let values=vec![0;a.rdx as usize];
+        let capacity=values.len();
+        f.storage_batch.status_mirrors.insert(p,make_status_mirror(&values));
+        f.storage_batch.statuses.insert(p,Status{refs:1,identity,values});
+        // Fresh array at a possibly reused address: no completion
+        // observed for a previous tenant counts here.
+        for index in 0..capacity {
+            f.storage_batch.forget_status_observed(p,index);
+        }
         eprintln!("[DS-BATCH] status array={p:#x} capacity={}",a.rdx);Ok(0)
     }
     pub(super) fn create_queue(shared:&Arc<Mutex<Factory>>,a:&Win64Args,m:&mut GuestMemory,entries:&[u64;14],extended:bool)->Result<u64,ExitReason>{

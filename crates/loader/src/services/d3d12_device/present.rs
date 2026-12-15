@@ -33,12 +33,21 @@ fn push_flipped_tokens(flipped: &mut std::collections::VecDeque<u64>, tokens: &[
 }
 
 fn mark_present_tokens_flipped(planes: &[crate::graphics::PresentPlane]) {
-    let tokens: Vec<u64> = planes.iter().map(|plane| plane.token).collect();
-    if tokens.iter().all(|&token| token == 0) {
+    if planes.iter().all(|plane| plane.token == 0) {
         return;
     }
+    // Stack tokens only (the captured plane set is bounded by
+    // `MAX_PRESENT_PLANES`): no allocation to record the flips.
+    let mut tokens = [0u64; crate::graphics::MAX_PRESENT_PLANES];
+    let mut token_len = 0usize;
+    for plane in planes {
+        if token_len < tokens.len() {
+            tokens[token_len] = plane.token;
+            token_len += 1;
+        }
+    }
     let mut flipped = PRESENT_FLIPPED_TOKENS.lock().unwrap_or_else(|e| e.into_inner());
-    push_flipped_tokens(&mut flipped, &tokens);
+    push_flipped_tokens(&mut flipped, &tokens[..token_len]);
 }
 
 // Optional diagnostics for bounded 72-byte PresentX records.
@@ -134,6 +143,48 @@ fn phoenix_v36_5_present_prefix(
     crate::graphics::parse_guest_present_planes(memory, planes, desc).unwrap_or_default()
 }
 
+/// Plane/queue state captured under the objects lock and carried across
+/// the graphics-lock drop into the display present: `Copy` handles and
+/// integers in stack arrays only (bounded by `MAX_PRESENT_PLANES`, which
+/// the guest-record parse already enforces), so the capture allocates
+/// nothing and copies no plane bytes. The dropped-index stack and the
+/// unresolved-queue flag exist so the plane-0/queue diagnostics can be
+/// formatted after every lock has dropped, not under the objects lock.
+#[derive(Clone, Copy)]
+struct CapturedPresent {
+    queue: Option<crate::graphics::GraphicsHandle>,
+    planes: [crate::graphics::PresentPlane; crate::graphics::MAX_PRESENT_PLANES],
+    plane_len: usize,
+    dropped: [usize; crate::graphics::MAX_PRESENT_PLANES],
+    dropped_len: usize,
+    plane0_dropped: bool,
+    queue_unresolved: bool,
+}
+
+impl CapturedPresent {
+    const EMPTY_PLANE: crate::graphics::PresentPlane = crate::graphics::PresentPlane {
+        guest_index: 0,
+        token: 0,
+        resource: crate::graphics::GraphicsHandle::NULL,
+        count: 0,
+        resources_null: false,
+        colour_space: 0,
+    };
+    const EMPTY: Self = Self {
+        queue: None,
+        planes: [Self::EMPTY_PLANE; crate::graphics::MAX_PRESENT_PLANES],
+        plane_len: 0,
+        dropped: [0; crate::graphics::MAX_PRESENT_PLANES],
+        dropped_len: 0,
+        plane0_dropped: false,
+        queue_unresolved: false,
+    };
+
+    fn planes(&self) -> &[crate::graphics::PresentPlane] {
+        &self.planes[..self.plane_len]
+    }
+}
+
 fn present_x(
     state: &ServicesState,
     objects: &Mutex<Objects>,
@@ -151,108 +202,218 @@ fn present_x(
     // is unavailable) and wakes waiters on changed cells. Pump and
     // present failures are logged and continued, never faults.
     let objects_guard = objects.lock().ok();
-    let (queue_handle, planes, cells) = match objects_guard.as_ref() {
+    // The capture is stack/`Copy` field writes only (see
+    // `CapturedPresent`); the fence cells borrow the table's cached
+    // snapshot while the guard lives (held through the phase-A pump),
+    // so no cell list is cloned here either. The unavailable-table arm
+    // owns its cells from the scheduler bridge and holds no guard.
+    let (captured, cells) = match objects_guard.as_ref() {
         Some(objects) => {
             publish_scheduler_fence_cells(state, objects);
             let queue = objects.0.get(&args.rcx).filter(|o| o.kind == Kind::Queue);
-            let planes: Vec<_> = match queue {
+            let mut captured = CapturedPresent::EMPTY;
+            match queue {
                 Some(queue) => {
+                    captured.queue = Some(queue.handle);
                     // Preserve each surviving plane's index in the
                     // guest's original array: dropping an unregistered
                     // plane here must not re-index the survivors, or
                     // presentation would mistake guest plane 1 for
                     // plane 0 (and a promoted overlay would be
                     // indistinguishable from the scene base in logs).
-                    let mut dropped: Vec<usize> = Vec::new();
-                    let kept: Vec<_> = records
-                        .iter()
-                        .filter_map(|record| {
-                            let obj = objects.0.get(&record.first_resource)?;
-                            // Identity-only admission: registered resource on
-                            // the queue's device (parent). Format/backing are
-                            // left to the structural gate in
-                            // `present_display_planes`; hard-coding flags/format
-                            // here silently dropped planes and promoted later
-                            // (e.g. UI) planes to base.
-                            (obj.kind == Kind::Resource
+                    // Identity-only admission: registered resource on
+                    // the queue's device (parent). Format/backing are
+                    // left to the structural gate in
+                    // `present_display_planes`; hard-coding flags/format
+                    // here silently dropped planes and promoted later
+                    // (e.g. UI) planes to base.
+                    for record in &records {
+                        let admitted = objects.0.get(&record.first_resource).filter(|obj| {
+                            obj.kind == Kind::Resource
                                 && obj.parent == queue.parent
-                                && obj.resource.is_some())
-                                .then_some(crate::graphics::PresentPlane {
-                                    guest_index: record.guest_index,
-                                    token: record.token,
-                                    resource: obj.handle,
-                                    colour_space: record.colour_space,
-                                    count: record.count,
-                                    resources_null: record.resources_null,
-                                })
-                        })
-                        .collect();
-                    let kept_indices: Vec<usize> =
-                        kept.iter().map(|plane| plane.guest_index).collect();
-                    dropped.extend(
-                        records.iter().map(|record| record.guest_index).filter(|index| !kept_indices.contains(index)),
-                    );
-                    if dropped.contains(&0) {
-                        static WARN: std::sync::Once = std::sync::Once::new();
-                        WARN.call_once(|| {
-                            eprintln!(
-                                "[PresentX] guest plane 0 unregistered at service layer; dropped guest indices {dropped:?}, kept {kept_indices:?} (indices preserved, no re-index)"
-                            );
+                                && obj.resource.is_some()
                         });
+                        match admitted {
+                            Some(obj) if captured.plane_len < captured.planes.len() => {
+                                captured.planes[captured.plane_len] =
+                                    crate::graphics::PresentPlane {
+                                        guest_index: record.guest_index,
+                                        token: record.token,
+                                        resource: obj.handle,
+                                        colour_space: record.colour_space,
+                                        count: record.count,
+                                        resources_null: record.resources_null,
+                                    };
+                                captured.plane_len += 1;
+                            }
+                            _ => {
+                                if record.guest_index == 0 {
+                                    captured.plane0_dropped = true;
+                                }
+                                if captured.dropped_len < captured.dropped.len() {
+                                    captured.dropped[captured.dropped_len] =
+                                        record.guest_index;
+                                    captured.dropped_len += 1;
+                                }
+                            }
+                        }
                     }
-                    kept
                 }
-                None => Vec::new(),
-            };
-            let handle = queue.map(|q| q.handle);
-            if handle.is_none() {
-                static WARN: std::sync::Once = std::sync::Once::new();
-                WARN.call_once(|| {
-                    eprintln!(
-                        "[PresentX] queue {:#x} not registered; pumping fences without presenting",
-                        args.rcx
-                    )
-                });
+                None => {
+                    captured.queue_unresolved = true;
+                }
             }
-            (handle, planes, fence_cell_snapshot(objects))
+            (
+                captured,
+                std::borrow::Cow::Borrowed(live_fence_cells(objects)),
+            )
         }
         None => {
             eprintln!("[PresentX] unavailable object table; pumping published fence cells");
-            (None, Vec::new(), state.scheduler_fence_cell_snapshot())
+            (
+                CapturedPresent::EMPTY,
+                std::borrow::Cow::Owned(state.scheduler_fence_cell_snapshot()),
+            )
         }
     };
-    let Ok(mut graphics) = state.graphics.lock() else {
+    // Lock phases: the graphics lock is no longer held continuously
+    // from the fence pump through the display present. Phase A (below)
+    // drains Bink writebacks and pumps the held fence jobs, publishing
+    // the cells; the guard then drops, giving other guest threads that
+    // need the graphics lock an interleaving window before phase B
+    // re-acquires it only for the display present. Ordering is
+    // preserved: drain -> pump -> present -> token record -> wakes,
+    // and a draw interleaved in the gap is serialized either before the
+    // phase-B snapshot (presented with its fresh epoch, monotonic
+    // presented-epoch update) or as pending queue work (the present
+    // defers without advancing epochs, exactly as a present issued
+    // behind that work does today).
+    //
+    // Remainder (needs `graphics/presentation.rs`, outside this file):
+    // `present_display_planes_with_memory` still runs wholly under the
+    // phase-B lock — shadow/live-guest snapshot copies and pixel
+    // conversions, the opt-in present-resolve readback callback, the
+    // multi-plane compose, the native-presenter call (the CLI closure's
+    // mailbox/observer handoff and, on the headless route, its
+    // synchronous GPU wait/readback), sampled content hashing, the
+    // per-plane epoch/draw-count reset, and the `last_presentation`
+    // store. Splitting those out requires capture/commit phase APIs on
+    // `GraphicsContext` (the presenter is a private `Box<dyn Fn>`, and
+    // the resource epochs and present sequence have no accessors here),
+    // so the presenter enqueue cannot be moved out of the lock from
+    // this service layer alone. The objects lock likewise stays held
+    // through the phase-A cell writes, as before, so a concurrent
+    // release cannot free a cell mid-pump.
+    //
+    // Under-lock inventory for this file: the objects capture is hash
+    // lookups plus `Copy` writes into `CapturedPresent` over borrowed
+    // fence cells (the scheduler-cache publish in `fences.rs` still
+    // clones its snapshot inside that helper), phase A runs only the
+    // Bink drain and fence pump (context mutations that allocate inside
+    // their own modules when they have work), and phase B runs only the
+    // display present. No formatting, hashing, or allocation of this
+    // file's own runs under either lock; diagnostics, token recording,
+    // and wakes all happen after the guards drop.
+    let (changed, graphics_unavailable) = match state.graphics.lock() {
+        Ok(mut graphics) => {
+            // Drain queued Bink writeback spans into the held graphics context
+            // before fence pump/present resolution, closing the intra-slice
+            // stale-first-frame case (scheduler.rs documents pre/post-slice-only
+            // drains). No-op when no spans are queued.
+            let _ = crate::cpu::drain_bink_writeback_spans_locked(&mut graphics, memory);
+            // Hold the objects lock (when taken) through the cell writes so a
+            // concurrent release cannot free a cell mid-pump; release both locks
+            // before waking waiters.
+            let changed = graphics.pump_present_fences(memory, &*cells);
+            drop(objects_guard);
+            (changed, false)
+            // `graphics` guard drops here, at the end of phase A.
+        }
+        Err(_) => {
+            drop(objects_guard);
+            (Vec::new(), true)
+        }
+    };
+    // Diagnostics captured under the objects lock are formatted only now,
+    // with no lock held (identical once-only lines as before; emitted
+    // before the unavailable-context return below, as when they ran
+    // during resolution).
+    if captured.plane0_dropped {
+        let mut kept_indices = [0usize; crate::graphics::MAX_PRESENT_PLANES];
+        for (index, plane) in captured.planes().iter().enumerate() {
+            kept_indices[index] = plane.guest_index;
+        }
+        static WARN: std::sync::Once = std::sync::Once::new();
+        WARN.call_once(|| {
+            eprintln!(
+                "[PresentX] guest plane 0 unregistered at service layer; dropped guest indices {:?}, kept {:?} (indices preserved, no re-index)",
+                &captured.dropped[..captured.dropped_len],
+                &kept_indices[..captured.plane_len]
+            )
+        });
+    }
+    if captured.queue_unresolved {
+        static WARN: std::sync::Once = std::sync::Once::new();
+        WARN.call_once(|| {
+            eprintln!(
+                "[PresentX] queue {:#x} not registered; pumping fences without presenting",
+                args.rcx
+            )
+        });
+    }
+    if graphics_unavailable {
         eprintln!("[PresentX] unavailable graphics context");
         return;
-    };
-    // Drain queued Bink writeback spans into the held graphics context
-    // before fence pump/present resolution, closing the intra-slice
-    // stale-first-frame case (scheduler.rs documents pre/post-slice-only
-    // drains). No-op when no spans are queued.
-    let _ = crate::cpu::drain_bink_writeback_spans_locked(&mut graphics, memory);
-    // Hold the objects lock (when taken) through the cell writes so a
-    // concurrent release cannot free a cell mid-pump; release both locks
-    // before waking waiters.
-    let changed = graphics.pump_present_fences(memory, &cells);
-    drop(objects_guard);
-    let presented = if let Some(handle) = queue_handle
-        && !planes.is_empty()
+    }
+    // Phase B: re-acquire only for the display present itself. When it
+    // resolves nothing (no queue or no planes) no lock is taken at all.
+    let mut present_error: Option<crate::graphics::GraphicsError> = None;
+    let mut present_unavailable = false;
+    let presented = if let Some(handle) = captured.queue
+        && captured.plane_len > 0
     {
-        match graphics.present_display_planes_with_memory(handle, &planes, Some(&*memory)) {
-            Ok(()) => true,
-            Err(error) => {
-                static WARN: std::sync::Once = std::sync::Once::new();
-                WARN.call_once(|| eprintln!("[PresentX] skipped frame: {error:?}"));
+        match state.graphics.lock() {
+            Ok(mut graphics) => {
+                match graphics.present_display_planes_with_memory(
+                    handle,
+                    captured.planes(),
+                    Some(&*memory),
+                ) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        present_error = Some(error);
+                        false
+                    }
+                }
+            }
+            Err(_) => {
+                // The pump already published its cells in phase A, so
+                // the wakes below still run; only the display half is
+                // skipped, and no token is recorded as flipped.
+                present_unavailable = true;
                 false
             }
         }
     } else {
         false
     };
-    if presented {
-        mark_present_tokens_flipped(&planes);
+    // Error formatting stays outside the graphics lock: the guard above
+    // has dropped, and only the moved error value/flags are formatted here.
+    if let Some(error) = present_error {
+        static WARN: std::sync::Once = std::sync::Once::new();
+        WARN.call_once(|| eprintln!("[PresentX] skipped frame: {error:?}"));
     }
-    drop(graphics);
+    if present_unavailable {
+        static WARN: std::sync::Once = std::sync::Once::new();
+        WARN.call_once(|| eprintln!("[PresentX] unavailable graphics context at present"));
+    }
+    // Token recording is host bookkeeping behind its own static lock
+    // (it needs only the captured planes and the presented flag), so it
+    // runs after the graphics guard has dropped instead of extending
+    // phase B.
+    if presented {
+        mark_present_tokens_flipped(captured.planes());
+    }
     for cell in changed {
         state.wake_address(cell, true);
     }

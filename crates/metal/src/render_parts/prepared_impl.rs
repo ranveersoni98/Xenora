@@ -915,3 +915,867 @@ mod retained_target_tests {
         assert_eq!(NativeCompute::scaled_render_extent([1, 1], 0.5), None);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Prepared batch draws with opt-in parallel encoding
+// (`crate::parallel_encode`, gate `XENORA_PARALLEL_ENCODE=1`).
+//
+// `render_prepared_batch` below is the batch counterpart of
+// `render_with_prepared_color_targets` (raw-format semantics, no fault
+// slot): it exists so many consecutive draws into the *same* retained
+// attachment set can share one command buffer — and, when the env gate
+// is on and the planner accepts the batch, one
+// `MTLParallelRenderCommandEncoder` encoded across segment threads —
+// instead of one command buffer, one commit, and one host wait per
+// draw. Every ineligible draw (gate off, below threshold, fresh or
+// seeded attachments, mixed pass identity, order-sensitive attestation)
+// runs the exact pre-existing single-draw implementation unchanged.
+// ---------------------------------------------------------------------------
+
+/// One draw in a [`NativeCompute::render_prepared_batch`] call. Field for
+/// field this mirrors one `render_with_prepared_color_targets` call
+/// (that wrapper's `raw_format = true`, `fault_slot = None`, no pending
+/// queue), plus the parallel-encoding attestation:
+///
+/// * `order_sensitive` must be `true` unless the caller has proven this
+///   draw's result cannot change if Metal schedules it in a different
+///   child encoder segment than its neighbours (no order-dependent
+///   blending, no feedback into the target it writes, no
+///   order-dependent clear). With `true` (the safe default) the batch
+///   planner keeps the draw on the serial path.
+pub struct PreparedBatchDraw<'a> {
+    pub prepared: &'a PreparedRenderPipeline,
+    pub vertex_buffers: &'a [MetalBufferStream<'a>],
+    pub constants: &'a [MetalBufferStream<'a>],
+    pub indices: Option<(&'a [u32], u32)>,
+    pub vertex_count: u32,
+    pub instance_count: u32,
+    pub extent: [usize; 2],
+    pub attachments: &'a [PreparedColorAttachment<'a>],
+    pub textures: &'a [MetalTextureBinding<'a>],
+    pub samplers: &'a [MetalSamplerBinding<'a>],
+    pub depth: Option<(&'a crate::resources::PhoenixV16Msaa, DepthState)>,
+    pub stencil: Option<([u32; 7], u32)>,
+    pub blend_color: [f32; 4],
+    pub order_sensitive: bool,
+}
+
+/// Identity of the render pass one batch draw belongs to: the retained
+/// attachment textures (in order), the extent, the depth token, and the
+/// load/store shape. One parallel encoder encodes exactly one pass, so
+/// only consecutive draws with equal keys may share one.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct BatchPassKey {
+    color_identities: Vec<u64>,
+    extent: [usize; 2],
+    depth_identity: u64,
+    /// 1 = every attachment retained with no initial seed (Load/Store);
+    /// 0 = anything else (fresh or seeded attachments are never grouped).
+    load_store_tag: u8,
+    groupable: bool,
+}
+
+/// Stable identity key for a Metal protocol object (pointer identity;
+/// only ever compared for equality within one batch call).
+fn batch_object_key<T: ?Sized>(object: &ProtocolObject<T>) -> u64 {
+    (object as *const ProtocolObject<T> as *const () as usize) as u64
+}
+
+fn batch_pass_key(draw: &PreparedBatchDraw<'_>) -> BatchPassKey {
+    let groupable = !draw.attachments.is_empty()
+        && draw
+            .attachments
+            .iter()
+            .all(|attachment| attachment.retained.is_some() && attachment.initial.is_none());
+    BatchPassKey {
+        color_identities: draw
+            .attachments
+            .iter()
+            .map(|attachment| {
+                attachment
+                    .retained
+                    .map_or(0, |texture| batch_object_key(texture))
+            })
+            .collect(),
+        extent: draw.extent,
+        depth_identity: draw.depth.map_or(0, |(token, _)| {
+            std::ptr::from_ref(token) as *const () as usize as u64
+        }),
+        load_store_tag: u8::from(groupable),
+        groupable,
+    }
+}
+
+/// FNV-1a hash of a [`BatchPassKey`], used as the snapshots' `pass_key`.
+fn batch_pass_key_hash(key: &BatchPassKey) -> u64 {
+    let mut color_bytes = Vec::with_capacity(key.color_identities.len() * 8);
+    for identity in &key.color_identities {
+        color_bytes.extend_from_slice(&identity.to_le_bytes());
+    }
+    let extent_bytes: Vec<u8> = key
+        .extent
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    crate::archive::fnv1a_64(&[
+        &color_bytes,
+        &extent_bytes,
+        &key.depth_identity.to_le_bytes(),
+        &[key.load_store_tag],
+    ])
+}
+
+/// Partition `keys` into maximal runs of consecutive equal, groupable
+/// keys. Ungroupable draws always form runs of one (the serial path).
+/// Pure: unit-tested without Metal objects.
+fn consecutive_group_ranges(keys: &[BatchPassKey]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while start < keys.len() {
+        let mut end = start + 1;
+        if keys[start].groupable {
+            while end < keys.len() && keys[end] == keys[start] {
+                end += 1;
+            }
+        }
+        ranges.push((start, end));
+        start = end;
+    }
+    ranges
+}
+
+/// Depth/stencil identity for a snapshot (record only; replay resolves
+/// the object from the draw spec's resolved state).
+fn batch_depth_state_key(draw: &PreparedBatchDraw<'_>) -> Option<u64> {
+    let (_, state) = draw.depth?;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    state.hash(&mut hasher);
+    if let Some((stencil, _)) = draw.stencil {
+        stencil.hash(&mut hasher);
+    }
+    Some(hasher.finish())
+}
+
+/// Capture one batch draw as an owned [`crate::parallel_encode::DrawSnapshot`].
+/// Buffer bytes are copied; constant streams land in both stage lists,
+/// mirroring the serial path, which binds constants to vertex *and*
+/// fragment. Scissor is always `None` because the serial prepared path
+/// never sets one (the loader applies scissor CPU-side today).
+fn capture_batch_snapshot(
+    seq: u64,
+    pass_key: u64,
+    draw: &PreparedBatchDraw<'_>,
+) -> crate::parallel_encode::DrawSnapshot {
+    use crate::parallel_encode::{
+        DrawKindSnapshot, DrawSnapshot, SamplerBindingSnapshot, SnapshotStage,
+        TextureBindingSnapshot,
+    };
+    let stage_of = |stage: MetalResourceStage| match stage {
+        MetalResourceStage::Vertex => SnapshotStage::Vertex,
+        MetalResourceStage::Fragment => SnapshotStage::Fragment,
+    };
+    // Vertex list = vertex streams then constant streams (serial binds
+    // constants to both stages); fragment list = constant streams.
+    let mut vertex_streams: Vec<(u8, &[u8])> = draw
+        .vertex_buffers
+        .iter()
+        .map(|stream| (stream.slot, stream.bytes))
+        .collect();
+    vertex_streams.extend(
+        draw.constants
+            .iter()
+            .map(|stream| (stream.slot, stream.bytes)),
+    );
+    let fragment_streams: Vec<(u8, &[u8])> = draw
+        .constants
+        .iter()
+        .map(|stream| (stream.slot, stream.bytes))
+        .collect();
+    let draw_kind = match draw.indices {
+        Some((indices, index_count)) => DrawKindSnapshot::Indexed {
+            index_count,
+            index_type_size: 4,
+            index_buffer_key: indices.as_ptr() as u64,
+            index_buffer_offset: 0,
+            instance_count: draw.instance_count,
+            base_vertex: 0,
+            base_instance: 0,
+        },
+        None => DrawKindSnapshot::Primitives {
+            vertex_start: 0,
+            vertex_count: draw.vertex_count,
+            instance_count: draw.instance_count,
+            base_instance: 0,
+        },
+    };
+    DrawSnapshot::capture(
+        seq,
+        pass_key,
+        draw.prepared.key_hash(),
+        [
+            0.0,
+            0.0,
+            draw.extent[0] as f64,
+            draw.extent[1] as f64,
+            0.0,
+            1.0,
+        ],
+        None,
+        draw.blend_color,
+        batch_depth_state_key(draw),
+        draw.stencil.map(|(_, reference)| reference & 255),
+        &vertex_streams,
+        &fragment_streams,
+        draw.textures
+            .iter()
+            .map(|binding| TextureBindingSnapshot {
+                stage: stage_of(binding.stage),
+                slot: binding.slot,
+                key: batch_object_key(binding.texture.raw()),
+            })
+            .collect(),
+        draw.samplers
+            .iter()
+            .map(|binding| SamplerBindingSnapshot {
+                stage: stage_of(binding.stage),
+                slot: binding.slot,
+                key: batch_object_key(binding.sampler.raw()),
+            })
+            .collect(),
+        draw_kind,
+        draw.order_sensitive,
+    )
+}
+
+/// A Metal object resolved on the calling thread and shared read-only
+/// with segment threads for binding.
+///
+/// SAFETY: the wrapped objects (buffers, depth states, textures,
+/// samplers) are immutable after creation and are only ever *bound* by
+/// the segment threads — binding already-created objects and encoding
+/// on distinct child encoders is the documented parallel-encoder usage;
+/// encoder confinement itself is handled inside `encode_parallel_segments`.
+struct SharedMetal<T: ?Sized>(Retained<ProtocolObject<T>>);
+
+// SAFETY: see [`SharedMetal`].
+unsafe impl<T: ?Sized> Send for SharedMetal<T> {}
+// SAFETY: see [`SharedMetal`].
+unsafe impl<T: ?Sized> Sync for SharedMetal<T> {}
+
+impl<T: ?Sized> SharedMetal<T> {
+    fn get(&self) -> &ProtocolObject<T> {
+        &self.0
+    }
+}
+
+/// Read-only shared reference handed to segment threads.
+///
+/// SAFETY: segment threads only *read* through this reference (bind
+/// already-created objects, read snapshot/spec fields) for the duration
+/// of `encode_parallel_segments`, which joins every segment thread
+/// before returning and before the referenced group can drop. No
+/// encoder object itself is ever shared this way.
+struct SharedRef<'a, T: ?Sized>(&'a T);
+
+// SAFETY: see [`SharedRef`].
+unsafe impl<T: ?Sized> Send for SharedRef<'_, T> {}
+// SAFETY: see [`SharedRef`].
+unsafe impl<T: ?Sized> Sync for SharedRef<'_, T> {}
+
+impl<T: ?Sized> SharedRef<'_, T> {
+    fn get(&self) -> &T {
+        self.0
+    }
+}
+
+/// Per-draw objects pre-resolved on the calling thread, aligned 1:1 with
+/// the draw's snapshot lists (`None` = inline-bytes binding, mirroring
+/// the serial ≤4096-byte rule).
+struct ResolvedBatchDraw {
+    vertex_buffers: Vec<Option<SharedMetal<dyn MTLBuffer>>>,
+    fragment_buffers: Vec<Option<SharedMetal<dyn MTLBuffer>>>,
+    index_buffer: Option<SharedMetal<dyn MTLBuffer>>,
+    depth_state: Option<SharedMetal<dyn MTLDepthStencilState>>,
+    textures: Vec<SharedMetal<dyn MTLTexture>>,
+    samplers: Vec<SharedMetal<dyn MTLSamplerState>>,
+}
+
+impl NativeCompute {
+    /// Validate one batch draw with the same checks
+    /// `render_prepared_color_impl` applies before encoding (raw-format
+    /// variant: `fault_slot = None`, no pending queue). Mirrored checks
+    /// must stay in sync with that function; the serial fallback path
+    /// re-validates through the original implementation regardless.
+    fn validate_batch_draw(&self, draw: &PreparedBatchDraw<'_>) -> Result<(), MetalError> {
+        validate_geometry_streams(draw.vertex_buffers, draw.constants)?;
+        let prepared = draw.prepared;
+        let [width, height] = draw.extent;
+        let color_count = prepared.color_formats.len();
+        if !(1..=8).contains(&color_count)
+            || draw.attachments.len() != color_count
+            || ((draw.depth.is_some()
+                && prepared.depth_format != PreparedDepthFormat::Depth32FloatStencil8)
+                || (draw.depth.is_none() && prepared.depth_format != PreparedDepthFormat::None))
+            || prepared.sample_count != 1
+        {
+            return Err(MetalError::new(
+                "render_with_prepared_pipeline",
+                "unsupported attachment configuration",
+            ));
+        }
+        if draw.instance_count == 0 {
+            return Err(MetalError::new(
+                "render_with_prepared_pipeline",
+                "instance_count must be nonzero",
+            ));
+        }
+        if draw.vertex_count == 0
+            || draw.vertex_count > MAX_GEOMETRY_VERTICES
+            || !draw.vertex_count.is_multiple_of(3)
+        {
+            return Err(MetalError::new(
+                "render_with_prepared_pipeline",
+                "expected a nonzero triangle-list vertex count",
+            ));
+        }
+        let limit = 4096usize * 4096;
+        let pixels = width
+            .checked_mul(height)
+            .filter(|&n| n > 0 && n <= limit && width <= 4096 && height <= 4096)
+            .ok_or_else(|| MetalError::new("render bounds", "unsupported render target extent"))?;
+        for (attachment, format) in draw.attachments.iter().zip(&prepared.color_formats) {
+            let bpp = format.phoenix_v366_bpp();
+            if let Some(existing) = attachment.initial
+                && existing.len() != pixels * bpp
+            {
+                return Err(MetalError::new(
+                    "render_with_prepared_pipeline",
+                    "initial_pixels length does not match viewport",
+                ));
+            }
+            if let Some(target) = attachment.retained {
+                if attachment.initial.is_some() {
+                    return Err(MetalError::new(
+                        "render_into_texture",
+                        "initial_pixels upload not allowed with in-place target",
+                    ));
+                }
+                if !retained_target_matches(
+                    *format,
+                    target.pixelFormat(),
+                    [target.width(), target.height()],
+                    target.sampleCount(),
+                    draw.extent,
+                ) {
+                    return Err(MetalError::new(
+                        "render_into_texture",
+                        "target format/extent mismatch",
+                    ));
+                }
+            }
+        }
+        for &slot in &prepared.vertex_buffer_slots {
+            let bound = draw.vertex_buffers.iter().any(|s| s.slot == slot)
+                || draw.constants.iter().any(|s| s.slot == slot);
+            if !bound {
+                return Err(MetalError::new(
+                    "render_with_prepared_pipeline",
+                    format!("missing required vertex buffer binding at slot {slot}"),
+                ));
+            }
+        }
+        for &slot in &prepared.fragment_buffer_slots {
+            if !draw.constants.iter().any(|s| s.slot == slot) {
+                return Err(MetalError::new(
+                    "render_with_prepared_pipeline",
+                    format!("missing required fragment constant buffer binding at slot {slot}"),
+                ));
+            }
+        }
+        for (stage, ts, ss) in [
+            (
+                MetalResourceStage::Vertex,
+                &prepared.vertex_texture_slots,
+                &prepared.vertex_sampler_slots,
+            ),
+            (
+                MetalResourceStage::Fragment,
+                &prepared.fragment_texture_slots,
+                &prepared.fragment_sampler_slots,
+            ),
+        ] {
+            phoenix_v374_slots(
+                draw.textures
+                    .iter()
+                    .filter(|b| b.stage == stage)
+                    .map(|b| b.slot),
+                ts,
+                "textures",
+            )?;
+            phoenix_v374_slots(
+                draw.samplers
+                    .iter()
+                    .filter(|b| b.stage == stage)
+                    .map(|b| b.slot),
+                ss,
+                "samplers",
+            )?;
+        }
+        if draw.stencil.is_some() && draw.depth.is_none() {
+            return Err(MetalError::new(
+                "multi-resource binding",
+                "stencil requires depth/stencil attachment",
+            ));
+        }
+        if let Some((indices, index_count)) = draw.indices
+            && (index_count == 0
+                || !index_count.is_multiple_of(3)
+                || indices.len() < index_count as usize)
+        {
+            return Err(MetalError::new(
+                "render_with_prepared_pipeline",
+                "invalid index buffer count",
+            ));
+        }
+        if let Some((token, _)) = draw.depth {
+            let tex = token.phoenix_v368_depth_texture()?;
+            if tex.width() != width || tex.height() != height {
+                return Err(MetalError::new("V36.8 DSV", "extent mismatch"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve one draw's buffer/state objects on the calling thread so
+    /// segment threads only bind immutable objects. Alignment with the
+    /// snapshot lists is by construction (same iteration order).
+    fn resolve_batch_draw(
+        &self,
+        draw: &PreparedBatchDraw<'_>,
+        snapshot: &crate::parallel_encode::DrawSnapshot,
+    ) -> Result<ResolvedBatchDraw, MetalError> {
+        use objc2::Message;
+        let resolve_streams = |streams: &[crate::parallel_encode::BufferBindingSnapshot]| {
+            streams
+                .iter()
+                .map(|binding| {
+                    if (1..=4096).contains(&binding.bytes.len()) {
+                        Ok(None)
+                    } else {
+                        self.new_stream_buffer(&binding.bytes)
+                            .map(|buffer| Some(SharedMetal(buffer)))
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let index_buffer = match snapshot.draw {
+            crate::parallel_encode::DrawKindSnapshot::Indexed { index_count, .. } => {
+                let (indices, _) = draw.indices.expect("indexed snapshot has indices");
+                self.new_buffer(&indices[..index_count as usize])
+                    .map(|buffer| Some(SharedMetal(buffer)))
+            }
+            crate::parallel_encode::DrawKindSnapshot::Primitives { .. } => Ok(None),
+        }?;
+        let depth_state = draw
+            .depth
+            .map(|(_, state)| match draw.stencil {
+                Some((stencil, _)) => self.phoenix_v371_depth_state(state, stencil),
+                None => self.depth_state(state),
+            })
+            .transpose()?
+            .map(SharedMetal);
+        Ok(ResolvedBatchDraw {
+            vertex_buffers: resolve_streams(&snapshot.vertex_buffers)?,
+            fragment_buffers: resolve_streams(&snapshot.fragment_buffers)?,
+            index_buffer,
+            depth_state,
+            textures: draw
+                .textures
+                .iter()
+                .map(|binding| SharedMetal(Message::retain(binding.texture.raw())))
+                .collect(),
+            samplers: draw
+                .samplers
+                .iter()
+                .map(|binding| SharedMetal(Message::retain(binding.sampler.raw())))
+                .collect(),
+        })
+    }
+
+    /// Replay one snapshot on `encoder`, setting **all** per-draw state
+    /// (the extracted body of the serial encode). The caller owns
+    /// encoder lifetime; this never calls `endEncoding`.
+    fn encode_batch_draw_on_encoder(
+        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        draw: &PreparedBatchDraw<'_>,
+        snapshot: &crate::parallel_encode::DrawSnapshot,
+        resolved: &ResolvedBatchDraw,
+    ) {
+        use crate::parallel_encode::{DrawKindSnapshot, SnapshotStage};
+        encoder.setRenderPipelineState(&draw.prepared.pipeline);
+        encoder.setBlendColorRed_green_blue_alpha(
+            snapshot.blend_color[0],
+            snapshot.blend_color[1],
+            snapshot.blend_color[2],
+            snapshot.blend_color[3],
+        );
+        if let Some(depth_state) = &resolved.depth_state {
+            encoder.setDepthStencilState(Some(depth_state.get()));
+            if let Some(reference) = snapshot.stencil_reference {
+                encoder.setStencilReferenceValue(reference & 255);
+            }
+        }
+        encoder.setViewport(MTLViewport {
+            originX: snapshot.viewport[0],
+            originY: snapshot.viewport[1],
+            width: snapshot.viewport[2],
+            height: snapshot.viewport[3],
+            znear: snapshot.viewport[4],
+            zfar: snapshot.viewport[5],
+        });
+        if let Some([x, y, width, height]) = snapshot.scissor {
+            encoder.setScissorRect(objc2_metal::MTLScissorRect {
+                x: x as usize,
+                y: y as usize,
+                width: width as usize,
+                height: height as usize,
+            });
+        }
+        // SAFETY: slots and byte lengths were validated by
+        // `validate_batch_draw`; buffers/textures/samplers are retained
+        // in `resolved` through command completion (the command buffer
+        // retains everything bound). Snapshot byte slices outlive the
+        // encode call (the parallel helper joins segment threads before
+        // returning), and Metal copies inline bytes synchronously.
+        unsafe {
+            for (binding, buffer) in snapshot.vertex_buffers.iter().zip(&resolved.vertex_buffers) {
+                if (1..=4096).contains(&binding.bytes.len()) {
+                    encoder.setVertexBytes_length_atIndex(
+                        NonNull::from(&binding.bytes[..]).cast(),
+                        binding.bytes.len(),
+                        usize::from(binding.slot),
+                    );
+                } else {
+                    encoder.setVertexBuffer_offset_atIndex(
+                        buffer.as_ref().map(SharedMetal::get),
+                        0,
+                        usize::from(binding.slot),
+                    );
+                }
+            }
+            for (binding, buffer) in snapshot
+                .fragment_buffers
+                .iter()
+                .zip(&resolved.fragment_buffers)
+            {
+                if (1..=4096).contains(&binding.bytes.len()) {
+                    encoder.setFragmentBytes_length_atIndex(
+                        NonNull::from(&binding.bytes[..]).cast(),
+                        binding.bytes.len(),
+                        usize::from(binding.slot),
+                    );
+                } else {
+                    encoder.setFragmentBuffer_offset_atIndex(
+                        buffer.as_ref().map(SharedMetal::get),
+                        0,
+                        usize::from(binding.slot),
+                    );
+                }
+            }
+            for (binding, texture) in snapshot.textures.iter().zip(&resolved.textures) {
+                match binding.stage {
+                    SnapshotStage::Vertex => encoder
+                        .setVertexTexture_atIndex(Some(texture.get()), usize::from(binding.slot)),
+                    SnapshotStage::Fragment => encoder
+                        .setFragmentTexture_atIndex(Some(texture.get()), usize::from(binding.slot)),
+                }
+            }
+            for (binding, sampler) in snapshot.samplers.iter().zip(&resolved.samplers) {
+                match binding.stage {
+                    SnapshotStage::Vertex => encoder.setVertexSamplerState_atIndex(
+                        Some(sampler.get()),
+                        usize::from(binding.slot),
+                    ),
+                    SnapshotStage::Fragment => encoder.setFragmentSamplerState_atIndex(
+                        Some(sampler.get()),
+                        usize::from(binding.slot),
+                    ),
+                }
+            }
+            match snapshot.draw {
+                DrawKindSnapshot::Primitives {
+                    vertex_start,
+                    vertex_count,
+                    instance_count,
+                    base_instance,
+                } => {
+                    encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                        MTLPrimitiveType::Triangle,
+                        vertex_start as usize,
+                        vertex_count as usize,
+                        instance_count as usize,
+                        base_instance as usize,
+                    );
+                }
+                DrawKindSnapshot::Indexed {
+                    index_count,
+                    index_buffer_offset,
+                    instance_count,
+                    base_vertex,
+                    base_instance,
+                    ..
+                } => {
+                    let index_buffer = resolved
+                        .index_buffer
+                        .as_ref()
+                        .expect("indexed snapshot resolved an index buffer");
+                    encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount_baseVertex_baseInstance(
+                        MTLPrimitiveType::Triangle,
+                        index_count as usize,
+                        MTLIndexType::UInt32,
+                        index_buffer.get(),
+                        index_buffer_offset as usize,
+                        instance_count as usize,
+                        base_vertex as isize,
+                        base_instance as usize,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Encode one same-pass group through a single pass descriptor, one
+    /// command buffer, and one completion wait, across the planner's
+    /// child-encoder segments of one parallel encoder.
+    fn encode_batch_group(
+        &self,
+        group: &[PreparedBatchDraw<'_>],
+        snapshots: &[crate::parallel_encode::DrawSnapshot],
+        segments: &[crate::parallel_encode::Segment],
+    ) -> Result<Vec<Vec<Vec<u8>>>, MetalError> {
+        // Resolve everything fallible before any encoder exists, so a
+        // failure leaves no half-encoded command buffer (same discipline
+        // as the serial path's hoisted validation).
+        let resolved = group
+            .iter()
+            .zip(snapshots)
+            .map(|(draw, snapshot)| self.resolve_batch_draw(draw, snapshot))
+            .collect::<Result<Vec<_>, _>>()?;
+        autoreleasepool(|_| {
+            let first = &group[0];
+            let pass = MTLRenderPassDescriptor::renderPassDescriptor();
+            for (index, attachment) in first.attachments.iter().enumerate() {
+                // SAFETY: index is below the prepared color-format count
+                // (validated 1..=8); the descriptor always has eight
+                // color attachments. Grouping proved every attachment in
+                // the group is this same retained texture with Load/Store.
+                let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(index) };
+                color.setTexture(attachment.retained.map(|texture| &**texture));
+                color.setLoadAction(MTLLoadAction::Load);
+                color.setStoreAction(MTLStoreAction::Store);
+            }
+            if let Some((token, _)) = first.depth {
+                let tex = token.phoenix_v368_depth_texture()?;
+                let z = pass.depthAttachment();
+                z.setTexture(Some(tex));
+                z.setLoadAction(MTLLoadAction::Load);
+                z.setStoreAction(MTLStoreAction::Store);
+                let stencil = pass.stencilAttachment();
+                stencil.setTexture(Some(tex));
+                stencil.setLoadAction(MTLLoadAction::Load);
+                stencil.setStoreAction(MTLStoreAction::Store);
+            }
+            let command = self.queue.commandBuffer().ok_or_else(|| {
+                MetalError::new("commandBuffer", "command buffer creation failed")
+            })?;
+            let shared_group = SharedRef(group);
+            let shared_snapshots = SharedRef(snapshots);
+            let shared_resolved = SharedRef(resolved.as_slice());
+            crate::parallel_encode::encode_parallel_segments(
+                &command,
+                &pass,
+                segments,
+                |segment, encoder| {
+                    let group = shared_group.get();
+                    let snapshots = shared_snapshots.get();
+                    let resolved = shared_resolved.get();
+                    for position in segment.start..segment.end {
+                        Self::encode_batch_draw_on_encoder(
+                            encoder,
+                            &group[position],
+                            &snapshots[position],
+                            &resolved[position],
+                        );
+                    }
+                },
+            )?;
+            command.commit();
+            // One wait for the whole batch (the serial sync path waits
+            // per draw). Retained targets return empty outputs, exactly
+            // like the single-draw path.
+            let draw = PendingDraw {
+                command,
+                fault: None,
+                started: None,
+                extent: first.extent,
+                target: first
+                    .attachments
+                    .first()
+                    .and_then(|attachment| attachment.retained)
+                    .map(|texture| texture.clone()),
+            };
+            draw.finish()?;
+            Ok(group
+                .iter()
+                .map(|draw| vec![Vec::new(); draw.attachments.len()])
+                .collect())
+        })
+    }
+
+    /// Run one batch draw through the pre-existing single-draw
+    /// implementation (raw-format semantics, synchronous).
+    fn render_one_batch_draw_serially(
+        &self,
+        draw: &PreparedBatchDraw<'_>,
+    ) -> Result<Vec<Vec<u8>>, MetalError> {
+        self.render_prepared_color_impl(
+            draw.prepared,
+            draw.vertex_buffers,
+            draw.constants,
+            draw.indices,
+            draw.vertex_count,
+            draw.instance_count,
+            draw.extent,
+            draw.attachments,
+            draw.textures,
+            draw.samplers,
+            None,
+            true,
+            draw.depth,
+            draw.stencil,
+            draw.blend_color,
+            None,
+        )
+    }
+
+    /// Execute a batch of prepared draws into retained targets with at
+    /// most one command buffer (and one host wait) per same-pass group.
+    ///
+    /// Grouping is by consecutive equal pass identity (attachment
+    /// textures, extent, depth token, all-retained Load/Store). With
+    /// `XENORA_PARALLEL_ENCODE` unset (the default), below the planner
+    /// threshold, or for any ineligible group, draws run through the
+    /// exact single-draw implementation — semantics and error behaviour
+    /// are unchanged. With the gate on, an eligible group of at least
+    /// [`crate::parallel_encode::DEFAULT_PARALLEL_THRESHOLD`] draws whose
+    /// snapshots the planner accepts (single pass, strictly ordered,
+    /// every draw attested order-insensitive) is encoded across
+    /// `MTLParallelRenderCommandEncoder` child segments; the planner
+    /// retains a serial decision for everything else.
+    ///
+    /// Returns one output vector per draw: one empty vector per
+    /// attachment (bytes stay in the caller's retained textures), as in
+    /// the single-draw retained path.
+    pub fn render_prepared_batch(
+        &self,
+        draws: &[PreparedBatchDraw<'_>],
+    ) -> Result<Vec<Vec<Vec<u8>>>, MetalError> {
+        let config = crate::parallel_encode::ParallelEncodeConfig::from_env();
+        let keys: Vec<BatchPassKey> = draws.iter().map(batch_pass_key).collect();
+        let mut outputs = Vec::with_capacity(draws.len());
+        for (start, end) in consecutive_group_ranges(&keys) {
+            let group = &draws[start..end];
+            let eligible = config.enabled && keys[start].groupable;
+            if !eligible {
+                for draw in group {
+                    outputs.push(self.render_one_batch_draw_serially(draw)?);
+                }
+                continue;
+            }
+            for draw in group {
+                self.validate_batch_draw(draw)?;
+                // Same bookkeeping the serial path records once a draw
+                // is known to encode.
+                self.record_drawn_pipeline(draw.prepared.key_hash());
+            }
+            let pass_key = batch_pass_key_hash(&keys[start]);
+            let snapshots: Vec<crate::parallel_encode::DrawSnapshot> = group
+                .iter()
+                .enumerate()
+                .map(|(index, draw)| capture_batch_snapshot((start + index) as u64, pass_key, draw))
+                .collect();
+            match crate::parallel_encode::plan_parallel_encode(&snapshots, &config) {
+                crate::parallel_encode::EncodePlan::Parallel { segments } => {
+                    outputs.extend(self.encode_batch_group(group, &snapshots, &segments)?);
+                }
+                crate::parallel_encode::EncodePlan::Serial { .. } => {
+                    for draw in group {
+                        outputs.push(self.render_one_batch_draw_serially(draw)?);
+                    }
+                }
+            }
+        }
+        Ok(outputs)
+    }
+}
+
+#[cfg(test)]
+mod batch_grouping_tests {
+    use super::*;
+
+    fn key(color: u64, extent: [usize; 2], depth: u64, groupable: bool) -> BatchPassKey {
+        BatchPassKey {
+            color_identities: vec![color],
+            extent,
+            depth_identity: depth,
+            load_store_tag: u8::from(groupable),
+            groupable,
+        }
+    }
+
+    #[test]
+    fn consecutive_groups_merge_equal_groupable_keys_only() {
+        let a = key(1, [640, 480], 9, true);
+        let b = key(2, [640, 480], 9, true);
+        let fresh = key(0, [640, 480], 0, false);
+        let keys = vec![
+            a.clone(),
+            a.clone(),
+            a.clone(),
+            b.clone(),
+            b,
+            fresh.clone(),
+            fresh.clone(),
+            a,
+        ];
+        assert_eq!(
+            consecutive_group_ranges(&keys),
+            vec![(0, 3), (3, 5), (5, 6), (6, 7), (7, 8)]
+        );
+        assert_eq!(consecutive_group_ranges(&[]), Vec::<(usize, usize)>::new());
+    }
+
+    #[test]
+    fn extent_or_depth_change_starts_a_new_group() {
+        let base = key(1, [640, 480], 9, true);
+        let other_extent = key(1, [320, 480], 9, true);
+        let other_depth = key(1, [640, 480], 10, true);
+        let keys = vec![base.clone(), other_extent, base.clone(), other_depth, base];
+        assert_eq!(
+            consecutive_group_ranges(&keys),
+            vec![(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)]
+        );
+    }
+
+    #[test]
+    fn pass_key_hash_distinguishes_identity_extent_and_depth() {
+        let base = key(1, [640, 480], 9, true);
+        let hash = batch_pass_key_hash(&base);
+        assert_eq!(hash, batch_pass_key_hash(&base.clone()));
+        assert_ne!(hash, batch_pass_key_hash(&key(2, [640, 480], 9, true)));
+        assert_ne!(hash, batch_pass_key_hash(&key(1, [320, 480], 9, true)));
+        assert_ne!(hash, batch_pass_key_hash(&key(1, [640, 480], 10, true)));
+        assert_ne!(hash, batch_pass_key_hash(&key(1, [640, 480], 9, false)));
+    }
+}

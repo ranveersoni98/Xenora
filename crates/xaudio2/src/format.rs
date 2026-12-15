@@ -31,10 +31,14 @@ const ADAPTATION: [i128; 16] = [
 /// The sample encoding of a wave format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SampleFormat {
+    /// Linear PCM with 8 bits per sample (unsigned, centre 128).
+    Pcm8,
     /// Linear PCM with 16 bits per sample.
     Pcm16,
     /// Packed signed linear PCM with 24 bits per sample.
     Pcm24,
+    /// Linear PCM with 32 bits per sample.
+    Pcm32,
     /// IEEE float with 32 bits per sample.
     Float32,
     /// Microsoft ADPCM, using the seven standard predictor coefficients.
@@ -180,8 +184,10 @@ impl WaveFormat {
                 ));
             }
             match (tag, bits) {
+                (PCM_TAG, 8) => SampleFormat::Pcm8,
                 (PCM_TAG, 16) => SampleFormat::Pcm16,
                 (PCM_TAG, 24) => SampleFormat::Pcm24,
+                (PCM_TAG, 32) => SampleFormat::Pcm32,
                 (FLOAT_TAG, 32) => SampleFormat::Float32,
                 _ => return Err(Error::NotImplemented("the PCM bit depth is not modelled")),
             }
@@ -210,9 +216,10 @@ impl WaveFormat {
         validate_common(self.channels, self.sample_rate)?;
         let channels = u32::from(self.channels);
         let expected = match self.format {
+            SampleFormat::Pcm8 => channels,
             SampleFormat::Pcm16 => channels * 2,
             SampleFormat::Pcm24 => channels * 3,
-            SampleFormat::Float32 => channels * 4,
+            SampleFormat::Pcm32 | SampleFormat::Float32 => channels * 4,
             SampleFormat::MsAdpcm { samples_per_block } => {
                 if !(32..=512).contains(&samples_per_block) {
                     return Err(Error::InvalidArg(
@@ -309,6 +316,10 @@ impl WaveFormat {
             ));
         }
         match self.format {
+            SampleFormat::Pcm8 => Ok(bytes
+                .iter()
+                .map(|&byte| (f32::from(byte) - 128.0) / 128.0)
+                .collect()),
             SampleFormat::Pcm16 => Ok(bytes
                 .as_chunks::<2>()
                 .0
@@ -337,6 +348,12 @@ impl WaveFormat {
                     }
                 })
                 .collect(),
+            SampleFormat::Pcm32 => Ok(bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| i32::from_le_bytes(*b) as f32 / 2_147_483_648.0)
+                .collect()),
             SampleFormat::MsAdpcm { .. } => Err(Error::InvalidArg(
                 "linear audio decoding requires PCM or IEEE float",
             )),
@@ -511,4 +528,46 @@ fn read_i16(bytes: &[u8], at: usize) -> i16 {
 
 fn read_u32(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pcm_header(channels: u16, rate: u32, bits: u16) -> [u8; 18] {
+        let mut bytes = [0u8; 18];
+        let align = u32::from(channels) * u32::from(bits) / 8;
+        bytes[0..2].copy_from_slice(&1u16.to_le_bytes());
+        bytes[2..4].copy_from_slice(&channels.to_le_bytes());
+        bytes[4..8].copy_from_slice(&rate.to_le_bytes());
+        bytes[8..12].copy_from_slice(&(rate * align).to_le_bytes());
+        bytes[12..14].copy_from_slice(&(align as u16).to_le_bytes());
+        bytes[14..16].copy_from_slice(&bits.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn pcm8_and_pcm32_headers_and_samples_decode() {
+        // 8-bit PCM is unsigned with centre 128: 0 -> -1, 128 -> 0,
+        // 255 -> 127/128, 64 -> -0.5.
+        let format = WaveFormat::parse(&pcm_header(2, 44_100, 8)).unwrap();
+        assert_eq!(format.format, SampleFormat::Pcm8);
+        assert_eq!(format.block_align, 2);
+        assert_eq!(
+            format.decode_linear(&[0, 128, 255, 64]).unwrap(),
+            [-1.0, 0.0, 127.0 / 128.0, -0.5]
+        );
+        // 32-bit PCM is signed over the full i32 range.
+        let format = WaveFormat::parse(&pcm_header(1, 48_000, 32)).unwrap();
+        assert_eq!(format.format, SampleFormat::Pcm32);
+        assert_eq!(format.block_align, 4);
+        let mut bytes = Vec::new();
+        for sample in [i32::MIN, 0, 0x4000_0000, -0x4000_0000] {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        assert_eq!(
+            format.decode_linear(&bytes).unwrap(),
+            [-1.0, 0.0, 0.5, -0.5]
+        );
+    }
 }

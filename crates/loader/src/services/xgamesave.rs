@@ -1246,6 +1246,32 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn documents_save_root_follows_an_absolute_home_only() {
+        assert_eq!(
+            documents_save_root(Some(std::ffi::OsStr::new("/home/tester"))),
+            Some(PathBuf::from(
+                "/home/tester/Documents/Rockstar Games/GTA VI/saves"
+            ))
+        );
+        assert_eq!(documents_save_root(None), None);
+        assert_eq!(
+            documents_save_root(Some(std::ffi::OsStr::new("relative/home"))),
+            None
+        );
+        assert_eq!(documents_save_root(Some(std::ffi::OsStr::new(""))), None);
+        // The guest-drive settings root in files.rs defaults to this
+        // same saves root (inside the one title directory), so both
+        // stores share one title data directory by default.
+        assert_eq!(
+            documents_save_root(Some(std::ffi::OsStr::new("/home/tester")))
+                .and_then(|root| root.parent().map(|parent| parent.to_path_buf())),
+            Some(PathBuf::from(
+                "/home/tester/Documents/Rockstar Games/GTA VI"
+            ))
+        );
+    }
+
+    #[test]
     fn failed_native_completion_releases_the_unpublished_provider() {
         let state = ServicesState::new(Arc::new(MockClock::new(0)));
         let mut memory = GuestMemory::new();

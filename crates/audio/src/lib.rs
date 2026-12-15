@@ -42,15 +42,30 @@ pub const CALLBACK_DURATION_BUCKET_UPPER_NS: [u64; 7] = [
 /// Number of native callback-duration buckets (seven bounded, one overflow).
 pub const CALLBACK_DURATION_BUCKETS: usize = CALLBACK_DURATION_BUCKET_UPPER_NS.len() + 1;
 
-/// Whether opt-in audio measurement is enabled (`XENORA_AUDIO_TRACE=1`,
-/// read once per process on first use, mirroring the env-gated tracing in
+/// Whether opt-in audio measurement is enabled (`XENORA_AUDIO_TRACE=1` or
+/// `XENORA_XAUDIO2_LOG=1`, read once per process on first use, mirroring the env-gated tracing in
 /// the Metal archive path). When disabled, the native callback performs no
 /// timing calls, no signpost emission and no xrun logging; see the native
 /// module for the overhead contract. The gate is latched, so setting the
 /// variable after the first audio callback has no effect in this process.
 pub(crate) fn audio_trace_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("XENORA_AUDIO_TRACE").as_deref() == Ok("1"))
+    // `XENORA_XAUDIO2_LOG=1` also latches measurement on, so the loader's
+    // sampled periodic mixer line can carry real callback-duration buckets
+    // and underrun counts instead of zeroes (without it, buckets stay zero
+    // by design and the line would only prove the producer side ran).
+    *ENABLED.get_or_init(|| {
+        std::env::var("XENORA_AUDIO_TRACE").as_deref() == Ok("1") || xaudio2_log_enabled()
+    })
+}
+
+/// Whether sampled XAudio2-chain logging is enabled (`XENORA_XAUDIO2_LOG=1`,
+/// read once per process). The loader service gates its `[xaudio2]` traces
+/// on the same variable; this crate-visible copy gates the native
+/// callback's negotiated-format and sampled xrun lines.
+pub(crate) fn xaudio2_log_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("XENORA_XAUDIO2_LOG").as_deref() == Ok("1"))
 }
 
 /// Bucket index for a native callback duration in nanoseconds (documented
@@ -124,7 +139,7 @@ pub struct AudioDiagnostics {
     pub rejected_frames: u64,
     /// Native render-callback durations bucketed by
     /// [`CALLBACK_DURATION_BUCKET_UPPER_NS`]. Only updated while
-    /// `XENORA_AUDIO_TRACE=1` measurement is latched on; all zeros otherwise
+    /// `XENORA_AUDIO_TRACE=1`/`XENORA_XAUDIO2_LOG=1` measurement is latched on; all zeros otherwise
     /// (and always zero for the offline sink, which has no device callback).
     pub callback_duration_buckets: [u64; CALLBACK_DURATION_BUCKETS],
 }

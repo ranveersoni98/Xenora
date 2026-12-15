@@ -17,6 +17,12 @@ use crate::imports::{CallbackStart, CallbackStep, CallbackTask, ImportRegistry, 
 use crate::memory::GuestMemory;
 use crate::module_runtime::{RuntimeProcessExitTask, release_process_modules};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Next app-state registration token. Tokens are opaque to the guest (it
+/// stores each one and hands it back to the matching unregister), so they
+/// only have to differ per registration.
+static NEXT_APP_STATE_REGISTRATION: AtomicU64 = AtomicU64::new(0x10);
 
 const PROCESS_THREADS_API: &str = "api-ms-win-core-processthreads-l1-1-0.dll";
 const UCRT: &str = "ucrtbase.dll";
@@ -767,6 +773,15 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     registry.alias("msvcrt.dll", UCRT, "abort");
 
     // Probe 220445 bounded app notification registration: no package lifecycle broker.
+    // The guest registers two of these (constrained and state) and stores
+    // each returned token separately (guest 0x141d10a34-0x141d10a68 writes
+    // tokens to 0x1471b9060/0x1471b9068 and zeroes a slot when the HRESULT
+    // is nonzero), so every registration gets its own token instead of one
+    // shared constant. A null routine or tokens-out pointer is
+    // ERROR_INVALID_PARAMETER (0x80070057) as the documented API returns.
+    // No routine is stored and none is ever invoked here: there is no
+    // suspend/resume broker in this loader, and the guest's routines are
+    // suspend/resume handlers, not boot activation signals.
     for (module, symbol) in [
         (
             "api-ms-win-core-psm-appnotify-l1-1-0.dll",
@@ -793,11 +808,16 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 if symbol.starts_with("Unregister") {
                     return Ok(0);
                 }
-                let cookie_out = args.rdx;
-                if cookie_out != 0 {
-                    let _ = mem.write_u64(cookie_out, 0);
+                // The routine is the first argument (rcx), the caller's
+                // context the second (rdx, never written), and the
+                // registration token an out-pointer in the third (r8).
+                let registration_out = args.r8;
+                if args.rcx == 0 || registration_out == 0 {
+                    return Ok(0x8007_0057);
                 }
-                Ok(1)
+                let token = NEXT_APP_STATE_REGISTRATION.fetch_add(8, Ordering::Relaxed);
+                let _ = mem.write_u64(registration_out, token);
+                Ok(0)
             },
         );
     }
@@ -1007,5 +1027,105 @@ mod tests {
         assert_eq!(parsed(r#""abc"#), vec!["abc"]);
         // Empty quoted strings are real empty arguments.
         assert_eq!(parsed(r#""" x"#), vec!["", "x"]);
+    }
+
+    #[test]
+    fn app_state_registration_validates_and_returns_unique_tokens() {
+        use crate::cpu::Register;
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        super::register(&mut registry, &state);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x4000, crate::memory::MemoryPermissions::READ_WRITE)
+            .unwrap();
+        // The second argument is the caller's context; it must survive.
+        memory.write_u64(0x1200, 0xdead).unwrap();
+        let call = |module: &str,
+                    symbol: &str,
+                    rcx: u64,
+                    rdx: u64,
+                    r8: u64,
+                    memory: &mut GuestMemory|
+         -> u64 {
+            let mut cpu = CpuState::default();
+            cpu.set(Register::Rcx, rcx);
+            cpu.set(Register::Rdx, rdx);
+            cpu.set(Register::R8, r8);
+            cpu.set(Register::Rsp, 0x2000);
+            let descriptor = registry
+                .resolve(module, &ImportName::Name(symbol.to_owned()))
+                .unwrap();
+            (descriptor.handler)(&Win64Args::new(&cpu), &mut cpu, memory).unwrap()
+        };
+        let state_module = "api-ms-win-core-psm-appnotify-l1-1-0.dll";
+        let constrained_module = "api-ms-win-core-psm-appnotify-l1-1-1.dll";
+        assert_eq!(
+            call(
+                state_module,
+                "RegisterAppStateChangeNotification",
+                0x5000,
+                0x1200,
+                0x1300,
+                &mut memory
+            ),
+            0
+        );
+        let first = memory.read_u64(0x1300).unwrap();
+        assert_ne!(first, 0);
+        assert_eq!(memory.read_u64(0x1200).unwrap(), 0xdead);
+        // A second registration (the constrained twin) gets its own token:
+        // the guest stores both at once and unregisters them separately.
+        assert_eq!(
+            call(
+                constrained_module,
+                "RegisterAppConstrainedChangeNotification",
+                0x5000,
+                0x1200,
+                0x1308,
+                &mut memory
+            ),
+            0
+        );
+        let second = memory.read_u64(0x1308).unwrap();
+        assert_ne!(second, first);
+        // A null routine or a null tokens-out pointer is rejected with
+        // ERROR_INVALID_PARAMETER and writes nothing.
+        memory.write_u64(0x1310, 0xbeef).unwrap();
+        assert_eq!(
+            call(
+                state_module,
+                "RegisterAppStateChangeNotification",
+                0,
+                0x1200,
+                0x1310,
+                &mut memory
+            ),
+            0x8007_0057
+        );
+        assert_eq!(memory.read_u64(0x1310).unwrap(), 0xbeef);
+        assert_eq!(
+            call(
+                state_module,
+                "RegisterAppStateChangeNotification",
+                0x5000,
+                0x1200,
+                0,
+                &mut memory
+            ),
+            0x8007_0057
+        );
+        // Unregistering by token succeeds.
+        assert_eq!(
+            call(
+                state_module,
+                "UnregisterAppStateChangeNotification",
+                first,
+                0,
+                0,
+                &mut memory
+            ),
+            0
+        );
     }
 }

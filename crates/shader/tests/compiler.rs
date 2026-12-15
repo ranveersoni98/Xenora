@@ -10,7 +10,10 @@ const FIXTURE: &[u8] = include_bytes!("../../../fixtures/rdna2/add.bin");
 fn compiles_original_fixture() {
     let result = compile(Architecture::Gfx1030, FIXTURE).unwrap();
     assert_eq!(result.compute_output, Some(ComputeOutputMemory::LaneLocal));
-    assert_eq!(result.ir.as_ref(), include_str!("../../../fixtures/golden/add.ir"));
+    assert_eq!(
+        result.ir.as_ref(),
+        include_str!("../../../fixtures/golden/add.ir")
+    );
     assert_eq!(
         result.msl.as_ref(),
         include_str!("../../../fixtures/golden/add.metal")
@@ -1523,7 +1526,11 @@ fn image_sample_domain_guard_follows_a_partial_exec() {
         "{}",
         compiled.msl
     );
-    assert!(compiled.ir.contains("exec=0x00000005"), "{}", compiled.ir.as_ref());
+    assert!(
+        compiled.ir.contains("exec=0x00000005"),
+        "{}",
+        compiled.ir.as_ref()
+    );
 }
 
 /// IMAGE_GATHER4 writes four positions even though DMASK selects exactly one
@@ -1552,7 +1559,11 @@ fn image_gather4_lowers_positions_channel_and_domain_guards() {
         "{}",
         compiled.msl
     );
-    assert!(compiled.msl.contains("component::x"), "{}", compiled.msl.as_ref());
+    assert!(
+        compiled.msl.contains("component::x"),
+        "{}",
+        compiled.msl.as_ref()
+    );
     assert_eq!(
         compiled
             .msl
@@ -1701,7 +1712,11 @@ fn programs_without_samples_bind_no_fault_word() {
     for fixture in [FIXTURE, BRANCH, FLOAT] {
         let compiled = compile(Architecture::Gfx1030, fixture).expect("compile fixture");
         assert!(!compiled.msl.contains("fault"), "{}", compiled.msl.as_ref());
-        assert!(!compiled.msl.contains("xenora_finite"), "{}", compiled.msl.as_ref());
+        assert!(
+            !compiled.msl.contains("xenora_finite"),
+            "{}",
+            compiled.msl.as_ref()
+        );
     }
 }
 
@@ -1720,7 +1735,12 @@ fn typed_image_loads_compile_to_bounded_texture_reads() {
         (IMAGE_LOAD_MIP_FIXTURE, "image_load_mip.2d.f32"),
     ] {
         let compiled = compile(Architecture::Gfx1030, fixture).expect("compile typed image load");
-        assert!(compiled.ir.contains(form), "{}: {}", form, compiled.ir.as_ref());
+        assert!(
+            compiled.ir.contains(form),
+            "{}: {}",
+            form,
+            compiled.ir.as_ref()
+        );
         assert!(
             compiled
                 .msl
@@ -1934,7 +1954,8 @@ fn assert_folds_to(code: &[u8], mnemonic: &str, expected: u32) {
     let folded = compile_fold_on(code);
     let default = compile(Architecture::Gfx1030, code).unwrap();
     assert_eq!(
-        default.ir.as_ref(), plain.ir.as_ref(),
+        default.ir.as_ref(),
+        plain.ir.as_ref(),
         "default compile must match fold_constants: false"
     );
     assert!(
@@ -1984,7 +2005,10 @@ fn folding_is_noop_on_add_fixture() {
     // add.bin has no pure constant-constant vector op, so folding is a no-op.
     assert_eq!(folded.ir.as_ref(), plain.ir.as_ref());
     assert_eq!(folded.msl.as_ref(), plain.msl.as_ref());
-    assert_eq!(plain.ir.as_ref(), include_str!("../../../fixtures/golden/add.ir"));
+    assert_eq!(
+        plain.ir.as_ref(),
+        include_str!("../../../fixtures/golden/add.ir")
+    );
 }
 
 #[test]
@@ -2071,7 +2095,8 @@ fn does_not_fold_a_constant_float_add() {
     let folded = compile_fold_on(&code);
     assert!(plain.ir.contains("add.f32"), "{}", plain.ir.as_ref());
     assert_eq!(
-        folded.ir.as_ref(), plain.ir.as_ref(),
+        folded.ir.as_ref(),
+        plain.ir.as_ref(),
         "the fold pass must not fold a float add"
     );
     assert!(!plain.ir.contains("0x40400000"));
@@ -2247,7 +2272,10 @@ fn default_compile_matches_cse_off() {
     // add.bin has no duplicate pure expression. CSE on must not touch it.
     let add = compile(Architecture::Gfx1030, FIXTURE).unwrap();
     let add_cse = compile_options(FIXTURE, false, true);
-    assert_eq!(add.ir.as_ref(), include_str!("../../../fixtures/golden/add.ir"));
+    assert_eq!(
+        add.ir.as_ref(),
+        include_str!("../../../fixtures/golden/add.ir")
+    );
     assert_eq!(add_cse.ir.as_ref(), add.ir.as_ref());
     assert_eq!(add_cse.msl.as_ref(), add.msl.as_ref());
 }
@@ -2798,7 +2826,11 @@ fn sopc_bit_tests_and_wide_compares_lower_resolved_and_runtime_paths() {
         include_bytes!("../../../fixtures/rdna2/sopc-wide-compare.bin").as_slice(),
     ] {
         let compiled = compile(Architecture::Gfx1030, fixture).unwrap();
-        assert!(compiled.msl.contains("0x00000001u"), "{}", compiled.msl.as_ref());
+        assert!(
+            compiled.msl.contains("0x00000001u"),
+            "{}",
+            compiled.msl.as_ref()
+        );
     }
 
     let runtime_program = |sopc_word: u32| {
@@ -2822,12 +2854,20 @@ fn sopc_bit_tests_and_wide_compares_lower_resolved_and_runtime_paths() {
     };
     let b32 = compile(Architecture::Gfx1030, &runtime_program(0xbf0c_0a08)).unwrap();
     assert!(b32.ir.contains("bittest.uniform.0"), "{}", b32.ir.as_ref());
-    assert!(b32.msl.contains("& 31u)) & 1u) == 0u"), "{}", b32.msl.as_ref());
+    assert!(
+        b32.msl.contains("& 31u)) & 1u) == 0u"),
+        "{}",
+        b32.msl.as_ref()
+    );
     let b64 = compile(Architecture::Gfx1030, &runtime_program(0xbf0f_0a08)).unwrap();
     assert!(b64.ir.contains("bittest.uniform.1"), "{}", b64.ir.as_ref());
     assert!(b64.msl.contains("& 32u)"), "{}", b64.msl.as_ref());
     let cmp64 = compile(Architecture::Gfx1030, &runtime_program(0xbf12_0a08)).unwrap();
-    assert!(cmp64.ir.contains("test.uniform Equal.u64"), "{}", cmp64.ir.as_ref());
+    assert!(
+        cmp64.ir.contains("test.uniform Equal.u64"),
+        "{}",
+        cmp64.ir.as_ref()
+    );
     assert!(cmp64.msl.contains("&&"), "{}", cmp64.msl.as_ref());
 }
 
@@ -3023,8 +3063,16 @@ fn scratch_private_immediate_fixture_compiles_to_thread_private_memory() {
         "{}",
         compiled.ir
     );
-    assert!(compiled.msl.contains("long(4)"), "{}", compiled.msl.as_ref());
-    assert!(compiled.msl.contains("long(-4)"), "{}", compiled.msl.as_ref());
+    assert!(
+        compiled.msl.contains("long(4)"),
+        "{}",
+        compiled.msl.as_ref()
+    );
+    assert!(
+        compiled.msl.contains("long(-4)"),
+        "{}",
+        compiled.msl.as_ref()
+    );
 }
 
 #[test]

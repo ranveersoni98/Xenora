@@ -1663,9 +1663,25 @@ fn wave48_ansi_name(bytes: &[u8]) -> Option<String> {
         return None;
     }
     let path = text.replace('/', "\\").to_ascii_lowercase();
+    // The package volume root is spelled with any drive letter (the
+    // title's package drive is `G:`) or one of the package schemes, as
+    // in the kernel32 path readers (`files_parts/paths.rs`): strip the
+    // prefix so the remaining parts resolve to the drive's bare key.
+    // Keeping a `g:`/`platform:` component made every such name miss
+    // `file_contents` and the open fail with a null handle.
     let path = path
-        .strip_prefix("c:\\")
-        .unwrap_or_else(|| path.strip_prefix('\\').unwrap_or(&path));
+        .strip_prefix("platform:")
+        .or_else(|| path.strip_prefix("xg:"))
+        .unwrap_or(&path);
+    let path = if path.len() >= 2
+        && path.as_bytes()[0].is_ascii_alphabetic()
+        && path.as_bytes()[1] == b':'
+    {
+        &path[2..]
+    } else {
+        path
+    };
+    let path = path.strip_prefix('\\').unwrap_or(path);
     let mut parts: Vec<&str> = Vec::new();
     for part in path.split('\\') {
         match part {
@@ -2537,6 +2553,26 @@ mod tests {
         assert_eq!(
             wave48_ansi_name(b"C:\\Media\\A.BIK\0"),
             Some("media\\a.bik".to_owned())
+        );
+        // Any drive letter and the package schemes name the volume
+        // root the bare drive keys are admitted under, not a path
+        // component: a `G:`- or `platform:`-spelled movie name must
+        // resolve to the same key as its rooted spelling.
+        for name in [
+            &b"G:\\Movies\\Intro.BIK\0"[..],
+            &b"platform:/Movies/Intro.BIK\0"[..],
+            &b"xg:/Movies/Intro.BIK\0"[..],
+            &b"\\Movies\\Intro.BIK\0"[..],
+        ] {
+            assert_eq!(
+                wave48_ansi_name(name),
+                Some("movies\\intro.bik".to_owned()),
+                "name: {name:?}"
+            );
+        }
+        assert_eq!(
+            wave48_ansi_name(b"g:intro.bik\0"),
+            Some("intro.bik".to_owned())
         );
         assert_eq!(
             wave48_ansi_name(b"a\\..\\b.bik\0"),

@@ -1149,11 +1149,20 @@ mod xmem_budget_tests {
             logical: 0x3000,
             resident: W49_PAGE as u64,
         });
-        let dense_fill = memory
-            .map_xmem_allocation(0, budget, MemoryPermissions::READ_WRITE)
-            .unwrap();
+        // Fill the dense budget in <=4MiB chunks (allocations above
+        // the dense-direct threshold route sparse by design).
+        let mut dense_bases = Vec::new();
+        let mut remaining = budget as u64;
+        while remaining > 0 {
+            let chunk = remaining.min(4 << 20) as usize;
+            let base = memory
+                .map_xmem_allocation(0, chunk, MemoryPermissions::READ_WRITE)
+                .unwrap();
+            dense_bases.push(base);
+            remaining -= chunk as u64;
+        }
         assert!(matches!(
-            region_data(&memory, dense_fill),
+            region_data(&memory, dense_bases[0]),
             RegionData::Dense(_)
         ));
 
@@ -1224,7 +1233,9 @@ mod xmem_budget_tests {
         assert!(!memory.release_xmem_allocation(sparse1));
         assert!(memory.read_u8(sparse1).is_err());
         assert_eq!(memory.wave50_xmem_usage(), (0x1000, 0));
-        assert!(memory.release_xmem_allocation(dense_fill));
+        for base in dense_bases {
+            assert!(memory.release_xmem_allocation(base));
+        }
     }
 
     #[test]

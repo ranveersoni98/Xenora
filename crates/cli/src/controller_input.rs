@@ -53,8 +53,45 @@
 //! cannot be read) and restarts that file's timeline from the reload
 //! instant — publish the file atomically (write-temp-then-rename) so
 //! a reload never observes a partial write. The pre-existing
-//! `XENORA_SYNTH_START_PRESS` supercycle is unchanged and composes
-//! with scheduled presses on the same publication path.
+//! `XENORA_SYNTH_START_PRESS` supercycle composes with scheduled
+//! presses on the same publication path, and (like scheduled presses)
+//! merges into slot 0 whenever no physical pad button is active
+//! instead of being suppressed by a merely-present idle pad.
+//!
+//! Scripted-origin presses (scheduled or synthetic supercycle) are
+//! latched host-side: after the nominal window ends they stay
+//! published down until the guest's read acknowledgement
+//! (`ServicesState::last_read_ordinal`, advanced by a successful
+//! guest read of the carrying publication) reaches that
+//! publication's ordinal, or until a bounded timeout
+//! (`SCRIPTED_HOLD_MS` after the last scripted-down sample) —
+//! whichever comes first. A 192 ms synth pulse therefore cannot
+//! fall between once-per-frame title reads: it is held until the
+//! title actually reads it. Manual taps keep their separate fixed
+//! `TAP_HOLD_MS` retention.
+//!
+//! With `XENORA_SYNTH_START_PRESS=1`, synthetic presses are also
+//! state-gated ([`MenuGate`]): no menu press is published until a
+//! start screen is detected from the loader's presented-frame
+//! counters (`FramePresentation.frame_index` / `.draw_count`, read
+//! without cloning the presented-frame history) — 30 consecutive
+//! presented frames with at least 6 draws. After detection the
+//! gate presses A for 200 ms every 3 s, then stops permanently on
+//! the first presented frame with more than 50 draws (gameplay
+//! has begun) or 180 s after detection, whichever comes first.
+//! The timed supercycle remains as the fallback only until the
+//! first presented frame is ever observed (headless runs and runs
+//! where the counters never advance); scheduled `XENORA_KEYS`
+//! presses are unaffected and always compose as an additional
+//! timed fallback.
+//!
+//! The poll hot path is allocation-free in steady state and O(1)
+//! per button / per tick for scripted tracking: tap and scripted
+//! latch state are fixed `[ButtonTap; 16]` arrays per slot, the
+//! menu gate is a handful of scalars, pad and key-edge buffers are
+//! reused across ticks, and the keyboard latch maps straight into
+//! a translator without collecting a key vector. (First ticks may
+//! grow those reused buffers to their working capacity.)
 //!
 //! macOS access follows the `doctor_devices` idiom: `AnyClass::get` plus
 //! `msg_send`, guarded by `respondsToSelector`, so no
@@ -71,6 +108,7 @@ use std::time::{Duration, SystemTime};
 
 use xenora_input::controller::element;
 use xenora_input::keyboard::{KeyboardConfig, KeyboardTranslator};
+use xenora_loader::FramePresentation;
 use xenora_loader::ServicesState;
 use xenora_loader::services::XInputControllerState;
 
@@ -243,22 +281,39 @@ const KEY_FOR_ELEMENT: [(u32, u16); 10] = [
 /// for a pad seen for the first time, so every held button goes down.
 #[must_use]
 pub fn key_edges(prev: Option<&RawPad>, cur: &RawPad) -> Vec<KeyEdge> {
-    let before: BTreeSet<u16> = prev.map_or_else(BTreeSet::new, |pad| pressed_keycodes(pad));
-    let now: BTreeSet<u16> = pressed_keycodes(cur);
     let mut edges = Vec::new();
-    for keycode in now.difference(&before) {
-        edges.push(KeyEdge {
-            keycode: *keycode,
-            down: true,
-        });
-    }
-    for keycode in before.difference(&now) {
-        edges.push(KeyEdge {
-            keycode: *keycode,
-            down: false,
-        });
-    }
+    key_edges_into(&mut edges, prev, cur);
     edges
+}
+
+/// Appends the key transitions between two snapshots of one pad to a
+/// caller-owned buffer (the poll loop reuses one buffer across
+/// ticks). Down edges come first in ascending key-code order, then
+/// up edges the same way — the same order the set-based
+/// [`key_edges`] produces — computed over fixed-size stack arrays
+/// over the 10-entry [`KEY_FOR_ELEMENT`] table, so it allocates
+/// nothing itself.
+pub fn key_edges_into(out: &mut Vec<KeyEdge>, prev: Option<&RawPad>, cur: &RawPad) {
+    let mut before = [0u16; KEY_FOR_ELEMENT.len()];
+    let before_len = prev.map_or(0, |pad| pressed_keycodes_sorted(pad, &mut before));
+    let mut now = [0u16; KEY_FOR_ELEMENT.len()];
+    let now_len = pressed_keycodes_sorted(cur, &mut now);
+    for &keycode in &now[..now_len] {
+        if !before[..before_len].contains(&keycode) {
+            out.push(KeyEdge {
+                keycode,
+                down: true,
+            });
+        }
+    }
+    for &keycode in &before[..before_len] {
+        if !now[..now_len].contains(&keycode) {
+            out.push(KeyEdge {
+                keycode,
+                down: false,
+            });
+        }
+    }
 }
 
 /// Maps the currently held physical keyboard keys (Carbon virtual key
@@ -284,6 +339,10 @@ pub fn pressed_keys_to_xinput(pressed: &[u16]) -> XInputControllerState {
     for &key in pressed {
         translator.key_down(key, 0);
     }
+    translator_to_xinput(&translator)
+}
+
+fn translator_to_xinput(translator: &KeyboardTranslator) -> XInputControllerState {
     let pad = translator.state(0);
     XInputControllerState {
         buttons: pad.buttons,
@@ -296,12 +355,20 @@ pub fn pressed_keys_to_xinput(pressed: &[u16]) -> XInputControllerState {
     }
 }
 
-fn pressed_keycodes(raw: &RawPad) -> BTreeSet<u16> {
-    KEY_FOR_ELEMENT
-        .iter()
-        .filter(|(bit, _)| raw.elements & bit != 0)
-        .map(|(_, keycode)| *keycode)
-        .collect()
+/// The distinct mapped key codes of one pad snapshot, sorted
+/// ascending in `out` (capacity [`KEY_FOR_ELEMENT`].len()), returning
+/// how many entries were written. Stack-only: no set allocation on
+/// the poll hot path.
+fn pressed_keycodes_sorted(raw: &RawPad, out: &mut [u16; KEY_FOR_ELEMENT.len()]) -> usize {
+    let mut len = 0;
+    for &(bit, keycode) in &KEY_FOR_ELEMENT {
+        if raw.elements & bit != 0 && !out[..len].contains(&keycode) {
+            out[len] = keycode;
+            len += 1;
+        }
+    }
+    out[..len].sort_unstable();
+    len
 }
 
 /// Poll cadence: about 125 Hz.
@@ -324,6 +391,17 @@ const TAP_HOLD_MS: u64 = 3_000;
 /// inside the window stays published up until the window completes
 /// (see [`ButtonTap::pending_retained_after_lift`]).
 const LIFT_BEFORE_PRESS_MS: u64 = 200;
+/// Outer bound on how long a scripted/synthetic-origin press stays
+/// published down after its last scripted-down sample while waiting
+/// for the guest's read acknowledgement (see [`TapRetention`]). The
+/// acknowledgement normally releases the press within a few poll
+/// ticks of the guest's next read; this timeout only keeps a
+/// never-read press from sticking down forever (e.g. a title that
+/// never polls the controller). It is deliberately several synth
+/// supercycle phases long (A pulses repeat every 4.8 s), so a title
+/// that polls only occasionally still gets its read inside the
+/// window unless the next pulse supersedes the latch first.
+const SCRIPTED_HOLD_MS: u64 = 10_000;
 
 /// Per-button tap-retention state for one published slot.
 #[derive(Clone, Copy, Debug, Default)]
@@ -343,6 +421,28 @@ struct ButtonTap {
     /// pending tap retention publishes down instead of dropping the
     /// press the guest never got to sample.
     pending_retained_after_lift: bool,
+    /// The current physical press included a scripted/synthetic
+    /// button on at least one sample. Scripted origin — not the
+    /// observed <150 ms tap duration — is what makes a press
+    /// retention-eligible past its nominal window (a 192 ms synth
+    /// pulse or an explicit 500 ms scheduled hold counts too).
+    press_was_scripted: bool,
+    /// Most recent sample that saw this button down with scripted
+    /// origin in the current episode; `None` when no scripted
+    /// episode is pending. The ack-wait deadline is measured from
+    /// here, so a long nominal scheduled hold is not cut short by
+    /// the timeout while its window is still open.
+    scripted_last_down_ms: Option<u64>,
+    /// Ordinal of the first guest-facing down publication carrying
+    /// the current scripted episode, captured on the first tick
+    /// after that publication (the poll loop hands the retention
+    /// the loader's `(current, last_read)` ordinal pair each tick).
+    /// `0` means not yet captured — either the down publication has
+    /// not happened (e.g. still inside a lift window, publishing
+    /// up) or the slot was disconnected. The episode is
+    /// read-acknowledged once `last_read_ordinal >= scripted_ordinal`
+    /// with a nonzero captured ordinal.
+    scripted_ordinal: u64,
 }
 
 /// Host-side tap retention over one slot's XInput button word.
@@ -357,13 +457,62 @@ struct ButtonTap {
 /// A release inside that lift window does not cancel it: the button
 /// stays published up until the window completes, and only then does
 /// the interrupted tap's retention publish down again.
+///
+/// Scripted/synthetic-origin presses (the `scripted_buttons` word of
+/// [`TapRetention::apply_with_scripted`], always a subset of the
+/// physical word) are retention-eligible regardless of observed
+/// duration — a 192 ms synth pulse or a 500 ms scheduled hold counts
+/// exactly like a sub-150 ms manual tap — but their retention is
+/// acknowledgement-driven instead of purely timed: the press stays
+/// published down after its nominal window until the guest's read
+/// ack reaches the ordinal of the publication that first carried it
+/// down, or [`SCRIPTED_HOLD_MS`] elapses since the last
+/// scripted-down sample, whichever comes first. A press already
+/// read-acknowledged by its release publishes up immediately. The
+/// ordinal pair comes from the loader
+/// (`ServicesState::xinput_ordinals`); manual-only slots pass
+/// `(0, 0)` through [`TapRetention::apply`] and keep the fixed tap
+/// window above.
 #[derive(Clone, Copy, Debug, Default)]
 struct TapRetention {
     buttons: [ButtonTap; 16],
 }
 
 impl TapRetention {
-    fn apply_button(state: &mut ButtonTap, physical_down: bool, now_ms: u64) -> bool {
+    fn scripted_acked(state: &ButtonTap, last_read_ordinal: u64) -> bool {
+        state.scripted_ordinal != 0 && last_read_ordinal >= state.scripted_ordinal
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_button(
+        state: &mut ButtonTap,
+        physical_down: bool,
+        scripted_down: bool,
+        now_ms: u64,
+        current_ordinal: u64,
+        last_read_ordinal: u64,
+    ) -> bool {
+        if scripted_down {
+            state.scripted_last_down_ms = Some(now_ms);
+            state.press_was_scripted = true;
+        }
+        // Capture the carrying publication's ordinal on the first
+        // tick after it published down: previous tick's guest-facing
+        // state was down for this scripted episode and the loader
+        // now reports that publication as current. A rising-edge
+        // tick is excluded — its down publication has not happened
+        // yet, and any ordinal visible then belongs to the previous
+        // (possibly retained) press the lift is about to supersede.
+        let rising_edge = physical_down && state.down_since_ms.is_none();
+        if !rising_edge
+            && state.published_down
+            && state.scripted_last_down_ms.is_some()
+            && state.scripted_ordinal == 0
+            && current_ordinal != 0
+        {
+            state.scripted_ordinal = current_ordinal;
+        }
+        let acked = Self::scripted_acked(state, last_read_ordinal);
         if physical_down {
             state.last_down_ms = Some(now_ms);
             if let Some(lift_start) = state.lift_started_ms {
@@ -385,6 +534,18 @@ impl TapRetention {
                 // physical button was up, so lift before the new press.
                 state.down_since_ms = Some(now_ms);
                 state.retention_eligible = false;
+                // A fresh press starts a fresh scripted episode: the
+                // previous episode's captured ordinal acked the old
+                // publication, not this press's (still unpublished,
+                // or about to be lifted). A manual-only rising edge
+                // also ends any pending scripted episode the lift
+                // below supersedes — the manual down that follows
+                // the lift is itself guest-visible.
+                state.press_was_scripted = scripted_down;
+                state.scripted_ordinal = 0;
+                if !scripted_down {
+                    state.scripted_last_down_ms = None;
+                }
                 if state.published_down {
                     state.lift_started_ms = Some(now_ms);
                     state.pending_retained_after_lift = false;
@@ -403,7 +564,13 @@ impl TapRetention {
                     // down at completion instead of being lost.
                     if let Some(since) = state.down_since_ms.take() {
                         let duration = now_ms.saturating_sub(since);
-                        if duration < TAP_MAX_DOWN_MS && state.last_down_ms.is_some() {
+                        // Tap-eligible like a manual tap, or
+                        // scripted-origin at any observed duration:
+                        // its retention publishes down at lift
+                        // completion instead of being lost.
+                        if (duration < TAP_MAX_DOWN_MS || state.press_was_scripted)
+                            && state.last_down_ms.is_some()
+                        {
                             state.pending_retained_after_lift = true;
                         }
                     }
@@ -425,37 +592,102 @@ impl TapRetention {
                 // The press just ended. Observed duration is measured
                 // from its rising-edge sample to this release sample.
                 let duration = now_ms.saturating_sub(since);
-                if duration < TAP_MAX_DOWN_MS && state.last_down_ms.is_some() {
+                // Manual taps are eligible under TAP_MAX_DOWN_MS;
+                // a press that included scripted origin is eligible
+                // at any duration (192 ms synth pulse, explicit
+                // scheduled holds) unless the guest already read-
+                // acknowledged its down publication — then there is
+                // nothing left to latch for.
+                let eligible = state.last_down_ms.is_some()
+                    && !(state.press_was_scripted && acked)
+                    && (duration < TAP_MAX_DOWN_MS || state.press_was_scripted);
+                if eligible {
                     state.retention_eligible = true;
                     state.published_down = true;
                     return true;
                 }
                 state.retention_eligible = false;
                 state.published_down = false;
+                if acked || !state.press_was_scripted {
+                    state.scripted_last_down_ms = None;
+                    state.scripted_ordinal = 0;
+                    state.press_was_scripted = false;
+                }
                 return false;
             }
-            let retained = state.retention_eligible
+            // Manual tap retention is the fixed TAP_HOLD_MS window.
+            // A pending scripted episode extends retention until
+            // the guest read-acks the carrying publication or
+            // SCRIPTED_HOLD_MS elapses since its last scripted-down
+            // sample — the latch that keeps a short synth pulse
+            // visible to a title polling once per (slow) frame.
+            let scripted_retained = !acked
                 && state
-                    .last_down_ms
-                    .is_some_and(|last| now_ms.saturating_sub(last) < TAP_HOLD_MS);
+                    .scripted_last_down_ms
+                    .is_some_and(|last| now_ms.saturating_sub(last) < SCRIPTED_HOLD_MS);
+            // An acked scripted episode releases under both
+            // clauses: the guest already holds the down
+            // publication, so the blind tap window must not keep
+            // it published after the ack either.
+            let retained = scripted_retained
+                || (!acked
+                    && state.retention_eligible
+                    && state
+                        .last_down_ms
+                        .is_some_and(|last| now_ms.saturating_sub(last) < TAP_HOLD_MS));
             if retained {
                 state.published_down = true;
             } else {
                 state.retention_eligible = false;
                 state.pending_retained_after_lift = false;
                 state.published_down = false;
+                // Episode over (acked, timed out, or never
+                // scripted): clear the latch so the next press
+                // starts uncaptured.
+                state.scripted_last_down_ms = None;
+                state.scripted_ordinal = 0;
+                state.press_was_scripted = false;
             }
             retained
         }
     }
 
     /// Maps one physical button word to the guest-facing one at `now_ms`
-    /// (a monotonic millisecond clock owned by the poll loop).
+    /// (a monotonic millisecond clock owned by the poll loop), with no
+    /// scripted-origin buttons and no read-ack information: manual
+    /// taps only.
     fn apply(&mut self, physical_buttons: u16, now_ms: u64) -> u16 {
+        self.apply_with_scripted(physical_buttons, 0, now_ms, 0, 0)
+    }
+
+    /// As [`TapRetention::apply`], but `scripted_buttons` names the
+    /// subset of `physical_buttons` that is down with
+    /// scheduled/synthetic origin this tick, and
+    /// `(current_ordinal, last_read_ordinal)` is the loader's
+    /// read-ack pair for the publishing slot (see
+    /// `ServicesState::xinput_ordinals`), sampled before this tick's
+    /// publication. Scripted-origin presses are retained until the
+    /// ack reaches the carrying publication's ordinal or
+    /// [`SCRIPTED_HOLD_MS`] elapses; see the type docs.
+    fn apply_with_scripted(
+        &mut self,
+        physical_buttons: u16,
+        scripted_buttons: u16,
+        now_ms: u64,
+        current_ordinal: u64,
+        last_read_ordinal: u64,
+    ) -> u16 {
         let mut out = 0u16;
         for (index, state) in self.buttons.iter_mut().enumerate() {
             let mask = 1u16 << index;
-            if Self::apply_button(state, physical_buttons & mask != 0, now_ms) {
+            if Self::apply_button(
+                state,
+                physical_buttons & mask != 0,
+                scripted_buttons & mask != 0,
+                now_ms,
+                current_ordinal,
+                last_read_ordinal,
+            ) {
                 out |= mask;
             }
         }
@@ -471,6 +703,29 @@ fn retained_snapshot(
     now_ms: u64,
 ) -> XInputControllerState {
     state.buttons = retention.apply(state.buttons, now_ms);
+    state
+}
+
+/// As [`retained_snapshot`], for the slot-0 publication that carries
+/// scripted buttons: `scripted_buttons` is the scheduled/synthetic
+/// subset of the snapshot's button word this tick and
+/// `(current_ordinal, last_read_ordinal)` is the publishing slot's
+/// loader read-ack pair, sampled before this tick's publication.
+fn retained_snapshot_scripted(
+    retention: &mut TapRetention,
+    mut state: XInputControllerState,
+    scripted_buttons: u16,
+    now_ms: u64,
+    current_ordinal: u64,
+    last_read_ordinal: u64,
+) -> XInputControllerState {
+    state.buttons = retention.apply_with_scripted(
+        state.buttons,
+        scripted_buttons,
+        now_ms,
+        current_ordinal,
+        last_read_ordinal,
+    );
     state
 }
 
@@ -494,7 +749,7 @@ fn retained_snapshot(
 /// pad was connected cannot leak onto slot 0 later when the pad
 /// unplugs; still-held keys keep publishing via the held set.
 fn auto_fallback_keyboard_state(shared: &SharedState, pad_present: bool) -> XInputControllerState {
-    let snapshot = shared.keyboard_xinput_state_latched();
+    let snapshot = shared.keyboard_xinput_state_latched_direct();
     if pad_present {
         XInputControllerState::default()
     } else {
@@ -558,6 +813,25 @@ fn synth_pulse_buttons(tick: u64) -> u16 {
     }
 }
 
+/// The synthetic buttons to merge into a slot-0 publication this
+/// tick: the supercycle pulse, unless a physical pad button is
+/// currently active. Mere pad *presence* no longer suppresses the
+/// pulses — an idle connected pad merges them exactly like the
+/// pad-less fallback stand-in — but while the user is actually
+/// pressing pad buttons the scripted A/Start pulses stay out of
+/// the published word so they cannot chord with live play. The
+/// supercycle tick itself advances every tick in the poll loop
+/// regardless, so a pulse that falls entirely inside active play
+/// is skipped rather than deferred into a stale half-pulse when
+/// the pad goes idle again.
+fn synth_buttons_for_tick(enabled: bool, pad_buttons: u16, tick: u64) -> u16 {
+    if enabled && pad_buttons == 0 {
+        synth_pulse_buttons(tick)
+    } else {
+        0
+    }
+}
+
 /// Log label for the tick a synthetic pulse starts on, if any.
 fn synth_pulse_started(tick: u64) -> Option<&'static str> {
     match tick % SYNTH_CYCLE_TICKS {
@@ -567,6 +841,191 @@ fn synth_pulse_started(tick: u64) -> Option<&'static str> {
     }
 }
 
+/// Consecutive presented frames with at least [`MENU_MIN_DRAWS`]
+/// draws that mark a start screen for [`MenuGate`]. At 30 fps that
+/// is one second of steady menu-shaped presentation.
+const MENU_DETECT_FRAMES: u32 = 30;
+/// Minimum draw count for a presented frame to count toward menu
+/// detection.
+const MENU_MIN_DRAWS: u64 = 6;
+/// A presented frame with *more* than this many draws after
+/// detection stops the menu gate permanently (the title is in a
+/// heavy scene; scripted A presses there would trigger gameplay
+/// actions). Before detection such a frame only resets the
+/// detection streak.
+const MENU_HEAVY_DRAWS: u64 = 50;
+/// Cadence of menu presses after detection.
+const MENU_PRESS_INTERVAL_MS: u64 = 3_000;
+/// Nominal hold of one menu press (the read-ack latch in
+/// [`TapRetention`] may extend the published press past this; the
+/// nominal window is what the gate itself asks for).
+const MENU_PRESS_HOLD_MS: u64 = 200;
+/// Menu pressing stops permanently this long after detection.
+const MENU_ACTIVE_WINDOW_MS: u64 = 180_000;
+/// The button a menu press asks for: A (accept).
+const MENU_BUTTONS: u16 = xenora_input::buttons::A;
+
+/// One-shot transitions [`MenuGate::update`] reports so the poll
+/// loop can log them exactly once (bounded: detection and the two
+/// stops fire once per run, presses once per 3 s press).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuGateEvent {
+    None,
+    /// The start screen was just detected; a press starts this tick.
+    Detected,
+    /// A new 200 ms press window just started.
+    PressStarted,
+    /// Stopped permanently: a >[`MENU_HEAVY_DRAWS`]-draw frame landed
+    /// after detection.
+    StoppedHeavy,
+    /// Stopped permanently: [`MENU_ACTIVE_WINDOW_MS`] elapsed since
+    /// detection.
+    StoppedTimeout,
+}
+
+/// State-gated menu presses for `XENORA_SYNTH_START_PRESS=1`,
+/// replacing the timed supercycle once presented frames exist.
+///
+/// Fed once per poll tick with the loader's latest presented-frame
+/// sample (`(frame_index, draw_count)` from
+/// `FramePresentation`, or `None` when unavailable) and the poll
+/// monotonic clock. No button is published until
+/// [`MENU_DETECT_FRAMES`] *consecutive distinct* presented frames
+/// each carry at least [`MENU_MIN_DRAWS`] draws; repeated polls of
+/// the same `frame_index` count once, and a frame below the draw
+/// floor (or a >[`MENU_HEAVY_DRAWS`] frame before detection)
+/// resets the streak. After detection it publishes
+/// [`MENU_BUTTONS`] for [`MENU_PRESS_HOLD_MS`] every
+/// [`MENU_PRESS_INTERVAL_MS`] (grid-aligned to the detection
+/// tick, computed arithmetically so a stalled poll loop cannot
+/// spin), until a presented frame over [`MENU_HEAVY_DRAWS`] draws
+/// or [`MENU_ACTIVE_WINDOW_MS`] after detection stops it
+/// permanently. All state is scalars: O(1) per tick, no allocation.
+///
+/// [`MenuGate::saw_presented_frame`] is the timed-mode fallback
+/// switch: while no distinct presented frame has ever been
+/// observed (headless runs, counters never advancing) the caller
+/// keeps the timed supercycle; from the first presented frame on,
+/// only this gate (plus any scheduled `XENORA_KEYS` presses)
+/// originates synthetic input.
+#[derive(Clone, Copy, Debug, Default)]
+struct MenuGate {
+    /// Last distinct presented `frame_index` counted. `0` initially
+    /// also matches the never-presented default sample, which is
+    /// therefore ignored.
+    last_frame_index: u64,
+    saw_presented_frame: bool,
+    consecutive_menu_frames: u32,
+    detected: bool,
+    screen_since_ms: u64,
+    next_press_ms: u64,
+    press_active: bool,
+    stopped: bool,
+}
+
+impl MenuGate {
+    fn update(&mut self, sample: Option<(u64, u64)>, now_ms: u64) -> (u16, MenuGateEvent) {
+        if self.stopped {
+            return (0, MenuGateEvent::None);
+        }
+        let mut event = MenuGateEvent::None;
+        if let Some((frame_index, draw_count)) = sample
+            && frame_index != 0
+            && frame_index != self.last_frame_index
+        {
+            self.last_frame_index = frame_index;
+            self.saw_presented_frame = true;
+            if draw_count > MENU_HEAVY_DRAWS {
+                if self.detected {
+                    self.stopped = true;
+                    self.press_active = false;
+                    return (0, MenuGateEvent::StoppedHeavy);
+                }
+                self.consecutive_menu_frames = 0;
+            } else if draw_count >= MENU_MIN_DRAWS {
+                self.consecutive_menu_frames = self.consecutive_menu_frames.saturating_add(1);
+                if !self.detected && self.consecutive_menu_frames >= MENU_DETECT_FRAMES {
+                    self.detected = true;
+                    self.screen_since_ms = now_ms;
+                    self.next_press_ms = now_ms;
+                    event = MenuGateEvent::Detected;
+                }
+            } else {
+                self.consecutive_menu_frames = 0;
+            }
+        }
+        if !self.detected {
+            return (0, event);
+        }
+        if now_ms.saturating_sub(self.screen_since_ms) >= MENU_ACTIVE_WINDOW_MS {
+            self.stopped = true;
+            self.press_active = false;
+            return (0, MenuGateEvent::StoppedTimeout);
+        }
+        if now_ms < self.next_press_ms {
+            self.press_active = false;
+            return (0, event);
+        }
+        // Locate the press window containing `now_ms` (or the next
+        // one) on the detection-anchored grid arithmetically —
+        // O(1) however long the poll loop stalled, and a tick that
+        // lands inside a later window presses normally instead of
+        // treating every window before it as missed.
+        let since_next = now_ms.saturating_sub(self.next_press_ms);
+        let window_offset = since_next % MENU_PRESS_INTERVAL_MS;
+        let window_start = self.next_press_ms.saturating_add(
+            (since_next / MENU_PRESS_INTERVAL_MS).saturating_mul(MENU_PRESS_INTERVAL_MS),
+        );
+        if window_offset < MENU_PRESS_HOLD_MS {
+            if window_start > self.next_press_ms {
+                // A later window than the last tick observed: a
+                // fresh press, however stale `press_active` is.
+                self.press_active = false;
+            }
+            self.next_press_ms = window_start;
+            if !self.press_active {
+                self.press_active = true;
+                if event == MenuGateEvent::None {
+                    event = MenuGateEvent::PressStarted;
+                }
+            }
+            return (MENU_BUTTONS, event);
+        }
+        self.press_active = false;
+        self.next_press_ms = window_start.saturating_add(MENU_PRESS_INTERVAL_MS);
+        (0, event)
+    }
+}
+
+/// The latest presented-frame counters `(frame_index, draw_count)`
+/// from the loader's `FramePresentation`, without cloning the
+/// presented-frame history. The `Arc<Mutex<FramePresentation>>` is
+/// fetched out of the graphics context exactly once and cached in
+/// `cache` (the context never replaces that Arc after
+/// construction): the one-time fetch takes the graphics lock
+/// briefly, steady-state ticks take only the short presentation
+/// lock and copy two integers out. `None` when the state is gone
+/// or a lock is poisoned.
+fn presented_frame_sample(
+    cache: &mut Option<Arc<Mutex<FramePresentation>>>,
+    state: &ServicesState,
+) -> Option<(u64, u64)> {
+    if cache.is_none() {
+        *cache = state
+            .graphics
+            .lock()
+            .ok()
+            .map(|graphics| Arc::clone(&graphics.last_presentation));
+    }
+    let presentation = cache.as_ref()?;
+    presentation.lock().ok().map(|frame| {
+        (
+            frame.frame_index,
+            u64::try_from(frame.draw_count).unwrap_or(u64::MAX),
+        )
+    })
+}
+
 /// Environment variable holding the scheduled-key list
 /// (`<seconds>:<Key>[:<hold-seconds>],...`); see [`parse_key_schedule`].
 pub const KEYS_ENV_VAR: &str = "XENORA_KEYS";
@@ -574,11 +1033,12 @@ pub const KEYS_ENV_VAR: &str = "XENORA_KEYS";
 /// reloaded (and its timeline restarted) when its stamp changes.
 pub const KEYS_FILE_ENV_VAR: &str = "XENORA_KEYS_FILE";
 /// Default hold when an entry omits it. 120 ms is under
-/// [`TAP_MAX_DOWN_MS`] (150 ms), so a default scheduled press is a
-/// tap for tap retention and stays published down for
-/// [`TAP_HOLD_MS`] after its last down sample; an explicit hold
-/// keeps its literal window (holds at/over the tap bound are not
-/// retention-extended).
+/// [`TAP_MAX_DOWN_MS`] (150 ms), so a default scheduled press is
+/// also a manual-shaped tap; either way its published press is
+/// latched after the window (see [`TapRetention`]) until the guest
+/// read-acks it or [`SCRIPTED_HOLD_MS`] elapses. An explicit hold
+/// keeps its literal nominal window — and is latched the same way
+/// afterward at any duration.
 const SCHEDULED_KEY_DEFAULT_HOLD_MS: u64 = 120;
 /// How often the poll thread may stat `XENORA_KEYS_FILE` (100 ms; the
 /// poll itself runs every 8 ms and must not touch the disk that often).
@@ -909,6 +1369,16 @@ impl SharedState {
         self.lock().pads = pads;
     }
 
+    /// Replaces the latest raw snapshots from a borrowed slice,
+    /// reusing the stored buffer's capacity (poll thread hot path:
+    /// no per-tick clone allocation after the first ticks grow the
+    /// buffer to its working capacity).
+    pub fn store_pads_slice(&self, pads: &[RawPad]) {
+        let mut inner = self.lock();
+        inner.pads.clear();
+        inner.pads.extend_from_slice(pads);
+    }
+
     /// Appends key transitions drained by the window loop (poll thread).
     pub fn push_key_edges(&self, edges: impl IntoIterator<Item = KeyEdge>) {
         self.lock().key_edges.extend(edges);
@@ -972,6 +1442,22 @@ impl SharedState {
     #[must_use]
     pub fn keyboard_xinput_state_latched(&self) -> XInputControllerState {
         pressed_keys_to_xinput(&self.pressed_keys_latched())
+    }
+
+    /// The same snapshot as [`Self::keyboard_xinput_state_latched`]
+    /// (held keys plus taps latched since the previous call,
+    /// consuming the latch), computed by feeding the held∪latched
+    /// union straight into the translator under the lock — no
+    /// intermediate key-code vector on the poll hot path.
+    #[must_use]
+    pub fn keyboard_xinput_state_latched_direct(&self) -> XInputControllerState {
+        let mut inner = self.lock();
+        let latched = std::mem::take(&mut inner.latched_keys);
+        let mut translator = KeyboardTranslator::new(KeyboardConfig::default());
+        for &key in inner.pressed_keys.union(&latched) {
+            translator.key_down(key, 0);
+        }
+        translator_to_xinput(&translator)
     }
 
     /// Number of pads in the latest snapshot.
@@ -1040,7 +1526,14 @@ fn poll_loop(
     mode: ControllerMode,
     stop: Arc<AtomicBool>,
 ) {
+    // Reused across ticks (cleared/refilled, never reallocated in
+    // steady state): current pads and the previous tick's pads for
+    // keyboard-mode edge detection swap buffers each tick.
+    let mut pads: Vec<RawPad> = Vec::new();
     let mut previous: Vec<RawPad> = Vec::new();
+    // Reused keyboard-mode key-edge scratch, drained into the
+    // shared queue each tick.
+    let mut key_edge_scratch: Vec<KeyEdge> = Vec::new();
     let mut logged_empty = false;
     let mut logged_count: Option<usize> = None;
     // Monotonic clock for tap retention timestamps.
@@ -1054,6 +1547,13 @@ fn poll_loop(
     // idle screen waits for Start/A forever with no pad connected).
     let synth_press = std::env::var_os("XENORA_SYNTH_START_PRESS").is_some_and(|v| v == "1");
     let mut synth_tick: u64 = 0;
+    // State-gated menu presses (same opt-in): replaces the timed
+    // supercycle once presented frames exist; the supercycle stays
+    // as fallback until the first presented frame is observed.
+    // The presented-frame Arc is cached on first use (see
+    // `presented_frame_sample`); both are O(1) scalars per tick.
+    let mut menu_gate = MenuGate::default();
+    let mut menu_presentation: Option<Arc<Mutex<FramePresentation>>> = None;
     // Opt-in scheduled presses (default OFF: no schedule unless
     // XENORA_KEYS / XENORA_KEYS_FILE is set), anchored at this first
     // poll — `started` was taken just above, so its clock reads ~0.
@@ -1070,8 +1570,39 @@ fn poll_loop(
         );
     }
     while !stop.load(Ordering::Acquire) {
-        let pads = poll_native();
+        poll_native_into(&mut pads);
         let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        // One menu-gate update per tick (only under the synth
+        // opt-in, so the sampling lock is never taken otherwise).
+        let menu_buttons = if synth_press {
+            let sample = guest
+                .upgrade()
+                .and_then(|state| presented_frame_sample(&mut menu_presentation, &state));
+            let (buttons, event) = menu_gate.update(sample, now_ms);
+            match event {
+                MenuGateEvent::Detected => eprintln!(
+                    "[controller] menu mode: start screen detected ({MENU_DETECT_FRAMES} consecutive presented frames with >= {MENU_MIN_DRAWS} draws); pressing A every {} s",
+                    MENU_PRESS_INTERVAL_MS / 1_000
+                ),
+                MenuGateEvent::PressStarted => eprintln!(
+                    "[controller] menu mode: A press (state-gated; latched until read-acked)"
+                ),
+                MenuGateEvent::StoppedHeavy => eprintln!(
+                    "[controller] menu mode: stopped permanently (presented frame with > {MENU_HEAVY_DRAWS} draws)"
+                ),
+                MenuGateEvent::StoppedTimeout => eprintln!(
+                    "[controller] menu mode: stopped permanently ({} s after first detected screen)",
+                    MENU_ACTIVE_WINDOW_MS / 1_000
+                ),
+                MenuGateEvent::None => {}
+            }
+            buttons
+        } else {
+            0
+        };
+        // Timed supercycle fallback: only until the first
+        // presented frame has ever been observed.
+        let timed_synth_enabled = synth_press && !menu_gate.saw_presented_frame;
         if scheduled_keys.refresh(now_ms) {
             eprintln!(
                 "[controller] reloaded scheduled key presses from {}; schedule restarted",
@@ -1097,7 +1628,7 @@ fn poll_loop(
                     break;
                 };
                 for slot in 0..MAX_PADS {
-                    // Scheduled (and, with no pad, synthetic) presses are
+                    // Scheduled and synthetic presses are
                     // physical-level input for slot 0: OR them into the
                     // snapshot *before* tap retention, so a scheduled
                     // press landing during a lift-before-press window
@@ -1105,11 +1636,13 @@ fn poll_loop(
                     // of bypassing the lift. Slot 0's physical snapshot
                     // is the pad's when present and the neutral stand-in
                     // when not, so scheduled presses also reach a waiting
-                    // title through the fallback pad.
+                    // title through the fallback pad. The scripted mask
+                    // is handed to retention separately so those presses
+                    // latch until the guest read-acks them (see
+                    // `TapRetention::apply_with_scripted`).
                     let snapshot = if slot == 0 {
-                        let mut physical = pads
-                            .get(0)
-                            .map_or_else(XInputControllerState::default, raw_to_xinput);
+                        let pad_snapshot = pads.get(0).map(raw_to_xinput);
+                        let mut physical = pad_snapshot.unwrap_or_default();
                         // Pad-less keyboard fallback (see
                         // `auto_fallback_keyboard_state`): the full
                         // latched keyboard snapshot, drained every
@@ -1120,20 +1653,37 @@ fn poll_loop(
                         if pads.is_empty() {
                             physical = keyboard_fallback;
                         }
-                        physical.buttons |= scheduled_buttons;
-                        if synth_press && pads.is_empty() {
+                        // The supercycle advances every tick; the
+                        // timed pulse (fallback only, see above) and
+                        // the state-gated menu press merge unless a
+                        // pad button is active (see
+                        // `synth_buttons_for_tick`). Suppressed
+                        // pulses are not scripted input this tick.
+                        if synth_press {
                             synth_tick = synth_tick.wrapping_add(1);
-                            physical.buttons |= synth_pulse_buttons(synth_tick);
-                            if let Some(label) = synth_pulse_started(synth_tick) {
-                                eprintln!(
-                                    "[controller] synthetic {label} pulse (XENORA_SYNTH_START_PRESS=1)"
-                                );
-                            }
                         }
-                        Some(retained_snapshot(
+                        let pad_buttons = pad_snapshot.map_or(0, |snapshot| snapshot.buttons);
+                        let timed_buttons =
+                            synth_buttons_for_tick(timed_synth_enabled, pad_buttons, synth_tick);
+                        if timed_buttons != 0
+                            && let Some(label) = synth_pulse_started(synth_tick)
+                        {
+                            eprintln!(
+                                "[controller] synthetic {label} pulse (XENORA_SYNTH_START_PRESS=1)"
+                            );
+                        }
+                        let menu_merged = if pad_buttons == 0 { menu_buttons } else { 0 };
+                        let synth_buttons = timed_buttons | menu_merged;
+                        let scripted_buttons = scheduled_buttons | synth_buttons;
+                        physical.buttons |= scripted_buttons;
+                        let (current_ordinal, last_read_ordinal) = state.xinput_ordinals(0);
+                        Some(retained_snapshot_scripted(
                             &mut auto_tap_retention[0],
                             physical,
+                            scripted_buttons,
                             now_ms,
+                            current_ordinal,
+                            last_read_ordinal,
                         ))
                     } else {
                         pads.get(slot).map(|raw| {
@@ -1149,15 +1699,15 @@ fn poll_loop(
                 }
             }
             ControllerMode::Keyboard => {
-                let mut edges = Vec::new();
+                key_edge_scratch.clear();
                 let mut before = previous.iter();
                 for pad in &pads {
-                    edges.extend(key_edges(before.next(), pad));
+                    key_edges_into(&mut key_edge_scratch, before.next(), pad);
                 }
                 for pad in before {
-                    edges.extend(key_edges(Some(pad), &RawPad::default()));
+                    key_edges_into(&mut key_edge_scratch, Some(pad), &RawPad::default());
                 }
-                shared.push_key_edges(edges);
+                shared.push_key_edges(key_edge_scratch.drain(..));
                 // Guest-visible virtual keyboard pad: slot 0 stays
                 // connected for the whole mode (the keyboard is always
                 // present) and neutral until keys are held. Re-publishing
@@ -1169,25 +1719,39 @@ fn poll_loop(
                     // presses OR-ed in as physical-level input *before*
                     // tap retention, so they obey the same lift windows
                     // as a physical re-press instead of bypassing them.
-                    let mut physical = shared.keyboard_xinput_state_latched();
-                    physical.buttons |= scheduled_buttons;
+                    let mut physical = shared.keyboard_xinput_state_latched_direct();
                     if synth_press {
                         synth_tick = synth_tick.wrapping_add(1);
-                        physical.buttons |= synth_pulse_buttons(synth_tick);
-                        if let Some(label) = synth_pulse_started(synth_tick) {
-                            eprintln!(
-                                "[controller] synthetic {label} pulse (XENORA_SYNTH_START_PRESS=1)"
-                            );
-                        }
                     }
-                    let snapshot = retained_snapshot(&mut keyboard_tap_retention, physical, now_ms);
+                    // No physical pad drives this slot, so there is
+                    // no pad button to suppress the pulses by.
+                    let timed_buttons = synth_buttons_for_tick(timed_synth_enabled, 0, synth_tick);
+                    if timed_buttons != 0
+                        && let Some(label) = synth_pulse_started(synth_tick)
+                    {
+                        eprintln!(
+                            "[controller] synthetic {label} pulse (XENORA_SYNTH_START_PRESS=1)"
+                        );
+                    }
+                    let synth_buttons = timed_buttons | menu_buttons;
+                    let scripted_buttons = scheduled_buttons | synth_buttons;
+                    physical.buttons |= scripted_buttons;
+                    let (current_ordinal, last_read_ordinal) = state.xinput_ordinals(0);
+                    let snapshot = retained_snapshot_scripted(
+                        &mut keyboard_tap_retention,
+                        physical,
+                        scripted_buttons,
+                        now_ms,
+                        current_ordinal,
+                        last_read_ordinal,
+                    );
                     state.set_xinput_controller(0, Some(snapshot));
                 }
             }
             ControllerMode::Off => {}
         }
-        shared.store_pads(pads.clone());
-        previous = pads;
+        shared.store_pads_slice(&pads);
+        std::mem::swap(&mut previous, &mut pads);
         std::thread::sleep(POLL_PERIOD);
     }
     // Disconnect every slot this thread filled so a later run phase never
@@ -1211,12 +1775,13 @@ fn poll_loop(
 /// (and when the GameController class is unavailable) this is an empty
 /// stub: the flag then degrades to the same silent no-controller no-op.
 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
-fn poll_native() -> Vec<RawPad> {
-    Vec::new()
+fn poll_native_into(pads: &mut Vec<RawPad>) {
+    pads.clear();
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-fn poll_native() -> Vec<RawPad> {
+fn poll_native_into(pads: &mut Vec<RawPad>) {
+    pads.clear();
     use objc2::msg_send;
     use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::{AnyClass, AnyObject};
@@ -1282,18 +1847,17 @@ fn poll_native() -> Vec<RawPad> {
 
     autoreleasepool(|_| {
         let Some(class) = AnyClass::get(c"GCController") else {
-            return Vec::new();
+            return;
         };
         if !unsafe { msg_send![class, respondsToSelector: objc2::sel!(controllers)] } {
-            return Vec::new();
+            return;
         }
         // SAFETY: +[GCController controllers] returns NSArray<GCController*>.
         let controllers: Option<Retained<AnyObject>> = unsafe { msg_send![class, controllers] };
         let Some(controllers) = controllers else {
-            return Vec::new();
+            return;
         };
         let count: usize = unsafe { msg_send![&*controllers, count] };
-        let mut pads = Vec::new();
         for index in 0..count.min(MAX_PADS) {
             // SAFETY: objectAtIndex: with index < count cannot raise.
             let controller: Option<Retained<AnyObject>> =
@@ -1387,17 +1951,16 @@ fn poll_native() -> Vec<RawPad> {
                 pads.push(raw);
             }
         }
-        pads
-    })
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        ControllerMode, KeyEdge, KeyScheduleEntry, RawPad, ScheduledKeys, SharedState,
-        TapRetention, auto_fallback_keyboard_state, auto_slot_snapshot, key_edges,
-        mode_from_env_value, parse_key_schedule, pressed_keys_to_xinput, raw_to_xinput,
-        synth_pulse_buttons, synth_pulse_started,
+        ControllerMode, KeyEdge, KeyScheduleEntry, MenuGate, MenuGateEvent, RawPad, ScheduledKeys,
+        SharedState, TapRetention, auto_fallback_keyboard_state, auto_slot_snapshot, key_edges,
+        key_edges_into, mode_from_env_value, parse_key_schedule, pressed_keys_to_xinput,
+        raw_to_xinput, synth_buttons_for_tick, synth_pulse_buttons, synth_pulse_started,
     };
     use xenora_input::controller::element;
     use xenora_loader::services::XInputControllerState;
@@ -2278,5 +2841,411 @@ mod tests {
         // and are skipped by the tolerant parser (documented on
         // `key_name_to_buttons`).
         assert_eq!(entries.len(), 8);
+    }
+
+    #[test]
+    fn scripted_synth_pulse_stays_down_until_guest_read_acks_it() {
+        use xenora_input::buttons;
+        // A 192 ms synth pulse (24 ticks of 8 ms) is over the 150 ms
+        // manual-tap bound, so manual retention alone would drop it
+        // at release — exactly how it used to fall between
+        // once-per-frame title reads. With scripted origin it stays
+        // published down, past even the 3 s manual window, until
+        // the read ack reaches the carrying publication (ordinal 1).
+        let mut retention = TapRetention::default();
+        assert_eq!(
+            retention.apply_with_scripted(buttons::A, buttons::A, 0, 0, 0),
+            buttons::A
+        );
+        for tick in (8..192).step_by(8) {
+            assert_eq!(
+                retention.apply_with_scripted(buttons::A, buttons::A, tick, 1, 0),
+                buttons::A,
+                "tick={tick}"
+            );
+        }
+        // Nominal release at 192 ms, still unacked: latched down.
+        assert_eq!(retention.apply_with_scripted(0, 0, 192, 1, 0), buttons::A);
+        assert_eq!(
+            retention.apply_with_scripted(0, 0, 4_000, 1, 0),
+            buttons::A,
+            "past the manual TAP_HOLD window, still waiting for the ack"
+        );
+        // The guest reads the carrying publication: next tick is up.
+        assert_eq!(retention.apply_with_scripted(0, 0, 4_008, 1, 1), 0);
+        assert_eq!(retention.apply_with_scripted(0, 0, 5_000, 2, 1), 0);
+    }
+
+    #[test]
+    fn scripted_press_releases_at_release_when_already_read_acked() {
+        use xenora_input::buttons;
+        let mut retention = TapRetention::default();
+        assert_eq!(
+            retention.apply_with_scripted(buttons::A, buttons::A, 0, 0, 0),
+            buttons::A
+        );
+        assert_eq!(
+            retention.apply_with_scripted(buttons::A, buttons::A, 8, 1, 0),
+            buttons::A
+        );
+        // Guest reads the down publication during the nominal
+        // window; the press still publishes down while nominally
+        // down, but its release is an immediate up — no latch, and
+        // (for a longer pulse) no blind tap window either.
+        assert_eq!(
+            retention.apply_with_scripted(buttons::A, buttons::A, 184, 1, 1),
+            buttons::A
+        );
+        assert_eq!(retention.apply_with_scripted(0, 0, 192, 1, 1), 0);
+        assert_eq!(retention.apply_with_scripted(0, 0, 200, 2, 1), 0);
+    }
+
+    #[test]
+    fn scripted_press_times_out_when_the_guest_never_reads() {
+        use xenora_input::buttons;
+        let mut retention = TapRetention::default();
+        assert_eq!(
+            retention.apply_with_scripted(buttons::A, buttons::A, 0, 0, 0),
+            buttons::A
+        );
+        assert_eq!(
+            retention.apply_with_scripted(buttons::A, buttons::A, 8, 1, 0),
+            buttons::A
+        );
+        assert_eq!(retention.apply_with_scripted(0, 0, 16, 1, 0), buttons::A);
+        // Last scripted-down sample was 8 ms; the latch deadline is
+        // SCRIPTED_HOLD_MS (10 s) after it, never-read included.
+        assert_eq!(
+            retention.apply_with_scripted(0, 0, 10_007, 1, 0),
+            buttons::A
+        );
+        assert_eq!(retention.apply_with_scripted(0, 0, 10_008, 1, 0), 0);
+    }
+
+    #[test]
+    fn long_explicit_scheduled_hold_latches_until_acked_too() {
+        use xenora_input::buttons;
+        // An explicit 500 ms scheduled hold is scripted-origin at
+        // any duration: after its window it stays down until the
+        // ack, and the ack releases it promptly instead of leaving
+        // the blind manual tap window to run out.
+        let mut retention = TapRetention::default();
+        for tick in (0..500).step_by(8) {
+            let current = if tick == 0 { 0 } else { 1 };
+            assert_eq!(
+                retention.apply_with_scripted(buttons::A, buttons::A, tick, current, 0),
+                buttons::A,
+                "tick={tick}"
+            );
+        }
+        assert_eq!(retention.apply_with_scripted(0, 0, 504, 1, 0), buttons::A);
+        assert_eq!(retention.apply_with_scripted(0, 0, 1_000, 1, 0), buttons::A);
+        assert_eq!(retention.apply_with_scripted(0, 0, 1_008, 1, 1), 0);
+    }
+
+    #[test]
+    fn manual_long_press_with_no_scripted_origin_gains_no_latch() {
+        use xenora_input::buttons;
+        // The scripted API with an empty scripted word is the old
+        // manual behaviour: a 192 ms press releases immediately
+        // even while unacked.
+        let mut retention = TapRetention::default();
+        assert_eq!(
+            retention.apply_with_scripted(buttons::A, 0, 0, 0, 0),
+            buttons::A
+        );
+        assert_eq!(
+            retention.apply_with_scripted(buttons::A, 0, 8, 1, 0),
+            buttons::A
+        );
+        assert_eq!(retention.apply_with_scripted(0, 0, 192, 1, 0), 0);
+    }
+
+    #[test]
+    fn scripted_release_during_lift_retains_after_lift_until_acked() {
+        use xenora_input::buttons;
+        let mut retention = TapRetention::default();
+        // Manual tap retained down (ordinal 1 carries it).
+        assert_eq!(retention.apply(buttons::A, 0), buttons::A);
+        assert_eq!(retention.apply(0, 100), buttons::A);
+        // Scripted re-press inside the hold starts the 200 ms lift
+        // (up publication ordinal 2) and lasts 192 ms, released
+        // during the lift: scripted origin makes it
+        // pending-retained even though it is over the tap bound.
+        assert_eq!(
+            retention.apply_with_scripted(buttons::A, buttons::A, 200, 1, 0),
+            0,
+            "re-press lifts first"
+        );
+        assert_eq!(
+            retention.apply_with_scripted(buttons::A, buttons::A, 384, 2, 0),
+            0
+        );
+        assert_eq!(retention.apply_with_scripted(0, 0, 392, 2, 0), 0);
+        assert_eq!(retention.apply_with_scripted(0, 0, 399, 2, 0), 0);
+        // Lift completes: the pending scripted press publishes down
+        // (ordinal 3) and then latches until its ack.
+        assert_eq!(retention.apply_with_scripted(0, 0, 400, 2, 0), buttons::A);
+        assert_eq!(
+            retention.apply_with_scripted(0, 0, 408, 3, 0),
+            buttons::A,
+            "captured ordinal 3, unacked"
+        );
+        assert_eq!(retention.apply_with_scripted(0, 0, 1_000, 3, 0), buttons::A);
+        assert_eq!(retention.apply_with_scripted(0, 0, 1_008, 3, 3), 0);
+    }
+
+    #[test]
+    fn synth_pulses_merge_unless_a_pad_button_is_active() {
+        use xenora_input::buttons;
+        // Idle pad (or no pad): pulses merge into slot 0.
+        assert_eq!(synth_buttons_for_tick(true, 0, 0), buttons::A);
+        assert_eq!(synth_buttons_for_tick(true, 0, 300), buttons::START);
+        assert_eq!(synth_buttons_for_tick(true, 0, 24), 0);
+        // Any active pad button suppresses the merge for that tick
+        // only — presence alone no longer does.
+        assert_eq!(synth_buttons_for_tick(true, buttons::A, 0), 0);
+        assert_eq!(synth_buttons_for_tick(true, buttons::DPAD_UP, 300), 0);
+        assert_eq!(synth_buttons_for_tick(true, buttons::START, 0), 0);
+        // Disabled supercycle never merges.
+        assert_eq!(synth_buttons_for_tick(false, 0, 0), 0);
+        // Merged onto an idle pad snapshot, sticks/triggers are the
+        // pad's and only the button word gains the pulse.
+        let mut pad = XInputControllerState {
+            left_x: 1234,
+            left_trigger: 7,
+            ..XInputControllerState::default()
+        };
+        pad.buttons |= synth_buttons_for_tick(true, pad.buttons, 0);
+        assert_eq!(pad.buttons, buttons::A);
+        assert_eq!((pad.left_x, pad.left_trigger), (1234, 7));
+    }
+
+    #[test]
+    fn menu_gate_presses_only_after_30_consecutive_menu_frames() {
+        use xenora_input::buttons;
+        let mut gate = MenuGate::default();
+        // No presented frame ever observed: timed fallback stays on.
+        assert!(!gate.saw_presented_frame);
+        assert_eq!(gate.update(None, 0), (0, MenuGateEvent::None));
+        assert!(!gate.saw_presented_frame);
+        // The never-presented default sample (index 0) is ignored.
+        assert_eq!(gate.update(Some((0, 10)), 8), (0, MenuGateEvent::None));
+        assert!(!gate.saw_presented_frame);
+        // 29 menu-shaped frames: still no press. Repeated polls of
+        // the same frame_index must not double-count.
+        for index in 1..30u64 {
+            assert_eq!(
+                gate.update(Some((index, 6)), index * 33),
+                (0, MenuGateEvent::None),
+                "frame {index}"
+            );
+            assert_eq!(
+                gate.update(Some((index, 6)), index * 33 + 8),
+                (0, MenuGateEvent::None),
+                "same frame {index} polled again"
+            );
+        }
+        assert!(gate.saw_presented_frame);
+        // 30th consecutive frame at >=6 draws detects and presses now.
+        let detected_at = 30 * 33;
+        assert_eq!(
+            gate.update(Some((30, 6)), detected_at),
+            (buttons::A, MenuGateEvent::Detected)
+        );
+        // Held 200 ms, then up until the next 3 s grid point.
+        assert_eq!(
+            gate.update(None, detected_at + 199),
+            (buttons::A, MenuGateEvent::None)
+        );
+        assert_eq!(
+            gate.update(None, detected_at + 200),
+            (0, MenuGateEvent::None)
+        );
+        assert_eq!(
+            gate.update(None, detected_at + 2_999),
+            (0, MenuGateEvent::None)
+        );
+        assert_eq!(
+            gate.update(None, detected_at + 3_000),
+            (buttons::A, MenuGateEvent::PressStarted)
+        );
+        assert_eq!(
+            gate.update(None, detected_at + 3_199),
+            (buttons::A, MenuGateEvent::None)
+        );
+        assert_eq!(
+            gate.update(None, detected_at + 3_200),
+            (0, MenuGateEvent::None)
+        );
+    }
+
+    #[test]
+    fn menu_gate_streak_resets_on_thin_and_heavy_frames_before_detection() {
+        let mut gate = MenuGate::default();
+        let mut now = 0u64;
+        let mut index = 0u64;
+        let mut feed = |gate: &mut MenuGate, draws: u64| {
+            index += 1;
+            now += 33;
+            gate.update(Some((index, draws)), now)
+        };
+        for _ in 0..29 {
+            assert_eq!(feed(&mut gate, 10), (0, MenuGateEvent::None));
+        }
+        // A thin frame breaks the streak; a heavy frame before
+        // detection also only breaks it (no permanent stop yet).
+        assert_eq!(feed(&mut gate, 5), (0, MenuGateEvent::None));
+        for _ in 0..29 {
+            assert_eq!(feed(&mut gate, 10), (0, MenuGateEvent::None));
+        }
+        assert_eq!(feed(&mut gate, 51), (0, MenuGateEvent::None));
+        assert!(!gate.stopped);
+        for _ in 0..29 {
+            assert_eq!(feed(&mut gate, 10), (0, MenuGateEvent::None));
+        }
+        let (buttons, event) = feed(&mut gate, 10);
+        assert_eq!(event, MenuGateEvent::Detected);
+        assert_ne!(buttons, 0);
+    }
+
+    #[test]
+    fn menu_gate_stops_permanently_on_heavy_frame_after_detection() {
+        use xenora_input::buttons;
+        let mut gate = MenuGate::default();
+        for index in 1..=30u64 {
+            gate.update(Some((index, 10)), index * 33);
+        }
+        assert!(gate.detected);
+        let detected_at = 30 * 33;
+        // In-window press, then a >50-draw frame stops everything.
+        assert_eq!(
+            gate.update(None, detected_at + 100),
+            (buttons::A, MenuGateEvent::None)
+        );
+        assert_eq!(
+            gate.update(Some((31, 51)), detected_at + 1_000),
+            (0, MenuGateEvent::StoppedHeavy)
+        );
+        // Permanent: later menu-shaped frames and press times do
+        // nothing, and no second stop event fires.
+        assert_eq!(
+            gate.update(Some((32, 10)), detected_at + 3_000),
+            (0, MenuGateEvent::None)
+        );
+        assert_eq!(
+            gate.update(None, detected_at + 6_000),
+            (0, MenuGateEvent::None)
+        );
+        assert!(gate.stopped);
+    }
+
+    #[test]
+    fn menu_gate_stops_permanently_180s_after_detection() {
+        use xenora_input::buttons;
+        let mut gate = MenuGate::default();
+        let detected_at = 990u64;
+        for index in 1..=30u64 {
+            gate.update(Some((index, 10)), index * 33);
+        }
+        assert_eq!(gate.screen_since_ms, detected_at);
+        // Still pressing just before the deadline (177 s is a grid
+        // point: 990 + 59*3000 = 177_990, held for 200 ms).
+        assert_eq!(
+            gate.update(None, detected_at + 177_000),
+            (buttons::A, MenuGateEvent::PressStarted)
+        );
+        assert_eq!(
+            gate.update(None, detected_at + 179_999),
+            (0, MenuGateEvent::None)
+        );
+        assert_eq!(
+            gate.update(None, detected_at + 180_000),
+            (0, MenuGateEvent::StoppedTimeout)
+        );
+        assert_eq!(
+            gate.update(None, detected_at + 183_000),
+            (0, MenuGateEvent::None),
+            "stopped is permanent"
+        );
+    }
+
+    #[test]
+    fn menu_gate_sparse_ticks_skip_missed_presses_on_the_grid() {
+        use xenora_input::buttons;
+        let mut gate = MenuGate::default();
+        for index in 1..=30u64 {
+            gate.update(Some((index, 10)), index * 33);
+        }
+        // Poll stalls from detection+200ms to detection+10s: the
+        // missed windows are skipped arithmetically, next press is
+        // the first grid point after now (detection + 12 s).
+        assert_eq!(gate.update(None, 990 + 10_000), (0, MenuGateEvent::None));
+        assert_eq!(gate.next_press_ms, 990 + 12_000);
+        assert_eq!(
+            gate.update(None, 990 + 12_000),
+            (buttons::A, MenuGateEvent::PressStarted)
+        );
+    }
+
+    #[test]
+    fn key_edges_into_matches_key_edges_without_allocating_a_set() {
+        let first = RawPad {
+            elements: element::SOUTH | element::DPAD_UP | element::WEST,
+            ..RawPad::default()
+        };
+        let second = RawPad {
+            elements: element::SOUTH | element::EAST,
+            ..RawPad::default()
+        };
+        let mut reused = vec![
+            KeyEdge {
+                keycode: 999,
+                down: true,
+            };
+            1
+        ];
+        reused.clear();
+        key_edges_into(&mut reused, Some(&first), &second);
+        assert_eq!(reused, key_edges(Some(&first), &second));
+        // Duplicate table entries (Delete keycode 51 is both EAST
+        // and VIEW) still produce one edge each way.
+        let both = RawPad {
+            elements: element::EAST | element::VIEW,
+            ..RawPad::default()
+        };
+        let mut reused = Vec::new();
+        key_edges_into(&mut reused, None, &both);
+        assert_eq!(
+            reused,
+            vec![KeyEdge {
+                keycode: 51,
+                down: true
+            }]
+        );
+    }
+
+    #[test]
+    fn latched_keyboard_direct_matches_the_vec_path_and_slice_store_reuses() {
+        use xenora_input::buttons;
+        use xenora_input::keyboard::keycode;
+        let shared = SharedState::new();
+        shared.record_key(keycode::RETURN, true);
+        shared.record_key(keycode::RETURN, false);
+        shared.record_key(keycode::UP_ARROW, true);
+        // Direct (poll-loop) path: same snapshot as the Vec path
+        // would produce for held+latched, in one call.
+        let direct = shared.keyboard_xinput_state_latched_direct();
+        assert_eq!(direct.buttons, buttons::A | buttons::DPAD_UP);
+        assert_eq!(
+            shared.keyboard_xinput_state_latched_direct().buttons,
+            buttons::DPAD_UP,
+            "latch consumed, held key persists"
+        );
+        // Slice store replaces contents in the reused buffer.
+        shared.store_pads_slice(&[RawPad::default()]);
+        assert_eq!(shared.pad_count(), 1);
+        shared.store_pads_slice(&[]);
+        assert_eq!(shared.pad_count(), 0);
     }
 }

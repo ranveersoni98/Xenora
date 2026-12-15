@@ -112,10 +112,17 @@ handle `0x774` (global `[0x14a210cf8]`, created by `0x145ca7b50`
 alongside siblings) with zero-timeout waits thousands of times
 without a single release in any traced run. The blocking-wait
 stub for that handle is `0x1423ceeb0`; its only direct caller is
-the phase-completion path at `0x1423cf730`. Which producer should
-release the semaphore (and which Xenora service return it hinges
-on) is the next trace target; it is likely the same dispatch
-supply break as the graph freeze above, seen from the other side.
+the phase-completion path at `0x1423cf730` (fn `0x1423cf6a0`,
+called from the splash-driver caller at `0x1408126a2` and from
+`0x1421b7570`). The five phase semaphores are created by
+`0x145ca7b50` via `CreateSemaphoreExW` (`0x141662430`); guest
+`ReleaseSemaphore` call sites exist only inside generic CRT lock
+wrappers (`0x1455e8xxx`), so the cf8 release must come through a
+vtable/CRT-mediated caller that has not been identified. Which
+producer should release the semaphore (and which Xenora service
+return it hinges on) is the next trace target; it is likely the
+same dispatch supply break as the graph freeze above, seen from
+the other side.
 
 ## Remaining work
 

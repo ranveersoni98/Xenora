@@ -190,6 +190,19 @@ keys its child availability on a count dword at an
 `[entry+0x10]`-derived holder offset, which reads zero for
 the C entries in Xenora; whether that count is populated by
 a service Xenora answers differently is the next trace.
+Decoding the enumerator (`0x1409305d0` case 3 →
+`0x144ff08a0`, next-method `0x14074c9c0` →
+`0x14074c9e0`) shows it searches a holder hash table by
+bucket/tag derived from a murmur-style classifier
+(`0x145493220`) over the entry object's header bytes, and
+returns null when no bucket matches — which is every
+iteration in Xenora. The four payloads therefore come from
+the cursor builder's own resolved-object path, one per
+type-16 entry 2–5, leaving entry 1 (child count `<= 0`) and
+the type-12 entry (slot tag `0x01`) as the two missing
+payloads; whichever of them should carry `0xdf7b0ec5` is
+still open, as is whether its absence at factory time is
+by design with registration deferred to the phase path.
 
 ## Remaining work
 

@@ -352,7 +352,20 @@ ever sees the df7b key either. `cf90` (the C search behind
 (payload vfunc-0 predicate with magic `0xa5b5ecb4`), whose
 `+0x14`/`+0x24` fields the activator then checks. The
 missing fifth payload therefore remains missing at every
-stage: C fill, C→A sync, activator, and pump.
+stage: C fill, C→A sync, activator, and pump. Enumerating
+every builder invocation live (w66; `0x142157654` fires
+over 100,000 times across all subsystems, first calls
+dst `0x300380000` len `0x1e8`, the C-relevant dst
+`0x300390000` len `0x1262` from the same static source,
+then `0x300460000`/`0x300470000`/`0x3004a0000` and
+pool-stack buffers) shows the pass that writes entry 1's
+child header ends with the count dword zeroed by an
+8-byte store spanning it (`0x152157eb8` at `...5490`),
+the cursor builder then reads 0 there, and no later
+builder pass writes a nonzero count to that address —
+the second-pass rescue hypothesis is dead. The builder
+callers are the thunk at `0x14025d6c1` (forwards
+registers, prepares stack args) and `0x1421587fa`.
 
 ## Remaining work
 

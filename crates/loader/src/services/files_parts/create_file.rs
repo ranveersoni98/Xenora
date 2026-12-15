@@ -151,6 +151,13 @@ pub(super) fn create_file_typed(
         );
         return Ok(handle);
     }
+    // Opt-in host-backed persistence: materialise a previously persisted
+    // file (and its synthetic parent directories) from
+    // `XENORA_GUEST_DRIVE_ROOT` before the parent and disposition logic
+    // below, so OPEN_EXISTING finds the file an earlier run left there.
+    // A no-op when the variable is unset or the path is outside the
+    // persisted subtree.
+    seed_guest_path_from_env(&mut objects, &path);
     let parent = parent(&path);
     if !parent.is_empty() && !objects.directories.contains(parent) {
         return state.fail(teb, PATH_NOT_FOUND, INVALID_HANDLE);
@@ -188,8 +195,13 @@ pub(super) fn create_file_typed(
     // name and the handle tracks the canonical name, exactly as the
     // object of Windows belongs to the file rather than the link.
     let path = objects.hardlinks.get(&path).cloned().unwrap_or(path);
+    // A streamed file opens read-only at OPEN_EXISTING, overlapped or
+    // not: the read path completes such reads immediately (see
+    // `read_write_file_typed`). Write access and every other
+    // disposition stay refused on a stream.
     if objects.cxiii_streams.contains_key(&path)
-        && (access & !READ != 0 || disposition != 3 || overlapped) {
+        && (access & !READ != 0 || disposition != 3)
+    {
         return state.fail(teb, ERROR_ACCESS_DENIED, INVALID_HANDLE);
     }
     let exists = objects.files.contains_key(&path);

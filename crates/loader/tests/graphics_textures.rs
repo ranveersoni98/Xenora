@@ -13,10 +13,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use xenora_loader::graphics::{
     CommandListType, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, DESCRIPTOR_RANGE_OFFSET_APPEND,
     DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DescriptorRange,
-    DescriptorRangeType,
-    ExecutionOutcome, GraphicsBackendId, GraphicsContext, GraphicsError, GraphicsHandle,
-    ResourceDesc, ResourceDimension, ResourceStates, RootParameter, RootSignatureDesc, SamplerDesc,
-    ShaderResourceViewDesc, ShaderVisibility, SrvDimension, TextureFormat,
+    DescriptorRangeType, ExecutionOutcome, GraphicsBackendId, GraphicsContext, GraphicsError,
+    GraphicsHandle, ResourceDesc, ResourceDimension, ResourceStates, RootParameter,
+    RootSignatureDesc, SamplerDesc, ShaderResourceViewDesc, ShaderVisibility, SrvDimension,
+    TextureFormat,
 };
 use xenora_loader::memory::{GuestMemory, MemoryPermissions};
 

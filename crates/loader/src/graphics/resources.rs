@@ -291,41 +291,69 @@ impl GraphicsContext {
         self.bind_proven_guest_backing(resource, address, 65536)
     }
 
-    /// Feed one Bink writeback plane address: when an exact-base GPU
-    /// reservation at `address` maps (offset 0) a single-mip Texture2D
-    /// with format R8/RGBA8 that has no proven guest backing, the
-    /// reservation size is exactly the Block4KBS tiled size for its
-    /// extent, and the whole span is readable in `memory`, record
-    /// `SwizzleMode::Block4KBS`, grow the logical shadow to the range
-    /// size, and bind the plane buffer as proven guest backing (16-byte
-    /// alignment). Sampled reads then live-read and detile guest memory
-    /// instead of the linear creation shadow. Returns the bound handle;
-    /// `None` when no candidate qualifies (already-backed planes are a
-    /// silent no-op; an address with no exact-base range, a mapped
-    /// candidate that fails a gate, or a failed bind is logged once per
-    /// address as unresolved, and a successful bind logs once per
-    /// address as bound).
+    /// Feed one Bink writeback plane address. Two candidate sources, in
+    /// order:
+    ///
+    /// 1. Ordinary resource: an exact-base GPU reservation at `address`
+    ///    maps (offset 0) a single-mip Texture2D with format R8/RGBA8
+    ///    that has no proven guest backing, the reservation size is the
+    ///    Block4KBS tiled size for its extent (within the <64 KiB
+    ///    allocation padding below), and the whole tiled span is
+    ///    readable in `memory`. Then record `SwizzleMode::Block4KBS`,
+    ///    grow the logical shadow to the *tiled* size, and bind the
+    ///    plane buffer as proven guest backing (16-byte alignment).
+    /// 2. Placed registry (only when no ordinary mapped candidate
+    ///    exists): a `phoenix_v16_msaa` entry with `samples == 1`,
+    ///    `base == address`, no depth flag and DXGI format 61/65
+    ///    (`clear[..4]`, the word the placement paths stamp there),
+    ///    single-mip and not render-produced, whose `desc.bytes` is in
+    ///    the same tiled-size window and whose tiled span is readable.
+    ///    The layout word (guest 0x105 = `Block4KBS`) is then recorded
+    ///    in `swizzle_modes` for the placed handle — the registry desc
+    ///    carries no layout field, so this map is the record the placed
+    ///    sampled-read detile branch consults. A placed handle already
+    ///    recorded as Block4KBS is a silent no-op; any other recorded
+    ///    swizzle refuses.
+    ///
+    /// Sampled reads then live-read and detile guest memory instead of
+    /// the linear creation shadow. Returns the bound handle; `None`
+    /// when no candidate qualifies (already-backed/already-fed planes
+    /// are a silent no-op; an address with no candidate, a candidate
+    /// that fails a gate, or a failed bind is logged once per address
+    /// as unresolved, and a successful bind logs once per address as
+    /// bound).
     ///
     /// `pitch`/`plane` are the writeback descriptor's pitch (+12) and
     /// slot index, carried for diagnostics only: the first feed of each
     /// address logs one capped `[bink-feed] entry` line with them plus
-    /// the candidate resource's recorded format/dxgi/dims/range size
-    /// (all `None`/`0` when no exact-base range exists), so a run log
+    /// the candidate's recorded format/dxgi/dims/size (from the placed
+    /// entry when no mapped ordinary resource exists), so a run log
     /// shows the plane's real shape before any gate rejects it. Format
     /// admission mirrors `present_pixel_conversion`'s byte-width table
     /// for the two shapes sampled detile consumes: typed
     /// `R8Unorm`/`Rgba8Unorm`/`Rgba8UnormSrgb`, plus the
     /// `texture_format: None` raw shapes stamped with DXGI 61 (R8) or
     /// 28/29 (RGBA8) — previously those stamped shapes rejected here
-    /// while presentation admitted them.
+    /// while presentation admitted them. Such a `None` shape is now
+    /// stamped to its typed equivalent at bind (`61 -> R8Unorm`,
+    /// `28 -> Rgba8Unorm`, `29 -> Rgba8UnormSrgb`) so the sampled-read
+    /// gate `texture_format == Some(format)` passes for the matching
+    /// SRV format; the stamp rolls back with the swizzle/shadow/data
+    /// when the proven bind refuses.
+    ///
+    /// Size window (audit P0-2(iii)): reservations/placements carry
+    /// allocation padding, so the gate is
+    /// `tiled_len <= size < tiled_len + 64 KiB` instead of exact
+    /// equality, and the proven shadow span is the tiled length
+    /// (`shadow_len == tiled_len`), never the padded size.
     ///
     /// Deviation from the literal record-then-bind order: the shadow is
-    /// resized to the range size before `bind_proven_guest_backing`,
+    /// resized to the tiled size before `bind_proven_guest_backing`,
     /// because that gate derives the proven span from `data.len()` and
     /// then clears `data` itself — clearing first would bind a zero
-    /// span. The end state is the specified one (`shadow_len == range
+    /// span. The end state is the specified one (`shadow_len == tiled
     /// size`, `data` empty, swizzle recorded, backing bound); on bind
-    /// failure the prior swizzle/shadow/data are restored.
+    /// failure the prior swizzle/shadow/data/format are restored.
     pub(crate) fn feed_bink_plane(
         &mut self,
         memory: &GuestMemory,
@@ -368,18 +396,166 @@ impl GraphicsContext {
                 }
                 None => (None, 0, "unknown".to_string(), 0),
             };
+            // No mapped ordinary resource named: fall back to a placed
+            // candidate's recorded shape so the entry line still shows
+            // the plane's format/dims before the placed gates run.
+            let (format, dxgi_format, dims, range_size) =
+                if dxgi_format == 0 && range.is_none_or(|r| r.mapped.is_none()) {
+                    match self.phoenix_v16_msaa.values().find(|entry| {
+                        entry.desc.samples == 1
+                            && entry.desc.base == address
+                            && !entry.desc.depth
+                            && matches!(
+                                u32::from_le_bytes(
+                                    entry.desc.clear[..4].try_into().unwrap()
+                                ),
+                                61 | 65
+                            )
+                    }) {
+                        Some(entry) => {
+                            let placed_dxgi = u32::from_le_bytes(
+                                entry.desc.clear[..4].try_into().unwrap(),
+                            );
+                            (
+                                TextureFormat::from_dxgi(placed_dxgi),
+                                placed_dxgi,
+                                format!("{}x{}", entry.desc.width, entry.desc.height),
+                                entry.desc.bytes,
+                            )
+                        }
+                        None => (format, dxgi_format, dims, range_size),
+                    }
+                } else {
+                    (format, dxgi_format, dims, range_size)
+                };
             eprintln!(
                 "[bink-feed] entry address={address:#x} plane={plane} pitch={pitch} \
                  format={format:?} dxgi_format={dxgi_format} dims={dims} range_size={range_size}"
             );
         }
 
-        // Exact-base GPU range; reservations are keyed by base.
-        let Some(range) = self.gpu_addresses.ranges.get(&address).copied() else {
-            return unresolved("no exact-base GPU range for plane address");
-        };
-        let Some((handle, offset)) = range.mapped.filter(|(_, offset)| *offset == 0) else {
-            return unresolved("exact-base range is not mapped at offset 0");
+        // Ordinary candidate first: exact-base GPU range (reservations
+        // are keyed by base) mapped at offset 0 to a live resource.
+        // When no such candidate exists, fall through to the placed
+        // registry search below instead of refusing outright.
+        let ordinary = self
+            .gpu_addresses
+            .ranges
+            .get(&address)
+            .copied()
+            .and_then(|range| {
+                range
+                    .mapped
+                    .filter(|(_, offset)| *offset == 0)
+                    .map(|(handle, _)| (range, handle))
+            })
+            .filter(|(_, handle)| self.resources.contains_key(handle));
+        let Some((range, handle)) = ordinary else {
+            // Placed-registry candidate search (audit P0-2(ii)):
+            // single-sample, non-depth entries at exactly this base
+            // stamped DXGI 61 (R8) or 65 (A8) in `clear[..4]`.
+            let mut placed: Vec<(GraphicsHandle, PhoenixV16MsaaDesc)> = Vec::new();
+            for (placed_handle, entry) in &self.phoenix_v16_msaa {
+                if entry.desc.samples == 1
+                    && entry.desc.base == address
+                    && !entry.desc.depth
+                    && matches!(
+                        u32::from_le_bytes(entry.desc.clear[..4].try_into().unwrap()),
+                        61 | 65
+                    )
+                {
+                    placed.push((*placed_handle, entry.desc));
+                }
+            }
+            if placed.is_empty() {
+                let has_range = self.gpu_addresses.ranges.contains_key(&address);
+                return unresolved(if has_range {
+                    "exact-base range is not mapped at offset 0 to a live resource and no placed candidate matches"
+                } else {
+                    "no exact-base GPU range or placed candidate for plane address"
+                });
+            }
+            if placed.len() > 1 {
+                return unresolved("multiple placed candidates match plane address");
+            }
+            let (placed_handle, placed_desc) = placed[0];
+            // Already fed (layout recorded) is a silent no-op, mirroring
+            // the already-backed ordinary path; a different recorded
+            // swizzle is a conflicting layout, not a feed target.
+            match self.swizzle_modes.get(&placed_handle) {
+                Some(SwizzleMode::Block4KBS) => return None,
+                Some(_) => {
+                    return unresolved(
+                        "placed texture already has a recorded non-Block4KBS swizzle",
+                    );
+                }
+                None => {}
+            }
+            if placed_desc.mip_levels != 1 {
+                return unresolved("placed texture is not single-mip");
+            }
+            let token_produced = self
+                .phoenix_v16_msaa
+                .get(&placed_handle)
+                .is_some_and(|entry| {
+                    entry.phoenix_v36_8_draw_seq > 0 || entry.phoenix_v368_clear_mask & 4 != 0
+                });
+            if token_produced {
+                return unresolved("placed texture is render-produced");
+            }
+            let (Ok(width), Ok(_height)) = (
+                u32::try_from(placed_desc.width),
+                u32::try_from(placed_desc.height),
+            ) else {
+                return unresolved("placed texture extent is unrepresentable");
+            };
+            if width == 0 || placed_desc.height == 0 {
+                return unresolved("placed texture extent is empty");
+            }
+            let placed_layout =
+                match TiledSurfaceLayout::new(TiledSurfaceDesc {
+                    width: placed_desc.width,
+                    height: placed_desc.height,
+                    element: match ElementLayout::from_bytes(1) {
+                        Ok(element) => element,
+                        Err(_) => return unresolved("element layout is unsupported"),
+                    },
+                    swizzle: SwizzleMode::Block4KBS,
+                    pipe_bank_xor: 0,
+                }) {
+                    Ok(layout) => layout,
+                    Err(_) => return unresolved("Block4KBS tiled layout is unsupported"),
+                };
+            let placed_tiled = placed_layout.tiled_byte_len() as u64;
+            if placed_desc.bytes < placed_tiled
+                || placed_desc.bytes - placed_tiled >= 64 * 1024
+            {
+                return unresolved(
+                    "placed byte extent is outside the Block4KBS tiled size (+64KiB padding)",
+                );
+            }
+            let Ok(placed_tiled_usize) = usize::try_from(placed_tiled) else {
+                return unresolved("placed tiled size is unrepresentable");
+            };
+            if memory
+                .validate_access(address, placed_tiled_usize, "read")
+                .is_err()
+            {
+                return unresolved("placed plane span is not readable in guest memory");
+            }
+            // Record the layout word (0x105 = Block4KBS) now that every
+            // gate passed; the placed sampled-read detile branch keys
+            // on this record. Single infallible insert, no rollback.
+            self.swizzle_modes
+                .insert(placed_handle, SwizzleMode::Block4KBS);
+            if bink_feed_log_once(&BINK_FEED_BOUND_LOGGED, address) {
+                eprintln!(
+                    "[bink-feed] bound address={address:#x} handle={:#x} bytes={} placed=true",
+                    placed_handle.to_u64(),
+                    placed_tiled
+                );
+            }
+            return Some(placed_handle);
         };
         let Some(res) = self.resources.get(&handle) else {
             return unresolved("mapped resource is missing");
@@ -395,15 +571,24 @@ impl GraphicsContext {
         // `texture_format: None` raw shapes whose stamped dxgi_format is
         // 61 (R8) or 28/29 (RGBA8). BGRA-stamped shapes (87/91) stay
         // unresolved: no BGRA `TextureFormat`/SRV format exists in-tree
-        // for sampled detile to consume. Note binding a stamped/sRGB
-        // shape here does not make it sampleable — sampled reads gate
-        // separately on `texture_format` and SRV format downstream.
+        // for sampled detile to consume. A `None` shape admitted here is
+        // stamped to its typed equivalent at bind (below, with rollback
+        // parity) so the sampled-read gate
+        // `texture_format == Some(format)` passes; a typed sRGB shape
+        // keeps its format and still faces the tiled sampled branch's
+        // own R8/RGBA8-only format match downstream.
         let element_bytes = match res.texture_format {
             Some(TextureFormat::R8Unorm) => 1,
             Some(TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb) => 4,
             None if res.dxgi_format == 61 => 1,
             None if matches!(res.dxgi_format, 28 | 29) => 4,
             _ => return unresolved("texture format is not R8/RGBA8"),
+        };
+        let stamped_format = match (res.texture_format, res.dxgi_format) {
+            (None, 61) => Some(TextureFormat::R8Unorm),
+            (None, 28) => Some(TextureFormat::Rgba8Unorm),
+            (None, 29) => Some(TextureFormat::Rgba8UnormSrgb),
+            _ => None,
         };
         let width = match u32::try_from(res.desc.width) {
             Ok(width) if width > 0 && res.desc.height > 0 => width,
@@ -434,10 +619,16 @@ impl GraphicsContext {
             Ok(layout) => layout,
             Err(_) => return unresolved("Block4KBS tiled layout is unsupported"),
         };
-        if range.size != layout.tiled_byte_len() as u64 {
-            return unresolved("range size is not the Block4KBS tiled size");
+        // Allocation padding window: the reservation may carry up to
+        // (but not including) 64 KiB past the tiled size; the proven
+        // span and `shadow_len` are the tiled length, not the padding.
+        let tiled_len = layout.tiled_byte_len() as u64;
+        if range.size < tiled_len || range.size - tiled_len >= 64 * 1024 {
+            return unresolved(
+                "range size is outside the Block4KBS tiled size (+64KiB padding)",
+            );
         }
-        let Ok(range_usize) = usize::try_from(range.size) else {
+        let Ok(range_usize) = usize::try_from(tiled_len) else {
             return unresolved("range size is unrepresentable");
         };
         if memory.validate_access(address, range_usize, "read").is_err() {
@@ -446,24 +637,34 @@ impl GraphicsContext {
 
         // Mutate under rollback: resize the shadow to the proven span so
         // the bind gate adopts it (see the deviation note above), record
-        // the swizzle, then bind; the bind clears `data` on success.
+        // the swizzle, stamp a `None`+DXGI shape to its typed equivalent
+        // (audit P0-2(i)), then bind; the bind clears `data` on success.
+        // Every field touched here is restored on bind failure.
         let prior_swizzle = self.swizzle_modes.get(&handle).copied();
-        let (prior_shadow_len, mut prior_data) = {
+        let (prior_shadow_len, prior_texture_format, mut prior_data) = {
             let res = self.resources.get_mut(&handle).expect("resource checked above");
-            (res.shadow_len, std::mem::take(&mut res.data))
+            (
+                res.shadow_len,
+                res.texture_format,
+                std::mem::take(&mut res.data),
+            )
         };
         let mut grown = Vec::new();
         if grown.try_reserve_exact(range_usize).is_err() {
             let res = self.resources.get_mut(&handle).expect("resource checked above");
             res.data = prior_data;
             res.shadow_len = prior_shadow_len;
+            res.texture_format = prior_texture_format;
             return unresolved("tiled shadow allocation failed");
         }
         grown.resize(range_usize, 0);
         {
             let res = self.resources.get_mut(&handle).expect("resource checked above");
             res.data = grown;
-            res.shadow_len = range.size;
+            res.shadow_len = tiled_len;
+            if let Some(stamped) = stamped_format {
+                res.texture_format = Some(stamped);
+            }
         }
         self.swizzle_modes.insert(handle, SwizzleMode::Block4KBS);
         match self.bind_proven_guest_backing(handle, address, 16) {
@@ -472,7 +673,7 @@ impl GraphicsContext {
                     eprintln!(
                         "[bink-feed] bound address={address:#x} handle={:#x} bytes={}",
                         handle.to_u64(),
-                        range.size
+                        tiled_len
                     );
                 }
                 Some(handle)
@@ -489,6 +690,7 @@ impl GraphicsContext {
                 let res = self.resources.get_mut(&handle).expect("resource checked above");
                 res.data = prior_data;
                 res.shadow_len = prior_shadow_len;
+                res.texture_format = prior_texture_format;
                 let reason = format!("proven bind refused: {error}");
                 unresolved(&reason)
             }
@@ -878,6 +1080,15 @@ mod bink_feed_tests {
     /// admitted by `present_pixel_conversion` — must feed like the typed
     /// `Some(R8Unorm)` shape: the tiled-size range binds and sampled
     /// reads detile. Also pins the sRGB typed shape (element bytes 4).
+    ///
+    /// Justification for the changed 61-sample expectation (audit
+    /// P0-2(i)): this test previously pinned the consumer limit that a
+    /// bound `None` shape failed the sampled gate
+    /// `texture_format == Some(SRV format)`. The feed now stamps
+    /// `None`+61 to `Some(R8Unorm)` at bind (and `None`+28 to
+    /// `Some(Rgba8Unorm)`), so the sampled read detiles exactly like
+    /// the typed shape instead of erroring; the typed-shape test above
+    /// remains the independent reference for the detiled bytes.
     #[test]
     fn feed_binds_dxgi_stamped_r8_and_srgb_rgba8() {
         // (None, 61) R8.
@@ -895,16 +1106,45 @@ mod bink_feed_tests {
             .unwrap();
         assert_eq!(g.feed_bink_plane(&m, BASE, 8, 0), Some(h));
         assert_eq!(g.effective_guest_backing_addr(h), Some(BASE));
-        // Consumer limit (pinned, not a feed failure): sampled reads
-        // also require `texture_format == Some(SRV format)`
-        // (`textured_execute.rs` sampled-level gate), so a stamped
-        // `None` shape binds here but is not yet sampleable; the typed
-        // shape in `feed_binds_tiled_range_...` above is the sampled path.
+        assert_eq!(g.resources[&h].texture_format, Some(TextureFormat::R8Unorm));
+        let read = g
+            .read_sampled_texture_level_hashed(h, &m, TextureFormat::R8Unorm, 0)
+            .unwrap();
+        assert_eq!(read.0 .3, linear);
+
+        // (None, 28) RGBA8: stamped to Some(Rgba8Unorm) at bind and
+        // sampleable as Rgba8Unorm, mirroring the 61 case above.
+        let (mut g, h, _layout) = r8_with_tiled_range();
+        {
+            let res = g.resources.get_mut(&h).unwrap();
+            res.texture_format = None;
+            res.dxgi_format = 28;
+        }
+        let rgba_layout = TiledSurfaceLayout::new(TiledSurfaceDesc {
+            width: 8,
+            height: 8,
+            element: ElementLayout::from_bytes(4).unwrap(),
+            swizzle: SwizzleMode::Block4KBS,
+            pipe_bank_xor: 0,
+        })
+        .unwrap();
+        g.gpu_addresses
+            .ranges
+            .get_mut(&BASE)
+            .unwrap()
+            .size = rgba_layout.tiled_byte_len() as u64;
+        let linear_rgba: Vec<u8> = (0..256u32).map(|i| (i * 7 + 3) as u8).collect();
+        m.write_bytes(BASE, &rgba_layout.tile_from_linear(&linear_rgba).unwrap())
+            .unwrap();
+        assert_eq!(g.feed_bink_plane(&m, BASE, 32, 0), Some(h));
         assert_eq!(
-            g.read_sampled_texture_level_hashed(h, &m, TextureFormat::R8Unorm, 0),
-            Err(GraphicsError::InvalidDescriptor)
+            g.resources[&h].texture_format,
+            Some(TextureFormat::Rgba8Unorm)
         );
-        let _ = &linear;
+        let read = g
+            .read_sampled_texture_level_hashed(h, &m, TextureFormat::Rgba8Unorm, 0)
+            .unwrap();
+        assert_eq!(read.0 .3, linear_rgba);
 
         // Some(Rgba8UnormSrgb) 4-byte element: bind succeeds on the
         // tiled-size range (sampled detile gates on the SRV format,
@@ -932,5 +1172,133 @@ mod bink_feed_tests {
         assert_eq!(g.feed_bink_plane(&m, BASE, 32, 0), Some(h));
         assert_eq!(g.effective_guest_backing_addr(h), Some(BASE));
         let _ = layout;
+    }
+
+    /// Audit P0-2(i) rollback parity: when the proven bind refuses
+    /// (here the span aliases an already guest-backed texture), the
+    /// DXGI stamp is rolled back with the swizzle/shadow/data, so a
+    /// failed feed leaves the resource exactly as it was.
+    #[test]
+    fn feed_dxgi_stamp_rolls_back_when_bind_refuses() {
+        let (mut g, h, layout) = r8_with_tiled_range();
+        {
+            let res = g.resources.get_mut(&h).unwrap();
+            res.texture_format = None;
+            res.dxgi_format = 61;
+        }
+        let device = g.resources[&h].device;
+        let other = g
+            .create_committed_resource_with_texture_format(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Texture2D,
+                    width: 8,
+                    height: 8,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: false,
+                },
+                Some(TextureFormat::R8Unorm),
+                ResourceStates::COMMON,
+                None,
+            )
+            .unwrap();
+        g.bind_proven_guest_backing(other, BASE, 16).unwrap();
+        let mut m = GuestMemory::new();
+        m.map_region(BASE, 0x2_0000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let _ = layout.tiled_byte_len();
+        assert_eq!(g.feed_bink_plane(&m, BASE, 8, 0), None);
+        let res = &g.resources[&h];
+        assert_eq!(res.texture_format, None);
+        assert_eq!(res.dxgi_format, 61);
+        assert_eq!(res.shadow_len, 64);
+        assert_eq!(res.data.len(), 64);
+        assert!(!g.swizzle_modes.contains_key(&h));
+        assert_eq!(res.guest_backing_addr, None);
+    }
+
+    /// Audit P0-2(iii): range sizes in `[tiled, tiled + 64 KiB)` feed
+    /// with `shadow_len == tiled_len`; `tiled + 64 KiB` itself refuses.
+    #[test]
+    fn feed_accepts_tiled_padding_window_and_rejects_at_64kib() {
+        let (mut g, h, layout) = r8_with_tiled_range();
+        let tiled = layout.tiled_byte_len() as u64;
+        g.gpu_addresses
+            .ranges
+            .get_mut(&BASE)
+            .unwrap()
+            .size = tiled + 32 * 1024;
+        let mut m = GuestMemory::new();
+        m.map_region(BASE, 0x2_0000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        assert_eq!(g.feed_bink_plane(&m, BASE, 8, 0), Some(h));
+        assert_eq!(g.resources[&h].shadow_len, tiled);
+
+        let (mut g, h, layout) = r8_with_tiled_range();
+        let tiled = layout.tiled_byte_len() as u64;
+        g.gpu_addresses
+            .ranges
+            .get_mut(&BASE)
+            .unwrap()
+            .size = tiled + 64 * 1024;
+        assert_eq!(g.feed_bink_plane(&m, BASE, 8, 0), None);
+        assert_eq!(g.effective_guest_backing_addr(h), None);
+        assert!(!g.swizzle_modes.contains_key(&h));
+    }
+
+    /// Audit P0-2(ii): with no mapped ordinary candidate, a
+    /// single-sample placed entry stamped DXGI 61/65 at the plane base
+    /// feeds by recording the Block4KBS layout, and the placed
+    /// sampled-read branch detiles the live guest bytes. The 65 case
+    /// also exercises the placed padding window.
+    #[test]
+    fn feed_binds_placed_registry_entry_and_sampled_read_detiles() {
+        for (dxgi, bytes_extra) in [(61u32, 0u64), (65u32, 32 * 1024)] {
+            let mut g = GraphicsContext::new();
+            let device = g.create_device().unwrap();
+            g.set_phoenix_v16_msaa_factory(|_, _| Ok(std::sync::Arc::new(1u32)));
+            let layout = TiledSurfaceLayout::new(TiledSurfaceDesc {
+                width: 8,
+                height: 8,
+                element: ElementLayout::from_bytes(1).unwrap(),
+                swizzle: SwizzleMode::Block4KBS,
+                pipe_bank_xor: 0,
+            })
+            .unwrap();
+            let mut clear = [0u8; 20];
+            clear[..4].copy_from_slice(&dxgi.to_le_bytes());
+            let placed = g
+                .create_phoenix_v16_msaa(
+                    device,
+                    PhoenixV16MsaaDesc {
+                        base: BASE,
+                        bytes: layout.tiled_byte_len() as u64 + bytes_extra,
+                        width: 8,
+                        height: 8,
+                        samples: 1,
+                        mip_levels: 1,
+                        depth: false,
+                        clear,
+                    },
+                )
+                .unwrap();
+            let mut m = GuestMemory::new();
+            m.map_region(BASE, 0x2_0000, MemoryPermissions::READ_WRITE)
+                .unwrap();
+            let linear: Vec<u8> = (0..64u32).map(|i| (i * 11 + 4) as u8).collect();
+            m.write_bytes(BASE, &layout.tile_from_linear(&linear).unwrap())
+                .unwrap();
+
+            assert_eq!(g.feed_bink_plane(&m, BASE, 8, 0), Some(placed));
+            assert_eq!(g.swizzle_modes[&placed], SwizzleMode::Block4KBS);
+            // Already recorded: a second feed is a silent no-op.
+            assert_eq!(g.feed_bink_plane(&m, BASE, 8, 0), None);
+
+            let read = g
+                .read_sampled_texture_level_hashed(placed, &m, TextureFormat::R8Unorm, 0)
+                .unwrap();
+            assert_eq!(read.0 .3, linear);
+        }
     }
 }

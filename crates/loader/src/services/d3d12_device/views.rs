@@ -20,7 +20,209 @@ fn descriptor_window_overread(
     overread
 }
 
+/// Last-hit resolution caches (D3D12 audit #1, interim).
+///
+/// Each cache holds a single entry, thread-local, storing only the
+/// lookup key, the `Objects.0` map pointer the original scan chose, and
+/// the identity fields needed to re-validate that choice. A hit
+/// re-fetches the object with one BTreeMap `get` and re-checks every
+/// field the scan matched on; any mismatch (object released, pointer
+/// reused by a different object, base/backing/length mutated) falls
+/// through to the original full scan, which stays authoritative.
+/// There is no allocate/release path in this file to invalidate on
+/// (allocation lives in the parent module), so validation by `get` is
+/// what keeps a hit from ever returning a stale object. Only
+/// successful resolutions are cached; misses and their diagnostics
+/// re-run the scan every time. No auxiliary indexes are maintained
+/// this round: a validated hit names a live object that still
+/// satisfies the keyed query, and insertions of other objects are
+/// picked up on the next key change or failed validation.
+#[derive(Clone, Copy)]
+struct RtvSlotCache {
+    token: u64,
+    heap_ptr: u64,
+    base: u64,
+    slots_len: usize,
+}
+
+#[derive(Clone, Copy)]
+struct UploadBufferCache {
+    device: u64,
+    va: u64,
+    size: usize,
+    ptr: u64,
+    handle: GraphicsHandle,
+    upload: u64,
+    bytes: usize,
+}
+
+#[derive(Clone, Copy)]
+struct VertexBufferCache {
+    device: u64,
+    addr: u64,
+    size: usize,
+    ptr: u64,
+    handle: GraphicsHandle,
+    bytes: usize,
+    upload: Option<u64>,
+    placed: bool,
+    guest_backing: Option<(u64, u64)>,
+    backing: usize,
+    kind: &'static str,
+}
+
+#[derive(Clone, Copy)]
+struct ViewHeapSlotCache {
+    device: u64,
+    cpu_addr: u64,
+    heap_ptr: u64,
+    heap_handle: GraphicsHandle,
+    index: u32,
+}
+
+std::thread_local! {
+    static RTV_SLOT_CACHE: std::cell::Cell<Option<RtvSlotCache>> =
+        const { std::cell::Cell::new(None) };
+    static UPLOAD_BUFFER_CACHE: std::cell::Cell<Option<UploadBufferCache>> =
+        const { std::cell::Cell::new(None) };
+    static VERTEX_BUFFER_CACHE: std::cell::Cell<Option<VertexBufferCache>> =
+        const { std::cell::Cell::new(None) };
+    static VIEW_HEAP_SLOT_CACHE: std::cell::Cell<Option<ViewHeapSlotCache>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn rtv_slot_cache_probe(o: &Objects, token: u64) -> Option<(u64, usize)> {
+    let entry = RTV_SLOT_CACHE.with(|cache| cache.get())?;
+    if entry.token != token {
+        return None;
+    }
+    let heap = o.0.get(&entry.heap_ptr)?.rtv.as_ref()?;
+    if heap.base != entry.base || heap.slots.len() != entry.slots_len {
+        return None;
+    }
+    let delta = token.checked_sub(heap.base)?;
+    if delta % RTV_INCREMENT != 0 {
+        return None;
+    }
+    let i = usize::try_from(delta / RTV_INCREMENT).ok()?;
+    (i < heap.slots.len()).then_some((entry.heap_ptr, i))
+}
+
+fn rtv_slot_cache_store(entry: RtvSlotCache) {
+    RTV_SLOT_CACHE.with(|cache| cache.set(Some(entry)));
+}
+
+fn resolve_upload_buffer_cache_probe(
+    o: &Objects,
+    device: u64,
+    va: u64,
+    size: usize,
+) -> Option<(GraphicsHandle, usize)> {
+    let entry = UPLOAD_BUFFER_CACHE.with(|cache| cache.get())?;
+    if entry.device != device || entry.va != va || entry.size != size {
+        return None;
+    }
+    let obj = o.0.get(&entry.ptr)?;
+    if obj.handle != entry.handle {
+        return None;
+    }
+    let info = obj.resource.as_ref()?;
+    if info.device_ptr != device
+        || info.dimension != ResourceDimension::Buffer
+        || info.upload != Some(entry.upload)
+        || info.bytes != entry.bytes
+    {
+        return None;
+    }
+    let off = usize::try_from(va.checked_sub(entry.upload)?).ok()?;
+    (off.checked_add(size).is_some_and(|end| end <= info.bytes)).then_some((entry.handle, off))
+}
+
+fn resolve_upload_buffer_cache_store(entry: UploadBufferCache) {
+    UPLOAD_BUFFER_CACHE.with(|cache| cache.set(Some(entry)));
+}
+
+fn resolve_vertex_buffer_view_cache_probe(
+    o: &Objects,
+    device: u64,
+    addr: u64,
+    size: usize,
+) -> Option<(GraphicsHandle, usize, &'static str)> {
+    let entry = VERTEX_BUFFER_CACHE.with(|cache| cache.get())?;
+    if entry.device != device || entry.addr != addr || entry.size != size {
+        return None;
+    }
+    let obj = o.0.get(&entry.ptr)?;
+    if obj.handle != entry.handle {
+        return None;
+    }
+    let info = obj.resource.as_ref()?;
+    if info.device_ptr != device
+        || info.dimension != ResourceDimension::Buffer
+        || info.bytes != entry.bytes
+        || info.upload != entry.upload
+        || obj.cxxviii_placed_desc.is_some() != entry.placed
+    {
+        return None;
+    }
+    let (base, span, kind) = if entry.backing == 0 {
+        (
+            entry.upload?,
+            info.bytes,
+            if entry.placed { "placed" } else { "upload" },
+        )
+    } else if entry.backing == 1 {
+        let (base, bytes) = obj.clxvi_backing?;
+        if Some((base, bytes)) != entry.guest_backing {
+            return None;
+        }
+        // Mirror the scan: intersect the aligned CLXVI span with the
+        // resource length so padding past the resource is excluded.
+        let span = usize::try_from(bytes.min(info.bytes as u64)).unwrap_or(usize::MAX);
+        (base, span, "guest_backing")
+    } else {
+        return None;
+    };
+    if kind != entry.kind {
+        return None;
+    }
+    let offset = usize::try_from(addr.checked_sub(base)?).ok()?;
+    let end = offset.checked_add(size)?;
+    (end <= span).then_some((entry.handle, offset, kind))
+}
+
+fn resolve_vertex_buffer_view_cache_store(entry: VertexBufferCache) {
+    VERTEX_BUFFER_CACHE.with(|cache| cache.set(Some(entry)));
+}
+
+fn decode_view_heap_slot_cache_probe(
+    o: &Objects,
+    device: u64,
+    cpu_addr: u64,
+    handle: GraphicsHandle,
+    index: u32,
+) -> Option<(GraphicsHandle, u32)> {
+    let entry = VIEW_HEAP_SLOT_CACHE.with(|cache| cache.get())?;
+    if entry.device != device
+        || entry.cpu_addr != cpu_addr
+        || entry.heap_handle != handle
+        || entry.index != index
+    {
+        return None;
+    }
+    let obj = o.0.get(&entry.heap_ptr)?;
+    (obj.kind == Kind::ViewHeap && obj.parent == Some(device) && obj.handle == handle)
+        .then_some((handle, index))
+}
+
+fn decode_view_heap_slot_cache_store(entry: ViewHeapSlotCache) {
+    VIEW_HEAP_SLOT_CACHE.with(|cache| cache.set(Some(entry)));
+}
+
 fn rtv_slot(o: &Objects, token: u64) -> Option<(u64, usize)> {
+    if let Some(hit) = rtv_slot_cache_probe(o, token) {
+        return Some(hit);
+    }
     let found = o.0.iter().find_map(|(&ptr, obj)| {
         let heap = obj.rtv.as_ref()?;
         let delta = token.checked_sub(heap.base)?;
@@ -28,10 +230,16 @@ fn rtv_slot(o: &Objects, token: u64) -> Option<(u64, usize)> {
             return None;
         }
         let i = usize::try_from(delta / RTV_INCREMENT).ok()?;
-        (i < heap.slots.len()).then_some((ptr, i))
+        (i < heap.slots.len()).then_some((ptr, i, heap.base, heap.slots.len()))
     });
-    if found.is_some() {
-        return found;
+    if let Some((ptr, i, base, slots_len)) = found {
+        rtv_slot_cache_store(RtvSlotCache {
+            token,
+            heap_ptr: ptr,
+            base,
+            slots_len,
+        });
+        return Some((ptr, i));
     }
     // No heap matched. If the token is increment-aligned past the end of the
     // nearest preceding heap, name that heap in a descriptor-window
@@ -1371,15 +1579,29 @@ fn resolve_upload_buffer(
     va: u64,
     size: usize,
 ) -> Option<(GraphicsHandle, usize)> {
-    o.0.values().find_map(|res| {
+    if let Some(hit) = resolve_upload_buffer_cache_probe(o, device, va, size) {
+        return Some(hit);
+    }
+    let found = o.0.iter().find_map(|(&ptr, res)| {
         let info = res.resource.as_ref()?;
         let base = info.upload?;
         let off = usize::try_from(va.checked_sub(base)?).ok()?;
         (info.device_ptr == device
             && info.dimension == ResourceDimension::Buffer
             && off.checked_add(size).is_some_and(|end| end <= info.bytes))
-        .then_some((res.handle, off))
-    })
+        .then_some((ptr, res.handle, off, base, info.bytes))
+    });
+    let (ptr, handle, off, upload, bytes) = found?;
+    resolve_upload_buffer_cache_store(UploadBufferCache {
+        device,
+        va,
+        size,
+        ptr,
+        handle,
+        upload,
+        bytes,
+    });
+    Some((handle, off))
 }
 
 /// Why resolving a vertex-buffer view range to a live resource failed. The
@@ -1416,9 +1638,12 @@ fn resolve_vertex_buffer_view(
     addr: u64,
     size: usize,
 ) -> Result<(GraphicsHandle, usize, &'static str), VertexBufferResolveError> {
+    if let Some(hit) = resolve_vertex_buffer_view_cache_probe(o, device, addr, size) {
+        return Ok(hit);
+    }
     let mut wrong_dimension: Option<ResourceDimension> = None;
     let mut range_outside_buffer = false;
-    for obj in o.0.values() {
+    for (&ptr, obj) in o.0.iter() {
         let Some(info) = obj.resource.as_ref() else {
             continue;
         };
@@ -1444,7 +1669,7 @@ fn resolve_vertex_buffer_view(
             let span = usize::try_from(bytes.min(info.bytes as u64)).unwrap_or(usize::MAX);
             backings[1] = (Some(base), span, "guest_backing");
         }
-        for (base, span, kind) in backings {
+        for (backing, &(base, span, kind)) in backings.iter().enumerate() {
             let Some(base) = base else {
                 continue;
             };
@@ -1464,6 +1689,19 @@ fn resolve_vertex_buffer_view(
                 continue;
             }
             if end <= span {
+                resolve_vertex_buffer_view_cache_store(VertexBufferCache {
+                    device,
+                    addr,
+                    size,
+                    ptr,
+                    handle: obj.handle,
+                    bytes: info.bytes,
+                    upload: info.upload,
+                    placed: obj.cxxviii_placed_desc.is_some(),
+                    guest_backing: obj.clxvi_backing,
+                    backing,
+                    kind,
+                });
                 return Ok((obj.handle, offset, kind));
             }
             if offset < span {
@@ -1540,9 +1778,23 @@ fn decode_view_heap_slot(
     ) {
         return None;
     }
-    o.0.values()
-        .any(|obj| obj.kind == Kind::ViewHeap && obj.parent == Some(device) && obj.handle == handle)
-        .then_some((handle, index))
+    // The graphics decode and descriptor-window check above re-run on
+    // every call; the cache only replaces the linear ViewHeap scan.
+    if let Some(hit) = decode_view_heap_slot_cache_probe(o, device, cpu_addr, handle, index) {
+        return Some(hit);
+    }
+    let heap_ptr = o.0.iter().find_map(|(&ptr, obj)| {
+        (obj.kind == Kind::ViewHeap && obj.parent == Some(device) && obj.handle == handle)
+            .then_some(ptr)
+    })?;
+    decode_view_heap_slot_cache_store(ViewHeapSlotCache {
+        device,
+        cpu_addr,
+        heap_ptr,
+        heap_handle: handle,
+        index,
+    });
+    Some((handle, index))
 }
 
 /// Number of defined 32-bit words in the active `D3D12_UNORDERED_ACCESS_VIEW_DESC`
@@ -1887,5 +2139,344 @@ mod descriptor_window_tests {
                 "view={view} plane={plane} carrier={carrier} dim={dim:?} samples={samples:?} must refuse"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod view_resolve_cache_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+
+    fn add_object(
+        memory: &mut GuestMemory,
+        objects: &mut Objects,
+        kind: Kind,
+        handle: GraphicsHandle,
+        parent: Option<u64>,
+    ) -> u64 {
+        allocate(memory, objects, kind, handle, parent, &[0u64; 2])
+            .unwrap()
+            .unwrap()
+    }
+
+    fn buffer_info(device: u64, upload: Option<u64>, bytes: usize) -> ResourceInfo {
+        ResourceInfo {
+            bytes,
+            upload,
+            dimension: ResourceDimension::Buffer,
+            width: bytes as u64,
+            height: 1,
+            mip_levels: 1,
+            format: 0,
+            initial_state: 0,
+            flags: 0,
+            device_ptr: device,
+            maps: 0,
+        }
+    }
+
+    fn rtv_info(base: u64, slots: usize) -> RtvInfo {
+        RtvInfo {
+            heap_type: 2,
+            base,
+            slots: vec![None; slots],
+            dsv_views: vec![None; slots],
+        }
+    }
+
+    #[test]
+    fn rtv_slot_cache_never_returns_released_or_mutated_heap() {
+        let mut memory = GuestMemory::new();
+        let mut objects = Objects::default();
+        let base = 0x10_0000u64;
+        let heap_ptr = add_object(
+            &mut memory,
+            &mut objects,
+            Kind::RtvHeap,
+            GraphicsHandle::NULL,
+            None,
+        );
+        objects.0.get_mut(&heap_ptr).unwrap().rtv = Some(rtv_info(base, 4));
+        assert_eq!(
+            rtv_slot(&objects, base + 2 * RTV_INCREMENT),
+            Some((heap_ptr, 2))
+        );
+        // Second call is served by the validated cache entry.
+        assert_eq!(
+            rtv_slot(&objects, base + 2 * RTV_INCREMENT),
+            Some((heap_ptr, 2))
+        );
+
+        // Released heap: the cached pointer no longer resolves.
+        objects.0.remove(&heap_ptr);
+        assert_eq!(rtv_slot(&objects, base + 2 * RTV_INCREMENT), None);
+
+        // A different heap (possibly reusing the released pointer)
+        // must not satisfy the cached token.
+        let base2 = base + 0x8000;
+        let heap2 = add_object(
+            &mut memory,
+            &mut objects,
+            Kind::RtvHeap,
+            GraphicsHandle::NULL,
+            None,
+        );
+        objects.0.get_mut(&heap2).unwrap().rtv = Some(rtv_info(base2, 4));
+        assert_eq!(rtv_slot(&objects, base + 2 * RTV_INCREMENT), None);
+        assert_eq!(
+            rtv_slot(&objects, base2 + RTV_INCREMENT),
+            Some((heap2, 1))
+        );
+        assert_eq!(
+            rtv_slot(&objects, base2 + RTV_INCREMENT),
+            Some((heap2, 1))
+        );
+
+        // In-place base mutation invalidates the cached entry.
+        objects.0.get_mut(&heap2).unwrap().rtv.as_mut().unwrap().base = 0x90_0000;
+        assert_eq!(rtv_slot(&objects, base2 + RTV_INCREMENT), None);
+
+        // Shrinking the slot vec invalidates by length, and the scan
+        // still resolves the surviving slot.
+        let heap = objects.0.get_mut(&heap2).unwrap().rtv.as_mut().unwrap();
+        heap.base = base2;
+        heap.slots.resize(1, None);
+        assert_eq!(rtv_slot(&objects, base2 + 2 * RTV_INCREMENT), None);
+        assert_eq!(rtv_slot(&objects, base2), Some((heap2, 0)));
+    }
+
+    #[test]
+    fn resolve_upload_buffer_cache_revalidates_handle_and_backing() {
+        let mut memory = GuestMemory::new();
+        let mut objects = Objects::default();
+        let device = 0xD000u64;
+        let handle_a = GraphicsHandle::from_u64(0x1_0001);
+        let ptr_a = add_object(
+            &mut memory,
+            &mut objects,
+            Kind::Resource,
+            handle_a,
+            None,
+        );
+        objects.0.get_mut(&ptr_a).unwrap().resource =
+            Some(buffer_info(device, Some(0x40_000), 4096));
+        assert_eq!(
+            resolve_upload_buffer(&objects, device, 0x40_100, 200),
+            Some((handle_a, 256))
+        );
+        assert_eq!(
+            resolve_upload_buffer(&objects, device, 0x40_100, 200),
+            Some((handle_a, 256))
+        );
+
+        objects.0.remove(&ptr_a);
+        assert_eq!(
+            resolve_upload_buffer(&objects, device, 0x40_100, 200),
+            None
+        );
+
+        // A replacement resource (possibly at the released pointer)
+        // with a new handle and backing must not answer the old key.
+        let handle_b = GraphicsHandle::from_u64(0x1_0002);
+        let ptr_b = add_object(
+            &mut memory,
+            &mut objects,
+            Kind::Resource,
+            handle_b,
+            None,
+        );
+        objects.0.get_mut(&ptr_b).unwrap().resource =
+            Some(buffer_info(device, Some(0x50_000), 4096));
+        assert_eq!(
+            resolve_upload_buffer(&objects, device, 0x40_100, 200),
+            None
+        );
+        assert_eq!(
+            resolve_upload_buffer(&objects, device, 0x50_100, 200),
+            Some((handle_b, 256))
+        );
+        assert_eq!(
+            resolve_upload_buffer(&objects, device, 0x50_100, 200),
+            Some((handle_b, 256))
+        );
+
+        // Shrinking the backing invalidates the cached size.
+        objects.0.get_mut(&ptr_b).unwrap().resource.as_mut().unwrap().bytes = 150;
+        assert_eq!(
+            resolve_upload_buffer(&objects, device, 0x50_100, 200),
+            None
+        );
+        assert_eq!(
+            resolve_upload_buffer(&objects, device, 0x50_100, 100),
+            Some((handle_b, 256))
+        );
+    }
+
+    #[test]
+    fn resolve_vertex_buffer_view_cache_revalidates_backing_kind() {
+        let mut memory = GuestMemory::new();
+        let mut objects = Objects::default();
+        let device = 0xD000u64;
+        let handle = GraphicsHandle::from_u64(0x1_0003);
+        let ptr = add_object(
+            &mut memory,
+            &mut objects,
+            Kind::Resource,
+            handle,
+            None,
+        );
+        objects.0.get_mut(&ptr).unwrap().resource =
+            Some(buffer_info(device, Some(0x80_000), 8192));
+        assert_eq!(
+            resolve_vertex_buffer_view(&objects, device, 0x80_200, 1000),
+            Ok((handle, 512, "upload"))
+        );
+        assert_eq!(
+            resolve_vertex_buffer_view(&objects, device, 0x80_200, 1000),
+            Ok((handle, 512, "upload"))
+        );
+
+        // The same address is now reachable only through the CLXVI
+        // guest backing; the cached upload entry must miss.
+        {
+            let obj = objects.0.get_mut(&ptr).unwrap();
+            obj.resource.as_mut().unwrap().upload = None;
+            obj.clxvi_backing = Some((0x80_000, 8192));
+        }
+        assert_eq!(
+            resolve_vertex_buffer_view(&objects, device, 0x80_200, 1000),
+            Ok((handle, 512, "guest_backing"))
+        );
+        assert_eq!(
+            resolve_vertex_buffer_view(&objects, device, 0x80_200, 1000),
+            Ok((handle, 512, "guest_backing"))
+        );
+
+        // Shrinking the guest span past the range end must refuse
+        // through the scan, not through the stale cache entry.
+        objects.0.get_mut(&ptr).unwrap().clxvi_backing = Some((0x80_000, 600));
+        assert_eq!(
+            resolve_vertex_buffer_view(&objects, device, 0x80_200, 1000),
+            Err(VertexBufferResolveError::RangeOutsideBuffer)
+        );
+
+        objects.0.remove(&ptr);
+        assert_eq!(
+            resolve_vertex_buffer_view(&objects, device, 0x80_200, 1000),
+            Err(VertexBufferResolveError::NoBackingContainsRange)
+        );
+
+        // The placed/upload kind is part of the validated identity.
+        let handle2 = GraphicsHandle::from_u64(0x1_0004);
+        let ptr2 = add_object(
+            &mut memory,
+            &mut objects,
+            Kind::Resource,
+            handle2,
+            None,
+        );
+        {
+            let obj = objects.0.get_mut(&ptr2).unwrap();
+            obj.resource = Some(buffer_info(device, Some(0xA0_000), 4096));
+            obj.cxxviii_placed_desc = Some([0u8; 64]);
+        }
+        assert_eq!(
+            resolve_vertex_buffer_view(&objects, device, 0xA0_100, 100),
+            Ok((handle2, 256, "placed"))
+        );
+        assert_eq!(
+            resolve_vertex_buffer_view(&objects, device, 0xA0_100, 100),
+            Ok((handle2, 256, "placed"))
+        );
+        objects.0.get_mut(&ptr2).unwrap().cxxviii_placed_desc = None;
+        assert_eq!(
+            resolve_vertex_buffer_view(&objects, device, 0xA0_100, 100),
+            Ok((handle2, 256, "upload"))
+        );
+    }
+
+    #[test]
+    fn decode_view_heap_slot_cache_revalidates_object() {
+        let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
+            0,
+        ))));
+        let mut registry = ImportRegistry::new();
+        let objects = register_objects(&mut registry, &state);
+        let mut memory = GuestMemory::new();
+        for region in [0x8000u64, 0x10000, 0x22000] {
+            memory
+                .map_region(region, 4096, MemoryPermissions::READ_WRITE)
+                .unwrap();
+        }
+        memory.write_bytes(0x10040, &RTV_HEAP).unwrap();
+        assert_eq!(
+            create_xbox_device_object(&state, &objects, &mut memory, &DEVICE, 0x10100).unwrap(),
+            0
+        );
+        let device = memory.read_u64(0x10100).unwrap();
+        let args = Win64Args {
+            rcx: device,
+            rdx: 0x10200,
+            r8: 0x10040,
+            r9: 0x10108,
+            rsp: 0x8000,
+        };
+        let mut desc = [0u8; 32];
+        desc[4..8].copy_from_slice(&64u32.to_le_bytes());
+        desc[8..12].copy_from_slice(&1u32.to_le_bytes());
+        desc[16..24].copy_from_slice(&0x22000u64.to_le_bytes());
+        desc[24..32].copy_from_slice(&2048u64.to_le_bytes());
+        memory.write_bytes(args.rdx, &desc).unwrap();
+        assert_eq!(
+            new_rtv_heap_inner(
+                &state,
+                &objects,
+                &[0u64; 11],
+                &args,
+                &mut memory,
+                HeapLayout::Extended32
+            )
+            .unwrap(),
+            0
+        );
+        let heap_ptr = memory.read_u64(args.r9).unwrap();
+        let cpu_addr = 0x22000 + 2 * 32;
+        let first = decode_view_heap_slot(&objects.lock().unwrap(), &state, device, cpu_addr)
+            .unwrap();
+        assert_eq!(first.1, 2);
+        assert_eq!(
+            decode_view_heap_slot(&objects.lock().unwrap(), &state, device, cpu_addr),
+            Some(first)
+        );
+
+        // Object removed while the graphics heap stays live: the
+        // cached pointer must miss and the scan must refuse.
+        let mut obj = objects.lock().unwrap().0.remove(&heap_ptr).unwrap();
+        assert_eq!(
+            decode_view_heap_slot(&objects.lock().unwrap(), &state, device, cpu_addr),
+            None
+        );
+        obj.parent = Some(0xDEAD);
+        objects.lock().unwrap().0.insert(heap_ptr, obj);
+        assert_eq!(
+            decode_view_heap_slot(&objects.lock().unwrap(), &state, device, cpu_addr),
+            None
+        );
+
+        let mut obj = objects.lock().unwrap().0.remove(&heap_ptr).unwrap();
+        obj.parent = Some(device);
+        objects.lock().unwrap().0.insert(heap_ptr, obj);
+        assert_eq!(
+            decode_view_heap_slot(&objects.lock().unwrap(), &state, device, cpu_addr),
+            Some(first)
+        );
+
+        let mut obj = objects.lock().unwrap().0.remove(&heap_ptr).unwrap();
+        obj.handle = GraphicsHandle::from_u64(0xBEEF);
+        objects.lock().unwrap().0.insert(heap_ptr, obj);
+        assert_eq!(
+            decode_view_heap_slot(&objects.lock().unwrap(), &state, device, cpu_addr),
+            None
+        );
     }
 }

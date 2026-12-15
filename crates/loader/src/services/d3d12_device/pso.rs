@@ -470,6 +470,408 @@ fn slot86_pipeline_cache_put(key: Vec<u8>, entry: Slot86PipelineCacheEntry) {
     }
 }
 
+// SLOT86_EARLY_OUTCOME_MEMO (D3D12 audit #2a): exact-repeat shortcut
+// at the top of `slot86_create_pipeline_state`. The exact-content
+// pipeline cache further below can only be reached after the caller
+// has copied both shader containers out of guest memory, hashed
+// them, run the authored/numeric parses, copied the input layout and
+// derived a `PipelineSpec` -- and the many deferred outcomes return
+// before that cache is ever consulted, so every repeated attempt in
+// a guest enumeration (tens of thousands of creations over a few
+// hundred distinct streams) re-paid all of it. This memo is keyed by
+// a SHA-256 over the raw pipeline-stream bytes (which carry every
+// subobject, including shader pointer/length pairs), the device
+// token (services-state identity, guest device pointer, live device
+// graphics handle) and the outcome-affecting env-branch bits (see
+// `slot86_early_env_bits`). An exact repeat AddRefs the very same COM
+// object the first attempt handed out -- deferred or compiled --
+// and skips the shader blob copies, their hashes, the container
+// parses, the layout copy and the spec derivation entirely. The raw
+// stream copy above stays (it is small, and the stream parse plus
+// the null-output probe still run before the lookup, preserving
+// creation precedence).
+//
+// Fail-closed rules, each falling through to the existing path:
+// a missing/exhausted device, a poisoned cache lock, an entry whose
+// object no longer validates (kind/parent/handle/reference count),
+// and any dependency-fingerprint mismatch. Two dependencies the
+// later outcome sites actually read are fingerprinted cheaply and
+// re-verified on a hit: the input-layout bytes (re-read and digested
+// -- bounded, see `slot86_early_layout_fp`) for outcomes at/after
+// the layout copy, and the root-signature resolution (absent /
+// live-with-handle / present-but-not-live) for outcomes at/after
+// root resolution. Outcomes before those stages record no
+// fingerprint for the stage they never reached. The one trust the
+// audit's exact-repeat definition keeps is the pointed-to shader
+// container bytes themselves: the stream bytes name them by
+// pointer and length, and a hit does not re-read them (that re-read
+// is exactly the blob copy/hash this memo exists to skip); semantic
+// name strings read only by the V48 fetch link are in the same
+// pointed-to class. Bounded like the exact cache: 4096 entries plus
+// a charged byte budget, evicting lexicographic-first keys
+// (`pop_first`); eviction only drops the dedup pointer, never
+// releases the COM object.
+const SLOT86_EARLY_MEMO_MAX: usize = 4096;
+const SLOT86_EARLY_MEMO_BYTE_BUDGET: usize = crate::graphics::GRAPHICS_CACHE_LIMIT;
+/// Input layouts past this many 32-byte elements are never
+/// fingerprinted (and their outcomes never memoized past the layout
+/// stage): the fingerprint re-read must stay far cheaper than the
+/// shader blob copies it replaces.
+const SLOT86_EARLY_LAYOUT_MAX_ELEMENTS: u32 = 256;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Slot86EarlyRootFp {
+    /// Stream carries no root signature, or a null one.
+    Absent,
+    /// Stream names a root signature that resolves, for this device,
+    /// to this live graphics handle.
+    Live(GraphicsHandle),
+    /// Stream names a root signature pointer that does not resolve
+    /// to a live object of this device.
+    NotLive(u64),
+}
+
+#[derive(Clone)]
+struct Slot86EarlyMemoEntry {
+    pointer: u64,
+    /// Graphics handle when the stored outcome was a compiled
+    /// pipeline; `NULL` when it was deferred at store time. A
+    /// deferred entry whose object was later promoted in place on
+    /// bind (kind `DxilPipeline` -> `Rdna2Pipeline`, handle set)
+    /// still validates; a compiled entry requires the same handle.
+    handle: GraphicsHandle,
+    /// `None`: the stored outcome never reached root resolution.
+    /// `Some(fp)`: a hit requires the current resolution to match.
+    root: Option<Slot86EarlyRootFp>,
+    /// `None`: the stored outcome never reached the layout copy.
+    /// `Some(digest)`: a hit requires the current layout digest to
+    /// match (see `slot86_early_layout_fp`).
+    layout: Option<Vec<u8>>,
+    /// Used-pipeline identity for entries stored at the compiled /
+    /// exact-cache-hit sites, replayed on a hit exactly as those
+    /// sites note it today; deferred entries carry `None` (their
+    /// first attempt already noted it where applicable).
+    used_digest: Option<[u8; 32]>,
+}
+
+struct Slot86EarlyMemoCache {
+    map: BTreeMap<Vec<u8>, (usize, Slot86EarlyMemoEntry)>,
+    charge: crate::graphics::GraphicsCacheCharge,
+    bytes: usize,
+}
+
+static SLOT86_EARLY_MEMO: Mutex<Slot86EarlyMemoCache> = Mutex::new(Slot86EarlyMemoCache {
+    map: BTreeMap::new(),
+    charge: crate::graphics::GraphicsCacheCharge::new(),
+    bytes: 0,
+});
+
+fn slot86_early_memo_entry_bytes(key: &[u8], entry: &Slot86EarlyMemoEntry) -> usize {
+    key.len()
+        .saturating_add(std::mem::size_of_val(entry))
+        .saturating_add(entry.layout.as_ref().map_or(0, Vec::len))
+}
+
+fn slot86_early_memo_get(key: &[u8]) -> Option<Slot86EarlyMemoEntry> {
+    match SLOT86_EARLY_MEMO.lock() {
+        Ok(cache) => cache.map.get(key).map(|(_, entry)| entry.clone()),
+        Err(_) => None,
+    }
+}
+
+fn slot86_early_memo_put(key: Vec<u8>, entry: Slot86EarlyMemoEntry) {
+    slot86_early_memo_put_capped(
+        key,
+        entry,
+        SLOT86_EARLY_MEMO_MAX,
+        SLOT86_EARLY_MEMO_BYTE_BUDGET,
+    );
+}
+
+fn slot86_early_memo_put_capped(
+    key: Vec<u8>,
+    entry: Slot86EarlyMemoEntry,
+    max_entries: usize,
+    byte_budget: usize,
+) {
+    let entry_bytes = slot86_early_memo_entry_bytes(&key, &entry);
+    // An entry that alone exceeds the budget is never cached (and
+    // must not evict useful entries trying to fit); creation still
+    // succeeds uncached, exactly as a cache miss.
+    if entry_bytes > byte_budget || max_entries == 0 {
+        return;
+    }
+    if let Ok(mut cache) = SLOT86_EARLY_MEMO.lock() {
+        if let Some((old_bytes, _)) = cache.map.remove(&key) {
+            cache.bytes = cache.bytes.saturating_sub(old_bytes);
+        }
+        loop {
+            let next = cache.bytes.saturating_add(entry_bytes);
+            if cache.map.len() < max_entries && cache.charge.resize(next) {
+                break;
+            }
+            let Some((_, (evicted_bytes, _))) = cache.map.pop_first() else {
+                cache.charge.resize(0);
+                return;
+            };
+            cache.bytes -= evicted_bytes;
+        }
+        cache.map.insert(key, (entry_bytes, entry));
+        cache.bytes = cache.bytes.saturating_add(entry_bytes);
+    }
+}
+
+/// Effective lazy-compile opt-in. Snapshot once for the process:
+/// the lazy branch below has always read it through a `OnceLock`,
+/// so a mid-process env change cannot change that branch -- the
+/// memo key must capture the value the branch actually uses, hence
+/// the shared snapshot here rather than a fresh env read.
+fn slot86_lazy_pso_compile() -> bool {
+    static LAZY_PSO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LAZY_PSO.get_or_init(|| std::env::var_os("XENORA_LAZY_PSO_COMPILE").is_some_and(|v| v == "1"))
+}
+
+/// Outcome-affecting env-branch bits for the early memo key, in a
+/// fixed order: `XENORA_PHOENIX_V36_GRAPHICS`,
+/// `XENORA_PHOENIX_V36_6_FORMATS`, `XENORA_PHOENIX_V48_FETCH`
+/// (the three branch reads in `slot86_create_pipeline_state`),
+/// plus `XENORA_PHOENIX_V44_EXPLICIT` (compile-branch selection
+/// inside the V36 creation call), `XENORA_PHOENIX_V36_8_ATTACHMENTS`
+/// (depth-admission branch inside spec derivation) and the
+/// effective lazy-compile bit (snapshotted once, above). The first
+/// five use the same live `== "1"` reads as their branch sites --
+/// capture is per attempt, so a changed value splits the key from
+/// the previous attempt's entry. Trace-only envs are excluded:
+/// they cannot change the handed-out object.
+fn slot86_early_env_bits() -> [u8; 6] {
+    let bit = |name: &str| u8::from(std::env::var_os(name).is_some_and(|v| v == "1"));
+    [
+        bit("XENORA_PHOENIX_V36_GRAPHICS"),
+        bit("XENORA_PHOENIX_V36_6_FORMATS"),
+        bit("XENORA_PHOENIX_V48_FETCH"),
+        bit("XENORA_PHOENIX_V44_EXPLICIT"),
+        bit("XENORA_PHOENIX_V36_8_ATTACHMENTS"),
+        u8::from(slot86_lazy_pso_compile()),
+    ]
+}
+
+fn slot86_early_memo_key(
+    state_token: usize,
+    device_ptr: u64,
+    dev_handle: GraphicsHandle,
+    raw: &[u8],
+    env_bits: &[u8],
+) -> Vec<u8> {
+    let state_token = (state_token as u64).to_le_bytes();
+    let device_ptr = device_ptr.to_le_bytes();
+    let dev_handle = dev_handle.to_u64().to_le_bytes();
+    let raw_length = (raw.len() as u64).to_le_bytes();
+    crate::graphics::graphics_cache_digest_parts(&[
+        b"slot86-early-outcome-v1",
+        &state_token,
+        &device_ptr,
+        &dev_handle,
+        &raw_length,
+        raw,
+        env_bits,
+    ])
+}
+
+/// Memo key for this attempt, or `None` (fall through to the
+/// existing path) when the device does not currently resolve to a
+/// live, non-exhausted device object.
+fn slot86_early_memo_key_for(
+    state: &ServicesState,
+    objects: &Mutex<Objects>,
+    device_ptr: u64,
+    raw: &[u8],
+) -> Option<Vec<u8>> {
+    let dev_handle = {
+        let objects = objects.lock().ok()?;
+        objects
+            .0
+            .get(&device_ptr)
+            .filter(|x| x.kind == Kind::Device && x.references != u32::MAX)?
+            .handle
+    };
+    Some(slot86_early_memo_key(
+        std::ptr::addr_of!(*state) as usize,
+        device_ptr,
+        dev_handle,
+        raw,
+        &slot86_early_env_bits(),
+    ))
+}
+
+/// Digest of the pointed-to input-layout element bytes, or `None`
+/// when the layout does not resolve, exceeds the bounded re-read,
+/// or cannot be read -- every `None` is a memo miss / no-store.
+fn slot86_early_layout_fp(
+    m: &GuestMemory,
+    parsed: &crate::pipeline_stream::PipelineStream,
+) -> Option<Vec<u8>> {
+    let layout = parsed.input_layout().ok()?;
+    if layout.count > SLOT86_EARLY_LAYOUT_MAX_ELEMENTS {
+        return None;
+    }
+    let mut bytes = vec![0u8; layout.count as usize * 32];
+    if layout.count > 0 {
+        m.read_bytes(layout.pointer, &mut bytes).ok()?;
+    }
+    let count = (layout.count as u64).to_le_bytes();
+    Some(crate::graphics::graphics_cache_digest_parts(&[
+        &count, &bytes,
+    ]))
+}
+
+/// Root-resolution fingerprint from an already-resolved root
+/// handle (`None` = the stream's pointer did not resolve), for
+/// store sites that resolved it themselves.
+fn slot86_early_root_fp_resolved(
+    parsed: &crate::pipeline_stream::PipelineStream,
+    resolved: Option<GraphicsHandle>,
+) -> Slot86EarlyRootFp {
+    match (parsed.root_signature(), resolved) {
+        (None | Some(0), _) => Slot86EarlyRootFp::Absent,
+        (Some(_), Some(handle)) => Slot86EarlyRootFp::Live(handle),
+        (Some(pointer), None) => Slot86EarlyRootFp::NotLive(pointer),
+    }
+}
+
+/// Root-resolution fingerprint computed fresh under an already-held
+/// Objects lock, mirroring the resolution in
+/// `slot86_create_pipeline_state`.
+fn slot86_early_root_fp_current(
+    objects: &Objects,
+    device_ptr: u64,
+    parsed: &crate::pipeline_stream::PipelineStream,
+) -> Slot86EarlyRootFp {
+    match parsed.root_signature() {
+        None | Some(0) => Slot86EarlyRootFp::Absent,
+        Some(pointer) => match objects
+            .0
+            .get(&pointer)
+            .filter(|object| {
+                matches!(object.kind, Kind::RootSignature | Kind::EmptyRoot)
+                    && object.parent == Some(device_ptr)
+            })
+            .map(|object| object.handle)
+        {
+            Some(handle) => Slot86EarlyRootFp::Live(handle),
+            None => Slot86EarlyRootFp::NotLive(pointer),
+        },
+    }
+}
+
+/// Records a deferred outcome in the early memo and returns the
+/// allocation result unchanged. Only an `Ok(0)` (a handle was
+/// written to `out`) is remembered, and only when every required
+/// fingerprint was captured (`Some(None)` = required but
+/// unavailable: skip the store). `None` at either fingerprint
+/// parameter means the outcome never reached that stage.
+#[allow(clippy::too_many_arguments)]
+fn slot86_early_memo_remember_deferred(
+    key: &Option<Vec<u8>>,
+    out: u64,
+    m: &GuestMemory,
+    result: Result<u64, ExitReason>,
+    root: Option<Option<Slot86EarlyRootFp>>,
+    layout: Option<Option<Vec<u8>>>,
+) -> Result<u64, ExitReason> {
+    if result == Ok(0) {
+        let root_fp = match root {
+            None => None,
+            Some(fp) => fp,
+        };
+        let layout_fp = match layout {
+            None => None,
+            Some(fp) => fp,
+        };
+        let required_missing = (matches!(root, Some(None))) || (matches!(layout, Some(None)));
+        if !required_missing {
+            if let (Some(key), Ok(pointer)) = (key, m.read_u64(out)) {
+                if pointer != 0 {
+                    slot86_early_memo_put(
+                        key.clone(),
+                        Slot86EarlyMemoEntry {
+                            pointer,
+                            handle: GraphicsHandle::NULL,
+                            root: root_fp,
+                            layout: layout_fp,
+                            used_digest: None,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    result
+}
+
+/// Exact-repeat lookup: on a validated hit, AddRefs the stored
+/// object under the Objects lock (the lock is dropped before the
+/// guest write, as at the exact-cache site), writes its pointer to
+/// `out`, replays its used-pipeline note if any, and returns
+/// `Ok(true)`. Every miss -- no entry, fingerprint mismatch, stale
+/// or mismatched object, exhausted reference count -- returns
+/// `Ok(false)` so the caller falls through to the existing path.
+fn slot86_early_memo_try_hit(
+    objects: &Mutex<Objects>,
+    key: &[u8],
+    device_ptr: u64,
+    parsed: &crate::pipeline_stream::PipelineStream,
+    m: &mut GuestMemory,
+    out: u64,
+) -> Result<bool, ExitReason> {
+    let Some(entry) = slot86_early_memo_get(key) else {
+        return Ok(false);
+    };
+    if let Some(required) = &entry.layout {
+        if slot86_early_layout_fp(m, parsed).as_ref() != Some(required) {
+            return Ok(false);
+        }
+    }
+    let bumped = {
+        let mut o = objects.lock().map_err(|_| FAULT)?;
+        if let Some(required) = entry.root {
+            if slot86_early_root_fp_current(&o, device_ptr, parsed) != required {
+                return Ok(false);
+            }
+        }
+        o.0.len() < PHOENIX_CXXIII_MAX_COM_OBJECTS
+            && match o.0.get_mut(&entry.pointer) {
+                Some(obj)
+                    if obj.parent == Some(device_ptr)
+                        && if entry.handle != GraphicsHandle::NULL {
+                            obj.kind == Kind::Rdna2Pipeline && obj.handle == entry.handle
+                        } else {
+                            (obj.kind == Kind::DxilPipeline
+                                && obj.handle == GraphicsHandle::NULL)
+                                || obj.kind == Kind::Rdna2Pipeline
+                        } =>
+                {
+                    match obj.references.checked_add(1) {
+                        Some(next) => {
+                            obj.references = next;
+                            true
+                        }
+                        None => false,
+                    }
+                }
+                _ => false,
+            }
+    };
+    if !bumped {
+        return Ok(false);
+    }
+    m.write_u64(out, entry.pointer)
+        .map_err(ExitReason::MemoryFault)?;
+    if let Some(digest) = entry.used_digest {
+        slot86_note_used_digest(digest);
+    }
+    Ok(true)
+}
+
 /// Version byte prepended to every v2 PSO content key (pipeline
 /// cache, compile dedup, and the used-pipelines identity). Version 1
 /// copied the raw vertex/pixel codes into each key preimage and
@@ -3411,6 +3813,26 @@ fn slot86_create_pipeline_state(
     if a.r9 == 0 {
         return Ok(PIPELINE_S_FALSE);
     }
+    // SLOT86_EARLY_OUTCOME_MEMO: an exact repeat (identical stream
+    // bytes, device token and env-branch bits) AddRefs the object
+    // the first attempt handed out and skips every stage below --
+    // shader blob copies/hashes and container parses, the layout
+    // copy, spec derivation and any native compile. All precedence
+    // above (descriptor, IID, writability/overlap, stream parse,
+    // probe) has already run, so a hit cannot change any rejection
+    // the existing path would produce; any uncertainty falls
+    // through to the existing path unchanged.
+    let early_key = slot86_early_memo_key_for(state, objects, a.rcx, &raw);
+    if let Some(key) = &early_key {
+        if slot86_early_memo_try_hit(objects, key, a.rcx, &parsed, m, a.r9)? {
+            if trace {
+                eprintln!(
+                    "[SLOT86-EARLY-MEMO] exact repeat reused existing pipeline object without re-reading shader containers"
+                );
+            }
+            return Ok(0);
+        }
+    }
     // Mesh/amplification streams keep their containers only (larp's
     // shortcut: only vertex+pixel streams get host pipelines). Record a
     // deferred handle instead of rejecting.
@@ -3434,7 +3856,7 @@ fn slot86_create_pipeline_state(
                 "[SLOT86-MESH-DEFERRED] mesh/amplification stream deferred container-only: no Metal mesh translator/encoder (MTLMeshRenderPipelineDescriptor path not implemented); binds drop as permanently refused total={total}"
             );
         }
-        return allocate_deferred_pipeline(
+        let result = allocate_deferred_pipeline(
             objects,
             vt,
             a.rcx,
@@ -3442,6 +3864,7 @@ fn slot86_create_pipeline_state(
             m,
             "mesh/amplification stream, container-only",
         );
+        return slot86_early_memo_remember_deferred(&early_key, a.r9, m, result, None, None);
     }
 
     let mut shaders = Vec::new();
@@ -3462,13 +3885,21 @@ fn slot86_create_pipeline_state(
                     expected.name()
                 );
             }
-            return allocate_deferred_pipeline(
+            let result = allocate_deferred_pipeline(
                 objects,
                 vt,
                 a.rcx,
                 a.r9,
                 m,
                 "single-stage (vertex-only or pixel-only) stream, container-only",
+            );
+            return slot86_early_memo_remember_deferred(
+                &early_key,
+                a.r9,
+                m,
+                result,
+                None,
+                None,
             );
         };
         if bytecode.pointer == 0 || !(16..=1024 * 1024).contains(&bytecode.length) {
@@ -3480,13 +3911,21 @@ fn slot86_create_pipeline_state(
                     bytecode.length
                 );
             }
-            return allocate_deferred_pipeline(
+            let result = allocate_deferred_pipeline(
                 objects,
                 vt,
                 a.rcx,
                 a.r9,
                 m,
                 "shader descriptor out of range, container-only",
+            );
+            return slot86_early_memo_remember_deferred(
+                &early_key,
+                a.r9,
+                m,
+                result,
+                None,
+                None,
             );
         }
         let mut blob = vec![0u8; bytecode.length as usize];
@@ -3633,7 +4072,7 @@ fn slot86_create_pipeline_state(
         }
     }
     if rejected {
-        return allocate_deferred_pipeline(
+        let result = allocate_deferred_pipeline(
             objects,
             vt,
             a.rcx,
@@ -3641,6 +4080,7 @@ fn slot86_create_pipeline_state(
             m,
             "shader container not admitted by the bounded frontend",
         );
+        return slot86_early_memo_remember_deferred(&early_key, a.r9, m, result, None, None);
     }
     // Authored and numeric inputs must not silently mix different ABIs.
     let (vertex_code, pixel_code) = if numeric.len() == 2 && console.is_empty() {
@@ -3650,7 +4090,7 @@ fn slot86_create_pipeline_state(
             console[0].code(crate::cci::ShaderStage::Vertex),
             console[1].code(crate::cci::ShaderStage::Pixel),
         ) else {
-            return allocate_deferred_pipeline(
+            let result = allocate_deferred_pipeline(
                 objects,
                 vt,
                 a.rcx,
@@ -3658,10 +4098,18 @@ fn slot86_create_pipeline_state(
                 m,
                 "authored container carries no native program",
             );
+            return slot86_early_memo_remember_deferred(
+                &early_key,
+                a.r9,
+                m,
+                result,
+                None,
+                None,
+            );
         };
         (v, p)
     } else {
-        return allocate_deferred_pipeline(
+        let result = allocate_deferred_pipeline(
             objects,
             vt,
             a.rcx,
@@ -3669,6 +4117,7 @@ fn slot86_create_pipeline_state(
             m,
             "mixed/unpaired container admission",
         );
+        return slot86_early_memo_remember_deferred(&early_key, a.r9, m, result, None, None);
     };
 
     let mut elements = Vec::new();
@@ -3686,13 +4135,22 @@ fn slot86_create_pipeline_state(
                             if trace {
                                 eprintln!("[SLOT86] input element rejected: {error}");
                             }
-                            return allocate_deferred_pipeline(
+                            let early_layout = slot86_early_layout_fp(m, &parsed);
+                            let result = allocate_deferred_pipeline(
                                 objects,
                                 vt,
                                 a.rcx,
                                 a.r9,
                                 m,
                                 "input element the frontend cannot execute",
+                            );
+                            return slot86_early_memo_remember_deferred(
+                                &early_key,
+                                a.r9,
+                                m,
+                                result,
+                                None,
+                                Some(early_layout),
                             );
                         }
                     }
@@ -3703,13 +4161,21 @@ fn slot86_create_pipeline_state(
             if trace {
                 eprintln!("[SLOT86] input layout rejected: {error}");
             }
-            return allocate_deferred_pipeline(
+            let result = allocate_deferred_pipeline(
                 objects,
                 vt,
                 a.rcx,
                 a.r9,
                 m,
                 "input layout the frontend cannot execute",
+            );
+            return slot86_early_memo_remember_deferred(
+                &early_key,
+                a.r9,
+                m,
+                result,
+                None,
+                None,
             );
         }
     }
@@ -3723,7 +4189,8 @@ fn slot86_create_pipeline_state(
                         metadata.architecture
                     );
                 }
-                return allocate_deferred_pipeline(
+                let early_layout = slot86_early_layout_fp(m, &parsed);
+                let result = allocate_deferred_pipeline(
                     objects,
                     vt,
                     a.rcx,
@@ -3731,18 +4198,35 @@ fn slot86_create_pipeline_state(
                     m,
                     "native program architecture not gfx1030",
                 );
+                return slot86_early_memo_remember_deferred(
+                    &early_key,
+                    a.r9,
+                    m,
+                    result,
+                    None,
+                    Some(early_layout),
+                );
             }
             if user_sgprs.is_some_and(|count| count != metadata.user_sgpr_count) {
                 if trace {
                     eprintln!("[SLOT86] stages disagree on the user SGPR count");
                 }
-                return allocate_deferred_pipeline(
+                let early_layout = slot86_early_layout_fp(m, &parsed);
+                let result = allocate_deferred_pipeline(
                     objects,
                     vt,
                     a.rcx,
                     a.r9,
                     m,
                     "stages disagree on user SGPR count",
+                );
+                return slot86_early_memo_remember_deferred(
+                    &early_key,
+                    a.r9,
+                    m,
+                    result,
+                    None,
+                    Some(early_layout),
                 );
             }
             user_sgprs = Some(metadata.user_sgpr_count);
@@ -3769,13 +4253,24 @@ fn slot86_create_pipeline_state(
                         "[SLOT86] root signature {pointer:#x} is not a live object of this device"
                     );
                 }
-                return allocate_deferred_pipeline(
+                let early_layout = slot86_early_layout_fp(m, &parsed);
+                let early_root =
+                    slot86_early_root_fp_resolved(&parsed, v36_root_signature);
+                let result = allocate_deferred_pipeline(
                     objects,
                     vt,
                     a.rcx,
                     a.r9,
                     m,
                     "root signature is not a live object of this device",
+                );
+                return slot86_early_memo_remember_deferred(
+                    &early_key,
+                    a.r9,
+                    m,
+                    result,
+                    Some(Some(early_root)),
+                    Some(early_layout),
                 );
             };
             v36_root_signature = Some(root_handle);
@@ -3828,13 +4323,23 @@ fn slot86_create_pipeline_state(
                 }
                 eprintln!("[SLOT86] pipeline state rejected: {error}");
             }
-            return allocate_deferred_pipeline(
+            let early_layout = slot86_early_layout_fp(m, &parsed);
+            let early_root = slot86_early_root_fp_resolved(&parsed, v36_root_signature);
+            let result = allocate_deferred_pipeline(
                 objects,
                 vt,
                 a.rcx,
                 a.r9,
                 m,
                 "fixed-function state the backend cannot execute",
+            );
+            return slot86_early_memo_remember_deferred(
+                &early_key,
+                a.r9,
+                m,
+                result,
+                Some(Some(early_root)),
+                Some(early_layout),
             );
         }
     };
@@ -3909,13 +4414,24 @@ fn slot86_create_pipeline_state(
                     xenora_shader::phoenix_v52_census_report("VS", vertex_code);
                     xenora_shader::phoenix_v52_census_report("PS", pixel_code);
                 }
-                return allocate_deferred_pipeline(
+                let early_layout = slot86_early_layout_fp(m, &parsed);
+                let early_root =
+                    slot86_early_root_fp_resolved(&parsed, v36_root_signature);
+                let result = allocate_deferred_pipeline(
                     objects,
                     vt,
                     a.rcx,
                     a.r9,
                     m,
                     "V48 vertex-fetch link rejected",
+                );
+                return slot86_early_memo_remember_deferred(
+                    &early_key,
+                    a.r9,
+                    m,
+                    result,
+                    Some(Some(early_root)),
+                    Some(early_layout),
                 );
             }
         }
@@ -4040,13 +4556,31 @@ fn slot86_create_pipeline_state(
                 // creation is the reachable success signal here. The
                 // LRU cap bounds never-drawn pollution; writes are
                 // throttled in `slot86_note_used_digest`.
-                slot86_note_used_digest(slot86_used_digest_parts(
+                let used_digest = slot86_used_digest_parts(
                     &vertex_code_digest,
                     &pixel_code_digest,
                     &spec,
                     &numeric,
                     pipeline_depth_stencil,
-                ));
+                );
+                slot86_note_used_digest(used_digest);
+                if let (Some(key), Some(early_layout)) =
+                    (&early_key, &slot86_early_layout_fp(m, &parsed))
+                {
+                    slot86_early_memo_put(
+                        key.clone(),
+                        Slot86EarlyMemoEntry {
+                            pointer: entry.pointer,
+                            handle: entry.handle,
+                            root: Some(slot86_early_root_fp_resolved(
+                                &parsed,
+                                v36_root_signature,
+                            )),
+                            layout: Some(early_layout.clone()),
+                            used_digest: Some(used_digest),
+                        },
+                    );
+                }
                 return Ok(0);
             }
         }
@@ -4058,10 +4592,7 @@ fn slot86_create_pipeline_state(
     // hits for previously promoted pipelines, so enumeration of mostly
     // never-drawn pipelines costs no Metal compiles.
     {
-        static LAZY_PSO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let lazy = *LAZY_PSO
-            .get_or_init(|| std::env::var_os("XENORA_LAZY_PSO_COMPILE").is_some_and(|v| v == "1"));
-        if lazy {
+        if slot86_lazy_pso_compile() {
             let is_compute_descriptor = parsed
                 .get(crate::pipeline_stream::SubobjectKind::ComputeShader)
                 .is_some()
@@ -4136,7 +4667,16 @@ fn slot86_create_pipeline_state(
                     }
                 }
             }
-            return allocated;
+            let early_layout = slot86_early_layout_fp(m, &parsed);
+            let early_root = slot86_early_root_fp_resolved(&parsed, v36_root_signature);
+            return slot86_early_memo_remember_deferred(
+                &early_key,
+                a.r9,
+                m,
+                allocated,
+                Some(Some(early_root)),
+                Some(early_layout),
+            );
         }
     }
     let native_outcome = {
@@ -4307,7 +4847,16 @@ fn slot86_create_pipeline_state(
                     }
                 }
             }
-            return allocated;
+            let early_layout = slot86_early_layout_fp(m, &parsed);
+            let early_root = slot86_early_root_fp_resolved(&parsed, v36_root_signature);
+            return slot86_early_memo_remember_deferred(
+                &early_key,
+                a.r9,
+                m,
+                allocated,
+                Some(Some(early_root)),
+                Some(early_layout),
+            );
         }
     };
     if trace {
@@ -4362,13 +4911,31 @@ fn slot86_create_pipeline_state(
             // recorded like a cache hit (see above); a later deferred
             // creation of the same content in lazy mode then queues
             // on the priority lane.
-            slot86_note_used_digest(slot86_used_digest_parts(
+            let used_digest = slot86_used_digest_parts(
                 &vertex_code_digest,
                 &pixel_code_digest,
                 &spec,
                 &numeric,
                 pipeline_depth_stencil,
-            ));
+            );
+            slot86_note_used_digest(used_digest);
+            if let (Some(key), Some(early_layout)) =
+                (&early_key, &slot86_early_layout_fp(m, &parsed))
+            {
+                slot86_early_memo_put(
+                    key.clone(),
+                    Slot86EarlyMemoEntry {
+                        pointer,
+                        handle: pipeline_handle,
+                        root: Some(slot86_early_root_fp_resolved(
+                            &parsed,
+                            v36_root_signature,
+                        )),
+                        layout: Some(early_layout.clone()),
+                        used_digest: Some(used_digest),
+                    },
+                );
+            }
             Ok(0)
         }
         result => {
@@ -5519,7 +6086,14 @@ mod pso_tests {
         );
         let before = object_count(&objects);
 
-        // Every pipeline IID records a deferred handle.
+        // Every pipeline IID records a deferred handle. The stream
+        // is bit-identical across the four calls, so the first IID
+        // allocates the deferred object and the remaining three are
+        // exact repeats served by the early outcome memo (the
+        // requested IID is not part of its key, matching the
+        // exact-content cache below it): same pointer, reference
+        // count incremented per repeat, no new object.
+        let mut first_ptr = 0;
         for iid in PIPELINE_IIDS {
             m.write_bytes(0x20900, &iid).unwrap();
             m.write_u64(0x20920, 0xdead_beef).unwrap();
@@ -5527,12 +6101,21 @@ mod pso_tests {
             let ptr = m.read_u64(0x20920).unwrap();
             assert_ne!(ptr, 0);
             assert_eq!(deferred_kind(&objects, ptr), Kind::DxilPipeline);
+            if first_ptr == 0 {
+                first_ptr = ptr;
+            }
+            assert_eq!(ptr, first_ptr, "exact repeat must reuse the object");
         }
-        assert_eq!(object_count(&objects), before + 4);
+        assert_eq!(object_count(&objects), before + 1);
+        assert_eq!(
+            objects.lock().unwrap().0.get(&first_ptr).unwrap().references,
+            4,
+            "one allocation plus one AddRef per exact repeat"
+        );
 
         // Probe with a known IID: S_FALSE, nothing allocated.
         assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0), 1);
-        assert_eq!(object_count(&objects), before + 4);
+        assert_eq!(object_count(&objects), before + 1);
 
         // Probe with an unknown IID: E_POINTER.
         m.write_bytes(0x20900, &[0xee; 16]).unwrap();
@@ -5555,7 +6138,7 @@ mod pso_tests {
             INVALID
         );
         assert_eq!(m.read_u64(0x20920).unwrap(), 0xdead_beef);
-        assert_eq!(object_count(&objects), before + 4);
+        assert_eq!(object_count(&objects), before + 1);
 
         // Mesh-only and amplification-only streams record deferred handles.
         for kind in [
@@ -5608,7 +6191,11 @@ mod pso_tests {
             assert_ne!(ptr, 0, "{kind:?}-only stream must record a handle");
             assert_eq!(deferred_kind(&objects, ptr), Kind::DxilPipeline);
         }
-        assert_eq!(object_count(&objects), before + 8);
+        // One reused deferred object for the four IID calls above,
+        // plus one new deferred per distinct mesh/amplification and
+        // single-stage stream (four) -- each distinct stream bytes
+        // value is a different memo key.
+        assert_eq!(object_count(&objects), before + 5);
     }
 
     fn create_list_for_bind(registry: &ImportRegistry, m: &mut GuestMemory, device: u64) -> u64 {

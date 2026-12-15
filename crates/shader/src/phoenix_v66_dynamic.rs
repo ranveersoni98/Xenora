@@ -695,8 +695,7 @@ pub fn phoenix_v66_dynamic_table_loads(
                     // `dst + dwords <= 106` was validated above, so the
                     // quad range is in bounds when `dwords == 4`.
                     let first_materialization = dwords == 4
-                        && (usize::from(dst)..usize::from(dst) + 4)
-                            .all(|r| !materialized[r]);
+                        && (usize::from(dst)..usize::from(dst) + 4).all(|r| !materialized[r]);
                     if first_materialization
                         && !table_roots.contains(&dst)
                         && !compact_roots.contains(&dst)
@@ -706,8 +705,7 @@ pub fn phoenix_v66_dynamic_table_loads(
                         }
                         just_materialized = Some(dst);
                     } else {
-                        for r in
-                            usize::from(dst)..(usize::from(dst) + usize::from(dwords)).min(256)
+                        for r in usize::from(dst)..(usize::from(dst) + usize::from(dwords)).min(256)
                         {
                             materialized[r] = false;
                         }

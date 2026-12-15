@@ -1359,6 +1359,14 @@ fn drain_lane_scoped(
     };
     let counts = lane_counts(f, p, cmds.len());
     let executed = cmds.len();
+    // First-submit latch for the staging-size gate (clause (b) of
+    // `State::note_guest_submit`): a non-abort pass handing queued
+    // commands to execution is a submit in effect, even when no
+    // explicit QueueSubmit preceded it. Abort passes cancel
+    // unexecuted work and extract nothing for execution.
+    if !abort && executed > 0 {
+        f.storage_batch.note_guest_submit();
+    }
     let mut hr = std::mem::take(
         &mut f
             .storage_batch
@@ -2062,6 +2070,57 @@ fn missing_marker_does_not_strand_following_status_or_event() {
         *event.lock().unwrap(),
         Waitable::Event { signaled: true, .. }
     ));
+}
+
+/// Clause (b) of the submit latch: a non-explicit-Submit drain that
+/// extracts queued work (auto/poll/timed release) locks the staging
+/// size just like QueueSubmit does, while an abort drain cancelling
+/// unexecuted work does not.
+#[test]
+fn non_submit_drain_latches_staging_but_abort_drain_does_not() {
+    let service = ServicesState::new(Arc::new(super::super::MockClock::new(0)));
+    let build = || {
+        let mut f = Factory::default();
+        f.storage_batch.statuses.insert(
+            2,
+            Status {
+                refs: 2,
+                identity: UNKNOWN,
+                values: vec![PENDING],
+            },
+        );
+        f.storage_batch.queues.insert(
+            3,
+            Lane {
+                refs: 1,
+                identity: UNKNOWN,
+                capacity: 4,
+                memory_source: true,
+                priority: 0,
+                name: 0,
+                options: 0,
+                closed: false,
+                bytes: 0,
+                first_failure: 0,
+                commands: VecDeque::from([Command::Marker(2, 0)]),
+            },
+        );
+        f
+    };
+    // Abort drain first: cancels the marker without executing it, so
+    // the staging size stays resizeable.
+    let mut aborted = build();
+    let mut memory = GuestMemory::new();
+    assert_eq!(drain(&mut aborted, &mut memory, 3, true, &service), Ok(()));
+    assert!(!aborted.storage_batch.has_submitted());
+    assert_eq!(civ_staging(&mut aborted, (16 * CIV_MIB) as u32), 0);
+    // Ordinary drain: extracting the marker latches the lock.
+    let mut f = build();
+    assert_eq!(civ_staging(&mut f, (64 * CIV_MIB) as u32), 0);
+    assert_eq!(drain(&mut f, &mut memory, 3, false, &service), Ok(()));
+    assert!(f.storage_batch.has_submitted());
+    assert_eq!(civ_staging(&mut f, (16 * CIV_MIB) as u32), CIV_INVALIDARG);
+    assert_eq!(f.staging_size, 64 * CIV_MIB);
 }
 
 #[test]

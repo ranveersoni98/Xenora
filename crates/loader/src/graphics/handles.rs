@@ -1600,6 +1600,17 @@ pub const DXGI_FORMAT_R32_UINT: u32 = 42;
 pub const DXGI_FORMAT_BC1_UNORM: u32 = 71;
 /// DXGI format code of `BC3_UNORM`.
 pub const DXGI_FORMAT_BC3_UNORM: u32 = 77;
+/// DXGI format code of `BC4_UNORM` (single red channel, 8 bytes per 4x4
+/// block). Codes follow the DXGI_FORMAT enumeration between BC3 (77) and
+/// BC5 (83): BC4_TYPELESS is 79, BC4_UNORM 80, BC4_SNORM 81.
+pub const DXGI_FORMAT_BC4_UNORM: u32 = 80;
+/// DXGI format code of `BC4_SNORM`.
+pub const DXGI_FORMAT_BC4_SNORM: u32 = 81;
+/// DXGI format code of `BC5_UNORM` (red+green, 16 bytes per 4x4 block):
+/// BC5_TYPELESS is 82, BC5_UNORM 83, BC5_SNORM 84.
+pub const DXGI_FORMAT_BC5_UNORM: u32 = 83;
+/// DXGI format code of `BC5_SNORM`.
+pub const DXGI_FORMAT_BC5_SNORM: u32 = 84;
 /// DXGI format code of `BC7_UNORM`.
 pub const DXGI_FORMAT_BC7_UNORM: u32 = 98;
 /// `D3D12_FILTER_MIN_MAG_MIP_POINT`.

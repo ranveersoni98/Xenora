@@ -853,16 +853,22 @@ pub struct ExecutionResult {
 /// watch remains exact.
 ///
 /// Layout/gates, from the larp evidence supplied with the task (every check
-/// fails closed to "no spans" on an unreadable field): player frames are
-/// gated, in order, on `no_textures` (byte at +408, must be 0), `state`
-/// (byte at +452, must be 9 = playing; bytes +453..455 are not part of the
-/// field) and `set` (u32 at +108, must be < 3). Plane descriptors live in
-/// sets based at player +112, stride 80 per set and 16 per plane (hence 5
-/// slots per set; slots beyond the real plane count are filtered by the
-/// same nonzero predicate). A plane is present iff `buffer` (u64 at
-/// descriptor +0) and `alloc` (u32 at descriptor +8; the u32 pitch at +12
-/// is not part of the presence predicate) are both nonzero and the buffer
-/// is readable.
+/// fails closed to "no spans" on an unreadable field): the only remaining
+/// snapshot gate is `no_textures` (byte at +408, must be 0). The `state`
+/// byte at +452 (9 = playing; bytes +453..455 are not part of the field)
+/// and the current `set` u32 at +108 are diagnostics only (surfaced by
+/// `bink_writeback_gate_trace`, never gatekeepers): the old `state == 9`
+/// gate dropped early feeds queued before the player reached the playing
+/// state, and snapshotting only the current set left the first frame of
+/// each set rotation stale until the post-slice drain. Every writeback
+/// return therefore now snapshots all plane sets < 3; feeding a plane is
+/// idempotent, so planes from non-current sets are safe to feed/bump
+/// early. Plane descriptors live in sets based at player +112, stride 80
+/// per set and 16 per plane (hence 5 slots per set; slots beyond the real
+/// plane count are filtered by the same nonzero predicate). A plane is
+/// present iff `buffer` (u64 at descriptor +0) and `alloc` (u32 at
+/// descriptor +8; the u32 pitch at +12 is not part of the presence
+/// predicate) are both nonzero and the buffer is readable.
 pub(crate) const BINK_WRITEBACK_RVA: u64 = 0x0532_F140;
 /// Preferred image base of the observed build (VA 0x14532F140 at RVA above).
 const BINK_WRITEBACK_PREFERRED_VA: u64 = 0x1453_2F140;
@@ -872,7 +878,6 @@ const BINK_PLAYER_SET_OFFSET: u64 = 108;
 const BINK_PLAYER_SETS_OFFSET: u64 = 112;
 const BINK_PLAYER_NO_TEXTURES_OFFSET: u64 = 408;
 const BINK_PLAYER_STATE_OFFSET: u64 = 452;
-const BINK_PLAYER_STATE_PLAYING: u8 = 9;
 const BINK_SET_STRIDE: u64 = 80;
 const BINK_PLANE_STRIDE: u64 = 16;
 const BINK_PLANES_PER_SET: u64 = BINK_SET_STRIDE / BINK_PLANE_STRIDE;
@@ -1062,16 +1067,25 @@ fn bink_read_u8(memory: &GuestMemory, base: u64, offset: u64) -> Option<u8> {
     })
 }
 
-/// Snapshot the player's currently-selected set's present planes.
+/// Snapshot the player's present planes across all plane sets < 3.
 ///
-/// Gates apply in order — `no_textures` byte at +408 must be 0, `state`
-/// byte at +452 must be 9 (playing), `set` u32 at +108 must be < 3 — then
-/// each plane descriptor (sets at +112, set stride 80, plane stride 16) is
-/// read with `read_bytes`; a plane is present iff buffer (u64 at +0) and
-/// alloc (u32 at +8; pitch u32 at +12 ignored) are nonzero and one byte at
-/// the buffer is readable. Any unreadable field fails closed to no spans
-/// for that gate/plane. Read-only: guest memory and register state are
-/// never modified.
+/// The only remaining gate is the `no_textures` sanity byte at +408 (must
+/// be 0; an unreadable byte fails closed to no spans). The former
+/// `state == 9` (playing) gate and the current-set gate are gone: the
+/// state gate dropped early feeds queued before the player reached the
+/// playing state, and reading only the `set` field at +108 left the
+/// first frame of each set rotation stale. Feeding a plane is
+/// idempotent (`feed_bink_plane` is a no-op for an already-backing plane,
+/// and an epoch bump only invalidates cached samples), so queuing every
+/// present plane of every set < 3 on each writeback return is safe.
+///
+/// Each plane descriptor (sets at +112, set stride 80, plane stride 16)
+/// is read with `read_bytes`; a plane is present iff buffer (u64 at +0)
+/// and alloc (u32 at +8; pitch u32 at +12 ignored) are nonzero and one
+/// byte at the buffer is readable. Any unreadable plane fails closed to
+/// no span for that plane only. Spans are returned set-major (set 0, 1,
+/// 2), then by plane slot within the set. Read-only: guest memory and
+/// register state are never modified.
 pub(crate) fn snapshot_bink_writeback_planes(
     memory: &GuestMemory,
     player: u64,
@@ -1082,47 +1096,40 @@ pub(crate) fn snapshot_bink_writeback_planes(
     if bink_read_u8(memory, player, BINK_PLAYER_NO_TEXTURES_OFFSET) != Some(0) {
         return Vec::new();
     }
-    if bink_read_u8(memory, player, BINK_PLAYER_STATE_OFFSET) != Some(BINK_PLAYER_STATE_PLAYING) {
-        return Vec::new();
-    }
-    let Some(set) = bink_read_u32(memory, player, BINK_PLAYER_SET_OFFSET) else {
-        return Vec::new();
-    };
-    if set >= 3 {
-        return Vec::new();
-    }
-    let Some(set_base) = player
-        .checked_add(BINK_PLAYER_SETS_OFFSET)
-        .and_then(|base| base.checked_add(u64::from(set) * BINK_SET_STRIDE))
-    else {
+    let Some(sets_base) = player.checked_add(BINK_PLAYER_SETS_OFFSET) else {
         return Vec::new();
     };
     let mut spans = Vec::new();
-    for plane in 0..BINK_PLANES_PER_SET {
-        let Some(desc) = set_base.checked_add(plane * BINK_PLANE_STRIDE) else {
+    for set in 0..3u64 {
+        let Some(set_base) = sets_base.checked_add(set * BINK_SET_STRIDE) else {
             continue;
         };
-        let mut bytes = [0u8; 16];
-        if memory.read_bytes(desc, &mut bytes).is_err() {
-            continue;
+        for plane in 0..BINK_PLANES_PER_SET {
+            let Some(desc) = set_base.checked_add(plane * BINK_PLANE_STRIDE) else {
+                continue;
+            };
+            let mut bytes = [0u8; 16];
+            if memory.read_bytes(desc, &mut bytes).is_err() {
+                continue;
+            }
+            let buffer = u64::from_le_bytes(bytes[0..8].try_into().expect("8 buffer bytes"));
+            // Alloc is a u32 at +8; the u32 at +12 is pitch, not presence.
+            let alloc = u32::from_le_bytes(bytes[8..12].try_into().expect("4 alloc bytes"));
+            let pitch = u32::from_le_bytes(bytes[12..16].try_into().expect("4 pitch bytes"));
+            if buffer == 0 || alloc == 0 {
+                continue;
+            }
+            let mut probe = [0u8; 1];
+            if memory.read_bytes(buffer, &mut probe).is_err() {
+                continue;
+            }
+            spans.push(BinkPlaneSpan {
+                address: buffer,
+                len: 1,
+                pitch,
+                plane,
+            });
         }
-        let buffer = u64::from_le_bytes(bytes[0..8].try_into().expect("8 buffer bytes"));
-        // Alloc is a u32 at +8; the u32 at +12 is pitch, not presence.
-        let alloc = u32::from_le_bytes(bytes[8..12].try_into().expect("4 alloc bytes"));
-        let pitch = u32::from_le_bytes(bytes[12..16].try_into().expect("4 pitch bytes"));
-        if buffer == 0 || alloc == 0 {
-            continue;
-        }
-        let mut probe = [0u8; 1];
-        if memory.read_bytes(buffer, &mut probe).is_err() {
-            continue;
-        }
-        spans.push(BinkPlaneSpan {
-            address: buffer,
-            len: 1,
-            pitch,
-            plane,
-        });
     }
     spans
 }
@@ -1195,6 +1202,47 @@ pub(crate) fn drain_bink_writeback_spans(
     apply_bink_writeback_spans(&mut graphics, memory, &spans)
 }
 
+/// Drain every queued writeback span into an already-locked graphics
+/// context (the PresentX/service-entry form of
+/// [`drain_bink_writeback_spans`]): takes the queued spans and applies
+/// them via [`apply_bink_writeback_spans`] (feed first, then epoch bump).
+/// Returns the bumped handles; an empty queue returns empty without
+/// touching `graphics`.
+///
+/// This exists because the slice-boundary drains in the scheduler only
+/// run pre-slice and post-slice: spans queued by a writeback return
+/// *during* a slice would otherwise leave the first present of that
+/// slice stale. The PresentX service entry already holds the graphics
+/// lock when it snapshots planes, so the `try_lock`-based
+/// [`drain_bink_writeback_spans`] cannot be used there (it would defer
+/// on its own lock). Intended call site (outside this file, not yet
+/// wired): in `present_x` in
+/// `crates/loader/src/services/d3d12_device/present.rs`, immediately
+/// after `let Ok(mut graphics) = state.graphics.lock()` succeeds and
+/// before `graphics.pump_present_fences(memory, &cells)`:
+///
+/// ```text
+/// let _ = crate::cpu::drain_bink_writeback_spans_locked(&mut graphics, memory);
+/// ```
+///
+/// (`memory` there is `&mut GuestMemory` and reborrows as `&GuestMemory`.)
+/// Draining at that point feeds/bumps every plane queued by writeback
+/// returns earlier in the same slice before the fence pump and the
+/// `present_display_planes_with_memory` snapshot sample them.
+// Dead until the PresentX call site above is wired (outside this file).
+#[allow(dead_code)]
+pub(crate) fn drain_bink_writeback_spans_locked(
+    graphics: &mut crate::graphics::GraphicsContext,
+    memory: &GuestMemory,
+) -> Vec<crate::graphics::GraphicsHandle> {
+    let queued = BINK_WRITEBACK_SPANS.with(|queue| !queue.borrow().is_empty());
+    if !queued {
+        return Vec::new();
+    }
+    let spans = take_bink_writeback_spans();
+    apply_bink_writeback_spans(graphics, memory, &spans)
+}
+
 /// Apply queued/fresh Bink plane spans to a graphics context: each span
 /// first feeds its plane address through
 /// [`crate::graphics::GraphicsContext::feed_bink_plane`] against
@@ -1211,8 +1259,10 @@ pub(crate) fn drain_bink_writeback_spans(
 /// `GraphicsContext` (it lives behind the services layer), so this cannot
 /// be invoked synchronously at the return watch. The watch therefore
 /// queues spans for the scheduler-turn drain
-/// ([`drain_bink_writeback_spans`]), from both the interpreter step and
-/// DBT dispatcher block entries.
+/// ([`drain_bink_writeback_spans`]) and, at a PresentX/service entry that
+/// already holds the graphics lock,
+/// [`drain_bink_writeback_spans_locked`], from both the interpreter step
+/// and DBT dispatcher block entries.
 pub(crate) fn apply_bink_writeback_spans(
     graphics: &mut crate::graphics::GraphicsContext,
     memory: &GuestMemory,
@@ -1227,11 +1277,12 @@ pub(crate) fn apply_bink_writeback_spans(
 }
 
 /// Capped diagnostic for a writeback return that queued no planes: print
-/// the three snapshot gates (read-only, same offsets as
+/// the snapshot fields (read-only, same offsets as
 /// [`snapshot_bink_writeback_planes`]) plus the raw present-plane count
-/// the selected set would have contributed had the gates passed, so a
-/// `present_planes=0` return names its failing gate instead of staying
-/// blind. First eight empty returns only; never faults the guest.
+/// across all sets < 3, so a `present_planes=0` return names its failing
+/// condition instead of staying blind. Only `no_textures` is a gate now;
+/// `state` and `set` are printed as diagnostics (neither drops planes).
+/// First eight empty returns only; never faults the guest.
 fn bink_writeback_gate_trace(memory: &GuestMemory, player: u64) {
     static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 8 {
@@ -1240,13 +1291,14 @@ fn bink_writeback_gate_trace(memory: &GuestMemory, player: u64) {
     let no_textures = bink_read_u8(memory, player, BINK_PLAYER_NO_TEXTURES_OFFSET);
     let state = bink_read_u8(memory, player, BINK_PLAYER_STATE_OFFSET);
     let set = bink_read_u32(memory, player, BINK_PLAYER_SET_OFFSET);
-    let raw_present_planes = match set.filter(|set| *set < 3) {
-        Some(set) => {
-            let set_base = player
-                .checked_add(BINK_PLAYER_SETS_OFFSET)
-                .and_then(|base| base.checked_add(u64::from(set) * BINK_SET_STRIDE));
-            let mut raw = 0u64;
-            if let Some(set_base) = set_base {
+    let raw_present_planes = {
+        let sets_base = player.checked_add(BINK_PLAYER_SETS_OFFSET);
+        let mut raw = 0u64;
+        if let Some(sets_base) = sets_base {
+            for set_index in 0..3u64 {
+                let Some(set_base) = sets_base.checked_add(set_index * BINK_SET_STRIDE) else {
+                    continue;
+                };
                 for plane in 0..BINK_PLANES_PER_SET {
                     let Some(desc) = set_base.checked_add(plane * BINK_PLANE_STRIDE) else {
                         continue;
@@ -1263,9 +1315,8 @@ fn bink_writeback_gate_trace(memory: &GuestMemory, player: u64) {
                     }
                 }
             }
-            raw
         }
-        None => 0,
+        raw
     };
     eprintln!(
         "[bink-writeback-gates] player={player:#x} no_textures={no_textures:?} \
@@ -2069,6 +2120,80 @@ pub(crate) fn guest_null_dispatch_sightings_for_test(
 /// through `instructions_executed` — so the threshold lives here.
 const INTERPRETER_WAIT_HINT_MIN_INSTRUCTIONS: usize = 64;
 
+/// Slots in the interpreter's direct-mapped decoded-instruction cache
+/// (see `Interpreter::decode_cache`).
+const DECODE_CACHE_ENTRIES: usize = 256;
+
+/// One cached decode: the instruction at `rip` plus the exact source
+/// bytes (`bytes[..len]`, at most the 15-byte maximum instruction length)
+/// it was decoded from. A lookup replays `insn` only when the current
+/// bytes at `rip` still memcmp-equal `bytes[..len]`, so self-modifying
+/// code is re-decoded rather than served a stale decode.
+#[derive(Clone, Copy, Debug)]
+struct DecodedInsnCacheEntry {
+    rip: u64,
+    insn: crate::x86_decode::Insn,
+    bytes: [u8; 15],
+    len: u8,
+}
+
+/// Value mask of an operand of `size` bytes. Mirrors `x86_exec::mask`
+/// (private there); `Interpreter::fast_reg_op` calls only with
+/// `size` in 1, 2, 4, 8, where the shift cannot overflow. The
+/// differential tests (`fast_reg_op_tests`) pin this against
+/// `x86_exec::execute` on identical machine state.
+fn fast_mask(size: u8) -> u64 {
+    u64::MAX >> (64 - 8 * u32::from(size))
+}
+
+fn fast_sign_bit(size: u8) -> u64 {
+    1 << (8 * u32::from(size) - 1)
+}
+
+/// Sign-extend `value` from `size` bytes, mirroring `x86_exec`.
+fn fast_sign_extend(value: u64, size: u8) -> u64 {
+    let shift = 64 - 8 * u32::from(size);
+    ((value << shift) as i64 >> shift) as u64
+}
+
+/// ZF, SF and PF of a result, mirroring `x86_exec::result_flags`
+/// (it deliberately leaves AF alone; logic ops keep the old AF,
+/// exactly as `x86_exec::execute` does).
+fn fast_result_flags(flags: &mut RFlags, value: u64, size: u8) {
+    flags.zf = value & fast_mask(size) == 0;
+    flags.sf = value & fast_sign_bit(size) != 0;
+    flags.pf = (value as u8).count_ones().is_multiple_of(2);
+}
+
+/// `a + b + carry` with every arithmetic flag, mirroring
+/// `x86_exec::add` formula for formula.
+fn fast_add(a: u64, b: u64, carry: bool, size: u8) -> (u64, RFlags) {
+    let wide = u128::from(a) + u128::from(b) + u128::from(carry);
+    let value = wide as u64 & fast_mask(size);
+    let mut flags = RFlags {
+        cf: wide > u128::from(fast_mask(size)),
+        of: (a ^ value) & (b ^ value) & fast_sign_bit(size) != 0,
+        af: (a ^ b ^ value) & 0x10 != 0,
+        ..RFlags::default()
+    };
+    fast_result_flags(&mut flags, value, size);
+    (value, flags)
+}
+
+/// `a - b - borrow` with every arithmetic flag, mirroring
+/// `x86_exec::sub` formula for formula.
+fn fast_sub(a: u64, b: u64, borrow: bool, size: u8) -> (u64, RFlags) {
+    let value = a.wrapping_sub(b).wrapping_sub(u64::from(borrow)) & fast_mask(size);
+    let mut flags = RFlags {
+        cf: u128::from(a) < u128::from(b) + u128::from(borrow),
+        of: (a ^ b) & (a ^ value) & fast_sign_bit(size) != 0,
+        af: (a ^ b ^ value) & 0x10 != 0,
+        ..RFlags::default()
+    };
+    fast_result_flags(&mut flags, value, size);
+    (value, flags)
+}
+
 /// Bounded software interpreter for x86-64 instructions.
 pub struct Interpreter<'a> {
     pub cpu: CpuState,
@@ -2085,6 +2210,19 @@ pub struct Interpreter<'a> {
     pub watch_last_value: u32,
     pub watch_prev_rip: u64,
     pub watch_logs: u32,
+    /// Latched at construction: `true` when no RIP-watch address is
+    /// configured (`XENORA_RIP_WATCH` unset or empty), so `step` skips
+    /// the per-instruction watch lookup entirely in the common case.
+    pub rip_watch_empty: bool,
+    /// Latched at construction from [`bink_writeback_watch_enabled`]:
+    /// mirrors the atomic gate into a plain field so `step` does not
+    /// load the atomic (or re-probe the env latch) per instruction.
+    pub bink_watch_enabled: bool,
+    /// Direct-mapped decoded-instruction cache: 256 slots keyed by
+    /// `(rip >> 2) & 255`. An entry is reused only when its `rip`
+    /// matches and the current `instruction_bytes` slice memcmp-equals
+    /// the stored source bytes (SMC-safe; see `DecodedInsnCacheEntry`).
+    decode_cache: [Option<DecodedInsnCacheEntry>; DECODE_CACHE_ENTRIES],
 }
 
 impl<'a> Interpreter<'a> {
@@ -2106,6 +2244,12 @@ impl<'a> Interpreter<'a> {
                 parse("XENORA_WRITE_WATCH_REL", 0),
             )
         });
+        // Latched diagnostic gates: read once here instead of on every
+        // stepped instruction. The RIP-watch list is process-latched
+        // inside `rip_watch_addresses`; the Bink gate mirrors its
+        // atomic behind `bink_writeback_watch_enabled`.
+        let rip_watch_empty = Self::rip_watch_addresses().is_empty();
+        let bink_watch_enabled = bink_writeback_watch_enabled();
         Self {
             cpu,
             memory,
@@ -2117,12 +2261,71 @@ impl<'a> Interpreter<'a> {
             watch_last_value: 0,
             watch_prev_rip: 0,
             watch_logs: 0,
+            rip_watch_empty,
+            bink_watch_enabled,
+            decode_cache: [None; DECODE_CACHE_ENTRIES],
+        }
+    }
+
+    /// Configured RIP-watch addresses (`XENORA_RIP_WATCH=0x...,0x...`
+    /// runtime VAs, diagnostic), parsed once per process and sorted for
+    /// `binary_search`. Latched here (rather than in `step`) so
+    /// [`Interpreter::new`] can record emptiness in `rip_watch_empty`
+    /// and `step` can skip the lookup when no address is armed.
+    fn rip_watch_addresses() -> &'static [u64] {
+        static RIP_WATCH: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+        RIP_WATCH.get_or_init(|| {
+            let mut addrs: Vec<u64> = std::env::var("XENORA_RIP_WATCH")
+                .map(|v| {
+                    v.split(',')
+                        .filter_map(|s| {
+                            u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            addrs.sort_unstable();
+            addrs
+        })
+    }
+
+    /// RIP execution watch body (`XENORA_RIP_WATCH=0x...,0x...` runtime
+    /// VAs, diagnostic), outlined cold so `step`'s hot path carries
+    /// only the latched-empty check: log the first hits per watched
+    /// address with the caller return address read from `[rsp]`.
+    #[cold]
+    #[inline(never)]
+    fn rip_watch_poll(&self) {
+        static RIP_COUNTS: std::sync::OnceLock<Vec<std::sync::atomic::AtomicU32>> =
+            std::sync::OnceLock::new();
+        let watch = Self::rip_watch_addresses();
+        if let Ok(i) = watch.binary_search(&self.cpu.rip) {
+            let counts = RIP_COUNTS.get_or_init(|| {
+                watch
+                    .iter()
+                    .map(|_| std::sync::atomic::AtomicU32::new(0))
+                    .collect()
+            });
+            let n = counts[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 4 {
+                let rsp = self.cpu.get(Register::Rsp);
+                let ret = self.memory.read_u64(rsp).unwrap_or(0);
+                eprintln!(
+                    "[rip-watch] hit={:#x} n={} teb={:#x} ret={:#x}",
+                    self.cpu.rip, n, self.cpu.gs_base, ret
+                );
+            }
         }
     }
 
     /// Poll the armed watchpoint VA for a value change since the last
     /// instruction and log the writer (previous RIP + thread TEB).
-    /// Runs only when `XENORA_WRITE_WATCH_GLOBAL` is set.
+    /// Runs only when `XENORA_WRITE_WATCH_GLOBAL` is set. Outlined
+    /// cold: the body is large diagnostic machinery (multi-field and
+    /// scan modes) that must not inflate `step`'s hot footprint; the
+    /// call site already gates on the latched `watch_global != 0`.
+    #[cold]
+    #[inline(never)]
     fn watch_poll(&mut self) {
         if self.watch_global != 0 {
             // One-shot liveness marker per process (diagnostic only).
@@ -2154,7 +2357,26 @@ impl<'a> Interpreter<'a> {
         });
         if fields_mode {
             use std::sync::atomic::{AtomicU64, Ordering};
-            static LAST: [AtomicU64; 7] = [
+            static LAST: [AtomicU64; 26] = [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
                 AtomicU64::new(0),
                 AtomicU64::new(0),
                 AtomicU64::new(0),
@@ -2164,8 +2386,7 @@ impl<'a> Interpreter<'a> {
                 AtomicU64::new(0),
             ];
             static LAST_OWNER_F: AtomicU64 = AtomicU64::new(0);
-            static LOG_COUNT_F: std::sync::atomic::AtomicU32 =
-                std::sync::atomic::AtomicU32::new(0);
+            static LOG_COUNT_F: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let read_field = |off: u64, wide: bool| -> Option<u64> {
                 if wide {
                     self.memory.read_u64(owner + off).ok()
@@ -2175,7 +2396,7 @@ impl<'a> Interpreter<'a> {
                     self.memory.read_u32(owner + off).ok().map(u64::from)
                 }
             };
-            const FIELD_DEFS: [(u64, bool); 7] = [
+            const FIELD_DEFS: [(u64, bool); 26] = [
                 (0x0c, false),
                 (0x10, true),
                 (0x1c, false),
@@ -2183,17 +2404,32 @@ impl<'a> Interpreter<'a> {
                 (0x40, true),
                 (0x88, true),
                 (0x90, false),
+                (0x44c, false),
+                (0x450, true),
+                (0x45c, false),
+                (0x460, true),
+                (0x468, true),
+                (0x7c, false),
+                (0x80, true),
+                (0x5e, false),
+                (0x70, false),
+                (0x128, true),
+                (0x168, true),
+                (0x1c8, true),
+                (0x208, true),
+                (0xc8, true),
+                (0x470, false),
+                (0x2ac, false),
+                (0x2b0, true),
+                (0x78, false),
+                (0x2a8, true),
             ];
             let prev_owner = LAST_OWNER_F.load(Ordering::Relaxed);
             if owner != prev_owner {
                 if LOG_COUNT_F.fetch_add(1, Ordering::Relaxed) < 1024 {
                     eprintln!(
                         "[write-watch-fields] teb={:#x} prev_rip={:#x} cur_rip={:#x} owner={:#x}->{:#x}",
-                        self.cpu.gs_base,
-                        self.watch_prev_rip,
-                        self.cpu.rip,
-                        prev_owner,
-                        owner
+                        self.cpu.gs_base, self.watch_prev_rip, self.cpu.rip, prev_owner, owner
                     );
                 }
                 LAST_OWNER_F.store(owner, Ordering::Relaxed);
@@ -2236,10 +2472,8 @@ impl<'a> Interpreter<'a> {
             if scan_mode {
                 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
                 static TICK: AtomicU64 = AtomicU64::new(0);
-                static SEEN_DESC: [AtomicBool; 512] =
-                    [const { AtomicBool::new(false) }; 512];
-                static SEEN_BIG: [AtomicBool; 512] =
-                    [const { AtomicBool::new(false) }; 512];
+                static SEEN_DESC: [AtomicBool; 512] = [const { AtomicBool::new(false) }; 512];
+                static SEEN_BIG: [AtomicBool; 512] = [const { AtomicBool::new(false) }; 512];
                 if TICK.fetch_add(1, Ordering::Relaxed) % 4096 == 0 {
                     fn scan_vec(
                         mem: &GuestMemory,
@@ -2270,9 +2504,7 @@ impl<'a> Interpreter<'a> {
                             }
                             let key = mem.read_u16(elem + 0xa0).unwrap_or(0);
                             let tab = mem.read_u64(elem + 0xa8).unwrap_or(0);
-                            if (key != 0 || tab != 0)
-                                && !seen[idx].swap(true, Ordering::Relaxed)
-                            {
+                            if (key != 0 || tab != 0) && !seen[idx].swap(true, Ordering::Relaxed) {
                                 eprintln!(
                                     "[write-watch-scan] {} idx={} elem={:#x} key={:#x} tab={:#x} teb={:#x} prev_rip={:#x} cur_rip={:#x}",
                                     label, idx, elem, key, tab, teb, prev_rip, cur_rip
@@ -2313,12 +2545,9 @@ impl<'a> Interpreter<'a> {
         // Transition tracking is process-global: interpreter instances
         // are created per slice, so per-instance state would log the
         // same first poll on every slice.
-        static LAST_OWNER: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(0);
-        static LAST_VALUE: std::sync::atomic::AtomicU32 =
-            std::sync::atomic::AtomicU32::new(0);
-        static LOG_COUNT: std::sync::atomic::AtomicU32 =
-            std::sync::atomic::AtomicU32::new(0);
+        static LAST_OWNER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static LAST_VALUE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        static LOG_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let last_owner = LAST_OWNER.load(std::sync::atomic::Ordering::Relaxed);
         let last_value = LAST_VALUE.load(std::sync::atomic::Ordering::Relaxed);
         if owner != last_owner || value != last_value {
@@ -2338,6 +2567,183 @@ impl<'a> Interpreter<'a> {
             LAST_OWNER.store(owner, std::sync::atomic::Ordering::Relaxed);
             LAST_VALUE.store(value, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    /// Fast path for the common register-only integer ops, bypassing
+    /// `x86_exec::execute`'s full dispatch for forms that cannot
+    /// touch memory: MOV (reg/reg and reg/imm32), the logic ops,
+    /// ADD/ADC/SUB/SBB/CMP, INC/DEC/NEG/NOT and MOVZX/MOVSX/MOVSXD
+    /// with a register source/destination, plus NOP. Semantics are
+    /// `x86_exec::execute`'s, mirrored arm for arm (same
+    /// `read_reg`/`write_reg`, same flag formulas via the `fast_*`
+    /// helpers above, same next-RIP advance); the `fast_reg_op_tests`
+    /// differential tests pin fast vs. `execute` on identical state.
+    ///
+    /// Returns `None` — and `step` falls back to `x86_exec::execute`
+    /// unchanged — for anything with a memory operand, a VEX or LOCK
+    /// or REP prefix, an operand size outside 1/2/4/8 bytes, or an op
+    /// not listed above. The applicability check runs before any
+    /// state (including the DBT watch hook `execute` performs first)
+    /// so a declined insn is executed by `execute` exactly once,
+    /// watch included. Handled ops return `Ok(None)` with RIP past
+    /// the insn, the same shape `execute` returns for them.
+    fn fast_reg_op(
+        &mut self,
+        insn: &crate::x86_decode::Insn,
+    ) -> Option<Result<Option<ExitReason>, ExitReason>> {
+        use crate::x86_decode::{Encoding, RmOperand};
+        use crate::x86_exec::{read_reg, write_reg};
+        use crate::x86_table::Op;
+
+        let size = insn.size;
+        let size_ok = matches!(size, 1 | 2 | 4 | 8);
+        let rm_size_ok = matches!(insn.rm_size, 1 | 2 | 4 | 8);
+        let rm_reg = match insn.rm {
+            Some(RmOperand::Reg(reg)) => Some(reg),
+            _ => None,
+        };
+        let applies = insn.vex.is_none()
+            && !insn.lock
+            && !insn.rep
+            && !insn.repne
+            && (match insn.op {
+                Op::Nop => true,
+                Op::Mov => match insn.encoding {
+                    Encoding::RmReg | Encoding::RegRm | Encoding::RmImm => {
+                        rm_reg.is_some() && size_ok && rm_size_ok
+                    }
+                    Encoding::OpRegImm => size_ok,
+                    _ => false,
+                },
+                Op::Add
+                | Op::Adc
+                | Op::Sub
+                | Op::Sbb
+                | Op::Cmp
+                | Op::And
+                | Op::Or
+                | Op::Xor
+                | Op::Test => {
+                    matches!(insn.encoding, Encoding::RmReg | Encoding::RegRm)
+                        && rm_reg.is_some()
+                        && size_ok
+                        && rm_size_ok
+                }
+                Op::Inc | Op::Dec | Op::Neg | Op::Not => {
+                    rm_reg.is_some() && size_ok && rm_size_ok
+                }
+                Op::Movzx | Op::Movsx | Op::Movsxd => {
+                    rm_reg.is_some() && size_ok && rm_size_ok
+                }
+                _ => false,
+            });
+        if !applies {
+            return None;
+        }
+        // Same first statement `x86_exec::execute` performs, held for
+        // the (register-only) execution so PC-watch recording parity
+        // is preserved; no memory access happens on this path.
+        let _watch = crate::dbt::watch_instruction(insn.rip);
+        let cpu = &mut self.cpu;
+        match insn.op {
+            Op::Nop => {}
+            Op::Mov => match insn.encoding {
+                Encoding::RmReg => {
+                    let value = read_reg(cpu, insn.reg, size);
+                    write_reg(cpu, rm_reg?, insn.rm_size, value);
+                }
+                Encoding::RegRm => {
+                    let value = read_reg(cpu, rm_reg?, insn.rm_size);
+                    write_reg(cpu, insn.reg, size, value);
+                }
+                Encoding::OpRegImm => write_reg(cpu, insn.reg, size, insn.imm),
+                _ => write_reg(cpu, rm_reg?, insn.rm_size, insn.imm & fast_mask(size)),
+            },
+            Op::And | Op::Or | Op::Xor | Op::Test => {
+                let (a, b) = match insn.encoding {
+                    Encoding::RmReg => (
+                        read_reg(cpu, rm_reg?, insn.rm_size),
+                        read_reg(cpu, insn.reg, size),
+                    ),
+                    _ => (
+                        read_reg(cpu, insn.reg, size),
+                        read_reg(cpu, rm_reg?, insn.rm_size),
+                    ),
+                };
+                let value = match insn.op {
+                    Op::Or => a | b,
+                    Op::Xor => a ^ b,
+                    _ => a & b,
+                };
+                if insn.op != Op::Test {
+                    match insn.encoding {
+                        Encoding::RegRm => write_reg(cpu, insn.reg, size, value),
+                        _ => write_reg(cpu, rm_reg?, insn.rm_size, value),
+                    }
+                }
+                cpu.flags.cf = false;
+                cpu.flags.of = false;
+                fast_result_flags(&mut cpu.flags, value, size);
+            }
+            Op::Add | Op::Adc | Op::Sub | Op::Sbb | Op::Cmp => {
+                let (a, b) = match insn.encoding {
+                    Encoding::RmReg => (
+                        read_reg(cpu, rm_reg?, insn.rm_size),
+                        read_reg(cpu, insn.reg, size),
+                    ),
+                    _ => (
+                        read_reg(cpu, insn.reg, size),
+                        read_reg(cpu, rm_reg?, insn.rm_size),
+                    ),
+                };
+                let carry = cpu.flags.cf;
+                let (value, flags) = match insn.op {
+                    Op::Add => fast_add(a, b, false, size),
+                    Op::Adc => fast_add(a, b, carry, size),
+                    Op::Sbb => fast_sub(a, b, carry, size),
+                    _ => fast_sub(a, b, false, size),
+                };
+                if insn.op != Op::Cmp {
+                    match insn.encoding {
+                        Encoding::RegRm => write_reg(cpu, insn.reg, size, value),
+                        _ => write_reg(cpu, rm_reg?, insn.rm_size, value),
+                    }
+                }
+                cpu.flags = flags;
+            }
+            Op::Inc | Op::Dec => {
+                let a = read_reg(cpu, rm_reg?, insn.rm_size);
+                let (value, mut flags) = if insn.op == Op::Inc {
+                    fast_add(a, 1, false, size)
+                } else {
+                    fast_sub(a, 1, false, size)
+                };
+                write_reg(cpu, rm_reg?, insn.rm_size, value);
+                flags.cf = cpu.flags.cf;
+                cpu.flags = flags;
+            }
+            Op::Neg => {
+                let a = read_reg(cpu, rm_reg?, insn.rm_size);
+                let (value, flags) = fast_sub(0, a, false, size);
+                write_reg(cpu, rm_reg?, insn.rm_size, value);
+                cpu.flags = flags;
+            }
+            Op::Not => {
+                let a = read_reg(cpu, rm_reg?, insn.rm_size);
+                write_reg(cpu, rm_reg?, insn.rm_size, !a & fast_mask(size));
+            }
+            Op::Movzx => {
+                let value = read_reg(cpu, rm_reg?, insn.rm_size);
+                write_reg(cpu, insn.reg, size, value);
+            }
+            Op::Movsx | Op::Movsxd => {
+                let value = fast_sign_extend(read_reg(cpu, rm_reg?, insn.rm_size), insn.rm_size);
+                write_reg(cpu, insn.reg, size, value);
+            }
+            _ => return None,
+        }
+        cpu.rip = insn.next_rip();
+        Some(Ok(None))
     }
 
     /// Run interpreter until halt, error, or instruction budget limit.
@@ -2408,68 +2814,69 @@ impl<'a> Interpreter<'a> {
     pub fn step(&mut self) -> Result<Option<ExitReason>, ExitReason> {
         // Write-watchpoint poll (diagnostic; inert unless armed):
         // catches the previous instruction's store landing on the
-        // watched VA with this instruction's RIP as prev_rip.
-        self.watch_poll();
+        // watched VA with this instruction's RIP as prev_rip. Gated on
+        // the latched field here so the call (and its entry checks)
+        // costs nothing when `XENORA_WRITE_WATCH_GLOBAL` is unset.
+        if self.watch_global != 0 {
+            self.watch_poll();
+        }
         self.watch_prev_rip = self.cpu.rip;
         // RIP execution watch (`XENORA_RIP_WATCH=0x...,0x...` runtime
         // VAs, diagnostic): log the first hits per watched address
-        // with the caller return address read from `[rsp]`.
-        {
-            static RIP_WATCH: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
-            static RIP_COUNTS: std::sync::OnceLock<
-                Vec<std::sync::atomic::AtomicU32>,
-            > = std::sync::OnceLock::new();
-            let watch = RIP_WATCH.get_or_init(|| {
-                let mut addrs: Vec<u64> = std::env::var("XENORA_RIP_WATCH")
-                    .map(|v| {
-                        v.split(',')
-                            .filter_map(|s| {
-                                u64::from_str_radix(
-                                    s.trim().trim_start_matches("0x"),
-                                    16,
-                                )
-                                .ok()
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                addrs.sort_unstable();
-                addrs
-            });
-            if !watch.is_empty() {
-                if let Ok(i) = watch.binary_search(&self.cpu.rip) {
-                    let counts = RIP_COUNTS.get_or_init(|| {
-                        watch
-                            .iter()
-                            .map(|_| std::sync::atomic::AtomicU32::new(0))
-                            .collect()
-                    });
-                    let n = counts[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if n < 4 {
-                        let rsp = self.cpu.get(Register::Rsp);
-                        let ret = self.memory.read_u64(rsp).unwrap_or(0);
-                        eprintln!(
-                            "[rip-watch] hit={:#x} n={} teb={:#x} ret={:#x}",
-                            self.cpu.rip, n, self.cpu.gs_base, ret
-                        );
-                    }
-                }
-            }
+        // with the caller return address read from `[rsp]`. Skipped
+        // entirely when the address list latched empty at construction.
+        if !self.rip_watch_empty {
+            self.rip_watch_poll();
         }
-        if bink_writeback_watch_enabled() {
+        if self.bink_watch_enabled {
             bink_writeback_before_block(&self.cpu, self.memory);
         }
         let rip = self.cpu.rip;
         // When a dense executable region holds a maximum-length instruction
         // at RIP, fetch from its slice instead of rescanning the region
         // table for every byte; the bytewise path is unchanged otherwise.
+        // The slice path consults the direct-mapped decode cache first
+        // (256 slots, keyed by `(rip >> 2) & 255`): an entry replays only
+        // when its RIP matches and the current slice bytes memcmp-equal
+        // the stored source bytes for the cached length, so a
+        // self-modifying store to this instruction misses and re-decodes
+        // (no epoch needed). Decode failures are never cached.
+        let slot = ((rip >> 2) & (DECODE_CACHE_ENTRIES as u64 - 1)) as usize;
         let decoded = if let Some(code) = self.memory.instruction_bytes(rip) {
-            decode(rip, |address| {
-                let index = address.wrapping_sub(rip) as usize;
-                code.get(index)
-                    .copied()
-                    .ok_or(MemoryError::UnmappedAddress(address))
-            })
+            let hit = match self.decode_cache[slot] {
+                Some(entry) if entry.rip == rip => {
+                    let len = entry.len as usize;
+                    (len != 0 && code.get(..len) == Some(&entry.bytes[..len])).then_some(entry.insn)
+                }
+                _ => None,
+            };
+            match hit {
+                Some(insn) => Ok(insn),
+                None => {
+                    let decoded = decode(rip, |address| {
+                        let index = address.wrapping_sub(rip) as usize;
+                        code.get(index)
+                            .copied()
+                            .ok_or(MemoryError::UnmappedAddress(address))
+                    });
+                    if let Ok(insn) = decoded {
+                        let len = insn.len as usize;
+                        if len != 0 && len <= 15 {
+                            if let Some(source) = code.get(..len) {
+                                let mut bytes = [0u8; 15];
+                                bytes[..len].copy_from_slice(source);
+                                self.decode_cache[slot] = Some(DecodedInsnCacheEntry {
+                                    rip,
+                                    insn,
+                                    bytes,
+                                    len: insn.len,
+                                });
+                            }
+                        }
+                    }
+                    decoded
+                }
+            }
         } else {
             let memory = &*self.memory;
             decode(rip, |address| memory.fetch_instruction_byte(address))
@@ -2488,7 +2895,13 @@ impl<'a> Interpreter<'a> {
                 return Err(reason);
             }
         };
-        let outcome = x86_exec::execute(&mut self.cpu, self.memory, &insn);
+        // Register-only integer ops take the fast path (see
+        // `fast_reg_op`); everything else falls back to the full
+        // `x86_exec` dispatch unchanged.
+        let outcome = match self.fast_reg_op(&insn) {
+            Some(outcome) => outcome,
+            None => x86_exec::execute(&mut self.cpu, self.memory, &insn),
+        };
         // Null-object dispatch refusal (see `step` doc and
         // `observe_guest_null_dispatch`): only after a committed control
         // transfer to 0, only for Call/Jmp/Ret, and only when 0 is not
@@ -2654,11 +3067,230 @@ mod wait_hint_tests {
 }
 
 #[cfg(test)]
+mod fast_reg_op_tests {
+    use super::{CpuState, ExitReason, Interpreter, RFlags};
+    use crate::Register;
+    use crate::memory::{GuestMemory, MemoryPermissions};
+    use crate::x86_decode::decode;
+
+    const CODE_BASE: u64 = 0x3_0000;
+    const STACK_BASE: u64 = 0x8000_0000;
+
+    fn memory_with_code(code: &[u8]) -> GuestMemory {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(
+                CODE_BASE,
+                0x1000,
+                MemoryPermissions::READ_WRITE_EXECUTE,
+                code,
+            )
+            .expect("code region");
+        memory
+            .map_region(STACK_BASE, 0x10000, MemoryPermissions::READ_WRITE)
+            .expect("stack region");
+        memory
+    }
+
+    /// Distinct register patterns (sign bits and varied low bytes set)
+    /// so every size/partial-write path reads different source bits.
+    fn setup_cpu(all_flags: bool) -> CpuState {
+        let mut cpu = CpuState::new(CODE_BASE, STACK_BASE + 0x8000);
+        cpu.gpr = [
+            0x7FFF_FFFF_FFFF_FFFF,
+            0xABCD_EF01_2345_6789,
+            0x8000_0000_0000_0001,
+            1,
+            cpu.gpr[Register::Rsp as usize],
+            0x00FF_00FF_00FF_00FF,
+            0x1234_5678_9ABC_DEF0,
+            0xFFFF_FFFF_FFFF_FFFF,
+            0x8000_8080_8080_8080,
+            2,
+            0x0F0F_0F0F_0F0F_0F0F,
+            0xDEAD_BEEF_CAFE_BABE,
+            0x1111_2222_3333_4444,
+            0x5555_6666_7777_8888,
+            0x9999_AAAA_BBBB_CCCC,
+            0x7FFF_8000_7FFF_8000,
+        ];
+        if all_flags {
+            cpu.flags = RFlags {
+                cf: true,
+                zf: true,
+                sf: true,
+                of: true,
+                pf: true,
+                af: true,
+            };
+        }
+        cpu
+    }
+
+    /// Run one reg-only insn through the fast path and through
+    /// `x86_exec::execute` on clones of the same machine state;
+    /// the resulting full CPU states (registers, RIP, flags) and
+    /// the `Ok(None)` outcome must be identical, and the fast path
+    /// must have taken the insn.
+    fn assert_fast_matches_execute(bytes: &[u8], all_flags: bool) {
+        let cpu = setup_cpu(all_flags);
+        let mut fast_memory = memory_with_code(bytes);
+        let insn = decode(CODE_BASE, |address| {
+            fast_memory.fetch_instruction_byte(address)
+        })
+        .expect("test bytes decode");
+        let mut interp = Interpreter::new(cpu.clone(), &mut fast_memory, 16);
+        let fast_outcome = interp.fast_reg_op(&insn);
+        assert_eq!(
+            fast_outcome,
+            Some(Ok(None)),
+            "fast path must take {bytes:02x?} (op {:?})",
+            insn.op
+        );
+
+        let mut exec_memory = memory_with_code(bytes);
+        let mut exec_cpu = cpu;
+        let exec_outcome = crate::x86_exec::execute(&mut exec_cpu, &mut exec_memory, &insn);
+        assert_eq!(exec_outcome, Ok(None));
+        assert_eq!(
+            interp.cpu, exec_cpu,
+            "fast vs execute diverged on {bytes:02x?} all_flags={all_flags}"
+        );
+    }
+
+    fn modrm(reg: u8, rm: u8) -> u8 {
+        0xC0 | (reg << 3) | rm
+    }
+
+    /// (name, bytes) for every fast-path arm family: MOV reg/reg and
+    /// reg/imm at 8/16/32/64-bit, high-byte regs, extended regs,
+    /// logic, arithmetic (incl. carry forms), inc/dec/neg/not, and
+    /// the movzx/movsx/movsxd widenings.
+    fn reg_op_cases() -> Vec<(&'static str, Vec<u8>)> {
+        const RAX: u8 = 0;
+        const RCX: u8 = 1;
+        const RDX: u8 = 2;
+        const RBX: u8 = 3;
+        vec![
+            ("mov rax,rbx 64", vec![0x48, 0x89, modrm(RBX, RAX)]),
+            ("mov ecx,edx 32", vec![0x8B, modrm(RCX, RDX)]),
+            ("mov ax,cx 16", vec![0x66, 0x89, modrm(RCX, RAX)]),
+            ("mov ah,cl 8-high", vec![0x88, 0xCC]),
+            ("mov al,bl 8", vec![0x88, modrm(RBX, RAX)]),
+            (
+                "mov r8,rbx 64",
+                vec![0x49, 0x89, modrm(RBX, RAX)], // REX.W+B: rm=r8
+            ),
+            (
+                "mov eax,imm32 opcode",
+                vec![0xB8, 0x78, 0x56, 0x34, 0x12],
+            ),
+            (
+                "mov rax,imm32 sign-ext",
+                vec![0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF],
+            ),
+            ("xor eax,eax", vec![0x33, modrm(RAX, RAX)]),
+            ("xor r8,r8 64", vec![0x4D, 0x33, 0xC0]),
+            ("xor rax,rbx 64", vec![0x48, 0x33, modrm(RBX, RAX)]),
+            ("add rax,rbx 64", vec![0x48, 0x01, modrm(RBX, RAX)]),
+            ("add al,cl 8", vec![0x02, modrm(RAX, RCX)]),
+            ("adc rax,rbx 64", vec![0x48, 0x11, modrm(RBX, RAX)]),
+            ("sub rax,rbx 64", vec![0x48, 0x29, modrm(RBX, RAX)]),
+            ("sbb rbx,rax 64", vec![0x48, 0x1B, modrm(RAX, RBX)]),
+            ("cmp rax,rbx 64", vec![0x48, 0x39, modrm(RBX, RAX)]),
+            ("cmp ax,cx 16", vec![0x66, 0x39, modrm(RCX, RAX)]),
+            ("and rax,rbx 64", vec![0x48, 0x21, modrm(RBX, RAX)]),
+            ("or edx,ecx 32", vec![0x09, modrm(RCX, RDX)]),
+            ("test rax,rbx 64", vec![0x48, 0x85, modrm(RBX, RAX)]),
+            ("inc rax 64", vec![0x48, 0xFF, modrm(0, RAX)]),
+            ("dec rax 64", vec![0x48, 0xFF, modrm(1, RAX)]),
+            ("neg rax 64", vec![0x48, 0xF7, modrm(3, RAX)]),
+            ("not rax 64", vec![0x48, 0xF7, modrm(2, RAX)]),
+            (
+                "movzx rax,bl",
+                vec![0x48, 0x0F, 0xB6, modrm(RAX, RBX)],
+            ),
+            ("movzx eax,bl", vec![0x0F, 0xB6, modrm(RAX, RBX)]),
+            (
+                "movsx rax,bl",
+                vec![0x48, 0x0F, 0xBE, modrm(RAX, RBX)],
+            ),
+            (
+                "movsxd rax,ebx",
+                vec![0x48, 0x63, modrm(RAX, RBX)],
+            ),
+            ("nop via step only", vec![0x90]),
+        ]
+    }
+
+    #[test]
+    fn fast_reg_ops_match_execute_on_identical_state() {
+        for (name, bytes) in reg_op_cases() {
+            if name.contains("step only") {
+                continue;
+            }
+            for all_flags in [false, true] {
+                assert_fast_matches_execute(&bytes, all_flags);
+            }
+        }
+        // Extended-reg MOV source (REX.R): mov rax, r8 is
+        // 4C 89 C0-shaped; encode directly: REX.W+R=0x4C, 89,
+        // modrm reg=000 (+R -> r8), rm=rax(000) -> modrm 0xC0.
+        for all_flags in [false, true] {
+            assert_fast_matches_execute(&[0x4C, 0x89, 0xC0], all_flags);
+        }
+    }
+
+    #[test]
+    fn fast_path_declines_memory_operands_and_step_still_executes() {
+        // mov rax, [rbx]: memory source must decline the fast path
+        // (no watch side effect, cpu untouched) and execute via
+        // `x86_exec` through `step`.
+        let data_base = 0x4000_0000u64;
+        let mut memory = memory_with_code(&[0x48, 0x8B, 0x03, 0xF4]);
+        memory
+            .map_region(data_base, 0x1000, MemoryPermissions::READ_WRITE)
+            .expect("data region");
+        memory
+            .write_u64(data_base, 0x1122_3344_5566_7788)
+            .expect("data bytes");
+        let mut cpu = setup_cpu(false);
+        cpu.gpr[Register::Rbx as usize] = data_base;
+        let insn = decode(CODE_BASE, |address| memory.fetch_instruction_byte(address))
+            .expect("mov rax,[rbx] decodes");
+        let mut interp = Interpreter::new(cpu.clone(), &mut memory, 16);
+        assert_eq!(interp.fast_reg_op(&insn), None);
+        assert_eq!(interp.cpu, cpu, "declined fast path must not mutate");
+        let result = interp.run();
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(interp.cpu.get(Register::Rax), 0x1122_3344_5566_7788);
+    }
+
+    #[test]
+    fn nop_and_push_fall_through_step_correctly() {
+        // 90 (nop); 50 (push rax); 48 8B 0C 24? not needed: halt.
+        // push is not a fast-path op, so this also pins the fallback.
+        let mut memory = memory_with_code(&[0x90, 0x50, 0x58, 0xF4]);
+        let mut cpu = setup_cpu(false);
+        cpu.gpr[Register::Rax as usize] = 0xCAFE;
+        let rsp0 = cpu.get(Register::Rsp);
+        let mut interp = Interpreter::new(cpu, &mut memory, 16);
+        let result = interp.run();
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.instructions_executed, 4);
+        // push rax; pop rax restores both rax and rsp.
+        assert_eq!(interp.cpu.get(Register::Rax), 0xCAFE);
+        assert_eq!(interp.cpu.get(Register::Rsp), rsp0);
+    }
+}
+
+#[cfg(test)]
 mod bink_writeback_tests {
     use super::{
         BinkPlaneSpan, Interpreter, apply_bink_writeback_spans, bink_writeback_watch_enabled_value,
-        drain_bink_writeback_spans, force_bink_writeback_watch_enabled_for_test,
-        snapshot_bink_writeback_planes, take_bink_writeback_spans,
+        drain_bink_writeback_spans, drain_bink_writeback_spans_locked,
+        force_bink_writeback_watch_enabled_for_test, snapshot_bink_writeback_planes,
+        take_bink_writeback_spans,
     };
     use crate::cpu::{CpuState, ExitReason, Register};
     use crate::memory::{GuestMemory, MemoryPermissions};
@@ -2794,14 +3426,16 @@ mod bink_writeback_tests {
     }
 
     #[test]
-    fn snapshot_gates_fail_closed_in_order() {
-        // state != 9 (not playing): no planes, both via snapshot and watch.
+    fn snapshot_keeps_only_no_textures_gate() {
+        // State is diagnostic only (P1-3): a not-yet-playing player
+        // (state != 9) still snapshots its present planes, so an early
+        // feed is not dropped before the player reaches state 9.
         let memory = writeback_memory(8, true);
-        assert!(snapshot_bink_writeback_planes(&memory, PLAYER).is_empty());
+        assert_eq!(snapshot_bink_writeback_planes(&memory, PLAYER).len(), 2);
         let mut memory = writeback_memory(9, true);
         assert_eq!(snapshot_bink_writeback_planes(&memory, PLAYER).len(), 2);
         // State is a byte at +452: nonzero bytes at +453..455 do not
-        // change the playing gate.
+        // change the snapshot either way.
         memory
             .write_bytes(PLAYER + 452, &[9, 0xFF, 0x7F, 0xAB])
             .expect("state bytes");
@@ -2814,6 +3448,7 @@ mod bink_writeback_tests {
         assert_eq!(snapshot_bink_writeback_planes(&memory, PLAYER).len(), 1);
         memory.write_u32(plane0 + 8, 1).expect("alloc nonzero");
         assert_eq!(snapshot_bink_writeback_planes(&memory, PLAYER).len(), 2);
+        // `no_textures` remains the sanity gate: nonzero fails closed.
         memory
             .write_bytes(PLAYER + 408, &[1])
             .expect("no_textures on");
@@ -2821,9 +3456,102 @@ mod bink_writeback_tests {
         memory
             .write_bytes(PLAYER + 408, &[0])
             .expect("no_textures off");
+        // The current-set field is diagnostic only (P1-3): an
+        // out-of-range `set` no longer drops the snapshot; all sets
+        // < 3 are scanned instead (here only set 1 has present planes,
+        // and plane 0's alloc was restored above).
         memory.write_u32(PLAYER + 108, 3).expect("set 3");
-        assert!(snapshot_bink_writeback_planes(&memory, PLAYER).is_empty());
+        assert_eq!(snapshot_bink_writeback_planes(&memory, PLAYER).len(), 2);
         assert!(snapshot_bink_writeback_planes(&memory, 0).is_empty());
+    }
+
+    /// P1-3 (1): one snapshot covers every plane set < 3, not only the
+    /// set named by the player's current-set field — plane buffers in
+    /// sets 0 and 2 queue alongside the current set's planes (set-major,
+    /// then plane slot), even when the current-set field is out of range.
+    #[test]
+    fn snapshot_covers_all_plane_sets_not_only_current() {
+        const SET0_PLANE1_BUFFER: u64 = 0x630000;
+        const SET2_PLANE4_BUFFER: u64 = 0x640000;
+        let mut memory = writeback_memory(9, true);
+        for base in [SET0_PLANE1_BUFFER, SET2_PLANE4_BUFFER] {
+            memory
+                .map_region(base, 0x1000, MemoryPermissions::READ_WRITE)
+                .expect("extra plane buffer region");
+        }
+        // Set 0 plane 1 and set 2 plane 4 (descriptor: buffer@+0,
+        // alloc u64@+8, mirroring the fixture's plane helper).
+        let set0_plane1 = PLAYER + 112 + 16;
+        memory
+            .write_u64(set0_plane1, SET0_PLANE1_BUFFER)
+            .expect("set0 plane1 buffer");
+        memory
+            .write_u64(set0_plane1 + 8, ALLOC)
+            .expect("set0 plane1 alloc");
+        let set2_plane4 = PLAYER + 112 + 2 * 80 + 4 * 16;
+        memory
+            .write_u64(set2_plane4, SET2_PLANE4_BUFFER)
+            .expect("set2 plane4 buffer");
+        memory
+            .write_u64(set2_plane4 + 8, ALLOC)
+            .expect("set2 plane4 alloc");
+        // Current-set field points nowhere valid; it must not gate.
+        memory.write_u32(PLAYER + 108, 3).expect("set 3");
+        assert_eq!(
+            snapshot_bink_writeback_planes(&memory, PLAYER),
+            vec![
+                BinkPlaneSpan {
+                    address: SET0_PLANE1_BUFFER,
+                    len: 1,
+                    pitch: 0,
+                    plane: 1,
+                },
+                BinkPlaneSpan {
+                    address: PLANE0_BUFFER,
+                    len: 1,
+                    pitch: 1920,
+                    plane: 0,
+                },
+                BinkPlaneSpan {
+                    address: PLANE3_BUFFER,
+                    len: 1,
+                    pitch: 960,
+                    plane: 3,
+                },
+                BinkPlaneSpan {
+                    address: SET2_PLANE4_BUFFER,
+                    len: 1,
+                    pitch: 0,
+                    plane: 4,
+                },
+            ]
+        );
+    }
+
+    /// P1-3 (2): the interpreter return watch queues present planes
+    /// even before the player reaches the playing state (state != 9),
+    /// so an early frame is not dropped until the post-slice drain.
+    #[test]
+    fn return_watch_queues_planes_before_playing_state() {
+        let mut memory = writeback_memory(8, true);
+        run_caller(&mut memory);
+        assert_eq!(
+            take_bink_writeback_spans(),
+            vec![
+                BinkPlaneSpan {
+                    address: PLANE0_BUFFER,
+                    len: 1,
+                    pitch: 1920,
+                    plane: 0,
+                },
+                BinkPlaneSpan {
+                    address: PLANE3_BUFFER,
+                    len: 1,
+                    pitch: 960,
+                    plane: 3,
+                },
+            ]
+        );
     }
 
     #[test]
@@ -2966,6 +3694,46 @@ mod bink_writeback_tests {
         let held = graphics.lock().unwrap();
         assert_eq!(held.guest_write_epoch(plane0), Some(1));
         assert_eq!(held.guest_write_epoch(plane3), Some(1));
+    }
+
+    /// P1-3 (3): the locked drain hook applies spans queued during a
+    /// slice directly to an already-locked graphics context (the
+    /// PresentX-entry shape, where the `try_lock` drain would defer),
+    /// empties the queue, and is a no-op on a second call.
+    #[test]
+    fn locked_drain_applies_queued_spans_to_held_graphics() {
+        let mut memory = writeback_memory(9, true);
+        run_caller(&mut memory);
+
+        let mut graphics = crate::graphics::GraphicsContext::new();
+        let device = graphics.create_device().expect("device");
+        let backing = |graphics: &mut crate::graphics::GraphicsContext, base| {
+            graphics
+                .create_committed_texture2d(
+                    device,
+                    2,
+                    2,
+                    28,
+                    crate::graphics::ResourceStates::COMMON,
+                    Some(base),
+                )
+                .expect("guest-backed texture")
+        };
+        let plane0 = backing(&mut graphics, PLANE0_BUFFER);
+        let plane3 = backing(&mut graphics, PLANE3_BUFFER);
+
+        let mut bumped = drain_bink_writeback_spans_locked(&mut graphics, &memory);
+        bumped.sort_by_key(|handle| handle.to_u64());
+        let mut want = vec![plane0, plane3];
+        want.sort_by_key(|handle| handle.to_u64());
+        assert_eq!(bumped, want);
+        assert_eq!(graphics.guest_write_epoch(plane0), Some(1));
+        assert_eq!(graphics.guest_write_epoch(plane3), Some(1));
+        assert!(take_bink_writeback_spans().is_empty());
+
+        assert!(drain_bink_writeback_spans_locked(&mut graphics, &memory).is_empty());
+        assert_eq!(graphics.guest_write_epoch(plane0), Some(1));
+        assert_eq!(graphics.guest_write_epoch(plane3), Some(1));
     }
 }
 

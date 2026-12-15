@@ -119,7 +119,11 @@ pub(super) fn read_write_file_typed(
         return state.fail(teb, ERROR_INVALID_HANDLE, 0);
     };
     let stream = cxiii_streams.get(&file.path);
-    if stream.is_some() && (writing || file.overlapped) {
+    // A streamed file is read-only: writes stay refused. Overlapped
+    // reads are served by the immediate-completion branch below (or
+    // the IOCP branch when associated), never by dereferencing a
+    // stream as writable drive storage.
+    if stream.is_some() && writing {
         return state.fail(teb, ERROR_ACCESS_DENIED, 0);
     }
     let required = if writing { WRITE } else { READ };
@@ -141,9 +145,17 @@ pub(super) fn read_write_file_typed(
     }
     // PHOENIX_CXI_SYNC_OFFSET: a synchronous handle can use a non-null
     // OVERLAPPED to specify a byte offset. It still completes before return.
-    // Restrict to regular reads without event/IOCP completion; do not pretend
-    // that an asynchronous request has completed.
-    if overlapped != 0 && !file.overlapped && !writing && !is_nul_path(&file.path) && !file.reparse
+    // The same immediate completion serves a streamed overlapped read
+    // with no IOCP association (the Bink movie shape): the pread below
+    // is already position-independent, Internal/InternalHigh and the
+    // next offset are filled before return, and a nonzero hEvent is
+    // signaled on success. Every other overlapped shape keeps its
+    // explicit refusal below or the IOCP branch further down.
+    if overlapped != 0
+        && !writing
+        && !is_nul_path(&file.path)
+        && !file.reparse
+        && (!file.overlapped || (stream.is_some() && file.completion.is_none()))
     {
         if transferred_out != 0 {
             if memory.check_write(transferred_out, 4).is_err() {
@@ -162,7 +174,10 @@ pub(super) fn read_write_file_typed(
         let Ok(position) = memory.read_u64(overlapped + 16) else {
             return state.fail(teb, ERROR_NOACCESS, 0);
         };
-        if event != 0 || file.completion.is_some() {
+        // A synchronous handle bearing an event or an IOCP association
+        // stays refused. Only the streamed overlapped shape admitted
+        // above may carry an event, and it is signaled at completion.
+        if file.completion.is_some() || (event != 0 && !file.overlapped) {
             return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
         }
         if file.no_buffering
@@ -277,6 +292,13 @@ pub(super) fn read_write_file_typed(
             false,
             true,
         );
+        if event != 0 {
+            // Signal under no object lock: `signal_event_handle` takes
+            // the object table itself. The transfer is already landed
+            // and the OVERLAPPED fields filled above.
+            drop(objects);
+            super::events::signal_event_handle(state, event);
+        }
         return Ok(1);
     }
     let overlapped_transfer = if overlapped == 0 {
@@ -478,5 +500,15 @@ pub(super) fn read_write_file_typed(
         writing,
         was_overlapped,
     );
+    if writing && transferred > 0 {
+        // Write-through host persistence for the opt-in guest-drive
+        // subtree (see `persist_guest_file_from_env` in files.rs): a
+        // guest that writes its settings file and closes it without an
+        // explicit flush still leaves a host image behind. The path is
+        // cloned so its borrow of the object table ends before the
+        // helper re-borrows the table to read the file back.
+        let persisted_path = file.path.clone();
+        persist_guest_file_from_env(&objects, &persisted_path);
+    }
     Ok(1)
 }

@@ -9,6 +9,14 @@ impl GuestMemory {
     }
 
     /// Logical bytes and materialized page payload bytes, not total process RSS.
+    ///
+    /// Computed by a full scan, including one lock per PhoenixPhysical
+    /// store. No cached resident counter is maintained yet: that needs a
+    /// new field plus updates on every materialization and region-table
+    /// or store mutation path, and `new_pages * W49_PAGE` alone is not
+    /// the resident delta (zero-reclaiming writes shrink resident bytes,
+    /// aliased PhoenixPhysical views can double-count), so an incremental
+    /// cache could refuse writes this scan admits.
     pub(crate) fn wave50_xmem_usage(&self) -> (u64, u64) {
         let mut logical = 0u64;
         let mut resident = 0u64;
@@ -870,15 +878,75 @@ impl GuestMemory {
         let mut base = lower
             .checked_next_multiple_of(alignment)
             .ok_or(MemoryError::Overflow)?;
-        for (interval_base, interval_end) in self.occupied_intervals() {
-            let end = base.checked_add(size).ok_or(MemoryError::Overflow)?;
-            if end <= interval_base {
-                break;
+        // Stream the same four base-sorted sources `occupied_intervals`
+        // merges, coalescing overlapping and adjacent intervals on the
+        // fly, and run the cursor walk over each completed interval as
+        // soon as it is known. This avoids allocating the union Vec and
+        // stops merging once a free span lies ahead of the next interval.
+        let (mut region_index, mut module_index, mut wave48_index, mut virtual_index) =
+            (0, 0, 0, 0);
+        let mut merged: Option<(u64, u64)> = None;
+        loop {
+            // Next smallest start among the stream heads; ties keep the
+            // earlier stream's head, as in `occupied_intervals`.
+            let mut next: Option<(u64, u64)> = None;
+            let mut advance = 0u8;
+            if let Some(region) = self.regions.get(region_index) {
+                let candidate = (region.base, region.base + region.data.len() as u64);
+                if next.is_none_or(|current| candidate.0 < current.0) {
+                    next = Some(candidate);
+                    advance = 0;
+                }
             }
-            if base < interval_end {
-                base = interval_end
-                    .checked_next_multiple_of(alignment)
-                    .ok_or(MemoryError::Overflow)?;
+            if let Some(&candidate) = self.module_reservations.get(module_index)
+                && next.is_none_or(|current| candidate.0 < current.0)
+            {
+                next = Some(candidate);
+                advance = 1;
+            }
+            if let Some(&candidate) = self.wave48_sparse.get(wave48_index)
+                && next.is_none_or(|current| candidate.0 < current.0)
+            {
+                next = Some(candidate);
+                advance = 2;
+            }
+            if let Some(reservation) = self.virtual_reservations.get(virtual_index) {
+                let candidate = (reservation.base, reservation.end);
+                if next.is_none_or(|current| candidate.0 < current.0) {
+                    next = Some(candidate);
+                    advance = 3;
+                }
+            }
+            if let Some((start, end)) = next {
+                match advance {
+                    0 => region_index += 1,
+                    1 => module_index += 1,
+                    2 => wave48_index += 1,
+                    _ => virtual_index += 1,
+                }
+                if let Some((_, last_end)) = merged.as_mut()
+                    && start <= *last_end
+                {
+                    *last_end = (*last_end).max(end);
+                    continue;
+                }
+            }
+            // Streams exhausted, or `next` starts past the merged
+            // interval: flush the completed interval through the walk.
+            if let Some((interval_base, interval_end)) = merged.take() {
+                let end = base.checked_add(size).ok_or(MemoryError::Overflow)?;
+                if end <= interval_base {
+                    break;
+                }
+                if base < interval_end {
+                    base = interval_end
+                        .checked_next_multiple_of(alignment)
+                        .ok_or(MemoryError::Overflow)?;
+                }
+            }
+            match next {
+                Some(interval) => merged = Some(interval),
+                None => break,
             }
         }
         let end = base.checked_add(size).ok_or(MemoryError::Overflow)?;
@@ -983,17 +1051,23 @@ impl GuestMemory {
             self.find_dynamic_base(commit)?
         };
 
-        let region = &mut self.regions[index];
-        let data = region.data.dense_mut();
-        data.try_reserve_exact(commit.saturating_sub(previous))
-            .map_err(|_| MemoryError::AllocationFailed)?;
-        data.resize(commit, 0);
-        if commit < previous {
-            data.shrink_to_fit();
+        {
+            let region = &mut self.regions[index];
+            let data = region.data.dense_mut();
+            data.try_reserve_exact(commit.saturating_sub(previous))
+                .map_err(|_| MemoryError::AllocationFailed)?;
+            data.resize(commit, 0);
         }
         if destination != base {
+            // Move the resized region to its new base, keeping the table
+            // sorted by base (the insertion point mirrors `insert_region`)
+            // instead of re-sorting the whole table.
+            let mut region = self.regions.remove(index);
             region.base = destination;
-            self.regions.sort_by_key(|region| region.base);
+            let position = self
+                .regions
+                .partition_point(|region| region.base <= destination);
+            self.regions.insert(position, region);
         }
         self.heap_exact_bytes.remove(&(heap, base));
         self.heap_exact_bytes.insert((heap, destination), size);

@@ -32,7 +32,18 @@ fn civ_supported(requested: Option<[u8; 16]>, enabled: bool) -> bool {
 // Only the size is recorded: the drain path never reads staging bytes, so
 // no buffer is allocated; the size feeds the scheduler budget below.
 fn civ_staging(f: &mut Factory, size: u32) -> u64 {
-    if !f.files.is_empty() || !f.storage_batch.queues.is_empty() {
+    // Resize is allowed until the first Submit (precise latch:
+    // `State::note_guest_submit`), so opening a file or creating a
+    // queue in the guest prologue must not refuse this sizing call.
+    // After the first Submit the staging size is fixed: refuse loudly
+    // (the handler below also logs the HRESULT) and leave the size
+    // and the scheduler budget untouched instead of silently
+    // resizing under submitted work.
+    if f.storage_batch.has_submitted() {
+        eprintln!(
+            "[civ-dstorage] staging resize refused after first Submit: requested={size:#x} current={:#x} hr={CIV_INVALIDARG:#x}",
+            f.staging_size
+        );
         return CIV_INVALIDARG;
     }
     let size = match size {

@@ -973,7 +973,7 @@ fn current_reading(
             );
         }
     }
-    publish_reading(s, m, p, publication, entries)
+    publish_reading(s, host, m, p, publication, entries)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1091,7 +1091,7 @@ fn adjacent_reading(
         Err(XInputHistoryError::Disconnected) => Ok(DISCONNECTED),
         Err(XInputHistoryError::ReferenceTooOld) => Ok(REFERENCE_TOO_OLD),
         Ok(Some(publication)) if filter & GAMEPAD != 0 => {
-            publish_reading(s, m, output, publication, entries)
+            publish_reading(s, host, m, output, publication, entries)
         }
         Ok(_) => Ok(READING_NOT_FOUND),
     }
@@ -1099,6 +1099,7 @@ fn adjacent_reading(
 
 fn publish_reading(
     s: &mut InputState,
+    host: &ServicesState,
     m: &mut GuestMemory,
     p: u64,
     publication: XInputPublication,
@@ -1141,6 +1142,15 @@ fn publish_reading(
             timestamp,
         },
     );
+    // The reading object now belongs to the guest: acknowledge this
+    // publication on its slot. This is the single hand-out path for
+    // GetCurrentReading and the next/previous/temporal walks, so all
+    // of them record the read here, after the guest-visible write
+    // succeeded; the early OOM/allocation-failure returns above do
+    // not. The ack is monotonic (see `ServicesState::last_read_ordinal`):
+    // a walk back to an older reading does not un-acknowledge the
+    // newest publication the guest has already read.
+    host.xinput_mark_read(publication.connection.slot(), publication.ordinal);
     Ok(0)
 }
 
@@ -2438,7 +2448,7 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
                                     );
                                 }
                             }
-                            publish_reading(&mut s, m, p, publication, &vtables)
+                            publish_reading(&mut s, &host, m, p, publication, &vtables)
                         }
                         None => Ok(READING_NOT_FOUND),
                     }
@@ -3105,6 +3115,128 @@ mod tests {
         .expect("current reading call succeeds");
         assert_eq!(hr, INVALID);
         assert_eq!(memory.read_u64(out).unwrap(), 0, "out pointer cleared");
+    }
+
+    #[test]
+    fn get_current_reading_acknowledges_the_gamepad_publication_it_hands_out() {
+        use crate::services::MockClock;
+        let host = ServicesState::new(Arc::new(MockClock::new(0)));
+        let vtables = zero_vtables();
+        let mut memory = GuestMemory::new();
+        let out = memory
+            .map_heap_allocation(PROCESS_HEAP, 8)
+            .expect("reading out allocation");
+        let mut s = InputState::default();
+
+        assert_eq!(host.last_read_ordinal(2), 0);
+        let a = XInputControllerState {
+            buttons: 0x1000,
+            ..XInputControllerState::default()
+        };
+        assert!(host.set_xinput_controller(2, Some(a)));
+        let first = host.xinput_publication_slot(2).unwrap();
+        assert_eq!(
+            host.last_read_ordinal(2),
+            0,
+            "publishing alone is not a read"
+        );
+
+        // GetCurrentReading hands the publication to the guest and
+        // acknowledges exactly that slot; other slots stay unread.
+        let hr = current_reading(&mut s, &host, &mut memory, out, GAMEPAD, 0, &vtables)
+            .expect("current reading call succeeds");
+        assert_eq!(hr, 0);
+        assert_eq!(host.last_read_ordinal(2), first.ordinal);
+        assert_eq!(host.xinput_last_read_ordinal(2), first.ordinal);
+        assert_eq!(host.last_read_ordinal(0), 0, "ack is per slot");
+
+        // Unchanged republication does not advance the publication
+        // ordinal, and re-reading it leaves the ack unchanged.
+        assert!(host.set_xinput_controller(2, Some(a)));
+        assert_eq!(
+            host.xinput_publication_slot(2).unwrap().ordinal,
+            first.ordinal
+        );
+        let hr = current_reading(&mut s, &host, &mut memory, out, GAMEPAD, 0, &vtables)
+            .expect("current reading call succeeds");
+        assert_eq!(hr, 0);
+        assert_eq!(host.last_read_ordinal(2), first.ordinal);
+
+        // A changed snapshot advances the publication ordinal; the
+        // ack stays behind until the guest reads again, and a failed
+        // read (unknown device) does not acknowledge it.
+        let b = XInputControllerState {
+            buttons: 0x2000,
+            ..XInputControllerState::default()
+        };
+        assert!(host.set_xinput_controller(2, Some(b)));
+        let second = host.xinput_publication_slot(2).unwrap();
+        assert_eq!(second.ordinal, first.ordinal + 1);
+        assert_eq!(host.last_read_ordinal(2), first.ordinal);
+        let hr = current_reading(
+            &mut s,
+            &host,
+            &mut memory,
+            out,
+            GAMEPAD,
+            0xdead_0000,
+            &vtables,
+        )
+        .expect("current reading call succeeds");
+        assert_eq!(hr, INVALID);
+        assert_eq!(host.last_read_ordinal(2), first.ordinal);
+
+        let hr = current_reading(&mut s, &host, &mut memory, out, GAMEPAD, 0, &vtables)
+            .expect("current reading call succeeds");
+        assert_eq!(hr, 0);
+        assert_eq!(host.last_read_ordinal(2), second.ordinal);
+
+        // publish_reading is the shared hand-out path for the
+        // next/previous/temporal walks too: handing the guest an
+        // older reading succeeds but must not move the ack backwards
+        // and un-acknowledge the newest read publication.
+        let hr = publish_reading(&mut s, &host, &mut memory, out, first, &vtables)
+            .expect("older reading hand-out succeeds");
+        assert_eq!(hr, 0);
+        assert_eq!(
+            host.last_read_ordinal(2),
+            second.ordinal,
+            "a backward walk must not un-acknowledge"
+        );
+
+        // A hand-out that fails (reading table full) acknowledges
+        // nothing: publish a newer publication, fill the table, and
+        // confirm the ack stays at the previously read ordinal.
+        let c = XInputControllerState {
+            buttons: 0x4000,
+            ..XInputControllerState::default()
+        };
+        assert!(host.set_xinput_controller(2, Some(c)));
+        let third = host.xinput_publication_slot(2).unwrap();
+        assert_eq!(host.last_read_ordinal(2), second.ordinal);
+        for i in 0..(MAX_LIVE_READINGS - s.readings.len()) {
+            s.readings.insert(
+                0x7000_0000 + i as u64 * 8,
+                Reading {
+                    refs: 1,
+                    publication: Some(second),
+                    device: 0,
+                    kind: GAMEPAD,
+                    keys: Vec::new(),
+                    seq: second.ordinal,
+                    timestamp: 0,
+                },
+            );
+        }
+        assert_eq!(s.readings.len(), MAX_LIVE_READINGS);
+        let hr = publish_reading(&mut s, &host, &mut memory, out, third, &vtables)
+            .expect("full reading table answers, not faults");
+        assert_eq!(hr, OOM);
+        assert_eq!(
+            host.last_read_ordinal(2),
+            second.ordinal,
+            "a failed hand-out must not ack"
+        );
     }
 
     fn drain_pending(s: &mut InputState) -> Vec<DeviceDelivery> {

@@ -3089,8 +3089,7 @@ impl GraphicsContext {
         let sc = self
             .swapchains
             .get(&swapchain_id)
-            .ok_or(GraphicsError::InvalidResourceHandle)?
-            .clone();
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
         let buffer_index = sc.current_index as u32;
         let buf_handle = *sc
             .buffers

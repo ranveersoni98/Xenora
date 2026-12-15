@@ -4,8 +4,9 @@
 //! never used to produce them.
 
 use xenora_texture::{
-    TextureError, decode_bc2, decode_bc3, decode_bc3_rgba8, decode_bc4_snorm, decode_bc4_unorm,
-    decode_bc5_snorm, decode_bc5_unorm,
+    TextureError, decode_bc2, decode_bc3, decode_bc3_rgba8, decode_bc4_snorm, decode_bc4_snorm_r8,
+    decode_bc4_unorm, decode_bc4_unorm_r8, decode_bc5_snorm, decode_bc5_snorm_rg8,
+    decode_bc5_unorm, decode_bc5_unorm_rg8,
 };
 
 /// Packs sixteen 3-bit indices bit by bit, texel 0 in the lowest bit.
@@ -272,6 +273,101 @@ fn bc5_channel_order_is_red_then_green() {
     for texel in decode_bc5_unorm(block) {
         assert_eq!(texel, [100, 200]);
     }
+}
+
+#[test]
+fn bc4_unorm_level_expansion_clips_edge_blocks_and_rejects_bad_lengths() {
+    // Literal block: endpoints 200, 100 with SEQ indices packed twice
+    // (0x88, 0xC6, 0xFA per eight texels) gives the eight-value palette
+    // [200, 100, 185, 171, 157, 142, 128, 114] (see the block test above).
+    let block_a: [u8; 8] = [200, 100, 0x88, 0xC6, 0xFA, 0x88, 0xC6, 0xFA];
+    let palette = [200u8, 100, 185, 171, 157, 142, 128, 114];
+    // Second block: both endpoints 128, every index 0, so every texel is 128.
+    let mut bytes = block_a.to_vec();
+    bytes.extend_from_slice(&bc4(128, 128, [0; 16]));
+    // A 5x3 image is two blocks wide and one block high; x = 4 comes from
+    // the second block and rows below y = 2 are clipped away.
+    let mut expected = Vec::new();
+    for y in 0..3 {
+        for x in 0..5 {
+            expected.push(if x < 4 { palette[(y * 4 + x) % 8] } else { 128 });
+        }
+    }
+    assert_eq!(decode_bc4_unorm_r8(&bytes, 5, 3), Ok(expected));
+    assert_eq!(
+        decode_bc4_unorm_r8(&bytes[..15], 5, 3),
+        Err(TextureError::InvalidByteLength)
+    );
+    assert_eq!(
+        decode_bc4_unorm_r8(&bytes, 0, 3),
+        Err(TextureError::InvalidLayout)
+    );
+    assert_eq!(
+        decode_bc4_unorm_r8(&bytes, 5, 0),
+        Err(TextureError::InvalidLayout)
+    );
+}
+
+#[test]
+fn bc4_snorm_level_expansion_reads_signed_r8() {
+    // Six-value mode, a0=-100 <= a1=100 (0x9C = -100): palette
+    // [-100, 100, -60, -20, 20, 60, -127, 127], SEQ indices twice.
+    let bytes = bc4(0x9C, 100, SEQ);
+    let palette: [i8; 8] = [-100, 100, -60, -20, 20, 60, -127, 127];
+    let expected: Vec<i8> = (0..16).map(|t| palette[t % 8]).collect();
+    assert_eq!(decode_bc4_snorm_r8(&bytes, 4, 4), Ok(expected));
+    assert_eq!(
+        decode_bc4_snorm_r8(&bytes[..7], 4, 4),
+        Err(TextureError::InvalidByteLength)
+    );
+}
+
+#[test]
+fn bc5_unorm_level_expansion_interleaves_red_then_green_and_clips() {
+    // Block A: red endpoints 200 > 100 (eight-value palette), green
+    // endpoints 100 <= 200 (six-value palette), both SEQ indices.
+    let mut bytes = bc4(200, 100, SEQ).to_vec();
+    bytes.extend_from_slice(&bc4(100, 200, SEQ));
+    // Block B: every index 0, so texels are [10, 30] (endpoint 0 of each half).
+    bytes.extend_from_slice(&bc4(10, 20, [0; 16]));
+    bytes.extend_from_slice(&bc4(30, 40, [0; 16]));
+    let red = [200u8, 100, 185, 171, 157, 142, 128, 114];
+    let green = [100u8, 200, 120, 140, 160, 180, 0, 255];
+    let mut expected = Vec::new();
+    for y in 0..3 {
+        for x in 0..5 {
+            if x < 4 {
+                let t = y * 4 + x;
+                expected.extend_from_slice(&[red[t % 8], green[t % 8]]);
+            } else {
+                expected.extend_from_slice(&[10, 30]);
+            }
+        }
+    }
+    assert_eq!(decode_bc5_unorm_rg8(&bytes, 5, 3), Ok(expected));
+    assert_eq!(
+        decode_bc5_unorm_rg8(&bytes[..31], 5, 3),
+        Err(TextureError::InvalidByteLength)
+    );
+    assert_eq!(
+        decode_bc5_unorm_rg8(&bytes, 5, 0),
+        Err(TextureError::InvalidLayout)
+    );
+}
+
+#[test]
+fn bc5_snorm_level_expansion_interleaves_signed_channels() {
+    // Red: 100 > -100 eight-value palette [100, -100, 71, 42, 14, -14, -42, -71].
+    // Green: -100 <= 100 six-value palette [-100, 100, -60, -20, 20, 60, -127, 127].
+    let mut bytes = bc4(100, 0x9C, SEQ).to_vec();
+    bytes.extend_from_slice(&bc4(0x9C, 100, SEQ));
+    let red: [i8; 8] = [100, -100, 71, 42, 14, -14, -42, -71];
+    let green: [i8; 8] = [-100, 100, -60, -20, 20, 60, -127, 127];
+    let mut expected = Vec::new();
+    for t in 0..16 {
+        expected.extend_from_slice(&[red[t % 8], green[t % 8]]);
+    }
+    assert_eq!(decode_bc5_snorm_rg8(&bytes, 4, 4), Ok(expected));
 }
 
 #[test]

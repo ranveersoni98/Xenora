@@ -388,6 +388,17 @@ fn apply_entries(
     backing: &MappedImageBacking,
     report: &mut RelocationReport,
 ) -> Result<(), RelocationError> {
+    // Per-block batched state, resolved lazily on the first DIR64 entry
+    // that reaches it. Laziness keeps the original error kinds and order: a
+    // padding-only or unsupported block consults neither backing nor
+    // guest regions, a first entry past `size_of_image` still reports
+    // out-of-bounds rather than a page backing failure, and entries
+    // already written stay written when a later entry in the block fails.
+    let mut page_backed: Option<bool> = None;
+    // Outer `None` until resolved; inner `None` caches the fallback
+    // verdict (no single readable dense region holds the whole page).
+    let mut dense_page: Option<Option<*const u8>> = None;
+
     for entry_val in entries {
         let reloc_type = (entry_val >> 12) as u8;
         let offset_in_page = (entry_val & 0x0FFF) as u32;
@@ -419,14 +430,71 @@ fn apply_entries(
                 // SizeOfImage includes holes that the image mapping does not own.
                 // Only headers and sections are committed backing; adjacent
                 // committed intervals may jointly cover a crossing target.
-                if !backing.covers(target_rva, 8) {
+                // One whole-page probe per block, computed only now that
+                // this entry has passed the size and overflow checks
+                // above: when it holds, it proves every target wholly
+                // inside the page and the per-entry probe is skipped for
+                // those. When it does not hold (partially backed page)
+                // and for targets crossing the page edge, the original
+                // per-entry probe decides, naming this entry's target.
+                let within_page = offset_in_page + 8 <= 0x1000;
+                let page_is_backed =
+                    *page_backed.get_or_insert_with(|| backing.covers(page_rva, 0x1000));
+                if !(page_is_backed && within_page) && !backing.covers(target_rva, 8) {
                     return Err(RelocationError::TargetNotImageBacked {
                         target_rva,
                         target_va,
                     });
                 }
 
-                // Read current 64-bit value at target_va
+                if within_page {
+                    // Resolve the guest region once for the block. A
+                    // target crossing the page edge never takes this
+                    // path, so a span straddling two regions, or backed
+                    // by a non-dense region, keeps the per-entry path.
+                    let dense_page_ptr = *dense_page.get_or_insert_with(|| {
+                        let page_va = loaded_base.checked_add(u64::from(page_rva))?;
+                        let (host_base, guest_base, _) = memory.dense_read_span(page_va, 0x1000)?;
+                        // SAFETY: `dense_read_span` proved the whole page
+                        // lies inside one dense region's allocation and
+                        // `guest_base <= page_va` inside that allocation.
+                        Some(unsafe { host_base.add((page_va - guest_base) as usize) })
+                    });
+                    if let Some(page_ptr) = dense_page_ptr {
+                        // Direct read-modify-write on the dense bytes, in
+                        // entry order on the live slice, so duplicate and
+                        // overlapping entries observe prior writes exactly
+                        // as the per-entry path did. Like the bypass
+                        // accessors it ignores guest permissions.
+                        //
+                        // SAFETY: `dense_read_span` proved the page lies
+                        // wholly inside that dense allocation and the
+                        // pointer was formed inside it. The slice is
+                        // dropped before any `GuestMemory` call below, so
+                        // no such call runs while it is live and the
+                        // region cannot move under it; between entries
+                        // only the raw pointer is kept, and the fallback
+                        // writes in place without moving the allocation.
+                        let page =
+                            unsafe { std::slice::from_raw_parts_mut(page_ptr.cast_mut(), 0x1000) };
+                        let slot_start = offset_in_page as usize;
+                        let orig_val = u64::from_le_bytes(
+                            page[slot_start..slot_start + 8]
+                                .try_into()
+                                .expect("within-page relocation slot is 8 bytes"),
+                        );
+                        // Rebase: new_val = orig_val + delta_i64
+                        let new_val = ((orig_val as i128) + (report.delta as i128)) as u64;
+                        page[slot_start..slot_start + 8].copy_from_slice(&new_val.to_le_bytes());
+
+                        report.applied_dir64 += 1;
+                        continue;
+                    }
+                }
+
+                // Fallback per-entry path: non-dense or cross-region
+                // targets, and blocks whose page no single dense region
+                // holds. Read current 64-bit value at target_va.
                 // Use write_u64_bypass / read_u64_bypass if section is read-only
                 let orig_val = memory.read_u64_bypass(target_va).map_err(|e| match e {
                     MemoryError::UnmappedAddress(_) => {

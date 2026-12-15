@@ -29,7 +29,7 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::time::Instant;
 
-const MAX_BLOCK_INSTRUCTIONS: usize = 16;
+const MAX_BLOCK_INSTRUCTIONS: usize = 64;
 
 /// Minimum guest instructions a scheduled slice must execute before a
 /// `wait_hint` (PAUSE/MWAITX or a taken polling-loop backedge) may end
@@ -268,7 +268,9 @@ mod bink_real_open_hook_tests {
         const ENTRY_RVA: u32 = 0x1000;
         let entry = BASE + u64::from(ENTRY_RVA);
         crate::module_store::register_bink_open_watch_rips(BASE, &[ENTRY_RVA]);
-        assert!(crate::module_store::bink_real_open_watch_rip_registered(entry));
+        assert!(crate::module_store::bink_real_open_watch_rip_registered(
+            entry
+        ));
         // `mov eax, 0x2a; hlt`
         let mut memory = GuestMemory::new();
         memory
@@ -386,7 +388,10 @@ mod mxcsr_fpcr_tests {
 ///
 /// The stub follows a link only when all of these hold:
 ///
-/// - the target block starts at the guest address control reaches;
+/// - the target block starts at the guest address control reaches (proven
+///   at installation time — `install_link` installs a target only when its
+///   `start` equals the slot's successor RIP — so the stub need not re-check
+///   it);
 /// - in the current verification epoch, the dispatcher selected that block
 ///   for its address after its trampoline and service checks, and either
 ///   translated it or found its guest bytes unchanged;

@@ -202,7 +202,9 @@ pub fn run_synthetic_startup_scheduled_with_budget(
                 std::env::var_os("XENORA_ENGINE")
             );
             if std::env::var_os("XENORA_ENGINE").is_some_and(|v| v == "interpreter") {
-                eprintln!("[engine-switch] XENORA_ENGINE=interpreter: scheduled entry on interpreter");
+                eprintln!(
+                    "[engine-switch] XENORA_ENGINE=interpreter: scheduled entry on interpreter"
+                );
                 let registry = engine
                     .import_registry
                     .as_ref()
@@ -225,22 +227,19 @@ pub fn run_synthetic_startup_scheduled_with_budget(
                     },
                 };
             }
-            match crate::scheduler::Scheduler::new(
-                std::sync::Arc::clone(&state),
-                quantum,
-            )
-            .run(engine, memory, entry_cpu, budget)
+            match crate::scheduler::Scheduler::new(std::sync::Arc::clone(&state), quantum)
+                .run(engine, memory, entry_cpu, budget)
             {
-            Ok(report) => ExecutionResult {
-                instructions_executed: report.instructions,
-                final_state: report.main,
-                exit_reason: scheduled_exit_reason(report.outcome),
-            },
-            Err(reason) => ExecutionResult {
-                instructions_executed: 0,
-                final_state: entry_cpu.clone(),
-                exit_reason: reason,
-            },
+                Ok(report) => ExecutionResult {
+                    instructions_executed: report.instructions,
+                    final_state: report.main,
+                    exit_reason: scheduled_exit_reason(report.outcome),
+                },
+                Err(reason) => ExecutionResult {
+                    instructions_executed: 0,
+                    final_state: entry_cpu.clone(),
+                    exit_reason: reason,
+                },
             }
         },
     )
@@ -322,6 +321,147 @@ enum StartupStage {
     RunEntry,
 }
 
+/// Apple `QOS_CLASS_USER_INITIATED` raw value (`<sys/qos.h>`), mirroring
+/// the transcription in `storage_batch_workers.rs`: local because
+/// `tasks.rs` exports only BACKGROUND/UTILITY, and setting goes through
+/// `apply_host_qos`, which already honors `XENORA_HOST_QOS=0`.
+const QOS_CLASS_USER_INITIATED: u32 = 0x19;
+/// Apple `QOS_CLASS_DEFAULT` raw value (`<sys/qos.h>`), used only as the
+/// restore fallback for an UNSPECIFIED previous class (see
+/// [`guest_qos_restore`]).
+const QOS_CLASS_DEFAULT: u32 = 0x15;
+/// Apple `QOS_CLASS_USER_INTERACTIVE` raw value (`<sys/qos.h>`): the one
+/// known class above USER_INITIATED, never downgraded by promotion.
+const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+/// Apple `QOS_CLASS_UNSPECIFIED` raw value (`<sys/qos.h>`).
+const QOS_CLASS_UNSPECIFIED: u32 = 0x00;
+
+/// Whether host QoS mutation is opted out via `XENORA_HOST_QOS=0`
+/// (read once), mirroring `tasks.rs::host_qos_disabled` (private
+/// there). Off macOS ARM64 this returns false; the get helper is a
+/// no-op there and `apply_host_qos` is a no-op too.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn guest_host_qos_disabled() -> bool {
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DISABLED.get_or_init(|| std::env::var("XENORA_HOST_QOS").is_ok_and(|value| value == "0"))
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+fn guest_host_qos_disabled() -> bool {
+    false
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+unsafe extern "C" {
+    /// `pthread_get_qos_class_np(pthread_t, qos_class_t*, int*)` from
+    /// libSystem (`<pthread/qos.h>`, macOS 10.10+).
+    fn pthread_get_qos_class_np(
+        thread: *mut std::ffi::c_void,
+        qos_class: *mut u32,
+        relative_priority: *mut i32,
+    ) -> i32;
+    /// `pthread_self()` from libSystem.
+    fn pthread_self() -> *mut std::ffi::c_void;
+}
+
+/// Current thread's QoS class, or `None` when it cannot be read
+/// (non-macOS ARM64 host, `XENORA_HOST_QOS=0`, or a get failure):
+/// promotion is then skipped rather than guessed.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn guest_current_host_qos() -> Option<u32> {
+    if guest_host_qos_disabled() {
+        return None;
+    }
+    let mut current = QOS_CLASS_UNSPECIFIED;
+    // SAFETY: `pthread_self` returns the calling thread handle; the
+    // output pointer refers to a live stack variable for the call.
+    let error =
+        unsafe { pthread_get_qos_class_np(pthread_self(), &mut current, std::ptr::null_mut()) };
+    if error == 0 { Some(current) } else { None }
+}
+
+/// No-op counterpart of `guest_current_host_qos` off macOS ARM64.
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+fn guest_current_host_qos() -> Option<u32> {
+    None
+}
+
+/// Promotion target for the host thread running guest code:
+/// USER_INITIATED from UNSPECIFIED/BACKGROUND/UTILITY/DEFAULT only.
+/// Guest threads are virtual (cooperative scheduler, one host
+/// thread), so this thread is the one that must not sit at
+/// default/utility QoS and risk efficiency-core placement under
+/// load. USER_INITIATED itself, USER_INTERACTIVE and unknown
+/// classes are left untouched (never downgrade), as is everything
+/// under the `XENORA_HOST_QOS=0` opt-out.
+fn guest_qos_promotion(current: u32, disabled: bool) -> Option<u32> {
+    use crate::tasks::{QOS_CLASS_BACKGROUND, QOS_CLASS_UTILITY};
+    if disabled {
+        return None;
+    }
+    match current {
+        QOS_CLASS_UNSPECIFIED | QOS_CLASS_BACKGROUND | QOS_CLASS_UTILITY | QOS_CLASS_DEFAULT => {
+            Some(QOS_CLASS_USER_INITIATED)
+        }
+        _ => None,
+    }
+}
+
+/// QoS class to restore after a promoted run: the saved previous
+/// class when it is a known SDK class, else DEFAULT (the effective
+/// class behind UNSPECIFIED, and the safe settable fallback).
+fn guest_qos_restore(previous: u32) -> u32 {
+    use crate::tasks::{QOS_CLASS_BACKGROUND, QOS_CLASS_UTILITY};
+    match previous {
+        QOS_CLASS_BACKGROUND
+        | QOS_CLASS_UTILITY
+        | QOS_CLASS_DEFAULT
+        | QOS_CLASS_USER_INITIATED
+        | QOS_CLASS_USER_INTERACTIVE => previous,
+        _ => QOS_CLASS_DEFAULT,
+    }
+}
+
+/// RAII guard raising the calling host thread to USER_INITIATED for
+/// one guest startup and restoring its saved previous QoS on drop,
+/// on every return path of `run_startup_with`. Without this the
+/// thread running guest TLS/entry (and, via the cooperative
+/// scheduler, every guest worker) stays at whatever class the
+/// spawner gave it — typically DEFAULT or UTILITY — and can be
+/// placed on efficiency cores under load. Background DS/pipeline
+/// workers are separate threads and are deliberately not promoted:
+/// they stay at UTILITY by design. No-op when the current class is
+/// already at/above USER_INITIATED, when `XENORA_HOST_QOS=0`, or off
+/// macOS ARM64.
+struct GuestExecutionQosGuard {
+    previous: Option<u32>,
+}
+
+impl GuestExecutionQosGuard {
+    fn promote() -> Self {
+        let Some(current) = guest_current_host_qos() else {
+            return Self { previous: None };
+        };
+        match guest_qos_promotion(current, guest_host_qos_disabled()) {
+            Some(target) => {
+                crate::tasks::apply_host_qos(target);
+                Self {
+                    previous: Some(current),
+                }
+            }
+            None => Self { previous: None },
+        }
+    }
+}
+
+impl Drop for GuestExecutionQosGuard {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            crate::tasks::apply_host_qos(guest_qos_restore(previous));
+        }
+    }
+}
+
 /// The shared startup, with the entry point left to the caller to run.
 #[allow(clippy::too_many_arguments)]
 fn run_startup_with(
@@ -340,6 +480,11 @@ fn run_startup_with(
         usize,
     ) -> ExecutionResult,
 ) -> Result<StartupResult, Box<dyn std::error::Error>> {
+    // Guest execution runs on this host thread (guest workers are
+    // virtual threads on the cooperative scheduler), so raise it to
+    // USER_INITIATED for the run and restore on return; see
+    // `GuestExecutionQosGuard`.
+    let _guest_qos = GuestExecutionQosGuard::promote();
     if !layout.stack_top.is_multiple_of(16) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -744,6 +889,94 @@ mod tests {
         assert_eq!(memory.read_u64(teb + 0x30), Ok(teb));
         assert_eq!(memory.read_u64(teb + 0x58), Ok(0x3_0000_0000));
         assert!(memory.read_u8(teb + TEB_SIZE as u64).is_err());
+    }
+
+    #[test]
+    fn guest_qos_promotion_table_and_restore_targets() {
+        use crate::tasks::{QOS_CLASS_BACKGROUND, QOS_CLASS_UTILITY};
+        // SDK raw values (`<sys/qos.h>`), pinned so a transcription
+        // slip fails here instead of setting a wrong class.
+        // USER_INITIATED mirrors storage_batch_workers.rs's 0x19.
+        assert_eq!(QOS_CLASS_USER_INITIATED, 0x19);
+        assert_eq!(QOS_CLASS_DEFAULT, 0x15);
+        assert_eq!(QOS_CLASS_USER_INTERACTIVE, 0x21);
+        assert_eq!(QOS_CLASS_UNSPECIFIED, 0x00);
+        assert_eq!(QOS_CLASS_BACKGROUND, 0x09);
+        assert_eq!(QOS_CLASS_UTILITY, 0x11);
+        for below in [
+            QOS_CLASS_UNSPECIFIED,
+            QOS_CLASS_BACKGROUND,
+            QOS_CLASS_UTILITY,
+            QOS_CLASS_DEFAULT,
+        ] {
+            assert_eq!(
+                guest_qos_promotion(below, false),
+                Some(QOS_CLASS_USER_INITIATED),
+                "class {below:#x} must promote to USER_INITIATED for guest execution"
+            );
+            assert_eq!(
+                guest_qos_promotion(below, true),
+                None,
+                "XENORA_HOST_QOS=0 opt-out must promote nothing"
+            );
+        }
+        // Already at USER_INITIATED, above it, or unknown: never
+        // touched, so a caller thread is never downgraded.
+        for at_or_above in [QOS_CLASS_USER_INITIATED, QOS_CLASS_USER_INTERACTIVE, 0x99] {
+            assert_eq!(
+                guest_qos_promotion(at_or_above, false),
+                None,
+                "class {at_or_above:#x} must be left alone"
+            );
+        }
+        // Restore: known previous classes round-trip; UNSPECIFIED or
+        // unknown falls back to DEFAULT.
+        for known in [
+            QOS_CLASS_BACKGROUND,
+            QOS_CLASS_UTILITY,
+            QOS_CLASS_DEFAULT,
+            QOS_CLASS_USER_INITIATED,
+            QOS_CLASS_USER_INTERACTIVE,
+        ] {
+            assert_eq!(guest_qos_restore(known), known);
+        }
+        assert_eq!(guest_qos_restore(QOS_CLASS_UNSPECIFIED), QOS_CLASS_DEFAULT);
+        assert_eq!(guest_qos_restore(0x99), QOS_CLASS_DEFAULT);
+    }
+
+    /// The promote/restore path executes for real on a spawned
+    /// thread (no mock seam exists for `apply_host_qos`): baseline
+    /// UTILITY, guard promotes to the pure decision's target, drop
+    /// restores the previous class. Off macOS ARM64 or under
+    /// `XENORA_HOST_QOS=0` the get helper returns `None` and only
+    /// the no-error/restore halves are observable.
+    #[test]
+    fn guest_qos_guard_promotion_executes_and_restores_on_spawned_thread() {
+        use crate::tasks::{QOS_CLASS_UTILITY, apply_host_qos};
+        let (before, during, promoted, after) = std::thread::spawn(|| {
+            apply_host_qos(QOS_CLASS_UTILITY);
+            let before = guest_current_host_qos();
+            let (during, promoted) = {
+                let guard = GuestExecutionQosGuard::promote();
+                let during = guest_current_host_qos();
+                let promoted = guard.previous.is_some();
+                (during, promoted)
+            };
+            let after = guest_current_host_qos();
+            (before, during, promoted, after)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(after, before, "drop must restore the previous QoS");
+        if let Some(current) = before {
+            match guest_qos_promotion(current, guest_host_qos_disabled()) {
+                Some(target) => {
+                    assert!(promoted, "class {current:#x} must have promoted");
+                    assert_eq!(during, Some(target));
+                }
+                None => assert!(!promoted, "class {current:#x} must be left alone"),
+            }
+        }
     }
 
     #[test]

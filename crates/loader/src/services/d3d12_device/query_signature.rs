@@ -10,9 +10,40 @@ const CLXXI_MAX_TOTAL_QUERIES: usize = 262144;
 // Supports validated single-command signatures. ExecuteIndirect
 // records them verbatim and expands at execution (types 0/1/2/105;
 // type 10 mesh records but counted-drops at execution, no mesh
-// executor in the V36 path). Multi-argument/root-signature
-// signatures stay refused above: their layout is not provable
-// in-tree, so no admission widening is claimed here.
+// executor in the V36 path: `dispatch-mesh-no-executor` in
+// `graphics/submit_sync.rs`, kept loud and unchanged here).
+//
+// Multi-argument and root-signature signatures stay refused
+// (prologue audit #3, item 1): no layout evidence for them exists
+// in-tree. The only kinds with an in-tree record layout are the
+// five single terminal actions in `clxxix_command_bytes` (0 draw
+// 16B, 1 indexed draw 20B, 2 dispatch 12B, 10 dispatch mesh 12B,
+// 105 console dispatch 12B), mirrored in `graphics/recording.rs`
+// (`indirect_record_bytes`) and `graphics/submit_sync.rs`.
+// Missing evidence, concretely:
+//   * kind numbers/names for non-terminal (state-binding)
+//     arguments -- vertex/index buffer views, constants, CBV/SRV/
+//     UAV descriptors or any other kind preceding the terminal
+//     draw/dispatch: no in-tree source maps any kind value other
+//     than 0/1/2/10/105, so desktop D3D12 numbering cannot be
+//     imported for the Xbox ABI (10 is mesh and 105 is console
+//     dispatch here);
+//   * each such argument's record size/offset within the stride
+//     and the stride rule for a record that mixes state arguments
+//     with a terminal action (current code reads only the Type
+//     word at `arguments + 0`; `count * 16` below is an overlap
+//     guard only, not a parsed per-argument layout);
+//   * root-binding semantics for a nonzero root signature
+//     (`r8`): which root parameter/register each state argument
+//     binds, validation of the root object, and post-call state
+//     reset;
+//   * storage for a widened signature: `clxxix_signature` is a
+//     single `[stride, kind, node]` triple, and recording/
+//     execution (`cmd_execute_indirect`, the V36 apply arm) only
+//     consume that triple, so admitting count > 1 here alone
+//     would create signatures execution cannot expand.
+// Until those four items are evidenced in-tree, count != 1 or a
+// nonzero root returns UNSUPPORTED and creates nothing.
 
 const CLXXIX_SIGNATURE_IID: [u8; 16] = [
     0x7c, 0x79, 0x6a, 0xc3, 0x80, 0xec, 0x0a, 0x4f, 0x89, 0x85, 0xa7, 0xb2, 0x47, 0x50, 0x82, 0xd1,
@@ -134,11 +165,20 @@ fn clxxix_create_command_signature(
     }
 
     // Only single-command signatures with no root signature
-    // dependency are currently admitted.
+    // dependency are currently admitted. Multi-argument and
+    // root-bound signatures are refused here (not deferred to
+    // execution): their per-argument layout and root binding are
+    // not evidenced in-tree (see the header note), so creating
+    // the object would admit work execution cannot expand.
     if count != 1 || a.r8 != 0 {
         eprintln!(
-            "[CLXXIX] unsupported signature count={count} root={:#x}",
-            a.r8
+            "[CLXXIX] unsupported signature count={count} root={:#x} reason={} missing-evidence=multi-arg-record-layout+root-binding+signature-storage",
+            a.r8,
+            if count != 1 {
+                "multi-argument"
+            } else {
+                "root-signature-bound"
+            },
         );
 
         return Ok(UNSUPPORTED);
@@ -672,6 +712,102 @@ mod phoenix_clxxix_tests {
             assert_eq!(o.0[&dev].references, 1);
         }
 
+        assert_eq!(release(&objects, &state, &mut m, dev).unwrap(), 0);
+    }
+
+    /// Prologue audit #3 item 1: multi-argument and root-bound
+    /// signatures have no in-tree record layout or root-binding
+    /// evidence (see the header note), so creation must refuse
+    /// them with UNSUPPORTED, publish nothing, and create no
+    /// object -- through the COM entry point, not only the
+    /// `clxxix_validate_signature` helper. Item 3 guard: a
+    /// single-argument mesh signature (kind 10) is still admitted
+    /// and recorded here; its counted drop happens at execution
+    /// in `graphics/submit_sync.rs`, unchanged by this refusal.
+    #[test]
+    fn phoenix_clxxix_multi_arg_and_root_refused_mesh_still_recorded() {
+        let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
+            0,
+        ))));
+
+        let mut registry = ImportRegistry::new();
+
+        let objects = register_objects(&mut registry, &state);
+
+        let mut m = GuestMemory::new();
+
+        for base in [0x8000, 0x10000] {
+            m.map_region(base, 4096, MemoryPermissions::READ_WRITE)
+                .unwrap();
+        }
+
+        assert_eq!(
+            create_xbox_device_object(&state, &objects, &mut m, &DEVICE, 0x10100).unwrap(),
+            0
+        );
+
+        let dev = m.read_u64(0x10100).unwrap();
+
+        // D3D12_COMMAND_SIGNATURE_DESC, rewritten per case below;
+        // the argument array carries two DRAW type words so a
+        // count=2 descriptor is well-formed guest memory.
+        m.write_u64(0x10208, 0x10300).unwrap();
+        m.write_u32(0x10210, 0).unwrap();
+        m.write_u32(0x10300, 0).unwrap();
+        m.write_u32(0x10310, 0).unwrap();
+        m.write_bytes(0x10400, &CLXXIX_SIGNATURE_IID).unwrap();
+        m.write_u64(0x8028, 0x10108).unwrap();
+
+        let mut a = Win64Args {
+            rcx: dev,
+            rdx: 0x10200,
+            r8: 0,
+            r9: 0x10400,
+            rsp: 0x8000,
+        };
+
+        let vt = [0x1234u64; 8];
+
+        for (stride, count, root) in [(32, 2, 0), (16, 1, 0x10500)] {
+            m.write_u32(0x10200, stride).unwrap();
+            m.write_u32(0x10204, count).unwrap();
+            a.r8 = root;
+
+            assert_eq!(
+                clxxix_create_command_signature(&objects, &vt, &a, &mut m).unwrap(),
+                UNSUPPORTED,
+                "count={count} root={root:#x} must be refused, not admitted"
+            );
+            assert_eq!(m.read_u64(0x10108).unwrap(), 0);
+
+            let o = objects.lock().unwrap();
+
+            assert_eq!(o.0.len(), 1, "refusal must create no object");
+            assert!(o.0[&dev].kind == Kind::Device);
+            assert_eq!(o.0[&dev].references, 1);
+        }
+
+        // Mesh kind 10, single argument, no root: still admitted
+        // and stored verbatim (execution counted-drops it later).
+        m.write_u32(0x10200, 12).unwrap();
+        m.write_u32(0x10204, 1).unwrap();
+        m.write_u32(0x10300, CLXXXI_DISPATCH_MESH).unwrap();
+        a.r8 = 0;
+
+        assert_eq!(
+            clxxix_create_command_signature(&objects, &vt, &a, &mut m).unwrap(),
+            0
+        );
+
+        let sig = m.read_u64(0x10108).unwrap();
+
+        assert_ne!(sig, 0);
+        assert_eq!(
+            objects.lock().unwrap().0[&sig].clxxix_signature,
+            Some([12, CLXXXI_DISPATCH_MESH, 0])
+        );
+
+        assert_eq!(release(&objects, &state, &mut m, sig).unwrap(), 0);
         assert_eq!(release(&objects, &state, &mut m, dev).unwrap(), 0);
     }
 }

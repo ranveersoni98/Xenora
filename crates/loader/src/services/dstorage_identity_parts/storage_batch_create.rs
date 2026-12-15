@@ -327,11 +327,15 @@
         closed: bool, commands: VecDeque<Command>, bytes: usize, first_failure: u64,
     }
     impl Lane {
-        // Query reporting only: commands never execute on reaching this
-        // count. Execution happens at guest Submit, or at the pre-enqueue
-        // full-queue gate in storage_batch_register (usable capacity is
-        // capacity-1 there). Bit zero of the descriptor options word
-        // selects whether Query reports a threshold at all.
+        // Query reporting: the value Query presents as the
+        // auto-submit threshold is the full capacity. The execution
+        // gates themselves live in storage_batch_register's
+        // pre-enqueue checks — half-full for automatic queues
+        // (`drain_plain_prefix`, plain reads only), full for every
+        // queue (usable capacity is capacity-1 there) — plus the
+        // guest's explicit Submit. Bit zero of the descriptor options
+        // word selects whether Query reports a threshold (and the
+        // half-full gate applies) at all.
         fn auto_threshold(&self) -> Option<usize> {
             (self.options & 1 == 0).then_some(self.capacity)
         }
@@ -756,6 +760,11 @@
         file_workers: FileWorkerConfig,
         workers: Option<FileWorkers>,
         staging_scheduler: StagingScheduler,
+        /// Staging-size lock: latched by the first submit (see
+        /// `note_guest_submit`); never cleared while this factory
+        /// state lives. Opening files, creating queues/statuses and
+        /// enqueueing commands do not latch it.
+        submitted: bool,
         /// Held page reads per queue object address (removed on
         /// Submit/timed/poll release, cancel, close or final release).
         held_pages: BTreeMap<u64, HeldPages>,
@@ -807,6 +816,29 @@
 
         pub(super) fn set_staging_budget(&mut self, budget: u64) {
             self.staging_scheduler.set_budget(budget);
+        }
+
+        /// Whether the first submit has happened yet: the guest may
+        /// resize staging freely until then (`civ_staging`), and every
+        /// resize is refused from then on.
+        pub(super) fn has_submitted(&self) -> bool {
+            self.submitted
+        }
+
+        /// Latches the first submit, factory-wide. Called at the
+        /// earliest of: (a) the first guest `QueueSubmit` on any lane
+        /// (the queue handler sets it before draining, even when the
+        /// lane is empty — the call itself is the submit), and (b)
+        /// the first non-abort drain pass that extracts at least one
+        /// queued command for execution (full/half auto-drain,
+        /// poll/timed/watchdog release — submits in effect). Abort
+        /// drains (close/final release cancelling unexecuted work)
+        /// never latch it. Idempotent; once latched, `civ_staging`
+        /// refuses every resize — including the current size and the
+        /// zero release — with `CIV_INVALIDARG`, leaving the size and
+        /// budget unchanged.
+        pub(super) fn note_guest_submit(&mut self) {
+            self.submitted = true;
         }
 
         /// Total staging bytes in flight across all lanes.

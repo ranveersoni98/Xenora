@@ -1059,6 +1059,15 @@ impl DbtEngine {
                 crate::cpu::bink_writeback_before_block(cpu, memory);
             }
 
+            // Intro-splash forcing at the driver block entry, gated only
+            // by its own env switch (see `intro_splash_force_armed`):
+            // tying it to the diagnostic watch list meant emptying
+            // `XENORA_WATCH_RIPS` for the fast cycle silently disabled
+            // forcing and the guest took its skip branch (black window).
+            if crate::cpu::intro_splash_force_armed() {
+                crate::cpu::force_intro_splash_before_block(memory, cpu.rip);
+            }
+
             // Refresh only when a load has registered a new watch.
             let watched_rips = self.watch_rips.current();
             if !watched_rips.is_empty() {

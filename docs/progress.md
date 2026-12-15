@@ -249,7 +249,25 @@ holder enumeration (`0x14553b9c0`) walks a source linked list
 against `holder+0x50` registers into offset-derived holders
 whose bucket bases are never initialized in Xenora (inner
 `+0x38` reads `0xd840`, not a bucket pointer), consistent
-with no payload landing anywhere watched. The four payloads therefore come from
+with no payload landing anywhere watched. Interpreter watches
+(w54) then showed the recursion register call itself is not
+dropped: its head predicate passes (`source+0x74` word 0 equals
+the descriptor word), its holder enumeration yields the single
+recursion-source object (`+0x6c`=0, `+0x8`=0), and all five
+entries go through insert and return — but with zero payload
+stores. The five entries' sub-objects are static records
+(keys `d4c31b22`/`faefc11d`/`a0555ca9`/`4b621302`/`b0a4da95`,
+types 6/6/0/15/13; w55/w56): none carries `0xdf7b0ec5`, and no
+such dword exists in that descriptor page. The wrapper's
+descriptor lookup (`0x144f83720` → `0x144e95640` over the table
+at `*cursor[+8]`) in fact hits in Xenora (w57: found-record
+store at `0x154e95675`), and the recursion resolver
+(`0x144da2640`) finds a record for every entry, in entry order.
+Their inserts nevertheless store nothing into the outer
+buckets: their holder is the inner object at `C+0x50`, not the
+outer table gate 1 searches, so the recursion cannot supply
+the missing outer `0xdf7b0ec5` payload regardless of its
+record tags (still unobserved). The four payloads therefore come from
 the cursor builder's own resolved-object path, one per
 type-16 entry 2–5, leaving entry 1 (child count `<= 0`) and
 the type-12 entry (wrapper mode-0 recursion) as the two

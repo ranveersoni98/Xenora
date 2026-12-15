@@ -1,14 +1,16 @@
 /// Bit 63 of `BlockContext::fast_host_base`: the inline store's writable
-/// mark. [`BlockContext`] has no spare word for a second proof and this
-/// slice may not change `runtime.rs`, so the mark rides in a bit no host
-/// pointer ever carries (userspace pointers are below 2^63). It is set only
-/// by emitted code, only after the ordinary store helper has succeeded on a
-/// span wholly inside the cached region in the current epoch (see
-/// `Emitter::emit_store_writable_mark`), and it is cleared whenever
-/// `fast_load_probe` refills the cache, because the refill overwrites the
-/// whole word. The inline load clears the bit before forming its address,
-/// and the inline store requires it before writing. Guest code cannot set
-/// it: no guest store targets the block context.
+/// mark. [`BlockContext`] has no spare word for a second proof, so the mark
+/// rides in a bit no host pointer ever carries (userspace pointers are
+/// below 2^63). It is set only after a store has succeeded on a span wholly
+/// inside the cached region in the current epoch: by `fast_store_probe`
+/// when it fills the cache for a dense writable region, and again by
+/// emitted code after the probe returns (see
+/// `Emitter::emit_store_writable_mark`, which re-checks epoch, span and the
+/// code hull before setting it). It is cleared whenever `fast_load_probe`
+/// refills the cache, because the refill overwrites the whole word. The
+/// inline load clears the bit before forming its address, and the inline
+/// store requires it before writing. Guest code cannot set it: no guest
+/// store targets the block context.
 const FAST_WRITABLE_BIT: u64 = 1 << 63;
 
 /// ARM64 `yield` (HINT #1): the host spin-loop hint PAUSE lowers to.
@@ -276,44 +278,45 @@ impl Emitter<'_> {
         let miss_label;
         {
             let asm = &mut *self.asm;
-            // Epoch unchanged and not stopped. `fast_epoch` is only ever
-            // stamped with a live epoch, so equality with MAX cannot arise
-            // from a stale zero; the explicit test keeps it from arising if
-            // that ever changes.
+            // Epoch unchanged. One compare suffices: `fast_epoch` is
+            // stamped only by the probes under a live epoch (never the
+            // stopped MAX, and zero-initialised with an empty span), so
+            // equality with the current epoch already implies neither is
+            // stopped.
             asm.ldr_uoff_64(X13, X20, BLOCK_CTX_FAST_EPOCH_OFFSET);
             asm.ldr_uoff_64(X14, X20, BLOCK_CTX_EPOCH_OFFSET);
             asm.cmp_reg_64(X13, X14);
             misses[miss_count] = (asm.current_offset(), Condition::Ne);
             miss_count += 1;
             asm.b_cond(Condition::Ne, 0);
-            asm.load_imm_64(X14, u64::MAX);
-            asm.cmp_reg_64(X13, X14);
-            misses[miss_count] = (asm.current_offset(), Condition::Eq);
-            miss_count += 1;
-            asm.b_cond(Condition::Eq, 0);
-            // guest_base <= address, unsigned.
+            // One bounds compare: offset = address - guest_base (wrapping
+            // huge below the base), span = guest_end - guest_base. The
+            // access fits iff offset + size <= span; the flag-setting add
+            // rejects the wrap case (an address below the base within
+            // `size` of it), and every other below-base address lands
+            // above the span in the unsigned compare.
             asm.ldr_uoff_64(X9, X20, BLOCK_CTX_FAST_GUEST_BASE_OFFSET);
-            asm.cmp_reg_64(X1, X9);
-            misses[miss_count] = (asm.current_offset(), Condition::Cc);
-            miss_count += 1;
-            asm.b_cond(Condition::Cc, 0);
-            // address <= guest_end, unsigned; then the remaining span must
-            // cover the whole access, which rejects addresses at or past
-            // the end and spans straddling it without ever forming
-            // address + size.
             asm.ldr_uoff_64(X10, X20, BLOCK_CTX_FAST_GUEST_END_OFFSET);
-            asm.cmp_reg_64(X1, X10);
+            asm.sub_reg_64(X10, X10, X9);
+            asm.sub_reg_64(X11, X1, X9);
+            asm.movz_64(X12, u16::from(size), 0);
+            asm.adds_reg_64(X11, X11, X12);
+            misses[miss_count] = (asm.current_offset(), Condition::Cs);
+            miss_count += 1;
+            asm.b_cond(Condition::Cs, 0);
+            asm.cmp_reg_64(X11, X10);
             misses[miss_count] = (asm.current_offset(), Condition::Hi);
             miss_count += 1;
             asm.b_cond(Condition::Hi, 0);
-            asm.sub_reg_64(X11, X10, X1);
-            asm.movz_64(X12, u16::from(size), 0);
-            asm.cmp_reg_64(X11, X12);
-            misses[miss_count] = (asm.current_offset(), Condition::Cc);
-            miss_count += 1;
-            asm.b_cond(Condition::Cc, 0);
-            // Host address = host_base + (address - guest_base).
+            // Host address = host_base + (address - guest_base). The cached
+            // word may carry the inline store's writable mark in bit 63
+            // (see [`FAST_WRITABLE_BIT`]); clear it before forming the
+            // address so a load on a store-proven span reads the same bytes
+            // a store just wrote. X10 held the span length for the bounds
+            // check above and is dead here.
             asm.ldr_uoff_64(X13, X20, BLOCK_CTX_FAST_HOST_BASE_OFFSET);
+            asm.load_imm_64(X10, !FAST_WRITABLE_BIT);
+            asm.and_reg_64(X13, X13, X10);
             asm.sub_reg_64(X14, X1, X9);
             asm.add_reg_64(X14, X13, X14);
             // LDRH (unsigned offset) at offset 0; the assembler has no
@@ -357,16 +360,219 @@ impl Emitter<'_> {
             .patch_b(done_branch, done as i32 - done_branch as i32);
     }
 
+    /// The epoch/span(/writable/code-hull) checks shared by the inline
+    /// store and by [`Self::emit_store_writable_mark`]. The effective
+    /// address is in X1 and is never written; X2 (the store value) and
+    /// X21 (the one guest value kept across helpers) are preserved, and
+    /// X9-X14 are clobbered. Every failed check appends a `(branch index,
+    /// condition)` pair to `misses` for the caller to patch onto its miss
+    /// (inline store) or skip (mark) label. On fallthrough the span of
+    /// `size` bytes at X1 lies wholly inside the region cached for the
+    /// current epoch, outside the hull of all cached code, and — when
+    /// `require_writable` — in a region a successful store in this epoch
+    /// has proven writable; X9 then still holds `fast_guest_base` and, for
+    /// `require_writable`, X13 holds the tagged `fast_host_base`.
+    ///
+    /// The hull test is the emitted half of `note_store`: a span outside
+    /// `[code_start, code_end)` cannot touch a code page, so the checked
+    /// store would not stop the epoch for it and an inline write needs no
+    /// page test. A hull span always misses, dropping to the probe/helper
+    /// whose `note_store` runs the exact page test. The test never forms
+    /// `address + size` before the span check has passed, and the span
+    /// check bounds that sum by `fast_guest_end`, so it cannot overflow.
+    /// An empty hull (`code_end == 0`, the engine's no-blocks state) passes
+    /// every address, exactly as `note_store`'s prefilter does.
+    fn emit_fast_cache_checks(
+        &mut self,
+        size: u8,
+        misses: &mut Vec<(usize, Condition)>,
+        require_writable: bool,
+    ) {
+        let asm = &mut *self.asm;
+        // Epoch unchanged (same one-compare test as the inline load: the
+        // probes stamp `fast_epoch` only under a live epoch).
+        asm.ldr_uoff_64(X13, X20, BLOCK_CTX_FAST_EPOCH_OFFSET);
+        asm.ldr_uoff_64(X14, X20, BLOCK_CTX_EPOCH_OFFSET);
+        asm.cmp_reg_64(X13, X14);
+        misses.push((asm.current_offset(), Condition::Ne));
+        asm.b_cond(Condition::Ne, 0);
+        // One bounds compare (same form as the inline load): the access
+        // fits iff (address - guest_base) + size <= guest_end - guest_base,
+        // with the flag-setting add rejecting the below-base wrap case.
+        // No overflow is possible on the hull test below: fallthrough here
+        // has already bounded address + size by fast_guest_end.
+        asm.ldr_uoff_64(X9, X20, BLOCK_CTX_FAST_GUEST_BASE_OFFSET);
+        asm.ldr_uoff_64(X10, X20, BLOCK_CTX_FAST_GUEST_END_OFFSET);
+        asm.sub_reg_64(X10, X10, X9);
+        asm.sub_reg_64(X11, X1, X9);
+        asm.movz_64(X12, u16::from(size), 0);
+        asm.adds_reg_64(X11, X11, X12);
+        misses.push((asm.current_offset(), Condition::Cs));
+        asm.b_cond(Condition::Cs, 0);
+        asm.cmp_reg_64(X11, X10);
+        misses.push((asm.current_offset(), Condition::Hi));
+        asm.b_cond(Condition::Hi, 0);
+        if require_writable {
+            // The writable mark: bit 63 of the tagged host base. A zero
+            // result means no successful store has proven this span yet.
+            asm.ldr_uoff_64(X13, X20, BLOCK_CTX_FAST_HOST_BASE_OFFSET);
+            asm.load_imm_64(X14, FAST_WRITABLE_BIT);
+            asm.tst_reg_64(X13, X14);
+            misses.push((asm.current_offset(), Condition::Eq));
+            asm.b_cond(Condition::Eq, 0);
+        }
+        // Code hull: miss when address < code_end and code_start <
+        // address + size. The first test jumps over the second when it
+        // already proves there is no overlap.
+        asm.ldr_uoff_64(X12, X20, BLOCK_CTX_CODE_END_OFFSET);
+        asm.cmp_reg_64(X1, X12);
+        let hull_ok_branch = asm.current_offset();
+        asm.b_cond(Condition::Cs, 0);
+        asm.add_imm_64(X11, X1, u16::from(size));
+        asm.ldr_uoff_64(X12, X20, BLOCK_CTX_CODE_START_OFFSET);
+        asm.cmp_reg_64(X12, X11);
+        misses.push((asm.current_offset(), Condition::Cc));
+        asm.b_cond(Condition::Cc, 0);
+        let hull_ok = asm.current_offset();
+        asm.patch_b_cond(
+            hull_ok_branch,
+            Condition::Cs,
+            hull_ok as i32 - hull_ok_branch as i32,
+        );
+    }
+
+    /// Set the writable mark ([`FAST_WRITABLE_BIT`]) on the cached span if
+    /// — and only if — the address in X1 (recomputed by the caller after
+    /// the store probe returns, since a helper call clobbers X1) still lies
+    /// wholly inside the region cached for the current epoch, outside the
+    /// code hull. Emitted after `fast_store_probe` and its fault guard, so
+    /// it runs only when that store succeeded: a fault exits the block at
+    /// the guard, a code-page store has stopped the epoch (the epoch check
+    /// then fails), and a non-dense store leaves a span the checks reject.
+    /// X1 and X2 are preserved; every failed check branches to the end.
+    fn emit_store_writable_mark(&mut self, size: u8) {
+        let mut skips = Vec::new();
+        self.emit_fast_cache_checks(size, &mut skips, false);
+        let asm = &mut *self.asm;
+        asm.ldr_uoff_64(X13, X20, BLOCK_CTX_FAST_HOST_BASE_OFFSET);
+        asm.load_imm_64(X14, FAST_WRITABLE_BIT);
+        asm.orr_reg_64(X13, X13, X14);
+        asm.str_uoff_64(X13, X20, BLOCK_CTX_FAST_HOST_BASE_OFFSET);
+        let done = asm.current_offset();
+        for (index, condition) in skips {
+            asm.patch_b_cond(index, condition, done as i32 - index as i32);
+        }
+    }
+
+    /// Inline store of `size` bytes: the value is in X2, the effective
+    /// address in X1. On a hit — epoch current, span wholly inside the
+    /// cached region, writable mark set, and span outside the code hull
+    /// (see [`Self::emit_fast_cache_checks`]) — a single ARM64 store writes
+    /// the host bytes directly; unaligned accesses are ordinary STRs to
+    /// normal memory. An inline hit relies on the first store to this span
+    /// in this native call having gone through the probe/helper (the mark
+    /// cannot be set before it), which is the store that reported the
+    /// write to the counted guest-write scope. Every miss falls through to
+    /// [`fast_store_probe`], which performs the access with the ordinary
+    /// store helpers' fault semantics (including the code-page epoch stop)
+    /// and refreshes the cache; the fault guard then exits the block on
+    /// failure, and only on success does the recomputed address reach
+    /// [`Self::emit_store_writable_mark`]. `mark_operand` recomputes the
+    /// address in X1 for that mark after the probe returns: the memory
+    /// operand for `store_rm`, or `None` for a stack push, whose address
+    /// is `rsp - 8` with `rsp` still uncommitted in the CPU state. On
+    /// either exit path X1 holds the effective address, which the push
+    /// path relies on to commit `rsp`.
+    fn emit_inline_store(
+        &mut self,
+        insn: &Insn,
+        completed: usize,
+        size: u8,
+        mark_operand: Option<MemOperand>,
+    ) {
+        let mut misses = Vec::new();
+        self.emit_fast_cache_checks(size, &mut misses, true);
+        let done_branch;
+        let miss_label;
+        {
+            let asm = &mut *self.asm;
+            // Host address = (host_base with the mark cleared) +
+            // (address - guest_base), from values the checks left in X13
+            // and X9. X10 is dead after the span check.
+            asm.load_imm_64(X10, !FAST_WRITABLE_BIT);
+            asm.and_reg_64(X13, X13, X10);
+            asm.sub_reg_64(X14, X1, X9);
+            asm.add_reg_64(X14, X13, X14);
+            // STRH (unsigned offset) at offset 0; the assembler has no
+            // 16-bit store form. The 8/32/64-bit forms store exactly the
+            // low `size` bytes of X2, as the store helpers do.
+            match size {
+                1 => asm.strb_uoff(X2, X14, 0),
+                2 => asm.emit(
+                    0x7900_0000 | ((u32::from(X14) & 0x1f) << 5) | (u32::from(X2) & 0x1f),
+                ),
+                4 => asm.str_uoff_32(X2, X14, 0),
+                _ => asm.str_uoff_64(X2, X14, 0),
+            }
+            done_branch = asm.current_offset();
+            asm.b(0);
+            miss_label = asm.current_offset();
+        }
+        // Probe miss: X1 still holds the effective address and X2 the
+        // value (the checks preserve both); X3 carries the operand width.
+        // The probe faults exactly as the store helper would, and the
+        // shared fault guard then exits the block identically.
+        self.asm.movz_64(X3, u16::from(size), 0);
+        self.call_helper(fast_store_probe as *const () as u64);
+        self.guard(insn, completed);
+        match mark_operand {
+            Some(operand) => self.effective_address(&operand, true),
+            None => {
+                let rsp_offset = reg_offset(Register::Rsp as u8);
+                self.asm.ldr_uoff_64(X1, X19, rsp_offset);
+                self.asm.sub_imm_64(X1, X1, 8);
+            }
+        }
+        self.emit_store_writable_mark(size);
+        let done = self.asm.current_offset();
+        for (index, condition) in misses {
+            self.asm
+                .patch_b_cond(index, condition, miss_label as i32 - index as i32);
+        }
+        self.asm
+            .patch_b(done_branch, done as i32 - done_branch as i32);
+    }
+
     /// Store `xs` to the ModRM operand. A memory store leaves no other effect
     /// behind if it faults, so callers commit registers and flags afterwards.
     fn store_rm(&mut self, insn: &Insn, xs: u8, completed: usize) {
         match insn.rm {
             Some(RmOperand::Reg(reg)) => self.store_reg(reg, insn.rm_size, xs),
             Some(RmOperand::Mem(operand)) => {
+                // The value rides in X2 across the effective-address
+                // computation and the inline checks, neither of which
+                // writes X2; the helpers receive it there as before.
                 self.asm.mov_reg_64(X2, xs);
                 self.effective_address(&operand, true);
-                self.call_helper(store_helper(insn.rm_size));
-                self.guard(insn, completed);
+                // Two compile-time refusals keep the checked helper path:
+                // a store in a classified polling-loop body (its RIP is at
+                // or after the loop head) re-resolves through the helper
+                // every iteration, never the cached span proof, exactly as
+                // `load_rm` refuses its inline load there; and with the
+                // VA watch compiled in, the helper records the transfer
+                // (`dbt-helpers` coverage) instead of an inline store the
+                // watch would have to observe after the fact.
+                let must_use_helper = self.spin_backedge.is_some_and(|head| insn.rip >= head)
+                    || va_watch_enabled();
+                match inline_store_size(insn) {
+                    Some(size) if !must_use_helper => {
+                        self.emit_inline_store(insn, completed, size, Some(operand))
+                    }
+                    _ => {
+                        self.call_helper(store_helper(insn.rm_size));
+                        self.guard(insn, completed);
+                    }
+                }
             }
             None => {}
         }
@@ -519,21 +725,69 @@ impl Emitter<'_> {
     }
 
     /// Push `X2` on the guest stack, committing RSP only after the store.
+    /// The store at `rsp - 8` takes the inline dense-span path symmetric
+    /// to `store_rm` (value already in X2, address formed in X1), except
+    /// that an underflowing `rsp` keeps its exact `push_helper` behaviour:
+    /// it faults `StackUnderflow` there instead of probing a wrapped
+    /// address. The inline path commits RSP from the address left in X1
+    /// (preserved on a hit, recomputed for the writable mark on a miss);
+    /// a fault exits at the guard before either commit. A polling-body
+    /// push, or any push with the VA watch compiled in, keeps the helper
+    /// sequence below, as in `store_rm`.
     fn push(&mut self, insn: &Insn, completed: usize) {
-        self.asm
-            .ldr_uoff_64(X1, X19, reg_offset(Register::Rsp as u8));
+        let rsp_offset = reg_offset(Register::Rsp as u8);
+        let must_use_helper = self.spin_backedge.is_some_and(|head| insn.rip >= head)
+            || va_watch_enabled();
+        if must_use_helper {
+            self.asm.ldr_uoff_64(X1, X19, rsp_offset);
+            self.call_helper(push_helper as *const () as u64);
+            self.guard(insn, completed);
+            self.asm.str_uoff_64(X0, X19, rsp_offset);
+            return;
+        }
+        self.asm.ldr_uoff_64(X1, X19, rsp_offset);
+        self.asm.load_imm_64(X9, 8);
+        self.asm.cmp_reg_64(X1, X9);
+        let underflow_branch = self.asm.current_offset();
+        self.asm.b_cond(Condition::Cc, 0);
+        self.asm.sub_imm_64(X1, X1, 8);
+        self.emit_inline_store(insn, completed, 8, None);
+        self.asm.str_uoff_64(X1, X19, rsp_offset);
+        let done_branch = self.asm.current_offset();
+        self.asm.b(0);
+        let underflow_label = self.asm.current_offset();
+        // Reached only with X1 still holding `rsp` and X2 the value; the
+        // helper faults `StackUnderflow`, so its guard always exits here.
         self.call_helper(push_helper as *const () as u64);
         self.guard(insn, completed);
+        self.asm.str_uoff_64(X0, X19, rsp_offset);
+        let done = self.asm.current_offset();
+        self.asm.patch_b_cond(
+            underflow_branch,
+            Condition::Cc,
+            underflow_label as i32 - underflow_branch as i32,
+        );
         self.asm
-            .str_uoff_64(X0, X19, reg_offset(Register::Rsp as u8));
+            .patch_b(done_branch, done as i32 - done_branch as i32);
     }
 
-    /// Read the guest stack top into X0.
+    /// Read the guest stack top into X0, through the inline dense-span
+    /// load when eligible (the stack top is an ordinary 8-byte load from
+    /// `rsp`): a hit reads the cached span directly (the VA watch, when
+    /// compiled in, is reported by the inline load itself), a miss probes
+    /// exactly as `load_rm` does. A polling-body read keeps the checked
+    /// load helper, as loads there do.
     fn read_stack(&mut self, insn: &Insn, completed: usize) {
+        if self.spin_backedge.is_some_and(|head| insn.rip >= head) {
+            self.asm
+                .ldr_uoff_64(X1, X19, reg_offset(Register::Rsp as u8));
+            self.call_helper(load_helper(8));
+            self.guard(insn, completed);
+            return;
+        }
         self.asm
             .ldr_uoff_64(X1, X19, reg_offset(Register::Rsp as u8));
-        self.call_helper(load_helper(8));
-        self.guard(insn, completed);
+        self.emit_inline_load(X0, insn, completed, 8);
     }
 
     fn release_stack(&mut self, bytes: u64) {
@@ -2626,14 +2880,37 @@ impl Emitter<'_> {
 }
 
 /// Whether a memory load may use the inline fast path, and its operand width
-/// in bytes. Only plain `[base + disp]` forms qualify: a guest register base,
-/// no index, no 67H truncation, displacement in the decoded disp32 range.
-/// Segment overrides do not disqualify: the caller has already folded any
-/// FS/GS base into the effective address in X1, and the guard compares that
-/// final address, exactly as the helper path receives it. Locked and VEX
-/// forms never reach `load_rm` from `lower` (they are not native), but are
-/// refused here as well so the fast path has one definition.
+/// in bytes. The addressing form does not qualify or disqualify the access:
+/// the caller has already computed the final effective address in X1 —
+/// base, index/scale, RIP-relative displacement, 67H truncation and any
+/// FS/GS segment base all folded by `effective_address` — and the guard
+/// compares exactly that address, exactly as the helper path receives it.
+/// Only VSIB (gather) forms are refused, because their index is a vector
+/// register `effective_address` does not resolve, and they never lower
+/// natively here. Locked and VEX forms never reach `load_rm` from `lower`
+/// (they are not native), but are refused here as well so the fast path has
+/// one definition.
 fn inline_load_size(insn: &Insn) -> Option<u8> {
+    inline_mem_size(insn)
+}
+
+/// Whether a memory store may use the inline fast path, and its operand
+/// width in bytes: the store twin of [`inline_load_size`], with the same
+/// reasoning — the effective address in X1 is already final when `store_rm`
+/// reaches the guard, and the writable mark recomputes it from the same
+/// operand after the probe with the guest registers unchanged. Locked and
+/// VEX forms never reach a native `store_rm` (they are not native), but are
+/// refused here as well so the fast path has one definition. The stack push
+/// is not an `rm` operand at all; `push` forms its `rsp - 8` address itself
+/// and calls the inline store directly.
+fn inline_store_size(insn: &Insn) -> Option<u8> {
+    inline_mem_size(insn)
+}
+
+/// The one eligibility definition behind [`inline_load_size`] and
+/// [`inline_store_size`]: a scalar (1/2/4/8-byte) unlocked, non-VEX,
+/// non-VSIB memory operand.
+fn inline_mem_size(insn: &Insn) -> Option<u8> {
     if insn.lock || insn.vex.is_some() {
         return None;
     }
@@ -2643,12 +2920,7 @@ fn inline_load_size(insn: &Insn) -> Option<u8> {
     let RmOperand::Mem(operand) = insn.rm? else {
         return None;
     };
-    if operand.base.is_none()
-        || operand.index.is_some()
-        || operand.addr32
-        || operand.vsib
-        || !(-0x8000_0000..=0x7fff_ffff).contains(&operand.disp)
-    {
+    if operand.vsib {
         return None;
     }
     Some(insn.rm_size)
@@ -2712,21 +2984,32 @@ mod inline_load_tests {
         // mov eax, fs:[rax] — the segment base is folded into the effective
         // address before the guard, so it stays eligible.
         assert_eq!(inline_load_size(&decode_one(&[0x64, 0x8B, 0x00])), Some(4));
+        // mov eax, [rax+rcx*4] — indexed: the scaled index is already in
+        // the final effective address in X1, so the form stays eligible.
+        assert_eq!(inline_load_size(&decode_one(&[0x8B, 0x04, 0x88])), Some(4));
+        // mov eax, [rip+0] — RIP-relative: the absolute address is folded
+        // into X1 before the guard, so it stays eligible.
+        assert_eq!(
+            inline_load_size(&decode_one(&[0x8B, 0x05, 0x00, 0x00, 0x00, 0x00])),
+            Some(4)
+        );
+        // mov eax, [eax] with a 67H address-size override — truncated and
+        // zero-extended into X1 before the guard, so it stays eligible.
+        assert_eq!(inline_load_size(&decode_one(&[0x67, 0x8B, 0x00])), Some(4));
     }
 
     #[test]
-    fn inline_load_size_rejects_other_addressing_forms() {
-        // mov eax, [rax+rcx*4] — indexed.
-        assert_eq!(inline_load_size(&decode_one(&[0x8B, 0x04, 0x88])), None);
-        // mov eax, [rip+0] — no base register.
-        assert_eq!(
-            inline_load_size(&decode_one(&[0x8B, 0x05, 0x00, 0x00, 0x00, 0x00])),
-            None
-        );
-        // mov eax, [eax] with a 67H address-size override.
-        assert_eq!(inline_load_size(&decode_one(&[0x67, 0x8B, 0x00])), None);
+    fn inline_load_size_rejects_non_scalar_and_register_operands() {
         // mov rax, rcx — a register operand has no memory address.
         assert_eq!(inline_load_size(&decode_one(&[0x48, 0x8B, 0xC1])), None);
+        // movaps xmm0, [rax] — a 16-byte vector operand is not a scalar
+        // inline load.
+        assert_eq!(inline_load_size(&decode_one(&[0x0F, 0x28, 0x00])), None);
+        // lock mov eax, [rax] — locked forms are never inline loads.
+        assert_eq!(
+            inline_load_size(&decode_one(&[0xF0, 0x8B, 0x00])),
+            None
+        );
     }
 
     #[test]
@@ -2849,6 +3132,350 @@ mod inline_load_tests {
         let words = asm.instructions();
         assert!(!words.contains(&fast_epoch_load_word()), "{words:08x?}");
         assert!(words.iter().any(|word| word & 0xffff_fc1f == 0xd63f_0000));
+    }
+
+    #[test]
+    fn inline_store_size_accepts_plain_base_plus_displacement_stores() {
+        // mov [rax+8], rcx
+        assert_eq!(
+            inline_store_size(&decode_one(&[0x48, 0x89, 0x48, 0x08])),
+            Some(8)
+        );
+        // mov [rax], eax
+        assert_eq!(inline_store_size(&decode_one(&[0x89, 0x00])), Some(4));
+        // mov [rax], ax
+        assert_eq!(inline_store_size(&decode_one(&[0x66, 0x89, 0x00])), Some(2));
+        // mov [rax], al
+        assert_eq!(inline_store_size(&decode_one(&[0x88, 0x00])), Some(1));
+        // mov fs:[rax], eax — the segment base is folded into the effective
+        // address before the guard, so it stays eligible.
+        assert_eq!(inline_store_size(&decode_one(&[0x64, 0x89, 0x00])), Some(4));
+        // mov [rax+rcx*4], eax — indexed: the scaled index is already in
+        // the final effective address, and the mark recomputes it from the
+        // unchanged guest registers after the probe.
+        assert_eq!(inline_store_size(&decode_one(&[0x89, 0x04, 0x88])), Some(4));
+        // mov [rip+0], eax — RIP-relative: the absolute address is folded
+        // both into X1 and back into the mark recomputation.
+        assert_eq!(
+            inline_store_size(&decode_one(&[0x89, 0x05, 0x00, 0x00, 0x00, 0x00])),
+            Some(4)
+        );
+        // mov [eax], eax with a 67H address-size override.
+        assert_eq!(inline_store_size(&decode_one(&[0x67, 0x89, 0x00])), Some(4));
+        // The load twins keep their widths on the same plain forms.
+        assert_eq!(
+            inline_load_size(&decode_one(&[0x48, 0x8B, 0x48, 0x08])),
+            Some(8)
+        );
+    }
+
+    #[test]
+    fn inline_store_size_rejects_non_scalar_and_register_operands() {
+        // mov rcx, rax as a store target — a register operand has no
+        // memory address at all.
+        assert_eq!(inline_store_size(&decode_one(&[0x48, 0x89, 0xC1])), None);
+        // movaps [rax], xmm0 — a 16-byte vector operand is not a scalar
+        // inline store.
+        assert_eq!(inline_store_size(&decode_one(&[0x0F, 0x29, 0x00])), None);
+        // lock mov [rax], eax — locked forms are never inline stores.
+        assert_eq!(
+            inline_store_size(&decode_one(&[0xF0, 0x89, 0x00])),
+            None
+        );
+    }
+
+    fn code_start_load_word() -> u32 {
+        // LDR X12, [X20, #offset_of(code_start)]: the code-hull check.
+        0xf940_0000
+            | (((BLOCK_CTX_CODE_START_OFFSET) / 8) << 10)
+            | ((u32::from(X20) & 0x1f) << 5)
+            | (u32::from(X12) & 0x1f)
+    }
+
+    #[test]
+    fn inline_store_emission_checks_the_cache_and_keeps_a_probe_call() {
+        // mov [rax+8], rcx; hlt — the inline store checks the cached span
+        // (epoch load present), consults the code hull (code_start load
+        // present), and keeps the store probe on the miss path (BLR).
+        let (words, shared) = emit_block(&[0x48, 0x89, 0x48, 0x08, 0xF4]);
+        assert!(!shared, "{words:08x?}");
+        assert!(words.contains(&fast_epoch_load_word()), "{words:08x?}");
+        assert!(words.contains(&code_start_load_word()), "{words:08x?}");
+        assert!(words.iter().any(|word| word & 0xffff_fc1f == 0xd63f_0000));
+        // The writable-mark re-check after the probe emits its own epoch
+        // check, so the block carries more than one.
+        assert!(
+            words
+                .iter()
+                .filter(|&&word| word == fast_epoch_load_word())
+                .count()
+                >= 2,
+            "{words:08x?}"
+        );
+    }
+
+    #[test]
+    fn inline_load_masks_the_writable_bit_from_the_host_base() {
+        // mov rcx, [rax+8]; hlt — after a store has stamped bit 63 of
+        // `fast_host_base`, the inline load must mask it back off before
+        // forming its address: the mask constant for X10 and the AND of
+        // X13 with it are both emitted.
+        let insn = decode_one(&[0x48, 0x8B, 0x48, 0x08]);
+        let mut asm = Arm64Assembler::new();
+        let mut guards = Vec::new();
+        emit_translation_words(
+            &mut asm,
+            &mut guards,
+            std::slice::from_ref(&insn),
+            insn.next_rip(),
+            1,
+            None,
+        );
+        let words = asm.instructions();
+        let mut mask_asm = Arm64Assembler::new();
+        mask_asm.load_imm_64(X10, !FAST_WRITABLE_BIT);
+        for &word in mask_asm.instructions() {
+            assert!(words.contains(&word), "{words:08x?}");
+        }
+        // AND X13, X13, X10
+        let and_word = 0x8a00_0000
+            | ((u32::from(X10) & 0x1f) << 16)
+            | ((u32::from(X13) & 0x1f) << 5)
+            | (u32::from(X13) & 0x1f);
+        assert!(words.contains(&and_word), "{words:08x?}");
+    }
+
+    #[test]
+    fn spinning_store_rm_bypasses_the_inline_cache_for_the_helper() {
+        // mov [rax], eax with the block classified as a polling loop at
+        // this instruction: the store must take the checked helper (BLR
+        // present) with no inline epoch-cache check, mirroring `load_rm`.
+        let insn = decode_one(&[0x89, 0x00]);
+        let mut asm = Arm64Assembler::new();
+        {
+            let mut emitter = Emitter {
+                asm: &mut asm,
+                fault_guards: Vec::new(),
+                portable: true,
+                spin_backedge: Some(insn.rip),
+            };
+            emitter.store_rm(&insn, X11, 0);
+        }
+        let words = asm.instructions();
+        assert!(!words.contains(&fast_epoch_load_word()), "{words:08x?}");
+        assert!(words.iter().any(|word| word & 0xffff_fc1f == 0xd63f_0000));
+    }
+
+    #[test]
+    fn push_and_read_stack_take_the_inline_paths() {
+        // push rax; hlt — the stack store at rsp-8 checks the cache.
+        let (words, shared) = emit_block(&[0x50, 0xF4]);
+        assert!(!shared, "{words:08x?}");
+        assert!(words.contains(&fast_epoch_load_word()), "{words:08x?}");
+        // pop rax; hlt — the stack-top read checks the cache as a load.
+        let (words, shared) = emit_block(&[0x58, 0xF4]);
+        assert!(!shared, "{words:08x?}");
+        assert!(words.contains(&fast_epoch_load_word()), "{words:08x?}");
+    }
+
+    #[test]
+    fn spinning_push_and_read_stack_bypass_the_inline_cache() {
+        // push rax classified as polling-body: helper sequence only.
+        let insn = decode_one(&[0x50]);
+        let mut asm = Arm64Assembler::new();
+        {
+            let mut emitter = Emitter {
+                asm: &mut asm,
+                fault_guards: Vec::new(),
+                portable: true,
+                spin_backedge: Some(insn.rip),
+            };
+            emitter.push(&insn, 0);
+        }
+        let words = asm.instructions().to_vec();
+        assert!(!words.contains(&fast_epoch_load_word()), "{words:08x?}");
+        assert!(words.iter().any(|word| word & 0xffff_fc1f == 0xd63f_0000));
+        // pop rax classified as polling-body: checked load helper only.
+        let insn = decode_one(&[0x58]);
+        let mut asm = Arm64Assembler::new();
+        {
+            let mut emitter = Emitter {
+                asm: &mut asm,
+                fault_guards: Vec::new(),
+                portable: true,
+                spin_backedge: Some(insn.rip),
+            };
+            emitter.read_stack(&insn, 0);
+        }
+        let words = asm.instructions();
+        assert!(!words.contains(&fast_epoch_load_word()), "{words:08x?}");
+        assert!(words.iter().any(|word| word & 0xffff_fc1f == 0xd63f_0000));
+    }
+
+    #[test]
+    fn repeated_stores_then_a_load_round_trip_through_the_inline_cache() {
+        // mov rax, 0x2000
+        // mov dword [rax], 0x11223344     (first store: probe + mark)
+        // mov dword [rax+4], 0x55667788   (inline hit)
+        // mov ecx, [rax]                  (inline load, mark masked off)
+        // mov [rax+8], ecx                (inline hit)
+        // hlt
+        let code: [u8; 29] = [
+            0x48, 0xB8, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, //
+            0xC7, 0x00, 0x44, 0x33, 0x22, 0x11, //
+            0xC7, 0x40, 0x04, 0x88, 0x77, 0x66, 0x55, //
+            0x8B, 0x08, //
+            0x89, 0x48, 0x08, //
+            0xF4,
+        ];
+        assert_eq!(code.len(), 29);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(RIP, code.len(), MemoryPermissions::READ_EXECUTE, &code)
+            .unwrap();
+        memory
+            .map_region_with_data(0x2000, 16, MemoryPermissions::READ_WRITE, &[0u8; 16])
+            .unwrap();
+        let mut engine = DbtEngine::new(64 * 1024).unwrap();
+        engine.set_profiling(true);
+        let mut cpu = CpuState::new(RIP, 0);
+        let result = engine.run(&mut cpu, &mut memory, 32);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(memory.read_u32(0x2000).unwrap(), 0x1122_3344);
+        assert_eq!(memory.read_u32(0x2004).unwrap(), 0x5566_7788);
+        assert_eq!(memory.read_u32(0x2008).unwrap(), 0x1122_3344);
+        assert_eq!(cpu.get(Register::Rcx), 0x1122_3344);
+        // Only the first store needed a helper call; the remaining store,
+        // the load and the last store all hit the inline cache.
+        assert_eq!(engine.profile().guest_memory_helper_calls, 1);
+    }
+
+    #[test]
+    fn indexed_store_load_store_round_trip_through_the_inline_cache() {
+        // mov rax, 0x2000
+        // mov dword [rax+rcx], 0x11223344   (rcx = 8; first store: probe)
+        // mov edx, [rax+rcx]                (inline load hit)
+        // mov [rax+rcx+4], edx              (inline store hit)
+        // hlt
+        let code: [u8; 32] = [
+            0x48, 0xB8, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, //
+            0x48, 0xC7, 0xC1, 0x08, 0x00, 0x00, 0x00, //
+            0xC7, 0x04, 0x08, 0x44, 0x33, 0x22, 0x11, //
+            0x8B, 0x14, 0x08, //
+            0x89, 0x54, 0x08, 0x04, //
+            0xF4,
+        ];
+        assert_eq!(code.len(), 32);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(RIP, code.len(), MemoryPermissions::READ_EXECUTE, &code)
+            .unwrap();
+        memory
+            .map_region_with_data(0x2000, 16, MemoryPermissions::READ_WRITE, &[0u8; 16])
+            .unwrap();
+        let mut engine = DbtEngine::new(64 * 1024).unwrap();
+        engine.set_profiling(true);
+        let mut cpu = CpuState::new(RIP, 0);
+        let result = engine.run(&mut cpu, &mut memory, 32);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(memory.read_u32(0x2008).unwrap(), 0x1122_3344);
+        assert_eq!(memory.read_u32(0x200C).unwrap(), 0x1122_3344);
+        assert_eq!(cpu.get(Register::Rdx), 0x1122_3344);
+        // Only the first (indexed) store probed; the indexed load and the
+        // displaced indexed store both hit the cache.
+        assert_eq!(engine.profile().guest_memory_helper_calls, 1);
+    }
+
+    #[test]
+    fn rip_relative_load_store_round_trip_through_the_inline_cache() {
+        // mov eax, [rip+0xffa]   ; -> 0x2000 (loads 0x10)
+        // add eax, 1
+        // mov [rip+0xff1], eax   ; -> 0x2000 (stores 0x11)
+        // hlt
+        // Two runs: each run's load probes (fresh block context) and its
+        // store then takes the store probe over the load-filled cache, so
+        // two helper calls per run.
+        let code: [u8; 16] = [
+            0x8B, 0x05, 0xFA, 0x0F, 0x00, 0x00, //
+            0x83, 0xC0, 0x01, //
+            0x89, 0x05, 0xF1, 0x0F, 0x00, 0x00, //
+            0xF4,
+        ];
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(RIP, code.len(), MemoryPermissions::READ_EXECUTE, &code)
+            .unwrap();
+        memory
+            .map_region_with_data(0x2000, 16, MemoryPermissions::READ_WRITE, &[0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        let mut engine = DbtEngine::new(64 * 1024).unwrap();
+        engine.set_profiling(true);
+        for expected in [0x11u32, 0x12] {
+            let mut cpu = CpuState::new(RIP, 0);
+            let result = engine.run(&mut cpu, &mut memory, 32);
+            assert_eq!(result.exit_reason, ExitReason::Halt);
+            assert_eq!(cpu.get(Register::Rax), u64::from(expected));
+            assert_eq!(memory.read_u32(0x2000).unwrap(), expected);
+        }
+        assert_eq!(engine.profile().guest_memory_helper_calls, 4);
+    }
+
+    #[test]
+    fn inline_store_to_a_read_only_region_faults_like_the_helper() {
+        // mov rax, 0x2000; mov dword [rax], 1; hlt — the first store takes
+        // the probe, which must fault "write" at the data address and
+        // leave the bytes unchanged.
+        let code: [u8; 17] = [
+            0x48, 0xB8, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, //
+            0xC7, 0x00, 0x01, 0x00, 0x00, 0x00, //
+            0xF4,
+        ];
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(RIP, code.len(), MemoryPermissions::READ_EXECUTE, &code)
+            .unwrap();
+        memory
+            .map_region_with_data(0x2000, 16, MemoryPermissions::READ_ONLY, &[7u8; 16])
+            .unwrap();
+        let mut engine = DbtEngine::new(64 * 1024).unwrap();
+        let mut cpu = CpuState::new(RIP, 0);
+        let result = engine.run(&mut cpu, &mut memory, 32);
+        assert_eq!(
+            result.exit_reason,
+            ExitReason::MemoryFault(MemoryError::PermissionViolation {
+                address: 0x2000,
+                required: "write",
+            })
+        );
+        assert_eq!(memory.read_u32(0x2000).unwrap(), 0x0707_0707);
+    }
+
+    #[test]
+    fn push_then_pop_round_trips_through_the_inline_stack_paths() {
+        // mov rax, 0x1122334455667788; push rax; pop rcx; hlt
+        // The push probes and marks the stack span; the pop reads it back
+        // through the inline load cache.
+        let code: [u8; 13] = [
+            0x48, 0xB8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, //
+            0x50, 0x58, 0xF4,
+        ];
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(RIP, code.len(), MemoryPermissions::READ_EXECUTE, &code)
+            .unwrap();
+        memory
+            .map_region(0x3000, 0x20, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let mut engine = DbtEngine::new(64 * 1024).unwrap();
+        engine.set_profiling(true);
+        let mut cpu = CpuState::new(RIP, 0x3010);
+        let result = engine.run(&mut cpu, &mut memory, 32);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(cpu.get(Register::Rcx), 0x1122_3344_5566_7788);
+        assert_eq!(cpu.get(Register::Rsp), 0x3010);
+        assert_eq!(memory.read_u64(0x3008).unwrap(), 0x1122_3344_5566_7788);
+        // Only the push probe called a helper; the pop hit the cache.
+        assert_eq!(engine.profile().guest_memory_helper_calls, 1);
     }
 
     #[test]

@@ -1950,11 +1950,7 @@ mod tests {
             entries: vec![
                 entry(0, &["BinkDoFrame"], ExportTarget::ExportRva(0x2ed0)),
                 entry(1, &["BinkOpen"], ExportTarget::ExportRva(0x4470)),
-                entry(
-                    2,
-                    &["BinkOpenWithOptions"],
-                    ExportTarget::ExportRva(0x4710),
-                ),
+                entry(2, &["BinkOpenWithOptions"], ExportTarget::ExportRva(0x4710)),
                 entry(
                     3,
                     &["BinkDoFrameAsyncMulti"],
@@ -2191,7 +2187,10 @@ mod tests {
             ("api-ms-win-crt-runtime-l1-1-0.dll", named("_initterm")),
             ("api-ms-win-crt-runtime-l1-1-0.dll", named("_cexit")),
             ("api-ms-win-crt-runtime-l1-1-0.dll", named("_initterm_e")),
-            ("api-ms-win-crt-runtime-l1-1-0.dll", named("_seh_filter_dll")),
+            (
+                "api-ms-win-crt-runtime-l1-1-0.dll",
+                named("_seh_filter_dll"),
+            ),
             (
                 "api-ms-win-crt-runtime-l1-1-0.dll",
                 named("_execute_onexit_table"),
@@ -2348,7 +2347,10 @@ mod tests {
                 "api-ms-win-core-interlocked-l1-1-0.dll",
                 named("InitializeSListHead"),
             ),
-            ("api-ms-win-core-debug-l1-1-0.dll", named("IsDebuggerPresent")),
+            (
+                "api-ms-win-core-debug-l1-1-0.dll",
+                named("IsDebuggerPresent"),
+            ),
         ];
         assert_eq!(census.len(), 60);
 

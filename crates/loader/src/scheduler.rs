@@ -339,13 +339,45 @@ pub struct Scheduler {
     // prevent a known InitOnce cycle class (see `next_ready`).
     transitive_streak: Mutex<u32>,
     transitive_cap: u32,
-    // Unconditional tier-pick counters (see `TierPickCounters`):
-    // incremented on every successful `next_ready` pick whether or not
-    // `cix_trace` is on, and dumped on the milestone line by
-    // `cix_snapshot`. Nothing in the pick logic reads them back.
+    // Ready-aging guard (`XENORA_READY_AGING_K`, 0 = off/default):
+    // consecutive non-FIFO picks are counted in `aging_streak`; once
+    // the streak reaches the cap, one pick is forced to plain FIFO
+    // (boosted/front tiers suppressed for that pick and the streak
+    // resets via the FIFO tier). Bounds any Ready thread's wait
+    // regardless of tier re-minting — the transitive cap alone
+    // cannot cover releaser/front-woken alternation loops.
+    //
+    // The default deliberately stays 0 (off): the prior A/B at
+    // `XENORA_READY_AGING_K=16` plateaued identical (the 123-node
+    // graph count was unchanged), so no measured benefit justifies
+    // flipping the default blind, and a forced-FIFO pick can also
+    // suppress a just-woken waiter's recheck for one pick. The
+    // default-on bound on pick inversion is instead the one-pick
+    // front-insertion of signal-completed waiters
+    // (`wake_front_inserted`): it grants priority once per actual
+    // signal and cannot re-mint itself turn after turn the way tier
+    // credits can. K stays available via the environment for A/B
+    // measurement; the streak lock is only taken when K > 0.
+    aging_streak: Mutex<u32>,
+    aging_k: u32,
+    // `XENORA_SETTLE_PARK` latched at construction (default on): the
+    // settle-before-idle pump checks it per iteration, where an
+    // `env::var_os` lookup would pay an environ lock + allocation.
+    settle_park_enabled: bool,
+    // Trace-gated tier-pick counters (see `TierPickCounters`): bumped
+    // on a successful `next_ready` pick only when `cix_trace` is on —
+    // the milestone line in `cix_snapshot` (itself trace-only) is
+    // their only reader, and nothing in the pick logic reads them
+    // back, so the per-pick RMW is skipped entirely with the trace off.
     tier_pick_counters: TierPickCounters,
     // Waiters `wake` completed and front-inserted since the last
-    // `next_ready` pick, oldest first. The immediate pick must honor
+    // `next_ready` pick, oldest first — plus waiters a pump signal
+    // completed (`note_signal_completed_waiters`: fence-event polls,
+    // fence-cell address wakes, XTaskQueue/legacy pump completions)
+    // recorded before `wake` runs, so `wake` dispatches them past the
+    // retry throttle/event budget and the immediate pick honors them
+    // ahead of the releaser boost exactly like a wake completion.
+    // The immediate pick must honor
     // that front-insertion ahead of the releaser boost: the boost
     // exists to run the signaler/release holder sooner, but when the
     // holder is the very thread whose slice released the waiter's
@@ -1713,6 +1745,12 @@ impl Scheduler {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0),
+            aging_streak: Mutex::new(0),
+            aging_k: std::env::var("XENORA_READY_AGING_K")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            settle_park_enabled: std::env::var_os("XENORA_SETTLE_PARK").is_none_or(|v| v != "0"),
             tier_pick_counters: TierPickCounters::default(),
             wake_front_inserted: Mutex::new(Vec::new()),
             blocked_since_turn: Mutex::new(std::collections::BTreeMap::new()),
@@ -1897,6 +1935,13 @@ impl Scheduler {
             .imports()
             .and_then(|registry| registry.module_catalog.get())
             .is_some_and(|modules| modules.notifying());
+        // Wake generation before this turn's pumps: a move across the
+        // pumps below (serialized/legacy callback pumps, graphics pump
+        // fence poll/address wakes) means a pump signal may have
+        // completed a parked wait — the gate for the
+        // signal-completed scan before `wake` (see
+        // `note_signal_completed_waiters`).
+        let generation_before_pumps = self.state.hooks.wake_generation();
         // Callback/threadpool-pump cadence (see `turn_pump_due`): both
         // pumps are maximal host-side passes (worker refresh, waiter
         // polling, completed-run delivery, worker spawns), so paying
@@ -1984,6 +2029,15 @@ impl Scheduler {
                 rip: report.main.rip,
             });
         }
+        // Signal-completed waiters from the pumps above (fence-event
+        // polls, fence-cell address wakes, XTaskQueue/legacy
+        // completions): record probe-ready blocked threads for front
+        // priority this turn. Gated on the generation move those pumps
+        // make when they signal anything, so non-signaling turns pay
+        // no scan (see `note_signal_completed_waiters`).
+        if !notifying && self.state.hooks.wake_generation() != generation_before_pumps {
+            self.note_signal_completed_waiters(memory);
+        }
         // With nothing ready, `wake` must probe every waiter now: it is the
         // last chance before `idle` may sleep or declare deadlock. With a
         // ready thread available, unchanged waiters keep their retry credit.
@@ -1993,7 +2047,7 @@ impl Scheduler {
         {
             return Turn::Stop(outcome);
         }
-        let Some(id) = self.next_ready(report.turns, memory) else {
+        let Some((id, credit)) = self.next_ready(report.turns, memory) else {
             // When not notifying, the graphics pump above and the wake
             // retries have already run this turn without freeing a waiter.
             // A spent budget may have left waiters untried, and must not sleep.
@@ -2009,10 +2063,7 @@ impl Scheduler {
             // (the settle-before-block shape). If the round moved the
             // wake generation or readied a thread, loop instead of
             // sleeping; the step budget bounds retries above.
-            if !notifying
-                && !self.all_ended()
-                && std::env::var_os("XENORA_SETTLE_PARK").is_none_or(|v| v != "0")
-            {
+            if !notifying && !self.all_ended() && self.settle_park_enabled {
                 let generation_before = self.state.hooks.wake_generation();
                 if let Err(reason) = crate::services::gdk_queue::pump_serialized_callback(
                     &self.state,
@@ -2025,14 +2076,24 @@ impl Scheduler {
                         rip: report.main.rip,
                     });
                 }
-                if let Err(reason) =
-                    crate::services::threadpool::pump_legacy(&self.state, report.main.gs_base, memory)
-                {
+                if let Err(reason) = crate::services::threadpool::pump_legacy(
+                    &self.state,
+                    report.main.gs_base,
+                    memory,
+                ) {
                     return Turn::Stop(Outcome::Fault {
                         thread: main_id,
                         reason,
                         rip: report.main.rip,
                     });
+                }
+                if self.state.hooks.wake_generation() != generation_before {
+                    // Settle-pump completions get the same
+                    // signal-completed recording as the turn pumps:
+                    // the record survives into the next turn's `wake`
+                    // (nothing picks before it), so the completed
+                    // waiter is dispatched and front-picked there.
+                    self.note_signal_completed_waiters(memory);
                 }
                 if self.state.hooks.wake_generation() != generation_before || self.has_ready() {
                     return Turn::Continue;
@@ -2048,7 +2109,9 @@ impl Scheduler {
         // the full FIFO quantum below, so `THREAD_PRIORITY_IDLE` receives
         // the same weight as any other ready thread — the minimum weight
         // is the whole quantum, never a starved share.
-        let turn = self.take_credit(id).unwrap_or(self.quantum);
+        // Leftover credit from a signaling slice, taken by `next_ready`
+        // under its table lock; no credit means a fresh quantum.
+        let turn = credit.unwrap_or(self.quantum);
         let limit = turn.min(budget.saturating_sub(report.instructions));
         if limit == 0 {
             self.requeue(id);
@@ -2057,7 +2120,11 @@ impl Scheduler {
         let before = report.instructions;
         // Slice-entry RIP for the spin sampler's backedge check; read
         // once here (the sampler itself updates only at turn end).
-        let start_rip = self.thread_rip(id, main_id, report);
+        let start_rip = if self.cix_trace {
+            self.thread_rip(id, main_id, report)
+        } else {
+            None
+        };
         // Wake generation before the slice: a move during the slice
         // means this thread signaled/released something (see the
         // Preempted arm's releaser boost).
@@ -2112,11 +2179,13 @@ impl Scheduler {
                 // naming a thread whose quanta keep ending at the
                 // same RIP (or looping back to the slice entry). The
                 // count is only ever read by the stall dump.
-                match (start_rip, self.thread_rip(id, main_id, report)) {
-                    (Some(start), Some(end)) => {
-                        self.note_spin(id, start, end);
+                if self.cix_trace {
+                    match (start_rip, self.thread_rip(id, main_id, report)) {
+                        (Some(start), Some(end)) => {
+                            self.note_spin(id, start, end);
+                        }
+                        _ => self.clear_spin(id),
                     }
-                    _ => self.clear_spin(id),
                 }
                 self.clear_blocked_since(id);
                 // Releaser boost: if this slice moved the wake
@@ -3249,11 +3318,6 @@ impl Scheduler {
         table.queue.push_front(id);
     }
 
-    fn take_credit(&self, id: u32) -> Option<usize> {
-        let mut table = self.state.threads.lock().expect("guest thread table");
-        table.threads.get_mut(&id)?.credit.take()
-    }
-
     /// Whether any queued thread can run, without removing it. Mirrors the
     /// predicate in `next_ready`.
     fn has_ready(&self) -> bool {
@@ -3407,6 +3471,9 @@ impl Scheduler {
     /// Record one preempted turn end for the spin sampler (see
     /// `SpinTrack`) and return the updated consecutive count.
     fn note_spin(&self, id: u32, start_rip: u64, end_rip: u64) -> u32 {
+        if !self.cix_trace {
+            return 0;
+        }
         let mut tracks = self.spin_tracks.lock().expect("spin sampler");
         let track = spin_count_next(tracks.get(&id).copied(), start_rip, end_rip);
         let spins = track.spins;
@@ -3418,7 +3485,9 @@ impl Scheduler {
     /// or its end RIP could not be sampled), so a parked thread is
     /// never named as the spinner.
     fn clear_spin(&self, id: u32) {
-        self.spin_tracks.lock().expect("spin sampler").remove(&id);
+        if self.cix_trace {
+            self.spin_tracks.lock().expect("spin sampler").remove(&id);
+        }
     }
 
     /// Forget `id`'s cumulative CIX step count when its thread ends.
@@ -3595,6 +3664,79 @@ impl Scheduler {
         }
     }
 
+    /// Record blocked threads whose waits a pump signal completed, so
+    /// the very next pick (and this turn's `wake` pass) treats them as
+    /// front-woken waiters instead of letting the completing signal
+    /// sit behind the retry throttle, the event-probe budget, or a
+    /// spinner slice that consumes it first.
+    ///
+    /// Identifiable completion sites in this file all funnel through
+    /// the pumps `turn` runs before `wake`, and the callers gate this
+    /// scan on the wake generation having moved during those pumps, so
+    /// it pays its probes only on signaling turns:
+    ///
+    /// - fence events: `pump_graphics` polls ready fence events
+    ///   (`poll_ready_fence_events`), signaling the Win32 events
+    ///   fence waiters park on, and wakes fence-cell address waiters
+    ///   (`wake_address` on changed completed values) — both bump the
+    ///   wake generation;
+    /// - XTaskQueue completion callbacks: the serialized-callback
+    ///   pump (`pump_serialized_callback`, also the settle-before-idle
+    ///   pump) delivers completions that signal their waiters, and the
+    ///   legacy threadpool pump likewise — each signal bumps the
+    ///   generation (`signal`/`wake_object_waiters` pair the bump with
+    ///   every object wake).
+    ///
+    /// The pumps return no completed-thread ids, so completion is
+    /// identified the same way `wake` identifies it: the ordinary
+    /// readiness probe (`probe_wait_ready` — object/section/SRW/
+    /// address/InitOnce/timed TaskQueue shapes) or the unstaggered
+    /// single-object event probe (`event_wait_ready` — the fence-event
+    /// shape). Probes are optimistic on contended locks, so a false
+    /// positive earns one bypassed 1-instruction retry that re-parks;
+    /// the retry's resume predicate stays authoritative, exactly as
+    /// on the existing probe paths. Recorded ids merge deduplicated
+    /// into `wake_front_inserted` (oldest waiter first), so a recorded
+    /// waiter that `wake` then completes keeps a single front entry,
+    /// and a recorded waiter `wake` dispatches is front-inserted into
+    /// the ready queue ahead of the signaler/spinners as before. The
+    /// record is still drained by the next `next_ready` pick: the
+    /// priority is one pick, bounded even if the same signal shape
+    /// recurs — unlike a tier credit it cannot re-mint itself every
+    /// turn without a new signal, which is also why the ready-aging
+    /// guard's default stays off (see `aging_k`).
+    fn note_signal_completed_waiters(&self, memory: &GuestMemory) {
+        let mut blocked: Vec<(u64, u32)> = {
+            let table = self.state.threads.lock().expect("guest thread table");
+            table
+                .threads
+                .iter()
+                .filter(|(_, thread)| thread.suspend == 0)
+                .filter_map(|(&id, thread)| match thread.run {
+                    RunState::Blocked(sequence) => Some((sequence, id)),
+                    RunState::Ready => None,
+                })
+                .collect()
+        };
+        if blocked.is_empty() {
+            return;
+        }
+        blocked.sort_unstable();
+        let completed: Vec<u32> = blocked
+            .into_iter()
+            .map(|(_, id)| id)
+            .filter(|&id| self.probe_wait_ready(memory, id) || self.event_wait_ready(id))
+            .collect();
+        if completed.is_empty() {
+            return;
+        }
+        let mut recorded = self
+            .wake_front_inserted
+            .lock()
+            .expect("wake front-inserted");
+        merge_signal_completed(&mut recorded, &completed);
+    }
+
     /// Transitive holder head for the boost in `next_ready` (see
     /// `transitive_holder_head`): build the waits-for edges
     /// (`deadlock_edges`, with target strings skipped — the chain
@@ -3620,7 +3762,10 @@ impl Scheduler {
     }
 
     /// Remove and return the first thread that can run, with priority
-    /// exceptions in order:
+    /// exceptions in order. The return carries the picked thread's id
+    /// and its leftover signaling credit (taken here under the thread
+    /// table lock, `None` for a fresh quantum) — the merged
+    /// `take_credit` step `turn` used to pay a second lock for:
     ///
     /// 1. a waiter `wake` just completed and front-inserted since the
     ///    last pick (its post-wait recheck must beat everyone — see
@@ -3660,7 +3805,7 @@ impl Scheduler {
     /// deliberately gives up its pick to tier 1 for that one pick:
     /// a just-woken waiter's recheck outranks even the chain head,
     /// and the head is simply recomputed and retaken next pick.
-    fn next_ready(&self, turns: usize, memory: &GuestMemory) -> Option<u32> {
+    fn next_ready(&self, turns: usize, memory: &GuestMemory) -> Option<(u32, Option<usize>)> {
         let releaser = self.releaser_boost.lock().expect("releaser boost").take();
         // One parked-map snapshot per pick feeds both the
         // long-blocked gate and the transitive walk (previously a
@@ -3712,9 +3857,25 @@ impl Scheduler {
                 .lock()
                 .expect("wake front-inserted"),
         );
-        let id = pick_ready(&table.queue, effective, &front_woken, |id| {
+        // Ready-aging guard: after `aging_k` consecutive non-FIFO
+        // picks, suppress the boosted/front tiers for one pick so the
+        // FIFO head runs regardless of tier re-minting.
+        let force_fifo = self.aging_k > 0
+            && aging_force_fifo(
+                *self.aging_streak.lock().expect("aging streak"),
+                self.aging_k,
+            );
+        let effective_pick = if force_fifo { None } else { effective };
+        let front_pick: &[u32] = if force_fifo { &[] } else { &front_woken };
+        // Single queue pass returning the slot to remove (see
+        // `pick_ready`): no second position scan, and the picked
+        // thread's leftover credit is taken here under the same table
+        // lock instead of a follow-up `take_credit` lock acquisition
+        // in `turn`.
+        let position = pick_ready(&table.queue, effective_pick, front_pick, |id| {
             table.threads.get(&id).is_some_and(|t| t.suspend == 0)
         })?;
+        let id = table.queue[position];
         // Tier of this pick, computed before the releaser record update
         // below because the update keys on it: `last_releaser_after_pick`
         // records the picked id only for a releaser-tier pick and clears
@@ -3722,10 +3883,14 @@ impl Scheduler {
         // intervening non-releaser pick (front-woken, transitive, FIFO).
         // A failed pick (`pick_ready` returned `None` above) is no pick
         // and leaves the record untouched, as before.
-        let tier = tier_pick_for(id, &front_woken, transitive, releaser_eff);
+        let tier = if force_fifo {
+            TierPick::Fifo
+        } else {
+            tier_pick_for(id, &front_woken, transitive, releaser_eff)
+        };
         *self.last_releaser_pick.lock().expect("releaser pick") =
             last_releaser_after_pick(tier, id);
-        {
+        if self.transitive_cap > 0 {
             let mut streak = self.transitive_streak.lock().expect("transitive streak");
             if transitive == Some(id) {
                 *streak = streak.saturating_add(1);
@@ -3733,12 +3898,18 @@ impl Scheduler {
                 *streak = 0;
             }
         }
-        // Unconditional tier counting (moved out of the trace gate):
-        // every successful pick bumps exactly one counter (`tier` was
-        // computed above for the releaser-record update). The sampled
-        // eprintln below stays gated, and no pick decision reads the
-        // counters, so recording changes no ordering.
-        self.tier_pick_counters.record(tier);
+        if self.aging_k > 0 {
+            let mut streak = self.aging_streak.lock().expect("aging streak");
+            *streak = aging_streak_next(*streak, tier == TierPick::Fifo);
+        }
+        // Trace-gated tier counting: the counters' only reader is the
+        // milestone line in `cix_snapshot`, which runs only under
+        // `cix_trace` (periodic and stop snapshots alike), and no pick
+        // decision reads them back — so with the trace off, the
+        // per-pick atomic RMW buys nothing and is skipped entirely.
+        if self.cix_trace {
+            self.tier_pick_counters.record(tier);
+        }
         if self.cix_trace && turns % 100_000 == 0 {
             let tier = tier.as_str();
             eprintln!(
@@ -3746,8 +3917,9 @@ impl Scheduler {
                 table.queue.len()
             );
         }
-        let position = table.queue.iter().position(|&queued| queued == id)?;
-        table.queue.remove(position)
+        table.queue.remove(position);
+        let credit = table.threads.get_mut(&id).and_then(|thread| thread.credit.take());
+        Some((id, credit))
     }
 
     /// Run the pending call of every blocked thread, oldest first. A thread that
@@ -4051,6 +4223,20 @@ impl Scheduler {
     ) -> Option<Outcome> {
         // Pumps ahead of this pass signal through the same hooks flag.
         self.note_signal_if_requested();
+        // Waiters a pump signal completed and `turn` (or the settle
+        // pump) recorded in `wake_front_inserted` before this pass:
+        // peeked, not drained — `next_ready` owns the drain, and a
+        // recorded waiter this pass completes is front-inserted into
+        // the ready queue below. A recorded candidate dispatches
+        // regardless of stagger turn, event-probe budget, or the
+        // 32-turn retry throttle (see `wake_probe_ready_with_signal`):
+        // its signal is already landing, and deferring the retry is
+        // exactly how a spinner slice consumes it first.
+        let signal_recorded_front: Vec<u32> = self
+            .wake_front_inserted
+            .lock()
+            .expect("wake front-inserted")
+            .clone();
         // Forced pass (no thread ready, immediately before `idle` may
         // declare deadlock): a waits-for cycle among blocked threads
         // can never be woken, so observe it now, once per episode,
@@ -4198,13 +4384,16 @@ impl Scheduler {
                     && !generation_due
                     && wake_event_probe_due(index, candidates.len(), report.turns)
                     && self.event_wait_ready(id);
-                let probe_ready = wake_probe_ready(
-                    forced,
-                    generation_due,
-                    deadline_due,
-                    probe_turn,
-                    staggered_ready,
-                    event_ready,
+                let probe_ready = wake_probe_ready_with_signal(
+                    wake_probe_ready(
+                        forced,
+                        generation_due,
+                        deadline_due,
+                        probe_turn,
+                        staggered_ready,
+                        event_ready,
+                    ),
+                    signal_recorded_front.contains(&id),
                 );
                 if !wake_candidate_eligible(forced, generation_due, deadline_due, probe_ready) {
                     continue;
@@ -4263,10 +4452,11 @@ impl Scheduler {
                             thread.run = RunState::Ready;
                             if matches!(stop, Stop::Notification) {
                                 table.queue.push_front(id);
-                                self.wake_front_inserted
+                                let mut recorded = self
+                                    .wake_front_inserted
                                     .lock()
-                                    .expect("wake front-inserted")
-                                    .push(id);
+                                    .expect("wake front-inserted");
+                                front_inserted_push(&mut recorded, id);
                                 return None;
                             }
                             // Front-insert completed waiters ahead of the
@@ -4293,11 +4483,15 @@ impl Scheduler {
                             // priority (see `next_ready`/`pick_ready`): the
                             // releaser boost must not let the just-signaled
                             // holder re-acquire this waiter's lock before
-                            // its recheck runs.
-                            self.wake_front_inserted
+                            // its recheck runs. Deduplicated: a waiter
+                            // already recorded from its pump signal
+                            // (`note_signal_completed_waiters`) keeps its
+                            // single, earlier front entry.
+                            let mut recorded = self
+                                .wake_front_inserted
                                 .lock()
-                                .expect("wake front-inserted")
-                                .push(id);
+                                .expect("wake front-inserted");
+                            front_inserted_push(&mut recorded, id);
                         }
                     }
                 }
@@ -5093,6 +5287,20 @@ fn tier_pick_for(
     }
 }
 
+/// Ready-aging guard (`XENORA_READY_AGING_K`, see `Scheduler::aging_k`):
+/// force one plain-FIFO pick once consecutive non-FIFO picks reach the
+/// cap, so no Ready thread waits unbounded behind re-minted tier
+/// credits. Pure so the decision is testable without a scheduler.
+fn aging_force_fifo(streak: u32, cap: u32) -> bool {
+    cap > 0 && streak >= cap
+}
+
+/// Next aging streak after a pick: a FIFO pick resets it, any
+/// front-woken/boosted pick advances it by one.
+fn aging_streak_next(streak: u32, fifo: bool) -> u32 {
+    if fifo { 0 } else { streak.saturating_add(1) }
+}
+
 /// The releaser credit honored at a pick: the one-turn credit only
 /// when no transitive head resolves and it does not name the thread
 /// picked via the releaser tier on the immediately preceding pick
@@ -5122,13 +5330,15 @@ fn last_releaser_after_pick(tier: TierPick, picked: u32) -> Option<u32> {
     matches!(tier, TierPick::Releaser).then_some(picked)
 }
 
-/// Unconditional tier-pick counters: bumped on every successful
-/// `next_ready` pick whether or not `cix_trace` is on (the sampled
-/// `[phoenix-cix-pick]` eprintln stays gated), and dumped on the
-/// milestone line by `cix_snapshot`. Atomics keep the bump lock-free
-/// beside the thread-table lock the pick already holds; nothing in
-/// the pick logic ever reads these back, so recording one cannot
-/// change scheduling order or behavior.
+/// Tier-pick counters: bumped on a successful `next_ready` pick only
+/// when `cix_trace` is on (`next_ready` gates the call), and dumped on
+/// the milestone line by `cix_snapshot` — whose only call sites are
+/// themselves trace-gated, making the milestone line the counters'
+/// sole reader. Atomics keep the bump lock-free beside the
+/// thread-table lock the pick already holds; nothing in the pick
+/// logic ever reads these back, so recording one cannot change
+/// scheduling order or behavior, and skipping it with the trace off
+/// cannot either.
 #[derive(Default)]
 struct TierPickCounters {
     front_woken: std::sync::atomic::AtomicU64,
@@ -5178,13 +5388,25 @@ impl TierPickCounters {
     }
 }
 
-/// Ready-queue pick: a front-woken waiter (completed by `wake` and
+/// Ready-queue index pick: a front-woken waiter (completed by `wake` and
 /// front-inserted this pass, oldest first) first when queued and
 /// runnable, then the boosted thread when it is queued and runnable,
 /// otherwise the first runnable thread in queue order (the
 /// pre-existing FIFO discipline, suspended entries skipped in every
-/// case). Pure over the queue snapshot so the boost policy is
-/// testable without a scheduler.
+/// case). Returns the chosen position in `queue` so the caller removes
+/// that slot directly instead of re-scanning for the picked id. Pure
+/// over the queue snapshot so the boost policy is testable without a
+/// scheduler.
+///
+/// Single pass over the queue: each queued id is tested for runnability
+/// at most once, the first runnable slot (FIFO fallback), the boosted
+/// slot, and the best front-woken slot (smallest rank in
+/// `front_woken`, i.e. oldest completion first) are all tracked in the
+/// same walk. `front_woken` is drained by every pick and holds at most
+/// the completions of one wake pass, so the per-id rank lookup over it
+/// stays trivial beside the queue walk it replaces (previously one
+/// `queue.contains` scan per front-woken id, one for the boost, one
+/// FIFO scan, and one more position scan in the caller).
 ///
 /// The front-woken tier outranks the boost: a woken lock waiter's
 /// post-wait recheck must run before the releaser that freed its lock
@@ -5198,31 +5420,87 @@ fn pick_ready(
     boosted: Option<u32>,
     front_woken: &[u32],
     runnable: impl Fn(u32) -> bool,
-) -> Option<u32> {
-    if let Some(&id) = front_woken
-        .iter()
-        .find(|&&id| queue.contains(&id) && runnable(id))
-    {
-        return Some(id);
+) -> Option<usize> {
+    let mut fifo: Option<usize> = None;
+    let mut boosted_at: Option<usize> = None;
+    let mut front_best: Option<(usize, usize)> = None;
+    for (index, &id) in queue.iter().enumerate() {
+        if !runnable(id) {
+            continue;
+        }
+        if fifo.is_none() {
+            fifo = Some(index);
+        }
+        if boosted == Some(id) && boosted_at.is_none() {
+            boosted_at = Some(index);
+        }
+        if let Some(rank) = front_woken.iter().position(|&front| front == id)
+            && front_best.is_none_or(|(best_rank, _)| rank < best_rank)
+        {
+            front_best = Some((rank, index));
+        }
     }
-    if let Some(id) = boosted
-        && queue.contains(&id)
-        && runnable(id)
-    {
-        return Some(id);
+    front_best.map(|(_, index)| index).or(boosted_at).or(fifo)
+}
+
+/// Record `id` in a front-inserted list (`wake_front_inserted`),
+/// keeping oldest-first order and at most one entry per thread: a
+/// waiter whose completion was already recorded from a signal pump
+/// (see `Scheduler::note_signal_completed_waiters`) and then completed
+/// again by `wake`'s retry in the same turn must not duplicate its
+/// front priority. Pure so the recording is testable without a
+/// scheduler.
+fn front_inserted_push(list: &mut Vec<u32>, id: u32) {
+    if !list.contains(&id) {
+        list.push(id);
     }
-    queue.iter().copied().find(|&id| runnable(id))
+}
+
+/// Merge signal-completed waiter ids (oldest first, from
+/// `Scheduler::note_signal_completed_waiters`) into the front-inserted
+/// list, skipping ids already recorded this turn. Pure; the scheduler
+/// method is the only caller.
+fn merge_signal_completed(list: &mut Vec<u32>, completed: &[u32]) {
+    for &id in completed {
+        front_inserted_push(list, id);
+    }
+}
+
+/// Whether a wake candidate counts as probe-ready once a signal pump
+/// recorded its wait as completed this turn (`id` present in
+/// `wake_front_inserted` before `wake` ran): the recorded probe result
+/// stands in for the staggered/event probes, so the candidate is
+/// eligible and dispatchable even when the event-probe budget is
+/// exhausted, it is not its stagger turn, and the 32-turn retry
+/// throttle is still active. The 1-instruction retry stays
+/// authoritative (a false-positive probe costs one counted
+/// instruction, never a wrong completion). Pure so the composition
+/// `wake` applies is testable without a scheduler.
+fn wake_probe_ready_with_signal(probe_ready: bool, signal_recorded: bool) -> bool {
+    probe_ready || signal_recorded
 }
 
 #[cfg(test)]
 mod wake_gate_tests {
     use super::{
-        GRAPHICS_PUMP_TURN_INTERVAL, fence_values_changed, front_yield_rotates,
-        front_yield_streak_next, graphics_pump_due, pick_ready, ring_head_index, turn_pump_due,
+        GRAPHICS_PUMP_TURN_INTERVAL, fence_values_changed, front_inserted_push,
+        front_yield_rotates, front_yield_streak_next, graphics_pump_due,
+        merge_signal_completed, pick_ready, ring_head_index, turn_pump_due,
         wake_candidate_eligible, wake_event_probe_due, wake_may_dispatch, wake_probe_ready,
-        wake_retry_due, wake_retry_rate_limited,
+        wake_probe_ready_with_signal, wake_retry_due, wake_retry_rate_limited,
     };
     use std::collections::VecDeque;
+
+    /// Resolve the index `pick_ready` returns to the queued id at that
+    /// slot, for assertions phrased in thread ids.
+    fn pick_id(
+        queue: &VecDeque<u32>,
+        boosted: Option<u32>,
+        front_woken: &[u32],
+        runnable: impl Fn(u32) -> bool,
+    ) -> Option<u32> {
+        pick_ready(queue, boosted, front_woken, runnable).map(|index| queue[index])
+    }
 
     #[test]
     fn unchanged_generation_skips_retry() {
@@ -5538,13 +5816,102 @@ mod wake_gate_tests {
         // retaken, waiter re-parked INFINITE).
         let mut queue: VecDeque<u32> = VecDeque::from([1, 2, 3]); // signaler, spinners
         queue.insert(0, 9); // woken lock waiter
-        assert_eq!(pick_ready(&queue, None, &[9], |_| true), Some(9));
+        // `pick_ready` returns the queue index to remove: the woken
+        // waiter sits at the front slot.
+        assert_eq!(pick_ready(&queue, None, &[9], |_| true), Some(0));
+        assert_eq!(pick_id(&queue, None, &[9], |_| true), Some(9));
         // A second same-pass completion inserts behind the first
         // (oldest-waiter order preserved at the front).
         queue.insert(1, 8);
-        assert_eq!(pick_ready(&queue, None, &[9, 8], |_| true), Some(9));
+        assert_eq!(pick_ready(&queue, None, &[9, 8], |_| true), Some(0));
+        assert_eq!(pick_id(&queue, None, &[9, 8], |_| true), Some(9));
         queue.pop_front();
-        assert_eq!(pick_ready(&queue, None, &[8], |_| true), Some(8));
+        assert_eq!(pick_ready(&queue, None, &[8], |_| true), Some(0));
+        assert_eq!(pick_id(&queue, None, &[8], |_| true), Some(8));
+    }
+
+    #[test]
+    fn fence_signal_completed_waiters_are_recorded_front_oldest_first() {
+        // Fence-completion path at the decision level: the graphics
+        // pump polls ready fence events (a generation-moving signal),
+        // `note_signal_completed_waiters` probe-records the blocked
+        // fence-event waiters (9 oldest, then 8) into
+        // `wake_front_inserted`, and `wake` completes them there.
+        // Recording is deduplicated and oldest-first, so the
+        // immediate pick runs the oldest completed waiter's recheck
+        // ahead of the signaler/front spinner even under a releaser
+        // boost, and exactly one entry per waiter survives the
+        // record-then-wake double completion.
+        let mut recorded: Vec<u32> = Vec::new();
+        merge_signal_completed(&mut recorded, &[9, 8]);
+        // `wake` completing 9 (and re-completing the recorded set)
+        // must not duplicate its front entry.
+        front_inserted_push(&mut recorded, 9);
+        merge_signal_completed(&mut recorded, &[9, 8]);
+        assert_eq!(recorded, vec![9, 8]);
+
+        // Queue after `wake` front-inserted both ahead of the
+        // signaler: the pick takes 9 (index 0), then 8, never the
+        // boosted signaler first.
+        let queue: VecDeque<u32> = VecDeque::from([9, 8, 1, 2]);
+        assert_eq!(pick_ready(&queue, Some(1), &recorded, |_| true), Some(0));
+        assert_eq!(pick_id(&queue, Some(1), &recorded, |_| true), Some(9));
+        let queue: VecDeque<u32> = VecDeque::from([8, 1, 2]);
+        assert_eq!(pick_id(&queue, Some(1), &recorded, |_| true), Some(8));
+        // A recorded waiter that ends suspended invents no pick: the
+        // next recorded waiter (then the boost) applies.
+        let queue: VecDeque<u32> = VecDeque::from([9, 8, 1, 2]);
+        assert_eq!(
+            pick_id(&queue, Some(1), &recorded, |id| id != 9),
+            Some(8)
+        );
+    }
+
+    #[test]
+    fn signal_recorded_waiter_dispatches_past_throttle_and_event_budget() {
+        // A fence-signaled waiter recorded by the pump scan is
+        // dispatched by `wake` on the very next pass even inside its
+        // 32-turn retry throttle, with no generation move of its own
+        // and the unstaggered event probe denied by the per-pass
+        // budget — the recorded probe result stands in for the
+        // budget/stagger probes (see
+        // `wake_probe_ready_with_signal`), while the unrecorded
+        // negative control stays throttled.
+        let signal_recorded = true;
+        let probe_ready = wake_probe_ready_with_signal(false, signal_recorded);
+        assert!(probe_ready);
+        assert!(wake_candidate_eligible(false, false, false, probe_ready));
+        assert!(wake_retry_rate_limited(Some(100), 101));
+        assert!(wake_may_dispatch(
+            false,
+            false,
+            probe_ready,
+            false,
+            false,
+            true
+        ));
+        // Negative control: not recorded and no probe confirms —
+        // eligibility and dispatch both refuse inside the window.
+        let probe_ready = wake_probe_ready_with_signal(false, false);
+        assert!(!probe_ready);
+        assert!(!wake_candidate_eligible(false, false, false, probe_ready));
+        assert!(!wake_may_dispatch(
+            false,
+            false,
+            probe_ready,
+            false,
+            false,
+            true
+        ));
+        // Suspended recorded waiters are still never dispatched.
+        assert!(!wake_may_dispatch(
+            true,
+            false,
+            wake_probe_ready_with_signal(false, true),
+            false,
+            false,
+            true
+        ));
     }
 
     #[test]
@@ -5625,7 +5992,10 @@ mod stall_tests {
             "2024-02-29 12:34:56 UTC"
         );
         // Day rollover and a pre-2000 date (2000-01-01 00:00:00 UTC).
-        assert_eq!(super::format_unix_utc(946_684_800), "2000-01-01 00:00:00 UTC");
+        assert_eq!(
+            super::format_unix_utc(946_684_800),
+            "2000-01-01 00:00:00 UTC"
+        );
     }
 
     #[test]
@@ -5991,19 +6361,33 @@ mod holder_boost_tests {
         ids.iter().copied().collect()
     }
 
+    /// Resolve the index `pick_ready` returns to the queued id at that
+    /// slot, for assertions phrased in thread ids.
+    fn pick_id(
+        queue: &VecDeque<u32>,
+        boosted: Option<u32>,
+        front_woken: &[u32],
+        runnable: impl Fn(u32) -> bool,
+    ) -> Option<u32> {
+        pick_ready(queue, boosted, front_woken, runnable).map(|index| queue[index])
+    }
+
     #[test]
     fn boosted_runnable_thread_is_picked_first_for_one_pick() {
         let ready = queue(&[2, 3, 1]);
         // Releaser 1 sits at the back (its signaling slice ended on a
         // full quantum, so it requeued back): the boost takes it now.
-        assert_eq!(pick_ready(&ready, Some(1), &[], |_| true), Some(1));
+        // `pick_ready` returns its queue index (2), which the caller
+        // removes directly with no second position scan.
+        assert_eq!(pick_ready(&ready, Some(1), &[], |_| true), Some(2));
+        assert_eq!(pick_id(&ready, Some(1), &[], |_| true), Some(1));
         // No boost: plain FIFO, unchanged.
-        assert_eq!(pick_ready(&ready, None, &[], |_| true), Some(2));
+        assert_eq!(pick_id(&ready, None, &[], |_| true), Some(2));
         // Boosted thread not queued (ended/blocked since signaling):
         // FIFO, never an invented pick.
-        assert_eq!(pick_ready(&ready, Some(9), &[], |_| true), Some(2));
+        assert_eq!(pick_id(&ready, Some(9), &[], |_| true), Some(2));
         // Suspended everywhere runnable-filter applies to the boost too.
-        assert_eq!(pick_ready(&ready, Some(1), &[], |id| id != 1), Some(2));
+        assert_eq!(pick_id(&ready, Some(1), &[], |id| id != 1), Some(2));
         // Empty queue stays empty.
         assert_eq!(pick_ready(&queue(&[]), Some(1), &[], |_| true), None);
     }
@@ -6065,7 +6449,7 @@ mod holder_boost_tests {
         let mut streak = 0u32;
         let mut turns_until_holder = None;
         for turn in 1..=100 {
-            let id = pick_ready(&ready, None, &[], |_| true).expect("a ready thread");
+            let id = pick_id(&ready, None, &[], |_| true).expect("a ready thread");
             ready.retain(|&queued| queued != id);
             if id == holder {
                 turns_until_holder = Some(turn);
@@ -6093,11 +6477,11 @@ mod holder_boost_tests {
         let holder = 2;
         let mut ready = queue(&[spinner, holder]);
         assert_eq!(
-            pick_ready(&ready, Some(holder), &[], |_| true),
+            pick_id(&ready, Some(holder), &[], |_| true),
             Some(holder)
         );
         ready.retain(|&queued| queued != holder);
-        assert_eq!(pick_ready(&ready, None, &[], |_| true), Some(spinner));
+        assert_eq!(pick_id(&ready, None, &[], |_| true), Some(spinner));
     }
 
     #[test]
@@ -6115,7 +6499,7 @@ mod holder_boost_tests {
         ) -> (u32, TierPick) {
             let effective_credit = effective_releaser_credit(transitive, credit, *last);
             let effective = transitive.or(effective_credit);
-            let id = pick_ready(ready, effective, front_woken, |_| true).expect("a ready thread");
+            let id = pick_id(ready, effective, front_woken, |_| true).expect("a ready thread");
             let tier = tier_pick_for(id, front_woken, transitive, effective_credit);
             *last = last_releaser_after_pick(tier, id);
             (id, tier)
@@ -6197,18 +6581,18 @@ mod holder_boost_tests {
         // the waiter's post-wait recheck ran: signal consumed, recheck
         // parked INFINITE again, deterministically, every release.
         let ready = queue(&[9, 1, 2]); // woken waiter, releaser/holder, spinner
-        assert_eq!(pick_ready(&ready, Some(1), &[9], |_| true), Some(9));
+        assert_eq!(pick_id(&ready, Some(1), &[9], |_| true), Some(9));
         // Negative control: with no front-woken record the boost keeps
         // its existing effect (releaser first, ahead of FIFO).
-        assert_eq!(pick_ready(&ready, Some(1), &[], |_| true), Some(1));
+        assert_eq!(pick_id(&ready, Some(1), &[], |_| true), Some(1));
         // A front-woken waiter that is suspended (or no longer queued)
         // invents no pick: the boost applies as before.
-        assert_eq!(pick_ready(&ready, Some(1), &[9], |id| id != 9), Some(1));
-        assert_eq!(pick_ready(&ready, Some(1), &[7], |_| true), Some(1));
+        assert_eq!(pick_id(&ready, Some(1), &[9], |id| id != 9), Some(1));
+        assert_eq!(pick_id(&ready, Some(1), &[7], |_| true), Some(1));
         // Several same-pass completions keep oldest-waiter order.
         let ready = queue(&[9, 8, 1]);
-        assert_eq!(pick_ready(&ready, Some(1), &[9, 8], |_| true), Some(9));
-        assert_eq!(pick_ready(&ready, Some(1), &[9, 8], |id| id != 9), Some(8));
+        assert_eq!(pick_id(&ready, Some(1), &[9, 8], |_| true), Some(9));
+        assert_eq!(pick_id(&ready, Some(1), &[9, 8], |id| id != 9), Some(8));
     }
 }
 
@@ -6551,7 +6935,10 @@ mod latch_stall_tests {
 
 #[cfg(test)]
 mod tier_pick_counter_tests {
-    use super::{TierPick, TierPickCounters, TierPickSnapshot, tier_pick_for};
+    use super::{
+        TierPick, TierPickCounters, TierPickSnapshot, aging_force_fifo, aging_streak_next,
+        tier_pick_for,
+    };
 
     #[test]
     fn tier_classification_keeps_pick_precedence() {
@@ -6573,6 +6960,21 @@ mod tier_pick_counter_tests {
     }
 
     #[test]
+    fn aging_guard_forces_fifo_at_cap_and_resets_on_fifo() {
+        // Disabled at cap 0 regardless of streak.
+        assert!(!aging_force_fifo(100, 0));
+        // Below cap: no forcing; at cap: force exactly one FIFO pick.
+        assert!(!aging_force_fifo(7, 8));
+        assert!(aging_force_fifo(8, 8));
+        assert!(aging_force_fifo(9, 8));
+        // Non-FIFO picks advance the streak, FIFO resets it.
+        assert_eq!(aging_streak_next(0, false), 1);
+        assert_eq!(aging_streak_next(7, false), 8);
+        assert_eq!(aging_streak_next(8, true), 0);
+        assert_eq!(aging_streak_next(u32::MAX, false), u32::MAX);
+    }
+
+    #[test]
     fn tier_labels_match_the_existing_pick_log() {
         assert_eq!(TierPick::FrontWoken.as_str(), "front-woken");
         assert_eq!(TierPick::Transitive.as_str(), "transitive");
@@ -6582,9 +6984,11 @@ mod tier_pick_counter_tests {
 
     #[test]
     fn counters_record_each_tier_independently_and_reset() {
-        // The counter type carries no trace flag: recording is
-        // unconditional (that is the point of moving it out of the
-        // `cix_trace` gate), and a reset run starts from zero.
+        // The counter type carries no trace flag: the `cix_trace`
+        // gate lives at the `next_ready` call site (the milestone
+        // line in trace-only `cix_snapshot` is the sole reader), so
+        // recording here is unconditional by construction, and a
+        // reset run starts from zero.
         let counters = TierPickCounters::default();
         assert_eq!(counters.snapshot(), TierPickSnapshot::default());
         counters.record(TierPick::FrontWoken);
@@ -6616,6 +7020,17 @@ mod deadlock_cycle_tests {
     };
     use crate::services::threads::{SrwMode, WaitProbe};
     use std::collections::{BTreeMap, VecDeque};
+
+    /// Resolve the index `pick_ready` returns to the queued id at that
+    /// slot, for assertions phrased in thread ids.
+    fn pick_id(
+        queue: &VecDeque<u32>,
+        boosted: Option<u32>,
+        front_woken: &[u32],
+        runnable: impl Fn(u32) -> bool,
+    ) -> Option<u32> {
+        pick_ready(queue, boosted, front_woken, runnable).map(|index| queue[index])
+    }
 
     fn edge(owner: u32, lock: u64) -> DeadlockEdge {
         DeadlockEdge {
@@ -6778,7 +7193,7 @@ mod deadlock_cycle_tests {
         for _ in 0..3 {
             let head = transitive_holder_head(&edges, &parked, turns)
                 .expect("contender still long-blocked behind the guard");
-            let id = pick_ready(&ready, Some(head), &[], |_| true).expect("a ready thread");
+            let id = pick_id(&ready, Some(head), &[], |_| true).expect("a ready thread");
             assert_eq!(id, initializer);
             ready.retain(|&queued| queued != id);
             ready.push_back(id);
@@ -6788,7 +7203,7 @@ mod deadlock_cycle_tests {
         for _ in 0..3 {
             assert_eq!(transitive_holder_head(&edges, &parked, 256), None);
         }
-        assert_eq!(pick_ready(&ready, None, &[], |_| true), Some(1));
+        assert_eq!(pick_id(&ready, None, &[], |_| true), Some(1));
     }
 
     #[test]

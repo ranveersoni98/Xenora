@@ -430,6 +430,17 @@ fn pending_frame_matches_present_extent(
             == Some([pending_extent.0, pending_extent.1])
 }
 
+/// Whether native fence signals must be host-waited synchronously.
+/// Only the headless verification path (no window observer of either
+/// kind) publishes completed frame evidence synchronously; a window
+/// consumes asynchronous submissions and must not stall the guest on
+/// each queue signal. Installing a texture observer alongside the
+/// existing pixel observer therefore does not flip this: it was
+/// already `false` for the pixel-only window path and stays `false`.
+fn synchronous_fences_for(has_pixel_observer: bool, has_texture_observer: bool) -> bool {
+    !has_pixel_observer && !has_texture_observer
+}
+
 fn present_route(
     has_pixel_observer: bool,
     has_texture_observer: bool,
@@ -458,7 +469,8 @@ fn present_route(
 /// disable it without recompiling.
 fn present_seam_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("XENORA_PRESENT_SEAM").as_deref() != Some("0".as_ref()))
+    *ENABLED
+        .get_or_init(|| std::env::var_os("XENORA_PRESENT_SEAM").as_deref() != Some("0".as_ref()))
 }
 
 fn present_seam_content_stats(pixels: &[u8]) -> (u64, bool, usize) {
@@ -873,26 +885,30 @@ impl BinaryArchiveSession {
         if std::env::var_os("XENORA_BINARY_ARCHIVE").is_some_and(|value| value == "0") {
             return None;
         }
-        let legacy_archive_dir: Option<PathBuf> =
-            if std::env::var_os("XENORA_BINARY_ARCHIVE_DIR").is_none() {
-                std::env::var_os("HOME").map(PathBuf::from).and_then(|home| {
+        let legacy_archive_dir: Option<PathBuf> = if std::env::var_os("XENORA_BINARY_ARCHIVE_DIR")
+            .is_none()
+        {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .and_then(|home| {
                     if !home.is_absolute() {
                         return None;
                     }
-                    let cache =
-                        xenora_loader::output_path::macos_cache_directory(&home).ok()?;
-                    Some(cache.join("metal-binary-archives").join(
-                        binary_archive_identity_dir(
-                            &gpu.device_name(),
-                            xenora_metal::macos_version(),
-                            gpu.device_memory_snapshot().highest_known_apple_family,
-                            xenora_metal::archive::current_shader_validation(),
-                        ),
-                    ))
+                    let cache = xenora_loader::output_path::macos_cache_directory(&home).ok()?;
+                    Some(
+                        cache
+                            .join("metal-binary-archives")
+                            .join(binary_archive_identity_dir(
+                                &gpu.device_name(),
+                                xenora_metal::macos_version(),
+                                gpu.device_memory_snapshot().highest_known_apple_family,
+                                xenora_metal::archive::current_shader_validation(),
+                            )),
+                    )
                 })
-            } else {
-                None
-            };
+        } else {
+            None
+        };
         let dir = match std::env::var_os("XENORA_BINARY_ARCHIVE_DIR") {
             Some(raw) => {
                 let dir = PathBuf::from(raw);
@@ -1334,6 +1350,14 @@ pub fn install_metal_with_config(
     Ok(())
 }
 
+/// Install the Metal backend with a binary-archive session and (at
+/// most) a pixel frame observer; no texture observer is installed, so
+/// every present takes the pixel or headless-verification route.
+/// Callers whose present window can also consume the producer's
+/// retained texture should use
+/// [`install_metal_with_archive_session_and_texture_observer`]
+/// instead, passing both observers so non-texture presents still
+/// fall back to pixels.
 pub fn install_metal_with_archive_session(
     state: &ServicesState,
     profile: Option<Arc<MetalRenderProfile>>,
@@ -1513,7 +1537,8 @@ fn install_metal_backend(
     // The headless verification backend publishes completed frame evidence
     // synchronously. A window instead consumes asynchronous submissions and
     // must not stall the guest on each queue signal.
-    let synchronous_fences = frame_observer.is_none() && frame_texture_observer.is_none();
+    let synchronous_fences =
+        synchronous_fences_for(frame_observer.is_some(), frame_texture_observer.is_some());
     let fence_gpu = Arc::clone(&gpu);
     graphics.set_native_fence_factory(move |initial| {
         let fence = fence_gpu.new_render_fence(initial).map_err(backend_error)?;
@@ -3636,9 +3661,12 @@ fn phoenix_v87_dump_sampled_texture(tex: &TextureView<'_>) {
     );
     // Only the uncompressed 4- and 1-byte formats can be written as a PPM.
     let rgb: Option<Vec<u8>> = match tex.format {
-        TextureFormat::Rgba8Unorm if tex.bytes.len() == pixels * 4 => {
-            Some(tex.bytes.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect())
-        }
+        TextureFormat::Rgba8Unorm if tex.bytes.len() == pixels * 4 => Some(
+            tex.bytes
+                .chunks_exact(4)
+                .flat_map(|p| [p[0], p[1], p[2]])
+                .collect(),
+        ),
         TextureFormat::R8Unorm if tex.bytes.len() == pixels => {
             Some(tex.bytes.iter().flat_map(|b| [*b, *b, *b]).collect())
         }
@@ -3755,20 +3783,12 @@ fn render_sampled(
                     );
                     expanded.as_slice()
                 } else if draw.texture.format == TextureFormat::Bc3Unorm {
-                    expanded = xenora_texture::decode_bc3_rgba8(
-                        draw.texture.bytes,
-                        width,
-                        height,
-                    )
-                    .map_err(|_| GraphicsError::InvalidDescriptor)?;
+                    expanded = xenora_texture::decode_bc3_rgba8(draw.texture.bytes, width, height)
+                        .map_err(|_| GraphicsError::InvalidDescriptor)?;
                     expanded.as_slice()
                 } else if draw.texture.format == TextureFormat::Bc7Unorm {
-                    expanded = xenora_texture::decode_bc7_rgba8(
-                        draw.texture.bytes,
-                        width,
-                        height,
-                    )
-                    .map_err(|_| GraphicsError::InvalidDescriptor)?;
+                    expanded = xenora_texture::decode_bc7_rgba8(draw.texture.bytes, width, height)
+                        .map_err(|_| GraphicsError::InvalidDescriptor)?;
                     expanded.as_slice()
                 } else {
                     draw.texture.bytes
@@ -4075,6 +4095,21 @@ fn present_route_prefers_texture_only_for_matching_pending_frame() {
         present_route(false, false, None, frame),
         PresentRoute::HeadlessVerify
     );
+}
+
+#[cfg(test)]
+#[test]
+fn synchronous_fences_only_for_headless_verification() {
+    // Headless (no observer of either kind): synchronous.
+    assert!(synchronous_fences_for(false, false));
+    // Pixel-only window path: already asynchronous.
+    assert!(!synchronous_fences_for(true, false));
+    // A texture observer alone flips synchronous fences off
+    // relative to headless, by design.
+    assert!(!synchronous_fences_for(false, true));
+    // The present-window wiring installs both observers, so it adds
+    // no flip relative to the pixel-only window path.
+    assert!(!synchronous_fences_for(true, true));
 }
 
 #[cfg(test)]

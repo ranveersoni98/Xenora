@@ -47,7 +47,7 @@ use crate::module_layout::{
 };
 use crate::module_memory::{
     ExplicitModuleImage, ModuleMemoryError, ModuleRelocationError, ModuleReservation,
-    map_module_batch, relocate_module_batch,
+    map_module_batch_without_snapshot, relocate_module_batch_without_snapshot,
 };
 use crate::module_tls::{ModuleTlsError, ModuleTlsReport, prepare_module_tls};
 use crate::pe::{ParsedPe, PeError};
@@ -654,8 +654,8 @@ pub fn run_package_startup_with_entry_observer(
     }
 
     let mut memory = GuestMemory::new();
-    let reservations =
-        map_module_batch(&images, &plan, &mut memory).map_err(PackageStartupError::Map)?;
+    let reservations = map_module_batch_without_snapshot(&images, &plan, &mut memory)
+        .map_err(PackageStartupError::Map)?;
 
     // The synthetic startup path records the main image for
     // GetModuleHandle(NULL)/FROM_ADDRESS lookups; the package path must do
@@ -719,7 +719,7 @@ pub fn run_package_startup_with_entry_observer(
             MemoryPermissions::READ_WRITE,
         )
         .map_err(PackageStartupError::Memory)?;
-    let relocations = relocate_module_batch(&images, &reservations, &mut memory)
+    let relocations = relocate_module_batch_without_snapshot(&images, &reservations, &mut memory)
         .map_err(PackageStartupError::Relocate)?;
     // Register real `BinkOpen` entry RIPs at the actual mapped base, not
     // only at the preferred base used at admission: the layout planner
@@ -1138,14 +1138,14 @@ pub fn run_package_startup_with_entry_observer(
                     })
                     .map_err(|reason| PackageStartupError::Entry(format!("{reason:?}")))
             } else {
-            crate::scheduler::Scheduler::new(state, quantum)
-                .run(&mut engine, &mut memory, &entry_cpu, entry_budget)
-                .map(|report| ExecutionResult {
-                    instructions_executed: report.instructions,
-                    final_state: report.main,
-                    exit_reason: scheduler_exit_reason(report.outcome),
-                })
-                .map_err(|reason| PackageStartupError::Entry(format!("{reason:?}")))
+                crate::scheduler::Scheduler::new(state, quantum)
+                    .run(&mut engine, &mut memory, &entry_cpu, entry_budget)
+                    .map(|report| ExecutionResult {
+                        instructions_executed: report.instructions,
+                        final_state: report.main,
+                        exit_reason: scheduler_exit_reason(report.outcome),
+                    })
+                    .map_err(|reason| PackageStartupError::Entry(format!("{reason:?}")))
             }
         } else {
             Ok(engine.run(&mut entry_cpu, &mut memory, entry_budget))

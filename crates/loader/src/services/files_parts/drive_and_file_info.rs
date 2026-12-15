@@ -113,6 +113,12 @@ pub(super) fn flush_file_buffers_typed(
     if file.access & WRITE == 0 {
         return state.fail(teb, ERROR_ACCESS_DENIED, 0);
     }
+    // Opt-in host-backed persistence: a flush publishes the file's
+    // current synthetic content below `XENORA_GUEST_DRIVE_ROOT` when the
+    // path is inside the persisted subtree. Best-effort, like the
+    // write-through hooks: the flush still reports success.
+    let path = file.path.clone();
+    persist_guest_file_from_env(&objects, &path);
     Ok(1)
 }
 

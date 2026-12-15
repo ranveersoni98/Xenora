@@ -434,8 +434,11 @@ fn emit_link_exit(
     let slots = &mut links.slots;
     asm.ldr_uoff_64(X9, X19, RIP_OFFSET);
     // With two successors, the first (a Jcc's target) is tested and the
-    // second is taken otherwise. The start check below still requires the
-    // target to begin at the guest RIP.
+    // second is taken otherwise. No target-start check follows: `install_link`
+    // only ever installs a target whose `start` equals this slot's successor
+    // RIP, and the selection above (or the block's own RIP store for a quota
+    // block) makes the guest RIP that successor, so the epoch compare below
+    // is the stub's remaining identity guard.
     let mut to_check = None;
     for (index, (&rip, slot)) in successors.iter().zip(slots.iter_mut()).enumerate() {
         slot.rip = rip;
@@ -468,10 +471,6 @@ fn emit_link_exit(
     asm.cmp_reg_64(X13, X14);
     let unverified = asm.current_offset();
     asm.b_cond(Condition::Ne, 0);
-    asm.ldr_uoff_64(X13, X12, TARGET_START_OFFSET);
-    asm.cmp_reg_64(X13, X9);
-    let elsewhere = asm.current_offset();
-    asm.b_cond(Condition::Ne, 0);
     // Backedge bound (see the fn doc): only blocks that can branch
     // backward pay for this check.
     let mut backedge_exit = None;
@@ -493,8 +492,8 @@ fn emit_link_exit(
     asm.ldr_uoff_64(X13, X20, BLOCK_CTX_LINKS_FOLLOWED_OFFSET);
     asm.add_imm_64(X13, X13, 1);
     asm.str_uoff_64(X13, X20, BLOCK_CTX_LINKS_FOLLOWED_OFFSET);
-    // All patch sites are reached only after the shared RIP, epoch and
-    // budget guards. Select the same successor as X11 above. A NOP in either
+    // All patch sites are reached only after the epoch and budget guards
+    // (target-start equality is the install-side invariant above). Select the same successor as X11 above. A NOP in either
     // slot falls through (or jumps over the other slot) to the indirect path.
     if links.native_branch_publication {
         match successors {
@@ -527,7 +526,6 @@ fn emit_link_exit(
     asm.patch_cbz_64(no_target, X12, exit as i32 - no_target as i32);
     for (branch, condition) in [
         (unverified, Condition::Ne),
-        (elsewhere, Condition::Ne),
         (over_budget, Condition::Cc),
     ] {
         asm.patch_b_cond(branch, condition, exit as i32 - branch as i32);

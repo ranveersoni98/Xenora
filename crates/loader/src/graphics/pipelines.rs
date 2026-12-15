@@ -813,7 +813,12 @@ impl GraphicsContext {
         if dst_res.data.len() != raw.len() {
             dst_res.materialize_shadow();
         }
-        dst_res.data.copy_from_slice(&raw);
+        let raw_len = raw.len();
+        // Lengths are equal here (the check above, plus the shadow
+        // re-materialization to `raw.len()`), so move the owned resolve
+        // buffer in instead of copying the full frame; the replaced
+        // allocation drops here.
+        drop(std::mem::replace(&mut dst_res.data, raw));
         // Sampled like the present-frame logs in presentation.rs: first
         // three resolves, then every 120th, instead of one line per resolve.
         static MSAA_RESOLVE_SEQ: std::sync::atomic::AtomicUsize =
@@ -821,8 +826,7 @@ impl GraphicsContext {
         let seq = MSAA_RESOLVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if seq <= 3 || seq % 120 == 0 {
             eprintln!(
-                "[PHOENIX-V36.8-MSAA-RESOLVE] seq={seq} src={src:?} dst={dst:?} bytes={} genuine_draw=false",
-                raw.len()
+                "[PHOENIX-V36.8-MSAA-RESOLVE] seq={seq} src={src:?} dst={dst:?} bytes={raw_len} genuine_draw=false"
             );
         }
         Ok(())
@@ -2804,9 +2808,13 @@ impl GraphicsContext {
                 entry.phoenix_v36_8_draw_seq = draw_seq;
             }
             self.phoenix_v36_8_present_source = Some((target_handle, draw_seq));
-            eprintln!(
-                "[PHOENIX-V36.6-RGBA-DRAW] vertices={count} bytes={total} native=true in_place=true target={target_handle:?} base={base:#x}"
-            );
+            static RGBA_DRAW_LOG_COUNT: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            if submit_sync_log_sample(&RGBA_DRAW_LOG_COUNT).is_some() {
+                eprintln!(
+                    "[PHOENIX-V36.6-RGBA-DRAW] vertices={count} bytes={total} native=true in_place=true target={target_handle:?} base={base:#x}"
+                );
+            }
             static DIAG_DRAW_CONTENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let diag_draw_content = *DIAG_DRAW_CONTENT.get_or_init(|| {
                 std::env::var_os("XENORA_DIAG_DRAW_CONTENT").is_some_and(|v| v == "1")
@@ -3021,11 +3029,15 @@ impl GraphicsContext {
                     "V36.6 wrong raw framebuffer extent".into(),
                 ));
             }
-            self.resources
+            // Lengths are equal (`pixels.len() == total` above and
+            // `target.data.len() == total` in the state check), so move
+            // the owned framebuffer in instead of copying the full
+            // frame; the replaced allocation drops here.
+            let target_res = self
+                .resources
                 .get_mut(&target_handle)
-                .ok_or(GraphicsError::InvalidResourceHandle)?
-                .data
-                .copy_from_slice(&pixels);
+                .ok_or(GraphicsError::InvalidResourceHandle)?;
+            drop(std::mem::replace(&mut target_res.data, pixels));
             // Raw offscreen attachment is not a display RGBA8 frame. Never
             // publish it as one. It remains available to typed future copies.
             st.pending_clear = false;
@@ -3126,14 +3138,18 @@ impl GraphicsContext {
             pixels,
         )?;
         st.draw_count += 1;
-        eprintln!(
-            "[PHOENIX-V36-GRAPHICS-DRAW] native Metal completion vertices={} indexed={} root_bytes={} target={}x{}",
-            count,
-            indices.is_some(),
-            extent,
-            width,
-            height
-        );
+        static GRAPHICS_DRAW_LOG_COUNT: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        if submit_sync_log_sample(&GRAPHICS_DRAW_LOG_COUNT).is_some() {
+            eprintln!(
+                "[PHOENIX-V36-GRAPHICS-DRAW] native Metal completion vertices={} indexed={} root_bytes={} target={}x{}",
+                count,
+                indices.is_some(),
+                extent,
+                width,
+                height
+            );
+        }
         Ok(())
     }
 

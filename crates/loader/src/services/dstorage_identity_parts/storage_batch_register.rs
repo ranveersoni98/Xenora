@@ -773,6 +773,11 @@ pub(super) fn register(
                         }
                     }
                     6 => {
+                        // First-submit latch for the staging-size gate
+                        // (clause (a) of `State::note_guest_submit`):
+                        // any QueueSubmit submits this factory, even on
+                        // an empty lane, so set it before the drain.
+                        f.storage_batch.note_guest_submit();
                         // Explicit Submit releases every held page read
                         // on this lane, in order, with the status
                         // behind them (drain runs the whole FIFO).
@@ -993,14 +998,20 @@ fn spawn_held_watchdog(shared: &Arc<Mutex<Factory>>, state: &Arc<super::super::S
                     }
                     continue;
                 }
-                // Clone guest memory only once work is known to be due;
-                // idle ticks above never pay for the copy.
+                // Take the captured guest-memory copy only once work is
+                // known to be due; idle ticks above never pay for it.
+                // Draining in place (restored below) avoids a second
+                // full deep copy per due tick.
+                let mut taken_slot = false;
                 let mut memory = {
-                    let Ok(slot) = watchdog_memory_slot().lock() else {
+                    let Ok(mut slot) = watchdog_memory_slot().lock() else {
                         continue;
                     };
-                    match &slot.0 {
-                        Some(m) => m.clone(),
+                    match slot.0.take() {
+                        Some(m) => {
+                            taken_slot = true;
+                            m
+                        }
                         None => continue,
                     }
                 };
@@ -1038,6 +1049,14 @@ fn spawn_held_watchdog(shared: &Arc<Mutex<Factory>>, state: &Arc<super::super::S
                             );
                         }
                     }
+                }
+                // Restore the taken copy for the next tick unless a DS
+                // call re-captured a fresher one meanwhile.
+                if taken_slot
+                    && let Ok(mut slot) = watchdog_memory_slot().lock()
+                    && slot.0.is_none()
+                {
+                    slot.0 = Some(memory);
                 }
                 if drained_any {
                     service.hooks.signal();
@@ -1783,6 +1802,52 @@ fn ds_half_full_autosubmit_executes_plain_prefix_in_order() {
     assert_eq!(f.storage_batch.statuses[&2].values, [0, 0]);
     assert_eq!(f.storage_batch.held_page_count(3), 0);
     assert!(f.storage_batch.queues[&3].commands.is_empty());
+}
+
+/// Staging resize is locked by the first Submit, not by queue
+/// creation: the fixture lane (and its queued marker) already exist,
+/// yet resizing succeeds until QueueSubmit, and is refused — with
+/// size and budget unchanged — from then on.
+#[cfg(test)]
+#[test]
+fn ds_staging_resize_locked_by_first_submit_not_queue_creation() {
+    let (reg, shared, _service, mut m) = ds_poll_fixture();
+    {
+        let mut f = shared.lock().unwrap();
+        assert!(!f.storage_batch.queues.is_empty());
+        assert!(!f.storage_batch.has_submitted());
+        assert_eq!(civ_staging(&mut f, (64 * CIV_MIB) as u32), 0);
+        assert_eq!(f.storage_batch.staging_budget(), 64 * CIV_MIB as u64);
+    }
+    assert_eq!(ds_poll_invoke(&reg, &mut m, "QueueSubmit", 3, 0), Ok(0));
+    let mut f = shared.lock().unwrap();
+    assert!(f.storage_batch.has_submitted());
+    assert_eq!(civ_staging(&mut f, (16 * CIV_MIB) as u32), CIV_INVALIDARG);
+    assert_eq!(civ_staging(&mut f, 0), CIV_INVALIDARG);
+    assert_eq!(f.staging_size, 64 * CIV_MIB);
+    assert_eq!(f.storage_batch.staging_budget(), 64 * CIV_MIB as u64);
+}
+
+/// Clause (a) of the submit latch: a QueueSubmit on an empty lane is
+/// still a submit — it locks the staging size even though its drain
+/// extracted nothing.
+#[cfg(test)]
+#[test]
+fn ds_empty_submit_still_latches_staging_lock() {
+    let (reg, shared, _service, mut m) = ds_poll_fixture();
+    shared
+        .lock()
+        .unwrap()
+        .storage_batch
+        .queues
+        .get_mut(&3)
+        .unwrap()
+        .commands
+        .clear();
+    assert_eq!(ds_poll_invoke(&reg, &mut m, "QueueSubmit", 3, 0), Ok(0));
+    let mut f = shared.lock().unwrap();
+    assert!(f.storage_batch.has_submitted());
+    assert_eq!(civ_staging(&mut f, (16 * CIV_MIB) as u32), CIV_INVALIDARG);
 }
 
 /// A plain copy shorter than its destination enqueues (and copies only

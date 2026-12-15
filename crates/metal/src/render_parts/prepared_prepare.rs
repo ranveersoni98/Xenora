@@ -135,6 +135,25 @@ fn harvest_selected_shard_best_effort(
     }
 }
 
+/// Whether a successful selected-shard attempt should harvest into the
+/// selected shard. Only a miss-build harvests: a pipeline compiled from
+/// source on this attempt is not yet in the shard, whereas a probe hit
+/// (`probe_hit`) already found its functions there, so re-adding them
+/// via `addRenderPipelineFunctions` would be redundant work that also
+/// burns harvest admission and inflates `recorded_functions`. The
+/// remaining conjuncts are the pre-existing gates: creation succeeded,
+/// the selected shard was actually searched (`searched_selected`, false
+/// only for a contended shard), and strict fail-on-miss mode (which
+/// sets `harvest_shard` to `None`) never harvests.
+fn selected_attempt_needs_harvest(
+    created_ok: bool,
+    probe_hit: bool,
+    harvest_shard: Option<usize>,
+    searched_selected: bool,
+) -> bool {
+    created_ok && !probe_hit && harvest_shard.is_some() && searched_selected
+}
+
 /// Host-retained key text bytes of one prepared-pipeline entry.
 fn prepared_key_bytes(key: &PreparedPipelineKey) -> usize {
     key.msl.len() + key.entries[0].len() + key.entries[1].len()
@@ -652,6 +671,15 @@ impl NativeCompute {
                                 // strict mode locks blocking) compiles from
                                 // source under the semaphore with nothing
                                 // searched.
+                                //
+                                // A probe hit means the selected shard
+                                // already holds these functions, so the
+                                // harvest below is skipped for it
+                                // (`probe_hit`, see
+                                // `selected_attempt_needs_harvest`): only a
+                                // pipeline compiled from source on this
+                                // attempt harvests.
+                                let mut probe_hit = false;
                                 let created = if fail_on_miss {
                                     create_pipeline(pipeline_options, &mut reflection)
                                 } else if contended {
@@ -664,7 +692,10 @@ impl NativeCompute {
                                             | MTLPipelineOption::FailOnBinaryArchiveMiss,
                                         &mut reflection,
                                     ) {
-                                        Ok(pipeline) => Ok(pipeline),
+                                        Ok(pipeline) => {
+                                            probe_hit = true;
+                                            Ok(pipeline)
+                                        }
                                         Err(_) => {
                                             let _miss_permit =
                                                 crate::archive::acquire_miss_build_permit();
@@ -688,12 +719,17 @@ impl NativeCompute {
                                 // best-effort re-try-lock harvest below is
                                 // free to skip or fail without failing the
                                 // build or triggering the fallback's
-                                // duplicate creation).
+                                // duplicate creation). A probe hit skips
+                                // the harvest entirely (`probe_hit`): the
+                                // selected shard already holds the
+                                // functions this attempt loaded.
                                 drop(search_guard);
-                                if created.is_ok()
-                                    && harvest_shard.is_some()
-                                    && searched_selected
-                                {
+                                if selected_attempt_needs_harvest(
+                                    created.is_ok(),
+                                    probe_hit,
+                                    harvest_shard,
+                                    searched_selected,
+                                ) {
                                     harvest_selected_shard_best_effort(
                                         &shard_handles[selected_shard],
                                         &descriptor,
@@ -1328,6 +1364,99 @@ mod rotating_shard_probe_tests {
              probe {probe_creation:.3} ms vs compile-from-source \
              {normal_creation:.3} ms (creation ratio {:.3})",
             probe_creation / normal_creation
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod probe_hit_harvest_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// The harvest gate: only a miss-build harvests. A probe hit already
+    /// found the functions in the selected shard, so it must skip the
+    /// redundant `addRenderPipelineFunctions`; the pre-existing gates
+    /// (creation failed, strict fail-on-miss, contended shard) still
+    /// suppress the harvest on their own.
+    #[test]
+    fn only_miss_build_harvests() {
+        // Miss-build that searched its shard: harvest.
+        assert!(selected_attempt_needs_harvest(true, false, Some(0), true));
+        // Probe hit: skip, even though every other gate passes.
+        assert!(!selected_attempt_needs_harvest(true, true, Some(0), true));
+        // Creation failed: never harvest (harvest must not poison the shard).
+        assert!(!selected_attempt_needs_harvest(false, false, Some(0), true));
+        // Strict fail-on-miss mode (`harvest_shard == None`): never harvest.
+        assert!(!selected_attempt_needs_harvest(true, false, None, true));
+        // Contended shard (nothing searched): never harvest.
+        assert!(!selected_attempt_needs_harvest(true, false, Some(0), false));
+        // Combined negatives stay negative.
+        assert!(!selected_attempt_needs_harvest(false, true, None, false));
+    }
+
+    /// On hardware: the first prepare of a pipeline miss-builds and
+    /// harvests exactly once into the one attached shard; clearing the
+    /// prepared cache and preparing again must take the probe-hit path
+    /// (the shard now holds the functions) and must not harvest again.
+    #[test]
+    fn probe_hit_prepare_does_not_reharvest_on_hardware() {
+        let Ok(gpu) = NativeCompute::new() else {
+            eprintln!("skipping probe-hit harvest test: no Metal device");
+            return;
+        };
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "xenora-probe-hit-harvest-{}-{nanos}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("shard-00.metallib");
+        gpu.attach_binary_archives_from_paths(std::slice::from_ref(&path))
+            .expect("attach one empty shard");
+        gpu.set_fail_on_binary_archive_miss(false);
+
+        // Per-process/per-run salt so Metal's cross-process driver cache
+        // cannot satisfy either prepare from an earlier run's compile.
+        let msl = format!(
+            "// probe-hit harvest salt {}-{nanos}-{n}\n\
+             #include <metal_stdlib>\nusing namespace metal;\n\
+             struct VsOut {{ float4 position [[position]]; float4 color; }};\n\
+             vertex VsOut probe_hit_vs(const device float4 *positions [[buffer(0)]], \
+             const device float4 *colors [[buffer(1)]], uint vid [[vertex_id]]) \
+             {{ VsOut out; out.position = positions[vid]; out.color = colors[vid]; \
+             return out; }}\n\
+             fragment float4 probe_hit_ps(VsOut in [[stage_in]]) {{ return in.color; }}",
+            std::process::id()
+        );
+        let desc = PreparedPipelineDesc::single_rgba8(msl, "probe_hit_vs", "probe_hit_ps");
+
+        gpu.prepare_render_pipeline(&desc)
+            .expect("first prepare (miss-build) must succeed");
+        let after_first = gpu
+            .binary_archive_stats()
+            .expect("archive stats present after first prepare")
+            .recorded_functions;
+        assert_eq!(
+            after_first, 1,
+            "miss-build must harvest exactly once into the empty shard"
+        );
+
+        gpu.clear_prepared_pipeline_cache();
+        gpu.prepare_render_pipeline(&desc)
+            .expect("second prepare (probe hit) must succeed");
+        let after_second = gpu
+            .binary_archive_stats()
+            .expect("archive stats present after second prepare")
+            .recorded_functions;
+        assert_eq!(
+            after_second, after_first,
+            "probe hit must skip the redundant harvest"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

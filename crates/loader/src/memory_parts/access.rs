@@ -471,14 +471,12 @@ impl GuestMemory {
     /// Read an instruction byte from guest memory, verifying execute permission.
     pub fn fetch_instruction_byte(&self, address: u64) -> Result<u8, MemoryError> {
         address.checked_add(1).ok_or(MemoryError::Overflow)?;
-        // Instruction fetch keeps the scan from the front (#102). Every form
-        // of the search tried here made the translator's decoding 7-10 %
-        // slower in `dbt_bench`, where the table has three regions; a
-        // program's code is usually in its image, near the front.
+        // Same first-ending-after selection as the old front scan, now via
+        // the hinted/binary search so fetch stays O(log n) once the region
+        // table grows past the front window at boot scale.
         let region = self
-            .regions
-            .iter()
-            .find(|region| region.base + region.data.len() as u64 > address)
+            .first_ending_after(address)
+            .map(|(_, region)| region)
             .filter(|region| region.base <= address)
             .ok_or(MemoryError::UnmappedAddress(address))?;
         if region.guard {
@@ -514,9 +512,8 @@ impl GuestMemory {
     pub(crate) fn instruction_bytes(&self, address: u64) -> Option<&[u8]> {
         address.checked_add(1)?;
         let region = self
-            .regions
-            .iter()
-            .find(|region| region.base + region.data.len() as u64 > address)
+            .first_ending_after(address)
+            .map(|(_, region)| region)
             .filter(|region| region.base <= address)?;
         if region.guard || !region.permissions.execute {
             return None;

@@ -1062,6 +1062,60 @@ impl GraphicsContext {
                         }
                     }
                 }
+                // Block4KBS detile sub-branch for placed entries (audit
+                // P0-2(ii)): `feed_bink_plane` records the layout word
+                // (guest 0x105 = Block4KBS, in `swizzle_modes`) on a
+                // single-sample DXGI 61/65 entry at the plane base after
+                // proving the tiled-size window and a readable span.
+                // Only a recorded Block4KBS layout detiles here — an
+                // unrecorded placed entry keeps the linear guest read
+                // below, so incidental size coincidences never misdetile.
+                if self.swizzle_modes.get(&resource)
+                    == Some(&xenora_texture::SwizzleMode::Block4KBS)
+                    && format == TextureFormat::R8Unorm
+                    && entry.desc.mip_levels == 1
+                    && !entry.desc.depth
+                    && matches!(
+                        u32::from_le_bytes(entry.desc.clear[..4].try_into().unwrap()),
+                        61 | 65
+                    )
+                {
+                    let detile_layout = xenora_texture::TiledSurfaceLayout::new(
+                        xenora_texture::TiledSurfaceDesc {
+                            width: w as usize,
+                            height: h as usize,
+                            element: xenora_texture::ElementLayout::from_bytes(1)
+                                .map_err(|_| GraphicsError::InvalidDescriptor)?,
+                            swizzle: xenora_texture::SwizzleMode::Block4KBS,
+                            pipe_bank_xor: 0,
+                        },
+                    )
+                    .map_err(|_| GraphicsError::Unsupported("tiled surface layout"))?;
+                    let tiled_len = detile_layout.tiled_byte_len();
+                    if tiled_len > entry.desc.bytes as usize {
+                        return Err(GraphicsError::InvalidDescriptor);
+                    }
+                    let detile_base = entry.desc.base;
+                    let linear = Self::read_and_detile_tiled_scratch(
+                        tiled_len,
+                        detile_layout.linear_byte_len(),
+                        GraphicsError::Unsupported("tiled sample allocation"),
+                        GraphicsError::Unsupported("sample allocation"),
+                        |buf| {
+                            memory
+                                .read_bytes(detile_base, buf)
+                                .map_err(|_| GraphicsError::InvalidDescriptor)
+                        },
+                        |tiled, buf| {
+                            detile_layout
+                                .detile_into(tiled, buf)
+                                .map_err(|_| GraphicsError::Unsupported("detile texture"))
+                        },
+                    )?;
+                    let content_hash =
+                        compute_hash.then(|| Self::sampled_texture_content_hash(&linear));
+                    return Ok(((format, w, h, linear), content_hash));
+                }
                 let base = entry.desc.base;
                 let bytes = Self::fill_uninit_buffer(
                     size,

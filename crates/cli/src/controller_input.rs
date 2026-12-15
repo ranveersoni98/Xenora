@@ -7,8 +7,10 @@
 //! Short physical taps are kept published for a bounded window (see
 //! [`TapRetention`]) and, in `auto` mode with no pad connected, guest
 //! slot 0 is published as a neutral pad rather than disconnected —
-//! except that a latched physical Enter/Space/KP-Enter still presses
-//! A there (see `auto_fallback_keyboard_a`), so a title/profile
+//! except that the latched physical keyboard snapshot is forwarded
+//! there in full (Enter/Space/KP-Enter = A, arrows = D-pad, Esc =
+//! Start, Tab = Back, and the snapshot's other buttons, triggers and
+//! sticks; see `auto_fallback_keyboard_state`), so a title/profile
 //! picker that waits for an accept press stays passable on a machine
 //! with no pad. In `auto` mode (the bare `--controller` flag, also
 //! spelled `gamepad`) each pad is
@@ -40,7 +42,11 @@
 //! are named as on the keyboard (Enter/Space = A, Esc = Start,
 //! Tab = Back, Backspace/Delete = B, arrows = D-pad — the
 //! `pressed_keys_to_xinput` bindings) or as pad buttons (`A`/`B`/`X`/
-//! `Y`/`Start`/`Back`); see [`parse_key_schedule`]. `XENORA_KEYS_FILE`
+//! `Y`/`Start`/`Back`, shoulders, thumb-stick clicks, Guide); see
+//! [`parse_key_schedule`]. Stick-direction and trigger names are not
+//! accepted there: a schedule entry carries only a button word, so
+//! axes and triggers have no representation in it (see
+//! `key_name_to_buttons`). `XENORA_KEYS_FILE`
 //! names a file in the same format: the poll thread stats it at most
 //! every 100 ms and, when its stamp changes, tolerantly re-parses it
 //! (bad entries skipped, the previous schedule kept if the file
@@ -309,14 +315,15 @@ const TAP_MAX_DOWN_MS: u64 = 150;
 /// How long a tap stays published down after the last physical down
 /// sample. The host cannot know when (or whether) the guest reads a
 /// tap, so this is a fixed host-side window, not a read acknowledgement.
-const TAP_HOLD_MS: u64 = 1_000;
+const TAP_HOLD_MS: u64 = 3_000;
 /// Length of the forced-up window published before a re-press that
 /// arrives while a tap is still being retained, so the guest samples
-/// an up before the new down edge. 48 ms spans roughly three frames
-/// at 60 Hz, so a polling guest reliably samples the up edge; a
-/// release that lands inside the window stays published up until the
-/// window completes (see [`ButtonTap::pending_retained_after_lift`]).
-const LIFT_BEFORE_PRESS_MS: u64 = 48;
+/// an up before the new down edge. 200 ms spans roughly twelve frames
+/// at 60 Hz, so a polling guest reliably samples the up edge even
+/// when its frame loop is slow or stalled; a release that lands
+/// inside the window stays published up until the window completes
+/// (see [`ButtonTap::pending_retained_after_lift`]).
+const LIFT_BEFORE_PRESS_MS: u64 = 200;
 
 /// Per-button tap-retention state for one published slot.
 #[derive(Clone, Copy, Debug, Default)]
@@ -467,29 +474,32 @@ fn retained_snapshot(
     state
 }
 
-/// Keyboard accept/switch (A/Y) for `auto` slot 0 when no physical
-/// pad is present, consuming the latched-keys snapshot exactly once
-/// per call.
+/// The full latched keyboard snapshot for `auto` slot 0 when no
+/// physical pad is present, consuming the latched-keys snapshot
+/// exactly once per call.
 ///
 /// The present-window loop already records physical keys whenever a
 /// controller was requested, but only `keyboard` mode consumed them,
-/// so in the default `auto` mode Enter/Space never reached the guest
-/// and a picker waiting for an accept press was stuck on a pad-less
-/// machine. This is the narrow fallback, at parity with scheduled
-/// keys: only the A and Y bits of the latched snapshot (Enter/Space/
-/// KP-Enter = A, ANSI_Y = Y per [`pressed_keys_to_xinput`]; the
-/// account picker uses Y to switch accounts and A to select, so both
-/// must reach a pad-less guest; WASD/sticks stay `keyboard`-mode
-/// only), OR-ed into slot 0 before tap retention, so a tap released
-/// between polls publishes one down sample and retention holds it
-/// like any other tap. The latch is drained on every call even when
-/// a pad is present (returning 0 then), so a tap made while a pad was
-/// connected cannot leak onto slot 0 later when the pad unplugs; a
-/// still-held Enter/Y keeps publishing via the held set.
-fn auto_fallback_keyboard_a(shared: &SharedState, pad_present: bool) -> u16 {
-    let buttons = shared.keyboard_xinput_state_latched().buttons
-        & (xenora_input::buttons::A | xenora_input::buttons::Y);
-    if pad_present { 0 } else { buttons }
+/// so in the default `auto` mode keyboard input never reached the
+/// guest and a picker waiting for an accept press was stuck on a
+/// pad-less machine. The fallback therefore forwards the whole
+/// latched snapshot (per [`pressed_keys_to_xinput`]: Enter/Space/
+/// KP-Enter = A, ANSI_Y = Y, arrows = D-pad, Esc = Start, Tab = Back,
+/// Delete = B, ANSI_X = X, shoulders, thumb clicks, triggers and
+/// WASD/IJKL sticks), merged into slot 0 before tap retention, so a
+/// tap released between polls publishes one down sample and
+/// retention holds it like any other tap. The latch is drained on
+/// every call even when a pad is present (returning a neutral
+/// snapshot then, which the caller discards), so a tap made while a
+/// pad was connected cannot leak onto slot 0 later when the pad
+/// unplugs; still-held keys keep publishing via the held set.
+fn auto_fallback_keyboard_state(shared: &SharedState, pad_present: bool) -> XInputControllerState {
+    let snapshot = shared.keyboard_xinput_state_latched();
+    if pad_present {
+        XInputControllerState::default()
+    } else {
+        snapshot
+    }
 }
 
 /// Snapshot `auto` mode publishes for one slot. Slot 0 with no physical
@@ -563,9 +573,13 @@ pub const KEYS_ENV_VAR: &str = "XENORA_KEYS";
 /// Environment variable naming a file with the same schedule format,
 /// reloaded (and its timeline restarted) when its stamp changes.
 pub const KEYS_FILE_ENV_VAR: &str = "XENORA_KEYS_FILE";
-/// Default hold when an entry omits it: long enough for a guest
-/// polling at display rate to sample the press several times.
-const SCHEDULED_KEY_DEFAULT_HOLD_MS: u64 = 250;
+/// Default hold when an entry omits it. 120 ms is under
+/// [`TAP_MAX_DOWN_MS`] (150 ms), so a default scheduled press is a
+/// tap for tap retention and stays published down for
+/// [`TAP_HOLD_MS`] after its last down sample; an explicit hold
+/// keeps its literal window (holds at/over the tap bound are not
+/// retention-extended).
+const SCHEDULED_KEY_DEFAULT_HOLD_MS: u64 = 120;
 /// How often the poll thread may stat `XENORA_KEYS_FILE` (100 ms; the
 /// poll itself runs every 8 ms and must not touch the disk that often).
 const SCHEDULED_KEYS_STAT_INTERVAL_MS: u64 = 100;
@@ -604,7 +618,17 @@ pub struct ScheduledKeyPress {
 /// single letters and pad names name the buttons directly, so `A`
 /// means the A button, not the WASD `A` key. Matching ignores case
 /// and `-`/`_`/space separators (`UpArrow`, `up-arrow`, `DPAD_UP`
-/// are one name).
+/// are one name). Shoulder, thumb-click and Guide names follow the
+/// `xenora-input` profile naming (`left-shoulder`, `right-thumb`,
+/// `guide`) plus their common abbreviations (`LB`, `RB`, `L3`, `R3`).
+///
+/// Stick-direction and trigger names (`LeftStickDown`/`LSDown`/`LSD`,
+/// `RightStickUp`, `LT`/`LeftTrigger`, `RT`) are deliberately not
+/// accepted: a schedule entry carries only a `u16` button word
+/// ([`KeyScheduleEntry::buttons`]), while stick directions live in
+/// the snapshot's `i16` axes and triggers in its `u8` trigger fields,
+/// so neither is representable in the schedule state type. Such
+/// entries are skipped by the tolerant parser like any unknown key.
 fn key_name_to_buttons(name: &str) -> Option<u16> {
     use xenora_input::buttons;
     let normalized: String = name
@@ -624,6 +648,11 @@ fn key_name_to_buttons(name: &str) -> Option<u16> {
         "down" | "downarrow" | "arrowdown" | "dpaddown" => buttons::DPAD_DOWN,
         "left" | "leftarrow" | "arrowleft" | "dpadleft" => buttons::DPAD_LEFT,
         "right" | "rightarrow" | "arrowright" | "dpadright" => buttons::DPAD_RIGHT,
+        "leftshoulder" | "lb" | "l1" => buttons::LEFT_SHOULDER,
+        "rightshoulder" | "rb" | "r1" => buttons::RIGHT_SHOULDER,
+        "leftthumb" | "leftthumbstick" | "leftstickclick" | "l3" => buttons::LEFT_THUMB,
+        "rightthumb" | "rightthumbstick" | "rightstickclick" | "r3" => buttons::RIGHT_THUMB,
+        "guide" | "guidebutton" | "home" => buttons::GUIDE,
         _ => return None,
     })
 }
@@ -1077,12 +1106,17 @@ fn poll_loop(
                         let mut physical = pads
                             .get(0)
                             .map_or_else(XInputControllerState::default, raw_to_xinput);
-                        // Pad-less accept fallback (see
-                        // `auto_fallback_keyboard_a`): latched
-                        // Enter/Space, drained every tick, published
-                        // only while no pad is present.
-                        let keyboard_a = auto_fallback_keyboard_a(&shared, !pads.is_empty());
-                        physical.buttons |= scheduled_buttons | keyboard_a;
+                        // Pad-less keyboard fallback (see
+                        // `auto_fallback_keyboard_state`): the full
+                        // latched keyboard snapshot, drained every
+                        // tick, published only while no pad is
+                        // present (a pad snapshot wins untouched).
+                        let keyboard_fallback =
+                            auto_fallback_keyboard_state(&shared, !pads.is_empty());
+                        if pads.is_empty() {
+                            physical = keyboard_fallback;
+                        }
+                        physical.buttons |= scheduled_buttons;
                         if synth_press && pads.is_empty() {
                             synth_tick = synth_tick.wrapping_add(1);
                             physical.buttons |= synth_pulse_buttons(synth_tick);
@@ -1357,9 +1391,9 @@ fn poll_native() -> Vec<RawPad> {
 mod tests {
     use super::{
         ControllerMode, KeyEdge, KeyScheduleEntry, RawPad, ScheduledKeys, SharedState,
-        TapRetention, auto_fallback_keyboard_a, auto_slot_snapshot, key_edges, mode_from_env_value,
-        parse_key_schedule, pressed_keys_to_xinput, raw_to_xinput, synth_pulse_buttons,
-        synth_pulse_started,
+        TapRetention, auto_fallback_keyboard_state, auto_slot_snapshot, key_edges,
+        mode_from_env_value, parse_key_schedule, pressed_keys_to_xinput, raw_to_xinput,
+        synth_pulse_buttons, synth_pulse_started,
     };
     use xenora_input::controller::element;
     use xenora_loader::services::XInputControllerState;
@@ -1671,48 +1705,126 @@ mod tests {
     }
 
     #[test]
-    fn auto_without_pad_publishes_a_latched_enter_tap_once() {
+    fn auto_without_pad_forwards_the_full_latched_keyboard_snapshot() {
         use xenora_input::buttons;
         use xenora_input::keyboard::keycode;
 
         // Pad-less `auto`: an Enter tap entirely between polls reaches
-        // slot 0 as A exactly once (the scheduled-key parity path),
-        // and is not A-only leakage from other keys.
+        // slot 0 as A exactly once (the scheduled-key parity path).
+        // The fallback now forwards the full latched snapshot, not
+        // just the A/Y bits (R4).
         let shared = SharedState::new();
         shared.record_key(keycode::RETURN, true);
         shared.record_key(keycode::RETURN, false);
-        assert_eq!(auto_fallback_keyboard_a(&shared, false), buttons::A);
-        assert_eq!(auto_fallback_keyboard_a(&shared, false), 0);
+        assert_eq!(
+            auto_fallback_keyboard_state(&shared, false).buttons,
+            buttons::A
+        );
+        assert_eq!(
+            auto_fallback_keyboard_state(&shared, false),
+            XInputControllerState::default()
+        );
 
-        // A held Enter keeps publishing through the held set, and a
-        // WASD key (left stick in keyboard mode) never becomes A here.
+        // A held Enter keeps publishing through the held set, and the
+        // held W reaches slot 0 as left-stick deflection (full state),
+        // not as an A press of its own.
         shared.record_key(keycode::KP_ENTER, true);
         shared.record_key(keycode::ANSI_W, true);
-        assert_eq!(auto_fallback_keyboard_a(&shared, false), buttons::A);
-        assert_eq!(auto_fallback_keyboard_a(&shared, false), buttons::A);
+        let held = auto_fallback_keyboard_state(&shared, false);
+        assert_eq!(held.buttons, buttons::A);
+        assert_eq!((held.left_x, held.left_y), (0, 32767));
+        assert_eq!(
+            auto_fallback_keyboard_state(&shared, false).buttons,
+            buttons::A
+        );
         shared.record_key(keycode::KP_ENTER, false);
         shared.record_key(keycode::ANSI_W, false);
         // Latch already consumed above and nothing held: no stale A.
-        assert_eq!(auto_fallback_keyboard_a(&shared, false), 0);
+        assert_eq!(
+            auto_fallback_keyboard_state(&shared, false),
+            XInputControllerState::default()
+        );
 
-        // Pad present: the latch is drained and discarded, so the tap
-        // cannot fire later when the pad unplugs.
+        // Pad present: the latch is drained and discarded (neutral
+        // snapshot), so the tap cannot fire later when the pad unplugs.
         shared.record_key(keycode::SPACE, true);
         shared.record_key(keycode::SPACE, false);
-        assert_eq!(auto_fallback_keyboard_a(&shared, true), 0);
-        assert_eq!(auto_fallback_keyboard_a(&shared, false), 0);
+        assert_eq!(
+            auto_fallback_keyboard_state(&shared, true),
+            XInputControllerState::default()
+        );
+        assert_eq!(
+            auto_fallback_keyboard_state(&shared, false),
+            XInputControllerState::default()
+        );
 
         // Pad-less `auto`: the physical Y key (switch-account on the
         // picker) reaches slot 0 as Y, tap once and held every tick.
         shared.record_key(keycode::ANSI_Y, true);
         shared.record_key(keycode::ANSI_Y, false);
-        assert_eq!(auto_fallback_keyboard_a(&shared, false), buttons::Y);
-        assert_eq!(auto_fallback_keyboard_a(&shared, false), 0);
+        assert_eq!(
+            auto_fallback_keyboard_state(&shared, false).buttons,
+            buttons::Y
+        );
+        assert_eq!(
+            auto_fallback_keyboard_state(&shared, false),
+            XInputControllerState::default()
+        );
         shared.record_key(keycode::ANSI_Y, true);
-        assert_eq!(auto_fallback_keyboard_a(&shared, false), buttons::Y);
-        assert_eq!(auto_fallback_keyboard_a(&shared, false), buttons::Y);
+        assert_eq!(
+            auto_fallback_keyboard_state(&shared, false).buttons,
+            buttons::Y
+        );
+        assert_eq!(
+            auto_fallback_keyboard_state(&shared, false).buttons,
+            buttons::Y
+        );
         shared.record_key(keycode::ANSI_Y, false);
-        assert_eq!(auto_fallback_keyboard_a(&shared, false), 0);
+        assert_eq!(
+            auto_fallback_keyboard_state(&shared, false),
+            XInputControllerState::default()
+        );
+
+        // The rest of the mapped buttons also reach a pad-less guest:
+        // arrows = D-pad, Esc = Start, Tab = Back, Delete = B,
+        // ANSI_X = X, Q = left shoulder, Z = full left trigger.
+        for key in [
+            keycode::UP_ARROW,
+            keycode::ESCAPE,
+            keycode::TAB,
+            keycode::DELETE,
+            keycode::ANSI_X,
+            keycode::ANSI_Q,
+            keycode::ANSI_Z,
+        ] {
+            shared.record_key(key, true);
+        }
+        let rest = auto_fallback_keyboard_state(&shared, false);
+        assert_eq!(
+            rest.buttons,
+            buttons::DPAD_UP
+                | buttons::START
+                | buttons::BACK
+                | buttons::B
+                | buttons::X
+                | buttons::LEFT_SHOULDER
+        );
+        assert_eq!(rest.left_trigger, 255);
+        for key in [
+            keycode::UP_ARROW,
+            keycode::ESCAPE,
+            keycode::TAB,
+            keycode::DELETE,
+            keycode::ANSI_X,
+            keycode::ANSI_Q,
+            keycode::ANSI_Z,
+        ] {
+            shared.record_key(key, false);
+        }
+        assert_eq!(
+            auto_fallback_keyboard_state(&shared, false),
+            XInputControllerState::default()
+        );
     }
 
     #[test]
@@ -1732,13 +1844,13 @@ mod tests {
         assert_eq!(retention.apply(buttons::A, 0), buttons::A);
         assert_eq!(retention.apply(buttons::A, 8), buttons::A);
         // Released after 100 ms of observed down time: a tap, so the
-        // guest-facing button stays down until 1 s after the last
+        // guest-facing button stays down until 3 s after the last
         // physical down sample (at 8 ms), not the release sample.
         assert_eq!(retention.apply(0, 100), buttons::A);
         assert_eq!(retention.apply(0, 500), buttons::A);
-        assert_eq!(retention.apply(0, 1_007), buttons::A);
-        assert_eq!(retention.apply(0, 1_008), 0);
-        assert_eq!(retention.apply(0, 2_000), 0);
+        assert_eq!(retention.apply(0, 3_007), buttons::A);
+        assert_eq!(retention.apply(0, 3_008), 0);
+        assert_eq!(retention.apply(0, 4_000), 0);
     }
 
     #[test]
@@ -1768,14 +1880,16 @@ mod tests {
         assert_eq!(retention.apply(buttons::A, 0), buttons::A);
         // Tap release: guest-facing A stays down.
         assert_eq!(retention.apply(0, 100), buttons::A);
-        // Re-press inside the window: one 48 ms lift (up) first.
+        // Re-press inside the window: one 200 ms lift (up) first.
         assert_eq!(retention.apply(buttons::A, 200), 0);
         assert_eq!(retention.apply(buttons::A, 208), 0);
         assert_eq!(retention.apply(buttons::A, 240), 0);
-        assert_eq!(retention.apply(buttons::A, 248), buttons::A);
-        assert_eq!(retention.apply(buttons::A, 256), buttons::A);
-        // The re-press itself lasted 200 ms, so its release is not held.
-        assert_eq!(retention.apply(0, 400), 0);
+        assert_eq!(retention.apply(buttons::A, 399), 0);
+        assert_eq!(retention.apply(buttons::A, 400), buttons::A);
+        assert_eq!(retention.apply(buttons::A, 408), buttons::A);
+        // The re-press itself lasted 408 ms observed, so its release
+        // is not held.
+        assert_eq!(retention.apply(0, 608), 0);
     }
 
     #[test]
@@ -1785,20 +1899,21 @@ mod tests {
         // First tap, retained after release.
         assert_eq!(retention.apply(buttons::A, 0), buttons::A);
         assert_eq!(retention.apply(0, 100), buttons::A);
-        // Re-press inside the hold window starts the 48 ms lift.
+        // Re-press inside the hold window starts the 200 ms lift.
         assert_eq!(retention.apply(buttons::A, 200), 0);
         // Released again during the lift: stays published up (the old
         // behaviour republished the retained down immediately here).
         assert_eq!(retention.apply(0, 208), 0);
         assert_eq!(retention.apply(0, 240), 0);
+        assert_eq!(retention.apply(0, 399), 0);
         // At lift completion the pending tap retention publishes down:
-        // the guest sampled up for >= 48 ms, then this down edge.
-        assert_eq!(retention.apply(0, 248), buttons::A);
-        // Retained until 1 s after the last physical down sample (200 ms).
-        assert_eq!(retention.apply(0, 1_199), buttons::A);
-        assert_eq!(retention.apply(0, 1_200), 0);
+        // the guest sampled up for >= 200 ms, then this down edge.
+        assert_eq!(retention.apply(0, 400), buttons::A);
+        // Retained until 3 s after the last physical down sample (200 ms).
+        assert_eq!(retention.apply(0, 3_199), buttons::A);
+        assert_eq!(retention.apply(0, 3_200), 0);
         // A fresh press after expiry publishes down with no new lift.
-        assert_eq!(retention.apply(buttons::A, 1_300), buttons::A);
+        assert_eq!(retention.apply(buttons::A, 3_300), buttons::A);
     }
 
     #[test]
@@ -1816,7 +1931,8 @@ mod tests {
         let scheduled_only = 0u16 | buttons::A;
         assert_eq!(retention.apply(scheduled_only, 208), 0);
         assert_eq!(retention.apply(scheduled_only, 240), 0);
-        assert_eq!(retention.apply(scheduled_only, 248), buttons::A);
+        assert_eq!(retention.apply(scheduled_only, 399), 0);
+        assert_eq!(retention.apply(scheduled_only, 400), buttons::A);
     }
 
     #[test]
@@ -1904,7 +2020,8 @@ mod tests {
         use xenora_input::buttons;
         // Bad entries (no colon, unknown key, bad/negative times) skip
         // only themselves; separators may be commas, semicolons or
-        // newlines; a missing hold defaults to 250 ms.
+        // newlines; a missing hold defaults to 120 ms (R3: under the
+        // 150 ms tap bound, so tap retention extends the press).
         let entries = parse_key_schedule(
             "2:Enter, 5:Space:0.5; bogus, 3:UpArrow\n4:Nope, x:Enter, -1:Enter, \
              6:Escape:1, 7:Tab, 8:Backspace, 9:A, 10:Left, 11:Down:0",
@@ -1914,7 +2031,7 @@ mod tests {
             vec![
                 KeyScheduleEntry {
                     at_ms: 2_000,
-                    hold_ms: 250,
+                    hold_ms: 120,
                     buttons: buttons::A
                 },
                 KeyScheduleEntry {
@@ -1924,7 +2041,7 @@ mod tests {
                 },
                 KeyScheduleEntry {
                     at_ms: 3_000,
-                    hold_ms: 250,
+                    hold_ms: 120,
                     buttons: buttons::DPAD_UP
                 },
                 KeyScheduleEntry {
@@ -1934,22 +2051,22 @@ mod tests {
                 },
                 KeyScheduleEntry {
                     at_ms: 7_000,
-                    hold_ms: 250,
+                    hold_ms: 120,
                     buttons: buttons::BACK
                 },
                 KeyScheduleEntry {
                     at_ms: 8_000,
-                    hold_ms: 250,
+                    hold_ms: 120,
                     buttons: buttons::B
                 },
                 KeyScheduleEntry {
                     at_ms: 9_000,
-                    hold_ms: 250,
+                    hold_ms: 120,
                     buttons: buttons::A
                 },
                 KeyScheduleEntry {
                     at_ms: 10_000,
-                    hold_ms: 250,
+                    hold_ms: 120,
                     buttons: buttons::DPAD_LEFT
                 },
                 // A zero hold parses literally (an empty window).
@@ -1971,7 +2088,7 @@ mod tests {
                 },
                 KeyScheduleEntry {
                     at_ms: 2_000,
-                    hold_ms: 250,
+                    hold_ms: 120,
                     buttons: buttons::DPAD_RIGHT
                 },
             ]
@@ -1993,8 +2110,8 @@ mod tests {
         // `[start, end)`: the release tick is already up.
         assert_eq!(keys.buttons_at(2_500), 0);
         assert_eq!(keys.buttons_at(3_000), buttons::DPAD_UP);
-        assert_eq!(keys.buttons_at(3_249), buttons::DPAD_UP);
-        assert_eq!(keys.buttons_at(3_250), 0);
+        assert_eq!(keys.buttons_at(3_119), buttons::DPAD_UP);
+        assert_eq!(keys.buttons_at(3_120), 0);
 
         // Overlapping windows OR together.
         let keys = ScheduledKeys::new(Some("0:Enter:1, 0:UpArrow:1"), None, 0);
@@ -2042,7 +2159,7 @@ mod tests {
     }
 
     #[test]
-    fn key_schedule_y_names_map_to_the_y_button_bit_with_a_sufficient_default_hold() {
+    fn key_schedule_y_names_map_to_the_y_button_bit_with_a_retention_eligible_default_hold() {
         use xenora_input::buttons;
         // The public XInput Y bit, pinned literally so a renumbering
         // of `buttons` cannot silently turn `Y` into another button.
@@ -2054,10 +2171,12 @@ mod tests {
         for entry in &entries {
             assert_eq!(entry.buttons, buttons::Y);
         }
-        // A missing hold defaults to 250 ms, at/above the 200 ms floor
-        // a title sampling on an 8 ms poll needs to see the press.
-        assert_eq!(entries[0].hold_ms, 250);
-        assert!(entries[0].hold_ms >= 200);
+        // A missing hold defaults to 120 ms (R3): under the 150 ms
+        // tap bound, so tap retention in the poll loop keeps the
+        // press published for TAP_HOLD_MS after its last down sample
+        // rather than only for the schedule window itself.
+        assert_eq!(entries[0].hold_ms, 120);
+        assert!(entries[0].hold_ms < 150);
         // Explicit 200 ms holds parse in both seconds and ms forms.
         assert_eq!(entries[4].hold_ms, 200);
         assert_eq!(entries[5].hold_ms, 200);
@@ -2071,16 +2190,18 @@ mod tests {
     }
 
     #[test]
-    fn scheduled_y_press_publishes_only_the_y_bit_for_at_least_200ms() {
+    fn scheduled_y_press_publishes_only_the_y_bit_inside_its_hold_window() {
         use xenora_input::buttons;
-        // Default hold: Y alone, from the start tick through the last
-        // millisecond before the 250 ms release tick.
+        // Default hold (now 120 ms, R3): the schedule layer alone
+        // publishes Y from the start tick through the last
+        // millisecond before the 120 ms release tick; the poll
+        // loop's tap retention (covered by the retention tests)
+        // extends the guest-visible press beyond this window.
         let keys = ScheduledKeys::new(Some("1:Y"), None, 0);
         assert_eq!(keys.buttons_at(999), 0);
         assert_eq!(keys.buttons_at(1_000), buttons::Y);
-        assert_eq!(keys.buttons_at(1_199), buttons::Y);
-        assert_eq!(keys.buttons_at(1_249), buttons::Y);
-        assert_eq!(keys.buttons_at(1_250), 0);
+        assert_eq!(keys.buttons_at(1_119), buttons::Y);
+        assert_eq!(keys.buttons_at(1_120), 0);
 
         // Explicit 200 ms hold: still Y at start+199 ms, up at +200 ms.
         let keys = ScheduledKeys::new(Some("2:Y:0.2"), None, 0);
@@ -2103,5 +2224,55 @@ mod tests {
         assert_eq!(keys.buttons_at(250_250), 0);
         assert_eq!(keys.buttons_at(279_999), 0);
         assert_eq!(keys.buttons_at(280_000), buttons::A);
+    }
+
+    #[test]
+    fn scheduled_default_hold_is_a_retention_eligible_tap() {
+        use xenora_input::buttons;
+        // R3: the default hold is a tap (< 150 ms), so through tap
+        // retention a default scheduled press stays published down
+        // for TAP_HOLD_MS (3 s) after its last down sample (112 ms
+        // on the 8 ms grid), not merely for its 120 ms window.
+        let entries = parse_key_schedule("0:Enter");
+        assert_eq!(entries[0].hold_ms, 120);
+        let mut retention = TapRetention::default();
+        for tick in (0..120).step_by(8) {
+            assert_eq!(retention.apply(buttons::A, tick), buttons::A);
+        }
+        assert_eq!(retention.apply(0, 120), buttons::A);
+        assert_eq!(retention.apply(0, 3_111), buttons::A);
+        assert_eq!(retention.apply(0, 3_112), 0);
+    }
+
+    #[test]
+    fn key_schedule_names_shoulders_guide_and_thumb_clicks_but_skips_unrepresentable_names() {
+        use xenora_input::buttons;
+        // R5, representable part: shoulders, Guide and thumb-stick
+        // clicks are button bits, named as in `xenora-input` profile
+        // text (`left-shoulder`, `right-thumb`, `guide`) or by their
+        // common abbreviations.
+        let entries = parse_key_schedule(
+            "1:LB,2:RightShoulder,3:Guide,4:Home,5:LeftThumb,6:R3,7:L3,\
+             8:RightThumbStickClick,9:LT,10:LSDown,11:LeftStickUp,12:RightTrigger,13:LSD",
+        );
+        let buttons: Vec<u16> = entries.iter().map(|entry| entry.buttons).collect();
+        assert_eq!(
+            buttons,
+            vec![
+                buttons::LEFT_SHOULDER,
+                buttons::RIGHT_SHOULDER,
+                buttons::GUIDE,
+                buttons::GUIDE,
+                buttons::LEFT_THUMB,
+                buttons::RIGHT_THUMB,
+                buttons::LEFT_THUMB,
+                buttons::RIGHT_THUMB,
+            ]
+        );
+        // Entries 9-13 (triggers, stick directions) produced nothing:
+        // they have no representation in the schedule's button word
+        // and are skipped by the tolerant parser (documented on
+        // `key_name_to_buttons`).
+        assert_eq!(entries.len(), 8);
     }
 }

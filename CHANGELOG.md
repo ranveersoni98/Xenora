@@ -12,6 +12,7 @@ exact revision and known limitations.
 
 ### Fixed
 
+- Intro-splash forcing no longer depends on the diagnostic watch list: the `XENORA_FORCE_INTRO_SPLASH=1` skip-byte clear now runs at every DBT block entry (and interpreter step) when armed, instead of only when the splash driver RIP happened to also be in `XENORA_WATCH_RIPS`. Emptying the watch list for the fast cycle had silently disabled forcing, so the guest took its skip branch and presented black frames while its boot threads kept running. Verified live on the title: splash forced with an empty watch list, varied splash/bar frames and `splash_open=true` follow.
 - Guest-memory region lookup no longer uses the 16-slot index hint: a hinted hit could return an enclosing mapping instead of the overlay the table search resolves to, silently serving wrong bytes with no fault. The hint is removed; lookups resolve from the highest base at or below the address as before.
 - Present-time MSAA resolve admission now distinguishes a plane that was cleared after its last draw from one that was drawn into, by comparing clear and render epochs instead of the since-present draw counter alone. Verified live: resolve accepts recount 3,336 accepted / 0 rejected on the title boot path (was 1,829 rejects).
 - The DirectStorage held-batch watchdog again refreshes its captured guest-memory copy on every DS call. Keeping only the first capture let the watchdog drain held batches into a stale snapshot whose completions the guest could not observe.

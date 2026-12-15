@@ -990,24 +990,30 @@ pub(crate) fn force_bink_writeback_watch_enabled_for_test() {
 /// on this load, so the guest never runs its splash path. Writing `0`
 /// at the driver's block entry makes the driver's own predicate read
 /// `0` and take the create branch; no code is patched and nothing else
-/// is forced. Off by default; the environment read is latched once and
-/// the per-watch-hit cost when disabled is one atomic load.
+/// is forced. Off by default; the environment read is latched once
+/// (`intro_splash_force_armed`) and the disabled cost per block entry
+/// is one `OnceLock` read.
+/// `XENORA_FORCE_INTRO_SPLASH=1` gate, latched once. The DBT block-entry
+/// hook checks this before calling [`force_intro_splash_before_block`],
+/// so splash forcing no longer depends on the splash driver RIP also
+/// being present in the diagnostic `XENORA_WATCH_RIPS` list (when the
+/// list was emptied for the fast cycle, forcing silently stopped and
+/// the guest took its skip branch: black window, no splash draws).
+pub(crate) fn intro_splash_force_armed() -> bool {
+    static ARMED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ARMED.get_or_init(|| {
+        matches!(
+            std::env::var_os("XENORA_FORCE_INTRO_SPLASH")
+                .as_deref()
+                .and_then(|value| value.to_str()),
+            Some("1") | Some("true")
+        )
+    })
+}
+
 pub(crate) fn force_intro_splash_before_block(memory: &mut GuestMemory, rip: u64) {
-    static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    static PROBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
-        let probed = *PROBED.get_or_init(|| {
-            matches!(
-                std::env::var_os("XENORA_FORCE_INTRO_SPLASH")
-                    .as_deref()
-                    .and_then(|value| value.to_str()),
-                Some("1") | Some("true")
-            )
-        });
-        if !probed {
-            return;
-        }
-        ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+    if !intro_splash_force_armed() {
+        return;
     }
     let Some(image) = memory.main_image else {
         return;
@@ -2831,6 +2837,9 @@ impl<'a> Interpreter<'a> {
         }
         if self.bink_watch_enabled {
             bink_writeback_before_block(&self.cpu, self.memory);
+        }
+        if intro_splash_force_armed() {
+            force_intro_splash_before_block(self.memory, self.cpu.rip);
         }
         let rip = self.cpu.rip;
         // When a dense executable region holds a maximum-length instruction

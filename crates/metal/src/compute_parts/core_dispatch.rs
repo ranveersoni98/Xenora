@@ -675,13 +675,20 @@ impl NativeCompute {
                     return Ok(Retained::clone(hit));
                 }
             }
-            Err(_) => return compile(source),
+            // Cache lock poisoned: compile uncached, still under the
+            // serial library-compile gate (a miss either way).
+            Err(_) => return crate::archive::with_serial_library_compile(|| compile(source)),
         }
         let (library, _leader) = singleflight(
             &self.library_in_flight,
             key,
             || {
-                let library = compile(source)?;
+                // Singleflight leader on a library-cache miss: the actual
+                // Metal library compile runs under the serial gate (see
+                // `with_serial_library_compile` in archive.rs) — the
+                // converter-analogue call stays fail-closed serial, while
+                // cache hits and same-key followers never take the gate.
+                let library = crate::archive::with_serial_library_compile(|| compile(source))?;
                 match self.libraries.lock() {
                     Ok(mut cache) => {
                         // Count bound plus a byte budget over the live

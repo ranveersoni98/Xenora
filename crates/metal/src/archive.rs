@@ -148,6 +148,164 @@ pub(crate) fn binary_archive_autosave_disabled() -> bool {
     *DISABLED.get_or_init(|| std::env::var("XENORA_BINARY_ARCHIVE_AUTOSAVE").as_deref() == Ok("0"))
 }
 
+/// Default number of pipeline builds that may compile from source
+/// (archive miss) concurrently. Local Xenora policy bound, mirroring the
+/// loader's bounded PSO-compile permits: the driver-internal compile
+/// tasks are already capped by the device
+/// (`maximumConcurrentCompilationTaskCount`, maximized at device setup),
+/// and a small bound here only has to stop a burst of first-time builds
+/// from submitting unbounded concurrent driver compiles while still
+/// overlapping them (and overlapping them with the pure-CPU translation
+/// phase upstream). Archive hits never take this semaphore (see the
+/// probe in `prepared_prepare.rs` / `compile_compute_pipeline_with_archives`).
+pub(crate) const DEFAULT_MISS_BUILD_PARALLELISM: usize = 2;
+/// Upper clamp for `XENORA_PSO_MISS_BUILD_PARALLELISM`. Local policy.
+pub(crate) const MAX_MISS_BUILD_PARALLELISM: usize = 16;
+
+/// Pure permits table for the archive-miss build semaphore, factored out
+/// of the environment read so tests can pin it without mutating process
+/// env. `serial` is `XENORA_PSO_SERIAL_COMPILE` and `override_env` is
+/// `XENORA_PSO_MISS_BUILD_PARALLELISM` (both already read as text):
+/// `"0"` restores the legacy unbounded parallel path (`usize::MAX`
+/// permits, semaphore disabled), `"1"` restores the legacy fully serial
+/// path (one permit), and unset/other uses the override when it parses
+/// to `1..=MAX_MISS_BUILD_PARALLELISM`, else the default above. An
+/// override of `0` or unparseable text is treated as unset rather than
+/// as "no builds may run".
+fn miss_build_permits_for(serial: Option<&str>, override_env: Option<&str>) -> usize {
+    match serial {
+        Some("0") => usize::MAX,
+        Some("1") => 1,
+        _ => match override_env.and_then(|value| value.parse::<usize>().ok()) {
+            Some(permits @ 1..=MAX_MISS_BUILD_PARALLELISM) => permits,
+            _ => DEFAULT_MISS_BUILD_PARALLELISM,
+        },
+    }
+}
+
+fn miss_build_permits() -> usize {
+    static PERMITS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PERMITS.get_or_init(|| {
+        miss_build_permits_for(
+            std::env::var("XENORA_PSO_SERIAL_COMPILE").ok().as_deref(),
+            std::env::var("XENORA_PSO_MISS_BUILD_PARALLELISM")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+/// Minimal counting semaphore with an RAII permit, for bounding
+/// concurrent Metal pipeline builds. `usize::MAX` permits means
+/// unbounded (acquire never blocks and permits are not tracked),
+/// restoring the pre-split legacy parallel behaviour. Poisoned locks
+/// recover into the inner guard, mirroring the loader PSO gate: a
+/// panicked build must not wedge every later build.
+pub(crate) struct CountingSemaphore {
+    available: std::sync::Mutex<usize>,
+    released: std::sync::Condvar,
+    unbounded: bool,
+}
+
+pub(crate) struct SemaphorePermit<'a> {
+    semaphore: Option<&'a CountingSemaphore>,
+}
+
+impl CountingSemaphore {
+    pub(crate) fn new(permits: usize) -> Self {
+        Self {
+            available: std::sync::Mutex::new(if permits == usize::MAX { 0 } else { permits }),
+            released: std::sync::Condvar::new(),
+            unbounded: permits == usize::MAX,
+        }
+    }
+
+    pub(crate) fn acquire(&self) -> SemaphorePermit<'_> {
+        if self.unbounded {
+            return SemaphorePermit { semaphore: None };
+        }
+        let mut available = self
+            .available
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *available == 0 {
+            available = self
+                .released
+                .wait(available)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *available -= 1;
+        SemaphorePermit {
+            semaphore: Some(self),
+        }
+    }
+
+    #[cfg(test)]
+    fn available(&self) -> usize {
+        *self
+            .available
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl Drop for SemaphorePermit<'_> {
+    fn drop(&mut self) {
+        if let Some(semaphore) = self.semaphore {
+            let mut available = semaphore
+                .available
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *available += 1;
+            drop(available);
+            semaphore.released.notify_one();
+        }
+    }
+}
+
+/// Process-wide semaphore bounding concurrent archive-miss pipeline
+/// builds (driver compiles from source). Archive hits and strict
+/// fail-on-miss probes never acquire it; see the call sites.
+pub(crate) fn miss_build_semaphore() -> &'static CountingSemaphore {
+    static SEMAPHORE: std::sync::OnceLock<CountingSemaphore> = std::sync::OnceLock::new();
+    SEMAPHORE.get_or_init(|| CountingSemaphore::new(miss_build_permits()))
+}
+
+/// Acquires one archive-miss build permit (see [`miss_build_semaphore`]).
+/// The returned guard releases the permit on drop, on every exit path.
+pub(crate) fn acquire_miss_build_permit() -> SemaphorePermit<'static> {
+    miss_build_semaphore().acquire()
+}
+
+/// Whether `newLibraryWithSource` calls on a library-cache miss run
+/// serially. Latched on first use from `XENORA_PSO_SERIAL_COMPILE`
+/// (only `"0"` disables, matching the loader gate's long-standing
+/// kill switch): parallel Metal conversion was measured in WinMac
+/// PR #24 to return damaged libraries from the Metal Shader Converter
+/// (~1150 of ~3000 early pipelines refused), and Xenora has no
+/// in-code proof that its own `newLibraryWithSource` misses are safe
+/// to overlap, so they stay serialized fail-closed. Cache hits never
+/// reach the gate and stay unthrottled.
+pub(crate) fn library_compile_is_serial() -> bool {
+    static SERIAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SERIAL.get_or_init(|| std::env::var_os("XENORA_PSO_SERIAL_COMPILE").is_none_or(|v| v != "0"))
+}
+
+/// Runs one library-cache-miss Metal library compile under the serial
+/// gate above (see [`library_compile_is_serial`]), or unguarded when
+/// the gate is disabled. Poison recovers into the guard so a panicked
+/// compile cannot reopen the race by wedging the mutex.
+pub(crate) fn with_serial_library_compile<T>(compile: impl FnOnce() -> T) -> T {
+    if !library_compile_is_serial() {
+        return compile();
+    }
+    static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    compile()
+}
+
 /// Maximum number of not-yet-started asynchronous archive saves held in
 /// the shared writer queue (the job currently being written is not counted
 /// against this bound). Enqueueing beyond it drops the new save request
@@ -2072,18 +2230,42 @@ impl PipelineBinaryArchive {
                 guard.state.stats.archive_lookups =
                     guard.state.stats.archive_lookups.saturating_add(1);
             }
-            let created = device
-                .newComputePipelineStateWithDescriptor_options_reflection_error(
-                    &descriptor,
-                    MTLPipelineOption::None,
-                    None,
-                )
-                .map_err(|error| {
-                    MetalError::new(
-                        "newComputePipelineStateWithDescriptor",
-                        error.localizedDescription().to_string(),
+            // Archive-hit probe + bounded miss build (the PSO gate split):
+            // when at least one shard was searched, first try the same
+            // creation with `FailOnBinaryArchiveMiss` and no permit — a
+            // hit loads from the archive and stays unthrottled. Any probe
+            // error (a miss, or an unrelated creation failure, which the
+            // retry below reproduces deterministically) falls through to
+            // the build under the miss-build semaphore, still searching
+            // the same held shards. When no shard could be searched the
+            // creation compiles from source by definition, so it takes
+            // the permit directly.
+            let create_compute = |options: MTLPipelineOption| {
+                device
+                    .newComputePipelineStateWithDescriptor_options_reflection_error(
+                        &descriptor,
+                        options,
+                        None,
                     )
-                });
+                    .map_err(|error| {
+                        MetalError::new(
+                            "newComputePipelineStateWithDescriptor",
+                            error.localizedDescription().to_string(),
+                        )
+                    })
+            };
+            let created = if guards.is_empty() {
+                let _miss_permit = acquire_miss_build_permit();
+                create_compute(MTLPipelineOption::None)
+            } else {
+                match create_compute(MTLPipelineOption::FailOnBinaryArchiveMiss) {
+                    Ok(pipeline) => Ok(pipeline),
+                    Err(_) => {
+                        let _miss_permit = acquire_miss_build_permit();
+                        create_compute(MTLPipelineOption::None)
+                    }
+                }
+            };
             drop(ns_archives);
             drop(guards);
             created
@@ -2111,18 +2293,41 @@ impl PipelineBinaryArchive {
                 descriptor.setBinaryArchives(Some(archives));
             }
             state.stats.archive_lookups = state.stats.archive_lookups.saturating_add(1);
-            let created = device
-                .newComputePipelineStateWithDescriptor_options_reflection_error(
-                    &descriptor,
-                    MTLPipelineOption::None,
-                    None,
-                )
-                .map_err(|error| {
-                    MetalError::new(
-                        "newComputePipelineStateWithDescriptor",
-                        error.localizedDescription().to_string(),
+            // Same hit-probe / bounded-miss split as
+            // `compile_compute_pipeline_with_archives`: a searched archive
+            // that hits loads without a permit; a miss (or no resident
+            // archive object to search) builds from source under the
+            // miss-build semaphore. The shard `state` lock stays held
+            // across both attempts, preserving the per-shard archive
+            // serialization contract; permit acquisition is always after
+            // the shard lock, never before it.
+            let create_compute = |options: MTLPipelineOption| {
+                device
+                    .newComputePipelineStateWithDescriptor_options_reflection_error(
+                        &descriptor,
+                        options,
+                        None,
                     )
-                });
+                    .map_err(|error| {
+                        MetalError::new(
+                            "newComputePipelineStateWithDescriptor",
+                            error.localizedDescription().to_string(),
+                        )
+                    })
+            };
+            let created = match archives {
+                Some(_) => match create_compute(MTLPipelineOption::FailOnBinaryArchiveMiss) {
+                    Ok(pipeline) => Ok(pipeline),
+                    Err(_) => {
+                        let _miss_permit = acquire_miss_build_permit();
+                        create_compute(MTLPipelineOption::None)
+                    }
+                },
+                None => {
+                    let _miss_permit = acquire_miss_build_permit();
+                    create_compute(MTLPipelineOption::None)
+                }
+            };
             drop(state);
             created
         })
@@ -2770,16 +2975,18 @@ mod tests {
     use super::{
         ArchiveSaveEnqueue, ArchiveState, AsyncSaveQueue,
         BINARY_ARCHIVE_COMPILER_OPTIONS_FINGERPRINT, BINARY_ARCHIVE_LAYOUT_VERSION,
-        BinaryArchiveStats, CompletedArchiveSave, DEFAULT_BYTES_PER_ADD_ESTIMATE,
-        HARVEST_SIZE_BUDGET_BYTES, HarvestAdmission, MAX_ARCHIVE_BYTES,
-        MAX_ATTACHED_BINARY_ARCHIVES, MAX_BYTES_PER_ADD_ESTIMATE,
-        MAX_HARVESTED_FUNCTIONS_PER_SHARD, MIN_BYTES_PER_ADD_ESTIMATE,
-        RENDER_ARCHIVE_AUTOSAVE_EVERY_ADDS, RENDER_ARCHIVE_UNMEASURED_AUTOSAVE_EVERY_ADDS,
-        apply_measured_bytes_per_add_estimate, binary_archive_identity_dir, ensure_not_serialized,
-        fnv1a_64, fold_stats_for_replacement, harvest_admission, record_completed_save,
-        render_autosave_due, sanitize_device_slug, serialized_size_estimate, shard_file_names,
-        shard_index, updated_bytes_per_add_estimate, validate_attached_archive_count,
-        validate_serialized_archive_len,
+        BinaryArchiveStats, CompletedArchiveSave, CountingSemaphore,
+        DEFAULT_BYTES_PER_ADD_ESTIMATE, DEFAULT_MISS_BUILD_PARALLELISM, HARVEST_SIZE_BUDGET_BYTES,
+        HarvestAdmission, MAX_ARCHIVE_BYTES, MAX_ATTACHED_BINARY_ARCHIVES,
+        MAX_BYTES_PER_ADD_ESTIMATE, MAX_HARVESTED_FUNCTIONS_PER_SHARD, MAX_MISS_BUILD_PARALLELISM,
+        MIN_BYTES_PER_ADD_ESTIMATE, RENDER_ARCHIVE_AUTOSAVE_EVERY_ADDS,
+        RENDER_ARCHIVE_UNMEASURED_AUTOSAVE_EVERY_ADDS, apply_measured_bytes_per_add_estimate,
+        binary_archive_identity_dir, ensure_not_serialized, fnv1a_64, fold_stats_for_replacement,
+        harvest_admission, library_compile_is_serial, miss_build_permits_for,
+        record_completed_save, render_autosave_due, sanitize_device_slug, serialized_size_estimate,
+        shard_file_names, shard_index, updated_bytes_per_add_estimate,
+        validate_attached_archive_count, validate_serialized_archive_len,
+        with_serial_library_compile,
     };
 
     #[test]
@@ -3705,5 +3912,125 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn miss_build_permits_for_table() {
+        // Legacy kill switches dominate any override.
+        assert_eq!(miss_build_permits_for(Some("0"), None), usize::MAX);
+        assert_eq!(miss_build_permits_for(Some("0"), Some("3")), usize::MAX);
+        assert_eq!(miss_build_permits_for(Some("1"), None), 1);
+        assert_eq!(miss_build_permits_for(Some("1"), Some("3")), 1);
+        // Bounded default, and the explicit override inside its clamp.
+        assert_eq!(
+            miss_build_permits_for(None, None),
+            DEFAULT_MISS_BUILD_PARALLELISM
+        );
+        assert_eq!(miss_build_permits_for(None, Some("3")), 3);
+        assert_eq!(miss_build_permits_for(Some(""), Some("4")), 4);
+        // Out-of-clamp or unparseable overrides fall back to the default
+        // (never to zero, which would deadlock every miss build).
+        assert_eq!(
+            miss_build_permits_for(None, Some("0")),
+            DEFAULT_MISS_BUILD_PARALLELISM
+        );
+        assert_eq!(
+            miss_build_permits_for(None, Some(&MAX_MISS_BUILD_PARALLELISM.to_string().leak())),
+            MAX_MISS_BUILD_PARALLELISM
+        );
+        assert_eq!(
+            miss_build_permits_for(None, Some("999")),
+            DEFAULT_MISS_BUILD_PARALLELISM
+        );
+        assert_eq!(
+            miss_build_permits_for(None, Some("many")),
+            DEFAULT_MISS_BUILD_PARALLELISM
+        );
+    }
+
+    #[test]
+    fn counting_semaphore_bounds_concurrency_and_returns_permits() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let semaphore = Arc::new(CountingSemaphore::new(3));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let semaphore = Arc::clone(&semaphore);
+                let in_flight = Arc::clone(&in_flight);
+                let max_in_flight = Arc::clone(&max_in_flight);
+                let completed = Arc::clone(&completed);
+                std::thread::spawn(move || {
+                    let _permit = semaphore.acquire();
+                    let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_in_flight.fetch_max(now, Ordering::SeqCst);
+                    // Widen the race window: without the bound these
+                    // spins overlap past the permit count.
+                    for _ in 0..20_000 {
+                        std::hint::spin_loop();
+                    }
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    completed.fetch_add(1, Ordering::SeqCst);
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(completed.load(Ordering::SeqCst), 8);
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) <= 3,
+            "semaphore admitted more builds than its permits"
+        );
+        assert_eq!(semaphore.available(), 3, "every permit was returned");
+    }
+
+    #[test]
+    fn counting_semaphore_unbounded_never_blocks() {
+        let semaphore = CountingSemaphore::new(usize::MAX);
+        // Five permits held at once: the legacy parallel escape hatch.
+        let _permits: Vec<_> = (0..5).map(|_| semaphore.acquire()).collect();
+        assert_eq!(semaphore.available(), 0);
+    }
+
+    #[test]
+    fn serial_library_compile_gate_admits_one_compile_at_a_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Default is serial; the OnceLock may already be initialized by
+        // another test in this process, so only assert when serial.
+        if !library_compile_is_serial() {
+            return;
+        }
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let in_flight = Arc::clone(&in_flight);
+                let max_in_flight = Arc::clone(&max_in_flight);
+                let completed = Arc::clone(&completed);
+                std::thread::spawn(move || {
+                    with_serial_library_compile(|| {
+                        let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_in_flight.fetch_max(now, Ordering::SeqCst);
+                        for _ in 0..20_000 {
+                            std::hint::spin_loop();
+                        }
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                        completed.fetch_add(1, Ordering::SeqCst);
+                    });
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(completed.load(Ordering::SeqCst), 8);
+        assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
+        // Values pass through the gate unchanged.
+        assert_eq!(with_serial_library_compile(|| 42), 42);
     }
 }

@@ -851,10 +851,14 @@ fn slot86_compile_dedup_key(
 // this thread compiling. No native compilation ever runs on the
 // binding (guest) thread in this path: peer evidence (Palmetto §15)
 // ties synchronous host PSO creation on title threads to a frozen or
-// stalled running graph, and Xenora's compiles additionally serialize
-// behind the global `with_serial_pso_compile` gate plus the graphics
-// lock, so an inline compile at first bind could park the title
-// thread for the whole queue ahead of it. The wait-with-budget at
+// stalled running graph, and Xenora's compiles additionally queue
+// behind the bounded PSO compile gate (`with_bounded_pso_compile` in
+// `graphics/pipelines.rs`; its pure-translation phase is
+// bounded-parallel, while the Metal library compile on a cache miss
+// and archive-miss pipeline builds stay serialized/bounded inside
+// `xenora-metal`) plus the graphics lock, so an inline compile at
+// first bind could park the title thread for the whole queue ahead of
+// it. The wait-with-budget at
 // first bind lives in `dxil.rs` (10 s grace/lasting/screen, 25/10 ms
 // tightened ordinary waits), where the deadline is already per-class.
 // Success promotes the same COM object in place to
@@ -884,7 +888,9 @@ use std::time::{Duration, Instant};
 /// compiles on the binding thread, and with compiles moved to the
 /// prewarm pool the per-bind stall is bounded by the `dxil.rs` wait
 /// budgets instead, while worker throughput is naturally bounded by
-/// the pool size and the serial compile gate downstream.
+/// the pool size and the bounded compile gates downstream (loader
+/// permits for translation, serial library compile on miss, miss-build
+/// permits for driver compiles).
 const SLOT86_RETRY_GUARD: Duration = Duration::from_millis(250);
 /// Lasting classification follows larp `lasting()` in
 /// `pipeline/make.rs`: a compute pipeline, or a pipeline one of whose
@@ -2148,11 +2154,15 @@ fn slot86_note_used_digest(digest: [u8; 32]) {
 // address was reused meanwhile) destroys its orphaned pipeline instead
 // of writing into the new object's entry.
 //
-// Bounds: workers = `min(available_parallelism - 2, 6)`, floor 2 (no
-// Metal Shader Converter serialization bottleneck applies here -- the
-// workers compile through the ordinary frontend/Metal pipeline path,
-// so more workers do parallelize; six caps the RAM of concurrent
-// compiles), a 512-job queue per lane, and at most one queued/running
+// Bounds: workers = `min(available_parallelism - 2, 6)`, floor 2 (the
+// workers compile through the ordinary frontend/Metal pipeline path:
+// the pure-CPU translation phase parallelizes up to the loader's
+// bounded permits, Metal library compiles on a cache miss stay serial
+// (fail-closed converter-analogue gate in `xenora-metal`), pipeline
+// builds that miss the binary archive take a bounded semaphore, and
+// archive hits stay unthrottled -- see the gate note in
+// `graphics/pipelines.rs`; six caps the RAM of concurrent compiles), a
+// 512-job queue per lane, and at most one queued/running
 // compile per pipeline-cache key (the enumeration creates the same
 // content many times; distinct handles sharing a key queue their own
 // compile at bind once the active key frees). Past the first success
@@ -2966,7 +2976,7 @@ fn slot86_requeue_screen_after_pending_drop(
 /// result within its per-class budget. No native compilation ever
 /// runs on this (guest/binding) thread: the former inline fallback
 /// compiled synchronously here, behind the graphics lock and the
-/// serial compile gate, which is exactly the title-thread stall peer
+/// bounded compile gates, which is exactly the title-thread stall peer
 /// research ties to a frozen running graph. On promotion the object
 /// becomes `Rdna2Pipeline` in place under a fresh Objects lock and is
 /// memoized in the dedup cache. The caller must not hold the

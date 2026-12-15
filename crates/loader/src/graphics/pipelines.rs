@@ -424,6 +424,7 @@ impl GraphicsContext {
             queues: HashMap::new(),
             fences: HashMap::new(),
             fence_events: Vec::new(),
+            queue_completion_events: Vec::new(),
             native_fences: None,
             allocators: HashMap::new(),
             command_lists: HashMap::new(),

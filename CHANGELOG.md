@@ -10,6 +10,13 @@ exact revision and known limitations.
 
 - `xenora run --no-wall-limit` lets a PE program run until exit or manual termination. Timed runs still default to 15 seconds and accept up to 3,600 seconds. Embedded fixtures keep their deadlines.
 
+### Fixed
+
+- Guest-memory region lookup no longer uses the 16-slot index hint: a hinted hit could return an enclosing mapping instead of the overlay the table search resolves to, silently serving wrong bytes with no fault. The hint is removed; lookups resolve from the highest base at or below the address as before.
+- Present-time MSAA resolve admission now distinguishes a plane that was cleared after its last draw from one that was drawn into, by comparing clear and render epochs instead of the since-present draw counter alone. Verified live: resolve accepts recount 3,336 accepted / 0 rejected on the title boot path (was 1,829 rejects).
+- The DirectStorage held-batch watchdog again refreshes its captured guest-memory copy on every DS call. Keeping only the first capture let the watchdog drain held batches into a stale snapshot whose completions the guest could not observe.
+- Added opt-in poll diagnostics (`XENORA_POLL_TRACE=1`): zero-timeout `WaitForSingleObject` polls now name the handle, object kind/state and polling thread, and `ReleaseSemaphore` entries log the guest caller RIP (bounded), so a boot wait that never parks can be attributed to the exact object and producer.
+
 ### Changed
 
 - Graphics synchronization caches the list of live fence cells between allocation and release while reading current completion values on every sync.
@@ -698,6 +705,10 @@ exact revision and known limitations.
 - Added Metal render-pipeline binding reflection validation to the bounded graphics-pass and translated textured-render primitives. Pipeline creation now requests binding metadata and rejects a pass before encoding when a used vertex or fragment constant-buffer slot is unbound, when the shader uses a non-buffer binding the graphics-pass primitive cannot supply, when a translated textured shader samples without a bound texture/sampler, or when either stage uses a resource outside the fixed positions/colors and texture/sampler-zero contract. Native Apple Silicon validation covers the missing-binding rejections, exact multi-target/depth constant-buffer readback, the existing offscreen positive path and translated image sampling. Reflection validation of arbitrary guest root-signature layouts and color attachment counts remains unsupported.
 
 - Added a live standalone RTS0 root-signature creation path for guest graphics and generalized its bounded descriptor-table runtime. `xenora_graphics.dll!XenoraCreateRootSignatureRts0` reads an aligned, bounded RTS0 payload from guest memory, decodes it through the shared root-signature codec, rejects malformed trailing or gapped bytes, and admits root signatures whose pixel-visible `t0` SRV and `s0` sampler bindings are unambiguous. Tables may use multi-descriptor SRV/sampler ranges with explicit or `APPEND` offsets and additional unused non-pixel tables; execution validates that each whole declared table fits the bound 64-descriptor heap and resolves register zero through the declared offset. Cross-device descriptor heaps, views and root signatures are rejected. Root constants, root descriptors, CBV/UAV ranges, static samplers, nonzero root flags and descriptor-range flags remain explicit errors. Loader tests cover RTS0 creation validation, appended-range resolution, heap-capacity rejection, cross-device rejection and end-to-end textured execution; Metal reflection now validates the fixed translated texture/sampler binding contract, but arbitrary guest root-signature reflection is not yet implemented.
+
+### Fixed
+
+- Console `ExecuteCommandLists` submissions that carry a completion token no longer park the guest forever. `phoenix_v36_3_execute_x` accepted a non-zero token in the fourth argument, traced it and then never used it; the observed guest creates a Win32 event, passes its handle as that token, and immediately waits on it without bound. Xenora now treats the token as the batch's completion contract: the handle is registered only after the queue accepted the submission, only when it really is a signallable event (`WaitForSingleObject`-compatible), and it becomes ready exactly when the queue has retired every list counted as submitted at registration. Drained queue, deferred registration and one-shot release are covered by two new `xenora-loader` tests (`queue_completion_token_waits_for_the_batch_to_retire`, `queue_completion_event_rejects_unknown_queue`). A token that is not a signallable event keeps its previous inert behaviour. No guest run has yet confirmed that this releases the boot graph's wait.
 
 ### Changed
 

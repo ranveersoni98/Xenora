@@ -2560,11 +2560,29 @@ impl GraphicsContext {
             } else {
                 let snapshot = &snapshots[base_index];
                 let dst = snapshot.handle;
-                let clear_only = snapshot.draws == 0
-                    && self
-                        .resources
-                        .get(&dst)
-                        .is_some_and(|r| r.phoenix_v36_4_clear_epoch > 0);
+                // A destination is clear-only when the guest cleared it and
+                // has not rendered into it since. `snapshot.draws` counts
+                // draws since the previous present, so a frame that renders
+                // and then clears the display plane still reports draws
+                // while holding only the clear. The guest's scanout flow is
+                // exactly that order: clear the display plane, render the
+                // scene into its target, resolve the target into the plane,
+                // present. Comparing the clear epoch with the render epoch is
+                // what proves the clear is the last write; the draw counter
+                // alone cannot, and treating it as proof presented a plane
+                // that had been cleared after its last draw (verified black).
+                let (clear_epoch, render_epoch) = self
+                    .resources
+                    .get(&dst)
+                    .map_or((0, 0), |r| (r.phoenix_v36_4_clear_epoch, r.rendered_epoch));
+                let cleared_since_render = clear_epoch > 0 && clear_epoch > render_epoch;
+                let clear_only =
+                    clear_epoch > 0 && (snapshot.draws == 0 || cleared_since_render);
+                let admission = if snapshot.draws == 0 {
+                    "clear-only"
+                } else {
+                    "cleared-after-render"
+                };
                 let mut reject: Option<String> = None;
                 let mut raw: Option<Vec<u8>> = None;
                 let mut src_base = 0u64;
@@ -2694,7 +2712,7 @@ impl GraphicsContext {
                             (0, false)
                         };
                         eprintln!(
-                            "[PHOENIX-V36.8-PRESENT-RESOLVE] dst={dst:?} src={src_handle:?} src_base={src_base:#x} draw_seq={seq} samples={src_samples} bytes={byte_len} src_hash={src_hash:016x} src_varied={src_varied} dst_pre_hash={dst_pre_hash:016x} dst_pre_varied={dst_pre_varied} genuine_draw=true; experimental present-time association, no guest copy/resolve call"
+                            "[PHOENIX-V36.8-PRESENT-RESOLVE] dst={dst:?} src={src_handle:?} src_base={src_base:#x} draw_seq={seq} samples={src_samples} admission={admission} clear_epoch={clear_epoch} render_epoch={render_epoch} bytes={byte_len} src_hash={src_hash:016x} src_varied={src_varied} dst_pre_hash={dst_pre_hash:016x} dst_pre_varied={dst_pre_varied} genuine_draw=true; experimental present-time association, no guest copy/resolve call"
                         );
                     }
                     (None, reject) => {

@@ -89,6 +89,68 @@ pub(super) struct SemaphoreName {
     text: String,
 }
 
+/// `XENORA_POLL_TRACE=1` names the object a zero-timeout poll examines.
+///
+/// A guest that busy-waits with `WaitForSingleObject(h, 0)` never parks,
+/// so the thread dump reports only `sleep`/`none` and the object it is
+/// waiting for is invisible: no `[event-trace] park` line is ever
+/// emitted. This prints the handle, the object kind and its live state,
+/// so a wait that is never signalled points at the object that is not
+/// being signalled. Repeat lines are bounded; the first three polls and
+/// then every thousandth show whether the state is frozen or moving.
+fn trace_polled_object(state: &ServicesState, handle: u64, teb: u64, timeout: u32) {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        std::env::var_os("XENORA_POLL_TRACE").is_some_and(|value| value == "1")
+    });
+    if !enabled || timeout != 0 {
+        return;
+    }
+    static POLLS: OnceLock<Mutex<BTreeMap<u64, u64>>> = OnceLock::new();
+    let polls = POLLS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let count = {
+        let mut polls = polls.lock().expect("poll trace counts");
+        *polls.entry(handle).and_modify(|seen| *seen += 1).or_insert(1)
+    };
+    if count > 3 && count % 1000 != 0 {
+        return;
+    }
+    let objects = state.objects.lock().expect("guest object state");
+    let described = match objects.handles.get(&handle) {
+        Some(GuestObject::Waitable { state: waitable, .. }) => {
+            let ptr = Arc::as_ptr(waitable) as u64;
+            let waitable = waitable.lock().expect("guest waitable state");
+            let body = match &*waitable {
+                Waitable::Event {
+                    manual_reset,
+                    signaled,
+                    pulse_epoch,
+                } => format!(
+                    "event manual_reset={manual_reset} signaled={signaled} pulse_epoch={pulse_epoch}"
+                ),
+                Waitable::Semaphore { count, maximum, .. } => {
+                    format!("semaphore count={count}/{maximum}")
+                }
+                Waitable::Mutex {
+                    owner,
+                    recursion,
+                    abandoned,
+                    ..
+                } => format!("mutex owner={owner:?} recursion={recursion} abandoned={abandoned}"),
+                Waitable::Thread { id, exit_code } => {
+                    format!("thread id={id} exit_code={exit_code:?}")
+                }
+            };
+            format!("ptr={ptr:#x} {body}")
+        }
+        Some(GuestObject::Thread(access)) => format!("thread-handle access={access:#x}"),
+        Some(GuestObject::Process) => "process".to_string(),
+        Some(_) => "non-waitable-object".to_string(),
+        None => "unknown-handle".to_string(),
+    };
+    eprintln!("[poll-trace] handle={handle:#x} teb={teb:#x} polls={count} {described}");
+}
+
 impl Waitable {
     pub(super) fn is_ready(&self, teb: u64) -> bool {
         match self {
@@ -612,6 +674,7 @@ pub(super) fn wait_for_single(
         teb,
         &format!("timeout={timeout}"),
     );
+    trace_polled_object(state, handle, teb, timeout);
     // Alertable waits use the ordinary object-wait path (queued APCs are
     // not delivered by them yet; refusing outright would fail the guest
     // call instead of blocking until signal/timeout).

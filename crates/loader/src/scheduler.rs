@@ -2688,13 +2688,26 @@ impl Scheduler {
                         // hits zero: xadd -1 at word, SetEvent at +8).
                         let nodes_ptr = memory.read_u64(owner + 0x88).unwrap_or(0);
                         let nodes_count = memory.read_u16(owner + 0x90).unwrap_or(0);
+                        // Only nodes that carry state are printed: a node
+                        // is interesting when it still owes dependencies
+                        // (`+0x72`), has left the idle state (`+0xf0`) or
+                        // carries a completion callback (`+0x50`). The
+                        // first eight slots are all ctor-fresh and told us
+                        // nothing, so the scan now walks the whole vector
+                        // and keeps the limited, informative subset.
                         let nodes_dump = if nodes_ptr != 0 {
-                            (0..u64::from(nodes_count.min(8)))
-                                .map(|i| {
+                            (0..u64::from(nodes_count.min(4096)))
+                                .filter_map(|i| {
                                     let node =
                                         memory.read_u64(nodes_ptr + i * 8).unwrap_or(0);
                                     if node == 0 {
-                                        return format!("{i}:null");
+                                        return None;
+                                    }
+                                    let dep72 = memory.read_u8(node + 0x72).unwrap_or(0);
+                                    let state = memory.read_u32(node + 0xf0).unwrap_or(0);
+                                    let fn50 = memory.read_u64(node + 0x50).unwrap_or(0);
+                                    if dep72 == 0 && state == 0 && fn50 == 0 {
+                                        return None;
                                     }
                                     let g8 = |off: u64| memory.read_u8(node + off).unwrap_or(0xff);
                                     let g16 =
@@ -2703,11 +2716,12 @@ impl Scheduler {
                                         |off: u64| memory.read_u32(node + off).unwrap_or(u32::MAX);
                                     let g64 =
                                         |off: u64| memory.read_u64(node + off).unwrap_or(0);
-                                    format!(
-                                        "{i}:{node:#x}:pend={}:typ={:#x}:dep72={}:e0={}:e1={:#x}:e2={:#x}:e4={:#x}:e8={:#x}:f0={:#x}:f7={}:own80={:#x}:ca={}:cb={}:cc={}:cd={}:ce={:#x}:f4={}:f5={}:f8={}",
+                                    Some(format!(
+                                        "{i}:{node:#x}:pend={}:typ={:#x}:dep72={}:fn50={:#x}:e0={}:e1={:#x}:e2={:#x}:e4={:#x}:e8={:#x}:f0={:#x}:f7={}:own80={:#x}:ca={}:cb={}:cc={}:cd={}:ce={:#x}:f4={}:f5={}:f8={}",
                                         g16(0x8),
                                         g8(0xb),
                                         g8(0x72),
+                                        fn50,
                                         g8(0xe0),
                                         g8(0xe1),
                                         g8(0xe2),
@@ -2724,8 +2738,9 @@ impl Scheduler {
                                         g8(0xf4),
                                         g8(0xf5),
                                         g8(0xf8),
-                                    )
+                                    ))
                                 })
+                                .take(40)
                                 .collect::<Vec<_>>()
                                 .join(",")
                         } else {
@@ -3189,6 +3204,231 @@ impl Scheduler {
                 graph_owner_dump_str = graph_owner_dump.as_deref().unwrap_or("none"),
                 pool_dump_str = pool_dump.as_deref().unwrap_or("none"),
             );
+            // Job-graph watch (diagnostic): `XENORA_JOB_GRAPH_WATCH` holds
+            // the runtime address of the graph context. Registrar stubs
+            // publish dependency nodes through `fn1b8e670`, which walks a
+            // hash table sized at `+0x628` with its 16-byte slots at
+            // `+0x630` (key at `+0`, node pointer at `+8`) and fires a
+            // node only when its remaining dependency count reaches
+            // zero. This dump prints every occupied slot's key, remaining
+            // dependency count (`node+0x72`), state (`node+0xf0`) and a
+            // TOTAL/READY/STUCK tally, so an unreachable node is visible
+            // instead of inferred. Entirely failure-tolerant: an unset
+            // env, unreadable table or implausible slot degrades to a
+            // skip, never a fault.
+            static JOB_GRAPH_WATCH: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+            let job_graph_watch = *JOB_GRAPH_WATCH.get_or_init(|| {
+                std::env::var("XENORA_JOB_GRAPH_WATCH")
+                    .ok()
+                    .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+            });
+            if let Some(root) = job_graph_watch {
+                // The env names the global that *holds* the context
+                // pointer (`0x149844898` style), the same one the latch
+                // and owner watches follow, so a run-to-run heap address
+                // never has to be baked into a launch script.
+                let base = match memory.read_u64(root) {
+                    Ok(ptr) if ptr != 0 => ptr,
+                    _ => root,
+                };
+                let size = memory.read_u32(base.saturating_add(0x628)).unwrap_or(0);
+                let slots = memory.read_u64(base.saturating_add(0x630)).unwrap_or(0);
+                if size != 0 && slots != 0 && size <= 0x4000 {
+                    let mut total = 0u32;
+                    let mut ready = 0u32;
+                    let mut stuck = 0u32;
+                    let mut dump = String::new();
+                    for index in 0..size {
+                        let slot = slots.saturating_add(u64::from(index) * 16);
+                        let key = match memory.read_u32(slot) {
+                            Ok(key) if key != 0 => key,
+                            _ => continue,
+                        };
+                        total = total.saturating_add(1);
+                        let node = memory.read_u64(slot.saturating_add(8)).unwrap_or(0);
+                        let deps = if node == 0 {
+                            None
+                        } else {
+                            memory.read_u8(node.saturating_add(0x72)).ok()
+                        };
+                        let state = if node == 0 {
+                            None
+                        } else {
+                            memory.read_u64(node.saturating_add(0xf0)).ok()
+                        };
+                        match deps {
+                            Some(0) => ready = ready.saturating_add(1),
+                            Some(_) => stuck = stuck.saturating_add(1),
+                            None => {}
+                        }
+                        if dump.len() < 1200 {
+                            use std::fmt::Write as _;
+                            let _ = write!(
+                                dump,
+                                "{}{key:#010x}:dep{}:st{} ",
+                                if dump.is_empty() { "" } else { "," },
+                                deps.map_or_else(|| "?".to_owned(), |d| d.to_string()),
+                                state.map_or_else(|| "?".to_owned(), |s| format!("{s:#x}")),
+                            );
+                        }
+                    }
+                    eprintln!(
+                        "[job-graph] ctx={base:#x} size={size} slots={slots:#x} total={total} ready={ready} stuck={stuck} :: {dump}"
+                    );
+                }
+            }
+            // Boot-manager drain diagnostic (opt-in,
+            // `XENORA_BOOT_MGR_DUMP=1`). The main thread's boot-wait loop
+            // re-snapshots a 0x2c48-byte block at `[mgr+0x13a80]` where
+            // `mgr = [0x14764b240]`, sums five trailing qwords
+            // (`+0x24f0,+0x2508,+0x2520,+0x2538,+0x2550`) and exits only
+            // when that sum reaches zero, pumping a global subsystem and
+            // yielding between passes. It also sums, per 0xc0-byte slot
+            // `i` at block `+0x48`, the five qwords at `+0,+0x18,+0x30,
+            // +0x48,+0x60`, and does work for a slot whose sum is
+            // non-zero. A non-zero total therefore names the items the
+            // guest is still waiting for rather than only their count.
+            static BOOT_MGR_DUMP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *BOOT_MGR_DUMP.get_or_init(|| {
+                std::env::var_os("XENORA_BOOT_MGR_DUMP").is_some_and(|v| v == "1")
+            }) {
+                use std::fmt::Write as _;
+                const BOOT_MGR_GLOBAL: u64 = 0x15764b240;
+                const BOOT_MGR_BLOCK: u64 = 0x13a80;
+                const SLOT_COUNT: u64 = 49;
+                const SLOT_STRIDE: u64 = 0xc0;
+                const SLOT_FIRST: u64 = 0x48;
+                // Guest-exact per-item counters: `0x141f8ae00` sums these
+                // four dwords for one index; `0x141e10090` sums the same
+                // slots as qwords. Both shapes are reported so a width
+                // mismatch cannot hide the live counter.
+                const SLOT_DWORDS: [u64; 4] = [0, 0x18, 0x30, 0x48];
+                const SLOT_TAIL: u64 = 0x60;
+                // `0x1414b29a0` walks the manager in 499 buckets of 0xa0
+                // from `+0x20` to `+0x13a80`; each bucket holds two
+                // 16-byte records `{u32, u32 count, u64 entries}` indexed
+                // by the epoch word at `[mgr+0x14]`. Entry stride is
+                // 0x1c with the dispatch tag byte at `+0x17` and the
+                // state field at `+0x1a`.
+                const BUCKET_FIRST: u64 = 0x20;
+                const BUCKET_STRIDE: u64 = 0xa0;
+                const BUCKET_COUNT: u64 = 499;
+                const ENTRY_STRIDE: u64 = 0x1c;
+                // The per-index waiter (`0x141c82b20`) only calls the
+                // dispatch walk (`0x1414b29a0`) when this global reads
+                // non-zero, so a zero here with work still queued is the
+                // difference between "nothing to drain" and "draining is
+                // disabled", which the counter sums alone cannot tell
+                // apart.
+                const DISPATCH_FLAG: u64 = 0x15eb731e4;
+                let dispatch_flag = memory.read_u32(DISPATCH_FLAG).unwrap_or(u32::MAX);
+                let manager = memory.read_u64(BOOT_MGR_GLOBAL).unwrap_or(0);
+                if manager != 0 {
+                    let block = manager.saturating_add(BOOT_MGR_BLOCK);
+                    let totals: Vec<u64> = (0..5u64)
+                        .map(|i| match memory.read_u64(block + 0x24f0 + i * 0x18) {
+                            Ok(word) => word,
+                            Err(_) => u64::MAX,
+                        })
+                        .collect();
+                    let total: u64 = totals.iter().copied().fold(0u64, u64::saturating_add);
+                    let mut live = String::new();
+                    let mut live_count = 0u64;
+                    for index in 0..SLOT_COUNT {
+                        let slot = block + SLOT_FIRST + index * SLOT_STRIDE;
+                        let dwords: Vec<u32> = SLOT_DWORDS
+                            .iter()
+                            .map(|off| memory.read_u32(slot + off).unwrap_or(0))
+                            .collect();
+                        let sum: u32 = dwords.iter().copied().fold(0u32, u32::saturating_add);
+                        let tail = memory.read_u64(slot + SLOT_TAIL).unwrap_or(0);
+                        if sum == 0 && tail == 0 {
+                            continue;
+                        }
+                        live_count = live_count.saturating_add(1);
+                        if live.len() > 900 {
+                            continue;
+                        }
+                        let _ = write!(
+                            live,
+                            "{}slot{index}={sum}[{}]tail={tail:#x}@{}",
+                            if live.is_empty() { "" } else { " " },
+                            dwords
+                                .iter()
+                                .map(|word| format!("{word:#x}"))
+                                .collect::<Vec<_>>()
+                                .join(","),
+                            slot,
+                        );
+                    }
+                    eprintln!(
+                        "[boot-mgr] mgr={manager:#x} block={block:#x} total={total} totals=[{}] live={live_count} :: {live}",
+                        totals
+                            .iter()
+                            .map(|word| format!("{word:#x}"))
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    );
+                    // Is the work the counters name actually queued? The
+                    // drain (`0x1414b29a0`) can only process entries that
+                    // are present in these buckets, so a non-zero counter
+                    // total with an empty queue pins the bug on queueing
+                    // rather than on the drain.
+                    let epoch = memory.read_u32(manager.saturating_add(0x14)).unwrap_or(0) as u64;
+                    let record = epoch.wrapping_mul(16);
+                    let mut queued = 0u64;
+                    let mut nonempty = 0u64;
+                    let mut detail = String::new();
+                    for bucket_index in 0..BUCKET_COUNT {
+                        let bucket = manager
+                            .saturating_add(BUCKET_FIRST)
+                            .saturating_add(bucket_index * BUCKET_STRIDE);
+                        let count = memory
+                            .read_u32(bucket.saturating_add(4).saturating_add(record))
+                            .unwrap_or(0) as u64;
+                        if count == 0 {
+                            continue;
+                        }
+                        queued = queued.saturating_add(count);
+                        nonempty = nonempty.saturating_add(1);
+                        if detail.len() > 900 {
+                            continue;
+                        }
+                        let entries = memory
+                            .read_u64(bucket.saturating_add(8).saturating_add(record))
+                            .unwrap_or(0);
+                        let mut tags = String::new();
+                        for entry_index in 0..count.min(6) {
+                            let entry = entries.saturating_add(entry_index * ENTRY_STRIDE);
+                            // Full record so an undrained entry can be
+                            // identified by its own payload rather than by
+                            // its tag alone: the 0x1c-byte shape is
+                            // `{u32, u32, u64 target, u64 owner}` with the
+                            // dispatch tag at +0x17 and state at +0x1a.
+                            let word0 = memory.read_u32(entry).unwrap_or(0);
+                            let word1 = memory.read_u32(entry.saturating_add(4)).unwrap_or(0);
+                            let target = memory.read_u64(entry.saturating_add(8)).unwrap_or(0);
+                            let owner = memory.read_u64(entry.saturating_add(0x10)).unwrap_or(0);
+                            if let Ok(state) = memory.read_u16(entry.saturating_add(0x1a)) {
+                                let tag = memory.read_u8(entry.saturating_add(0x17)).unwrap_or(0);
+                                let _ = write!(
+                                    tags,
+                                    "{}{tag:#04x}:{state:#06x}@{entry:#x}+{word0:#x},{word1:#x},tgt={target:#x},own={owner:#x}",
+                                    if tags.is_empty() { "" } else { "," },
+                                );
+                            }
+                        }
+                        let _ = write!(
+                            detail,
+                            "{}b{bucket_index}@{bucket:#x}n={count}[{tags}]",
+                            if detail.is_empty() { "" } else { " " },
+                        );
+                    }
+                    eprintln!(
+                        "[boot-mgr-buckets] epoch={epoch} queued={queued} nonempty={nonempty} dispatch_flag={dispatch_flag:#x} :: {detail}"
+                    );
+                }
+            }
             // Stall dump: main loop alive (heartbeat advancing) but the
             // job counters flat at zero for the whole threshold window.
             // One marker per episode; the per-thread dump is the

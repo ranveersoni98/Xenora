@@ -337,7 +337,22 @@ search, while `c620`/`f1b0`/`cf50` record zero executions
 in over two minutes. The A-state premise therefore cannot
 be the first-order cause here: it is downstream of the same
 missing `0xdf7b0ec5` outer payload, and the registering
-path remains the open question.
+path remains the open question. The A table itself is
+initialised live (cap=2, base=0x1c015b1e60 via
+`0x141ce7390`), and its insert/search helper
+(`0x14293d970`) fires exactly four times during factory
+fill (w64), each time with one of the four C payload keys
+read directly from its C bucket slot (`...ab0/ac0/bc0/bd0`)
+— i.e. a C→A sync driven by A.v+0xb8 (`0x14293d040`, the
+`cf50` target) registers each factory payload into A. The
+static `0xdf7b0ec5` key cell is loaded exactly once in the
+whole run (by `d4f770`'s own C search), so no A-side path
+ever sees the df7b key either. `cf90` (the C search behind
+`d0b0`) returns the validated slot payload pointer
+(payload vfunc-0 predicate with magic `0xa5b5ecb4`), whose
+`+0x14`/`+0x24` fields the activator then checks. The
+missing fifth payload therefore remains missing at every
+stage: C fill, C→A sync, activator, and pump.
 
 ## Remaining work
 

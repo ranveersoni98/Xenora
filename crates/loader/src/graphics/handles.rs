@@ -4433,6 +4433,22 @@ struct PendingFenceEvent {
     event: u64,
 }
 
+/// A Win32 event handle named by a console submission token.
+///
+/// `ExecuteCommandLists` with the observed flags=3 shape carries a fourth
+/// argument the guest later names in `WaitForSingleObject`. The guest
+/// creates that event, hands its handle to the execute call, and expects
+/// the driver to signal it when the batch's GPU work is done, so the
+/// registration is a queue-drain condition rather than a fence value:
+/// `target` is the queue's submitted-list count at submission time and the
+/// event becomes ready once the queue has retired that many lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingQueueCompletion {
+    queue: GraphicsHandle,
+    target: u64,
+    event: u64,
+}
+
 impl GraphicsFence {
     fn completed_value(&self) -> Result<u64, GraphicsError> {
         match &self.native {
@@ -4776,6 +4792,7 @@ pub struct GraphicsContext {
     queues: HashMap<GraphicsHandle, GraphicsCommandQueue>,
     fences: HashMap<GraphicsHandle, GraphicsFence>,
     fence_events: Vec<PendingFenceEvent>,
+    queue_completion_events: Vec<PendingQueueCompletion>,
     native_fences: Option<NativeFenceFactory>,
     allocators: HashMap<GraphicsHandle, GraphicsCommandAllocator>,
     command_lists: HashMap<GraphicsHandle, GraphicsCommandList>,

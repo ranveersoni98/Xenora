@@ -124,6 +124,46 @@ impl GraphicsContext {
         Ok(false)
     }
 
+    /// Register a Win32 event handle to signal when `queue` has retired
+    /// every list counted as submitted at the moment of registration.
+    ///
+    /// This is the completion contract of a console `ExecuteCommandLists`
+    /// token: the guest waits on the handle, so the event must become
+    /// ready when the batch's work is actually done. Returns `Ok(true)`
+    /// when the queue has already retired that many lists (the caller
+    /// should signal the handle immediately), `Ok(false)` when the
+    /// registration was queued for [`Self::poll_ready_fence_events`].
+    pub fn set_queue_completion_event(
+        &mut self,
+        queue: GraphicsHandle,
+        event: u64,
+    ) -> Result<bool, GraphicsError> {
+        let submitted = self
+            .queues
+            .get(&queue)
+            .ok_or(GraphicsError::InvalidQueueHandle)?
+            .submitted_submissions;
+        let retired = self
+            .queues
+            .get(&queue)
+            .map_or(0, |queue| queue.retired_submissions);
+        if retired >= submitted {
+            return Ok(true);
+        }
+        let entry = PendingQueueCompletion {
+            queue,
+            target: submitted,
+            event,
+        };
+        if !self.queue_completion_events.contains(&entry) {
+            if self.queue_completion_events.len() >= MAX_FENCE_EVENTS {
+                return Err(GraphicsError::FenceLimitExceeded);
+            }
+            self.queue_completion_events.push(entry);
+        }
+        Ok(false)
+    }
+
     /// Inspect tracked fences and drain all pending Win32 event handles whose
     /// target fence values have been reached on the GPU or CPU.
     pub fn poll_ready_fence_events(&mut self) -> Result<Vec<u64>, GraphicsError> {
@@ -159,6 +199,23 @@ impl GraphicsContext {
             }
         }
         self.fence_events = remaining;
+        // Submission-token events: a guest waiting on the handle an
+        // execute call named is released only once the queue has retired
+        // every list that was submitted when it registered. A queue that
+        // no longer exists can never retire, so its registrations are
+        // dropped rather than left to stall.
+        let mut remaining_completions = Vec::with_capacity(self.queue_completion_events.len());
+        for entry in std::mem::take(&mut self.queue_completion_events) {
+            let Some(queue) = self.queues.get(&entry.queue) else {
+                continue;
+            };
+            if queue.retired_submissions >= entry.target {
+                ready.push(entry.event);
+            } else {
+                remaining_completions.push(entry);
+            }
+        }
+        self.queue_completion_events = remaining_completions;
         Ok(ready)
     }
 

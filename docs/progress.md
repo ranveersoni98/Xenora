@@ -124,6 +124,40 @@ return it hinges on) is the next trace target; it is likely the
 same dispatch supply break as the graph freeze above, seen from
 the other side.
 
+Later the same night (evidence class L): the release side was
+identified and the preceding paragraph's "never released" claim is
+superseded. The sync-step function `0x1423cefe0` releases
+`[ctx+0x30]` through the `ReleaseSemaphore` thunk `0x144daa220`;
+its TLS-guard branch at `0x1423cf1e6` is an init path (sets the
+guard byte at TLS `+0x1440`, allocates the per-thread object at
+`+0x1438`, resumes the body), not an early exit, and live traces
+show it executing on the pool thread (`0x613f…`) and releasing the
+phase semaphore (handle `0x774`): the `XENORA_WATCH_RIP_RCX=0x774`
+filter caught four releases from that thread. The factory gate
+sequence in `0x142236c90` was also decoded in full: gate 1 failure
+writes skip byte 1, gate 2 failure writes 0, and the
+`0x141d4f770`/`0x141cfae80` pair result becomes the byte. On the
+registration side, the holder fill source object
+(`0x1c014d0200`) carries six entries; the register loop
+(`0x1400f2280`) resolves each entry key in the source slot array
+(`0x144da2640`), gates on the resolved slot's byte `+8`
+(`0x144da25d0`, whose mode bit is a constant in the static table
+at `0x1465a0f60`), and calls the typed insert
+(`0x140294130`). Interpreter PC-watch traces then showed the
+resolver predicate never skips an entry (no unresolved-default
+hits, every iteration reaches the insert call). The six entries
+are five of type 16 and one of type 12 (type byte at subobject
+`+0x1c`); their resolved slot tags are all in the accepted
+ranges (type-16 slots `0x75`, type-12 slot `0x07`), so the typed
+insert's tag checks pass for all six as well. Only four of the
+six produce holder payload inserts, which localizes the drop
+inside the type-16 worker (`0x14407d310`): it enumerates child
+objects through vtable calls and recursively registers them,
+gated by a predicate on the holder descriptor fields
+(`0x145223cb0`). Whether the missing `df7b0ec5` payload is a
+child that enumeration never yields, or belongs to a silent
+registration adapter outside this fill, is the open trace.
+
 ## Remaining work
 
 The proposed 32-byte Xbox descriptor heap layout remains unverified (evidence

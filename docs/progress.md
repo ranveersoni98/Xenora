@@ -168,8 +168,12 @@ header count reads `<= 0` (slot-offset ladder
 `0x00,0x10,0x20,0x30,0x40,0x50` over descriptor base
 `0x1c015b5490`, count at `[child+4]`), while entries 2–5 read
 positive. The type-12 entry's resolved slot (index 15) carries
-tag byte `0x01`, which its block rejects (the `0x07` tag seen
-earlier belongs to a different subsystem's type-12 inserts).
+tag byte `0x05`, which its block accepts; its wrapper
+(`0x144f83540`) then takes the mode-0 fallthrough (subobject
+byte `+0x1d` = 0, no mode bits in the static table at
+`0x14659e6f0`) into a recursive register call against
+`holder+0x50`, which produces no payload at the outer bucket
+array in Xenora.
 The silent adapters (`0x14289edf0`, `0x14407db10`,
 `0x14407df50`) and the `df7b` activator chain execute zero
 times under the interpreter, so they are not the missing path.
@@ -199,10 +203,11 @@ returns null when no bucket matches — which is every
 iteration in Xenora. The four payloads therefore come from
 the cursor builder's own resolved-object path, one per
 type-16 entry 2–5, leaving entry 1 (child count `<= 0`) and
-the type-12 entry (slot tag `0x01`) as the two missing
-payloads; whichever of them should carry `0xdf7b0ec5` is
-still open, as is whether its absence at factory time is
-by design with registration deferred to the phase path.
+the type-12 entry (wrapper mode-0 recursion) as the two
+missing payloads; whichever of them should carry
+`0xdf7b0ec5` is still open, as is whether its absence at
+factory time is by design with registration deferred to
+the phase path.
 
 ## Remaining work
 

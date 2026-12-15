@@ -109,7 +109,14 @@ fn trace_guest_path(path: &str, rooted: &str) {
 fn is_movie_path(path: &str) -> bool {
     path.ends_with(".bik")
         || path.ends_with(".bk2")
+        // The archive itself, rooted (`\movies.rpf`, the form the
+        // readers' rooted spelling of a drive path such as
+        // `G:\movies.rpf` takes) or in any directory: an exact
+        // `movies.rpf` comparison alone missed the rooted spelling
+        // the guest uses, so its opens traced nothing while the
+        // reads through the opened handle did.
         || path == "movies.rpf"
+        || path.ends_with("\\movies.rpf")
         || path.starts_with("movies\\")
         || path.starts_with("\\movies\\")
 }
@@ -642,6 +649,12 @@ mod drive_letter_tests {
             "intro.bik",
             "media\\a.bk2",
             "movies.rpf",
+            // Rooted/drive spellings of the archive: the readers fold
+            // `G:\movies.rpf` to `\movies.rpf`, and the bare keys the
+            // drive stores may carry a directory (`data\movies.rpf`).
+            "\\movies.rpf",
+            "data\\movies.rpf",
+            "\\data\\movies.rpf",
             "movies\\intro.bk2",
         ] {
             assert!(is_movie_path(path), "expected movie path: {path:?}");
@@ -653,6 +666,8 @@ mod drive_letter_tests {
             "shaders\\v2\\tex.pso",
             "xbs_splash.png",
             "notmovies.rpf",
+            "\\notmovies.rpf",
+            "data\\notmovies.rpf",
         ] {
             assert!(!is_movie_path(path), "expected non-movie path: {path:?}");
         }

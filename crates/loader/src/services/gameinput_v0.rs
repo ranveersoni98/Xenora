@@ -30,6 +30,15 @@ const DEVICE_INPUT_ENABLED: u64 = 0x02;
 const GAMEPAD: u32 = 0x0004_0000;
 /// Keyboard input kind bit (GameInput v0 `GameInputKeyboard`).
 const KEYBOARD: u32 = 0x10;
+/// XInput guide-button bit in a publication's raw buttons (the guide
+/// has no v0 gamepad-button counterpart; it drives slot-10 guide
+/// callbacks instead).
+const GUIDE_BUTTON_BIT: u16 = 0x0400;
+/// The keyboard stand-in's layout identifier (en-US KLID), reported
+/// as the current layout by slot-11 layout callbacks. Xenora has no
+/// host layout-change source, so this never changes after the
+/// initial registration notification.
+const KEYBOARD_LAYOUT: u32 = 0x0409_0409;
 /// One keyboard reading key record: scan code (u32), code point (u32),
 /// virtual key (u8), dead-key flag (u8), padding — 12 bytes total.
 const KEY_STATE_BYTES: usize = 12;
@@ -211,21 +220,32 @@ struct KeyboardSnapshot {
     keys: Vec<[u8; KEY_STATE_BYTES]>,
 }
 
-/// One registered GameInput callback (slots 8-11). Only device callbacks
-/// (slot 9) are ever delivered; reading/guide/layout callbacks are stored
-/// for token bookkeeping and never invoked, mirroring the measured
-/// consumer pattern (titles poll readings).
+/// One registered GameInput callback (slots 8-11). Delivery follows
+/// the public v0 callback signatures (microsoftconnect/GameInput
+/// `include/v0/GameInput.h`): device (slot 9), reading (slot 8),
+/// guide (slot 10) and layout (slot 11) callbacks are all invoked
+/// through the shared queued-delivery machinery on state changes
+/// observed by transition collection.
 struct CallbackReg {
+    /// Registration slot: 8 = reading, 9 = device, 10 = guide button,
+    /// 11 = keyboard layout.
+    slot: u8,
     callback: u64,
     context: u64,
     stopped: bool,
     /// Specific-device filter from registration (`rdx`): 0 = any device.
     device: u64,
-    /// Input-kind mask from registration (`r8`, slot 9 only; 0 for the
-    /// reading/guide/layout slots, which are never delivered).
+    /// Input-kind mask from registration (`r8`, slots 8-9; 0 for the
+    /// guide/layout slots, whose registrations carry no kind mask).
     kind: u32,
     /// Desired-status mask from registration (`r9`, slot 9 only).
     status: u32,
+    /// Slot-8 reading dedup: last publication ordinal delivered per
+    /// slot (ordinals start at 1, so 0 = nothing delivered yet).
+    last_reading_ordinal: [u64; 4],
+    /// Slot-8 keyboard dedup: last keyboard snapshot sequence
+    /// delivered (sequences start at 1).
+    last_keyboard_seq: u64,
 }
 
 #[derive(Default)]
@@ -238,11 +258,22 @@ struct InputState {
     /// entry: async/sync-extra enumeration events and connect/disconnect
     /// transitions, in the order they were produced.
     pending: VecDeque<DeviceDelivery>,
-    /// A slot-9 registration has adopted the fallback stand-in mode:
-    /// whenever no real pad publication exists, a neutral fallback pad
-    /// is kept published (unless slot 0 is host-driven; see
+    /// The fallback stand-in mode has been adopted at a hub hand-out
+    /// (`GameInputCreate`, the slot-0 input QueryInterface, a slot-9
+    /// registration, or a polling reading): whenever no real pad
+    /// publication exists, a neutral fallback pad is kept published
+    /// (unless slot 0 is host-driven; see
     /// `xinput_ensure_fallback_publication`).
     fallback_standin: bool,
+    /// `ensure_fallback_standin`'s slow path has settled the stand-in
+    /// lifecycle against the host snapshot transition collection
+    /// last observed. While true, the per-poll publish check
+    /// (`ensure_fallback_standin`, reached from every reading poll
+    /// and hub hand-out) is a single bool test — no host lock, scan,
+    /// clone, or allocation. Transition collection clears it
+    /// whenever the observed publication set or a slot-0 source
+    /// changes; the next publish check then re-settles once.
+    standin_settled: bool,
     /// Connected-set snapshot from the last transition poll:
     /// key (slot 0..4; the fallback stand-in shares slot 0's key — one
     /// merged slot-0 device, see `FALLBACK_KEY`) -> device address.
@@ -261,6 +292,26 @@ struct InputState {
     /// Observed connect/disconnect transitions awaiting
     /// materialization on a guest thread, in observation order.
     pending_transitions: VecDeque<ObservedTransition>,
+    /// Last publication ordinal observed per slot by transition
+    /// collection (0 = none/disconnected). An ordinal advance is a
+    /// pad state change and queues a slot-8 reading notification.
+    last_ordinal: [u64; 4],
+    /// Latest undelivered reading publication per slot, coalesced:
+    /// a newer state change replaces an undelivered one and marks
+    /// an overrun, instead of queueing unboundedly while no guest
+    /// thread materializes. Drained by materialization.
+    pending_readings: [Option<XInputPublication>; 4],
+    reading_overrun: [bool; 4],
+    /// Latest undelivered keyboard snapshot (coalesced like
+    /// `pending_readings`), queued by `keyboard_snapshot` when the
+    /// derived key set changes.
+    pending_keyboard: Option<KeyboardSnapshot>,
+    keyboard_overrun: bool,
+    /// Last guide-button state observed per slot.
+    guide_pressed: [bool; 4],
+    /// Undelivered guide press/release edges, in observation order
+    /// (bounded at materialization: oldest dropped beyond the cap).
+    pending_guide: VecDeque<GuideEvent>,
     /// Dynamic-trampoline VA of the private delivery-worker callback
     /// task (`GameInputDeliver`), recorded at registration; 0 until
     /// then (delivery stays on the entry-flush path).
@@ -426,6 +477,19 @@ impl InputState {
             while self.keyboard_history.len() > 32 {
                 self.keyboard_history.pop_front();
             }
+            // State change (only on this branch — unchanged polls
+            // queue nothing): coalesce the latest snapshot for
+            // slot-8 keyboard reading callbacks, marking an overrun
+            // if an earlier snapshot is still undelivered.
+            if self.pending_keyboard.is_some() {
+                self.keyboard_overrun = true;
+            }
+            self.pending_keyboard = Some(
+                self.keyboard_history
+                    .back()
+                    .expect("keyboard history")
+                    .clone(),
+            );
         }
         self.keyboard_history
             .back()
@@ -766,10 +830,7 @@ fn register_readings(
                     reading.refs -= 1;
                     let refs = reading.refs;
                     if refs == 0 {
-                        let device = reading.device;
-                        s.readings.remove(&address);
-                        m.release_heap_allocation(PROCESS_HEAP, address);
-                        s.release_device(m, device, false)?;
+                        drop_reading_object(&mut s, m, address)?;
                     }
                     Ok(u64::from(refs))
                 }
@@ -903,13 +964,16 @@ fn current_reading(
         return publish_keyboard_reading(s, m, p, snapshot, entries);
     }
     // The reference model polls from GameInputCreate on, so its
-    // keyboard stand-in pad is connected whenever no real pad is —
-    // a title that only polls GetCurrentReading (never registering a
-    // device callback) still sees that pad and its scripted Enter=A
-    // press. Xenora adopted the stand-in only at slot-9 registration;
-    // adopt it here too for any-device and merged slot-0 queries so
-    // polling alone finds the always-present pad. A specific other
-    // slot stays generation-exact and reports DISCONNECTED below.
+    // stand-in pad is connected whenever no real pad is — a title
+    // that only polls GetCurrentReading (never registering a device
+    // callback) still sees that pad and its scripted Enter=A press.
+    // The stand-in is published synchronously at GameInputCreate /
+    // the slot-0 QueryInterface hand-out (see
+    // `publish_standin_on_hub_handout`); this allocation-free
+    // refresh is the safety net for entries that bypass the
+    // hand-out, for any-device and merged slot-0 queries. A
+    // specific other slot stays generation-exact and reports
+    // DISCONNECTED below.
     let adopt_standin = match target {
         DeviceTarget::Any => true,
         DeviceTarget::Gamepad(c) => c.slot() == 0,
@@ -1097,39 +1161,59 @@ fn adjacent_reading(
     }
 }
 
-fn publish_reading(
+/// Remove a reading object, free its guest allocation, and release
+/// its internal device reference.
+fn drop_reading_object(
     s: &mut InputState,
-    host: &ServicesState,
     m: &mut GuestMemory,
-    p: u64,
+    address: u64,
+) -> Result<(), ExitReason> {
+    let Some(reading) = s.readings.remove(&address) else {
+        return Ok(());
+    };
+    m.release_heap_allocation(PROCESS_HEAP, address);
+    s.release_device(m, reading.device, false)?;
+    Ok(())
+}
+
+/// The existing device object for a connection, if materialized
+/// (same slot-scoped reuse predicate as `retain_reading_device`).
+fn device_for_connection(s: &InputState, connection: XInputConnection) -> Option<u64> {
+    s.devices
+        .iter()
+        .find(|(_, device)| {
+            matches!(device.kind, DeviceKind::Gamepad(c) if c.slot() == connection.slot()
+                && (c.slot() == 0 || c == connection))
+        })
+        .map(|(&address, _)| address)
+}
+
+/// Allocate a guest reading object (one guest reference) for a
+/// gamepad publication, retaining its merged device. Shared by the
+/// polling hand-outs and slot-8 reading-callback materialization.
+fn create_gamepad_reading(
+    s: &mut InputState,
+    m: &mut GuestMemory,
     publication: XInputPublication,
     entries: &Vtables,
-) -> Result<u64, ExitReason> {
+) -> Result<Option<u64>, ExitReason> {
     if s.readings.len() >= MAX_LIVE_READINGS {
-        return Ok(OOM);
+        return Ok(None);
     }
     let Some(device) = s.retain_reading_device(m, publication.connection, &entries.device)? else {
-        return Ok(OOM);
+        return Ok(None);
     };
-    let reading = allocate_object(m, &entries.reading).and_then(|address| {
-        let Some(address) = address else {
-            return Ok(None);
-        };
-        if let Err(error) = m.write_u64(p, address) {
-            m.release_heap_allocation(PROCESS_HEAP, address);
-            return Err(fault(error));
-        }
-        Ok(Some(address))
-    });
-    let address = match reading {
+    let address = match allocate_object(m, &entries.reading) {
         Ok(Some(address)) => address,
-        result => {
+        Ok(None) => {
             s.release_device(m, device, false)?;
-            return result.map(|_| OOM);
+            return Ok(None);
+        }
+        Err(error) => {
+            s.release_device(m, device, false)?;
+            return Err(error);
         }
     };
-    let seq = publication.ordinal;
-    let timestamp = publication.timestamp;
     s.readings.insert(
         address,
         Reading {
@@ -1138,10 +1222,68 @@ fn publish_reading(
             device,
             kind: GAMEPAD,
             keys: Vec::new(),
-            seq,
-            timestamp,
+            seq: publication.ordinal,
+            timestamp: publication.timestamp,
         },
     );
+    Ok(Some(address))
+}
+
+/// Allocate a guest reading object (one guest reference) for a
+/// keyboard snapshot, retaining the keyboard device.
+fn create_keyboard_reading(
+    s: &mut InputState,
+    m: &mut GuestMemory,
+    snapshot: KeyboardSnapshot,
+    entries: &Vtables,
+) -> Result<Option<u64>, ExitReason> {
+    if s.readings.len() >= MAX_LIVE_READINGS {
+        return Ok(None);
+    }
+    let Some(device) = s.retain_keyboard_device(m, &entries.device)? else {
+        return Ok(None);
+    };
+    let address = match allocate_object(m, &entries.reading) {
+        Ok(Some(address)) => address,
+        Ok(None) => {
+            s.release_device(m, device, false)?;
+            return Ok(None);
+        }
+        Err(error) => {
+            s.release_device(m, device, false)?;
+            return Err(error);
+        }
+    };
+    s.readings.insert(
+        address,
+        Reading {
+            refs: 1,
+            publication: None,
+            device,
+            kind: KEYBOARD,
+            keys: snapshot.keys,
+            seq: snapshot.seq,
+            timestamp: snapshot.timestamp,
+        },
+    );
+    Ok(Some(address))
+}
+
+fn publish_reading(
+    s: &mut InputState,
+    host: &ServicesState,
+    m: &mut GuestMemory,
+    p: u64,
+    publication: XInputPublication,
+    entries: &Vtables,
+) -> Result<u64, ExitReason> {
+    let Some(address) = create_gamepad_reading(s, m, publication, entries)? else {
+        return Ok(OOM);
+    };
+    if let Err(error) = m.write_u64(p, address) {
+        drop_reading_object(s, m, address)?;
+        return Err(fault(error));
+    }
     // The reading object now belongs to the guest: acknowledge this
     // publication on its slot. This is the single hand-out path for
     // GetCurrentReading and the next/previous/temporal walks, so all
@@ -1162,49 +1304,41 @@ fn publish_keyboard_reading(
     snapshot: KeyboardSnapshot,
     entries: &Vtables,
 ) -> Result<u64, ExitReason> {
-    if s.readings.len() >= MAX_LIVE_READINGS {
+    let Some(address) = create_keyboard_reading(s, m, snapshot, entries)? else {
         return Ok(OOM);
+    };
+    if let Err(error) = m.write_u64(p, address) {
+        drop_reading_object(s, m, address)?;
+        return Err(fault(error));
     }
-    let Some(device) = s.retain_keyboard_device(m, &entries.device)? else {
-        return Ok(OOM);
-    };
-    let reading = allocate_object(m, &entries.reading).and_then(|address| {
-        let Some(address) = address else {
-            return Ok(None);
-        };
-        if let Err(error) = m.write_u64(p, address) {
-            m.release_heap_allocation(PROCESS_HEAP, address);
-            return Err(fault(error));
-        }
-        Ok(Some(address))
-    });
-    let address = match reading {
-        Ok(Some(address)) => address,
-        result => {
-            s.release_device(m, device, false)?;
-            return result.map(|_| OOM);
-        }
-    };
-    s.readings.insert(
-        address,
-        Reading {
-            refs: 1,
-            publication: None,
-            device,
-            kind: KEYBOARD,
-            keys: snapshot.keys,
-            seq: snapshot.seq,
-            timestamp: snapshot.timestamp,
-        },
-    );
     Ok(0)
 }
 
-/// A device-callback delivery computed at registration or by a
-/// connect/disconnect transition poll: invoke the guest callback with
-/// (token, context, device, timestamp, current, previous) — the
-/// measured guest dereferences the device argument in r8.
+/// Which v0 callback a queued delivery invokes (registration slots
+/// 8-11). Argument mapping follows the public header signatures;
+/// see `delivery_args`/`delivery_stack`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeliveryKind {
+    Reading,
+    Device,
+    Guide,
+    Layout,
+}
+
+/// A callback delivery computed at registration or by a
+/// connect/disconnect/state-change poll. Field semantics per kind:
+/// - Device: args (token, context, device, timestamp), stack
+///   (current status, previous status); the measured guest
+///   dereferences the device argument in r8.
+/// - Reading: args (token, context, reading, hasOverrun) —
+///   `device` carries the reading object, `current` the overrun
+///   flag; no stack arguments.
+/// - Guide: args (token, context, device, timestamp), stack
+///   (`current` = pressed flag).
+/// - Layout: args (token, context, device, timestamp), stack
+///   (current layout, previous layout).
 struct DeviceDelivery {
+    kind: DeliveryKind,
     callback: u64,
     token: u64,
     context: u64,
@@ -1212,6 +1346,32 @@ struct DeviceDelivery {
     timestamp: u64,
     current: u64,
     previous: u64,
+}
+
+/// Register arguments for a delivery's guest call.
+fn delivery_args(delivery: &DeviceDelivery) -> [u64; 4] {
+    match delivery.kind {
+        DeliveryKind::Reading => [
+            delivery.token,
+            delivery.context,
+            delivery.device,
+            delivery.current,
+        ],
+        _ => [
+            delivery.token,
+            delivery.context,
+            delivery.device,
+            delivery.timestamp,
+        ],
+    }
+}
+
+/// Stack arguments (5th onwards) for a delivery's guest call.
+fn delivery_stack(delivery: &DeviceDelivery) -> [u64; 2] {
+    match delivery.kind {
+        DeliveryKind::Reading => [0, 0],
+        _ => [delivery.current, delivery.previous],
+    }
 }
 
 const STATUS_CONNECTED_BOTH: u64 = 0x3;
@@ -1321,6 +1481,15 @@ struct ObservedTransition {
     connection: Option<XInputConnection>,
 }
 
+/// One observed guide-button edge awaiting materialization on a
+/// guest thread (slot-10 callback delivery).
+#[derive(Clone, Copy)]
+struct GuideEvent {
+    connection: XInputConnection,
+    pressed: bool,
+    timestamp: u64,
+}
+
 /// Memory-free half of a transition poll: maintain the fallback
 /// stand-in lifecycle, diff the currently published connected set
 /// against the last observed snapshot, and queue the changes for
@@ -1328,9 +1497,17 @@ struct ObservedTransition {
 /// publication state, so the 8 ms host poll thread can run it
 /// without guest memory; returns how many transitions were queued.
 fn collect_transitions(s: &mut InputState, host: &ServicesState) -> usize {
-    let mut publications = host.xinput_publications();
+    // Fixed-size per-slot snapshot (the controller table has four
+    // slots): the steady-state path below allocates nothing, so the
+    // 8 ms host poll and every phoenix entry poll stay allocation-free
+    // until a transition actually diffs.
+    const SLOTS: usize = 4;
+    let mut publications: [Option<XInputPublication>; SLOTS] = [None; SLOTS];
+    for (slot, publication) in publications.iter_mut().enumerate() {
+        *publication = host.xinput_publication_slot(slot);
+    }
     if s.fallback_standin {
-        if publications.iter().any(|p| !p.fallback) {
+        if publications.iter().flatten().any(|p| !p.fallback) {
             // A real pad supersedes the stand-in: withdraw it so the
             // diff below reports its disconnect. When the real pad is
             // in slot 0 it has already replaced the stand-in's slot-0
@@ -1338,11 +1515,16 @@ fn collect_transitions(s: &mut InputState, host: &ServicesState) -> usize {
             // changes source); only a pad in another slot leaves a
             // fallback entry here to withdraw, and that disconnect is
             // for the distinct slot-0 device.
-            if publications.iter().any(|p| p.fallback) {
+            if publications.iter().flatten().any(|p| p.fallback) {
                 host.xinput_clear_fallback_publication();
-                publications.retain(|p| !p.fallback);
+                for publication in &mut publications {
+                    if publication.is_some_and(|p| p.fallback) {
+                        *publication = None;
+                    }
+                }
+                s.standin_settled = false;
             }
-        } else if publications.is_empty() {
+        } else if publications.iter().all(|p| p.is_none()) {
             // The last real pad disconnected (or the stand-in was
             // host-cleared): bring the stand-in back if slot 0 is not
             // host-driven, mirroring "fallback iff no pad". Slot 0's
@@ -1350,31 +1532,100 @@ fn collect_transitions(s: &mut InputState, host: &ServicesState) -> usize {
             // own merged device this is a silent source swap back to
             // the stand-in, not a disconnect+connect pair.
             if host.xinput_ensure_fallback_publication().is_some() {
-                publications = host.xinput_publications();
+                publications[0] = host.xinput_publication_slot(0);
+                s.standin_settled = false;
             }
         }
     }
-    let current: Vec<(usize, XInputConnection)> = publications
-        .iter()
-        .map(|p| {
-            (
-                if p.fallback {
-                    FALLBACK_KEY
-                } else {
-                    p.connection.slot()
-                },
-                p.connection,
-            )
-        })
-        .collect();
-    let current_keys: BTreeSet<usize> = current.iter().map(|&(key, _)| key).collect();
+    // Reading/guide observation (host-side, memory-free): an
+    // ordinal advance per slot is a pad state change; coalesce it
+    // into the per-slot pending reading (marking an overrun when an
+    // earlier reading is still undelivered) and queue guide edges.
+    // Runs on the snapshot already taken above — no extra probes,
+    // and steady polls (same ordinal, same guide bit) queue nothing.
+    for (slot, publication) in publications.iter().enumerate() {
+        match publication {
+            Some(p) => {
+                if p.ordinal != s.last_ordinal[slot] {
+                    if s.pending_readings[slot].is_some() {
+                        s.reading_overrun[slot] = true;
+                    }
+                    s.pending_readings[slot] = Some(*p);
+                    s.last_ordinal[slot] = p.ordinal;
+                }
+                let pressed = p.gamepad.buttons & GUIDE_BUTTON_BIT != 0;
+                if pressed != s.guide_pressed[slot] {
+                    s.guide_pressed[slot] = pressed;
+                    if s.pending_guide.len() >= 32 {
+                        s.pending_guide.pop_front();
+                    }
+                    s.pending_guide.push_back(GuideEvent {
+                        connection: p.connection,
+                        pressed,
+                        timestamp: p.timestamp,
+                    });
+                }
+            }
+            None => {
+                s.last_ordinal[slot] = 0;
+                s.guide_pressed[slot] = false;
+                s.pending_readings[slot] = None;
+                s.reading_overrun[slot] = false;
+            }
+        }
+    }
+    // Current connected set as `(key, connection)` in ascending key
+    // order (key == slot: the fallback stand-in is the slot-0
+    // publication, keyed by FALLBACK_KEY == 0).
+    let mut current: [(usize, Option<XInputConnection>); SLOTS] = [(0, None); SLOTS];
+    let mut current_len = 0usize;
+    for (slot, publication) in publications.iter().enumerate() {
+        if let Some(p) = publication {
+            let key = if p.fallback { FALLBACK_KEY } else { slot };
+            current[current_len] = (key, Some(p.connection));
+            current_len += 1;
+        }
+    }
+    // Steady state: the observed key set already matches. Refresh the
+    // observed connections in place (a merged slot-0 source swap
+    // advances the generation without a key change, so no transition
+    // is due) and queue nothing.
+    let keys_match = s.observed_connected.len() == current_len
+        && s.observed_connected.keys().all(|key| {
+            current[..current_len]
+                .iter()
+                .any(|&(current_key, _)| current_key == *key)
+        });
+    if keys_match {
+        for &(key, connection) in &current[..current_len] {
+            if let Some(connection) = connection {
+                // The key already exists by construction: in-place
+                // value update, no allocation. A changed source
+                // connection (merged slot-0 swap) unsettles the
+                // stand-in lifecycle for the next publish check.
+                if s.observed_connected.insert(key, connection) != Some(connection) {
+                    s.standin_settled = false;
+                }
+            }
+        }
+        return 0;
+    }
+    let current_keys: BTreeSet<usize> =
+        current[..current_len].iter().map(|&(key, _)| key).collect();
     let observed_keys: BTreeSet<usize> = s.observed_connected.keys().copied().collect();
     let changes = transition_diff(&observed_keys, &current_keys);
-    s.observed_connected = current.iter().copied().collect();
+    s.observed_connected = current[..current_len]
+        .iter()
+        .filter_map(|&(key, connection)| connection.map(|c| (key, c)))
+        .collect();
+    s.standin_settled = false;
     let queued = changes.len();
     for (key, connected) in changes {
         let connection = if connected {
-            current.iter().find(|&&(k, _)| k == key).map(|&(_, c)| c)
+            current[..current_len]
+                .iter()
+                .find(|&&(k, _)| k == key)
+                .and_then(|&(_, c)| c)
         } else {
             None
         };
@@ -1449,7 +1700,8 @@ fn materialize_transitions(
             .callbacks
             .iter()
             .filter(|(_, reg)| {
-                !reg.stopped
+                reg.slot == 9
+                    && !reg.stopped
                     && reg.status & 0x3 != 0
                     && reg.kind & GAMEPAD != 0
                     && (reg.device == 0 || reg.device == device)
@@ -1476,6 +1728,7 @@ fn materialize_transitions(
                 );
             }
             s.pending.push_back(DeviceDelivery {
+                kind: DeliveryKind::Device,
                 callback,
                 token,
                 context,
@@ -1483,6 +1736,152 @@ fn materialize_transitions(
                 timestamp: now,
                 current: current_status,
                 previous: previous_status,
+            });
+            queued += 1;
+        }
+    }
+    // Slot-8 reading notifications: materialize the coalesced latest
+    // publication per slot into one reading object, delivered to
+    // each live reading registration whose kind/device filters match
+    // and that has not seen this ordinal. No reading is allocated
+    // unless a registration matches, so polling-only titles pay
+    // nothing beyond the host-side ordinal compare in collection.
+    for slot in 0..4 {
+        let Some(publication) = s.pending_readings[slot].take() else {
+            continue;
+        };
+        let overrun = std::mem::replace(&mut s.reading_overrun[slot], false);
+        let Some(device) = device_for_connection(s, publication.connection).or_else(|| {
+            s.retain_reading_device(m, publication.connection, &vtables.device)
+                .ok()
+                .flatten()
+        }) else {
+            continue;
+        };
+        let targets: Vec<(u64, u64, u64)> = s
+            .callbacks
+            .iter()
+            .filter(|(_, reg)| {
+                reg.slot == 8
+                    && !reg.stopped
+                    && reg.kind & GAMEPAD != 0
+                    && (reg.device == 0 || reg.device == device)
+                    && reg.last_reading_ordinal[slot] != publication.ordinal
+            })
+            .map(|(&token, reg)| (token, reg.context, reg.callback))
+            .collect();
+        if targets.is_empty() {
+            continue;
+        }
+        let Ok(Some(reading)) = create_gamepad_reading(s, m, publication, vtables) else {
+            continue;
+        };
+        // Creation made the first delivery's guest reference; add
+        // one per extra target.
+        if targets.len() > 1
+            && let Some(reading_refs) = s.readings.get_mut(&reading)
+        {
+            reading_refs.refs = reading_refs.refs.saturating_add((targets.len() - 1) as u32);
+        }
+        for (token, context, callback) in targets {
+            if let Some(reg) = s.callbacks.get_mut(&token) {
+                reg.last_reading_ordinal[slot] = publication.ordinal;
+            }
+            s.pending.push_back(DeviceDelivery {
+                kind: DeliveryKind::Reading,
+                callback,
+                token,
+                context,
+                device: reading,
+                timestamp: publication.timestamp,
+                current: u64::from(overrun),
+                previous: 0,
+            });
+            queued += 1;
+        }
+        host.xinput_mark_read(slot, publication.ordinal);
+    }
+    // Slot-8 keyboard reading notifications, same coalescing and
+    // dedup discipline over keyboard snapshot sequences.
+    if let Some(snapshot) = s.pending_keyboard.take() {
+        let overrun = std::mem::replace(&mut s.keyboard_overrun, false);
+        let (seq, timestamp) = (snapshot.seq, snapshot.timestamp);
+        let keyboard_device = s
+            .devices
+            .iter()
+            .find(|(_, device)| device.kind == DeviceKind::Keyboard)
+            .map(|(&address, _)| address);
+        let targets: Vec<(u64, u64, u64)> = s
+            .callbacks
+            .iter()
+            .filter(|(_, reg)| {
+                reg.slot == 8
+                    && !reg.stopped
+                    && reg.kind & KEYBOARD != 0
+                    && (reg.device == 0 || Some(reg.device) == keyboard_device)
+                    && reg.last_keyboard_seq != seq
+            })
+            .map(|(&token, reg)| (token, reg.context, reg.callback))
+            .collect();
+        if !targets.is_empty()
+            && let Ok(Some(reading)) = create_keyboard_reading(s, m, snapshot, vtables)
+        {
+            if targets.len() > 1
+                && let Some(reading_refs) = s.readings.get_mut(&reading)
+            {
+                reading_refs.refs = reading_refs.refs.saturating_add((targets.len() - 1) as u32);
+            }
+            for (token, context, callback) in targets {
+                if let Some(reg) = s.callbacks.get_mut(&token) {
+                    reg.last_keyboard_seq = seq;
+                }
+                s.pending.push_back(DeviceDelivery {
+                    kind: DeliveryKind::Reading,
+                    callback,
+                    token,
+                    context,
+                    device: reading,
+                    timestamp,
+                    current: u64::from(overrun),
+                    previous: 0,
+                });
+                queued += 1;
+            }
+        }
+    }
+    // Slot-10 guide-button edges observed by collection.
+    while let Some(event) = s.pending_guide.pop_front() {
+        let Some(device) = device_for_connection(s, event.connection).or_else(|| {
+            s.retain_reading_device(m, event.connection, &vtables.device)
+                .ok()
+                .flatten()
+        }) else {
+            continue;
+        };
+        let targets: Vec<(u64, u64, u64)> = s
+            .callbacks
+            .iter()
+            .filter(|(_, reg)| {
+                reg.slot == 10 && !reg.stopped && (reg.device == 0 || reg.device == device)
+            })
+            .map(|(&token, reg)| (token, reg.context, reg.callback))
+            .collect();
+        if targets.is_empty() {
+            continue;
+        }
+        if let Some(dev) = s.devices.get_mut(&device) {
+            dev.guest_refs = dev.guest_refs.saturating_add(targets.len() as u32);
+        }
+        for (token, context, callback) in targets {
+            s.pending.push_back(DeviceDelivery {
+                kind: DeliveryKind::Guide,
+                callback,
+                token,
+                context,
+                device,
+                timestamp: event.timestamp,
+                current: u64::from(event.pressed),
+                previous: 0,
             });
             queued += 1;
         }
@@ -1511,10 +1910,11 @@ fn gi_log() -> bool {
     std::env::var_os("XENORA_GAMEINPUT_LOG").is_some_and(|v| v == "1")
 }
 
-/// Adopt (slot-9 registration) or refresh the fallback stand-in: when
-/// no real pad publication exists, publish the neutral slot-0 stand-in
-/// unless slot 0 is host-driven, and record it in the known-connected
-/// snapshot without a transition event (the registration's enumeration
+/// Adopt (first hub hand-out, see `publish_standin_on_hub_handout`)
+/// or refresh the fallback stand-in: when no real pad publication
+/// exists, publish the neutral slot-0 stand-in unless slot 0 is
+/// host-driven, and record it in the known-connected snapshot
+/// without a transition event (the registration's enumeration
 /// delivery, when requested, is what reports it). When a real pad is
 /// present, withdraw any stand-in publication instead.
 fn ensure_fallback_standin(
@@ -1524,6 +1924,16 @@ fn ensure_fallback_standin(
     vtables: &Vtables,
 ) {
     s.fallback_standin = true;
+    // Steady-state fast path — what every poll after the first
+    // settle runs: one bool test, no host lock, scan, clone, or
+    // allocation. Transition collection (host poll thread and every
+    // phoenix entry) owns change detection and clears
+    // `standin_settled` when the observed publication set or a
+    // slot-0 source changes, so host-state changes re-enter this
+    // slow path exactly once per change, never per poll.
+    if s.standin_settled {
+        return;
+    }
     let publications = host.xinput_publications();
     if publications.iter().any(|p| !p.fallback) {
         if gi_log() {
@@ -1548,6 +1958,7 @@ fn ensure_fallback_standin(
             // leave a latched slot-0 device silently dead.
             host.xinput_clear_fallback_publication();
         }
+        s.standin_settled = true;
         return;
     }
     if !publications.iter().any(|p| p.fallback)
@@ -1556,6 +1967,7 @@ fn ensure_fallback_standin(
         if gi_log() {
             eprintln!("[gameinput-log] ensure_fallback_standin ensure-none-return");
         }
+        s.standin_settled = true;
         return;
     }
     if s.known_connected.contains_key(&FALLBACK_KEY) {
@@ -1567,6 +1979,7 @@ fn ensure_fallback_standin(
                 eprintln!("[gameinput-log] ensure_fallback_standin known-hit-return n={n}");
             }
         }
+        s.standin_settled = true;
         return;
     }
     if let Some(publication) = host.xinput_publication_slot(0)
@@ -1590,6 +2003,29 @@ fn ensure_fallback_standin(
             note_gamepad_association(host, m, device_id);
         }
     }
+    // Settled even when device materialization failed above:
+    // transition collection will observe the missing known key,
+    // clear the flag, and retry through its own transition path.
+    s.standin_settled = true;
+}
+
+/// Synchronously publish the connected stand-in at a hub hand-out:
+/// `GameInputCreate` and the slot-0 input `QueryInterface`. The
+/// title therefore sees a connected pad from its first poll, like
+/// the reference hub whose poll thread runs from creation, instead
+/// of only after a slot-9 registration or a polling reading adopts
+/// it lazily (those call sites remain as allocation-free refreshes).
+/// Best-effort background bookkeeping on the calling guest thread:
+/// it never fails the hand-out, the merged slot-0 device identity
+/// is unchanged, and steady-state calls are the allocation-free
+/// fast path in `ensure_fallback_standin`.
+fn publish_standin_on_hub_handout(
+    s: &mut InputState,
+    host: &ServicesState,
+    m: &mut GuestMemory,
+    vtables: &Vtables,
+) {
+    ensure_fallback_standin(s, host, m, vtables);
 }
 
 /// Pop the next queued delivery whose registration is still live
@@ -1819,15 +2255,10 @@ impl GameInputDeliveryTask {
     }
 
     fn call_step(&mut self, delivery: DeviceDelivery) -> CallbackStep {
-        self.stack = [delivery.current, delivery.previous];
+        self.stack = delivery_stack(&delivery);
         CallbackStep::Call {
             entry: delivery.callback,
-            args: [
-                delivery.token,
-                delivery.context,
-                delivery.device,
-                delivery.timestamp,
-            ],
+            args: delivery_args(&delivery),
         }
     }
 }
@@ -1953,15 +2384,10 @@ impl CallbackTask for GameInputFlushTask {
                 next_live_delivery(&s, &mut self.queue)
             };
             let Some(delivery) = next else { break };
-            self.stack = [delivery.current, delivery.previous];
+            self.stack = delivery_stack(&delivery);
             return Ok(CallbackStep::Call {
                 entry: delivery.callback,
-                args: [
-                    delivery.token,
-                    delivery.context,
-                    delivery.device,
-                    delivery.timestamp,
-                ],
+                args: delivery_args(&delivery),
             });
         }
         match self.after {
@@ -2015,10 +2441,10 @@ fn apply_enumeration_mode(
             // the chain is first + extras, all on this thread.
             task.queue.extend(deliveries);
             task.after = AfterFlush::ReturnOnly { value: hr };
-            task.stack = [first.current, first.previous];
+            task.stack = delivery_stack(&first);
             Ok(CallbackStep::Call {
                 entry: first.callback,
-                args: [first.token, first.context, first.device, first.timestamp],
+                args: delivery_args(&first),
             })
         }
         EnumerationMode::Async if !deliveries.is_empty() => {
@@ -2074,7 +2500,7 @@ fn begin_input_entry(
                         handler: Arc::clone(handler),
                         queue: queued,
                         after,
-                        stack: [first.current, first.previous],
+                        stack: delivery_stack(&first),
                     }),
                     first,
                 )
@@ -2097,7 +2523,7 @@ fn begin_input_entry(
                                 handler: Arc::clone(handler),
                                 queue: deliveries.into_iter().collect(),
                                 after: AfterFlush::ReturnOnly { value: hr },
-                                stack: [first.current, first.previous],
+                                stack: delivery_stack(&first),
                             }),
                             first,
                         )
@@ -2134,7 +2560,7 @@ fn begin_input_entry(
         BeginOutcome::Call(task, first) => Ok(CallbackStart::Call {
             entry: first.callback,
             task,
-            args: [first.token, first.context, first.device, first.timestamp],
+            args: delivery_args(&first),
         }),
     }
 }
@@ -2145,8 +2571,10 @@ fn begin_input_entry(
 /// device, in slot order with the keyboard last — and the raw
 /// enumeration mode word, so the caller can apply
 /// `enumeration_mode` (first inline / extras queued / all deferred).
-/// Reading/guide/layout callbacks are stored but never delivered (the
-/// measured consumer pattern polls readings instead).
+/// Reading (slot 8) and guide (slot 10) callbacks are delivered by
+/// transition materialization on state changes; a layout (slot 11)
+/// registration queues one initial layout notification here (the
+/// stand-in layout never changes afterwards).
 fn register_callback_inner(
     s: &mut InputState,
     host: &ServicesState,
@@ -2204,15 +2632,44 @@ fn register_callback_inner(
     s.callbacks.insert(
         next,
         CallbackReg {
+            slot: slot as u8,
             callback,
             context,
             stopped: false,
             device: a.rdx,
-            kind: if slot == 9 { a.r8 as u32 } else { 0 },
+            kind: if slot == 8 || slot == 9 {
+                a.r8 as u32
+            } else {
+                0
+            },
             status: if slot == 9 { a.r9 as u32 } else { 0 },
+            last_reading_ordinal: [0; 4],
+            last_keyboard_seq: 0,
         },
     );
     let mut deliveries = Vec::new();
+    if slot == 11
+        && let Some(keyboard) = s.retain_keyboard_device(m, &vtables.device)?
+        && (a.rdx == 0 || a.rdx == keyboard)
+    {
+        // Initial layout notification: current layout, no previous.
+        // Xenora's keyboard layout never changes, so no later layout
+        // deliveries occur. Queued on the shared pending queue for
+        // the entry flush / delivery worker.
+        if let Some(dev) = s.devices.get_mut(&keyboard) {
+            dev.guest_refs = dev.guest_refs.saturating_add(1);
+        }
+        s.pending.push_back(DeviceDelivery {
+            kind: DeliveryKind::Layout,
+            callback,
+            token: next,
+            context,
+            device: keyboard,
+            timestamp: host.clock.performance_count() / 10,
+            current: u64::from(KEYBOARD_LAYOUT),
+            previous: 0,
+        });
+    }
     if slot == 9 {
         // Adopt the fallback stand-in before enumerating so a
         // GAMEPAD-kind enumeration always finds a device when no host
@@ -2259,6 +2716,7 @@ fn register_callback_inner(
                         dev.guest_refs = dev.guest_refs.saturating_add(1);
                     }
                     deliveries.push(DeviceDelivery {
+                        kind: DeliveryKind::Device,
                         callback,
                         token: next,
                         context,
@@ -2282,6 +2740,7 @@ fn register_callback_inner(
                 dev.guest_refs = dev.guest_refs.saturating_add(1);
             }
             deliveries.push(DeviceDelivery {
+                kind: DeliveryKind::Device,
                 callback,
                 token: next,
                 context,
@@ -2354,6 +2813,11 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
                     let refs = s.refs.checked_add(1).ok_or(LIMIT)?;
                     m.write_u64(a.r8, object).map_err(fault)?;
                     s.refs = refs;
+                    // Handing out the input object publishes the
+                    // connected stand-in synchronously, so the title
+                    // sees it from its first poll (steady-state calls
+                    // allocate nothing).
+                    publish_standin_on_hub_handout(&mut s, &host, m, &vtables);
                     Ok(0)
                 }
                 1 => reference(&mut s),
@@ -2363,6 +2827,13 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
                         s.callbacks.clear();
                         s.pending.clear();
                         s.pending_transitions.clear();
+                        s.pending_readings = [None; 4];
+                        s.reading_overrun = [false; 4];
+                        s.pending_keyboard = None;
+                        s.keyboard_overrun = false;
+                        s.pending_guide.clear();
+                        s.last_ordinal = [0; 4];
+                        s.guide_pressed = [false; 4];
                         s.focus = 0;
                     }
                     Ok(u64::from(s.refs))
@@ -2464,10 +2935,14 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
                         register_callback_inner(&mut s, &host, m, slot, a, &vtables)?;
                     if slot == 9 {
                         s.pending.extend(deliveries);
-                        drop(s);
-                        ensure_poll_thread(&shared, &host);
-                        spawn_delivery_worker(&shared, &host, m);
                     }
+                    // Slots 8/10/11 queue reading/guide/layout work
+                    // in `pending` during registration/materialization;
+                    // start the poll thread and worker either way so
+                    // deliveries do not wait for a later guest entry.
+                    drop(s);
+                    ensure_poll_thread(&shared, &host);
+                    spawn_delivery_worker(&shared, &host, m);
                     Ok(hr)
                 }
                 12 => {
@@ -2587,9 +3062,11 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
     // inline and queue the per-device extras, mode 0 delivers nothing.
     // Callback argument order is the measured guest expectation
     // (token, context, device, timestamp, current, previous) — device
-    // in r8, statuses on the stack. The fallback stand-in is adopted
-    // at the first slot-9 registration, not at GameInputCreate, so a
-    // title that only polls readings keeps the empty-device answers.
+    // in r8, statuses on the stack. The fallback stand-in is
+    // published synchronously at GameInputCreate (and at the slot-0
+    // input QueryInterface hand-out), so a title sees a connected
+    // pad from its first poll; slot-9 registration and polling
+    // readings only refresh that lifecycle.
     // Queued work is additionally delivered by the 8 ms host poll
     // thread + guest delivery worker below, so async enumeration
     // and transitions no longer wait for a later GameInput entry;
@@ -2630,6 +3107,7 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
         s.worker_vtables = Some(vtables);
     }
     let create_host = Arc::clone(host);
+    let create_vtables = vtables;
     registry.register_with_status(
         DLL,
         "GameInputCreate",
@@ -2672,6 +3150,11 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
             let refs = s.refs.checked_add(1).ok_or(LIMIT)?;
             m.write_u64(a.rcx, s.address).map_err(fault)?;
             s.refs = refs;
+            // Publish the connected stand-in synchronously at hub
+            // creation — before the guest's first poll can run —
+            // instead of lazily at the first slot-9 registration
+            // or reading. Best-effort: never fails the create.
+            publish_standin_on_hub_handout(&mut s, &create_host, m, &create_vtables);
             drop(s);
             // Start the 8 ms host poll thread at hub creation (not
             // only at the first slot-9 registration), matching the
@@ -2739,6 +3222,7 @@ mod tests {
 
     fn delivery(token: u64) -> DeviceDelivery {
         DeviceDelivery {
+            kind: DeliveryKind::Device,
             callback: 0x1000,
             token,
             context: 0,
@@ -2756,12 +3240,15 @@ mod tests {
             s.callbacks.insert(
                 token,
                 CallbackReg {
+                    slot: 9,
                     callback: 0x1000,
                     context: 0,
                     stopped,
                     device: 0,
                     kind: GAMEPAD,
                     status: 0x3,
+                    last_reading_ordinal: [0; 4],
+                    last_keyboard_seq: 0,
                 },
             );
         }
@@ -2831,12 +3318,15 @@ mod tests {
         s.callbacks.insert(
             token,
             CallbackReg {
+                slot: 9,
                 callback: 0x1000,
                 context: 0,
                 stopped: false,
                 device: 0,
                 kind: GAMEPAD,
                 status: 0x3,
+                last_reading_ordinal: [0; 4],
+                last_keyboard_seq: 0,
             },
         );
     }
@@ -3508,5 +3998,499 @@ mod tests {
         );
         assert_eq!(s.devices[&slot0_device].id, slot0_id);
         assert_eq!(s.known_connected.get(&FALLBACK_KEY), Some(&slot0_device));
+    }
+
+    #[test]
+    fn hub_handout_publishes_connected_standin_before_first_poll() {
+        use crate::services::MockClock;
+        let host = ServicesState::new(Arc::new(MockClock::new(0)));
+        let vtables = zero_vtables();
+        let mut memory = GuestMemory::new();
+        let mut s = InputState::default();
+        // No pad and no callback registration: the hand-out alone
+        // publishes the connected stand-in synchronously.
+        publish_standin_on_hub_handout(&mut s, &host, &mut memory, &vtables);
+        assert!(s.fallback_standin, "hand-out adopts the stand-in lifecycle");
+        let publication = host
+            .xinput_publication_slot(0)
+            .expect("stand-in publication exists at hand-out");
+        assert!(publication.fallback);
+        let device = s
+            .known_connected
+            .get(&FALLBACK_KEY)
+            .copied()
+            .expect("stand-in device materialized at hand-out");
+        assert_ne!(device, 0);
+        assert_eq!(
+            s.observed_connected.get(&FALLBACK_KEY),
+            Some(&publication.connection),
+            "recorded as already observed, so no later poll re-reports it"
+        );
+        assert_eq!(s.devices.len(), 1);
+        let id = s.devices[&device].id;
+
+        // A registration made afterwards must not hear a spurious
+        // fresh connect for the pre-published stand-in.
+        live_device_registration(&mut s, 1);
+        poll_transitions(&mut s, &host, &mut memory, &vtables);
+        assert!(
+            s.pending.is_empty() && s.pending_transitions.is_empty(),
+            "pre-published stand-in is not a transition"
+        );
+        // A repeated hand-out (slot-0 QueryInterface) is a no-op for
+        // the merged slot-0 identity.
+        publish_standin_on_hub_handout(&mut s, &host, &mut memory, &vtables);
+        assert_eq!(s.devices.len(), 1);
+        assert_eq!(s.devices[&device].id, id);
+        assert_eq!(s.known_connected.get(&FALLBACK_KEY), Some(&device));
+
+        // The title's first poll — no registration-driven adoption —
+        // reads the stand-in on that same device.
+        let out = memory
+            .map_heap_allocation(PROCESS_HEAP, 8)
+            .expect("reading out allocation");
+        let hr = current_reading(&mut s, &host, &mut memory, out, GAMEPAD, 0, &vtables)
+            .expect("current reading call succeeds");
+        assert_eq!(hr, 0, "connected stand-in reading is handed out");
+        let reading = s.readings.values().next().expect("one reading");
+        assert_eq!(reading.device, device);
+        assert!(reading.publication.expect("gamepad publication").fallback);
+    }
+
+    #[test]
+    fn hub_handout_with_pad_in_another_slot_defers_standin_until_pad_leaves() {
+        use crate::services::MockClock;
+        let host = ServicesState::new(Arc::new(MockClock::new(0)));
+        assert!(host.set_xinput_controller(
+            2,
+            Some(XInputControllerState {
+                buttons: 0x1000,
+                ..XInputControllerState::default()
+            })
+        ));
+        let vtables = zero_vtables();
+        let mut memory = GuestMemory::new();
+        let mut s = InputState::default();
+        live_device_registration(&mut s, 1);
+        // Hand-out with a real pad present: lifecycle adopted, but no
+        // stand-in publication and no slot-0 device.
+        publish_standin_on_hub_handout(&mut s, &host, &mut memory, &vtables);
+        assert!(s.fallback_standin);
+        assert!(host.xinput_publication_slot(0).is_none());
+        assert!(!s.known_connected.contains_key(&FALLBACK_KEY));
+        assert!(s.devices.is_empty());
+        poll_transitions(&mut s, &host, &mut memory, &vtables);
+        let deliveries = drain_pending(&mut s);
+        assert_eq!(deliveries.len(), 1, "slot-2 pad connect only");
+        let slot2_device = deliveries[0].device;
+        assert_eq!(
+            (deliveries[0].current, deliveries[0].previous),
+            (STATUS_CONNECTED_BOTH, 0)
+        );
+        // Repeated hand-outs stay settled (fast path) beside the pad.
+        publish_standin_on_hub_handout(&mut s, &host, &mut memory, &vtables);
+        assert!(host.xinput_publication_slot(0).is_none());
+        assert_eq!(s.devices.len(), 1);
+
+        // The pad leaves: the stand-in returns on its own slot-0
+        // device because the hand-out adopted the lifecycle.
+        assert!(host.set_xinput_controller(2, None));
+        poll_transitions(&mut s, &host, &mut memory, &vtables);
+        let deliveries = drain_pending(&mut s);
+        assert_eq!(deliveries.len(), 2);
+        let standin_device = deliveries[0].device;
+        assert_ne!(standin_device, slot2_device);
+        assert_eq!(
+            (deliveries[0].current, deliveries[0].previous),
+            (STATUS_CONNECTED_BOTH, 0),
+            "stand-in connect first (ascending key)"
+        );
+        assert_eq!(deliveries[1].device, slot2_device);
+        assert_eq!(
+            (deliveries[1].current, deliveries[1].previous),
+            (0, STATUS_CONNECTED_BOTH)
+        );
+        assert_eq!(s.known_connected.get(&FALLBACK_KEY), Some(&standin_device));
+        assert!(host.xinput_publication_slot(0).expect("stand-in").fallback);
+    }
+
+    #[test]
+    fn settled_handout_is_o1_and_collection_withdraws_superseded_standin() {
+        use crate::services::MockClock;
+        let host = ServicesState::new(Arc::new(MockClock::new(0)));
+        let vtables = zero_vtables();
+        let mut memory = GuestMemory::new();
+        let mut s = InputState::default();
+        live_device_registration(&mut s, 1);
+        publish_standin_on_hub_handout(&mut s, &host, &mut memory, &vtables);
+        let device = s.known_connected[&FALLBACK_KEY];
+        assert!(s.standin_settled, "first hand-out settles the lifecycle");
+
+        // A pad in another slot supersedes the stand-in. A repeated
+        // hand-out is the O(1) settled bool test — it performs no
+        // host scan, so the (transient) stand-in publication is
+        // withdrawn by the next collection poll instead (host tick
+        // or phoenix entry, whichever comes first), which also
+        // leaves the known/observed keys for the disconnect diff.
+        assert!(host.set_xinput_controller(
+            2,
+            Some(XInputControllerState {
+                buttons: 0x1000,
+                ..XInputControllerState::default()
+            })
+        ));
+        publish_standin_on_hub_handout(&mut s, &host, &mut memory, &vtables);
+        assert!(s.standin_settled, "settled hand-out stays a bool test");
+        assert!(
+            host.xinput_publication_slot(0).is_some(),
+            "withdrawal is collection's job, not the per-poll check's"
+        );
+        poll_transitions(&mut s, &host, &mut memory, &vtables);
+        assert!(
+            host.xinput_publication_slot(0).is_none(),
+            "collection withdrew the superseded stand-in"
+        );
+        assert!(!s.standin_settled, "collection unsettled the lifecycle");
+        publish_standin_on_hub_handout(&mut s, &host, &mut memory, &vtables);
+        assert!(s.standin_settled, "next hand-out re-settles once");
+        let deliveries = drain_pending(&mut s);
+        assert_eq!(deliveries.len(), 2);
+        assert_eq!(deliveries[0].device, device);
+        assert_eq!(
+            (deliveries[0].current, deliveries[0].previous),
+            (0, STATUS_CONNECTED_BOTH),
+            "slot-0 stand-in disconnects first"
+        );
+        assert_eq!(
+            (deliveries[1].current, deliveries[1].previous),
+            (STATUS_CONNECTED_BOTH, 0)
+        );
+        assert!(!s.known_connected.contains_key(&FALLBACK_KEY));
+    }
+
+    #[test]
+    fn gameinput_create_publishes_the_connected_standin_synchronously() {
+        use crate::services::MockClock;
+        let host = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register(&mut registry, &host);
+        let mut memory = GuestMemory::new();
+        let out = memory
+            .map_heap_allocation(PROCESS_HEAP, 8)
+            .expect("GameInputCreate out allocation");
+        // The plain GameInputCreate handler (the phoenix entry
+        // covers only the input-object slots): publication must be
+        // done by the time it returns, before any poll can run.
+        let service = registry
+            .resolve(
+                DLL,
+                &crate::import_table::ImportName::Name("GameInputCreate".to_owned()),
+            )
+            .expect("GameInputCreate service");
+        let mut cpu = CpuState::default();
+        let args = Win64Args {
+            rcx: out,
+            rdx: 0,
+            r8: 0,
+            r9: 0,
+            rsp: 0,
+        };
+        let hr = (service.handler)(&args, &mut cpu, &mut memory).expect("create succeeds");
+        assert_eq!(hr, 0);
+        let object = memory.read_u64(out).expect("input object pointer");
+        assert_ne!(object, 0, "input object handed out");
+        let publication = host
+            .xinput_publication_slot(0)
+            .expect("stand-in published synchronously at GameInputCreate");
+        assert!(publication.fallback);
+        assert_eq!(publication.connection.slot(), 0);
+
+        // The very first any-device poll through the plain
+        // InputGetCurrentReading handler finds the connected pad.
+        let reading_out = memory
+            .map_heap_allocation(PROCESS_HEAP, 8)
+            .expect("reading out allocation");
+        let reading_service = registry
+            .resolve(
+                PRIVATE,
+                &crate::import_table::ImportName::Name("InputGetCurrentReading".to_owned()),
+            )
+            .expect("InputGetCurrentReading service");
+        let args = Win64Args {
+            rcx: object,
+            rdx: u64::from(GAMEPAD),
+            r8: 0,
+            r9: reading_out,
+            rsp: 0,
+        };
+        let hr =
+            (reading_service.handler)(&args, &mut cpu, &mut memory).expect("first poll succeeds");
+        assert_eq!(hr, 0);
+        assert_ne!(memory.read_u64(reading_out).unwrap(), 0);
+    }
+
+    fn callback_reg(slot: u8, kind: u32) -> CallbackReg {
+        CallbackReg {
+            slot,
+            callback: 0x1000,
+            context: 0x1234,
+            stopped: false,
+            device: 0,
+            kind,
+            status: 0,
+            last_reading_ordinal: [0; 4],
+            last_keyboard_seq: 0,
+        }
+    }
+
+    #[test]
+    fn reading_callbacks_fire_on_state_change_only() {
+        use crate::services::MockClock;
+        let host = ServicesState::new(Arc::new(MockClock::new(0)));
+        let vtables = zero_vtables();
+        let mut memory = GuestMemory::new();
+        let mut s = InputState::default();
+        s.callbacks.insert(7, callback_reg(8, GAMEPAD));
+        publish_standin_on_hub_handout(&mut s, &host, &mut memory, &vtables);
+        let standin_device = s.known_connected[&FALLBACK_KEY];
+        let standin = host.xinput_publication_slot(0).expect("stand-in");
+
+        // First collection observes the stand-in publication: one
+        // reading delivery carrying a live reading object on the
+        // merged slot-0 device, v0 reading-callback argument order.
+        poll_transitions(&mut s, &host, &mut memory, &vtables);
+        let deliveries = drain_pending(&mut s);
+        assert_eq!(deliveries.len(), 1);
+        let first = &deliveries[0];
+        assert_eq!(first.kind, DeliveryKind::Reading);
+        assert_eq!(first.token, 7);
+        assert_eq!(first.context, 0x1234);
+        assert_eq!(first.current, 0, "no overrun");
+        assert_eq!(
+            delivery_args(first),
+            [7, 0x1234, first.device, 0],
+            "(token, context, reading, hasOverrun)"
+        );
+        assert_eq!(delivery_stack(first), [0, 0]);
+        let reading = &s.readings[&first.device];
+        assert_eq!(reading.device, standin_device);
+        assert_eq!(reading.seq, standin.ordinal);
+        assert!(reading.publication.expect("gamepad").fallback);
+
+        // Unchanged state: no second delivery (and no new reading
+        // object allocated for one).
+        let readings_before = s.readings.len();
+        poll_transitions(&mut s, &host, &mut memory, &vtables);
+        assert!(s.pending.is_empty());
+        assert_eq!(s.readings.len(), readings_before);
+
+        // A real pad state change on slot 0 (merged device, new
+        // ordinal) delivers exactly one more reading.
+        assert!(host.set_xinput_controller(
+            0,
+            Some(XInputControllerState {
+                buttons: 0x1000,
+                ..XInputControllerState::default()
+            })
+        ));
+        poll_transitions(&mut s, &host, &mut memory, &vtables);
+        let deliveries = drain_pending(&mut s);
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].kind, DeliveryKind::Reading);
+        let reading = &s.readings[&deliveries[0].device];
+        assert_eq!(reading.device, standin_device, "merged slot-0 device");
+        let publication = reading.publication.expect("gamepad publication");
+        assert!(!publication.fallback);
+        assert_eq!(publication.gamepad.buttons, 0x1000);
+        assert!(publication.ordinal > standin.ordinal);
+        assert_eq!(
+            s.callbacks[&7].last_reading_ordinal[0], publication.ordinal,
+            "dedup watermark advanced"
+        );
+
+        // Stopped registrations receive nothing on further changes.
+        s.callbacks.get_mut(&7).expect("registration").stopped = true;
+        assert!(host.set_xinput_controller(
+            0,
+            Some(XInputControllerState {
+                buttons: 0x2000,
+                ..XInputControllerState::default()
+            })
+        ));
+        poll_transitions(&mut s, &host, &mut memory, &vtables);
+        assert!(s.pending.is_empty());
+    }
+
+    #[test]
+    fn keyboard_reading_callbacks_fire_on_key_change_only() {
+        use crate::services::MockClock;
+        let host = ServicesState::new(Arc::new(MockClock::new(0)));
+        let vtables = zero_vtables();
+        let mut memory = GuestMemory::new();
+        let mut s = InputState::default();
+        s.callbacks.insert(5, callback_reg(8, KEYBOARD));
+        assert!(host.set_xinput_controller(
+            0,
+            Some(XInputControllerState {
+                buttons: 0x1000, // A -> Return + Space
+                ..XInputControllerState::default()
+            })
+        ));
+        let first_snapshot = s.keyboard_snapshot(&host);
+        poll_transitions(&mut s, &host, &mut memory, &vtables);
+        let deliveries = drain_pending(&mut s);
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].kind, DeliveryKind::Reading);
+        assert_eq!(deliveries[0].token, 5);
+        let reading = &s.readings[&deliveries[0].device];
+        assert_eq!(reading.kind, KEYBOARD);
+        assert_eq!(reading.seq, first_snapshot.seq);
+        assert_eq!(reading.keys.len(), 2);
+
+        // Unchanged keys: snapshot queues nothing new.
+        let _ = s.keyboard_snapshot(&host);
+        poll_transitions(&mut s, &host, &mut memory, &vtables);
+        assert!(s.pending.is_empty());
+
+        // A different key set delivers once more.
+        assert!(host.set_xinput_controller(
+            0,
+            Some(XInputControllerState {
+                buttons: 0x2000, // B -> Backspace
+                ..XInputControllerState::default()
+            })
+        ));
+        let second_snapshot = s.keyboard_snapshot(&host);
+        assert!(second_snapshot.seq > first_snapshot.seq);
+        poll_transitions(&mut s, &host, &mut memory, &vtables);
+        let deliveries = drain_pending(&mut s);
+        assert_eq!(deliveries.len(), 1);
+        let reading = &s.readings[&deliveries[0].device];
+        assert_eq!(reading.seq, second_snapshot.seq);
+        assert_eq!(reading.keys.len(), 1);
+    }
+
+    #[test]
+    fn guide_callbacks_fire_on_press_and_release_edges_only() {
+        use crate::services::MockClock;
+        let host = ServicesState::new(Arc::new(MockClock::new(0)));
+        let vtables = zero_vtables();
+        let mut memory = GuestMemory::new();
+        let mut s = InputState::default();
+        s.callbacks.insert(9, callback_reg(10, 0));
+        publish_standin_on_hub_handout(&mut s, &host, &mut memory, &vtables);
+        let device = s.known_connected[&FALLBACK_KEY];
+        poll_transitions(&mut s, &host, &mut memory, &vtables);
+        assert!(s.pending.is_empty(), "no edge on the neutral stand-in");
+
+        assert!(host.set_xinput_controller(
+            0,
+            Some(XInputControllerState {
+                buttons: GUIDE_BUTTON_BIT | 0x1000,
+                ..XInputControllerState::default()
+            })
+        ));
+        poll_transitions(&mut s, &host, &mut memory, &vtables);
+        let deliveries = drain_pending(&mut s);
+        assert_eq!(deliveries.len(), 1);
+        let press = &deliveries[0];
+        assert_eq!(press.kind, DeliveryKind::Guide);
+        assert_eq!(press.device, device);
+        assert_eq!(press.current, 1, "pressed flag on the stack");
+        assert_eq!(
+            delivery_args(press),
+            [9, 0x1234, device, press.timestamp],
+            "(token, context, device, timestamp)"
+        );
+        assert_eq!(delivery_stack(press), [1, 0]);
+
+        poll_transitions(&mut s, &host, &mut memory, &vtables);
+        assert!(s.pending.is_empty(), "held guide button is not an edge");
+
+        assert!(host.set_xinput_controller(
+            0,
+            Some(XInputControllerState {
+                buttons: 0x1000,
+                ..XInputControllerState::default()
+            })
+        ));
+        poll_transitions(&mut s, &host, &mut memory, &vtables);
+        let deliveries = drain_pending(&mut s);
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].kind, DeliveryKind::Guide);
+        assert_eq!(deliveries[0].current, 0, "release edge");
+        assert_eq!(deliveries[0].device, device, "merged slot-0 device");
+    }
+
+    #[test]
+    fn layout_registration_queues_the_initial_layout_notification() {
+        use crate::services::MockClock;
+        let host = ServicesState::new(Arc::new(MockClock::new(0)));
+        let vtables = zero_vtables();
+        let mut memory = GuestMemory::new();
+        // Callback must be fetchable instruction bytes: map an RWX
+        // region (same harness as the enumeration test).
+        let callback = 0x10_0000u64;
+        memory
+            .map_region(
+                callback,
+                0x1000,
+                crate::memory::MemoryPermissions {
+                    read: true,
+                    write: true,
+                    execute: true,
+                },
+            )
+            .expect("callback region");
+        memory
+            .write_bytes(callback, &[0xc3])
+            .expect("callback byte");
+        let token = memory
+            .map_heap_allocation(PROCESS_HEAP, 8)
+            .expect("token allocation");
+        let stack = memory
+            .map_heap_allocation(PROCESS_HEAP, 0x80)
+            .expect("stack allocation");
+        // Slot-11 layout: rdx = any device, r8 = context,
+        // r9 = callback; stack arg4 (rsp+40) = token output.
+        memory.write_u64(stack + 40, token).unwrap();
+        let args = Win64Args {
+            rcx: 0,
+            rdx: 0,
+            r8: 0x5678,
+            r9: callback,
+            rsp: stack,
+        };
+        let mut s = InputState::default();
+        let (hr, deliveries, _) =
+            register_callback_inner(&mut s, &host, &mut memory, 11, &args, &vtables)
+                .expect("registration succeeds");
+        assert_eq!(hr, 0);
+        assert_eq!(memory.read_u64(token).unwrap(), 1, "first token issued");
+        assert_eq!(s.callbacks[&1].slot, 11);
+        assert!(deliveries.is_empty(), "layout work rides the pending queue");
+        assert_eq!(s.pending.len(), 1);
+        let delivery = &s.pending[0];
+        assert_eq!(delivery.kind, DeliveryKind::Layout);
+        assert_eq!(delivery.token, 1);
+        assert_eq!(delivery.context, 0x5678);
+        assert_eq!(delivery.current, u64::from(KEYBOARD_LAYOUT));
+        assert_eq!(delivery.previous, 0);
+        assert_eq!(
+            delivery_stack(delivery),
+            [u64::from(KEYBOARD_LAYOUT), 0],
+            "(currentLayout, previousLayout) on the stack"
+        );
+        let keyboard = s
+            .devices
+            .iter()
+            .find(|(_, device)| device.kind == DeviceKind::Keyboard)
+            .map(|(&address, _)| address)
+            .expect("keyboard device materialized");
+        assert_eq!(delivery.device, keyboard);
+        assert_eq!(
+            delivery_args(delivery),
+            [1, 0x5678, keyboard, delivery.timestamp]
+        );
     }
 }

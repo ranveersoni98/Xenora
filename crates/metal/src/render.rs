@@ -7,15 +7,17 @@ use std::time::{Duration, Instant};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::sel;
+use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLAutoreleasedRenderPipelineReflection, MTLBinding, MTLBindingType, MTLBlendFactor,
-    MTLBlendOperation, MTLBuffer, MTLClearColor, MTLColorWriteMask, MTLCommandBuffer,
-    MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLDepthStencilDescriptor,
-    MTLDepthStencilState, MTLDevice, MTLFunction, MTLIndexType, MTLLoadAction, MTLOrigin,
-    MTLPipelineOption, MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
-    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResidencySet,
-    MTLSamplerState, MTLShaderValidation, MTLSharedEvent, MTLSize, MTLStorageMode, MTLStoreAction,
-    MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
+    MTLAllocation, MTLAutoreleasedRenderPipelineReflection, MTLBinding, MTLBindingType,
+    MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLClearColor, MTLColorWriteMask,
+    MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction,
+    MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLFunction, MTLIndexType,
+    MTLLoadAction, MTLOrigin, MTLPipelineOption, MTLPixelFormat, MTLPrimitiveType, MTLRegion,
+    MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
+    MTLRenderPipelineState, MTLResidencySet, MTLResidencySetDescriptor, MTLSamplerState,
+    MTLShaderValidation, MTLSharedEvent, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture,
+    MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
 };
 
 use xenora_texture::{Bc1Subresource, Bc1Upload};
@@ -86,6 +88,24 @@ struct GeometryStreams<'a> {
     vertex: &'a [MetalBufferStream<'a>],
     constants: &'a [MetalBufferStream<'a>],
     vertex_count: u32,
+}
+
+/// Owns one draw's wrap residency set until the enclosing scope ends —
+/// always after that draw's command buffer has completed (the render
+/// path waits via `complete_command` before returning) — then ends the
+/// set's residency claim. Drop is the keep-until-done release point:
+/// residency is relinquished only off completed work, on every exit
+/// path including early returns, so it can never fault in-flight GPU
+/// work. `endResidency` on a set whose command never committed is
+/// likewise inert.
+struct WrapResidencyGuard(Option<Retained<ProtocolObject<dyn MTLResidencySet>>>);
+
+impl Drop for WrapResidencyGuard {
+    fn drop(&mut self) {
+        if let Some(set) = &self.0 {
+            set.endResidency();
+        }
+    }
 }
 
 include!("render_parts/fence.rs");
@@ -170,7 +190,12 @@ impl NativeCompute {
     /// Draw one triangle with trusted MSL and optional bound sampled texture into a cleared RGBA8Unorm target.
     ///
     /// When `sampled` is provided, the texture is bound to fragment texture slot 0 and
-    /// the sampler to fragment sampler slot 0.
+    /// the sampler to fragment sampler slot 0. A standalone (non-heap) sampled
+    /// texture is paired with this draw's render targets in a small per-draw
+    /// wrap residency set (see `render_wrap_residency_set`), attached to the
+    /// draw's command buffer and released after completion; under `High`
+    /// device-memory pressure the wrap set is skipped and Metal makes the
+    /// resources resident on demand, exactly as without it.
     ///
     /// # Errors
     ///
@@ -396,6 +421,62 @@ impl NativeCompute {
         .ok_or_else(|| MetalError::new("newBufferWithBytes", "stream allocation failed"))
     }
 
+    /// Second, small residency set pairing one standalone sampled texture
+    /// with this draw's render targets (`1 + targets.len()` allocations,
+    /// at most five here), for draws whose sampled texture is not already
+    /// heap-resident through a caller-supplied set.
+    ///
+    /// Advisory only: every failure path returns `None` and the draw
+    /// proceeds exactly as before (Metal makes non-heap resources
+    /// resident on demand). Creation is pressure-gated rather than at
+    /// any price: under `High` [`crate::device_memory::ResidencyPressure`]
+    /// no new set is created/committed for the draw. When a set is
+    /// built it is committed and residency requested before any command
+    /// buffer attaches it, and the caller holds it in a
+    /// [`WrapResidencyGuard`] until after the draw's command completes
+    /// (keep-until-done) — the claim ends only off completed work,
+    /// never against an in-flight command.
+    fn render_wrap_residency_set(
+        &self,
+        sampled_texture: &ProtocolObject<dyn MTLTexture>,
+        targets: &[Retained<ProtocolObject<dyn MTLTexture>>],
+    ) -> Option<Retained<ProtocolObject<dyn MTLResidencySet>>> {
+        if self.allocated_reading().pressure(0) == crate::device_memory::ResidencyPressure::High {
+            return None;
+        }
+        let device = self.device();
+        if !device.respondsToSelector(sel!(newResidencySetWithDescriptor:error:)) {
+            return None;
+        }
+        autoreleasepool(|_| {
+            let descriptor = MTLResidencySetDescriptor::new();
+            descriptor.setLabel(Some(&NSString::from_str("xenora.render.wrap.residency")));
+            // SAFETY: capacity 1 + targets.len() (bounded by the caller's
+            // 1..=4 target count) exactly pre-sizes the set's arrays.
+            unsafe {
+                descriptor.setInitialCapacity(1 + targets.len());
+            }
+            let set = device
+                .newResidencySetWithDescriptor_error(&descriptor)
+                .ok()?;
+            // `MTLTexture` conforms to `MTLAllocation` through
+            // `MTLResource`; all allocations outlive the set (the sampled
+            // texture is caller-retained, targets are retained by this
+            // call until after completion and readback).
+            let sampled_alloc: &ProtocolObject<dyn MTLAllocation> =
+                ProtocolObject::from_ref(sampled_texture);
+            set.addAllocation(sampled_alloc);
+            for target in targets {
+                let target_alloc: &ProtocolObject<dyn MTLAllocation> =
+                    ProtocolObject::from_ref(&**target);
+                set.addAllocation(target_alloc);
+            }
+            set.commit();
+            set.requestResidency();
+            Some(set)
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_rgba8_internal(
         &self,
@@ -554,6 +635,16 @@ impl NativeCompute {
                     geometry_constants.push((stream.slot, self.new_stream_buffer(stream.bytes)?));
                 }
             }
+            // Per-draw wrap set for a standalone sampled texture (heap
+            // draws carry their heap set through `residency` instead).
+            // Built before the command buffer exists so it is committed
+            // and requested ahead of attachment; the guard holds it past
+            // completion below (keep-until-done) on every exit path.
+            let wrap_residency = WrapResidencyGuard(if residency.is_none() {
+                sampled.and_then(|(texture, _)| self.render_wrap_residency_set(texture, &textures))
+            } else {
+                None
+            });
             let command = self.queue.commandBuffer().ok_or_else(|| {
                 MetalError::new("commandBuffer", "render command buffer creation failed")
             })?;
@@ -565,6 +656,13 @@ impl NativeCompute {
                     ));
                 }
                 command.useResidencySet(set);
+            }
+            // The wrap set is advisory: attach it when the command buffer
+            // supports it, never fail the draw over it.
+            if let Some(set) = &wrap_residency.0 {
+                if command.respondsToSelector(sel!(useResidencySet:)) {
+                    command.useResidencySet(set);
+                }
             }
             let encoder = command
                 .renderCommandEncoderWithDescriptor(&pass)

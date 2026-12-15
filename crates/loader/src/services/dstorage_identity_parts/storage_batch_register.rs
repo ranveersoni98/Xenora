@@ -53,7 +53,10 @@ fn parse_ds_poll_release_ms(value: Option<&str>) -> Duration {
 /// 2 s, read once per process. This is the poll breaker only; the
 /// separate timed hold is `held_page_hold_delay`
 /// (`VICTORY_DSTORAGE_HOLD_MS`, storage_batch_create.rs) — either
-/// path can release, and both default to 2 s independently.
+/// path can release, and both default to 2 s independently. On the
+/// first due poll of an episode the breaker also releases every
+/// other lane whole (see the status handlers); repeat due polls
+/// retry only the polled entry's marker lanes.
 fn held_page_poll_release() -> Duration {
     static DELAY: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
     *DELAY.get_or_init(|| {
@@ -80,6 +83,60 @@ const DS_TRACE_LINE_CAP: u64 = 16_384;
 
 fn ds_trace_budget() -> bool {
     DS_TRACE_LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < DS_TRACE_LINE_CAP
+}
+
+/// Process-wide pending-poll count, bumped O(1) (one relaxed atomic
+/// increment) on every pending status poll. It mirrors the oracle's
+/// global poll counter and rides in the release log line; it is NOT
+/// the release trigger. The trigger stays the per-entry episode
+/// clock (`note_status_poll`: elapsed since this entry's first
+/// continuous pending poll, cleared on completion/re-enqueue/drop),
+/// so deciding whether *some* entry is due never scans
+/// `status_polls` or the lanes on a young poll — the polled entry
+/// itself is the witness, and the only lane scan (the marker scan,
+/// and on an episode's first due poll the all-lane widening scan)
+/// runs at release time, amortized over the episode.
+static DS_PENDING_POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn ds_note_pending_poll() -> u64 {
+    DS_PENDING_POLLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+/// Gate for the timed-expiry scan (`expired_held_queues`) on the poll
+/// path: the scan walks the held-batch clocks, so a guest spin-polling
+/// a young status must not pay it per iteration. Steady polls consult
+/// this single atomic stamp instead — the scan runs at most once per
+/// `DS_EXPIRED_SCAN_INTERVAL_MS`, plus unconditionally on an episode's
+/// first poll (a release-due transition; see the status handlers).
+/// Between scans the watchdog still expires held batches on its own
+/// tick, so gating the poll-side scan only bounds how *early* a poll
+/// notices an expiry (≤ one interval behind a spinning guest), never
+/// whether it happens. Stamp updates are relaxed atomics: no lock, no
+/// clone, O(1) on the clean path.
+static DS_EXPIRED_SCAN_STAMP_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+const DS_EXPIRED_SCAN_INTERVAL_MS: u64 = 50;
+
+fn ds_poll_stamp_base() -> Instant {
+    static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *BASE.get_or_init(Instant::now)
+}
+
+/// Whether the timed-expiry scan is due at `now`, stamping `now` when
+/// it is. A zero stamp (never scanned, or the process-start instant)
+/// always reads due.
+fn ds_expired_scan_due(now: Instant) -> bool {
+    let now_ms = now
+        .checked_duration_since(ds_poll_stamp_base())
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let last_ms = DS_EXPIRED_SCAN_STAMP_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if last_ms == 0 || now_ms.saturating_sub(last_ms) >= DS_EXPIRED_SCAN_INTERVAL_MS {
+        DS_EXPIRED_SCAN_STAMP_MS.store(now_ms, std::sync::atomic::Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
 }
 
 fn request(
@@ -181,7 +238,7 @@ fn request(
     };
     if std::env::var_os("XENORA_DS_REQUEST_TRACE").is_some() {
         eprintln!(
-            "[DS-REQUEST] queue={queue:#x} page={page_destination} memory={mem} zlib={zlib} bcpack={bcpack} intermediate={intermediate} offset={offset:#x} input={input} output={output}"
+            "[DS-REQUEST] queue={queue:#x} page={page_destination} memory={mem} zlib={zlib} bcpack={bcpack} intermediate={intermediate} offset={offset:#x} input={input} output={output} destination={destination:#x} tag={:#x}", q(b, 56)
         );
     }
     Ok((
@@ -347,6 +404,7 @@ pub(super) fn register(
                     {
                         for index in 0..entries {
                             f.storage_batch.clear_status_poll(a.rcx, index);
+                            f.storage_batch.forget_status_observed(a.rcx, index);
                         }
                     }
                     result
@@ -369,7 +427,19 @@ pub(super) fn register(
                     // the poll releases everything through the
                     // marker, in queue order, logs the lane state
                     // once per poll episode, and only then reads
-                    // the entry. The breaker deliberately does not
+                    // the entry. The episode's first due poll also
+                    // widens the release to every other lane (drained
+                    // whole, in queue order — the oracle's
+                    // `release_held(0)` analogue): the guest has been
+                    // stuck pending on this entry for the full
+                    // threshold while those lanes hold batches whose
+                    // statuses nobody is polling, so they would never
+                    // release at all. Widening runs once per episode
+                    // (the `reported` flag below gates the scan);
+                    // repeat due polls retry only the marker lanes,
+                    // and a lane whose widened drain deferred is
+                    // flagged for the watchdog's deferred retry. The
+                    // breaker deliberately does not
                     // consult held-prefix key bookkeeping: those
                     // keys are a side multiset keyed by a transfer
                     // tuple (the page flag is not carried on
@@ -382,8 +452,11 @@ pub(super) fn register(
                     // with an error through the marker instead of
                     // hanging the polling guest forever, and the
                     // oracle's late-list retry handles reissue. A
-                    // poll with no marker queued for the entry
-                    // never executes anything.
+                    // young poll with no marker queued for the entry
+                    // never executes anything; an aged one still
+                    // widens to all lanes (the phantom-status case:
+                    // the guest is stuck polling an entry nobody
+                    // enqueued while real batches sit on other lanes).
                     //
                     // The index is a u32 parameter (as in EnqueueStatus
                     // above and in the reference model): the upper bits
@@ -401,8 +474,16 @@ pub(super) fn register(
                         let now = Instant::now();
                         let (pending_for, polls, reported) =
                             f.storage_batch.note_status_poll(a.rcx, index, now);
+                        let global_polls = ds_note_pending_poll();
                         let poll_release = held_page_poll_release();
                         let poll_due = pending_for >= poll_release;
+                        // First due poll of this episode (`reported`
+                        // is the per-episode once flag, set by the
+                        // release logging below): widen to all lanes.
+                        // Gate and trigger are both O(1) per poll —
+                        // the episode clock above plus this flag — so
+                        // young polls never scan lanes or episodes.
+                        let widen_all = poll_due && !reported;
                         let hold = held_page_hold_delay();
                         // Candidate lanes are exactly those holding
                         // this entry's marker. A lane is due when
@@ -429,20 +510,64 @@ pub(super) fn register(
                         // The scan still runs on the rare traced
                         // polls (first poll, every 100k) so the
                         // `[DS-POLL-PENDING]` marker count stays
-                        // exact when it prints.
+                        // exact when it prints. The timed-expiry scan
+                        // is gated the same way (episode-first poll,
+                        // then the atomic stamp interval below), so a
+                        // steady young poll costs one episode-map probe
+                        // plus the atomic poll counter/stamp and scans
+                        // no lane and no entry.
+                        let trace_poll = polls == 1 || polls % 100_000 == 0;
+                        // Timed-expiry scan, gated to transitions so a
+                        // steady young poll scans nothing: it runs on
+                        // an episode's first poll (`trace_poll` at
+                        // `polls == 1`) and at most once per
+                        // `DS_EXPIRED_SCAN_INTERVAL_MS` thereafter
+                        // (atomic stamp, see `ds_expired_scan_due`);
+                        // `poll_due` skips it because the breaker
+                        // already makes every marker lane due. The
+                        // watchdog backstops expiry between scans.
                         let expired_queues: Vec<u64> = if poll_due {
                             Vec::new()
-                        } else {
+                        } else if trace_poll || ds_expired_scan_due(now) {
                             f.storage_batch.expired_held_queues(hold, now)
+                        } else {
+                            Vec::new()
                         };
                         let release_due = poll_due || !expired_queues.is_empty();
-                        let trace_poll = polls == 1 || polls % 100_000 == 0;
-                        let marker_queues = if release_due || trace_poll {
+                        // Marker scan likewise only at release-due
+                        // transitions, or on traced polls when tracing
+                        // is actually on (exact count for the trace
+                        // line below); untraced young polls skip it.
+                        let marker_queues = if release_due || (trace_poll && ds_trace_enabled())
+                        {
                             queues_holding_marker(&f, a.rcx, index)
                         } else {
                             Vec::new()
                         };
-                        let due_queues: Vec<u64> = if release_due {
+                        // Widened set, computed only on the episode's
+                        // first due poll: every open lane still holding
+                        // queued work, in queue order (one keys scan per
+                        // episode, amortized — never on a young poll).
+                        // Marker lanes in it still drain through the
+                        // polled marker below; every other lane drains
+                        // whole. On repeat due polls (or a timed-hold
+                        // release) the due set is the marker lanes, as
+                        // before.
+                        let all_queues: Vec<u64> = if widen_all {
+                            f.storage_batch
+                                .queues
+                                .iter()
+                                .filter(|(_, lane)| {
+                                    !lane.closed && !lane.commands.is_empty()
+                                })
+                                .map(|(queue, _)| *queue)
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let due_queues: Vec<u64> = if widen_all {
+                            all_queues
+                        } else if release_due {
                             marker_queues
                                 .iter()
                                 .copied()
@@ -462,7 +587,7 @@ pub(super) fn register(
                         // guest polls a status nobody enqueued).
                         if ds_trace_enabled() && trace_poll && ds_trace_budget() {
                             eprintln!(
-                                "[DS-POLL-PENDING] status={:#x} index={index} polls={polls} pending_ms={} marker_queues={} due_queues={}",
+                                "[DS-POLL-PENDING] status={:#x} index={index} polls={polls} global_polls={global_polls} pending_ms={} marker_queues={} due_queues={} widen_all={widen_all}",
                                 a.rcx,
                                 pending_for.as_millis(),
                                 marker_queues.len(),
@@ -478,8 +603,8 @@ pub(super) fn register(
                                     "timed hold expired".to_string()
                                 };
                                 eprintln!(
-                                    "[DS-HELD-RELEASE] status={:#x} index={index} polls={polls} \
-                                     pending_ms={} reason={} queues={}",
+                                    "[DS-HELD-RELEASE] status={:#x} index={index} polls={polls} global_polls={global_polls} \
+                                     pending_ms={} reason={} widen_all={widen_all} queues={}",
                                     a.rcx,
                                     pending_for.as_millis(),
                                     release_reason,
@@ -491,42 +616,101 @@ pub(super) fn register(
                                 );
                                 f.storage_batch.mark_status_poll_reported(a.rcx, index);
                             }
+                            // Refresh the watchdog capture before
+                            // this release drain: if it defers
+                            // (publish/staging), the watchdog retry
+                            // replays it from this post-fill snapshot
+                            // rather than a pre-Submit one.
+                            capture_watchdog_memory(m, true);
                             for queue in &due_queues {
-                                // Through-marker drain only: the
-                                // prefix reads run first, in order,
-                                // so the status completes behind
-                                // them; later commands stay queued
-                                // for their own submit or poll.
-                                if let Err(error) = drain_lane(
-                                    &mut f,
-                                    m,
-                                    *queue,
-                                    false,
-                                    &service,
-                                    Some((a.rcx, index)),
-                                ) {
-                                    eprintln!(
-                                        "[DS-HELD-RELEASE] queue={queue:#x} release failed ({error:?}); \
-                                         held reads stay queued for the next Submit"
-                                    );
-                                    continue;
-                                }
-                                // `drain_lane` returns `Ok` for a
-                                // deferred drain too (staging or
-                                // publish deferral requeues the
-                                // prefix copies and this marker, the
-                                // entry still `PENDING`). Forget the
-                                // prefix's held keys only when this
-                                // lane's marker actually left
-                                // `PENDING`; forgetting them on a
-                                // deferred `Ok` would empty the held
-                                // set while the reads are still
-                                // queued, freezing the batch (the
-                                // retained poll episode below keeps
-                                // the breaker primed for the retry).
-                                if marker_published_on_lane(&f, *queue, a.rcx, index) {
-                                    f.storage_batch
-                                        .forget_held_page_if_none_queued(*queue);
+                                // Marker lanes (and every lane on a
+                                // non-widened release) drain through
+                                // the polled marker only; other lanes
+                                // in a widened release drain whole.
+                                let through_marker =
+                                    !widen_all || marker_queues.contains(queue);
+                                if through_marker {
+                                    // Through-marker drain only: the
+                                    // prefix reads run first, in order,
+                                    // so the status completes behind
+                                    // them; later commands stay queued
+                                    // for their own submit or poll.
+                                    if let Err(error) = drain_lane(
+                                        &mut f,
+                                        m,
+                                        *queue,
+                                        false,
+                                        &service,
+                                        Some((a.rcx, index)),
+                                    ) {
+                                        eprintln!(
+                                            "[DS-HELD-RELEASE] queue={queue:#x} release failed ({error:?}); \
+                                             held reads stay queued for the next Submit"
+                                        );
+                                        continue;
+                                    }
+                                    // `drain_lane` returns `Ok` for a
+                                    // deferred drain too (staging or
+                                    // publish deferral requeues the
+                                    // prefix copies and this marker, the
+                                    // entry still `PENDING`). Forget the
+                                    // prefix's held keys only when this
+                                    // lane's marker actually left
+                                    // `PENDING`; forgetting them on a
+                                    // deferred `Ok` would empty the held
+                                    // set while the reads are still
+                                    // queued, freezing the batch (the
+                                    // retained poll episode below keeps
+                                    // the breaker primed for the retry).
+                                    if marker_published_on_lane(&f, *queue, a.rcx, index) {
+                                        f.storage_batch
+                                            .forget_held_page_if_none_queued(*queue);
+                                    }
+                                } else {
+                                    // Widened lane: snapshot its markers
+                                    // first (mirroring Submit) so a
+                                    // published marker loses its poll
+                                    // episode below. A deferred drain
+                                    // requeues them still pending — the
+                                    // drain flags the lane deferred, the
+                                    // watchdog retries it, and held keys
+                                    // and episodes survive until then
+                                    // (only an emptied lane forgets its
+                                    // held keys, as on Submit).
+                                    let markers: Vec<(u64, usize)> = f
+                                        .storage_batch
+                                        .queues
+                                        .get(queue)
+                                        .map_or_else(Vec::new, |lane| {
+                                            lane.commands
+                                                .iter()
+                                                .filter_map(|command| match command {
+                                                    Command::Marker(array, entry) => {
+                                                        Some((*array, *entry))
+                                                    }
+                                                    _ => None,
+                                                })
+                                                .collect()
+                                        });
+                                    match drain(&mut f, m, *queue, false, &service) {
+                                        Ok(()) => {
+                                            if lane_is_empty(&f, *queue) {
+                                                f.storage_batch.clear_held_pages(*queue);
+                                            }
+                                            for (status, entry) in markers {
+                                                if marker_published_on_lane(
+                                                    &f, *queue, status, entry,
+                                                ) {
+                                                    f.storage_batch
+                                                        .clear_status_poll(status, entry);
+                                                }
+                                            }
+                                        }
+                                        Err(error) => eprintln!(
+                                            "[DS-HELD-RELEASE] queue={queue:#x} widened release failed ({error:?}); \
+                                             held reads stay queued for the next Submit"
+                                        ),
+                                    }
                                 }
                             }
                             let st = f.storage_batch.statuses.get(&a.rcx).ok_or(LIMIT)?;
@@ -537,6 +721,30 @@ pub(super) fn register(
                         }
                     } else {
                         f.storage_batch.clear_status_poll(a.rcx, index);
+                    }
+                    // Guest-observed leg of the trace discriminator:
+                    // this poll read a completed entry. Recorded
+                    // once per completion epoch (reset on enqueue,
+                    // creation, or final drop) whether or not the
+                    // trace is on; the line prints only for the
+                    // first observation, so a guest spin-polling a
+                    // completed entry cannot flood the log, and a
+                    // published-but-never-observed marker is visible
+                    // in a traced run as a `[DS-MARKER-PUBLISH]`
+                    // with no later `[DS-STATUS-OBSERVED]`.
+                    if hr != PENDING
+                        && f.storage_batch.note_status_observed(a.rcx, index)
+                        && ds_trace_enabled()
+                    {
+                        eprintln!(
+                            "[DS-STATUS-OBSERVED] status={:#x} index={index} hr={hr:#x} via={}",
+                            a.rcx,
+                            if slot == 3 {
+                                "StatusIsComplete"
+                            } else {
+                                "StatusGetHResult"
+                            }
+                        );
                     }
                     Ok(if slot == 3 {
                         u64::from(hr != PENDING)
@@ -570,7 +778,13 @@ pub(super) fn register(
         reg.register_with_status(PRIVATE,name,ServiceStatus::Partial,move|a,_,m|{
                 let mut f=shared.lock().expect("storage factory");
                 if matches!(slot, 3..=6 | 12) {
-                    capture_watchdog_memory(m);
+                    // Submit (slot 6) always refreshes the watchdog
+                    // capture; enqueue-shaped calls coalesce against
+                    // the mapping fingerprint/age bound (see
+                    // `capture_watchdog_memory`) so a burst of
+                    // thousands of enqueues pays one deep clone per
+                    // batch, not one per copy.
+                    capture_watchdog_memory(m, slot == 6);
                 }
                 if matches!(slot, 11 | 13) {
                     // Timed release: held page reads whose hold has
@@ -583,6 +797,7 @@ pub(super) fn register(
                     {
                         log_held_lanes(&f, "held page reads timed out");
                         eprintln!("[DS-HELD-RELEASE] queue={p:#x} reason=timed hold expired (Query)");
+                        capture_watchdog_memory(m, true);
                         match drain(&mut f, m, p, false, &service) {
                             // A deferred drain returns Ok too, with
                             // the copies/markers requeued and still
@@ -622,6 +837,7 @@ pub(super) fn register(
                 {
                     log_held_lanes(&f, "held page reads timed out");
                     eprintln!("[DS-HELD-RELEASE] queue={p:#x} reason=timed hold expired (Enqueue)");
+                    capture_watchdog_memory(m, true);
                     match drain(&mut f, m, p, false, &service) {
                         // As on Query: a deferred Ok (requeued,
                         // still-pending commands) must not forget
@@ -883,6 +1099,9 @@ pub(super) fn register(
                 }
                 if let Some((status, index)) = queued_poll_to_clear {
                     f.storage_batch.clear_status_poll(status, index);
+                    // Re-enqueue starts a new completion epoch for
+                    // the guest-observed leg as well.
+                    f.storage_batch.forget_status_observed(status, index);
                 }
                 // Register-side `[ds-segments]` peek, only on the
                 // empty-to-non-empty transition (a state change, not
@@ -911,43 +1130,235 @@ pub(super) fn register(
 /// clone to the watchdog thread, which only ever drains under the
 /// Factory lock (the same lock every DS handler holds while it
 /// lands bytes through its own clone).
-struct WatchdogMemory(Option<GuestMemory>);
+struct WatchdogMemory {
+    memory: Option<GuestMemory>,
+    /// Mapping fingerprint (`guest_memory_fingerprint`) of the
+    /// captured copy; valid while `memory` is `Some`.
+    fingerprint: u64,
+    /// When the captured copy was cloned; bounds how stale a
+    /// coalesced capture may get (see `capture_watchdog_memory`).
+    captured_at: Option<Instant>,
+}
 // SAFETY: see the field comment above.
 unsafe impl Send for WatchdogMemory {}
 
 fn watchdog_memory_slot() -> &'static Mutex<WatchdogMemory> {
     static SLOT: std::sync::OnceLock<Mutex<WatchdogMemory>> = std::sync::OnceLock::new();
-    SLOT.get_or_init(|| Mutex::new(WatchdogMemory(None)))
+    SLOT.get_or_init(|| {
+        Mutex::new(WatchdogMemory {
+            memory: None,
+            fingerprint: 0,
+            captured_at: None,
+        })
+    })
 }
 
-fn capture_watchdog_memory(m: &GuestMemory) {
-    if let Ok(mut slot) = watchdog_memory_slot().lock() {
-        // Always refresh the captured copy. The watchdog drains held
-        // batches against this clone and publishes completions into
-        // guest memory through it; a first-capture-only clone goes
-        // stale while work is due, so drained completions land in a
-        // snapshot the guest never sees (the 4200-vs-4226 lost-batch
-        // freeze: held PAGE_DESTINATION batches drained into stale
-        // memory, their guest callbacks never fired, and the
-        // frontend semaphores they post stayed at zero forever).
-        slot.0 = Some(m.clone());
+/// Upper bound on the age of a coalesced watchdog capture: a DS call
+/// arriving at least this long after the last clone always refreshes
+/// it, so byte-level guest changes that no mapping change (and no
+/// Submit) announces can keep a capture stale for at most this long.
+/// 250 ms is far below the 2 s held-batch hold and the poll-release
+/// thresholds, so a watchdog drain always works from a snapshot at
+/// most this old unless the guest has made no DS call at all in the
+/// interval (in which case nothing fresher exists to capture).
+const WATCHDOG_CAPTURE_MAX_AGE: Duration = Duration::from_millis(250);
+
+/// Cheap mapping fingerprint of a guest address space: a mix over
+/// its occupied intervals (region count and bounds only, never the
+/// mapped bytes), so it costs O(regions) instead of the O(bytes)
+/// deep clone it gates. Changes exactly when mappings are added,
+/// removed or resized; plain byte writes into existing mappings are
+/// covered by the forced refresh on Submit (the guest fills its
+/// page lists immediately before submitting) and by the age bound
+/// in `watchdog_capture_due`.
+fn guest_memory_fingerprint(m: &GuestMemory) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET;
+    let mut mix = |value: u64| {
+        hash ^= value;
+        hash = hash.wrapping_mul(PRIME);
+    };
+    for (start, end) in m.occupied_intervals() {
+        mix(start);
+        mix(end);
+    }
+    hash
+}
+
+/// Whether a DS call must refresh the watchdog capture with a fresh
+/// clone. `forced` (Submit, or a poll/Query timed release about to
+/// drain) always refreshes: those calls follow the guest's own
+/// page-list filling in program order, so the clone is current with
+/// the batch it may later have to retry. Otherwise a capture is
+/// refreshed only when it is missing, older than
+/// `WATCHDOG_CAPTURE_MAX_AGE`, or the guest mappings changed since
+/// it was taken. A young capture over unchanged mappings can only
+/// differ from the live space by byte writes made after it was
+/// taken, and any guest path that writes page lists and then relies
+/// on a host-side drain goes through Submit or a timed release
+/// (both forced) or keeps calling DS (age bound) — the coalescing
+/// therefore preserves the freshness the always-refresh capture
+/// was restored for, without paying a full deep clone (every dense
+/// region's bytes) on every enqueue of a multi-thousand-copy burst.
+fn watchdog_capture_due(
+    forced: bool,
+    has_capture: bool,
+    age: Option<Duration>,
+    fingerprint_changed: bool,
+) -> bool {
+    forced
+        || !has_capture
+        || age.is_none_or(|age| age >= WATCHDOG_CAPTURE_MAX_AGE)
+        || fingerprint_changed
+}
+
+fn capture_watchdog_memory(m: &GuestMemory, forced: bool) {
+    let slot_mutex = watchdog_memory_slot();
+    // Decide under the slot lock, clone outside it: the caller holds
+    // the Factory lock (every DS handler does), and the watchdog
+    // drains only under that same lock after locking this slot, so
+    // no drain can take the slot while a capture is in flight.
+    let (due, fingerprint) = {
+        let Ok(slot) = slot_mutex.lock() else {
+            return;
+        };
+        let has_capture = slot.memory.is_some();
+        let age = slot.captured_at.map(|at| at.elapsed());
+        if forced
+            || !has_capture
+            || age.is_none_or(|age| age >= WATCHDOG_CAPTURE_MAX_AGE)
+        {
+            // Refreshing regardless: still record the current
+            // fingerprint so later calls can coalesce against it.
+            // This is O(regions), negligible next to the clone.
+            (true, guest_memory_fingerprint(m))
+        } else {
+            let fingerprint = guest_memory_fingerprint(m);
+            (
+                watchdog_capture_due(
+                    forced,
+                    has_capture,
+                    age,
+                    fingerprint != slot.fingerprint,
+                ),
+                fingerprint,
+            )
+        }
+    };
+    if !due {
+        return;
+    }
+    let cloned = m.clone();
+    if let Ok(mut slot) = slot_mutex.lock() {
+        slot.memory = Some(cloned);
+        slot.fingerprint = fingerprint;
+        slot.captured_at = Some(Instant::now());
+    }
+}
+
+/// Watchdog tick bounds. The tick used to be a fixed 1 s sleep, so a
+/// held batch whose 2 s hold expired just after a tick waited up to
+/// a further second before its completions became visible (and a
+/// deferred lane retry inherited the same quantization) — visible
+/// as `storage_completed` sitting flat for whole seconds while a
+/// parked guest waited. The tick is now adaptive: sleep until the
+/// earliest held-batch expiry, clamped to
+/// [`DS_WATCHDOG_MIN_DELAY`, `DS_WATCHDOG_IDLE_DELAY`]; while a
+/// deferred lane awaits retry use `DS_WATCHDOG_DEFERRED_DELAY`
+/// (a publish-deferred retry re-reads its bounded replay segment,
+/// so its cadence must stay well below a busy loop); with no held
+/// clock and nothing deferred, poll at the idle cadence — one
+/// Factory lock + slot check four times a second, never a spin.
+const DS_WATCHDOG_IDLE_DELAY: Duration = Duration::from_millis(250);
+const DS_WATCHDOG_DEFERRED_DELAY: Duration = Duration::from_millis(200);
+const DS_WATCHDOG_MIN_DELAY: Duration = Duration::from_millis(10);
+
+/// Next watchdog sleep from the earliest held-batch expiry (if
+/// any), whether a deferred lane is pending retry, and `now`.
+/// Pure so the tick policy is testable without a real thread:
+/// deferred work wins (its retry is due immediately, at the
+/// deferred cadence), then the expiry instant clamped into
+/// [min, idle], then the idle cadence when nothing is held.
+fn ds_watchdog_delay(
+    earliest_expiry: Option<Instant>,
+    deferred_pending: bool,
+    now: Instant,
+) -> Duration {
+    if deferred_pending {
+        return DS_WATCHDOG_DEFERRED_DELAY;
+    }
+    match earliest_expiry {
+        None => DS_WATCHDOG_IDLE_DELAY,
+        Some(expiry) => expiry
+            .checked_duration_since(now)
+            .unwrap_or_default()
+            .max(DS_WATCHDOG_MIN_DELAY)
+            .min(DS_WATCHDOG_IDLE_DELAY),
+    }
+}
+
+/// Queues with a deferred drain awaiting watchdog retry that can
+/// actually run: the lane exists and is not closed. (A closed lane was
+/// abort-drained at close; a removed lane has nothing left to drain.)
+/// The watchdog's due filter already requires an open lane, so its
+/// tick cadence and its idle capture-clear gate must use this
+/// eligible set — a stale flag for a gone/closed lane would otherwise
+/// pin the tick at the deferred cadence and block the capture clear
+/// forever, for work that can never run.
+fn ds_open_deferred_queues(f: &Factory) -> Vec<u64> {
+    f.storage_batch
+        .deferred_queues()
+        .into_iter()
+        .filter(|queue| {
+            f.storage_batch
+                .queues
+                .get(queue)
+                .is_some_and(|lane| !lane.closed)
+        })
+        .collect()
+}
+
+/// Forget deferred flags whose lane is gone or closed (see
+/// `ds_open_deferred_queues`): left in place they would keep
+/// `ds_watchdog_delay` at the deferred cadence and the idle capture
+/// clear gated off forever. Pruning only removes flags for lanes the
+/// due filter could never select, so no retryable work is lost; a
+/// lane that later reappears at the same address starts unflagged
+/// (queue creation already forgets any stale flag for its address).
+fn ds_prune_stale_deferred(f: &mut Factory) {
+    let stale: Vec<u64> = f
+        .storage_batch
+        .deferred_queues()
+        .into_iter()
+        .filter(|queue| {
+            !f.storage_batch
+                .queues
+                .get(queue)
+                .is_some_and(|lane| !lane.closed)
+        })
+        .collect();
+    for queue in stale {
+        f.storage_batch.forget_deferred(queue);
     }
 }
 
 /// Spawn the held-batch watchdog once per process (mirroring the
-/// oracle's independent release thread): every second, expire held
-/// PAGE_DESTINATION batches past the hold delay and drain them,
-/// whether or not the guest makes another DS call. The same tick
-/// retries lanes whose last drain ended staging/publish-deferred
-/// (`[DS-DEFER-RETRY]`): a deferred fence/event/marker publication
-/// strands a guest parked INFINITE on that signal, because no
-/// further DS call from it will ever retry the drain. This matters
-/// when the guest main thread parks INFINITE on an event the DS
-/// completion should set: no poll/Query/Enqueue would ever recur
-/// to evaluate the timed release, and the event would never fire.
-/// The thread sleeps (never spins) and lives for the process, as
-/// the oracles' do. One `[DS-HELD-RELEASE] reason=watchdog` line
-/// per held batch.
+/// oracle's independent release thread): on its adaptive tick
+/// (see `ds_watchdog_delay`), expire held PAGE_DESTINATION batches
+/// past the hold delay and drain them, whether or not the guest
+/// makes another DS call. The same tick retries lanes whose last
+/// drain ended staging/publish-deferred (`[DS-DEFER-RETRY]`): a
+/// deferred fence/event/marker publication strands a guest parked
+/// INFINITE on that signal, because no further DS call from it
+/// will ever retry the drain. This matters when the guest main
+/// thread parks INFINITE on an event the DS completion should
+/// set: no poll/Query/Enqueue would ever recur to evaluate the
+/// timed release, and the event would never fire. The thread
+/// sleeps (never spins: every path sleeps at least
+/// `DS_WATCHDOG_MIN_DELAY`, and idle ticks sleep the idle cadence)
+/// and lives for the process, as the oracles' do. One
+/// `[DS-HELD-RELEASE] reason=watchdog` line per held batch.
 fn spawn_held_watchdog(shared: &Arc<Mutex<Factory>>, state: &Arc<super::super::ServicesState>) {
     static WATCHDOG: std::sync::Once = std::sync::Once::new();
     static REPORTED: std::sync::OnceLock<Mutex<std::collections::BTreeSet<(u64, String)>>> =
@@ -963,12 +1374,15 @@ fn spawn_held_watchdog(shared: &Arc<Mutex<Factory>>, state: &Arc<super::super::S
             // and demotes back before the next sleep.
             apply_host_qos(QOS_CLASS_UTILITY);
             let reported = reported;
+            // Adaptive tick (see `ds_watchdog_delay`): recomputed
+            // under the Factory lock on every pass before sleeping.
+            let mut tick_delay = DS_WATCHDOG_IDLE_DELAY;
             loop {
-                std::thread::sleep(Duration::from_secs(1));
+                std::thread::sleep(tick_delay);
                 // Promote-on-wait for the lock+drain section only:
                 // this thread blocks on file workers and on the
                 // Factory mutex while draining, and the guard
-                // restores UTILITY before the next 1 s sleep. The
+                // restores UTILITY before the next sleep. The
                 // marker also classifies worker jobs submitted by
                 // this drain as watchdog-triggered (workers stay
                 // at UTILITY for them; see `DsQosGuard`).
@@ -979,7 +1393,16 @@ fn spawn_held_watchdog(shared: &Arc<Mutex<Factory>>, state: &Arc<super::super::S
                 };
                 let hold = held_page_hold_delay();
                 let now = Instant::now();
-                let deferred = f.storage_batch.deferred_queues();
+                // Deferred flags for lanes that are gone or closed can
+                // never become due (the due filter below requires an
+                // open lane): prune them first so the deferred
+                // cadence and the idle capture-clear gate (R1 fix:
+                // gated on `next_held_expiry` below) only ever see
+                // lanes that can actually be retried. Eligible
+                // deferred lanes are always due, so `due` below
+                // retries them on this same tick.
+                ds_prune_stale_deferred(&mut f);
+                let deferred = ds_open_deferred_queues(&f);
                 let due: Vec<u64> = f
                     .storage_batch
                     .queues
@@ -991,12 +1414,29 @@ fn spawn_held_watchdog(shared: &Arc<Mutex<Factory>>, state: &Arc<super::super::S
                     })
                     .map(|(queue, _)| *queue)
                     .collect();
+                // Recompute the next tick under the lock: deferred
+                // retry cadence, else sleep until the earliest held
+                // expiry (clamped), else the idle cadence.
+                let next_expiry = f.storage_batch.next_held_expiry(hold);
+                tick_delay = ds_watchdog_delay(
+                    next_expiry,
+                    !deferred.is_empty(),
+                    now,
+                );
                 if due.is_empty() {
-                    // No held/deferred work: release the captured
-                    // guest-memory copy instead of retaining gigabytes
-                    // for idle ticks. The next DS call re-captures.
-                    if let Ok(mut slot) = watchdog_memory_slot().lock() {
-                        slot.0 = None;
+                    // No held/deferred work due YET. Release the
+                    // captured guest-memory copy only when no held
+                    // clock is open either: clearing it while a batch
+                    // is held-but-unexpired strands that batch — at
+                    // expiry the watchdog finds due work but no
+                    // capture, and a guest parked INFINITE on the
+                    // fence/event (no further DS call to re-capture)
+                    // waits forever. Clearing is safe only when
+                    // nothing can become due without a new DS call.
+                    if next_expiry.is_none() && deferred.is_empty()
+                        && let Ok(mut slot) = watchdog_memory_slot().lock() {
+                        slot.memory = None;
+                        slot.captured_at = None;
                     }
                     continue;
                 }
@@ -1007,14 +1447,23 @@ fn spawn_held_watchdog(shared: &Arc<Mutex<Factory>>, state: &Arc<super::super::S
                 let mut taken_slot = false;
                 let mut memory = {
                     let Ok(mut slot) = watchdog_memory_slot().lock() else {
+                        tick_delay = DS_WATCHDOG_DEFERRED_DELAY;
                         continue;
                     };
-                    match slot.0.take() {
+                    match slot.memory.take() {
                         Some(m) => {
                             taken_slot = true;
                             m
                         }
-                        None => continue,
+                        None => {
+                            // Work is due but no DS call has captured
+                            // memory yet: retry at the deferred
+                            // cadence, not the minimum tick, so a
+                            // guest parked without any DS call cannot
+                            // turn this into a 100 Hz lock loop.
+                            tick_delay = DS_WATCHDOG_DEFERRED_DELAY;
+                            continue;
+                        }
                     }
                 };
                 let mut drained_any = false;
@@ -1053,12 +1502,13 @@ fn spawn_held_watchdog(shared: &Arc<Mutex<Factory>>, state: &Arc<super::super::S
                     }
                 }
                 // Restore the taken copy for the next tick unless a DS
-                // call re-captured a fresher one meanwhile.
+                // call re-captured a fresher one meanwhile (its
+                // fingerprint/captured_at stay the slot's own).
                 if taken_slot
                     && let Ok(mut slot) = watchdog_memory_slot().lock()
-                    && slot.0.is_none()
+                    && slot.memory.is_none()
                 {
-                    slot.0 = Some(memory);
+                    slot.memory = Some(memory);
                 }
                 if drained_any {
                     service.hooks.signal();
@@ -1073,9 +1523,39 @@ fn spawn_held_watchdog(shared: &Arc<Mutex<Factory>>, state: &Arc<super::super::S
                             .is_some_and(|held| format!("{:?}", held.since) == *batch)
                     });
                 }
+                // Next tick from the post-drain state: a lane still
+                // deferred after this pass retries at the deferred
+                // cadence; a still-held batch sleeps to its expiry.
+                tick_delay = ds_watchdog_delay(
+                    f.storage_batch.next_held_expiry(hold),
+                    !ds_open_deferred_queues(&f).is_empty(),
+                    Instant::now(),
+                );
             }
         });
     });
+}
+
+/// Clone a queued transfer for test fixtures (file sources share
+/// their pinned backing). Local to this file's tests: the drain
+/// module's same-purpose helper is not visible here.
+#[cfg(test)]
+fn ds_test_clone_transfer(transfer: &Transfer) -> Transfer {
+    Transfer {
+        source: match &transfer.source {
+            Source::Memory(ptr) => Source::Memory(*ptr),
+            Source::File(file, offset) => Source::File(Arc::clone(file), *offset),
+        },
+        destination: transfer.destination,
+        input: transfer.input,
+        output: transfer.output,
+        zlib: transfer.zlib,
+        bcpack: transfer.bcpack,
+        intermediate: transfer.intermediate,
+        tag: transfer.tag,
+        page_destination: transfer.page_destination,
+        page_offset: transfer.page_offset,
+    }
 }
 
 #[cfg(test)]
@@ -1272,6 +1752,76 @@ fn ds_status_poll_out_of_range_index_completes_with_invalidarg() {
     let f = shared.lock().unwrap();
     assert_eq!(f.storage_batch.statuses[&2].values, [PENDING, PENDING]);
     assert_eq!(f.storage_batch.queues[&3].commands.len(), 1);
+}
+
+/// Guest-observed bookkeeping behind `[DS-STATUS-OBSERVED]`: a
+/// poll that reads a completed entry records exactly one
+/// observation for that completion epoch (host publication alone
+/// records none), repeat polls record no new one, and re-enqueue
+/// of the entry resets the epoch. The trace line itself is gated
+/// on `XENORA_DS_REQUEST_TRACE` and not asserted here; the
+/// bookkeeping it prints from is.
+#[cfg(test)]
+#[test]
+fn ds_status_observed_once_per_completion_and_reset_on_reenqueue() {
+    let (reg, shared, _service, mut m) = ds_poll_fixture();
+    // Young poll (still PENDING): nothing observed.
+    assert_eq!(
+        ds_poll_invoke(&reg, &mut m, "StatusIsComplete", 2, 0),
+        Ok(0)
+    );
+    {
+        let f = shared.lock().unwrap();
+        assert!(!f.storage_batch.status_observed.contains(&(2, 0)));
+    }
+    // Submit publishes the marker host-side; still unobserved.
+    assert_eq!(ds_poll_invoke(&reg, &mut m, "QueueSubmit", 3, 0), Ok(0));
+    {
+        let f = shared.lock().unwrap();
+        assert_eq!(f.storage_batch.statuses[&2].values, [0, PENDING]);
+        assert!(!f.storage_batch.status_observed.contains(&(2, 0)));
+    }
+    // First completed poll observes it; the next poll does not
+    // count as a new observation.
+    assert_eq!(
+        ds_poll_invoke(&reg, &mut m, "StatusIsComplete", 2, 0),
+        Ok(1)
+    );
+    {
+        let f = shared.lock().unwrap();
+        assert!(f.storage_batch.status_observed.contains(&(2, 0)));
+    }
+    assert_eq!(
+        ds_poll_invoke(&reg, &mut m, "StatusGetHResult", 2, 0),
+        Ok(0)
+    );
+    {
+        let mut f = shared.lock().unwrap();
+        assert!(!f.storage_batch.note_status_observed(2, 0));
+    }
+    // Re-enqueue resets the entry to PENDING and forgets the
+    // observation; the next completion is a new epoch.
+    assert_eq!(
+        ds_poll_invoke(&reg, &mut m, "QueueEnqueueStatus", 3, 2),
+        Ok(0)
+    );
+    {
+        let f = shared.lock().unwrap();
+        assert_eq!(f.storage_batch.statuses[&2].values, [PENDING, PENDING]);
+        assert!(!f.storage_batch.status_observed.contains(&(2, 0)));
+        assert!(matches!(
+            f.storage_batch.queues[&3].commands.front(),
+            Some(Command::Marker(2, 0))
+        ));
+    }
+    assert_eq!(
+        ds_poll_invoke(&reg, &mut m, "StatusIsComplete", 2, 0),
+        Ok(0)
+    );
+    {
+        let f = shared.lock().unwrap();
+        assert!(!f.storage_batch.status_observed.contains(&(2, 0)));
+    }
 }
 
 /// PAGE_DESTINATION requests enqueue as held reads (flagged for the
@@ -1514,7 +2064,7 @@ fn ds_poll_young_with_expired_other_lane_releases_nothing() {
         let mut f = shared.lock().unwrap();
         // Lane 4: one held copy, clock aged past the hold, no marker.
         let transfer = match &f.storage_batch.queues[&3].commands[0] {
-            Command::Copy(transfer) => Transfer { ..clone_transfer(transfer) },
+            Command::Copy(transfer) => Transfer { ..ds_test_clone_transfer(transfer) },
             _ => panic!("fixture front is the held copy"),
         };
         f.storage_batch.queues.insert(
@@ -1960,4 +2510,321 @@ fn ds_poll_release_ms_parse_defaults_to_2000_and_honors_values() {
         parse_ds_poll_release_ms(Some("-5")),
         Duration::from_millis(2000)
     );
+}
+
+/// Watchdog capture coalescing policy: forced calls (Submit and the
+/// about-to-drain releases) always refresh, a missing capture always
+/// refreshes, a capture at/past the age bound always refreshes, and
+/// a mapping change always refreshes — while a young capture over
+/// unchanged mappings (the multi-thousand-enqueue burst shape)
+/// coalesces. The age bound is pinned below the 2 s hold so a
+/// coalesced capture can never approach hold-expiry staleness.
+#[cfg(test)]
+#[test]
+fn ds_watchdog_capture_coalesces_only_young_unchanged_captures() {
+    let young = Duration::from_millis(10);
+    assert!(watchdog_capture_due(true, true, Some(young), false));
+    assert!(watchdog_capture_due(false, false, Some(young), false));
+    assert!(watchdog_capture_due(false, false, None, false));
+    assert!(watchdog_capture_due(
+        false,
+        true,
+        Some(WATCHDOG_CAPTURE_MAX_AGE),
+        false
+    ));
+    assert!(watchdog_capture_due(
+        false,
+        true,
+        Some(WATCHDOG_CAPTURE_MAX_AGE + Duration::from_secs(1)),
+        false
+    ));
+    assert!(watchdog_capture_due(false, true, Some(young), true));
+    assert!(!watchdog_capture_due(false, true, Some(young), false));
+    assert!(!watchdog_capture_due(
+        false,
+        true,
+        Some(WATCHDOG_CAPTURE_MAX_AGE - Duration::from_millis(1)),
+        false
+    ));
+    assert!(WATCHDOG_CAPTURE_MAX_AGE < Duration::from_secs(2));
+}
+
+/// The mapping fingerprint is stable for one address space and
+/// changes when a mapping is added — the exact signal the capture
+/// coalescing refreshes on. Byte writes into existing mappings do
+/// not move it (covered by Submit's forced refresh and the age
+/// bound, per `watchdog_capture_due`).
+#[cfg(test)]
+#[test]
+fn ds_guest_memory_fingerprint_tracks_mapping_changes() {
+    let mut memory = GuestMemory::new();
+    let before = guest_memory_fingerprint(&memory);
+    assert_eq!(guest_memory_fingerprint(&memory), before);
+    memory.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
+    let after_one = guest_memory_fingerprint(&memory);
+    assert_ne!(after_one, before);
+    memory.map_heap_allocation(PROCESS_HEAP, 8192).unwrap();
+    assert_ne!(guest_memory_fingerprint(&memory), after_one);
+}
+
+/// Adaptive watchdog tick policy: idle cadence with nothing held,
+/// deferred cadence while a retry is pending, otherwise sleep to
+/// the earliest expiry clamped to [10 ms, 250 ms] — prompt expiry
+/// (no 1 s quantization) without ever spinning.
+#[cfg(test)]
+#[test]
+fn ds_watchdog_delay_is_adaptive_and_never_spins() {
+    let now = Instant::now();
+    assert_eq!(
+        ds_watchdog_delay(None, false, now),
+        DS_WATCHDOG_IDLE_DELAY
+    );
+    assert_eq!(
+        DS_WATCHDOG_IDLE_DELAY,
+        Duration::from_millis(250)
+    );
+    assert_eq!(
+        ds_watchdog_delay(None, true, now),
+        DS_WATCHDOG_DEFERRED_DELAY
+    );
+    // Deferred wins over a far-future expiry.
+    assert_eq!(
+        ds_watchdog_delay(now.checked_add(Duration::from_secs(30)), true, now),
+        DS_WATCHDOG_DEFERRED_DELAY
+    );
+    // Expiry 5 ms away floors at the minimum tick, not zero.
+    assert_eq!(
+        ds_watchdog_delay(now.checked_add(Duration::from_millis(5)), false, now),
+        DS_WATCHDOG_MIN_DELAY
+    );
+    assert_eq!(DS_WATCHDOG_MIN_DELAY, Duration::from_millis(10));
+    // Expiry already past also floors (the tick finds it due).
+    assert_eq!(
+        ds_watchdog_delay(now.checked_sub(Duration::from_secs(1)), false, now),
+        DS_WATCHDOG_MIN_DELAY
+    );
+    // Distant expiry caps at the idle cadence.
+    assert_eq!(
+        ds_watchdog_delay(now.checked_add(Duration::from_secs(30)), false, now),
+        DS_WATCHDOG_IDLE_DELAY
+    );
+    // Mid-range expiry sleeps (about) until it.
+    let delay = ds_watchdog_delay(
+        now.checked_add(Duration::from_millis(120)),
+        false,
+        now,
+    );
+    assert!(delay > Duration::from_millis(100) && delay <= Duration::from_millis(120));
+}
+
+/// `next_held_expiry` reports the open batch clock's expiry while a
+/// held copy is queued, and nothing once the lane queues none —
+/// the value the adaptive watchdog tick sleeps to.
+#[cfg(test)]
+#[test]
+fn ds_next_held_expiry_tracks_open_batch_clock() {
+    let (_reg, shared, _m, _heap) = ds_held_page_fixture();
+    let hold = Duration::from_secs(2);
+    let f = shared.lock().unwrap();
+    let since = f.storage_batch.held_pages[&3].since;
+    assert_eq!(
+        f.storage_batch.next_held_expiry(hold),
+        since.checked_add(hold)
+    );
+    drop(f);
+    let mut f = shared.lock().unwrap();
+    f.storage_batch
+        .queues
+        .get_mut(&3)
+        .unwrap()
+        .commands
+        .retain(|command| !matches!(command, Command::Copy(_)));
+    assert_eq!(f.storage_batch.next_held_expiry(hold), None);
+}
+
+/// Widened poll release: on the first due poll of an episode (entry 0
+/// polled continuously pending past the threshold), a lane that does
+/// not hold the polled marker drains whole — its held copy, its marker
+/// and a plain copy behind that marker all run, in order — while the
+/// marker lane still drains only through its marker. Entry 1 was
+/// polled young first, so its episode (published by the widened drain)
+/// must be cleared as well.
+#[cfg(test)]
+#[test]
+fn ds_poll_release_widens_to_all_lanes_on_first_due_poll() {
+    let (reg, shared, mut m, heap) = ds_held_page_fixture();
+    {
+        let mut f = shared.lock().unwrap();
+        let held = match &f.storage_batch.queues[&3].commands[0] {
+            Command::Copy(transfer) => ds_test_clone_transfer(transfer),
+            _ => panic!("fixture front is the held copy"),
+        };
+        let plain = Transfer {
+            source: Source::Memory(heap + 0x200),
+            destination: heap + 0x330,
+            input: 4,
+            output: 4,
+            zlib: false,
+            bcpack: 0,
+            intermediate: 0,
+            tag: 9,
+            page_destination: false,
+            page_offset: 0,
+        };
+        f.storage_batch.queues.insert(
+            4,
+            Lane {
+                refs: 1,
+                identity: UNKNOWN,
+                capacity: 8,
+                memory_source: true,
+                priority: 0,
+                name: 0,
+                options: 1,
+                closed: false,
+                bytes: 2 * PENDING_REQUEST_BYTES,
+                first_failure: 0,
+                commands: VecDeque::from([
+                    Command::Copy(held),
+                    Command::Marker(2, 1),
+                    Command::Copy(plain),
+                ]),
+            },
+        );
+        f.storage_batch.note_held_page(4, Instant::now());
+    }
+    // Young polls of both entries execute nothing anywhere.
+    assert_eq!(
+        ds_poll_invoke(&reg, &mut m, "StatusIsComplete", 2, 1),
+        Ok(0)
+    );
+    assert_eq!(
+        ds_poll_invoke(&reg, &mut m, "StatusIsComplete", 2, 0),
+        Ok(0)
+    );
+    assert_eq!(ds_held_destination(&m, heap), [0, 0, 0, 0]);
+    // Age only entry 0's episode past the breaker threshold.
+    shared
+        .lock()
+        .unwrap()
+        .storage_batch
+        .status_polls
+        .get_mut(&(2, 0))
+        .unwrap()
+        .since = Instant::now() - Duration::from_secs(3);
+    assert_eq!(
+        ds_poll_invoke(&reg, &mut m, "StatusIsComplete", 2, 0),
+        Ok(1)
+    );
+    // Marker lane drained through its marker; widened lane drained
+    // whole, including the plain copy behind its marker.
+    assert_eq!(ds_held_destination(&m, heap), *b"abcd");
+    let mut behind_marker = [0u8; 4];
+    m.read_bytes(heap + 0x330, &mut behind_marker).unwrap();
+    assert_eq!(&behind_marker, b"abcd");
+    let f = shared.lock().unwrap();
+    assert_eq!(f.storage_batch.statuses[&2].values, [0, 0]);
+    assert!(f.storage_batch.queues[&3].commands.is_empty());
+    assert!(f.storage_batch.queues[&4].commands.is_empty());
+    assert!(!f.storage_batch.held_pages.contains_key(&4));
+    assert!(!f.storage_batch.status_polls.contains_key(&(2, 1)));
+    assert!(!f.storage_batch.status_polls.contains_key(&(2, 0)));
+}
+
+/// Widening is once per episode, and an aged poll of an entry with no
+/// queued marker anywhere (a phantom status nobody enqueued) still
+/// widens: the held batch on the only lane drains whole on the first
+/// due poll. A re-armed batch is not released by later due polls of
+/// the same still-pending phantom episode — repeat due polls retry
+/// only marker lanes, of which there are none for entry 1.
+#[cfg(test)]
+#[test]
+fn ds_poll_widening_is_once_per_episode_and_covers_phantom_polls() {
+    let (reg, shared, mut m, heap) = ds_held_page_fixture();
+    let held_transfer = {
+        let f = shared.lock().unwrap();
+        match &f.storage_batch.queues[&3].commands[0] {
+            Command::Copy(transfer) => ds_test_clone_transfer(transfer),
+            _ => panic!("fixture front is the held copy"),
+        }
+    };
+    assert_eq!(
+        ds_poll_invoke(&reg, &mut m, "StatusIsComplete", 2, 1),
+        Ok(0)
+    );
+    shared
+        .lock()
+        .unwrap()
+        .storage_batch
+        .status_polls
+        .get_mut(&(2, 1))
+        .unwrap()
+        .since = Instant::now() - Duration::from_secs(3);
+    // First due poll of the phantom episode: entry 1 itself stays
+    // pending, but lane 3 (not a marker lane for entry 1) drained
+    // whole behind the widening.
+    assert_eq!(
+        ds_poll_invoke(&reg, &mut m, "StatusIsComplete", 2, 1),
+        Ok(0)
+    );
+    assert_eq!(ds_held_destination(&m, heap), *b"abcd");
+    {
+        let f = shared.lock().unwrap();
+        assert_eq!(f.storage_batch.statuses[&2].values, [0, PENDING]);
+        assert!(f.storage_batch.queues[&3].commands.is_empty());
+        assert!(f.storage_batch.status_polls[&(2, 1)].reported);
+    }
+    // Re-arm the same batch and poll the phantom again: the episode
+    // is already reported, so no second widening runs.
+    m.write_bytes(heap + 0x300, b"\0\0\0\0").unwrap();
+    {
+        let mut f = shared.lock().unwrap();
+        f.storage_batch.statuses.get_mut(&2).unwrap().values[0] = PENDING;
+        let lane = f.storage_batch.queues.get_mut(&3).unwrap();
+        lane.commands =
+            VecDeque::from([Command::Copy(held_transfer), Command::Marker(2, 0)]);
+        lane.bytes = PENDING_REQUEST_BYTES;
+        f.storage_batch.note_held_page(3, Instant::now());
+    }
+    assert_eq!(
+        ds_poll_invoke(&reg, &mut m, "StatusIsComplete", 2, 1),
+        Ok(0)
+    );
+    assert_eq!(ds_held_destination(&m, heap), [0, 0, 0, 0]);
+    let f = shared.lock().unwrap();
+    assert_eq!(f.storage_batch.statuses[&2].values, [PENDING, PENDING]);
+    assert_eq!(f.storage_batch.queues[&3].commands.len(), 2);
+}
+
+/// Watchdog deferred bookkeeping: flags for lanes that are gone or
+/// closed can never become due, so they are pruned instead of pinning
+/// the adaptive tick at the deferred cadence (and blocking the idle
+/// capture clear) forever; an open lane's flag survives pruning.
+#[cfg(test)]
+#[test]
+fn ds_watchdog_prunes_stale_deferred_flags() {
+    let (_reg, shared, _service, _m) = ds_poll_fixture();
+    let mut f = shared.lock().unwrap();
+    f.storage_batch.queues.insert(
+        4,
+        Lane {
+            refs: 1,
+            identity: UNKNOWN,
+            capacity: 8,
+            memory_source: true,
+            priority: 0,
+            name: 0,
+            options: 1,
+            closed: true,
+            bytes: 0,
+            first_failure: 0,
+            commands: VecDeque::new(),
+        },
+    );
+    for queue in [3, 4, 9] {
+        f.storage_batch.note_deferred_requeue(queue, true);
+    }
+    assert_eq!(ds_open_deferred_queues(&f), vec![3]);
+    ds_prune_stale_deferred(&mut f);
+    assert_eq!(f.storage_batch.deferred_queues(), vec![3]);
 }

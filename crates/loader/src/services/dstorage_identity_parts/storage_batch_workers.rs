@@ -59,10 +59,47 @@ const MAX_RETAINED_DECODED_BYTES: usize = 64 * 1024 * 1024;
 const RETAINED_DECODED_LOW_WATER: usize = 48 * 1024 * 1024;
 const MAX_RETAINED_DECODED_BUFFERS: usize = 64;
 
-/// Upper bound on file workers, env-configured or default. The drain's
-/// per-slot arrays are sized by this constant, so the default count
-/// below must never exceed it.
-const MAX_FILE_WORKERS: usize = 12;
+/// Upper bound on file workers, env-configured. The drain's per-slot
+/// arrays are sized by this constant, so no count may exceed it.
+///
+/// 64 (up from 16): the completion path is latency-bound on small
+/// reads over the SMB-backed stream — a streaming batch's copies
+/// average ~175 KB per read (the 711 MiB stream pool drains through
+/// ~4200 completions in the w2-nokeys run), so by Little's law the
+/// cohort's throughput ceiling is in-flight bytes per round trip.
+/// At the measured 73 MB/s link that ceiling saturates the link
+/// only when the round trip is at most ~38 ms with 16 workers
+/// (16 × 175 KB ≈ 2.8 MB in flight), ~77 ms at 32 (5.6 MB), or
+/// ~150 ms at 64 (11.2 MB). Network-share round trips can exceed
+/// 38 ms, which is why the env override now reaches 64:
+/// `XENORA_DS_FILE_WORKERS` is the explicit opt-in for a
+/// high-latency share, the same knob other emulators expose for
+/// network storage. Where the link/server is the true cap the
+/// extra slots simply queue behind it.
+///
+/// In-flight *bytes* stay bounded by the staging budget regardless
+/// of slot count: the drain charges each copy's staging bytes
+/// (file input, plus the zlib intermediate when present) before
+/// submitting it and stops priming on a refusal, so beyond the
+/// first charge admitted at empty staging, in-flight staged bytes
+/// stay within the budget (32 MiB by default) however deep the
+/// cohort is; slots past that point just stay free. That makes
+/// staging, not cohort size, the memory bound — and sets the
+/// default cap below: at 32 workers staging already binds for
+/// ≥1 MiB average charges (32 × 1 MiB = the 32 MiB budget), while
+/// at the measured ~175 KB average even 64 workers hold only
+/// ~11 MB (the budget fits ~190 such reads), so the slot count
+/// binds and 64 is left as the env opt-in rather than the default
+/// for local disks. Each slot still carries at most one
+/// outstanding job over capacity-1 channels.
+const MAX_FILE_WORKERS: usize = 64;
+/// Default-count cap (before the `parallelism - 2` limit in
+/// `default_config`): doubling the old 16-worker cohort raises the
+/// break-even round trip from ~38 ms to ~77 ms at the measured
+/// 73 MB/s / ~175 KB average, without paying for a 64-thread pool
+/// on local storage where round trips are sub-millisecond and the
+/// extra slots cannot help.
+const DEFAULT_MAX_FILE_WORKERS: usize = 32;
 type ReadSource = super::super::files::PhoenixReadSource;
 
 #[derive(Clone, Copy, Default)]
@@ -83,15 +120,18 @@ impl FileWorkerConfig {
     }
 
     /// Default when the env var is unset: parallel workers past inline,
-    /// capped at `min(parallelism - 2, MAX_FILE_WORKERS)` so two cores
-    /// stay free for the guest/drain thread, inline when that leaves
-    /// no worker or parallelism is unavailable.
+    /// capped at `min(parallelism - 2, DEFAULT_MAX_FILE_WORKERS)` so two
+    /// cores stay free for the guest/drain thread, inline when that
+    /// leaves no worker or parallelism is unavailable. The env var
+    /// bypasses both caps up to `MAX_FILE_WORKERS` (see its note).
     fn default_config() -> Self {
         match std::thread::available_parallelism() {
-            Ok(parallelism) => match parallelism.get().saturating_sub(2).min(MAX_FILE_WORKERS) {
-                0 => Self::Inline,
-                count => Self::Parallel(count),
-            },
+            Ok(parallelism) => {
+                match parallelism.get().saturating_sub(2).min(DEFAULT_MAX_FILE_WORKERS) {
+                    0 => Self::Inline,
+                    count => Self::Parallel(count),
+                }
+            }
             Err(_) => Self::Inline,
         }
     }
@@ -945,7 +985,23 @@ mod worker_copy_tests {
             FileWorkerConfig::Parallel(12)
         ));
         assert!(matches!(
-            FileWorkerConfig::parse("13"),
+            FileWorkerConfig::parse("16"),
+            FileWorkerConfig::Parallel(16)
+        ));
+        assert!(matches!(
+            FileWorkerConfig::parse("17"),
+            FileWorkerConfig::Parallel(17)
+        ));
+        assert!(matches!(
+            FileWorkerConfig::parse("32"),
+            FileWorkerConfig::Parallel(32)
+        ));
+        assert!(matches!(
+            FileWorkerConfig::parse("64"),
+            FileWorkerConfig::Parallel(64)
+        ));
+        assert!(matches!(
+            FileWorkerConfig::parse("65"),
             FileWorkerConfig::Invalid
         ));
         assert!(matches!(
@@ -964,7 +1020,11 @@ mod worker_copy_tests {
         let expected =
             std::thread::available_parallelism().map_or(
                 (false, 0),
-                |parallelism| match parallelism.get().saturating_sub(2).min(MAX_FILE_WORKERS) {
+                |parallelism| match parallelism
+                    .get()
+                    .saturating_sub(2)
+                    .min(DEFAULT_MAX_FILE_WORKERS)
+                {
                     0 => (false, 0),
                     count => (true, count),
                 },

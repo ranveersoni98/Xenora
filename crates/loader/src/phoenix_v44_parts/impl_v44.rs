@@ -2893,6 +2893,7 @@ impl GraphicsContext {
                 depth_state: plan.depth_state,
                 stencil: plan.stencil,
                 stencil_reference: st.stencil_reference,
+                retained_target: None,
             })
         };
         let render = |initial: Option<&[u8]>| {
@@ -2951,6 +2952,7 @@ impl GraphicsContext {
                         depth_state: plan.depth_state,
                         stencil: plan.stencil,
                         stencil_reference,
+                        retained_target: None,
                     })
                     .map_err(|e| {
                         Self::phoenix_v44_postconst_fail_trace(

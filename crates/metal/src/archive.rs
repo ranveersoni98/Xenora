@@ -9,7 +9,7 @@
 //! `MTL_SHADER_VALIDATION` mode matching so cached pipelines never silently
 //! cross validation configurations.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,9 +21,9 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSString, NSURL};
 use objc2_metal::{
-    MTLBinaryArchive, MTLBinaryArchiveDescriptor, MTLComputePipelineDescriptor,
-    MTLComputePipelineState, MTLDevice, MTLFunction, MTLPipelineOption,
-    MTLRenderPipelineDescriptor,
+    MTLBinaryArchive, MTLBinaryArchiveDescriptor, MTLCompileOptions, MTLComputePipelineDescriptor,
+    MTLComputePipelineState, MTLDevice, MTLFunction, MTLFunctionType, MTLLibrary,
+    MTLPipelineOption, MTLRenderPipelineDescriptor,
 };
 
 use crate::compute::MetalError;
@@ -147,6 +147,91 @@ pub(crate) fn binary_archive_autosave_disabled() -> bool {
     static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *DISABLED.get_or_init(|| std::env::var("XENORA_BINARY_ARCHIVE_AUTOSAVE").as_deref() == Ok("0"))
 }
+
+/// Minimum wall-clock interval between two periodic (render) autosave
+/// enqueues for one shard lineage (local Xenora policy bound, not an
+/// Apple limit). The count interval ([`RENDER_ARCHIVE_AUTOSAVE_EVERY_ADDS`])
+/// alone does not bound the *rate* of whole-shard serializations: during a
+/// fast archive-hit enumeration 512 harvests can land in milliseconds, and
+/// each completed cycle -- writer serialize of the whole shard file plus
+/// the reopen-on-collect -- can immediately re-arm the next one, so the
+/// single writer thread would serialize shards back-to-back for the whole
+/// enumeration at default QoS. The floor debounces that to at most one
+/// periodic enqueue per second per shard; a harvest that crosses the
+/// count interval inside the window simply retries on a later harvest
+/// once the window opens (the recorded count is not reset by the skip).
+/// The crash-loss bound therefore becomes the later of the count interval
+/// and this floor, per shard. Finish-time saves and the idle trim path
+/// do not pass through this debounce.
+const RENDER_ARCHIVE_AUTOSAVE_MIN_INTERVAL_MS: u64 = 1000;
+
+/// Process-start instant anchoring the periodic-save debounce clock.
+static ARCHIVE_PROCESS_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// Milliseconds since process start on the debounce clock. Monotonic
+/// (`Instant`); the first call latches the anchor.
+fn archive_now_ms() -> u64 {
+    let start = ARCHIVE_PROCESS_START.get_or_init(Instant::now);
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Whether the periodic-save debounce window has opened: never enqueued
+/// (`last_enqueue_ms == 0`) is always due, otherwise at least
+/// [`RENDER_ARCHIVE_AUTOSAVE_MIN_INTERVAL_MS`] must have elapsed. A
+/// backwards/corrupt reading (`now_ms < last_enqueue_ms`) is not due --
+/// the next harvest retries once the clock passes the stamp.
+fn periodic_save_debounce_due(last_enqueue_ms: u64, now_ms: u64) -> bool {
+    last_enqueue_ms == 0
+        || now_ms.saturating_sub(last_enqueue_ms) >= RENDER_ARCHIVE_AUTOSAVE_MIN_INTERVAL_MS
+}
+
+/// Apple's `QOS_CLASS_UTILITY` raw value (`<sys/qos.h>`), mirroring the
+/// loader's `tasks::QOS_CLASS_UTILITY` spelling so no libc QoS binding is
+/// needed in this crate.
+#[allow(dead_code)]
+const ARCHIVE_WRITER_QOS_UTILITY: u32 = 0x11;
+
+/// Whether the archive writer thread keeps its inherited QoS, for one raw
+/// `XENORA_HOST_QOS` value (mirrors the loader's host-QoS opt-out: only
+/// `"0"` disables the lowering).
+fn archive_writer_qos_keeping_from(var: Option<&str>) -> bool {
+    var == Some("0")
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+unsafe extern "C" {
+    // Available since macOS 10.10; `qos_class_t` is an unsigned int.
+    fn pthread_set_qos_class_self_np(
+        qos_class: u32,
+        relative_priority: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+}
+
+/// Lowers the archive writer thread to UTILITY QoS (macOS ARM64 only;
+/// no-op elsewhere, and under `XENORA_HOST_QOS=0`). The writer serializes
+/// whole shard files (observed 14-18 MiB per shard in the live cache) and
+/// `sync_all`s them while holding the shard lock; it is pure background
+/// persistence, so it must never compete at default QoS with the guest,
+/// submitter, present, or PSO-prewarm threads during an enumeration.
+/// UTILITY placement only delays the write when those threads need the
+/// cores first. Called once at the top of the writer loop; the thread
+/// only ever runs this loop, so no demotion/restore is needed.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn apply_archive_writer_qos() {
+    static KEEPING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let keeping = *KEEPING.get_or_init(|| {
+        archive_writer_qos_keeping_from(std::env::var("XENORA_HOST_QOS").ok().as_deref())
+    });
+    if !keeping {
+        // SAFETY: the symbol is in libSystem on macOS 10.10+ and takes
+        // the calling thread's QoS class plus a relative priority of 0.
+        let _ = unsafe { pthread_set_qos_class_self_np(ARCHIVE_WRITER_QOS_UTILITY, 0) };
+    }
+}
+
+/// No-op counterpart of the macOS ARM64 writer-QoS helper.
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+fn apply_archive_writer_qos() {}
 
 /// Default number of pipeline builds that may compile from source
 /// (archive miss) concurrently. Local Xenora policy bound, mirroring the
@@ -304,6 +389,738 @@ pub(crate) fn with_serial_library_compile<T>(compile: impl FnOnce() -> T) -> T {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     compile()
+}
+
+// ---- Hashed library cache: in-memory warm hits and persisted metallibs ----
+//
+// `compile_library` (see `compute_parts/core_dispatch.rs`) memoizes compiled
+// `MTLLibrary` objects. The legacy memo key (`LibraryCacheKey` in
+// `compute.rs`) embeds the full MSL source text, so every lookup cloned the
+// whole source into a fresh key just to hash it again. The hashed path below
+// replaces that with a streaming SHA-256 over the source plus the scalar
+// compile-option fields: the key is 32 bytes, nothing retains source text,
+// and the same digest names a persisted metallib on disk.
+//
+// Persisted metallibs use the one public serialization Metal offers for
+// compiled code: a `MTLBinaryArchive` holding every function of the library
+// (kernel functions via a compute descriptor, vertex/fragment via a render
+// descriptor), serialized with `serializeToURL` through the same atomic
+// temp-file + sync + rename discipline as the pipeline shards
+// ([`PipelineBinaryArchive::save_to_path`]). Measured on device (see the
+// probe-rooted tests below), such a serialized archive loads back through
+// `newLibraryWithURL:error:` as an ordinary `MTLLibrary` whose functions
+// create working pipelines. That load path never touches the serial
+// library-compile gate above: only a true cold `newLibraryWithSource`
+// (no memory hit, no verified disk hit) takes the gate, fail-closed as
+// before (the gate has no timeout fallback; a cold compile blocks on it
+// rather than ever compiling in parallel).
+//
+// Only option shapes whose full varying input the digest captures are
+// eligible ([`library_options_cache_eligible`]): the sole in-tree
+// `MTLCompileOptions` factory (`compile_options`) plus nil preprocessor
+// macros / install name / dynamic-library dependencies. Anything else keeps
+// the legacy full-source key path unchanged.
+
+/// Kill switch for the persisted library cache, latched on first use
+/// (`XENORA_LIBRARY_CACHE=0` disables disk stores and disk loads; the hashed
+/// in-memory cache is unaffected). Mirrors the binary-archive switches.
+pub(crate) fn library_disk_cache_disabled() -> bool {
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DISABLED.get_or_init(|| std::env::var("XENORA_LIBRARY_CACHE").as_deref() == Ok("0"))
+}
+
+/// Streaming SHA-256 (FIPS 180-4), implemented here because the crate has no
+/// hash dependency and `Cargo.toml` is outside this change's scope. Only the
+/// one-shot/update/finalize surface the library cache id needs. Correctness
+/// is pinned by the published test vectors in this module's tests.
+struct Sha256 {
+    state: [u32; 8],
+    block: [u8; 64],
+    block_len: usize,
+    total_len: u64,
+}
+
+const SHA256_INITIAL_STATE: [u32; 8] = [
+    0x6a09_e667,
+    0xbb67_ae85,
+    0x3c6e_f372,
+    0xa54f_f53a,
+    0x510e_527f,
+    0x9b05_688c,
+    0x1f83_d9ab,
+    0x5be0_cd19,
+];
+
+const SHA256_ROUND_CONSTANTS: [u32; 64] = [
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bc_b5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
+    0xc671_78f2,
+];
+
+impl Sha256 {
+    fn new() -> Self {
+        Self {
+            state: SHA256_INITIAL_STATE,
+            block: [0; 64],
+            block_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.block_len > 0 {
+            let take = (64 - self.block_len).min(data.len());
+            self.block[self.block_len..self.block_len + take].copy_from_slice(&data[..take]);
+            self.block_len += take;
+            data = &data[take..];
+            if self.block_len == 64 {
+                let block = self.block;
+                self.compress(&block);
+                self.block_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let (chunk, rest) = data.split_at(64);
+            let mut block = [0u8; 64];
+            block.copy_from_slice(chunk);
+            self.compress(&block);
+            data = rest;
+        }
+        if !data.is_empty() {
+            self.block[..data.len()].copy_from_slice(data);
+            self.block_len = data.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.update(&[0x80]);
+        while self.block_len != 56 {
+            self.update(&[0]);
+        }
+        self.update(&bit_len.to_be_bytes());
+        debug_assert_eq!(self.block_len, 0);
+        let mut digest = [0u8; 32];
+        for (index, word) in self.state.iter().enumerate() {
+            digest[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        digest
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for index in 0..16 {
+            w[index] = u32::from_be_bytes([
+                block[index * 4],
+                block[index * 4 + 1],
+                block[index * 4 + 2],
+                block[index * 4 + 3],
+            ]);
+        }
+        for index in 16..64 {
+            let s0 = w[index - 15].rotate_right(7)
+                ^ w[index - 15].rotate_right(18)
+                ^ (w[index - 15] >> 3);
+            let s1 = w[index - 2].rotate_right(17)
+                ^ w[index - 2].rotate_right(19)
+                ^ (w[index - 2] >> 10);
+            w[index] = w[index - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[index - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h) = (
+            self.state[0],
+            self.state[1],
+            self.state[2],
+            self.state[3],
+            self.state[4],
+            self.state[5],
+            self.state[6],
+            self.state[7],
+        );
+        for index in 0..64 {
+            let sum1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let choice = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(sum1)
+                .wrapping_add(choice)
+                .wrapping_add(SHA256_ROUND_CONSTANTS[index])
+                .wrapping_add(w[index]);
+            let sum0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let majority = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = sum0.wrapping_add(majority);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+        self.state[4] = self.state[4].wrapping_add(e);
+        self.state[5] = self.state[5].wrapping_add(f);
+        self.state[6] = self.state[6].wrapping_add(g);
+        self.state[7] = self.state[7].wrapping_add(h);
+    }
+}
+
+/// Content identity of one compiled library: SHA-256 over a domain tag, the
+/// source length and bytes, every scalar compile-option field read back from
+/// the `MTLCompileOptions` in use, and the latched shader-validation mode
+/// (pipeline/archive state rather than a library option, included so a
+/// metallib persisted under one validation mode is never served under the
+/// other even when both share one cache directory). 32 bytes replace the
+/// full source text in every hashed-path key and file name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct LibraryCacheId([u8; 32]);
+
+impl LibraryCacheId {
+    fn hex(self) -> String {
+        let mut text = String::with_capacity(64);
+        for byte in self.0 {
+            text.push_str(&format!("{byte:02x}"));
+        }
+        text
+    }
+}
+
+/// Whether `options` carries only state the [`library_cache_id`] digest
+/// captures. Preprocessor macros and an install name vary the compilation
+/// result but are not digested field by field, so either makes the options
+/// ineligible for the hashed path; the caller keeps the legacy full-source
+/// key for those. Dynamic-library dependency linking (`MTLCompileOptions
+/// .libraries`) needs a dynamic-typed compile with an install name, so
+/// requiring the executable type here also excludes it (the typed accessor
+/// itself is behind an objc2 feature this crate does not enable). The sole
+/// in-tree factory (`compile_options`) sets none of them.
+pub(crate) fn library_options_cache_eligible(options: &MTLCompileOptions) -> bool {
+    options.preprocessorMacros().is_none()
+        && options.installName().is_none()
+        && options.libraryType() == objc2_metal::MTLLibraryType::Executable
+}
+
+/// Streams `source` and the scalar compile-option fields of `options` into
+/// the library's content id. No source clone: the digest consumes the
+/// borrowed text in place. Callers gate on
+/// [`library_options_cache_eligible`] first.
+pub(crate) fn library_cache_id(source: &str, options: &MTLCompileOptions) -> LibraryCacheId {
+    let mut hasher = Sha256::new();
+    hasher.update(b"xenora-metal-library-v1\0");
+    hasher.update(&(source.len() as u64).to_le_bytes());
+    hasher.update(source.as_bytes());
+    hasher.update(&options.mathMode().0.to_le_bytes());
+    hasher.update(&options.mathFloatingPointFunctions().0.to_le_bytes());
+    hasher.update(&(options.languageVersion().0 as u64).to_le_bytes());
+    hasher.update(&options.libraryType().0.to_le_bytes());
+    hasher.update(&options.optimizationLevel().0.to_le_bytes());
+    hasher.update(&options.compileSymbolVisibility().0.to_le_bytes());
+    // The deprecated `fastMathEnabled` toggle is deliberately not fed: it is
+    // the legacy view of the same state `mathMode` captures above.
+    hasher.update(&[u8::from(options.preserveInvariance())]);
+    hasher.update(&[u8::from(current_shader_validation())]);
+    LibraryCacheId(hasher.finalize())
+}
+
+/// Telemetry for the hashed library cache (process-global counters).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LibraryCacheStats {
+    /// Warm hits in the hashed in-memory cache (no compile, no gate).
+    pub memory_hits: u64,
+    /// Verified loads of a persisted metallib (no compile, no gate).
+    pub disk_hits: u64,
+    /// Disk lookups with no metallib present (cold compile follows).
+    pub disk_misses: u64,
+    /// Disk entries present but unusable (bad/missing manifest, load
+    /// failure, name mismatch); a cold compile follows and overwrites.
+    pub disk_invalid: u64,
+    /// Persisted metallibs installed after a cold compile.
+    pub disk_stores: u64,
+    /// Persist attempts that failed; the compiled library was still
+    /// returned and memoized in memory, so this loses persistence only.
+    pub disk_store_failures: u64,
+}
+
+struct LibraryCacheCounters {
+    memory_hits: AtomicU64,
+    disk_hits: AtomicU64,
+    disk_misses: AtomicU64,
+    disk_invalid: AtomicU64,
+    disk_stores: AtomicU64,
+    disk_store_failures: AtomicU64,
+}
+
+static LIBRARY_CACHE_COUNTERS: LibraryCacheCounters = LibraryCacheCounters {
+    memory_hits: AtomicU64::new(0),
+    disk_hits: AtomicU64::new(0),
+    disk_misses: AtomicU64::new(0),
+    disk_invalid: AtomicU64::new(0),
+    disk_stores: AtomicU64::new(0),
+    disk_store_failures: AtomicU64::new(0),
+};
+
+pub(crate) fn library_cache_stats() -> LibraryCacheStats {
+    LibraryCacheStats {
+        memory_hits: LIBRARY_CACHE_COUNTERS.memory_hits.load(Ordering::Relaxed),
+        disk_hits: LIBRARY_CACHE_COUNTERS.disk_hits.load(Ordering::Relaxed),
+        disk_misses: LIBRARY_CACHE_COUNTERS.disk_misses.load(Ordering::Relaxed),
+        disk_invalid: LIBRARY_CACHE_COUNTERS.disk_invalid.load(Ordering::Relaxed),
+        disk_stores: LIBRARY_CACHE_COUNTERS.disk_stores.load(Ordering::Relaxed),
+        disk_store_failures: LIBRARY_CACHE_COUNTERS
+            .disk_store_failures
+            .load(Ordering::Relaxed),
+    }
+}
+
+/// Upper bound on hashed in-memory library entries, mirroring the legacy
+/// cache's `MAX_CACHED_LIBRARIES` insertion bound (no eviction): past it,
+/// libraries stay served by their disk entry or recompile, exactly as the
+/// legacy cache stops inserting. No byte budget is needed beside the count:
+/// hashed keys retain no source text (32 bytes each), unlike the legacy key.
+const MAX_HASHED_LIBRARIES: usize = 256;
+
+fn hashed_libraries() -> &'static std::sync::Mutex<
+    HashMap<(u64, LibraryCacheId), Retained<ProtocolObject<dyn MTLLibrary>>>,
+> {
+    static LIBRARIES: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<(u64, LibraryCacheId), Retained<ProtocolObject<dyn MTLLibrary>>>>,
+    > = std::sync::OnceLock::new();
+    LIBRARIES.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Warm hashed-memory lookup scoped by `device_registry_id`
+/// (`MTLDevice.registryID`, unique per GPU across wrappers), so a library
+/// compiled on one device is never handed to another. The lock is held only
+/// to clone the `Retained` handle out; no compile and no serial gate.
+pub(crate) fn hashed_library_memory_hit(
+    device_registry_id: u64,
+    id: &LibraryCacheId,
+) -> Option<Retained<ProtocolObject<dyn MTLLibrary>>> {
+    let cache = hashed_libraries()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let hit = cache.get(&(device_registry_id, *id)).cloned();
+    if hit.is_some() {
+        LIBRARY_CACHE_COUNTERS
+            .memory_hits
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    hit
+}
+
+/// Inserts `library` into the hashed in-memory cache unless the bound is
+/// reached (existing entries are never displaced, mirroring the legacy
+/// cache). An existing entry for the same key wins.
+pub(crate) fn store_hashed_library(
+    device_registry_id: u64,
+    id: &LibraryCacheId,
+    library: &Retained<ProtocolObject<dyn MTLLibrary>>,
+) {
+    let mut cache = hashed_libraries()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = (device_registry_id, *id);
+    if cache.contains_key(&key) {
+        return;
+    }
+    if cache.len() >= MAX_HASHED_LIBRARIES {
+        return;
+    }
+    cache.insert(key, Retained::clone(library));
+}
+
+/// Subdirectory name, under the binary-archive root, holding persisted
+/// library metallibs. The root itself is the parent directory of the
+/// attached archive shards (the runner's identity directory, which already
+/// namespaces device, macOS version, and shader-validation mode), so library
+/// entries inherit those conventions instead of inventing a parallel one.
+pub(crate) const LIBRARY_CACHE_DIR_NAME: &str = "libraries";
+
+/// Persisted-library directory derived from one attached shard's save path:
+/// `<shard parent>/libraries`. `None` when the shard path has no usable
+/// parent (a bare relative file name) -- the disk cache then stays off
+/// rather than writing into an implicit current-directory-relative root.
+pub(crate) fn library_cache_dir_from_save_path(shard_path: &Path) -> Option<PathBuf> {
+    let parent = shard_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())?;
+    Some(parent.join(LIBRARY_CACHE_DIR_NAME))
+}
+
+pub(crate) fn library_metallib_path(cache_dir: &Path, id: &LibraryCacheId) -> PathBuf {
+    cache_dir.join(format!("{}.metallib", id.hex()))
+}
+
+pub(crate) fn library_manifest_path(cache_dir: &Path, id: &LibraryCacheId) -> PathBuf {
+    cache_dir.join(format!("{}.funcs", id.hex()))
+}
+
+/// Upper bound on a function-name manifest (names are MSL identifiers; the
+/// cap only refuses absurd/corrupt files before reading them whole).
+const MAX_LIBRARY_MANIFEST_BYTES: u64 = 1024 * 1024;
+
+/// Sorted function names of `library`, for manifests and comparisons.
+fn sorted_library_function_names(library: &ProtocolObject<dyn MTLLibrary>) -> Vec<String> {
+    let mut names: Vec<String> = library
+        .functionNames()
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Atomically installs the sorted-names manifest at `path` (sibling temp
+/// file, `sync_all`, rename, best-effort parent-dir sync -- the same
+/// discipline as archive serialization). The parent directory must exist.
+fn write_library_manifest(path: &Path, names: &[String]) -> Result<(), MetalError> {
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .ok_or_else(|| {
+            MetalError::new(
+                "write_library_manifest",
+                "manifest path must name a directory",
+            )
+        })?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            MetalError::new(
+                "write_library_manifest",
+                "manifest file name must be valid UTF-8",
+            )
+        })?;
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    if fs::symlink_metadata(&temp_path).is_ok() {
+        return Err(MetalError::new(
+            "write_library_manifest",
+            "temporary manifest path already exists",
+        ));
+    }
+    let mut contents = String::new();
+    for name in names {
+        contents.push_str(name);
+        contents.push('\n');
+    }
+    fs::write(&temp_path, &contents).map_err(|error| {
+        MetalError::new(
+            "write_library_manifest",
+            format!("failed to write manifest temp file: {error}"),
+        )
+    })?;
+    if let Err(error) = fs::OpenOptions::new()
+        .write(true)
+        .open(&temp_path)
+        .and_then(|file| file.sync_all())
+    {
+        let _ = fs::remove_file(&temp_path);
+        return Err(MetalError::new(
+            "write_library_manifest",
+            format!("failed to sync manifest temp file: {error}"),
+        ));
+    }
+    fs::rename(&temp_path, path).map_err(|error| {
+        let _ = fs::remove_file(&temp_path);
+        MetalError::new(
+            "write_library_manifest",
+            format!("failed to install manifest: {error}"),
+        )
+    })?;
+    sync_parent_dir_best_effort(parent);
+    Ok(())
+}
+
+fn read_library_manifest(path: &Path) -> Result<Vec<String>, MetalError> {
+    let meta = inspect_leaf_path(path, "read_library_manifest")?
+        .ok_or_else(|| MetalError::new("read_library_manifest", "manifest file does not exist"))?;
+    if meta.len() > MAX_LIBRARY_MANIFEST_BYTES {
+        return Err(MetalError::new(
+            "read_library_manifest",
+            format!(
+                "manifest file ({} bytes) exceeds {}-byte bound",
+                meta.len(),
+                MAX_LIBRARY_MANIFEST_BYTES
+            ),
+        ));
+    }
+    let contents = fs::read_to_string(path).map_err(|error| {
+        MetalError::new(
+            "read_library_manifest",
+            format!("failed to read manifest: {error}"),
+        )
+    })?;
+    Ok(contents.lines().map(str::to_string).collect())
+}
+
+/// Whether the manifest at `manifest_path` lists exactly `loaded_names`
+/// (order-insensitive). Any read failure is a mismatch: a metallib whose
+/// function set cannot be proven complete is never served.
+fn library_manifest_matches(manifest_path: &Path, loaded_names: &[String]) -> bool {
+    let Ok(mut expected) = read_library_manifest(manifest_path) else {
+        return false;
+    };
+    let mut loaded = loaded_names.to_vec();
+    expected.sort();
+    loaded.sort();
+    expected == loaded
+}
+
+/// Persists every function of `library` as a loadable metallib at
+/// `metallib_path` plus its function-name manifest at `manifest_path`.
+///
+/// Builds a fresh `MTLBinaryArchive`, adds each kernel function through a
+/// compute descriptor and each vertex/fragment function through a render
+/// descriptor, writes the manifest first (so a metallib can never be
+/// installed without one), then serializes the archive atomically via
+/// [`PipelineBinaryArchive::save_to_path`]. Any function of an unsupported
+/// type (visible/intersection/mesh/object), a missing function handle, or a
+/// failed add aborts the whole persist: a partial metallib must never be
+/// installed, because a later warm load would serve a library missing
+/// entries. Returns the installed byte length, or 0 when the library has no
+/// functions (nothing to serialize; no files are written). Callers treat an
+/// error as lost persistence only -- the library has already compiled and
+/// been returned to its caller.
+pub(crate) fn persist_library_metallib(
+    device: &ProtocolObject<dyn MTLDevice>,
+    library: &ProtocolObject<dyn MTLLibrary>,
+    metallib_path: &Path,
+    manifest_path: &Path,
+) -> Result<u64, MetalError> {
+    let names = sorted_library_function_names(library);
+    if names.is_empty() {
+        return Ok(0);
+    }
+    let parent = metallib_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .ok_or_else(|| {
+            MetalError::new(
+                "persist_library_metallib",
+                "metallib path must name a directory",
+            )
+        })?;
+    fs::create_dir_all(parent).map_err(|error| {
+        MetalError::new(
+            "persist_library_metallib",
+            format!("failed to create library cache directory: {error}"),
+        )
+    })?;
+    let outcome = (|| -> Result<u64, MetalError> {
+        let mut archive = PipelineBinaryArchive::create_empty(device)?;
+        // Classify first. Render functions must be added as
+        // vertex+fragment pairs in ONE descriptor:
+        // addRenderPipelineFunctionsWithDescriptor validates the
+        // descriptor as a render pipeline, and a fragment-only (or
+        // vertex-only) descriptor aborts Metal validation with
+        // "vertexFunction must not be nil" instead of returning an
+        // error. Unpaired render functions are skipped (and left
+        // out of the manifest) rather than added alone.
+        let mut kernels: Vec<(String, Retained<ProtocolObject<dyn MTLFunction>>)> = Vec::new();
+        let mut vertices: Vec<(String, Retained<ProtocolObject<dyn MTLFunction>>)> = Vec::new();
+        let mut fragments: Vec<(String, Retained<ProtocolObject<dyn MTLFunction>>)> = Vec::new();
+        for name in &names {
+            let function = library
+                .newFunctionWithName(&NSString::from_str(name))
+                .ok_or_else(|| {
+                    MetalError::new(
+                        "persist_library_metallib",
+                        format!("library function {name} vanished before persist"),
+                    )
+                })?;
+            match function.functionType() {
+                MTLFunctionType::Kernel => kernels.push((name.clone(), function)),
+                MTLFunctionType::Vertex => vertices.push((name.clone(), function)),
+                MTLFunctionType::Fragment => fragments.push((name.clone(), function)),
+                other => {
+                    return Err(MetalError::new(
+                        "persist_library_metallib",
+                        format!(
+                            "function {name} has unsupported type {other:?} for metallib persist; \
+                             skipping persistence for this library"
+                        ),
+                    ));
+                }
+            }
+        }
+        let mut added: Vec<String> = Vec::new();
+        for (name, function) in &kernels {
+            archive.add_compute_function(function)?;
+            added.push(name.clone());
+        }
+        let pairs = vertices.len().min(fragments.len());
+        for i in 0..pairs {
+            let descriptor = MTLRenderPipelineDescriptor::new();
+            descriptor.setVertexFunction(Some(&vertices[i].1));
+            descriptor.setFragmentFunction(Some(&fragments[i].1));
+            archive.add_render_pipeline_functions(&descriptor)?;
+            added.push(vertices[i].0.clone());
+            added.push(fragments[i].0.clone());
+        }
+        added.sort();
+        // Manifest first: a crash after this point leaves at most a
+        // manifest without a metallib (a clean miss), never the reverse.
+        // The manifest lists exactly the functions added above.
+        write_library_manifest(manifest_path, &added)?;
+        let written = archive.save_to_path(metallib_path)?;
+        if written == 0 {
+            let _ = fs::remove_file(manifest_path);
+        }
+        Ok(written)
+    })();
+    match outcome {
+        Ok(written) if written > 0 => {
+            LIBRARY_CACHE_COUNTERS
+                .disk_stores
+                .fetch_add(1, Ordering::Relaxed);
+            Ok(written)
+        }
+        Ok(written) => Ok(written),
+        Err(error) => {
+            LIBRARY_CACHE_COUNTERS
+                .disk_store_failures
+                .fetch_add(1, Ordering::Relaxed);
+            Err(error)
+        }
+    }
+}
+
+/// Outcome of a persisted-metallib lookup. `Miss` (no file) and `Invalid`
+/// (file present but unusable) both fall through to a cold compile; the
+/// distinction exists for telemetry and tests.
+pub(crate) enum CachedLibraryLoad {
+    Hit(Retained<ProtocolObject<dyn MTLLibrary>>),
+    Miss,
+    Invalid(String),
+}
+
+/// Loads and verifies the persisted metallib for one content id: leaf/size
+/// validation (symlink refusal, [`MAX_ARCHIVE_BYTES`] cap, non-empty) on
+/// both files, `newLibraryWithURL:error:` load, and an exact function-name
+/// match against the manifest. Never touches the serial library-compile
+/// gate: loading compiled code is not a source compile.
+pub(crate) fn load_cached_library(
+    device: &ProtocolObject<dyn MTLDevice>,
+    cache_dir: &Path,
+    id: &LibraryCacheId,
+) -> CachedLibraryLoad {
+    let metallib_path = library_metallib_path(cache_dir, id);
+    let manifest_path = library_manifest_path(cache_dir, id);
+    let invalid = |detail: String| {
+        LIBRARY_CACHE_COUNTERS
+            .disk_invalid
+            .fetch_add(1, Ordering::Relaxed);
+        CachedLibraryLoad::Invalid(detail)
+    };
+    let metallib_meta = match inspect_leaf_path(&metallib_path, "load_cached_library") {
+        Ok(Some(meta)) => meta,
+        Ok(None) => {
+            LIBRARY_CACHE_COUNTERS
+                .disk_misses
+                .fetch_add(1, Ordering::Relaxed);
+            return CachedLibraryLoad::Miss;
+        }
+        Err(error) => return invalid(error.detail),
+    };
+    if metallib_meta.len() == 0 || metallib_meta.len() > MAX_ARCHIVE_BYTES {
+        return invalid(format!(
+            "persisted metallib size {} outside 1..={MAX_ARCHIVE_BYTES} bytes",
+            metallib_meta.len()
+        ));
+    }
+    let library = match autoreleasepool(|_| {
+        let url = match path_to_file_url(&metallib_path, "load_cached_library") {
+            Ok(url) => url,
+            Err(error) => return Err(error.detail),
+        };
+        device
+            .newLibraryWithURL_error(&url)
+            .map_err(|error| error.localizedDescription().to_string())
+    }) {
+        Ok(library) => library,
+        Err(detail) => return invalid(format!("newLibraryWithURL failed: {detail}")),
+    };
+    let loaded_names = sorted_library_function_names(&library);
+    if loaded_names.is_empty() {
+        return invalid("persisted metallib exposes no functions".to_string());
+    }
+    if !library_manifest_matches(&manifest_path, &loaded_names) {
+        return invalid("persisted metallib function names do not match its manifest".to_string());
+    }
+    LIBRARY_CACHE_COUNTERS
+        .disk_hits
+        .fetch_add(1, Ordering::Relaxed);
+    CachedLibraryLoad::Hit(library)
 }
 
 /// Maximum number of not-yet-started asynchronous archive saves held in
@@ -1231,6 +2048,13 @@ struct ArchiveInner {
     /// Async enqueues dropped on queue overflow for this object (merged
     /// into [`BinaryArchiveStats::dropped_saves`] by `stats()`).
     dropped_saves: AtomicU64,
+    /// Debounce stamp of the last periodic (render) autosave enqueue for
+    /// this shard lineage, in [`archive_now_ms`] milliseconds (0 = never).
+    /// On the inner -- not in `ArchiveState` -- so the floor survives the
+    /// in-place self-replacement after a periodic save and needs no lock
+    /// on the enqueue path (atomic load/store; a benign race between two
+    /// harvests at most enqueues one coalesced extra save).
+    last_periodic_save_enqueue_ms: AtomicU64,
 }
 
 // SAFETY: the `MTLBinaryArchive` object is only ever used by Metal calls
@@ -1354,6 +2178,10 @@ impl AsyncSaveQueue {
     }
 
     fn writer_loop(self: &std::sync::Arc<Self>) {
+        // Pure background persistence: run the whole-shard serializes at
+        // UTILITY QoS so they yield to guest/submitter/present/prewarm
+        // threads under load (see `apply_archive_writer_qos`).
+        apply_archive_writer_qos();
         loop {
             let job = {
                 let mut state = self.lock_state();
@@ -1749,6 +2577,7 @@ impl PipelineBinaryArchive {
                     save_pending: AtomicBool::new(false),
                     queued_saves: AtomicU64::new(0),
                     dropped_saves: AtomicU64::new(0),
+                    last_periodic_save_enqueue_ms: AtomicU64::new(0),
                 }),
             })
         })
@@ -1807,6 +2636,7 @@ impl PipelineBinaryArchive {
                 save_pending: AtomicBool::new(false),
                 queued_saves: AtomicU64::new(0),
                 dropped_saves: AtomicU64::new(0),
+                last_periodic_save_enqueue_ms: AtomicU64::new(0),
             }),
         })
     }
@@ -2002,6 +2832,24 @@ impl PipelineBinaryArchive {
         if !due {
             return false;
         }
+        // Debounce (see [`RENDER_ARCHIVE_AUTOSAVE_MIN_INTERVAL_MS`]): the
+        // count interval firing is not enough -- a whole-shard serialize
+        // enqueues at most once per floor window per shard lineage. The
+        // stamp is taken before the enqueue so concurrent harvests see
+        // the window closed even while this call is in flight; a skipped
+        // harvest retries on the next one after the window opens (the
+        // recorded count still satisfies `render_autosave_due`).
+        let now_ms = archive_now_ms();
+        let last_enqueue_ms = self
+            .inner
+            .last_periodic_save_enqueue_ms
+            .load(Ordering::Relaxed);
+        if !periodic_save_debounce_due(last_enqueue_ms, now_ms) {
+            return false;
+        }
+        self.inner
+            .last_periodic_save_enqueue_ms
+            .store(now_ms.max(1), Ordering::Relaxed);
         match self.enqueue_save_to_path(&path) {
             Ok(_) => false,
             Err(error) => {
@@ -2975,18 +3823,22 @@ mod tests {
     use super::{
         ArchiveSaveEnqueue, ArchiveState, AsyncSaveQueue,
         BINARY_ARCHIVE_COMPILER_OPTIONS_FINGERPRINT, BINARY_ARCHIVE_LAYOUT_VERSION,
-        BinaryArchiveStats, CompletedArchiveSave, CountingSemaphore,
+        BinaryArchiveStats, CachedLibraryLoad, CompletedArchiveSave, CountingSemaphore,
         DEFAULT_BYTES_PER_ADD_ESTIMATE, DEFAULT_MISS_BUILD_PARALLELISM, HARVEST_SIZE_BUDGET_BYTES,
         HarvestAdmission, MAX_ARCHIVE_BYTES, MAX_ATTACHED_BINARY_ARCHIVES,
         MAX_BYTES_PER_ADD_ESTIMATE, MAX_HARVESTED_FUNCTIONS_PER_SHARD, MAX_MISS_BUILD_PARALLELISM,
         MIN_BYTES_PER_ADD_ESTIMATE, RENDER_ARCHIVE_AUTOSAVE_EVERY_ADDS,
-        RENDER_ARCHIVE_UNMEASURED_AUTOSAVE_EVERY_ADDS, apply_measured_bytes_per_add_estimate,
+        RENDER_ARCHIVE_AUTOSAVE_MIN_INTERVAL_MS, RENDER_ARCHIVE_UNMEASURED_AUTOSAVE_EVERY_ADDS,
+        Sha256, apply_measured_bytes_per_add_estimate, archive_writer_qos_keeping_from,
         binary_archive_identity_dir, ensure_not_serialized, fnv1a_64, fold_stats_for_replacement,
-        harvest_admission, library_compile_is_serial, miss_build_permits_for,
+        harvest_admission, library_cache_dir_from_save_path, library_cache_id,
+        library_compile_is_serial, library_manifest_matches, library_manifest_path,
+        library_metallib_path, library_options_cache_eligible, load_cached_library,
+        miss_build_permits_for, periodic_save_debounce_due, persist_library_metallib,
         record_completed_save, render_autosave_due, sanitize_device_slug, serialized_size_estimate,
-        shard_file_names, shard_index, updated_bytes_per_add_estimate,
-        validate_attached_archive_count, validate_serialized_archive_len,
-        with_serial_library_compile,
+        shard_file_names, shard_index, sorted_library_function_names,
+        updated_bytes_per_add_estimate, validate_attached_archive_count,
+        validate_serialized_archive_len, with_serial_library_compile, write_library_manifest,
     };
 
     #[test]
@@ -3279,6 +4131,31 @@ mod tests {
             !render_autosave_due(early, true, false, false, true, false, false),
             "serialized suppresses the early save too"
         );
+    }
+
+    #[test]
+    fn periodic_save_debounce_bounds_enqueue_rate() {
+        // Never enqueued: always due (the first measurement save must
+        // not wait out a window measured from process start).
+        assert!(periodic_save_debounce_due(0, 0));
+        assert!(periodic_save_debounce_due(0, 5));
+        let floor = RENDER_ARCHIVE_AUTOSAVE_MIN_INTERVAL_MS;
+        assert_eq!(floor, 1000);
+        // Inside the window: not due, even past the count interval.
+        assert!(!periodic_save_debounce_due(10_000, 10_000));
+        assert!(!periodic_save_debounce_due(10_000, 10_000 + floor - 1));
+        // At and past the floor: due again.
+        assert!(periodic_save_debounce_due(10_000, 10_000 + floor));
+        assert!(periodic_save_debounce_due(10_000, 10_000 + floor * 60));
+        // A stamp ahead of the clock (corrupt/backwards reading) is not
+        // due and does not saturate into a spurious window opening.
+        assert!(!periodic_save_debounce_due(10_000, 9_999));
+        assert!(periodic_save_debounce_due(10_000, 10_000 + floor));
+        // The host-QoS opt-out mirrors the loader: only "0" keeps the
+        // writer at its inherited QoS.
+        assert!(!archive_writer_qos_keeping_from(None));
+        assert!(!archive_writer_qos_keeping_from(Some("1")));
+        assert!(archive_writer_qos_keeping_from(Some("0")));
     }
 
     #[test]
@@ -3774,13 +4651,17 @@ mod tests {
             "refusal states no temp was written: {error}"
         );
         assert!(!path.exists(), "no target file was installed");
-        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        // The libraries/ persist cache legitimately exists (the compile
+        // above persisted a metallib); the refusal must leave no TEMP
+        // file from the refused save itself.
+        let temp_leftovers: Vec<_> = std::fs::read_dir(&dir)
             .expect("temp dir readable")
             .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
             .collect();
         assert!(
-            leftovers.is_empty(),
-            "no temp file left behind: {leftovers:?}"
+            temp_leftovers.is_empty(),
+            "no temp file left behind: {temp_leftovers:?}"
         );
         assert!(
             !archive.lock_state().serialized,
@@ -4032,5 +4913,312 @@ mod tests {
         assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
         // Values pass through the gate unchanged.
         assert_eq!(with_serial_library_compile(|| 42), 42);
+    }
+
+    fn sha256_hex(data: &[u8]) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(data);
+        hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    #[test]
+    fn sha256_matches_published_vectors() {
+        // FIPS 180-4 examples.
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        // Streaming in odd-sized chunks (crossing block boundaries) agrees
+        // with the one-shot digest, including the 56-byte padding edge.
+        let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let mut hasher = Sha256::new();
+        for chunk in data.chunks(7) {
+            hasher.update(chunk);
+        }
+        let streamed: String = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(streamed, sha256_hex(&data));
+        let edge = [b'a'; 56];
+        let mut hasher = Sha256::new();
+        hasher.update(&edge[..55]);
+        hasher.update(&edge[55..]);
+        let mut one_shot = Sha256::new();
+        one_shot.update(&edge);
+        assert_eq!(hasher.finalize(), one_shot.finalize());
+    }
+
+    #[test]
+    fn library_cache_id_separates_source_and_options() {
+        use objc2_foundation::NSString;
+        use objc2_metal::{MTLCompileOptions, MTLMathFloatingPointFunctions, MTLMathMode};
+        let first = MTLCompileOptions::new();
+        first.setMathMode(MTLMathMode::Safe);
+        first.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Precise);
+        let same = MTLCompileOptions::new();
+        same.setMathMode(MTLMathMode::Safe);
+        same.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Precise);
+        assert_eq!(
+            library_cache_id("kernel void a() {}", &first),
+            library_cache_id("kernel void a() {}", &same),
+            "identical source+options digest identically"
+        );
+        assert_ne!(
+            library_cache_id("kernel void a() {}", &first),
+            library_cache_id("kernel void b() {}", &first),
+            "source text changes the digest"
+        );
+        let relaxed = MTLCompileOptions::new();
+        relaxed.setMathMode(MTLMathMode::Relaxed);
+        relaxed.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Precise);
+        assert_ne!(
+            library_cache_id("kernel void a() {}", &first),
+            library_cache_id("kernel void a() {}", &relaxed),
+            "math mode changes the digest"
+        );
+        assert!(library_options_cache_eligible(&first));
+        first.setInstallName(Some(&NSString::from_str("@loader_path/x.dylib")));
+        assert!(
+            !library_options_cache_eligible(&first),
+            "install name makes options hashed-path ineligible"
+        );
+    }
+
+    #[test]
+    fn library_cache_paths_reuse_archive_root_conventions() {
+        use std::path::Path;
+        let id = crate::archive::LibraryCacheId([0xab; 32]);
+        let root = library_cache_dir_from_save_path(Path::new("/cache/identity/shard-00.metallib"))
+            .expect("absolute shard path yields a cache dir");
+        assert_eq!(root, Path::new("/cache/identity/libraries"));
+        assert_eq!(
+            library_metallib_path(&root, &id),
+            Path::new(&format!(
+                "/cache/identity/libraries/{}.metallib",
+                "ab".repeat(32)
+            ))
+        );
+        assert!(
+            library_manifest_path(&root, &id)
+                .to_string_lossy()
+                .ends_with(".funcs")
+        );
+        // A bare relative shard file names no root: disk cache stays off.
+        assert_eq!(
+            library_cache_dir_from_save_path(Path::new("shard-00.metallib")),
+            None
+        );
+    }
+
+    #[test]
+    fn library_manifest_matches_only_the_exact_name_set() {
+        let dir = std::env::temp_dir().join(format!(
+            "xenora-libmanifest-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let manifest = dir.join("entry.funcs");
+        write_library_manifest(&manifest, &["probe_k".to_string(), "probe_v".to_string()])
+            .expect("write manifest");
+        assert!(library_manifest_matches(
+            &manifest,
+            &["probe_v".to_string(), "probe_k".to_string()]
+        ));
+        assert!(!library_manifest_matches(
+            &manifest,
+            &["probe_k".to_string()]
+        ));
+        assert!(!library_manifest_matches(&dir.join("missing.funcs"), &[]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// On-device round-trip: compile a kernel+vertex+fragment library from
+    /// source, persist it as a metallib, load it back with no source compile
+    /// (and no serial gate -- this path never touches it), and prove the
+    /// loaded functions create working compute and render pipelines. A
+    /// tampered manifest turns the load `Invalid`, never a wrong serve.
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[test]
+    fn persisted_metallib_roundtrip_loads_and_runs() {
+        use objc2_foundation::NSString;
+        use objc2_metal::{
+            MTLBuffer as _, MTLCommandBuffer as _, MTLCommandEncoder as _, MTLCommandQueue as _,
+            MTLCompileOptions, MTLComputeCommandEncoder as _, MTLCreateSystemDefaultDevice,
+            MTLDevice as _, MTLLibrary as _, MTLMathFloatingPointFunctions, MTLMathMode,
+            MTLPixelFormat, MTLRenderPipelineDescriptor, MTLSize,
+        };
+
+        let device = MTLCreateSystemDefaultDevice().expect("Metal device should open");
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let source = format!(
+            "#include <metal_stdlib>\nusing namespace metal;\n// libcache roundtrip {unique}\n\
+             kernel void rt_k(device const uint *input [[buffer(0)]], \
+             device uint *output [[buffer(1)]], \
+             uint index [[thread_position_in_grid]]) \
+             {{ output[index] = input[index] ^ 0x5a5a5a5au; }}\n\
+             vertex float4 rt_v(uint vid [[vertex_id]]) \
+             {{ return float4(float3(float(vid)), 1.0); }}\n\
+             fragment float4 rt_f() {{ return float4(1.0, 0.0, 0.0, 1.0); }}"
+        );
+        let options = MTLCompileOptions::new();
+        options.setMathMode(MTLMathMode::Safe);
+        options.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Precise);
+        let library = device
+            .newLibraryWithSource_options_error(&NSString::from_str(&source), Some(&options))
+            .expect("compile library from source");
+        let expected_names = sorted_library_function_names(&library);
+        assert_eq!(
+            expected_names.len(),
+            3,
+            "kernel+vertex+fragment: {expected_names:?}"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "xenora-libroundtrip-{}-{unique}",
+            std::process::id()
+        ));
+        let cache_dir = dir.join("libraries");
+        let id = library_cache_id(&source, &options);
+        let metallib_path = library_metallib_path(&cache_dir, &id);
+        let manifest_path = library_manifest_path(&cache_dir, &id);
+        let persist_start = Instant::now();
+        let written = persist_library_metallib(&device, &library, &metallib_path, &manifest_path)
+            .expect("persist metallib");
+        let persist_seconds = persist_start.elapsed().as_secs_f64();
+        assert!(written > 0, "persist installed a non-empty metallib");
+        assert!(metallib_path.exists() && manifest_path.exists());
+
+        let load_start = Instant::now();
+        let loaded = match load_cached_library(&device, &cache_dir, &id) {
+            CachedLibraryLoad::Hit(library) => library,
+            CachedLibraryLoad::Miss => panic!("persisted metallib must load, got miss"),
+            CachedLibraryLoad::Invalid(detail) => panic!("persisted metallib invalid: {detail}"),
+        };
+        let load_seconds = load_start.elapsed().as_secs_f64();
+        assert_eq!(sorted_library_function_names(&loaded), expected_names);
+        eprintln!(
+            "libcache timings: persist={persist_seconds:.6}s disk-load={load_seconds:.6}s \
+             metallib={written} bytes (no source compile, no serial gate on load)"
+        );
+
+        // Compute pipeline + dispatch from the loaded kernel.
+        let kernel = loaded
+            .newFunctionWithName(&NSString::from_str("rt_k"))
+            .expect("loaded kernel");
+        let pipeline = device
+            .newComputePipelineStateWithFunction_error(&kernel)
+            .expect("compute pipeline from loaded function");
+        let inputs: [u32; 4] = [1, 2, 3, 4];
+        let make_buffer = |bytes: &[u32]| {
+            // SAFETY: `bytes` outlives the newBuffer call copy.
+            unsafe {
+                device.newBufferWithBytes_length_options(
+                    std::ptr::NonNull::new(bytes.as_ptr() as *mut std::ffi::c_void)
+                        .expect("non-null"),
+                    bytes.len() * 4,
+                    objc2_metal::MTLResourceOptions::StorageModeShared,
+                )
+            }
+            .expect("buffer")
+        };
+        let input_buffer = make_buffer(&inputs);
+        let output_buffer = make_buffer(&inputs);
+        let queue = device.newCommandQueue().expect("command queue");
+        let command = queue.commandBuffer().expect("command buffer");
+        let encoder = command.computeCommandEncoder().expect("compute encoder");
+        encoder.setComputePipelineState(&pipeline);
+        // SAFETY: buffers are device-local, offsets zero, both live to wait.
+        unsafe {
+            encoder.setBuffer_offset_atIndex(Some(&input_buffer), 0, 0);
+            encoder.setBuffer_offset_atIndex(Some(&output_buffer), 0, 1);
+        }
+        encoder.dispatchThreads_threadsPerThreadgroup(
+            MTLSize {
+                width: 4,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 4,
+                height: 1,
+                depth: 1,
+            },
+        );
+        encoder.endEncoding();
+        command.commit();
+        command.waitUntilCompleted();
+        // SAFETY: output buffer holds four initialized u32s after completion.
+        let output = unsafe {
+            std::slice::from_raw_parts(output_buffer.contents().as_ptr().cast::<u32>(), 4)
+        };
+        let expected: Vec<u32> = inputs.iter().map(|v| v ^ 0x5a5a_5a5a).collect();
+        assert_eq!(
+            output,
+            expected.as_slice(),
+            "loaded kernel computes correctly"
+        );
+
+        // Render pipeline from the loaded vertex+fragment pair.
+        let vertex = loaded
+            .newFunctionWithName(&NSString::from_str("rt_v"))
+            .expect("loaded vertex");
+        let fragment = loaded
+            .newFunctionWithName(&NSString::from_str("rt_f"))
+            .expect("loaded fragment");
+        let descriptor = MTLRenderPipelineDescriptor::new();
+        descriptor.setVertexFunction(Some(&vertex));
+        descriptor.setFragmentFunction(Some(&fragment));
+        // SAFETY: attachment index 0 is in range for the fixed 8-attachment array.
+        unsafe {
+            descriptor
+                .colorAttachments()
+                .objectAtIndexedSubscript(0)
+                .setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        }
+        device
+            .newRenderPipelineStateWithDescriptor_error(&descriptor)
+            .expect("render pipeline from loaded functions");
+
+        // Tampered manifest => Invalid (cold fallback), restored => Hit.
+        let manifest_text = std::fs::read_to_string(&manifest_path).expect("read manifest");
+        std::fs::write(&manifest_path, format!("{manifest_text}bogus_entry\n"))
+            .expect("tamper manifest");
+        assert!(
+            matches!(
+                load_cached_library(&device, &cache_dir, &id),
+                CachedLibraryLoad::Invalid(_)
+            ),
+            "manifest mismatch must not serve the metallib"
+        );
+        std::fs::write(&manifest_path, &manifest_text).expect("restore manifest");
+        assert!(
+            matches!(
+                load_cached_library(&device, &cache_dir, &id),
+                CachedLibraryLoad::Hit(_)
+            ),
+            "restored manifest serves the metallib again"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

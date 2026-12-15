@@ -1807,6 +1807,146 @@ mod region_lookup_contract_tests {
         );
     }
 
+    /// Eight mappings below everything else, so the regions under test sit
+    /// past the front scan and go through `search_ending_after`.
+    fn pad_front(memory: &mut GuestMemory, count: usize) {
+        for index in 0..count {
+            memory
+                .map_region_with_data(
+                    0x1_0000 + index as u64 * 0x1000,
+                    0x40,
+                    P::READ_WRITE_EXECUTE,
+                    &[0xee; 0x40],
+                )
+                .unwrap();
+        }
+    }
+
+    fn direct_region(base: u64, data: &[u8], permissions: P) -> MappedRegion {
+        MappedRegion {
+            base,
+            data: RegionData::Dense(data.to_vec()),
+            permissions,
+            guard: false,
+            allocation: AllocationKind::ImageOrStatic,
+            allocation_base: base,
+            allocation_protect: 0,
+        }
+    }
+
+    /// Insert keeping the table sorted by base, without `insert_region`'s
+    /// overlap refusal: the overlay and guard-split layouts below cannot
+    /// be built through the mapping APIs.
+    fn insert_direct(memory: &mut GuestMemory, region: MappedRegion) {
+        let position = memory
+            .regions
+            .partition_point(|existing| existing.base <= region.base);
+        memory.regions.insert(position, region);
+    }
+
+    #[test]
+    fn region_hit_returns_highest_base_overlay_not_enclosing_region() {
+        const ENCLOSING: u64 = 0x20_0000;
+        const OVERLAY: u64 = ENCLOSING + 0x800;
+        let mut memory = GuestMemory::new();
+        pad_front(&mut memory, 8);
+        memory
+            .map_region_with_data(
+                ENCLOSING,
+                0x3000,
+                P::READ_WRITE_EXECUTE,
+                &vec![0x11; 0x3000],
+            )
+            .unwrap();
+        memory
+            .map_region_with_data(
+                ENCLOSING + 0x4000,
+                0x40,
+                P::READ_WRITE_EXECUTE,
+                &[0x33; 0x40],
+            )
+            .unwrap();
+        insert_direct(
+            &mut memory,
+            direct_region(OVERLAY, &vec![0x22; 0x400], P::READ_WRITE_EXECUTE),
+        );
+        // Prime the slot for the enclosing region's page with the
+        // enclosing resolution (below the overlay), then read it cached.
+        assert_eq!(memory.read_u8(ENCLOSING + 0x100), Ok(0x11));
+        assert_eq!(memory.read_u8(ENCLOSING + 0x100), Ok(0x11));
+        // Inside the overlay, on the same guest page: the cached enclosing
+        // region spans this address too, but the highest base at or below
+        // it is the overlay's, so the overlay's bytes must come back.
+        let probe = OVERLAY + 0x10;
+        assert_eq!(memory.read_u8(probe), Ok(0x22));
+        assert_eq!(memory.fetch_instruction_byte(probe), Ok(0x22));
+        assert_eq!(memory.read_u8(probe + 1), Ok(0x22));
+        assert_eq!(
+            memory.first_ending_after(probe).map(|(index, _)| index),
+            memory
+                .regions
+                .iter()
+                .position(|region| region.base == OVERLAY)
+        );
+        // Below the overlay the enclosing bytes are still the answer.
+        assert_eq!(memory.read_u8(ENCLOSING + 0x100), Ok(0x11));
+    }
+
+    #[test]
+    fn region_hit_rechecks_after_a_guard_split() {
+        const SPLIT: u64 = 0x30_0000;
+        let mut memory = GuestMemory::new();
+        pad_front(&mut memory, 8);
+        let pattern: Vec<u8> = (0..0x3000usize).map(|i| (i >> 8) as u8 + 1).collect();
+        memory
+            .map_region_with_data(SPLIT, 0x3000, P::READ_WRITE_EXECUTE, &pattern)
+            .unwrap();
+        let split_index = memory
+            .regions
+            .iter()
+            .position(|region| region.base == SPLIT)
+            .unwrap();
+        memory.regions[split_index].guard = true;
+        // Prime the cache with the whole-region resolution, twice so the
+        // second read is the cached path.
+        let suffix = SPLIT + 0x2010;
+        let mut byte = [0u8; 1];
+        for _ in 0..2 {
+            memory.read_checked(suffix, &mut byte, None).unwrap();
+            assert_eq!(byte[0], pattern[0x2010]);
+        }
+        // Splitting replaces the one region with prefix/guard, page and
+        // suffix/guard pieces: the cached index now holds the prefix
+        // piece, whose end differs from the cached fingerprint.
+        assert!(memory.consume_guard_page(SPLIT + 0x1010));
+        let pieces: Vec<u64> = memory
+            .regions
+            .iter()
+            .map(|region| region.base)
+            .filter(|base| (SPLIT..SPLIT + 0x3000).contains(base))
+            .collect();
+        assert_eq!(pieces, [SPLIT, SPLIT + 0x1000, SPLIT + 0x2000]);
+        // The unguarded middle page reads normally...
+        assert_eq!(memory.read_u8(SPLIT + 0x1010), Ok(pattern[0x1010]));
+        // ...the suffix piece resolves to its own bytes (bypassing its
+        // guard) on both the re-search and the re-cached hit...
+        for _ in 0..2 {
+            memory.read_checked(suffix, &mut byte, None).unwrap();
+            assert_eq!(byte[0], pattern[0x2010]);
+        }
+        // ...and both guard pieces still fault as guard violations.
+        for at in [SPLIT + 0x10, suffix] {
+            assert_eq!(
+                memory.read_u8(at),
+                Err(MemoryError::PermissionViolation {
+                    address: at,
+                    required: "guard",
+                }),
+                "{at:#x}"
+            );
+        }
+    }
+
     /// Check every mapping of a run and the gaps around it.
     fn check_run(memory: &mut GuestMemory, start: u64, first: usize, count: usize) {
         for index in first..first + count {
@@ -2260,5 +2400,368 @@ mod region_lookup_differential_tests {
         eprintln!("shared bases {shared_bases}, overlaps {overlaps}");
         assert!(shared_bases > 0, "no two mappings ever shared a base");
         assert!(overlaps > 0, "no two non-empty mappings ever overlapped");
+    }
+}
+
+#[cfg(test)]
+mod planned_write_tests {
+    use super::*;
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        sync::{Arc, Mutex},
+    };
+
+    const W49: usize = W49_PAGE;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, bound: u64) -> u64 {
+            self.next() % bound
+        }
+    }
+
+    /// `(page, within, take, nonzero)` chunks of `data` at `offset`,
+    /// split at backing-page boundaries: the chunking the plan records.
+    fn chunk_plan(offset: usize, data: &[u8]) -> Vec<(usize, usize, usize, bool)> {
+        let mut chunks = Vec::new();
+        let mut done = 0;
+        while done < data.len() {
+            let pos = offset + done;
+            let within = pos % W49;
+            let take = (W49 - within).min(data.len() - done);
+            chunks.push((
+                pos / W49,
+                within,
+                take,
+                data[done..done + take].iter().any(|&b| b != 0),
+            ));
+            done += take;
+        }
+        chunks
+    }
+
+    fn nonzero_pages(model: &[u8]) -> BTreeSet<usize> {
+        model
+            .chunks(W49)
+            .enumerate()
+            .filter(|(_, page)| page.iter().any(|&b| b != 0))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn random_op(rng: &mut Rng, total: usize) -> (usize, Vec<u8>) {
+        let mut offset = rng.below((total - 1) as u64) as usize;
+        if rng.below(3) == 0 {
+            offset = offset / W49 * W49;
+        }
+        let max_len = (total - offset).min(2 * W49 + W49 / 3);
+        let len = 1 + rng.below(max_len as u64) as usize;
+        let mut data = vec![0u8; len];
+        match rng.below(4) {
+            0 => {}
+            1 => data.iter_mut().for_each(|b| *b = (rng.next() as u8) | 1),
+            2 => {
+                for byte in &mut data {
+                    *byte = (rng.next() >> 32) as u8;
+                }
+            }
+            _ => {
+                let at = rng.below(len as u64) as usize;
+                data[at] = 0x5a;
+            }
+        }
+        (offset, data)
+    }
+
+    fn wave49_pages(data: &RegionData) -> BTreeSet<usize> {
+        match data {
+            RegionData::Wave49 { pages, .. } => pages.keys().copied().collect(),
+            _ => unreachable!("wave49 pages requested of other backing"),
+        }
+    }
+
+    fn physical_store_pages(store: &Arc<Mutex<SparsePageStorage>>) -> BTreeSet<u64> {
+        store.lock().unwrap().pages.keys().copied().collect()
+    }
+
+    /// Planned writes must land byte-for-byte and page-for-page where
+    /// the old scan-then-write pair landed, including its Wave49 rule
+    /// that a partial zero fill never releases a materialized page
+    /// (only a full-page zero chunk does). The plan itself must not
+    /// mutate bytes or presence, and its page count is re-derived here
+    /// from the pre-write state, not from the plan.
+    #[test]
+    fn planned_wave49_write_matches_model_and_zero_release_rules() {
+        let total = 3 * W49;
+        let mut data = RegionData::Wave49 {
+            len: total,
+            pages: BTreeMap::new(),
+        };
+        let mut model = vec![0u8; total];
+        let mut present: BTreeSet<usize> = BTreeSet::new();
+        let mut rng = Rng(0x5eed_1);
+        for step in 0..400 {
+            let (offset, chunk) = random_op(&mut rng, total);
+            let chunks = chunk_plan(offset, &chunk);
+            let plan = data.plan_write(offset, &chunk);
+            assert_eq!(
+                wave49_pages(&data),
+                present,
+                "step {step} plan mutated presence"
+            );
+            let mut before = vec![0u8; total];
+            data.read(0, &mut before);
+            assert_eq!(before, model, "step {step} plan mutated bytes");
+            let expected_new = chunks
+                .iter()
+                .filter(|&&(page, _, _, nonzero)| nonzero && !present.contains(&page))
+                .count() as u64;
+            assert_eq!(plan.needed_pages, expected_new, "step {step}");
+            data.write_planned(offset, &chunk, &plan);
+            model[offset..offset + chunk.len()].copy_from_slice(&chunk);
+            for &(page, within, take, nonzero) in &chunks {
+                if nonzero {
+                    present.insert(page);
+                } else if within == 0 && take == W49 {
+                    present.remove(&page);
+                }
+            }
+            let mut after = vec![0u8; total];
+            data.read(0, &mut after);
+            assert_eq!(after, model, "step {step}");
+            assert_eq!(wave49_pages(&data), present, "step {step}");
+        }
+        let zeros = vec![0u8; total];
+        let plan = data.plan_write(0, &zeros);
+        assert_eq!(plan.needed_pages, 0);
+        data.write_planned(0, &zeros, &plan);
+        assert!(wave49_pages(&data).is_empty());
+    }
+
+    /// PhoenixPhysical keeps the stricter rule: a page is materialized
+    /// exactly while it holds a nonzero byte, so partial zero fills
+    /// release pages too. View offsets here keep region page numbers
+    /// equal to store page numbers.
+    #[test]
+    fn planned_physical_write_matches_model_and_reclaims_zero_pages() {
+        let total = 2 * PHOENIX_PHYSICAL_PAGE;
+        let store = Arc::new(Mutex::new(SparsePageStorage {
+            len: total as u64,
+            pages: BTreeMap::new(),
+        }));
+        let mut data = RegionData::PhoenixPhysical {
+            views: vec![
+                PhoenixPhysicalSlice {
+                    store: Arc::clone(&store),
+                    offset: 0,
+                },
+                PhoenixPhysicalSlice {
+                    store: Arc::clone(&store),
+                    offset: PHOENIX_PHYSICAL_PAGE as u64,
+                },
+            ],
+        };
+        let mut model = vec![0u8; total];
+        let mut rng = Rng(0x5eed_2);
+        for step in 0..400 {
+            let (offset, chunk) = random_op(&mut rng, total);
+            let chunks = chunk_plan(offset, &chunk);
+            let before_present = physical_store_pages(&store);
+            let plan = data.plan_write(offset, &chunk);
+            assert_eq!(
+                physical_store_pages(&store),
+                before_present,
+                "step {step} plan mutated presence"
+            );
+            let expected_new = chunks
+                .iter()
+                .filter(|&&(page, _, _, nonzero)| {
+                    nonzero && !before_present.contains(&(page as u64))
+                })
+                .count() as u64;
+            assert_eq!(plan.needed_pages, expected_new, "step {step}");
+            data.write_planned(offset, &chunk, &plan);
+            model[offset..offset + chunk.len()].copy_from_slice(&chunk);
+            let mut after = vec![0u8; total];
+            data.read(0, &mut after);
+            assert_eq!(after, model, "step {step}");
+            let expected_present: BTreeSet<u64> = nonzero_pages(&model)
+                .into_iter()
+                .map(|p| p as u64)
+                .collect();
+            assert_eq!(
+                physical_store_pages(&store),
+                expected_present,
+                "step {step}"
+            );
+        }
+    }
+
+    /// Two views of one store page inside a single write: the plan
+    /// records the page absent at both occurrences, the first chunk
+    /// materializes it, and the later full-page zero chunk through the
+    /// alias view must still release it (the old write re-derived
+    /// presence at write time; the planned write keeps the alias case
+    /// by removing unconditionally on a full zero chunk).
+    #[test]
+    fn planned_physical_alias_span_releases_page_materialized_by_earlier_chunk() {
+        let store = Arc::new(Mutex::new(SparsePageStorage {
+            len: 2 * PHOENIX_PHYSICAL_PAGE as u64,
+            pages: BTreeMap::new(),
+        }));
+        let mut data = RegionData::PhoenixPhysical {
+            views: vec![
+                PhoenixPhysicalSlice {
+                    store: Arc::clone(&store),
+                    offset: 0,
+                },
+                PhoenixPhysicalSlice {
+                    store: Arc::clone(&store),
+                    offset: 0,
+                },
+            ],
+        };
+        let mut span = vec![0u8; PHOENIX_PHYSICAL_PAGE + W49];
+        span[..W49].fill(0xcd);
+        let plan = data.plan_write(0, &span);
+        assert_eq!(plan.needed_pages, 1);
+        data.write_planned(0, &span, &plan);
+        assert!(
+            physical_store_pages(&store).is_empty(),
+            "full zero alias chunk must release the earlier materialization"
+        );
+        let mut read = vec![0u8; W49];
+        data.read(0, &mut read);
+        assert!(read.iter().all(|&b| b == 0));
+        data.read(PHOENIX_PHYSICAL_PAGE, &mut read);
+        assert!(read.iter().all(|&b| b == 0));
+
+        // A partial zero through the alias releases the page only once
+        // its last nonzero byte is gone.
+        let plan = data.plan_write(10, &[0x77]);
+        assert_eq!(plan.needed_pages, 1);
+        data.write_planned(10, &[0x77], &plan);
+        assert_eq!(physical_store_pages(&store).len(), 1);
+        let mut byte = [0u8; 1];
+        data.read(PHOENIX_PHYSICAL_PAGE + 10, &mut byte);
+        assert_eq!(byte, [0x77]);
+        let zero = [0u8; 1];
+        let plan = data.plan_write(PHOENIX_PHYSICAL_PAGE + 10, &zero);
+        data.write_planned(PHOENIX_PHYSICAL_PAGE + 10, &zero, &plan);
+        assert!(physical_store_pages(&store).is_empty());
+    }
+
+    /// `SparsePageStorage::write_at` reuses its materialization scan
+    /// for the copy/reclaim decisions; it must still land exactly on
+    /// the model, reclaim pages zeroed completely, and agree with
+    /// `new_pages_for_write` (still used by host file storage).
+    #[test]
+    fn sparse_write_at_matches_model_and_reclaims_zero_pages() {
+        let total = 3 * W49;
+        let mut storage = SparsePageStorage::default();
+        let mut model = vec![0u8; total];
+        let mut rng = Rng(0x5eed_3);
+        for step in 0..400 {
+            let (offset, chunk) = random_op(&mut rng, total);
+            let before: BTreeSet<u64> = storage.pages.keys().copied().collect();
+            let expected_new = chunk_plan(offset, &chunk)
+                .iter()
+                .filter(|&&(page, _, _, nonzero)| nonzero && !before.contains(&(page as u64)))
+                .count();
+            assert_eq!(
+                storage.new_pages_for_write(offset as u64, &chunk),
+                expected_new,
+                "step {step}"
+            );
+            storage.write_at(offset as u64, &chunk).unwrap();
+            model[offset..offset + chunk.len()].copy_from_slice(&chunk);
+            let len = storage.len() as usize;
+            let mut after = vec![0xeeu8; total];
+            assert_eq!(storage.read_at(0, &mut after), len, "step {step}");
+            assert_eq!(&after[..len], &model[..len], "step {step}");
+            let expected_present: BTreeSet<u64> = nonzero_pages(&model[..len])
+                .into_iter()
+                .map(|p| p as u64)
+                .collect();
+            let actual: BTreeSet<u64> = storage.pages.keys().copied().collect();
+            assert_eq!(actual, expected_present, "step {step}");
+        }
+    }
+
+    /// Budget refusal is charged from the plan before any byte moves:
+    /// on the contiguous fast path, on the checked bypass path, and on
+    /// a span crossing from a sparse region into a dense neighbour,
+    /// every byte and the resident usage stay as they were. Writes to
+    /// already-materialized pages need no new page and still succeed
+    /// at the cap, and a full zero page releases its charge.
+    #[test]
+    fn planned_write_refusal_leaves_every_byte_unchanged() {
+        fn snapshot(memory: &GuestMemory, base: u64) -> Vec<u8> {
+            let mut bytes = vec![0u8; 2 * W49];
+            memory.read_bytes(base, &mut bytes).unwrap();
+            bytes
+        }
+
+        let mut memory = GuestMemory::new();
+        memory.wave50_limits = Some(Wave50Budget {
+            logical: W49_MAX_COMMITTED,
+            resident: W49_PAGE as u64,
+        });
+        memory.wave48_configure_gpu_va(4).unwrap();
+        let committed = memory.wave49_commit_gpu_va(65_536).unwrap();
+
+        memory.write_bytes(committed, &[0x11; 16]).unwrap();
+        // Already-materialized page: no new page, succeeds at the cap.
+        memory.write_bytes(committed + 8, &[0x22; 8]).unwrap();
+        let before = snapshot(&memory, committed);
+        let usage_before = memory.wave50_xmem_usage();
+
+        // Contiguous fast path: the tail of the materialized page plus
+        // a new page must fail whole, prefix included.
+        assert_eq!(
+            memory.write_bytes(committed + W49 as u64 - 4, &[0xff; 8]),
+            Err(MemoryError::AllocationFailed)
+        );
+        assert_eq!(snapshot(&memory, committed), before);
+        assert_eq!(memory.wave50_xmem_usage(), usage_before);
+
+        // Checked (bypass) path reaching the same boundary.
+        assert_eq!(
+            memory.write_u64_bypass(committed + W49 as u64 - 4, u64::MAX),
+            Err(MemoryError::AllocationFailed)
+        );
+        assert_eq!(snapshot(&memory, committed), before);
+        assert_eq!(memory.wave50_xmem_usage(), usage_before);
+
+        // Cross-region span: sparse tail needing a new page, then a
+        // dense neighbour. The dense bytes must not be reached.
+        memory
+            .map_region(committed + 65_536, 16, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_u8(committed + 65_536, 0xee).unwrap();
+        assert_eq!(
+            memory.write_bytes(committed + 65_536 - 16, &[0xaa; 32]),
+            Err(MemoryError::AllocationFailed)
+        );
+        assert_eq!(snapshot(&memory, committed), before);
+        assert_eq!(memory.read_u8(committed + 65_536), Ok(0xee));
+        assert_eq!(memory.wave50_xmem_usage(), usage_before);
+
+        // A full zero page releases its resident charge, and the
+        // freed page admits the next materialization.
+        memory.write_bytes(committed, &[0u8; W49]).unwrap();
+        assert_eq!(memory.wave50_xmem_usage().1, 0);
+        memory
+            .write_bytes(committed + W49 as u64, &[0x33; 8])
+            .unwrap();
+        assert_eq!(memory.read_u8(committed + W49 as u64), Ok(0x33));
     }
 }

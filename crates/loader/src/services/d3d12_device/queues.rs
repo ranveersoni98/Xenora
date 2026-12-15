@@ -283,9 +283,17 @@ fn phoenix_v36_2_barrier146(
             FAULT
         })?;
     if let Some(h) = scoped {
-        eprintln!(
-            "[PHOENIX-V36.4-DISPLAY-BARRIER] resource={h:?}; candidate association from observed call, experimental"
-        );
+        // Sampled like PHOENIX-V36.3-TOKEN below: this fires per scoped
+        // barrier (multiple per frame), so log the first handful and
+        // every thousandth only.
+        static DISPLAY_BARRIER_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let seq = DISPLAY_BARRIER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if seq <= 20 || seq % 1000 == 0 {
+            eprintln!(
+                "[PHOENIX-V36.4-DISPLAY-BARRIER] resource={h:?}; candidate association from observed call, experimental"
+            );
+        }
     }
     trace_command!(
         "[PHOENIX-V36.2-BARRIER146] recorded global UAV ordering count={count}; experimental console semantics"
@@ -440,10 +448,17 @@ fn phoenix_v36_3_execute_x(
             return Err(FAULT);
         }
         token_queue = Some(q.handle);
-        eprintln!(
-            "[PHOENIX-V36.3-EXECUTE] token={:#x} flags=3; ordered submission, flag semantics experimental",
-            a.r9
-        );
+        // Sampled like PHOENIX-V36.3-TOKEN below: this fires once per
+        // flags=3 submission (per frame), so log the first handful and
+        // every thousandth only.
+        static EXECUTE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = EXECUTE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if seq <= 20 || seq % 1000 == 0 {
+            eprintln!(
+                "[PHOENIX-V36.3-EXECUTE] token={:#x} flags=3; ordered submission, flag semantics experimental",
+                a.r9
+            );
+        }
     }
     let result = command_method("QueueExecute", state, objects, a, m);
     if !matches!(result, Ok(0)) || command_trace_enabled() {

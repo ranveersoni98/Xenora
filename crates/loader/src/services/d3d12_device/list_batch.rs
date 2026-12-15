@@ -253,10 +253,18 @@ fn list_batch3_method(
                 // the index binding: record the clear so a previously
                 // bound index buffer cannot be used by a later indexed
                 // draw without an explicit rebind (fail-closed).
-                eprintln!(
-                    "[PHOENIX-V36.9-IBNULL] list={:#x} null index view recorded as clear",
-                    a.rcx
-                );
+                // Sampled like PHOENIX-V36.3-TOKEN in queues.rs: the guest
+                // binds a null index view per list/frame, so log the
+                // first handful and every thousandth only.
+                static IBNULL_SEQ: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let seq = IBNULL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if seq <= 20 || seq % 1000 == 0 {
+                    eprintln!(
+                        "[PHOENIX-V36.9-IBNULL] list={:#x} null index view recorded as clear",
+                        a.rcx
+                    );
+                }
                 state
                     .graphics
                     .lock()

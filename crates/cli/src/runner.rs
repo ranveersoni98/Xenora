@@ -1997,11 +1997,30 @@ impl Options {
         } else {
             xenora_metal::PresentationResolution::default()
         };
+        // Measuring-run default: a render scale < 1.0 only pays off with
+        // an upscale scaler, so engage spatial unless the user opted
+        // out explicitly (--metalfx off / temporal / interpolation and
+        // $XENORA_METALFX non-off values are untouched).
+        let metalfx = if !self.metalfx_from_cli && self.metalfx == MetalFxMode::Off {
+            match graphics::render_scale_from_env() {
+                Some(scale) => {
+                    eprintln!(
+                        "[metalfx] spatial scaling auto-enabled for the measuring run: \
+                         XENORA_RENDER_SCALE={scale} (<1.0) with no explicit --metalfx; \
+                         pass --metalfx off to opt out"
+                    );
+                    MetalFxMode::Spatial
+                }
+                None => self.metalfx,
+            }
+        } else {
+            self.metalfx
+        };
         graphics::PresentationConfig {
             resolution,
             fullscreen: self.fullscreen,
             explicit_output_resolution: self.resolution.is_some() || self.width.is_some(),
-            metalfx: self.metalfx,
+            metalfx,
         }
     }
 }
@@ -2029,9 +2048,7 @@ fn run_program_inner(
     } else {
         None
     };
-    let state = Arc::new(ServicesState::new(Arc::new(
-        ScaledClock::system_from_env(),
-    )));
+    let state = Arc::new(ServicesState::new(Arc::new(ScaledClock::system_from_env())));
     // Physical-controller polling on its own thread; the RAII handle joins
     // it on every exit path of this function. Absent unless --controller
     // requested it (limits() already requires --present-window then, so a
@@ -2245,6 +2262,15 @@ fn run_program_inner(
             eprintln!("trace com-inproc-configured={}", options.com_inproc.len());
         }
     }
+    // One startup line naming the sampled XAudio2 tracing state, so a
+    // live run log proves whether `XENORA_XAUDIO2_LOG=1` reached this
+    // worker (host env is inherited by the spawned worker). The output
+    // rate is the fixed 48 kHz of `xenora_audio::SAMPLE_RATE` /
+    // `xenora_xaudio2::mixer::OUTPUT_RATE`.
+    eprintln!(
+        "[xaudio2] startup log_enabled={} output_sample_rate=48000 env=XENORA_XAUDIO2_LOG",
+        std::env::var("XENORA_XAUDIO2_LOG").as_deref() == Ok("1")
+    );
     if options.trace {
         eprintln!(
             "trace session-config worker modules={} packages={} admitted={}",
@@ -2526,6 +2552,7 @@ fn run_program_inner(
             execution.instructions_executed, execution.exit_reason
         );
     }
+    print_dbt_fallback_histogram();
     match execution.exit_reason {
         ExitReason::ProcessExit(status) => {
             if let Some(fault) = package_shutdown_fault {
@@ -2566,6 +2593,50 @@ fn run_program_inner(
     }
 }
 
+/// Print the per-class DBT fallback histogram at exit when the
+/// `XENORA_DBT_FALLBACK_HIST` latch is set and the engine mirror has
+/// counts to show. Exit-only by design: one environment read and 15
+/// atomic loads at shutdown, never in the guest loop, and the engine
+/// side already latches counting to one predictable branch per helper
+/// instruction. An all-zero snapshot prints nothing (latch off in the
+/// engine, or no DBT slice has published into the mirror yet).
+fn print_dbt_fallback_histogram() {
+    if std::env::var_os("XENORA_DBT_FALLBACK_HIST").is_none() {
+        return;
+    }
+    if let Some(line) =
+        dbt_fallback_histogram_line(xenora_loader::cpu::dbt_fallback_histogram_snapshot())
+    {
+        eprintln!("{line}");
+    }
+}
+
+/// Format `[dbt-fallback-hist] total=<n> <class>=<count> ...` with
+/// nonzero classes first (largest count, then name), or `None` when
+/// every class is zero. Class order/names are the engine's
+/// `FALLBACK_HISTOGRAM_NAMES`.
+fn dbt_fallback_histogram_line(
+    snapshot: [u64; xenora_loader::dbt::FALLBACK_HISTOGRAM_CLASSES],
+) -> Option<String> {
+    let mut classes: Vec<(&str, u64)> = xenora_loader::dbt::FALLBACK_HISTOGRAM_NAMES
+        .iter()
+        .zip(snapshot.iter())
+        .filter(|(_, count)| **count > 0)
+        .map(|(name, count)| (*name, *count))
+        .collect();
+    if classes.is_empty() {
+        return None;
+    }
+    classes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let total: u64 = classes.iter().map(|(_, count)| *count).sum();
+    let detail = classes
+        .iter()
+        .map(|(name, count)| format!("{name}={count}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(format!("[dbt-fallback-hist] total={total} {detail}"))
+}
+
 fn run_worker(options: &Options, steps: usize, reporter: &Reporter) -> Result<(), Box<dyn Error>> {
     start_deadline(WALL_LIMIT, None, reporter.clone())?;
     let fixture = verify_fixture(&options.path)
@@ -2587,9 +2658,7 @@ fn run_worker(options: &Options, steps: usize, reporter: &Reporter) -> Result<()
     let mut imports = ImportRegistry::new();
     register_standard_services(
         &mut imports,
-        Arc::new(ServicesState::new(Arc::new(
-            ScaledClock::system_from_env(),
-        ))),
+        Arc::new(ServicesState::new(Arc::new(ScaledClock::system_from_env()))),
     );
     let trace = options.trace;
     imports.register("xenora.dll", "fixture_draw", move |args, _, memory| {
@@ -2715,6 +2784,7 @@ fn run_worker(options: &Options, steps: usize, reporter: &Reporter) -> Result<()
             metrics.service_calls,
             metrics.interpreter_fallbacks,
         );
+        print_dbt_fallback_histogram();
     }
     println!("Trusted fixture completed one verified offscreen Metal draw.");
     reporter.verified();
@@ -2821,10 +2891,27 @@ fn draw() -> Result<Frame, Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        GuestExport, MetalFxMode, Options, hex, host_exit_code, parse_sha256, read_program,
-        read_program_snapshot,
+        GuestExport, MetalFxMode, Options, dbt_fallback_histogram_line, hex, host_exit_code,
+        parse_sha256, read_program, read_program_snapshot,
     };
     use std::ffi::OsString;
+
+    #[test]
+    fn dbt_fallback_histogram_line_sorts_nonzero_classes() {
+        assert_eq!(
+            dbt_fallback_histogram_line([0; xenora_loader::dbt::FALLBACK_HISTOGRAM_CLASSES]),
+            None
+        );
+        let mut snapshot = [0u64; xenora_loader::dbt::FALLBACK_HISTOGRAM_CLASSES];
+        // Index 10 is string_ops, 2 is div_idiv, 1 is mul_imul.
+        snapshot[10] = 7;
+        snapshot[2] = 42;
+        snapshot[1] = 42;
+        assert_eq!(
+            dbt_fallback_histogram_line(snapshot).as_deref(),
+            Some("[dbt-fallback-hist] total=91 div_idiv=42 mul_imul=42 string_ops=7")
+        );
+    }
 
     #[test]
     fn unlimited_program_requires_explicit_opt_in() {

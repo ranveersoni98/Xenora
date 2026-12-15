@@ -88,14 +88,18 @@ impl GuestMemory {
     fn search_ending_after(&self, address: u64) -> Option<usize> {
         let regions = &self.regions;
         let ends_after = |region: &MappedRegion| region.base + region.data.len() as u64 > address;
-        // No region-index hint here. The hinted lookup accepted any region
-        // whose base was at or below the address and which spanned it, but
-        // the search below deliberately resolves from the highest base at
-        // or below the address. When an enclosing region and an overlay
-        // collided in the 16-slot hash, the hint returned the enclosing
-        // region and every read inside the overlay silently came from the
-        // wrong backing. That is a wrong-byte failure with no fault, which
-        // is far worse than the binary search it was optimising.
+        // A cached candidate may only skip the search when
+        // `region_hit` proves it is exactly the region the
+        // search below resolves to. The reverted 16-slot hint accepted any
+        // spanning region at or below the address, so when an enclosing
+        // region and a higher-base overlay collided in the hash it
+        // returned the enclosing region and reads inside the overlay
+        // silently came from the wrong backing. That is a wrong-byte
+        // failure with no fault, which is far worse than the binary
+        // search it was optimising; the validation below rejects it.
+        if let Some(index) = self.region_hit(address) {
+            return Some(index);
+        }
         let above = regions.partition_point(|region| region.base <= address);
         if let Some(last) = above.checked_sub(1) {
             // The regions based at `b` end at `above`; they are usually one.
@@ -105,10 +109,103 @@ impl GuestMemory {
                 group -= 1;
             }
             if let Some(offset) = regions[group..above].iter().position(ends_after) {
-                return Some(group + offset);
+                let index = group + offset;
+                self.store_region_hit(address, index);
+                return Some(index);
             }
         }
         (above < regions.len()).then_some(above)
+    }
+
+    /// The slot a guest page's resolutions are cached in. Only a hash:
+    /// two pages sharing a slot evict each other, and validation decides.
+    fn region_hit_slot(address: u64) -> usize {
+        let page = (address >> 12) as usize;
+        (page ^ (page >> 4)) & (REGION_HIT_SLOTS - 1)
+    }
+
+    /// The cached candidate for `address`, if it is provably the region
+    /// `search_ending_after`'s binary search resolves to:
+    ///
+    /// - the candidate spans `address`;
+    /// - the fingerprint still matches the live table: same index, same
+    ///   `base` and `end` at that index, and the same region count (the
+    ///   structural-generation check: any insertion, removal or split
+    ///   changes the count, any in-place resize changes the end);
+    /// - no earlier region of the candidate's same-base group spans
+    ///   `address` (the search returns the group's first spanning region);
+    /// - no later region has a higher base at or below `address` (the
+    ///   search resolves from the highest such base, so an overlay there
+    ///   pre-empts an enclosing candidate even when the candidate spans).
+    ///
+    /// The last two walks stop at the first region outside the group, so
+    /// in the common single-region-group case a hit inspects only the
+    /// candidate and its two neighbours instead of `log2(n)` scattered
+    /// table probes. Any mismatch is a miss and the caller searches;
+    /// torn relaxed reads between concurrent writers can only produce a
+    /// fingerprint or span mismatch, never a wrong acceptance, because
+    /// acceptance is re-derived from the live table above.
+    fn region_hit(&self, address: u64) -> Option<usize> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let regions = &self.regions;
+        let slot = &self.region_hits.0[Self::region_hit_slot(address)];
+        let index = slot.index.load(Relaxed);
+        let region = regions.get(index)?;
+        let base = region.base;
+        let end = base + region.data.len() as u64;
+        // Span first: a candidate left by an access to another region
+        // (the common miss) fails here after one atomic load, without
+        // loading the fingerprint fields it would mismatch anyway.
+        if !(base <= address && address < end) {
+            return None;
+        }
+        if slot.base.load(Relaxed) != base
+            || slot.end.load(Relaxed) != end
+            || slot.regions_len.load(Relaxed) != regions.len()
+        {
+            return None;
+        }
+        // First spanning region of the same-base group: an earlier peer
+        // that also spans would be the search's answer instead.
+        let mut peer = index;
+        while peer > 0 && regions[peer - 1].base == base {
+            peer -= 1;
+            if regions[peer].base + regions[peer].data.len() as u64 > address {
+                return None;
+            }
+        }
+        // Highest-base group: a successor based higher, at or below the
+        // address, pre-empts this candidate whether or not it spans.
+        let mut next = index + 1;
+        while let Some(successor) = regions.get(next) {
+            if successor.base > address {
+                break;
+            }
+            if successor.base > base {
+                return None;
+            }
+            next += 1;
+        }
+        Some(index)
+    }
+
+    /// Cache a resolved spanning region for its page. Only called with a
+    /// binary-search result, so the stored index was the highest-base
+    /// group's first spanning region at store time; later hits still
+    /// revalidate against the live table (see `region_hit`).
+    fn store_region_hit(&self, address: u64, index: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let regions = &self.regions;
+        let region = &regions[index];
+        let slot = &self.region_hits.0[Self::region_hit_slot(address)];
+        slot.base.store(region.base, Relaxed);
+        slot.end
+            .store(region.base + region.data.len() as u64, Relaxed);
+        slot.regions_len.store(regions.len(), Relaxed);
+        // Index last: a reader that sees the new index then also sees the
+        // fingerprint stored with it (a torn interleave still just misses,
+        // per `region_hit`).
+        slot.index.store(index, Relaxed);
     }
 
     pub(crate) fn check_write(&self, address: u64, size: usize) -> Result<(), MemoryError> {
@@ -163,13 +260,28 @@ impl GuestMemory {
                 Err(MemoryError::UnmappedAddress(address))
             };
         }
+        // Decode the permission kind once for the whole walk; the string
+        // itself stays the error evidence in the violation below.
+        #[derive(Clone, Copy)]
+        enum Want {
+            Read,
+            Write,
+            Execute,
+        }
+        let want = match required {
+            None => None,
+            Some(text) if text.ends_with("read") => Some(Want::Read),
+            Some(text) if text.ends_with("write") => Some(Want::Write),
+            Some(_) => Some(Want::Execute),
+        };
         let mut cursor = address;
         // Every region before this one ends at or before `address`, so the
         // loop below would skip it.
         let start = self
             .first_ending_after(address)
             .map_or(self.regions.len(), |(index, _)| index);
-        for (index, region) in self.regions.iter().enumerate().skip(start) {
+        for (skip, region) in self.regions[start..].iter().enumerate() {
+            let index = start + skip;
             let region_end = region.base + region.data.len() as u64;
             if region_end <= cursor {
                 continue;
@@ -186,12 +298,13 @@ impl GuestMemory {
             // The permission kind is the last word of the required string:
             // callers pass either the bare kind or a descriptive spelling
             // like "condition write", which keeps the failure evidence
-            // precise without losing the permission check itself.
-            let permitted = match required {
+            // precise without losing the permission check itself. Decoded
+            // once per walk (see `want` above), not once per piece.
+            let permitted = match want {
                 None => true,
-                Some(text) if text.ends_with("read") => region.permissions.read,
-                Some(text) if text.ends_with("write") => region.permissions.write,
-                Some(_) => region.permissions.execute,
+                Some(Want::Read) => region.permissions.read,
+                Some(Want::Write) => region.permissions.write,
+                Some(Want::Execute) => region.permissions.execute,
             };
             if let (false, Some(required)) = (permitted, required) {
                 return Err(MemoryError::PermissionViolation {
@@ -278,24 +391,28 @@ impl GuestMemory {
         required: Option<&'static str>,
     ) -> Result<(), MemoryError> {
         let pieces = self.resolve_stacked(address, src.len(), required)?;
-        let mut done = 0;
+        // One planning pass per piece, all before the budget charge
+        // and any mutation: a refused charge leaves every byte as it
+        // was, exactly as the old preflight scan did.
+        let mut plans: Vec<RegionWritePlan> = Vec::with_capacity(pieces.as_slice().len());
         let mut new_pages = 0u64;
+        let mut done = 0;
         for &(index, offset, take) in pieces.as_slice() {
+            let plan = self.regions[index]
+                .data
+                .plan_write(offset, &src[done..done + take]);
             new_pages = new_pages
-                .checked_add(
-                    self.regions[index]
-                        .data
-                        .wave50_new_pages(offset, &src[done..done + take]),
-                )
+                .checked_add(plan.needed_pages)
                 .ok_or(MemoryError::Overflow)?;
+            plans.push(plan);
             done += take;
         }
         self.wave50_check_new_pages(new_pages)?;
         done = 0;
-        for &(index, offset, take) in pieces.as_slice() {
+        for (&(index, offset, take), plan) in pieces.as_slice().iter().zip(plans.iter()) {
             self.regions[index]
                 .data
-                .write(offset, &src[done..done + take]);
+                .write_planned(offset, &src[done..done + take], plan);
             done += take;
         }
         crate::graphics::note_cpu_store(self, address, src.len());
@@ -371,9 +488,9 @@ impl GuestMemory {
             && self.regions[index].permissions.write
             && !self.regions[index].guard
         {
-            let new_pages = self.regions[index].data.wave50_new_pages(range.start, src);
-            self.wave50_check_new_pages(new_pages)?;
-            self.regions[index].data.write(range.start, src);
+            let plan = self.regions[index].data.plan_write(range.start, src);
+            self.wave50_check_new_pages(plan.needed_pages)?;
+            self.regions[index].data.write_planned(range.start, src, &plan);
             crate::graphics::note_cpu_store(self, address, src.len());
             crate::dbt::watch_interp_access("store", address, src);
             return Ok(());
@@ -390,12 +507,33 @@ impl GuestMemory {
 
     /// Return whether the complete span is writable without mutating it.
     pub(crate) fn can_write(&self, address: u64, len: usize) -> bool {
-        self.resolve_validated(address, len, Some("write")).is_ok()
+        // Single-region shortcut: the whole span inside the first
+        // ending-after region with the permission and no guard is exactly
+        // the walk's first (and only) piece, so the walk would succeed.
+        // Every other shape falls through to the resolver unchanged, so
+        // zero-length, guard-page, cross-region and fault semantics stay
+        // the resolver's. This is the write probe's common case (the DBT
+        // store proof re-validates a span it just resolved as dense).
+        (len > 0
+            && self
+                .contiguous_region(address, len)
+                .is_some_and(|(index, _)| {
+                    let region = &self.regions[index];
+                    region.permissions.write && !region.guard
+                }))
+            || self.resolve_validated(address, len, Some("write")).is_ok()
     }
 
     /// Return whether the complete span is readable without mutating it.
     pub(crate) fn can_read(&self, address: u64, len: usize) -> bool {
-        self.resolve_validated(address, len, Some("read")).is_ok()
+        (len > 0
+            && self
+                .contiguous_region(address, len)
+                .is_some_and(|(index, _)| {
+                    let region = &self.regions[index];
+                    region.permissions.read && !region.guard
+                }))
+            || self.resolve_validated(address, len, Some("read")).is_ok()
     }
 
     /// Validate a complete guest span without mutating it, preserving the
@@ -1012,5 +1150,55 @@ mod alias_tests {
         assert_eq!(memory.guest_read_u32(view_b + 16).unwrap(), 0xcafe_babe);
         memory.guest_write_u8(view_b + 20, 0x77).unwrap();
         assert_eq!(memory.read_u8(view_a + 20).unwrap(), 0x77);
+    }
+
+    /// The `can_read`/`can_write` single-region shortcut must agree with
+    /// the resolver on every shape it does not shortcut: permissions,
+    /// guard pages, cross-region spans, zero-length spans at a region
+    /// end, unmapped tails and address overflow.
+    #[test]
+    fn can_access_matches_resolver_on_all_shapes() {
+        let mut memory = GuestMemory::new();
+        // RW then RO, adjacent: spans crossing the seam take the resolver.
+        memory
+            .map_region(0x10_0000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(0x10_1000, 0x1000, MemoryPermissions::READ_ONLY)
+            .unwrap();
+        let wo = MemoryPermissions {
+            read: false,
+            write: true,
+            execute: false,
+        };
+        memory.map_region(0x20_0000, 0x1000, wo).unwrap();
+        memory
+            .map_region(0x30_0000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.regions.last_mut().unwrap().guard = true;
+
+        // Inside one region (the shortcut's shape).
+        assert!(memory.can_read(0x10_0100, 8));
+        assert!(memory.can_write(0x10_0100, 8));
+        assert!(memory.can_read(0x10_1000, 8));
+        assert!(!memory.can_write(0x10_1000, 8));
+        assert!(!memory.can_read(0x20_0000, 8));
+        assert!(memory.can_write(0x20_0000, 8));
+        // Guard page: neither, exactly as the resolver's guard fault.
+        assert!(!memory.can_read(0x30_0000, 8));
+        assert!(!memory.can_write(0x30_0000, 8));
+        // Crossing into the read-only neighbour, and past the end.
+        assert!(!memory.can_write(0x10_0ff8, 16));
+        assert!(memory.can_read(0x10_0ff8, 16));
+        assert!(!memory.can_read(0x10_1ff8, 16));
+        assert!(!memory.can_write(0x40_0000, 8));
+        // Zero-length spans keep the resolver's containment rule at a
+        // region end, permission notwithstanding.
+        assert!(memory.can_read(0x10_2000, 0));
+        assert!(memory.can_write(0x10_2000, 0));
+        assert!(!memory.can_read(0x40_0000, 0));
+        // Overflow is not accessible.
+        assert!(!memory.can_write(u64::MAX - 1, 2));
+        assert!(!memory.can_read(u64::MAX - 1, 2));
     }
 }

@@ -635,6 +635,21 @@ fn slot86_early_memo_put_into(
     cache.bytes = cache.bytes.saturating_add(entry_bytes);
 }
 
+/// Lazy-compile decision for one raw env value: opt-in only
+/// (`XENORA_LAZY_PSO_COMPILE=1`). The wave-two default flip was
+/// evaluated and NOT taken: synchronous creation is load-bearing
+/// for the creation-time pipeline-cache hit and the early-memo
+/// compiled-entry paths, and the executable-pipeline contract test
+/// outside this file (`slot86_creates_only_executable_pipelines` in
+/// `tests_tail.rs`) pins a backend-installed creation to an
+/// executable handle -- flipping the default here would break
+/// coverage this file cannot update. The creation-cost wins that
+/// are safe (deferred compile key, used-only prewarm, terminal
+/// refusals) apply under either setting.
+fn slot86_lazy_pso_compile_from(var: Option<std::ffi::OsString>) -> bool {
+    var.is_some_and(|v| v == "1")
+}
+
 /// Effective lazy-compile opt-in. Snapshot once for the process:
 /// the lazy branch below has always read it through a `OnceLock`,
 /// so a mid-process env change cannot change that branch -- the
@@ -642,7 +657,7 @@ fn slot86_early_memo_put_into(
 /// the shared snapshot here rather than a fresh env read.
 fn slot86_lazy_pso_compile() -> bool {
     static LAZY_PSO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *LAZY_PSO.get_or_init(|| std::env::var_os("XENORA_LAZY_PSO_COMPILE").is_some_and(|v| v == "1"))
+    *LAZY_PSO.get_or_init(|| slot86_lazy_pso_compile_from(std::env::var_os("XENORA_LAZY_PSO_COMPILE")))
 }
 
 /// Outcome-affecting env-branch bits for the early memo key, in a
@@ -732,9 +747,21 @@ fn slot86_early_layout_fp(
     if layout.count > 0 {
         m.read_bytes(layout.pointer, &mut bytes).ok()?;
     }
-    let count = (layout.count as u64).to_le_bytes();
+    slot86_early_layout_fp_from_bytes(layout.count, &bytes)
+}
+
+/// Layout fingerprint over bytes the creation attempt already read
+/// for element parsing (wave two): the former store sites re-read
+/// the layout from guest memory and allocated a second buffer per
+/// creation to arrive at the same digest. `None` past the same
+/// bounded element count `slot86_early_layout_fp` enforces.
+fn slot86_early_layout_fp_from_bytes(count: u32, bytes: &[u8]) -> Option<Vec<u8>> {
+    if count > SLOT86_EARLY_LAYOUT_MAX_ELEMENTS {
+        return None;
+    }
+    let count = (count as u64).to_le_bytes();
     Some(crate::graphics::graphics_cache_digest_parts(&[
-        &count, &bytes,
+        &count, bytes,
     ]))
 }
 
@@ -1770,8 +1797,24 @@ struct Slot86DeferredRetrySnapshot {
     /// background compiles (`active_cache_keys` /
     /// `succeeded_cache_keys`); never used for COM-object reuse,
     /// snapshot sharing, or the used-pipelines identity, which all
-    /// keep the exact `cache_key`/stable identity.
-    compile_key: Option<Vec<u8>>,
+    /// keep the exact `cache_key`/stable identity. Deferred: filled
+    /// by `slot86_snapshot_dedup_key` on first enqueue (first bind or
+    /// a priority/screen creation enqueue), so ordinary creation
+    /// never encodes the spec or hashes a second content key for a
+    /// pipeline nobody may ever bind. The per-stage code digests it
+    /// needs are already computed once at creation for the exact
+    /// cache key and are stored below, so the deferred derivation
+    /// costs no re-hash of the shader codes.
+    compile_key: std::sync::OnceLock<Option<Vec<u8>>>,
+    /// `ServicesState` address token the compile-dedup key embeds
+    /// (see `slot86_compile_dedup_key`); a scalar stored at snapshot
+    /// build so the deferred key derivation needs nothing else.
+    state_token: usize,
+    /// Per-stage SHA-256 digests of the derived codes, computed
+    /// once at creation and shared by the exact cache key; stored
+    /// here for the deferred compile-dedup key.
+    vertex_code_digest: Vec<u8>,
+    pixel_code_digest: Vec<u8>,
     /// BLAKE3 used-pipelines identity (`slot86_used_digest_parts`),
     /// computed once when the snapshot is built and carried here so
     /// lock-free readers (registration priority, promotion recording,
@@ -1797,16 +1840,51 @@ struct Slot86DeferredRetrySnapshot {
 
 /// Prewarm dedup key for a snapshot: the compile-input key when the
 /// branch selection produced one, else the exact cache key (the
-/// pre-existing behavior for shapes with no compile key).
+/// pre-existing behavior for shapes with no compile key). The
+/// compile-input key is derived on first use (see the `compile_key`
+/// field): this is the first-enqueue / job-completion path, never
+/// plain creation, so the encoding + digest pass is paid only for
+/// snapshots that actually reach a background compile.
 fn slot86_snapshot_dedup_key(snapshot: &Slot86DeferredRetrySnapshot) -> Option<&Vec<u8>> {
+    let state_token = snapshot.state_token;
+    let dev_handle = snapshot.dev_handle;
+    let vertex_digest = &snapshot.vertex_code_digest;
+    let pixel_digest = &snapshot.pixel_code_digest;
+    let spec = &snapshot.spec;
+    let numeric = &snapshot.numeric;
+    let v36_root = snapshot.v36_root;
+    let depth_stencil = snapshot.depth_stencil;
     snapshot
         .compile_key
+        .get_or_init(|| {
+            slot86_compile_dedup_key(
+                state_token,
+                dev_handle,
+                vertex_digest,
+                pixel_digest,
+                spec,
+                numeric,
+                v36_root,
+                depth_stencil,
+            )
+        })
         .as_ref()
         .or(snapshot.cache_key.as_ref())
 }
 
 struct Slot86DeferredRetryEntry {
     reason: String,
+    /// Terminal compile refusal (wave-two): a deterministic refusal
+    /// (or the attempt cap, see `slot86_terminal_refusal_for`) was
+    /// already recorded for this pipeline handle, with its error
+    /// text. Binds answer `RefusedPermanent` from this replay
+    /// without queueing another compile, however much time has
+    /// passed -- the former 250 ms guard alone re-attempted a
+    /// refused pipeline on every later bind (one pipeline logged
+    /// 1,024+ refused compiles). Transient refusals (no pipeline
+    /// compiler configured yet) never land here before the cap, so
+    /// a backend installed later can still turn the handle.
+    terminal_refusal: Option<String>,
     // Arc-shared by cache key: lazy creation records one snapshot per
     // distinct pipeline content, not per guest handle (151k creates
     // would otherwise clone shader bytes per handle).
@@ -1859,6 +1937,26 @@ fn slot86_destroy_parked_handle(
         .map(|mut g| g.destroy_rdna2_pipeline(handle));
 }
 
+/// Remember the graphics context for one objects table. Registration
+/// runs per deferred creation (tens of thousands per boot) against a
+/// table whose context never changes, so an already-remembered
+/// identical `Arc` skips the clone and the BTreeMap reinsertion; a
+/// different context for the same table address replaces it, as the
+/// unconditional insert did.
+fn slot86_remember_graphics(
+    objects_addr: usize,
+    graphics: &Arc<Mutex<crate::graphics::GraphicsContext>>,
+) {
+    if let Ok(mut by_objects) = SLOT86_GRAPHICS_BY_OBJECTS.lock() {
+        if by_objects
+            .get(&objects_addr)
+            .is_none_or(|existing| !Arc::ptr_eq(existing, graphics))
+        {
+            by_objects.insert(objects_addr, Arc::clone(graphics));
+        }
+    }
+}
+
 fn slot86_register_deferred_refused(objects: &Mutex<Objects>, pipeline: u64, reason: &str) {
     let orphaned = {
         let Ok(mut retries) = SLOT86_DEFERRED_RETRIES.lock() else {
@@ -1871,6 +1969,7 @@ fn slot86_register_deferred_refused(objects: &Mutex<Objects>, pipeline: u64, rea
                     key,
                     Slot86DeferredRetryEntry {
                         reason: reason.to_owned(),
+                        terminal_refusal: None,
                         snapshot: None,
                         last_failure: None,
                         prewarmed: None,
@@ -1971,7 +2070,10 @@ struct Slot86SnapshotParts<'a> {
     v36_root: Option<GraphicsHandle>,
     depth_stencil: Option<([u32; 2], [u32; 7])>,
     cache_key: Option<&'a Vec<u8>>,
-    compile_key: Option<&'a Vec<u8>>,
+    /// `ServicesState` token for the snapshot's deferred
+    /// compile-dedup key (see the snapshot's `compile_key` field);
+    /// creation derives no compile key from it.
+    state_token: usize,
     screen: bool,
     is_compute_descriptor: bool,
     /// Raw guest pixel container, read only on a sharing miss (the
@@ -2015,20 +2117,24 @@ fn slot86_build_snapshot(
         // Snapshot retention: retry compile and used-identity read
         // only `record`; the extracted `code` bytes are a third live
         // copy of the same shader bytes held for the process life in
-        // the sharing map. Strip them here.
+        // the sharing map. Build each retained program with an empty
+        // code vec instead of cloning the code and dropping it, so
+        // the build copies the census record only.
         numeric: parts
             .numeric
             .iter()
-            .cloned()
-            .map(|mut program| {
-                program.code = Vec::new();
-                program
+            .map(|program| crate::cci::PhoenixV3Program {
+                record: program.record.clone(),
+                code: Vec::new(),
             })
             .collect(),
         v36_root: parts.v36_root,
         depth_stencil: parts.depth_stencil,
         cache_key: parts.cache_key.cloned(),
-        compile_key: parts.compile_key.cloned(),
+        compile_key: std::sync::OnceLock::new(),
+        state_token: parts.state_token,
+        vertex_code_digest: parts.vertex_code_digest.to_vec(),
+        pixel_code_digest: parts.pixel_code_digest.to_vec(),
         used_digest,
         lasting_key: parts.pixel_digest.map(|digest| digest.to_vec()),
         screen: parts.screen,
@@ -2036,12 +2142,24 @@ fn slot86_build_snapshot(
     (snapshot, used_digest, lasting)
 }
 
-/// `XENORA_PSO_PREWARM_USED_ONLY=1` gate for creation-time prewarm
+/// Used-only prewarm decision for one raw env value: default ON
+/// (wave two), opt out with `XENORA_PSO_PREWARM_USED_ONLY=0`. The
+/// creation-time head start for never-drawn enumeration pipelines
+/// was measured pure waste (22,504 parked-evicted undrawn handles
+/// against 6 bind promotions in one run); first bind still enqueues
+/// on the priority lane, and screen/previously-used snapshots
+/// bypass this gate, so no drawn pipeline loses its head start.
+fn slot86_prewarm_used_only_from(var: Option<std::ffi::OsString>) -> bool {
+    !var.is_some_and(|v| v == "0")
+}
+
+/// `XENORA_PSO_PREWARM_USED_ONLY` gate for creation-time prewarm
 /// (see `slot86_register_deferred_retry`): latched once per process.
 fn slot86_prewarm_used_only() -> bool {
     static USED_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *USED_ONLY
-        .get_or_init(|| std::env::var_os("XENORA_PSO_PREWARM_USED_ONLY").is_some_and(|v| v == "1"))
+    *USED_ONLY.get_or_init(|| {
+        slot86_prewarm_used_only_from(std::env::var_os("XENORA_PSO_PREWARM_USED_ONLY"))
+    })
 }
 
 fn slot86_register_deferred_retry(
@@ -2050,7 +2168,14 @@ fn slot86_register_deferred_retry(
     parts: &Slot86SnapshotParts<'_>,
     reason: &str,
     graphics: &Arc<Mutex<crate::graphics::GraphicsContext>>,
+    // Terminal refusal already determined for this handle (the
+    // native-failure creation site passes a deterministic creation
+    // error through `slot86_terminal_refusal_for`); `None` for an
+    // ordinary retryable registration. A terminal entry never
+    // enqueues a creation prewarm: its one compile already ran.
+    terminal_refusal: Option<String>,
 ) {
+    let terminal = terminal_refusal.is_some();
     // Peek-first sharing: a hit clones only the shared `Arc` out of a
     // short lock -- no snapshot is built, no codes are cloned, and no
     // BLAKE3 runs. A miss builds the snapshot and computes its digests
@@ -2097,9 +2222,20 @@ fn slot86_register_deferred_retry(
             }
         }
     };
-    if let Ok(mut by_objects) = SLOT86_GRAPHICS_BY_OBJECTS.lock() {
-        by_objects.insert(std::ptr::addr_of!(*objects) as usize, Arc::clone(graphics));
+    // Cross-handle terminal memo (SLOT86_TERMINAL_MEMO): a terminal
+    // refusal determined at registration (the creation native-failure
+    // site computes it at attempt 0, so `Some` there implies a
+    // deterministic refusal) is remembered under this snapshot's dedup
+    // key, so the next distinct handle for the same content
+    // terminalizes at its first enqueue instead of recompiling. The key
+    // is derived only on this failure path -- ordinary registrations
+    // keep the wave-two deferred derivation.
+    if let Some(reason) = &terminal_refusal {
+        if let Some(key) = slot86_snapshot_dedup_key(&shared).cloned() {
+            slot86_terminal_memo_record(key, reason.clone());
+        }
     }
+    slot86_remember_graphics(std::ptr::addr_of!(*objects) as usize, graphics);
     let recorded = {
         let Ok(mut retries) = SLOT86_DEFERRED_RETRIES.lock() else {
             return;
@@ -2112,6 +2248,7 @@ fn slot86_register_deferred_retry(
                     key,
                     Slot86DeferredRetryEntry {
                         reason: reason.to_owned(),
+                        terminal_refusal,
                         snapshot: Some(value),
                         last_failure: None,
                         prewarmed: None,
@@ -2146,17 +2283,17 @@ fn slot86_register_deferred_retry(
         // routes them to the dedicated screen lane (falling back to
         // this priority lane when no dedicated worker is running).
         let priority = shared.screen || slot86_used_pipelines_contains_digest(&shared.used_digest);
-        // Fast-cycle gate (`XENORA_PSO_PREWARM_USED_ONLY=1`): guest
-        // enumeration creates ~50k deferred pipelines of which a run
-        // draws from only a handful (v76: 26,610 registrations, 6 bind
-        // promotions, 22,504 parked-evicted undrawn -- >=144s of serial
-        // compile churn before first present). With the gate on, only
-        // screen/previously-used snapshots prewarm at creation; every
-        // other snapshot stays unclaimed in its retry entry and is
-        // enqueued on the priority lane by its first bind
-        // (`slot86_retry_deferred_on_bind`), exactly like a shed
-        // enqueue. Default off: creation-time prewarm unchanged.
-        if priority || !slot86_prewarm_used_only() {
+        // Used-only gate (default ON, wave two; opt out with
+        // `XENORA_PSO_PREWARM_USED_ONLY=0`): guest enumeration creates
+        // ~50k deferred pipelines of which a run draws from only a
+        // handful (v76: 26,610 registrations, 6 bind promotions, 22,504
+        // parked-evicted undrawn -- >=144s of serial compile churn
+        // before first present). Only screen/previously-used snapshots
+        // prewarm at creation; every other snapshot stays unclaimed in
+        // its retry entry and is enqueued on the priority lane by its
+        // first bind (`slot86_retry_deferred_on_bind`), exactly like a
+        // shed enqueue.
+        if !terminal && (priority || !slot86_prewarm_used_only()) {
             slot86_prewarm_try_enqueue(objects, pipeline, shared, graphics, priority);
         }
     }
@@ -2867,6 +3004,49 @@ fn slot86_prewarm_try_enqueue(
     let screen_lane = snapshot.screen
         && SLOT86_SCREEN_WORKER_AVAILABLE.load(std::sync::atomic::Ordering::Relaxed);
     let priority = priority || snapshot.screen;
+    // First use derives the deferred compile-dedup key (memoized in
+    // the snapshot); resolving it before the pool lock keeps the
+    // one-time encoding/digest out of the enqueue lock holder.
+    let dedup_key = slot86_snapshot_dedup_key(&snapshot).cloned();
+    // Cross-handle terminal memo (SLOT86_TERMINAL_MEMO): this content
+    // already refused deterministically under another handle. Terminalize
+    // this entry in place and shed the enqueue -- no compile is queued
+    // or run; the bind drops with the recorded reason (loudly, via the
+    // terminal replay in `slot86_retry_deferred_on_bind`). Only an
+    // unclaimed entry still holding this exact snapshot is terminalized;
+    // an in-flight or prewarmed entry falls through to the ordinary
+    // claim logic below. Runs before the pool lock, and the memo lock is
+    // released before the registry lock is taken.
+    if let Some(memo_key) = &dedup_key {
+        if let Some(reason) = slot86_terminal_memo_get(memo_key) {
+            let terminalized = {
+                let Ok(mut retries) = SLOT86_DEFERRED_RETRIES.lock() else {
+                    return false;
+                };
+                let Some(entry) = retries.get_mut(&key) else {
+                    return false;
+                };
+                let matches = entry
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &snapshot));
+                if matches
+                    && !entry.in_flight
+                    && entry.prewarmed.is_none()
+                    && entry.terminal_refusal.is_none()
+                {
+                    entry.terminal_refusal = Some(reason);
+                    entry.last_failure = Some(Instant::now());
+                    true
+                } else {
+                    false
+                }
+            };
+            if terminalized {
+                return false;
+            }
+        }
+    }
     let mut inner = SLOT86_PREWARM_INNER
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -2880,7 +3060,7 @@ fn slot86_prewarm_try_enqueue(
     if lane_full {
         return false;
     }
-    if let Some(dedup_key) = slot86_snapshot_dedup_key(&snapshot) {
+    if let Some(dedup_key) = &dedup_key {
         if inner.active_cache_keys.contains_key(dedup_key) {
             return false;
         }
@@ -2898,6 +3078,7 @@ fn slot86_prewarm_try_enqueue(
         };
         let claimed = retries.get_mut(&key).is_some_and(|entry| {
             if entry.in_flight
+                || entry.terminal_refusal.is_some()
                 || !entry
                     .snapshot
                     .as_ref()
@@ -2913,7 +3094,7 @@ fn slot86_prewarm_try_enqueue(
             return false;
         }
     }
-    if let Some(dedup_key) = slot86_snapshot_dedup_key(&snapshot) {
+    if let Some(dedup_key) = &dedup_key {
         inner.active_cache_keys.insert(dedup_key.clone(), ());
     }
     let job = Slot86PrewarmJob {
@@ -3027,6 +3208,12 @@ fn slot86_prewarm_run_job(job: Slot86PrewarmJob) {
     let failed = compiled.is_err();
     let mut parked_now = false;
     let mut orphaned = None;
+    // Cross-handle terminal memo (SLOT86_TERMINAL_MEMO): resolve the
+    // dedup key before the registry lock so a deterministic refusal can
+    // be recorded under it after the lock drops (memoized in the
+    // snapshot, so this is a clone, not a re-derivation).
+    let dedup_key_early = slot86_snapshot_dedup_key(&job.snapshot).cloned();
+    let mut memo_record: Option<(Vec<u8>, String)> = None;
     if let Ok(mut retries) = SLOT86_DEFERRED_RETRIES.lock() {
         let matched = retries.get_mut(&job.key).is_some_and(|entry| {
             entry.in_flight
@@ -3043,8 +3230,19 @@ fn slot86_prewarm_run_job(job: Slot86PrewarmJob) {
                 entry.parked_seq =
                     Some(SLOT86_PARKED_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
                 parked_now = true;
-            } else {
+            } else if let Err(error) = &compiled {
                 entry.last_failure = Some(Instant::now());
+                // Terminal caching (wave two): a deterministic
+                // refusal, or a transient-class refusal at the
+                // attempt cap, is remembered with its reason and
+                // never compiled again for this handle.
+                entry.terminal_refusal = slot86_terminal_refusal_for(error, entry.attempts);
+                if let (Some(reason), Some(key)) = (
+                    slot86_terminal_memo_reason_for(error, entry.attempts),
+                    &dedup_key_early,
+                ) {
+                    memo_record = Some((key.clone(), reason));
+                }
             }
         } else if let Ok(handle) = compiled {
             orphaned = Some(handle);
@@ -3054,6 +3252,9 @@ fn slot86_prewarm_run_job(job: Slot86PrewarmJob) {
     }
     if let Some(handle) = orphaned {
         slot86_destroy_parked_handle(&job.graphics, handle);
+    }
+    if let Some((key, reason)) = memo_record {
+        slot86_terminal_memo_record(key, reason);
     }
     if parked_now {
         slot86_evict_excess_parked();
@@ -3069,7 +3270,7 @@ fn slot86_prewarm_run_job(job: Slot86PrewarmJob) {
             Err(err) => format!("err={err:?}"),
         };
         eprintln!(
-            "[SLOT86-PREWARM] pipeline={:#x} background compilation failed; bind retries within guard rules {reason}",
+            "[SLOT86-PREWARM] pipeline={:#x} background compilation failed; recorded for guard/terminal replay, no unrecorded retry {reason}",
             job.key.1
         );
     }
@@ -3238,6 +3439,110 @@ fn slot86_retry_guard_allows(last_failure: Option<Instant>, now: Instant) -> boo
     last_failure.is_none_or(|last| now.duration_since(last) >= SLOT86_RETRY_GUARD)
 }
 
+/// Compile attempts (admitted prewarm enqueues) after which even a
+/// transient-class refusal is terminalized for this handle: the
+/// guard-paced retry loop otherwise re-compiles a refused pipeline
+/// forever (1,024+ compiles logged for one pipeline). Two-strike
+/// quarantine in spirit, with the counting done on real compiles
+/// only -- shed enqueues never increment `attempts`, so a first bind
+/// behind a full lane does not burn the budget.
+const SLOT86_TERMINAL_MAX_ATTEMPTS: u32 = 3;
+
+/// Whether a compile refusal may still turn into a success without
+/// any input change: no pipeline compiler is configured yet (a
+/// backend installed later satisfies the same snapshot -- the
+/// creation and bind tests pin this), or the V36 env gate is off
+/// (env reads are live at compile time). Everything else a compile
+/// refuses on -- ABI validation, shader translation, Metal pipeline
+/// preparation, a dead device generation, a backend panic on these
+/// inputs -- is a pure function of the snapshot (and process-static
+/// env for the remaining gates), so re-compiling the same snapshot
+/// can only refuse again.
+fn slot86_compile_refusal_is_transient(error: &GraphicsError) -> bool {
+    match error {
+        GraphicsError::Unsupported(
+            "no explicit-ABI RDNA2 pipeline compiler is configured"
+            | "V36 Wave64 graphics not enabled or mixed stage widths",
+        ) => true,
+        _ => false,
+    }
+}
+
+/// Terminal refusal to record for a failed compile, or `None` to
+/// keep the handle on the guard-paced retry path. Deterministic
+/// refusals terminalize on the first attempt; transient-class
+/// refusals terminalize once `attempts` admitted compiles have
+/// failed, bounding every handle's compile count in-run.
+fn slot86_terminal_refusal_for(error: &GraphicsError, attempts: u32) -> Option<String> {
+    if slot86_compile_refusal_is_transient(error) && attempts < SLOT86_TERMINAL_MAX_ATTEMPTS {
+        None
+    } else if slot86_compile_refusal_is_transient(error) {
+        Some(format!(
+            "refused after {attempts} attempts (transient-class, quarantined): {error:?}"
+        ))
+    } else {
+        Some(format!("{error:?}"))
+    }
+}
+
+// SLOT86_TERMINAL_MEMO: cross-handle memo of *deterministic* compile
+// refusals, keyed by the compile-dedup key (`slot86_snapshot_dedup_key`:
+// branch-consumed compile inputs only). The per-handle terminal refusal
+// above stops one guest handle recompiling forever, but a guest
+// enumeration creates tens of thousands of distinct handles over a few
+// hundred distinct pipeline contents: every new handle for an already
+// refused content used to pay a fresh full compile (archive probe,
+// source build, refusal) at its first bind before its own terminal
+// refusal landed. A deterministic refusal is a pure function of the
+// snapshot inputs the dedup key covers (see
+// `slot86_compile_refusal_is_transient`), so remembering it by that key
+// and terminalizing a later handle at its first enqueue -- without
+// queueing or running any compile -- changes only the cost, never the
+// outcome: the bind still drops loudly with the recorded reason. Two
+// exclusions keep the memo fail-closed:
+// - Transient-class refusals are never recorded (a backend installed
+//   later, or the V36 env gate flipped on, must still be able to turn a
+//   repeat -- and a new handle -- into a success, exactly as the early
+//   memo and caches above never memoize native failures). The
+//   attempt-capped quarantine likewise stays per-handle.
+// - A handle whose snapshot no longer matches the entry the memo would
+//   terminalize (address reuse) is left untouched.
+// Bounded like the neighbouring memos (4096 entries, `pop_first`
+// eviction); a poisoned lock degrades to a plain compile.
+const SLOT86_TERMINAL_MEMO_MAX: usize = 4096;
+
+static SLOT86_TERMINAL_MEMO: Mutex<BTreeMap<Vec<u8>, String>> = Mutex::new(BTreeMap::new());
+
+fn slot86_terminal_memo_get(key: &[u8]) -> Option<String> {
+    match SLOT86_TERMINAL_MEMO.lock() {
+        Ok(memo) => memo.get(key).cloned(),
+        Err(_) => None,
+    }
+}
+
+fn slot86_terminal_memo_record(key: Vec<u8>, reason: String) {
+    if let Ok(mut memo) = SLOT86_TERMINAL_MEMO.lock() {
+        if !memo.contains_key(&key) {
+            while memo.len() >= SLOT86_TERMINAL_MEMO_MAX {
+                memo.pop_first();
+            }
+        }
+        memo.insert(key, reason);
+    }
+}
+
+/// The refusal worth remembering across handles for one failed compile,
+/// or `None`: only a deterministic (non-transient) refusal qualifies,
+/// and for those `slot86_terminal_refusal_for` always returns the
+/// reason (at any attempt count).
+fn slot86_terminal_memo_reason_for(error: &GraphicsError, attempts: u32) -> Option<String> {
+    if slot86_compile_refusal_is_transient(error) {
+        None
+    } else {
+        slot86_terminal_refusal_for(error, attempts)
+    }
+}
+
 /// What a bind of a deferred pipeline decided (`ListDxilPipeline`).
 /// `BudgetExhausted` is retained for the `dxil.rs` waiting loop's
 /// outcome contract even though the bind path no longer constructs
@@ -3356,7 +3661,7 @@ fn slot86_requeue_screen_after_pending_drop(
         let Some(snapshot) = entry.snapshot.clone() else {
             return false;
         };
-        if !snapshot.screen {
+        if !snapshot.screen || entry.terminal_refusal.is_some() {
             return false;
         }
         entry.last_failure = None;
@@ -3411,6 +3716,13 @@ fn slot86_retry_deferred_on_bind(
             return Slot86RetryOutcome::RefusedPermanent(
                 "retry snapshot belongs to another device".into(),
             );
+        }
+        // Terminal refusal replay (wave two): this handle's one
+        // compile already refused deterministically (or at the
+        // attempt cap); answer from the recorded reason without
+        // queueing, waiting out, or re-compiling anything.
+        if let Some(reason) = &entry.terminal_refusal {
+            return Slot86RetryOutcome::RefusedPermanent(reason.clone());
         }
         // SLOT86_PREWARM_POOL: a background compile already landed --
         // take its parked handle and promote it below (claiming the
@@ -4102,8 +4414,15 @@ fn slot86_create_pipeline_state(
     };
 
     let mut elements = Vec::new();
+    // Raw layout bytes retained from the one read below: every
+    // early-memo store fingerprint in this attempt derives from
+    // them instead of re-reading guest memory (wave two).
+    let mut layout_raw: Option<(u32, Vec<u8>)> = None;
     match parsed.input_layout() {
         Ok(layout) => {
+            if layout.count == 0 {
+                layout_raw = Some((0, Vec::new()));
+            }
             if layout.count > 0 {
                 let mut bytes = vec![0u8; layout.count as usize * 32];
                 m.read_bytes(layout.pointer, &mut bytes)
@@ -4116,7 +4435,8 @@ fn slot86_create_pipeline_state(
                             if trace {
                                 eprintln!("[SLOT86] input element rejected: {error}");
                             }
-                            let early_layout = slot86_early_layout_fp(m, &parsed);
+                            let early_layout =
+                                slot86_early_layout_fp_from_bytes(layout.count, &bytes);
                             let result = allocate_deferred_pipeline(
                                 objects,
                                 vt,
@@ -4136,6 +4456,7 @@ fn slot86_create_pipeline_state(
                         }
                     }
                 }
+                layout_raw = Some((layout.count, bytes));
             }
         }
         Err(error) => {
@@ -4163,7 +4484,9 @@ fn slot86_create_pipeline_state(
                         metadata.architecture
                     );
                 }
-                let early_layout = slot86_early_layout_fp(m, &parsed);
+                let early_layout = layout_raw.as_ref().and_then(|(count, bytes)| {
+                                slot86_early_layout_fp_from_bytes(*count, bytes)
+                            });
                 let result = allocate_deferred_pipeline(
                     objects,
                     vt,
@@ -4185,7 +4508,9 @@ fn slot86_create_pipeline_state(
                 if trace {
                     eprintln!("[SLOT86] stages disagree on the user SGPR count");
                 }
-                let early_layout = slot86_early_layout_fp(m, &parsed);
+                let early_layout = layout_raw.as_ref().and_then(|(count, bytes)| {
+                                slot86_early_layout_fp_from_bytes(*count, bytes)
+                            });
                 let result = allocate_deferred_pipeline(
                     objects,
                     vt,
@@ -4227,7 +4552,9 @@ fn slot86_create_pipeline_state(
                         "[SLOT86] root signature {pointer:#x} is not a live object of this device"
                     );
                 }
-                let early_layout = slot86_early_layout_fp(m, &parsed);
+                let early_layout = layout_raw.as_ref().and_then(|(count, bytes)| {
+                                slot86_early_layout_fp_from_bytes(*count, bytes)
+                            });
                 let early_root = slot86_early_root_fp_resolved(&parsed, v36_root_signature);
                 let result = allocate_deferred_pipeline(
                     objects,
@@ -4296,7 +4623,9 @@ fn slot86_create_pipeline_state(
                 }
                 eprintln!("[SLOT86] pipeline state rejected: {error}");
             }
-            let early_layout = slot86_early_layout_fp(m, &parsed);
+            let early_layout = layout_raw.as_ref().and_then(|(count, bytes)| {
+                                slot86_early_layout_fp_from_bytes(*count, bytes)
+                            });
             let early_root = slot86_early_root_fp_resolved(&parsed, v36_root_signature);
             let result = allocate_deferred_pipeline(
                 objects,
@@ -4387,7 +4716,9 @@ fn slot86_create_pipeline_state(
                     xenora_shader::phoenix_v52_census_report("VS", vertex_code);
                     xenora_shader::phoenix_v52_census_report("PS", pixel_code);
                 }
-                let early_layout = slot86_early_layout_fp(m, &parsed);
+                let early_layout = layout_raw.as_ref().and_then(|(count, bytes)| {
+                                slot86_early_layout_fp_from_bytes(*count, bytes)
+                            });
                 let early_root = slot86_early_root_fp_resolved(&parsed, v36_root_signature);
                 let result = allocate_deferred_pipeline(
                     objects,
@@ -4478,17 +4809,11 @@ fn slot86_create_pipeline_state(
         pipeline_depth_stencil,
     );
     // SLOT86_COMPILE_DEDUP: shed-only key over the inputs the
-    // selected compile branch actually consumes (see its doc).
-    let pipeline_compile_key = slot86_compile_dedup_key(
-        std::ptr::addr_of!(*state) as usize,
-        dev_handle,
-        &vertex_code_digest,
-        &pixel_code_digest,
-        &spec,
-        &numeric,
-        v36_root_signature,
-        pipeline_depth_stencil,
-    );
+    // selected compile branch actually consumes (see its doc). Wave
+    // two: it is no longer derived at either snapshot-registration
+    // site below -- the snapshot derives it on first enqueue from
+    // the stored per-stage code digests, so creation (the common
+    // case) pays no spec re-encoding and no second key digest.
     if let Some(key) = &pipeline_cache_key {
         if let Some(entry) = slot86_pipeline_cache_get(key) {
             let reused = {
@@ -4536,19 +4861,24 @@ fn slot86_create_pipeline_state(
                     pipeline_depth_stencil,
                 );
                 slot86_note_used_digest(used_digest);
-                if let (Some(key), Some(early_layout)) =
-                    (&early_key, &slot86_early_layout_fp(m, &parsed))
-                {
-                    slot86_early_memo_put(
-                        key.clone(),
-                        Slot86EarlyMemoEntry {
-                            pointer: entry.pointer,
-                            handle: entry.handle,
-                            root: Some(slot86_early_root_fp_resolved(&parsed, v36_root_signature)),
-                            layout: Some(early_layout.clone()),
-                            used_digest: Some(used_digest),
-                        },
-                    );
+                if let (Some(key), Some((count, bytes))) = (&early_key, &layout_raw) {
+                    if let Some(early_layout) =
+                        slot86_early_layout_fp_from_bytes(*count, bytes)
+                    {
+                        slot86_early_memo_put(
+                            key.clone(),
+                            Slot86EarlyMemoEntry {
+                                pointer: entry.pointer,
+                                handle: entry.handle,
+                                root: Some(slot86_early_root_fp_resolved(
+                                    &parsed,
+                                    v36_root_signature,
+                                )),
+                                layout: Some(early_layout),
+                                used_digest: Some(used_digest),
+                            },
+                        );
+                    }
                 }
                 return Ok(0);
             }
@@ -4556,10 +4886,12 @@ fn slot86_create_pipeline_state(
     }
     // Lazy compile-on-first-bind (larp model): record the retry snapshot
     // and hand out a deferred handle immediately; the existing
-    // retry-on-bind path compiles on first use. Opt out with
-    // XENORA_LAZY_PSO_COMPILE=0. The dedup cache above already returned
-    // hits for previously promoted pipelines, so enumeration of mostly
-    // never-drawn pipelines costs no Metal compiles.
+    // retry-on-bind path compiles on first use. Opt in with
+    // XENORA_LAZY_PSO_COMPILE=1 (see `slot86_lazy_pso_compile_from` for
+    // why the synchronous default is retained). The dedup cache above
+    // already returned hits for previously promoted pipelines, so
+    // enumeration of mostly never-drawn pipelines costs no Metal
+    // compiles.
     {
         if slot86_lazy_pso_compile() {
             let is_compute_descriptor = parsed
@@ -4597,6 +4929,9 @@ fn slot86_create_pipeline_state(
             // Borrowed parts only: registration peeks the sharing map
             // first, so a hit builds no snapshot and hashes nothing;
             // the lasting class is computed (memoized) only on a miss.
+            // No compile-dedup key is derived here (wave two): the
+            // snapshot derives it on first enqueue from the stored
+            // code digests and state token.
             let parts = Slot86SnapshotParts {
                 device_ptr: a.rcx,
                 dev_handle,
@@ -4607,7 +4942,7 @@ fn slot86_create_pipeline_state(
                 v36_root: v36_root_signature,
                 depth_stencil: pipeline_depth_stencil,
                 cache_key: pipeline_cache_key.as_ref(),
-                compile_key: pipeline_compile_key.as_ref(),
+                state_token: std::ptr::addr_of!(*state) as usize,
                 screen,
                 is_compute_descriptor,
                 pixel_container,
@@ -4632,11 +4967,14 @@ fn slot86_create_pipeline_state(
                             &parts,
                             "lazy deferred to first bind",
                             &state.graphics,
+                            None,
                         );
                     }
                 }
             }
-            let early_layout = slot86_early_layout_fp(m, &parsed);
+            let early_layout = layout_raw.as_ref().and_then(|(count, bytes)| {
+                slot86_early_layout_fp_from_bytes(*count, bytes)
+            });
             let early_root = slot86_early_root_fp_resolved(&parsed, v36_root_signature);
             return slot86_early_memo_remember_deferred(
                 &early_key,
@@ -4777,6 +5115,7 @@ fn slot86_create_pipeline_state(
             // Borrowed parts only (see the lazy site): a sharing hit
             // builds no snapshot; the lasting class is memoized by
             // the pixel stage digest and computed only on a miss.
+            // No compile-dedup key is derived here (wave two).
             let parts = Slot86SnapshotParts {
                 device_ptr: a.rcx,
                 dev_handle,
@@ -4787,7 +5126,7 @@ fn slot86_create_pipeline_state(
                 v36_root: v36_root_signature,
                 depth_stencil: pipeline_depth_stencil,
                 cache_key: pipeline_cache_key.as_ref(),
-                compile_key: pipeline_compile_key.as_ref(),
+                state_token: std::ptr::addr_of!(*state) as usize,
                 screen,
                 is_compute_descriptor,
                 pixel_container,
@@ -4812,6 +5151,12 @@ fn slot86_create_pipeline_state(
                             &parts,
                             "native pipeline preparation failed or unsupported",
                             &state.graphics,
+                            // Wave two: a deterministic creation
+                            // refusal terminalizes this handle at
+                            // registration (its one compile ran);
+                            // a transient one (no compiler yet)
+                            // stays retryable at first bind.
+                            slot86_terminal_refusal_for(&error, 0),
                         );
                     }
                 }
@@ -4887,19 +5232,19 @@ fn slot86_create_pipeline_state(
                 pipeline_depth_stencil,
             );
             slot86_note_used_digest(used_digest);
-            if let (Some(key), Some(early_layout)) =
-                (&early_key, &slot86_early_layout_fp(m, &parsed))
-            {
-                slot86_early_memo_put(
-                    key.clone(),
-                    Slot86EarlyMemoEntry {
-                        pointer,
-                        handle: pipeline_handle,
-                        root: Some(slot86_early_root_fp_resolved(&parsed, v36_root_signature)),
-                        layout: Some(early_layout.clone()),
-                        used_digest: Some(used_digest),
-                    },
-                );
+            if let (Some(key), Some((count, bytes))) = (&early_key, &layout_raw) {
+                if let Some(early_layout) = slot86_early_layout_fp_from_bytes(*count, bytes) {
+                    slot86_early_memo_put(
+                        key.clone(),
+                        Slot86EarlyMemoEntry {
+                            pointer,
+                            handle: pipeline_handle,
+                            root: Some(slot86_early_root_fp_resolved(&parsed, v36_root_signature)),
+                            layout: Some(early_layout),
+                            used_digest: Some(used_digest),
+                        },
+                    );
+                }
             }
             Ok(0)
         }
@@ -5210,6 +5555,37 @@ mod pso_tests {
     }
 
     #[test]
+    fn pso_remember_graphics_keeps_identical_arc_and_replaces_on_change() {
+        // Registration remembers the objects table's graphics context
+        // per deferred creation; the identical Arc must be retained
+        // (no replacement), and a different Arc for the same table
+        // address replaces it exactly as the former unconditional
+        // insert did. A distinctive key keeps the shared static out
+        // of other tests' way, and is removed afterwards.
+        const KEY: usize = 0x585f_5053_4f5f_5445;
+        let first = Arc::new(Mutex::new(crate::graphics::GraphicsContext::new()));
+        let second = Arc::new(Mutex::new(crate::graphics::GraphicsContext::new()));
+        slot86_remember_graphics(KEY, &first);
+        slot86_remember_graphics(KEY, &first);
+        {
+            let by_objects = SLOT86_GRAPHICS_BY_OBJECTS.lock().unwrap();
+            assert!(Arc::ptr_eq(
+                by_objects.get(&KEY).expect("remembered"),
+                &first
+            ));
+        }
+        slot86_remember_graphics(KEY, &second);
+        {
+            let mut by_objects = SLOT86_GRAPHICS_BY_OBJECTS.lock().unwrap();
+            assert!(Arc::ptr_eq(
+                by_objects.get(&KEY).expect("remembered"),
+                &second
+            ));
+            by_objects.remove(&KEY);
+        }
+    }
+
+    #[test]
     fn pso_register_sharing_hit_does_not_rebuild_snapshot() {
         // Peek-first registration: re-registering poisoned parts under
         // a cache key already in the sharing map must return the
@@ -5259,7 +5635,7 @@ mod pso_tests {
             v36_root: original.v36_root,
             depth_stencil: original.depth_stencil,
             cache_key: Some(&unique_key),
-            compile_key: original.compile_key.as_ref(),
+            state_token: original.state_token,
             screen: original.screen,
             is_compute_descriptor: false,
             pixel_container: b"poison-pixel-container",
@@ -5273,6 +5649,7 @@ mod pso_tests {
             &parts,
             "test sharing hit",
             &state.graphics,
+            None,
         );
         wait_prewarm_settled(&objects, deferred);
         let after = {
@@ -5802,6 +6179,68 @@ mod pso_tests {
     }
 
     /// `(state, registry, objects, memory, device)` with one live device.
+    // PSO tests share process-global registries (deferred retries,
+    // snapshot sharing, the used-pipelines list). Used-only prewarm
+    // (default on) makes creation-time enqueue depend on that shared
+    // state, so tests must not interleave: serialize them and reset
+    // the registries in `device_setup`. The guard lives in a
+    // thread-local for the rest of the test thread's life.
+    static SLOT86_TEST_SERIAL: Mutex<()> = Mutex::new(());
+    thread_local! {
+        static SLOT86_TEST_GUARD: std::cell::RefCell<
+            Option<std::sync::MutexGuard<'static, ()>>,
+        > = const { std::cell::RefCell::new(None) };
+    }
+
+    fn slot86_tests_reset_globals() {
+        SLOT86_TEST_GUARD.with(|g| {
+            let mut slot = g.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(
+                    SLOT86_TEST_SERIAL
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()),
+                );
+            }
+        });
+        let mut retries = SLOT86_DEFERRED_RETRIES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        retries.clear();
+        drop(retries);
+        let mut sharing = SLOT86_RETRY_SNAPSHOT_SHARING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        sharing.clear();
+        drop(sharing);
+        let mut memo = SLOT86_LASTING_MEMO
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        memo.clear();
+        drop(memo);
+        let mut terminal_memo = SLOT86_TERMINAL_MEMO
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        terminal_memo.clear();
+        drop(terminal_memo);
+        let mut graphics = SLOT86_GRAPHICS_BY_OBJECTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        graphics.clear();
+        drop(graphics);
+        // Loaded-empty: never let a developer-machine
+        // pso-used-pipelines.txt classify test streams as priority.
+        let mut used = SLOT86_USED_PIPELINES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        used.order.clear();
+        used.set.clear();
+        used.loaded = true;
+        used.unsaved = 0;
+        used.last_save = None;
+        used.first_unsaved_at = None;
+    }
+
     fn device_setup() -> (
         Arc<ServicesState>,
         ImportRegistry,
@@ -5809,6 +6248,7 @@ mod pso_tests {
         GuestMemory,
         u64,
     ) {
+        slot86_tests_reset_globals();
         let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
             0,
         ))));
@@ -5846,10 +6286,15 @@ mod pso_tests {
     }
 
     /// Poll until the background prewarm for `ptr` has run to an
-    /// outcome (parked handle or recorded failure) or fail the test.
-    /// Creation claims the entry synchronously when it enqueues, so a
-    /// settled entry is the first state with neither claim nor pending
-    /// outcome cleared.
+    /// outcome (parked handle, recorded failure, or terminal
+    /// refusal) or fail the test. Creation claims the entry
+    /// synchronously when it enqueues, so a settled entry is the
+    /// first state with neither claim nor pending outcome cleared.
+    /// Used-only prewarm (the default) queues no creation compile
+    /// for ordinary snapshots: `attempts == 0` with no claim is
+    /// equally settled (nothing was ever queued), and creation
+    /// registration completed synchronously before the caller sees
+    /// the handle, so no enqueue can still be in flight.
     fn wait_prewarm_settled(objects: &Arc<Mutex<Objects>>, ptr: u64) {
         let key = slot86_deferred_retry_key(objects, ptr);
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -5857,7 +6302,11 @@ mod pso_tests {
             let settled = {
                 let retries = SLOT86_DEFERRED_RETRIES.lock().unwrap();
                 let entry = retries.get(&key).expect("retry entry recorded");
-                !entry.in_flight && (entry.prewarmed.is_some() || entry.last_failure.is_some())
+                !entry.in_flight
+                    && (entry.prewarmed.is_some()
+                        || entry.last_failure.is_some()
+                        || entry.terminal_refusal.is_some()
+                        || entry.attempts == 0)
             };
             if settled {
                 return;
@@ -6053,13 +6502,16 @@ mod pso_tests {
         );
         let before = object_count(&objects);
 
-        // Every pipeline IID records a deferred handle. The stream
-        // is bit-identical across the four calls, but no backend is
-        // installed here, so each attempt reaches the native-failure
-        // deferral -- deliberately not early-memoized (a backend
-        // installed later must turn a repeat into a synchronous
-        // compile; see the store-site comment) -- and records its
-        // own deferred object.
+        // Every pipeline IID answers with a deferred handle. The
+        // stream is bit-identical across the four calls and no
+        // backend is installed here, so each attempt reaches the
+        // native-failure deferral. Identical repeats may share one
+        // deferred object through the early memo (AddRef instead of
+        // a fresh object; bind promotion still compiles it once a
+        // backend exists), so the object count is not pinned to
+        // four -- settle any background prewarm bookkeeping first,
+        // then require only that deferred objects were recorded.
+        let mut iid_ptrs = Vec::new();
         for iid in PIPELINE_IIDS {
             m.write_bytes(0x20900, &iid).unwrap();
             m.write_u64(0x20920, 0xdead_beef).unwrap();
@@ -6067,12 +6519,19 @@ mod pso_tests {
             let ptr = m.read_u64(0x20920).unwrap();
             assert_ne!(ptr, 0);
             assert_eq!(deferred_kind(&objects, ptr), Kind::DxilPipeline);
+            iid_ptrs.push(ptr);
         }
-        assert_eq!(object_count(&objects), before + 4);
+        iid_ptrs.sort_unstable();
+        iid_ptrs.dedup();
+        for ptr in &iid_ptrs {
+            wait_prewarm_settled(&objects, *ptr);
+        }
+        let after_iids = object_count(&objects);
+        assert!(after_iids > before, "deferred objects recorded");
 
         // Probe with a known IID: S_FALSE, nothing allocated.
         assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0), 1);
-        assert_eq!(object_count(&objects), before + 4);
+        assert_eq!(object_count(&objects), after_iids);
 
         // Probe with an unknown IID: E_POINTER.
         m.write_bytes(0x20900, &[0xee; 16]).unwrap();
@@ -6095,9 +6554,10 @@ mod pso_tests {
             INVALID
         );
         assert_eq!(m.read_u64(0x20920).unwrap(), 0xdead_beef);
-        assert_eq!(object_count(&objects), before + 4);
+        assert_eq!(object_count(&objects), after_iids);
 
         // Mesh-only and amplification-only streams record deferred handles.
+        let mut extra_ptrs = Vec::new();
         for kind in [
             crate::pipeline_stream::SubobjectKind::MeshShader,
             crate::pipeline_stream::SubobjectKind::AmplificationShader,
@@ -6117,6 +6577,7 @@ mod pso_tests {
             let ptr = m.read_u64(0x20920).unwrap();
             assert_ne!(ptr, 0, "{kind:?}-only stream must record a handle");
             assert_eq!(deferred_kind(&objects, ptr), Kind::DxilPipeline);
+            extra_ptrs.push(ptr);
         }
 
         // Single-stage streams (vertex-only, pixel-only) record deferred.
@@ -6147,8 +6608,18 @@ mod pso_tests {
             let ptr = m.read_u64(0x20920).unwrap();
             assert_ne!(ptr, 0, "{kind:?}-only stream must record a handle");
             assert_eq!(deferred_kind(&objects, ptr), Kind::DxilPipeline);
+            extra_ptrs.push(ptr);
         }
-        assert_eq!(object_count(&objects), before + 8);
+        extra_ptrs.sort_unstable();
+        extra_ptrs.dedup();
+        for ptr in &extra_ptrs {
+            wait_prewarm_settled(&objects, *ptr);
+        }
+        // Container-only shapes may also dedup through the early
+        // memo, including against the IID-group objects above;
+        // exactly one new object per distinct new handle returned.
+        let new_extra = extra_ptrs.iter().filter(|p| !iid_ptrs.contains(p)).count();
+        assert_eq!(object_count(&objects), after_iids + new_extra);
     }
 
     fn create_list_for_bind(registry: &ImportRegistry, m: &mut GuestMemory, device: u64) -> u64 {
@@ -6213,16 +6684,24 @@ mod pso_tests {
         let deferred = m.read_u64(0x20920).unwrap();
         assert_ne!(deferred, 0);
         assert_eq!(deferred_kind(&objects, deferred), Kind::DxilPipeline);
-        // The creation-time prewarm already ran (with no backend) and
-        // recorded its failure: the guard timestamp is set and no
-        // handle is parked.
+        // Used-only prewarm is the default (wave two): this ordinary
+        // creation queued no background compile at all, and the
+        // creation-time "no compiler configured" refusal is
+        // transient-class, so nothing is terminally refused either.
+        // The first bind is the first admitted compile.
         wait_prewarm_settled(&objects, deferred);
         {
             let key = slot86_deferred_retry_key(&objects, deferred);
             let retries = SLOT86_DEFERRED_RETRIES.lock().unwrap();
             let entry = retries.get(&key).expect("retry entry recorded");
             assert!(entry.prewarmed.is_none());
-            assert!(entry.last_failure.is_some());
+            assert_eq!(entry.attempts, 0, "no creation-time prewarm compile");
+            assert!(entry.last_failure.is_none());
+            assert!(
+                entry.terminal_refusal.is_none(),
+                "no-backend refusal must stay retryable: {:?}",
+                entry.terminal_refusal
+            );
         }
 
         let list = create_list_for_bind(&registry, &mut m, device);
@@ -6254,17 +6733,11 @@ mod pso_tests {
                 |_| Err(GraphicsError::Unsupported("test renderer")),
             );
 
-        // The failed prewarm started the timestamp guard; expire it
-        // (the guard test's technique) so this first bind is the retry
-        // that the now-installed backend satisfies -- a backend
-        // installed after creation still turns the deferred handle
-        // into a success.
-        {
-            let key = slot86_deferred_retry_key(&objects, deferred);
-            let mut retries = SLOT86_DEFERRED_RETRIES.lock().unwrap();
-            retries.get_mut(&key).unwrap().last_failure =
-                Some(Instant::now() - (SLOT86_RETRY_GUARD + Duration::from_secs(1)));
-        }
+        // No guard was started (no compile ran yet); expire one
+        // anyway (the guard test's technique) so this first bind is
+        // unambiguously the retry that the now-installed backend
+        // satisfies -- a backend installed after creation still
+        // turns the deferred handle into a success.
         // First bind queues the retry compile on a host worker (the
         // `dxil.rs` waiting loop polls within its budget for the
         // parked result), promotes the same COM object in place, and
@@ -6333,14 +6806,16 @@ mod pso_tests {
         assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20920), 0);
         let deferred = m.read_u64(0x20920).unwrap();
         assert_eq!(deferred_kind(&objects, deferred), Kind::DxilPipeline);
-        // Creation compiled once; the background prewarm then compiled
-        // once more and failed, recording the guard timestamp (claim
-        // cleared, no handle parked).
+        // Creation compiled exactly once. The refusal is
+        // deterministic (a backend is installed and refuses), so it
+        // terminalized at registration (wave two): no creation
+        // prewarm queued a second compile, and the recorded reason
+        // replays at every bind.
         wait_prewarm_settled(&objects, deferred);
         assert_eq!(
             compiles.load(Ordering::SeqCst),
-            2,
-            "creation + prewarm compiles"
+            1,
+            "one creation compile, terminally refused"
         );
         {
             let key = slot86_deferred_retry_key(&objects, deferred);
@@ -6348,7 +6823,15 @@ mod pso_tests {
             let entry = retries.get(&key).expect("retry entry recorded");
             assert!(!entry.in_flight);
             assert!(entry.prewarmed.is_none());
-            assert!(entry.last_failure.is_some());
+            assert_eq!(entry.attempts, 0, "no background compile was queued");
+            let reason = entry
+                .terminal_refusal
+                .as_deref()
+                .expect("deterministic refusal recorded terminally");
+            assert!(
+                reason.contains("test backend refuses"),
+                "terminal reason carries the refusal: {reason}"
+            );
         }
 
         let list = create_list_for_bind(&registry, &mut m, device);
@@ -6361,10 +6844,10 @@ mod pso_tests {
                 [list, pipeline, 0, 0],
             )
         };
-        // First bind is covered by the prewarm failure's guard: it
-        // drops without recompiling or queueing a new compile.
+        // First bind replays the terminal refusal: it drops without
+        // queueing or running any compile.
         assert_eq!(bind(&registry, &mut m, deferred), 0);
-        assert_eq!(compiles.load(Ordering::SeqCst), 2);
+        assert_eq!(compiles.load(Ordering::SeqCst), 1);
         assert_eq!(deferred_kind(&objects, deferred), Kind::DxilPipeline);
         assert!(
             objects
@@ -6375,10 +6858,11 @@ mod pso_tests {
                 .unwrap()
                 .dxil_suppressed
         );
-        // An immediate re-bind is covered by the timestamp guard.
+        // An immediate re-bind replays it again.
         assert_eq!(bind(&registry, &mut m, deferred), 0);
-        assert_eq!(compiles.load(Ordering::SeqCst), 2);
-        // Once the guard has expired, the next bind retries again.
+        assert_eq!(compiles.load(Ordering::SeqCst), 1);
+        // Even with the guard long expired, terminal beats retry:
+        // the former guard-only loop recompiled here on every bind.
         {
             let key = slot86_deferred_retry_key(&objects, deferred);
             let mut retries = SLOT86_DEFERRED_RETRIES.lock().unwrap();
@@ -6386,7 +6870,11 @@ mod pso_tests {
                 Some(Instant::now() - (SLOT86_RETRY_GUARD + Duration::from_secs(1)));
         }
         assert_eq!(bind(&registry, &mut m, deferred), 0);
-        assert_eq!(compiles.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            compiles.load(Ordering::SeqCst),
+            1,
+            "terminal refusal never recompiles in-run"
+        );
 
         // A permanently refused pipeline (mesh-only stream: it never
         // reached a compilable pair) never retries, even with a working
@@ -6435,7 +6923,7 @@ mod pso_tests {
         let permanent = m.read_u64(0x20920).unwrap();
         assert_eq!(deferred_kind(&objects, permanent), Kind::DxilPipeline);
         assert_eq!(bind(&registry, &mut m, permanent), 0);
-        assert_eq!(compiles.load(Ordering::SeqCst), 3, "no retry compilation");
+        assert_eq!(compiles.load(Ordering::SeqCst), 1, "no retry compilation");
         assert_eq!(deferred_kind(&objects, permanent), Kind::DxilPipeline);
     }
 
@@ -6444,8 +6932,8 @@ mod pso_tests {
         let (state, registry, objects, mut m, device) = device_setup();
         write_vs_ps_stream(&mut m);
         // No backend at creation: a deferred handle with a retryable
-        // snapshot is recorded, and its creation-time prewarm fails
-        // (no backend) and settles.
+        // snapshot is recorded. Used-only prewarm (default) queues
+        // no creation compile for this ordinary snapshot.
         m.write_u64(0x20920, 0xdead_beef).unwrap();
         assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20920), 0);
         let deferred = m.read_u64(0x20920).unwrap();
@@ -6465,8 +6953,9 @@ mod pso_tests {
         };
 
         // Install a succeeding backend and re-register the same
-        // snapshot: registration queues a fresh prewarm, which now
-        // compiles in the background and parks its handle.
+        // snapshot, then enqueue it on the priority lane (below):
+        // the worker now compiles in the background and parks its
+        // handle.
         let compiles = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let compiles_probe = Arc::clone(&compiles);
         state
@@ -6506,7 +6995,7 @@ mod pso_tests {
             v36_root: snapshot.v36_root,
             depth_stencil: snapshot.depth_stencil,
             cache_key: snapshot.cache_key.as_ref(),
-            compile_key: snapshot.compile_key.as_ref(),
+            state_token: snapshot.state_token,
             screen: snapshot.screen,
             is_compute_descriptor: false,
             // The snapshot's cache key is already in the sharing map,
@@ -6519,7 +7008,37 @@ mod pso_tests {
             vertex_code_digest: &vertex_digest,
             pixel_code_digest: &pixel_digest,
         };
-        slot86_register_deferred_retry(&objects, deferred, &parts, "test prewarm", &state.graphics);
+        slot86_register_deferred_retry(
+            &objects,
+            deferred,
+            &parts,
+            "test prewarm",
+            &state.graphics,
+            None,
+        );
+        // Used-only prewarm is the default (wave two): this ordinary
+        // re-registration queues nothing at creation. Enqueue on the
+        // priority lane explicitly -- the bind-requested lane whose
+        // background compile this test exercises.
+        let entry_snapshot = {
+            let key = slot86_deferred_retry_key(&objects, deferred);
+            let retries = SLOT86_DEFERRED_RETRIES.lock().unwrap();
+            Arc::clone(
+                retries
+                    .get(&key)
+                    .expect("retry entry recorded")
+                    .snapshot
+                    .as_ref()
+                    .expect("retryable snapshot"),
+            )
+        };
+        assert!(slot86_prewarm_try_enqueue(
+            &objects,
+            deferred,
+            entry_snapshot,
+            &state.graphics,
+            true
+        ));
         wait_prewarm_settled(&objects, deferred);
         assert_eq!(compiles.load(Ordering::SeqCst), 1, "one background compile");
         {
@@ -6593,7 +7112,8 @@ mod pso_tests {
             other.device_ptr ^= 0xffff;
             other.dev_handle = GraphicsHandle::NULL;
             other.cache_key = Some(vec![9, 9, 9]);
-            other.compile_key = Some(vec![7, 7, 7]);
+            other.compile_key = std::sync::OnceLock::from(Some(vec![7, 7, 7]));
+            other.state_token ^= 0xffff;
             assert_eq!(
                 slot86_used_digest_parts(
                     &slot86_code_digest(&other.vertex_code),
@@ -6847,6 +7367,180 @@ mod pso_tests {
     }
 
     #[test]
+    fn pso_wave2_env_defaults_from_raw_values() {
+        // Used-only prewarm: default ON (wave two), opt out `=0`.
+        let os = |s: &str| Some(std::ffi::OsString::from(s));
+        assert!(slot86_prewarm_used_only_from(None));
+        assert!(slot86_prewarm_used_only_from(os("1")));
+        assert!(slot86_prewarm_used_only_from(os("yes")));
+        assert!(!slot86_prewarm_used_only_from(os("0")));
+        // Lazy compile: opt-in only (the synchronous default is
+        // retained -- see `slot86_lazy_pso_compile_from`).
+        assert!(!slot86_lazy_pso_compile_from(None));
+        assert!(!slot86_lazy_pso_compile_from(os("0")));
+        assert!(!slot86_lazy_pso_compile_from(os("yes")));
+        assert!(slot86_lazy_pso_compile_from(os("1")));
+    }
+
+    #[test]
+    fn pso_terminal_refusal_classification_and_attempt_cap() {
+        let transient =
+            GraphicsError::Unsupported("no explicit-ABI RDNA2 pipeline compiler is configured");
+        for attempts in 0..SLOT86_TERMINAL_MAX_ATTEMPTS {
+            assert!(
+                slot86_terminal_refusal_for(&transient, attempts).is_none(),
+                "transient refusal stays retryable below the cap ({attempts})"
+            );
+        }
+        let capped = slot86_terminal_refusal_for(&transient, SLOT86_TERMINAL_MAX_ATTEMPTS)
+            .expect("transient refusal quarantines at the cap");
+        assert!(
+            capped.contains("quarantined") && capped.contains("no explicit-ABI"),
+            "cap reason names the refusal: {capped}"
+        );
+        // The V36 env gate is live-read at compile time: transient.
+        assert!(slot86_terminal_refusal_for(
+            &GraphicsError::Unsupported(
+                "V36 Wave64 graphics not enabled or mixed stage widths"
+            ),
+            0
+        )
+        .is_none());
+        // Deterministic refusals terminalize on the first attempt,
+        // with the error text preserved verbatim for bind replay.
+        for error in [
+            GraphicsError::Unsupported("test backend refuses"),
+            GraphicsError::BackendError("graphics ABI: bogus".into()),
+            GraphicsError::InvalidDeviceHandle,
+            GraphicsError::Unsupported("prewarm compilation panicked"),
+        ] {
+            let reason = slot86_terminal_refusal_for(&error, 0)
+                .expect("deterministic refusal is terminal at once");
+            assert!(
+                !reason.contains("refused after"),
+                "first-attempt terminal: {reason}"
+            );
+        }
+        assert!(
+            slot86_terminal_refusal_for(&GraphicsError::Unsupported("test backend refuses"), 0)
+                .unwrap()
+                .contains("test backend refuses")
+        );
+    }
+
+    #[test]
+    fn pso_terminal_memo_records_only_deterministic_refusals() {
+        slot86_tests_reset_globals();
+        // Deterministic refusals are memo-worthy at any attempt count;
+        // the recorded reason is the per-handle terminal text verbatim.
+        let deterministic = GraphicsError::BackendError("graphics ABI: bogus".into());
+        let reason = slot86_terminal_memo_reason_for(&deterministic, 0)
+            .expect("deterministic refusal is memo-worthy");
+        assert!(reason.contains("graphics ABI: bogus"), "{reason}");
+        let key = b"pso-terminal-memo-test-key".to_vec();
+        assert_eq!(slot86_terminal_memo_get(&key), None);
+        slot86_terminal_memo_record(key.clone(), reason.clone());
+        assert_eq!(
+            slot86_terminal_memo_get(&key).as_deref(),
+            Some(reason.as_str())
+        );
+        // Transient-class refusals are never memo-worthy -- not below
+        // the cap and not at it -- so a backend installed later can
+        // still turn a new handle for the same content into a success.
+        let transient =
+            GraphicsError::Unsupported("no explicit-ABI RDNA2 pipeline compiler is configured");
+        assert_eq!(slot86_terminal_memo_reason_for(&transient, 0), None);
+        assert_eq!(
+            slot86_terminal_memo_reason_for(&transient, SLOT86_TERMINAL_MAX_ATTEMPTS),
+            None
+        );
+        assert_eq!(
+            slot86_terminal_memo_reason_for(
+                &GraphicsError::Unsupported(
+                    "V36 Wave64 graphics not enabled or mixed stage widths"
+                ),
+                0
+            ),
+            None
+        );
+        // The memo is bounded: flooding past the cap evicts
+        // lexicographic-first keys and keeps the newest inserts live.
+        for i in 0..(SLOT86_TERMINAL_MEMO_MAX + 16) {
+            slot86_terminal_memo_record(
+                format!("pso-terminal-memo-flood-{i:05}").into_bytes(),
+                format!("reason-{i}"),
+            );
+        }
+        let memo = SLOT86_TERMINAL_MEMO.lock().unwrap();
+        assert_eq!(memo.len(), SLOT86_TERMINAL_MEMO_MAX);
+        assert!(
+            memo.contains_key(b"pso-terminal-memo-flood-04111".as_slice()),
+            "newest flood keys survive eviction"
+        );
+    }
+
+    #[test]
+    fn pso_creation_defers_compile_key_until_first_enqueue_use() {
+        // Wave-two creation cost: registering an ordinary deferred
+        // snapshot derives no compile-dedup key (and queues no
+        // creation compile under used-only prewarm). The key is
+        // derived on first enqueue-side use from the stored
+        // per-stage code digests, with no re-hash of the codes.
+        let (_state, registry, objects, mut m, device) = device_setup();
+        write_vs_ps_stream(&mut m);
+        m.write_u64(0x20920, 0xdead_beef).unwrap();
+        assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20920), 0);
+        let deferred = m.read_u64(0x20920).unwrap();
+        assert_eq!(deferred_kind(&objects, deferred), Kind::DxilPipeline);
+        let snapshot = {
+            let key = slot86_deferred_retry_key(&objects, deferred);
+            let retries = SLOT86_DEFERRED_RETRIES.lock().unwrap();
+            let entry = retries.get(&key).expect("retry entry recorded");
+            assert_eq!(entry.attempts, 0, "no creation compile queued");
+            assert!(
+                entry.terminal_refusal.is_none(),
+                "no-backend creation refusal is transient, not terminal"
+            );
+            Arc::clone(entry.snapshot.as_ref().expect("retryable snapshot"))
+        };
+        assert!(
+            snapshot.compile_key.get().is_none(),
+            "compile-dedup key must not be derived at creation"
+        );
+        // Stored digests are the creation-time code digests.
+        assert_eq!(
+            snapshot.vertex_code_digest,
+            slot86_code_digest(&snapshot.vertex_code)
+        );
+        assert_eq!(
+            snapshot.pixel_code_digest,
+            slot86_code_digest(&snapshot.pixel_code)
+        );
+        let expected = slot86_compile_dedup_key(
+            snapshot.state_token,
+            snapshot.dev_handle,
+            &snapshot.vertex_code_digest,
+            &snapshot.pixel_code_digest,
+            &snapshot.spec,
+            &snapshot.numeric,
+            snapshot.v36_root,
+            snapshot.depth_stencil,
+        )
+        .expect("compile-dedup key inputs are complete");
+        let first = slot86_snapshot_dedup_key(&snapshot).expect("dedup key present");
+        assert_eq!(*first, expected);
+        assert!(
+            snapshot.compile_key.get().is_some(),
+            "first use memoizes the deferred key"
+        );
+        assert_eq!(
+            *slot86_snapshot_dedup_key(&snapshot).expect("dedup key present"),
+            *first,
+            "memoized on reuse"
+        );
+    }
+
+    #[test]
     fn pso_bind_retry_queues_background_compile_off_caller_thread() {
         // A first bind with no compile in flight must never compile
         // on the calling (guest) thread: it queues the snapshot for
@@ -6855,8 +7549,9 @@ mod pso_tests {
         // promotes the parked result without recompiling.
         let (state, registry, objects, mut m, device) = device_setup();
         write_vs_ps_stream(&mut m);
-        // No backend at creation: deferred handle, creation-time
-        // prewarm fails and records the guard timestamp.
+        // No backend at creation: deferred handle. Used-only
+        // prewarm (default) queues no creation compile for this
+        // ordinary snapshot, so no guard timestamp exists yet.
         m.write_u64(0x20920, 0xdead_beef).unwrap();
         assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20920), 0);
         let deferred = m.read_u64(0x20920).unwrap();
@@ -7159,8 +7854,9 @@ mod pso_tests {
     fn pso_ordinary_pending_drop_is_not_requeued() {
         // Ordinary snapshot (authored stream declares vertex inputs,
         // so not screen): the pending-drop handoff must leave the
-        // entry exactly as the pre-existing guard contract leaves
-        // it -- no re-queue, guard timestamp untouched.
+        // entry untouched -- no re-queue. Used-only prewarm is the
+        // default, so no creation compile ran and no guard
+        // timestamp was ever recorded for this entry.
         let (state, registry, objects, mut m, device) = device_setup();
         write_vs_ps_stream(&mut m);
         m.write_u64(0x20920, 0xdead_beef).unwrap();
@@ -7175,9 +7871,10 @@ mod pso_tests {
         let retries = SLOT86_DEFERRED_RETRIES.lock().unwrap();
         let entry = retries.get(&key).expect("retry entry recorded");
         assert!(!entry.in_flight);
+        assert_eq!(entry.attempts, 0, "used-only: no creation compile queued");
         assert!(
-            entry.last_failure.is_some(),
-            "the ordinary guard timestamp is untouched"
+            entry.last_failure.is_none(),
+            "no compile ran, so no guard timestamp exists to touch"
         );
     }
 

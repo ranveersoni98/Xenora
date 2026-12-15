@@ -10,7 +10,7 @@ use xenora_xaudio2::{EngineId, Error, VoiceId, clock::ProcessingEvent};
 
 use crate::{memory::GuestMemory, services::ServicesState};
 
-use super::XAudio2;
+use super::{XAudio2, xaudio2_log_enabled};
 
 const FRAMES_PER_QUANTUM: usize = 480;
 const CAPTURE_SAMPLES: usize = 48_000 * 2 * 2;
@@ -24,6 +24,12 @@ const NATIVE_STALL_TIMEOUT: Duration = Duration::from_secs(1);
 pub struct GuestAudioDiagnostics {
     /// Number of frames produced by the guest runtime.
     pub mixed_frames: u64,
+    /// Mixer quanta submitted to the output (`FRAMES_PER_QUANTUM` frames
+    /// each, one per scheduler audio-pump turn that renders). With
+    /// `XENORA_XAUDIO2_LOG=1` the periodic `[xaudio2] mixer` line derives
+    /// blocks/sec from this counter: about 100/s at realtime pacing
+    /// (480 frames per 10 ms), lower when scheduler turns lag wall time.
+    pub mixer_blocks: u64,
     /// Audio scheduling periods missed when the host was unable to run in time.
     pub missed_quanta: u64,
     /// Frames overwritten in the bounded offline capture.
@@ -52,6 +58,9 @@ pub(crate) struct GuestAudioOutput {
     native_fallback: Option<&'static str>,
     device_state: Option<bool>,
     diagnostics: GuestAudioDiagnostics,
+    /// Wall-clock anchor and block count of the last sampled mixer log
+    /// line, for the blocks/sec derivation in `submit`.
+    mixer_trace_anchor: Option<(Instant, u64)>,
 }
 
 impl GuestAudioOutput {
@@ -199,6 +208,51 @@ impl GuestAudioOutput {
             .diagnostics
             .mixed_frames
             .saturating_add((pcm.len() / 2) as u64);
+        self.diagnostics.mixer_blocks = self.diagnostics.mixer_blocks.saturating_add(1);
+        if xaudio2_log_enabled() {
+            let blocks = self.diagnostics.mixer_blocks;
+            if blocks <= 16 || blocks % 512 == 0 {
+                let now = Instant::now();
+                let blocks_per_sec = match self.mixer_trace_anchor {
+                    Some((anchor, anchor_blocks)) => {
+                        let elapsed_ms = now.duration_since(anchor).as_millis() as u64;
+                        if elapsed_ms > 0 {
+                            (blocks - anchor_blocks) * 1000 / elapsed_ms
+                        } else {
+                            0
+                        }
+                    }
+                    None => 0,
+                };
+                self.mixer_trace_anchor = Some((now, blocks));
+                let snapshot = self.diagnostics();
+                let (submitted, rendered, underrun, underrun_events, rejected, buckets) =
+                    match snapshot.native {
+                        Some(native) => (
+                            native.submitted_frames,
+                            native.rendered_frames,
+                            native.underrun_frames,
+                            native.underrun_events,
+                            native.rejected_frames,
+                            native.callback_duration_buckets,
+                        ),
+                        None => (0, 0, 0, 0, 0, [0; xenora_audio::CALLBACK_DURATION_BUCKETS]),
+                    };
+                eprintln!(
+                    "[xaudio2] mixer blocks={blocks} blocks_per_sec={blocks_per_sec} \
+                     mixed_frames={} missed_quanta={} failures={} output_sample_rate={} \
+                     native_submitted_frames={submitted} native_rendered_frames={rendered} \
+                     native_underrun_frames={underrun} native_underrun_events={underrun_events} \
+                     native_rejected_frames={rejected} callback_duration_buckets={buckets:?} \
+                     coreaudio_fallback={:?}",
+                    snapshot.mixed_frames,
+                    snapshot.missed_quanta,
+                    snapshot.failures,
+                    xenora_audio::SAMPLE_RATE,
+                    snapshot.coreaudio_fallback,
+                );
+            }
+        }
         let drop = (self.capture.len() + pcm.len()).saturating_sub(CAPTURE_SAMPLES);
         self.capture.drain(..drop);
         self.diagnostics.capture_dropped_frames = self
@@ -688,6 +742,20 @@ mod tests {
         output.submit(&pcm).unwrap();
         assert_eq!(output.diagnostics().mixed_frames, FRAMES_PER_QUANTUM as u64);
         assert_eq!(output.capture.len(), pcm.len());
+    }
+
+    #[test]
+    fn each_submitted_quantum_counts_one_mixer_block() {
+        let mut output = GuestAudioOutput {
+            device_state: Some(false),
+            ..Default::default()
+        };
+        let pcm = vec![0.0f32; FRAMES_PER_QUANTUM * 2];
+        output.submit(&pcm).unwrap();
+        output.submit(&pcm).unwrap();
+        let diagnostics = output.diagnostics();
+        assert_eq!(diagnostics.mixer_blocks, 2);
+        assert_eq!(diagnostics.mixed_frames, 2 * FRAMES_PER_QUANTUM as u64);
     }
 
     #[test]

@@ -67,6 +67,14 @@ pub use texture_pipeline::{
     Rgba8TextureDesc as MetalRgba8TextureDesc,
 };
 
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub mod parallel_encode;
+
+pub use parallel_encode::{
+    DrawKindSnapshot, DrawSnapshot, EncodePlan, ParallelEncodeConfig, Segment, SerialReason,
+    encode_parallel_segments, plan_parallel_encode,
+};
+
 pub mod timeline;
 
 pub use timeline::{

@@ -95,6 +95,15 @@ pub(super) fn synthetic_id(user: &UserHandle) -> Result<u64, u64> {
 /// the reference offline services (larp-hle/macbox), which never fire
 /// association callbacks: a title waiting for a pad-to-user association
 /// would otherwise wait forever, since the offline user set never changes.
+/// The GameInput layer relies on the same fact from the other side —
+/// titles mark the controller connected from this callback, not from
+/// device arrival alone (see `note_gamepad_association` in
+/// `gameinput_v0.rs`) — so the callback is queued (guest code never runs
+/// inline) at the sign-in, device-note, and registration triggers, and
+/// every trigger drops the XUser lock before submission, which queues
+/// only. The live-title trace shows the registration-time trigger
+/// delivering exactly once (`enumeration deliveries=1`; the earlier
+/// device note, before sign-in, correctly delivered zero).
 struct AssociationRegistration {
     queue: u64,
     context: u64,
@@ -2511,5 +2520,100 @@ mod tests {
             Ok(0)
         );
         assert_eq!(real_memory.read_u16(out + 4).unwrap(), 0x1000);
+    }
+
+    #[test]
+    fn failed_association_submission_unannounces_the_device_for_retry() {
+        // A registration trigger whose delivery cannot be queued (here:
+        // a nonzero queue handle this process does not know) must not
+        // consume the registration's one announcement for the device:
+        // submission clears the announced mark, so a later trigger can
+        // announce the same device to the same registration again
+        // instead of the title waiting forever for a callback that was
+        // silently dropped.
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        state.xusers.lock().unwrap().directory = Some(LocalUserDirectory::with_default_fixture());
+        let mut registry = ImportRegistry::new();
+        register(&mut registry, &state);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x3000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region_with_data(0x5000, 0x1000, MemoryPermissions::READ_EXECUTE, &[0xc3])
+            .unwrap();
+        let call = |name, rcx, rdx, r8, r9, memory: &mut GuestMemory| {
+            let handler = &registry.binding(MODULE, name).unwrap().handler;
+            handler(
+                &Win64Args {
+                    rcx,
+                    rdx,
+                    r8,
+                    r9,
+                    rsp: 0,
+                },
+                &mut CpuState::new(0, 0),
+                memory,
+            )
+        };
+
+        // Sign in first, then note the device with no live registration:
+        // recorded, announced to nobody.
+        let block = 0x1400;
+        let output = 0x1500;
+        memory.write_u64(block, 0).unwrap();
+        assert_eq!(call("XUserAddAsync", 0, block, 0, 0, &mut memory), Ok(0));
+        assert_eq!(
+            call("XUserAddResult", block, output, 0, 0, &mut memory),
+            Ok(0)
+        );
+        assert!(
+            state
+                .xusers
+                .lock()
+                .unwrap()
+                .note_gamepad_device([7u8; 32])
+                .is_empty()
+        );
+
+        // Register against an unknown queue: the registration-time
+        // trigger produces a delivery, submission refuses it, and the
+        // device is unannounced again.
+        let token_out = 0x1200;
+        assert_eq!(
+            call(
+                "XUserRegisterForDeviceAssociationChanged",
+                0xdead,
+                0xabc,
+                0x5000,
+                token_out,
+                &mut memory
+            ),
+            Ok(0)
+        );
+        let token = memory.read_u64(token_out).unwrap();
+        assert_ne!(token, 0);
+        assert!(
+            !state.xusers.lock().unwrap().association_callbacks[&token]
+                .announced
+                .contains(&[7u8; 32]),
+            "a refused submission must clear the announced mark"
+        );
+
+        // The next trigger announces the same device to the same
+        // registration again (delivery produced; submission refuses the
+        // unknown queue again and unannounces again).
+        let deliveries = state.xusers.lock().unwrap().note_gamepad_device([7u8; 32]);
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].token, token);
+        assert_eq!(deliveries[0].device_id, [7u8; 32]);
+        assert_eq!(deliveries[0].old_user, 0);
+        assert_eq!(deliveries[0].new_user, 1);
+        submit_association_deliveries(&state, &mut memory, deliveries);
+        assert!(
+            !state.xusers.lock().unwrap().association_callbacks[&token]
+                .announced
+                .contains(&[7u8; 32])
+        );
     }
 }

@@ -624,12 +624,51 @@ fn crc32_native_available() -> bool {
     }
 }
 
+/// Whether a memory read-modify-write is lowered by the locked-RMW path in
+/// the emitter (a CAS loop on the proven dense span, with a checked RMW
+/// probe on a miss; see `Emitter::locked_rmw`). Lockable decoder forms are
+/// memory-only by construction, and every form listed here writes the ModRM
+/// memory operand at exactly `insn.size` bytes. `XADD`/`CMPXCHG` to memory
+/// take this path with or without the LOCK prefix (a single-instruction
+/// atomic update is stronger than an unlocked RMW requires, which is
+/// unobservable); every other form requires `insn.lock`, because its
+/// unlocked memory form already has a cheaper non-atomic lowering.
+fn locked_rmw_native(insn: &Insn) -> bool {
+    if insn.vex.is_some()
+        || !matches!(insn.size, 1 | 2 | 4 | 8)
+        || insn.rm_size != insn.size
+    {
+        return false;
+    }
+    let Some(operand) = insn.memory() else {
+        return false;
+    };
+    if operand.vsib {
+        return false;
+    }
+    match insn.op {
+        Op::Add | Op::Adc | Op::Sub | Op::Sbb | Op::And | Op::Or | Op::Xor => {
+            insn.lock && matches!(insn.encoding, Encoding::RmReg | Encoding::RmImm)
+        }
+        Op::Inc | Op::Dec | Op::Neg | Op::Not => {
+            insn.lock && insn.encoding == Encoding::Rm
+        }
+        Op::Bts | Op::Btr | Op::Btc => insn.lock && insn.encoding == Encoding::RmImm,
+        Op::Xadd | Op::Cmpxchg => insn.encoding == Encoding::RmReg,
+        Op::Xchg => insn.lock && insn.encoding == Encoding::RmReg,
+        _ => false,
+    }
+}
+
 pub fn is_native(insn: &Insn) -> bool {
-    // Locked read-modify-writes stay on the shared semantics, the one place
-    // atomicity has to be provided once guest threads run concurrently. So do
-    // VEX-encoded forms other than the vector forms `vex_vector_native` accepts
-    // and the scalar BMI2 operations lowered below; their operation may be one
-    // that is otherwise lowered.
+    // The locked-RMW forms lowered by the emitter never reach the shared
+    // semantics; every other LOCK-prefixed form still does. VEX-encoded
+    // forms other than the vector forms `vex_vector_native` accepts and the
+    // scalar BMI2 operations lowered below also stay shared; their operation
+    // may be one that is otherwise lowered.
+    if locked_rmw_native(insn) {
+        return true;
+    }
     if !insn.lock && vex_vector_native(insn) {
         return true;
     }
@@ -662,15 +701,20 @@ pub fn is_native(insn: &Insn) -> bool {
     // needs the index in a register.
     let scanned = matches!(insn.size, 2 | 4 | 8);
     match insn.op {
-        Op::Add | Op::Sub | Op::Cmp | Op::And | Op::Or | Op::Xor | Op::Test => wide,
-        // Register and immediate forms only; a memory destination would have
-        // to restore the guest carry again after the store helper call.
-        Op::Adc | Op::Sbb => wide && insn.memory().is_none(),
-        Op::Inc | Op::Dec | Op::Neg | Op::Not => wide,
-        Op::Cmov => wide,
-        // Only register destinations are native. Memory destinations, even
-        // without LOCK, participate in the shared-memory design rather than a
-        // local register lowering.
+        // Narrow (8/16-bit) ALU forms are lowered on zero-extended operands
+        // with width-exact flag derivation (see `Emitter::store_flags_sized`).
+        Op::Add | Op::Sub | Op::Cmp | Op::And | Op::Or | Op::Xor | Op::Test => {
+            matches!(insn.size, 1 | 2 | 4 | 8)
+        }
+        // Memory destinations included: the emitter's memory-destination
+        // path stores first and then recomputes the result and flags with
+        // the guest carry byte still holding its pre-instruction value,
+        // because no flag store intervenes.
+        Op::Adc | Op::Sbb => matches!(insn.size, 1 | 2 | 4 | 8),
+        Op::Inc | Op::Dec | Op::Neg | Op::Not => matches!(insn.size, 1 | 2 | 4 | 8),
+        Op::Cmov => matches!(insn.size, 2 | 4 | 8),
+        // Register destinations keep the local lowering below; memory
+        // destinations were accepted by `locked_rmw_native` above.
         Op::Cmpxchg => {
             matches!(insn.size, 1 | 2 | 4 | 8) && matches!(insn.rm, Some(RmOperand::Reg(_)))
         }
@@ -692,6 +736,11 @@ pub fn is_native(insn: &Insn) -> bool {
         }
         Op::Xchg => {
             insn.encoding == Encoding::OpReg || matches!(insn.rm, Some(RmOperand::Reg(_)))
+        }
+        // Register-destination XADD; the memory form takes the locked-RMW
+        // path above (with or without a LOCK prefix).
+        Op::Xadd => {
+            matches!(insn.size, 1 | 2 | 4 | 8) && matches!(insn.rm, Some(RmOperand::Reg(_)))
         }
         Op::Crc32 => {
             crc32_native_available()
@@ -1009,19 +1058,67 @@ mod lock_spin_polling_tests {
     }
 
     #[test]
-    fn memory_cmpxchg_stays_on_the_shared_semantics() {
-        // Locked and unlocked memory CMPXCHG are never lowered natively:
-        // only the register form is, and it is not a polling read.
+    fn memory_cmpxchg_lowers_to_the_locked_rmw_path() {
+        // Locked and unlocked memory CMPXCHG lower to the locked-RMW CAS
+        // path (see `locked_rmw_native`); neither is a polling read, so the
+        // loop classifier above still rejects a spin built on one. The
+        // register form keeps its own native lowering.
         for code in [
             &[0xF0, 0x0F, 0xB1, 0x11, 0xF4][..],
             &[0x0F, 0xB1, 0x11, 0xF4][..],
         ] {
             let insns = decoded(code);
             assert_eq!(insns[0].op, Op::Cmpxchg);
-            assert!(!is_native(&insns[0]), "{code:02x?}");
+            assert!(locked_rmw_native(&insns[0]), "{code:02x?}");
+            assert!(is_native(&insns[0]), "{code:02x?}");
+            assert_eq!(polling_loop_backedge(&insns), None, "{code:02x?}");
         }
         let register = decoded(&[0x0F, 0xB1, 0xD1, 0xF4]);
         assert!(is_native(&register[0]));
+        assert!(!locked_rmw_native(&register[0]));
+    }
+
+    #[test]
+    fn locked_and_narrow_native_classification_matrix() {
+        // Every locked-RMW shape the emitter lowers classifies native;
+        // locked forms outside that set (CMPXCHG8B to memory) still fall
+        // back, and so do the shapes the task leaves shared.
+        for (code, expected) in [
+            // lock add [rcx], edx / lock add byte [rcx], imm8
+            (&[0xF0, 0x01, 0x11, 0xF4][..], true),
+            (&[0xF0, 0x80, 0x01, 0x01, 0xF4][..], true),
+            // lock inc dword [rcx]; lock inc byte [rcx]
+            (&[0xF0, 0xFF, 0x01, 0xF4][..], true),
+            (&[0xF0, 0xFE, 0x01, 0xF4][..], true),
+            // lock xadd [rcx], edx (lock optional for the RMW path)
+            (&[0xF0, 0x0F, 0xC1, 0x11, 0xF4][..], true),
+            (&[0x0F, 0xC1, 0x11, 0xF4][..], true),
+            // lock xchg [rcx], edx
+            (&[0xF0, 0x87, 0x11, 0xF4][..], true),
+            // lock neg / not dword [rcx]
+            (&[0xF0, 0xF7, 0x19, 0xF4][..], true),
+            (&[0xF0, 0xF7, 0x11, 0xF4][..], true),
+            // lock bts dword [rcx], 3 (0F BA /5)
+            (&[0xF0, 0x0F, 0xBA, 0x29, 0x03, 0xF4][..], true),
+            // lock cmpxchg8b [rcx] stays on the shared semantics.
+            (&[0xF0, 0x0F, 0xC7, 0x09, 0xF4][..], false),
+            // Narrow ALU: add ax, 1 / add al, 1 / inc ah / adc byte [rax], 1.
+            (&[0x66, 0x83, 0xC0, 0x01, 0xF4][..], true),
+            (&[0x04, 0x01, 0xF4][..], true),
+            (&[0xFE, 0xC4, 0xF4][..], true),
+            (&[0x80, 0x10, 0x01, 0xF4][..], true),
+            // cmov word only (there is no 8-bit CMOV).
+            (&[0x66, 0x0F, 0x44, 0xC1, 0xF4][..], true),
+        ] {
+            let insns = decoded(code);
+            assert_eq!(is_native(&insns[0]), expected, "{code:02x?}");
+        }
+        // The locked shapes really are the gated ones: stripping the LOCK
+        // prefix from a locked ALU form keeps it native through the plain
+        // ALU lowering, never through the RMW path.
+        let unlocked = decoded(&[0x01, 0x11, 0xF4]);
+        assert!(!unlocked[0].lock && !locked_rmw_native(&unlocked[0]));
+        assert!(is_native(&unlocked[0]));
     }
 
     #[test]

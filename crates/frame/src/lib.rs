@@ -60,6 +60,10 @@ pub enum Format {
     /// format, so both backends keep the depth as `float` and convert to the
     /// 24-bit layout only when the texture is read back.
     D24UnormS8Uint,
+    /// `DXGI_FORMAT_D32_FLOAT_S8X24_UINT`: 32-bit float depth with an
+    /// 8-bit stencil byte at texel byte 4 (eight bytes per texel). The
+    /// Metal equivalent is `MTLPixelFormat::Depth32Float_Stencil8`.
+    D32FloatS8X24Uint,
 }
 
 impl Format {
@@ -67,6 +71,7 @@ impl Format {
     pub const fn from_dxgi(value: u32) -> Option<Self> {
         match value {
             10 => Some(Self::Rgba16Float),
+            20 => Some(Self::D32FloatS8X24Uint),
             28 => Some(Self::Rgba8Unorm),
             40 => Some(Self::D32Float),
             45 => Some(Self::D24UnormS8Uint),
@@ -79,6 +84,7 @@ impl Format {
     pub const fn dxgi(self) -> u32 {
         match self {
             Self::Rgba16Float => 10,
+            Self::D32FloatS8X24Uint => 20,
             Self::Rgba8Unorm => 28,
             Self::D32Float => 40,
             Self::D24UnormS8Uint => 45,
@@ -90,18 +96,23 @@ impl Format {
     pub const fn bytes_per_texel(self) -> usize {
         match self {
             Self::Rgba8Unorm | Self::Bgra8Unorm | Self::D32Float | Self::D24UnormS8Uint => 4,
-            Self::Rgba16Float => 8,
+            // `D32_FLOAT_S8X24_UINT` is an eight-byte texel: the stencil
+            // byte sits at offset 4 beside the 32 depth bits and padding.
+            Self::Rgba16Float | Self::D32FloatS8X24Uint => 8,
         }
     }
 
     /// Whether the format is a depth format.
     pub const fn is_depth(self) -> bool {
-        matches!(self, Self::D32Float | Self::D24UnormS8Uint)
+        matches!(
+            self,
+            Self::D32Float | Self::D24UnormS8Uint | Self::D32FloatS8X24Uint
+        )
     }
 
     /// Whether the format carries a stencil plane.
     pub const fn has_stencil(self) -> bool {
-        matches!(self, Self::D24UnormS8Uint)
+        matches!(self, Self::D24UnormS8Uint | Self::D32FloatS8X24Uint)
     }
 }
 
@@ -937,4 +948,46 @@ fn validate_draw(draw: &Draw) -> Result<(), FrameError> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Format;
+
+    #[test]
+    fn dxgi_codes_round_trip_including_d32_float_s8x24() {
+        for (code, format) in [
+            (10, Format::Rgba16Float),
+            (20, Format::D32FloatS8X24Uint),
+            (28, Format::Rgba8Unorm),
+            (40, Format::D32Float),
+            (45, Format::D24UnormS8Uint),
+            (87, Format::Bgra8Unorm),
+        ] {
+            assert_eq!(Format::from_dxgi(code), Some(format), "dxgi {code}");
+            assert_eq!(format.dxgi(), code, "dxgi {code}");
+        }
+        // DXGI 20 (`D32_FLOAT_S8X24_UINT`) specifically.
+        assert_eq!(Format::from_dxgi(20), Some(Format::D32FloatS8X24Uint));
+        assert_eq!(Format::D32FloatS8X24Uint.dxgi(), 20);
+        // Codes outside the supported subset stay refused in both
+        // directions (22 is a stencil-plane view format, not a
+        // standalone texture format).
+        assert_eq!(Format::from_dxgi(22), None);
+        assert_eq!(Format::from_dxgi(999), None);
+    }
+
+    #[test]
+    fn d32_float_s8x24_is_an_eight_byte_depth_stencil_format() {
+        let format = Format::D32FloatS8X24Uint;
+        assert!(format.is_depth());
+        assert!(format.has_stencil());
+        assert_eq!(format.bytes_per_texel(), 8);
+        // The pre-existing depth formats keep their layout and flags.
+        assert_eq!(Format::D32Float.bytes_per_texel(), 4);
+        assert!(!Format::D32Float.has_stencil());
+        assert_eq!(Format::D24UnormS8Uint.bytes_per_texel(), 4);
+        assert!(Format::D24UnormS8Uint.is_depth());
+        assert!(Format::D24UnormS8Uint.has_stencil());
+    }
 }

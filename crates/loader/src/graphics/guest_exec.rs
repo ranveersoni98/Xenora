@@ -375,14 +375,22 @@ impl GraphicsContext {
         match topology {
             4 => {}
             5 => {
-                eprintln!(
-                    "[topology] console topology 5 (triangle strip) recorded for staging expansion"
-                );
+                static TOPOLOGY5_LOG_COUNT: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                if submit_sync_log_sample(&TOPOLOGY5_LOG_COUNT).is_some() {
+                    eprintln!(
+                        "[topology] console topology 5 (triangle strip) recorded for staging expansion"
+                    );
+                }
             }
             6 | 17 | 18 | 19 | 20 => {
-                eprintln!(
-                    "[topology] console topology {topology} lowered to triangle list"
-                );
+                static TOPOLOGY_LOG_COUNT: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                if submit_sync_log_sample(&TOPOLOGY_LOG_COUNT).is_some() {
+                    eprintln!(
+                        "[topology] console topology {topology} lowered to triangle list"
+                    );
+                }
             }
             _ => return Err(GraphicsError::Unsupported("primitive topology")),
         }

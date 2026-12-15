@@ -128,11 +128,174 @@ struct PendingTextureFrame {
 }
 
 /// Consume-once slot shared by the retained-target renderer and the
-/// presenter closure in `install_metal_backend`. A pending frame is
-/// eligible only for the first loader present after the draw that
-/// produced it: the presenter takes (clears) the slot on every call,
-/// so a texture can never be reused for a later frame by staleness.
-type PendingTextureSlot = Arc<Mutex<Option<PendingTextureFrame>>>;
+/// presenter closure in `install_metal_backend`, keyed per plane
+/// handle: a frame that draws several planes since the previous
+/// present retains one pending packet per drawn handle instead of
+/// the last draw overwriting the others. A pending frame is eligible
+/// only for the first loader present after the draw that produced
+/// it: the presenter takes (clears) the whole map on every call and
+/// extracts at most the packet for the presented handle, so a
+/// texture can never be reused for a later frame by staleness.
+type PendingTextureSlot = Arc<Mutex<HashMap<GraphicsHandle, PendingTextureFrame>>>;
+
+/// Retained destination textures for the present-resolve texture
+/// hook, per frame extent: a small ring of single-sample RGBA8
+/// textures the hook resolves/copies each source into before
+/// publishing it as the present packet. The ring alternates
+/// destinations so a packet still queued in the window mailbox
+/// (depth 2) is never overwritten by the next resolve; three rings
+/// cover the mailbox depth plus the packet being encoded.
+const PRESENT_RESOLVE_DST_RING: usize = 3;
+
+struct PresentResolveDstRing {
+    dsts: Vec<Arc<xenora_metal::resources::PhoenixV16Msaa>>,
+    next: usize,
+}
+
+type PresentResolveDstCache = Arc<Mutex<HashMap<(usize, usize), PresentResolveDstRing>>>;
+
+/// Next retained destination texture for `extent`, allocating the
+/// ring on first use. Single-sample RGBA8 placements (the scaled
+/// token allocation shape): private storage with ShaderRead usage,
+/// which is exactly what `encode_present_texture` accepts and what
+/// the resolve/copy destination checks require.
+fn present_resolve_dst_for(
+    gpu: &NativeCompute,
+    cache: &PresentResolveDstCache,
+    width: usize,
+    height: usize,
+) -> Result<Arc<xenora_metal::resources::PhoenixV16Msaa>, GraphicsError> {
+    use objc2_metal::MTLTexture as _;
+    let bytes = width
+        .checked_mul(height)
+        .and_then(|texels| texels.checked_mul(4))
+        .ok_or(GraphicsError::InvalidDescriptor)?;
+    let mut map = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    // Bound the cache by extents: a new extent past the bound drops
+    // the oldest rings (packets already queued hold their own
+    // retained texture clones, so dropping the ring wrappers cannot
+    // free a texture a queued packet still references).
+    if !map.contains_key(&(width, height)) && map.len() >= 4 {
+        map.clear();
+    }
+    let ring = map
+        .entry((width, height))
+        .or_insert_with(|| PresentResolveDstRing {
+            dsts: Vec::new(),
+            next: 0,
+        });
+    if ring.dsts.is_empty() {
+        for _ in 0..PRESENT_RESOLVE_DST_RING {
+            let allocated = gpu
+                .phoenix_v370_place_typed(width, height, 1, false, bytes, None, 28, 1)
+                .map_err(backend_error)?;
+            ring.dsts.push(Arc::new(allocated));
+        }
+    }
+    let index = ring.next % ring.dsts.len();
+    ring.next = ring.next.wrapping_add(1);
+    let dst = Arc::clone(&ring.dsts[index]);
+    debug_assert_eq!(
+        (dst.texture().width(), dst.texture().height()),
+        (width, height)
+    );
+    Ok(dst)
+}
+
+/// One cached reprepared pipeline plus the descriptor identity it
+/// was built from. Identity is by `Arc` allocation (`Arc::ptr_eq` on
+/// the MSL: same allocation, same immutable contents) plus the small
+/// descriptor fields compared by value — never by hashing the MSL
+/// source. The stored `msl` clone keeps the allocation alive while
+/// the entry exists, so an address recycled by a freed descriptor
+/// can never false-hit: a new descriptor at the same address with a
+/// different MSL allocation fails the `ptr_eq` check and reprepares.
+struct ReprepareCacheEntry {
+    msl: Arc<str>,
+    entries: [String; 2],
+    color_formats: Vec<xenora_metal::PreparedRenderTargetFormat>,
+    depth_format: xenora_metal::PreparedDepthFormat,
+    sample_count: u32,
+    attachments: Vec<xenora_metal::PreparedBlendAttachment>,
+    prepared: Arc<PreparedRenderPipeline>,
+}
+
+/// Identity-keyed reprepare cache for the V36 attachment renderer:
+/// keyed by the descriptor reference's address (the loader hands the
+/// renderer a `&PreparedPipelineDesc` into its pipeline registry
+/// entry, stable while that entry lives; an address change is a
+/// safe miss). Bounded FIFO by insertion order.
+struct ReprepareCache {
+    map: HashMap<usize, ReprepareCacheEntry>,
+    order: VecDeque<usize>,
+}
+
+const REPREPARE_CACHE_MAX_ENTRIES: usize = 64;
+
+fn reprepare_cache_matches(
+    entry: &ReprepareCacheEntry,
+    desc: &xenora_metal::PreparedPipelineDesc,
+) -> bool {
+    Arc::ptr_eq(&entry.msl, &desc.msl)
+        && entry.entries == desc.entries
+        && entry.color_formats == desc.color_formats
+        && entry.depth_format == desc.depth_format
+        && entry.sample_count == desc.sample_count
+        && entry.attachments == desc.attachments
+}
+
+/// `prepare_render_pipeline` through the identity cache: on a hit
+/// this returns the cached `Arc` (one lock, one integer-key lookup,
+/// small-field compares) instead of cloning the full pipeline key
+/// and hashing the entire MSL source into `render_pipelines` (plus
+/// the key's string/vec clones) on every draw. On a miss it prepares
+/// exactly as before and caches the result; `expected_fragment_slots`
+/// is not part of the identity on either path (the metal cache key
+/// excludes it too — it is validated loader-side, not pipeline
+/// state).
+fn cached_prepare_render_pipeline(
+    cache: &Arc<Mutex<ReprepareCache>>,
+    gpu: &NativeCompute,
+    desc: &xenora_metal::PreparedPipelineDesc,
+) -> Result<Arc<PreparedRenderPipeline>, GraphicsError> {
+    let key = desc as *const xenora_metal::PreparedPipelineDesc as usize;
+    {
+        let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = guard.map.get(&key)
+            && reprepare_cache_matches(entry, desc)
+        {
+            return Ok(Arc::clone(&entry.prepared));
+        }
+    }
+    let prepared = gpu.prepare_render_pipeline(desc).map_err(backend_error)?;
+    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(entry) = guard.map.get(&key)
+        && reprepare_cache_matches(entry, desc)
+    {
+        // A concurrent identical prepare won the race; keep theirs.
+        return Ok(Arc::clone(&entry.prepared));
+    }
+    guard.map.insert(
+        key,
+        ReprepareCacheEntry {
+            msl: Arc::clone(&desc.msl),
+            entries: desc.entries.clone(),
+            color_formats: desc.color_formats.clone(),
+            depth_format: desc.depth_format,
+            sample_count: desc.sample_count,
+            attachments: desc.attachments.clone(),
+            prepared: Arc::clone(&prepared),
+        },
+    );
+    guard.order.push_back(key);
+    while guard.map.len() > REPREPARE_CACHE_MAX_ENTRIES
+        && let Some(oldest) = guard.order.pop_front()
+        && oldest != key
+    {
+        guard.map.remove(&oldest);
+    }
+    Ok(prepared)
+}
 
 /// Routing decision for one loader present, as a pure function so the
 /// full truth table is unit-testable without a GPU or a window.
@@ -152,7 +315,7 @@ enum PresentRoute {
 /// Parse `XENORA_RENDER_SCALE`: only a finite value in `[0.5, 1.0)` enables
 /// scaling. Unset, unparsable, non-finite, `< 0.5`, or `>= 1.0` is off, and
 /// off is byte-identical to the historical full-resolution behavior.
-fn parse_render_scale_value(raw: Option<&str>) -> Option<f32> {
+pub fn parse_render_scale_value(raw: Option<&str>) -> Option<f32> {
     let raw = raw?.trim();
     if raw.is_empty() {
         return None;
@@ -163,7 +326,7 @@ fn parse_render_scale_value(raw: Option<&str>) -> Option<f32> {
 }
 
 /// The opt-in render scale from the environment, read once at install.
-fn render_scale_from_env() -> Option<f32> {
+pub fn render_scale_from_env() -> Option<f32> {
     parse_render_scale_value(std::env::var("XENORA_RENDER_SCALE").ok().as_deref())
 }
 
@@ -1534,6 +1697,88 @@ fn install_metal_backend(
             .phoenix_v370_write_bgra(native, bytes)
             .map_err(backend_error)
     });
+    // Pending per-plane texture packets shared by the V36
+    // retained-target renderer, the presenter closure below, and the
+    // two loader texture hooks installed here. Created here (not at
+    // the V36 renderer) because the hooks must publish into the same
+    // slot. The hooks install only when a texture observer is
+    // present — the presenter can then actually take the texture
+    // route; `XENORA_PRESENT_RESOLVE_TEXTURE=0` opts out for bisect.
+    // With no texture observer nothing is installed and every present
+    // keeps the byte-exact pixel path.
+    let pending_texture: PendingTextureSlot = Arc::new(Mutex::new(HashMap::new()));
+    if frame_texture_observer.is_some()
+        && std::env::var_os("XENORA_PRESENT_RESOLVE_TEXTURE")
+            .is_none_or(|v| v.to_str() != Some("0"))
+    {
+        // Present-resolve texture hook: resolve (MSAA source) or
+        // copy (single-sample source) the stamped source token into
+        // a retained destination texture from the ring and publish
+        // it as the pending packet for the destination plane. Both
+        // metal calls complete synchronously, so the ring slot is
+        // safe to reuse once the rotation comes back to it, and the
+        // loader skips readback/shadow/snapshot bytes for this
+        // present. Any refusal (foreign token, shared heap, alloc
+        // failure) propagates as `Err` and the loader falls back to
+        // the pixel readback route.
+        let resolve_gpu = Arc::clone(&gpu);
+        let resolve_pending = Arc::clone(&pending_texture);
+        let resolve_dst_cache: PresentResolveDstCache = Arc::new(Mutex::new(HashMap::new()));
+        graphics.set_present_resolve_texture_hook(
+            move |token, dst_handle, _src_handle, width, height, _context_key| {
+                use objc2_metal::MTLTexture as _;
+                let native = token
+                    .downcast_ref::<xenora_metal::resources::PhoenixV16Msaa>()
+                    .ok_or(GraphicsError::InvalidDescriptor)?;
+                let dst = present_resolve_dst_for(&resolve_gpu, &resolve_dst_cache, width, height)?;
+                if native.texture().sampleCount() > 1 {
+                    resolve_gpu
+                        .phoenix_v368_resolve_rgba8_into(native, dst.texture())
+                        .map_err(backend_error)?;
+                } else {
+                    resolve_gpu
+                        .phoenix_v370_copy_color_to_texture(native, dst.texture())
+                        .map_err(backend_error)?;
+                }
+                resolve_pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(
+                        dst_handle,
+                        PendingTextureFrame {
+                            handle: dst_handle,
+                            source: xenora_metal::presentation::TextureFrameSource(
+                                dst.texture().clone(),
+                            ),
+                            width,
+                            height,
+                        },
+                    );
+                Ok(())
+            },
+        );
+        // Admission query hook: certainty that the presenter will
+        // take the texture route for this plane on this present
+        // (pending packet for the handle at the frame extent, or at
+        // its scaled extent under render scaling — the same match
+        // the presenter applies). Lets the loader skip the snapshot
+        // clone for a same-handle retained draw as well.
+        let query_pending = Arc::clone(&pending_texture);
+        let query_scale = render_scale;
+        graphics.set_present_texture_query_hook(move |handle, width, height, _context_key| {
+            let map = query_pending.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(frame) = map.get(&handle) else {
+                return false;
+            };
+            (frame.width, frame.height) == (width, height)
+                || matches!(
+                    query_scale,
+                    Some(scale)
+                        if NativeCompute::scaled_render_extent([width, height], scale)
+                            == Some([frame.width, frame.height])
+                )
+        });
+    }
     // The headless verification backend publishes completed frame evidence
     // synchronously. A window instead consumes asynchronous submissions and
     // must not stall the guest on each queue signal.
@@ -1905,6 +2150,12 @@ fn install_metal_backend(
     // PHOENIX_V44_EXPLICIT_NATIVE: translated explicit IA with exact
     // attachment formats and separately bound VS/PS streams.
     let v44_render_gpu = Arc::clone(&gpu);
+    // Identity-keyed reprepare cache (see `cached_prepare_render_pipeline`):
+    // the V44 draw closure prepares from the descriptor on every draw.
+    let v44_reprepare_cache = Arc::new(Mutex::new(ReprepareCache {
+        map: HashMap::new(),
+        order: VecDeque::new(),
+    }));
     let v44_texture_cache = Arc::clone(&sampled_texture_cache);
     // The shader compiler already memoizes the full stage pair and both ABIs.
     // Avoid retaining a second copy of its keys, disassembly, IR and MSL here.
@@ -1932,7 +2183,7 @@ fn install_metal_backend(
         let desc = draw.prepared_desc.ok_or(GraphicsError::NativeMetalRequired)?;
         let (expected_t, expected_s) = desc.expected_fragment_slots.as_ref()
             .ok_or(GraphicsError::InvalidDescriptor)?;
-        let pipeline = v44_render_gpu.prepare_render_pipeline(desc).map_err(backend_error)?;
+        let pipeline = cached_prepare_render_pipeline(&v44_reprepare_cache, &v44_render_gpu, desc)?;
         let prepared = pipeline.as_ref();
         if &prepared.fragment_texture_slots != expected_t
             || &prepared.fragment_sampler_slots != expected_s
@@ -2029,12 +2280,20 @@ fn install_metal_backend(
 
     // V36: compile the exact shader pair and use the prepared native cache.
     let v36_render_gpu = Arc::clone(&gpu);
+    // Identity-keyed reprepare cache for the V36 draw closure's
+    // per-draw `prepare_render_pipeline` fallback (see
+    // `cached_prepare_render_pipeline`).
+    let v36_reprepare_cache = Arc::new(Mutex::new(ReprepareCache {
+        map: HashMap::new(),
+        order: VecDeque::new(),
+    }));
     // Pending retained texture for the presenter closure: the
     // retained-target branch of the V36 renderer below publishes here
     // after submitting (queued path) or completing (synchronous path)
     // the in-place draw; the presenter takes it at the next loader
     // present (see `PendingTextureSlot`).
-    let pending_texture: PendingTextureSlot = Arc::new(Mutex::new(None));
+    // (pending_texture is created earlier, beside the loader texture
+    // hook installs that publish into it.)
     let observe_texture = frame_texture_observer.is_some();
     let v36_pending_texture = Arc::clone(&pending_texture);
     // Retained-target draws default to the async RetainedDrawQueue
@@ -2110,9 +2369,11 @@ fn install_metal_backend(
                 None => {
                     let desc =
                         draw.prepared_desc.ok_or(GraphicsError::NativeMetalRequired)?;
-                    reprepared = v36_render_gpu
-                        .prepare_render_pipeline(desc)
-                        .map_err(backend_error)?;
+                    reprepared = cached_prepare_render_pipeline(
+                        &v36_reprepare_cache,
+                        &v36_render_gpu,
+                        desc,
+                    )?;
                     &reprepared
                 }
             };
@@ -2124,11 +2385,20 @@ fn install_metal_backend(
                 ));
             }
             if observe_texture {
-                // Even a rejected draw invalidates the previous candidate.
-                v36_pending_texture
+                // Even a rejected draw invalidates the previous
+                // candidate for its target plane. A retained-target
+                // draw only rewrites its own plane's texture, so
+                // other planes' packets survive it (per-plane
+                // packets); any other draw shape invalidates
+                // everything, as the single-slot version did.
+                let mut pending = v36_pending_texture
                     .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take();
+                    .unwrap_or_else(PoisonError::into_inner);
+                if draw.retained_target.is_some() {
+                    pending.remove(&draw.target_handle);
+                } else {
+                    pending.clear();
+                }
             }
             if !draw.additional.is_empty() {
                 let attachments: Vec<_> = std::iter::once(draw.initial_pixels)
@@ -2355,17 +2625,20 @@ fn install_metal_backend(
                                 // observer; the present stage upscales the
                                 // scaled source to the drawable (spatial when
                                 // enabled, otherwise the bilinear quad).
-                                *v36_pending_texture
+                                v36_pending_texture
                                     .lock()
-                                    .unwrap_or_else(PoisonError::into_inner) =
-                                    Some(PendingTextureFrame {
-                                        handle: draw.target_handle,
-                                        source: xenora_metal::presentation::TextureFrameSource(
-                                            token.texture().clone(),
-                                        ),
-                                        width: scaled_w,
-                                        height: scaled_h,
-                                    });
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .insert(
+                                        draw.target_handle,
+                                        PendingTextureFrame {
+                                            handle: draw.target_handle,
+                                            source: xenora_metal::presentation::TextureFrameSource(
+                                                token.texture().clone(),
+                                            ),
+                                            width: scaled_w,
+                                            height: scaled_h,
+                                        },
+                                    );
                                 return Ok(vec![Vec::new()]);
                             }
                             None => {
@@ -2440,16 +2713,20 @@ fn install_metal_backend(
                 }
                 // Only RGBA textures are eligible for the window observer.
                 if draw.color_format == 28 && observe_texture {
-                    *v36_pending_texture
+                    v36_pending_texture
                         .lock()
-                        .unwrap_or_else(PoisonError::into_inner) = Some(PendingTextureFrame {
-                        handle: draw.target_handle,
-                        source: xenora_metal::presentation::TextureFrameSource(
-                            native.texture().clone(),
-                        ),
-                        width: draw.viewport.0,
-                        height: draw.viewport.1,
-                    });
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(
+                            draw.target_handle,
+                            PendingTextureFrame {
+                                handle: draw.target_handle,
+                                source: xenora_metal::presentation::TextureFrameSource(
+                                    native.texture().clone(),
+                                ),
+                                width: draw.viewport.0,
+                                height: draw.viewport.1,
+                            },
+                        );
                 }
                 return Ok(vec![Vec::new()]);
             }
@@ -2626,35 +2903,42 @@ fn install_metal_backend(
                 *previous = (sequence, now.0, now.1, now.2);
             }
         }
-        let pending = presenter_pending_texture
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        // Present-bound learning for multi-plane presents: they pass no
-        // single handle above, so also record the pending frame's handle
-        // when the frame produced since the previous present matches this
-        // presented extent (consume-once slot: see `PendingTextureSlot`).
-        if presenter_render_scale.is_some()
-            && let Some(pending_frame) = &pending
-            && pending_frame_matches_present_extent(
-                (pending_frame.width, pending_frame.height),
-                (width, height),
-                presenter_render_scale.unwrap_or(1.0),
-            )
-        {
-            presenter_presented_handles
+        // Consume-once: take the whole per-plane map (see
+        // `PendingTextureSlot`); packets for handles other than this
+        // present's are dropped with the map, never carried over.
+        let mut pending_map = std::mem::take(
+            &mut *presenter_pending_texture
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(pending_frame.handle);
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        // Present-bound learning for multi-plane presents: they may
+        // pass no single handle above, so also record each pending
+        // frame's handle when a frame produced since the previous
+        // present matches this presented extent.
+        if presenter_render_scale.is_some() {
+            for pending_frame in pending_map.values() {
+                if pending_frame_matches_present_extent(
+                    (pending_frame.width, pending_frame.height),
+                    (width, height),
+                    presenter_render_scale.unwrap_or(1.0),
+                ) {
+                    presenter_presented_handles
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(pending_frame.handle);
+                }
+            }
         }
         // Pre-filter pending identity for the seam trace below: the
-        // filter drops a pending frame whose handle is not this
-        // present's single handle, and that drop is exactly the
-        // difference between the Texture and Pixels routes.
-        let pending_before_filter = pending.as_ref().map(|frame| {
-            (frame.handle, frame.width, frame.height)
-        });
-        let pending = pending.filter(|frame| Some(frame.handle) == handle);
+        // extraction drops packets whose handle is not this present's
+        // handle, and that drop is exactly the difference between
+        // the Texture and Pixels routes.
+        let mut pending_before_filter: Vec<(GraphicsHandle, usize, usize)> = pending_map
+            .values()
+            .map(|frame| (frame.handle, frame.width, frame.height))
+            .collect();
+        pending_before_filter.sort_by_key(|(frame_handle, _, _)| frame_handle.to_u64());
+        let pending = handle.and_then(|handle| pending_map.remove(&handle));
         let pending_extent = pending.as_ref().map(|p| (p.width, p.height));
         // A scaled pending texture legitimately differs from the loader
         // frame extent; route it as a match so the texture observer (and
@@ -2739,7 +3023,10 @@ fn install_metal_backend(
                 }
                 return Ok(());
             }
-            PresentRoute::HeadlessVerify => drop(pending),
+            PresentRoute::HeadlessVerify => {
+                drop(pending);
+                drop(pending_map);
+            }
         }
         let verify_sampled = sequence == 1 || sequence % 120 == 0;
         let mut guard = presenter_slot
@@ -4894,6 +5181,14 @@ pub fn native_draw_completed(state: &ServicesState) -> bool {
             && f.width.checked_mul(f.height).and_then(|n| n.checked_mul(4))
                 == Some(f.pixels.len())
             && !f.pixels.is_empty();
+    }
+    if g.phoenix_v36_5_native_draw_presented() {
+        // Texture-routed presents carry no CPU pixels in
+        // `last_presentation` (the retained texture was the frame);
+        // the loader's presented-draw flag is the same genuine-draw
+        // evidence the pixel check below validates, and a presented
+        // genuine draw implies a completed native draw.
+        return true;
     }
     let Ok(f) = g.last_presentation.lock() else {
         return false;

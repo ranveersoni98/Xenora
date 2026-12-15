@@ -9,7 +9,7 @@
 
 use super::xaudio2::{
     E_NOINTERFACE, IID_IUNKNOWN, IID_IXAUDIO2, Kind, Method, Object, fault, note_create_refusal,
-    read_guid, read_struct, write_pointer,
+    read_guid, read_struct, write_pointer, xaudio2_sampled_log,
 };
 use crate::cpu::{CpuState, ExitReason};
 use crate::imports::Win64Args;
@@ -219,6 +219,8 @@ fn create_source_voice(
     // a creation reached from a guest sound-system open is attributable
     // in the run log even when a later argument faults.
     static TRACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static CREATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let traced = TRACED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if traced < 16 {
         eprintln!(
@@ -277,6 +279,12 @@ fn create_source_voice(
             // malformed format is an invalid argument. Both are counted
             // under their named counters.
             note_create_refusal(&mut xaudio2.diagnostics, error);
+            if xaudio2_sampled_log(&REFUSED) {
+                eprintln!(
+                    "[xaudio2] CreateSourceVoice refused hr={:#x} ({error}) format_address={format_address:#x}",
+                    error.hresult()
+                );
+            }
             return Ok(error.hresult() as u64);
         }
     };
@@ -303,6 +311,17 @@ fn create_source_voice(
         Ok(voice) => voice,
         Err(error) => {
             note_create_refusal(&mut xaudio2.diagnostics, error);
+            if xaudio2_sampled_log(&REFUSED) {
+                eprintln!(
+                    "[xaudio2] CreateSourceVoice refused hr={:#x} ({error}) format={:?} \
+                     channels={} sample_rate={} flags={flags:#x} max_ratio={max_ratio} \
+                     callback={callback:#x}",
+                    error.hresult(),
+                    format.format,
+                    format.channels,
+                    format.sample_rate,
+                );
+            }
             return Ok(error.hresult() as u64);
         }
     };
@@ -344,6 +363,14 @@ fn create_source_voice(
     if callback != 0 {
         xaudio2.source_callbacks.insert(voice, callback);
     }
+    if xaudio2_sampled_log(&CREATED) {
+        eprintln!(
+            "[xaudio2] CreateSourceVoice ok voice={address:#x} format={:?} channels={} \
+             sample_rate={} block_align={} flags={flags:#x} max_ratio={max_ratio} \
+             callback={callback:#x} sends={sends:?}",
+            format.format, format.channels, format.sample_rate, format.block_align,
+        );
+    }
     Ok(S_OK as u64)
 }
 
@@ -360,6 +387,8 @@ fn create_submix_voice(
     // Capped entry trace before the stack-argument reads; see
     // `create_source_voice`.
     static TRACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static CREATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let traced = TRACED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if traced < 16 {
         eprintln!(
@@ -397,17 +426,26 @@ fn create_submix_voice(
             return Ok(error.hresult() as u64);
         }
     };
-    let voice =
-        match xaudio2
-            .runtime
-            .create_submix_voice(engine, channels, sample_rate, flags, stage)
-        {
-            Ok(voice) => voice,
-            Err(error) => {
-                note_create_refusal(&mut xaudio2.diagnostics, error);
-                return Ok(error.hresult() as u64);
+    let voice = match xaudio2.runtime.create_submix_voice(
+        engine,
+        channels,
+        sample_rate,
+        flags,
+        stage,
+    ) {
+        Ok(voice) => voice,
+        Err(error) => {
+            note_create_refusal(&mut xaudio2.diagnostics, error);
+            if xaudio2_sampled_log(&REFUSED) {
+                eprintln!(
+                    "[xaudio2] CreateSubmixVoice refused hr={:#x} ({error}) \
+                         channels={channels} sample_rate={sample_rate} flags={flags:#x} stage={stage}",
+                    error.hresult()
+                );
             }
-        };
+            return Ok(error.hresult() as u64);
+        }
+    };
     if let Err(error) = xaudio2.runtime.set_output_voices(voice, sends.as_deref()) {
         note_create_refusal(&mut xaudio2.diagnostics, error);
         let _ = xaudio2.runtime.destroy_voice(voice);
@@ -436,6 +474,12 @@ fn create_submix_voice(
         xaudio2.diagnostics.pointer += 1;
         return Ok(E_POINTER as u64);
     }
+    if xaudio2_sampled_log(&CREATED) {
+        eprintln!(
+            "[xaudio2] CreateSubmixVoice ok voice={address:#x} channels={channels} \
+             sample_rate={sample_rate} flags={flags:#x} stage={stage}"
+        );
+    }
     Ok(S_OK as u64)
 }
 
@@ -455,6 +499,8 @@ fn create_mastering_voice(
     // mastering shape a guest sound-system open asks for (for example a
     // channel count outside the modelled mono/stereo/5.1 set).
     static TRACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static CREATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let traced = TRACED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if traced < 16 {
         eprintln!(
@@ -495,6 +541,14 @@ fn create_mastering_voice(
         Ok(voice) => voice,
         Err(error) => {
             note_create_refusal(&mut xaudio2.diagnostics, error);
+            if xaudio2_sampled_log(&REFUSED) {
+                eprintln!(
+                    "[xaudio2] CreateMasteringVoice refused hr={:#x} ({error}) \
+                     channels={channels} sample_rate={sample_rate} flags={flags:#x} \
+                     effect_chain={effect_chain:#x}",
+                    error.hresult()
+                );
+            }
             return Ok(error.hresult() as u64);
         }
     };
@@ -525,6 +579,17 @@ fn create_mastering_voice(
         let _ = xaudio2.runtime.destroy_voice(voice);
         xaudio2.diagnostics.pointer += 1;
         return Ok(E_POINTER as u64);
+    }
+    if xaudio2_sampled_log(&CREATED) {
+        let (actual_channels, actual_rate) = xaudio2
+            .runtime
+            .mastering_format(voice)
+            .unwrap_or((channels, sample_rate));
+        eprintln!(
+            "[xaudio2] CreateMasteringVoice ok voice={address:#x} requested_channels={channels} \
+             requested_sample_rate={sample_rate} channels={actual_channels} \
+             sample_rate={actual_rate} flags={flags:#x} stream_category={stream_category}"
+        );
     }
     Ok(S_OK as u64)
 }

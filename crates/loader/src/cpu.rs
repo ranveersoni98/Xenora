@@ -2200,6 +2200,172 @@ fn fast_sub(a: u64, b: u64, borrow: bool, size: u8) -> (u64, RFlags) {
     (value, flags)
 }
 
+/// Shifts and rotates, mirroring `x86_exec::shift` formula for formula
+/// (masked count, count-of-one OF, the `count >= bits` CF-preserve rule
+/// for 8/16-bit logical shifts). `None` is a masked count of zero: the
+/// caller writes the destination back unchanged, exactly as the shared
+/// semantics' `None` arm does.
+fn fast_shift(
+    op: crate::x86_table::Op,
+    value: u64,
+    count: u64,
+    size: u8,
+    old: RFlags,
+) -> Option<(u64, RFlags)> {
+    use crate::x86_table::Op;
+    let count = (count & if size == 8 { 0x3F } else { 0x1F }) as u32;
+    if count == 0 {
+        return None;
+    }
+    let bits = 8 * u32::from(size);
+    let top = fast_sign_bit(size);
+    let mut flags = old;
+    let wide = u128::from(value);
+    let result = match op {
+        Op::Shl => {
+            let shifted = wide << count;
+            flags.cf = shifted >> bits & 1 != 0;
+            shifted as u64
+        }
+        Op::Shr => {
+            flags.cf = wide >> (count - 1) & 1 != 0;
+            (wide >> count) as u64
+        }
+        Op::Sar => {
+            let signed = i128::from(fast_sign_extend(value, size) as i64);
+            flags.cf = signed >> (count - 1) & 1 != 0;
+            (signed >> count) as u64
+        }
+        Op::Rcl | Op::Rcr => {
+            // The carry flag is one more bit above the operand, so the
+            // rotation is over `bits + 1` positions and the count is
+            // reduced modulo that.
+            let width = bits + 1;
+            let ring = wide | u128::from(old.cf) << bits;
+            let by = count % width;
+            let left = if op == Op::Rcl {
+                by
+            } else {
+                (width - by) % width
+            };
+            let rotated = if left == 0 {
+                ring
+            } else {
+                ring << left | ring >> (width - left)
+            };
+            flags.cf = rotated >> bits & 1 != 0;
+            rotated as u64
+        }
+        _ => {
+            let by = count % bits;
+            let left = if op == Op::Rol {
+                by
+            } else {
+                (bits - by) % bits
+            };
+            let rotated = if left == 0 {
+                value
+            } else {
+                value << left | value >> (bits - left)
+            };
+            flags.cf = rotated & if op == Op::Rol { 1 } else { top } != 0;
+            rotated
+        }
+    } & fast_mask(size);
+    if matches!(op, Op::Shl | Op::Shr | Op::Sar) {
+        fast_result_flags(&mut flags, result, size);
+        // CF after a left or logical right shift by the width or more is
+        // undefined for 8- and 16-bit operands; keep the previous value.
+        if count >= bits && op != Op::Sar {
+            flags.cf = old.cf;
+        }
+    }
+    // OF is defined only for a count of one.
+    if count == 1 {
+        flags.of = match op {
+            Op::Shl | Op::Rol | Op::Rcl => (result & top != 0) != flags.cf,
+            Op::Shr => value & top != 0,
+            Op::Sar => false,
+            _ => (result & top != 0) != (result & (top >> 1) != 0),
+        };
+    }
+    Some((result, flags))
+}
+
+/// Double shifts, mirroring `x86_exec::double_shift` formula for
+/// formula, including the `count > bits` case that writes the
+/// concatenated result with every flag kept. `None` is a masked count
+/// of zero (destination written back unchanged by the caller).
+fn fast_double_shift(
+    op: crate::x86_table::Op,
+    dst: u64,
+    src: u64,
+    count: u64,
+    size: u8,
+    old: RFlags,
+) -> Option<(u64, RFlags)> {
+    use crate::x86_table::Op;
+    let count = (count & if size == 8 { 0x3F } else { 0x1F }) as u32;
+    if count == 0 {
+        return None;
+    }
+    let bits = 8 * u32::from(size);
+    let (dst, src) = (u128::from(dst), u128::from(src));
+    // SHLD shifts `dst:src` left and keeps the high half; SHRD shifts
+    // `src:dst` right and keeps the low half. CF is the last bit shifted
+    // out of the destination.
+    let (result, cf) = if op == Op::Shld {
+        let pair = dst << bits | src;
+        let shifted = pair << count;
+        (shifted >> bits, pair >> (2 * bits - count) & 1 != 0)
+    } else {
+        let pair = src << bits | dst;
+        (pair >> count, pair >> (count - 1) & 1 != 0)
+    };
+    let result = result as u64 & fast_mask(size);
+    let mut flags = old;
+    if count > bits {
+        return Some((result, flags));
+    }
+    flags.cf = cf;
+    fast_result_flags(&mut flags, result, size);
+    // OF is defined only for a count of one: set when the sign changed.
+    if count == 1 {
+        let top = u128::from(fast_sign_bit(size));
+        flags.of = (u128::from(result) & top != 0) != (dst & top != 0);
+    }
+    Some((result, flags))
+}
+
+/// Process-global mirror of the DBT engine's cumulative per-class
+/// fallback histogram (`DbtEngine::fallback_histogram_snapshot`, class
+/// order `crate::dbt::FALLBACK_HISTOGRAM_NAMES`). The engine merge site
+/// in the DBT dispatcher publishes into this mirror when the
+/// `XENORA_DBT_FALLBACK_HIST` latch is on; the runner reads it at exit
+/// to print per-class counts. Publishing is 15 relaxed stores per
+/// engine slice and only while the latch is on, so the normal path
+/// pays nothing. Last writer wins across engines: diagnostic only.
+static DBT_FALLBACK_HISTOGRAM_MIRROR: [std::sync::atomic::AtomicU64;
+    crate::dbt::FALLBACK_HISTOGRAM_CLASSES] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; crate::dbt::FALLBACK_HISTOGRAM_CLASSES];
+
+/// Publish one engine's cumulative fallback totals into the mirror the
+/// runner prints at exit. Called by the DBT dispatcher's merge site
+/// only while its `XENORA_DBT_FALLBACK_HIST` latch is enabled.
+pub fn publish_dbt_fallback_histogram(totals: &[u64; crate::dbt::FALLBACK_HISTOGRAM_CLASSES]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    for (slot, total) in DBT_FALLBACK_HISTOGRAM_MIRROR.iter().zip(totals.iter()) {
+        slot.store(*total, Relaxed);
+    }
+}
+
+/// Latest published DBT fallback totals, or all zeros when nothing has
+/// published (latch off, or no DBT slice has merged yet).
+pub fn dbt_fallback_histogram_snapshot() -> [u64; crate::dbt::FALLBACK_HISTOGRAM_CLASSES] {
+    use std::sync::atomic::Ordering::Relaxed;
+    std::array::from_fn(|index| DBT_FALLBACK_HISTOGRAM_MIRROR[index].load(Relaxed))
+}
+
 /// Bounded software interpreter for x86-64 instructions.
 pub struct Interpreter<'a> {
     pub cpu: CpuState,
@@ -2224,6 +2390,12 @@ pub struct Interpreter<'a> {
     /// mirrors the atomic gate into a plain field so `step` does not
     /// load the atomic (or re-probe the env latch) per instruction.
     pub bink_watch_enabled: bool,
+    /// Latched at construction from [`intro_splash_force_armed`], the
+    /// same per-slice latch the DBT block-entry hooks capture: `step`
+    /// then tests a plain field instead of a `OnceLock` load per
+    /// instruction. The latch is process-wide and one-way, so the
+    /// captured value cannot diverge from re-reading it.
+    pub intro_splash_force: bool,
     /// Direct-mapped decoded-instruction cache: 256 slots keyed by
     /// `(rip >> 2) & 255`. An entry is reused only when its `rip`
     /// matches and the current `instruction_bytes` slice memcmp-equals
@@ -2256,6 +2428,7 @@ impl<'a> Interpreter<'a> {
         // atomic behind `bink_writeback_watch_enabled`.
         let rip_watch_empty = Self::rip_watch_addresses().is_empty();
         let bink_watch_enabled = bink_writeback_watch_enabled();
+        let intro_splash_force = intro_splash_force_armed();
         Self {
             cpu,
             memory,
@@ -2269,6 +2442,7 @@ impl<'a> Interpreter<'a> {
             watch_logs: 0,
             rip_watch_empty,
             bink_watch_enabled,
+            intro_splash_force,
             decode_cache: [None; DECODE_CACHE_ENTRIES],
         }
     }
@@ -2578,8 +2752,11 @@ impl<'a> Interpreter<'a> {
     /// Fast path for the common register-only integer ops, bypassing
     /// `x86_exec::execute`'s full dispatch for forms that cannot
     /// touch memory: MOV (reg/reg and reg/imm32), the logic ops,
-    /// ADD/ADC/SUB/SBB/CMP, INC/DEC/NEG/NOT and MOVZX/MOVSX/MOVSXD
-    /// with a register source/destination, plus NOP. Semantics are
+    /// ADD/ADC/SUB/SBB/CMP, INC/DEC/NEG/NOT, MOVZX/MOVSX/MOVSXD,
+    /// the shifts/rotates (count forms 1/CL/imm8) and double shifts
+    /// (CL/imm8), and MUL/IMUL (one- and two-operand, imm forms of the
+    /// two-operand included) with a register source/destination, plus
+    /// NOP. Semantics are
     /// `x86_exec::execute`'s, mirrored arm for arm (same
     /// `read_reg`/`write_reg`, same flag formulas via the `fast_*`
     /// helpers above, same next-RIP advance); the `fast_reg_op_tests`
@@ -2597,7 +2774,7 @@ impl<'a> Interpreter<'a> {
         &mut self,
         insn: &crate::x86_decode::Insn,
     ) -> Option<Result<Option<ExitReason>, ExitReason>> {
-        use crate::x86_decode::{Encoding, RmOperand};
+        use crate::x86_decode::{Encoding, RegOperand, RmOperand};
         use crate::x86_exec::{read_reg, write_reg};
         use crate::x86_table::Op;
 
@@ -2635,11 +2812,29 @@ impl<'a> Interpreter<'a> {
                         && size_ok
                         && rm_size_ok
                 }
-                Op::Inc | Op::Dec | Op::Neg | Op::Not => {
-                    rm_reg.is_some() && size_ok && rm_size_ok
+                Op::Inc | Op::Dec | Op::Neg | Op::Not => rm_reg.is_some() && size_ok && rm_size_ok,
+                Op::Movzx | Op::Movsx | Op::Movsxd => rm_reg.is_some() && size_ok && rm_size_ok,
+                Op::Shl | Op::Shr | Op::Sar | Op::Rol | Op::Ror | Op::Rcl | Op::Rcr => {
+                    rm_reg.is_some()
+                        && size_ok
+                        && rm_size_ok
+                        && matches!(
+                            insn.encoding,
+                            Encoding::RmImm | Encoding::RmOne | Encoding::RmCl
+                        )
                 }
-                Op::Movzx | Op::Movsx | Op::Movsxd => {
-                    rm_reg.is_some() && size_ok && rm_size_ok
+                Op::Shld | Op::Shrd => {
+                    rm_reg.is_some()
+                        && size_ok
+                        && rm_size_ok
+                        && matches!(insn.encoding, Encoding::RmRegCl | Encoding::RmRegImm)
+                }
+                Op::Mul | Op::Imul => rm_reg.is_some() && size_ok && rm_size_ok,
+                Op::Imul2 => {
+                    rm_reg.is_some()
+                        && size_ok
+                        && rm_size_ok
+                        && matches!(insn.encoding, Encoding::RegRm | Encoding::RegRmImm)
                 }
                 _ => false,
             });
@@ -2747,6 +2942,104 @@ impl<'a> Interpreter<'a> {
                 let value = fast_sign_extend(source, insn.rm_size);
                 write_reg(cpu, insn.reg, size, value);
             }
+            Op::Shl | Op::Shr | Op::Sar | Op::Rol | Op::Ror | Op::Rcl | Op::Rcr => {
+                let a = read_reg(cpu, rm_reg?, insn.rm_size);
+                let count = match insn.encoding {
+                    Encoding::RmCl => cpu.gpr[Register::Rcx as usize] & 0xFF,
+                    Encoding::RmOne => 1,
+                    _ => insn.imm,
+                };
+                match fast_shift(insn.op, a, count, size, cpu.flags) {
+                    Some((value, flags)) => {
+                        write_reg(cpu, rm_reg?, insn.rm_size, value);
+                        cpu.flags = flags;
+                    }
+                    // Masked count zero: flags and destination unchanged
+                    // (the write-back mirrors `x86_exec`'s `None` arm).
+                    None => write_reg(cpu, rm_reg?, insn.rm_size, a),
+                }
+            }
+            Op::Shld | Op::Shrd => {
+                let dst = read_reg(cpu, rm_reg?, insn.rm_size);
+                let src = read_reg(cpu, insn.reg, size);
+                let count = match insn.encoding {
+                    Encoding::RmRegCl => cpu.gpr[Register::Rcx as usize] & 0xFF,
+                    _ => insn.imm & 0xFF,
+                };
+                match fast_double_shift(insn.op, dst, src, count, size, cpu.flags) {
+                    Some((value, flags)) => {
+                        write_reg(cpu, rm_reg?, insn.rm_size, value);
+                        cpu.flags = flags;
+                    }
+                    None => write_reg(cpu, rm_reg?, insn.rm_size, dst),
+                }
+            }
+            Op::Mul | Op::Imul => {
+                let factor = read_reg(cpu, rm_reg?, insn.rm_size);
+                let rax = RegOperand {
+                    index: Register::Rax as u8,
+                    high: false,
+                };
+                let acc = read_reg(cpu, rax, size);
+                let bits = 8 * u32::from(size);
+                let product = if insn.op == Op::Mul {
+                    u128::from(acc) * u128::from(factor)
+                } else {
+                    (i128::from(fast_sign_extend(acc, size) as i64)
+                        * i128::from(fast_sign_extend(factor, size) as i64))
+                        as u128
+                };
+                let low = product as u64 & fast_mask(size);
+                let high = (product >> bits) as u64 & fast_mask(size);
+                if size == 1 {
+                    write_reg(cpu, rax, 2, high << 8 | low);
+                } else {
+                    write_reg(cpu, rax, size, low);
+                    write_reg(
+                        cpu,
+                        RegOperand {
+                            index: Register::Rdx as u8,
+                            high: false,
+                        },
+                        size,
+                        high,
+                    );
+                }
+                let overflow = if insn.op == Op::Mul {
+                    high != 0
+                } else {
+                    high != if low & fast_sign_bit(size) != 0 {
+                        fast_mask(size)
+                    } else {
+                        0
+                    }
+                };
+                cpu.flags.cf = overflow;
+                cpu.flags.of = overflow;
+            }
+            Op::Imul2 => {
+                // Mirrors `x86_exec::operands`: the imm form multiplies
+                // the r/m operand by the immediate (the reg field is
+                // only the destination), the register form multiplies
+                // reg by r/m.
+                let (a, b) = match insn.encoding {
+                    Encoding::RegRmImm => (
+                        read_reg(cpu, rm_reg?, insn.rm_size),
+                        insn.imm & fast_mask(size),
+                    ),
+                    _ => (
+                        read_reg(cpu, insn.reg, size),
+                        read_reg(cpu, rm_reg?, insn.rm_size),
+                    ),
+                };
+                let product = i128::from(fast_sign_extend(a, size) as i64)
+                    * i128::from(fast_sign_extend(b, size) as i64);
+                let value = product as u64 & fast_mask(size);
+                write_reg(cpu, insn.reg, size, value);
+                let overflow = i128::from(fast_sign_extend(value, size) as i64) != product;
+                cpu.flags.cf = overflow;
+                cpu.flags.of = overflow;
+            }
             _ => return None,
         }
         cpu.rip = insn.next_rip();
@@ -2826,8 +3119,11 @@ impl<'a> Interpreter<'a> {
         // costs nothing when `XENORA_WRITE_WATCH_GLOBAL` is unset.
         if self.watch_global != 0 {
             self.watch_poll();
+            // Only the armed poll reads `watch_prev_rip`; recording it
+            // unconditionally cost one store per instruction on the
+            // common disarmed path.
+            self.watch_prev_rip = self.cpu.rip;
         }
-        self.watch_prev_rip = self.cpu.rip;
         // RIP execution watch (`XENORA_RIP_WATCH=0x...,0x...` runtime
         // VAs, diagnostic): log the first hits per watched address
         // with the caller return address read from `[rsp]`. Skipped
@@ -2838,7 +3134,7 @@ impl<'a> Interpreter<'a> {
         if self.bink_watch_enabled {
             bink_writeback_before_block(&self.cpu, self.memory);
         }
-        if intro_splash_force_armed() {
+        if self.intro_splash_force {
             force_intro_splash_before_block(self.memory, self.cpu.rip);
         }
         let rip = self.cpu.rip;
@@ -3191,10 +3487,7 @@ mod fast_reg_op_tests {
                 "mov r8,rbx 64",
                 vec![0x49, 0x89, modrm(RBX, RAX)], // REX.W+B: rm=r8
             ),
-            (
-                "mov eax,imm32 opcode",
-                vec![0xB8, 0x78, 0x56, 0x34, 0x12],
-            ),
+            ("mov eax,imm32 opcode", vec![0xB8, 0x78, 0x56, 0x34, 0x12]),
             (
                 "mov rax,imm32 sign-ext",
                 vec![0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF],
@@ -3216,19 +3509,10 @@ mod fast_reg_op_tests {
             ("dec rax 64", vec![0x48, 0xFF, modrm(1, RAX)]),
             ("neg rax 64", vec![0x48, 0xF7, modrm(3, RAX)]),
             ("not rax 64", vec![0x48, 0xF7, modrm(2, RAX)]),
-            (
-                "movzx rax,bl",
-                vec![0x48, 0x0F, 0xB6, modrm(RAX, RBX)],
-            ),
+            ("movzx rax,bl", vec![0x48, 0x0F, 0xB6, modrm(RAX, RBX)]),
             ("movzx eax,bl", vec![0x0F, 0xB6, modrm(RAX, RBX)]),
-            (
-                "movsx rax,bl",
-                vec![0x48, 0x0F, 0xBE, modrm(RAX, RBX)],
-            ),
-            (
-                "movsxd rax,ebx",
-                vec![0x48, 0x63, modrm(RAX, RBX)],
-            ),
+            ("movsx rax,bl", vec![0x48, 0x0F, 0xBE, modrm(RAX, RBX)]),
+            ("movsxd rax,ebx", vec![0x48, 0x63, modrm(RAX, RBX)]),
             ("nop via step only", vec![0x90]),
         ]
     }
@@ -3291,6 +3575,86 @@ mod fast_reg_op_tests {
         // push rax; pop rax restores both rax and rsp.
         assert_eq!(interp.cpu.get(Register::Rax), 0xCAFE);
         assert_eq!(interp.cpu.get(Register::Rsp), rsp0);
+    }
+
+    /// Shifts/rotates (1/CL/imm8 counts, incl. masked-count-zero and
+    /// 16-bit width-or-more counts), double shifts, and one-/two-
+    /// operand multiply (incl. imm forms and the 8-bit AX write) take
+    /// the fast path with state identical to `x86_exec::execute`.
+    #[test]
+    fn shift_and_multiply_fast_paths_match_execute_on_identical_state() {
+        const RAX: u8 = 0;
+        const RCX: u8 = 1;
+        const RDX: u8 = 2;
+        const RBX: u8 = 3;
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("shl rax,3", vec![0x48, 0xC1, modrm(4, RAX), 0x03]),
+            ("shl al,1", vec![0xC0, modrm(4, RAX), 0x01]),
+            (
+                "shl ax,20 width-or-more",
+                vec![0x66, 0xC1, modrm(4, RAX), 20],
+            ),
+            ("shl r8,2", vec![0x49, 0xC1, modrm(4, RAX), 0x02]),
+            ("shr rbx,cl", vec![0x48, 0xD3, modrm(5, RBX)]),
+            ("shr ah,cl", vec![0xD2, 0xEC]),
+            ("sar rcx,1", vec![0x48, 0xD1, modrm(7, RCX)]),
+            ("sar eax,31", vec![0xC1, modrm(7, RAX), 0x1F]),
+            ("rol rdx,5", vec![0x48, 0xC1, modrm(0, RDX), 0x05]),
+            ("ror rax,cl", vec![0x48, 0xD3, modrm(1, RAX)]),
+            ("rcl rax,1", vec![0x48, 0xD1, modrm(2, RAX)]),
+            ("rcr rax,7", vec![0x48, 0xC1, modrm(3, RAX), 0x07]),
+            ("shl eax,0 count-zero", vec![0xC1, modrm(4, RAX), 0x00]),
+            (
+                "shld rax,rbx,7",
+                vec![0x48, 0x0F, 0xA4, modrm(RBX, RAX), 0x07],
+            ),
+            ("shrd rcx,rdx,cl", vec![0x48, 0x0F, 0xAD, modrm(RDX, RCX)]),
+            (
+                "shld eax,ecx,0 count-zero",
+                vec![0x0F, 0xA4, modrm(RCX, RAX), 0x00],
+            ),
+            ("mul rbx", vec![0x48, 0xF7, modrm(4, RBX)]),
+            ("mul bl", vec![0xF6, modrm(4, RBX)]),
+            ("mul ax", vec![0x66, 0xF7, modrm(4, RAX)]),
+            ("imul rbx", vec![0x48, 0xF7, modrm(5, RBX)]),
+            ("imul rax,rbx", vec![0x48, 0x0F, 0xAF, modrm(RAX, RBX)]),
+            ("imul eax,ebx", vec![0x0F, 0xAF, modrm(RAX, RBX)]),
+            ("imul rax,rbx,-3", vec![0x48, 0x6B, modrm(RAX, RBX), 0xFD]),
+            (
+                "imul rax,rbx,imm32",
+                vec![0x48, 0x69, modrm(RAX, RBX), 0x78, 0x56, 0x34, 0x12],
+            ),
+        ];
+        for (name, bytes) in cases {
+            for all_flags in [false, true] {
+                assert_fast_matches_execute(&bytes, all_flags);
+            }
+            let _ = name;
+        }
+
+        // Memory-operand shifts and unimplemented DIV decline without
+        // touching state (the declined insn then runs via `x86_exec`).
+        for bytes in [&[0x48, 0xC1, 0x23, 0x01][..], &[0x48, 0xF7, 0xF0][..]] {
+            let cpu = setup_cpu(true);
+            let mut memory = memory_with_code(bytes);
+            let insn = decode(CODE_BASE, |address| memory.fetch_instruction_byte(address))
+                .expect("decline-case bytes decode");
+            let mut interp = Interpreter::new(cpu.clone(), &mut memory, 16);
+            assert_eq!(interp.fast_reg_op(&insn), None, "must decline {bytes:02x?}");
+            assert_eq!(interp.cpu, cpu, "declined fast path must not mutate");
+        }
+    }
+
+    #[test]
+    fn dbt_fallback_histogram_mirror_round_trips() {
+        let mut totals = [0u64; crate::dbt::FALLBACK_HISTOGRAM_CLASSES];
+        for (index, total) in totals.iter_mut().enumerate() {
+            *total = (index as u64 + 1) * 17;
+        }
+        super::publish_dbt_fallback_histogram(&totals);
+        assert_eq!(super::dbt_fallback_histogram_snapshot(), totals);
+        // Leave the process-global clean for any later reader in-process.
+        super::publish_dbt_fallback_histogram(&[0; crate::dbt::FALLBACK_HISTOGRAM_CLASSES]);
     }
 }
 

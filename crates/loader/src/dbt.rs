@@ -163,6 +163,39 @@ impl WatchRipSnapshot {
     }
 }
 
+/// Armed-flag snapshot for one `execute` slice, captured once at slice
+/// start instead of re-reading an atomic or `OnceLock` at every block
+/// entry. Every flag here is process-latched state or a latched env
+/// probe: the predicate trace and intro-splash gates are `OnceLock`
+/// env reads, and the Bink writeback gate is an env probe latched into
+/// an atomic, so none of them can change while a slice runs. The one
+/// writer of the Bink atomic besides the probe is the test seam
+/// `force_bink_writeback_watch_enabled_for_test`, invoked before the
+/// engine runs, so a slice-start capture observes it exactly as the
+/// former per-block load did. This mirrors the interpreter, which
+/// caches the Bink gate in a field at construction
+/// (`Interpreter::bink_watch_enabled` in `cpu.rs`); capturing per slice
+/// rather than at engine construction keeps the capture at least as
+/// fresh as that precedent. The watch-RIP version load deliberately
+/// stays per block entry (see the dispatch loop): a load registering a
+/// new watched RIP mid-slice must take effect at the next block entry.
+#[derive(Clone, Copy)]
+struct BlockEntryHooks {
+    predicate_trace: bool,
+    bink_writeback_watch: bool,
+    intro_splash_force: bool,
+}
+
+impl BlockEntryHooks {
+    fn capture() -> Self {
+        Self {
+            predicate_trace: phoenix_predicate_trace_enabled(),
+            bink_writeback_watch: crate::cpu::bink_writeback_watch_enabled(),
+            intro_splash_force: crate::cpu::intro_splash_force_armed(),
+        }
+    }
+}
+
 /// Range of entries in the RIP-sorted `watched` list whose RIP equals
 /// `rip`; empty (at the insertion point) on a miss. Duplicate watched
 /// RIPs stay contiguous under the stable sort, so every duplicate
@@ -372,6 +405,81 @@ mod mxcsr_fpcr_tests {
     }
 }
 
+#[cfg(test)]
+mod select_block_hit_timing {
+    use super::{DbtEngine, MAX_BLOCK_INSTRUCTIONS};
+    use crate::memory::{GuestMemory, MemoryPermissions};
+
+    /// Opt-in timing for the fresh-epoch `select_block` hit path (hash
+    /// probe, LRU restamp, epoch check, hit counters and the
+    /// link-target epoch store), cycling 64 translated blocks so no
+    /// single slot stays L1-resident by repetition. Every sample is
+    /// checked against the warm-up selections' code pointers. Run in
+    /// release on an idle host:
+    ///
+    /// ```text
+    /// cargo test --release -p xenora-loader --lib select_block_fresh_hit_timing -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "manual select_block hit-path timing run; release build on an otherwise idle host"]
+    fn select_block_fresh_hit_timing() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const BLOCKS: u64 = 64;
+        const BASE: u64 = 0x10000;
+        let mut memory = GuestMemory::new();
+        for index in 0..BLOCKS {
+            // mov eax, imm32; hlt
+            let mut code = vec![0xB8];
+            code.extend_from_slice(&(index as u32).to_le_bytes());
+            code.push(0xF4);
+            memory
+                .map_region_with_data(
+                    BASE + index * 0x1000,
+                    code.len(),
+                    MemoryPermissions::READ_EXECUTE,
+                    &code,
+                )
+                .unwrap();
+        }
+        let mut engine = DbtEngine::new(1024 * 1024).unwrap();
+        engine.advance_epoch();
+        let mut codes = Vec::with_capacity(BLOCKS as usize);
+        for index in 0..BLOCKS {
+            let selected = engine
+                .select_block(BASE + index * 0x1000, &memory, MAX_BLOCK_INSTRUCTIONS)
+                .unwrap();
+            codes.push(selected.code as u64);
+        }
+        let accesses = 65_536usize;
+        let mask = (BLOCKS - 1) as usize;
+        let expected: u64 = (0..accesses).map(|step| codes[step & mask]).sum();
+        let mut timings = Vec::with_capacity(9);
+        for sample in 0..11 {
+            let started = Instant::now();
+            let mut sum = 0u64;
+            for step in 0..accesses {
+                let rip = black_box(BASE + (step as u64 & mask as u64) * 0x1000);
+                let selected = engine
+                    .select_block(rip, &memory, MAX_BLOCK_INSTRUCTIONS)
+                    .unwrap();
+                sum += selected.code as u64;
+            }
+            let elapsed = started.elapsed();
+            assert_eq!(sum, expected, "sample {sample}");
+            if sample >= 2 {
+                timings.push(elapsed.as_nanos() as f64 / accesses as f64);
+            }
+        }
+        timings.sort_by(f64::total_cmp);
+        println!(
+            "select-block-fresh-hit blocks={BLOCKS} accesses={accesses} samples=9 median_ns_per_select={:.3}",
+            timings[timings.len() / 2]
+        );
+    }
+}
+
 /// Dynamic Binary Translator and native execution runtime.
 ///
 /// # Direct block linking
@@ -408,7 +516,13 @@ mod mxcsr_fpcr_tests {
 /// any block that ended a chain for one of the reasons in the last point. A
 /// block translated again because its bytes changed has its link target
 /// retired for good. Every other transition goes through the dispatcher, which
-/// keeps its lookup and byte check.
+/// keeps its lookup. A cached block records the epoch it was last verified
+/// in (at translation, or by a dispatcher byte comparison); while that epoch
+/// is still current no writer has touched guest code since — every store
+/// into a code page, shared-semantics instruction, service call, fault and
+/// run boundary advances the epoch first — so the dispatcher accepts the
+/// block without re-comparing its source bytes, the same proof a followed
+/// link relies on. Only a stale-epoch hit pays the byte comparison.
 pub struct DbtEngine {
     jit: JitMemory,
     recycle_jit_on_exhaustion: bool,
@@ -422,8 +536,14 @@ pub struct DbtEngine {
     pressure_polls: usize,
     #[cfg(test)]
     pressure_retires_pending_link: bool,
-    block_cache: HashMap<u64, CachedBlock>,
-    limited_block_cache: HashMap<(u64, usize), CachedBlock>,
+    // Open-addressing FxHash maps (see `BlockCacheMap` in
+    // `dbt_parts/cache.rs`): the dispatcher probes these on every block
+    // entry, so the key hash is one multiply-shift instead of SipHash.
+    block_cache: BlockCacheMap<u64, CachedBlock>,
+    limited_block_cache: BlockCacheMap<(u64, usize), CachedBlock>,
+    /// Monotonic dispatcher access counter stamped into cached blocks for
+    /// approximate-LRU compaction victim choice.
+    cache_access_stamp: u64,
     assembler: Arm64Assembler,
     /// Scratch for fault-patch positions while a block is emitted. Its length
     /// is always zero between translations; keeping only the capacity avoids
@@ -490,8 +610,9 @@ impl DbtEngine {
             pressure_polls: 0,
             #[cfg(test)]
             pressure_retires_pending_link: false,
-            block_cache: HashMap::new(),
-            limited_block_cache: HashMap::new(),
+            block_cache: BlockCacheMap::new(),
+            limited_block_cache: BlockCacheMap::new(),
+            cache_access_stamp: 0,
             assembler: Arm64Assembler::new(),
             fault_guard_scratch: Vec::new(),
             decode_scratch: Vec::new(),
@@ -559,7 +680,10 @@ impl DbtEngine {
         Ok(engine)
     }
 
-    /// Opt in to one bounded retry after native-code cache exhaustion.
+    /// Opt in to bounded retries after native-code cache exhaustion: first
+    /// a compaction that evicts the coldest quarter of cached blocks and
+    /// replays the survivors (see `compact_jit_cache_on_exhaustion`), then,
+    /// only if the pending block still does not fit, a full recycle.
     pub fn set_jit_recycling(&mut self, enabled: bool) {
         self.recycle_jit_on_exhaustion = enabled;
     }
@@ -589,6 +713,258 @@ impl DbtEngine {
                 self.jit.capacity()
             );
         }
+    }
+
+    /// Reclaim JIT space on exhaustion without discarding every block.
+    ///
+    /// The code cache is a bump allocator with no per-block free, so
+    /// evicting map entries alone reclaims no native bytes. Instead:
+    ///
+    /// 1. drain both block caches and rank entries by dispatcher access
+    ///    stamp (approximate LRU, coldest first);
+    /// 2. evict the coldest entries until they cover a quarter of the
+    ///    cached native bytes (at least one block, never all of them) —
+    ///    their source copies are freed and they retranslate on demand;
+    /// 3. retire and discard the code buffer exactly as `recycle_jit`
+    ///    does (the caller has nulled its pending link slot, and no native
+    ///    block is on the stack);
+    /// 4. replay each survivor from its stored guest source into the fresh
+    ///    buffer, rebuilding link records and helper operands, so the hot
+    ///    ~3/4 stays resident. Fossil bytes of blocks already replaced by
+    ///    a retranslation are reclaimed along the way.
+    ///
+    /// Replayed blocks are stamped unverified ([`RETIRED_EPOCH`]): their
+    /// stored source is proven only against itself, and guest bytes may
+    /// have been rewritten since they were cached, so the next dispatcher
+    /// selection compares once before trusting them — the same check the
+    /// pre-compaction cache would have made. Returns `false` without
+    /// discarding anything when fewer than two blocks are cached, leaving
+    /// the caller to fall back to a full recycle.
+    fn compact_jit_cache_on_exhaustion(&mut self) -> bool {
+        enum SurvivorKey {
+            Full(u64),
+            Limited((u64, usize)),
+        }
+        struct Survivor {
+            key: SurvivorKey,
+            block: CachedBlock,
+        }
+
+        let mut entries: Vec<Survivor> = Vec::new();
+        for (rip, block) in self.block_cache.drain_entries() {
+            entries.push(Survivor {
+                key: SurvivorKey::Full(rip),
+                block,
+            });
+        }
+        for (key, block) in self.limited_block_cache.drain_entries() {
+            entries.push(Survivor {
+                key: SurvivorKey::Limited(key),
+                block,
+            });
+        }
+        if entries.len() < 2 {
+            // Nothing partial to reclaim; put the entries back untouched
+            // and let the caller take the recycle-all fallback.
+            for survivor in entries {
+                match survivor.key {
+                    SurvivorKey::Full(rip) => {
+                        self.block_cache.insert(rip, survivor.block);
+                    }
+                    SurvivorKey::Limited(key) => {
+                        self.limited_block_cache.insert(key, survivor.block);
+                    }
+                }
+            }
+            return false;
+        }
+
+        let total_native: usize = entries.iter().map(|entry| entry.block.native_bytes).sum();
+        // Coldest first; on a stamp tie, evict the larger block first so
+        // the reclaimed quarter is reached with the fewest evictions.
+        entries.sort_unstable_by(|a, b| {
+            a.block
+                .last_used
+                .cmp(&b.block.last_used)
+                .then(b.block.native_bytes.cmp(&a.block.native_bytes))
+                .then(b.block.start.cmp(&a.block.start))
+        });
+        let target = total_native / 4;
+        let mut evicted = 0usize;
+        let mut evicted_bytes = 0usize;
+        while (evicted_bytes < target || evicted == 0) && evicted + 1 < entries.len() {
+            evicted_bytes += entries[evicted].block.native_bytes;
+            evicted += 1;
+        }
+        // Dropping the skipped prefix frees the victims' source copies.
+        let survivors: Vec<Survivor> = entries.into_iter().skip(evicted).collect();
+
+        let used_before = self.jit.used();
+        self.retire_translations();
+        if let Err(error) = self.jit.discard_code() {
+            eprintln!("[jit-cache] host declined code-page discard: {error}");
+        }
+        self.profile.jit_cache_compactions += 1;
+        self.profile.blocks_evicted_by_compaction += evicted as u64;
+        if std::env::var_os("XENORA_JIT_TRACE").is_some() {
+            eprintln!(
+                "[jit-cache] compacted: evicted={evicted} evicted_native_bytes={evicted_bytes} \
+                 survivors={} previous_used_bytes={used_before} capacity_bytes={}",
+                survivors.len(),
+                self.jit.capacity(),
+            );
+        }
+
+        let mut replayed = 0usize;
+        for survivor in survivors {
+            let Survivor { key, block } = survivor;
+            let block_limit = match key {
+                SurvivorKey::Full(_) => MAX_BLOCK_INSTRUCTIONS,
+                SurvivorKey::Limited((_, limit)) => limit,
+            };
+            let last_used = block.last_used;
+            let Some(mut cached) = self.replay_cached_block(block.start, block.source, block_limit)
+            else {
+                continue;
+            };
+            // Preserve the hotness ranking across the compaction, but not
+            // the verification: see this method's documentation.
+            cached.last_used = last_used;
+            cached.verified_epoch = RETIRED_EPOCH;
+            match key {
+                SurvivorKey::Full(rip) => {
+                    self.block_cache.insert(rip, cached);
+                }
+                SurvivorKey::Limited(limited_key) => {
+                    self.limited_block_cache.insert(limited_key, cached);
+                }
+            }
+            replayed += 1;
+        }
+        // The buffer was discarded even if every replay failed, so the
+        // pending translation has room either way.
+        replayed > 0 || evicted > 0
+    }
+
+    /// Re-emit one survivor of a compaction from its stored guest source.
+    ///
+    /// Mirrors the cold path of `translate_block` — same decode, emission,
+    /// link-record allocation and publication, including native branch
+    /// sites and helper-operand retention — but counts no translation
+    /// metrics and touches no persistent cache: this block was already
+    /// counted when first translated. Returns `None` if the stored source
+    /// no longer decodes to itself or no longer fits; the caller simply
+    /// leaves that block uncached.
+    fn replay_cached_block(
+        &mut self,
+        start_rip: u64,
+        source: Box<[u8]>,
+        block_limit: usize,
+    ) -> Option<CachedBlock> {
+        let mut source_memory = GuestMemory::new();
+        source_memory
+            .map_region_with_data(
+                start_rip,
+                source.len(),
+                MemoryPermissions::READ_EXECUTE,
+                &source,
+            )
+            .ok()?;
+        let decoded = decode_block(
+            &source_memory,
+            start_rip,
+            block_limit,
+            &mut self.decode_scratch,
+        )
+        .ok()?;
+        if decoded.source.as_ref() != source.as_ref() {
+            return None;
+        }
+        let rip = decoded.next_rip;
+        let insns = self.decode_scratch.as_slice();
+
+        let asm = &mut self.assembler;
+        asm.clear();
+        let links = if block_limit == MAX_BLOCK_INSTRUCTIONS {
+            self.links
+                .allocate(start_rip, self.native_branch_publication)
+        } else {
+            std::ptr::null_mut()
+        };
+        let link_ref = if links.is_null() {
+            None
+        } else {
+            // SAFETY: allocated by `self.links` and not reachable elsewhere.
+            Some(unsafe { &mut *links })
+        };
+        let EmittedWords {
+            body,
+            portable: _,
+            helper_insns,
+        } = emit_translation_words(
+            asm,
+            &mut self.fault_guard_scratch,
+            insns,
+            rip,
+            block_limit,
+            link_ref,
+        );
+
+        let native_bytes = asm.instructions().len() * 4;
+        let emitted = if self.native_branch_publication && !links.is_null() {
+            // SAFETY: this freshly allocated record has no published target.
+            let branch_words = unsafe { (*links).branch_words };
+            let publication = match branch_words {
+                [Some(first), Some(second)] => self
+                    .jit
+                    .emit_linkable_block(asm.instructions(), [first, second])
+                    .map(|(block, [a, b])| (block, [Some(a), Some(b)])),
+                [Some(word), None] => self
+                    .jit
+                    .emit_linkable_block(asm.instructions(), [word])
+                    .map(|(block, [site])| (block, [Some(site), None])),
+                [None, None] => self
+                    .jit
+                    .emit_linkable_block::<0>(asm.instructions(), [])
+                    .map(|(block, [])| (block, [None, None])),
+                [None, Some(_)] => Err(JitError::InvalidBranchSite),
+            };
+            let (block, [first, second]) =
+                self.links.finish_publication(links, publication).ok()?;
+            // SAFETY: Successful publication kept the link record in the arena.
+            let records = unsafe { &mut *links };
+            records.slots[0].branch_site = first;
+            records.slots[1].branch_site = second;
+            records.target.native_block = Some(block);
+            records.target.body_word = body;
+            self.jit.entry_ptr(block).ok()?
+        } else {
+            let publication = self.jit.emit_block(asm.instructions());
+            self.links.finish_publication(links, publication).ok()?
+        };
+        // Published code may call helpers through pointers into these
+        // boxed slices; retain them for the life of this code epoch.
+        self.decoded_blocks.extend(helper_insns);
+
+        self.code_start = self.code_start.min(start_rip);
+        self.code_end = self.code_end.max(rip);
+        self.code_pages.insert(start_rip, source.len() as u64);
+        if !links.is_null() {
+            // SAFETY: owned by `self.links`; the emitted code is not running.
+            unsafe {
+                (*links).target.body = emitted as u64 + body as u64 * 4;
+                (*links).target.verified_epoch = RETIRED_EPOCH;
+            }
+        }
+        Some(CachedBlock {
+            code: emitted,
+            start: start_rip,
+            source,
+            links,
+            native_bytes,
+            verified_epoch: RETIRED_EPOCH,
+            last_used: 0,
+        })
     }
 
     fn retire_translations(&mut self) {
@@ -845,6 +1221,9 @@ impl DbtEngine {
             translated_guest_instructions: p.translated_guest_instructions,
             guest_memory_helper_calls: p.guest_memory_helper_calls,
             verified_cache_bytes: p.verified_cache_bytes,
+            epoch_skipped_verifications: p.epoch_skipped_verifications,
+            jit_cache_compactions: p.jit_cache_compactions,
+            blocks_evicted_by_compaction: p.blocks_evicted_by_compaction,
             code_cache_used_bytes: used,
             code_cache_capacity_bytes: capacity,
             code_cache_publication_limit_bytes: self.jit.publication_limit(),
@@ -864,6 +1243,18 @@ impl DbtEngine {
                 u128::from(self.metrics.native_bytes_emitted as u64),
                 p.translated_guest_instructions,
             ),
+        }
+    }
+
+    /// Next approximate-LRU access stamp. One counter increment and one
+    /// store into the already-probed cache slot per dispatcher selection:
+    /// no allocation, no heap, and no search on the hit path.
+    fn next_cache_access_stamp(&mut self) -> u64 {
+        self.cache_access_stamp = self.cache_access_stamp.wrapping_add(1);
+        if self.cache_access_stamp == 0 {
+            1
+        } else {
+            self.cache_access_stamp
         }
     }
 
@@ -962,7 +1353,19 @@ impl DbtEngine {
         exact: bool,
     ) -> ExecutionResult {
         let mut instructions_count = 0;
-        let phoenix_xciii = phoenix_xciii_range();
+        // Block-entry armed flags, captured once per slice (see
+        // `BlockEntryHooks`): the dispatch loop below then pays one
+        // local bool test per hook instead of an atomic load or a
+        // `OnceLock` acquire per block entry.
+        let hooks = BlockEntryHooks::capture();
+        // `links_enabled` is likewise only mutated by `&mut self`
+        // setters between runs, never while a slice executes.
+        let links_enabled = self.links_enabled();
+        // The expanded trace bound (`lo - 240`) is folded in here so
+        // the per-block range containment below is two compares, with
+        // no saturating subtraction per block entry.
+        let phoenix_xciii =
+            phoenix_xciii_range().map(|(lo, hi, fault)| (lo, hi, fault, lo.saturating_sub(240)));
         // Env-gated diagnostics latched once, like the gates in
         // `dbt_parts/diagnostics.rs`: an `env::var_os` read per `execute`
         // call allocated an `OsString` and locked the environment.
@@ -1047,15 +1450,19 @@ impl DbtEngine {
                 continue;
             }
 
-            // Predicate witness (env-gated inside; cheap OnceLock check).
-            phoenix_predicate_witness(cpu, memory);
+            // Predicate witness, gated by the slice-captured env latch:
+            // with the trace off (the normal case) this costs one local
+            // bool test instead of a call plus its RIP range checks.
+            if hooks.predicate_trace {
+                phoenix_predicate_witness(cpu, memory);
+            }
 
-            // Bink writeback watch at this block entry (opt-in;
-            // dormant cost is one atomic load). Arms at the writeback
-            // entry RIP and snapshots present planes on arrival at the
-            // armed return RIP, queueing spans for the scheduler-turn
-            // drain — the DBT counterpart of the interpreter step hook.
-            if crate::cpu::bink_writeback_watch_enabled() {
+            // Bink writeback watch at this block entry, gated by the
+            // slice-captured latch. Arms at the writeback entry RIP and
+            // snapshots present planes on arrival at the armed return
+            // RIP, queueing spans for the scheduler-turn drain — the DBT
+            // counterpart of the interpreter step hook.
+            if hooks.bink_writeback_watch {
                 crate::cpu::bink_writeback_before_block(cpu, memory);
             }
 
@@ -1064,11 +1471,15 @@ impl DbtEngine {
             // tying it to the diagnostic watch list meant emptying
             // `XENORA_WATCH_RIPS` for the fast cycle silently disabled
             // forcing and the guest took its skip branch (black window).
-            if crate::cpu::intro_splash_force_armed() {
+            if hooks.intro_splash_force {
                 crate::cpu::force_intro_splash_before_block(memory, cpu.rip);
             }
 
-            // Refresh only when a load has registered a new watch.
+            // Refresh only when a load has registered a new watch. The
+            // version load stays per block entry: a module load during
+            // a service call earlier in this slice must be reflected at
+            // the very next block entry, so this snapshot cannot be
+            // hoisted to slice start like the latched flags above.
             let watched_rips = self.watch_rips.current();
             if !watched_rips.is_empty() {
                 use std::sync::atomic::Ordering::Relaxed;
@@ -1109,8 +1520,8 @@ impl DbtEngine {
             };
             // Limit blocks near the trace range to one instruction; this prevents
             // a fall-through block from passing over its entry unnoticed.
-            let block_limit = if let Some((lo, hi, _)) = phoenix_xciii {
-                if (lo.saturating_sub(240)..hi).contains(&cpu.rip) {
+            let block_limit = if let Some((lo, hi, _, lo_expanded)) = phoenix_xciii {
+                if (lo_expanded..hi).contains(&cpu.rip) {
                     if (lo..hi).contains(&cpu.rip) {
                         phoenix_xciii_record(cpu, memory);
                     }
@@ -1122,8 +1533,11 @@ impl DbtEngine {
                 block_limit
             };
             // Predicate witness: single-step the callback acceptance
-            // window so its RIPs are observed at block entries.
-            let block_limit = if phoenix_predicate_watch(cpu.rip) {
+            // window so its RIPs are observed at block entries. The
+            // slice-captured latch short-circuits first, so with the
+            // trace off neither the window ranges nor the witness
+            // `OnceLock` inside `phoenix_predicate_watch` is touched.
+            let block_limit = if hooks.predicate_trace && phoenix_predicate_watch(cpu.rip) {
                 1
             } else {
                 block_limit
@@ -1131,8 +1545,15 @@ impl DbtEngine {
             // Bink writeback watch: single-step the writeback entry and
             // any armed return RIP. Only full blocks carry link stubs,
             // so these one-instruction blocks can never be link targets
-            // a predecessor jumps into unobserved.
-            let block_limit = if crate::cpu::bink_writeback_single_step(cpu, memory) {
+            // a predecessor jumps into unobserved. Gated on the
+            // slice-captured latch so a disabled watch skips the probe
+            // (entry-VA computation plus thread-local pending scans)
+            // entirely; while enabled the probe itself still runs per
+            // block entry, because its pending-return arm depends on
+            // thread-local state this loop cannot mirror safely.
+            let block_limit = if hooks.bink_writeback_watch
+                && crate::cpu::bink_writeback_single_step(cpu, memory)
+            {
                 1
             } else {
                 block_limit
@@ -1158,8 +1579,17 @@ impl DbtEngine {
                 && self.jit.used() != 0
             {
                 missed_slot = std::ptr::null_mut();
-                self.recycle_jit();
-                block = self.get_or_compile_block(cpu.rip, memory, attempted_limit);
+                // First response: evict the coldest quarter of cached
+                // blocks by access stamp and replay the survivors into a
+                // fresh buffer. Only if the pending block still does not
+                // fit fall back to discarding every translation.
+                if self.compact_jit_cache_on_exhaustion() {
+                    block = self.get_or_compile_block(cpu.rip, memory, attempted_limit);
+                }
+                if matches!(block, Err(ExitReason::JitCacheExhausted)) && self.jit.used() != 0 {
+                    self.recycle_jit();
+                    block = self.get_or_compile_block(cpu.rip, memory, attempted_limit);
+                }
             }
 
             let selected = match block {
@@ -1201,7 +1631,7 @@ impl DbtEngine {
             // only with a whole block of budget left for `run`, and with any
             // budget left for a slice.
             let remaining = max_instructions - instructions_count;
-            let mut headroom = match (self.links_enabled() && phoenix_xciii.is_none(), exact) {
+            let mut headroom = match (links_enabled && phoenix_xciii.is_none(), exact) {
                 (false, _) => 0,
                 (true, true) => remaining.saturating_sub(MAX_BLOCK_INSTRUCTIONS),
                 (true, false) => remaining - 1,
@@ -1277,6 +1707,7 @@ impl DbtEngine {
                 {
                     *total += u64::from(*delta);
                 }
+                crate::cpu::publish_dbt_fallback_histogram(&self.fallback_histogram);
             }
             self.profile.guest_memory_helper_calls += ctx.guest_memory_calls;
             self.link_metrics.links_followed += ctx.links_followed as usize;
@@ -1393,39 +1824,100 @@ impl DbtEngine {
         block_limit: usize,
     ) -> Result<SelectedBlock, ExitReason> {
         let key = (rip, block_limit);
+        let epoch = self.epoch;
+        let stamp = self.next_cache_access_stamp();
         if block_limit == MAX_BLOCK_INSTRUCTIONS {
-            if let Some(cached) = self.block_cache.get(&rip) {
-                if cached.is_current(memory) {
+            // Probe under `get_mut` so the access stamp and, after a real
+            // comparison, the verification epoch can be restamped in the
+            // same slot visit. Everything the dispatcher needs afterwards
+            // is copied out before the borrow ends and metrics/compile run.
+            enum Outcome {
+                Hit {
+                    code: *const u8,
+                    links: *mut BlockLinks,
+                    source_len: usize,
+                    native_bytes: usize,
+                    compared: bool,
+                },
+                Stale {
+                    links: *mut BlockLinks,
+                },
+                Miss,
+            }
+            let outcome = match self.block_cache.get_mut(&rip) {
+                Some(cached) => {
+                    cached.last_used = stamp;
+                    // Epoch 0 is RETIRED_EPOCH, never a live epoch: a block
+                    // stamped 0 (direct `select_block` use outside `run`, or
+                    // a compaction survivor) must still pay the comparison.
+                    let epoch_fresh = epoch != RETIRED_EPOCH && cached.verified_epoch == epoch;
+                    let compared = !epoch_fresh;
+                    if epoch_fresh || cached.is_current(memory) {
+                        if compared {
+                            cached.verified_epoch = epoch;
+                        }
+                        Outcome::Hit {
+                            code: cached.code,
+                            links: cached.links,
+                            source_len: cached.source.len(),
+                            native_bytes: cached.native_bytes,
+                            compared,
+                        }
+                    } else {
+                        Outcome::Stale {
+                            links: cached.links,
+                        }
+                    }
+                }
+                None => Outcome::Miss,
+            };
+            match outcome {
+                Outcome::Hit {
+                    code,
+                    links,
+                    source_len,
+                    native_bytes,
+                    compared,
+                } => {
                     self.metrics.cache_hits += 1;
-                    self.link_metrics.bytes_verified += cached.source.len();
-                    self.profile.verified_cache_bytes += cached.source.len() as u64;
-                    if !cached.links.is_null() {
+                    if compared {
+                        self.link_metrics.bytes_verified += source_len;
+                        self.profile.verified_cache_bytes += source_len as u64;
+                    } else {
+                        self.profile.epoch_skipped_verifications += 1;
+                    }
+                    if !links.is_null() {
                         // SAFETY: owned by `self.links`; no translated code
                         // runs while the dispatcher selects a block.
-                        unsafe { (*cached.links).target.verified_epoch = self.epoch };
+                        unsafe { (*links).target.verified_epoch = epoch };
                     }
                     return Ok(SelectedBlock {
-                        code: cached.code,
-                        links: cached.links,
+                        code,
+                        links,
                         key,
-                        source_len: cached.source.len(),
-                        native_bytes: cached.native_bytes,
+                        source_len,
+                        native_bytes,
                     });
                 }
-                // Blocks linked to the old translation fall back to the
-                // dispatcher from now on. A stale block stays cached when its
-                // new translation fails, so it is retired only once.
-                // SAFETY: as above.
-                if !cached.links.is_null()
-                    && unsafe { (*cached.links).target.verified_epoch } != RETIRED_EPOCH
-                {
-                    unsafe { (*cached.links).target.verified_epoch = RETIRED_EPOCH };
-                    self.link_metrics.targets_retired += 1;
+                Outcome::Stale { links } => {
+                    // Blocks linked to the old translation fall back to the
+                    // dispatcher from now on. A stale block stays cached when
+                    // its new translation fails, so it is retired only once.
+                    // SAFETY: as above.
+                    if !links.is_null()
+                        && unsafe { (*links).target.verified_epoch } != RETIRED_EPOCH
+                    {
+                        unsafe { (*links).target.verified_epoch = RETIRED_EPOCH };
+                        self.link_metrics.targets_retired += 1;
+                    }
+                    self.metrics.blocks_invalidated += 1;
                 }
-                self.metrics.blocks_invalidated += 1;
+                Outcome::Miss => {}
             }
             self.metrics.cache_misses += 1;
-            let compiled = self.compile_block(rip, memory, block_limit)?;
+            let mut compiled = self.compile_block(rip, memory, block_limit)?;
+            compiled.verified_epoch = epoch;
+            compiled.last_used = stamp;
             let selected = SelectedBlock {
                 code: compiled.code,
                 links: compiled.links,
@@ -1438,23 +1930,68 @@ impl DbtEngine {
         }
 
         // Keep budget-limited blocks separate so they cannot shorten a later run.
-        if let Some(cached) = self.limited_block_cache.get(&key) {
-            if cached.is_current(memory) {
+        enum LimitedOutcome {
+            Hit {
+                code: *const u8,
+                source_len: usize,
+                native_bytes: usize,
+                compared: bool,
+            },
+            Stale,
+            Miss,
+        }
+        let outcome = match self.limited_block_cache.get_mut(&key) {
+            Some(cached) => {
+                cached.last_used = stamp;
+                let epoch_fresh = epoch != RETIRED_EPOCH && cached.verified_epoch == epoch;
+                let compared = !epoch_fresh;
+                if epoch_fresh || cached.is_current(memory) {
+                    if compared {
+                        cached.verified_epoch = epoch;
+                    }
+                    LimitedOutcome::Hit {
+                        code: cached.code,
+                        source_len: cached.source.len(),
+                        native_bytes: cached.native_bytes,
+                        compared,
+                    }
+                } else {
+                    LimitedOutcome::Stale
+                }
+            }
+            None => LimitedOutcome::Miss,
+        };
+        match outcome {
+            LimitedOutcome::Hit {
+                code,
+                source_len,
+                native_bytes,
+                compared,
+            } => {
                 self.metrics.cache_hits += 1;
-                self.link_metrics.bytes_verified += cached.source.len();
-                self.profile.verified_cache_bytes += cached.source.len() as u64;
+                if compared {
+                    self.link_metrics.bytes_verified += source_len;
+                    self.profile.verified_cache_bytes += source_len as u64;
+                } else {
+                    self.profile.epoch_skipped_verifications += 1;
+                }
                 return Ok(SelectedBlock {
-                    code: cached.code,
+                    code,
                     links: std::ptr::null_mut(),
                     key,
-                    source_len: cached.source.len(),
-                    native_bytes: cached.native_bytes,
+                    source_len,
+                    native_bytes,
                 });
             }
-            self.metrics.blocks_invalidated += 1;
+            LimitedOutcome::Stale => {
+                self.metrics.blocks_invalidated += 1;
+            }
+            LimitedOutcome::Miss => {}
         }
         self.metrics.cache_misses += 1;
-        let compiled = self.compile_block(rip, memory, block_limit)?;
+        let mut compiled = self.compile_block(rip, memory, block_limit)?;
+        compiled.verified_epoch = epoch;
+        compiled.last_used = stamp;
         let selected = SelectedBlock {
             code: compiled.code,
             links: std::ptr::null_mut(),
@@ -1524,10 +2061,14 @@ impl DbtEngine {
                         start: start_rip,
                         source,
                         // Restored blocks never carry direct links. Their
-                        // successors go through the dispatcher, which repeats
-                        // the source check on every entry.
+                        // successors go through the dispatcher, which
+                        // re-checks the source whenever the epoch changes.
                         links: std::ptr::null_mut(),
                         native_bytes,
+                        // The persistent lookup just proved these bytes
+                        // against current guest memory in this epoch.
+                        verified_epoch: self.epoch,
+                        last_used: 0,
                     });
                 }
                 Ok(None) => {}
@@ -1670,6 +2211,10 @@ impl DbtEngine {
             source,
             links,
             native_bytes,
+            // Decoded from current guest memory in this epoch; the
+            // dispatcher selection that inserts this block restamps it.
+            verified_epoch: self.epoch,
+            last_used: 0,
         })
     }
 }

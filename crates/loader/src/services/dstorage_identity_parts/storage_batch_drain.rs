@@ -4,6 +4,23 @@ fn drop_status(f: &mut Factory, m: &mut GuestMemory, p: u64) -> Result<u64, Exit
     let n = st.refs;
     if n == 0 {
         f.storage_batch.statuses.remove(&p);
+        f.storage_batch.forget_status_mirror(p);
+        // Purge this array's queued markers from every lane: with
+        // the last reference gone, a marker still queued would
+        // otherwise publish into whatever status array later
+        // reuses this heap address (markers carry only the raw
+        // address, no generation), completing a fresh entry with
+        // a stale batch's result and dropping a reference it does
+        // not hold. Markers already extracted into a running
+        // drain are unreachable here: the drain holds the Factory
+        // lock and refs still count every queued marker, so the
+        // count reaches zero only at the last extracted marker
+        // for `p` (whose own publication above is unaffected).
+        for lane in f.storage_batch.queues.values_mut() {
+            lane.commands.retain(|command| {
+                !matches!(command, Command::Marker(array, _) if *array == p)
+            });
+        }
         if !m.release_heap_allocation(PROCESS_HEAP, p) {
             return Err(LIMIT);
         }
@@ -11,12 +28,30 @@ fn drop_status(f: &mut Factory, m: &mut GuestMemory, p: u64) -> Result<u64, Exit
     Ok(n as u64)
 }
 fn marker(f: &mut Factory, m: &mut GuestMemory, p: u64, index: usize, hr: u64) {
+    // Publish to the lock-free mirror first: a Release store from
+    // this finish path makes the completion visible to pollers
+    // holding the publication handle without the Factory lock,
+    // before the plain shadow write and reference drop below.
+    // In-order semantics are unchanged — every earlier command on
+    // the lane has already run and `hr` is its first failure.
+    f.storage_batch.publish_status_atomic(p, index, hr);
     let Some(status) = f.storage_batch.statuses.get_mut(&p) else {
         eprintln!("[DS-MARKER] missing status array {p:#x}");
         return;
     };
     if let Some(entry) = status.values.get_mut(index) {
         *entry = hr;
+        // Guest-visible publication point for the status leg: the
+        // atomic mirror (above) and the plain shadow (here) now
+        // both carry `hr`, under the Factory lock the drain
+        // holds, after every earlier landing and its epoch
+        // publication. The enqueue leg is `[DS-ENQUEUE-STATUS]`
+        // and the guest-observed leg is the poll handler's
+        // `[DS-STATUS-OBSERVED]`, so one traced run joins the
+        // three by (status, index).
+        if ds_trace_enabled() {
+            eprintln!("[DS-MARKER-PUBLISH] status={p:#x} index={index} hr={hr:#x}");
+        }
     } else {
         eprintln!("[DS-MARKER] missing entry {p:#x}[{index}]");
     }
@@ -121,19 +156,29 @@ impl DrainStats {
 /// from this drain can be reordered after the publication that says
 /// "complete".
 ///
-/// Deferral wiring (`drain_lane`): every publication point (marker,
-/// fence signal, event, end-of-drain flush) checks `publish`'s result.
-/// On `false` the drain stops before that publication, the segment's
-/// landed copies are rolled back out of this drain's stats and
-/// requeued at the lane head as ordinary `Copy` commands (via
-/// `take_replay_for_deferral`, ahead of the unexecuted publication and
-/// everything behind it), and the next submit/poll/release drain
-/// replays them, re-records them in a fresh segment and retries the
-/// publication. `publish` bumped nothing on the failed attempt, so
-/// the replay bumps each overlapping epoch exactly once, when it
-/// finally succeeds. An abort drain never replays: its copies are
-/// cancelled unlanded, the segment is empty/`discard`ed, and the
-/// marker is written `ABORT` as before.
+/// Publication wiring (`drain_lane`): every publication point
+/// (marker, fence signal, event, end-of-drain flush) now calls
+/// `publish_blocking`, which waits out a short graphics-lock hold
+/// (`PUBLISH_BLOCKING_WAIT`) in place instead of deferring — a
+/// deferral there re-read and re-landed up to a whole bounded
+/// segment and left the completion invisible until a later
+/// submit/poll/watchdog drain. Only contention past that budget
+/// still defers: on `false` the drain stops before that
+/// publication, the segment's landed copies are rolled back out
+/// of this drain's stats and requeued at the lane head as
+/// ordinary `Copy` commands (via `take_replay_for_deferral`,
+/// ahead of the unexecuted publication and everything behind
+/// it), and the next submit/poll/release drain replays them,
+/// re-records them in a fresh segment and retries the
+/// publication. `publish` bumped nothing on the failed attempt,
+/// so the replay bumps each overlapping epoch exactly once, when
+/// it finally succeeds. An abort drain never replays: its copies
+/// are cancelled unlanded, the segment is empty/`discard`ed, and
+/// the marker is written `ABORT` as before. The marker itself is
+/// additionally published to the lock-free atomic mirror
+/// (`publish_status_atomic` in storage_batch_create.rs) from the
+/// finish path, so completion is observable without the Factory
+/// lock once the epochs above are in.
 ///
 /// Post-opening streaming segments can run for thousands of copies
 /// before the next marker/fence/event. Retaining the whole segment
@@ -147,17 +192,38 @@ impl DrainStats {
 /// `publish` bumps epochs and drops the replay clones mid-segment.
 /// That is visibility-only (never a marker/fence/event completion),
 /// so publication order and exactly-once epoch bumping are unchanged;
-/// a contended intermediate publish defers exactly like a contended
-/// marker publish, replaying at most one bounded segment.
+/// a contended intermediate publish keeps the short try-spin and
+/// defers (replaying at most one bounded segment), while a
+/// contended marker/fence/event publication waits on the longer
+/// blocking budget first (see `publish_blocking`).
 const MAX_LANDING_SEGMENT_LANDINGS: usize = 256;
 const MAX_LANDING_SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
+/// Graphics-lock wait for bounded mid-segment publishes
+/// (`auto_publish`): try-spin briefly, then defer the bounded
+/// segment whole rather than stall the streaming pipeline.
+const PUBLISH_TRY_WAIT: Duration = Duration::from_millis(5);
+/// Graphics-lock wait at guest-visible publications (marker,
+/// fence signal, event, end-of-drain flush): block briefly for
+/// the lock instead of deferring. A deferral there re-reads and
+/// re-lands up to a whole bounded segment (256 landings / 16 MiB)
+/// on a later drain and leaves the completion invisible until
+/// then; the lock is normally held only for short epoch/submit
+/// critical sections, so waiting it out is far cheaper. The wait
+/// stays bounded (not an unbounded `lock()`): the drain holds
+/// the Factory lock across it, so a holder that itself waited on
+/// the Factory lock must not deadlock behind this thread — past
+/// the budget the publication defers exactly as before.
+const PUBLISH_BLOCKING_WAIT: Duration = Duration::from_millis(50);
 struct LandingSegment {
     ranges: Vec<(u64, u64)>,
     /// Sum of declared outputs in `ranges` (zero-output landings are
     /// not recorded), for `MAX_LANDING_SEGMENT_BYTES`.
     bytes: u64,
-    /// Clones of this segment's landed copies, in landing order, with
-    /// the per-copy drain-stat contributions to roll back on deferral.
+    /// This segment's landed copies themselves, in landing order,
+    /// with the per-copy drain-stat contributions to roll back on
+    /// deferral. The drain loop moves each landed `Transfer` here
+    /// instead of cloning it (see `record`), so recording a landing
+    /// does no `Arc` refcount churn or struct copy per copy.
     replay: Vec<LandedCopy>,
     /// `sampled_hash_check_count` at segment start; see the
     /// `same_frame_texture_landings` counter for what the delta means.
@@ -181,19 +247,22 @@ impl LandingSegment {
         }
     }
 
-    /// Record one successful copy landing: its declared span for the
-    /// epoch bump, plus a replay clone (see `clone_transfer`) and the
-    /// stat contributions `completion` just counted, so a deferred
-    /// publication can roll this drain's stats back and replay the
-    /// copy exactly once on a later drain. Zero-output landings write
-    /// nothing and need no replay: their completion stays counted.
-    fn record(&mut self, transfer: &Transfer, worker_jobs: usize, io: IoStats) {
+    /// Record one successful copy landing, taking ownership of its
+    /// `Transfer`: its declared span for the epoch bump, plus the
+    /// transfer itself (moved, never cloned — the drain loop does
+    /// not reuse it after landing) and the stat contributions
+    /// `completion` just counted, so a deferred publication can
+    /// roll this drain's stats back and replay the copy exactly
+    /// once on a later drain. Zero-output landings write nothing
+    /// and need no replay: the transfer is dropped here and their
+    /// completion stays counted.
+    fn record(&mut self, transfer: Transfer, worker_jobs: usize, io: IoStats) {
         if transfer.output > 0 {
             self.bytes = self.bytes.saturating_add(transfer.output as u64);
             self.ranges
                 .push((transfer.destination, transfer.output as u64));
             self.replay.push(LandedCopy {
-                transfer: clone_transfer(transfer),
+                transfer,
                 worker_jobs,
                 io,
             });
@@ -268,7 +337,7 @@ impl LandingSegment {
     ///
     /// Returns `false` without applying, counting or clearing
     /// anything when the graphics lock stays contended past the
-    /// bounded wait below: the ranges remain recorded for a later
+    /// bounded wait: the ranges remain recorded for a later
     /// pass, and the caller must defer its guest-visible publication
     /// (marker, fence signal, event) — telling the guest a landing
     /// is complete while its sampled-texture epoch is still stale is
@@ -277,7 +346,35 @@ impl LandingSegment {
     /// epochs it guards are plain counters, and deferring forever
     /// behind an already-poisoned mutex would strand every later
     /// publication.
+    ///
+    /// Two waits share this body: `publish` (the short
+    /// `PUBLISH_TRY_WAIT` try-spin, for bounded mid-segment
+    /// publishes) and `publish_blocking` (the longer
+    /// `PUBLISH_BLOCKING_WAIT`, for marker/fence/event/end-of-drain
+    /// publications, where a deferral would re-read and re-land the
+    /// segment and strand the completion). Both are bounded
+    /// spin/yield retries — mirroring the oracle's WAIT_US spin:
+    /// try, spin briefly, yield while the holder runs; yielding
+    /// matters because the holder may need this very thread's core
+    /// to release the lock.
     fn publish(&mut self, stats: &mut DrainStats, service: &ServicesState) -> bool {
+        self.publish_within(stats, service, PUBLISH_TRY_WAIT)
+    }
+
+    /// `publish` with the blocking budget (see
+    /// `PUBLISH_BLOCKING_WAIT`): used at every guest-visible
+    /// publication point so a short graphics-lock hold is waited
+    /// out in place instead of deferring into a replay drain.
+    fn publish_blocking(&mut self, stats: &mut DrainStats, service: &ServicesState) -> bool {
+        self.publish_within(stats, service, PUBLISH_BLOCKING_WAIT)
+    }
+
+    fn publish_within(
+        &mut self,
+        stats: &mut DrainStats,
+        service: &ServicesState,
+        wait: Duration,
+    ) -> bool {
         if self.ranges.is_empty() {
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
             debug_assert!(self.replay.is_empty() && self.bytes == 0);
@@ -286,12 +383,7 @@ impl LandingSegment {
         }
         let sampled_during =
             crate::graphics::sampled_hash_check_count() > self.sampled_checks_at_start;
-        // Bounded retry, mirroring the oracle's WAIT_US spin: try,
-        // spin briefly, yield while the holder runs, for at most
-        // ~5 ms; yielding matters because the holder may need this
-        // very thread's core to release the lock.
-        const PUBLISH_LOCK_WAIT: Duration = Duration::from_millis(5);
-        let deadline = Instant::now() + PUBLISH_LOCK_WAIT;
+        let deadline = Instant::now() + wait;
         let mut graphics = loop {
             match service.graphics.try_lock() {
                 Ok(guard) => break guard,
@@ -305,18 +397,22 @@ impl LandingSegment {
                 }
             }
         };
-        let ranges = std::mem::take(&mut self.ranges);
         self.bytes = 0;
-        // Published: the replay clones are spent; keeping them would
-        // re-land (and re-bump) copies a later publication already saw.
+        // Published: the retained landed copies are spent; keeping
+        // them would re-land (and re-bump) copies a later
+        // publication already saw. Iterate `ranges` in place and
+        // clear it below (retaining its capacity for the next
+        // segment) instead of `mem::take`-ing it into a fresh Vec:
+        // no allocation under the Factory + graphics locks here.
         self.replay.clear();
+        let published = self.ranges.len();
         let mut texture_landings = 0;
-        for &(destination, output) in &ranges {
+        for &(destination, output) in &self.ranges {
             if !graphics.note_guest_write(destination, output).is_empty() {
                 texture_landings += 1;
             }
         }
-        let published = ranges.len();
+        self.ranges.clear();
         drop(graphics);
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         stats.landings_published += published;
@@ -752,28 +848,6 @@ impl PipeItem {
     }
 }
 
-/// Clone a landed transfer for the publish-replay log (recorded by
-/// `LandingSegment::record`, consumed by `take_replay_for_deferral`):
-/// file sources share their pinned backing, memory sources re-read
-/// the same guest span on replay.
-fn clone_transfer(transfer: &Transfer) -> Transfer {
-    Transfer {
-        source: match &transfer.source {
-            Source::Memory(ptr) => Source::Memory(*ptr),
-            Source::File(file, offset) => Source::File(Arc::clone(file), *offset),
-        },
-        destination: transfer.destination,
-        input: transfer.input,
-        output: transfer.output,
-        zlib: transfer.zlib,
-        bcpack: transfer.bcpack,
-        intermediate: transfer.intermediate,
-        tag: transfer.tag,
-        page_destination: transfer.page_destination,
-        page_offset: transfer.page_offset,
-    }
-}
-
 /// Locality identity of a transfer's file source for worker-slot
 /// choice: the pinned source's allocation identity and its file
 /// offset, or `(0, 0)` for a memory source. The identity only ever
@@ -1108,7 +1182,7 @@ fn execute_staging_bypass(
     let landed = result.is_ok();
     stats.completion(queue, &transfer, result, hr);
     if landed {
-        landings.record(&transfer, 0, IoStats::default());
+        landings.record(transfer, 0, IoStats::default());
     }
     f.storage_batch.release_staging(queue, staged_bytes);
     true
@@ -1346,7 +1420,10 @@ fn drain_lane_scoped(
                 }) else {
                     return Ok(0);
                 };
-                let prefix: VecDeque<Command> = lane.commands.drain(..=position).collect();
+                // Pre-sized: one allocation for the extracted
+                // prefix instead of growth during collect.
+                let mut prefix: VecDeque<Command> = VecDeque::with_capacity(position + 1);
+                prefix.extend(lane.commands.drain(..=position));
                 let copies = prefix
                     .iter()
                     .filter(|command| matches!(command, Command::Copy(_)))
@@ -1528,7 +1605,7 @@ fn drain_lane_scoped(
                     let landed = result.is_ok();
                     stats.completion(p, &transfer, result, &mut hr);
                     if landed {
-                        landings.record(&transfer, landed_worker_jobs, landed_io);
+                        landings.record(transfer, landed_worker_jobs, landed_io);
                     }
                     if let (Some(worker_slot), Some(buf)) = (slot, returned_scratch) {
                         pipe.inputs[worker_slot] = buf;
@@ -1606,7 +1683,7 @@ fn drain_lane_scoped(
                     let landed = result.is_ok();
                     stats.completion(p, &transfer, result, &mut hr);
                     if landed {
-                        landings.record(&transfer, 0, IoStats::default());
+                        landings.record(transfer, 0, IoStats::default());
                     }
                     f.storage_batch.release_staging(p, staged_bytes);
                     if !landings.auto_publish(&mut stats, service) {
@@ -1619,7 +1696,9 @@ fn drain_lane_scoped(
                 // Every copy queued before this marker has already been
                 // written to guest memory above; fence those landings
                 // before the status entry stops reporting PENDING.
-                if landings.publish(&mut stats, service) {
+                // Blocking publish: wait out a short graphics hold
+                // here instead of deferring into a segment replay.
+                if landings.publish_blocking(&mut stats, service) {
                     marker(f, m, a, i, if abort { ABORT } else { hr });
                     hr = 0;
                 } else if abort {
@@ -1651,7 +1730,7 @@ fn drain_lane_scoped(
                     Some(handlers) => {
                         if abort {
                             let _ = handlers.release_ref(fence, m);
-                        } else if landings.publish(&mut stats, service) {
+                        } else if landings.publish_blocking(&mut stats, service) {
                             // Landings queued before this signal must be
                             // visible to any waiter the signal releases.
                             match handlers.signal(fence, value, m) {
@@ -1700,11 +1779,12 @@ fn drain_lane_scoped(
                 }
                 // Landings queued before this event must be visible to
                 // any thread the event wakes.
-                if !landings.publish(&mut stats, service) {
+                if !landings.publish_blocking(&mut stats, service) {
                     items.push_front(PipeItem::SetEvent(event));
                     publish_deferred = true;
                     break 'drain;
                 }
+                let event_ptr = Arc::as_ptr(&event);
                 let mut event = event.lock().expect("guest waitable state");
                 let Waitable::Event { signaled, .. } = &mut *event else {
                     unreachable!("only validated events can be enqueued");
@@ -1713,6 +1793,9 @@ fn drain_lane_scoped(
                 drop(event);
                 service.hooks.signal();
                 service.hooks.bump_wake_generation();
+                if ds_trace_enabled() {
+                    eprintln!("[DS-EVENT-SIGNAL] queue={p:#x} event_ptr={event_ptr:p}");
+                }
             }
             // Abort path (Close / final Release): the copies ahead
             // of this event are cancelled unlanded and their status
@@ -1810,7 +1893,7 @@ fn drain_lane_scoped(
     // here could succeed, but the replay it would then duplicate
     // would bump the same epochs again — the deferred segment is
     // replayed whole instead. On abort the segment is dropped.
-    if !publish_deferred && !landings.publish(&mut stats, service) {
+    if !publish_deferred && !landings.publish_blocking(&mut stats, service) {
         if abort {
             landings.discard();
         } else {
@@ -2344,16 +2427,16 @@ fn landing_segment_publishes_each_landing_once_in_order() {
     // An empty segment fences but publishes nothing.
     segment.publish(&mut stats, &service);
     assert_eq!(stats.landings_published, 0);
-    segment.record(&landing_test_transfer(0x1000, 16), 0, IoStats::default());
-    segment.record(&landing_test_transfer(0x2000, 0), 0, IoStats::default());
-    segment.record(&landing_test_transfer(0x3000, 8), 0, IoStats::default());
+    segment.record(landing_test_transfer(0x1000, 16), 0, IoStats::default());
+    segment.record(landing_test_transfer(0x2000, 0), 0, IoStats::default());
+    segment.record(landing_test_transfer(0x3000, 8), 0, IoStats::default());
     segment.publish(&mut stats, &service);
     assert_eq!(stats.landings_published, 2);
     // The segment was cleared: a second publication (e.g. a fence signal
     // after a marker in the same drain) must not recount the landings.
     segment.publish(&mut stats, &service);
     assert_eq!(stats.landings_published, 2);
-    segment.record(&landing_test_transfer(0x4000, 4), 0, IoStats::default());
+    segment.record(landing_test_transfer(0x4000, 4), 0, IoStats::default());
     segment.publish(&mut stats, &service);
     assert_eq!(stats.landings_published, 3);
     // The fresh graphics context holds no guest-backed resource, so no
@@ -2370,13 +2453,13 @@ fn landing_segment_auto_publish_bounds_retention() {
     let mut segment = LandingSegment::new();
     // Below both bounds: retained, nothing published.
     for _ in 0..MAX_LANDING_SEGMENT_LANDINGS - 1 {
-        segment.record(&landing_test_transfer(0x1000, 4), 0, IoStats::default());
+        segment.record(landing_test_transfer(0x1000, 4), 0, IoStats::default());
     }
     assert!(segment.auto_publish(&mut stats, &service));
     assert_eq!(stats.landings_published, 0);
     assert_eq!(segment.replay.len(), MAX_LANDING_SEGMENT_LANDINGS - 1);
     // At the count bound: publishes once, dropping ranges/replay.
-    segment.record(&landing_test_transfer(0x2000, 4), 0, IoStats::default());
+    segment.record(landing_test_transfer(0x2000, 4), 0, IoStats::default());
     assert!(segment.over_publish_bound());
     assert!(segment.auto_publish(&mut stats, &service));
     assert_eq!(stats.landings_published, MAX_LANDING_SEGMENT_LANDINGS);
@@ -2384,7 +2467,7 @@ fn landing_segment_auto_publish_bounds_retention() {
     // At the byte bound alone (metadata only, no allocation):
     // contended publish retains the bounded segment for deferral.
     segment.record(
-        &landing_test_transfer(0x3000, MAX_LANDING_SEGMENT_BYTES as usize),
+        landing_test_transfer(0x3000, MAX_LANDING_SEGMENT_BYTES as usize),
         0,
         IoStats::default(),
     );
@@ -2792,7 +2875,7 @@ fn landing_segment_retains_ranges_and_replay_on_contended_publish() {
     stats.io.read_bytes = 16;
     let mut segment = LandingSegment::new();
     segment.record(
-        &landing_test_transfer(0x1000, 16),
+        landing_test_transfer(0x1000, 16),
         1,
         IoStats {
             read_bytes: 16,
@@ -2818,7 +2901,11 @@ fn landing_segment_retains_ranges_and_replay_on_contended_publish() {
     assert!(segment.ranges.is_empty() && segment.replay.is_empty());
     // The replay drain's fresh segment publishes exactly once.
     let mut replay_segment = LandingSegment::new();
-    replay_segment.record(&replay[0], 0, IoStats::default());
+    replay_segment.record(
+        landing_test_transfer(replay[0].destination, replay[0].output),
+        0,
+        IoStats::default(),
+    );
     assert!(replay_segment.publish(&mut stats, &service));
     assert_eq!(stats.landings_published, 1);
     assert!(replay_segment.publish(&mut stats, &service));
@@ -3163,4 +3250,138 @@ fn ds_segments_transition_held_submitted_landed_published() {
     assert_eq!(published.completed_total, 1);
     assert_eq!(published.failed_total, 0);
     assert!(published.generation >= 2);
+}
+
+/// The lock-free mirror tracks the plain shadow at every sync
+/// point this scope owns: first publication (`marker`, creating
+/// the mirror for a directly-inserted status), enqueue reset
+/// (plain `PENDING` + `clear_status_poll`, the funnel the register
+/// enqueue handler uses), and final reference drop (map entry
+/// removed, cloned handle keeps the published value). A poller
+/// thread holding only the handle observes completion without
+/// touching the Factory.
+#[test]
+fn atomic_status_publication_tracks_marker_enqueue_and_drop() {
+    let mut f = Factory::default();
+    let mut memory = GuestMemory::new();
+    let status = memory.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
+    f.storage_batch.statuses.insert(
+        status,
+        Status {
+            refs: 3,
+            identity: UNKNOWN,
+            values: vec![PENDING],
+        },
+    );
+    // Direct insert bypasses `create_status`: no mirror yet.
+    assert!(f.storage_batch.status_publication_handle(status).is_none());
+    marker(&mut f, &mut memory, status, 0, 0x8000_1111);
+    assert_eq!(f.storage_batch.statuses[&status].values, [0x8000_1111]);
+    assert_eq!(f.storage_batch.statuses[&status].refs, 2);
+    let handle = f
+        .storage_batch
+        .status_publication_handle(status)
+        .expect("mirror created at first marker publication");
+    assert_eq!(status_value_atomic(&handle, 0), Some(0x8000_1111));
+    assert_eq!(status_is_complete_atomic(&handle, 0), Some(true));
+    assert_eq!(status_value_atomic(&handle, 9), None);
+    assert_eq!(status_is_complete_atomic(&handle, 9), None);
+    // Lock-free observer: a thread holding only the cloned handle
+    // sees the next completion while this thread re-enqueues
+    // (plain reset synced by `clear_status_poll`) and re-publishes.
+    let observer = Arc::clone(&handle);
+    std::thread::scope(|scope| {
+        let saw = scope.spawn(|| {
+            for _ in 0..100_000 {
+                if status_value_atomic(&observer, 0) == Some(0) {
+                    return true;
+                }
+                std::thread::yield_now();
+            }
+            false
+        });
+        f.storage_batch.statuses.get_mut(&status).unwrap().values[0] = PENDING;
+        f.storage_batch.clear_status_poll(status, 0);
+        assert_eq!(status_value_atomic(&handle, 0), Some(PENDING));
+        assert_eq!(status_is_complete_atomic(&handle, 0), Some(false));
+        marker(&mut f, &mut memory, status, 0, 0);
+        assert!(saw.join().unwrap());
+    });
+    assert_eq!(f.storage_batch.statuses[&status].values, [0]);
+    assert_eq!(f.storage_batch.statuses[&status].refs, 1);
+    assert_eq!(status_value_atomic(&handle, 0), Some(0));
+    // Final reference drop removes the status and the mirror map
+    // entry; the cloned handle still reads the last published hr.
+    assert_eq!(drop_status(&mut f, &mut memory, status), Ok(0));
+    assert!(!f.storage_batch.statuses.contains_key(&status));
+    assert!(f.storage_batch.status_publication_handle(status).is_none());
+    assert_eq!(status_value_atomic(&handle, 0), Some(0));
+}
+
+/// Final reference drop purges the array's queued markers from
+/// every lane: a marker left queued past the drop would publish
+/// into whatever status array later reuses the heap address
+/// (markers carry only the raw address, no generation), so the
+/// drop itself removes them while the status is still the one
+/// that owns the address.
+#[test]
+fn drop_status_purges_queued_markers_for_reused_address() {
+    let mut f = Factory::default();
+    let mut memory = GuestMemory::new();
+    let status = memory.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
+    f.storage_batch.statuses.insert(
+        status,
+        Status {
+            refs: 1,
+            identity: UNKNOWN,
+            values: vec![PENDING, PENDING],
+        },
+    );
+    f.storage_batch.queues.insert(
+        3,
+        drain_test_lane(
+            VecDeque::from([
+                Command::Marker(status, 0),
+                Command::Marker(status, 1),
+            ]),
+            0,
+        ),
+    );
+    f.storage_batch.queues.insert(
+        4,
+        drain_test_lane(VecDeque::from([Command::Marker(status, 0)]), 0),
+    );
+    assert_eq!(drop_status(&mut f, &mut memory, status), Ok(0));
+    assert!(!f.storage_batch.statuses.contains_key(&status));
+    assert!(f.storage_batch.queues[&3].commands.is_empty());
+    assert!(f.storage_batch.queues[&4].commands.is_empty());
+}
+
+/// `publish_blocking` waits out a short graphics-lock hold that
+/// the short try-publish gives up on, instead of deferring the
+/// segment into a replay drain. The holder releases after ~10 ms:
+/// past the 5 ms try budget, well inside the 50 ms blocking one.
+#[test]
+fn publish_blocking_waits_out_short_graphics_contention() {
+    let service = ServicesState::new(Arc::new(super::super::MockClock::new(0)));
+    let mut stats = DrainStats::default();
+    let mut segment = LandingSegment::new();
+    segment.record(landing_test_transfer(0x1000, 16), 0, IoStats::default());
+    let graphics = Arc::clone(&service.graphics);
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _guard = graphics.lock().unwrap();
+        held_tx.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+    });
+    held_rx.recv().unwrap();
+    // Short try-publish: still contended, nothing applied/cleared.
+    assert!(!segment.publish(&mut stats, &service));
+    assert_eq!(stats.landings_published, 0);
+    assert_eq!(segment.replay.len(), 1);
+    // Blocking publish: waits out the remaining hold and lands.
+    assert!(segment.publish_blocking(&mut stats, &service));
+    assert_eq!(stats.landings_published, 1);
+    assert!(segment.replay.is_empty());
+    holder.join().unwrap();
 }

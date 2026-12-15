@@ -13,7 +13,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::ptr::{NonNull, copy_nonoverlapping};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
@@ -21,10 +22,9 @@ use objc2::sel;
 use objc2_foundation::{NSRange, NSString};
 use objc2_metal::{
     MTLAllocation, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder,
-    MTLCommandQueue, MTLDevice, MTLHeap, MTLHeapDescriptor, MTLHeapType, MTLOrigin, MTLPixelFormat,
-    MTLLibrary, MTLPurgeableState, MTLRegion, MTLResidencySet, MTLResidencySetDescriptor,
-    MTLResource,
-    MTLResourceOptions, MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor,
+    MTLCommandQueue, MTLDevice, MTLHeap, MTLHeapDescriptor, MTLHeapType, MTLLibrary, MTLOrigin,
+    MTLPixelFormat, MTLPurgeableState, MTLRegion, MTLResidencySet, MTLResidencySetDescriptor,
+    MTLResource, MTLResourceOptions, MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor,
     MTLTextureSwizzle, MTLTextureSwizzleChannels, MTLTextureUsage,
 };
 use xenora_texture::{
@@ -334,6 +334,11 @@ unsafe impl<T> Sync for SendSync<T> {}
 
 struct ArenaState {
     resident: bool,
+    /// Instant of the last `requestResidency` on `residency_set`, for the
+    /// detached-set keepalive (see `refresh_detached_residency_keepalive`).
+    /// Only meaningful while `resident` is set; `request_residency_if_due`
+    /// re-requests unconditionally when `resident` is false.
+    last_residency_refresh: Instant,
     device: SendSync<Retained<ProtocolObject<dyn MTLDevice>>>,
     /// Queue of the `NativeCompute` that created this arena. Retained so
     /// `Drop` can drain it (see the `Drop` impl) before ending residency.
@@ -358,6 +363,21 @@ struct PlacedBuffer {
 }
 
 impl ArenaState {
+    /// Re-request residency when the claim has ended or its lease has
+    /// aged past the keepalive cadence, stamping the refresh time.
+    /// Called while locked; the check is one timestamp comparison when
+    /// the lease is fresh. Returns whether a request was issued.
+    fn request_residency_if_due(&mut self, now: Instant) -> bool {
+        if !self.resident || residency_refresh_due(self.last_residency_refresh, now) {
+            self.residency_set.0.requestResidency();
+            self.resident = true;
+            self.last_residency_refresh = now;
+            true
+        } else {
+            false
+        }
+    }
+
     // Called while locked; advance the counter only after successful placement.
     fn pending_id(&self) -> Result<(HeapResourceId, u64), MetalError> {
         let next = self.next_id.checked_add(1).ok_or_else(|| {
@@ -450,10 +470,9 @@ impl ArenaState {
                 .ok_or_else(|| MetalError::new("heap bounds", "aligned offset overflowed"))?;
             let range_end = range.offset + range.len;
             if end <= range_end {
-                if !self.resident {
-                    self.residency_set.0.requestResidency();
-                    self.resident = true;
-                }
+                // Renew the detached lease when it has ended or aged
+                // past the keepalive cadence (placement precedes use).
+                self.request_residency_if_due(Instant::now());
                 // Split the consumed range in place: rewrite its entry as
                 // the tail fragment (or the head fragment when the
                 // allocation reaches the range end) and insert at most the
@@ -596,6 +615,172 @@ pub fn relieve_idle_heap_residency() {
     }
 }
 
+/// Cadence, in milliseconds, for detached-residency keepalive
+/// re-requests: macOS lets a detached `MTLResidencySet` lease lapse
+/// after roughly two seconds without refresh (silently dropping later
+/// reads), so live sets are re-requested on this cadence instead of
+/// only at creation.
+pub(crate) const RESIDENCY_KEEPALIVE_INTERVAL_MS: u64 = 250;
+/// [`RESIDENCY_KEEPALIVE_INTERVAL_MS`] as a [`Duration`].
+pub(crate) const RESIDENCY_KEEPALIVE_INTERVAL: Duration =
+    Duration::from_millis(RESIDENCY_KEEPALIVE_INTERVAL_MS);
+
+/// Whether a detached set last requested at `last_refresh` is due for
+/// re-request at `now`: at or past the keepalive cadence. A `now`
+/// before `last_refresh` (clock stepped back) is never due —
+/// `saturating_duration_since` yields zero rather than wrapping.
+/// Pure, for unit tests.
+pub(crate) fn residency_refresh_due(last_refresh: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last_refresh) >= RESIDENCY_KEEPALIVE_INTERVAL
+}
+
+/// Whether a keepalive sweep is due at `now_ms` given the previous
+/// sweep claimed `last_sweep_ms`, on a monotonic-millisecond timebase
+/// whose only meaning is differences. Saturating, so a backwards
+/// reading is never due and never wraps. Pure, for unit tests.
+fn keepalive_sweep_due(last_sweep_ms: u64, now_ms: u64) -> bool {
+    now_ms.saturating_sub(last_sweep_ms) >= RESIDENCY_KEEPALIVE_INTERVAL_MS
+}
+
+/// Claim the keepalive sweep slot in `last_sweep_ms` for `now_ms`:
+/// exactly one caller per cadence window wins; every other caller
+/// (e.g. every other present) observes the fresh claim and returns
+/// false without waiting. The compare-exchange loop only retries
+/// when a concurrent claim changed the value mid-check.
+fn try_claim_keepalive_sweep_at(last_sweep_ms: &AtomicU64, now_ms: u64) -> bool {
+    let mut last = last_sweep_ms.load(Ordering::Relaxed);
+    loop {
+        if !keepalive_sweep_due(last, now_ms) {
+            return false;
+        }
+        match last_sweep_ms.compare_exchange_weak(last, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+        {
+            Ok(_) => return true,
+            Err(actual) => last = actual,
+        }
+    }
+}
+
+/// Monotonic-millisecond epoch for the keepalive sweep gate, taken at
+/// the first keepalive call; only differences from it are compared.
+static KEEPALIVE_EPOCH: OnceLock<Instant> = OnceLock::new();
+/// Millisecond stamp of the last claimed keepalive sweep. On the
+/// zero-allocation fast path a present only loads/compares this (via
+/// [`try_claim_keepalive_sweep_at`]) and returns.
+static LAST_KEEPALIVE_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
+
+fn keepalive_now_ms() -> u64 {
+    let epoch = KEEPALIVE_EPOCH.get_or_init(Instant::now);
+    u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Periodic keepalive for detached residency sets created by this
+/// module (the [`HeapArena`] sets, used per command buffer via
+/// `useResidencySet:` and never attached to a queue). Called from the
+/// present/commit path (`presentation.rs` `finish_inner`, before
+/// `commit`): the fast path is a single atomic claim check and
+/// allocates nothing; at most one caller per
+/// [`RESIDENCY_KEEPALIVE_INTERVAL_MS`] millisecond window sweeps.
+///
+/// The sweep re-requests residency on every live, resident, allocated
+/// arena whose lease has aged past the cadence (per-arena timestamps
+/// are shared with the refresh-if-due use sites, so sites coalesce
+/// rather than double-request). There is no timer thread: refresh is
+/// lazy, coalesced onto presents/commits, and the next present after
+/// any stall renews every lease before its commit. Idle arenas
+/// (no live allocations) are skipped, matching
+/// `relieve_idle_heap_residency`'s policy of not pinning idle heaps;
+/// their next placement re-requests via `alloc_interval`.
+///
+/// Locking: the `ARENAS` registry is held while each arena is locked
+/// and upgraded in place (no `Vec` snapshot, so the sweep allocates
+/// nothing). This order (`ARENAS` then arena) cannot deadlock: no
+/// path takes `ARENAS` while holding an arena lock — creation pushes
+/// the weak handle after building the state unlocked, and
+/// `relieve_idle_heap_residency` snapshots first, then locks arenas
+/// with `ARENAS` released.
+pub(crate) fn refresh_detached_residency_keepalive() {
+    // The first-ever call also initializes the epoch; sweep on it so
+    // leases aged before the first present are renewed immediately
+    // rather than one cadence later. A racing first caller may also
+    // sweep; the per-arena due check coalesces the actual requests.
+    let first_call = KEEPALIVE_EPOCH.get().is_none();
+    let now_ms = keepalive_now_ms();
+    if !first_call && !try_claim_keepalive_sweep_at(&LAST_KEEPALIVE_SWEEP_MS, now_ms) {
+        return;
+    }
+    let now = Instant::now();
+    let arenas = ARENAS.lock().unwrap_or_else(PoisonError::into_inner);
+    for weak in arenas.iter() {
+        let Some(arena) = weak.upgrade() else {
+            continue;
+        };
+        let mut state = arena.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.resident && state.active_allocations() > 0 {
+            state.request_residency_if_due(now);
+        }
+    }
+}
+
+#[cfg(test)]
+mod residency_keepalive_tests {
+    use super::*;
+
+    #[test]
+    fn refresh_is_due_exactly_at_cadence_and_not_before() {
+        let last = Instant::now();
+        assert_eq!(RESIDENCY_KEEPALIVE_INTERVAL_MS, 250);
+        assert_eq!(
+            RESIDENCY_KEEPALIVE_INTERVAL,
+            Duration::from_millis(RESIDENCY_KEEPALIVE_INTERVAL_MS)
+        );
+        assert!(!residency_refresh_due(last, last));
+        assert!(!residency_refresh_due(
+            last,
+            last + Duration::from_millis(RESIDENCY_KEEPALIVE_INTERVAL_MS - 1)
+        ));
+        assert!(residency_refresh_due(
+            last,
+            last + Duration::from_millis(RESIDENCY_KEEPALIVE_INTERVAL_MS)
+        ));
+        assert!(residency_refresh_due(last, last + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn refresh_is_not_due_when_now_precedes_last_refresh() {
+        let last = Instant::now();
+        let Some(earlier) = last.checked_sub(Duration::from_millis(1)) else {
+            return;
+        };
+        assert!(!residency_refresh_due(last, earlier));
+    }
+
+    #[test]
+    fn sweep_gate_uses_the_same_cadence_without_wrapping() {
+        assert!(!keepalive_sweep_due(0, 0));
+        assert!(!keepalive_sweep_due(1_000, 1_249));
+        assert!(keepalive_sweep_due(1_000, 1_250));
+        assert!(keepalive_sweep_due(1_000, 5_000));
+        assert!(keepalive_sweep_due(0, RESIDENCY_KEEPALIVE_INTERVAL_MS));
+        // A backwards reading is never due (no saturating wrap to due).
+        assert!(!keepalive_sweep_due(1_000, 999));
+    }
+
+    #[test]
+    fn sweep_claim_admits_one_caller_per_window() {
+        let slot = AtomicU64::new(1_000);
+        assert!(!try_claim_keepalive_sweep_at(&slot, 1_249));
+        assert_eq!(slot.load(Ordering::Relaxed), 1_000);
+        assert!(try_claim_keepalive_sweep_at(&slot, 1_250));
+        assert_eq!(slot.load(Ordering::Relaxed), 1_250);
+        // The window re-arms from the claimed stamp, so a caller at
+        // the same instant cannot also sweep.
+        assert!(!try_claim_keepalive_sweep_at(&slot, 1_250));
+        assert!(!try_claim_keepalive_sweep_at(&slot, 1_499));
+        assert!(try_claim_keepalive_sweep_at(&slot, 1_500));
+    }
+}
+
 /// Bounded native Metal placement heap paired with a committed `MTLResidencySet`.
 pub struct HeapArena {
     state: Arc<Mutex<ArenaState>>,
@@ -691,6 +876,11 @@ impl HeapArena {
                     MetalError::new("heap identity", "arena identifier space exhausted")
                 })?;
             let heap_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*heap);
+            // The heap is this set's only allocation for its whole life:
+            // one add + one commit here, no later adds to coalesce. The
+            // set is detached (never added to a queue), so its lease is
+            // kept alive by `refresh_detached_residency_keepalive` and
+            // the refresh-if-due use sites, stamped from this request.
             residency_set.addAllocation(heap_alloc);
             residency_set.commit();
             residency_set.requestResidency();
@@ -715,6 +905,7 @@ impl HeapArena {
 
             let state = ArenaState {
                 resident: true,
+                last_residency_refresh: Instant::now(),
                 device: SendSync(Retained::from(device)),
                 queue: SendSync(Retained::from(compute.queue())),
                 heap: SendSync(heap),
@@ -931,7 +1122,7 @@ impl HeapArena {
             ));
         }
         let (in_buf, out_buf, residency_set) = {
-            let state = self.lock();
+            let mut state = self.lock();
             if !std::ptr::eq(Retained::as_ptr(&state.device.0), compute.device()) {
                 return Err(MetalError::new(
                     "device mismatch",
@@ -940,6 +1131,9 @@ impl HeapArena {
             }
             let in_alloc = lookup_live_buffer(&state, input)?;
             let out_alloc = lookup_live_buffer(&state, output)?;
+            // Renew the detached lease if due, before the set is used
+            // on the command buffer below (one comparison when fresh).
+            state.request_residency_if_due(Instant::now());
             (in_alloc, out_alloc, state.residency_set.clone())
         };
         compute.run_resident_words(
@@ -1159,7 +1353,7 @@ impl HeapTexture {
         &self,
         device: &ProtocolObject<dyn MTLDevice>,
     ) -> Result<ResidentSample<'_>, MetalError> {
-        let state = self.arena.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.arena.lock().unwrap_or_else(PoisonError::into_inner);
         if !std::ptr::eq(Retained::as_ptr(&state.device.0), device) {
             return Err(MetalError::new(
                 "device mismatch",
@@ -1170,6 +1364,10 @@ impl HeapTexture {
             .texture
             .as_ref()
             .ok_or_else(|| MetalError::new("use-after-release", "heap texture was released"))?;
+        // Renew the detached lease if due before handing the set to the
+        // sampling command buffer (one comparison when fresh). The
+        // present-path sweep shares this timestamp, so the two coalesce.
+        state.request_residency_if_due(Instant::now());
         Ok(ResidentSample {
             texture: &texture.0,
             residency: state.residency_set.0.clone(),
@@ -2756,6 +2954,36 @@ impl NativeCompute {
 
 // PHOENIX_FIRST_LIGHT_V18
 
+/// Exact-match predicate for an MSAA resolve destination texture:
+/// single-sample `RGBA8Unorm` at the source extent. The resolve pass
+/// writes level 0 only, and a format or extent mismatch would silently
+/// reinterpret channels or drop texels, so anything else refuses.
+/// Pure, for unit tests.
+fn phoenix_resolve_dst_matches(
+    dst_format: MTLPixelFormat,
+    dst_extent: [usize; 2],
+    dst_sample_count: usize,
+    extent: [usize; 2],
+) -> bool {
+    dst_format == MTLPixelFormat::RGBA8Unorm && dst_extent == extent && dst_sample_count == 1
+}
+
+/// Exact-match predicate for a texture-to-texture color copy
+/// destination: the destination format must be byte-identical to the
+/// source format (a blit between different formats would reinterpret
+/// or convert, which this byte-exact path never does), the extent
+/// must equal the source extent, and the destination must be
+/// single-sample. Pure, for unit tests.
+fn phoenix_copy_dst_matches(
+    source_format: MTLPixelFormat,
+    dst_format: MTLPixelFormat,
+    dst_extent: [usize; 2],
+    dst_sample_count: usize,
+    extent: [usize; 2],
+) -> bool {
+    dst_format == source_format && dst_extent == extent && dst_sample_count == 1
+}
+
 impl NativeCompute {
     /// Write stencil bytes at explicit texel coordinates of a retained
     /// depth-stencil placement through its plain `X32_Stencil8` UAV
@@ -2819,7 +3047,8 @@ kernel void xenora_stencil_write(texture2d<uint, access::write> t [[texture(0)]]
                         format!("kernel compile failed: {}", e.localizedDescription()),
                     )
                 })?;
-            let function = lib.newFunctionWithName(&NSString::from_str("xenora_stencil_write"))
+            let function = lib
+                .newFunctionWithName(&NSString::from_str("xenora_stencil_write"))
                 .ok_or_else(|| {
                     MetalError::new("V36.8 stencil UAV write", "kernel function missing")
                 })?;
@@ -2883,13 +3112,12 @@ kernel void xenora_stencil_write(texture2d<uint, access::write> t [[texture(0)]]
         })
     }
 
-    /// Resolve the contents of the retained RGBA8 MSAA texture into a real
-    /// single-sample shared texture. Preserve the source samples.
-    pub fn phoenix_v368_resolve_rgba8(
-        &self,
+    /// Validate an MSAA resolve source and return its extent. Shared by
+    /// the CPU-readback and texture-destination resolve paths so both
+    /// admit exactly the same sources.
+    fn phoenix_v368_resolve_source_extent(
         source: &PhoenixV16Msaa,
-    ) -> Result<Vec<u8>, MetalError> {
-        use objc2_metal::{MTLLoadAction, MTLRenderPassDescriptor, MTLStoreAction, MTLTextureType};
+    ) -> Result<(usize, usize), MetalError> {
         let src = &source._texture.0;
         let w = src.width();
         let h = src.height();
@@ -2903,6 +3131,111 @@ kernel void xenora_stencil_write(texture2d<uint, access::write> t [[texture(0)]]
         {
             return Err(MetalError::new("V36.8 resolve", "invalid MSAA source"));
         }
+        Ok((w, h))
+    }
+
+    /// Run the empty resolve pass from `src` into `dst` and wait for
+    /// completion. Callers validate both textures first (source extent
+    /// via `phoenix_v368_resolve_source_extent`, destination via
+    /// `phoenix_resolve_dst_matches`); the command buffer retains both
+    /// textures through completion.
+    fn phoenix_v368_resolve_pass(
+        &self,
+        src: &ProtocolObject<dyn MTLTexture>,
+        dst: &ProtocolObject<dyn MTLTexture>,
+    ) -> Result<(), MetalError> {
+        use objc2_metal::{MTLLoadAction, MTLRenderPassDescriptor, MTLStoreAction};
+        autoreleasepool(|_| {
+            let pass = MTLRenderPassDescriptor::renderPassDescriptor();
+            let c = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+            c.setTexture(Some(src));
+            c.setResolveTexture(Some(dst));
+            c.setLoadAction(MTLLoadAction::Load);
+            c.setStoreAction(MTLStoreAction::StoreAndMultisampleResolve);
+            let cmd = self
+                .queue()
+                .commandBuffer()
+                .ok_or_else(|| MetalError::new("V36.8 resolve", "command buffer"))?;
+            let enc = cmd
+                .renderCommandEncoderWithDescriptor(&pass)
+                .ok_or_else(|| MetalError::new("V36.8 resolve", "render encoder"))?;
+            enc.endEncoding();
+            crate::compute::complete_command(&cmd)
+        })
+    }
+
+    /// Resolve the retained RGBA8 MSAA texture into a caller-supplied
+    /// single-sample destination texture, synchronously, with no CPU
+    /// readback: no staging allocation, no `getBytes` copy and no
+    /// result allocation. For present/sampling routes that consume
+    /// the resolved texture on the GPU, this replaces the
+    /// `phoenix_v368_resolve_rgba8` round-trip (a full-frame CPU copy
+    /// at 3840x2160) with the resolve pass alone; the caller retains
+    /// `dst` and may reuse it for the next resolve. The destination
+    /// must be single-sample `RGBA8Unorm` at the source extent
+    /// (`phoenix_resolve_dst_matches`); every texel is overwritten by
+    /// the resolve. Source samples are preserved.
+    pub fn phoenix_v368_resolve_rgba8_into(
+        &self,
+        source: &PhoenixV16Msaa,
+        dst: &Retained<ProtocolObject<dyn MTLTexture>>,
+    ) -> Result<(), MetalError> {
+        let (w, h) = Self::phoenix_v368_resolve_source_extent(source)?;
+        if !phoenix_resolve_dst_matches(
+            dst.pixelFormat(),
+            [dst.width(), dst.height()],
+            dst.sampleCount(),
+            [w, h],
+        ) {
+            return Err(MetalError::new(
+                "V36.8 resolve",
+                "destination format/extent/sample mismatch",
+            ));
+        }
+        self.phoenix_v368_resolve_pass(&source._texture.0, dst)
+    }
+
+    /// Resolve the retained RGBA8 MSAA texture into a freshly allocated
+    /// single-sample shared texture and return it, with no CPU
+    /// readback. The caller owns the texture (it is not pooled, so a
+    /// caller that presents repeatedly should prefer
+    /// `phoenix_v368_resolve_rgba8_into` with a retained destination
+    /// and avoid a fresh allocation per frame). Source samples are
+    /// preserved.
+    pub fn phoenix_v368_resolve_rgba8_texture(
+        &self,
+        source: &PhoenixV16Msaa,
+    ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, MetalError> {
+        use objc2_metal::MTLTextureType;
+        let (w, h) = Self::phoenix_v368_resolve_source_extent(source)?;
+        let dst = autoreleasepool(|_| {
+            let desc = unsafe {
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    MTLPixelFormat::RGBA8Unorm,
+                    w,
+                    h,
+                    false,
+                )
+            };
+            desc.setTextureType(MTLTextureType::Type2D);
+            desc.setStorageMode(MTLStorageMode::Shared);
+            desc.setUsage(MTLTextureUsage::RenderTarget);
+            self.device()
+                .newTextureWithDescriptor(&desc)
+                .ok_or_else(|| MetalError::new("V36.8 resolve", "destination allocation"))
+        })?;
+        self.phoenix_v368_resolve_rgba8_into(source, &dst)?;
+        Ok(dst)
+    }
+
+    /// Resolve the contents of the retained RGBA8 MSAA texture into a real
+    /// single-sample shared texture. Preserve the source samples.
+    pub fn phoenix_v368_resolve_rgba8(
+        &self,
+        source: &PhoenixV16Msaa,
+    ) -> Result<Vec<u8>, MetalError> {
+        use objc2_metal::MTLTextureType;
+        let (w, h) = Self::phoenix_v368_resolve_source_extent(source)?;
         autoreleasepool(|_| {
             let device_id = self.device().registryID();
             // A pooled texture is reused only on its creating device at the
@@ -2927,21 +3260,7 @@ kernel void xenora_stencil_write(texture2d<uint, access::write> t [[texture(0)]]
                         .ok_or_else(|| MetalError::new("V36.8 resolve", "destination allocation"))?
                 }
             };
-            let pass = MTLRenderPassDescriptor::renderPassDescriptor();
-            let c = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
-            c.setTexture(Some(src));
-            c.setResolveTexture(Some(&dst));
-            c.setLoadAction(MTLLoadAction::Load);
-            c.setStoreAction(MTLStoreAction::StoreAndMultisampleResolve);
-            let cmd = self
-                .queue()
-                .commandBuffer()
-                .ok_or_else(|| MetalError::new("V36.8 resolve", "command buffer"))?;
-            let enc = cmd
-                .renderCommandEncoderWithDescriptor(&pass)
-                .ok_or_else(|| MetalError::new("V36.8 resolve", "render encoder"))?;
-            enc.endEncoding();
-            crate::compute::complete_command(&cmd)?;
+            self.phoenix_v368_resolve_pass(&source._texture.0, &dst)?;
             // Read into uninitialized capacity: `getBytes` writes every
             // byte of the tightly packed `w * h * 4` region (extents are
             // validated to at most 4096 per dimension above, so the
@@ -3054,6 +3373,88 @@ impl NativeCompute {
             }
             r.put_staging_buffer(device_id, dst);
             Ok(pixels)
+        })
+    }
+
+    /// Blit a retained single-sample color texture into a
+    /// caller-supplied destination texture of the identical format
+    /// and extent, synchronously, with no CPU readback: no staging
+    /// buffer checkout, no buffer-to-`Vec` copy and no result
+    /// allocation. For present routes that consume the frame as a
+    /// GPU texture, this replaces the `phoenix_v370_read_color`
+    /// round-trip (blit to a shared staging buffer plus a full-frame
+    /// CPU copy out of it, 33,177,600 bytes each at 3840x2160 RGBA8)
+    /// with the texture-to-texture blit alone; the caller retains
+    /// `dst` and may reuse it for the next frame. Source and
+    /// destination formats must be byte-identical
+    /// (`phoenix_copy_dst_matches`, so an RGBA8 source never aliases a
+    /// BGRA8 destination), both textures must be single-sample, and
+    /// every destination texel is overwritten. Admitted source
+    /// formats mirror `phoenix_v370_read_color` (R8/BGRA8/RGBA8
+    /// unorm); the source must be solely owned, as there.
+    pub fn phoenix_v370_copy_color_to_texture(
+        &self,
+        r: &PhoenixV16Msaa,
+        dst: &Retained<ProtocolObject<dyn MTLTexture>>,
+    ) -> Result<(), MetalError> {
+        let src = &r._texture.0;
+        let w = src.width();
+        let h = src.height();
+        if Arc::strong_count(&r.heap) != 1
+            || !matches!(
+                src.pixelFormat(),
+                MTLPixelFormat::R8Unorm | MTLPixelFormat::BGRA8Unorm | MTLPixelFormat::RGBA8Unorm
+            )
+            || src.sampleCount() != 1
+            || w == 0
+            || h == 0
+            || w > 4096
+            || h > 4096
+        {
+            return Err(MetalError::new("V36.9 A8", "incompatible native resource"));
+        }
+        if !phoenix_copy_dst_matches(
+            src.pixelFormat(),
+            dst.pixelFormat(),
+            [dst.width(), dst.height()],
+            dst.sampleCount(),
+            [w, h],
+        ) {
+            return Err(MetalError::new(
+                "V36.9 A8",
+                "destination format/extent/sample mismatch",
+            ));
+        }
+        autoreleasepool(|_| {
+            let cmd = self
+                .queue()
+                .commandBuffer()
+                .ok_or_else(|| MetalError::new("V36.9 A8", "command buffer"))?;
+            let blit = cmd
+                .blitCommandEncoder()
+                .ok_or_else(|| MetalError::new("V36.9 A8", "blit encoder"))?;
+            // SAFETY: extents and formats were matched above, both
+            // textures are single-sample 2D level 0, and the command
+            // buffer retains both textures through completion.
+            unsafe {
+                blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                    src,
+                    0,
+                    0,
+                    MTLOrigin { x: 0, y: 0, z: 0 },
+                    MTLSize {
+                        width: w,
+                        height: h,
+                        depth: 1,
+                    },
+                    dst,
+                    0,
+                    0,
+                    MTLOrigin { x: 0, y: 0, z: 0 },
+                );
+            }
+            blit.endEncoding();
+            crate::compute::complete_command(&cmd)
         })
     }
 }
@@ -4267,7 +4668,11 @@ mod stencil_view_tests {
         );
         assert_eq!(shadow22[12], 0x77, "texel 1 stencil byte (offset 4)");
         assert_eq!(shadow22[4], 0x00, "texel 0 stencil untouched");
-        assert_eq!(&shadow22[8..12], &[0x11, 0x22, 0x33, 0x44], "depth untouched");
+        assert_eq!(
+            &shadow22[8..12],
+            &[0x11, 0x22, 0x33, 0x44],
+            "depth untouched"
+        );
         // DXGI 47: 4-byte texels, stencil at byte 3.
         let mut shadow47 = [0x01, 0x02, 0x03, 0xab, 0xff, 0x00, 0x7f, 0x2a];
         assert_eq!(phoenix_stencil_shadow_offset(47, 1), Some(7));
@@ -4287,7 +4692,11 @@ mod stencil_view_tests {
         // Out-of-bounds texel: nothing in the batch applies.
         let error = phoenix_apply_stencil_shadow_writes(&mut shadow, 22, &[(0, 0x77), (9, 0x78)])
             .expect_err("out-of-bounds texel must refuse");
-        assert!(error.detail.contains("no writes applied"), "{}", error.detail);
+        assert!(
+            error.detail.contains("no writes applied"),
+            "{}",
+            error.detail
+        );
         assert_eq!(shadow, [0u8; 16], "partial apply must never happen");
         // Non-stencil-plane format and offset overflow refuse by name.
         assert!(phoenix_apply_stencil_shadow_writes(&mut shadow, 28, &[(0, 1)]).is_err());
@@ -4861,13 +5270,12 @@ mod staging_readback_tests {
         // The result Vec is read into uninitialized capacity (no
         // zero-fill); every returned byte must be the resolved texel,
         // on the first call and on the pooled-texture second call.
-        let pixels = gpu
-            .phoenix_v368_resolve_rgba8(&msaa)
-            .expect("resolve");
+        let pixels = gpu.phoenix_v368_resolve_rgba8(&msaa).expect("resolve");
         assert_eq!(pixels.len(), 8 * 8 * 4);
         assert!(pixels.chunks_exact(4).all(|p| p == [64, 128, 192, 255]));
         assert_eq!(
-            gpu.phoenix_v368_resolve_rgba8(&msaa).expect("resolve again"),
+            gpu.phoenix_v368_resolve_rgba8(&msaa)
+                .expect("resolve again"),
             pixels
         );
     }
@@ -4908,6 +5316,193 @@ mod staging_readback_tests {
         assert_eq!(
             gpu.phoenix_v370_read_color(&big).expect("read large again"),
             [32, 64, 255, 127].repeat(64 * 9)
+        );
+    }
+
+    fn shared_test_texture(
+        gpu: &NativeCompute,
+        format: MTLPixelFormat,
+        width: usize,
+        height: usize,
+    ) -> Retained<ProtocolObject<dyn MTLTexture>> {
+        autoreleasepool(|_| {
+            // SAFETY: test dimensions are small positive constants.
+            let desc = unsafe {
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    format, width, height, false,
+                )
+            };
+            desc.setStorageMode(MTLStorageMode::Shared);
+            desc.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+            gpu.device()
+                .newTextureWithDescriptor(&desc)
+                .expect("shared test texture")
+        })
+    }
+
+    fn shared_texture_bytes(
+        texture: &ProtocolObject<dyn MTLTexture>,
+        width: usize,
+        height: usize,
+        bpp: usize,
+    ) -> Vec<u8> {
+        let byte_len = width * height * bpp;
+        let mut bytes = Vec::with_capacity(byte_len);
+        let spare = &mut bytes.spare_capacity_mut()[..byte_len];
+        // SAFETY: spare has byte_len writable slots and the region is
+        // the whole single-mip texture with tight rows.
+        unsafe {
+            texture.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                NonNull::new(spare.as_mut_ptr().cast()).expect("non-null readback buffer"),
+                width * bpp,
+                MTLRegion {
+                    origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                    size: MTLSize {
+                        width,
+                        height,
+                        depth: 1,
+                    },
+                },
+                0,
+            );
+        }
+        // SAFETY: getBytes initialized all byte_len bytes above.
+        unsafe { bytes.set_len(byte_len) };
+        bytes
+    }
+
+    #[test]
+    fn resolve_and_copy_destination_predicates_require_exact_match() {
+        use MTLPixelFormat as F;
+        // Resolve destination: RGBA8Unorm, source extent, single sample.
+        assert!(phoenix_resolve_dst_matches(
+            F::RGBA8Unorm,
+            [8, 4],
+            1,
+            [8, 4]
+        ));
+        assert!(!phoenix_resolve_dst_matches(
+            F::BGRA8Unorm,
+            [8, 4],
+            1,
+            [8, 4]
+        ));
+        assert!(!phoenix_resolve_dst_matches(
+            F::RGBA8Unorm,
+            [8, 5],
+            1,
+            [8, 4]
+        ));
+        assert!(!phoenix_resolve_dst_matches(
+            F::RGBA8Unorm,
+            [8, 4],
+            4,
+            [8, 4]
+        ));
+        // Copy destination: format identity with the source, extent,
+        // single sample. RGBA8 into BGRA8 (or the reverse) is refused.
+        assert!(phoenix_copy_dst_matches(
+            F::RGBA8Unorm,
+            F::RGBA8Unorm,
+            [8, 4],
+            1,
+            [8, 4]
+        ));
+        assert!(phoenix_copy_dst_matches(
+            F::BGRA8Unorm,
+            F::BGRA8Unorm,
+            [8, 4],
+            1,
+            [8, 4]
+        ));
+        assert!(!phoenix_copy_dst_matches(
+            F::RGBA8Unorm,
+            F::BGRA8Unorm,
+            [8, 4],
+            1,
+            [8, 4]
+        ));
+        assert!(!phoenix_copy_dst_matches(
+            F::BGRA8Unorm,
+            F::RGBA8Unorm,
+            [8, 4],
+            1,
+            [8, 4]
+        ));
+        assert!(!phoenix_copy_dst_matches(
+            F::RGBA8Unorm,
+            F::RGBA8Unorm,
+            [4, 4],
+            1,
+            [8, 4]
+        ));
+        assert!(!phoenix_copy_dst_matches(
+            F::RGBA8Unorm,
+            F::RGBA8Unorm,
+            [8, 4],
+            2,
+            [8, 4]
+        ));
+    }
+
+    #[test]
+    fn resolve_into_texture_matches_cpu_readback_without_readback() {
+        let gpu = NativeCompute::new().expect("native Metal device");
+        let msaa = gpu
+            .phoenix_v16_place_msaa(8, 8, 4, false, 4194304, None)
+            .expect("MSAA placement");
+        gpu.phoenix_v18_clear_msaa(&msaa, Some([64, 128, 192, 255]), None, None)
+            .expect("clear");
+        let expected = gpu
+            .phoenix_v368_resolve_rgba8(&msaa)
+            .expect("resolve to CPU bytes");
+        // Caller-retained destination: resolved texels are exact and
+        // equal to the CPU-readback route's bytes.
+        let dst = shared_test_texture(&gpu, MTLPixelFormat::RGBA8Unorm, 8, 8);
+        gpu.phoenix_v368_resolve_rgba8_into(&msaa, &dst)
+            .expect("resolve into texture");
+        assert_eq!(shared_texture_bytes(&dst, 8, 8, 4), expected);
+        // Fresh-texture variant resolves the same bytes.
+        let owned = gpu
+            .phoenix_v368_resolve_rgba8_texture(&msaa)
+            .expect("resolve to owned texture");
+        assert_eq!(shared_texture_bytes(&owned, 8, 8, 4), expected);
+        // Refusals: mismatched destination extent, and a
+        // single-sample source (not an MSAA texture at all).
+        let short = shared_test_texture(&gpu, MTLPixelFormat::RGBA8Unorm, 8, 4);
+        assert!(gpu.phoenix_v368_resolve_rgba8_into(&msaa, &short).is_err());
+        let single = gpu
+            .phoenix_v370_place_typed(8, 8, 1, false, 65536, None, 28, 1)
+            .expect("single-sample placement");
+        assert!(gpu.phoenix_v368_resolve_rgba8_into(&single, &dst).is_err());
+        assert!(gpu.phoenix_v368_resolve_rgba8_texture(&single).is_err());
+    }
+
+    #[test]
+    fn copy_color_to_texture_matches_cpu_readback_without_readback() {
+        let gpu = NativeCompute::new().expect("native Metal device");
+        let src = gpu
+            .phoenix_v370_place_typed(17, 2, 1, false, 65536, None, 28, 1)
+            .expect("RGBA8 placement");
+        gpu.phoenix_v18_clear_msaa(&src, Some([10, 20, 30, 255]), None, None)
+            .expect("clear");
+        let expected = gpu.phoenix_v370_read_color(&src).expect("read color");
+        assert_eq!(expected, [10, 20, 30, 255].repeat(17 * 2));
+        let dst = shared_test_texture(&gpu, MTLPixelFormat::RGBA8Unorm, 17, 2);
+        gpu.phoenix_v370_copy_color_to_texture(&src, &dst)
+            .expect("copy into texture");
+        assert_eq!(shared_texture_bytes(&dst, 17, 2, 4), expected);
+        // Refusals: channel-swapped destination format and a
+        // mismatched destination extent never receive a blit.
+        let swapped = shared_test_texture(&gpu, MTLPixelFormat::BGRA8Unorm, 17, 2);
+        assert!(
+            gpu.phoenix_v370_copy_color_to_texture(&src, &swapped)
+                .is_err()
+        );
+        let short = shared_test_texture(&gpu, MTLPixelFormat::RGBA8Unorm, 17, 1);
+        assert!(
+            gpu.phoenix_v370_copy_color_to_texture(&src, &short)
+                .is_err()
         );
     }
 }

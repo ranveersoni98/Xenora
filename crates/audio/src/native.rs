@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use super::{
     AudioConsumer, AudioDiagnostics, AudioError, AudioProducer, AudioRing, CHANNELS,
-    DEFAULT_CAPACITY_FRAMES, SAMPLE_RATE, audio_trace_enabled,
+    DEFAULT_CAPACITY_FRAMES, SAMPLE_RATE, audio_trace_enabled, xaudio2_log_enabled,
 };
 
 type AudioComponent = *mut c_void;
@@ -654,6 +654,22 @@ impl NativeDevice {
         };
         self.input_property_get(STREAM_FORMAT, &mut negotiated)?;
         if !negotiated_format_is_usable(&negotiated) {
+            // The refusal otherwise surfaces only as a generic open
+            // failure far from this site; name the negotiated layout so
+            // a device that cannot do 48 kHz stereo float32 is
+            // distinguishable from a missing device in the run log.
+            if xaudio2_log_enabled() {
+                eprintln!(
+                    "[xaudio2] audio output negotiated format refused rate={} channels={} \
+                     format_id={:#x} flags={:#x} bits={} bytes_per_frame={}",
+                    negotiated.sample_rate,
+                    negotiated.channels_per_frame,
+                    negotiated.format_id,
+                    negotiated.format_flags,
+                    negotiated.bits_per_channel,
+                    negotiated.bytes_per_frame,
+                );
+            }
             return Err(AudioError::Native {
                 operation: "negotiated StreamFormat",
                 status: FORMAT_NOT_SUPPORTED,
@@ -837,13 +853,19 @@ unsafe extern "C" fn render(
         let duration_ns = mach_now_ns().saturating_sub(started_ns);
         consumer.record_callback_duration_ns(duration_ns);
         if copied < frames as usize {
-            eprintln!(
-                "[xenora-audio] xrun underrun_events={} requested_frames={} copied_frames={} missing_frames={} duration_ns={duration_ns}",
-                consumer.underrun_events(),
-                frames,
-                copied,
-                frames as usize - copied,
-            );
+            // Sampled: a starved device can underrun on most callbacks,
+            // and one line per callback would flood the run log exactly
+            // when the guest is already struggling. First 16 events,
+            // then every 512th.
+            let events = consumer.underrun_events();
+            if events <= 16 || events % 512 == 0 {
+                eprintln!(
+                    "[xenora-audio] xrun underrun_events={events} requested_frames={} copied_frames={} missing_frames={} duration_ns={duration_ns}",
+                    frames,
+                    copied,
+                    frames as usize - copied,
+                );
+            }
         }
     }
     if !flags.is_null() {

@@ -125,6 +125,19 @@ impl GraphicsContext {
     // in-flight entry), pay each Signal on the CPU via `fence_signal`,
     // and publish its cell. Best-effort per signal: a stale or otherwise
     // unpayable signal is logged and later signals still pay.
+    //
+    // A dropped List job also counts as retired: enqueue paired every
+    // List job with exactly one `submitted_submissions` increment and
+    // one in-flight entry, and this drain is the terminal resolution of
+    // that pair — the queue is failed, so no later step can retire it,
+    // and removing the in-flight entry without counting the retirement
+    // would leave `retired_submissions < submitted_submissions`
+    // forever. A queue completion token registered with
+    // `target = submitted` (`set_queue_completion_event`) would then
+    // never fire and its guest waiter would park forever behind a batch
+    // that is already drained — the same hang this drain exists to
+    // prevent for Signal jobs. (V33 retirement never claimed GPU
+    // completion; see the retire comment in `phoenix_v33_step_inner`.)
     fn phoenix_v33_drain_signals_cpu(
         &mut self,
         queue: GraphicsHandle,
@@ -143,6 +156,7 @@ impl GraphicsContext {
                 PhoenixV33Job::List { list, .. } => {
                     if let Some(q) = self.queues.get_mut(&queue) {
                         q.in_flight.retain(|s| s.list != list);
+                        q.retired_submissions = q.retired_submissions.saturating_add(1);
                     }
                 }
                 PhoenixV33Job::Wait { .. } => {}
@@ -427,6 +441,10 @@ mod phoenix_v33_fail_drain_tests {
         g.phoenix_v33_enqueue(q, &[l]).unwrap();
         g.queue_signal(q, f, 5).unwrap();
         assert!(!g.set_fence_event_on_completion(f, 5, 0xdef).unwrap());
+        // Execute-token registration for this batch: target is the
+        // submitted count (1) while nothing has retired yet.
+        assert!(!g.set_queue_completion_event(q, 0x999).unwrap());
+        assert_eq!(g.poll_ready_fence_events().unwrap(), Vec::<u64>::new());
         // Retarget the write at unmapped memory so apply fails in the pump.
         match &mut g.command_lists.get_mut(&l).unwrap().commands[0] {
             GraphicsCommand::PhoenixV30WriteValue { address, .. } => *address = 0x20000,
@@ -436,9 +454,59 @@ mod phoenix_v33_fail_drain_tests {
         assert!(g.phoenix_v33_pump_with_cells(&mut m, &cells).is_err());
         assert_eq!(g.fence_completed_value(f).unwrap(), 5);
         assert_eq!(m.read_u64(0x10080).unwrap(), 5);
-        assert_eq!(g.poll_ready_fence_events().unwrap(), vec![0xdef]);
+        // The drained signal's fence event and the batch token both fire:
+        // the failed list is terminally resolved by the drain, so it
+        // counts as retired.
+        assert_eq!(g.poll_ready_fence_events().unwrap(), vec![0xdef, 0x999]);
+        assert_eq!(g.queue_retired_submissions(q).unwrap(), 1);
+        let stats = g.queue_completion_stats(q).unwrap();
+        assert_eq!((stats.submitted, stats.retired), (1, 1));
         assert!(!g.phoenix_v33_pending(q));
         assert!(g.queues[&q].phoenix_v33_failed);
+    }
+
+    // Drain counting: a list queued behind the failed one never runs,
+    // but enqueue paired it with a submitted increment and the drain is
+    // its terminal resolution, so it counts exactly once as retired and
+    // the batch token still fires.
+    #[test]
+    fn phoenix_v33_failed_list_drain_retires_behind_lists_and_fires_token() {
+        let mut g = GraphicsContext::new();
+        let d = g.create_device().unwrap();
+        let a = g
+            .create_command_allocator(d, CommandListType::Direct)
+            .unwrap();
+        let l = g
+            .create_command_list(d, a, CommandListType::Direct)
+            .unwrap();
+        let l2 = g
+            .create_command_list(d, a, CommandListType::Direct)
+            .unwrap();
+        let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+        let mut m = GuestMemory::new();
+        m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let f = g.create_fence(d, 0).unwrap();
+        g.phoenix_v30_record_write(l, &m, 0x10008, 4, 17).unwrap();
+        g.close_command_list(l).unwrap();
+        g.phoenix_v30_record_write(l2, &m, 0x1000c, 4, 23).unwrap();
+        g.close_command_list(l2).unwrap();
+        g.phoenix_v33_enqueue(q, &[l, l2]).unwrap();
+        g.queue_signal(q, f, 5).unwrap();
+        assert!(!g.set_queue_completion_event(q, 0x998).unwrap());
+        match &mut g.command_lists.get_mut(&l).unwrap().commands[0] {
+            GraphicsCommand::PhoenixV30WriteValue { address, .. } => *address = 0x20000,
+            other => panic!("expected write command, got {other:?}"),
+        }
+        assert!(g.phoenix_v33_pump(&mut m).is_err());
+        assert_eq!(m.read_u32(0x1000c).unwrap(), 0);
+        assert_eq!(g.fence_completed_value(f).unwrap(), 5);
+        assert_eq!(g.queue_retired_submissions(q).unwrap(), 2);
+        let stats = g.queue_completion_stats(q).unwrap();
+        assert_eq!((stats.submitted, stats.retired), (2, 2));
+        assert_eq!(g.poll_ready_fence_events().unwrap(), vec![0x998]);
+        assert!(!g.phoenix_v33_pending(q));
+        assert!(g.queues[&q].in_flight.is_empty());
     }
 
     // Submission cap: an 88-list batch of marker-only (single-write)

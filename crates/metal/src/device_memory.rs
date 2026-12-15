@@ -1,6 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Native device capabilities and allocation readings for diagnostics.
+//!
+//! This module stays advisory at the Metal boundary: nothing here attaches
+//! a residency set, commits an allocation, or changes purgeable state. The
+//! pure bookkeeping below ([`ResidencyPressure`], [`ResidencyLedger`]) only
+//! *proposes* which tracked entries the caller may evict under pressure;
+//! applying that proposal (a Metal `removeAllocation:` + `commit`, or
+//! `endResidency` on a detached set) is the caller's step, taken only after
+//! the keep-until-done completion point for the entry (see
+//! [`ResidencyLedger::complete`]).
+
+use std::collections::BTreeMap;
 
 use objc2_metal::{MTLArgumentBuffersTier, MTLDevice, MTLGPUFamily};
 
@@ -9,6 +20,296 @@ use crate::NativeCompute;
 /// Least margin between the effective working-set budget and the target
 /// derived from it (see [`MetalDeviceMemory::target_bytes`]).
 const MIN_WORKING_SET_MARGIN_BYTES: u64 = 256 << 20;
+
+/// Effective working-set budget for a recommendation and an asked cap:
+/// the recommendation, lowered to `asked_bytes` when the caller names a
+/// smaller cap (`asked_bytes == 0` names none). 0 = unknown recommendation.
+fn budget_for(recommended_working_set_bytes: u64, asked_bytes: u64) -> u64 {
+    if recommended_working_set_bytes == 0 {
+        0
+    } else if asked_bytes == 0 {
+        recommended_working_set_bytes
+    } else if asked_bytes < recommended_working_set_bytes {
+        asked_bytes
+    } else {
+        recommended_working_set_bytes
+    }
+}
+
+/// [`MetalDeviceMemory::target_bytes`] for raw readings: the effective
+/// budget less a sixteenth of it, floor [`MIN_WORKING_SET_MARGIN_BYTES`].
+fn target_for(recommended_working_set_bytes: u64, asked_bytes: u64) -> u64 {
+    let budget = budget_for(recommended_working_set_bytes, asked_bytes);
+    let margin = (budget / 16).max(MIN_WORKING_SET_MARGIN_BYTES);
+    match budget.checked_sub(margin) {
+        Some(target) => target,
+        None => 0,
+    }
+}
+
+/// Pressure classification of one allocation reading against its target.
+/// Advisory ordering for caller policy only (see [`ResidencyLedger`]);
+/// never a quota and never a fault prediction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidencyPressure {
+    /// Recommendation unknown (zero): no comparison is possible.
+    Unknown,
+    /// Allocated bytes below three quarters of the target.
+    Low,
+    /// At or above three quarters of the target, below the target.
+    Elevated,
+    /// At or past the target (for a saturated zero target, any non-zero
+    /// allocation counts as at target).
+    High,
+}
+
+impl ResidencyPressure {
+    /// Stable lowercase label for log lines.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Low => "low",
+            Self::Elevated => "elevated",
+            Self::High => "high",
+        }
+    }
+}
+
+/// [`ResidencyPressure`] for raw readings. Pure and saturating.
+#[must_use]
+pub fn residency_pressure_for(
+    allocated_bytes: u64,
+    recommended_working_set_bytes: u64,
+    asked_bytes: u64,
+) -> ResidencyPressure {
+    if recommended_working_set_bytes == 0 {
+        return ResidencyPressure::Unknown;
+    }
+    if allocated_bytes == 0 {
+        return ResidencyPressure::Low;
+    }
+    let target = target_for(recommended_working_set_bytes, asked_bytes);
+    if allocated_bytes >= target {
+        ResidencyPressure::High
+    } else if u128::from(allocated_bytes) * 4 >= u128::from(target) * 3 {
+        ResidencyPressure::Elevated
+    } else {
+        ResidencyPressure::Low
+    }
+}
+
+/// Whether a periodic footprint sample is due on a monotonic-millisecond
+/// timebase whose only meaning is differences: at or past `interval_ms`
+/// since `last_sample_ms`. A backwards reading (`now_ms < last_sample_ms`)
+/// is never due. Pure, for the heartbeat sampling gate.
+#[must_use]
+pub const fn footprint_sample_due(last_sample_ms: u64, now_ms: u64, interval_ms: u64) -> bool {
+    now_ms >= last_sample_ms && now_ms - last_sample_ms >= interval_ms
+}
+
+/// Lean allocation reading: exactly the two device counters a periodic
+/// footprint sample needs (`currentAllocatedSize` and
+/// `recommendedMaxWorkingSetSize`), with none of the capability queries in
+/// a full [`MetalDeviceMemory`] snapshot. Sampling this on a heartbeat
+/// cadence is two Objective-C messages per sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AllocatedReading {
+    pub allocated_bytes: u64,
+    pub recommended_working_set_bytes: u64,
+}
+
+impl AllocatedReading {
+    /// [`ResidencyPressure`] of this reading against an asked cap.
+    #[must_use]
+    pub fn pressure(&self, asked_bytes: u64) -> ResidencyPressure {
+        residency_pressure_for(
+            self.allocated_bytes,
+            self.recommended_working_set_bytes,
+            asked_bytes,
+        )
+    }
+
+    /// Recommended working set minus allocated bytes; `None` when the
+    /// recommendation is unknown (zero). Saturates instead of wrapping.
+    #[must_use]
+    pub fn headroom_bytes(&self) -> Option<i64> {
+        if self.recommended_working_set_bytes == 0 {
+            return None;
+        }
+        let headroom =
+            i128::from(self.recommended_working_set_bytes) - i128::from(self.allocated_bytes);
+        Some(match i64::try_from(headroom) {
+            Ok(headroom) => headroom,
+            Err(_) if headroom < 0 => i64::MIN,
+            Err(_) => i64::MAX,
+        })
+    }
+
+    /// One `[phase-footprint]`-shaped line carrying this reading's Metal
+    /// counters, for a heartbeat sampler to emit verbatim. Values are
+    /// mebibytes with one decimal; unknown halves print `unknown`.
+    #[must_use]
+    pub fn phase_line(&self, phase: &str) -> String {
+        fn mib(bytes: u64) -> String {
+            format!("{:.1}", bytes as f64 / 1_048_576.0)
+        }
+        let recommended = if self.recommended_working_set_bytes == 0 {
+            "unknown".to_string()
+        } else {
+            mib(self.recommended_working_set_bytes)
+        };
+        let headroom = self.headroom_bytes().map_or_else(
+            || "unknown".to_string(),
+            |bytes| format!("{:.1}", bytes as f64 / 1_048_576.0),
+        );
+        format!(
+            "[phase-footprint] phase={phase} metal_allocated_mb={} metal_recommended_mb={recommended} metal_headroom_mb={headroom} pressure={}",
+            mib(self.allocated_bytes),
+            self.pressure(0).label(),
+        )
+    }
+}
+
+/// One tracked residency entry: byte size, keep-until-done pin state, and
+/// the caller's LRU tick of last use.
+#[derive(Clone, Copy, Debug)]
+struct LedgerEntry {
+    bytes: u64,
+    pinned: bool,
+    last_touch: u64,
+}
+
+/// Pure residency bookkeeping: tracks byte totals and keep-until-done pins
+/// per entry id, and proposes eviction candidates under [`High`]
+/// pressure.
+///
+/// Safety contract (the panic this prevents): an entry is a candidate
+/// only while unpinned, and the only transition that unpins is
+/// [`Self::complete`] — the completion point of the command work that
+/// pinned it. So a candidate is never referenced by in-flight GPU work,
+/// and evicting it through the Metal removal APIs (`removeAllocation:` +
+/// `commit`, or `endResidency` on a detached set) cannot fault a running
+/// command. The ledger itself touches no Metal object and never panics:
+/// operations on unknown ids are no-ops returning `false`/`None`, and
+/// totals saturate. Applying a proposal is the caller's step; after a
+/// successful Metal-side removal the caller calls [`Self::unregister`].
+#[derive(Clone, Debug, Default)]
+pub struct ResidencyLedger {
+    entries: BTreeMap<u64, LedgerEntry>,
+    total_bytes: u64,
+}
+
+impl ResidencyLedger {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            total_bytes: 0,
+        }
+    }
+
+    /// Track `id` at `bytes`. Re-registering a live id is refused
+    /// (`false`, nothing changes) so totals cannot double-count.
+    pub fn register(&mut self, id: u64, bytes: u64) -> bool {
+        if self.entries.contains_key(&id) {
+            return false;
+        }
+        self.entries.insert(
+            id,
+            LedgerEntry {
+                bytes,
+                pinned: false,
+                last_touch: 0,
+            },
+        );
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        true
+    }
+
+    /// Pin `id` as referenced by in-flight command work.
+    pub fn pin(&mut self, id: u64) -> bool {
+        match self.entries.get_mut(&id) {
+            Some(entry) => {
+                entry.pinned = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Keep-until-done release: mark `id`'s pinning work complete. Only
+    /// after this may the entry be proposed for eviction.
+    pub fn complete(&mut self, id: u64) -> bool {
+        match self.entries.get_mut(&id) {
+            Some(entry) => {
+                entry.pinned = false;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Stamp `id`'s last-use tick (any monotonic caller counter).
+    pub fn touch(&mut self, id: u64, tick: u64) -> bool {
+        match self.entries.get_mut(&id) {
+            Some(entry) => {
+                entry.last_touch = tick;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Stop tracking `id` (after its Metal-side removal). Returns its
+    /// bytes, or `None` for an unknown id.
+    pub fn unregister(&mut self, id: u64) -> Option<u64> {
+        let entry = self.entries.remove(&id)?;
+        self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+        Some(entry.bytes)
+    }
+
+    #[must_use]
+    pub fn is_pinned(&self, id: u64) -> bool {
+        self.entries.get(&id).is_some_and(|entry| entry.pinned)
+    }
+
+    #[must_use]
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub fn pinned_count(&self) -> usize {
+        self.entries.values().filter(|entry| entry.pinned).count()
+    }
+
+    #[must_use]
+    pub const fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    /// Eviction candidates at `pressure`, least-recently-used first
+    /// (ties by id, for determinism). Empty unless pressure is
+    /// [`ResidencyPressure::High`], and pinned entries are never
+    /// proposed at any pressure. The caller applies removals one at a
+    /// time and re-samples pressure between them, so this list is a
+    /// standing order, not a batch order.
+    #[must_use]
+    pub fn eviction_candidates(&self, pressure: ResidencyPressure) -> Vec<u64> {
+        if pressure != ResidencyPressure::High {
+            return Vec::new();
+        }
+        let mut candidates: Vec<(u64, u64)> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| !entry.pinned)
+            .map(|(&id, entry)| (entry.last_touch, id))
+            .collect();
+        candidates.sort_unstable();
+        candidates.into_iter().map(|(_, id)| id).collect()
+    }
+}
 
 /// Separate device readings. Allocated bytes may also appear in process memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,14 +390,7 @@ impl MetalDeviceMemory {
     /// value instead of ignoring the recommendation entirely.
     #[must_use]
     pub fn budget_bytes(&self, asked_bytes: u64) -> u64 {
-        if self.recommended_working_set_bytes == 0 {
-            return 0;
-        }
-        if asked_bytes == 0 {
-            self.recommended_working_set_bytes
-        } else {
-            self.recommended_working_set_bytes.min(asked_bytes)
-        }
+        budget_for(self.recommended_working_set_bytes, asked_bytes)
     }
 
     /// Target the device should stay under: the effective budget less a
@@ -110,8 +404,27 @@ impl MetalDeviceMemory {
     /// callers that enforce one.
     #[must_use]
     pub fn target_bytes(&self, asked_bytes: u64) -> u64 {
-        let budget = self.budget_bytes(asked_bytes);
-        budget.saturating_sub((budget / 16).max(MIN_WORKING_SET_MARGIN_BYTES))
+        target_for(self.recommended_working_set_bytes, asked_bytes)
+    }
+
+    /// [`ResidencyPressure`] of this snapshot against an asked cap.
+    #[must_use]
+    pub fn pressure(&self, asked_bytes: u64) -> ResidencyPressure {
+        residency_pressure_for(
+            self.allocated_bytes,
+            self.recommended_working_set_bytes,
+            asked_bytes,
+        )
+    }
+
+    /// The lean two-counter view of this snapshot, for periodic sampling
+    /// (see [`AllocatedReading`]).
+    #[must_use]
+    pub const fn allocated_reading(&self) -> AllocatedReading {
+        AllocatedReading {
+            allocated_bytes: self.allocated_bytes,
+            recommended_working_set_bytes: self.recommended_working_set_bytes,
+        }
     }
 
     /// Bytes between the allocated total (plus `grown_bytes` allocated
@@ -193,11 +506,28 @@ impl NativeCompute {
             max_threadgroup_memory_bytes: device.maxThreadgroupMemoryLength() as u64,
         }
     }
+
+    /// Lean allocation reading for periodic footprint sampling: two
+    /// device counters (`currentAllocatedSize`,
+    /// `recommendedMaxWorkingSetSize`) and nothing else, so a heartbeat
+    /// sampler can afford it on a fixed cadence. No allocations or waits
+    /// occur here beyond the two counter reads themselves.
+    #[must_use]
+    pub fn allocated_reading(&self) -> AllocatedReading {
+        let device = self.device();
+        AllocatedReading {
+            allocated_bytes: device.currentAllocatedSize() as u64,
+            recommended_working_set_bytes: device.recommendedMaxWorkingSetSize(),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MetalDeviceMemory, ResidencyAdvice};
+    use super::{
+        AllocatedReading, MetalDeviceMemory, ResidencyAdvice, ResidencyLedger, ResidencyPressure,
+        footprint_sample_due, residency_pressure_for,
+    };
 
     fn snapshot(allocated_bytes: u64, recommended_working_set_bytes: u64) -> MetalDeviceMemory {
         MetalDeviceMemory {
@@ -328,5 +658,169 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pressure_classifies_against_target_with_unknown_and_zero_cases() {
+        let gib = 1u64 << 30;
+        // 16 GiB recommendation -> 15 GiB target; three quarters is exact.
+        let three_quarters = 15 * gib * 3 / 4;
+        assert_eq!(
+            residency_pressure_for(0, 16 * gib, 0),
+            ResidencyPressure::Low
+        );
+        assert_eq!(
+            residency_pressure_for(three_quarters - 1, 16 * gib, 0),
+            ResidencyPressure::Low
+        );
+        assert_eq!(
+            residency_pressure_for(three_quarters, 16 * gib, 0),
+            ResidencyPressure::Elevated
+        );
+        assert_eq!(
+            residency_pressure_for(15 * gib - 1, 16 * gib, 0),
+            ResidencyPressure::Elevated
+        );
+        assert_eq!(
+            residency_pressure_for(15 * gib, 16 * gib, 0),
+            ResidencyPressure::High
+        );
+        assert_eq!(
+            residency_pressure_for(u64::MAX, 16 * gib, 0),
+            ResidencyPressure::High
+        );
+        // Unknown recommendation never classifies, at any allocation.
+        for allocated in [0, 1, u64::MAX] {
+            assert_eq!(
+                residency_pressure_for(allocated, 0, 0),
+                ResidencyPressure::Unknown
+            );
+        }
+        // Saturated zero target (tiny recommendation): any non-zero
+        // allocation is at target; zero stays Low.
+        assert_eq!(
+            residency_pressure_for(1, 128 << 20, 0),
+            ResidencyPressure::High
+        );
+        assert_eq!(
+            residency_pressure_for(0, 128 << 20, 0),
+            ResidencyPressure::Low
+        );
+        // Asked cap lowers the target the pressure derives from.
+        assert_eq!(
+            snapshot(8 * gib, 16 * gib).pressure(8 * gib),
+            ResidencyPressure::High
+        );
+        assert_eq!(ResidencyPressure::High.label(), "high");
+        assert_eq!(ResidencyPressure::Unknown.label(), "unknown");
+    }
+
+    #[test]
+    fn allocated_reading_agrees_with_snapshot_and_formats_phase_line() {
+        let gib = 1u64 << 30;
+        let reading = snapshot(4 * gib, 16 * gib).allocated_reading();
+        assert_eq!(reading.allocated_bytes, 4 * gib);
+        assert_eq!(reading.recommended_working_set_bytes, 16 * gib);
+        assert_eq!(
+            reading.headroom_bytes(),
+            Some(12 * i64::try_from(gib).unwrap())
+        );
+        assert_eq!(reading.pressure(0), ResidencyPressure::Low);
+        assert_eq!(
+            reading.phase_line("heartbeat"),
+            "[phase-footprint] phase=heartbeat metal_allocated_mb=4096.0 \
+             metal_recommended_mb=16384.0 metal_headroom_mb=12288.0 pressure=low"
+        );
+        let unknown = AllocatedReading {
+            allocated_bytes: 1 << 20,
+            recommended_working_set_bytes: 0,
+        };
+        assert_eq!(unknown.headroom_bytes(), None);
+        assert_eq!(unknown.pressure(0), ResidencyPressure::Unknown);
+        let line = unknown.phase_line("heartbeat");
+        assert!(line.contains("metal_recommended_mb=unknown"), "{line}");
+        assert!(line.contains("metal_headroom_mb=unknown"), "{line}");
+        assert!(line.contains("pressure=unknown"), "{line}");
+    }
+
+    #[test]
+    fn footprint_sampling_gate_is_due_at_interval_and_never_backwards() {
+        assert!(!footprint_sample_due(1_000, 1_000, 30_000));
+        assert!(!footprint_sample_due(1_000, 30_999, 30_000));
+        assert!(footprint_sample_due(1_000, 31_000, 30_000));
+        assert!(footprint_sample_due(1_000, 9_999_999, 30_000));
+        assert!(!footprint_sample_due(31_000, 1_000, 30_000));
+        assert!(footprint_sample_due(0, 0, 0));
+    }
+
+    #[test]
+    fn ledger_never_proposes_pinned_entries_and_complete_releases_them() {
+        let mut ledger = ResidencyLedger::new();
+        assert!(ledger.register(1, 100));
+        assert!(ledger.register(2, 200));
+        assert!(ledger.register(3, 300));
+        // Duplicate registration refused; total unchanged.
+        assert!(!ledger.register(1, 999));
+        assert_eq!(ledger.total_bytes(), 600);
+
+        assert!(ledger.pin(2));
+        assert!(ledger.is_pinned(2));
+        assert_eq!(ledger.pinned_count(), 1);
+        // Under High pressure only unpinned entries are proposed, in
+        // registration (touch-0, id) order, never the pinned id 2.
+        assert_eq!(
+            ledger.eviction_candidates(ResidencyPressure::High),
+            vec![1, 3]
+        );
+        // The keep-until-done completion point releases the pin.
+        assert!(ledger.complete(2));
+        assert!(!ledger.is_pinned(2));
+        assert_eq!(
+            ledger.eviction_candidates(ResidencyPressure::High),
+            vec![1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn ledger_proposes_lru_first_and_only_under_high_pressure() {
+        let mut ledger = ResidencyLedger::new();
+        for id in [1, 2, 3] {
+            assert!(ledger.register(id, 10));
+        }
+        assert!(ledger.touch(1, 30));
+        assert!(ledger.touch(2, 10));
+        assert!(ledger.touch(3, 20));
+        assert_eq!(
+            ledger.eviction_candidates(ResidencyPressure::High),
+            vec![2, 3, 1]
+        );
+        for pressure in [
+            ResidencyPressure::Unknown,
+            ResidencyPressure::Low,
+            ResidencyPressure::Elevated,
+        ] {
+            assert!(ledger.eviction_candidates(pressure).is_empty());
+        }
+    }
+
+    #[test]
+    fn ledger_unknown_ids_are_noops_and_totals_saturate() {
+        let mut ledger = ResidencyLedger::new();
+        assert!(!ledger.pin(9));
+        assert!(!ledger.complete(9));
+        assert!(!ledger.touch(9, 1));
+        assert!(!ledger.is_pinned(9));
+        assert_eq!(ledger.unregister(9), None);
+        assert_eq!(ledger.total_bytes(), 0);
+
+        assert!(ledger.register(1, u64::MAX));
+        assert!(ledger.register(2, u64::MAX));
+        // Saturating total, no wrap.
+        assert_eq!(ledger.total_bytes(), u64::MAX);
+        assert_eq!(ledger.unregister(1), Some(u64::MAX));
+        assert_eq!(ledger.total_bytes(), 0);
+        assert_eq!(ledger.entry_count(), 1);
+        assert_eq!(ledger.unregister(2), Some(u64::MAX));
+        assert_eq!(ledger.entry_count(), 0);
     }
 }

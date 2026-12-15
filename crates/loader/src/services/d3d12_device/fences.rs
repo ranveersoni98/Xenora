@@ -639,6 +639,24 @@ impl ServicesState {
             .map(|entry| entry.cells.clone())
             .unwrap_or_default()
     }
+
+    /// Fill `out` with the same cells `scheduler_fence_cell_snapshot`
+    /// returns (`out` is cleared first; its capacity survives, so a
+    /// caller reusing one buffer across turns allocates nothing in
+    /// steady state and no intermediate `Vec` is cloned per turn).
+    /// Same leaf cache lock and retain pruning as the snapshot above.
+    pub(crate) fn fill_scheduler_fence_cell_snapshot(&self, out: &mut Vec<(GraphicsHandle, u64)>) {
+        let graphics = Arc::downgrade(&self.graphics);
+        let mut cache = SCHEDULER_FENCE_CELLS.lock().unwrap();
+        cache.retain(|entry| entry.graphics.upgrade().is_some());
+        out.clear();
+        if let Some(entry) = cache
+            .iter()
+            .find(|entry| std::sync::Weak::ptr_eq(&entry.graphics, &graphics))
+        {
+            out.extend_from_slice(&entry.cells);
+        }
+    }
 }
 
 /// Write every live fence's current completed value into its slot-12

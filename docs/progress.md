@@ -176,7 +176,20 @@ times under the interpreter, so they are not the missing path.
 Open: why entry 1's child header has a non-positive count in
 Xenora (source construction from the delivered `install.dat`
 bytes is the prime suspect; child-header stores are being
-watched next).
+watched next). Child-header stores show the builder
+(`0x142157654`) compacting 0x28-byte records in place; the
+count dword at `0x1c015b5494` is last written by a copy of a
+zeroed source record, and the builder's source buffer is
+static PE `.data` (guest `0x1468f6a52`, length `0x1262` in the
+relevant call), not a guest-file delivery — so entry 1's zero
+count may be faithful to the image, which would put the
+`df7b0ec5` registration after factory time rather than in this
+fill. The type-16 worker's enumerator (case 3,
+`0x144ff08a0`; next-method `0x14074c9c0` → `0x14074c9e0`)
+keys its child availability on a count dword at an
+`[entry+0x10]`-derived holder offset, which reads zero for
+the C entries in Xenora; whether that count is populated by
+a service Xenora answers differently is the next trace.
 
 ## Remaining work
 

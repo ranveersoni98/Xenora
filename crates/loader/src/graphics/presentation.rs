@@ -662,6 +662,39 @@ fn present_overlay_premultiplied() -> bool {
     })
 }
 
+/// Parse a `XENORA_PHOENIX_V36_8_FRAME_CONTENT` value: only an exact
+/// `1` enables the sampled frame-content trace (no trimming, matching
+/// the previous per-present `var_os == "1"` reads).
+fn parse_frame_content_enabled(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// The frame-content trace switch, read once per process and cached
+/// like [`present_overlay_premultiplied`]: the present path previously
+/// re-read the environment twice per present (an allocating, locking
+/// `var_os` each time) for a value operators set before launch. No
+/// test mutates this variable mid-process, unlike
+/// `XENORA_PHOENIX_V36_8_PRESENT_RESOLVE`, whose resolve gate stays a
+/// per-present read for that reason.
+fn frame_content_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_frame_content_enabled(
+            std::env::var_os("XENORA_PHOENIX_V36_8_FRAME_CONTENT")
+                .as_deref()
+                .and_then(|value| value.to_str()),
+        )
+    })
+}
+
+/// Per-present diagnostic sampling cadence shared by the sampled
+/// frame-evidence lines: the first eight presents (the splash window)
+/// and every 120th thereafter. Steady-state presents between samples
+/// pay no formatting or stderr write for those lines.
+fn present_trace_sampled(sequence: u64) -> bool {
+    sequence <= 8 || sequence % 120 == 0
+}
+
 /// Compose RGBA8 planes into one presented frame buffer.
 ///
 /// The base plane is copied verbatim; each overlay is then laid over the
@@ -2055,18 +2088,6 @@ impl GraphicsContext {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
         let device = q.device;
-        let busy = q.phoenix_v36_failed
-            || q.phoenix_v33_failed
-            || self.phoenix_v36_pending(queue)
-            || self.phoenix_v33_pending(queue)
-            || self.frame.pending_on(queue)
-            || self.queues.values().any(|q| {
-                q.in_flight.iter().any(|submission| {
-                    planes
-                        .iter()
-                        .any(|plane| submission.resources.contains(&plane.resource))
-                })
-            });
         // Work still queued on this present's queue (or in flight on a
         // named plane) has not run yet, so the shadow snapshot is stale
         // by construction. Defer the present instead of showing it: the
@@ -2081,6 +2102,11 @@ impl GraphicsContext {
         // work pending is not deferred: its pairs are already paid on
         // the CPU (see `waits.rs`) and the snapshot is the best frame
         // available.
+        // `busy` is exactly the failed-queue flags over this same
+        // pending scan, so the scan (in particular the in-flight
+        // submission walk, the expensive term when a boot draw flood
+        // leaves many submissions in flight) runs once per present
+        // instead of twice.
         let work_pending = self.phoenix_v36_pending(queue)
             || self.phoenix_v33_pending(queue)
             || self.frame.pending_on(queue)
@@ -2091,6 +2117,7 @@ impl GraphicsContext {
                         .any(|plane| submission.resources.contains(&plane.resource))
                 })
             });
+        let busy = q.phoenix_v36_failed || q.phoenix_v33_failed || work_pending;
         // Frame boundary (larp `queue::release_held_at_present`): after the
         // normal drain attempt inside the helper, held ordinary signals
         // force-apply in order even if their waits are unmet, before
@@ -2147,9 +2174,8 @@ impl GraphicsContext {
         // drew the splash quad into both planes in the first two frames
         // and only the strip draw thereafter — is hashed at the snapshot
         // hop instead of reading `sampled-skip` for exactly those frames.
-        let frame_content_sampled = std::env::var_os("XENORA_PHOENIX_V36_8_FRAME_CONTENT")
-            .is_some_and(|v| v == "1")
-            && matches!(self.present_sequence.checked_add(1), Some(seq) if seq <= 8 || seq % 120 == 0);
+        let frame_content_sampled = frame_content_enabled()
+            && matches!(self.present_sequence.checked_add(1), Some(seq) if present_trace_sampled(seq));
         let now = monotonic_nanos();
         // larp selects the base on every guest plane, then shows nothing
         // when that plane's resource is not host-known (`queue::present`).
@@ -2901,14 +2927,14 @@ impl GraphicsContext {
             (snapshots.len() == 1).then_some(snapshots[base_index].handle),
         )?;
         self.phoenix_v36_5_presented_draw |= genuine_draw;
-        if std::env::var_os("XENORA_PHOENIX_V36_8_FRAME_CONTENT").is_some_and(|v| v == "1") {
+        if frame_content_enabled() {
             // Sampled: the serial FNV walk over a 4K frame costs tens of ms
             // on the guest thread (measured in the traced maintainer run).
             // Hash the first eight frames and every 120th frame; skipped
             // frames say so. The first-eight arm matches the snapshot
             // sampling above so the early splash frames are hashed at
             // every hop instead of only at the draw.
-            if seq <= 8 || seq % 120 == 0 {
+            if present_trace_sampled(seq) {
                 let (hash, varied, nonblack) = present_plane_content_stats(&pixels);
                 eprintln!(
                     "[PHOENIX-V36.8-FRAME-CONTENT] hash={hash:016x} varied_pixels={varied} draws={total_draws} nonblack_texels={nonblack} first_texel={:?} strided_level={}",
@@ -2961,7 +2987,7 @@ impl GraphicsContext {
         }
         // Per-present stderr line: sampled like FRAME-CONTENT above so
         // untraced steady-state presenting pays no formatting/IO cost.
-        if seq <= 8 || seq % 120 == 0 {
+        if present_trace_sampled(seq) {
             eprintln!(
                 "[PHOENIX-V36.5-FRAME-EVIDENCE] sequence={seq} genuine_draw={genuine_draw} draws={total_draws} stale_epoch_planes={stale_planes:?}"
             );
@@ -3012,16 +3038,25 @@ impl GraphicsContext {
                 .collect(),
             base_index,
         ));
-        eprintln!(
-            "[PHOENIX-MULTIPLANE-PRESENTED] seq={seq} planes={} requested_planes={requested_plane_count} encoded_planes={} base={base_index} base_guest={} guest={guest_indices:?} selection={selection_rule} size={width}x{height} draws={total_draws}",
-            planes.len(),
-            planes.len(),
-            guest_indices[base_index]
-        );
-        eprintln!(
-            "[PHOENIX-V36.4-PRESENTED] seq={seq} target={:?} size={width}x{height} draws={total_draws}; explicit guest planes",
-            snapshots[base_index].handle
-        );
+        // Sampled on the FRAME-EVIDENCE cadence above: two formatted
+        // stderr writes (with a debug-formatted guest-index list) on
+        // every present cost a stderr lock and a write syscall each on
+        // the guest present thread, which is exactly the thread a boot
+        // draw flood is trying to produce the next frame on. The
+        // sequence numbers stay available on the sampled lines and in
+        // the [fps] buckets.
+        if present_trace_sampled(seq) {
+            eprintln!(
+                "[PHOENIX-MULTIPLANE-PRESENTED] seq={seq} planes={} requested_planes={requested_plane_count} encoded_planes={} base={base_index} base_guest={} guest={guest_indices:?} selection={selection_rule} size={width}x{height} draws={total_draws}",
+                planes.len(),
+                planes.len(),
+                guest_indices[base_index]
+            );
+            eprintln!(
+                "[PHOENIX-V36.4-PRESENTED] seq={seq} target={:?} size={width}x{height} draws={total_draws}; explicit guest planes",
+                snapshots[base_index].handle
+            );
+        }
         for report in observe_presented_plane_levels(seq, &plane_levels) {
             eprintln!(
                 "[PHOENIX-MULTIPLANE-BLACK-TRANSITION] seq={seq} handle={:?} transition_seq={} due_seq={} level_before={} current_level={:?} ring={:?}; plane went non-black to black {} frames earlier",
@@ -5668,6 +5703,33 @@ mod multiplane_present_tests {
         assert!(parse_present_sha256_enabled(Some("false")));
         assert!(!parse_present_sha256_enabled(Some("0")));
         assert!(!parse_present_sha256_enabled(Some(" 0 ")));
+    }
+
+    #[test]
+    fn present_trace_sampling_keeps_first_eight_and_every_120th() {
+        // The sampled diagnostic lines (FRAME-EVIDENCE, FRAME-CONTENT,
+        // MULTIPLANE/V36.4-PRESENTED) share this cadence: hand-derived
+        // boundaries of the first-eight splash window and the 120-step.
+        assert!(present_trace_sampled(1));
+        assert!(present_trace_sampled(8));
+        assert!(!present_trace_sampled(9));
+        assert!(!present_trace_sampled(119));
+        assert!(present_trace_sampled(120));
+        assert!(!present_trace_sampled(121));
+        assert!(present_trace_sampled(240));
+    }
+
+    #[test]
+    fn frame_content_gate_is_exact_one_only() {
+        // Mirrors the previous per-present `var_os == "1"` reads: no
+        // trimming and no other truthy spellings enable the trace.
+        assert!(parse_frame_content_enabled(Some("1")));
+        assert!(!parse_frame_content_enabled(None));
+        assert!(!parse_frame_content_enabled(Some("")));
+        assert!(!parse_frame_content_enabled(Some("0")));
+        assert!(!parse_frame_content_enabled(Some("true")));
+        assert!(!parse_frame_content_enabled(Some(" 1")));
+        assert!(!parse_frame_content_enabled(Some("1 ")));
     }
 
     /// History/latest/returned retention after a swapchain present:

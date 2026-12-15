@@ -903,6 +903,394 @@ impl Emitter<'_> {
         }
     }
 
+    /// Masked x86 shift count into X10, exactly as the shared semantics mask
+    /// it (`x86_exec::shift`/`double_shift`): the low 6 bits at 64-bit
+    /// operands, the low 5 bits below. The count source is 1, CL or imm8.
+    fn shift_count(&mut self, insn: &Insn) {
+        let mask = if insn.size == 8 { 0x3F } else { 0x1F };
+        match insn.encoding {
+            Encoding::RmOne => self.asm.load_imm_64(X10, 1),
+            Encoding::RmCl | Encoding::RmRegCl => {
+                self.load_reg(
+                    X10,
+                    RegOperand {
+                        index: Register::Rcx as u8,
+                        high: false,
+                    },
+                );
+                self.zero_extend(X10, 1);
+                self.asm.load_imm_64(X13, mask);
+                self.asm.and_reg_64(X10, X10, X13);
+            }
+            _ => {
+                self.asm.load_imm_64(X10, insn.imm);
+                self.asm.load_imm_64(X13, mask);
+                self.asm.and_reg_64(X10, X10, X13);
+            }
+        }
+    }
+
+    /// Double-shift source register into X14, zero-extended to the operand
+    /// width (the shared semantics read it at `insn.size`).
+    fn shift_double_source(&mut self, insn: &Insn) {
+        self.load_reg(X14, insn.reg);
+        self.zero_extend(X14, insn.size);
+    }
+
+    /// Left-rotation amount of the (bits+1)-bit RCL/RCR ring into X14:
+    /// `count % (bits + 1)` for RCL, `(bits + 1 - count % (bits + 1)) %
+    /// (bits + 1)` for RCR, matching `x86_exec::shift`. The masked count is
+    /// at most 31 (or 63 at 64-bit), so a bounded number of conditional
+    /// subtracts emitted here reaches the remainder; no division needed.
+    fn shift_ring_amount(&mut self, insn: &Insn, bits: u64) {
+        self.asm.mov_reg_64(X14, X10);
+        let width = bits + 1;
+        let max_count = if insn.size == 8 { 63 } else { 31 };
+        for _ in 0..(max_count / width) {
+            self.asm.load_imm_64(X13, width);
+            self.asm.sub_reg_64(X15, X14, X13);
+            self.asm.cmp_reg_64(X14, X13);
+            self.asm.csel_64(X14, X15, X14, Condition::Cs);
+        }
+        if insn.op == Op::Rcr {
+            self.asm.load_imm_64(X13, width);
+            self.asm.sub_reg_64(X15, X13, X14);
+            self.asm.tst_reg_64(X14, X14);
+            self.asm.csel_64(X14, X15, XZR, Condition::Ne);
+        }
+    }
+
+    /// Shift/rotate/double-shift result into X11. Inputs: X9 = destination
+    /// zero-extended to the operand width, X10 = masked count, X14 = source
+    /// (SHLD/SHRD only), X16 = old CF. A masked count of zero yields the
+    /// destination unchanged, as in the shared semantics (the final CSEL
+    /// also covers the SHLD/SHRD formulas, whose cross-operand term would
+    /// otherwise leak in at count zero through ARM64's modulo-64 shift
+    /// amounts).
+    fn shift_result(&mut self, insn: &Insn, bits: u64) {
+        match insn.op {
+            Op::Shl => self.asm.lslv(X11, X9, X10, true),
+            Op::Shr => self.asm.lsrv(X11, X9, X10, true),
+            Op::Sar => {
+                self.asm.mov_reg_64(X12, X9);
+                self.sign_extend_operand(X12, insn.size);
+                self.asm.asrv(X11, X12, X10, true);
+            }
+            Op::Rol | Op::Ror => {
+                // X12 = count % bits (bits is a power of two). Operating on
+                // the zero-extended 64-bit value and truncating to the
+                // operand width afterwards gives the width-domain rotate,
+                // including the count % bits == 0 identity.
+                self.asm.mov_reg_64(X12, X10);
+                if bits < 64 {
+                    self.asm.load_imm_64(X13, bits - 1);
+                    self.asm.and_reg_64(X12, X12, X13);
+                }
+                self.asm.load_imm_64(X13, bits);
+                self.asm.sub_reg_64(X13, X13, X12);
+                if insn.op == Op::Rol {
+                    self.asm.lslv(X11, X9, X12, true);
+                    self.asm.lsrv(X15, X9, X13, true);
+                } else {
+                    self.asm.lsrv(X11, X9, X12, true);
+                    self.asm.lslv(X15, X9, X13, true);
+                }
+                self.asm.orr_reg_64(X11, X11, X15);
+            }
+            Op::Rcl | Op::Rcr => {
+                // Ring left-rotate by k (see `shift_ring_amount`): the low
+                // bits are dst<<k, dst>>(bits+1-k) and old-CF<<(k-1), the
+                // last term zero at k=0.
+                self.shift_ring_amount(insn, bits);
+                self.asm.lslv(X11, X9, X14, true);
+                // k=64 (RCR by 1 at 64-bit): ARM64 masks the shift amount
+                // to 0, but the ring term dst<<64 has no low bits.
+                self.asm.load_imm_64(X12, 64);
+                self.asm.cmp_reg_64(X14, X12);
+                self.asm.csel_64(X11, XZR, X11, Condition::Cs);
+                self.asm.load_imm_64(X13, bits + 1);
+                self.asm.sub_reg_64(X13, X13, X14);
+                self.asm.lsrv(X15, X9, X13, true);
+                // At bits=64, k=1 the amount is 64, which ARM64 would mask
+                // to 0 (yielding dst) instead of the ring's zero term.
+                self.asm.load_imm_64(X12, 64);
+                self.asm.cmp_reg_64(X13, X12);
+                self.asm.csel_64(X15, XZR, X15, Condition::Cs);
+                self.asm.tst_reg_64(X14, X14);
+                self.asm.csel_64(X15, X15, XZR, Condition::Ne);
+                self.asm.load_imm_64(X13, 1);
+                self.asm.sub_reg_64(X13, X14, X13);
+                self.asm.lslv(X12, X16, X13, true);
+                self.asm.tst_reg_64(X14, X14);
+                self.asm.csel_64(X12, X12, XZR, Condition::Ne);
+                self.asm.orr_reg_64(X11, X11, X15);
+                self.asm.orr_reg_64(X11, X11, X12);
+            }
+            Op::Shld => {
+                self.asm.lslv(X11, X9, X10, true);
+                self.asm.load_imm_64(X13, bits);
+                self.asm.sub_reg_64(X13, X13, X10);
+                self.asm.lsrv(X15, X14, X13, true);
+                self.asm.orr_reg_64(X11, X11, X15);
+                if insn.size == 2 {
+                    // Only 16-bit double shifts can have count > bits: the
+                    // 32-bit pair still fits the 64-bit register.
+                    self.asm.load_imm_64(X13, bits);
+                    self.asm.lslv(X15, X9, X13, true);
+                    self.asm.orr_reg_64(X15, X15, X14);
+                    self.asm.lslv(X15, X15, X10, true);
+                    self.asm.load_imm_64(X13, bits);
+                    self.asm.lsrv(X15, X15, X13, true);
+                    self.asm.load_imm_64(X13, bits);
+                    self.asm.cmp_reg_64(X10, X13);
+                    self.asm.csel_64(X11, X11, X15, Condition::Ls);
+                }
+            }
+            Op::Shrd => {
+                self.asm.lsrv(X11, X9, X10, true);
+                self.asm.load_imm_64(X13, bits);
+                self.asm.sub_reg_64(X13, X13, X10);
+                self.asm.lslv(X15, X14, X13, true);
+                self.asm.orr_reg_64(X11, X11, X15);
+                if insn.size == 2 {
+                    self.asm.load_imm_64(X13, bits);
+                    self.asm.lslv(X15, X14, X13, true);
+                    self.asm.orr_reg_64(X15, X15, X9);
+                    self.asm.lsrv(X15, X15, X10, true);
+                    self.asm.load_imm_64(X13, bits);
+                    self.asm.cmp_reg_64(X10, X13);
+                    self.asm.csel_64(X11, X11, X15, Condition::Ls);
+                }
+            }
+            _ => unreachable!("shift_result runs only for shift/rotate ops"),
+        }
+        self.asm.tst_reg_64(X10, X10);
+        self.asm.csel_64(X11, X11, X9, Condition::Ne);
+        self.zero_extend(X11, insn.size);
+    }
+
+    /// Store the flags a shift writes, mirroring `x86_exec::shift` and
+    /// `double_shift` on the defined flags only. Inputs as in
+    /// [`Self::shift_result`], plus X11 = masked result and X17 = old OF
+    /// (loaded when OF is live). The caller guarantees a nonzero masked
+    /// count, so no store here needs its own count check except OF (only
+    /// defined at count one) and the 16-bit double-shift count>bits case,
+    /// which writes no flags at all. AF is never written by a shift.
+    /// `flags_written` stays 0 for this family in `x86_table`, so block
+    /// liveness keeps earlier flag writers live across a shift: that is
+    /// the safe conservative choice precisely because a zero masked count
+    /// writes nothing, and this routine's own stores are gated on the
+    /// runtime count instead.
+    fn shift_flags(&mut self, insn: &Insn, bits: u64, live: u8) {
+        let double = matches!(insn.op, Op::Shld | Op::Shrd);
+        let mut skip_all = None;
+        if double && insn.size == 2 {
+            self.asm.load_imm_64(X13, bits);
+            self.asm.cmp_reg_64(X10, X13);
+            skip_all = Some(self.asm.current_offset());
+            self.asm.b_cond(Condition::Hi, 0);
+        }
+        if live & (CF_BIT | OF_BIT) != 0 {
+            match insn.op {
+                Op::Shl => {
+                    self.asm.load_imm_64(X13, bits);
+                    self.asm.sub_reg_64(X13, X13, X10);
+                    self.asm.lsrv(X12, X9, X13, true);
+                    self.asm.load_imm_64(X13, 1);
+                    self.asm.and_reg_64(X12, X12, X13);
+                    self.asm.load_imm_64(X13, bits);
+                    self.asm.cmp_reg_64(X10, X13);
+                    self.asm.csel_64(X12, X16, X12, Condition::Cs);
+                }
+                Op::Shr => {
+                    self.asm.load_imm_64(X13, 1);
+                    self.asm.sub_reg_64(X13, X10, X13);
+                    self.asm.lsrv(X12, X9, X13, true);
+                    self.asm.load_imm_64(X13, 1);
+                    self.asm.and_reg_64(X12, X12, X13);
+                    self.asm.load_imm_64(X13, bits);
+                    self.asm.cmp_reg_64(X10, X13);
+                    self.asm.csel_64(X12, X16, X12, Condition::Cs);
+                }
+                Op::Sar => {
+                    self.asm.mov_reg_64(X14, X9);
+                    self.sign_extend_operand(X14, insn.size);
+                    self.asm.load_imm_64(X13, 1);
+                    self.asm.sub_reg_64(X13, X10, X13);
+                    self.asm.lsrv(X12, X14, X13, true);
+                    self.asm.load_imm_64(X13, 1);
+                    self.asm.and_reg_64(X12, X12, X13);
+                }
+                Op::Rol => {
+                    self.asm.load_imm_64(X13, 1);
+                    self.asm.and_reg_64(X12, X11, X13);
+                }
+                Op::Ror => {
+                    self.asm.load_imm_64(X13, bits - 1);
+                    self.asm.lsrv(X12, X11, X13, true);
+                    self.asm.load_imm_64(X13, 1);
+                    self.asm.and_reg_64(X12, X12, X13);
+                }
+                Op::Rcl | Op::Rcr => {
+                    self.shift_ring_amount(insn, bits);
+                    self.asm.load_imm_64(X13, bits);
+                    self.asm.sub_reg_64(X13, X13, X14);
+                    self.asm.lsrv(X12, X9, X13, true);
+                    self.asm.load_imm_64(X13, 1);
+                    self.asm.and_reg_64(X12, X12, X13);
+                    self.asm.tst_reg_64(X14, X14);
+                    self.asm.csel_64(X12, X16, X12, Condition::Eq);
+                }
+                Op::Shld => {
+                    self.asm.load_imm_64(X13, bits);
+                    self.asm.sub_reg_64(X13, X13, X10);
+                    self.asm.lsrv(X12, X9, X13, true);
+                    self.asm.load_imm_64(X13, 1);
+                    self.asm.and_reg_64(X12, X12, X13);
+                }
+                Op::Shrd => {
+                    self.asm.load_imm_64(X13, 1);
+                    self.asm.sub_reg_64(X13, X10, X13);
+                    self.asm.lsrv(X12, X9, X13, true);
+                    self.asm.load_imm_64(X13, 1);
+                    self.asm.and_reg_64(X12, X12, X13);
+                }
+                _ => unreachable!("shift_flags runs only for shift/rotate ops"),
+            }
+            if live & CF_BIT != 0 {
+                self.asm.strb_uoff(X12, X19, CF);
+            }
+        }
+        if matches!(
+            insn.op,
+            Op::Shl | Op::Shr | Op::Sar | Op::Shld | Op::Shrd
+        ) {
+            if live & ZF_BIT != 0 {
+                self.asm.cmp_reg_64(X11, XZR);
+                self.asm.cset_32(X13, Condition::Eq);
+                self.asm.strb_uoff(X13, X19, ZF);
+            }
+            if live & SF_BIT != 0 {
+                if insn.size == 8 {
+                    self.asm.tst_reg_64(X11, X11);
+                    self.asm.cset_32(X13, Condition::Mi);
+                } else {
+                    self.asm.ubfx_bit_32(X13, X11, (bits - 1) as u8);
+                }
+                self.asm.strb_uoff(X13, X19, SF);
+            }
+            if live & PF_BIT != 0 {
+                self.asm.eor_lsr_32(X13, X11, X11, 4);
+                self.asm.eor_lsr_32(X13, X13, X13, 2);
+                self.asm.eor_lsr_32(X13, X13, X13, 1);
+                self.asm.load_imm_64(X14, 1);
+                self.asm.bic_reg_32(X13, X14, X13);
+                self.asm.strb_uoff(X13, X19, PF);
+            }
+        }
+        if live & OF_BIT != 0 {
+            match insn.op {
+                Op::Sar => self.asm.mov_reg_64(X13, XZR),
+                Op::Shl | Op::Rol | Op::Rcl => {
+                    self.asm.load_imm_64(X14, bits - 1);
+                    self.asm.lsrv(X13, X11, X14, true);
+                    self.asm.load_imm_64(X14, 1);
+                    self.asm.and_reg_64(X13, X13, X14);
+                    self.asm.eor_reg_64(X13, X13, X12);
+                }
+                Op::Shr => {
+                    self.asm.load_imm_64(X14, bits - 1);
+                    self.asm.lsrv(X13, X9, X14, true);
+                    self.asm.load_imm_64(X14, 1);
+                    self.asm.and_reg_64(X13, X13, X14);
+                }
+                Op::Ror | Op::Rcr => {
+                    self.asm.load_imm_64(X14, bits - 1);
+                    self.asm.lsrv(X13, X11, X14, true);
+                    self.asm.load_imm_64(X15, bits - 2);
+                    self.asm.lsrv(X15, X11, X15, true);
+                    self.asm.load_imm_64(X14, 1);
+                    self.asm.and_reg_64(X13, X13, X14);
+                    self.asm.and_reg_64(X15, X15, X14);
+                    self.asm.eor_reg_64(X13, X13, X15);
+                }
+                Op::Shld | Op::Shrd => {
+                    self.asm.load_imm_64(X14, bits - 1);
+                    self.asm.lsrv(X13, X11, X14, true);
+                    self.asm.lsrv(X15, X9, X14, true);
+                    self.asm.load_imm_64(X14, 1);
+                    self.asm.and_reg_64(X13, X13, X14);
+                    self.asm.and_reg_64(X15, X15, X14);
+                    self.asm.eor_reg_64(X13, X13, X15);
+                }
+                _ => unreachable!("shift_flags runs only for shift/rotate ops"),
+            }
+            self.asm.load_imm_64(X14, 1);
+            self.asm.cmp_reg_64(X10, X14);
+            self.asm.csel_64(X13, X13, X17, Condition::Eq);
+            self.asm.strb_uoff(X13, X19, OF);
+        }
+        if let Some(skip) = skip_all {
+            let end = self.asm.current_offset();
+            self.asm.patch_b_cond(skip, Condition::Hi, end as i32 - skip as i32);
+        }
+    }
+
+    /// Lower SHL/SHR/SAR/ROL/ROR/RCL/RCR/SHLD/SHRD. Register destinations
+    /// compute the result and flags, then store once. A memory destination
+    /// keeps the old value in X21 across the store helper and recomputes
+    /// the flags afterwards (the `alu` pattern), so a faulting store or
+    /// load leaves destination and flags unchanged, exactly as the shared
+    /// semantics commit them. The count, double-shift source and old
+    /// CF/OF bytes are re-read after the store: the helper cannot change
+    /// guest registers or the not-yet-stored flags. A zero masked count
+    /// still stores the destination back (the shared semantics'
+    /// permission check and 32-bit zero-extension) and writes no flags.
+    fn shift_rotate(&mut self, insn: &Insn, completed: usize, live: u8) {
+        let bits = 8 * u64::from(insn.size);
+        let double = matches!(insn.op, Op::Shld | Op::Shrd);
+        self.load_rm(X9, insn, completed);
+        self.zero_extend(X9, insn.size);
+        if double {
+            self.shift_double_source(insn);
+        }
+        self.shift_count(insn);
+        self.asm.ldrb_uoff(X16, X19, CF);
+        if live & OF_BIT != 0 {
+            self.asm.ldrb_uoff(X17, X19, OF);
+        }
+        if insn.memory().is_some() {
+            self.asm.mov_reg_64(X21, X9);
+            self.shift_result(insn, bits);
+            self.store_rm(insn, X11, completed);
+            self.asm.mov_reg_64(X9, X21);
+            if double {
+                self.shift_double_source(insn);
+            }
+            self.shift_count(insn);
+            self.asm.ldrb_uoff(X16, X19, CF);
+            if live & OF_BIT != 0 {
+                self.asm.ldrb_uoff(X17, X19, OF);
+            }
+            let skip_flags = self.asm.current_offset();
+            self.asm.cbz_64(X10, 0);
+            self.shift_result(insn, bits);
+            self.shift_flags(insn, bits, live);
+            let end = self.asm.current_offset();
+            self.asm
+                .patch_cbz_64(skip_flags, X10, end as i32 - skip_flags as i32);
+        } else {
+            self.shift_result(insn, bits);
+            let skip_flags = self.asm.current_offset();
+            self.asm.cbz_64(X10, 0);
+            self.shift_flags(insn, bits, live);
+            let end = self.asm.current_offset();
+            self.asm
+                .patch_cbz_64(skip_flags, X10, end as i32 - skip_flags as i32);
+            self.store_rm(insn, X11, completed);
+        }
+    }
+
     /// Load a 16-byte memory operand into X0 (low) and X1 (high).
     fn load_wide(&mut self, insn: &Insn, operand: &MemOperand, completed: usize) {
         self.effective_address(operand, true);
@@ -2014,6 +2402,8 @@ impl Emitter<'_> {
                 self.asm.mvn_64(X11, X9);
                 self.store_rm(insn, X11, completed);
             }
+            Op::Shl | Op::Shr | Op::Sar | Op::Rol | Op::Ror | Op::Rcl | Op::Rcr | Op::Shld
+            | Op::Shrd => self.shift_rotate(insn, completed, live),
             Op::Mul | Op::Imul | Op::Imul2 => self.mul(insn, completed, live),
             Op::Cmpxchg => self.cmpxchg(insn, completed, live),
             Op::Mov => match insn.encoding {

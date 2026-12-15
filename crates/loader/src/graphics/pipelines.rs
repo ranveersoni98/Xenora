@@ -36,40 +36,158 @@ fn mrt_seed_take(size: usize) -> Vec<u8> {
     seed
 }
 
-/// Serialize first-time pipeline compilation process-wide.
+/// Bound first-time pipeline compilation process-wide, narrowly.
 ///
-/// The compiler callbacks installed on `GraphicsContext` are `Arc<Fn>`
-/// shared across worker lanes, and the native backends behind them do
-/// Metal shader conversion / PSO preparation. the Wine reference launcher PR #24
-/// (sahib453/the Wine reference launcher) measured the parallel form of that work: handing
-/// ~3000 early pipelines to workers at once made the Metal Shader
-/// Converter return damaged libraries, with ~1150 pipelines refused
-/// (`Failed to materializeAll`, unlowered `air.sample_`) and a black
-/// screen; one conversion at a time brought refused pipelines to 0.
-/// Xenora's callbacks have no such exclusion, so every innermost
-/// compiler invocation in this file runs under this gate. It is a
-/// plain `Mutex`, deliberately not per-key: the corruption came from
-/// concurrent conversions of *different* pipelines, which a per-key
-/// lock would still allow. The gate is non-reentrant — a compiler
-/// callback must not create a pipeline on the same thread.
-/// `XENORA_PSO_SERIAL_COMPILE=0` restores parallel compilation.
-static PSO_COMPILE_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static PSO_COMPILE_SERIAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+/// History: this was a plain serial `Mutex` around every compiler
+/// callback. the Wine reference launcher PR #24 (sahib453/the Wine reference launcher) measured the parallel
+/// form of Metal shader conversion: handing ~3000 early pipelines to
+/// workers at once made the Metal Shader Converter return damaged
+/// libraries, with ~1150 pipelines refused (`Failed to materializeAll`,
+/// unlowered `air.sample_`) and a black screen; one conversion at a
+/// time brought refused pipelines to 0.
+///
+/// The split now applied here is based on what each callback actually
+/// does (verified at the install sites in the runner): five of the six
+/// gated invocations in this file run only the pure-CPU RDNA→MSL
+/// translation in `xenora-shader` (decode/lift/emit over owned inputs;
+/// its translation cache is a `Mutex` held only for lookup/insert, never
+/// across a compile). That work is parallel-safe by construction and
+/// is now bounded-parallel instead of serialized. The sixth (the V43
+/// stage compiler) additionally prepares a Metal pipeline; its
+/// Metal-touching phases keep their fail-closed serialization inside
+/// `xenora-metal` — `newLibraryWithSource` on a library-cache miss
+/// runs under a serial gate (`with_serial_library_compile` in
+/// `archive.rs`, the converter-analogue call), archive searches hold
+/// the per-shard lock, archive hits probe unthrottled, and miss builds
+/// take a bounded semaphore. Parallel-safety of concurrent
+/// `newLibraryWithSource` is *not* claimed from code reading alone;
+/// that is why it stays serial on miss regardless of the permits here.
+///
+/// Environment (`XENORA_PSO_SERIAL_COMPILE`, latched on first use):
+/// unset/other = bounded (permits below); `1` = the legacy fully
+/// serial gate (one permit); `0` = the legacy unbounded parallel path
+/// (also disables the Metal-side serial library gate). The bounded
+/// override is `XENORA_PSO_COMPILE_PARALLELISM` (1..=16; anything else
+/// falls back to the default formula). The gate is non-reentrant — a
+/// compiler callback must not create a pipeline on the same thread.
+const PSO_COMPILE_PERMIT_MAX: usize = 16;
 
-fn pso_compile_is_serial() -> bool {
-    *PSO_COMPILE_SERIAL
-        .get_or_init(|| std::env::var_os("XENORA_PSO_SERIAL_COMPILE").is_none_or(|v| v != "0"))
+/// Pure permits table for the PSO compile semaphore, factored out of
+/// the environment read so tests can pin it. Mirrors the prewarm pool's
+/// worker-count formula (`slot86_prewarm_worker_count_for` in
+/// `pso.rs`: `min(parallelism - 2, 6)`, floor 2) so the compile bounds
+/// downstream of the pool do not strangle a pool sized for six.
+fn pso_compile_permits_for(
+    serial: Option<&str>,
+    override_env: Option<&str>,
+    parallelism: usize,
+) -> usize {
+    match serial {
+        Some("0") => usize::MAX,
+        Some("1") => 1,
+        _ => match override_env.and_then(|value| value.parse::<usize>().ok()) {
+            Some(permits @ 1..=PSO_COMPILE_PERMIT_MAX) => permits,
+            _ => parallelism.saturating_sub(2).clamp(2, 6),
+        },
+    }
 }
 
-fn with_serial_pso_compile<T>(compile: impl FnOnce() -> T) -> T {
-    if !pso_compile_is_serial() {
-        return compile();
+fn pso_compile_permits() -> usize {
+    static PERMITS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PERMITS.get_or_init(|| {
+        let parallelism = std::thread::available_parallelism()
+            .map_or(2, |count| count.get());
+        pso_compile_permits_for(
+            std::env::var("XENORA_PSO_SERIAL_COMPILE").ok().as_deref(),
+            std::env::var("XENORA_PSO_COMPILE_PARALLELISM")
+                .ok()
+                .as_deref(),
+            parallelism,
+        )
+    })
+}
+
+/// Counting semaphore bounding concurrent compiler-callback runs.
+/// `usize::MAX` permits means unbounded (acquire never blocks).
+struct PsoCompileSemaphore {
+    available: std::sync::Mutex<usize>,
+    released: std::sync::Condvar,
+    unbounded: bool,
+}
+
+struct PsoCompilePermit<'a> {
+    semaphore: Option<&'a PsoCompileSemaphore>,
+}
+
+impl PsoCompileSemaphore {
+    fn new(permits: usize) -> Self {
+        Self {
+            available: std::sync::Mutex::new(if permits == usize::MAX {
+                0
+            } else {
+                permits
+            }),
+            released: std::sync::Condvar::new(),
+            unbounded: permits == usize::MAX,
+        }
     }
-    // Recover from poisoning instead of falling back to parallel
-    // compilation: a panicked compile must not reopen the race.
-    let _guard = PSO_COMPILE_GATE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    fn acquire(&self) -> PsoCompilePermit<'_> {
+        if self.unbounded {
+            return PsoCompilePermit { semaphore: None };
+        }
+        let mut available = self
+            .available
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *available == 0 {
+            available = self
+                .released
+                .wait(available)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *available -= 1;
+        PsoCompilePermit {
+            semaphore: Some(self),
+        }
+    }
+
+    #[cfg(test)]
+    fn available(&self) -> usize {
+        *self
+            .available
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl Drop for PsoCompilePermit<'_> {
+    fn drop(&mut self) {
+        if let Some(semaphore) = self.semaphore {
+            let mut available = semaphore
+                .available
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *available += 1;
+            drop(available);
+            semaphore.released.notify_one();
+        }
+    }
+}
+
+static PSO_COMPILE_SEMAPHORE: std::sync::OnceLock<PsoCompileSemaphore> =
+    std::sync::OnceLock::new();
+
+fn pso_compile_semaphore() -> &'static PsoCompileSemaphore {
+    PSO_COMPILE_SEMAPHORE.get_or_init(|| PsoCompileSemaphore::new(pso_compile_permits()))
+}
+
+/// Runs one compiler-callback invocation under the bounded PSO compile
+/// semaphore (see the gate note above). Poison recovers into the
+/// semaphore instead of falling back to unbounded compilation: a
+/// panicked compile must not reopen the race.
+fn with_bounded_pso_compile<T>(compile: impl FnOnce() -> T) -> T {
+    let _permit = pso_compile_semaphore().acquire();
     compile()
 }
 
@@ -2040,8 +2158,8 @@ impl GraphicsContext {
             && !spec.abi.vertex_buffers.is_empty()
         {
             // The v44 compiler lives in another module and does not take
-            // the gate itself, so serialize the whole creation here.
-            let result = with_serial_pso_compile(|| {
+            // the gate itself, so bound the whole creation here.
+            let result = with_bounded_pso_compile(|| {
                 self.phoenix_v44_create_numeric(
                     device,
                     vertex,
@@ -2243,7 +2361,7 @@ impl GraphicsContext {
                     .ok_or(GraphicsError::InvalidDescriptor)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let compiled = with_serial_pso_compile(|| {
+        let compiled = with_bounded_pso_compile(|| {
             compiler(vertex, pixel, &attachments, spec.depth_format, topology)
         })?;
         let exact_descriptor = compiled
@@ -2326,7 +2444,7 @@ impl GraphicsContext {
         let active = if compiled.prepared.is_none() && compiled.prepared_desc.is_none() {
             let compiler = self.phoenix_v36_graphics_compiler.as_ref()
                 .ok_or(GraphicsError::NativeMetalRequired)?;
-            rebuilt = with_serial_pso_compile(|| {
+            rebuilt = with_bounded_pso_compile(|| {
                 compiler(&plan.code, &plan.pixel_code, &plan.attachments, plan.depth_format, plan.topology)
             })?;
             if rebuilt.msl != compiled.msl || rebuilt.prepared.is_none() {
@@ -3029,7 +3147,7 @@ impl GraphicsContext {
         let vs_code = Self::parse_xr2s_container(vs_container, 0)?;
         let ps_code = Self::parse_xr2s_container(ps_container, 1)?;
         let compiled = if let Some(compiler) = &self.rdna2_compiler {
-            Some(with_serial_pso_compile(|| compiler(vs_code, ps_code))?)
+            Some(with_bounded_pso_compile(|| compiler(vs_code, ps_code))?)
         } else if self.backend_id == GraphicsBackendId::MetalNative {
             return Err(GraphicsError::NativeMetalRequired);
         } else {
@@ -3085,7 +3203,7 @@ impl GraphicsContext {
             .ok_or(GraphicsError::Unsupported(
                 "no explicit-ABI RDNA2 pipeline compiler is configured",
             ))?;
-        let compiled = with_serial_pso_compile(|| compiler(vertex_code, pixel_code, abi))?;
+        let compiled = with_bounded_pso_compile(|| compiler(vertex_code, pixel_code, abi))?;
         let handle = self.allocate_handle();
         self.rdna2_pipelines.insert(
             handle,
@@ -3328,7 +3446,7 @@ impl GraphicsContext {
             .map_err(GraphicsError::Unsupported)?;
         let p = xenora_shader::phoenix_v33b_graphics_code(pixel, ps.wave32)
             .map_err(GraphicsError::Unsupported)?;
-        let compiled = with_serial_pso_compile(|| compiler(v, p, &va, &pa))?;
+        let compiled = with_bounded_pso_compile(|| compiler(v, p, &va, &pa))?;
         if compiled.prepared.is_none() {
             return Err(GraphicsError::NativeMetalRequired);
         }
@@ -3679,33 +3797,54 @@ mod pipeline_snapshot_tests {
     }
 
     #[test]
-    fn serial_pso_compile_gate_admits_one_compile_at_a_time() {
+    fn pso_compile_permits_for_table() {
+        // Legacy kill switches dominate any override.
+        assert_eq!(pso_compile_permits_for(Some("0"), None, 8), usize::MAX);
+        assert_eq!(pso_compile_permits_for(Some("0"), Some("3"), 8), usize::MAX);
+        assert_eq!(pso_compile_permits_for(Some("1"), None, 8), 1);
+        assert_eq!(pso_compile_permits_for(Some("1"), Some("3"), 8), 1);
+        // Bounded default mirrors the prewarm pool formula
+        // `clamp(parallelism - 2, 2, 6)`.
+        assert_eq!(pso_compile_permits_for(None, None, 0), 2);
+        assert_eq!(pso_compile_permits_for(None, None, 2), 2);
+        assert_eq!(pso_compile_permits_for(None, None, 4), 2);
+        assert_eq!(pso_compile_permits_for(None, None, 7), 5);
+        assert_eq!(pso_compile_permits_for(None, None, 8), 6);
+        assert_eq!(pso_compile_permits_for(None, None, 16), 6);
+        // Explicit override inside its clamp; out-of-clamp/unparseable
+        // falls back to the formula, never to zero.
+        assert_eq!(pso_compile_permits_for(None, Some("3"), 8), 3);
+        assert_eq!(pso_compile_permits_for(None, Some("16"), 8), 16);
+        assert_eq!(pso_compile_permits_for(None, Some("0"), 8), 6);
+        assert_eq!(pso_compile_permits_for(None, Some("999"), 8), 6);
+        assert_eq!(pso_compile_permits_for(None, Some("many"), 8), 6);
+    }
+
+    #[test]
+    fn bounded_pso_compile_gate_bounds_concurrency_and_returns_permits() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        // Default is serial; the OnceLock may already be initialized by
-        // another test in this process, so only assert when serial.
-        if !pso_compile_is_serial() {
-            return;
-        }
+
+        let semaphore = Arc::new(PsoCompileSemaphore::new(3));
         let in_flight = Arc::new(AtomicUsize::new(0));
         let max_in_flight = Arc::new(AtomicUsize::new(0));
         let completed = Arc::new(AtomicUsize::new(0));
         let workers: Vec<_> = (0..8)
             .map(|_| {
+                let semaphore = Arc::clone(&semaphore);
                 let in_flight = Arc::clone(&in_flight);
                 let max_in_flight = Arc::clone(&max_in_flight);
                 let completed = Arc::clone(&completed);
                 std::thread::spawn(move || {
-                    with_serial_pso_compile(|| {
-                        let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-                        max_in_flight.fetch_max(now, Ordering::SeqCst);
-                        // Widen the race window: without the gate these
-                        // spins overlap and max_in_flight exceeds 1.
-                        for _ in 0..20_000 {
-                            std::hint::spin_loop();
-                        }
-                        in_flight.fetch_sub(1, Ordering::SeqCst);
-                        completed.fetch_add(1, Ordering::SeqCst);
-                    });
+                    let _permit = semaphore.acquire();
+                    let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_in_flight.fetch_max(now, Ordering::SeqCst);
+                    // Widen the race window: without the bound these
+                    // spins overlap past the permit count.
+                    for _ in 0..20_000 {
+                        std::hint::spin_loop();
+                    }
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    completed.fetch_add(1, Ordering::SeqCst);
                 })
             })
             .collect();
@@ -3713,11 +3852,16 @@ mod pipeline_snapshot_tests {
             worker.join().unwrap();
         }
         assert_eq!(completed.load(Ordering::SeqCst), 8);
-        assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
-        // Values and errors pass through the gate unchanged.
-        assert_eq!(with_serial_pso_compile(|| 42), 42);
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) <= 3,
+            "gate admitted more compiles than its permits"
+        );
+        assert_eq!(semaphore.available(), 3, "every permit was returned");
+        // Values and errors pass through the process gate unchanged
+        // (whatever permits this test process latched).
+        assert_eq!(with_bounded_pso_compile(|| 42), 42);
         let err: Result<(), GraphicsError> =
-            with_serial_pso_compile(|| Err(GraphicsError::InvalidDescriptor));
+            with_bounded_pso_compile(|| Err(GraphicsError::InvalidDescriptor));
         assert!(matches!(err, Err(GraphicsError::InvalidDescriptor)));
     }
 }

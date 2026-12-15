@@ -40,10 +40,16 @@
 //! drained callback finishes and the queue is empty but escape workers
 //! still run, the drain task parks (`GuestBlocked`, frame restored by
 //! the import dispatcher) and retries instead of returning early. The
-//! hatch does not rescue a callback that waits on its own object's
-//! callback completion (`WaitForThreadpool*Callbacks` from inside a
-//! callback of the same object waits for itself on any pool), nor a
-//! chain needing more concurrent escape workers than the bound. A
+//! hatch does not rescue a chain needing more concurrent escape
+//! workers than the bound. A callback that waits on its own object's
+//! callbacks is handled separately: the wait-entry checks exclude the
+//! calling thread's own live instances of that object from the
+//! associated count (`associated_excluding_self`), so the latch shape
+//! whose producer runs at the end of the waiting callback cannot park
+//! on its own association forever. (On Windows this wait from inside
+//! a callback deadlocks unless the callback first disassociates; the
+//! exclusion matches the reference behaviour the title's job latch
+//! relies on.) A
 //! callback that first calls `DisassociateCurrentThreadFromCallback`
 //! is the documented exception: the pool considers it complete for
 //! `WaitForThreadpool*Callbacks` purposes while it still runs, so
@@ -324,6 +330,31 @@ impl ThreadpoolState {
             CallbackObject::Timer(id) => self.finish_timer(id, now),
             CallbackObject::Wait(id) => self.finish_wait(id),
         }
+    }
+
+    /// Associated count for `object` excluding the calling thread's own
+    /// live associated instances of it. A callback that waits on its own
+    /// object's callbacks would otherwise park on its own association
+    /// forever, stranding every completion behind it — the guest job
+    /// latch shape (its producer runs at the end of the waiting
+    /// callback). Nested same-object instances on this thread each
+    /// contribute one association, so all of them are excluded.
+    fn associated_excluding_self(
+        &self,
+        teb: u64,
+        object: CallbackObject,
+        total: u32,
+    ) -> u32 {
+        let own = self
+            .callback_instances
+            .get(&teb)
+            .map_or(0, |stack| {
+                stack
+                    .iter()
+                    .filter(|instance| instance.object == object && instance.associated)
+                    .count()
+            });
+        total.saturating_sub(own as u32)
     }
 
     /// TEBs of threads currently draining `object` inline: threads with a
@@ -1143,6 +1174,10 @@ fn start_work_wait(
         .works
         .get(&work)
         .map_or((0, 0), |work| (work.pending, work.associated));
+    // Self-exclusion: a callback waiting on its own object must not
+    // park on its own association (see `associated_excluding_self`).
+    let associated =
+        tp.associated_excluding_self(teb, CallbackObject::Work(work), associated);
     if associated > 0 {
         // Associated callbacks (pool workers spawned by the pump, or
         // another waiter draining inline) own this object's callbacks
@@ -1309,11 +1344,15 @@ fn start_timer_wait(
         // idempotent cancellation, then returns once drained.
         tp.cancel_timer_pending(timer);
     }
-    if tp
-        .timers
-        .get(&timer)
-        .is_some_and(|timer| timer.associated > 0)
-    {
+    // Self-exclusion: a callback waiting on its own timer must not
+    // park on its own association (see `associated_excluding_self`).
+    let associated = tp
+        .associated_excluding_self(
+            teb,
+            CallbackObject::Timer(timer),
+            tp.timers.get(&timer).map_or(0, |timer| timer.associated),
+        );
+    if associated > 0 {
         // An associated pool worker (or another waiter) owns the
         // callbacks; block and retry instead of draining inline beside
         // them. A disassociated callback does not hold the wait.
@@ -1363,10 +1402,11 @@ fn start_timer_wait(
         });
     }
     let deadline = tp.any_timer_due(timer, now);
-    let associated = tp
-        .timers
-        .get(&timer)
-        .is_some_and(|timer| timer.associated != 0);
+    let associated = tp.associated_excluding_self(
+        teb,
+        CallbackObject::Timer(timer),
+        tp.timers.get(&timer).map_or(0, |timer| timer.associated),
+    ) != 0;
     drop(tp);
     if deadline.is_some() || associated {
         let deadline = deadline.unwrap_or_else(|| now.saturating_add(TICKS_PER_MILLI));
@@ -1484,7 +1524,14 @@ fn start_wait_wait(
         // again and the wait returns once the associated count is 0.
         tp.cancel_wait_pending(wait);
     }
-    if tp.waits.get(&wait).is_some_and(|wait| wait.associated > 0) {
+    // Self-exclusion: a callback waiting on its own wait object must
+    // not park on its own association (see `associated_excluding_self`).
+    let associated = tp.associated_excluding_self(
+        teb,
+        CallbackObject::Wait(wait),
+        tp.waits.get(&wait).map_or(0, |wait| wait.associated),
+    );
+    if associated > 0 {
         let now = state.clock.performance_count();
         let poll_deadline = tp
             .wait_deadline(wait, now)
@@ -1534,7 +1581,11 @@ fn start_wait_wait(
     let now = state.clock.performance_count();
     let deadline = tp.wait_deadline(wait, now);
     let has_pending = tp.waits.get(&wait).is_some_and(|w| w.pending > 0);
-    let associated = tp.waits.get(&wait).is_some_and(|w| w.associated != 0);
+    let associated = tp.associated_excluding_self(
+        teb,
+        CallbackObject::Wait(wait),
+        tp.waits.get(&wait).map_or(0, |w| w.associated),
+    ) != 0;
     drop(tp);
     if has_pending || associated {
         let poll_deadline = deadline.or_else(|| Some(now.saturating_add(TICKS_PER_MILLI)));
@@ -2633,6 +2684,40 @@ mod tests {
     }
 
     #[test]
+    fn callback_waiting_on_own_work_object_does_not_self_deadlock() {
+        let (state, mut memory, _main_id) = attached_state();
+        let work = create_and_submit(&state, 1);
+
+        // The waiter drains the only callback inline; its instance is
+        // now associated with the work object on this thread.
+        let CallbackStart::Call { mut task, .. } =
+            start_work_wait(&state, &work_args(work, false), MAIN_TEB).unwrap()
+        else {
+            panic!("waiter should begin the callback inline");
+        };
+        {
+            let tp = state.threadpool().lock().unwrap();
+            let object = tp.works.get(&work).unwrap();
+            assert_eq!((object.pending, object.associated), (0, 1));
+        }
+
+        // From inside that callback, waiting on the same object must
+        // not park on its own association: with nothing pending the
+        // wait returns at once instead of deadlocking the latch.
+        assert!(matches!(
+            start_work_wait(&state, &work_args(work, false), MAIN_TEB),
+            Ok(CallbackStart::Return(0))
+        ));
+
+        // Ending the callback then completes the outer wait normally.
+        assert!(matches!(
+            task.resume(0, MAIN_TEB, &mut memory).unwrap(),
+            CallbackStep::Return(0)
+        ));
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
     fn pump_does_not_spawn_work_a_waiter_is_draining_inline() {
         let (state, mut memory, _main_id) = attached_state();
         let work = create_and_submit(&state, 2);
@@ -3406,11 +3491,14 @@ mod tests {
         state.detach_scheduler(&mut memory, None);
     }
 
-    /// The same escape from inside the callback: bare self-wait (still
-    /// associated) blocks, as on Windows; after the callback
-    /// disassociates itself, its wait on its own object drains the
-    /// queued submission inline and returns while the outer callback
-    /// still physically runs.
+    /// Self-wait from inside the callback: the wait-entry checks
+    /// exclude the calling thread's own instances, so a still-
+    /// associated callback waiting on its own object drains the
+    /// queued submission inline instead of parking on its own
+    /// association forever (the guest job-latch shape). The inner
+    /// wait still parks behind the outer callback's association
+    /// until the outer callback disassociates itself; then the
+    /// inner wait returns while the outer callback still runs.
     #[test]
     fn disassociated_inline_callback_may_wait_for_own_object() {
         let (state, mut memory, _main_id) = attached_state();
@@ -3424,29 +3512,16 @@ mod tests {
             panic!("outer work should begin inline");
         };
         let outer_token = outer_args[0];
-        // Still associated: waiting on its own object blocks.
-        assert!(matches!(
-            start_work_wait(&state, &work_args(work, false), MAIN_TEB),
-            Err(ExitReason::GuestBlocked)
-        ));
 
-        disassociate_via_handler(&state, &mut memory, MAIN_TEB, outer_token);
-        {
-            let tp = state.threadpool().lock().unwrap();
-            let object = tp.works.get(&work).unwrap();
-            assert_eq!(
-                (object.pending, object.running, object.associated),
-                (1, 1, 0)
-            );
-        }
-
+        // Still associated, but self-excluded: the wait drains the
+        // queued submission inline instead of blocking on itself.
         let CallbackStart::Call {
             task: mut inner_task,
             entry,
             args,
         } = start_work_wait(&state, &work_args(work, false), MAIN_TEB).unwrap()
         else {
-            panic!("disassociated self-wait should drain the queued submission inline");
+            panic!("self-wait should drain the queued submission inline");
         };
         assert_eq!(entry, CALLBACK);
         assert_ne!(args[0], outer_token);
@@ -3461,12 +3536,21 @@ mod tests {
                     object.associated,
                     object.inline_drainers
                 ),
-                (0, 2, 1, 2)
+                (0, 2, 2, 2)
             );
         }
 
-        // The inner wait returns when its callback ends even though
-        // the outer callback still physically runs (running == 1).
+        // The inner callback ends, but the outer callback is still
+        // associated, so the inner wait parks and retries.
+        assert!(matches!(
+            inner_task.resume(0, MAIN_TEB, &mut memory),
+            Err(ExitReason::GuestBlocked)
+        ));
+
+        // Disassociating the outer callback releases its association;
+        // the inner wait then returns while the outer callback still
+        // physically runs.
+        disassociate_via_handler(&state, &mut memory, MAIN_TEB, outer_token);
         assert!(matches!(
             inner_task.resume(0, MAIN_TEB, &mut memory).unwrap(),
             CallbackStep::Return(0)

@@ -2219,6 +2219,214 @@
         assert_eq!(state.get(Register::Rdx), 2);
     }
 
+    /// Run one classic shift/rotate lowering natively and through the
+    /// interpreter, requiring zero interpreter fallbacks (the same shape
+    /// as `assert_native_bmi`).
+    fn assert_native_shift(
+        code: &[u8],
+        setup: impl Fn(&mut CpuState, &mut GuestMemory),
+    ) -> CpuState {
+        let (mut engine, mut native, mut native_memory) = fixture(code);
+        setup(&mut native, &mut native_memory);
+        let translated = engine.run(&mut native, &mut native_memory, 16);
+        assert_eq!(translated.exit_reason, ExitReason::Halt);
+        assert_eq!(engine.metrics.interpreter_fallbacks, 0);
+
+        let (_, mut interpreted, mut memory) = fixture(code);
+        setup(&mut interpreted, &mut memory);
+        let result = crate::cpu::Interpreter::new(interpreted, &mut memory, 16).run();
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.final_state, translated.final_state);
+        translated.final_state
+    }
+
+    #[test]
+    fn classic_shifts_and_rotates_are_native_with_exact_flags() {
+        // shl eax, 1 with the sign bit set: result zero, the bit shifted
+        // out is CF, OF compares the result sign against the new CF.
+        let state = assert_native_shift(
+            &[0xB8, 0x00, 0x00, 0x00, 0x80, 0xC1, 0xE0, 0x01, 0xF4],
+            |_, _| {},
+        );
+        assert_eq!(state.get(Register::Rax), 0);
+        assert!(state.flags.cf && state.flags.zf && state.flags.of);
+        assert!(state.flags.pf && !state.flags.sf && !state.flags.af);
+
+        // shr eax, 1: CF is the bit shifted out, OF is the old sign bit.
+        let state = assert_native_shift(
+            &[0xB8, 0x01, 0x00, 0x00, 0x80, 0xC1, 0xE8, 0x01, 0xF4],
+            |_, _| {},
+        );
+        assert_eq!(state.get(Register::Rax), 0x4000_0000);
+        assert!(state.flags.cf && state.flags.of && state.flags.pf);
+        assert!(!state.flags.zf && !state.flags.sf);
+
+        // sar eax, 1 sign-fills, and OF is defined clear at count one.
+        let state = assert_native_shift(
+            &[0xB8, 0x01, 0x00, 0x00, 0x80, 0xC1, 0xF8, 0x01, 0xF4],
+            |cpu, _| cpu.flags.of = true,
+        );
+        assert_eq!(state.get(Register::Rax), 0xC000_0000);
+        assert!(state.flags.cf && state.flags.sf && !state.flags.of);
+
+        // rol eax, 1 wraps the sign bit into CF; OF is msb(result) != CF.
+        let state = assert_native_shift(
+            &[0xB8, 0x00, 0x00, 0x00, 0x80, 0xC1, 0xC0, 0x01, 0xF4],
+            |_, _| {},
+        );
+        assert_eq!(state.get(Register::Rax), 1);
+        assert!(state.flags.cf && state.flags.of && !state.flags.zf);
+
+        // ror eax, 1 wraps bit 0 into the sign bit; CF is the new sign bit
+        // and OF compares the top two result bits.
+        let state = assert_native_shift(
+            &[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC1, 0xC8, 0x01, 0xF4],
+            |_, _| {},
+        );
+        assert_eq!(state.get(Register::Rax), 0x8000_0000);
+        assert!(state.flags.cf && state.flags.of);
+
+        // rcl eax, 1 with CF set on an all-ones operand rotates the carry
+        // through bit 0 and back out of the sign bit.
+        let state = assert_native_shift(
+            &[0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0xC1, 0xD0, 0x01, 0xF4],
+            |cpu, _| cpu.flags.cf = true,
+        );
+        assert_eq!(state.get(Register::Rax), 0xFFFF_FFFF);
+        assert!(state.flags.cf && !state.flags.of);
+
+        // rcr eax, 1 with CF set on zero moves the carry into the sign bit.
+        let state = assert_native_shift(
+            &[0xB8, 0x00, 0x00, 0x00, 0x00, 0xC1, 0xD8, 0x01, 0xF4],
+            |cpu, _| cpu.flags.cf = true,
+        );
+        assert_eq!(state.get(Register::Rax), 0x8000_0000);
+        assert!(!state.flags.cf && state.flags.of);
+
+        // shl rax, cl masks the count to 6 bits: 65 behaves as 1.
+        let state = assert_native_shift(
+            &[0x48, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xD3, 0xE0, 0xF4],
+            |cpu, _| cpu.set(Register::Rcx, 65),
+        );
+        assert_eq!(state.get(Register::Rax), 2);
+
+        // shl al, cl at count 9 (>= the 8-bit width) keeps the previous CF
+        // under the shared semantics' undefined-flag rule.
+        let state = assert_native_shift(
+            &[0xB0, 0x81, 0xB9, 0x09, 0x00, 0x00, 0x00, 0xD2, 0xE0, 0xF4],
+            |cpu, _| cpu.flags.cf = true,
+        );
+        assert_eq!(state.get(Register::Rax) & 0xFF, 0);
+        assert!(state.flags.cf && state.flags.zf);
+    }
+
+    #[test]
+    fn classic_shift_zero_count_and_memory_forms_commit_nothing_on_fault() {
+        // shl eax, cl with CL=32 masks to zero at 32-bit width: the operand
+        // and every flag keep the values xor edx, edx established.
+        let state = assert_native_shift(
+            &[
+                0xB8, 0x78, 0x56, 0x34, 0x12, // mov eax, 0x12345678
+                0x31, 0xD2, // xor edx, edx
+                0xD3, 0xE0, // shl eax, cl
+                0xF4,
+            ],
+            |cpu, _| cpu.set(Register::Rcx, 32),
+        );
+        assert_eq!(state.get(Register::Rax), 0x1234_5678);
+        assert!(state.flags.zf && state.flags.pf);
+        assert!(!state.flags.cf && !state.flags.sf && !state.flags.of);
+
+        // shl dword [rbx], 8 through checked guest memory.
+        let code = [0xC1, 0x23, 0x08, 0xF4];
+        let setup = |cpu: &mut CpuState, memory: &mut GuestMemory| {
+            cpu.set(Register::Rbx, 0x4000);
+            cpu.flags.cf = true;
+            memory
+                .map_region(0x4000, 0x100, MemoryPermissions::READ_WRITE)
+                .unwrap();
+            memory.write_u32(0x4000, 0x1234_5678).unwrap();
+        };
+        assert_native_shift(&code, setup);
+        let (mut engine, mut cpu, mut dbt_memory) = fixture(&code);
+        setup(&mut cpu, &mut dbt_memory);
+        assert_eq!(
+            engine.run(&mut cpu, &mut dbt_memory, 16).exit_reason,
+            ExitReason::Halt
+        );
+        assert_eq!(engine.metrics.interpreter_fallbacks, 0);
+        assert_eq!(dbt_memory.read_u32(0x4000).unwrap(), 0x3456_7800);
+        assert!(!cpu.flags.cf && !cpu.flags.zf && !cpu.flags.sf);
+
+        // The same shift at an unmapped address faults before the memory or
+        // any flag changes, and never falls back.
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        cpu.set(Register::Rbx, 0x8000);
+        cpu.flags.cf = true;
+        cpu.flags.zf = true;
+        assert!(matches!(
+            engine.run(&mut cpu, &mut memory, 16).exit_reason,
+            ExitReason::MemoryFault(_)
+        ));
+        assert_eq!(engine.metrics.interpreter_fallbacks, 0);
+        assert!(cpu.flags.cf && cpu.flags.zf);
+    }
+
+    #[test]
+    fn double_shifts_are_native_with_exact_flags() {
+        // shld eax, ebx, 1: the source bit enters bit 0, CF is the bit
+        // shifted out of the destination, OF is set: the sign changed.
+        let state = assert_native_shift(
+            &[0x0F, 0xA4, 0xD8, 0x01, 0xF4],
+            |cpu, _| {
+                cpu.set(Register::Rax, 0x4000_0000);
+                cpu.set(Register::Rbx, 0x8000_0000);
+            },
+        );
+        assert_eq!(state.get(Register::Rax), 0x8000_0001);
+        assert!(!state.flags.cf && state.flags.sf && state.flags.of);
+        assert!(!state.flags.zf && !state.flags.pf);
+
+        // shrd eax, ebx, 8 (SDM known answer).
+        let state = assert_native_shift(
+            &[0x0F, 0xAC, 0xD8, 0x08, 0xF4],
+            |cpu, _| {
+                cpu.set(Register::Rax, 0x1234_56F0);
+                cpu.set(Register::Rbx, 0x9ABC_DE77);
+            },
+        );
+        assert_eq!(state.get(Register::Rax), 0x7712_3456);
+        assert!(state.flags.cf && !state.flags.zf);
+
+        // shld eax, ebx, cl with CL=32 masks to zero: nothing changes.
+        let state = assert_native_shift(
+            &[0x0F, 0xA5, 0xD8, 0xF4],
+            |cpu, _| {
+                cpu.set(Register::Rax, 0x1234_5678);
+                cpu.set(Register::Rbx, 0xFFFF_FFFF);
+                cpu.set(Register::Rcx, 32);
+                cpu.flags.cf = true;
+                cpu.flags.zf = true;
+            },
+        );
+        assert_eq!(state.get(Register::Rax), 0x1234_5678);
+        assert!(state.flags.cf && state.flags.zf);
+
+        // shld ax, bx, 17 exceeds the 16-bit width: the shared semantics
+        // write the 32-bit-concatenated result and keep every flag.
+        let state = assert_native_shift(
+            &[0x66, 0x0F, 0xA4, 0xD8, 0x11, 0xF4],
+            |cpu, _| {
+                cpu.set(Register::Rax, 0x1122_3344_5566_8001);
+                cpu.set(Register::Rbx, 0x8002);
+                cpu.flags.cf = true;
+                cpu.flags.zf = true;
+            },
+        );
+        assert_eq!(state.get(Register::Rax), 0x1122_3344_5566_0004);
+        assert!(state.flags.cf && state.flags.zf);
+    }
+
     #[test]
     fn bmi2_memory_sources_use_checked_accesses_and_match_the_interpreter() {
         // shlx r10d, dword [rsi + rdi*4 + 16], r12d.
@@ -4920,7 +5128,7 @@
     }
 
     #[test]
-    fn fallback_histogram_counts_div_shift_and_native_mul() {
+    fn fallback_histogram_counts_div_and_native_shift_mul() {
         if std::env::var_os("XENORA_DBT_FALLBACK_HIST_CHILD").is_some() {
             assert_eq!(FALLBACK_HISTOGRAM_NAMES[1], "mul_imul");
             assert_eq!(FALLBACK_HISTOGRAM_NAMES[2], "div_idiv");
@@ -4938,16 +5146,17 @@
             assert_eq!(engine.metrics.interpreter_fallbacks, 1);
             let div_hist = engine.fallback_histogram_snapshot();
             assert_eq!(div_hist[2], 1);
-            // SHL by immediate still falls back: one shift_rotate count.
+            // SHL by immediate is native now: no fallback and no
+            // shift_rotate histogram count.
             let (mut engine, mut cpu, mut memory) = fixture(&[
                 0xB8, 1, 0, 0, 0, // mov eax, 1
                 0xC1, 0xE0, 3, // shl eax, 3
                 0xF4,
             ]);
             assert_eq!(engine.run(&mut cpu, &mut memory, 16).exit_reason, ExitReason::Halt);
-            assert_eq!(engine.metrics.interpreter_fallbacks, 1);
+            assert_eq!(engine.metrics.interpreter_fallbacks, 0);
             let shift_hist = engine.fallback_histogram_snapshot();
-            assert_eq!(shift_hist[3], 1);
+            assert_eq!(shift_hist[3], 0);
             // MUL is native now: no fallback and no mul_imul histogram count.
             let (mut engine, mut cpu, mut memory) = fixture(&[
                 0xB8, 3, 0, 0, 0, // mov eax, 3
@@ -4968,7 +5177,7 @@
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "dbt::tests::fallback_histogram_counts_div_shift_and_native_mul",
+                "dbt::tests::fallback_histogram_counts_div_and_native_shift_mul",
                 "--nocapture",
             ])
             .env("XENORA_DBT_FALLBACK_HIST_CHILD", "1")
@@ -4978,7 +5187,7 @@
         let stderr = String::from_utf8(output.stderr).unwrap();
         eprint!("{stderr}");
         assert!(output.status.success(), "{stderr}");
-        assert!(stderr.contains("[fallback-hist] div=1 shift=1 mul=0"), "{stderr}");
+        assert!(stderr.contains("[fallback-hist] div=1 shift=0 mul=0"), "{stderr}");
     }
 
     #[test]

@@ -3529,11 +3529,15 @@ impl Scheduler {
             .remove(&id);
     }
 
-    /// Whether any parked thread has now been blocked for more than
-    /// [`BLOCKED_BOOST_TURNS`] turns.
-    fn any_long_blocked(&self, turns: usize) -> bool {
+    /// Snapshot of the parked threads blocked for more than
+    /// [`BLOCKED_BOOST_TURNS`] turns (see `long_blocked_subset`):
+    /// the only entries the transitive-holder walk can resolve a
+    /// head for, taken under one lock acquisition per pick. Empty
+    /// when nobody is long-blocked — the common case the boost
+    /// tiers gate on.
+    fn long_blocked_snapshot(&self, turns: usize) -> std::collections::BTreeMap<u32, usize> {
         let parked = self.blocked_since_turn.lock().expect("blocked-since turns");
-        any_long_blocked_in(&parked, turns)
+        long_blocked_subset(&parked, turns)
     }
 
     /// Record `id` as the most recent releaser/signalers, but only while
@@ -3547,26 +3551,27 @@ impl Scheduler {
     }
 
     /// Transitive holder head for the boost in `next_ready` (see
-    /// `transitive_holder_head`): snapshot the parked map, build the
-    /// waits-for edges (`deadlock_edges`, lock-free between the two),
-    /// and walk the chain of the longest-blocked waiter that has one.
-    /// `None` when nobody has been blocked past
-    /// [`BLOCKED_BOOST_TURNS`] turns — the edge build is skipped
-    /// entirely in that common case. It is likewise skipped (inside
-    /// `deadlock_edges`) when no blocked waiter's probe kind can
-    /// contribute an edge at all: the resulting empty edge map is
-    /// exactly what the ungated build produced for such a set, so the
-    /// head — and every pick that reads it — is unchanged.
-    fn transitive_holder(&self, memory: &GuestMemory, turns: usize) -> Option<u32> {
-        let parked = {
-            let parked = self.blocked_since_turn.lock().expect("blocked-since turns");
-            if !any_long_blocked_in(&parked, turns) {
-                return None;
-            }
-            parked.clone()
-        };
-        let edges = self.deadlock_edges(memory);
-        transitive_holder_head(&edges, &parked, turns)
+    /// `transitive_holder_head`): build the waits-for edges
+    /// (`deadlock_edges`, with target strings skipped — the chain
+    /// walk reads only owners) and walk the chain of the
+    /// longest-blocked waiter that has one. `parked_long` is the
+    /// long-blocked subset `next_ready` already snapshot under one
+    /// lock (see `long_blocked_snapshot`); an empty subset (nobody
+    /// blocked past [`BLOCKED_BOOST_TURNS`] turns) is the caller's
+    /// gate and skips this build entirely. The edge build is
+    /// likewise empty (inside `deadlock_edges`) when no blocked
+    /// waiter's probe kind can contribute an edge at all: the
+    /// resulting empty edge map is exactly what the ungated build
+    /// produced for such a set, so the head — and every pick that
+    /// reads it — is unchanged.
+    fn transitive_holder(
+        &self,
+        memory: &GuestMemory,
+        parked_long: &std::collections::BTreeMap<u32, usize>,
+        turns: usize,
+    ) -> Option<u32> {
+        let edges = self.deadlock_edges(memory, false);
+        transitive_holder_head(&edges, parked_long, turns)
     }
 
     /// Remove and return the first thread that can run, with priority
@@ -3612,7 +3617,15 @@ impl Scheduler {
     /// and the head is simply recomputed and retaken next pick.
     fn next_ready(&self, turns: usize, memory: &GuestMemory) -> Option<u32> {
         let releaser = self.releaser_boost.lock().expect("releaser boost").take();
-        let long_blocked = self.any_long_blocked(turns);
+        // One parked-map snapshot per pick feeds both the
+        // long-blocked gate and the transitive walk (previously a
+        // lock+scan for the gate plus a second lock+scan+full-map
+        // clone inside `transitive_holder`); the subset holds
+        // exactly the entries the walk's own threshold filter
+        // would keep, in the same id order, so the head — and
+        // every pick that reads it — is unchanged.
+        let parked_long = self.long_blocked_snapshot(turns);
+        let long_blocked = !parked_long.is_empty();
         // Transitive head first (repeated, recomputed per pick); the
         // one-turn releaser credit only when no chain head resolves
         // (acyclic-but-edgeless long waits included). Releaser
@@ -3626,7 +3639,7 @@ impl Scheduler {
         // rule drops only consecutive releaser-tier repeats. The
         // transitive tier keeps its repeat semantics.
         let transitive_raw = if long_blocked {
-            self.transitive_holder(memory, turns)
+            self.transitive_holder(memory, &parked_long, turns)
         } else {
             None
         };
@@ -3787,9 +3800,24 @@ impl Scheduler {
     /// before the synch lock is taken inside the accessors (the
     /// established lock order is synch before threads, and the two are
     /// never nested here).
+    ///
+    /// `targets` selects whether each edge's diagnostic target
+    /// string is built: the deadlock-cycle alarm prints them, the
+    /// transitive-holder walk reads only owners, so the per-pick
+    /// path passes `false` and skips the per-edge formatting
+    /// allocation (the built map is otherwise identical — owners,
+    /// keys and cycle/head resolution never read `target`).
+    /// Object (handle) waits likewise skip their probe snapshot
+    /// below: an `Objects` probe answers only `Ready`/`NotReady`,
+    /// neither of which contributes an edge (`probe_has_edge` is
+    /// false and the match arm is `_ => None`), so skipping it —
+    /// and its per-object `try_lock` — leaves the returned map,
+    /// the edged gate and every chain/head built from them
+    /// unchanged.
     fn deadlock_edges(
         &self,
         memory: &GuestMemory,
+        targets: bool,
     ) -> std::collections::BTreeMap<u32, DeadlockEdge> {
         let now = self.state.clock.performance_count();
         // What each blocked thread waits on, plus the live thread ids
@@ -3805,6 +3833,13 @@ impl Scheduler {
             let mut has_edged = false;
             for (&id, thread) in &table.threads {
                 if thread.suspend != 0 || !matches!(thread.run, RunState::Blocked(_)) {
+                    continue;
+                }
+                // Object waits contribute no edge (see the doc
+                // comment): skip their snapshot and its per-object
+                // try_lock, which is exactly the `_ => None` arm
+                // with `probe_has_edge == false` for this waiter.
+                if table.wait_is_object_wait(id) {
                     continue;
                 }
                 let probe = table.wait_probe_snapshot(id, now);
@@ -3874,7 +3909,11 @@ impl Scheduler {
                     } else {
                         mirror_owner(lock).map(|owner| DeadlockEdge {
                             owner,
-                            target: format!("section@{lock:#x}"),
+                            target: if targets {
+                                format!("section@{lock:#x}")
+                            } else {
+                                String::new()
+                            },
                         })
                     }
                 }
@@ -3898,7 +3937,11 @@ impl Scheduler {
                     {
                         Some(DeadlockEdge {
                             owner,
-                            target: format!("condition@{variable:#x}/section@{lock:#x}"),
+                            target: if targets {
+                                format!("condition@{variable:#x}/section@{lock:#x}")
+                            } else {
+                                String::new()
+                            },
                         })
                     } else {
                         None
@@ -3907,7 +3950,11 @@ impl Scheduler {
                 EdgeWait::InitOnce { once } => crate::services::init_once_owner(&self.state, once)
                     .map(|owner| DeadlockEdge {
                         owner,
-                        target: format!("initonce@{once:#x}"),
+                        target: if targets {
+                            format!("initonce@{once:#x}")
+                        } else {
+                            String::new()
+                        },
                     }),
             };
             if let Some(edge) = edge
@@ -3925,7 +3972,8 @@ impl Scheduler {
     /// Diagnostic only: no lock is taken from any thread and no
     /// scheduling decision reads the result.
     fn observe_deadlock_cycle(&self, memory: &GuestMemory, phase: &str, immediate: bool) {
-        let edges = self.deadlock_edges(memory);
+        // Diagnostic path: target strings are printed, so build them.
+        let edges = self.deadlock_edges(memory, true);
         let summary = self
             .deadlock_cycle
             .lock()
@@ -4868,6 +4916,29 @@ fn any_long_blocked_in(parked: &std::collections::BTreeMap<u32, usize>, turns: u
     parked
         .values()
         .any(|&parked_turn| blocked_exceeds_boost(parked_turn, turns))
+}
+
+/// The long-blocked subset of `parked` at `turns`: exactly the
+/// entries passing `blocked_exceeds_boost`, in the map's id order.
+/// `transitive_holder_head` skips every other entry through that
+/// same predicate, so walking the subset resolves the identical
+/// head (smallest long-blocked waiter first) as walking the full
+/// map — the subset only spares the per-pick full-map clone. Empty
+/// when nobody is long-blocked, which is also the
+/// `any_long_blocked_in` gate. Pure so the subset semantics are
+/// testable without a scheduler.
+fn long_blocked_subset(
+    parked: &std::collections::BTreeMap<u32, usize>,
+    turns: usize,
+) -> std::collections::BTreeMap<u32, usize> {
+    if !any_long_blocked_in(parked, turns) {
+        return std::collections::BTreeMap::new();
+    }
+    parked
+        .iter()
+        .filter(|(_, parked_turn)| blocked_exceeds_boost(**parked_turn, turns))
+        .map(|(&id, &parked_turn)| (id, parked_turn))
+        .collect()
 }
 
 /// Whether a wait-probe snapshot can contribute a waits-for edge in
@@ -5867,7 +5938,7 @@ mod holder_boost_tests {
     use super::{
         BLOCKED_BOOST_TURNS, TierPick, any_long_blocked_in, blocked_exceeds_boost, blocked_turns,
         effective_releaser_credit, front_yield_rotates, front_yield_streak_next,
-        last_releaser_after_pick, pick_ready, tier_pick_for,
+        last_releaser_after_pick, long_blocked_subset, pick_ready, tier_pick_for,
     };
     use std::collections::{BTreeMap, VecDeque};
 
@@ -5910,6 +5981,29 @@ mod holder_boost_tests {
         // At turn 656 thread 7 has waited exactly 256 turns: not yet.
         assert!(!any_long_blocked_in(&parked, 656));
         assert!(any_long_blocked_in(&parked, 657));
+    }
+
+    #[test]
+    fn long_blocked_subset_keeps_only_entries_past_the_boost_threshold() {
+        // The per-pick snapshot `next_ready` walks: exactly the
+        // entries `transitive_holder_head`'s own filter would keep,
+        // in id order — so the head over the subset equals the head
+        // over the full parked map at every turn count.
+        let parked = BTreeMap::from([(3, 600_usize), (5, 500), (7, 400), (9, 650)]);
+        // Turn 656: ages 56/156/256/6 — nobody past 256 (7 waited
+        // exactly 256).
+        assert!(long_blocked_subset(&parked, 656).is_empty());
+        // Turn 657: only thread 7 (257 turns) qualifies.
+        assert_eq!(
+            long_blocked_subset(&parked, 657),
+            BTreeMap::from([(7, 400)])
+        );
+        // Turn 1000: ages 400/500/600/350 — all four qualify, so
+        // the subset is the full map, id order retained.
+        assert_eq!(long_blocked_subset(&parked, 1000), parked);
+        // Turn-counter reset (turns behind every park turn): empty.
+        assert!(long_blocked_subset(&parked, 10).is_empty());
+        assert!(long_blocked_subset(&BTreeMap::new(), 10_000).is_empty());
     }
 
     #[test]

@@ -243,7 +243,13 @@ no bucket slot for the C entries. The bucket computation
 masking, and the only bucket loads observed in Xenora land on
 outer buckets 0/1, so the C entries' computed buckets either
 probe the outer table at indices holding other entries' tags
-or fall through the probe loop without a match. The four payloads therefore come from
+or fall through the probe loop without a match. The register
+holder enumeration (`0x14553b9c0`) walks a source linked list
+(`+0x8` next, `+0x6c` holder offset), so the type-12 recursion
+against `holder+0x50` registers into offset-derived holders
+whose bucket bases are never initialized in Xenora (inner
+`+0x38` reads `0xd840`, not a bucket pointer), consistent
+with no payload landing anywhere watched. The four payloads therefore come from
 the cursor builder's own resolved-object path, one per
 type-16 entry 2–5, leaving entry 1 (child count `<= 0`) and
 the type-12 entry (wrapper mode-0 recursion) as the two

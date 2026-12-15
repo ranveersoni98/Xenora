@@ -298,7 +298,27 @@ the guest data: the registering path (worker child
 recursive inserts are inside the same 26 builder calls and
 produce no fifth outer payload in minutes-long watches) is
 still unidentified, as is why gate 1 fails on this build
-while the splash presumably proceeds on console.
+while the splash presumably proceeds on console. A
+three-minute DBT watch (w62) then verified the holder
+identity live: the mgr global is stored once
+(`0x152236dda` → `0x1c0156f290`), gate 1's holder
+(`rcx=0x1c011c6a30`) is byte-identical to the factory
+register holder (hit 2 `r8=0x1c011c6a30`), and over the
+whole run the outer buckets receive exactly the four
+factory payloads (sign-insert tag stores ×4 at
+`0x15074cb5c`, payload-pointer stores ×4 at
+`0x154f836a0`, EAs `...ab8/ac8/bc8/bd8`) and nothing later —
+no deferred path inserts into C within three minutes. A
+caller census of the payload store helper
+(`0x144f836a0`: wrapper mode-5 sites plus eight generic
+registration-idiom sites) shows no phase-specific inserter,
+and the phase consumer (`0x1423cf6a0`) itself contains no
+insert calls (it resolves and waits on the phase semaphore;
+its helper decodes the service name "GPU Loc Sig"). The
+worker loop predicate (`0x145223cb0`) is signed
+(`edx > ecx` signed, or `ecx == 0`): with the builder's
+`[cursor+0x38] = -1` default it exits exactly when the
+child count is 0, which is entry 1's case in both engines.
 
 ## Remaining work
 

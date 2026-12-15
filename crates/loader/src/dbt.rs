@@ -117,6 +117,19 @@ fn env_watch_rips() -> &'static [(u64, std::sync::Arc<std::sync::atomic::AtomicU
         .as_slice()
 }
 
+/// Optional RCX filter for `[watch-rip-regs]`: when
+/// `XENORA_WATCH_RIP_RCX` names a hex guest address, regs also print on
+/// hits whose RCX equals it (past the first-8 cap), so a specific call
+/// site's arguments stay visible without flooding the log.
+fn watch_rip_rcx_filter() -> Option<u64> {
+    static FILTER: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *FILTER.get_or_init(|| {
+        std::env::var_os("XENORA_WATCH_RIP_RCX")
+            .and_then(|value| value.to_str().map(str::to_owned))
+            .and_then(|text| u64::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok())
+    })
+}
+
 fn watch_rip_registry_version() -> u64 {
     WATCH_RIP_REGISTRY_VERSION.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -1495,7 +1508,9 @@ impl DbtEngine {
                         if n == 0 || n % 1000 == 999 {
                             eprintln!("[watch-rip] rip={rip:#x} hits={}", n + 1);
                         }
-                        if n < 8 {
+                        if n < 8
+                            || watch_rip_rcx_filter() == Some(cpu.get(crate::cpu::Register::Rcx))
+                        {
                             eprintln!(
                                 "[watch-rip-regs] rip={rip:#x} hits={} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} r8={:#x} r9={:#x} rsp={:#x}",
                                 n + 1,

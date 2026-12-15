@@ -2075,15 +2075,268 @@ pub struct Interpreter<'a> {
     pub memory: &'a mut GuestMemory,
     pub max_instructions: usize,
     pub instructions_executed: usize,
+    /// Diagnostic write watchpoint (see `watch_poll`): when armed via
+    /// `XENORA_WRITE_WATCH_GLOBAL`/`XENORA_WRITE_WATCH_REL`, each step
+    /// polls `*[global]+rel` for value changes and logs the writer
+    /// RIP/TEB. Inert when the env is unset.
+    pub watch_global: u64,
+    pub watch_rel: u64,
+    pub watch_last_owner: u64,
+    pub watch_last_value: u32,
+    pub watch_prev_rip: u64,
+    pub watch_logs: u32,
 }
 
 impl<'a> Interpreter<'a> {
     pub fn new(cpu: CpuState, memory: &'a mut GuestMemory, max_instructions: usize) -> Self {
+        // Env-latched watchpoint configuration (diagnostic only).
+        static WATCH_CFG: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+        let (watch_global, watch_rel) = *WATCH_CFG.get_or_init(|| {
+            let parse = |name: &str, default: u64| {
+                std::env::var(name)
+                    .ok()
+                    .and_then(|v| {
+                        let v = v.trim();
+                        u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()
+                    })
+                    .unwrap_or(default)
+            };
+            (
+                parse("XENORA_WRITE_WATCH_GLOBAL", 0),
+                parse("XENORA_WRITE_WATCH_REL", 0),
+            )
+        });
         Self {
             cpu,
             memory,
             max_instructions,
             instructions_executed: 0,
+            watch_global,
+            watch_rel,
+            watch_last_owner: 0,
+            watch_last_value: 0,
+            watch_prev_rip: 0,
+            watch_logs: 0,
+        }
+    }
+
+    /// Poll the armed watchpoint VA for a value change since the last
+    /// instruction and log the writer (previous RIP + thread TEB).
+    /// Runs only when `XENORA_WRITE_WATCH_GLOBAL` is set.
+    fn watch_poll(&mut self) {
+        if self.watch_global != 0 {
+            // One-shot liveness marker per process (diagnostic only).
+            static MARKER: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !MARKER.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!(
+                    "[write-watch] armed global={:#x} rel={:#x} teb={:#x}",
+                    self.watch_global, self.watch_rel, self.cpu.gs_base
+                );
+            }
+        }
+        if self.watch_global == 0 {
+            return;
+        }
+        let Ok(owner) = self.memory.read_u64(self.watch_global) else {
+            return;
+        };
+        if owner == 0 {
+            return;
+        }
+        // Multi-field mode (`XENORA_WRITE_WATCH_FIELDS=1`): track the
+        // owner build fields (+0xc count, +0x10/+0x40/+0x88 arrays,
+        // +0x1c/+0x3c/+0x90 counts) to reveal the setter-subtree build
+        // sequence and which fields never get built.
+        static FIELDS_MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let fields_mode = *FIELDS_MODE.get_or_init(|| {
+            std::env::var_os("XENORA_WRITE_WATCH_FIELDS").is_some_and(|v| v == "1")
+        });
+        if fields_mode {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static LAST: [AtomicU64; 7] = [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ];
+            static LAST_OWNER_F: AtomicU64 = AtomicU64::new(0);
+            static LOG_COUNT_F: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(0);
+            let read_field = |off: u64, wide: bool| -> Option<u64> {
+                if wide {
+                    self.memory.read_u64(owner + off).ok()
+                } else if off == 0x90 {
+                    self.memory.read_u16(owner + off).ok().map(u64::from)
+                } else {
+                    self.memory.read_u32(owner + off).ok().map(u64::from)
+                }
+            };
+            const FIELD_DEFS: [(u64, bool); 7] = [
+                (0x0c, false),
+                (0x10, true),
+                (0x1c, false),
+                (0x3c, false),
+                (0x40, true),
+                (0x88, true),
+                (0x90, false),
+            ];
+            let prev_owner = LAST_OWNER_F.load(Ordering::Relaxed);
+            if owner != prev_owner {
+                if LOG_COUNT_F.fetch_add(1, Ordering::Relaxed) < 1024 {
+                    eprintln!(
+                        "[write-watch-fields] teb={:#x} prev_rip={:#x} cur_rip={:#x} owner={:#x}->{:#x}",
+                        self.cpu.gs_base,
+                        self.watch_prev_rip,
+                        self.cpu.rip,
+                        prev_owner,
+                        owner
+                    );
+                }
+                LAST_OWNER_F.store(owner, Ordering::Relaxed);
+                for (i, (off, wide)) in FIELD_DEFS.iter().enumerate() {
+                    if let Some(v) = read_field(*off, *wide) {
+                        LAST[i].store(v, Ordering::Relaxed);
+                    }
+                }
+                return;
+            }
+            for (i, (off, wide)) in FIELD_DEFS.iter().enumerate() {
+                let Some(value) = read_field(*off, *wide) else {
+                    continue;
+                };
+                let last = LAST[i].load(Ordering::Relaxed);
+                if value != last {
+                    if LOG_COUNT_F.fetch_add(1, Ordering::Relaxed) < 1024 {
+                        eprintln!(
+                            "[write-watch-fields] teb={:#x} prev_rip={:#x} cur_rip={:#x} owner={:#x} field=+{:#x} {:#x}->{:#x}",
+                            self.cpu.gs_base,
+                            self.watch_prev_rip,
+                            self.cpu.rip,
+                            owner,
+                            off,
+                            last,
+                            value
+                        );
+                    }
+                    LAST[i].store(value, Ordering::Relaxed);
+                }
+            }
+            // Element scan (`XENORA_WRITE_WATCH_SCAN=1`): periodically
+            // check descriptor/bigobject +0xa0 keys and +0xa8 tables
+            // for first nonzero, logging the writer RIP. Identifies
+            // the vec10 key builder or fn143bb0 phase2 (tables set).
+            static SCAN_MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let scan_mode = *SCAN_MODE.get_or_init(|| {
+                std::env::var_os("XENORA_WRITE_WATCH_SCAN").is_some_and(|v| v == "1")
+            });
+            if scan_mode {
+                use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+                static TICK: AtomicU64 = AtomicU64::new(0);
+                static SEEN_DESC: [AtomicBool; 512] =
+                    [const { AtomicBool::new(false) }; 512];
+                static SEEN_BIG: [AtomicBool; 512] =
+                    [const { AtomicBool::new(false) }; 512];
+                if TICK.fetch_add(1, Ordering::Relaxed) % 4096 == 0 {
+                    fn scan_vec(
+                        mem: &GuestMemory,
+                        owner: u64,
+                        ptr_off: u64,
+                        count_off: u64,
+                        seen: &[AtomicBool; 512],
+                        label: &str,
+                        teb: u64,
+                        prev_rip: u64,
+                        cur_rip: u64,
+                    ) {
+                        let Ok(ptr) = mem.read_u64(owner + ptr_off) else {
+                            return;
+                        };
+                        let Ok(count) = mem.read_u32(owner + count_off) else {
+                            return;
+                        };
+                        if ptr == 0 {
+                            return;
+                        }
+                        for idx in 0..(count as usize).min(512) {
+                            let Ok(elem) = mem.read_u64(ptr + idx as u64 * 8) else {
+                                continue;
+                            };
+                            if elem == 0 {
+                                continue;
+                            }
+                            let key = mem.read_u16(elem + 0xa0).unwrap_or(0);
+                            let tab = mem.read_u64(elem + 0xa8).unwrap_or(0);
+                            if (key != 0 || tab != 0)
+                                && !seen[idx].swap(true, Ordering::Relaxed)
+                            {
+                                eprintln!(
+                                    "[write-watch-scan] {} idx={} elem={:#x} key={:#x} tab={:#x} teb={:#x} prev_rip={:#x} cur_rip={:#x}",
+                                    label, idx, elem, key, tab, teb, prev_rip, cur_rip
+                                );
+                            }
+                        }
+                    }
+                    scan_vec(
+                        self.memory,
+                        owner,
+                        0x40,
+                        0x3c,
+                        &SEEN_DESC,
+                        "desc",
+                        self.cpu.gs_base,
+                        self.watch_prev_rip,
+                        self.cpu.rip,
+                    );
+                    scan_vec(
+                        self.memory,
+                        owner,
+                        0x20,
+                        0x1c,
+                        &SEEN_BIG,
+                        "big",
+                        self.cpu.gs_base,
+                        self.watch_prev_rip,
+                        self.cpu.rip,
+                    );
+                }
+            }
+            return;
+        }
+        let va = owner + self.watch_rel;
+        let Ok(value) = self.memory.read_u32(va) else {
+            return;
+        };
+        // Transition tracking is process-global: interpreter instances
+        // are created per slice, so per-instance state would log the
+        // same first poll on every slice.
+        static LAST_OWNER: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        static LAST_VALUE: std::sync::atomic::AtomicU32 =
+            std::sync::atomic::AtomicU32::new(0);
+        static LOG_COUNT: std::sync::atomic::AtomicU32 =
+            std::sync::atomic::AtomicU32::new(0);
+        let last_owner = LAST_OWNER.load(std::sync::atomic::Ordering::Relaxed);
+        let last_value = LAST_VALUE.load(std::sync::atomic::Ordering::Relaxed);
+        if owner != last_owner || value != last_value {
+            if LOG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 128 {
+                eprintln!(
+                    "[write-watch] teb={:#x} prev_rip={:#x} cur_rip={:#x} owner={:#x} va={:#x} rel={:#x} {:#x}->{:#x}",
+                    self.cpu.gs_base,
+                    self.watch_prev_rip,
+                    self.cpu.rip,
+                    owner,
+                    va,
+                    self.watch_rel,
+                    last_value,
+                    value
+                );
+            }
+            LAST_OWNER.store(owner, std::sync::atomic::Ordering::Relaxed);
+            LAST_VALUE.store(value, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -2153,6 +2406,56 @@ impl<'a> Interpreter<'a> {
     /// call shape). RIP stays 0 and any pushed return address stays
     /// pushed, exactly as before this check.
     pub fn step(&mut self) -> Result<Option<ExitReason>, ExitReason> {
+        // Write-watchpoint poll (diagnostic; inert unless armed):
+        // catches the previous instruction's store landing on the
+        // watched VA with this instruction's RIP as prev_rip.
+        self.watch_poll();
+        self.watch_prev_rip = self.cpu.rip;
+        // RIP execution watch (`XENORA_RIP_WATCH=0x...,0x...` runtime
+        // VAs, diagnostic): log the first hits per watched address
+        // with the caller return address read from `[rsp]`.
+        {
+            static RIP_WATCH: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+            static RIP_COUNTS: std::sync::OnceLock<
+                Vec<std::sync::atomic::AtomicU32>,
+            > = std::sync::OnceLock::new();
+            let watch = RIP_WATCH.get_or_init(|| {
+                let mut addrs: Vec<u64> = std::env::var("XENORA_RIP_WATCH")
+                    .map(|v| {
+                        v.split(',')
+                            .filter_map(|s| {
+                                u64::from_str_radix(
+                                    s.trim().trim_start_matches("0x"),
+                                    16,
+                                )
+                                .ok()
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                addrs.sort_unstable();
+                addrs
+            });
+            if !watch.is_empty() {
+                if let Ok(i) = watch.binary_search(&self.cpu.rip) {
+                    let counts = RIP_COUNTS.get_or_init(|| {
+                        watch
+                            .iter()
+                            .map(|_| std::sync::atomic::AtomicU32::new(0))
+                            .collect()
+                    });
+                    let n = counts[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n < 4 {
+                        let rsp = self.cpu.get(Register::Rsp);
+                        let ret = self.memory.read_u64(rsp).unwrap_or(0);
+                        eprintln!(
+                            "[rip-watch] hit={:#x} n={} teb={:#x} ret={:#x}",
+                            self.cpu.rip, n, self.cpu.gs_base, ret
+                        );
+                    }
+                }
+            }
+        }
         if bink_writeback_watch_enabled() {
             bink_writeback_before_block(&self.cpu, self.memory);
         }

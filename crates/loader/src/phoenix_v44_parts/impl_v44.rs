@@ -3154,7 +3154,7 @@ impl GraphicsContext {
                 st.target_handle,
                 &mut st.rendered_output,
                 &mut st.pending_clear,
-                &pixels,
+                pixels,
             )?;
         } else {
             // Retained-token target: placed resources created through
@@ -3296,7 +3296,7 @@ impl GraphicsContext {
                 st.target_handle,
                 &mut st.rendered_output,
                 &mut st.pending_clear,
-                &pixels,
+                pixels,
             )
             .map_err(|err| {
                 Self::phoenix_v44_postconst_fail_trace(

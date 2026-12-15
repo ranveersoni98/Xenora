@@ -896,10 +896,22 @@ struct RuntimeTlsSlot {
     storage: Option<u64>,
 }
 
+/// Candidate indices only. Each lookup rechecks the current region table,
+/// so insertion, removal, and splitting need no cache invalidation.
+#[derive(Default)]
+struct RegionHints([std::sync::atomic::AtomicUsize; 16]);
+
+impl Clone for RegionHints {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 /// Guest virtual memory address space.
 #[derive(Default, Clone)]
 pub struct GuestMemory {
     regions: Vec<MappedRegion>,
+    region_hints: RegionHints,
     cxiv_physical_pages: std::collections::BTreeMap<u64, SparsePageStorage>,
     clxxxiv_physical_flags: std::collections::BTreeMap<u64, u64>,
     cxiv_next_physical: u64,

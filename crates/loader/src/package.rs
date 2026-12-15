@@ -1116,6 +1116,28 @@ pub fn run_package_startup_with_entry_observer(
             main_teb: entry_cpu.gs_base,
         });
         let result = if let Some((state, quantum)) = scheduler {
+            // Diagnostic engine A/B switch (see startup.rs): with
+            // `XENORA_ENGINE=interpreter` the packaged entry runs on
+            // the interpreter instead of DBT slices.
+            eprintln!(
+                "[engine-switch] package-path XENORA_ENGINE={:?}",
+                std::env::var_os("XENORA_ENGINE")
+            );
+            if std::env::var_os("XENORA_ENGINE").is_some_and(|v| v == "interpreter") {
+                eprintln!("[engine-switch] package-path interpreter engaged");
+                let registry = engine
+                    .import_registry
+                    .as_ref()
+                    .expect("package engine import registry");
+                crate::scheduler::Scheduler::new(state, quantum)
+                    .run_interpreter(registry, &mut memory, &entry_cpu, entry_budget)
+                    .map(|report| ExecutionResult {
+                        instructions_executed: report.instructions,
+                        final_state: report.main,
+                        exit_reason: scheduler_exit_reason(report.outcome),
+                    })
+                    .map_err(|reason| PackageStartupError::Entry(format!("{reason:?}")))
+            } else {
             crate::scheduler::Scheduler::new(state, quantum)
                 .run(&mut engine, &mut memory, &entry_cpu, entry_budget)
                 .map(|report| ExecutionResult {
@@ -1124,6 +1146,7 @@ pub fn run_package_startup_with_entry_observer(
                     exit_reason: scheduler_exit_reason(report.outcome),
                 })
                 .map_err(|reason| PackageStartupError::Entry(format!("{reason:?}")))
+            }
         } else {
             Ok(engine.run(&mut entry_cpu, &mut memory, entry_budget))
         };

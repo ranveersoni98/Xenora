@@ -2788,9 +2788,22 @@ fn phoenix_v36_4_clear_pixels(
         base.checked_add(resource.data.len() as u64)
             .ok_or(GraphicsError::CopyOutOfRange)?;
         m.check_write(base, resource.data.len())?;
-        let pixels = color.repeat(resource.data.len() / 4);
-        m.write_bytes(base, &pixels)?;
-        resource.data.copy_from_slice(&pixels);
+        let len = resource.data.len() as u64;
+        // A zero clear needs no framebuffer-sized staging allocation.
+        // The fill primitive excludes mapped views, so use it only for
+        // known dense or committed sparse backing. Publish the shadow
+        // and the same store watch only after the guest write succeeds.
+        if color == [0; 4]
+            && (m.dense_read_span(base, len).is_some() || m.is_sparse_fill_span(base, len))
+        {
+            m.wave51_fill_bytes(base, len, 0)?;
+            resource.data.fill(0);
+            crate::dbt::watch_interp_access("store", base, &resource.data);
+        } else {
+            let pixels = color.repeat(resource.data.len() / 4);
+            m.write_bytes(base, &pixels)?;
+            resource.data.copy_from_slice(&pixels);
+        }
         resource.phoenix_v36_4_clear_epoch = resource.phoenix_v36_4_clear_epoch.saturating_add(1);
         eprintln!(
             "[PHOENIX-V36.4-DISPLAY-CLEAR] target={:?} state={:#x} backing={base:#x} bytes={} rgba={color:?}; scoped attachment access",
@@ -2877,6 +2890,14 @@ fn phoenix_v36_4_display_clear_pixels_and_strict_scope() {
     assert!(!g.phoenix_v36_5_native_draw_presented());
     assert_eq!(g.resources[&h].rendered_epoch, 0);
     assert_eq!(g.resources[&h].draw_count_since_present, 0);
+    let r = g.resources.get_mut(&h).unwrap();
+    m.write_u8(0x10040, 0xaa).unwrap();
+    phoenix_v36_4_clear_pixels(r, [0; 4], true, &mut PhoenixV27Memory::Live(&mut m)).unwrap();
+    m.read_bytes(0x10000, &mut bytes).unwrap();
+    assert_eq!(bytes, [0; 64]);
+    assert_eq!(r.data.as_slice(), bytes.as_slice());
+    assert_eq!(m.read_u8(0x10040).unwrap(), 0xaa);
+    assert_eq!(r.phoenix_v36_4_clear_epoch, 2);
 }
 
 enum PhoenixV27Memory<'a> {

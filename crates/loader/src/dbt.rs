@@ -48,7 +48,7 @@ include!("dbt_parts/cache.rs");
 
 /// Guest RIPs registered programmatically for execution counting (see
 /// [`register_watch_rip`]), merged with the `XENORA_WATCH_RIPS` env list at
-/// every dispatcher run. Registration is idempotent per RIP and cannot be
+/// the first dispatch and after new registrations. Registration is idempotent per RIP and cannot be
 /// undone: a watch set only grows within a process.
 static WATCH_RIP_REGISTRY: std::sync::Mutex<
     Vec<(u64, std::sync::Arc<std::sync::atomic::AtomicU64>)>,
@@ -142,6 +142,27 @@ fn merged_watch_rips() -> Vec<(u64, std::sync::Arc<std::sync::atomic::AtomicU64>
     merged
 }
 
+/// Keep the sorted counters across scheduler slices. A version sampled
+/// before taking the registry lock can only cause an extra refresh if a
+/// registration races the merge. Sampling afterwards could miss that watch.
+#[derive(Default)]
+struct WatchRipSnapshot {
+    version: Option<u64>,
+    entries: Vec<(u64, std::sync::Arc<std::sync::atomic::AtomicU64>)>,
+}
+
+impl WatchRipSnapshot {
+    #[inline]
+    fn current(&mut self) -> &[(u64, std::sync::Arc<std::sync::atomic::AtomicU64>)] {
+        let version = watch_rip_registry_version();
+        if self.version != Some(version) {
+            self.entries = merged_watch_rips();
+            self.version = Some(version);
+        }
+        &self.entries
+    }
+}
+
 /// Range of entries in the RIP-sorted `watched` list whose RIP equals
 /// `rip`; empty (at the insertion point) on a miss. Duplicate watched
 /// RIPs stay contiguous under the stable sort, so every duplicate
@@ -187,6 +208,25 @@ mod watch_rip_range_tests {
             assert!(watched[lo..].iter().all(|(r, _)| *r > miss));
         }
         assert_eq!(watched_rip_range(&[], 0x1000), (0, 0));
+    }
+
+    #[test]
+    fn watch_snapshot_refresh_preserves_existing_counters() {
+        let mut snapshot = super::WatchRipSnapshot::default();
+        let _ = snapshot.current();
+        let first = 0xdead_0000_abc0_0001;
+        super::register_watch_rip(first);
+        let entries = snapshot.current();
+        let old = Arc::clone(&entries[watched_rip_range(entries, first).0].1);
+        let second = first + 1;
+        super::register_watch_rip(second);
+        let entries = snapshot.current();
+        let (lo, hi) = watched_rip_range(entries, second);
+        assert!(lo < hi);
+        assert!(Arc::ptr_eq(
+            &old,
+            &entries[watched_rip_range(entries, first).0].1
+        ));
     }
 
     #[test]
@@ -369,6 +409,7 @@ pub struct DbtEngine {
     recycle_jit_on_exhaustion: bool,
     jit_recycles: u64,
     cache_pressure: Option<CachePressure>,
+    watch_rips: WatchRipSnapshot,
     report_memory: bool,
     #[cfg(test)]
     simulated_pressure: std::collections::VecDeque<(PressureSample, Instant)>,
@@ -436,6 +477,7 @@ impl DbtEngine {
             recycle_jit_on_exhaustion: false,
             jit_recycles: 0,
             cache_pressure: None,
+            watch_rips: WatchRipSnapshot::default(),
             report_memory: false,
             #[cfg(test)]
             simulated_pressure: std::collections::VecDeque::new(),
@@ -925,13 +967,6 @@ impl DbtEngine {
         static FALLBACK_HIST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let fallback_hist_enabled =
             *FALLBACK_HIST.get_or_init(|| std::env::var_os("XENORA_DBT_FALLBACK_HIST").is_some());
-        // Targeted RIP counters: the `XENORA_WATCH_RIPS` env list merged
-        // with programmatically registered RIPs (`register_watch_rip`),
-        // resolved once per run and rebuilt when the registry version
-        // changes (see the per-entry use below). Empty check per block
-        // entry when unset.
-        let mut watched_rips = merged_watch_rips();
-        let mut watch_registry_version_seen = watch_rip_registry_version();
         // The host may have changed guest memory since the last run, or
         // passed another address space.
         self.advance_epoch();
@@ -1019,21 +1054,14 @@ impl DbtEngine {
                 crate::cpu::bink_writeback_before_block(cpu, memory);
             }
 
-            // Targeted RIP execution counters (diagnostic), hoisted to
-            // `execute` entry above: first hit and every 1000th are logged.
-            // Rebuilt when a load registered a RIP since the snapshot.
-            // Empty by default; one predictable branch when unset.
-            let registry_version = watch_rip_registry_version();
-            if registry_version != watch_registry_version_seen {
-                watched_rips = merged_watch_rips();
-                watch_registry_version_seen = registry_version;
-            }
+            // Refresh only when a load has registered a new watch.
+            let watched_rips = self.watch_rips.current();
             if !watched_rips.is_empty() {
                 use std::sync::atomic::Ordering::Relaxed;
                 // `watched_rips` is RIP-sorted (see `merged_watch_rips`):
                 // one binary search per block entry instead of a linear
                 // scan over every watched RIP.
-                let (watch_lo, watch_hi) = watched_rip_range(&watched_rips, cpu.rip);
+                let (watch_lo, watch_hi) = watched_rip_range(watched_rips, cpu.rip);
                 for (rip, counter) in &watched_rips[watch_lo..watch_hi] {
                     if cpu.rip == *rip {
                         let n = counter.fetch_add(1, Relaxed);

@@ -3064,9 +3064,15 @@ impl GraphicsContext {
         }
         // Preserve the actual previous attachment contents for untouched pixels.
         let mut initial = Vec::new();
-        if !st.pending_clear {
+        let tw = target.desc.width as usize;
+        let initial_pixels = if st.pending_clear {
+            None
+        } else if width == tw && target.data.len() >= total {
+            // The renderer borrows the attachment until it returns. Only
+            // cropped rows or an incomplete shadow need a staging buffer.
+            Some(&target.data[..total])
+        } else {
             initial.resize(total, 0);
-            let tw = target.desc.width as usize;
             for y in 0..height {
                 // A bind-dropped shadow reads as zeros here rather than
                 // panicking on an empty `data` (capacity is shadow_len).
@@ -3076,8 +3082,8 @@ impl GraphicsContext {
                     initial[y * width * 4..(y + 1) * width * 4].copy_from_slice(row);
                 }
             }
-        }
-        let initial_pixels = (!st.pending_clear).then_some(initial.as_slice());
+            Some(initial.as_slice())
+        };
         let renderer = self
             .phoenix_v36_graphics_renderer
             .clone()
@@ -3109,8 +3115,7 @@ impl GraphicsContext {
                 "V36 wrong framebuffer extent".into(),
             ));
         }
-        let coverage = vec![true; width * height];
-        Self::phoenix_v36_commit_draw(
+        Self::phoenix_v36_commit_draw_full(
             &mut self.resources,
             st.viewport,
             st.scissor,
@@ -3118,8 +3123,7 @@ impl GraphicsContext {
             st.target_handle,
             &mut st.rendered_output,
             &mut st.pending_clear,
-            &pixels,
-            &coverage,
+            pixels,
         )?;
         st.draw_count += 1;
         eprintln!(

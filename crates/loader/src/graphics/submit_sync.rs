@@ -3415,7 +3415,7 @@ impl GraphicsContext {
                     st.target_handle,
                     &mut st.rendered_output,
                     &mut st.pending_clear,
-                    &pixels,
+                    pixels,
                 )?;
             }
             GraphicsCommand::SetDescriptorHeaps { heaps } => {
@@ -3890,7 +3890,7 @@ impl GraphicsContext {
                         st.target_handle,
                         &mut st.rendered_output,
                         &mut st.pending_clear,
-                        &pixels,
+                        pixels,
                     )?;
                     return Ok(true);
                 }
@@ -4401,7 +4401,7 @@ impl GraphicsContext {
                         st.target_handle,
                         &mut st.rendered_output,
                         &mut st.pending_clear,
-                        &pixels,
+                        pixels,
                     )?;
                     return Ok(true);
                 }
@@ -4576,7 +4576,7 @@ impl GraphicsContext {
             target_handle,
             rendered_output,
             pending_clear,
-            pixels,
+            std::borrow::Cow::Borrowed(pixels),
             Some(coverage),
         )
     }
@@ -4594,7 +4594,7 @@ impl GraphicsContext {
         target_handle: Option<GraphicsHandle>,
         rendered_output: &mut Option<((usize, usize), Vec<u8>)>,
         pending_clear: &mut bool,
-        pixels: &[u8],
+        pixels: Vec<u8>,
     ) -> Result<(), GraphicsError> {
         Self::phoenix_v36_commit_draw_inner(
             resources,
@@ -4604,7 +4604,7 @@ impl GraphicsContext {
             target_handle,
             rendered_output,
             pending_clear,
-            pixels,
+            std::borrow::Cow::Owned(pixels),
             None,
         )
     }
@@ -4618,7 +4618,7 @@ impl GraphicsContext {
         target_handle: Option<GraphicsHandle>,
         rendered_output: &mut Option<((usize, usize), Vec<u8>)>,
         pending_clear: &mut bool,
-        pixels: &[u8],
+        pixels: std::borrow::Cow<'_, [u8]>,
         coverage: Option<&[bool]>,
     ) -> Result<(), GraphicsError> {
         let total = viewport
@@ -4685,20 +4685,22 @@ impl GraphicsContext {
             && (!*pending_clear || target.is_none())
             && coverage.is_none_or(|c| c.iter().all(|covered| *covered));
         if all_covered {
-            // Reuse the previous frame allocation even when its extent or
-            // length no longer matches: dropping it here forced a fresh
-            // full-frame allocation (an mmap at 3840x2160) on the next draw.
-            let frame = match rendered_output.take() {
-                Some((extent, mut frame)) if extent == viewport && frame.len() == total => {
-                    frame.copy_from_slice(&pixels[..total]);
+            // Native draws return an owned framebuffer. Move it into the
+            // result instead of copying a full 4K frame before writeback.
+            // Masked draws borrow their pixels, so reuse the previous frame.
+            let frame = match pixels {
+                std::borrow::Cow::Owned(mut frame) => {
+                    frame.truncate(total);
                     frame
                 }
-                Some((_, mut frame)) if frame.capacity() >= total => {
-                    frame.resize(total, 0);
-                    frame.copy_from_slice(&pixels[..total]);
-                    frame
-                }
-                _ => pixels[..total].to_vec(),
+                std::borrow::Cow::Borrowed(bytes) => match rendered_output.take() {
+                    Some((_, mut frame)) if frame.capacity() >= total => {
+                        frame.clear();
+                        frame.extend_from_slice(&bytes[..total]);
+                        frame
+                    }
+                    _ => bytes[..total].to_vec(),
+                },
             };
             *pending_clear = false;
             if let Some(resource) = target {
@@ -4942,6 +4944,39 @@ impl GraphicsContext {
 #[cfg(test)]
 mod draw_commit_dropped_shadow_tests {
     use super::*;
+
+    #[test]
+    fn commit_draw_full_moves_pixels_only_for_unclipped_output() {
+        let mut resources = HashMap::new();
+        let mut output = None;
+        let mut clear = false;
+        let pixels = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        let source = pixels.as_ptr();
+        GraphicsContext::phoenix_v36_commit_draw_full(
+            &mut resources,
+            (2, 1),
+            None,
+            [0; 4],
+            None,
+            &mut output,
+            &mut clear,
+            pixels,
+        )
+        .unwrap();
+        assert_eq!(output.as_ref().unwrap().1.as_ptr(), source);
+        GraphicsContext::phoenix_v36_commit_draw_full(
+            &mut resources,
+            (2, 1),
+            Some((1, 0, 2, 1)),
+            [0; 4],
+            None,
+            &mut output,
+            &mut clear,
+            vec![9; 8],
+        )
+        .unwrap();
+        assert_eq!(output.unwrap().1, [1, 2, 3, 4, 9, 9, 9, 9]);
+    }
 
     /// Draw-commit writeback into a bind-dropped shadow (CLXVI display
     /// plane shape): `data` cleared at bind with `shadow_len` retained,

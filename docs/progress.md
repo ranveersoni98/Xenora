@@ -157,6 +157,26 @@ gated by a predicate on the holder descriptor fields
 (`0x145223cb0`). Whether the missing `df7b0ec5` payload is a
 child that enumeration never yields, or belongs to a silent
 registration adapter outside this fill, is the open trace.
+Follow-ups the same night narrowed it further (evidence class
+L): interpreter PC-watch shows the worker's child enumeration
+(`[obj]+0x18`) returns null on every iteration, so the four
+payloads come from the cursor builder (`0x14037bd30`) itself;
+its internal second lookup (`0x14037bf5e`) fires exactly four
+times against the C entries — matching the four payloads. The
+first type-16 entry never reaches that lookup: its child-table
+header count reads `<= 0` (slot-offset ladder
+`0x00,0x10,0x20,0x30,0x40,0x50` over descriptor base
+`0x1c015b5490`, count at `[child+4]`), while entries 2–5 read
+positive. The type-12 entry's resolved slot (index 15) carries
+tag byte `0x01`, which its block rejects (the `0x07` tag seen
+earlier belongs to a different subsystem's type-12 inserts).
+The silent adapters (`0x14289edf0`, `0x14407db10`,
+`0x14407df50`) and the `df7b` activator chain execute zero
+times under the interpreter, so they are not the missing path.
+Open: why entry 1's child header has a non-positive count in
+Xenora (source construction from the delivered `install.dat`
+bytes is the prime suspect; child-header stores are being
+watched next).
 
 ## Remaining work
 

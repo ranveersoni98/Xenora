@@ -255,6 +255,9 @@ pub struct ScheduleReport {
 pub struct Scheduler {
     state: Arc<ServicesState>,
     quantum: usize,
+    /// Front-turn streak cap before rotation (`XENORA_FRONT_STREAK`,
+    /// diagnostic A/B override; default `MAX_CONSECUTIVE_FRONT_YIELDS`).
+    front_streak_max: u32,
     // PHOENIX_CIX_SCHEDULER: diagnostic counters are host-side only.
     cix_trace: bool,
     // PHOENIX_CX_WAIT_SITES: observational, bounded per scheduled run.
@@ -1686,6 +1689,10 @@ impl Scheduler {
         Self {
             state,
             quantum: quantum.max(1),
+            front_streak_max: std::env::var("XENORA_FRONT_STREAK")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(MAX_CONSECUTIVE_FRONT_YIELDS),
             cix_trace,
             cx_wait_trace: std::env::var_os("XENORA_CX_WAIT_TRACE").is_some(),
             cx_wait_sites: Mutex::new(std::collections::BTreeSet::new()),
@@ -1993,6 +2000,44 @@ impl Scheduler {
             if report.instructions >= budget {
                 return Turn::Continue;
             }
+            // Settle-before-idle: before the host sleeps with every guest
+            // thread parked, run one forced pump round (serialized +
+            // legacy callbacks, bypassing the interval leg but still
+            // respecting `notifying`). Host-queued completions must be
+            // delivered while their waiters are parked — publication
+            // must never depend on the waiting thread calling again
+            // (the settle-before-block shape). If the round moved the
+            // wake generation or readied a thread, loop instead of
+            // sleeping; the step budget bounds retries above.
+            if !notifying
+                && !self.all_ended()
+                && std::env::var_os("XENORA_SETTLE_PARK").is_none_or(|v| v != "0")
+            {
+                let generation_before = self.state.hooks.wake_generation();
+                if let Err(reason) = crate::services::gdk_queue::pump_serialized_callback(
+                    &self.state,
+                    report.main.gs_base,
+                    memory,
+                ) {
+                    return Turn::Stop(Outcome::Fault {
+                        thread: main_id,
+                        reason,
+                        rip: report.main.rip,
+                    });
+                }
+                if let Err(reason) =
+                    crate::services::threadpool::pump_legacy(&self.state, report.main.gs_base, memory)
+                {
+                    return Turn::Stop(Outcome::Fault {
+                        thread: main_id,
+                        reason,
+                        rip: report.main.rip,
+                    });
+                }
+                if self.state.hooks.wake_generation() != generation_before || self.has_ready() {
+                    return Turn::Continue;
+                }
+            }
             return self.idle();
         };
         report.turns += 1;
@@ -2106,7 +2151,7 @@ impl Scheduler {
                 // counted instruction per call toward this same credit.
                 let another_ready = self.has_ready();
                 let streak = self.next_front_yield_streak(id, front, another_ready);
-                let rotate = front && another_ready && front_yield_rotates(streak);
+                let rotate = front && another_ready && streak >= self.front_streak_max;
                 if rotate {
                     self.clear_front_yield_streak(id);
                 }

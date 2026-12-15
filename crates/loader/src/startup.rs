@@ -192,12 +192,40 @@ pub fn run_synthetic_startup_scheduled_with_budget(
         observe,
         #[cfg(test)]
         |_| {},
-        |engine, entry_cpu, memory, budget| match crate::scheduler::Scheduler::new(
-            std::sync::Arc::clone(&state),
-            quantum,
-        )
-        .run(engine, memory, entry_cpu, budget)
-        {
+        |engine, entry_cpu, memory, budget| {
+            // Diagnostic engine A/B switch: `XENORA_ENGINE=interpreter`
+            // runs the scheduled entry point on the interpreter instead
+            // of DBT slices (identical budgets/scheduler), to isolate
+            // DBT translation divergences from scheduler behaviour.
+            if std::env::var_os("XENORA_ENGINE").is_some_and(|v| v == "interpreter") {
+                let registry = engine
+                    .import_registry
+                    .as_ref()
+                    .expect("startup engine import registry");
+                return match crate::scheduler::Scheduler::new(
+                    std::sync::Arc::clone(&state),
+                    quantum,
+                )
+                .run_interpreter(registry, memory, entry_cpu, budget)
+                {
+                    Ok(report) => ExecutionResult {
+                        instructions_executed: report.instructions,
+                        final_state: report.main,
+                        exit_reason: scheduled_exit_reason(report.outcome),
+                    },
+                    Err(reason) => ExecutionResult {
+                        instructions_executed: 0,
+                        final_state: entry_cpu.clone(),
+                        exit_reason: reason,
+                    },
+                };
+            }
+            match crate::scheduler::Scheduler::new(
+                std::sync::Arc::clone(&state),
+                quantum,
+            )
+            .run(engine, memory, entry_cpu, budget)
+            {
             Ok(report) => ExecutionResult {
                 instructions_executed: report.instructions,
                 final_state: report.main,
@@ -208,6 +236,7 @@ pub fn run_synthetic_startup_scheduled_with_budget(
                 final_state: entry_cpu.clone(),
                 exit_reason: reason,
             },
+            }
         },
     )
 }

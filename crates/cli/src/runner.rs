@@ -2311,6 +2311,12 @@ fn run_program_inner(
     let mut package_initialization_started = false;
     let mut package_shutdown_fault = None;
     let mut failure_phase = FailurePhase::Startup;
+    // Diagnostic override for scheduling-interleaving A/B tests
+    // (`XENORA_QUANTUM=<instrs>`); default is DEFAULT_QUANTUM.
+    let quantum = std::env::var_os("XENORA_QUANTUM")
+        .and_then(|v| v.to_str().and_then(|s| s.parse::<usize>().ok()))
+        .filter(|&q| q >= 1)
+        .unwrap_or(DEFAULT_QUANTUM);
     let execution = if !packaged {
         // The entry point runs under the deterministic cooperative scheduler,
         // so a program that creates threads with CreateThread runs them all,
@@ -2326,7 +2332,7 @@ fn run_program_inner(
             imports,
             Arc::clone(&state),
             steps,
-            DEFAULT_QUANTUM,
+            quantum,
             options.mapped_image_budget,
             |event| {
                 entered |= matches!(event, StartupEvent::Entering { .. });
@@ -2376,7 +2382,7 @@ fn run_program_inner(
             0,
             imports,
             steps,
-            Some((Arc::clone(&state), DEFAULT_QUANTUM)),
+            Some((Arc::clone(&state), quantum)),
             |event| match event {
                 xenora_loader::package::PackageEntryEvent::Entering { .. } => {
                     entered = true;

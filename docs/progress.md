@@ -274,22 +274,31 @@ its sign/tombstone insert stores (tag bytes `0x12`/`0x7d`/
 one per entry 2–5, after which that call returns the slot
 object to the worker (`0x14407d310`). Xenora's `memcpy` service
 bounce-buffers through a host buffer (overlap-safe), ruling
-out copy-overlap corruption of the builder output. Entry 1's
-cursor count (dword at `[child+4]`, tag-0x75 path reads it at
-`0x14037be6a`) is 0 under DBT (w42), while under the
-interpreter entry 1 never reaches either count load and only
-the four tag-0x75 executions for entries 2–5 appear (w59) —
-an engine divergence at exactly the missing entry, confounded
-by differing heap layouts, so whether the zero is
-guest-faithful static data or a DBT builder mistranslation is
-still open. The four payloads therefore come from
-the cursor builder's own resolved-object path, one per
-type-16 entry 2–5, leaving entry 1 (child count `<= 0`) and
-the type-12 entry (wrapper mode-0 recursion) as the two
-missing payloads; whichever of them should carry
-`0xdf7b0ec5` is still open, as is whether its absence at
-factory time is by design with registration deferred to
-the phase path.
+out copy-overlap corruption of the builder output. A paired
+PC-watch comparison of the cursor builder
+(`0x14037bd30`) under both engines (w60 interpreter,
+w61 DBT) then showed identical branch behaviour: 26 builder
+calls in each (insert type-16 entries 26/26, tag-0x75 path 5,
+tag-0x73 path 21, tag-0x71 path 0), and entry 1's tag-0x75
+count load (`0x14037be6a`) executes in both engines reading
+0 — the earlier interpreter EA-watch absence (w59) was a
+watch-range artifact (the child object sits at a different
+EA under the interpreter), not a divergence. Entry 1's zero
+count is therefore guest-faithful static data produced by
+the builder in both engines, not a mistranslation. The
+df7b activator chain is likewise circular as decoded
+(`0x141d77d90` → `0x14292d0b0` requires the key in C with
+`record+0x24 != 0`; `0x14292d220` inserts into A2 table 1
+only after re-checking membership in C), so no later
+activation path can create the first outer payload either.
+The four payloads therefore come from the cursor builder's
+own resolved-object path, one per type-16 entry 2–5, and
+the factory-time absence of `0xdf7b0ec5` is by design in
+the guest data: the registering path (worker child
+recursive inserts are inside the same 26 builder calls and
+produce no fifth outer payload in minutes-long watches) is
+still unidentified, as is why gate 1 fails on this build
+while the splash presumably proceeds on console.
 
 ## Remaining work
 

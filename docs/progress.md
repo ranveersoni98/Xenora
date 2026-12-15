@@ -173,7 +173,13 @@ tag byte `0x05`, which its block accepts; its wrapper
 byte `+0x1d` = 0, no mode bits in the static table at
 `0x14659e6f0`) into a recursive register call against
 `holder+0x50`, which produces no payload at the outer bucket
-array in Xenora.
+array in Xenora. A DBT RCX-filtered trace (w49) confirms the
+type-12 wrapper entry itself fires with the C holder as
+argument, and no payload store follows it — all four bucket
+payloads precede it in log order — so the recursion either
+registers nothing or registers only into the inner holder,
+whose bucket array receives no store-helper payloads either
+(w47).
 The silent adapters (`0x14289edf0`, `0x14407db10`,
 `0x14407df50`) and the `df7b` activator chain execute zero
 times under the interpreter, so they are not the missing path.

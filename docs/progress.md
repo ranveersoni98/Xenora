@@ -234,7 +234,11 @@ iteration in Xenora. Watching the enumerator target objects
 directly (w51) shows entry 2's enumerator does run its search
 (count dword `0x17b0` at `[entry+0x10]`, classifier byte loads
 fire), so the null comes from the bucket/tag comparison
-inside `next()` itself, not from an empty count gate. The four payloads therefore come from
+inside `next()` itself, not from an empty count gate. Bucket-tag
+watches (w52) show the classifier bytes are `0x0b`/`0x07` and
+its table is the outer C bucket array itself (tag bytes `0x80`
+empty, `0x12`/`0x55` occupied), so the search runs but matches
+no bucket slot for the C entries. The four payloads therefore come from
 the cursor builder's own resolved-object path, one per
 type-16 entry 2–5, leaving entry 1 (child count `<= 0`) and
 the type-12 entry (wrapper mode-0 recursion) as the two

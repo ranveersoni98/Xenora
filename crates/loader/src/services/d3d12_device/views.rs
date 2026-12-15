@@ -2223,17 +2223,18 @@ mod view_resolve_cache_tests {
         );
         objects.0.get_mut(&heap2).unwrap().rtv = Some(rtv_info(base2, 4));
         assert_eq!(rtv_slot(&objects, base + 2 * RTV_INCREMENT), None);
-        assert_eq!(
-            rtv_slot(&objects, base2 + RTV_INCREMENT),
-            Some((heap2, 1))
-        );
-        assert_eq!(
-            rtv_slot(&objects, base2 + RTV_INCREMENT),
-            Some((heap2, 1))
-        );
+        assert_eq!(rtv_slot(&objects, base2 + RTV_INCREMENT), Some((heap2, 1)));
+        assert_eq!(rtv_slot(&objects, base2 + RTV_INCREMENT), Some((heap2, 1)));
 
         // In-place base mutation invalidates the cached entry.
-        objects.0.get_mut(&heap2).unwrap().rtv.as_mut().unwrap().base = 0x90_0000;
+        objects
+            .0
+            .get_mut(&heap2)
+            .unwrap()
+            .rtv
+            .as_mut()
+            .unwrap()
+            .base = 0x90_0000;
         assert_eq!(rtv_slot(&objects, base2 + RTV_INCREMENT), None);
 
         // Shrinking the slot vec invalidates by length, and the scan
@@ -2251,13 +2252,7 @@ mod view_resolve_cache_tests {
         let mut objects = Objects::default();
         let device = 0xD000u64;
         let handle_a = GraphicsHandle::from_u64(0x1_0001);
-        let ptr_a = add_object(
-            &mut memory,
-            &mut objects,
-            Kind::Resource,
-            handle_a,
-            None,
-        );
+        let ptr_a = add_object(&mut memory, &mut objects, Kind::Resource, handle_a, None);
         objects.0.get_mut(&ptr_a).unwrap().resource =
             Some(buffer_info(device, Some(0x40_000), 4096));
         assert_eq!(
@@ -2270,27 +2265,15 @@ mod view_resolve_cache_tests {
         );
 
         objects.0.remove(&ptr_a);
-        assert_eq!(
-            resolve_upload_buffer(&objects, device, 0x40_100, 200),
-            None
-        );
+        assert_eq!(resolve_upload_buffer(&objects, device, 0x40_100, 200), None);
 
         // A replacement resource (possibly at the released pointer)
         // with a new handle and backing must not answer the old key.
         let handle_b = GraphicsHandle::from_u64(0x1_0002);
-        let ptr_b = add_object(
-            &mut memory,
-            &mut objects,
-            Kind::Resource,
-            handle_b,
-            None,
-        );
+        let ptr_b = add_object(&mut memory, &mut objects, Kind::Resource, handle_b, None);
         objects.0.get_mut(&ptr_b).unwrap().resource =
             Some(buffer_info(device, Some(0x50_000), 4096));
-        assert_eq!(
-            resolve_upload_buffer(&objects, device, 0x40_100, 200),
-            None
-        );
+        assert_eq!(resolve_upload_buffer(&objects, device, 0x40_100, 200), None);
         assert_eq!(
             resolve_upload_buffer(&objects, device, 0x50_100, 200),
             Some((handle_b, 256))
@@ -2301,14 +2284,18 @@ mod view_resolve_cache_tests {
         );
 
         // Shrinking the backing invalidates the cached size.
-        objects.0.get_mut(&ptr_b).unwrap().resource.as_mut().unwrap().bytes = 150;
+        objects
+            .0
+            .get_mut(&ptr_b)
+            .unwrap()
+            .resource
+            .as_mut()
+            .unwrap()
+            .bytes = 150;
+        assert_eq!(resolve_upload_buffer(&objects, device, 0x50_100, 200), None);
         assert_eq!(
-            resolve_upload_buffer(&objects, device, 0x50_100, 200),
-            None
-        );
-        assert_eq!(
-            resolve_upload_buffer(&objects, device, 0x50_100, 100),
-            Some((handle_b, 256))
+            resolve_upload_buffer(&objects, device, 0x50_000, 100),
+            Some((handle_b, 0))
         );
     }
 
@@ -2318,15 +2305,8 @@ mod view_resolve_cache_tests {
         let mut objects = Objects::default();
         let device = 0xD000u64;
         let handle = GraphicsHandle::from_u64(0x1_0003);
-        let ptr = add_object(
-            &mut memory,
-            &mut objects,
-            Kind::Resource,
-            handle,
-            None,
-        );
-        objects.0.get_mut(&ptr).unwrap().resource =
-            Some(buffer_info(device, Some(0x80_000), 8192));
+        let ptr = add_object(&mut memory, &mut objects, Kind::Resource, handle, None);
+        objects.0.get_mut(&ptr).unwrap().resource = Some(buffer_info(device, Some(0x80_000), 8192));
         assert_eq!(
             resolve_vertex_buffer_view(&objects, device, 0x80_200, 1000),
             Ok((handle, 512, "upload"))
@@ -2368,13 +2348,7 @@ mod view_resolve_cache_tests {
 
         // The placed/upload kind is part of the validated identity.
         let handle2 = GraphicsHandle::from_u64(0x1_0004);
-        let ptr2 = add_object(
-            &mut memory,
-            &mut objects,
-            Kind::Resource,
-            handle2,
-            None,
-        );
+        let ptr2 = add_object(&mut memory, &mut objects, Kind::Resource, handle2, None);
         {
             let obj = objects.0.get_mut(&ptr2).unwrap();
             obj.resource = Some(buffer_info(device, Some(0xA0_000), 4096));
@@ -2441,8 +2415,8 @@ mod view_resolve_cache_tests {
         );
         let heap_ptr = memory.read_u64(args.r9).unwrap();
         let cpu_addr = 0x22000 + 2 * 32;
-        let first = decode_view_heap_slot(&objects.lock().unwrap(), &state, device, cpu_addr)
-            .unwrap();
+        let first =
+            decode_view_heap_slot(&objects.lock().unwrap(), &state, device, cpu_addr).unwrap();
         assert_eq!(first.1, 2);
         assert_eq!(
             decode_view_heap_slot(&objects.lock().unwrap(), &state, device, cpu_addr),

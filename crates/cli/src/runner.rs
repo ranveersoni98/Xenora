@@ -25,7 +25,7 @@ use xenora_loader::startup::{
 };
 use xenora_loader::{
     ExitReason, ImportRegistry, InitializationOutcome, PackageStartupError, ParsedPe,
-    ProvisionedModuleStore, Register, ServicesState, SystemClock, log_phase_footprint,
+    ProvisionedModuleStore, Register, ScaledClock, ServicesState, SystemClock, log_phase_footprint,
     register_standard_services,
 };
 use xenora_metal::{MetalFxMode, NativeCompute};
@@ -2029,7 +2029,9 @@ fn run_program_inner(
     } else {
         None
     };
-    let state = Arc::new(ServicesState::new(Arc::new(SystemClock)));
+    let state = Arc::new(ServicesState::new(Arc::new(
+        ScaledClock::system_from_env(),
+    )));
     // Physical-controller polling on its own thread; the RAII handle joins
     // it on every exit path of this function. Absent unless --controller
     // requested it (limits() already requires --present-window then, so a
@@ -2585,7 +2587,9 @@ fn run_worker(options: &Options, steps: usize, reporter: &Reporter) -> Result<()
     let mut imports = ImportRegistry::new();
     register_standard_services(
         &mut imports,
-        Arc::new(ServicesState::new(Arc::new(SystemClock))),
+        Arc::new(ServicesState::new(Arc::new(
+            ScaledClock::system_from_env(),
+        ))),
     );
     let trace = options.trace;
     imports.register("xenora.dll", "fixture_draw", move |args, _, memory| {

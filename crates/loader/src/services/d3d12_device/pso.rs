@@ -116,7 +116,10 @@ const SLOT86_NUMERIC_CACHE_BYTE_BUDGET: usize = crate::graphics::GRAPHICS_CACHE_
 struct Slot86NumericCache {
     map: BTreeMap<
         Vec<u8>,
-        (usize, Result<Vec<crate::cci::PhoenixV3Program>, &'static str>),
+        (
+            usize,
+            Result<Vec<crate::cci::PhoenixV3Program>, &'static str>,
+        ),
     >,
     /// Summed charged bytes of all entries (key + value, see
     /// `slot86_numeric_cache_entry_bytes`); maintained on every
@@ -154,7 +157,8 @@ fn slot86_numeric_cache_entry_bytes(
     key: &[u8],
     value: &Result<Vec<crate::cci::PhoenixV3Program>, &'static str>,
 ) -> usize {
-    key.len().saturating_add(slot86_numeric_cache_value_bytes(value))
+    key.len()
+        .saturating_add(slot86_numeric_cache_value_bytes(value))
 }
 
 /// SHA-256 of `(stage, blob)` for the numeric-cache and authored-parse
@@ -166,12 +170,7 @@ fn slot86_numeric_cache_entry_bytes(
 /// loop and reused for both caches (see `slot86_create_pipeline_state`).
 fn slot86_stage_blob_digest(stage: crate::cci::ShaderStage, blob: &[u8]) -> Vec<u8> {
     let length = (blob.len() as u64).to_le_bytes();
-    crate::graphics::graphics_cache_digest_parts(&[
-        stage.name().as_bytes(),
-        &[0],
-        &length,
-        blob,
-    ])
+    crate::graphics::graphics_cache_digest_parts(&[stage.name().as_bytes(), &[0], &length, blob])
 }
 
 fn slot86_numeric_cache_key(stage: crate::cci::ShaderStage, blob: &[u8]) -> Vec<u8> {
@@ -507,7 +506,12 @@ fn slot86_pipeline_cache_put(key: Vec<u8>, entry: Slot86PipelineCacheEntry) {
 // pointer and length, and a hit does not re-read them (that re-read
 // is exactly the blob copy/hash this memo exists to skip); semantic
 // name strings read only by the V48 fetch link are in the same
-// pointed-to class. Bounded like the exact cache: 4096 entries plus
+// pointed-to class. One outcome class is deliberately excluded:
+// a native-compilation failure is never memoized (its outcome
+// depends on live backend state the key cannot capture; a backend
+// installed later must turn a repeat into a synchronous compile,
+// as with the caches above). Bounded like the exact cache: 4096
+// entries plus
 // a charged byte budget, evicting lexicographic-first keys
 // (`pop_first`); eviction only drops the dedup pointer, never
 // releases the COM object.
@@ -594,6 +598,18 @@ fn slot86_early_memo_put_capped(
     max_entries: usize,
     byte_budget: usize,
 ) {
+    if let Ok(mut cache) = SLOT86_EARLY_MEMO.lock() {
+        slot86_early_memo_put_into(&mut cache, key, entry, max_entries, byte_budget);
+    }
+}
+
+fn slot86_early_memo_put_into(
+    cache: &mut Slot86EarlyMemoCache,
+    key: Vec<u8>,
+    entry: Slot86EarlyMemoEntry,
+    max_entries: usize,
+    byte_budget: usize,
+) {
     let entry_bytes = slot86_early_memo_entry_bytes(&key, &entry);
     // An entry that alone exceeds the budget is never cached (and
     // must not evict useful entries trying to fit); creation still
@@ -601,24 +617,22 @@ fn slot86_early_memo_put_capped(
     if entry_bytes > byte_budget || max_entries == 0 {
         return;
     }
-    if let Ok(mut cache) = SLOT86_EARLY_MEMO.lock() {
-        if let Some((old_bytes, _)) = cache.map.remove(&key) {
-            cache.bytes = cache.bytes.saturating_sub(old_bytes);
-        }
-        loop {
-            let next = cache.bytes.saturating_add(entry_bytes);
-            if cache.map.len() < max_entries && cache.charge.resize(next) {
-                break;
-            }
-            let Some((_, (evicted_bytes, _))) = cache.map.pop_first() else {
-                cache.charge.resize(0);
-                return;
-            };
-            cache.bytes -= evicted_bytes;
-        }
-        cache.map.insert(key, (entry_bytes, entry));
-        cache.bytes = cache.bytes.saturating_add(entry_bytes);
+    if let Some((old_bytes, _)) = cache.map.remove(&key) {
+        cache.bytes = cache.bytes.saturating_sub(old_bytes);
     }
+    loop {
+        let next = cache.bytes.saturating_add(entry_bytes);
+        if cache.map.len() < max_entries && cache.charge.resize(next) {
+            break;
+        }
+        let Some((_, (evicted_bytes, _))) = cache.map.pop_first() else {
+            cache.charge.resize(0);
+            return;
+        };
+        cache.bytes -= evicted_bytes;
+    }
+    cache.map.insert(key, (entry_bytes, entry));
+    cache.bytes = cache.bytes.saturating_add(entry_bytes);
 }
 
 /// Effective lazy-compile opt-in. Snapshot once for the process:
@@ -779,6 +793,7 @@ fn slot86_early_memo_remember_deferred(
     layout: Option<Option<Vec<u8>>>,
 ) -> Result<u64, ExitReason> {
     if result == Ok(0) {
+        let required_missing = matches!(root, Some(None)) || matches!(layout, Some(None));
         let root_fp = match root {
             None => None,
             Some(fp) => fp,
@@ -787,7 +802,6 @@ fn slot86_early_memo_remember_deferred(
             None => None,
             Some(fp) => fp,
         };
-        let required_missing = (matches!(root, Some(None))) || (matches!(layout, Some(None)));
         if !required_missing {
             if let (Some(key), Ok(pointer)) = (key, m.read_u64(out)) {
                 if pointer != 0 {
@@ -845,8 +859,7 @@ fn slot86_early_memo_try_hit(
                         && if entry.handle != GraphicsHandle::NULL {
                             obj.kind == Kind::Rdna2Pipeline && obj.handle == entry.handle
                         } else {
-                            (obj.kind == Kind::DxilPipeline
-                                && obj.handle == GraphicsHandle::NULL)
+                            (obj.kind == Kind::DxilPipeline && obj.handle == GraphicsHandle::NULL)
                                 || obj.kind == Kind::Rdna2Pipeline
                         } =>
                 {
@@ -1739,8 +1752,7 @@ const SLOT86_PARKED_MAX: usize = 4096;
 /// wrap is unreachable at any realizable park count, and a wrapped
 /// duplicate sequence would only make eviction between the tied
 /// entries arbitrary, never incorrect.
-static SLOT86_PARKED_SEQ: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static SLOT86_PARKED_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Clone)]
 struct Slot86DeferredRetrySnapshot {
@@ -1787,7 +1799,10 @@ struct Slot86DeferredRetrySnapshot {
 /// branch selection produced one, else the exact cache key (the
 /// pre-existing behavior for shapes with no compile key).
 fn slot86_snapshot_dedup_key(snapshot: &Slot86DeferredRetrySnapshot) -> Option<&Vec<u8>> {
-    snapshot.compile_key.as_ref().or(snapshot.cache_key.as_ref())
+    snapshot
+        .compile_key
+        .as_ref()
+        .or(snapshot.cache_key.as_ref())
 }
 
 struct Slot86DeferredRetryEntry {
@@ -2025,9 +2040,8 @@ fn slot86_build_snapshot(
 /// (see `slot86_register_deferred_retry`): latched once per process.
 fn slot86_prewarm_used_only() -> bool {
     static USED_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *USED_ONLY.get_or_init(|| {
-        std::env::var_os("XENORA_PSO_PREWARM_USED_ONLY").is_some_and(|v| v == "1")
-    })
+    *USED_ONLY
+        .get_or_init(|| std::env::var_os("XENORA_PSO_PREWARM_USED_ONLY").is_some_and(|v| v == "1"))
 }
 
 fn slot86_register_deferred_retry(
@@ -2131,8 +2145,7 @@ fn slot86_register_deferred_retry(
         // snapshots are priority too: `slot86_prewarm_try_enqueue`
         // routes them to the dedicated screen lane (falling back to
         // this priority lane when no dedicated worker is running).
-        let priority =
-            shared.screen || slot86_used_pipelines_contains_digest(&shared.used_digest);
+        let priority = shared.screen || slot86_used_pipelines_contains_digest(&shared.used_digest);
         // Fast-cycle gate (`XENORA_PSO_PREWARM_USED_ONLY=1`): guest
         // enumeration creates ~50k deferred pipelines of which a run
         // draws from only a handful (v76: 26,610 registrations, 6 bind
@@ -2435,14 +2448,11 @@ fn slot86_used_flush_due(used: &Slot86UsedPipelines, now: Instant) -> bool {
     if used.unsaved == 0 {
         return false;
     }
-    let since_last = used
-        .last_save
-        .and_then(|at| now.checked_duration_since(at));
+    let since_last = used.last_save.and_then(|at| now.checked_duration_since(at));
     let since_first = used
         .first_unsaved_at
         .and_then(|at| now.checked_duration_since(at));
-    (used.unsaved >= 64
-        && since_last.is_none_or(|elapsed| elapsed >= Duration::from_secs(1)))
+    (used.unsaved >= 64 && since_last.is_none_or(|elapsed| elapsed >= Duration::from_secs(1)))
         || since_first.is_some_and(|elapsed| elapsed >= Duration::from_secs(10))
 }
 
@@ -2522,8 +2532,6 @@ fn slot86_note_used_digest(digest: [u8; 32]) {
         let _ = slot86_flush_used_to(&mut used, &path);
     }
 }
-
-
 
 // SLOT86_PREWARM_POOL: background prewarm of deferred snapshots.
 //
@@ -2729,9 +2737,7 @@ static SLOT86_PREWARM_INNER: Mutex<Slot86PrewarmInner> = Mutex::new(Slot86Prewar
 /// the worker can promote its QoS for exactly that compile (see the
 /// SLOT86_PREWARM_POOL priority-lane QoS note); it is a pure function
 /// of which lane was popped.
-fn slot86_prewarm_pop_front(
-    inner: &mut Slot86PrewarmInner,
-) -> Option<(Slot86PrewarmJob, bool)> {
+fn slot86_prewarm_pop_front(inner: &mut Slot86PrewarmInner) -> Option<(Slot86PrewarmJob, bool)> {
     if let Some(job) = inner.priority_queue.pop_front() {
         Some((job, true))
     } else {
@@ -3034,9 +3040,8 @@ fn slot86_prewarm_run_job(job: Slot86PrewarmJob) {
             entry.in_flight = false;
             if let Ok(handle) = compiled {
                 entry.prewarmed = Some(handle);
-                entry.parked_seq = Some(
-                    SLOT86_PARKED_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
-                );
+                entry.parked_seq =
+                    Some(SLOT86_PARKED_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
                 parked_now = true;
             } else {
                 entry.last_failure = Some(Instant::now());
@@ -3154,9 +3159,7 @@ fn slot86_evict_excess_parked() {
     };
     let evictable = candidates
         .iter()
-        .filter(|(_, _, _, snapshot)| {
-            !snapshot.screen && !slot86_snapshot_is_lasting(snapshot)
-        })
+        .filter(|(_, _, _, snapshot)| !snapshot.screen && !slot86_snapshot_is_lasting(snapshot))
         .count();
     let excess = evictable.saturating_sub(SLOT86_PARKED_MAX);
     if excess == 0 {
@@ -3486,8 +3489,7 @@ fn slot86_retry_deferred_on_bind(
         // by this call and a later bind retries the enqueue -- the
         // caller drops this bind loudly either way, never silently
         // and never with a phantom pipeline.
-        let queued =
-            slot86_prewarm_try_enqueue(objects, pipeline, snapshot, &state.graphics, true);
+        let queued = slot86_prewarm_try_enqueue(objects, pipeline, snapshot, &state.graphics, true);
         if !queued && std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
             eprintln!(
                 "[SLOT86-RETRY] pipeline={pipeline:#x} bind-requested prewarm enqueue shed; bind drops, later bind retries"
@@ -3893,14 +3895,7 @@ fn slot86_create_pipeline_state(
                 m,
                 "single-stage (vertex-only or pixel-only) stream, container-only",
             );
-            return slot86_early_memo_remember_deferred(
-                &early_key,
-                a.r9,
-                m,
-                result,
-                None,
-                None,
-            );
+            return slot86_early_memo_remember_deferred(&early_key, a.r9, m, result, None, None);
         };
         if bytecode.pointer == 0 || !(16..=1024 * 1024).contains(&bytecode.length) {
             if trace {
@@ -3919,14 +3914,7 @@ fn slot86_create_pipeline_state(
                 m,
                 "shader descriptor out of range, container-only",
             );
-            return slot86_early_memo_remember_deferred(
-                &early_key,
-                a.r9,
-                m,
-                result,
-                None,
-                None,
-            );
+            return slot86_early_memo_remember_deferred(&early_key, a.r9, m, result, None, None);
         }
         let mut blob = vec![0u8; bytecode.length as usize];
         m.read_bytes(bytecode.pointer, &mut blob)
@@ -4098,14 +4086,7 @@ fn slot86_create_pipeline_state(
                 m,
                 "authored container carries no native program",
             );
-            return slot86_early_memo_remember_deferred(
-                &early_key,
-                a.r9,
-                m,
-                result,
-                None,
-                None,
-            );
+            return slot86_early_memo_remember_deferred(&early_key, a.r9, m, result, None, None);
         };
         (v, p)
     } else {
@@ -4169,14 +4150,7 @@ fn slot86_create_pipeline_state(
                 m,
                 "input layout the frontend cannot execute",
             );
-            return slot86_early_memo_remember_deferred(
-                &early_key,
-                a.r9,
-                m,
-                result,
-                None,
-                None,
-            );
+            return slot86_early_memo_remember_deferred(&early_key, a.r9, m, result, None, None);
         }
     }
     let mut user_sgprs = None;
@@ -4254,8 +4228,7 @@ fn slot86_create_pipeline_state(
                     );
                 }
                 let early_layout = slot86_early_layout_fp(m, &parsed);
-                let early_root =
-                    slot86_early_root_fp_resolved(&parsed, v36_root_signature);
+                let early_root = slot86_early_root_fp_resolved(&parsed, v36_root_signature);
                 let result = allocate_deferred_pipeline(
                     objects,
                     vt,
@@ -4415,8 +4388,7 @@ fn slot86_create_pipeline_state(
                     xenora_shader::phoenix_v52_census_report("PS", pixel_code);
                 }
                 let early_layout = slot86_early_layout_fp(m, &parsed);
-                let early_root =
-                    slot86_early_root_fp_resolved(&parsed, v36_root_signature);
+                let early_root = slot86_early_root_fp_resolved(&parsed, v36_root_signature);
                 let result = allocate_deferred_pipeline(
                     objects,
                     vt,
@@ -4572,10 +4544,7 @@ fn slot86_create_pipeline_state(
                         Slot86EarlyMemoEntry {
                             pointer: entry.pointer,
                             handle: entry.handle,
-                            root: Some(slot86_early_root_fp_resolved(
-                                &parsed,
-                                v36_root_signature,
-                            )),
+                            root: Some(slot86_early_root_fp_resolved(&parsed, v36_root_signature)),
                             layout: Some(early_layout.clone()),
                             used_digest: Some(used_digest),
                         },
@@ -4847,16 +4816,15 @@ fn slot86_create_pipeline_state(
                     }
                 }
             }
-            let early_layout = slot86_early_layout_fp(m, &parsed);
-            let early_root = slot86_early_root_fp_resolved(&parsed, v36_root_signature);
-            return slot86_early_memo_remember_deferred(
-                &early_key,
-                a.r9,
-                m,
-                allocated,
-                Some(Some(early_root)),
-                Some(early_layout),
-            );
+            // Deliberately NOT remembered in the early memo: this
+            // outcome depends on the live backend state (installed
+            // or not, refusing or not), which the memo key cannot
+            // capture reliably -- a backend installed after this
+            // attempt must be able to turn the next identical
+            // attempt into a synchronous compile, exactly as the
+            // caches above never memoize native failures. The
+            // retryable deferred just registered is unaffected.
+            return allocated;
         }
     };
     if trace {
@@ -4927,10 +4895,7 @@ fn slot86_create_pipeline_state(
                     Slot86EarlyMemoEntry {
                         pointer,
                         handle: pipeline_handle,
-                        root: Some(slot86_early_root_fp_resolved(
-                            &parsed,
-                            v36_root_signature,
-                        )),
+                        root: Some(slot86_early_root_fp_resolved(&parsed, v36_root_signature)),
                         layout: Some(early_layout.clone()),
                         used_digest: Some(used_digest),
                     },
@@ -5177,9 +5142,7 @@ mod pso_tests {
         };
         let vdig = slot86_code_digest(&snapshot.vertex_code);
         let pdig = slot86_code_digest(&snapshot.pixel_code);
-        let pipeline_key = |v: &[u8],
-                            p: &[u8],
-                            spec: &crate::graphics_pipeline::PipelineSpec| {
+        let pipeline_key = |v: &[u8], p: &[u8], spec: &crate::graphics_pipeline::PipelineSpec| {
             slot86_pipeline_cache_key(
                 7,
                 snapshot.dev_handle,
@@ -5192,9 +5155,7 @@ mod pso_tests {
             )
             .expect("pipeline cache key")
         };
-        let dedup_key = |v: &[u8],
-                         p: &[u8],
-                         spec: &crate::graphics_pipeline::PipelineSpec| {
+        let dedup_key = |v: &[u8], p: &[u8], spec: &crate::graphics_pipeline::PipelineSpec| {
             slot86_compile_dedup_key(
                 7,
                 snapshot.dev_handle,
@@ -5333,7 +5294,10 @@ mod pso_tests {
         assert_eq!(after.vertex_code, original.vertex_code);
         assert_ne!(after.vertex_code, poison_vs);
         assert_eq!(after.used_digest, original.used_digest);
-        let _ = SLOT86_RETRY_SNAPSHOT_SHARING.lock().unwrap().remove(&unique_key);
+        let _ = SLOT86_RETRY_SNAPSHOT_SHARING
+            .lock()
+            .unwrap()
+            .remove(&unique_key);
     }
 
     #[test]
@@ -5380,7 +5344,10 @@ mod pso_tests {
         }
         assert!(slot86_snapshot_is_lasting(&probe));
         // Entry evicted and memo still empty: non-lasting.
-        let _ = SLOT86_RETRY_SNAPSHOT_SHARING.lock().unwrap().remove(&unique_key);
+        let _ = SLOT86_RETRY_SNAPSHOT_SHARING
+            .lock()
+            .unwrap()
+            .remove(&unique_key);
         assert!(!slot86_snapshot_is_lasting(&probe));
         // Memo recompute: a recorded true entry answers true again.
         {
@@ -6087,13 +6054,12 @@ mod pso_tests {
         let before = object_count(&objects);
 
         // Every pipeline IID records a deferred handle. The stream
-        // is bit-identical across the four calls, so the first IID
-        // allocates the deferred object and the remaining three are
-        // exact repeats served by the early outcome memo (the
-        // requested IID is not part of its key, matching the
-        // exact-content cache below it): same pointer, reference
-        // count incremented per repeat, no new object.
-        let mut first_ptr = 0;
+        // is bit-identical across the four calls, but no backend is
+        // installed here, so each attempt reaches the native-failure
+        // deferral -- deliberately not early-memoized (a backend
+        // installed later must turn a repeat into a synchronous
+        // compile; see the store-site comment) -- and records its
+        // own deferred object.
         for iid in PIPELINE_IIDS {
             m.write_bytes(0x20900, &iid).unwrap();
             m.write_u64(0x20920, 0xdead_beef).unwrap();
@@ -6101,21 +6067,12 @@ mod pso_tests {
             let ptr = m.read_u64(0x20920).unwrap();
             assert_ne!(ptr, 0);
             assert_eq!(deferred_kind(&objects, ptr), Kind::DxilPipeline);
-            if first_ptr == 0 {
-                first_ptr = ptr;
-            }
-            assert_eq!(ptr, first_ptr, "exact repeat must reuse the object");
         }
-        assert_eq!(object_count(&objects), before + 1);
-        assert_eq!(
-            objects.lock().unwrap().0.get(&first_ptr).unwrap().references,
-            4,
-            "one allocation plus one AddRef per exact repeat"
-        );
+        assert_eq!(object_count(&objects), before + 4);
 
         // Probe with a known IID: S_FALSE, nothing allocated.
         assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0), 1);
-        assert_eq!(object_count(&objects), before + 1);
+        assert_eq!(object_count(&objects), before + 4);
 
         // Probe with an unknown IID: E_POINTER.
         m.write_bytes(0x20900, &[0xee; 16]).unwrap();
@@ -6138,7 +6095,7 @@ mod pso_tests {
             INVALID
         );
         assert_eq!(m.read_u64(0x20920).unwrap(), 0xdead_beef);
-        assert_eq!(object_count(&objects), before + 1);
+        assert_eq!(object_count(&objects), before + 4);
 
         // Mesh-only and amplification-only streams record deferred handles.
         for kind in [
@@ -6191,11 +6148,7 @@ mod pso_tests {
             assert_ne!(ptr, 0, "{kind:?}-only stream must record a handle");
             assert_eq!(deferred_kind(&objects, ptr), Kind::DxilPipeline);
         }
-        // One reused deferred object for the four IID calls above,
-        // plus one new deferred per distinct mesh/amplification and
-        // single-stage stream (four) -- each distinct stream bytes
-        // value is a different memo key.
-        assert_eq!(object_count(&objects), before + 5);
+        assert_eq!(object_count(&objects), before + 8);
     }
 
     fn create_list_for_bind(registry: &ImportRegistry, m: &mut GuestMemory, device: u64) -> u64 {
@@ -6566,13 +6519,7 @@ mod pso_tests {
             vertex_code_digest: &vertex_digest,
             pixel_code_digest: &pixel_digest,
         };
-        slot86_register_deferred_retry(
-            &objects,
-            deferred,
-            &parts,
-            "test prewarm",
-            &state.graphics,
-        );
+        slot86_register_deferred_retry(&objects, deferred, &parts, "test prewarm", &state.graphics);
         wait_prewarm_settled(&objects, deferred);
         assert_eq!(compiles.load(Ordering::SeqCst), 1, "one background compile");
         {
@@ -6683,7 +6630,11 @@ mod pso_tests {
             "screen job is served by the dedicated screen worker"
         );
         let (job, priority_lane) = slot86_prewarm_pop_front(&mut inner).unwrap();
-        assert_eq!(job.key, (0, 103), "priority job runs before queued prewarm jobs");
+        assert_eq!(
+            job.key,
+            (0, 103),
+            "priority job runs before queued prewarm jobs"
+        );
         assert!(
             priority_lane,
             "priority-lane pop is tagged so its worker promotes to DEFAULT QoS"
@@ -6826,7 +6777,10 @@ mod pso_tests {
         // After a save 0.5 s ago, 64 more changes still wait out the
         // one-second spacing; at 1 s they flush.
         used.last_save = Some(now);
-        assert!(!slot86_used_flush_due(&used, now + Duration::from_millis(500)));
+        assert!(!slot86_used_flush_due(
+            &used,
+            now + Duration::from_millis(500)
+        ));
         assert!(slot86_used_flush_due(&used, now + Duration::from_secs(1)));
     }
 
@@ -6855,7 +6809,10 @@ mod pso_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(SLOT86_USED_PIPELINES_FILE);
 
-        assert!(slot86_flush_used_to(&mut used, &path), "pending batch writes");
+        assert!(
+            slot86_flush_used_to(&mut used, &path),
+            "pending batch writes"
+        );
         assert_eq!(used.unsaved, 0);
         assert!(used.first_unsaved_at.is_none());
         assert!(used.last_save.is_some());
@@ -6907,8 +6864,7 @@ mod pso_tests {
         wait_prewarm_settled(&objects, deferred);
 
         let compiles = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let compile_thread: Arc<Mutex<Option<std::thread::ThreadId>>> =
-            Arc::new(Mutex::new(None));
+        let compile_thread: Arc<Mutex<Option<std::thread::ThreadId>>> = Arc::new(Mutex::new(None));
         let compiles_probe = Arc::clone(&compiles);
         let thread_probe = Arc::clone(&compile_thread);
         state
@@ -6983,7 +6939,11 @@ mod pso_tests {
                 }
             ),
         }
-        assert_eq!(compiles.load(Ordering::SeqCst), 1, "no recompile at promotion");
+        assert_eq!(
+            compiles.load(Ordering::SeqCst),
+            1,
+            "no recompile at promotion"
+        );
         let objects = objects.lock().unwrap();
         assert_eq!(
             objects.0.get(&deferred).expect("pipeline object").kind,
@@ -7218,6 +7178,266 @@ mod pso_tests {
         assert!(
             entry.last_failure.is_some(),
             "the ordinary guard timestamp is untouched"
+        );
+    }
+
+    #[test]
+    fn pso_early_memo_key_splits_on_stream_device_and_env() {
+        // Identical inputs -> identical key; any split on the raw
+        // stream bytes, the device token (state, device pointer) or
+        // an env-branch bit -> a different key.
+        let env = [0u8; 6];
+        let base = slot86_early_memo_key(7, 0x1000, GraphicsHandle::NULL, b"stream-a", &env);
+        assert_eq!(
+            base,
+            slot86_early_memo_key(7, 0x1000, GraphicsHandle::NULL, b"stream-a", &env)
+        );
+        assert_ne!(
+            base,
+            slot86_early_memo_key(7, 0x1000, GraphicsHandle::NULL, b"stream-b", &env),
+            "stream bytes split the key"
+        );
+        assert_ne!(
+            base,
+            slot86_early_memo_key(8, 0x1000, GraphicsHandle::NULL, b"stream-a", &env),
+            "services-state token splits the key"
+        );
+        assert_ne!(
+            base,
+            slot86_early_memo_key(7, 0x2000, GraphicsHandle::NULL, b"stream-a", &env),
+            "device pointer splits the key"
+        );
+        for bit in 0..6 {
+            let mut flipped = env;
+            flipped[bit] = 1;
+            assert_ne!(
+                base,
+                slot86_early_memo_key(7, 0x1000, GraphicsHandle::NULL, b"stream-a", &flipped),
+                "env bit {bit} splits the key"
+            );
+        }
+    }
+
+    #[test]
+    fn pso_early_memo_put_capped_bounds_entries_and_bytes() {
+        // A local cache, so the tiny caps below cannot evict entries
+        // other parallel tests rely on in the process-global memo.
+        let mut cache = Slot86EarlyMemoCache {
+            map: BTreeMap::new(),
+            charge: crate::graphics::GraphicsCacheCharge::new(),
+            bytes: 0,
+        };
+        let entry = |pointer: u64| Slot86EarlyMemoEntry {
+            pointer,
+            handle: GraphicsHandle::NULL,
+            root: None,
+            layout: None,
+            used_digest: None,
+        };
+        let get = |cache: &Slot86EarlyMemoCache, key: &[u8]| {
+            cache.map.get(key).map(|(_, entry)| entry.pointer)
+        };
+        // Entry cap: the lexicographically-first key is evicted.
+        slot86_early_memo_put_into(&mut cache, vec![0x21], entry(0x2100), 2, usize::MAX);
+        slot86_early_memo_put_into(&mut cache, vec![0x22], entry(0x2200), 2, usize::MAX);
+        slot86_early_memo_put_into(&mut cache, vec![0x23], entry(0x2300), 2, usize::MAX);
+        assert_eq!(cache.map.len(), 2);
+        assert!(get(&cache, &[0x21]).is_none(), "first key evicted");
+        assert_eq!(get(&cache, &[0x22]), Some(0x2200));
+        assert_eq!(get(&cache, &[0x23]), Some(0x2300));
+        // A zero cap and an over-budget entry are never stored.
+        slot86_early_memo_put_into(&mut cache, vec![0x24], entry(0x2400), 0, usize::MAX);
+        assert!(get(&cache, &[0x24]).is_none());
+        slot86_early_memo_put_into(&mut cache, vec![0x25], entry(0x2500), 4096, 1);
+        assert!(get(&cache, &[0x25]).is_none());
+    }
+
+    #[test]
+    fn pso_early_memo_exact_repeat_reuses_deferred_without_rereading_containers() {
+        let (_state, registry, objects, mut m, device) = device_setup();
+        // Pointed-to containers start as garbage of the valid
+        // containers' lengths: the first attempt records a deferred
+        // (container-not-admitted) handle.
+        m.write_bytes(0x20900, &DXIL_PIPELINE).unwrap();
+        m.write_bytes(0x20400, &input_elements()).unwrap();
+        let vs =
+            crate::cci::build_console_shader(crate::cci::ShaderStage::Vertex, 6, VERTEX_CODE, 0, 0);
+        let ps =
+            crate::cci::build_console_shader(crate::cci::ShaderStage::Pixel, 6, PIXEL_CODE, 0, 0);
+        let ps_at = (0x20000 + vs.len() as u64 + 3) & !3;
+        m.write_bytes(0x20000, &vec![0xee; vs.len()]).unwrap();
+        m.write_bytes(ps_at, &vec![0xee; ps.len()]).unwrap();
+        write_stream(
+            &mut m,
+            &pipeline_stream(
+                (0x20000, vs.len() as u64),
+                (ps_at, ps.len() as u64),
+                0x20400,
+                2,
+            ),
+        );
+        let before = object_count(&objects);
+        m.write_u64(0x20920, 0xdead_beef).unwrap();
+        assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20920), 0);
+        let deferred = m.read_u64(0x20920).unwrap();
+        assert_eq!(deferred_kind(&objects, deferred), Kind::DxilPipeline);
+        assert_eq!(object_count(&objects), before + 1);
+
+        // Replace the pointed-to garbage with the valid containers
+        // in place. The stream bytes are unchanged, so the repeat
+        // is an exact repeat: it must AddRef the same object without
+        // re-reading the containers -- the existing path would now
+        // admit them and record a new deferred object.
+        m.write_bytes(0x20000, &vs).unwrap();
+        m.write_bytes(ps_at, &ps).unwrap();
+        m.write_u64(0x20928, 0xdead_beef).unwrap();
+        assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20928), 0);
+        assert_eq!(m.read_u64(0x20928).unwrap(), deferred);
+        assert_eq!(object_count(&objects), before + 1, "no second object");
+        assert_eq!(
+            objects.lock().unwrap().0.get(&deferred).unwrap().references,
+            2,
+            "one allocation plus one AddRef"
+        );
+
+        // The null-output probe still answers S_FALSE and AddRefs
+        // nothing.
+        assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0), 1);
+        assert_eq!(
+            objects.lock().unwrap().0.get(&deferred).unwrap().references,
+            2
+        );
+    }
+
+    #[test]
+    fn pso_early_memo_layout_change_misses_and_falls_through() {
+        let (state, registry, objects, mut m, device) = device_setup();
+        write_vs_ps_stream(&mut m);
+        // A compiled first outcome: it is memoized with a layout
+        // fingerprint (native-failure deferreds are not memoized --
+        // see the store-site comment).
+        state
+            .graphics
+            .lock()
+            .unwrap()
+            .set_rdna2_abi_pipeline_backend(
+                |vs, ps, abi: &GraphicsAbi| {
+                    let compiled = xenora_shader::compile_graphics_with_abi(
+                        Architecture::Gfx1030,
+                        vs,
+                        ps,
+                        abi,
+                    )
+                    .map_err(|error: CompileError| {
+                        GraphicsError::BackendError(error.to_string())
+                    })?;
+                    Ok(CompiledRdna2Pipeline {
+                        uses_textures: false,
+                        msl: compiled.msl.into(),
+                        prepared: None,
+                        prepared_desc: None,
+                    })
+                },
+                |_| Err(GraphicsError::Unsupported("test renderer")),
+            );
+        m.write_u64(0x20920, 0xdead_beef).unwrap();
+        assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20920), 0);
+        let compiled_ptr = m.read_u64(0x20920).unwrap();
+        assert_eq!(
+            objects.lock().unwrap().0.get(&compiled_ptr).unwrap().kind,
+            Kind::Rdna2Pipeline
+        );
+        let before = object_count(&objects);
+
+        // Same stream bytes, but the pointed-to layout bytes change
+        // (element 0 slot 99 is rejected by the frontend): the
+        // layout fingerprint must miss and fall through to a fresh
+        // deferred object instead of reusing the compiled one.
+        m.write_u64(0x20410, 99).unwrap();
+        m.write_u64(0x20928, 0xdead_beef).unwrap();
+        assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20928), 0);
+        let second = m.read_u64(0x20928).unwrap();
+        assert_ne!(second, 0);
+        assert_ne!(second, compiled_ptr);
+        assert_eq!(deferred_kind(&objects, second), Kind::DxilPipeline);
+        assert_eq!(object_count(&objects), before + 1);
+        assert_eq!(
+            objects
+                .lock()
+                .unwrap()
+                .0
+                .get(&compiled_ptr)
+                .unwrap()
+                .references,
+            1,
+            "the fallthrough created a new object; no AddRef on the old"
+        );
+    }
+
+    #[test]
+    fn pso_early_memo_exact_repeat_reuses_compiled() {
+        let (state, registry, objects, mut m, device) = device_setup();
+        write_vs_ps_stream(&mut m);
+        let compiles_generation = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let compiles = Arc::clone(&compiles_generation);
+        state
+            .graphics
+            .lock()
+            .unwrap()
+            .set_rdna2_abi_pipeline_backend(
+                move |vs, ps, abi: &GraphicsAbi| {
+                    compiles.fetch_add(1, Ordering::SeqCst);
+                    let compiled = xenora_shader::compile_graphics_with_abi(
+                        Architecture::Gfx1030,
+                        vs,
+                        ps,
+                        abi,
+                    )
+                    .map_err(|error: CompileError| {
+                        GraphicsError::BackendError(error.to_string())
+                    })?;
+                    Ok(CompiledRdna2Pipeline {
+                        uses_textures: false,
+                        msl: compiled.msl.into(),
+                        prepared: None,
+                        prepared_desc: None,
+                    })
+                },
+                |_| Err(GraphicsError::Unsupported("test renderer")),
+            );
+        m.write_u64(0x20920, 0xdead_beef).unwrap();
+        assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20920), 0);
+        let compiled_ptr = m.read_u64(0x20920).unwrap();
+        {
+            let objects = objects.lock().unwrap();
+            let object = objects.0.get(&compiled_ptr).expect("pipeline object");
+            assert_eq!(object.kind, Kind::Rdna2Pipeline);
+            assert_ne!(object.handle, GraphicsHandle::NULL);
+        }
+        assert_eq!(compiles_generation.load(Ordering::SeqCst), 1);
+        let before = object_count(&objects);
+
+        // Corrupting the container proves the repeat never reaches
+        // ingestion: the early memo reuses the compiled object.
+        m.write_bytes(0x20000, &[0xee; 64]).unwrap();
+        m.write_u64(0x20928, 0xdead_beef).unwrap();
+        assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20928), 0);
+        assert_eq!(m.read_u64(0x20928).unwrap(), compiled_ptr);
+        assert_eq!(object_count(&objects), before);
+        assert_eq!(
+            compiles_generation.load(Ordering::SeqCst),
+            1,
+            "no recompile"
+        );
+        assert_eq!(
+            objects
+                .lock()
+                .unwrap()
+                .0
+                .get(&compiled_ptr)
+                .unwrap()
+                .references,
+            2
         );
     }
 }

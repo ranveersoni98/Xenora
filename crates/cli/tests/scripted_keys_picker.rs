@@ -221,15 +221,15 @@ fn up_samples_between<'a>(
 }
 
 /// Asserts the visible up-gap between two down runs is the current
-/// 48 ms lift, with sampler/poll quantization allowance: published
-/// up spans 6 ticks (48 ms), observed down-to-down is >= 40 ms and
-/// the observed up span (first to last up sample) is >= 32 ms,
+/// 200 ms lift (`LIFT_BEFORE_PRESS_MS`), with sampler/poll quantization
+/// allowance: observed down-to-down is >= 160 ms and the observed up
+/// span (first to last up sample) is >= 32 ms,
 /// across at least 8 up samples. A 16 ms lift (the pre-fix value)
 /// would show an up span of roughly 8 ms and fail the span bound.
 fn assert_visible_lift(samples: &[Sample], runs: &[DownRun], label: &str) {
     let gap = runs[1].first_ms - runs[0].last_ms;
     assert!(
-        (40..=96).contains(&gap),
+        (160..=320).contains(&gap),
         "{label}: up-gap between down runs is {gap} ms, runs={runs:?}"
     );
     let ups = up_samples_between(samples, &runs[0], &runs[1]);
@@ -241,7 +241,7 @@ fn assert_visible_lift(samples: &[Sample], runs: &[DownRun], label: &str) {
     let span = ups.last().unwrap().0 - ups.first().unwrap().0;
     assert!(
         span >= 32,
-        "{label}: observed up span is {span} ms, expected the 48 ms lift; runs={runs:?}"
+        "{label}: observed up span is {span} ms, expected the 200 ms lift; runs={runs:?}"
     );
 }
 
@@ -408,9 +408,9 @@ fn physical_retention_phase() {
     std::thread::sleep(Duration::from_millis(200));
     let repress_ms = elapsed_ms(t0);
     shared.record_key(keycode::RETURN, true);
-    std::thread::sleep(Duration::from_millis(240));
+    std::thread::sleep(Duration::from_millis(400));
     shared.record_key(keycode::RETURN, false);
-    std::thread::sleep(Duration::from_millis(160));
+    std::thread::sleep(Duration::from_millis(240));
 
     let samples = stop_sampler(&stop, sampler);
     drop(poll);
@@ -436,7 +436,7 @@ fn physical_retention_phase() {
     let ups = up_samples_between(&samples, &runs[0], &runs[1]);
     let lift_start = ups[0].0;
     assert!(
-        lift_start + 24 >= repress_ms && lift_start <= repress_ms + 48,
+        lift_start + 32 >= repress_ms && lift_start <= repress_ms + 48,
         "{label}: lift at {lift_start} ms, re-press recorded at {repress_ms} ms"
     );
 

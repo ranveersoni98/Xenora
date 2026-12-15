@@ -4845,3 +4845,69 @@ kernel void rd_depth(texture2d<float> t [[texture(0)]], texture2d<float, access:
         assert_eq!(depth[0], 0.5, "depth at written texel unchanged");
     }
 }
+
+#[cfg(test)]
+mod staging_readback_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_rgba8_reads_cleared_msaa_into_uninitialized_capacity() {
+        let gpu = NativeCompute::new().expect("native Metal device");
+        let msaa = gpu
+            .phoenix_v16_place_msaa(8, 8, 4, false, 4194304, None)
+            .expect("MSAA placement");
+        gpu.phoenix_v18_clear_msaa(&msaa, Some([64, 128, 192, 255]), None, None)
+            .expect("clear");
+        // The result Vec is read into uninitialized capacity (no
+        // zero-fill); every returned byte must be the resolved texel,
+        // on the first call and on the pooled-texture second call.
+        let pixels = gpu
+            .phoenix_v368_resolve_rgba8(&msaa)
+            .expect("resolve");
+        assert_eq!(pixels.len(), 8 * 8 * 4);
+        assert!(pixels.chunks_exact(4).all(|p| p == [64, 128, 192, 255]));
+        assert_eq!(
+            gpu.phoenix_v368_resolve_rgba8(&msaa).expect("resolve again"),
+            pixels
+        );
+    }
+
+    #[test]
+    fn staging_buffers_reuse_across_resources_at_different_extents() {
+        let gpu = NativeCompute::new().expect("native Metal device");
+        // Large readback first: its staging buffer returns to the
+        // process-global pool sized 256*9 bytes.
+        let big = gpu
+            .phoenix_v370_place_typed(64, 9, 1, false, 65536, None, 87, 1)
+            .expect("large placement");
+        gpu.phoenix_v18_clear_msaa(&big, Some([255, 64, 32, 127]), None, None)
+            .expect("clear large");
+        assert_eq!(
+            gpu.phoenix_v370_read_color(&big).expect("read large"),
+            [32, 64, 255, 127].repeat(64 * 9)
+        );
+        // A smaller placement (512-byte staging need) on a different
+        // retained resource then uploads and reads back through a
+        // pooled oversized buffer; bytes must stay exact across two
+        // upload/readback cycles with distinct patterns.
+        let small = gpu
+            .phoenix_v370_place_typed(17, 2, 1, false, 65536, None, 87, 1)
+            .expect("small placement");
+        for tag in [3u8, 197u8] {
+            let pixels: Vec<u8> = (0..2)
+                .flat_map(|y| (0..17).flat_map(move |x| [x, y, tag, 255]))
+                .collect();
+            gpu.phoenix_v370_write_bgra(&small, &pixels)
+                .expect("upload small");
+            assert_eq!(
+                gpu.phoenix_v370_read_color(&small).expect("read small"),
+                pixels
+            );
+        }
+        // And the large resource still reads back byte-exact afterwards.
+        assert_eq!(
+            gpu.phoenix_v370_read_color(&big).expect("read large again"),
+            [32, 64, 255, 127].repeat(64 * 9)
+        );
+    }
+}

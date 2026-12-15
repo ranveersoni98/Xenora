@@ -145,9 +145,11 @@ impl FramePacket {
     }
 }
 
-/// Depth-2 mailbox state: a small FIFO queue holding at most two
-/// queued packets (one being presented plus one frame of slack for
-/// producer jitter). The presenter (window loop, or the
+/// Bounded mailbox state: a small FIFO queue holding at most
+/// [`MAILBOX_QUEUE_CAPACITY`] queued packets (burst slack for
+/// producer jitter; the display-link drain still presents at most
+/// one packet per tick, so a burst drains over successive ticks
+/// instead of superseding). The presenter (window loop, or the
 /// display-link delegate callback when `XENORA_DISPLAY_LINK=1`)
 /// drains the NEWEST queued packet per tick/iteration via
 /// [`drain_newest_packet`], folds any `superseded` count into its
@@ -189,11 +191,14 @@ fn stash_spare_pixel_buffer(state: &mut MailboxState, buffer: Vec<u8>) {
     }
 }
 
-/// Maximum queued packets in the mailbox: the frame being drained
-/// plus one frame of producer slack. A push beyond this drops the
-/// oldest queued packet (see [`queue_packet`]).
+/// Maximum queued packets in the mailbox: burst slack for producer
+/// jitter (the guest produces in clusters between display-link
+/// ticks). A push beyond this drops the oldest queued packet (see
+/// [`queue_packet`]). Raised 2 -> 6 after burst-supersession audits
+/// showed ~73% of guest packets discarded while pacing gates never
+/// deferred; drains still take exactly one packet per tick.
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-const MAILBOX_QUEUE_CAPACITY: usize = 2;
+const MAILBOX_QUEUE_CAPACITY: usize = 6;
 
 /// Queue one guest packet (brief mailbox-lock hold by the caller).
 /// When the queue is already full, the oldest packet is dropped,
@@ -234,6 +239,33 @@ fn mailbox_has_packet(state: &MailboxState) -> bool {
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 fn peek_newest_sequence(state: &MailboxState) -> Option<u64> {
     state.queue.back().map(|packet| packet.sequence())
+}
+
+/// Stale-replacement for the retire-gate stale transition: remove the
+/// older slack packet queued BEHIND the newest packet, but only when
+/// the newest packet is still `sequence` (the packet a peek observed
+/// earlier in this tick). The newest packet itself is never removed
+/// here -- it stays queued for a later tick to retry once the GPU
+/// retirement completes, or for a newer guest push to supersede it
+/// through [`queue_packet`]; GPU lag must not turn into a dropped
+/// freshest frame. The slack packet behind it could only ever be
+/// presented after that newest packet (out of order, and by then at
+/// least the defer threshold old), so the caller discards it and
+/// counts it as `dropped_stale` (a portion of its dropped total).
+/// A sequence mismatch (a newer push landed between peek and here)
+/// removes nothing and leaves `superseded` untouched; the next tick
+/// peeks the newer packet with a fresh defer count. Only the oldest
+/// slack packet is removed per stale transition; `pop_front` is
+/// O(1) with no allocation.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn drain_stale_slack_if_newest_sequence(
+    state: &mut MailboxState,
+    sequence: u64,
+) -> Option<FramePacket> {
+    if peek_newest_sequence(state) != Some(sequence) || state.queue.len() <= 1 {
+        return None;
+    }
+    state.queue.pop_front()
 }
 
 /// Packet kind of one successful present, mirroring the seam route
@@ -282,10 +314,22 @@ struct FpsBucket {
     /// legacy path for the same reason as `empty_ticks`. Reuses the
     /// delegate's existing `retire_deferred_ticks` total.
     retire_deferred: Option<u64>,
-    /// Wall time the display-link callback spent inside
-    /// `present_*_with_drawable` (acquire + encode + present) for
-    /// presents attempted during this bucket, folded from the
-    /// callback's cumulative sampled total. `Some(0)` on a
+    /// Display-link ticks deferred by the admission-side 30 Hz pacing
+    /// gate during this bucket (packet queued but not yet eligible
+    /// under `XENORA_PRESENT_30HZ_PACING=1`); `None` on the legacy
+    /// path, where the presenter's own timed present enforces the cap.
+    /// A pacing-deferred tick is never counted as an empty tick.
+    pacing_deferred: Option<u64>,
+    /// Stale slack packets discarded by the retire gate's
+    /// stale-replacement during this bucket (a portion of `dropped`:
+    /// each also increments the dropped total); `None` on the legacy
+    /// path, which has no retire gate.
+    dropped_stale: Option<u64>,
+    /// Wall time the display-link callback spent acquiring the
+    /// tick's drawable plus inside `present_*_with_drawable`
+    /// (acquire + encode + present) for presents attempted during
+    /// this bucket, folded from the callback's cumulative sampled
+    /// total. `Some(0)` on a
     /// display-link bucket with no present attempt (known zero,
     /// distinct from unknown); `None` on the legacy path, which does
     /// not call that API and is never fabricated as zero.
@@ -296,9 +340,9 @@ struct FpsBucket {
 /// Snapshot of presenter counter TOTALS folded into `[fps]` buckets
 /// as per-bucket deltas by [`FpsSampler::note_counters`]. Callers
 /// pass the counters they actually maintain (delegate: dropped,
-/// empty-tick, budget-missed, retire-deferred and present-busy
-/// totals; legacy loop: dropped only, with the delegate-only
-/// counters as `None`).
+/// empty-tick, budget-missed, retire-deferred, pacing-deferred,
+/// dropped-stale and present-busy totals; legacy loop: dropped
+/// only, with the delegate-only counters as `None`).
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 #[derive(Clone, Copy)]
 struct FpsCounters {
@@ -306,6 +350,8 @@ struct FpsCounters {
     empty_ticks: Option<u64>,
     budget_missed: Option<u64>,
     retire_deferred: Option<u64>,
+    pacing_deferred: Option<u64>,
+    dropped_stale: Option<u64>,
     /// Cumulative time inside `present_*_with_drawable` (display-link
     /// callback only); folded as a per-bucket delta like the counts.
     present_busy: Option<std::time::Duration>,
@@ -352,6 +398,10 @@ struct FpsSampler {
     last_budget_total: Option<u64>,
     retire_deferred: Option<u64>,
     last_retire_total: Option<u64>,
+    pacing_deferred: Option<u64>,
+    last_pacing_total: Option<u64>,
+    dropped_stale: Option<u64>,
+    last_dropped_stale_total: Option<u64>,
     present_busy: Option<std::time::Duration>,
     last_present_busy_total: Option<std::time::Duration>,
     max_gap: std::time::Duration,
@@ -378,6 +428,10 @@ impl FpsSampler {
             last_budget_total: None,
             retire_deferred: None,
             last_retire_total: None,
+            pacing_deferred: None,
+            last_pacing_total: None,
+            dropped_stale: None,
+            last_dropped_stale_total: None,
             present_busy: None,
             last_present_busy_total: None,
             max_gap: std::time::Duration::ZERO,
@@ -420,6 +474,18 @@ impl FpsSampler {
             self.retire_deferred = Some(bucket.saturating_add(total.saturating_sub(previous)));
             self.last_retire_total = Some(total);
         }
+        if let Some(total) = counters.pacing_deferred {
+            let previous = self.last_pacing_total.unwrap_or(0);
+            let bucket = self.pacing_deferred.unwrap_or(0);
+            self.pacing_deferred = Some(bucket.saturating_add(total.saturating_sub(previous)));
+            self.last_pacing_total = Some(total);
+        }
+        if let Some(total) = counters.dropped_stale {
+            let previous = self.last_dropped_stale_total.unwrap_or(0);
+            let bucket = self.dropped_stale.unwrap_or(0);
+            self.dropped_stale = Some(bucket.saturating_add(total.saturating_sub(previous)));
+            self.last_dropped_stale_total = Some(total);
+        }
         if let Some(total) = counters.present_busy {
             let previous = self
                 .last_present_busy_total
@@ -440,6 +506,8 @@ impl FpsSampler {
             empty_ticks: self.empty_ticks,
             budget_missed: self.budget_missed,
             retire_deferred: self.retire_deferred,
+            pacing_deferred: self.pacing_deferred,
+            dropped_stale: self.dropped_stale,
             present_busy: self.present_busy,
             max_gap: self.max_gap,
         };
@@ -451,6 +519,8 @@ impl FpsSampler {
         self.empty_ticks = None;
         self.budget_missed = None;
         self.retire_deferred = None;
+        self.pacing_deferred = None;
+        self.dropped_stale = None;
         self.present_busy = None;
         self.max_gap = std::time::Duration::ZERO;
         bucket
@@ -539,11 +609,12 @@ fn log_fps_bucket(bucket: &FpsBucket, mode: &str, is_final: bool) {
         Some(busy) => format!("{:.3}", busy.as_secs_f64() * 1000.0),
         None => "na".to_string(),
     };
-    // Append-only suffix (`retire_deferred`, `present_busy_ms` after
-    // `mode`): existing fields keep their order and meaning, so
-    // earlier positions in the line parse unchanged.
+    // Append-only suffix (`retire_deferred`, `present_busy_ms`,
+    // `pacing_deferred`, `dropped_stale` after `mode`): existing
+    // fields keep their order and meaning, so earlier positions in
+    // the line parse unchanged.
     eprintln!(
-        "[fps] {}bucket={} presented={} presented_pixels={} presented_texture={} dropped={} empty_ticks={} budget_missed={} max_gap_ms={:.3} mode={} retire_deferred={} present_busy_ms={}",
+        "[fps] {}bucket={} presented={} presented_pixels={} presented_texture={} dropped={} empty_ticks={} budget_missed={} max_gap_ms={:.3} mode={} retire_deferred={} present_busy_ms={} pacing_deferred={} dropped_stale={}",
         if is_final { "final " } else { "" },
         bucket.index,
         bucket.presented,
@@ -556,6 +627,8 @@ fn log_fps_bucket(bucket: &FpsBucket, mode: &str, is_final: bool) {
         mode,
         optional(bucket.retire_deferred),
         present_busy_ms,
+        optional(bucket.pacing_deferred),
+        optional(bucket.dropped_stale),
     );
 }
 
@@ -579,7 +652,17 @@ fn fps_note_presented(
     if let Some(bucket) = sampler.record_presented(now, kind) {
         log_fps_bucket(&bucket, mode, false);
     }
-    while let Some(bucket) = sampler.poll(now) {
+    // Catch-up buckets after a >1 s stall: re-fold the same counter
+    // snapshot before each poll so every drained bucket reports its
+    // (zero-delta) counters as known values instead of `na`. Without
+    // the re-fold, `take_bucket` resets the per-bucket fields to
+    // `None` and the second drained bucket -- which may hold the
+    // present just recorded -- logs `na` counters (observed in
+    // w2-nokeys buckets 64/96/106 et al.: `presented=1 ... na`).
+    while let Some(bucket) = {
+        sampler.note_counters(counters);
+        sampler.poll(now)
+    } {
         log_fps_bucket(&bucket, mode, false);
     }
     // No re-entrancy between get and set: this runs synchronously in
@@ -596,9 +679,14 @@ fn fps_poll(cell: &Cell<FpsSampler>, mode: &str, counters: FpsCounters) {
         return;
     }
     let mut sampler = cell.get();
-    sampler.note_counters(counters);
     let now = std::time::Instant::now();
-    while let Some(bucket) = sampler.poll(now) {
+    // Re-fold the snapshot before each poll (see `fps_note_presented`):
+    // the first drained bucket takes the real delta, catch-up buckets
+    // take a zero delta and report known counters instead of `na`.
+    while let Some(bucket) = {
+        sampler.note_counters(counters);
+        sampler.poll(now)
+    } {
         log_fps_bucket(&bucket, mode, false);
     }
     cell.set(sampler);
@@ -613,6 +701,8 @@ fn delegate_fps_counters(ivars: &DisplayLinkIvars) -> FpsCounters {
         empty_ticks: Some(ivars.empty_ticks.get()),
         budget_missed: Some(ivars.budget_missed_ticks.get()),
         retire_deferred: Some(ivars.retire_deferred_ticks.get()),
+        pacing_deferred: Some(ivars.pacing_deferred_ticks.get()),
+        dropped_stale: Some(ivars.dropped_stale_count.get()),
         present_busy: Some(ivars.present_busy_total.get()),
     }
 }
@@ -634,17 +724,28 @@ fn retire_gate_blocks(next_sequence: u64, flight_limit: u64, completed_sequence:
 }
 
 /// Frames-in-flight limit the layer presenter was constructed with,
-/// mirroring `xenora-metal`'s parse of
-/// `XENORA_PRESENT_FRAMES_IN_FLIGHT`: unset (or `"2"`) is the default
-/// limit, `"3"` raises it, and any other value is refused at presenter
-/// construction -- before a delegate can exist -- so the fallback here
-/// is unreachable in a live run. The presenter exposes no getter, and
-/// the value is read once at delegate construction.
+/// in display-link mode. The presenter's own parse of
+/// `XENORA_PRESENT_FRAMES_IN_FLIGHT` defaults to 2 when unset, but
+/// display-link mode defaults to 3 (the drawable pool depth,
+/// [`xenora_metal::presentation::MAX_PRESENT_FRAMES_IN_FLIGHT`]): the
+/// retire gate must never admit a packet the presenter would then
+/// block on, and the setup site in
+/// `run_with_window_config_and_texture_observer` injects `"3"`
+/// before presenter construction when the variable is unset, so the
+/// live presenter and this gate agree. An explicit `"2"` is still
+/// honored (the A/B baseline); any other value is refused at
+/// presenter construction -- before a delegate can exist -- so the
+/// fallback here (the display-link default, 3) is unreachable in a
+/// live run. The presenter exposes no getter, and the value is read
+/// once at delegate construction. The legacy (non-display-link)
+/// path is untouched: it never reads this function and keeps the
+/// presenter's unset default of 2.
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 fn display_link_flight_limit_from_env(value: Option<std::ffi::OsString>) -> u64 {
     match value {
+        Some(value) if value == "2" => 2,
         Some(value) if value == "3" => 3,
-        _ => xenora_metal::presentation::DEFAULT_PRESENT_FLIGHT_LIMIT as u64,
+        _ => xenora_metal::presentation::MAX_PRESENT_FRAMES_IN_FLIGHT as u64,
     }
 }
 
@@ -653,12 +754,95 @@ fn display_link_flight_limit() -> u64 {
     display_link_flight_limit_from_env(std::env::var_os("XENORA_PRESENT_FRAMES_IN_FLIGHT"))
 }
 
+/// Whether the environment explicitly pins the legacy flights-in-flight
+/// limit of 2 in display-link mode. The value is honored (see
+/// [`display_link_flight_limit_from_env`]), but the setup site warns
+/// in-band so a launch script exporting `"2"` -- overriding the
+/// display-link pool-depth default of 3 the wave landed -- is visible
+/// in the run log instead of silent. Pure so the predicate is
+/// testable without mutating process env.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn display_link_flight_limit_explicitly_two(value: Option<std::ffi::OsString>) -> bool {
+    value.is_some_and(|value| value == "2")
+}
+
+/// Parse a `XENORA_PRESENT_30HZ_PACING` value exactly as the Metal
+/// presenter does at construction: only `"1"` enables the cap; unset,
+/// empty, and every other value leave pacing off (plain present).
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn present_30hz_pacing_from_env(value: Option<std::ffi::OsString>) -> bool {
+    value.is_some_and(|value| value == "1")
+}
+
+/// Minimum spacing between presented frames under the opt-in 30 Hz
+/// pacing cap, in integer nanoseconds on the display link's
+/// `CACurrentMediaTime` timebase: the same 1/30 s the presenter's
+/// timed present requests (and the guest's 33,333 us frame
+/// constant), enforced here at admission because a timed present
+/// cannot be used under an active link. Integer division truncates
+/// 33,333,333.33... ns to 33,333,333 ns -- sub-nanosecond, and far
+/// inside the epsilon below.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+const PRESENT_30HZ_MIN_INTERVAL_NS: i64 = 1_000_000_000 / 30;
+
+/// Grid tolerance for the pacing comparison (0.5 ms): target
+/// timestamps sit on the vsync grid, so a nominally exact 1/30 s gap
+/// may compute a hair under the interval; half a millisecond absorbs
+/// that without admitting a tick a full vsync early (16.7 ms at
+/// 60 Hz, still far below the threshold).
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+const PRESENT_30HZ_TARGET_EPSILON_NS: i64 = 500_000;
+
+/// Convert a `CACurrentMediaTime`-timebase timestamp (seconds, the
+/// only form the display-link API offers) to integer nanoseconds:
+/// one multiply, one round, one float-to-int cast -- no allocation,
+/// and evaluated only on ticks where the pacing gate is actually
+/// consulted (a packet is peeked and the cap is enabled) plus once
+/// per successful present to anchor the next comparison.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn media_time_ns(target_seconds: f64) -> i64 {
+    (target_seconds * 1_000_000_000.0).round() as i64
+}
+
+/// Whether the admission-side 30 Hz pacing gate blocks this tick.
+/// Pure integer compares only (one saturating subtraction, one
+/// comparison) so the gate is allocation-free and testable without
+/// a GPU or a run loop.
+///
+/// `last_present_target_ns` is [`media_time_ns`] of the
+/// `targetTimestamp()` of the tick that last presented successfully
+/// (`None` before the first present, which is never blocked);
+/// `target_ns` is the current tick's, on the same timebase. Using
+/// target timestamps (vsync-grid values) rather than callback wall
+/// time keeps the comparison free of callback-start jitter. When
+/// the cap is unset (`enabled == false`) nothing is ever blocked,
+/// preserving the plain vsync present on every tick.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn present_30hz_pacing_blocks(
+    enabled: bool,
+    last_present_target_ns: Option<i64>,
+    target_ns: i64,
+) -> bool {
+    enabled
+        && last_present_target_ns.is_some_and(|last| {
+            target_ns.saturating_sub(last)
+                < PRESENT_30HZ_MIN_INTERVAL_NS - PRESENT_30HZ_TARGET_EPSILON_NS
+        })
+}
+
 /// Consecutive display-link ticks one packet may be deferred by the
-/// retire gate before it is dropped and counted instead. 30 ticks is
-/// ~1 s at the 30 Hz link: the same budget the presenter's blocking
+/// retire gate before it is classified stale. 30 ticks is ~1 s at
+/// the 30 Hz link: the same budget the presenter's blocking
 /// retirement wait allows, redistributed across ticks so the callback
-/// itself never waits. The bound also stops a terminally errored GPU
-/// frame (which can never complete) from deferring a packet forever.
+/// itself never waits. Crossing this threshold does NOT drop the
+/// peeked (newest) packet: it stays queued and later ticks keep
+/// retrying, so GPU lag no longer converts into a lost freshest
+/// frame (a terminally errored GPU frame therefore defers until a
+/// newer guest push supersedes the packet in the mailbox, or
+/// teardown accounts it dropped -- never a silent infinite spin in
+/// the callback, which still returns at once every tick). Instead
+/// the stale transition stale-replaces the older slack packet queued
+/// behind the newest one, counted as `dropped_stale`.
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 const DISPLAY_LINK_RETIRE_DEFER_MAX: u32 = 30;
 
@@ -667,10 +851,14 @@ const DISPLAY_LINK_RETIRE_DEFER_MAX: u32 = 30;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RetireDeferOutcome {
-    /// Keep the packet queued and return from the tick.
+    /// Keep the packet queued and return from the tick. Also returned
+    /// on ticks after the stale transition for the same packet, so
+    /// the stale accounting is charged exactly once per packet.
     Deferred,
-    /// The defer budget is spent: drop the newest packet, counted.
-    Exhausted,
+    /// The defer threshold was crossed on this tick for this packet
+    /// (once per packet sequence): keep the newest packet queued and
+    /// stale-replace the slack behind it, counted as `dropped_stale`.
+    Stale,
 }
 
 /// Consecutive retire-gate deferrals of the packet currently at the
@@ -683,6 +871,7 @@ enum RetireDeferOutcome {
 struct RetireDeferTracker {
     sequence: Option<u64>,
     consecutive: u32,
+    stale_reported: bool,
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -691,11 +880,12 @@ impl RetireDeferTracker {
         if self.sequence != Some(sequence) {
             self.sequence = Some(sequence);
             self.consecutive = 0;
+            self.stale_reported = false;
         }
         self.consecutive = self.consecutive.saturating_add(1);
-        if self.consecutive > DISPLAY_LINK_RETIRE_DEFER_MAX {
-            self.reset();
-            RetireDeferOutcome::Exhausted
+        if self.consecutive > DISPLAY_LINK_RETIRE_DEFER_MAX && !self.stale_reported {
+            self.stale_reported = true;
+            RetireDeferOutcome::Stale
         } else {
             RetireDeferOutcome::Deferred
         }
@@ -704,6 +894,7 @@ impl RetireDeferTracker {
     fn reset(&mut self) {
         self.sequence = None;
         self.consecutive = 0;
+        self.stale_reported = false;
     }
 }
 
@@ -752,14 +943,32 @@ struct DisplayLinkIvars {
     /// deferred the peeked packet (mailbox not empty, so never folded
     /// into `empty_ticks`).
     retire_deferred_ticks: Cell<u64>,
+    /// Admission-side 30 Hz pacing cap (`XENORA_PRESENT_30HZ_PACING=1`,
+    /// captured before presenter construction; see the setup site).
+    /// While set with a display link active, ticks whose target
+    /// timestamp is closer than 1/30 s to the last successful present
+    /// return without admitting a packet to the presenter.
+    pacing_30hz: bool,
+    /// Ticks that returned without presenting because the pacing gate
+    /// deferred the peeked packet (mailbox not empty, so never folded
+    /// into `empty_ticks` or `retire_deferred_ticks`).
+    pacing_deferred_ticks: Cell<u64>,
+    /// [`media_time_ns`] of the `targetTimestamp()` of the tick that
+    /// last presented successfully; the pacing gate's spacing
+    /// reference (integer nanoseconds, so the gate itself is integer
+    /// compares only). `None` until the first successful present.
+    last_pacing_present_target: Cell<Option<i64>>,
     /// Cumulative wall time spent inside `present_*_with_drawable`
     /// (acquire + encode + present), sampled per present attempt
     /// only when `[fps]` telemetry is enabled; folded into buckets
     /// as a delta by `delegate_fps_counters`. Stays zero when
     /// telemetry is disabled (the call site takes no clock then).
     present_busy_total: Cell<std::time::Duration>,
+    /// Stale slack packets discarded by the retire gate's
+    /// stale-replacement (each also counted in `dropped_count`).
+    dropped_stale_count: Cell<u64>,
     retire_defer_tracker: Cell<RetireDeferTracker>,
-    retire_defer_logged: Cell<bool>,
+    stale_replacement_logged: Cell<bool>,
     /// Presenter frames-in-flight limit, read once at construction
     /// (see [`display_link_flight_limit`]).
     flight_limit: u64,
@@ -866,20 +1075,24 @@ objc2::define_class!(
                 // normally pauses the link first, so ticks while
                 // occluded should be rare). The depth-2 queue is
                 // drained whole here: occluded frames are never
-                // presented later, slack included.
-                let drained: Vec<FramePacket> = {
-                    let mut state = ivars
-                        .mailbox
-                        .0
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let superseded = std::mem::take(&mut state.superseded);
-                    ivars
-                        .dropped_count
-                        .set(ivars.dropped_count.get() + superseded);
-                    state.queue.drain(..).collect()
-                };
-                for packet in drained {
+                // presented later, slack included. Drained one packet
+                // at a time (depth <= 2 lock holds, no Vec/collect --
+                // allocation-free in the tick path); supersessions
+                // are folded as they are taken.
+                loop {
+                    let packet = {
+                        let mut state = ivars
+                            .mailbox
+                            .0
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let superseded = std::mem::take(&mut state.superseded);
+                        ivars
+                            .dropped_count
+                            .set(ivars.dropped_count.get() + superseded);
+                        state.queue.pop_front()
+                    };
+                    let Some(packet) = packet else { break };
                     ivars.dropped_count.set(ivars.dropped_count.get() + 1);
                     ivars
                         .occluded_dropped_count
@@ -917,11 +1130,15 @@ objc2::define_class!(
             // untouched, the tick's drawable is never acquired, and
             // the callback returns at once; the next tick retries.
             // After `DISPLAY_LINK_RETIRE_DEFER_MAX` consecutive defers
-            // of one packet, the newest packet is dropped and counted
-            // (the encode-refusal accounting) so a terminally errored
-            // GPU frame cannot defer forever. A shared-borrow refusal
-            // falls through to the existing drain + `try_borrow_mut`
-            // refusal accounting below.
+            // of one packet, that peeked packet is classified stale
+            // (once per packet): it still stays queued untouched for
+            // a later retry, and only the older slack packet behind
+            // it is stale-replaced (discarded and counted as
+            // `dropped_stale`). Dropping the freshest packet here --
+            // the previous behaviour -- converted GPU lag into lost
+            // frames and then presented the older slack out of order.
+            // A shared-borrow refusal falls through to the existing
+            // drain + `try_borrow_mut` refusal accounting below.
             let peeked_sequence = {
                 let state = ivars
                     .mailbox
@@ -931,6 +1148,36 @@ objc2::define_class!(
                 peek_newest_sequence(&state)
             };
             if let Some(peeked_sequence) = peeked_sequence {
+                // Admission-side 30 Hz pacing (see
+                // [`present_30hz_pacing_blocks`]): a timed present
+                // asserts under an active display link, so when
+                // `XENORA_PRESENT_30HZ_PACING=1` the cap is enforced
+                // here instead -- the peeked packet stays queued
+                // untouched, the tick's drawable is never acquired,
+                // and the tick counts as pacing-deferred, never as
+                // empty. Checked before the retire gate so a
+                // pacing-deferred tick does not spend retire-defer
+                // budget on a frame that could not be admitted yet.
+                // The media-time conversion runs only when the cap
+                // is enabled (short-circuit); the gate then compares
+                // integers only.
+                if ivars.pacing_30hz
+                    && present_30hz_pacing_blocks(
+                        true,
+                        ivars.last_pacing_present_target.get(),
+                        media_time_ns(target),
+                    )
+                {
+                    ivars
+                        .pacing_deferred_ticks
+                        .set(ivars.pacing_deferred_ticks.get() + 1);
+                    fps_poll(
+                        &ivars.fps_sampler,
+                        "display-link",
+                        delegate_fps_counters(ivars),
+                    );
+                    return;
+                }
                 let blocked = match ivars.presenter.try_borrow() {
                     Ok(presenter) => retire_gate_blocks(
                         presenter.stats().frames_submitted.saturating_add(1),
@@ -954,20 +1201,36 @@ objc2::define_class!(
                         );
                         return;
                     }
-                    let packet = {
+                    // Stale (once per packet): keep the peeked/newest
+                    // packet queued untouched -- never park/drain the
+                    // freshest frame here. Later ticks retry it once
+                    // retirement completes, or a newer guest push
+                    // supersedes it through the depth-2 mailbox. Only
+                    // the older slack packet behind it is stale-
+                    // replaced: it could only be presented after the
+                    // newest packet (out of order, threshold-old), so
+                    // it is discarded, counted as `dropped_stale` (and
+                    // in the dropped total it is a portion of), and
+                    // its pixel buffer recycled. The helper leaves the
+                    // queue untouched on a sequence mismatch (a guest
+                    // push landed between peek and here); the next
+                    // tick peeks the newer packet with a fresh count.
+                    // No allocation on this path: `pop_front` on the
+                    // depth-2 queue plus `Cell` increments.
+                    let stale_packet = {
                         let mut state = ivars
                             .mailbox
                             .0
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        let (packet, superseded) = drain_newest_packet(&mut state);
-                        ivars
-                            .dropped_count
-                            .set(ivars.dropped_count.get() + superseded);
-                        packet
+                        drain_stale_slack_if_newest_sequence(&mut state, peeked_sequence)
                     };
-                    if let Some(packet) = packet {
+                    if let Some(packet) = stale_packet {
+                        let stale_sequence = packet.sequence();
                         ivars.dropped_count.set(ivars.dropped_count.get() + 1);
+                        ivars
+                            .dropped_stale_count
+                            .set(ivars.dropped_stale_count.get() + 1);
                         if let Some(buffer) = packet.into_pixel_buffer() {
                             let mut state = ivars
                                 .mailbox
@@ -976,13 +1239,13 @@ objc2::define_class!(
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
                             stash_spare_pixel_buffer(&mut state, buffer);
                         }
-                    }
-                    if !ivars.retire_defer_logged.get() {
-                        ivars.retire_defer_logged.set(true);
-                        eprintln!(
-                            "[display-link] retire gate deferred {} ticks; dropping stale frame sequence={peeked_sequence}",
-                            DISPLAY_LINK_RETIRE_DEFER_MAX
-                        );
+                        if !ivars.stale_replacement_logged.get() {
+                            ivars.stale_replacement_logged.set(true);
+                            eprintln!(
+                                "[display-link] retire gate deferred {} ticks for sequence={peeked_sequence}; keeping newest packet queued, dropping stale slack sequence={stale_sequence} as dropped_stale",
+                                DISPLAY_LINK_RETIRE_DEFER_MAX
+                            );
+                        }
                     }
                     fps_poll(
                         &ivars.fps_sampler,
@@ -1043,6 +1306,24 @@ objc2::define_class!(
                     .set(ivars.budget_missed_ticks.get() + 1);
             }
 
+            // `[fps]` present-busy sampling: bracket the tick's
+            // drawable acquisition plus the `present_*_with_drawable`
+            // call below (acquire + encode + present inside the
+            // presenter), sampled per present attempt, never per tick.
+            // The bracket starts BEFORE `update.drawable()` so a
+            // drawable-vending stall (the w2-nokeys splash pattern:
+            // bursts of ~3 presents separated by ~1033 ms gaps with
+            // `present_busy_ms` ~6 ms and retire/pacing/budget all
+            // zero) shows up in `present_busy_ms` if it blocks inside
+            // `drawable()`, and stays ~0 if the system simply does
+            // not vend ticks while the window is raw-occluded. No
+            // clock read when telemetry is disabled (same gate as
+            // `fps_note_presented`).
+            let present_started = ivars
+                .fps_sampler
+                .get()
+                .enabled()
+                .then(std::time::Instant::now);
             // Acquire the tick's drawable as late as possible (only
             // now that a frame will actually be encoded into it),
             // then encode and plain-present it. The presenter's
@@ -1056,16 +1337,6 @@ objc2::define_class!(
             // Stringified errors: MetalError::new is crate-private to
             // xenora-metal, so the borrow-refusal tick cannot build one.
             let mut acquire_refused = false;
-            // `[fps]` present-busy sampling: bracket only the
-            // `present_*_with_drawable` call below (acquire + encode
-            // + present inside the presenter), sampled per present
-            // attempt, never per tick. No clock read when telemetry
-            // is disabled (same gate as `fps_note_presented`).
-            let present_started = ivars
-                .fps_sampler
-                .get()
-                .enabled()
-                .then(std::time::Instant::now);
             let result: Result<xenora_metal::PresentedFrame, String> =
                 match ivars.presenter.try_borrow_mut() {
                     Ok(mut presenter) => match &packet {
@@ -1124,6 +1395,17 @@ objc2::define_class!(
             match result {
                 Ok(_) => {
                     ivars.presented_count.set(ivars.presented_count.get() + 1);
+                    // Anchor the pacing gate at this tick's target
+                    // timestamp; only a successful present moves the
+                    // reference (a refused encode never reached the
+                    // glass, so it must not pace the next frame).
+                    // Converted only when the cap is enabled, so
+                    // plain-vsync runs pay nothing here.
+                    if ivars.pacing_30hz {
+                        ivars
+                            .last_pacing_present_target
+                            .set(Some(media_time_ns(target)));
+                    }
                     fps_note_presented(
                         &ivars.fps_sampler,
                         "display-link",
@@ -1183,7 +1465,7 @@ objc2::define_class!(
             // production run must not).
             if tick % 600 == 0 {
                 eprintln!(
-                    "[display-link] tick={} dt_target_ms={:.3} dt_presentation_ms={:.3} target_timestamp={:.6} target_presentation_timestamp={:.6} budget_ms={:.3} app_active={} link_paused={} presented={} empty_ticks={} budget_missed={} retire_deferred={}",
+                    "[display-link] tick={} dt_target_ms={:.3} dt_presentation_ms={:.3} target_timestamp={:.6} target_presentation_timestamp={:.6} budget_ms={:.3} app_active={} link_paused={} presented={} empty_ticks={} budget_missed={} retire_deferred={} pacing_deferred={} dropped_stale={}",
                     tick,
                     dt_target_ms,
                     dt_presentation_ms,
@@ -1195,7 +1477,9 @@ objc2::define_class!(
                     ivars.presented_count.get(),
                     ivars.empty_ticks.get(),
                     ivars.budget_missed_ticks.get(),
-                    ivars.retire_deferred_ticks.get()
+                    ivars.retire_deferred_ticks.get(),
+                    ivars.pacing_deferred_ticks.get(),
+                    ivars.dropped_stale_count.get()
                 );
             }
         }
@@ -1213,6 +1497,7 @@ impl DisplayLinkDelegate {
         mailbox: Mailbox,
         aspect_fit: Option<(usize, usize)>,
         fps_sampler: FpsSampler,
+        pacing_30hz: bool,
     ) -> Retained<Self> {
         let allocated: Allocated<Self> = mtm.alloc();
         let this = allocated.set_ivars(DisplayLinkIvars {
@@ -1234,9 +1519,13 @@ impl DisplayLinkDelegate {
             empty_ticks: Cell::new(0),
             budget_missed_ticks: Cell::new(0),
             retire_deferred_ticks: Cell::new(0),
+            pacing_30hz,
+            pacing_deferred_ticks: Cell::new(0),
+            last_pacing_present_target: Cell::new(None),
             present_busy_total: Cell::new(std::time::Duration::ZERO),
+            dropped_stale_count: Cell::new(0),
             retire_defer_tracker: Cell::new(RetireDeferTracker::default()),
-            retire_defer_logged: Cell::new(false),
+            stale_replacement_logged: Cell::new(false),
             flight_limit: display_link_flight_limit(),
             acquire_refused_logged: Cell::new(false),
             encode_refused_logged: Cell::new(false),
@@ -1266,6 +1555,8 @@ impl DisplayLinkDelegate {
             empty_ticks: ivars.empty_ticks.get(),
             budget_missed_ticks: ivars.budget_missed_ticks.get(),
             retire_deferred: ivars.retire_deferred_ticks.get(),
+            pacing_deferred: ivars.pacing_deferred_ticks.get(),
+            dropped_stale: ivars.dropped_stale_count.get(),
             present_busy_total: ivars.present_busy_total.get(),
         }
     }
@@ -1292,6 +1583,8 @@ struct DisplayLinkCounters {
     empty_ticks: u64,
     budget_missed_ticks: u64,
     retire_deferred: u64,
+    pacing_deferred: u64,
+    dropped_stale: u64,
     /// Cumulative `present_*_with_drawable` busy time, for the
     /// final `[fps]` bucket flush at teardown.
     present_busy_total: std::time::Duration,
@@ -1403,21 +1696,60 @@ impl WarmupInputHold {
     }
 }
 
-/// Begin an `NSActivityUserInitiated` App Nap assertion for the
-/// present-window session and return the retained token (plus the
-/// `NSProcessInfo` singleton it must be ended on), or `None` when the
-/// selectors are unavailable. Without it, App Nap can throttle the
-/// guest worker/run loop timers while the window is backgrounded.
+/// `NSActivityUserInitiated` options bitmask (macOS SDK
+/// `NSProcessInfo.h`): `(0x00FFFFFF | NSActivityIdleSystemSleepDisabled)`;
+/// the idle-sleep bit is already inside `0x00FFFFFF`, so the value is
+/// `0x00FFFFFF`.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+const NS_ACTIVITY_USER_INITIATED: u64 = 0x00FF_FFFF;
+
+/// `NSActivityLatencyCritical` options bitmask (macOS SDK
+/// `NSProcessInfo.h`): "the highest amount of timer and I/O precision
+/// available". Combined with user-initiated it is what keeps App Nap
+/// from throttling the guest worker/run-loop timers (and cutting the
+/// frame rate) while the window is backgrounded.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+const NS_ACTIVITY_LATENCY_CRITICAL: u64 = 0xFF_0000_0000;
+
+/// Options for the present-window App Nap hold:
+/// `NSActivityUserInitiated | NSActivityLatencyCritical`.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+const NS_ACTIVITY_PRESENT_WINDOW: u64 = NS_ACTIVITY_USER_INITIATED | NS_ACTIVITY_LATENCY_CRITICAL;
+
+/// RAII App Nap hold for the present-window session: begun by
+/// [`begin_app_nap_activity`], ended by `Drop` (`endActivity:` with
+/// the exact token its begin returned on the same `NSProcessInfo`).
+/// The holding local in `run_with_window_config_and_texture_observer`
+/// lives until that scope exits -- after the presenter loop, flush
+/// and teardown logging -- so the assertion covers the presenter's
+/// whole lifetime, and every exit path (normal return, early `?`,
+/// unwind) releases it exactly once. No explicit end call exists.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+struct AppNapActivity {
+    info: Retained<objc2::runtime::AnyObject>,
+    token: Retained<objc2::runtime::AnyObject>,
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+impl Drop for AppNapActivity {
+    fn drop(&mut self) {
+        use objc2::msg_send;
+        // SAFETY: `token` was returned by this info's
+        // beginActivityWithOptions:reason: in begin_app_nap_activity.
+        let _: () = unsafe { msg_send![&*self.info, endActivity: &*self.token] };
+    }
+}
+
+/// Begin the latency-critical App Nap assertion for the
+/// present-window session, or `None` when the selectors are
+/// unavailable. Without it, App Nap can throttle the guest
+/// worker/run loop timers while the window is backgrounded.
 /// `objc2-foundation`'s typed `NSProcessInfo` activity API is behind
 /// a feature this crate does not enable, so this uses the same
 /// respondsToSelector-guarded `msg_send` idiom as the thermal sampler
-/// below. Options value is `NSActivityUserInitiated`
-/// (`0x00FFFFFF`, which already includes `IdleSystemSleepDisabled`).
+/// below.
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-fn begin_app_nap_activity() -> Option<(
-    Retained<objc2::runtime::AnyObject>,
-    Retained<objc2::runtime::AnyObject>,
-)> {
+fn begin_app_nap_activity() -> Option<AppNapActivity> {
     use objc2::msg_send;
     use objc2::runtime::{AnyClass, AnyObject};
     let class = AnyClass::get(c"NSProcessInfo")?;
@@ -1433,26 +1765,13 @@ fn begin_app_nap_activity() -> Option<(
     }
     let reason = objc2_foundation::NSString::from_str("Xenora present window");
     // SAFETY: selector confirmed above; options is the documented
-    // NSActivityUserInitiated bitmask and reason is a valid NSString.
-    let token: Option<Retained<AnyObject>> =
-        unsafe { msg_send![&*info, beginActivityWithOptions: 0x00FF_FFFFu64, reason: &*reason] };
+    // UserInitiated|LatencyCritical bitmask (see the constants above)
+    // and reason is a valid NSString.
+    let token: Option<Retained<AnyObject>> = unsafe {
+        msg_send![&*info, beginActivityWithOptions: NS_ACTIVITY_PRESENT_WINDOW, reason: &*reason]
+    };
     let token = token?;
-    Some((info, token))
-}
-
-/// End an activity begun by [`begin_app_nap_activity`]. Safe to call
-/// with the exact retained pair it returned; a no-op otherwise.
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-fn end_app_nap_activity(
-    pair: &(
-        Retained<objc2::runtime::AnyObject>,
-        Retained<objc2::runtime::AnyObject>,
-    ),
-) {
-    use objc2::msg_send;
-    // SAFETY: `token` was returned by this info's
-    // beginActivityWithOptions:reason: in begin_app_nap_activity.
-    let _: () = unsafe { msg_send![&*pair.0, endActivity: &*pair.1] };
+    Some(AppNapActivity { info, token })
 }
 
 /// Run the window loop with the original pixel-only worker contract.
@@ -1603,6 +1922,75 @@ where
         }
 
         let metal = NativeCompute::new().map_err(|e| e.to_string())?;
+        // 30 Hz pacing under an active display link: the presenter's
+        // timed present (`presentDrawable:afterMinimumDuration:`,
+        // requested by `XENORA_PRESENT_30HZ_PACING=1`) asserts while a
+        // CAMetalDisplayLink is active, so the presenter refuses it
+        // and plain-presents -- the requested cap was honoured nowhere.
+        // When both switches are on, capture the request here, clear
+        // the variable before presenter construction (its only reader,
+        // on this thread) so the presenter stays in plain-present mode
+        // without the refusal, and pass the captured request to the
+        // display-link delegate, which enforces the same 1/30 s cap at
+        // admission (`present_30hz_pacing_blocks`). With the display
+        // link off the variable is left untouched and the presenter's
+        // timed pacing applies exactly as before.
+        let display_link_will_be_enabled =
+            std::env::var("XENORA_DISPLAY_LINK").is_ok_and(|value| value == "1");
+        let pacing_30hz_requested =
+            present_30hz_pacing_from_env(std::env::var_os("XENORA_PRESENT_30HZ_PACING"));
+        if display_link_will_be_enabled && pacing_30hz_requested {
+            // SAFETY: this runs on the main thread before the guest
+            // worker spawns (below) and before the presenter is
+            // constructed; the variable's only reader is that
+            // construction on this same thread, and the captured bool
+            // above carries the request to the delegate, so no
+            // concurrent environment access can observe the removal.
+            unsafe { std::env::remove_var("XENORA_PRESENT_30HZ_PACING") };
+            eprintln!(
+                "[present-window] XENORA_PRESENT_30HZ_PACING=1 with XENORA_DISPLAY_LINK=1: timed presents assert under an active display link, so the 30 Hz cap is enforced at display-link admission instead (plain presentDrawable: no sooner than 1/30 s after the previous present)"
+            );
+        }
+        // Display-link frames-in-flight default: with no explicit
+        // `XENORA_PRESENT_FRAMES_IN_FLIGHT`, the presenter would use
+        // its generic default of 2 while the display-link retire gate
+        // defaults to the pool depth of 3 (see
+        // `display_link_flight_limit_from_env`) -- admitting on a
+        // limit the presenter does not have would reintroduce the
+        // blocking acquire the gate exists to avoid. So in
+        // display-link mode only, inject `"3"` before presenter
+        // construction (its only reader, on this thread) so gate and
+        // presenter agree at the pool depth. An explicit `"2"`/`"3"`
+        // is honored untouched; with the display link off nothing is
+        // injected and the legacy default of 2 applies exactly as
+        // before. The delegate reads the same variable once at its
+        // construction on this thread, before the worker spawns.
+        if display_link_will_be_enabled
+            && std::env::var_os("XENORA_PRESENT_FRAMES_IN_FLIGHT").is_none()
+        {
+            // SAFETY: this runs on the main thread before the guest
+            // worker spawns (below) and before the presenter is
+            // constructed; the variable's readers are that
+            // construction and the delegate's flight-limit read, both
+            // on this same thread before any concurrent access can
+            // observe the insertion.
+            unsafe { std::env::set_var("XENORA_PRESENT_FRAMES_IN_FLIGHT", "3") };
+            eprintln!(
+                "[present-window] XENORA_DISPLAY_LINK=1 with XENORA_PRESENT_FRAMES_IN_FLIGHT unset: defaulting display-link flights-in-flight to 3 (drawable pool depth; set XENORA_PRESENT_FRAMES_IN_FLIGHT=2 for the legacy limit)"
+            );
+        } else if display_link_will_be_enabled
+            && display_link_flight_limit_explicitly_two(std::env::var_os(
+                "XENORA_PRESENT_FRAMES_IN_FLIGHT",
+            ))
+        {
+            // Explicit env still wins over the display-link default
+            // above; warn in-band so a launch script pinning `"2"`
+            // (w2-nokeys.zsh line 106 in the measured run) does not
+            // silently override the pool-depth default of 3.
+            eprintln!(
+                "[present-window] XENORA_DISPLAY_LINK=1 with XENORA_PRESENT_FRAMES_IN_FLIGHT=2: honoring the explicit legacy limit of 2 below the display-link default of 3 (drawable pool depth); unset it or set =3 to use the pool-depth limit"
+            );
+        }
         let mut presenter = metal
             .new_layer_presenter(target_w, target_h)
             .map_err(|e| e.to_string())?;
@@ -1703,15 +2091,18 @@ where
         let presenter = Rc::new(RefCell::new(presenter));
 
         // App Nap assertion for the present-window session: hold a
-        // UserInitiated activity so App Nap does not throttle the
-        // guest worker / run-loop timers while the window is merely
-        // backgrounded. Best-effort: unavailable selectors log once
-        // and the session runs without the assertion. Ended at
-        // teardown (after the loop); early `?` exits drop the token
-        // and the assertion dies with the process.
+        // UserInitiated|LatencyCritical activity so App Nap does not
+        // throttle the guest worker / run-loop timers while the
+        // window is merely backgrounded. Best-effort: unavailable
+        // selectors log once and the session runs without the
+        // assertion. The RAII guard releases it on drop when this
+        // scope exits (after the presenter loop and teardown), on
+        // normal return and on every early `?` path alike.
         let app_nap_activity = begin_app_nap_activity();
         match &app_nap_activity {
-            Some(_) => eprintln!("[present-window] App Nap activity held (UserInitiated)"),
+            Some(_) => eprintln!(
+                "[present-window] App Nap activity held (UserInitiated|LatencyCritical, released on drop)"
+            ),
             None => eprintln!("[present-window] App Nap activity unavailable"),
         }
 
@@ -2062,7 +2453,10 @@ where
         // enabled the delegate callback drains the mailbox and
         // encodes + plain-presents into `update.drawable()` on each
         // tick (plain `presentDrawable:` because timed presents assert
-        // under an active link); the loop below then only pumps
+        // under an active link; when `XENORA_PRESENT_30HZ_PACING=1`
+        // the delegate's admission gate enforces the 1/30 s cap
+        // instead, see the capture site before presenter
+        // construction); the loop below then only pumps
         // events, handles resize/occlusion (pausing the link while
         // occluded), and termination. Preferred frame latency is A/B
         // selectable via XENORA_DISPLAY_LINK_FRAME_LATENCY (1.0 or
@@ -2103,6 +2497,7 @@ where
                 Arc::clone(&mailbox),
                 aspect_fit,
                 FpsSampler::new(Instant::now(), fps_enabled),
+                pacing_30hz_requested,
             );
             let link = CAMetalDisplayLink::initWithMetalLayer(mtm.alloc(), &layer);
             link.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
@@ -2384,13 +2779,15 @@ where
             // delegate owns the buckets -- so this is a no-op there.
             if fps_sampler.enabled() {
                 // Legacy path maintains only the dropped total; the
-                // delegate-only empty/budget/retire/busy counters
-                // stay `na`.
+                // delegate-only empty/budget/retire/pacing/stale/busy
+                // counters stay `na`.
                 fps_sampler.note_counters(FpsCounters {
                     dropped: dropped_count,
                     empty_ticks: None,
                     budget_missed: None,
                     retire_deferred: None,
+                    pacing_deferred: None,
+                    dropped_stale: None,
                     present_busy: None,
                 });
                 let now = Instant::now();
@@ -2550,6 +2947,8 @@ where
                                             empty_ticks: None,
                                             budget_missed: None,
                                             retire_deferred: None,
+                                            pacing_deferred: None,
+                                            dropped_stale: None,
                                             present_busy: None,
                                         });
                                         let now = Instant::now();
@@ -2664,12 +3063,14 @@ where
             first_seq = counters.first_sequence;
             last_source_extent = counters.last_source_extent;
             eprintln!(
-                "[display-link] stopped ticks={} empty_ticks={} budget_missed={} retire_deferred={} presented={}",
+                "[display-link] stopped ticks={} empty_ticks={} budget_missed={} retire_deferred={} presented={} pacing_deferred={} dropped_stale={}",
                 delegate.tick_count(),
                 counters.empty_ticks,
                 counters.budget_missed_ticks,
                 counters.retire_deferred,
-                counters.presented
+                counters.presented,
+                counters.pacing_deferred,
+                counters.dropped_stale
             );
             if fps_enabled {
                 let bucket = delegate.fps_flush(FpsCounters {
@@ -2677,6 +3078,8 @@ where
                     empty_ticks: Some(counters.empty_ticks),
                     budget_missed: Some(counters.budget_missed_ticks),
                     retire_deferred: Some(counters.retire_deferred),
+                    pacing_deferred: Some(counters.pacing_deferred),
+                    dropped_stale: Some(counters.dropped_stale),
                     present_busy: Some(counters.present_busy_total),
                 });
                 log_fps_bucket(&bucket, fps_mode, true);
@@ -2689,6 +3092,8 @@ where
                 empty_ticks: None,
                 budget_missed: None,
                 retire_deferred: None,
+                pacing_deferred: None,
+                dropped_stale: None,
                 present_busy: None,
             });
             let bucket = fps_sampler.flush();
@@ -2697,9 +3102,8 @@ where
 
         presenter.borrow().flush().map_err(|e| e.to_string())?;
         let stats = presenter.borrow().stats();
-        if let Some(pair) = &app_nap_activity {
-            end_app_nap_activity(pair);
-        }
+        // No explicit App Nap end here: `app_nap_activity`'s Drop
+        // releases it when this scope exits, after teardown below.
         if stats.spatial_encoded_frames + stats.spatial_bypassed_frames > 0 {
             eprintln!(
                 "window spatial scaling encoded={} bypassed={}",
@@ -2801,6 +3205,26 @@ where
 #[test]
 fn guest_worker_qos_class_constant_matches_apple_sys_qos_h() {
     assert_eq!(QOS_CLASS_USER_INITIATED, 0x19);
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn app_nap_activity_options_match_sdk_nsprocessinfo_h() {
+    // SDK NSProcessInfo.h: NSActivityLatencyCritical = 0xFF00000000ULL
+    // and NSActivityUserInitiated = (0x00FFFFFFULL |
+    // NSActivityIdleSystemSleepDisabled), the latter bit already
+    // inside 0x00FFFFFF. The present-window hold combines both.
+    assert_eq!(NS_ACTIVITY_LATENCY_CRITICAL, 0xFF00_0000_00);
+    assert_eq!(NS_ACTIVITY_USER_INITIATED, 0x00FF_FFFF);
+    assert_eq!(NS_ACTIVITY_PRESENT_WINDOW, 0xFF_00FF_FFFF);
+    assert_eq!(
+        NS_ACTIVITY_PRESENT_WINDOW & NS_ACTIVITY_LATENCY_CRITICAL,
+        NS_ACTIVITY_LATENCY_CRITICAL
+    );
+    assert_eq!(
+        NS_ACTIVITY_PRESENT_WINDOW & NS_ACTIVITY_USER_INITIATED,
+        NS_ACTIVITY_USER_INITIATED
+    );
 }
 
 #[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
@@ -2950,21 +3374,33 @@ fn fps_sampler_folds_counter_totals_as_per_bucket_deltas() {
     use std::time::{Duration, Instant};
     let start = Instant::now();
     let mut sampler = FpsSampler::new(start, true);
-    let counters =
-        |dropped, empty_ticks, budget_missed, retire_deferred, present_busy| FpsCounters {
+    let counters = |dropped,
+                    empty_ticks,
+                    budget_missed,
+                    retire_deferred,
+                    pacing_deferred,
+                    dropped_stale,
+                    present_busy| {
+        FpsCounters {
             dropped,
             empty_ticks,
             budget_missed,
             retire_deferred,
+            pacing_deferred,
+            dropped_stale,
             present_busy,
-        };
+        }
+    };
     // Bucket 0: totals grow to dropped=2, empty=3, budget=1,
-    // retire=4, busy=12ms.
+    // retire=4, pacing=5, dropped_stale=1 (a portion of dropped),
+    // busy=12ms.
     sampler.note_counters(counters(
         2,
         Some(3),
         Some(1),
         Some(4),
+        Some(5),
+        Some(1),
         Some(Duration::from_millis(12)),
     ));
     let bucket0 = sampler
@@ -2974,16 +3410,20 @@ fn fps_sampler_folds_counter_totals_as_per_bucket_deltas() {
     assert_eq!(bucket0.empty_ticks, Some(3));
     assert_eq!(bucket0.budget_missed, Some(1));
     assert_eq!(bucket0.retire_deferred, Some(4));
+    assert_eq!(bucket0.pacing_deferred, Some(5));
+    assert_eq!(bucket0.dropped_stale, Some(1));
     assert_eq!(bucket0.present_busy, Some(Duration::from_millis(12)));
     // Bucket 1: only the increments since the last snapshot count;
     // a `None` snapshot (legacy-style) leaves that counter unknown
     // for the bucket instead of fabricating a zero.
-    sampler.note_counters(counters(5, None, Some(4), None, None));
+    sampler.note_counters(counters(5, None, Some(4), None, None, None, None));
     let flushed = sampler.flush();
     assert_eq!(flushed.dropped, 3);
     assert_eq!(flushed.empty_ticks, None);
     assert_eq!(flushed.budget_missed, Some(3));
     assert_eq!(flushed.retire_deferred, None);
+    assert_eq!(flushed.pacing_deferred, None);
+    assert_eq!(flushed.dropped_stale, None);
     assert_eq!(flushed.present_busy, None);
     // A disabled sampler folds nothing.
     let mut disabled = FpsSampler::new(start, false);
@@ -2992,11 +3432,15 @@ fn fps_sampler_folds_counter_totals_as_per_bucket_deltas() {
         Some(9),
         Some(9),
         Some(9),
+        Some(9),
+        Some(9),
         Some(Duration::from_millis(9)),
     ));
     let disabled_bucket = disabled.flush();
     assert_eq!(disabled_bucket.dropped, 0);
     assert_eq!(disabled_bucket.retire_deferred, None);
+    assert_eq!(disabled_bucket.pacing_deferred, None);
+    assert_eq!(disabled_bucket.dropped_stale, None);
     assert_eq!(disabled_bucket.present_busy, None);
 }
 
@@ -3011,6 +3455,8 @@ fn fps_sampler_folds_retire_deferred_and_present_busy_deltas() {
         empty_ticks: Some(0),
         budget_missed: Some(0),
         retire_deferred: Some(retire_deferred),
+        pacing_deferred: Some(0),
+        dropped_stale: Some(0),
         present_busy: Some(present_busy),
     };
     // Bucket 0: the callback spent 5 ms in present calls and 2
@@ -3020,6 +3466,7 @@ fn fps_sampler_folds_retire_deferred_and_present_busy_deltas() {
         .poll(start + Duration::from_secs(1))
         .expect("bucket 0 closes");
     assert_eq!(bucket0.retire_deferred, Some(2));
+    assert_eq!(bucket0.pacing_deferred, Some(0));
     assert_eq!(bucket0.present_busy, Some(Duration::from_millis(5)));
     // Bucket 1: totals unchanged (a present-free bucket on the
     // display-link path) -- known zeros, not `None`: the delegate
@@ -3134,25 +3581,30 @@ fn mailbox_queue_retains_one_slack_frame_and_supersedes_only_when_full() {
         superseded: 0,
         spare_pixel_buffer: Vec::new(),
     };
-    // Depth 2: two pushes drop nothing.
-    assert!(queue_packet(&mut state, test_packet(1)).is_none());
-    assert!(queue_packet(&mut state, test_packet(2)).is_none());
+    // Burst depth: six pushes (MAILBOX_QUEUE_CAPACITY) drop nothing.
+    for seq in 1..=6 {
+        assert!(queue_packet(&mut state, test_packet(seq)).is_none());
+    }
     assert!(mailbox_has_packet(&state));
     assert_eq!(state.superseded, 0);
-    // Third push on a full queue drops the OLDEST (seq 1) and counts it.
+    // Seventh push on a full queue drops the OLDEST (seq 1) and counts it.
     let dropped =
-        queue_packet(&mut state, test_packet(3)).expect("full queue supersedes the oldest packet");
+        queue_packet(&mut state, test_packet(7)).expect("full queue supersedes the oldest packet");
     assert_eq!(dropped.sequence(), 1);
     assert_eq!(state.superseded, 1);
-    // Drain is newest-first (seq 3), folds the superseded count out
-    // exactly once, and retains seq 2 as the slack frame.
+    // Drain is newest-first (seq 7), folds the superseded count out
+    // exactly once, and retains the burst slack (seq 6 next).
     let (first, superseded) = drain_newest_packet(&mut state);
-    assert_eq!(first.expect("newest packet").sequence(), 3);
+    assert_eq!(first.expect("newest packet").sequence(), 7);
     assert_eq!(superseded, 1);
     assert_eq!(state.superseded, 0);
     let (second, superseded) = drain_newest_packet(&mut state);
-    assert_eq!(second.expect("slack packet").sequence(), 2);
+    assert_eq!(second.expect("slack packet").sequence(), 6);
     assert_eq!(superseded, 0);
+    for seq in [5, 4, 3, 2] {
+        let (next, _) = drain_newest_packet(&mut state);
+        assert_eq!(next.expect("burst slack packet").sequence(), seq);
+    }
     let (third, _) = drain_newest_packet(&mut state);
     assert!(third.is_none());
     assert!(!mailbox_has_packet(&state));
@@ -3202,42 +3654,319 @@ fn retire_gate_blocks_until_completed_covers_required_frame() {
 
 #[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
 #[test]
-fn display_link_flight_limit_mirrors_presenter_env_parse() {
-    let default = xenora_metal::presentation::DEFAULT_PRESENT_FLIGHT_LIMIT as u64;
-    assert_eq!(display_link_flight_limit_from_env(None), default);
-    assert_eq!(
-        display_link_flight_limit_from_env(Some("2".into())),
-        default
-    );
+fn display_link_flight_limit_defaults_to_three_when_unset() {
+    // Display-link mode: unset defaults to the drawable pool depth
+    // (3), NOT the presenter's generic unset default (2) -- the
+    // setup site injects `"3"` before presenter construction when
+    // unset, so the live presenter agrees with this gate.
+    let pool = xenora_metal::presentation::MAX_PRESENT_FRAMES_IN_FLIGHT as u64;
+    assert_eq!(pool, 3);
+    assert_eq!(display_link_flight_limit_from_env(None), 3);
+    // An explicit `"2"` is still honored (the legacy A/B baseline),
+    // as is an explicit `"3"`.
+    assert_eq!(display_link_flight_limit_from_env(Some("2".into())), 2);
     assert_eq!(display_link_flight_limit_from_env(Some("3".into())), 3);
     // Values the presenter's construction refuses (so no delegate can
-    // exist under them) fall back to the default here.
-    assert_eq!(
-        display_link_flight_limit_from_env(Some("4".into())),
-        default
-    );
-    assert_eq!(display_link_flight_limit_from_env(Some("".into())), default);
+    // exist under them) fall back to the display-link default here.
+    assert_eq!(display_link_flight_limit_from_env(Some("4".into())), 3);
+    assert_eq!(display_link_flight_limit_from_env(Some("".into())), 3);
 }
 
 #[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
 #[test]
-fn retire_defer_tracker_exhausts_one_packet_and_resets_per_packet() {
+fn display_link_flight_limit_explicitly_two_matches_only_the_legacy_pin() {
+    // Only the exact explicit `"2"` pin warns at display-link setup;
+    // unset (default 3 injected), `"3"` (pool depth), and refused
+    // values stay silent.
+    assert!(display_link_flight_limit_explicitly_two(Some("2".into())));
+    assert!(!display_link_flight_limit_explicitly_two(None));
+    assert!(!display_link_flight_limit_explicitly_two(Some("3".into())));
+    assert!(!display_link_flight_limit_explicitly_two(Some("".into())));
+    assert!(!display_link_flight_limit_explicitly_two(Some("4".into())));
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn fps_sampler_catch_up_buckets_after_a_stall_fold_zero_deltas_not_na() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let mut sampler = FpsSampler::new(start, true);
+    let counters = FpsCounters {
+        dropped: 5,
+        empty_ticks: Some(10),
+        budget_missed: Some(1),
+        retire_deferred: Some(2),
+        pacing_deferred: Some(3),
+        dropped_stale: Some(1),
+        present_busy: Some(Duration::from_millis(12)),
+    };
+    // Mirror `fps_note_presented`: fold the snapshot, then a present
+    // landing >3 s after the bucket anchor closes bucket 0 with the
+    // real deltas and lands in bucket 1.
+    sampler.note_counters(counters);
+    let now = start + Duration::from_millis(3500);
+    let bucket0 = sampler
+        .record_presented(now, PresentedKind::Pixels)
+        .expect("stall present closes bucket 0");
+    assert_eq!((bucket0.index, bucket0.presented), (0, 0));
+    assert_eq!(bucket0.dropped, 5);
+    assert_eq!(bucket0.empty_ticks, Some(10));
+    assert_eq!(bucket0.retire_deferred, Some(2));
+    assert_eq!(bucket0.pacing_deferred, Some(3));
+    assert_eq!(bucket0.dropped_stale, Some(1));
+    assert_eq!(bucket0.present_busy, Some(Duration::from_millis(12)));
+    // Catch-up drain with the fixed helper sequence (re-fold the same
+    // snapshot before each poll): bucket 1 holds the stall present
+    // and bucket 2 is empty; both report known zero deltas, never
+    // `na` (the pre-fix drain reset the fields to `None` after
+    // bucket 0 and logged `presented=1 ... na`).
+    let bucket1 = {
+        sampler.note_counters(counters);
+        sampler.poll(now).expect("bucket 1 closes in catch-up")
+    };
+    assert_eq!((bucket1.index, bucket1.presented), (1, 1));
+    assert_eq!(bucket1.dropped, 0);
+    assert_eq!(bucket1.empty_ticks, Some(0));
+    assert_eq!(bucket1.budget_missed, Some(0));
+    assert_eq!(bucket1.retire_deferred, Some(0));
+    assert_eq!(bucket1.pacing_deferred, Some(0));
+    assert_eq!(bucket1.dropped_stale, Some(0));
+    assert_eq!(bucket1.present_busy, Some(Duration::ZERO));
+    let bucket2 = {
+        sampler.note_counters(counters);
+        sampler.poll(now).expect("bucket 2 closes in catch-up")
+    };
+    assert_eq!((bucket2.index, bucket2.presented), (2, 0));
+    assert_eq!(bucket2.empty_ticks, Some(0));
+    assert_eq!(bucket2.present_busy, Some(Duration::ZERO));
+    // The remaining half second is not yet a full bucket.
+    sampler.note_counters(counters);
+    assert!(sampler.poll(now).is_none());
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn retire_defer_tracker_marks_stale_once_per_packet_and_resets_per_packet() {
     let mut tracker = RetireDeferTracker::default();
     // The first DISPLAY_LINK_RETIRE_DEFER_MAX blocked ticks of one
-    // packet defer; the next one exhausts and resets the count.
+    // packet defer; the next one reports Stale exactly once. The
+    // packet is NOT dropped or reset: later blocked ticks for the
+    // same packet defer again (kept queued for retry) without
+    // re-charging the stale accounting.
     for _ in 0..DISPLAY_LINK_RETIRE_DEFER_MAX {
         assert_eq!(tracker.note_blocked(42), RetireDeferOutcome::Deferred);
     }
-    assert_eq!(tracker.note_blocked(42), RetireDeferOutcome::Exhausted);
-    assert_eq!(tracker.note_blocked(42), RetireDeferOutcome::Deferred);
+    assert_eq!(tracker.note_blocked(42), RetireDeferOutcome::Stale);
+    for _ in 0..DISPLAY_LINK_RETIRE_DEFER_MAX {
+        assert_eq!(tracker.note_blocked(42), RetireDeferOutcome::Deferred);
+    }
     // A different packet (newer push or slack frame) starts fresh, so
     // a burst of fresh packets never inherits a stale count.
     let mut tracker = RetireDeferTracker::default();
     for _ in 0..DISPLAY_LINK_RETIRE_DEFER_MAX {
         assert_eq!(tracker.note_blocked(1), RetireDeferOutcome::Deferred);
     }
+    assert_eq!(tracker.note_blocked(1), RetireDeferOutcome::Stale);
     assert_eq!(tracker.note_blocked(2), RetireDeferOutcome::Deferred);
-    // An explicit reset (gate passed / frame presented) also restarts.
+    // An explicit reset (gate passed / frame presented) also restarts:
+    // the same sequence can go stale again under a fresh count.
     tracker.reset();
-    assert_eq!(tracker.note_blocked(2), RetireDeferOutcome::Deferred);
+    for _ in 0..DISPLAY_LINK_RETIRE_DEFER_MAX {
+        assert_eq!(tracker.note_blocked(2), RetireDeferOutcome::Deferred);
+    }
+    assert_eq!(tracker.note_blocked(2), RetireDeferOutcome::Stale);
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn present_30hz_pacing_env_parse_mirrors_presenter() {
+    // Only the exact `"1"` the presenter construction reads enables
+    // the cap; every other value (including unset) leaves plain
+    // vsync presenting untouched.
+    assert!(present_30hz_pacing_from_env(Some("1".into())));
+    assert!(!present_30hz_pacing_from_env(None));
+    assert!(!present_30hz_pacing_from_env(Some("".into())));
+    assert!(!present_30hz_pacing_from_env(Some("0".into())));
+    assert!(!present_30hz_pacing_from_env(Some("true".into())));
+    assert!(!present_30hz_pacing_from_env(Some("2".into())));
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn present_30hz_pacing_gate_blocks_inside_the_interval_only() {
+    // Integer nanoseconds (100 s on the media timebase); the gate
+    // itself compares integers only.
+    let last: i64 = 100_000_000_000;
+    // Unset cap: never blocks, whatever the spacing (plain vsync).
+    assert!(!present_30hz_pacing_blocks(false, Some(last), last));
+    assert!(!present_30hz_pacing_blocks(
+        false,
+        Some(last),
+        last + 1_000_000
+    ));
+    // First present (no predecessor) is never blocked.
+    assert!(!present_30hz_pacing_blocks(true, None, last));
+    // Inside 1/30 s after the last present: blocked, including a
+    // same-tick repeat and a tick one 60 Hz vsync later.
+    assert!(present_30hz_pacing_blocks(true, Some(last), last));
+    assert!(present_30hz_pacing_blocks(
+        true,
+        Some(last),
+        last + 16_666_667
+    ));
+    assert!(present_30hz_pacing_blocks(
+        true,
+        Some(last),
+        last + 32_000_000
+    ));
+    // At (within the grid epsilon of) and beyond 1/30 s: allowed.
+    assert!(!present_30hz_pacing_blocks(
+        true,
+        Some(last),
+        last + PRESENT_30HZ_MIN_INTERVAL_NS
+    ));
+    assert!(!present_30hz_pacing_blocks(
+        true,
+        Some(last),
+        last + 34_000_000
+    ));
+    assert!(!present_30hz_pacing_blocks(
+        true,
+        Some(last),
+        last + PRESENT_30HZ_MIN_INTERVAL_NS + 16_666_667
+    ));
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn present_30hz_pacing_gate_admits_one_frame_per_two_60hz_ticks() {
+    // Simulate a 60 Hz tick stream with the cap on, anchoring the
+    // reference only on admitted ticks (the delegate's success path):
+    // admission must settle at exactly one present per 1/30 s.
+    // Tick sources stay on the API's f64 timebase and go through
+    // the same conversion the delegate uses, so this covers
+    // conversion + integer gate together.
+    let mut last: Option<i64> = None;
+    let mut admitted = 0u64;
+    for tick in 0..60u64 {
+        let target_ns = media_time_ns(tick as f64 / 60.0);
+        if !present_30hz_pacing_blocks(true, last, target_ns) {
+            admitted += 1;
+            last = Some(target_ns);
+        }
+    }
+    assert_eq!(admitted, 30);
+    // Ticks 0, 2, ..., 58 admitted; tick 59 is one vsync after 58.
+    assert_eq!(last, Some(966_666_667));
+    // The same stream with the cap unset admits every tick.
+    let mut last: Option<i64> = None;
+    let mut admitted = 0u64;
+    for tick in 0..60u64 {
+        let target_ns = media_time_ns(tick as f64 / 60.0);
+        if !present_30hz_pacing_blocks(false, last, target_ns) {
+            admitted += 1;
+            last = Some(target_ns);
+        }
+    }
+    assert_eq!(admitted, 60);
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn present_30hz_pacing_gate_epsilon_grid_and_120hz_stream_admit_thirty() {
+    // The float->integer conversion the delegate performs per
+    // consulted tick (round to nearest ns).
+    assert_eq!(media_time_ns(0.0), 0);
+    assert_eq!(media_time_ns(1.5), 1_500_000_000);
+    assert_eq!(media_time_ns(1.0 / 60.0), 16_666_667);
+    let last: i64 = 100_000_000_000;
+    // Epsilon grid: a nominally exact 1/30 s gap that computes a
+    // hair under the interval (within the 0.5 ms tolerance) is
+    // admitted, while one computing just outside the tolerance is
+    // still blocked -- the tolerance absorbs grid/rounding error
+    // without admitting a tick a full vsync early. The exact
+    // threshold itself admits; one nanosecond under it blocks.
+    assert!(!present_30hz_pacing_blocks(
+        true,
+        Some(last),
+        last + PRESENT_30HZ_MIN_INTERVAL_NS - 400_000,
+    ));
+    assert!(present_30hz_pacing_blocks(
+        true,
+        Some(last),
+        last + PRESENT_30HZ_MIN_INTERVAL_NS - 600_000,
+    ));
+    assert!(!present_30hz_pacing_blocks(
+        true,
+        Some(last),
+        last + PRESENT_30HZ_MIN_INTERVAL_NS - PRESENT_30HZ_TARGET_EPSILON_NS,
+    ));
+    assert!(present_30hz_pacing_blocks(
+        true,
+        Some(last),
+        last + PRESENT_30HZ_MIN_INTERVAL_NS - PRESENT_30HZ_TARGET_EPSILON_NS - 1,
+    ));
+    // A 120 Hz tick stream over one second admits exactly 30,
+    // anchoring only on admitted ticks (the delegate's success
+    // path): ticks 0, 4, ..., 116, never two presents closer than
+    // 1/30 s apart (minus the epsilon above).
+    let mut last: Option<i64> = None;
+    let mut admitted = 0u64;
+    let mut previous_admitted: Option<i64> = None;
+    for tick in 0..120u64 {
+        let target_ns = media_time_ns(tick as f64 / 120.0);
+        if !present_30hz_pacing_blocks(true, last, target_ns) {
+            if let Some(previous) = previous_admitted {
+                assert!(
+                    target_ns - previous
+                        >= PRESENT_30HZ_MIN_INTERVAL_NS - PRESENT_30HZ_TARGET_EPSILON_NS,
+                    "admitted presents closer than 1/30 s: {previous} -> {target_ns}"
+                );
+            }
+            previous_admitted = Some(target_ns);
+            admitted += 1;
+            last = Some(target_ns);
+        }
+    }
+    assert_eq!(admitted, 30);
+    assert_eq!(last, Some(966_666_667));
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn drain_newest_stale_slack_keeps_newest_and_drops_only_slack_behind_it() {
+    let mut state = MailboxState {
+        queue: std::collections::VecDeque::new(),
+        superseded: 0,
+        spare_pixel_buffer: Vec::new(),
+    };
+    assert!(queue_packet(&mut state, test_packet(7)).is_none());
+    assert!(queue_packet(&mut state, test_packet(9)).is_none());
+    state.superseded = 3;
+    // A stale peek (seq 7) whose newest has since become seq 9:
+    // stale-replace nothing, queue and superseded accounting
+    // untouched, so the fresh packet is not dropped in its place.
+    let stale = drain_stale_slack_if_newest_sequence(&mut state, 7);
+    assert!(stale.is_none());
+    assert_eq!(state.queue.len(), 2);
+    assert_eq!(state.superseded, 3);
+    assert_eq!(peek_newest_sequence(&state), Some(9));
+    // The matching newest sequence (seq 9) is KEPT queued untouched;
+    // only the slack packet behind it (seq 7) is removed for the
+    // caller to count as dropped_stale. The superseded count is not
+    // folded here -- it stays for the normal drain that follows.
+    let stale = drain_stale_slack_if_newest_sequence(&mut state, 9);
+    assert_eq!(stale.expect("slack packet").sequence(), 7);
+    assert_eq!(state.queue.len(), 1);
+    assert_eq!(state.superseded, 3);
+    assert_eq!(peek_newest_sequence(&state), Some(9));
+    // With only the newest packet left, further stale-replacement
+    // removes nothing: the freshest packet is never dropped here.
+    let stale = drain_stale_slack_if_newest_sequence(&mut state, 9);
+    assert!(stale.is_none());
+    assert_eq!(peek_newest_sequence(&state), Some(9));
+    // An empty queue never matches.
+    state.queue.clear();
+    let stale = drain_stale_slack_if_newest_sequence(&mut state, 7);
+    assert!(stale.is_none());
 }

@@ -102,7 +102,22 @@ pub struct DbtProfile {
     /// Calls from translated code into the checked guest-memory helpers.
     pub guest_memory_helper_calls: u64,
     /// Cached guest source bytes compared to detect self-modifying code.
+    /// Only bytes actually compared are counted: a hit in the epoch the
+    /// block was last verified in compares nothing (see
+    /// `epoch_skipped_verifications`).
     pub verified_cache_bytes: u64,
+    /// Cache hits whose source comparison was skipped because the block
+    /// was verified in the current epoch. Stores into code pages, service
+    /// calls, faults and run starts advance the epoch, so an unchanged
+    /// epoch proves no writer touched guest code since verification —
+    /// the same proof a followed direct link relies on.
+    pub epoch_skipped_verifications: u64,
+    /// JIT-cache compactions run on exhaustion: the coldest quarter of
+    /// cached native bytes was evicted and the survivors replayed into a
+    /// retired buffer, instead of discarding every translation.
+    pub jit_cache_compactions: u64,
+    /// Cached blocks evicted (not replayed) by those compactions.
+    pub blocks_evicted_by_compaction: u64,
 }
 
 /// A point-in-time view of [`DbtProfile`] with derived code-cache ratios.
@@ -118,6 +133,14 @@ pub struct DbtProfileSnapshot {
     pub translated_guest_instructions: u64,
     pub guest_memory_helper_calls: u64,
     pub verified_cache_bytes: u64,
+    /// Cache hits accepted without a source comparison because the block
+    /// was verified in the current epoch (see [`DbtProfile`]).
+    pub epoch_skipped_verifications: u64,
+    /// JIT-cache compactions run on exhaustion instead of recycle-all
+    /// (see [`DbtProfile`]).
+    pub jit_cache_compactions: u64,
+    /// Cached blocks evicted by those compactions.
+    pub blocks_evicted_by_compaction: u64,
     /// Occupied byte range of the W^X code cache, including alignment padding.
     /// This does not describe physical memory residency.
     pub code_cache_used_bytes: usize,
@@ -161,7 +184,8 @@ pub struct LinkMetrics {
     /// target is never entered through a link again.
     pub targets_retired: usize,
     /// Guest code bytes the dispatcher compared to confirm its cache hits.
-    /// A followed link skips this check.
+    /// A followed link, and a hit verified in the current epoch, skip this
+    /// check.
     pub bytes_verified: usize,
 }
 

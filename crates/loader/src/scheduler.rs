@@ -252,6 +252,24 @@ pub struct ScheduleReport {
     pub main: CpuState,
 }
 
+/// Cached blocked snapshot behind the wake gate (see
+/// `Scheduler::wake_pass_due`): the wake generation and the earliest
+/// wait deadline as of the last full `blocked` build, plus a
+/// 32-bit residue mask of the blocked ids it saw (bit `r` set when
+/// some blocked id is `r mod WAKE_PROBE_STAGGER_TURNS`; ids parked
+/// since set their bit in `turn`'s Blocked arm). The mask is the
+/// whole probe-due state the gate needs — a bit test replaces any
+/// scan of the blocked set on a gate-closed turn, and no id list is
+/// retained between full passes. `generation: None` (never built,
+/// or reset at run start) always opens the gate, so the first pass
+/// after a run boundary is a full one exactly as before.
+#[derive(Default)]
+struct WakeGateCache {
+    generation: Option<u64>,
+    probe_mask: u32,
+    next_deadline: Option<u64>,
+}
+
 pub struct Scheduler {
     state: Arc<ServicesState>,
     quantum: usize,
@@ -292,6 +310,27 @@ pub struct Scheduler {
     // thread), due deadlines (generation gate only), and host-side
     // probe-ready waits bypass the bound — see `wake`.
     wake_last_dispatch_turn: Mutex<std::collections::BTreeMap<u32, usize>>,
+    // Wake-gate cache (see `WakeGateCache` / `wake_pass_due`): lets
+    // `turn` skip the full `wake` pass on turns where no candidate
+    // could dispatch anyway, instead of rebuilding the blocked list
+    // and its retain maps every turn.
+    wake_gate_cache: Mutex<WakeGateCache>,
+    // Wake-gate cost-split counters (relaxed atomics, one increment
+    // per non-notifying turn): full `wake` passes run vs passes the
+    // gate skipped. Read only by the trace-gated milestone line in
+    // `cix_snapshot`, like the tier-pick counters; the increments are
+    // the only cost when the trace is off.
+    wake_pass_runs: std::sync::atomic::AtomicUsize,
+    wake_gate_skips: std::sync::atomic::AtomicUsize,
+    // First guest-clock tick each parked finite `Sleep` was observed
+    // deferred by `blocked` (see `sleep_coalesce_defer`): while another
+    // thread is ready, a short sleep's re-dispatch is held until this
+    // tick plus `SLEEP_COALESCE_MIN_TICKS`, so a `Sleep(1)` poll loop
+    // cannot spend a full turn (plus its wake pass) every millisecond
+    // of guest time while ready threads queue behind it. Entries are
+    // dropped when the thread leaves Blocked (`wake` completion arms
+    // clear explicitly; `blocked` retains live blocked ids as a backstop).
+    sleep_coalesce_park: Mutex<std::collections::BTreeMap<u32, u64>>,
     // Consecutive front-requeued turns per thread (see
     // `front_yield_streak_next`): a guest loop whose every slice stops
     // at a signaling service call would otherwise requeue at the front
@@ -339,25 +378,27 @@ pub struct Scheduler {
     // prevent a known InitOnce cycle class (see `next_ready`).
     transitive_streak: Mutex<u32>,
     transitive_cap: u32,
-    // Ready-aging guard (`XENORA_READY_AGING_K`, 0 = off/default):
-    // consecutive non-FIFO picks are counted in `aging_streak`; once
-    // the streak reaches the cap, one pick is forced to plain FIFO
-    // (boosted/front tiers suppressed for that pick and the streak
-    // resets via the FIFO tier). Bounds any Ready thread's wait
-    // regardless of tier re-minting — the transitive cap alone
-    // cannot cover releaser/front-woken alternation loops.
+    // Ready-aging guard (`XENORA_READY_AGING_K`, default
+    // [`DEFAULT_READY_AGING_K`], `"0"` disables; see
+    // `aging_k_from`): consecutive non-FIFO picks are counted in
+    // `aging_streak`; once the streak reaches the cap, one pick is
+    // forced to plain FIFO (boosted/front tiers suppressed for that
+    // pick and the streak resets via the FIFO tier). Bounds any
+    // Ready thread's wait regardless of tier re-minting — the
+    // transitive cap alone cannot cover releaser/front-woken
+    // alternation loops, and the transitive tier itself re-mints
+    // every pick while its chain head stays Ready (recomputed, not
+    // consumed, uncapped by default), so without this guard a
+    // queued Ready thread can lose every pick indefinitely.
     //
-    // The default deliberately stays 0 (off): the prior A/B at
-    // `XENORA_READY_AGING_K=16` plateaued identical (the 123-node
-    // graph count was unchanged), so no measured benefit justifies
-    // flipping the default blind, and a forced-FIFO pick can also
-    // suppress a just-woken waiter's recheck for one pick. The
-    // default-on bound on pick inversion is instead the one-pick
-    // front-insertion of signal-completed waiters
-    // (`wake_front_inserted`): it grants priority once per actual
-    // signal and cannot re-mint itself turn after turn the way tier
-    // credits can. K stays available via the environment for A/B
-    // measurement; the streak lock is only taken when K > 0.
+    // Default-on at 16: the prior A/B at `XENORA_READY_AGING_K=16`
+    // plateaued identical (the 123-node graph count was unchanged),
+    // i.e. no measured harm on that shape, while the bound is the
+    // only general guarantee against tier re-minting. A forced-FIFO
+    // pick can suppress a just-woken waiter's recheck for one pick;
+    // the woken waiter stays at the queue front, so the FIFO pick
+    // is normally that recheck itself. The streak lock is only
+    // taken when K > 0.
     aging_streak: Mutex<u32>,
     aging_k: u32,
     // `XENORA_SETTLE_PARK` latched at construction (default on): the
@@ -402,6 +443,11 @@ pub struct Scheduler {
     // cycle episodes tracked across observations, one-shot per episode.
     // Fed from the forced wake pass and from `cix_snapshot`.
     deadlock_cycle: Mutex<DeadlockCycleState>,
+    // Transitive-holder edge cache (see `TransitiveEdgesCache` /
+    // `transitive_edges`): the chain-scoped waits-for map for the
+    // parked-long seed set, reused across picks until the wake
+    // generation, blocked signature, or seed set moves.
+    transitive_edges_cache: Mutex<Option<TransitiveEdgesCache>>,
     // Title-watchdog feeder (see `WatchdogFeedState` below): enabled unless
     // `XENORA_WATCHDOG_FEED=0`. The heartbeat VA itself is resolved per run
     // in `run_with_engine`, gated on the same trap bytes `cix_snapshot`
@@ -420,19 +466,18 @@ pub struct Scheduler {
 /// every surviving cell had a readable completed value at validation,
 /// so no `Option` wrapper is needed). `changed_cells` collects the
 /// cells whose completed value moved across the pumps. Only
-/// `pump_graphics` takes this scratch, after the graphics lock, and it
+/// `pump_graphics` takes this scratch (at its top, before the
+/// graphics lock, to fill the snapshot directly), and it
 /// releases it before waking address waiters or polling fence events,
 /// so it never extends any existing lock ordering.
 #[derive(Default)]
 struct PumpScratch {
-    /// Fence-cell snapshot fetched at the top of `pump_graphics`
-    /// (before the graphics lock, preserving that lock ordering).
-    /// The fetch API in `fences.rs` returns an owned `Vec`, so its
-    /// internal clone still allocates per turn — eliminating that
-    /// needs a fill-buffer API there — but the scheduler-side buffer
-    /// and its capacity are retained across turns here instead of a
-    /// fresh `Vec` per turn: `clear` + `extend_from_slice` reuses the
-    /// grown capacity in steady state. Zero semantic change.
+    /// Fence-cell snapshot filled at the top of `pump_graphics`
+    /// (before the graphics lock, preserving that lock ordering)
+    /// via the fill-buffer API in `fences.rs`: no intermediate
+    /// `Vec` is cloned per turn, and this buffer's capacity is
+    /// retained across turns (`clear` + extend reuses the grown
+    /// capacity in steady state). Zero semantic change.
     snapshot: Vec<(GraphicsHandle, u64)>,
     cells: Vec<(GraphicsHandle, u64)>,
     before: Vec<u64>,
@@ -1065,6 +1110,32 @@ const DEADLOCK_CS_OWNER_OFFSET: u64 = 16;
 struct DeadlockEdge {
     owner: u32,
     target: String,
+}
+
+/// What an edged blocked thread waits on (see `edge_wait_from_probe`):
+/// the probe shapes that can resolve an owner scheduler-side. Shared
+/// by the full diagnostic edge build (`deadlock_edges`) and the
+/// chain-scoped per-pick build (`Scheduler::transitive_edges`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EdgeWait {
+    Section { lock: u64, teb: u64 },
+    Condition { variable: u64, lock: u64, teb: u64 },
+    InitOnce { once: u64 },
+}
+
+/// Cached transitive-holder edge map (see
+/// `Scheduler::transitive_edges`): built for one
+/// `(generation, blocked signature, seed set)` and reused across
+/// picks until any leg moves. The signature is every Blocked
+/// thread's `(id, ticket, suspend)` — the inputs the scoped build
+/// probes — so a park, wake, resume, or re-park between picks
+/// misses the cache even when no signal bumped the generation.
+#[derive(Default)]
+struct TransitiveEdgesCache {
+    generation: u64,
+    blocked_signature: Vec<(u32, u64, u32)>,
+    seeds: Vec<u32>,
+    edges: std::collections::BTreeMap<u32, DeadlockEdge>,
 }
 
 /// A waits-for cycle at dump time: the cycle threads in cycle order
@@ -1728,7 +1799,11 @@ impl Scheduler {
             cix_trace,
             cx_wait_trace: std::env::var_os("XENORA_CX_WAIT_TRACE").is_some(),
             cx_wait_sites: Mutex::new(std::collections::BTreeSet::new()),
-            cix_coalesce: std::env::var("XENORA_CIX_SLEEP_COALESCE").ok().as_deref() == Some("1"),
+            // Default-on (kill switch `XENORA_CIX_SLEEP_COALESCE=0`):
+            // see `sleep_coalesce_enabled_from`.
+            cix_coalesce: sleep_coalesce_enabled_from(
+                std::env::var("XENORA_CIX_SLEEP_COALESCE").ok().as_deref(),
+            ),
             stall_s,
             stall: Mutex::new(StallState::default()),
             cix_steps: Mutex::new(std::collections::BTreeMap::new()),
@@ -1736,6 +1811,10 @@ impl Scheduler {
             interpreter_exit: Mutex::new(None),
             wake_last_tried: Mutex::new(std::collections::BTreeMap::new()),
             wake_last_dispatch_turn: Mutex::new(std::collections::BTreeMap::new()),
+            wake_gate_cache: Mutex::new(WakeGateCache::default()),
+            wake_pass_runs: std::sync::atomic::AtomicUsize::new(0),
+            wake_gate_skips: std::sync::atomic::AtomicUsize::new(0),
+            sleep_coalesce_park: Mutex::new(std::collections::BTreeMap::new()),
             front_yield_streak: Mutex::new(std::collections::BTreeMap::new()),
             spin_tracks: Mutex::new(std::collections::BTreeMap::new()),
             releaser_boost: Mutex::new(None),
@@ -1746,10 +1825,7 @@ impl Scheduler {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0),
             aging_streak: Mutex::new(0),
-            aging_k: std::env::var("XENORA_READY_AGING_K")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0),
+            aging_k: aging_k_from(std::env::var("XENORA_READY_AGING_K").ok().as_deref()),
             settle_park_enabled: std::env::var_os("XENORA_SETTLE_PARK").is_none_or(|v| v != "0"),
             tier_pick_counters: TierPickCounters::default(),
             wake_front_inserted: Mutex::new(Vec::new()),
@@ -1760,6 +1836,7 @@ impl Scheduler {
             ),
             latch_stall: Mutex::new(LatchStallState::default()),
             deadlock_cycle: Mutex::new(DeadlockCycleState::default()),
+            transitive_edges_cache: Mutex::new(None),
             watchdog_feeding: std::env::var("XENORA_WATCHDOG_FEED").ok().as_deref() != Some("0"),
             watchdog_feed: Mutex::new(WatchdogFeedState::default()),
             pump_scratch: Mutex::new(PumpScratch::default()),
@@ -1834,6 +1911,15 @@ impl Scheduler {
             .lock()
             .expect("wake dispatch turns")
             .clear();
+        self.sleep_coalesce_park
+            .lock()
+            .expect("sleep coalesce parks")
+            .clear();
+        *self.wake_gate_cache.lock().expect("wake gate cache") = WakeGateCache::default();
+        *self
+            .transitive_edges_cache
+            .lock()
+            .expect("transitive edges cache") = None;
         self.front_yield_streak
             .lock()
             .expect("front yield streaks")
@@ -2041,13 +2127,28 @@ impl Scheduler {
         // With nothing ready, `wake` must probe every waiter now: it is the
         // last chance before `idle` may sleep or declare deadlock. With a
         // ready thread available, unchanged waiters keep their retry credit.
-        if !notifying
-            && let Some(outcome) =
-                self.wake(engine, memory, main_id, budget, report, !self.has_ready())
-        {
-            return Turn::Stop(outcome);
+        // The full pass is additionally gated (`wake_pass_due`): on a turn
+        // where the wake generation has not moved since the last full
+        // pass, no cached deadline is due, and no cached waiter's
+        // staggered probe is due, every candidate would be skipped by
+        // the eligibility checks inside `wake` anyway — so the pass (its
+        // blocked-list build/sort, retain maps and probes) is skipped
+        // outright and the ready thread picked below runs now. Forced
+        // passes (nothing ready) always run the full pass unchanged.
+        if !notifying {
+            let forced = !self.has_ready();
+            if self.wake_pass_due(report.turns, forced) {
+                self.wake_pass_runs
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Some(outcome) = self.wake(engine, memory, main_id, budget, report, forced) {
+                    return Turn::Stop(outcome);
+                }
+            } else {
+                self.wake_gate_skips
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
-        let Some((id, credit)) = self.next_ready(report.turns, memory) else {
+        let Some(pick) = self.next_ready(report.turns, memory) else {
             // When not notifying, the graphics pump above and the wake
             // retries have already run this turn without freeing a waiter.
             // A spent budget may have left waiters untried, and must not sleep.
@@ -2102,6 +2203,7 @@ impl Scheduler {
             return self.idle();
         };
         report.turns += 1;
+        let id = pick.id;
         // Guest thread priorities are deliberately not mapped to quantum
         // here: `GuestThread` carries no priority and the services layer
         // keeps only the main thread's `SetThreadPriority` value, which
@@ -2110,8 +2212,13 @@ impl Scheduler {
         // the same weight as any other ready thread — the minimum weight
         // is the whole quantum, never a starved share.
         // Leftover credit from a signaling slice, taken by `next_ready`
-        // under its table lock; no credit means a fresh quantum.
-        let turn = credit.unwrap_or(self.quantum);
+        // under its table lock; no credit means a fresh quantum. When the
+        // pick was uncontended (no other ready thread, per
+        // `next_ready`'s contention snapshot) the slice is
+        // enlarged instead — see `adaptive_quantum`, which preserves the
+        // leftover credit as a floor and leaves contended slices, and
+        // with them the front-streak rotation below, exactly as they were.
+        let turn = adaptive_quantum(self.quantum, pick.credit, pick.uncontended);
         let limit = turn.min(budget.saturating_sub(report.instructions));
         if limit == 0 {
             self.requeue(id);
@@ -2159,12 +2266,26 @@ impl Scheduler {
                 self.clear_spin(id);
                 self.note_blocked_since(id, report.turns);
                 self.note_wake_dispatched(id, report.turns);
-                {
+                let next_deadline = {
                     let mut table = self.state.threads.lock().expect("guest thread table");
                     let sequence = table.ticket();
                     if let Some(thread) = table.threads.get_mut(&id) {
                         thread.run = RunState::Blocked(sequence);
                     }
+                    table.next_deadline()
+                };
+                // Wake-gate cache: record the new waiter (and fold in
+                // the earliest deadline now pending) so the gate's
+                // probe/deadline legs see this park without a full
+                // `blocked` rebuild. The table lock is already dropped
+                // here, keeping the cache a leaf lock.
+                {
+                    let mut cache = self.wake_gate_cache.lock().expect("wake gate cache");
+                    cache.probe_mask |= 1u32 << (id % WAKE_PROBE_STAGGER_TURNS as u32);
+                    cache.next_deadline = match (cache.next_deadline, next_deadline) {
+                        (Some(current), Some(new)) => Some(current.min(new)),
+                        (current, new) => current.or(new),
+                    };
                 }
                 // The wait was just evaluated and refused, so it already
                 // reflects every signal up to the current generation.
@@ -2271,14 +2392,19 @@ impl Scheduler {
     /// guest memory.
     fn pump_graphics(&self, memory: &mut GuestMemory) -> Result<(), ExitReason> {
         let _signpost = SchedulerSignpost::begin(self.cix_trace, c"pump_graphics");
-        // Fetched before the graphics lock (its cache lock is a leaf,
-        // never held across the graphics lock — see the doc comment
-        // above); the owned buffer is then copied into the reused
-        // `PumpScratch::snapshot` below once that lock is taken.
-        let fetched = self.state.scheduler_fence_cell_snapshot();
+        // Filled directly into the reused `PumpScratch::snapshot`
+        // before the graphics lock (the fence-cell cache lock inside
+        // the fill is a leaf, never held across the graphics lock —
+        // see the doc comment above; only this pump takes the
+        // scratch, so taking it first extends no lock ordering). No
+        // intermediate snapshot `Vec` is allocated or cloned.
+        let mut scratch = self.pump_scratch.lock().expect("graphics pump scratch");
+        self.state
+            .fill_scheduler_fence_cell_snapshot(&mut scratch.snapshot);
         let mut graphics = self.state.graphics.lock().expect("guest graphics state");
         let frame_pending = graphics.frame_pending_submissions();
-        if fetched.is_empty() {
+        if scratch.snapshot.is_empty() {
+            drop(scratch);
             // No fence cells to publish: the pumps still drain suspended
             // jobs, and a frame-pending change is the only progress
             // signal available (there are no completed values to
@@ -2304,13 +2430,8 @@ impl Scheduler {
             return Ok(());
         }
         // Reused across turns (see `PumpScratch`): capacities survive,
-        // so a steady-state turn allocates nothing here beyond the
-        // snapshot clone above. The fetched snapshot is copied into
-        // the retained buffer (`clear` + extend reuses its capacity);
-        // the fetched `Vec` itself is freed at the end of this call.
-        let mut scratch = self.pump_scratch.lock().expect("graphics pump scratch");
-        scratch.snapshot.clear();
-        scratch.snapshot.extend_from_slice(&fetched);
+        // so a steady-state turn allocates nothing here — the snapshot
+        // was filled directly into the retained buffer above.
         scratch.cells.clear();
         scratch.before.clear();
         scratch.changed_cells.clear();
@@ -3278,20 +3399,28 @@ impl Scheduler {
                 }
             }
             // Boot-manager drain diagnostic (opt-in,
-            // `XENORA_BOOT_MGR_DUMP=1`). The main thread's boot-wait loop
-            // re-snapshots a 0x2c48-byte block at `[mgr+0x13a80]` where
-            // `mgr = [0x14764b240]`, sums five trailing qwords
-            // (`+0x24f0,+0x2508,+0x2520,+0x2538,+0x2550`) and exits only
-            // when that sum reaches zero, pumping a global subsystem and
-            // yielding between passes. It also sums, per 0xc0-byte slot
-            // `i` at block `+0x48`, the five qwords at `+0,+0x18,+0x30,
-            // +0x48,+0x60`, and does work for a slot whose sum is
-            // non-zero. A non-zero total therefore names the items the
-            // guest is still waiting for rather than only their count.
+            // `XENORA_BOOT_MGR_DUMP=1`). Two distinct guest waiters poll
+            // this manager (`mgr = [0x14764b240]`, block at
+            // `[mgr+0x13a80]`); neither is the engagement boot-wait at
+            // `0x1421b7070`, which waits on a ring cell instead:
+            // the totals waiter (`0x142596510` -> `0x142596530`) loops
+            // while any of five trailing qwords
+            // (`+0x24f0,+0x2508,+0x2520,+0x2538,+0x2550`) is non-zero,
+            // pumping a global subsystem and yielding between passes;
+            // the per-index waiter (`0x141c82b20`) takes its other exit
+            // when the dword at block `+0x28` (`[mgr+0x13aa8]`, read by
+            // `0x1406ed120`) reaches zero, and its per-index exit sums
+            // the four dwords at slot `i` (block `+0x48`, stride `0xc0`)
+            // `+0,+0x18,+0x30,+0x48` via `0x141f8ae00`. The dump
+            // therefore reports the totals, the block `+0x28` counter
+            // and the per-index waiter's active byte together: a
+            // non-zero total with `blk28` zero is the totals waiter (or
+            // no waiter), not a guest that refuses to leave, and live
+            // runs show the one slot-44 episode clearing all three.
             static BOOT_MGR_DUMP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if *BOOT_MGR_DUMP.get_or_init(|| {
-                std::env::var_os("XENORA_BOOT_MGR_DUMP").is_some_and(|v| v == "1")
-            }) {
+            if *BOOT_MGR_DUMP
+                .get_or_init(|| std::env::var_os("XENORA_BOOT_MGR_DUMP").is_some_and(|v| v == "1"))
+            {
                 use std::fmt::Write as _;
                 const BOOT_MGR_GLOBAL: u64 = 0x15764b240;
                 const BOOT_MGR_BLOCK: u64 = 0x13a80;
@@ -3315,13 +3444,28 @@ impl Scheduler {
                 const BUCKET_COUNT: u64 = 499;
                 const ENTRY_STRIDE: u64 = 0x1c;
                 // The per-index waiter (`0x141c82b20`) only calls the
-                // dispatch walk (`0x1414b29a0`) when this global reads
-                // non-zero, so a zero here with work still queued is the
-                // difference between "nothing to drain" and "draining is
-                // disabled", which the counter sums alone cannot tell
-                // apart.
-                const DISPATCH_FLAG: u64 = 0x15eb731e4;
-                let dispatch_flag = memory.read_u32(DISPATCH_FLAG).unwrap_or(u32::MAX);
+                // dispatch walk (`0x1414b29a0`) when the gate byte at
+                // file VA 0x14ab731e4 (runtime 0x15ab731e4, read by the
+                // predicate at 0x1409daac0) reads non-zero, so a zero
+                // here with work still queued is the difference between
+                // "nothing to drain" and "draining is disabled", which
+                // the counter sums alone cannot tell apart. (An earlier
+                // dump read 0x15eb731e4, 4 MiB higher, and reported
+                // 0xffffffff garbage for every run.)
+                const DISPATCH_FLAG: u64 = 0x15ab731e4;
+                let dispatch_flag = memory
+                    .read_u8(DISPATCH_FLAG)
+                    .map(u32::from)
+                    .unwrap_or(u32::MAX);
+                // The per-index waiter's own active byte (guest
+                // `0x14ab731e0`, set at `0x141c82b38` and cleared at
+                // `0x141c82c14`): one byte below the dispatch gate, so
+                // the two together name which waiter is running.
+                const WAITER_ACTIVE: u64 = 0x15ab731e0;
+                let waiter_active = memory
+                    .read_u8(WAITER_ACTIVE)
+                    .map(u32::from)
+                    .unwrap_or(u32::MAX);
                 let manager = memory.read_u64(BOOT_MGR_GLOBAL).unwrap_or(0);
                 if manager != 0 {
                     let block = manager.saturating_add(BOOT_MGR_BLOCK);
@@ -3332,6 +3476,10 @@ impl Scheduler {
                         })
                         .collect();
                     let total: u64 = totals.iter().copied().fold(0u64, u64::saturating_add);
+                    // The per-index waiter's other exit counter:
+                    // `[mgr+0x13aa8]` = block `+0x28`, the dword
+                    // `0x1406ed120` returns under the manager lock.
+                    let blk28 = memory.read_u32(block + 0x28).unwrap_or(u32::MAX);
                     let mut live = String::new();
                     let mut live_count = 0u64;
                     for index in 0..SLOT_COUNT {
@@ -3362,7 +3510,7 @@ impl Scheduler {
                         );
                     }
                     eprintln!(
-                        "[boot-mgr] mgr={manager:#x} block={block:#x} total={total} totals=[{}] live={live_count} :: {live}",
+                        "[boot-mgr] mgr={manager:#x} block={block:#x} total={total} totals=[{}] blk28={blk28} active={waiter_active} live={live_count} :: {live}",
                         totals
                             .iter()
                             .map(|word| format!("{word:#x}"))
@@ -3530,8 +3678,15 @@ impl Scheduler {
         };
         let tier_picks = self.tier_pick_counters.snapshot();
         eprintln!(
-            "[phoenix-cix] milestone phase={phase} presents={presents} pipelines_created={pipelines_created} pipelines_after_first_present={pipelines_after_first_present} draws={draws} storage_completed={storage_completed} storage_failed={storage_failed} jobs_outstanding={jobs_outstanding} bink_open_calls={bink_open_calls} tier_picks_front_woken={} tier_picks_transitive={} tier_picks_releaser={} tier_picks_fifo={}",
-            tier_picks.front_woken, tier_picks.transitive, tier_picks.releaser, tier_picks.fifo,
+            "[phoenix-cix] milestone phase={phase} presents={presents} pipelines_created={pipelines_created} pipelines_after_first_present={pipelines_after_first_present} draws={draws} storage_completed={storage_completed} storage_failed={storage_failed} jobs_outstanding={jobs_outstanding} bink_open_calls={bink_open_calls} tier_picks_front_woken={} tier_picks_transitive={} tier_picks_releaser={} tier_picks_fifo={} wake_pass_runs={} wake_gate_skips={}",
+            tier_picks.front_woken,
+            tier_picks.transitive,
+            tier_picks.releaser,
+            tier_picks.fifo,
+            self.wake_pass_runs
+                .load(std::sync::atomic::Ordering::Relaxed),
+            self.wake_gate_skips
+                .load(std::sync::atomic::Ordering::Relaxed),
         );
         crate::host_memory::log_phase_footprint_first_storage(storage_completed);
         eprintln!(
@@ -3690,6 +3845,20 @@ impl Scheduler {
             .lock()
             .expect("front yield streaks")
             .remove(&id);
+    }
+
+    /// Forget `id`'s sleep-coalesce park tick when its wait completes
+    /// and it leaves Blocked, so the next finite sleep it parks in is
+    /// observed (and coalesced) from its own park, not a stale earlier
+    /// one. Gated on `cix_coalesce` like the insertion in `blocked`, so
+    /// the off path stays lock-free.
+    fn clear_sleep_coalesce(&self, id: u32) {
+        if self.cix_coalesce {
+            self.sleep_coalesce_park
+                .lock()
+                .expect("sleep coalesce parks")
+                .remove(&id);
+        }
     }
 
     /// Current RIP of a thread: the report's main CPU for the main
@@ -3943,8 +4112,9 @@ impl Scheduler {
     /// record is still drained by the next `next_ready` pick: the
     /// priority is one pick, bounded even if the same signal shape
     /// recurs — unlike a tier credit it cannot re-mint itself every
-    /// turn without a new signal, which is also why the ready-aging
-    /// guard's default stays off (see `aging_k`).
+    /// turn without a new signal; the ready-aging guard (default
+    /// on, see `aging_k`) bounds consecutive non-FIFO picks from
+    /// any tier regardless.
     fn note_signal_completed_waiters(&self, memory: &GuestMemory) {
         let mut blocked: Vec<(u64, u32)> = {
             let table = self.state.threads.lock().expect("guest thread table");
@@ -3978,34 +4148,158 @@ impl Scheduler {
     }
 
     /// Transitive holder head for the boost in `next_ready` (see
-    /// `transitive_holder_head`): build the waits-for edges
-    /// (`deadlock_edges`, with target strings skipped — the chain
-    /// walk reads only owners) and walk the chain of the
-    /// longest-blocked waiter that has one. `parked_long` is the
-    /// long-blocked subset `next_ready` already snapshot under one
-    /// lock (see `long_blocked_snapshot`); an empty subset (nobody
-    /// blocked past [`BLOCKED_BOOST_TURNS`] turns) is the caller's
-    /// gate and skips this build entirely. The edge build is
-    /// likewise empty (inside `deadlock_edges`) when no blocked
-    /// waiter's probe kind can contribute an edge at all: the
-    /// resulting empty edge map is exactly what the ungated build
-    /// produced for such a set, so the head — and every pick that
-    /// reads it — is unchanged.
+    /// `transitive_holder_head`): build the waits-for edges the
+    /// parked-long chains can reach (`transitive_edges`, scoped and
+    /// cached; target strings skipped — the chain walk reads only
+    /// owners) and walk the chain of the longest-blocked waiter
+    /// that has one. `parked_long` is the long-blocked subset
+    /// `next_ready` already snapshot under one lock (see
+    /// `long_blocked_snapshot`); an empty subset (nobody blocked
+    /// past [`BLOCKED_BOOST_TURNS`] turns) is the caller's gate and
+    /// skips this build entirely. The scoped build is likewise
+    /// empty when no parked-long waiter's probe kind can contribute
+    /// an edge at all (object waits contribute none): the resulting
+    /// empty edge map is exactly what the full build produced for
+    /// such a set, so the head — and every pick that reads it — is
+    /// unchanged.
     fn transitive_holder(
         &self,
         memory: &GuestMemory,
         parked_long: &std::collections::BTreeMap<u32, usize>,
         turns: usize,
     ) -> Option<u32> {
-        let edges = self.deadlock_edges(memory, false);
+        let edges = self.transitive_edges(memory, parked_long);
         transitive_holder_head(&edges, parked_long, turns)
     }
 
+    /// Chain-scoped waits-for edges for the transitive walk, cached
+    /// across picks (see `TransitiveEdgesCache`): only edges
+    /// reachable from a `parked_long` seed are built — seed waiters
+    /// first, then each resolved owner that is itself blocked
+    /// (worklist closure) — so unrelated blocked threads are never
+    /// probed. `transitive_holder_head` reads only those reachable
+    /// edges, so the head is identical to the full `deadlock_edges`
+    /// build's. A cache hit (same wake generation, blocked
+    /// signature, and seed set) clones the stored map without any
+    /// probe or guest-memory read; the head is a heuristic boost
+    /// whose pick is still guarded by `pick_ready`'s runnable
+    /// check, so a map built picks ago can at worst boost a stale
+    /// runnable head until a leg of the key moves. The full build
+    /// (`deadlock_edges`) remains the diagnostic cycle alarm's, with
+    /// target strings.
+    fn transitive_edges(
+        &self,
+        memory: &GuestMemory,
+        parked_long: &std::collections::BTreeMap<u32, usize>,
+    ) -> std::collections::BTreeMap<u32, DeadlockEdge> {
+        let generation = self.state.hooks.wake_generation();
+        let seeds: Vec<u32> = parked_long.keys().copied().collect();
+        // Blocked signature snapshot (one table lock, no probes):
+        // every Blocked thread's (id, ticket, suspend).
+        let blocked_signature: Vec<(u32, u64, u32)> = {
+            let table = self.state.threads.lock().expect("guest thread table");
+            table
+                .threads
+                .iter()
+                .filter_map(|(&id, thread)| match thread.run {
+                    RunState::Blocked(sequence) => Some((id, sequence, thread.suspend)),
+                    RunState::Ready => None,
+                })
+                .collect()
+        };
+        {
+            let cache = self
+                .transitive_edges_cache
+                .lock()
+                .expect("transitive edges cache");
+            if let Some(cached) = cache.as_ref()
+                && cached.generation == generation
+                && cached.blocked_signature == blocked_signature
+                && cached.seeds == seeds
+            {
+                return cached.edges.clone();
+            }
+        }
+        // Worklist build over chain-reachable waiters only. `live`
+        // is collected lazily on the first resolved edge (the common
+        // no-edged-seed case never pays for it).
+        let now = self.state.clock.performance_count();
+        let mut edges = std::collections::BTreeMap::new();
+        let mut visited: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        let mut live: Option<std::collections::BTreeSet<u32>> = None;
+        let mut frontier: Vec<u32> = seeds.clone();
+        while !frontier.is_empty() {
+            // Probe snapshot for this frontier batch (one lock):
+            // suspended, non-blocked, and object waits contribute no
+            // edge — exactly the full build's per-waiter filters.
+            let batch: Vec<(u32, EdgeWait)> = {
+                let table = self.state.threads.lock().expect("guest thread table");
+                let mut batch = Vec::new();
+                for id in frontier.drain(..) {
+                    if !visited.insert(id) {
+                        continue;
+                    }
+                    let Some(thread) = table.threads.get(&id) else {
+                        continue;
+                    };
+                    if thread.suspend != 0 || !matches!(thread.run, RunState::Blocked(_)) {
+                        continue;
+                    }
+                    if table.wait_is_object_wait(id) {
+                        continue;
+                    }
+                    let probe = table.wait_probe_snapshot(id, now);
+                    if let Some(wait) = edge_wait_from_probe(probe) {
+                        batch.push((id, wait));
+                    }
+                }
+                batch
+            };
+            for (waiter, wait) in batch {
+                let Some(edge) = self.resolve_deadlock_edge(memory, false, &wait) else {
+                    continue;
+                };
+                let owner = edge.owner;
+                if owner == waiter {
+                    continue;
+                }
+                let live = live.get_or_insert_with(|| {
+                    self.state
+                        .threads
+                        .lock()
+                        .expect("guest thread table")
+                        .threads
+                        .keys()
+                        .copied()
+                        .collect()
+                });
+                if !live.contains(&owner) {
+                    continue;
+                }
+                edges.insert(waiter, edge);
+                if !visited.contains(&owner) {
+                    frontier.push(owner);
+                }
+            }
+        }
+        *self
+            .transitive_edges_cache
+            .lock()
+            .expect("transitive edges cache") = Some(TransitiveEdgesCache {
+            generation,
+            blocked_signature,
+            seeds,
+            edges: edges.clone(),
+        });
+        edges
+    }
+
     /// Remove and return the first thread that can run, with priority
-    /// exceptions in order. The return carries the picked thread's id
-    /// and its leftover signaling credit (taken here under the thread
+    /// exceptions in order. The return carries the picked thread's id,
+    /// its leftover signaling credit (taken here under the thread
     /// table lock, `None` for a fresh quantum) — the merged
-    /// `take_credit` step `turn` used to pay a second lock for:
+    /// `take_credit` step `turn` used to pay a second lock for — and
+    /// whether the pick was uncontended (see `ReadyPick`):
     ///
     /// 1. a waiter `wake` just completed and front-inserted since the
     ///    last pick (its post-wait recheck must beat everyone — see
@@ -4045,7 +4339,7 @@ impl Scheduler {
     /// deliberately gives up its pick to tier 1 for that one pick:
     /// a just-woken waiter's recheck outranks even the chain head,
     /// and the head is simply recomputed and retaken next pick.
-    fn next_ready(&self, turns: usize, memory: &GuestMemory) -> Option<(u32, Option<usize>)> {
+    fn next_ready(&self, turns: usize, memory: &GuestMemory) -> Option<ReadyPick> {
         let releaser = self.releaser_boost.lock().expect("releaser boost").take();
         // One parked-map snapshot per pick feeds both the
         // long-blocked gate and the transitive walk (previously a
@@ -4157,9 +4451,39 @@ impl Scheduler {
                 table.queue.len()
             );
         }
+        // Contention snapshot for the adaptive quantum (see
+        // `adaptive_quantum`): uncontended means the picked thread is
+        // the only runnable queued thread, so enlarging its slice
+        // starves no Ready thread. Parked waiters do not block the
+        // enlargement: the sole runnable thread is the one that can
+        // release them, its slice still ends at the first service
+        // stop bordering a wait, and the front-streak rotation
+        // bounds it once another thread becomes ready. The check
+        // short-circuits (`any` stops at the first other runnable
+        // thread) under this same table lock at no extra
+        // acquisition, mirroring `has_ready`'s runnable predicate
+        // (queued and `suspend == 0`), so the pick pays no
+        // thread-table scan ever.
+        let other_ready = table
+            .queue
+            .iter()
+            .filter(|&&queued| queued != id)
+            .any(|&queued| {
+                table
+                    .threads
+                    .get(&queued)
+                    .is_some_and(|thread| thread.suspend == 0)
+            });
         table.queue.remove(position);
-        let credit = table.threads.get_mut(&id).and_then(|thread| thread.credit.take());
-        Some((id, credit))
+        let credit = table
+            .threads
+            .get_mut(&id)
+            .and_then(|thread| thread.credit.take());
+        Some(ReadyPick {
+            id,
+            credit,
+            uncontended: !other_ready,
+        })
     }
 
     /// Run the pending call of every blocked thread, oldest first. A thread that
@@ -4261,9 +4585,10 @@ impl Scheduler {
     /// `targets` selects whether each edge's diagnostic target
     /// string is built: the deadlock-cycle alarm prints them, the
     /// transitive-holder walk reads only owners, so the per-pick
-    /// path passes `false` and skips the per-edge formatting
-    /// allocation (the built map is otherwise identical — owners,
-    /// keys and cycle/head resolution never read `target`).
+    /// scoped build (`transitive_edges`, via the shared
+    /// `resolve_deadlock_edge`) passes `false` and skips the
+    /// per-edge formatting allocation (owners, keys and cycle/head
+    /// resolution never read `target`).
     /// Object (handle) waits likewise skip their probe snapshot
     /// below: an `Objects` probe answers only `Ready`/`NotReady`,
     /// neither of which contributes an edge (`probe_has_edge` is
@@ -4279,11 +4604,6 @@ impl Scheduler {
         let now = self.state.clock.performance_count();
         // What each blocked thread waits on, plus the live thread ids
         // an owner candidate must belong to.
-        enum EdgeWait {
-            Section { lock: u64, teb: u64 },
-            Condition { variable: u64, lock: u64, teb: u64 },
-            InitOnce { once: u64 },
-        }
         let (live, waits) = {
             let table = self.state.threads.lock().expect("guest thread table");
             let mut waits: Vec<(u32, EdgeWait)> = Vec::new();
@@ -4301,26 +4621,7 @@ impl Scheduler {
                 }
                 let probe = table.wait_probe_snapshot(id, now);
                 has_edged |= probe_has_edge(&probe);
-                let wait = match probe {
-                    crate::services::threads::WaitProbe::Section { lock, teb } => {
-                        Some(EdgeWait::Section { lock, teb })
-                    }
-                    crate::services::threads::WaitProbe::Condition {
-                        variable,
-                        lock,
-                        teb,
-                        ..
-                    } => Some(EdgeWait::Condition {
-                        variable,
-                        lock,
-                        teb,
-                    }),
-                    crate::services::threads::WaitProbe::InitOnce { once } => {
-                        Some(EdgeWait::InitOnce { once })
-                    }
-                    _ => None,
-                };
-                if let Some(wait) = wait {
+                if let Some(wait) = edge_wait_from_probe(probe) {
                     waits.push((id, wait));
                 }
             }
@@ -4340,9 +4641,35 @@ impl Scheduler {
         if waits.is_empty() {
             return std::collections::BTreeMap::new();
         }
-        // Owner named by the guest `OwningThread` mirror word at
-        // `lock + DEADLOCK_CS_OWNER_OFFSET`, when readable and in
-        // thread-id range. Shared by the section and condition arms.
+        let mut edges = std::collections::BTreeMap::new();
+        for (waiter, wait) in waits {
+            if let Some(edge) = self.resolve_deadlock_edge(memory, targets, &wait)
+                && edge.owner != waiter
+                && live.contains(&edge.owner)
+            {
+                edges.insert(waiter, edge);
+            }
+        }
+        edges
+    }
+
+    /// Resolve one waiter's owner edge (the match arm body the full
+    /// build originally inlined): host record / accessor first, then
+    /// the guest `OwningThread` mirror word at
+    /// `lock + DEADLOCK_CS_OWNER_OFFSET` when readable and in
+    /// thread-id range. The caller applies the
+    /// owner-is-live-and-not-the-waiter filter before inserting.
+    /// `targets` selects the diagnostic target string, as in
+    /// `deadlock_edges`; the per-pick path passes `false`.
+    fn resolve_deadlock_edge(
+        &self,
+        memory: &GuestMemory,
+        targets: bool,
+        wait: &EdgeWait,
+    ) -> Option<DeadlockEdge> {
+        // Owner named by the guest `OwningThread` mirror word, when
+        // readable and in thread-id range. Shared by the section
+        // and condition arms.
         let mirror_owner = |lock: u64| -> Option<u32> {
             let owner_word = memory
                 .read_u64(lock.saturating_add(DEADLOCK_CS_OWNER_OFFSET))
@@ -4352,76 +4679,67 @@ impl Scheduler {
             }
             Some(owner_word as u32)
         };
-        let mut edges = std::collections::BTreeMap::new();
-        for (waiter, wait) in waits {
-            let edge = match wait {
-                EdgeWait::Section { lock, teb } => {
-                    // Host record first: only a genuinely contended
-                    // section (not free, not already this waiter's)
-                    // can be part of a waits-for edge. The mirror then
-                    // names the owner; a free or unreadable section
-                    // contributes no edge.
-                    if crate::services::section_owner_is_free(&self.state, lock, teb) {
-                        None
-                    } else {
-                        mirror_owner(lock).map(|owner| DeadlockEdge {
-                            owner,
-                            target: if targets {
-                                format!("section@{lock:#x}")
-                            } else {
-                                String::new()
-                            },
-                        })
-                    }
-                }
-                EdgeWait::Condition {
-                    variable,
-                    lock,
-                    teb,
-                } => {
-                    // The sleeper must reacquire its associated lock
-                    // after wakeup, so it waits on that lock's owner.
-                    // Only the section case is resolvable here, and
-                    // only when host record, mirror, and the
-                    // `section_owner_thread` accessor all agree — an
-                    // SRW lock address is unknown to the section table
-                    // (accessor `None`), so SRW condition sleeps
-                    // contribute no edge rather than a guessed one.
-                    if crate::services::section_owner_is_free(&self.state, lock, teb) {
-                        None
-                    } else if let Some(owner) = mirror_owner(lock)
-                        && crate::services::section_owner_thread(&self.state, lock) == Some(owner)
-                    {
-                        Some(DeadlockEdge {
-                            owner,
-                            target: if targets {
-                                format!("condition@{variable:#x}/section@{lock:#x}")
-                            } else {
-                                String::new()
-                            },
-                        })
-                    } else {
-                        None
-                    }
-                }
-                EdgeWait::InitOnce { once } => crate::services::init_once_owner(&self.state, once)
-                    .map(|owner| DeadlockEdge {
+        match *wait {
+            EdgeWait::Section { lock, teb } => {
+                // Host record first: only a genuinely contended
+                // section (not free, not already this waiter's)
+                // can be part of a waits-for edge. The mirror then
+                // names the owner; a free or unreadable section
+                // contributes no edge.
+                if crate::services::section_owner_is_free(&self.state, lock, teb) {
+                    None
+                } else {
+                    mirror_owner(lock).map(|owner| DeadlockEdge {
                         owner,
                         target: if targets {
-                            format!("initonce@{once:#x}")
+                            format!("section@{lock:#x}")
                         } else {
                             String::new()
                         },
-                    }),
-            };
-            if let Some(edge) = edge
-                && edge.owner != waiter
-                && live.contains(&edge.owner)
-            {
-                edges.insert(waiter, edge);
+                    })
+                }
+            }
+            EdgeWait::Condition {
+                variable,
+                lock,
+                teb,
+            } => {
+                // The sleeper must reacquire its associated lock
+                // after wakeup, so it waits on that lock's owner.
+                // Only the section case is resolvable here, and
+                // only when host record, mirror, and the
+                // `section_owner_thread` accessor all agree — an
+                // SRW lock address is unknown to the section table
+                // (accessor `None`), so SRW condition sleeps
+                // contribute no edge rather than a guessed one.
+                if crate::services::section_owner_is_free(&self.state, lock, teb) {
+                    None
+                } else if let Some(owner) = mirror_owner(lock)
+                    && crate::services::section_owner_thread(&self.state, lock) == Some(owner)
+                {
+                    Some(DeadlockEdge {
+                        owner,
+                        target: if targets {
+                            format!("condition@{variable:#x}/section@{lock:#x}")
+                        } else {
+                            String::new()
+                        },
+                    })
+                } else {
+                    None
+                }
+            }
+            EdgeWait::InitOnce { once } => {
+                crate::services::init_once_owner(&self.state, once).map(|owner| DeadlockEdge {
+                    owner,
+                    target: if targets {
+                        format!("initonce@{once:#x}")
+                    } else {
+                        String::new()
+                    },
+                })
             }
         }
-        edges
     }
 
     /// Observe the current waits-for edges once and print the one-shot
@@ -4452,6 +4770,71 @@ impl Scheduler {
         }
     }
 
+    /// Whether `turn` should pay a full `wake` pass this turn (see
+    /// `wake_gate_open` for the pure decision). Forced passes (no
+    /// ready thread: the last chance before `idle`) always run, as
+    /// does the stall-breaker's periodic turn when enabled, matching
+    /// the cadence inside `wake`. Otherwise the pass runs only when a
+    /// signal moved the wake generation since the last full pass (any
+    /// service/pump signal since then bumps it, and
+    /// `note_signal_if_requested` folds a pending switch flag in
+    /// first, exactly as `wake` itself did), when a pump recorded a
+    /// signal-completed waiter for front priority, when a cached
+    /// wait deadline has come due, or on a cached waiter's staggered
+    /// probe turn (plus the periodic safety valve in `wake_gate_open`
+    /// for waiters the cache has never seen). A closed gate therefore
+    /// means every candidate the full pass would have collected is
+    /// one its own eligibility checks would skip this turn anyway:
+    /// generation-due retries need a generation move, deadline
+    /// retries need a due deadline, and the only remaining dispatch
+    /// path without either is a probe-ready wait, which the
+    /// un-gated pass only ever confirms on the staggered probe turn
+    /// (or, for the unstaggered event probe, after a signal — and a
+    /// signal that readies an event wait bumps the generation, while
+    /// a rate-limited generation-due candidate is confirmed by
+    /// `probe_wait_ready` inside the pass the generation move opens).
+    /// Signal and deadline semantics are otherwise untouched: the
+    /// pass that runs is the existing one, unchanged.
+    fn wake_pass_due(&self, turns: usize, forced: bool) -> bool {
+        if forced || (self.stall_breaker_enabled && turns % 256 == 0) {
+            return true;
+        }
+        self.note_signal_if_requested();
+        if !self
+            .wake_front_inserted
+            .lock()
+            .expect("wake front-inserted")
+            .is_empty()
+        {
+            return true;
+        }
+        let generation = self.state.hooks.wake_generation();
+        let now = self.state.clock.performance_count();
+        let cache = self.wake_gate_cache.lock().expect("wake gate cache");
+        wake_gate_open(
+            cache.generation,
+            generation,
+            cache.next_deadline,
+            now,
+            turns,
+            cache.probe_mask,
+        )
+    }
+
+    /// Refresh the wake-gate cache from a full `blocked` build: the
+    /// generation the pass started at, every blocked id it saw
+    /// (suspended included, so a resumed waiter's probe turn still
+    /// opens the gate), and the earliest pending wait deadline.
+    /// Called only from `blocked`, after its table lock has dropped.
+    fn note_wake_gate_snapshot(&self, blocked_ids: Vec<u32>, next_deadline: Option<u64>) {
+        let mut cache = self.wake_gate_cache.lock().expect("wake gate cache");
+        cache.generation = Some(self.state.hooks.wake_generation());
+        cache.probe_mask = blocked_ids.iter().fold(0u32, |mask, &id| {
+            mask | (1u32 << (id % WAKE_PROBE_STAGGER_TURNS as u32))
+        });
+        cache.next_deadline = next_deadline;
+    }
+
     fn wake(
         &self,
         engine: &mut SliceEngine<'_>,
@@ -4461,6 +4844,11 @@ impl Scheduler {
         report: &mut ScheduleReport,
         forced: bool,
     ) -> Option<Outcome> {
+        // Cost-split evidence with `scheduler_turn`/`pump_graphics`:
+        // this pass runs only on gate-open turns now (see
+        // `wake_pass_due`), and the signpost is trace-gated like the
+        // others, so it costs one bool check when tracing is off.
+        let _signpost = SchedulerSignpost::begin(self.cix_trace, c"wake_pass");
         // Pumps ahead of this pass signal through the same hooks flag.
         self.note_signal_if_requested();
         // Waiters a pump signal completed and `turn` (or the settle
@@ -4520,9 +4908,18 @@ impl Scheduler {
             // entry can only change when that candidate itself is
             // dispatched, after its decision (same reasoning as above).
             if !candidates.is_empty() {
+                // One candidate-id set for both retains below: the
+                // previous per-entry `candidates.iter().any(...)` made
+                // each retain quadratic in the blocked count, which a
+                // many-waiter pass paid on top of its probe costs.
+                // Set membership is the same predicate, so the retained
+                // maps (and every retry decision reading them) are
+                // identical.
+                let candidate_ids: std::collections::BTreeSet<u32> =
+                    candidates.iter().map(|&(_, id)| id).collect();
                 {
                     let mut tried = self.wake_last_tried.lock().expect("wake generations");
-                    tried.retain(|id, _| candidates.iter().any(|&(_, candidate)| candidate == *id));
+                    tried.retain(|id, _| candidate_ids.contains(id));
                     for (index, &(_, id)) in candidates.iter().enumerate() {
                         let last_tried = tried.get(&id).copied();
                         if index < INLINE_TRIED {
@@ -4537,8 +4934,7 @@ impl Scheduler {
                         .wake_last_dispatch_turn
                         .lock()
                         .expect("wake dispatch turns");
-                    dispatch
-                        .retain(|id, _| candidates.iter().any(|&(_, candidate)| candidate == *id));
+                    dispatch.retain(|id, _| candidate_ids.contains(id));
                     for (index, &(_, id)) in candidates.iter().enumerate() {
                         let last_dispatch = dispatch.get(&id).copied();
                         if index < INLINE_TRIED {
@@ -4564,7 +4960,8 @@ impl Scheduler {
                 // candidate per turn measurably slows bulk execution
                 // (lock + guest-memory reads), while a satisfiable wait
                 // stays satisfiable until probed within a few turns.
-                let probe_turn = report.turns.wrapping_add(id as usize) % 32 == 0;
+                let probe_turn =
+                    report.turns.wrapping_add(id as usize) % WAKE_PROBE_STAGGER_TURNS == 0;
                 let last_tried = if index < INLINE_TRIED {
                     inline_tried[index]
                 } else {
@@ -4676,11 +5073,13 @@ impl Scheduler {
                         self.clear_spin(id);
                         self.clear_blocked_since(id);
                         self.clear_cix_steps(id);
+                        self.clear_sleep_coalesce(id);
                         ended = true;
                         self.bump_wake_generation();
                     }
                     Stop::Notification | Stop::Preempted { .. } => {
                         self.clear_blocked_since(id);
+                        self.clear_sleep_coalesce(id);
                         // A wake retry that signals while others wait
                         // earns the same one-turn releaser credit as a
                         // full turn slice (see `turn`'s Preempted arm).
@@ -4748,24 +5147,105 @@ impl Scheduler {
     /// in place, so `wake` needs no second `Vec<u32>` allocation (and
     /// collect pass) per turn.
     fn blocked(&self, report: &mut ScheduleReport) -> (Vec<(u64, u32)>, bool) {
-        let table = self.state.threads.lock().expect("guest thread table");
-        report.peak_threads = report.peak_threads.max(table.threads.len());
-        let now = self.state.clock.performance_count();
-        let deadline_due = table.next_deadline().is_some_and(|d| d <= now);
-        let mut blocked: Vec<(u64, u32)> = table
-            .threads
-            .iter()
-            .filter(|(_, thread)| thread.suspend == 0)
-            .filter_map(|(&id, thread)| match thread.run {
-                RunState::Blocked(sequence)
-                    if !self.cix_coalesce || !table.cix_defer_sleep(id, now) =>
-                {
-                    Some((sequence, id))
+        // Snapshot under the table lock first: which blocked threads are
+        // unexpired finite sleeps (`cix_defer_sleep`), and whether any
+        // other thread is queued ready (the coalescing gate below).
+        // The sleep-coalesce park map is only touched after this lock
+        // drops, keeping it a leaf lock.
+        let (entries, deadline_due, another_ready, next_deadline, all_blocked) = {
+            let table = self.state.threads.lock().expect("guest thread table");
+            report.peak_threads = report.peak_threads.max(table.threads.len());
+            let now = self.state.clock.performance_count();
+            let next_deadline = table.next_deadline();
+            let deadline_due = next_deadline.is_some_and(|d| d <= now);
+            // Queued-and-runnable, mirroring `has_ready` (and therefore
+            // `wake`'s forced flag): the extension is active exactly
+            // while a ready thread exists for `next_ready` to pick.
+            let another_ready = table.queue.iter().any(|id| {
+                table
+                    .threads
+                    .get(id)
+                    .is_some_and(|thread| thread.suspend == 0)
+            });
+            // `(sequence, id, unexpired finite sleep)` for the
+            // candidates, plus every blocked id regardless of
+            // suspension for the wake-gate cache (a waiter suspended
+            // at this build and resumed later must still open the
+            // gate on its probe turn; `all_blocked` is only ever read
+            // by the gate, never dispatched from).
+            let mut entries: Vec<(u64, u32, bool)> = Vec::new();
+            let mut all_blocked: Vec<u32> = Vec::new();
+            for (&id, thread) in &table.threads {
+                let RunState::Blocked(sequence) = thread.run else {
+                    continue;
+                };
+                all_blocked.push(id);
+                if thread.suspend == 0 {
+                    entries.push((
+                        sequence,
+                        id,
+                        self.cix_coalesce && table.cix_defer_sleep(id, now),
+                    ));
                 }
-                RunState::Blocked(_) | RunState::Ready => None,
-            })
-            .collect();
+            }
+            (
+                entries,
+                deadline_due,
+                another_ready,
+                next_deadline,
+                all_blocked,
+            )
+        };
+        if !self.cix_coalesce {
+            // Unchanged pre-coalescing candidate set (`sleep_not_due` is
+            // gated on `cix_coalesce` above, so it is false throughout)
+            // and no park-map lock is taken on this path.
+            let mut blocked: Vec<(u64, u32)> = entries
+                .into_iter()
+                .map(|(sequence, id, _)| (sequence, id))
+                .collect();
+            blocked.sort_unstable();
+            self.note_wake_gate_snapshot(all_blocked, next_deadline);
+            return (blocked, deadline_due);
+        }
+        let now = self.state.clock.performance_count();
+        let mut parks = self
+            .sleep_coalesce_park
+            .lock()
+            .expect("sleep coalesce parks");
+        // Backstop retain: a thread that left Blocked by any path other
+        // than `wake`'s completion arms (services-side transitions)
+        // drops its park tick so its next sleep starts fresh.
+        // Set membership instead of a per-entry scan of `entries`
+        // (quadratic in the blocked count on many-waiter passes);
+        // the retained set is identical.
+        if !parks.is_empty() {
+            let live: std::collections::BTreeSet<u32> = entries
+                .iter()
+                .map(|&(_, blocked_id, _)| blocked_id)
+                .collect();
+            parks.retain(|id, _| live.contains(id));
+        }
+        let mut blocked: Vec<(u64, u32)> = Vec::with_capacity(entries.len());
+        for (sequence, id, sleep_not_due) in entries {
+            if sleep_not_due {
+                observe_sleep_park(&mut parks, id, now);
+            }
+            // Excluded while the sleep itself is unexpired (the original
+            // `cix_defer_sleep` rule), and — only while another thread
+            // is ready — until the coalesced wake tick past it (see
+            // `sleep_coalesce_defer`). With nobody ready the extension
+            // lapses, so `idle` still advances straight to the original
+            // deadline and the forced wake dispatches exactly on it.
+            if !sleep_not_due
+                && !sleep_coalesce_defer(parks.get(&id).copied(), now, another_ready, true)
+            {
+                blocked.push((sequence, id));
+            }
+        }
+        drop(parks);
         blocked.sort_unstable();
+        self.note_wake_gate_snapshot(all_blocked, next_deadline);
         (blocked, deadline_due)
     }
 
@@ -5172,6 +5652,70 @@ fn fence_values_changed(before: &[Option<u64>], after: &[Option<u64>]) -> bool {
             .any(|(previous, current)| previous != current)
 }
 
+/// Turns between staggered readiness probes of one blocked thread
+/// (see `probe_turn` in `wake`): candidate `id` is probe-due on turns
+/// where `(turns + id) % WAKE_PROBE_STAGGER_TURNS == 0`. The wake gate
+/// (`wake_gate_open` / `wake_probe_mask_due`) mirrors this cadence
+/// exactly, so gating the full pass to probe-due turns cannot delay
+/// a staggered probe by even one turn.
+const WAKE_PROBE_STAGGER_TURNS: usize = 32;
+
+/// Whether any cached blocked id is due its staggered probe this
+/// turn, answered from the residue mask alone (bit `r` set when some
+/// blocked id is `r mod WAKE_PROBE_STAGGER_TURNS`): probe-due means
+/// `(turns + id) % WAKE_PROBE_STAGGER_TURNS == 0` for some blocked
+/// `id`, i.e. `id`'s residue is the complement of `turns`' residue —
+/// one shift and test, no scan of the blocked set on the
+/// gate-closed path. Mirrors `probe_turn` in `wake` exactly. Pure;
+/// `wake_gate_open` is the caller.
+fn wake_probe_mask_due(probe_mask: u32, turns: usize) -> bool {
+    let residue =
+        (WAKE_PROBE_STAGGER_TURNS - turns % WAKE_PROBE_STAGGER_TURNS) % WAKE_PROBE_STAGGER_TURNS;
+    (probe_mask >> residue) & 1 == 1
+}
+
+/// Whether a full `wake` pass may run this turn, as opposed to being
+/// skipped because every candidate it would collect is one its own
+/// eligibility checks would skip anyway (see `Scheduler::wake_pass_due`
+/// for the caller-side legs: forced passes, signal-recorded front
+/// waiters and the stall-breaker period never reach this predicate).
+/// The pass runs when:
+///
+/// - it has never run (`last_generation: None` — a fresh cache always
+///   builds one full pass, exactly as the un-gated scheduler did);
+/// - the wake generation moved since the last full build (a signal,
+///   pump completion or thread end landed — generation-due retries,
+///   including probe-confirmed rate-limit bypasses, then dispatch as
+///   before);
+/// - a wait deadline known at the last build has come due (timed
+///   waits completing on age alone keep their deadline path; the
+///   forced pass before `idle` covers deadlines created since); or
+/// - a cached blocked id is probe-due this turn (the residue mask),
+///   or the periodic safety valve (`turns % WAKE_PROBE_STAGGER_TURNS
+///   == 0`) fires — the valve bounds recovery for any waiter the
+///   cache never saw (parked services-side, suspended at build
+///   time, …) to one stagger window, the same bound the staggered
+///   probe always had.
+///
+/// Pure, so the gate's open/close decision is testable without a
+/// scheduler; `wake_pass_due` is the only caller.
+fn wake_gate_open(
+    last_generation: Option<u64>,
+    generation: u64,
+    next_deadline: Option<u64>,
+    now: u64,
+    turns: usize,
+    probe_mask: u32,
+) -> bool {
+    if last_generation.is_none_or(|last| last != generation) {
+        return true;
+    }
+    if next_deadline.is_some_and(|deadline| deadline <= now) {
+        return true;
+    }
+    turns % WAKE_PROBE_STAGGER_TURNS == 0 || wake_probe_mask_due(probe_mask, turns)
+}
+
 /// Whether a blocked thread's pending call is worth re-dispatching: always
 /// when forced, on its first retry, or when a signal bumped the generation
 /// since the retry that last refused it.
@@ -5183,7 +5727,81 @@ fn wake_retry_due(last_tried: Option<u64>, generation: u64, forced: bool) -> boo
 /// one blocked thread (forced passes and probe-ready waits excepted; see
 /// `wake`). Matches the probe stagger so a satisfiable wait is still
 /// retried within the same bounded window.
-const WAKE_RETRY_MIN_TURNS: usize = 32;
+const WAKE_RETRY_MIN_TURNS: usize = WAKE_PROBE_STAGGER_TURNS;
+
+/// Minimum guest-clock separation between a finite `Sleep` park and
+/// its scheduler re-dispatch while another thread is ready, in the
+/// injected clock's 100 ns ticks: 8 ms (`8 * 10_000` ticks/ms). A
+/// `Sleep(1)` poller therefore re-dispatches at most once per 8 ms of
+/// guest time instead of once per 1 ms (plus a full turn and wake pass
+/// per iteration), while ready threads run uninterrupted in between.
+///
+/// Safety bounds, precisely:
+///
+/// - Only plain finite sleeps are coalesced: a park tick is recorded
+///   only for threads `ThreadTable::cix_defer_sleep` reports, which
+///   matches `Pending::Sleep(Some(deadline))` alone (`services/
+///   threads.rs`). Timed object waits, condition sleeps, address
+///   waits and every other pending kind keep their exact deadline and
+///   signal paths untouched — nothing signalled is ever delayed here,
+///   because a plain `Sleep` has no signal to consume.
+/// - Never early: the resume predicate in `sleep_thread` refuses
+///   until the original deadline, and the coalesced tick is at or
+///   after the park (for a sleep longer than 8 ms the original
+///   unexpired-deferral rule still governs to its own deadline, so
+///   the extension is a no-op there). Overshoot is bounded by this
+///   8 ms window for sleeps shorter than it — the same best-effort
+///   granularity Windows itself applies to `Sleep` absent a raised
+///   timer resolution.
+/// - Inert when nothing else is ready: with no Ready thread the
+///   extension lapses, so a lone sleeper is still dispatched on its
+///   exact deadline by the forced wake pass and `idle` still sleeps
+///   the host clock straight to `next_deadline` (no idle spin).
+const SLEEP_COALESCE_MIN_TICKS: u64 = 80_000;
+
+/// Coalesced wake tick for a sleep first observed parked at
+/// `park_tick`: the earliest tick its re-dispatch may run while
+/// another thread is ready. Saturating, so a park near the clock cap
+/// cannot wrap into the past.
+fn sleep_coalesce_until(park_tick: u64) -> u64 {
+    park_tick.saturating_add(SLEEP_COALESCE_MIN_TICKS)
+}
+
+/// Whether a blocked thread whose original sleep deadline has passed
+/// must still be held out of `wake`'s candidates by sleep coalescing:
+/// coalescing on, another thread ready to use the host time, a
+/// recorded park tick, and the
+/// coalesced wake tick not yet reached. `park_tick` is `None` for
+/// every wait that is not an observed finite sleep, which keeps all
+/// signalled and non-sleep timed waits on their existing paths. Pure;
+/// `blocked` is the only caller.
+fn sleep_coalesce_defer(
+    park_tick: Option<u64>,
+    now: u64,
+    another_ready: bool,
+    coalesce: bool,
+) -> bool {
+    coalesce && another_ready && park_tick.is_some_and(|park| now < sleep_coalesce_until(park))
+}
+
+/// Record `id`'s park tick on first observation and return the
+/// recorded tick: insert-if-absent, so wake retries re-parking the
+/// same sleep keep the original park (and its coalesced wake tick)
+/// instead of pushing the wake out on every refused retry. Pure;
+/// `blocked` is the only caller.
+fn observe_sleep_park(parks: &mut std::collections::BTreeMap<u32, u64>, id: u32, now: u64) -> u64 {
+    *parks.entry(id).or_insert(now)
+}
+
+/// Whether finite-sleep coalescing is enabled for a raw
+/// `XENORA_CIX_SLEEP_COALESCE` value: default-on, with the exact
+/// value `"0"` as the kill switch (unset, `"1"`, empty or any other
+/// value enables; only `"0"` disables, mirroring
+/// `XENORA_WATCHDOG_FEED=0` / `XENORA_SETTLE_PARK=0`). Pure, so the
+/// default flip is pinned without touching the process environment.
+fn sleep_coalesce_enabled_from(raw: Option<&str>) -> bool {
+    raw != Some("0")
+}
 
 /// Unstaggered event-probe budget per `wake` pass (see
 /// `wake_event_probe_due`). Mirrors the reference model's bounded
@@ -5327,6 +5945,62 @@ fn front_yield_rotates(streak: u32) -> bool {
     streak >= MAX_CONSECUTIVE_FRONT_YIELDS
 }
 
+/// Largest slice the adaptive quantum may grant (see
+/// `adaptive_quantum`): eight times the 1024-instruction default
+/// quantum.
+pub const ADAPTIVE_QUANTUM_MAX: usize = 8192;
+
+/// Multiplier the adaptive quantum applies to the configured base
+/// quantum for an uncontended pick, before the
+/// [`ADAPTIVE_QUANTUM_MAX`] cap.
+const ADAPTIVE_QUANTUM_MULTIPLIER: usize = 8;
+
+/// Effective slice length for one pick (`turn`'s quantum):
+///
+/// - contended (another thread runnable): the
+///   configured quantum — or the picked thread's leftover signaling
+///   credit when it carries one — exactly as before. The
+///   front-streak rotation in `turn` counts front *turns* of any
+///   slice size (see `front_yield_streak_next`), so an enlarged
+///   uncontended slice neither resets nor advances it differently:
+///   with nobody else ready the streak resets at slice end, and by
+///   the time contention returns the slice lengths are the
+///   configured ones again (modulo preserved leftover credit, below).
+/// - uncontended (sole runnable thread; parked waiters do not block
+///   the enlargement): the
+///   configured quantum enlarged up to [`ADAPTIVE_QUANTUM_MAX`]
+///   (8x the default), so the per-turn host costs (pump cadence
+///   checks, the wake gate, the pick tiers in `next_ready`) are
+///   amortized over eight times the guest instructions. Enlarging
+///   starves nobody — there is no other ready thread to delay, and
+///   the sole runnable thread is the one that can release parked
+///   waiters — and the
+///   first service stop bordering a wait still ends the slice
+///   immediately, contended or not. The front-streak rotation
+///   bounds monopolization once another thread becomes ready.
+/// - leftover credit is a floor in both cases: the result is never
+///   below the credit `next_ready` handed this pick (a signaling
+///   slice's preserved remainder is never clawed back, and an
+///   enlarged slice's own leftover carries into the next pick by
+///   the same rule), and never below the configured quantum.
+///
+/// Explicit sub-default quanta (the 1/64-instruction values tests and
+/// diagnostics pass to `Scheduler::new`) are honored literally —
+/// enlargement only engages at or above [`DEFAULT_QUANTUM`], so a
+/// configured diagnostic quantum keeps its exact interleaving.
+/// Pure; `turn` is the only caller.
+fn adaptive_quantum(base: usize, credit: Option<usize>, uncontended: bool) -> usize {
+    let floor = credit.unwrap_or(base);
+    if !uncontended || base < DEFAULT_QUANTUM {
+        return floor;
+    }
+    let solo = base
+        .saturating_mul(ADAPTIVE_QUANTUM_MULTIPLIER)
+        .min(ADAPTIVE_QUANTUM_MAX)
+        .max(base);
+    floor.max(solo)
+}
+
 /// Minimum turns between scheduler graphics pumps while at least one
 /// guest thread can run (see `graphics_pump_due`). Equal to
 /// [`MAX_CONSECUTIVE_FRONT_YIELDS`] so a front-turning poll loop (the
@@ -5438,6 +6112,28 @@ fn probe_has_edge(probe: &WaitProbe) -> bool {
     )
 }
 
+/// The edged wait a probe snapshot describes, or `None` for every
+/// probe kind `probe_has_edge` rejects (the same `_ => None` arm the
+/// original inline match in `deadlock_edges` had). Pure; shared by
+/// the full diagnostic build and the chain-scoped per-pick build.
+fn edge_wait_from_probe(probe: WaitProbe) -> Option<EdgeWait> {
+    match probe {
+        WaitProbe::Section { lock, teb } => Some(EdgeWait::Section { lock, teb }),
+        WaitProbe::Condition {
+            variable,
+            lock,
+            teb,
+            ..
+        } => Some(EdgeWait::Condition {
+            variable,
+            lock,
+            teb,
+        }),
+        WaitProbe::InitOnce { once } => Some(EdgeWait::InitOnce { once }),
+        _ => None,
+    }
+}
+
 /// Head of the waits-for chain starting at `waiter`: follow owner
 /// edges until a thread with no outgoing edge. `None` when the chain
 /// closes into a cycle (no head exists to boost — the deadlock-cycle
@@ -5483,6 +6179,18 @@ fn transitive_holder_head(
     })
 }
 
+/// One `next_ready` pick: the thread id, its leftover signaling
+/// credit (`None` for a fresh quantum), and whether the pick was
+/// uncontended — no other runnable queued thread at pick time
+/// (parked waiters do not block the enlargement; see
+/// `adaptive_quantum`) — which is the gate for the adaptive quantum
+/// enlargement in `turn`.
+struct ReadyPick {
+    id: u32,
+    credit: Option<usize>,
+    uncontended: bool,
+}
+
 /// Which `next_ready` priority tier produced a pick, in the same
 /// precedence the pick itself applies. The string form is the
 /// `[phoenix-cix-pick]` tier label, kept identical to the pre-counter
@@ -5525,6 +6233,23 @@ fn tier_pick_for(
     } else {
         TierPick::Fifo
     }
+}
+
+/// Default ready-aging cap (`XENORA_READY_AGING_K` unset or invalid):
+/// one forced-FIFO pick after this many consecutive non-FIFO picks.
+/// Two front-rotation windows (`MAX_CONSECUTIVE_FRONT_YIELDS` = 8), so
+/// a front-requeuing transitive head has rotated to the queue back by
+/// the time the forced pick lands on the FIFO head behind it.
+const DEFAULT_READY_AGING_K: u32 = 16;
+
+/// Ready-aging cap for a raw `XENORA_READY_AGING_K` value: unset or
+/// invalid yields [`DEFAULT_READY_AGING_K`], `"0"` disables the guard
+/// (the A/B off path), any other parsed value is the cap itself. Pure,
+/// so the default-on wiring is pinned without touching the process
+/// environment (mirrors `sleep_coalesce_enabled_from`).
+fn aging_k_from(raw: Option<&str>) -> u32 {
+    raw.and_then(|value| value.trim().parse::<u32>().ok())
+        .unwrap_or(DEFAULT_READY_AGING_K)
 }
 
 /// Ready-aging guard (`XENORA_READY_AGING_K`, see `Scheduler::aging_k`):
@@ -5723,10 +6448,12 @@ fn wake_probe_ready_with_signal(probe_ready: bool, signal_recorded: bool) -> boo
 #[cfg(test)]
 mod wake_gate_tests {
     use super::{
-        GRAPHICS_PUMP_TURN_INTERVAL, fence_values_changed, front_inserted_push,
-        front_yield_rotates, front_yield_streak_next, graphics_pump_due,
-        merge_signal_completed, pick_ready, ring_head_index, turn_pump_due,
-        wake_candidate_eligible, wake_event_probe_due, wake_may_dispatch, wake_probe_ready,
+        ADAPTIVE_QUANTUM_MAX, GRAPHICS_PUMP_TURN_INTERVAL, SLEEP_COALESCE_MIN_TICKS,
+        adaptive_quantum, fence_values_changed, front_inserted_push, front_yield_rotates,
+        front_yield_streak_next, graphics_pump_due, merge_signal_completed, observe_sleep_park,
+        pick_ready, ring_head_index, sleep_coalesce_defer, sleep_coalesce_enabled_from,
+        sleep_coalesce_until, turn_pump_due, wake_candidate_eligible, wake_event_probe_due,
+        wake_gate_open, wake_may_dispatch, wake_probe_mask_due, wake_probe_ready,
         wake_probe_ready_with_signal, wake_retry_due, wake_retry_rate_limited,
     };
     use std::collections::VecDeque;
@@ -5796,6 +6523,130 @@ mod wake_gate_tests {
         assert!(wake_retry_rate_limited(Some(10), 41));
         assert!(!wake_retry_rate_limited(Some(10), 42));
         assert!(!wake_retry_rate_limited(Some(10), 1_000));
+    }
+
+    #[test]
+    fn sleep_coalesce_holds_short_sleep_past_deadline_only_while_another_ready() {
+        // 8 ms in 100 ns ticks, and the wake tick saturates at the cap
+        // instead of wrapping into the past.
+        assert_eq!(SLEEP_COALESCE_MIN_TICKS, 80_000);
+        assert_eq!(sleep_coalesce_until(10_000), 90_000);
+        assert_eq!(sleep_coalesce_until(u64::MAX), u64::MAX);
+
+        // A Sleep(1) parked at tick 0 (original deadline 10_000) with
+        // another thread ready: still held at its own deadline, and
+        // released exactly at the coalesced tick — never before it.
+        assert!(sleep_coalesce_defer(Some(0), 10_000, true, true));
+        assert!(sleep_coalesce_defer(Some(0), 79_999, true, true));
+        assert!(!sleep_coalesce_defer(Some(0), 80_000, true, true));
+        assert!(!sleep_coalesce_defer(Some(0), 800_000, true, true));
+
+        // Nobody ready: the extension lapses, so the exact-deadline
+        // path (forced wake + `idle`) is unchanged.
+        assert!(!sleep_coalesce_defer(Some(0), 10_000, false, true));
+
+        // Coalescing off, or no recorded finite-sleep park (every
+        // signalled / non-sleep timed wait): never held by this rule.
+        assert!(!sleep_coalesce_defer(Some(0), 10_000, true, false));
+        assert!(!sleep_coalesce_defer(None, 0, true, true));
+        assert!(!sleep_coalesce_defer(None, 10_000, true, true));
+    }
+
+    #[test]
+    fn sleep_park_observation_keeps_first_tick_until_cleared() {
+        let mut parks = std::collections::BTreeMap::new();
+        // First observation records the park; a refused wake retry
+        // re-observing the same sleep must not push the coalesced
+        // wake tick out.
+        assert_eq!(observe_sleep_park(&mut parks, 7, 1_000), 1_000);
+        assert_eq!(observe_sleep_park(&mut parks, 7, 5_000), 1_000);
+        assert_eq!(parks.get(&7), Some(&1_000));
+        // A different thread parks independently.
+        assert_eq!(observe_sleep_park(&mut parks, 9, 2_000), 2_000);
+        // Completion clears the entry (`clear_sleep_coalesce` in
+        // `wake`), so the next sleep parks fresh.
+        parks.remove(&7);
+        assert_eq!(observe_sleep_park(&mut parks, 7, 90_000), 90_000);
+        assert_eq!(sleep_coalesce_until(90_000), 170_000);
+    }
+
+    #[test]
+    fn sleep_coalesce_is_default_on_unless_kill_switch_set() {
+        // Default-on: unset, "1", empty and any other value enable;
+        // only the exact kill switch "0" disables.
+        assert!(sleep_coalesce_enabled_from(None));
+        assert!(sleep_coalesce_enabled_from(Some("1")));
+        assert!(sleep_coalesce_enabled_from(Some("")));
+        assert!(sleep_coalesce_enabled_from(Some("00")));
+        assert!(!sleep_coalesce_enabled_from(Some("0")));
+    }
+
+    #[test]
+    fn wake_gate_opens_on_generation_deadline_probe_and_periodic_valve() {
+        // Staggered probe helper mirrors `probe_turn` in `wake`
+        // (`(turns + id) % 32 == 0`) from the residue mask alone:
+        // id 9 (residue 9) is due at turn 23, residue 0 at turn 0/32.
+        let mask9 = 1u32 << 9;
+        assert!(wake_probe_mask_due(mask9, 23));
+        assert!(!wake_probe_mask_due(mask9, 24));
+        assert!(!wake_probe_mask_due(0, 23));
+        assert!(wake_probe_mask_due(1, 0));
+        assert!(wake_probe_mask_due(1, 32));
+        assert!(!wake_probe_mask_due(1, 31));
+
+        // Never built: always open (the first pass is a full one).
+        assert!(wake_gate_open(None, 7, None, 0, 5, 0));
+
+        // Quiet turn: generation unchanged, deadline not yet due, no
+        // probe due, not a periodic valve turn — the full pass would
+        // skip every candidate anyway, so the gate stays closed.
+        assert!(!wake_gate_open(Some(7), 7, Some(100), 99, 5, mask9));
+        assert!(!wake_gate_open(Some(7), 7, None, 99, 5, mask9));
+        assert!(!wake_gate_open(Some(7), 7, None, 99, 5, 0));
+
+        // Generation movement opens (signal/pump/thread-end landing).
+        assert!(wake_gate_open(Some(7), 8, None, 0, 5, 0));
+
+        // A cached deadline coming due opens exactly at the deadline
+        // tick, never before.
+        assert!(wake_gate_open(Some(7), 7, Some(100), 100, 5, mask9));
+        assert!(wake_gate_open(Some(7), 7, Some(100), 101, 5, mask9));
+
+        // A cached waiter's probe turn opens (the staggered probe
+        // cadence is preserved turn-for-turn).
+        assert!(wake_gate_open(Some(7), 7, None, 0, 23, mask9));
+
+        // Periodic valve: every 32nd turn opens even with an empty
+        // cache, bounding recovery for never-cached waiters to one
+        // stagger window.
+        assert!(wake_gate_open(Some(7), 7, None, 0, 32, 0));
+        assert!(wake_gate_open(Some(7), 7, None, 0, 64, 0));
+        assert!(!wake_gate_open(Some(7), 7, None, 0, 33, 0));
+    }
+
+    #[test]
+    fn adaptive_quantum_enlarges_only_uncontended_picks_and_preserves_credit_floor() {
+        assert_eq!(ADAPTIVE_QUANTUM_MAX, 8192);
+        // Contended: exactly today's slice — fresh quantum, or the
+        // leftover credit untouched.
+        assert_eq!(adaptive_quantum(1024, None, false), 1024);
+        assert_eq!(adaptive_quantum(1024, Some(37), false), 37);
+        assert_eq!(adaptive_quantum(1024, Some(9000), false), 9000);
+        // Uncontended at the default quantum: enlarged to the cap;
+        // a small leftover credit is a floor, topped up, never
+        // exceeded by clawback, and a larger credit is preserved.
+        assert_eq!(adaptive_quantum(1024, None, true), 8192);
+        assert_eq!(adaptive_quantum(1024, Some(37), true), 8192);
+        assert_eq!(adaptive_quantum(1024, Some(9000), true), 9000);
+        // Larger configured quanta cap at the max but never shrink
+        // below the configured value.
+        assert_eq!(adaptive_quantum(2048, None, true), 8192);
+        assert_eq!(adaptive_quantum(16384, None, true), 16384);
+        // Explicit sub-default diagnostic quanta are honored
+        // literally, uncontended or not.
+        assert_eq!(adaptive_quantum(64, None, true), 64);
+        assert_eq!(adaptive_quantum(1, None, true), 1);
+        assert_eq!(adaptive_quantum(64, Some(3), true), 3);
     }
 
     #[test]
@@ -6101,10 +6952,7 @@ mod wake_gate_tests {
         // A recorded waiter that ends suspended invents no pick: the
         // next recorded waiter (then the boost) applies.
         let queue: VecDeque<u32> = VecDeque::from([9, 8, 1, 2]);
-        assert_eq!(
-            pick_id(&queue, Some(1), &recorded, |id| id != 9),
-            Some(8)
-        );
+        assert_eq!(pick_id(&queue, Some(1), &recorded, |id| id != 9), Some(8));
     }
 
     #[test]
@@ -6591,7 +7439,8 @@ mod boot_state_tests {
 #[cfg(test)]
 mod holder_boost_tests {
     use super::{
-        BLOCKED_BOOST_TURNS, TierPick, any_long_blocked_in, blocked_exceeds_boost, blocked_turns,
+        BLOCKED_BOOST_TURNS, DEFAULT_READY_AGING_K, TierPick, aging_force_fifo, aging_k_from,
+        aging_streak_next, any_long_blocked_in, blocked_exceeds_boost, blocked_turns,
         effective_releaser_credit, front_yield_rotates, front_yield_streak_next,
         last_releaser_after_pick, long_blocked_subset, pick_ready, tier_pick_for,
     };
@@ -6716,10 +7565,7 @@ mod holder_boost_tests {
         let spinner = 1;
         let holder = 2;
         let mut ready = queue(&[spinner, holder]);
-        assert_eq!(
-            pick_id(&ready, Some(holder), &[], |_| true),
-            Some(holder)
-        );
+        assert_eq!(pick_id(&ready, Some(holder), &[], |_| true), Some(holder));
         ready.retain(|&queued| queued != holder);
         assert_eq!(pick_id(&ready, None, &[], |_| true), Some(spinner));
     }
@@ -6808,6 +7654,76 @@ mod holder_boost_tests {
             (spinner, TierPick::Transitive)
         );
         assert_eq!(last, None);
+    }
+
+    #[test]
+    fn transitive_head_cannot_starve_ready_thread_forever() {
+        // Default wiring, pinned pure: unset/invalid -> default cap,
+        // `"0"` is the explicit off path, any other value is the cap.
+        assert_eq!(aging_k_from(None), DEFAULT_READY_AGING_K);
+        assert_eq!(aging_k_from(Some("0")), 0);
+        assert_eq!(aging_k_from(Some("24")), 24);
+        assert_eq!(aging_k_from(Some("junk")), DEFAULT_READY_AGING_K);
+
+        // Mirror of `next_ready`'s tier composition plus `turn`'s
+        // Preempted requeue, for the shape the transitive tier exists
+        // for: a waiter stays long-blocked with a waits-for chain to
+        // head 1, so `transitive_raw` is `Some(1)` at every pick (the
+        // tier is recomputed, never consumed), while victim 2 sits
+        // Ready in the queue. Head slices never park, end, or release
+        // the chain. `front_slices` selects the slice-end shape:
+        // front-requeue with the 8-turn rotation, or full-quantum
+        // back-requeue. Returns the pick number that first runs the
+        // victim, or `None` if it never runs within the bound.
+        fn victim_pick(cap: u32, front_slices: bool) -> Option<usize> {
+            let (head, victim) = (1, 2);
+            let mut ready = queue(&[head, victim]);
+            let mut aging_streak = 0u32;
+            let mut front_streak = 0u32;
+            for pick in 1..=10_000usize {
+                let forced = aging_force_fifo(aging_streak, cap);
+                let boosted = if forced { None } else { Some(head) };
+                let id = pick_id(&ready, boosted, &[], |_| true).expect("a ready thread");
+                let tier = if forced {
+                    TierPick::Fifo
+                } else {
+                    tier_pick_for(id, &[], Some(head), None)
+                };
+                aging_streak = aging_streak_next(aging_streak, tier == TierPick::Fifo);
+                ready.retain(|&queued| queued != id);
+                if id == victim {
+                    return Some(pick);
+                }
+                assert_eq!(id, head);
+                if front_slices {
+                    front_streak = front_yield_streak_next(front_streak, true, true);
+                    if front_yield_rotates(front_streak) {
+                        front_streak = 0;
+                        ready.push_back(id);
+                    } else {
+                        ready.push_front(id);
+                    }
+                } else {
+                    ready.push_back(id);
+                }
+            }
+            None
+        }
+
+        // Pre-fix behaviour (guard off): the re-minted transitive head
+        // wins every pick and the victim never runs, in either
+        // slice-end shape.
+        assert_eq!(victim_pick(0, true), None);
+        assert_eq!(victim_pick(0, false), None);
+        // Default-on guard: the victim runs within the aging bound —
+        // exactly at pick cap+1 in both shapes (the forced-FIFO pick
+        // lands after the head's second rotation to the queue back,
+        // or behind the victim's head-of-queue back-requeue order).
+        for front_slices in [true, false] {
+            let bound = victim_pick(DEFAULT_READY_AGING_K, front_slices)
+                .expect("victim runs under the default aging guard");
+            assert_eq!(bound, DEFAULT_READY_AGING_K as usize + 1);
+        }
     }
 
     #[test]
@@ -7255,8 +8171,9 @@ mod tier_pick_counter_tests {
 #[cfg(test)]
 mod deadlock_cycle_tests {
     use super::{
-        DEADLOCK_CYCLE_SNAPSHOTS, DeadlockCycleState, DeadlockEdge, find_waits_for_cycle,
-        pick_ready, probe_has_edge, transitive_holder_head, waits_for_chain_head,
+        DEADLOCK_CYCLE_SNAPSHOTS, DeadlockCycleState, DeadlockEdge, EdgeWait, edge_wait_from_probe,
+        find_waits_for_cycle, pick_ready, probe_has_edge, transitive_holder_head,
+        waits_for_chain_head,
     };
     use crate::services::threads::{SrwMode, WaitProbe};
     use std::collections::{BTreeMap, VecDeque};
@@ -7494,6 +8411,59 @@ mod deadlock_cycle_tests {
             WaitProbe::InitOnce { once: 0x9000 },
         ] {
             assert!(probe_has_edge(&probe), "probe={probe:?}");
+        }
+    }
+
+    #[test]
+    fn edge_wait_from_probe_maps_only_edged_kinds() {
+        // The scoped per-pick build and the full diagnostic build
+        // share this mapping: edged kinds carry their lock/teb/once
+        // fields through verbatim; every other probe kind (ready,
+        // not-ready, SRW, address) contributes no wait and no edge —
+        // the same `_ => None` arm the original inline match had.
+        assert_eq!(
+            edge_wait_from_probe(WaitProbe::Section {
+                lock: 0x1000,
+                teb: 0x2000,
+            }),
+            Some(EdgeWait::Section {
+                lock: 0x1000,
+                teb: 0x2000,
+            })
+        );
+        assert_eq!(
+            edge_wait_from_probe(WaitProbe::Condition {
+                variable: 0x4000,
+                lock: 0x1000,
+                teb: 0x2000,
+                deadline: Some(42),
+            }),
+            Some(EdgeWait::Condition {
+                variable: 0x4000,
+                lock: 0x1000,
+                teb: 0x2000,
+            })
+        );
+        assert_eq!(
+            edge_wait_from_probe(WaitProbe::InitOnce { once: 0x9000 }),
+            Some(EdgeWait::InitOnce { once: 0x9000 })
+        );
+        for probe in [
+            WaitProbe::Ready,
+            WaitProbe::NotReady,
+            WaitProbe::Srw {
+                lock: 0x1000,
+                teb: 0x2000,
+                mode: SrwMode::Exclusive,
+                ticket: 1,
+            },
+            WaitProbe::Address {
+                address: 0x3000,
+                compare: [0; 8],
+                size: 4,
+            },
+        ] {
+            assert_eq!(edge_wait_from_probe(probe), None, "probe={probe:?}");
         }
     }
 

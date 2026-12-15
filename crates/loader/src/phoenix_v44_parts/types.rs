@@ -130,6 +130,14 @@ pub struct PhoenixV44Draw<'a> {
     pub depth_state: [u32; 2],
     pub stencil: [u32; 7],
     pub stencil_reference: u32,
+    /// Retained color token to render into in place (Metal
+    /// `MTLLoadAction::Load`, no seed upload, no readback);
+    /// `Some` only for the single-attachment token branches when
+    /// `XENORA_RETAINED_DRAWS=1` admits it. `initial` is then
+    /// `None`: a backend that does not implement the retained
+    /// branch must refuse rather than clear-load, so loaders never
+    /// pass `Some(token)` together with a seed.
+    pub retained_target: Option<&'a PhoenixV16MsaaToken>,
 }
 /// A texture resolved at draw time: format, extent, bytes and stage slot.
 pub struct PhoenixV44ResolvedTexture<'a> {

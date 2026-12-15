@@ -57,6 +57,11 @@
     }
 
     /// _Thrd_sleep: park the calling thread for the requested duration.
+    /// Sleep semantics (audited against the WinMac pacing lesson): a
+    /// timed duration parks in `sleep_thread` with no yield on entry —
+    /// a yield before the timed wait depressed the reference mixer's
+    /// pacing — and only a zero duration yields the guest turn there.
+    /// No host `sched_yield` is involved on either path.
     pub fn thrd_sleep(context: &mut ServiceContext<'_>, duration: u64) -> Outcome<u64> {
         super::msvc_thread::thrd_sleep_typed(context.state, context.memory, context.teb, duration)
     }
@@ -465,6 +470,13 @@
         // `THREAD_SET_RIGHTS` = THREAD_SET_INFORMATION 0x20 |
         // THREAD_SET_LIMITED_INFORMATION 0x400) sets that thread's own
         // stored priority - the value is recorded, never scheduled on.
+        // Host-side, the priority is also mapped to an effective QoS
+        // (`tasks::record_guest_thread_priority_host_qos`):
+        // THREAD_PRIORITY_IDLE (-15) reads as DEFAULT while a startup
+        // elevation window is active and as the true idle class
+        // (BACKGROUND) after it releases (steady-world signal or
+        // startup end). The guest-visible value GetThreadPriority
+        // returns is the recorded priority either way.
         if handle == CURRENT_THREAD && context.state.current_worker(context.teb).is_some() {
             return context.state.fail(context.teb, ERROR_NOT_SUPPORTED, false);
         }
@@ -481,6 +493,8 @@
             return state.fail(context.teb, ERROR_INVALID_PARAMETER, false);
         }
         thread.thread_priorities.insert(key, priority);
+        drop(thread);
+        crate::tasks::record_guest_thread_priority_host_qos(key, priority);
         Ok(true)
     }
 

@@ -226,6 +226,26 @@ where
         .map_err(SharedMetalError::into_metal_error)
 }
 
+/// Process-wide singleflight registry for hashed library compiles, keyed by
+/// (device registry id, content id). Entries exist only while a leader
+/// compiles; the hashed in-memory/disk caches in `archive.rs` are the
+/// persistent stores. Mirrors `library_in_flight` for the legacy key path.
+fn hashed_library_in_flight(
+) -> &'static Mutex<HashMap<(u64, crate::archive::LibraryCacheId), Arc<SingleflightSlot<CachedLibrary>>>>
+{
+    static REGISTRY: std::sync::OnceLock<
+        Mutex<HashMap<(u64, crate::archive::LibraryCacheId), Arc<SingleflightSlot<CachedLibrary>>>>,
+    > = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Latched one-time log for persisted-library store failures (see the hashed
+/// leader in `compile_library`): the failure is counted in
+/// `LibraryCacheStats::disk_store_failures`, and this keeps a systematically
+/// failing cache directory from logging on every cold compile.
+static LIBRARY_PERSIST_FAILURE_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Identity of a cached compute pipeline: the same triple
 /// [`NativeCompute::prepare_compute_pipeline`] has always matched on
 /// (`CachedPipeline`'s fields). Full source and entry text, never a hash.
@@ -518,25 +538,77 @@ impl NativeCompute {
         Ok(Submission { context: self, id })
     }
 
+    /// Persisted-library directory for this context, derived from the first
+    /// attached shard's save path (`<shard parent>/libraries`; see
+    /// `library_cache_dir_from_save_path` in `archive.rs`). `None` when no
+    /// shard paths are attached or the `XENORA_LIBRARY_CACHE=0` kill switch
+    /// is on -- the hashed in-memory cache then carries warm hits alone.
+    fn library_cache_dir(&self) -> Option<std::path::PathBuf> {
+        if crate::archive::library_disk_cache_disabled() {
+            return None;
+        }
+        let save_paths = self
+            .binary_archive_save_paths
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let first = save_paths.first()?;
+        crate::archive::library_cache_dir_from_save_path(first)
+    }
+
     fn compile_library(
         &self,
         source: &str,
         options: &MTLCompileOptions,
     ) -> Result<CachedLibrary, MetalError> {
-        // Memoize by full source plus the compile-option state read back from
-        // `options` (see `LibraryCacheKey`). The cache lock is held only to
-        // look up or insert. Concurrent misses on the same key are
-        // singleflighted: one leader compiles (holding no lock) and inserts
-        // into the cache before publishing, so followers and the next caller
-        // share that one library instead of compiling duplicates. A poisoned
-        // cache lock compiles uncached rather than trusting the map, exactly
-        // as before; a poisoned registry likewise bypasses singleflight.
+        // Two memoization shapes, chosen by option eligibility (see
+        // `library_options_cache_eligible` in `archive.rs`):
+        //
+        // Hashed path (the sole in-tree `compile_options` factory): a
+        // streaming SHA-256 content id over the borrowed source -- no source
+        // clone into any key. Warm hits never touch the serial
+        // library-compile gate: the hashed in-memory cache answers first,
+        // then a verified persisted metallib under the binary-archive root.
+        // Only a true cold miss (no memory hit, no disk hit) compiles, under
+        // the serial gate, singleflighted on the content id.
+        //
+        // Legacy path (exotic options the digest does not capture):
+        // `LibraryCacheKey` full-source memoization exactly as before.
+        //
+        // The cache lock is held only to look up or insert on both paths.
+        // Concurrent misses on the same key are singleflighted: one leader
+        // compiles (holding no lock) and inserts into the cache before
+        // publishing, so followers and the next caller share that one
+        // library instead of compiling duplicates. A poisoned legacy cache
+        // lock compiles uncached rather than trusting the map, exactly as
+        // before; a poisoned registry likewise bypasses singleflight.
+        let hashed_id = crate::archive::library_options_cache_eligible(options)
+            .then(|| crate::archive::library_cache_id(source, options));
+        let device_registry_id = self.device.registryID();
+        if let Some(id) = &hashed_id {
+            if let Some(library) =
+                crate::archive::hashed_library_memory_hit(device_registry_id, id)
+            {
+                return Ok(library);
+            }
+            if let Some(cache_dir) = self.library_cache_dir()
+                && let crate::archive::CachedLibraryLoad::Hit(library) =
+                    crate::archive::load_cached_library(&self.device, &cache_dir, id)
+            {
+                crate::archive::store_hashed_library(device_registry_id, id, &library);
+                return Ok(library);
+            }
+        }
         let make_key = || LibraryCacheKey {
             source: source.into(),
             math_mode: options.mathMode(),
             math_floating_point_functions: options.mathFloatingPointFunctions(),
         };
-        let key = make_key();
+        let hashed_registry_key = hashed_id.map(|id| (device_registry_id, id));
+        let legacy_key = if hashed_registry_key.is_none() {
+            Some(make_key())
+        } else {
+            None
+        };
         // Optional async library compilation, gated by
         // `XENORA_METAL_ASYNC_COMPILE=1` (read once per process; the default
         // keeps the synchronous call below unchanged). When enabled, the
@@ -669,55 +741,118 @@ impl NativeCompute {
                 }
             }
         };
-        match self.libraries.lock() {
-            Ok(cache) => {
-                if let Some(hit) = cache.get(&key) {
-                    return Ok(Retained::clone(hit));
-                }
-            }
-            // Cache lock poisoned: compile uncached, still under the
-            // serial library-compile gate (a miss either way).
-            Err(_) => return crate::archive::with_serial_library_compile(|| compile(source)),
-        }
-        let (library, _leader) = singleflight(
-            &self.library_in_flight,
-            key,
-            || {
-                // Singleflight leader on a library-cache miss: the actual
-                // Metal library compile runs under the serial gate (see
-                // `with_serial_library_compile` in archive.rs) — the
-                // converter-analogue call stays fail-closed serial, while
-                // cache hits and same-key followers never take the gate.
-                let library = crate::archive::with_serial_library_compile(|| compile(source))?;
-                match self.libraries.lock() {
-                    Ok(mut cache) => {
-                        // Count bound plus a byte budget over the live
-                        // key sources (recomputed under this lock hold,
-                        // so it cannot desync); over budget the library
-                        // is returned uncached exactly as at the count
-                        // bound.
-                        let room = cache.len() < MAX_CACHED_LIBRARIES
-                            && cache
-                                .keys()
-                                .map(|held| held.source.len())
-                                .sum::<usize>()
-                                <= MAX_CACHED_LIBRARY_SOURCE_BYTES
-                                    .saturating_sub(source.len());
-                        Ok(match cache.entry(make_key()) {
-                            std::collections::hash_map::Entry::Occupied(entry) => {
-                                Retained::clone(entry.into_mut())
-                            }
-                            std::collections::hash_map::Entry::Vacant(entry) if room => {
-                                Retained::clone(entry.insert(library))
-                            }
-                            std::collections::hash_map::Entry::Vacant(_) => library,
-                        })
+        // Legacy warm lookup, only on the legacy path: hashed-path keys live
+        // in the hashed caches above and never reach this map.
+        if let Some(key) = &legacy_key {
+            match self.libraries.lock() {
+                Ok(cache) => {
+                    if let Some(hit) = cache.get(key) {
+                        return Ok(Retained::clone(hit));
                     }
-                    Err(_) => Ok(library),
                 }
-            },
-            SingleflightPoison::CompileUncached,
-        )?;
+                // Cache lock poisoned: compile uncached, still under the
+                // serial library-compile gate (a miss either way).
+                Err(_) => return crate::archive::with_serial_library_compile(|| compile(source)),
+            }
+        }
+        let library = if let Some(registry_key) = hashed_registry_key {
+            // Hashed-path cold miss. The leader re-checks disk first (another
+            // context or process may have persisted this content while the
+            // singleflight was being elected), then runs the one true cold
+            // compile under the serial gate -- fail-closed, exactly as the
+            // legacy leader below -- memoizes by content id, and persists a
+            // metallib best-effort before publishing, so followers share the
+            // compile and later processes skip it entirely. Persist runs
+            // outside the serial gate: it adds already-compiled functions to
+            // a fresh archive and writes a file, the same unguarded posture
+            // as pipeline harvest; the gate covers the source compile whose
+            // parallel form was measured to return damaged libraries.
+            let id = registry_key.1;
+            let (library, _leader) = singleflight(
+                hashed_library_in_flight(),
+                registry_key,
+                || {
+                    if let Some(cache_dir) = self.library_cache_dir()
+                        && let crate::archive::CachedLibraryLoad::Hit(library) =
+                            crate::archive::load_cached_library(&self.device, &cache_dir, &id)
+                    {
+                        crate::archive::store_hashed_library(
+                            device_registry_id,
+                            &id,
+                            &library,
+                        );
+                        return Ok(library);
+                    }
+                    let library =
+                        crate::archive::with_serial_library_compile(|| compile(source))?;
+                    crate::archive::store_hashed_library(
+                        device_registry_id,
+                        &id,
+                        &library,
+                    );
+                    if let Some(cache_dir) = self.library_cache_dir()
+                        && let Err(error) = crate::archive::persist_library_metallib(
+                            &self.device,
+                            &library,
+                            &crate::archive::library_metallib_path(&cache_dir, &id),
+                            &crate::archive::library_manifest_path(&cache_dir, &id),
+                        )
+                        && !LIBRARY_PERSIST_FAILURE_LOGGED.swap(true, Ordering::SeqCst)
+                    {
+                        eprintln!(
+                            "xenora-metal: persisted library cache store failed: {error} \
+                             (library still served and memoized in memory)"
+                        );
+                    }
+                    Ok(library)
+                },
+                SingleflightPoison::CompileUncached,
+            )?;
+            library
+        } else {
+            let key = legacy_key.expect("legacy path always builds its key");
+            let (library, _leader) = singleflight(
+                &self.library_in_flight,
+                key,
+                || {
+                    // Singleflight leader on a library-cache miss: the actual
+                    // Metal library compile runs under the serial gate (see
+                    // `with_serial_library_compile` in archive.rs) — the
+                    // converter-analogue call stays fail-closed serial, while
+                    // cache hits and same-key followers never take the gate.
+                    let library =
+                        crate::archive::with_serial_library_compile(|| compile(source))?;
+                    match self.libraries.lock() {
+                        Ok(mut cache) => {
+                            // Count bound plus a byte budget over the live
+                            // key sources (recomputed under this lock hold,
+                            // so it cannot desync); over budget the library
+                            // is returned uncached exactly as at the count
+                            // bound.
+                            let room = cache.len() < MAX_CACHED_LIBRARIES
+                                && cache
+                                    .keys()
+                                    .map(|held| held.source.len())
+                                    .sum::<usize>()
+                                    <= MAX_CACHED_LIBRARY_SOURCE_BYTES
+                                        .saturating_sub(source.len());
+                            Ok(match cache.entry(make_key()) {
+                                std::collections::hash_map::Entry::Occupied(entry) => {
+                                    Retained::clone(entry.into_mut())
+                                }
+                                std::collections::hash_map::Entry::Vacant(entry) if room => {
+                                    Retained::clone(entry.insert(library))
+                                }
+                                std::collections::hash_map::Entry::Vacant(_) => library,
+                            })
+                        }
+                        Err(_) => Ok(library),
+                    }
+                },
+                SingleflightPoison::CompileUncached,
+            )?;
+            library
+        };
         Ok(library)
     }
 
@@ -1241,6 +1376,148 @@ mod singleflight_tests {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .is_empty()
+        );
+    }
+
+    /// Cold compile persists a metallib under the attached shards' parent
+    /// directory, the next call on the same context is a hashed-memory hit
+    /// (same object, no source-key clone, no serial gate), and a fresh
+    /// context still produces correct results through the same source. The
+    /// disk-load path itself is proven in the `archive` module tests, which
+    /// call the persist/load pair directly (an in-process second context
+    /// would legitimately be served by the process-wide hashed memory cache
+    /// before ever reaching disk).
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[test]
+    fn hashed_library_cold_persists_and_memory_hit_skips_compile() {
+        let Ok(ctx) = NativeCompute::new() else {
+            return;
+        };
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "xenora-libcache-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let shard_path = dir.join("shard-00.metallib");
+        ctx.attach_binary_archives_from_paths(std::slice::from_ref(&shard_path))
+            .expect("attach archive from path");
+        let source = format!(
+            "#include <metal_stdlib>\nusing namespace metal;\n// libcache {unique}\n\
+             kernel void libcache_k(device const uint *input [[buffer(0)]], \
+             device uint *output [[buffer(1)]], \
+             uint index [[thread_position_in_grid]]) \
+             {{ output[index] = input[index] ^ 0x5a5a5a5au; }}"
+        );
+        let options = compile_options().expect("compile options");
+        assert!(
+            crate::archive::library_options_cache_eligible(&options),
+            "sole-factory options must be hashed-path eligible"
+        );
+        let stats_before = crate::archive::library_cache_stats();
+        let cold_start = Instant::now();
+        let library = ctx.compile_library(&source, &options).expect("cold compile");
+        let cold_seconds = cold_start.elapsed().as_secs_f64();
+        let stats_after_cold = crate::archive::library_cache_stats();
+        // The counter is process-global and sibling tests persist
+        // concurrently, so the invariant is "at least one new store",
+        // not an exact delta.
+        assert!(
+            stats_after_cold.disk_stores >= stats_before.disk_stores + 1,
+            "cold compile persisted a metallib (before={}, after={})",
+            stats_before.disk_stores,
+            stats_after_cold.disk_stores
+        );
+        let cache_dir = dir.join(crate::archive::LIBRARY_CACHE_DIR_NAME);
+        let persisted: Vec<_> = std::fs::read_dir(&cache_dir)
+            .expect("library cache dir exists")
+            .filter_map(|entry| entry.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect();
+        assert!(
+            persisted.iter().any(|name| name.ends_with(".metallib")),
+            "persisted metallib present: {persisted:?}"
+        );
+        assert!(
+            persisted.iter().any(|name| name.ends_with(".funcs")),
+            "persisted manifest present: {persisted:?}"
+        );
+
+        let warm_start = Instant::now();
+        let warm = ctx.compile_library(&source, &options).expect("warm compile");
+        let warm_seconds = warm_start.elapsed().as_secs_f64();
+        assert!(
+            std::ptr::eq(
+                Retained::as_ptr(&library),
+                Retained::as_ptr(&warm)
+            ),
+            "hashed-memory hit returns the memoized library object"
+        );
+        let stats_after_warm = crate::archive::library_cache_stats();
+        // Process-global counters shared with parallel sibling tests:
+        // assert lower bounds (the ptr-eq above is the exact proof).
+        assert!(
+            stats_after_warm.memory_hits >= stats_after_cold.memory_hits + 1,
+            "warm call counted as a hashed-memory hit"
+        );
+        assert!(
+            stats_after_warm.disk_stores >= stats_after_cold.disk_stores,
+            "warm call did not recompile or re-persist"
+        );
+        eprintln!(
+            "libcache timings: cold={cold_seconds:.6}s hashed-memory-warm={warm_seconds:.6}s \
+             (hash of {} source bytes included; no source clone, no serial gate)"
+            , source.len()
+        );
+
+        // Fresh context, same attached root: correct results end to end.
+        let cold_ctx = NativeCompute::new().expect("second Metal context should open");
+        cold_ctx
+            .attach_binary_archives_from_paths(std::slice::from_ref(&shard_path))
+            .expect("attach archive from path");
+        let inputs = [1u32, 2, 3, 4];
+        let expected: Vec<u32> = inputs.iter().map(|v| v ^ 0x5a5a_5a5a).collect();
+        assert_eq!(
+            cold_ctx
+                .run_words(&source, "libcache_k", &inputs)
+                .expect("run from fresh context"),
+            expected
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Options the digest does not capture (here: an install name) stay on
+    /// the legacy full-source key path and still compile and memoize.
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[test]
+    fn ineligible_options_keep_legacy_library_path() {
+        let Ok(ctx) = NativeCompute::new() else {
+            return;
+        };
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let source = format!(
+            "#include <metal_stdlib>\nusing namespace metal;\n// libcache legacy {unique}\n\
+             kernel void libcache_legacy_k(device const uint *input [[buffer(0)]], \
+             device uint *output [[buffer(1)]], \
+             uint index [[thread_position_in_grid]]) \
+             {{ output[index] = input[index] ^ 0x5a5a5a5au; }}"
+        );
+        let options = compile_options().expect("compile options");
+        options.setInstallName(Some(&NSString::from_str("@loader_path/libcache.dylib")));
+        assert!(
+            !crate::archive::library_options_cache_eligible(&options),
+            "install-name options must be ineligible for the hashed path"
+        );
+        let first = ctx.compile_library(&source, &options).expect("legacy compile");
+        let second = ctx.compile_library(&source, &options).expect("legacy warm compile");
+        assert!(
+            std::ptr::eq(Retained::as_ptr(&first), Retained::as_ptr(&second)),
+            "legacy cache memoizes the ineligible-options library"
         );
     }
 }

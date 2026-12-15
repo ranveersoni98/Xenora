@@ -119,8 +119,22 @@ static DRAW_DROP_LOG_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 static RAW_CLEAR_LOG_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DESCRIPTOR_SPAN_LOG_COUNT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+static DESCRIPTOR_REMIRROR_LOG_COUNT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 static EMPTY_LIST_LOG_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static HELD_SUBMISSION_LOG_COUNT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Long dispatch runs classified concurrent-eligible so far (see
+/// `classify_concurrent_dispatch_run`): one increment per eligible run,
+/// recorded at the run's first dispatch (or at an indirect expansion's
+/// start), never per dispatch. Classification only — no compute
+/// executor exists in-tree, so the counted-drop execution below is
+/// unchanged; this counter is the evidence record for how often the
+/// lookahead threshold was met.
+static CONCURRENT_DISPATCH_RUNS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static CONCURRENT_DISPATCH_RUN_LOG_COUNT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
 /// Advance `counter` and return `Some(n)` when the caller should emit
@@ -213,6 +227,205 @@ fn guest_compute_dispatch_drop_reason(
         "no-compiled-program"
     } else {
         "pipeline-has-no-compute-program"
+    }
+}
+
+/// Default consecutive-dispatch run length at or above which a run is
+/// classified concurrent-eligible (the shape WinMac uses: lookahead of
+/// at least this many dispatches picks the concurrent dispatch type,
+/// shorter runs stay serial). Tunable via
+/// `XENORA_CONCURRENT_DISPATCH_THRESHOLD` (see
+/// [`parse_concurrent_dispatch_threshold`]).
+pub(crate) const DEFAULT_CONCURRENT_DISPATCH_THRESHOLD: usize = 128;
+
+/// Furthest a run-start probe scans back over transparent commands
+/// (barriers and zero-group dispatches) before giving up and treating
+/// the dispatch as mid-run. Bounds the backward probe; in practice the
+/// probe stops at the first non-transparent predecessor within a step
+/// or two.
+const DISPATCH_RUN_BACKSCAN_CAP: usize = 1024;
+
+/// Encoding decision for one dispatch run. `Concurrent` means the run
+/// met the lookahead threshold and a future Metal compute encoder
+/// (missing-ABI item 4 in `phoenix_v36_apply_dispatch`) should encode
+/// it with the concurrent dispatch type (`MTLDispatchTypeConcurrent`)
+/// instead of a serial encoder, keeping the recorded barriers between
+/// its dispatches applied in order. `Serial` is every other run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DispatchRunEncoding {
+    Serial,
+    Concurrent,
+}
+
+/// Parse the `XENORA_CONCURRENT_DISPATCH_THRESHOLD` value: a decimal
+/// run length. Absent, empty or unparseable values keep the default;
+/// `0` is a deliberate always-concurrent A/B setting (every
+/// work-bearing run qualifies). Pure, so the parsing rules are
+/// unit-testable without touching the process environment singleton.
+fn parse_concurrent_dispatch_threshold(raw: Option<&str>) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_CONCURRENT_DISPATCH_THRESHOLD)
+}
+
+/// The lookahead threshold for this process, read once from
+/// `XENORA_CONCURRENT_DISPATCH_THRESHOLD` (launch-time A/B switch,
+/// same singleton shape as [`guest_compute_enabled`]).
+fn concurrent_dispatch_threshold() -> usize {
+    static THRESHOLD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THRESHOLD.get_or_init(|| {
+        parse_concurrent_dispatch_threshold(
+            std::env::var_os("XENORA_CONCURRENT_DISPATCH_THRESHOLD")
+                .as_deref()
+                .and_then(|value| value.to_str()),
+        )
+    })
+}
+
+/// Whether a lookahead count met `threshold`: a run qualifies when it
+/// holds at least `threshold` work-bearing dispatches (with threshold
+/// 0, any single work-bearing dispatch qualifies). A zero lookahead
+/// never qualifies.
+fn dispatch_run_encoding(lookahead: usize, threshold: usize) -> DispatchRunEncoding {
+    if lookahead > 0 && lookahead >= threshold {
+        DispatchRunEncoding::Concurrent
+    } else {
+        DispatchRunEncoding::Serial
+    }
+}
+
+/// Whether `command` is a dispatch asking for work (every group axis
+/// nonzero — the dispatch arm's zero-product no-op rule).
+fn dispatch_command_asks_for_work(command: &GraphicsCommand) -> bool {
+    match command {
+        GraphicsCommand::Dispatch {
+            pipeline: _,
+            group_count_x,
+            group_count_y,
+            group_count_z,
+        } => *group_count_x != 0 && *group_count_y != 0 && *group_count_z != 0,
+        _ => false,
+    }
+}
+
+/// Whether `command` neither asks for work nor breaks a dispatch run:
+/// a recorded barrier (`ResourceBarrier`/`UavBarrier`, still applied
+/// in order between dispatches — classification never removes or
+/// reorders them) or a zero-group dispatch, which encodes nothing and
+/// changes no state used here.
+fn dispatch_run_transparent(command: &GraphicsCommand) -> bool {
+    match command {
+        GraphicsCommand::ResourceBarrier { .. } | GraphicsCommand::UavBarrier { .. } => true,
+        GraphicsCommand::Dispatch { .. } => !dispatch_command_asks_for_work(command),
+        _ => false,
+    }
+}
+
+/// Count work-bearing dispatches in the run starting at `start`:
+/// forward from `start`, transparent commands (barriers, zero-group
+/// dispatches) are skipped, the first other command (draw, bind,
+/// copy, wait, indirect, …) ends the run. The count stops as soon as
+/// it reaches the threshold (at least 1), so the scan is bounded by
+/// the threshold in dispatches plus the transparent commands inside
+/// the recorded run, allocates nothing, and never looks past a run
+/// breaker. A start past the end, or at a run breaker, counts 0.
+fn dispatch_run_lookahead(commands: &[GraphicsCommand], start: usize, threshold: usize) -> usize {
+    let cap = threshold.max(1);
+    let mut count = 0usize;
+    for command in commands.iter().skip(start) {
+        if dispatch_command_asks_for_work(command) {
+            count += 1;
+            if count >= cap {
+                return count;
+            }
+        } else if dispatch_run_transparent(command) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    count
+}
+
+/// Whether the dispatch at `index` starts a run: scanning back over
+/// transparent commands (bounded by [`DISPATCH_RUN_BACKSCAN_CAP`]),
+/// no earlier work-bearing dispatch of the same run precedes it. Past
+/// the cap the answer is conservatively "not the start", so an
+/// eligible run is still noted once, at its first dispatch, and never
+/// re-noted mid-run.
+fn dispatch_run_starts_at(commands: &[GraphicsCommand], index: usize) -> bool {
+    let mut examined = 0usize;
+    let mut cursor = index;
+    while cursor > 0 {
+        cursor -= 1;
+        examined += 1;
+        if examined > DISPATCH_RUN_BACKSCAN_CAP {
+            return false;
+        }
+        let Some(command) = commands.get(cursor) else {
+            return true;
+        };
+        if dispatch_command_asks_for_work(command) {
+            return false;
+        }
+        if dispatch_run_transparent(command) {
+            continue;
+        }
+        return true;
+    }
+    true
+}
+
+/// Classify the recorded dispatch at `index` and return its encoding
+/// decision with the capped lookahead that produced it. Only a
+/// run-start work-bearing dispatch can classify `Concurrent`; every
+/// other position (mid-run, zero-group, non-dispatch, out of range)
+/// is `Serial` with lookahead 0. Pure: no counter or log side effect
+/// (see [`note_concurrent_dispatch_run`]).
+fn classify_concurrent_dispatch_run(
+    commands: &[GraphicsCommand],
+    index: usize,
+    threshold: usize,
+) -> (DispatchRunEncoding, usize) {
+    let Some(command) = commands.get(index) else {
+        return (DispatchRunEncoding::Serial, 0);
+    };
+    if !dispatch_command_asks_for_work(command) || !dispatch_run_starts_at(commands, index) {
+        return (DispatchRunEncoding::Serial, 0);
+    }
+    let lookahead = dispatch_run_lookahead(commands, index, threshold);
+    (dispatch_run_encoding(lookahead, threshold), lookahead)
+}
+
+/// Count work-bearing dispatches in one indirect expansion's
+/// materialized args, capped at the threshold (at least 1). Expanded
+/// records are consecutive by construction — no recorded command can
+/// intervene — and zero-group records are transparent, mirroring
+/// [`dispatch_run_lookahead`] with no run breaker inside the call.
+fn indirect_dispatch_run_lookahead(args: &[[u32; 3]], threshold: usize) -> usize {
+    let cap = threshold.max(1);
+    let mut count = 0usize;
+    for groups in args {
+        if dispatch_args_ask_for_work(groups) {
+            count += 1;
+            if count >= cap {
+                return count;
+            }
+        }
+    }
+    count
+}
+
+/// Record one concurrent-eligible run: bump the process counter (the
+/// per-run evidence record) and emit its sampled line (first eligible
+/// run and every 120th, the `submit_sync_log_sample` shape). The line
+/// states plainly that execution is unchanged: classification selects
+/// the encoding a future executor must use; it runs no dispatch.
+fn note_concurrent_dispatch_run(list: GraphicsHandle, lookahead: usize, threshold: usize) {
+    let total = CONCURRENT_DISPATCH_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if let Some(n) = submit_sync_log_sample(&CONCURRENT_DISPATCH_RUN_LOG_COUNT) {
+        eprintln!(
+            "[compute-dispatch-concurrent-run] count={n} list={list:?} lookahead={lookahead} threshold={threshold} encoding=concurrent-eligible total_runs={total}; recorded barriers still apply in order and counted-drop execution is unchanged (no compute executor in-tree)"
+        );
     }
 }
 
@@ -335,6 +548,16 @@ impl GraphicsContext {
     #[allow(dead_code)] // reporting/test API; no production caller yet
     pub(crate) fn dropped_bvh_builder_group_count() -> u64 {
         DROPPED_BVH_BUILDER_GROUPS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many dispatch runs classification has found
+    /// concurrent-eligible (>= the lookahead threshold, see
+    /// `classify_concurrent_dispatch_run`) so far in this process.
+    /// Eligibility only: dispatches remain counted drops until a
+    /// compute executor exists.
+    #[allow(dead_code)] // reporting/test API; no production caller yet
+    pub(crate) fn concurrent_dispatch_run_count() -> u64 {
+        CONCURRENT_DISPATCH_RUNS.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Source resource a filled descriptor views, if any. Null, sampler and
@@ -664,9 +887,10 @@ impl GraphicsContext {
     ///   per checked slot);
     /// - first observation: the live record is learned against the
     ///   slot's current host descriptor;
-    /// - changed: the heap's `revision` and `guest_write_epoch`
-    ///   advance (invalidating revision/epoch-keyed caches and syncing
-    ///   `bindings.table_revisions`), the mirror record is replaced,
+    /// - changed and resolved: the heap's `revision` and
+    ///   `guest_write_epoch` advance (invalidating revision/epoch-keyed
+    ///   caches and syncing `bindings.table_revisions`), the mirror
+    ///   record is replaced,
     ///   and the slot is re-resolved by verbatim copy: when the new
     ///   bytes exactly match a mirrored record of another slot (in
     ///   this heap or any other) whose guest bytes still read back
@@ -682,6 +906,11 @@ impl GraphicsContext {
     ///   invalidation lands): decoding title-constructed hardware
     ///   records needs a format decoder Xenora does not have in-tree,
     ///   which stays a documented research task, not a silent guess.
+    ///   An unresolved change does not advance revision/epoch: the
+    ///   host slot is unchanged, so a per-draw bump would only churn
+    ///   caches that re-resolve the identical stale slot, and the
+    ///   unsettled mirror record would re-report the same change at
+    ///   every draw. Resolution is still retried at the next draw.
     ///
     /// Cost is bounded: per bound heap, the first 16 slots plus the
     /// first 16 slots of every bound table into that heap, deduplicated
@@ -1001,10 +1230,21 @@ impl GraphicsContext {
                                 slot,
                             );
                             let _ = heap.slots.set(slot, Some(descriptor));
+                            heap.revision = heap.revision.saturating_add(1);
+                            heap.guest_write_epoch = heap.guest_write_epoch.saturating_add(1);
+                            heap_changed = true;
                         }
-                        heap.revision = heap.revision.saturating_add(1);
-                        heap.guest_write_epoch = heap.guest_write_epoch.saturating_add(1);
-                        heap_changed = true;
+                        // Unresolved (`adopted.is_none()`): the mirror
+                        // record is deliberately not settled (above), so
+                        // the same guest bytes re-enter this branch at
+                        // every draw. The host slot did not change, so
+                        // revision/epoch must not advance here: per-draw
+                        // bumps only forced `table_revisions` re-syncs
+                        // and cache re-validation that re-resolve the
+                        // identical stale host descriptor. Resolution
+                        // above still runs every draw, so a source
+                        // seeded later with these same bytes adopts on
+                        // a later draw exactly as before.
                     }
                 }
             }
@@ -1018,9 +1258,11 @@ impl GraphicsContext {
                         bindings.table_revisions[parameter] = Some(revision);
                     }
                 }
-                eprintln!(
-                    "[descriptor-remirror] heap={heap_id} guest records changed by plain stores; re-mirrored at draw/dispatch (revision={revision})"
-                );
+                if let Some(n) = submit_sync_log_sample(&DESCRIPTOR_REMIRROR_LOG_COUNT) {
+                    eprintln!(
+                        "[descriptor-remirror] count={n} heap={heap_id} guest records changed by plain stores; re-mirrored at draw/dispatch (revision={revision})"
+                    );
+                }
             }
         }
     }
@@ -2756,6 +2998,21 @@ impl GraphicsContext {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
+        // Concurrent-run classification for the expansion as one run
+        // (see `indirect_dispatch_run_lookahead`): noted once here,
+        // because the per-record recursion into the direct dispatch
+        // arm sees the `ExecuteIndirect` command at `command_index`
+        // and cannot classify the expansion there. Bounded and
+        // allocation-free over the already-materialized snapshot;
+        // expansion order, barriers outside the call, and the
+        // counted-drop execution are unchanged.
+        if matches!(kind, 2 | 105) {
+            let threshold = concurrent_dispatch_threshold();
+            let lookahead = indirect_dispatch_run_lookahead(&dispatch_args, threshold);
+            if dispatch_run_encoding(lookahead, threshold) == DispatchRunEncoding::Concurrent {
+                note_concurrent_dispatch_run(list, lookahead, threshold);
+            }
+        }
         for (index, words) in records.iter().enumerate() {
             let expanded = match kind {
                 0 => GraphicsCommand::DrawInstanced {
@@ -2908,11 +3165,30 @@ impl GraphicsContext {
     /// assert `staticThreadgroupMemoryLength <= maxThreadgroupMemoryLength`
     /// when a pipeline is prepared (Wave64 kernels allocate roughly
     /// 10–20 KB of static threadgroup memory, `lds_stamp` dominating);
-    /// do not encode `memoryBarrierWithScope` between dispatches on a
-    /// serial encoder (a documented no-op there — barriers belong to the
-    /// concurrent-dispatch/`MTLDispatchTypeConcurrent` design, and only
-    /// for aliasing slots); batch dispatches into as few command buffers
-    /// as possible instead of waiting per dispatch; and set
+    /// pick the encoder by run length: on a serial encoder a
+    /// `memoryBarrierWithScope` between dispatches is a documented
+    /// no-op, so barriers only order work on the
+    /// concurrent-dispatch/`MTLDispatchTypeConcurrent` design, and
+    /// there only for aliasing slots. The run-length decision itself
+    /// is implemented here, ahead of that encoder:
+    /// `classify_concurrent_dispatch_run` looks ahead from a run's
+    /// first work-bearing dispatch over the recorded list (recorded
+    /// `ResourceBarrier`/`UavBarrier` commands between dispatches stay
+    /// applied in order — classification never removes, inserts or
+    /// reorders them; any other command ends the run), counts
+    /// work-bearing dispatches capped at the threshold
+    /// (`XENORA_CONCURRENT_DISPATCH_THRESHOLD`, default 128), and
+    /// notes the run concurrent-eligible once
+    /// (`[compute-dispatch-concurrent-run]`, `concurrent_dispatch_run_count`);
+    /// an indirect expansion is classified the same way over its
+    /// materialized args at its expansion site. Shorter runs are
+    /// serial. This changes no execution today — dispatches stay
+    /// counted drops until item 4 lands — but when it does, a
+    /// concurrent-eligible run must be encoded with the concurrent
+    /// dispatch type on one reused encoder, keeping those recorded
+    /// barriers, and a serial run on a serial encoder; batch
+    /// dispatches into as few command buffers as possible instead of
+    /// waiting per dispatch; and set
     /// `MTLComputePipelineDescriptor.maxTotalThreadsPerThreadgroup = 64`
     /// for Wave64 pipelines.
     fn phoenix_v36_apply_dispatch(
@@ -3076,6 +3352,37 @@ impl GraphicsContext {
                 group_count_y,
                 group_count_z,
             } => {
+                // Concurrent-run classification (see
+                // `classify_concurrent_dispatch_run`): at a run's first
+                // work-bearing dispatch, look ahead over the recorded
+                // list — barriers between dispatches stay recorded
+                // commands applied in order below, this only decides
+                // the encoding a future executor must pick and notes
+                // eligible runs once. Indirect-expanded dispatches
+                // reach this arm with the `ExecuteIndirect` command at
+                // `command_index`, so they classify `Serial` here and
+                // are noted at their expansion site instead. The scan
+                // is bounded (threshold-capped, no allocation) and the
+                // borrow ends before the apply call.
+                if dispatch_args_ask_for_work(&[*group_count_x, *group_count_y, *group_count_z]) {
+                    let threshold = concurrent_dispatch_threshold();
+                    let (encoding, lookahead) = self
+                        .command_lists
+                        .get(&ctx.list)
+                        .map_or(
+                            (DispatchRunEncoding::Serial, 0),
+                            |recorded| {
+                                classify_concurrent_dispatch_run(
+                                    &recorded.commands,
+                                    command_index,
+                                    threshold,
+                                )
+                            },
+                        );
+                    if encoding == DispatchRunEncoding::Concurrent {
+                        note_concurrent_dispatch_run(ctx.list, lookahead, threshold);
+                    }
+                }
                 Self::phoenix_v36_apply_dispatch(
                     ctx,
                     *pipeline,
@@ -5601,6 +5908,146 @@ mod root_binding_tests {
         assert_eq!(g.descriptor_heap_guest_epoch(src), Some(0));
     }
 
+    /// An unresolved plain-store change (bytes matching no mirrored
+    /// source and parsing as no console record) must not churn the
+    /// heap revision/epoch on every draw: the mirror record is not
+    /// settled, so the same bytes re-enter the changed branch each
+    /// draw, but the host slot is unchanged and resolution is still
+    /// retried each draw — a source seeded later with the same bytes
+    /// adopts, with exactly one revision advance at adoption.
+    #[test]
+    fn unresolved_plain_store_change_does_not_churn_revision() {
+        use crate::memory::MemoryPermissions;
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let mut texture = |g: &mut GraphicsContext| {
+            g.create_committed_resource(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Texture2D,
+                    width: 64,
+                    height: 64,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: true,
+                },
+                ResourceStates::COMMON,
+                None,
+            )
+            .unwrap()
+        };
+        let tex_a = texture(&mut g);
+        let tex_b = texture(&mut g);
+        let src = g
+            .create_com_descriptor_heap_at(device, 0, 4, true, Some(0x20_000))
+            .unwrap();
+        let dst = g
+            .create_com_descriptor_heap_at(device, 0, 4, true, Some(0x21_000))
+            .unwrap();
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x20_000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(0x21_000, 0x2000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let srv = ShaderResourceViewDesc {
+            format: 28,
+            view_dimension: SrvDimension::Texture2D,
+            most_detailed_mip: 0,
+            mip_levels: 1,
+        };
+        // Destination slot 0: device-created SRV(tex_b) over stale
+        // guest bytes, learned against its host descriptor on the
+        // first pass.
+        memory.write_bytes(0x21_000, &[0x5au8; 32]).unwrap();
+        g.create_shader_resource_view(
+            tex_b,
+            &srv,
+            g.cpu_descriptor_handle_for_heap_start(dst).unwrap(),
+        )
+        .unwrap();
+        let mut bindings_for = |g: &GraphicsContext, heap: GraphicsHandle| {
+            let mut bindings = TableBindings::default();
+            bindings.srv_heap = Some(heap.id);
+            bindings.tables[0] = Some(g.gpu_descriptor_handle_for_heap_start(heap).unwrap());
+            bindings.table_revisions[0] = Some(g.descriptor_heap_revision(heap).unwrap());
+            bindings
+        };
+        let mut dst_bindings = bindings_for(&g, dst);
+        g.remirror_bound_descriptor_tables(&mut dst_bindings, &memory);
+        let revision_after_learn = g.descriptor_heap_revision(dst).unwrap();
+        let epoch_after_learn = g.descriptor_heap_guest_epoch(dst);
+        // Plain-store bytes no mirrored source holds and that parse as
+        // neither CBV (dword3 != 0x2403C) nor SRV/buffer-SRV: repeated
+        // draws retry resolution but must not advance revision/epoch.
+        let junk = [0x6bu8; 32];
+        memory.write_bytes(0x21_000, &junk).unwrap();
+        for _ in 0..3 {
+            g.remirror_bound_descriptor_tables(&mut dst_bindings, &memory);
+        }
+        assert_eq!(
+            g.descriptor_heap_revision(dst).unwrap(),
+            revision_after_learn,
+            "unresolved change must not churn revision per draw"
+        );
+        assert_eq!(g.descriptor_heap_guest_epoch(dst), epoch_after_learn);
+        let resolved = g
+            .resolve_table(
+                &dst_bindings,
+                RequiredTableBinding {
+                    parameter: 0,
+                    descriptor_offset: 0,
+                },
+                Some(dst.id),
+            )
+            .unwrap();
+        assert!(
+            matches!(resolved, Descriptor::Srv { resource, .. } if resource == tex_b),
+            "stale host slot stands while unresolved: {resolved:?}"
+        );
+        // Seed a source holding the SAME bytes (correctness guard: the
+        // retry above must not have skipped resolution permanently).
+        memory.write_bytes(0x20_000, &junk).unwrap();
+        g.create_shader_resource_view(
+            tex_a,
+            &srv,
+            g.cpu_descriptor_handle_for_heap_start(src).unwrap(),
+        )
+        .unwrap();
+        let mut src_bindings = bindings_for(&g, src);
+        g.remirror_bound_descriptor_tables(&mut src_bindings, &memory);
+        g.remirror_bound_descriptor_tables(&mut dst_bindings, &memory);
+        let resolved = g
+            .resolve_table(
+                &dst_bindings,
+                RequiredTableBinding {
+                    parameter: 0,
+                    descriptor_offset: 0,
+                },
+                Some(dst.id),
+            )
+            .unwrap();
+        assert!(
+            matches!(resolved, Descriptor::Srv { resource, .. } if resource == tex_a),
+            "same-bytes retry must adopt once a source exists: {resolved:?}"
+        );
+        assert_eq!(
+            g.descriptor_heap_revision(dst).unwrap(),
+            revision_after_learn + 1
+        );
+        assert_eq!(
+            g.descriptor_heap_guest_epoch(dst),
+            epoch_after_learn.map(|epoch| epoch + 1)
+        );
+        // Settled: further draws advance nothing again.
+        g.remirror_bound_descriptor_tables(&mut dst_bindings, &memory);
+        assert_eq!(
+            g.descriptor_heap_revision(dst).unwrap(),
+            revision_after_learn + 1
+        );
+    }
+
     /// A plain-store copy of a record *within* one heap must resolve too:
     /// building a bound table by copying a record from another slot
     /// of the same shader-visible heap is the common shape, and the
@@ -5877,7 +6324,9 @@ mod root_binding_tests {
             matches!(resolve_dst(&g, &dst_bindings), Descriptor::Srv { resource, .. } if resource == tex_b),
             "stale host slot is kept on resolution failure"
         );
-        assert_eq!(g.descriptor_heap_revision(dst).unwrap(), 2);
+        // Unresolved changes do not advance revision (host slot is
+        // unchanged); only the initial learn bumped it (0 -> 1).
+        assert_eq!(g.descriptor_heap_revision(dst).unwrap(), 1);
 
         // Seed record B at a source slot (device create + learn pass).
         let src = g
@@ -5903,10 +6352,10 @@ mod root_binding_tests {
             Some(&record_b),
             "successful resolution settles record B"
         );
-        assert_eq!(g.descriptor_heap_revision(dst).unwrap(), 3);
+        assert_eq!(g.descriptor_heap_revision(dst).unwrap(), 2);
         // Settled: a further pass over unchanged bytes changes nothing.
         g.remirror_bound_descriptor_tables(&mut dst_bindings, &memory);
-        assert_eq!(g.descriptor_heap_revision(dst).unwrap(), 3);
+        assert_eq!(g.descriptor_heap_revision(dst).unwrap(), 2);
     }
 
     /// Xenora-private buffer-SRV record parsing (wr107 shape): literal
@@ -6592,6 +7041,237 @@ mod dispatch_counted_drop_tests {
     #[test]
     fn guest_compute_flag_is_a_stable_singleton_read() {
         assert_eq!(guest_compute_enabled(), guest_compute_enabled());
+    }
+
+    /// Threshold parsing: absent/empty/unparseable keep the default
+    /// 128; a decimal value (trimmed) wins, including the deliberate
+    /// always-concurrent 0. Pure — no env singleton touched.
+    #[test]
+    fn concurrent_dispatch_threshold_parse_defaults_and_overrides() {
+        assert_eq!(parse_concurrent_dispatch_threshold(None), 128);
+        assert_eq!(parse_concurrent_dispatch_threshold(Some("")), 128);
+        assert_eq!(parse_concurrent_dispatch_threshold(Some("abc")), 128);
+        assert_eq!(parse_concurrent_dispatch_threshold(Some("-1")), 128);
+        assert_eq!(
+            parse_concurrent_dispatch_threshold(Some("99999999999999999999999999")),
+            128
+        );
+        assert_eq!(parse_concurrent_dispatch_threshold(Some("128")), 128);
+        assert_eq!(parse_concurrent_dispatch_threshold(Some(" 64 ")), 64);
+        assert_eq!(parse_concurrent_dispatch_threshold(Some("0")), 0);
+        assert_eq!(
+            DEFAULT_CONCURRENT_DISPATCH_THRESHOLD, 128,
+            "pinned default the WinMac-shaped lookahead uses"
+        );
+    }
+
+    #[test]
+    fn concurrent_dispatch_threshold_is_a_stable_singleton_read() {
+        assert_eq!(
+            concurrent_dispatch_threshold(),
+            concurrent_dispatch_threshold()
+        );
+    }
+
+    /// The eligibility boundary: at-or-above threshold qualifies, one
+    /// below does not, threshold 0 qualifies any work-bearing run,
+    /// and a zero lookahead never qualifies.
+    #[test]
+    fn dispatch_run_encoding_threshold_boundary() {
+        assert_eq!(
+            dispatch_run_encoding(128, 128),
+            DispatchRunEncoding::Concurrent
+        );
+        assert_eq!(dispatch_run_encoding(127, 128), DispatchRunEncoding::Serial);
+        assert_eq!(
+            dispatch_run_encoding(129, 128),
+            DispatchRunEncoding::Concurrent
+        );
+        assert_eq!(dispatch_run_encoding(1, 0), DispatchRunEncoding::Concurrent);
+        assert_eq!(dispatch_run_encoding(0, 0), DispatchRunEncoding::Serial);
+        assert_eq!(dispatch_run_encoding(0, 128), DispatchRunEncoding::Serial);
+        assert_eq!(dispatch_run_encoding(1, 1), DispatchRunEncoding::Concurrent);
+    }
+
+    fn lookahead_fixture_commands() -> (GraphicsHandle, Vec<GraphicsCommand>) {
+        let pipeline = GraphicsHandle {
+            id: 7,
+            generation: 0,
+        };
+        let dispatch = |x: u32, y: u32, z: u32| GraphicsCommand::Dispatch {
+            pipeline,
+            group_count_x: x,
+            group_count_y: y,
+            group_count_z: z,
+        };
+        (
+            pipeline,
+            vec![
+                dispatch(1, 1, 1), // 0: work
+                GraphicsCommand::UavBarrier { resource: None }, // 1: transparent
+                dispatch(0, 1, 1),                               // 2: zero-group, transparent
+                GraphicsCommand::ResourceBarrier {
+                    resource: pipeline,
+                    before: ResourceStates::COMMON,
+                    after: ResourceStates::COMMON,
+                }, // 3: transparent
+                dispatch(2, 1, 1), // 4: work
+                GraphicsCommand::SetViewport {
+                    width: 1,
+                    height: 1,
+                }, // 5: run breaker
+                dispatch(3, 1, 1), // 6: work, next run
+            ],
+        )
+    }
+
+    /// Forward lookahead: transparent barriers and zero-group
+    /// dispatches are skipped (not counted), the first breaker ends
+    /// the run, and the count stops at the threshold cap.
+    #[test]
+    fn dispatch_run_lookahead_skips_transparent_and_stops_at_breaker() {
+        let (_pipeline, commands) = lookahead_fixture_commands();
+        assert_eq!(dispatch_run_lookahead(&commands, 0, 128), 2);
+        assert_eq!(dispatch_run_lookahead(&commands, 4, 128), 1);
+        assert_eq!(dispatch_run_lookahead(&commands, 6, 128), 1);
+        // A breaker at the start counts nothing; out of range neither.
+        assert_eq!(dispatch_run_lookahead(&commands, 5, 128), 0);
+        assert_eq!(dispatch_run_lookahead(&commands, 99, 128), 0);
+        // Capped at the threshold: two work dispatches exist, cap 1.
+        assert_eq!(dispatch_run_lookahead(&commands, 0, 1), 1);
+        // Threshold 0 still caps the scan at one dispatch.
+        assert_eq!(dispatch_run_lookahead(&commands, 0, 0), 1);
+        // Barrier-only tail after one dispatch.
+        let (_p, tail) = lookahead_fixture_commands();
+        let tail = &tail[..2];
+        assert_eq!(dispatch_run_lookahead(tail, 0, 128), 1);
+    }
+
+    /// Run-start detection and the combined classification: only the
+    /// first work-bearing dispatch of a run classifies, mid-run and
+    /// zero-group positions stay serial with no lookahead.
+    #[test]
+    fn dispatch_run_start_and_classify_only_at_run_start() {
+        let (pipeline, commands) = lookahead_fixture_commands();
+        assert!(dispatch_run_starts_at(&commands, 0));
+        // Index 2 is a zero-group dispatch after a work dispatch and a
+        // barrier: mid-run.
+        assert!(!dispatch_run_starts_at(&commands, 2));
+        // Index 4 directly follows transparent commands back to the
+        // work dispatch at 0: mid-run.
+        assert!(!dispatch_run_starts_at(&commands, 4));
+        // Index 6 follows a breaker: a new run start.
+        assert!(dispatch_run_starts_at(&commands, 6));
+        assert_eq!(
+            classify_concurrent_dispatch_run(&commands, 0, 2),
+            (DispatchRunEncoding::Concurrent, 2)
+        );
+        assert_eq!(
+            classify_concurrent_dispatch_run(&commands, 0, 3),
+            (DispatchRunEncoding::Serial, 2)
+        );
+        assert_eq!(
+            classify_concurrent_dispatch_run(&commands, 4, 1),
+            (DispatchRunEncoding::Serial, 0),
+            "mid-run dispatch never re-classifies the run"
+        );
+        assert_eq!(
+            classify_concurrent_dispatch_run(&commands, 2, 1),
+            (DispatchRunEncoding::Serial, 0),
+            "zero-group dispatch asks for no work"
+        );
+        assert_eq!(
+            classify_concurrent_dispatch_run(&commands, 5, 1),
+            (DispatchRunEncoding::Serial, 0)
+        );
+        assert_eq!(
+            classify_concurrent_dispatch_run(&commands, 99, 1),
+            (DispatchRunEncoding::Serial, 0)
+        );
+        // A barrier before any dispatch does not suppress run start.
+        let barrier_first = vec![
+            GraphicsCommand::UavBarrier { resource: None },
+            GraphicsCommand::Dispatch {
+                pipeline,
+                group_count_x: 1,
+                group_count_y: 1,
+                group_count_z: 1,
+            },
+        ];
+        assert!(dispatch_run_starts_at(&barrier_first, 1));
+        assert_eq!(
+            classify_concurrent_dispatch_run(&barrier_first, 1, 1),
+            (DispatchRunEncoding::Concurrent, 1)
+        );
+    }
+
+    /// The default-threshold boundary over a recorded-shape list:
+    /// exactly 128 consecutive work dispatches classify concurrent at
+    /// the default; 127 stay serial.
+    #[test]
+    fn concurrent_run_at_default_threshold_boundary() {
+        let pipeline = GraphicsHandle {
+            id: 8,
+            generation: 0,
+        };
+        let run = |n: usize| -> Vec<GraphicsCommand> {
+            (0..n)
+                .map(|_| GraphicsCommand::Dispatch {
+                    pipeline,
+                    group_count_x: 1,
+                    group_count_y: 1,
+                    group_count_z: 1,
+                })
+                .collect()
+        };
+        let at = run(DEFAULT_CONCURRENT_DISPATCH_THRESHOLD);
+        assert_eq!(
+            classify_concurrent_dispatch_run(&at, 0, DEFAULT_CONCURRENT_DISPATCH_THRESHOLD),
+            (DispatchRunEncoding::Concurrent, 128)
+        );
+        let below = run(DEFAULT_CONCURRENT_DISPATCH_THRESHOLD - 1);
+        assert_eq!(
+            classify_concurrent_dispatch_run(&below, 0, DEFAULT_CONCURRENT_DISPATCH_THRESHOLD),
+            (DispatchRunEncoding::Serial, 127)
+        );
+        // The scan stops at the cap even when the run continues past it.
+        let above = run(200);
+        assert_eq!(dispatch_run_lookahead(&above, 0, 128), 128);
+    }
+
+    /// Indirect lookahead over materialized args: zero-group records
+    /// are transparent, the count caps at the threshold.
+    #[test]
+    fn indirect_dispatch_run_lookahead_counts_work_bearing_capped() {
+        let args = [[1, 1, 1], [2, 2, 2], [0, 0, 0], [3, 3, 3]];
+        assert_eq!(indirect_dispatch_run_lookahead(&args, 128), 3);
+        assert_eq!(indirect_dispatch_run_lookahead(&args, 2), 2);
+        assert_eq!(indirect_dispatch_run_lookahead(&args, 0), 1);
+        assert_eq!(indirect_dispatch_run_lookahead(&[], 128), 0);
+        assert_eq!(
+            dispatch_run_encoding(
+                indirect_dispatch_run_lookahead(&args, 3),
+                3
+            ),
+            DispatchRunEncoding::Concurrent
+        );
+    }
+
+    /// The note helper is the sole toucher of the concurrent-run
+    /// counter in the test suite (kept in this one test so the delta
+    /// cannot race another note). It moves only that counter.
+    #[test]
+    fn concurrent_dispatch_run_note_increments_run_counter() {
+        let before = GraphicsContext::concurrent_dispatch_run_count();
+        note_concurrent_dispatch_run(
+            GraphicsHandle {
+                id: 9,
+                generation: 0,
+            },
+            128,
+            128,
+        );
+        assert_eq!(GraphicsContext::concurrent_dispatch_run_count(), before + 1);
     }
 }
 

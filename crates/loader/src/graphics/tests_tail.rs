@@ -2805,12 +2805,16 @@ fn phoenix_v36_4_clear_pixels(
             resource.data.copy_from_slice(&pixels);
         }
         resource.phoenix_v36_4_clear_epoch = resource.phoenix_v36_4_clear_epoch.saturating_add(1);
-        eprintln!(
-            "[PHOENIX-V36.4-DISPLAY-CLEAR] target={:?} state={:#x} backing={base:#x} bytes={} rgba={color:?}; scoped attachment access",
-            resource.handle,
-            resource.state.0,
-            resource.data.len()
-        );
+        static DISPLAY_CLEAR_LOG_COUNT: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        if submit_sync_log_sample(&DISPLAY_CLEAR_LOG_COUNT).is_some() {
+            eprintln!(
+                "[PHOENIX-V36.4-DISPLAY-CLEAR] target={:?} state={:#x} backing={base:#x} bytes={} rgba={color:?}; scoped attachment access",
+                resource.handle,
+                resource.state.0,
+                resource.data.len()
+            );
+        }
         // Preserve the original logical state after this scoped operation.
         // No fabricated draw, rendered epoch, present, or fence completion.
     } else {

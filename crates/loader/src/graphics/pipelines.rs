@@ -285,7 +285,36 @@ impl PipelineRegistry {
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         value.msl.hash(&mut hash);
         value.uses_textures.hash(&mut hash);
-        value.prepared_desc.hash(&mut hash);
+        // The runner's V44/V36 compilers store the identical `Arc<str>`
+        // allocation in both `msl` and `prepared_desc.msl`. Hashing the
+        // descriptor wholesale therefore re-hashed the full MSL source a
+        // second time on every intern (tens of thousands of prewarm
+        // compiles). When the descriptor's MSL is that same allocation it
+        // is already covered by the `value.msl` hash above, so hash only
+        // the descriptor's remaining fields (in declaration order, with
+        // the `Some` discriminant the derived `Option` hash would have
+        // written). A distinct descriptor allocation is hashed in full,
+        // preserving the derived-hash equality relation up to the
+        // allocation-shape split noted below: two content-identical
+        // values whose descriptor/compiled MSL allocations differ in
+        // sharing shape can land on different keys and simply miss dedup
+        // (a duplicated intern entry, never a wrong merge -- the full
+        // equality check below still guards every hit).
+        match &value.prepared_desc {
+            None => false.hash(&mut hash),
+            Some(desc) => {
+                true.hash(&mut hash);
+                if !Arc::ptr_eq(&desc.msl, &value.msl) {
+                    desc.msl.hash(&mut hash);
+                }
+                desc.expected_fragment_slots.hash(&mut hash);
+                desc.entries.hash(&mut hash);
+                desc.color_formats.hash(&mut hash);
+                desc.depth_format.hash(&mut hash);
+                desc.sample_count.hash(&mut hash);
+                desc.attachments.hash(&mut hash);
+            }
+        }
         let key = hash.finish();
         if let Some((weak, _)) = self.shared.get(&key)
             && let Some(old) = weak.upgrade()
@@ -347,6 +376,46 @@ impl PipelineRegistry {
 
     fn get_mut(&mut self, handle: &GraphicsHandle) -> Option<&mut Rdna2PipelineEntry> {
         self.entries.get_mut(handle).map(Arc::make_mut)
+    }
+
+    /// Cache a draw-time rebuilt compiled pipeline (see
+    /// `phoenix_v36_draw_pulling`) back into the registry entry it was
+    /// rebuilt for, identified by the entry allocation's address (the
+    /// draw path holds only the cloned `Arc<Rdna2PipelineEntry>` from a
+    /// snapshot, never the handle). Returns false without touching
+    /// anything when no live entry matches (destroyed meanwhile).
+    /// The rebuilt value is interned like any creation compile, and
+    /// the prepared-state charge mirrors `insert`'s, so the
+    /// present-boundary release accounting stays consistent. The
+    /// caller bumps the pipelines version afterwards so snapshot
+    /// caches stop serving the pre-rebuild entry.
+    fn store_rebuilt_compiled(
+        &mut self,
+        entry_ptr: *const Rdna2PipelineEntry,
+        rebuilt: CompiledRdna2Pipeline,
+    ) -> bool {
+        let Some(handle) = self
+            .entries
+            .iter()
+            .find(|(_, e)| std::ptr::eq(Arc::as_ptr(e), entry_ptr))
+            .map(|(handle, _)| *handle)
+        else {
+            return false;
+        };
+        let charge_entry = self.entries[&handle].abi.is_some() || rebuilt.can_reprepare();
+        let interned = self.intern(rebuilt);
+        if interned.prepared.is_some() && charge_entry {
+            self.prepared_bytes = self
+                .prepared_bytes
+                .saturating_add(interned.msl.len().max(16384));
+        }
+        match self.get_mut(&handle) {
+            Some(slot) => {
+                slot.compiled = Some(interned);
+                true
+            }
+            None => false,
+        }
     }
 }
 
@@ -1435,9 +1504,13 @@ impl GraphicsContext {
                 }
                 let _ = r;
             } else {
-                eprintln!(
-                    "[PHOENIX-V36.8-OM-MSAATARGET] target={h:?} fmt={fmt} recorded; execution admission decides support"
-                );
+                static OM_MSAA_TARGET_LOG_COUNT: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                if submit_sync_log_sample(&OM_MSAA_TARGET_LOG_COUNT).is_some() {
+                    eprintln!(
+                        "[PHOENIX-V36.8-OM-MSAATARGET] target={h:?} fmt={fmt} recorded; execution admission decides support"
+                    );
+                }
             }
             self.command_lists.get_mut(&list).unwrap().commands.push(
                 GraphicsCommand::SetRenderTargets {
@@ -2454,6 +2527,16 @@ impl GraphicsContext {
             })?;
             if rebuilt.msl != compiled.msl || rebuilt.prepared.is_none() {
                 return Err(GraphicsError::InvalidDescriptor);
+            }
+            // Cache the rebuild in the registry entry: discarding it
+            // re-ran the full compiler callback on every subsequent
+            // draw until the next present-boundary release. A miss
+            // (entry destroyed meanwhile) only loses the caching.
+            if self.rdna2_pipelines.store_rebuilt_compiled(
+                entry as *const Rdna2PipelineEntry,
+                rebuilt.clone(),
+            ) {
+                self.bump_rdna2_pipelines_version();
             }
             &rebuilt
         } else {
@@ -3815,6 +3898,96 @@ mod pipeline_snapshot_tests {
         let held = registry.intern(compiled(format!("{:08}{padding}", 2099)));
         let again = registry.intern(compiled(format!("{:08}{padding}", 2099)));
         assert!(Arc::ptr_eq(&held, &again));
+    }
+
+    #[test]
+    fn intern_dedups_prepared_desc_sharing_the_msl_arc() {
+        fn with_desc(
+            msl: Arc<str>,
+            sample_count: u32,
+        ) -> CompiledRdna2Pipeline {
+            let mut desc =
+                xenora_metal::PreparedPipelineDesc::single_rgba8(msl.clone(), "vs_main", "ps_main");
+            desc.sample_count = sample_count;
+            CompiledRdna2Pipeline {
+                msl,
+                uses_textures: false,
+                prepared: None,
+                prepared_desc: Some(desc),
+            }
+        }
+        let mut registry = PipelineRegistry::default();
+        // Runner-compiler shape: descriptor and compiled pipeline share
+        // one MSL allocation. The shared-Arc hash path must still dedup
+        // a content-identical repeat (same key, full equality hit).
+        let msl: Arc<str> = Arc::from("shared-msl-source");
+        let first = registry.intern(with_desc(Arc::clone(&msl), 1));
+        let again = registry.intern(with_desc(Arc::clone(&msl), 1));
+        assert!(Arc::ptr_eq(&first, &again));
+        // A descriptor differing in a hashed field (sample count) must
+        // not merge into the first entry.
+        let merged = registry.intern(with_desc(Arc::clone(&msl), 4));
+        assert!(!Arc::ptr_eq(&first, &merged));
+        assert_eq!(merged.prepared_desc.as_ref().unwrap().sample_count, 4);
+        // Content-identical repeat of the distinct descriptor dedups.
+        let merged_again = registry.intern(with_desc(msl, 4));
+        assert!(Arc::ptr_eq(&merged, &merged_again));
+    }
+
+    #[test]
+    fn store_rebuilt_compiled_caches_into_the_live_entry_only() {
+        let mut registry = PipelineRegistry::default();
+        let handle = GraphicsHandle {
+            id: 7,
+            generation: 0,
+        };
+        registry.insert(
+            handle,
+            Rdna2PipelineEntry {
+                phoenix_v44: None,
+                device: GraphicsHandle {
+                    id: 1,
+                    generation: 0,
+                },
+                compiled: Some(CompiledRdna2Pipeline {
+                    msl: Arc::from("msl"),
+                    uses_textures: false,
+                    prepared: None,
+                    prepared_desc: None,
+                }),
+                abi: None,
+                phoenix_v27_roots: None,
+                phoenix_v36_graphics: None,
+            },
+        );
+        let entry_ptr = Arc::as_ptr(&registry.entries[&handle]);
+        let rebuilt = CompiledRdna2Pipeline {
+            msl: Arc::from("msl"),
+            uses_textures: false,
+            prepared: Some(Arc::new(0x44u32)),
+            prepared_desc: None,
+        };
+        // Unknown entry: nothing stored, no panic.
+        let stray = CompiledRdna2Pipeline {
+            ..rebuilt.clone()
+        };
+        assert!(!registry.store_rebuilt_compiled(
+            std::ptr::null::<Rdna2PipelineEntry>(),
+            stray,
+        ));
+        assert!(registry.entries[&handle].compiled.as_ref().unwrap().prepared.is_none());
+
+        assert!(registry.store_rebuilt_compiled(entry_ptr, rebuilt.clone()));
+        let stored = Arc::clone(
+            registry.entries[&handle]
+                .compiled
+                .as_ref()
+                .expect("stored compiled"),
+        );
+        assert!(stored.prepared.is_some(), "rebuild must be cached for later draws");
+        // The stored value is the interned Arc a repeat compile returns.
+        let reinterned = registry.intern(rebuilt);
+        assert!(Arc::ptr_eq(&stored, &reinterned));
     }
 
     #[test]

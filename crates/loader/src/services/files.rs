@@ -45,17 +45,32 @@ const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 const CVIII_NO_BUFFERING: u32 = 0x2000_0000;
 const CVIII_SECTOR: u64 = 4096;
 
-// ---- Opt-in host-backed persistence for one guest subtree ----
+// ---- Host-backed persistence for one guest subtree ----
 //
-// When `XENORA_GUEST_DRIVE_ROOT` names an absolute host directory, files
-// a guest writes under `C:\data\7952987A\` on the synthetic drive also
-// persist to `<root>/data/7952987A/` on the host, mirroring the
-// `XENORA_SAVE_ROOT` pattern of `xgamesave.rs`: an unset or non-absolute
-// value disables the feature entirely and the drive stays purely
-// in-memory, exactly as before. Today only that one subtree (the guest
-// Win32 settings file lives there) is persisted; every other guest path
-// keeps the ephemeral behaviour, so enabling the variable cannot leak
-// other synthetic files onto the host.
+// Files a guest writes under `C:\data\7952987A\` on the synthetic drive
+// persist to `<root>/data/7952987A/` on the host, where the root is
+// selected as follows (`guest_drive_root_resolved`):
+//
+// - `XENORA_GUEST_DRIVE_ROOT` set to an absolute path: that path.
+// - `XENORA_GUEST_DRIVE_ROOT` set to an empty or non-absolute value: no
+//   persistence at all (an explicit opt-out; the drive stays purely
+//   in-memory, exactly as before this slice).
+// - `XENORA_GUEST_DRIVE_ROOT` unset: the same root the XGameSave store
+//   defaults to, `~/Documents/Rockstar Games/GTA VI/saves` (see
+//   `documents_save_root` in `xgamesave.rs`), when `HOME` is absolute;
+//   with no usable `HOME` there is no default and persistence stays off
+//   rather than landing in a per-run temporary directory that could
+//   never be found again. The guest-drive root is independent of
+//   `XENORA_SAVE_ROOT`: set `XENORA_GUEST_DRIVE_ROOT` explicitly to
+//   colocate the two stores under a custom root.
+//
+// Default-on matters: this subtree holds the title's settings file
+// (brightness/legal/subtitle choices), and a launch that never sets the
+// environment variable previously lost those choices at exit while
+// XGameSave containers under the same `saves/` root persisted.
+// Today only that one subtree is persisted; every other guest path
+// keeps the ephemeral behaviour, so the default cannot leak other
+// synthetic files onto the host.
 //
 // Writes go through on each successful Win32 `WriteFile` and CRT
 // `drive_write`, and again on `FlushFileBuffers`; a host file left by an
@@ -73,15 +88,51 @@ const PERSISTED_GUEST_DIR: &str = "data\\7952987a";
 const PERSISTED_GUEST_PREFIX: &str = "data\\7952987a\\";
 static GUEST_DRIVE_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-/// The host root `value` selects, mirroring `XGameSaves::default`: only
-/// an absolute path counts; anything else is no persistence at all.
+/// The host root an explicit `XENORA_GUEST_DRIVE_ROOT` value selects:
+/// only an absolute path counts; anything else (including an empty
+/// value) is no persistence at all. An explicitly set but invalid
+/// value is an opt-out, not a fall-through to the default below.
 fn guest_drive_root_from_var(value: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
     let path = std::path::PathBuf::from(value?);
     path.is_absolute().then_some(path)
 }
 
+/// Default persistent guest-drive root: `~/Documents/Rockstar Games/
+/// GTA VI/saves` when `HOME` is absolute, else `None`. Mirrors
+/// `documents_save_root` in `xgamesave.rs` exactly, so guest settings
+/// (`<root>/data/7952987A/settings.ini`) persist under the same `saves/`
+/// root as the XGameSave containers, inside the one title folder.
+fn documents_guest_drive_root(home: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
+    let home = std::path::PathBuf::from(home?);
+    home.is_absolute().then(|| {
+        home.join("Documents")
+            .join("Rockstar Games")
+            .join("GTA VI")
+            .join("saves")
+    })
+}
+
+/// Resolve the guest-drive root from the two environment inputs: an
+/// explicitly set `XENORA_GUEST_DRIVE_ROOT` decides on its own
+/// (absolute selects it, anything else disables persistence), while an
+/// unset variable falls back to the Documents default for `home`.
+/// Pure, so the selection rules are unit-testable without mutating the
+/// process environment.
+fn guest_drive_root_resolved(
+    guest_var: Option<std::ffi::OsString>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<std::path::PathBuf> {
+    match guest_var {
+        Some(value) => guest_drive_root_from_var(Some(value)),
+        None => documents_guest_drive_root(home),
+    }
+}
+
 fn guest_drive_root() -> Option<std::path::PathBuf> {
-    guest_drive_root_from_var(std::env::var_os(GUEST_DRIVE_ROOT_ENV))
+    guest_drive_root_resolved(
+        std::env::var_os(GUEST_DRIVE_ROOT_ENV),
+        std::env::var_os("HOME").as_deref(),
+    )
 }
 
 /// Whether a resolved synthetic-drive key (lowercase, backslash-folded)
@@ -440,9 +491,10 @@ include!("files_parts/phoenix_tail.rs");
 mod guest_drive_persistence_tests {
     use super::super::ObjectState;
     use super::{
-        DriveEntry, MAX_BYTES, create_directory_typed, create_file_typed, flush_file_buffers_typed,
-        guest_drive_root_from_var, is_persisted_guest_key, persist_guest_file, persisted_host_path,
-        read_write_file_typed, seed_persisted_guest_file,
+        DriveEntry, MAX_BYTES, create_directory_typed, create_file_typed,
+        documents_guest_drive_root, flush_file_buffers_typed, guest_drive_root,
+        guest_drive_root_from_var, guest_drive_root_resolved, is_persisted_guest_key,
+        persist_guest_file, persisted_host_path, read_write_file_typed, seed_persisted_guest_file,
     };
     use crate::memory::{GuestMemory, MemoryPermissions};
     use crate::services::{MockClock, ServicesState};
@@ -489,6 +541,15 @@ mod guest_drive_persistence_tests {
             }
             Self(previous)
         }
+
+        fn unset() -> Self {
+            let previous = std::env::var_os("XENORA_GUEST_DRIVE_ROOT");
+            // SAFETY: same ENV_LOCK discipline as `set`.
+            unsafe {
+                std::env::remove_var("XENORA_GUEST_DRIVE_ROOT");
+            }
+            Self(previous)
+        }
     }
 
     impl Drop for GuestDriveEnvGuard {
@@ -520,10 +581,11 @@ mod guest_drive_persistence_tests {
             .expect("path terminator");
     }
 
-    /// The root selection mirrors the XGameSave rule: unset, empty or
-    /// relative values select nothing (persistence stays off), and the
-    /// host mapping admits only files inside the one subtree, with no
-    /// component able to climb out of it.
+    /// The explicit-variable parse mirrors the XGameSave rule: unset,
+    /// empty or relative values select nothing here (the unset case is
+    /// resolved to the Documents default by `guest_drive_root_resolved`,
+    /// tested separately below), and the host mapping admits only files
+    /// inside the one subtree, with no component able to climb out of it.
     #[test]
     fn guest_drive_root_selection_and_host_mapping() {
         assert_eq!(guest_drive_root_from_var(None), None);
@@ -560,6 +622,128 @@ mod guest_drive_persistence_tests {
         );
         assert_eq!(persisted_host_path(root, "data\\other\\x.ini"), None);
         assert_eq!(persisted_host_path(root, "data\\7952987a"), None);
+    }
+
+    /// Root resolution: an unset `XENORA_GUEST_DRIVE_ROOT` falls back to
+    /// `~/Documents/Rockstar Games/GTA VI/saves` (the default XGameSave
+    /// root) when `HOME` is absolute, and to no persistence when it is
+    /// not. An explicitly set variable decides alone: absolute selects
+    /// it, empty/relative disables persistence outright instead of
+    /// falling through to the default.
+    #[test]
+    fn guest_drive_root_resolved_defaults_to_the_documents_title_dir() {
+        let home = std::ffi::OsStr::new("/home/tester");
+        let documents = PathBuf::from("/home/tester/Documents/Rockstar Games/GTA VI/saves");
+
+        assert_eq!(
+            documents_guest_drive_root(Some(home)),
+            Some(documents.clone())
+        );
+        assert_eq!(documents_guest_drive_root(None), None);
+        assert_eq!(
+            documents_guest_drive_root(Some(std::ffi::OsStr::new("relative/home"))),
+            None
+        );
+
+        // Unset variable: Documents default.
+        assert_eq!(
+            guest_drive_root_resolved(None, Some(home)),
+            Some(documents.clone())
+        );
+        assert_eq!(guest_drive_root_resolved(None, None), None);
+        assert_eq!(
+            guest_drive_root_resolved(None, Some(std::ffi::OsStr::new("relative/home"))),
+            None
+        );
+
+        // Absolute override wins over the default.
+        assert_eq!(
+            guest_drive_root_resolved(Some("/srv/xenora-data".into()), Some(home)),
+            Some(PathBuf::from("/srv/xenora-data"))
+        );
+        // Explicit empty/relative values are an opt-out, not a fallback.
+        assert_eq!(
+            guest_drive_root_resolved(Some(std::ffi::OsString::new()), Some(home)),
+            None
+        );
+        assert_eq!(
+            guest_drive_root_resolved(Some("relative/root".into()), Some(home)),
+            None
+        );
+
+        // The default root is exactly the XGameSave default root
+        // `~/Documents/Rockstar Games/GTA VI/saves`, so guest settings
+        // land at `saves/data/7952987A/settings.ini` beside the
+        // XGameSave containers under the same `saves/` root.
+        assert_eq!(
+            PathBuf::from(
+                "/home/tester/Documents/Rockstar Games/GTA VI/saves/data/7952987A/settings.ini"
+            ),
+            documents_guest_drive_root(Some(home))
+                .expect("absolute HOME")
+                .join("data")
+                .join("7952987A")
+                .join("settings.ini")
+        );
+        assert_eq!(
+            documents.join("data").join("7952987A").join("settings.ini"),
+            documents_guest_drive_root(Some(home))
+                .expect("absolute HOME")
+                .join("data")
+                .join("7952987A")
+                .join("settings.ini")
+        );
+    }
+
+    /// Persistence below the resolved default root (in a sandbox
+    /// `HOME`): the host subtree is created on demand, the settings
+    /// image lands whole with no temporary file left behind, and a
+    /// fresh synthetic drive seeds the same bytes back.
+    #[test]
+    fn default_documents_root_creates_the_settings_path_in_a_sandbox_home() {
+        let home = temp_root("default-home");
+        let _cleanup = Cleanup(home.clone());
+        let root =
+            documents_guest_drive_root(Some(home.as_os_str())).expect("absolute sandbox HOME");
+        assert_eq!(root, home.join("Documents/Rockstar Games/GTA VI/saves"));
+        let key = "data\\7952987a\\settings.ini";
+        let payload: &[u8] = b"brightness=0.7\naccepted=1\n";
+        let host = root.join("data").join("7952987A").join("settings.ini");
+        assert!(!host.parent().expect("settings parent").exists());
+
+        let mut objects = ObjectState::default();
+        assert!(objects.drive_create_dir("data"));
+        assert!(objects.drive_create_dir("data\\7952987a"));
+        assert!(objects.drive_create(key));
+        assert_eq!(objects.drive_write(key, 0, payload), Some(true));
+        assert!(persist_guest_file(&root, &objects, key));
+
+        assert_eq!(std::fs::read(&host).unwrap(), payload);
+        let siblings: Vec<String> = std::fs::read_dir(host.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(siblings, vec!["settings.ini".to_owned()]);
+
+        let mut fresh = ObjectState::default();
+        seed_persisted_guest_file(&root, &mut fresh, key);
+        assert_eq!(fresh.drive_file_bytes(key).as_deref(), Some(payload));
+    }
+
+    /// The environment wiring of the resolver: with
+    /// `XENORA_GUEST_DRIVE_ROOT` removed, `guest_drive_root` yields the
+    /// Documents default for the process `HOME` (or nothing when
+    /// `HOME` is unusable). Serialized with the typed-services test
+    /// through `ENV_LOCK`, the only other mutator of the variable.
+    #[test]
+    fn guest_drive_root_from_env_defaults_when_the_variable_is_unset() {
+        let _lock = ENV_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = GuestDriveEnvGuard::unset();
+        let expected = documents_guest_drive_root(std::env::var_os("HOME").as_deref());
+        assert_eq!(guest_drive_root(), expected);
     }
 
     /// Write in one synthetic drive, persist below an explicit host

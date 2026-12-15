@@ -12,6 +12,7 @@ use crate::consts::{
     XAUDIO2_MAX_AUDIO_CHANNELS, XAUDIO2_MAX_FREQ_RATIO, XAUDIO2_MAX_SAMPLE_RATE,
     XAUDIO2_MIN_FREQ_RATIO, XAUDIO2_MIN_SAMPLE_RATE, XAUDIO2_QUANTUM_DENOMINATOR,
     XAUDIO2_VOICE_MUSIC, XAUDIO2_VOICE_NOPITCH, XAUDIO2_VOICE_NOSRC, XAUDIO2_VOICE_USEFILTER,
+    XAUDIO2_XBOX_FLAGS,
 };
 use crate::format::WaveFormat;
 use crate::hresult::Error;
@@ -52,6 +53,10 @@ pub(crate) struct Engine {
     /// The audio processor the guest asked for.
     #[allow(dead_code)]
     pub processor: u32,
+    /// The Xbox creation flags the guest asked for (see
+    /// `XAUDIO2_XBOX_FLAGS`); recorded, with no rendering effect here.
+    #[allow(dead_code)]
+    pub flags: u32,
     /// Whether the engine clock runs. The clock of a real engine runs until
     /// the guest stops it, so a new engine starts with it running.
     pub clock_running: bool,
@@ -71,11 +76,15 @@ pub(crate) struct Engine {
 impl Runtime {
     /// Creates an engine.
     ///
-    /// The public documentation allows flags on the engine; none of them is
-    /// modelled, so a nonzero flag is refused. The processor is recorded.
-    /// The runtime holds a bounded number of engines.
+    /// The Xbox-only creation flags in `XAUDIO2_XBOX_FLAGS` are recorded
+    /// and accepted: they select SHAPE sharing and Game DVR behaviour
+    /// Xenora does not have, and a console sound library passes one of
+    /// them (`0x0400`) when it opens its engine, so refusing it fails
+    /// the whole open. Any other nonzero flag (such as the desktop
+    /// debug-engine flag) stays an honest refusal. The processor is
+    /// recorded. The runtime holds a bounded number of engines.
     pub fn create_engine(&mut self, flags: u32, processor: u32) -> Result<EngineId, Error> {
-        if flags != 0 {
+        if flags & !XAUDIO2_XBOX_FLAGS != 0 {
             return Err(Error::NotImplemented("engine flags are not implemented"));
         }
         if self.engines.live() >= MAX_ENGINES {
@@ -83,6 +92,7 @@ impl Runtime {
         }
         let engine = Engine {
             processor,
+            flags,
             clock_running: true,
             mastering: None,
             sources: Vec::new(),
@@ -141,7 +151,10 @@ impl Runtime {
         // detail Xenora does not model. Flags and effect chains stay
         // honest refusals because neither is modelled.
         let _ = device_id;
-        if flags != 0 || effect_chain != 0 {
+        // The Xbox flags (notably the Game DVR exclusion bit) are
+        // accepted and have no rendering effect here; any other flag,
+        // and every effect chain, stays an honest refusal.
+        if flags & !XAUDIO2_XBOX_FLAGS != 0 || effect_chain != 0 {
             return Err(Error::NotImplemented(
                 "mastering voice flags and effect chains are not implemented",
             ));
@@ -229,7 +242,10 @@ impl Runtime {
         // the flag rather than by refusing mismatched destinations. The
         // filter flag stays an honest refusal because no filter is modelled,
         // MUSIC is documented as unsupported on Windows, and any other bit
-        // is not a defined flag at all.
+        // is not a defined flag at all. The Xbox flags are stripped before
+        // these checks: SHAPE use is already impossible here (XMA decoding
+        // is refused at format parsing), so they change nothing.
+        let flags = flags & !XAUDIO2_XBOX_FLAGS;
         if flags & (XAUDIO2_VOICE_USEFILTER | XAUDIO2_VOICE_MUSIC) != 0 {
             return Err(Error::NotImplemented(
                 "source voice filters and music voices are not implemented",
@@ -290,7 +306,9 @@ impl Runtime {
         flags: u32,
         stage: u32,
     ) -> Result<VoiceId, Error> {
-        if flags != 0 {
+        // As on the engine, the Xbox creation flags are accepted and
+        // have no rendering effect here; any other flag is refused.
+        if flags & !XAUDIO2_XBOX_FLAGS != 0 {
             return Err(Error::NotImplemented("submix flags are not implemented"));
         }
         if channels == 0

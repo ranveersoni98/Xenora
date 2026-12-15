@@ -11,7 +11,7 @@ use std::{
     ops::Range,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -25,6 +25,75 @@ pub(crate) const SPARSE_PAGE_SIZE: usize = 4096;
 pub(crate) struct SparsePageStorage {
     pub(crate) len: u64,
     pub(crate) pages: BTreeMap<u64, Box<[u8; SPARSE_PAGE_SIZE]>>,
+}
+
+/// Per-backing-page outcome of the single planning pass over a write:
+/// whether the source chunk has any nonzero byte, and whether the
+/// backing page already exists. Recorded once so the planned write
+/// never rescans the source or re-looks-up presence.
+#[derive(Clone, Copy, Debug, Default)]
+struct WriteChunk {
+    nonzero: bool,
+    present: bool,
+}
+
+/// Chunk plans for one write, inline for the common small spans and
+/// spilling to a heap vector only beyond it (the write itself proceeds
+/// page by page, so a huge span does not need a huge stack buffer).
+enum ChunkPlans {
+    Inline { buf: [WriteChunk; 8], len: usize },
+    Heap(Vec<WriteChunk>),
+}
+
+impl Default for ChunkPlans {
+    fn default() -> Self {
+        Self::Inline {
+            buf: [WriteChunk::default(); 8],
+            len: 0,
+        }
+    }
+}
+
+impl ChunkPlans {
+    fn push(&mut self, chunk: WriteChunk) {
+        match self {
+            Self::Inline { buf, len } if *len < buf.len() => {
+                buf[*len] = chunk;
+                *len += 1;
+            }
+            Self::Inline { buf, len } => {
+                let mut chunks = Vec::with_capacity(*len + 1);
+                chunks.extend_from_slice(&buf[..*len]);
+                chunks.push(chunk);
+                *self = Self::Heap(chunks);
+            }
+            Self::Heap(chunks) => chunks.push(chunk),
+        }
+    }
+
+    /// The `index`-th planned chunk, in write order. Callers consume
+    /// exactly the chunks the plan recorded for the same span.
+    fn get(&self, index: usize) -> WriteChunk {
+        match self {
+            Self::Inline { buf, len } => {
+                debug_assert!(index < *len, "planned chunk index out of plan");
+                buf[index]
+            }
+            Self::Heap(chunks) => chunks[index],
+        }
+    }
+}
+
+/// One planning pass over a guest write: how many backing pages it
+/// would materialize (charged against the resident budget before any
+/// byte changes, allocation-failure atomicity preserved) plus the
+/// per-chunk flags the planned write then reuses. The plan holds no
+/// locks and no references, so the budget check runs between planning
+/// and writing exactly as the old preflight scan did.
+#[derive(Default)]
+struct RegionWritePlan {
+    needed_pages: u64,
+    chunks: ChunkPlans,
 }
 
 impl SparsePageStorage {
@@ -94,6 +163,10 @@ impl SparsePageStorage {
             .checked_add(src.len() as u64)
             .ok_or(MemoryError::Overflow)?;
         let mut pending: Vec<(u64, Box<[u8; SPARSE_PAGE_SIZE]>)> = Vec::new();
+        // Per-chunk flags from this materialization scan: the copy loop
+        // below reuses `nonzero` instead of rescanning the source chunk
+        // or the copied page to decide reclamation.
+        let mut chunk_plans = ChunkPlans::default();
         let mut done = 0usize;
         while done < src.len() {
             let pos = offset + done as u64;
@@ -101,7 +174,10 @@ impl SparsePageStorage {
             let within = (pos % SPARSE_PAGE_SIZE as u64) as usize;
             let take = (SPARSE_PAGE_SIZE - within).min(src.len() - done);
             let chunk = &src[done..done + take];
-            if !self.pages.contains_key(&page) && chunk.iter().any(|&b| b != 0) {
+            let present = self.pages.contains_key(&page);
+            let nonzero = chunk.iter().any(|&b| b != 0);
+            chunk_plans.push(WriteChunk { nonzero, present });
+            if !present && nonzero {
                 let mut buf = Vec::new();
                 buf.try_reserve_exact(SPARSE_PAGE_SIZE)
                     .map_err(|_| MemoryError::AllocationFailed)?;
@@ -121,15 +197,25 @@ impl SparsePageStorage {
             self.pages.insert(page, buf);
         }
         done = 0;
+        let mut chunk_index = 0usize;
         while done < src.len() {
             let pos = offset + done as u64;
             let page = pos / SPARSE_PAGE_SIZE as u64;
             let within = (pos % SPARSE_PAGE_SIZE as u64) as usize;
             let take = (SPARSE_PAGE_SIZE - within).min(src.len() - done);
             let chunk = &src[done..done + take];
+            let planned = chunk_plans.get(chunk_index);
+            chunk_index += 1;
             if let Some(existing) = self.pages.get_mut(&page) {
                 existing[within..within + take].copy_from_slice(chunk);
-                if existing.iter().all(|&b| b == 0) {
+                // Reclaim only when this chunk cannot have left a
+                // nonzero byte behind: a nonzero chunk needs no page
+                // scan at all, and a zero chunk leaves the page
+                // all-zero exactly when everything outside it is zero.
+                let reclaim = !planned.nonzero
+                    && existing[..within].iter().all(|&b| b == 0)
+                    && existing[within + take..].iter().all(|&b| b == 0);
+                if reclaim {
                     self.pages.remove(&page);
                 }
             }
@@ -334,6 +420,57 @@ pub(crate) fn trace_large_guest_allocation(
 /// fastest of 0, 4 and 8 in `region_lookup_timing` on an Apple M1 Max (#102).
 const FRONT_SCAN: usize = 4;
 
+/// Slots in the last-resolved-region cache consulted by
+/// `search_ending_after` (see `memory_parts/access.rs`). Slot choice is by
+/// guest page, so the alternating code/stack/heap pages of an executing
+/// guest do not evict each other from a single entry; a collision only
+/// costs the binary search below, never correctness.
+const REGION_HIT_SLOTS: usize = 64;
+
+/// One cached candidate resolution: a region-table index plus the
+/// fingerprint `(base, end, regions_len)` it was resolved under. This is a
+/// candidate only — every hit is revalidated against the live table in
+/// `search_ending_after` (spans the address, is the first spanning region
+/// of the highest-base group at or below the address), so insertion,
+/// removal, splitting and in-place resizing anywhere in the included
+/// region/heap/virtual parts need no cache invalidation: a stale or torn
+/// candidate fails the fingerprint or the revalidation and falls back to
+/// the binary search. Atomics because lookups take `&self` (and
+/// `GuestMemory` is shared behind locks on parallel paths); relaxed loads
+/// suffice because the table recheck, not the cache, is the authority.
+/// Cloning a memory copies the address space, not the cache.
+struct RegionHitSlot {
+    index: AtomicUsize,
+    base: AtomicU64,
+    end: AtomicU64,
+    regions_len: AtomicUsize,
+}
+
+impl Default for RegionHitSlot {
+    fn default() -> Self {
+        Self {
+            index: AtomicUsize::new(usize::MAX),
+            base: AtomicU64::new(0),
+            end: AtomicU64::new(0),
+            regions_len: AtomicUsize::new(0),
+        }
+    }
+}
+
+struct RegionHits([RegionHitSlot; REGION_HIT_SLOTS]);
+
+impl Default for RegionHits {
+    fn default() -> Self {
+        Self(std::array::from_fn(|_| RegionHitSlot::default()))
+    }
+}
+
+impl Clone for RegionHits {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AllocationKind {
     ImageOrStatic,
@@ -430,22 +567,30 @@ struct PhoenixPhysicalSlice {
 
 const PHOENIX_PHYSICAL_PAGE: usize = 65536;
 
-fn phoenix_physical_write(view: &PhoenixPhysicalSlice, offset: usize, src: &[u8]) {
-    debug_assert!(offset + src.len() <= PHOENIX_PHYSICAL_PAGE);
+/// Fill one 64 KiB view segment with a constant byte under a single
+/// store lock. The byte is known up front, so no chunk is rescanned to
+/// learn it is zero, and a partial zero fill reclaims the page from the
+/// bytes outside the filled range alone (the range itself is zero once
+/// filled), exactly as the planned write in `RegionData::write_planned`
+/// does. Used by the wave51 fill path, whose preflight already counted
+/// the pages this fill materializes.
+fn phoenix_physical_fill(view: &PhoenixPhysicalSlice, offset: usize, len: usize, byte: u8) {
+    debug_assert!(offset + len <= PHOENIX_PHYSICAL_PAGE);
     let mut backing = view.store.lock().expect("physical backing");
     let mut done = 0;
-    while done < src.len() {
+    while done < len {
         let pos = view.offset + (offset + done) as u64;
         let key = pos / W49_PAGE as u64;
         let within = (pos % W49_PAGE as u64) as usize;
-        let take = (W49_PAGE - within).min(src.len() - done);
-        let input = &src[done..done + take];
-        if input.iter().all(|&v| v == 0) {
+        let take = (W49_PAGE - within).min(len - done);
+        if byte == 0 {
             if within == 0 && take == W49_PAGE {
                 backing.pages.remove(&key);
             } else if let Some(page) = backing.pages.get_mut(&key) {
                 page[within..within + take].fill(0);
-                if page.iter().all(|&v| v == 0) {
+                if page[..within].iter().all(|&v| v == 0)
+                    && page[within + take..].iter().all(|&v| v == 0)
+                {
                     backing.pages.remove(&key);
                 }
             }
@@ -454,7 +599,7 @@ fn phoenix_physical_write(view: &PhoenixPhysicalSlice, offset: usize, src: &[u8]
                 .pages
                 .entry(key)
                 .or_insert_with(|| Box::new([0; W49_PAGE]));
-            page[within..within + take].copy_from_slice(input);
+            page[within..within + take].fill(byte);
         }
         done += take;
     }
@@ -569,30 +714,29 @@ impl RegionData {
         }
     }
 
-    fn write(&mut self, offset: usize, src: &[u8]) {
-        debug_assert!(offset <= self.len() && src.len() <= self.len() - offset);
+    /// Single read-only planning pass over a write: per backing-page
+    /// chunk, whether the source bytes are nonzero and whether the
+    /// page already exists, plus the total count of pages the write
+    /// would materialize. Zero writes to absent pages are free, and
+    /// pages this same write would reclaim are not credited (the
+    /// preflight never undercounts; repeated PhoenixPhysical aliases
+    /// of one store page are counted per occurrence, as before).
+    /// Dense and mapped-view backing needs no preflight count.
+    fn plan_write(&self, offset: usize, src: &[u8]) -> RegionWritePlan {
+        let mut plan = RegionWritePlan::default();
         match self {
-            Self::Dense(bytes) => bytes[offset..offset + src.len()].copy_from_slice(src),
+            Self::Dense(_) | Self::MappedView { .. } => {}
             Self::Wave49 { pages, .. } => {
                 let mut done = 0;
                 while done < src.len() {
                     let pos = offset + done;
-                    let within = pos % W49_PAGE;
-                    let take = (W49_PAGE - within).min(src.len() - done);
-                    let key = pos / W49_PAGE;
-                    let input = &src[done..done + take];
-                    // Do not instantiate untouched all-zero pages. Full-page
-                    // zeroing also releases already materialized backing.
-                    if input.iter().all(|&b| b == 0) {
-                        if within == 0 && take == W49_PAGE {
-                            pages.remove(&key);
-                        } else if let Some(page) = pages.get_mut(&key) {
-                            page[within..within + take].fill(0);
-                        }
-                    } else {
-                        let page = pages.entry(key).or_insert_with(|| Box::new([0; W49_PAGE]));
-                        page[within..within + take].copy_from_slice(input);
+                    let take = (W49_PAGE - pos % W49_PAGE).min(src.len() - done);
+                    let present = pages.contains_key(&(pos / W49_PAGE));
+                    let nonzero = src[done..done + take].iter().any(|&b| b != 0);
+                    if nonzero && !present {
+                        plan.needed_pages += 1;
                     }
+                    plan.chunks.push(WriteChunk { nonzero, present });
                     done += take;
                 }
             }
@@ -601,13 +745,115 @@ impl RegionData {
                 while done < src.len() {
                     let pos = offset + done;
                     let within = pos % PHOENIX_PHYSICAL_PAGE;
-                    let take = (PHOENIX_PHYSICAL_PAGE - within).min(src.len() - done);
-                    phoenix_physical_write(
-                        &views[pos / PHOENIX_PHYSICAL_PAGE],
-                        within,
-                        &src[done..done + take],
-                    );
+                    let seg_take = (PHOENIX_PHYSICAL_PAGE - within).min(src.len() - done);
+                    let view = &views[pos / PHOENIX_PHYSICAL_PAGE];
+                    let mut backing = view.store.lock().expect("physical backing");
+                    let mut seg_done = 0;
+                    while seg_done < seg_take {
+                        let abs = view.offset + (within + seg_done) as u64;
+                        let page_within = (abs % W49_PAGE as u64) as usize;
+                        let take = (W49_PAGE - page_within).min(seg_take - seg_done);
+                        let src_off = done + seg_done;
+                        let present = backing.pages.contains_key(&(abs / W49_PAGE as u64));
+                        let nonzero = src[src_off..src_off + take].iter().any(|&b| b != 0);
+                        if nonzero && !present {
+                            plan.needed_pages += 1;
+                        }
+                        plan.chunks.push(WriteChunk { nonzero, present });
+                        seg_done += take;
+                    }
+                    done += seg_take;
+                }
+            }
+        }
+        plan
+    }
+
+    /// Write `src` through a plan from [`Self::plan_write`] for the
+    /// same span: the planned nonzero/present flags replace the
+    /// source rescans and presence lookups the unplanned write paid
+    /// twice (once here, once in its old preflight). PhoenixPhysical
+    /// backing is locked once per 64 KiB view segment. The memmove
+    /// copy itself is unchanged.
+    fn write_planned(&mut self, offset: usize, src: &[u8], plan: &RegionWritePlan) {
+        debug_assert!(offset <= self.len() && src.len() <= self.len() - offset);
+        match self {
+            Self::Dense(bytes) => bytes[offset..offset + src.len()].copy_from_slice(src),
+            Self::Wave49 { pages, .. } => {
+                let mut done = 0;
+                let mut chunk_index = 0usize;
+                while done < src.len() {
+                    let pos = offset + done;
+                    let within = pos % W49_PAGE;
+                    let take = (W49_PAGE - within).min(src.len() - done);
+                    let key = pos / W49_PAGE;
+                    let input = &src[done..done + take];
+                    let planned = plan.chunks.get(chunk_index);
+                    chunk_index += 1;
+                    // Do not instantiate untouched all-zero pages. Full-page
+                    // zeroing also releases already materialized backing.
+                    if planned.nonzero {
+                        let page = pages.entry(key).or_insert_with(|| Box::new([0; W49_PAGE]));
+                        page[within..within + take].copy_from_slice(input);
+                    } else if within == 0 && take == W49_PAGE {
+                        if planned.present {
+                            pages.remove(&key);
+                        }
+                    } else if planned.present {
+                        if let Some(page) = pages.get_mut(&key) {
+                            page[within..within + take].fill(0);
+                        }
+                    }
                     done += take;
+                }
+            }
+            Self::PhoenixPhysical { views } => {
+                let mut done = 0;
+                let mut chunk_index = 0usize;
+                while done < src.len() {
+                    let pos = offset + done;
+                    let within = pos % PHOENIX_PHYSICAL_PAGE;
+                    let seg_take = (PHOENIX_PHYSICAL_PAGE - within).min(src.len() - done);
+                    let view = &views[pos / PHOENIX_PHYSICAL_PAGE];
+                    let mut backing = view.store.lock().expect("physical backing");
+                    let mut seg_done = 0;
+                    while seg_done < seg_take {
+                        let abs = view.offset + (within + seg_done) as u64;
+                        let page_within = (abs % W49_PAGE as u64) as usize;
+                        let take = (W49_PAGE - page_within).min(seg_take - seg_done);
+                        let src_off = done + seg_done;
+                        let input = &src[src_off..src_off + take];
+                        let key = abs / W49_PAGE as u64;
+                        let planned = plan.chunks.get(chunk_index);
+                        chunk_index += 1;
+                        if planned.nonzero {
+                            let page = backing
+                                .pages
+                                .entry(key)
+                                .or_insert_with(|| Box::new([0; W49_PAGE]));
+                            page[page_within..page_within + take].copy_from_slice(input);
+                        } else if page_within == 0 && take == W49_PAGE {
+                            // Unconditional, unlike Wave49 above: an
+                            // earlier chunk of this same write may have
+                            // materialized this page through an alias
+                            // view, after the plan recorded it absent.
+                            backing.pages.remove(&key);
+                        } else {
+                            let reclaim = match backing.pages.get_mut(&key) {
+                                Some(page) => {
+                                    page[page_within..page_within + take].fill(0);
+                                    page[..page_within].iter().all(|&v| v == 0)
+                                        && page[page_within + take..].iter().all(|&v| v == 0)
+                                }
+                                None => false,
+                            };
+                            if reclaim {
+                                backing.pages.remove(&key);
+                            }
+                        }
+                        seg_done += take;
+                    }
+                    done += seg_take;
                 }
             }
             Self::MappedView {
@@ -652,47 +898,6 @@ impl RegionData {
                 }
             }
         }
-    }
-
-    /// Count backing pages that would need allocation. Zero writes to absent
-    /// pages are free. Conservatively do not credit pages reclaimed by this
-    /// same write until the write completes.
-    fn wave50_new_pages(&self, offset: usize, src: &[u8]) -> u64 {
-        if let Self::PhoenixPhysical { views } = self {
-            let mut done = 0;
-            let mut needed = 0u64;
-            while done < src.len() {
-                let pos = offset + done;
-                let within = pos % PHOENIX_PHYSICAL_PAGE;
-                let take = (PHOENIX_PHYSICAL_PAGE - within).min(src.len() - done);
-                let view = &views[pos / PHOENIX_PHYSICAL_PAGE];
-                needed += view
-                    .store
-                    .lock()
-                    .expect("physical backing")
-                    .new_pages_for_write(view.offset + within as u64, &src[done..done + take])
-                    as u64;
-                done += take;
-            }
-            // Repeated aliases can overestimate this preflight, never undercount.
-            return needed;
-        }
-        let Self::Wave49 { pages, .. } = self else {
-            return 0;
-        };
-        let mut done = 0;
-        let mut new_pages = 0u64;
-        while done < src.len() {
-            let pos = offset + done;
-            let take = (W49_PAGE - pos % W49_PAGE).min(src.len() - done);
-            if !pages.contains_key(&(pos / W49_PAGE))
-                && src[done..done + take].iter().any(|&b| b != 0)
-            {
-                new_pages += 1;
-            }
-            done += take;
-        }
-        new_pages
     }
 
     /// Count additional page payloads for a constant fill without building a buffer.
@@ -743,17 +948,14 @@ impl RegionData {
         match self {
             Self::Dense(bytes) => bytes[offset..end].fill(byte),
             Self::PhoenixPhysical { views } => {
-                let chunk = [byte; W49_PAGE];
+                // One store lock per 64 KiB view segment; the constant
+                // byte needs no per-chunk materialization buffer.
                 let mut done = 0;
                 while done < len {
                     let pos = offset + done;
                     let within = pos % PHOENIX_PHYSICAL_PAGE;
-                    let take = (W49_PAGE - within % W49_PAGE).min(len - done);
-                    phoenix_physical_write(
-                        &views[pos / PHOENIX_PHYSICAL_PAGE],
-                        within,
-                        &chunk[..take],
-                    );
+                    let take = (PHOENIX_PHYSICAL_PAGE - within).min(len - done);
+                    phoenix_physical_fill(&views[pos / PHOENIX_PHYSICAL_PAGE], within, take, byte);
                     done += take;
                 }
             }
@@ -900,6 +1102,7 @@ struct RuntimeTlsSlot {
 #[derive(Default, Clone)]
 pub struct GuestMemory {
     regions: Vec<MappedRegion>,
+    region_hits: RegionHits,
     cxiv_physical_pages: std::collections::BTreeMap<u64, SparsePageStorage>,
     clxxxiv_physical_flags: std::collections::BTreeMap<u64, u64>,
     cxiv_next_physical: u64,

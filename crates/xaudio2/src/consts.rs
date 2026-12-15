@@ -71,5 +71,30 @@ pub const XAUDIO2_COMMIT_NOW: u32 = 0;
 /// The default audio processor the engine accepts.
 pub const XAUDIO2_DEFAULT_PROCESSOR: u32 = 1;
 
+/// Xbox engine/voice flag that prevents use of the SHAPE hardware audio
+/// engine (including XMA decoding). Xenora has no SHAPE contexts, so the
+/// bit is accepted and recorded but changes no rendering.
+pub const XAUDIO2_DO_NOT_USE_SHAPE: u32 = 0x0400;
+
+/// Xbox engine flag that forces exclusive use of the SHAPE contexts a
+/// guest provided to `XAudio2CreateWithSharedContexts`. Xenora provides
+/// no shared SHAPE contexts, so the bit is accepted and recorded but
+/// changes no rendering.
+pub const XAUDIO2_DO_NOT_SHARE_SHAPE_CONTEXTS: u32 = 0x0800;
+
+/// Xbox flag that excludes the mastering voice from Game DVR capture.
+/// Xenora captures nothing for Game DVR, so the bit is accepted and
+/// recorded but changes no rendering.
+pub const XAUDIO2_EXCLUDE_FROM_GAME_DVR_CAPTURE: u32 = 0x4000;
+
+/// The Xbox-only creation flags above, as one mask. A guest sound
+/// library that targets the console passes these bits to
+/// `XAudio2Create` (a movie-sound DLL passes `0x0400` on its engine
+/// creation); refusing them would fail the whole sound-system open for
+/// a behaviour Xenora does not model either way.
+pub const XAUDIO2_XBOX_FLAGS: u32 = XAUDIO2_DO_NOT_USE_SHAPE
+    | XAUDIO2_DO_NOT_SHARE_SHAPE_CONTEXTS
+    | XAUDIO2_EXCLUDE_FROM_GAME_DVR_CAPTURE;
+
 /// The quantum denominator that a sample rate must be a multiple of.
 pub const XAUDIO2_QUANTUM_DENOMINATOR: u32 = 100;

@@ -372,6 +372,13 @@ fn emit_values(stage: &StageIr, ir: &mut String, msl: &mut String) {
                 format!("interpolate.center_perspective.f32 attr{attribute}[{component}]"),
                 format!("input.parameter{attribute}[{component}]"),
             ),
+            // Split flat copy (see the link-stage rewrite in decode.rs):
+            // reads the `<attribute>_flat` field the vertex stage writes
+            // with the perspective field's values.
+            Op::InterpolateFlat(attribute, component) => (
+                format!("interpolate.flat.f32 attr{attribute}[{component}]"),
+                format!("input.parameter{attribute}_flat[{component}]"),
+            ),
             Op::Barycentric(component) => (
                 format!("barycentric.f32 {component}"),
                 format!("barycentric[{component}]"),

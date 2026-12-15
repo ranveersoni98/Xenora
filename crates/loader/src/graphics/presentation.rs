@@ -373,6 +373,201 @@ fn present_log_once_new(key: PresentLogOnceKey) -> bool {
     seen.insert(key)
 }
 
+/// Texture-route resolve hook for the PHOENIX_V36.8 present-resolve path:
+/// given the stamped source token and the clear-only display plane
+/// (`dst`) it must resolve/copy the source into a retained
+/// single-sample texture and publish that texture as the pending
+/// texture packet for `dst` (CLI-side pending slot), returning `Ok`.
+/// The loader then presents with no CPU bytes for the resolved base:
+/// no token readback, no shadow fill, no snapshot bytes. Any `Err`
+/// (no texture observer installed is the common case — the hook is
+/// only installed by the CLI when one is) falls back to the existing
+/// pixel readback route unchanged. Process-wide like the other
+/// presentation trackers in this file; the hosted CLI installs exactly
+/// one. `context_key` is the calling context's identity word (the
+/// same word the black-transition tracker keys on), carried so a
+/// test-installed hook can scope itself to one context.
+pub type PresentResolveTextureHook = Arc<
+    dyn Fn(
+            &PhoenixV16MsaaToken,
+            GraphicsHandle,
+            GraphicsHandle,
+            usize,
+            usize,
+            u64,
+        ) -> Result<(), GraphicsError>
+        + Send
+        + Sync,
+>;
+
+static PRESENT_RESOLVE_TEXTURE_HOOK: std::sync::OnceLock<
+    std::sync::Mutex<Option<PresentResolveTextureHook>>,
+> = std::sync::OnceLock::new();
+
+fn present_resolve_texture_hook() -> Option<PresentResolveTextureHook> {
+    PRESENT_RESOLVE_TEXTURE_HOOK
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// Admission-time texture query hook: given a plane handle, its
+/// extent and the calling context's identity word, whether the
+/// presenter is certain to take the texture route for that plane on
+/// this present (a pending per-plane texture packet exists whose
+/// extent matches the frame extent, or its scaled counterpart).
+/// Installed by the CLI only when a texture observer is present;
+/// process-wide like [`PresentResolveTextureHook`]. When it answers
+/// true for the would-be base plane on a non-sampled sequence with
+/// no effective overlays, admission skips the snapshot pixel clone
+/// entirely (see the deferred-snapshot path in
+/// `present_display_planes_with_memory`); every mismatch of that
+/// prediction materializes the pixels again before composition, so
+/// a wrong prediction can only lose the optimization, never bytes.
+pub type PresentTextureQueryHook =
+    Arc<dyn Fn(GraphicsHandle, usize, usize, u64) -> bool + Send + Sync>;
+
+static PRESENT_TEXTURE_QUERY_HOOK: std::sync::OnceLock<
+    std::sync::Mutex<Option<PresentTextureQueryHook>>,
+> = std::sync::OnceLock::new();
+
+fn present_texture_query_hook() -> Option<PresentTextureQueryHook> {
+    PRESENT_TEXTURE_QUERY_HOOK
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// Whether a present sequence may take the texture bypass: only
+/// non-sampled sequences (not the first eight, not every 120th).
+/// Sampled presents keep exact CPU bytes for the frame-content
+/// stats, the per-plane logs and the CLI pixel dumps.
+fn present_texture_bypass_sequence(sequence: u64) -> bool {
+    sequence > 8 && sequence % 120 != 0
+}
+
+/// Whether a sampled shadow still holds one uniform texel everywhere
+/// the strided walk looks (at most ~4096 texels, the
+/// [`present_plane_strided_level`] cadence). A scoped display clear
+/// fills the shadow with one colour; a genuine draw into the plane
+/// writes varied pixels into it. Empty input is not uniform: a
+/// deferred snapshot has no bytes to prove anything with.
+fn present_plane_shadow_is_uniform(pixels: &[u8]) -> bool {
+    let texels = pixels.len() / 4;
+    if texels == 0 {
+        return false;
+    }
+    let first = &pixels[..4];
+    let step = texels.div_ceil(4096).max(1);
+    let mut index = step;
+    while index < texels {
+        if &pixels[index * 4..index * 4 + 4] != first {
+            return false;
+        }
+        index += step;
+    }
+    true
+}
+
+/// Last scoped-clear epoch each plane carried at its last successful
+/// present, keyed by (context word, handle) like the layout and
+/// black-transition trackers. The clear and render epochs are counts
+/// of different event streams with different origins (renders credited
+/// before the first scoped clear leave a permanent lag), so comparing
+/// their magnitudes cannot prove a clear is the last write; a clear
+/// epoch that advanced since the plane's own last present can.
+#[derive(Default)]
+struct PresentClearEpochTracker {
+    last: std::collections::HashMap<(u64, u64), u64>,
+}
+
+impl PresentClearEpochTracker {
+    fn advanced_since_last_present(
+        &self,
+        context: u64,
+        handle: GraphicsHandle,
+        clear_epoch: u64,
+    ) -> bool {
+        clear_epoch > self
+            .last
+            .get(&(context, handle.to_u64()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn record(&mut self, context: u64, handle: GraphicsHandle, clear_epoch: u64) {
+        // Bound like the log-once set: at saturation clear before
+        // inserting a new key (a cleared key only loses the
+        // cleared-since-last-present evidence for one present).
+        const PRESENT_CLEAR_EPOCH_MAX_KEYS: usize = 1024;
+        if !self.last.contains_key(&(context, handle.to_u64()))
+            && self.last.len() >= PRESENT_CLEAR_EPOCH_MAX_KEYS
+        {
+            self.last.clear();
+        }
+        self.last.insert((context, handle.to_u64()), clear_epoch);
+    }
+}
+
+fn present_clear_epoch_tracker() -> &'static std::sync::Mutex<PresentClearEpochTracker> {
+    static TRACKER: std::sync::OnceLock<std::sync::Mutex<PresentClearEpochTracker>> =
+        std::sync::OnceLock::new();
+    TRACKER.get_or_init(|| std::sync::Mutex::new(PresentClearEpochTracker::default()))
+}
+
+/// Whether `handle`'s scoped-clear epoch advanced since its last
+/// successful present (never presented counts as advanced when the
+/// epoch is nonzero).
+fn present_clear_advanced_since_last_present(
+    context: u64,
+    handle: GraphicsHandle,
+    clear_epoch: u64,
+) -> bool {
+    let tracker = present_clear_epoch_tracker()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    tracker.advanced_since_last_present(context, handle, clear_epoch)
+}
+
+/// Record `handle`'s clear epoch at a successful present; called only
+/// where the present actually advances the plane (deferred or dropped
+/// presents must not move the baseline).
+fn record_present_clear_epoch(context: u64, handle: GraphicsHandle, clear_epoch: u64) {
+    let mut tracker = present_clear_epoch_tracker()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    tracker.record(context, handle, clear_epoch);
+}
+
+/// Clear-only eligibility for the PHOENIX_V36.8 present-resolve, shared
+/// by the admission pre-pass prediction and the resolve gate so the
+/// two cannot disagree. The first two clauses are the original proof
+/// (no draws since present, or the clear epoch overtakes the render
+/// epoch). The third covers the measured splash shape: the finish
+/// path credits a list's single draws to its bound target handle, so
+/// a display plane bound for its scoped clear in the same list that
+/// draws into the retained source is credited with those draws and
+/// its render epoch runs permanently ahead of its clear epoch —
+/// yet its shadow still holds only the clear. A scoped clear since
+/// the plane's last present plus a uniform shadow is the ordering
+/// proof in that shape; every other present-resolve validation
+/// (stamp identity, geometry, format, backing) still applies after
+/// this gate.
+fn present_resolve_clear_only_gate(
+    clear_epoch: u64,
+    render_epoch: u64,
+    draws_since_present: usize,
+    cleared_since_last_present: bool,
+    shadow_is_uniform: bool,
+) -> bool {
+    clear_epoch > 0
+        && (draws_since_present == 0
+            || clear_epoch > render_epoch
+            || (cleared_since_last_present && shadow_is_uniform))
+}
+
 /// Validate one record at `base` under the sniff field offsets (token
 /// +0, count +8, resources +16): `token0` repeated exactly, a nonzero
 /// resource count, a nonzero 8-aligned resources pointer whose list is
@@ -1409,7 +1604,11 @@ const PRESENT_BLACK_REPORT_DELAY: u64 = 6;
 #[derive(Clone, Debug)]
 struct PresentBlackLevelFrame {
     seq: u64,
-    levels: Vec<(u64, GraphicsHandle, u8)>,
+    /// Per-plane strided level; `None` when the plane presented
+    /// without CPU bytes (texture-routed present-resolve) so the
+    /// tracker records no evidence for that frame instead of a
+    /// false black.
+    levels: Vec<(u64, GraphicsHandle, Option<u8>)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1448,15 +1647,35 @@ impl BlackTransitionTracker {
     fn observe(
         &mut self,
         seq: u64,
-        levels: &[(u64, GraphicsHandle, u8)],
+        levels: &[(u64, GraphicsHandle, Option<u8>)],
     ) -> Vec<BlackTransitionReport> {
         if let Some(prev) = self.ring.back() {
             for &(context, handle, level) in levels {
-                let before = prev
-                    .levels
+                // No level evidence this frame (texture-routed):
+                // neither a transition nor a recovery can be claimed.
+                let Some(level) = level else {
+                    continue;
+                };
+                // Last KNOWN level for this plane: scan the ring
+                // backwards past unknown-level (texture-routed)
+                // frames, which carry no evidence either way.
+                let before = self
+                    .ring
                     .iter()
-                    .find(|&&(c, h, _)| c == context && h == handle)
-                    .map(|&(_, _, l)| l);
+                    .rev()
+                    .find_map(|frame| {
+                        frame
+                            .levels
+                            .iter()
+                            .find(|&&(c, h, _)| c == context && h == handle)
+                            .and_then(|&(_, _, l)| l)
+                    })
+                    .or_else(|| {
+                        prev.levels
+                            .iter()
+                            .find(|&&(c, h, _)| c == context && h == handle)
+                            .and_then(|&(_, _, l)| l)
+                    });
                 if let Some(before) = before.filter(|&l| l > 0)
                     && level == 0
                 {
@@ -1489,13 +1708,14 @@ impl BlackTransitionTracker {
                             .levels
                             .iter()
                             .find(|&&(c, h, _)| c == entry.context && h == entry.handle)
-                            .map(|&(_, _, l)| (frame.seq, l))
+                            .and_then(|&(_, _, l)| l)
+                            .map(|l| (frame.seq, l))
                     })
                     .collect();
                 let current_level = levels
                     .iter()
                     .find(|&&(c, h, _)| c == entry.context && h == entry.handle)
-                    .map(|&(_, _, l)| l);
+                    .and_then(|&(_, _, l)| l);
                 reports.push(BlackTransitionReport {
                     handle: entry.handle,
                     transition_seq: entry.transition_seq,
@@ -1519,7 +1739,7 @@ impl BlackTransitionTracker {
 /// stays quiet without an env gate.
 fn observe_presented_plane_levels(
     seq: u64,
-    levels: &[(u64, GraphicsHandle, u8)],
+    levels: &[(u64, GraphicsHandle, Option<u8>)],
 ) -> Vec<BlackTransitionReport> {
     static TRACKER: std::sync::OnceLock<std::sync::Mutex<BlackTransitionTracker>> =
         std::sync::OnceLock::new();
@@ -1641,7 +1861,13 @@ fn log_present_plane_layout_if_changed(layout: &PresentPlaneLayout) {
         trackers.entry(layout.context).or_default().observe(layout)
     };
     if changed {
-        eprintln!("{}", format_present_plane_layout(layout));
+        // Sampled: an alternating two-layout present defeats the
+        // single-entry change tracker and would log every frame.
+        static PLANE_LAYOUT_LOG_COUNT: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        if submit_sync_log_sample(&PLANE_LAYOUT_LOG_COUNT).is_some() {
+            eprintln!("{}", format_present_plane_layout(layout));
+        }
     }
 }
 
@@ -1697,6 +1923,47 @@ impl GraphicsContext {
             + 'static,
     {
         self.native_presenter = Some(Box::new(presenter));
+    }
+
+    /// Install the texture-route resolve hook (see
+    /// [`PresentResolveTextureHook`]) used by the PHOENIX_V36.8
+    /// present-resolve path to skip the CPU readback when the
+    /// resolved source can be handed to the presenter as a retained
+    /// GPU texture instead. Registration is process-wide (see the
+    /// hook's documentation); the hosted CLI installs it once when a
+    /// texture observer is present.
+    pub fn set_present_resolve_texture_hook<F>(&mut self, hook: F)
+    where
+        F: Fn(
+                &PhoenixV16MsaaToken,
+                GraphicsHandle,
+                GraphicsHandle,
+                usize,
+                usize,
+                u64,
+            ) -> Result<(), GraphicsError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        *PRESENT_RESOLVE_TEXTURE_HOOK
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(hook));
+    }
+
+    /// Install the admission-time texture query hook (see
+    /// [`PresentTextureQueryHook`]). Registration is process-wide;
+    /// the hosted CLI installs it once when a texture observer is
+    /// present.
+    pub fn set_present_texture_query_hook<F>(&mut self, hook: F)
+    where
+        F: Fn(GraphicsHandle, usize, usize, u64) -> bool + Send + Sync + 'static,
+    {
+        *PRESENT_TEXTURE_QUERY_HOOK
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(hook));
     }
 
     /// Total committed bytes across all live resources in this context.
@@ -2158,6 +2425,23 @@ impl GraphicsContext {
             clear_epoch: u64,
             backing: u64,
             present_resolved: bool,
+            /// Base present-resolved through the texture hook: `pixels`
+            /// is intentionally empty (the retained destination texture
+            /// is the frame) and every byte-based consumer below must
+            /// skip this snapshot instead of reading levels/stats or
+            /// re-taking pixels from the shadow.
+            texture_routed: bool,
+            /// Admission deferred this snapshot's pixel conversion
+            /// (empty `pixels`) because a texture route was predicted
+            /// for it as the effective base plane. Cleared when the
+            /// pixels are materialized again on any fallback path.
+            deferred_pixels: bool,
+            /// The prediction is certain (texture query hook answered
+            /// true at admission): materialization is skipped unless
+            /// the final selection disagrees (different base or
+            /// effective overlays), in which case deferred pixels are
+            /// materialized before composition regardless.
+            skip_materialize: bool,
             content_hash: u64,
             content_varied: bool,
             content_nonblack: usize,
@@ -2173,7 +2457,7 @@ impl GraphicsContext {
         // every 120th) so the early-draw-to-present transition — wr111
         // drew the splash quad into both planes in the first two frames
         // and only the strip draw thereafter — is hashed at the snapshot
-        // hop instead of reading `sampled-skip` for exactly those frames.
+        // hop instead of staying silent for exactly those frames.
         let frame_content_sampled = frame_content_enabled()
             && matches!(self.present_sequence.checked_add(1), Some(seq) if present_trace_sampled(seq));
         let now = monotonic_nanos();
@@ -2188,6 +2472,226 @@ impl GraphicsContext {
                 plane.colour_space == HDR10_COLOUR_SPACE && plane.count > 0 && !plane.resources_null
             })
             .map(|plane| plane.resource);
+        // Deferred-conversion pre-pass (zero-copy admission): when a
+        // texture route is predictable for the would-be base plane —
+        // the texture query hook reports a pending packet certain to
+        // be taken for it on this present, or every PHOENIX_V36.8
+        // present-resolve validation already passes with the texture
+        // hook installed — admission below skips that plane's
+        // snapshot pixel clone entirely. The prediction replicates
+        // admission's structural rejects, evidence and base selection
+        // from the resource records; it is an optimization gate only:
+        // real admission, selection and resolve validation re-derive
+        // everything, and any disagreement materializes the deferred
+        // pixels before composition (see the materialize step after
+        // the resolve block), so a wrong prediction loses only the
+        // optimization, never bytes. Returns the plane handle and
+        // whether the prediction is query-certain (skip
+        // materialization when the final selection agrees).
+        let deferred_base: Option<(GraphicsHandle, bool)> = (|| {
+            let next_seq = self.present_sequence.checked_add(1)?;
+            if !present_texture_bypass_sequence(next_seq) {
+                return None;
+            }
+            let resolve_hook = present_resolve_texture_hook();
+            let query_hook = present_texture_query_hook();
+            if resolve_hook.is_none() && query_hook.is_none() {
+                return None;
+            }
+            let peek = std::env::var_os("XENORA_PHOENIX_V36_8_PRESENT_RESOLVE")
+                .is_some_and(|v| v == "1")
+                .then(|| self.phoenix_v36_8_present_source)
+                .flatten();
+            let mut pre: Vec<PresentPlane> = Vec::with_capacity(planes.len());
+            let mut areas: Vec<usize> = Vec::with_capacity(planes.len());
+            let mut drawn: Vec<bool> = Vec::with_capacity(planes.len());
+            let mut fresh: Vec<bool> = Vec::with_capacity(planes.len());
+            for plane in planes {
+                if plane.count == 0
+                    || plane.resources_null
+                    || pre.iter().any(|other| other.resource == plane.resource)
+                {
+                    continue;
+                }
+                let Some(r) = self.resources.get(&plane.resource) else {
+                    continue;
+                };
+                let Ok(conversion) = present_pixel_conversion(r.texture_format, r.dxgi_format)
+                else {
+                    continue;
+                };
+                let Ok(w) = usize::try_from(r.desc.width) else {
+                    continue;
+                };
+                let h = r.desc.height as usize;
+                let effective_backing = self.effective_guest_backing_addr(plane.resource);
+                if r.device != device
+                    || effective_backing.is_none()
+                    || r.desc.dimension != ResourceDimension::Texture2D
+                    || r.desc.depth_or_array_size != 1
+                    || r.desc.mip_levels != 1
+                    || w == 0
+                    || h == 0
+                    || w > 4096
+                    || h > 4096
+                {
+                    continue;
+                }
+                let Some(expected) = w
+                    .checked_mul(h)
+                    .and_then(|n| n.checked_mul(conversion.bytes_per_texel()))
+                else {
+                    continue;
+                };
+                if expected != r.shadow_len as usize {
+                    continue;
+                }
+                // Conversion-length outcome, mirroring admission:
+                // live-guest reads fill a shadow_len buffer (the gate
+                // above makes that exact); otherwise the shadow must
+                // already hold the bytes or the dropped-shadow
+                // recovery must apply.
+                let live_guest = matches!(memory, Some(_))
+                    && effective_backing.is_some()
+                    && !Self::resource_is_render_produced(r);
+                if !live_guest && r.data.len() != expected {
+                    let recoverable = conversion == PresentPixelConversion::Rgba8
+                        && Self::resource_is_render_produced(r)
+                        && (r.draw_count_since_present > 0
+                            || r.rendered_epoch > r.presented_epoch)
+                        && match self.last_presentation.lock() {
+                            Ok(pres) => {
+                                pres.width == w
+                                    && pres.height == h
+                                    && pres.draw_count > 0
+                                    && pres.pixels.len() == r.shadow_len as usize
+                            }
+                            Err(_) => false,
+                        };
+                    if !recoverable {
+                        continue;
+                    }
+                }
+                areas.push(w * h);
+                drawn.push(
+                    r.rendered_epoch > 0
+                        || r.draw_count_since_present > 0
+                        || r.guest_write_epoch > r.presented_guest_epoch,
+                );
+                fresh.push(
+                    r.draw_count_since_present > 0
+                        || r.rendered_epoch > r.presented_epoch
+                        || r.guest_write_epoch > r.presented_guest_epoch,
+                );
+                pre.push(*plane);
+            }
+            let demote_plane0 = pre.first().is_some_and(|plane| {
+                self.resources.get(&plane.resource).is_some_and(|r| {
+                    (r.rendered_epoch > 0
+                        && r.rendered_epoch <= r.presented_epoch
+                        && r.draw_count_since_present == 0)
+                        || (r.rendered_epoch == 0
+                            && r.draw_count_since_present == 0
+                            && r.phoenix_v36_4_clear_epoch > 0)
+                        || (r.rendered_epoch == 0
+                            && r.draw_count_since_present == 0
+                            && r.guest_write_epoch > 0
+                            && r.guest_write_epoch <= r.presented_guest_epoch)
+                })
+            });
+            let (base_idx, rule) = select_present_base_plane_with_rule(
+                &pre,
+                &areas,
+                &drawn,
+                &fresh,
+                demote_plane0,
+                present_bottom_first_override(),
+                present_plane_env_override(),
+            )?;
+            let overlays_pre = pre
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| {
+                    *index != base_idx && !(rule == "fresh-equal-area" && *index == 0)
+                })
+                .count();
+            if overlays_pre != 0 {
+                return None;
+            }
+            let base_plane = &pre[base_idx];
+            let base_res = self.resources.get(&base_plane.resource)?;
+            let base_w = usize::try_from(base_res.desc.width).ok()?;
+            let base_h = base_res.desc.height as usize;
+            // Query-certain same-handle packet for the base: the
+            // presenter will take the texture route for this frame.
+            if let Some(query) = &query_hook
+                && query(
+                    base_plane.resource,
+                    base_w,
+                    base_h,
+                    (self as *const Self) as usize as u64,
+                )
+            {
+                return Some((base_plane.resource, true));
+            }
+            // Present-resolve texture prediction: every validation
+            // the resolve block below will run, replicated.
+            let (src_handle, seq) = peek?;
+            if resolve_hook.is_none() {
+                return None;
+            }
+            let conversion =
+                present_pixel_conversion(base_res.texture_format, base_res.dxgi_format).ok()?;
+            if conversion != PresentPixelConversion::Rgba8 || src_handle == base_plane.resource {
+                return None;
+            }
+            let clear_only = present_resolve_clear_only_gate(
+                base_res.phoenix_v36_4_clear_epoch,
+                base_res.rendered_epoch,
+                base_res.draw_count_since_present,
+                present_clear_advanced_since_last_present(
+                    (self as *const Self) as usize as u64,
+                    base_plane.resource,
+                    base_res.phoenix_v36_4_clear_epoch,
+                ),
+                // The shadow is the bytes admission would convert
+                // only for render-produced planes; a CPU-written
+                // plane's shadow is creation-time content, never its
+                // presented bytes, so it proves nothing here.
+                Self::resource_is_render_produced(base_res)
+                    && present_plane_shadow_is_uniform(&base_res.data),
+            );
+            if !clear_only {
+                return None;
+            }
+            let entry = self.phoenix_v16_msaa.get(&src_handle)?;
+            let fmt = u32::from_le_bytes(entry.desc.clear[..4].try_into().ok()?);
+            let dst_overlap = base_res.guest_backing_addr.is_some_and(|dst_base| {
+                entry.desc.base.checked_add(entry.desc.bytes).is_some_and(|src_end| {
+                    u64::try_from(base_res.shadow_len)
+                        .ok()
+                        .and_then(|len| dst_base.checked_add(len))
+                        .is_some_and(|dst_end| entry.desc.base < dst_end && dst_base < src_end)
+                })
+            });
+            let valid = seq != 0
+                && seq == entry.phoenix_v36_8_draw_seq
+                && seq == self.phoenix_v36_8_draw_seq
+                && entry.device == device
+                && !entry.desc.depth
+                && entry.desc.base != 0
+                && entry.desc.bytes != 0
+                && !dst_overlap
+                && fmt == 28
+                && entry.desc.width == base_w
+                && entry.desc.height == base_h
+                && !self.phoenix_v16_msaa.iter().any(|(h, x)| {
+                    *h != src_handle
+                        && x.device == device
+                        && (x.desc.base == entry.desc.base || Arc::ptr_eq(&x.token, &entry.token))
+                });
+            valid.then_some((base_plane.resource, false))
+        })();
         let mut snapshots = Vec::with_capacity(planes.len());
         let mut admitted = Vec::with_capacity(planes.len());
         for plane in planes {
@@ -2300,7 +2804,14 @@ impl GraphicsContext {
             // live-guest buffer moves through the identity conversion
             // instead of being copied a second time.
             let mut live_read_failed = false;
-            let converted = if live_guest {
+            // Deferred-conversion prediction for this plane (see the
+            // pre-pass above): skip the snapshot clone entirely; the
+            // pixels are materialized after the resolve block on any
+            // fallback path.
+            let defer_pixels = deferred_base.is_some_and(|(handle, _)| handle == plane.resource);
+            let converted = if defer_pixels {
+                Some(Vec::new())
+            } else if live_guest {
                 let mut buf = vec![0u8; snap_shadow_len];
                 match Self::read_resource_with_backing(
                     r,
@@ -2410,7 +2921,9 @@ impl GraphicsContext {
             // live guest bytes for a CPU-written plane, the
             // dropped-shadow recovery, or the shadow fallback after a
             // failed live read) without re-deriving it from epochs.
-            let source = if live_read_failed {
+            let source = if defer_pixels {
+                "deferred-texture"
+            } else if live_read_failed {
                 "shadow-after-live-read-failed"
             } else if recovered_dropped_shadow {
                 "shadow-recovered"
@@ -2432,6 +2945,10 @@ impl GraphicsContext {
                 clear_epoch: snap_clear_epoch,
                 backing: effective_backing.unwrap_or(0),
                 present_resolved: false,
+                texture_routed: false,
+                deferred_pixels: defer_pixels,
+                skip_materialize: deferred_base
+                    .is_some_and(|(handle, certain)| handle == plane.resource && certain),
                 content_hash,
                 content_varied,
                 content_nonblack,
@@ -2546,17 +3063,34 @@ impl GraphicsContext {
         // stamp (other retained draw paths, clears, copies into the token)
         // are not epoch-tracked — `phoenix_v368_clear_mask` is cumulative
         // "ever cleared", so it cannot prove clear-after-draw either.
+        let context_key = (self as *const Self) as usize as u64;
+        // Overlays the composition below will actually blend (the
+        // fresh-equal-area exclusion of a demoted plane 0 mirrors the
+        // compose filter): zero means the presented frame is the base
+        // plane alone, the only shape eligible for the texture-route
+        // bypass (a composed frame has no single texture to present).
+        let effective_overlay_count = snapshots
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                *index != base_index && !(selection_rule == "fresh-equal-area" && *index == 0)
+            })
+            .count();
         let resolve_candidate = std::env::var_os("XENORA_PHOENIX_V36_8_PRESENT_RESOLVE")
             .is_some_and(|v| v == "1")
             .then(|| self.phoenix_v36_8_present_source.take())
             .flatten();
         if let Some((src_handle, seq)) = resolve_candidate {
             if busy {
-                eprintln!(
-                    "[PHOENIX-V36.8-PRESENT-RESOLVE-REJECT] dst={:?} src={src_handle:?} draw_seq={seq} reason={}; presenting planes as-is (association consumed)",
-                    snapshots[base_index].handle,
-                    "queue busy or work in flight"
-                );
+                static PRESENT_RESOLVE_REJECT_LOG_COUNT: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                if submit_sync_log_sample(&PRESENT_RESOLVE_REJECT_LOG_COUNT).is_some() {
+                    eprintln!(
+                        "[PHOENIX-V36.8-PRESENT-RESOLVE-REJECT] dst={:?} src={src_handle:?} draw_seq={seq} reason={}; presenting planes as-is (association consumed)",
+                        snapshots[base_index].handle,
+                        "queue busy or work in flight"
+                    );
+                }
             } else {
                 let snapshot = &snapshots[base_index];
                 let dst = snapshot.handle;
@@ -2576,15 +3110,36 @@ impl GraphicsContext {
                     .get(&dst)
                     .map_or((0, 0), |r| (r.phoenix_v36_4_clear_epoch, r.rendered_epoch));
                 let cleared_since_render = clear_epoch > 0 && clear_epoch > render_epoch;
-                let clear_only =
-                    clear_epoch > 0 && (snapshot.draws == 0 || cleared_since_render);
+                // Uniform-shadow clause (see
+                // `present_resolve_clear_only_gate`): the snapshot
+                // bytes are authoritative when present; a deferred
+                // snapshot is empty by construction, so fall back to
+                // the render-produced shadow the pre-pass sampled.
+                let shadow_uniform = if !snapshot.pixels.is_empty() {
+                    present_plane_shadow_is_uniform(&snapshot.pixels)
+                } else {
+                    self.resources.get(&dst).is_some_and(|r| {
+                        Self::resource_is_render_produced(r)
+                            && present_plane_shadow_is_uniform(&r.data)
+                    })
+                };
+                let clear_only = present_resolve_clear_only_gate(
+                    clear_epoch,
+                    render_epoch,
+                    snapshot.draws,
+                    present_clear_advanced_since_last_present(context_key, dst, clear_epoch),
+                    shadow_uniform,
+                );
                 let admission = if snapshot.draws == 0 {
                     "clear-only"
-                } else {
+                } else if cleared_since_render {
                     "cleared-after-render"
+                } else {
+                    "cleared-uniform-shadow"
                 };
                 let mut reject: Option<String> = None;
                 let mut raw: Option<Vec<u8>> = None;
+                let mut texture_routed = false;
                 let mut src_base = 0u64;
                 let mut src_samples = 0usize;
                 if !clear_only {
@@ -2646,12 +3201,62 @@ impl GraphicsContext {
                         Some((token, samples, base)) => {
                             src_base = base;
                             src_samples = samples;
-                            let callback = if samples > 1 {
+                            // Texture bypass first: when the hook is
+                            // installed (CLI texture observer present),
+                            // the frame is the base plane alone, and
+                            // this sequence is not a sampled-stats/dump
+                            // frame, the hook resolves (MSAA) or copies
+                            // (single-sample) the source token into a
+                            // retained destination texture and publishes
+                            // it for this present. Success skips the
+                            // token readback (blit + sync wait + CPU
+                            // copy), the shadow fill, and every
+                            // downstream CPU byte copy; any refusal
+                            // falls through to the pixel readback below
+                            // unchanged.
+                            let texture_hook =
+                                if effective_overlay_count == 0
+                                    && matches!(
+                                        self.present_sequence.checked_add(1),
+                                        Some(next)
+                                            if present_texture_bypass_sequence(next)
+                                    ) {
+                                    present_resolve_texture_hook()
+                                } else {
+                                    None
+                                };
+                            if let Some(hook) = texture_hook
+                                && match hook(
+                                    &token,
+                                    dst,
+                                    src_handle,
+                                    snapshot.width,
+                                    snapshot.height,
+                                    context_key,
+                                ) {
+                                    Ok(()) => true,
+                                    Err(error) => {
+                                        eprintln!(
+                                            "[PHOENIX-V36.8-PRESENT-RESOLVE-TEXTURE-FALLBACK] dst={dst:?} src={src_handle:?} draw_seq={seq} error={error:?}; falling back to pixel readback this present"
+                                        );
+                                        false
+                                    }
+                                }
+                            {
+                                texture_routed = true;
+                            }
+                            let callback = if texture_routed {
+                                None
+                            } else if samples > 1 {
                                 self.phoenix_v368_resolve.as_ref()
                             } else {
                                 self.phoenix_v369_alpha_read.as_ref()
                             };
                             match callback {
+                                // Texture-routed: no readback ran and
+                                // no reject is recorded; the routed arm
+                                // of the match below applies the frame.
+                                None if texture_routed => {}
                                 None => reject = Some("no token readback callback".to_string()),
                                 Some(cb) => match cb(&token) {
                                     Ok(bytes) if bytes.len() == snapshot.pixels.len() => {
@@ -2671,6 +3276,31 @@ impl GraphicsContext {
                     }
                 }
                 match (raw, reject) {
+                    _ if texture_routed => {
+                        // Texture route: the retained destination
+                        // texture the hook published is the resolved
+                        // frame (see `PresentResolveTextureHook`). No
+                        // CPU bytes exist for this snapshot: the
+                        // admission allocation is dropped, the shadow
+                        // is deliberately not filled (a later sampled
+                        // or pixel present re-resolves and fills it),
+                        // and downstream byte consumers skip this
+                        // snapshot. Epochs, draws and genuine-draw
+                        // evidence advance exactly as on the pixel
+                        // resolve route.
+                        let snapshot = &mut snapshots[base_index];
+                        let byte_len = snapshot.width * snapshot.height * 4;
+                        snapshot.pixels = Vec::new();
+                        snapshot.draws += 1;
+                        snapshot.genuine_draw = true;
+                        snapshot.present_resolved = true;
+                        snapshot.texture_routed = true;
+                        snapshot.source = "present-resolved-texture";
+                        snapshot.first_texel = [0; 4];
+                        eprintln!(
+                            "[PHOENIX-V36.8-PRESENT-RESOLVE-TEXTURE] dst={dst:?} src={src_handle:?} src_base={src_base:#x} draw_seq={seq} samples={src_samples} admission={admission} clear_epoch={clear_epoch} render_epoch={render_epoch} bytes={byte_len} genuine_draw=true; texture route: source resolved/copied into retained destination texture, no readback, no shadow fill"
+                        );
+                    }
                     (Some(bytes), _) => {
                         // Move the readback allocation into the snapshot
                         // and copy from there into the shadow: one
@@ -2693,6 +3323,7 @@ impl GraphicsContext {
                         snapshot.draws += 1;
                         snapshot.genuine_draw = true;
                         snapshot.present_resolved = true;
+                        snapshot.deferred_pixels = false;
                         snapshot.source = "present-resolved";
                         snapshot.first_texel = snapshot
                             .pixels
@@ -2728,12 +3359,139 @@ impl GraphicsContext {
                                 )
                             })
                             .unwrap_or_else(|| "entry=absent".to_string());
-                        eprintln!(
-                            "[PHOENIX-V36.8-PRESENT-RESOLVE-REJECT] dst={dst:?} src={src_handle:?} draw_seq={seq} reason={} {}; presenting plane as-is",
-                            reject.unwrap_or_else(|| "unknown".to_string()),
-                            entry_evidence
-                        )
+                        static PRESENT_RESOLVE_ADMISSION_REJECT_LOG_COUNT:
+                            std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        if submit_sync_log_sample(&PRESENT_RESOLVE_ADMISSION_REJECT_LOG_COUNT)
+                            .is_some()
+                        {
+                            eprintln!(
+                                "[PHOENIX-V36.8-PRESENT-RESOLVE-REJECT] dst={dst:?} src={src_handle:?} draw_seq={seq} reason={} {}; presenting plane as-is",
+                                reject.unwrap_or_else(|| "unknown".to_string()),
+                                entry_evidence
+                            );
+                        }
                     }
+                }
+            }
+        }
+        // Deferred-pixel materialization: snapshots whose admission
+        // conversion was deferred (texture route predicted) get
+        // their pixels back here unless the prediction held exactly
+        // — texture-routed by the resolve hook, or query-certain for
+        // the actual base with no effective overlays. Any other
+        // outcome (hook refusal with a rejected resolve, selection
+        // disagreement, overlays present) materializes through the
+        // same conversion admission would have used, including
+        // dropped-shadow recovery and shadow refill.
+        for (index, snapshot) in snapshots.iter_mut().enumerate() {
+            if !snapshot.deferred_pixels
+                || snapshot.texture_routed
+                || !snapshot.pixels.is_empty()
+            {
+                continue;
+            }
+            let certain =
+                snapshot.skip_materialize && index == base_index && effective_overlay_count == 0;
+            if certain {
+                continue;
+            }
+            snapshot.deferred_pixels = false;
+            let effective_now = self
+                .effective_guest_backing_addr(snapshot.handle)
+                .unwrap_or(0);
+            let Some(r) = self.resources.get(&snapshot.handle) else {
+                continue;
+            };
+            let live_now = matches!(memory, Some(_))
+                && effective_now != 0
+                && !Self::resource_is_render_produced(r);
+            let mut recovered = false;
+            let converted_now = if live_now {
+                let mut buf = vec![0u8; r.shadow_len as usize];
+                match Self::read_resource_with_backing(
+                    r,
+                    memory.expect("live_now implies memory"),
+                    0,
+                    &mut buf,
+                    Some(effective_now),
+                ) {
+                    Ok(()) => convert_present_plane_pixels_owned(
+                        snapshot.conversion,
+                        buf,
+                        snapshot.width,
+                        snapshot.height,
+                    ),
+                    Err(_) => convert_present_plane_pixels(
+                        snapshot.conversion,
+                        &r.data,
+                        snapshot.width,
+                        snapshot.height,
+                    ),
+                }
+            } else {
+                convert_present_plane_pixels(
+                    snapshot.conversion,
+                    &r.data,
+                    snapshot.width,
+                    snapshot.height,
+                )
+            };
+            let converted_now = if converted_now.is_none()
+                && snapshot.conversion == PresentPixelConversion::Rgba8
+                && r.data.len() != r.shadow_len as usize
+                && Self::resource_is_render_produced(r)
+                && (snapshot.draws > 0 || snapshot.rendered_epoch > snapshot.presented_epoch)
+            {
+                let rec = match self.last_presentation.lock() {
+                    Ok(pres) => (pres.width == snapshot.width
+                        && pres.height == snapshot.height
+                        && pres.draw_count > 0
+                        && pres.pixels.len() == r.shadow_len as usize)
+                        .then(|| pres.pixels.clone()),
+                    Err(_) => None,
+                };
+                recovered = rec.is_some();
+                rec
+            } else {
+                converted_now
+            };
+            match converted_now {
+                Some(pixels) => {
+                    snapshot.pixels = pixels;
+                    if recovered
+                        && let Some(res) = self.resources.get_mut(&snapshot.handle)
+                        && res.data.len() != snapshot.pixels.len()
+                    {
+                        res.materialize_shadow();
+                        if res.data.len() == snapshot.pixels.len() {
+                            res.data.copy_from_slice(&snapshot.pixels);
+                        }
+                    }
+                    snapshot.source = if recovered {
+                        "shadow-recovered"
+                    } else if live_now {
+                        "live-guest"
+                    } else {
+                        "shadow"
+                    };
+                    snapshot.first_texel = snapshot
+                        .pixels
+                        .get(..4)
+                        .and_then(|p| p.try_into().ok())
+                        .unwrap_or_default();
+                    if frame_content_sampled {
+                        (
+                            snapshot.content_hash,
+                            snapshot.content_varied,
+                            snapshot.content_nonblack,
+                        ) = present_plane_content_stats(&snapshot.pixels);
+                    }
+                }
+                None => {
+                    eprintln!(
+                        "[PHOENIX-PRESENT-DEFERRED-MATERIALIZE] handle={:?} size={}x{}; deferred pixels could not be materialized on the fallback path, snapshot presents empty (admission predicted this plane admissible)",
+                        snapshot.handle, snapshot.width, snapshot.height
+                    );
                 }
             }
         }
@@ -2753,7 +3511,15 @@ impl GraphicsContext {
                     || r.guest_write_epoch != snapshot.guest_write_epoch
                     || effective_now != snapshot.backing
             });
-            if drifted {
+            // A texture-routed snapshot carries no pixels to re-take:
+            // its frame is the retained texture the hook published for
+            // the stamped source draw, and the destination plane's
+            // epochs are unchanged by the resolve, so there is nothing
+            // to re-verify against the shadow.
+            if drifted
+                && !snapshot.texture_routed
+                && !(snapshot.deferred_pixels && snapshot.skip_materialize)
+            {
                 eprintln!(
                     "[PHOENIX-PRESENT-SNAPSHOT-DRIFT] handle={:?} snapshot_rendered_epoch={} snapshot_backing={:#x}; re-taking at present time",
                     snapshot.handle, snapshot.rendered_epoch, snapshot.backing
@@ -2809,6 +3575,8 @@ impl GraphicsContext {
                     snapshot.clear_epoch = r.phoenix_v36_4_clear_epoch;
                     snapshot.backing = effective_now;
                     snapshot.present_resolved = false;
+                    snapshot.texture_routed = false;
+                    snapshot.deferred_pixels = false;
                     snapshot.source = if live_now { "live-guest" } else { "shadow" };
                     snapshot.first_texel = snapshot
                         .pixels
@@ -2835,14 +3603,18 @@ impl GraphicsContext {
         // Per-plane strided levels on the final (converted/resolved)
         // snapshot bytes, for the black-transition tracker below. Computed
         // before the single-plane take moves the base pixels out.
-        let context_key = (self as *const Self) as usize as u64;
-        let plane_levels: Vec<(u64, GraphicsHandle, u8)> = snapshots
+        // Texture-routed snapshots contribute no level evidence
+        // (`None`): the tracker must not mistake their empty byte
+        // buffer for a black frame.
+        let plane_levels: Vec<(u64, GraphicsHandle, Option<u8>)> = snapshots
             .iter()
             .map(|snapshot| {
                 (
                     context_key,
                     snapshot.handle,
-                    present_plane_strided_level(&snapshot.pixels),
+                    (!snapshot.texture_routed
+                        && snapshot.pixels.len() == snapshot.width * snapshot.height * 4)
+                        .then(|| present_plane_strided_level(&snapshot.pixels)),
                 )
             })
             .collect();
@@ -2851,8 +3623,11 @@ impl GraphicsContext {
         // The filter mirrors the overlay set composed below, including
         // the fresh-equal-area exclusion of a demoted plane 0.
         if snapshots.len() > 1 {
-            for (index, snapshot) in snapshots.iter().enumerate().filter(|(index, _)| {
-                *index != base_index && !(selection_rule == "fresh-equal-area" && *index == 0)
+            for (index, snapshot) in snapshots.iter().enumerate().filter(|(index, snapshot)| {
+                *index != base_index
+                    && !snapshot.texture_routed
+                    && !snapshot.pixels.is_empty()
+                    && !(selection_rule == "fresh-equal-area" && *index == 0)
             }) {
                 log_present_plane_alpha_once(context_key, snapshot.handle, &snapshot.pixels);
             }
@@ -2862,15 +3637,24 @@ impl GraphicsContext {
         // purple/magenta scene cast sits in the base framebuffer):
         // sampled and logged once per entry into the magenta state, so
         // steady-state presents pay only the bounded sample walk.
-        for snapshot in snapshots.iter() {
+        for snapshot in snapshots
+            .iter()
+            .filter(|s| !s.texture_routed && !s.pixels.is_empty())
+        {
             log_present_plane_magenta(context_key, snapshot.handle, &snapshot.pixels);
         }
         // Single-plane presents skip compose_present_planes' base.to_vec()
         // clone (~33MB/frame at 4K): take the snapshot pixels directly.
         // The snapshot is taken after the opt-in present-resolve above, so
         // a resolved frame presents the resolved bytes; multi-plane
-        // composition reads the same snapshots.
-        let pixels = if snapshots.len() == 1 {
+        // composition reads the same snapshots. A texture-routed base
+        // takes this branch too: its pixels are empty by construction
+        // and no overlays were composed over it (bypass eligibility
+        // required an effective overlay count of zero).
+        let pixels = if snapshots.len() == 1
+            || snapshots[base_index].texture_routed
+            || snapshots[base_index].deferred_pixels
+        {
             std::mem::take(&mut snapshots[base_index].pixels)
         } else {
             // Series S two-plane shape: premultiplied overlays by default
@@ -2943,14 +3727,22 @@ impl GraphicsContext {
             width,
             height,
             seq,
-            (snapshots.len() == 1).then_some(snapshots[base_index].handle),
+            // The base handle whenever the presented frame is the base
+            // plane alone (single-plane, or multi-plane with every
+            // overlay excluded by the selection rule): the presenter
+            // can then match a pending per-plane texture packet for it
+            // — including the packet a texture-routed present-resolve
+            // published for `dst` — instead of only ever matching
+            // single-plane presents. Composed frames keep `None`
+            // (no single resource identity).
+            (effective_overlay_count == 0).then_some(snapshots[base_index].handle),
         )?;
         self.phoenix_v36_5_presented_draw |= genuine_draw;
         if frame_content_enabled() {
             // Sampled: the serial FNV walk over a 4K frame costs tens of ms
             // on the guest thread (measured in the traced maintainer run).
             // Hash the first eight frames and every 120th frame; skipped
-            // frames say so. The first-eight arm matches the snapshot
+            // frames stay silent. The first-eight arm matches the snapshot
             // sampling above so the early splash frames are hashed at
             // every hop instead of only at the draw.
             if present_trace_sampled(seq) {
@@ -2984,7 +3776,7 @@ impl GraphicsContext {
                         snapshot.content_varied,
                         snapshot.content_nonblack,
                         snapshot.first_texel,
-                        plane_levels.get(index).map_or(0, |level| level.2),
+                        plane_levels.get(index).map_or(0, |level| level.2.unwrap_or(0)),
                         snapshot.source,
                     );
                     if epoch_state == "stale-repeat" {
@@ -2998,10 +3790,6 @@ impl GraphicsContext {
                         );
                     }
                 }
-            } else {
-                eprintln!(
-                    "[PHOENIX-V36.8-FRAME-CONTENT] hash=sampled-skip varied_pixels=unknown draws={total_draws}"
-                );
             }
         }
         // Per-present stderr line: sampled like FRAME-CONTENT above so
@@ -3012,6 +3800,10 @@ impl GraphicsContext {
             );
         }
         for snapshot in &snapshots {
+            // Successful-present baseline for the resolve gate's
+            // cleared-since-last-present clause (see
+            // `present_resolve_clear_only_gate`).
+            record_present_clear_epoch(context_key, snapshot.handle, snapshot.clear_epoch);
             let r = self
                 .resources
                 .get_mut(&snapshot.handle)
@@ -3030,6 +3822,9 @@ impl GraphicsContext {
         if let Ok(mut pres) = self.last_presentation.lock() {
             pres.width = width;
             pres.height = height;
+            // Empty exactly when the base was texture-routed (no CPU
+            // bytes were ever produced for this frame); sampled
+            // presents always take the pixel route and repopulate.
             pres.pixels = pixels;
             pres.frame_index = seq;
             pres.draw_count = total_draws;
@@ -4777,6 +5572,314 @@ mod multiplane_present_tests {
     }
 
     #[test]
+    fn present_resolve_texture_bypass_skips_readback_and_shadow() {
+        let _guard = PRESENT_RESOLVE_ENV_LOCK.lock().unwrap();
+        let (mut g, queue, dst, src) = present_resolve_setup();
+        let seen: Arc<Mutex<Vec<(Vec<u8>, usize, usize, u64, Option<GraphicsHandle>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let seen_presenter = Arc::clone(&seen);
+        g.set_resource_presenter(move |pixels, width, height, sequence, handle| {
+            seen_presenter
+                .lock()
+                .unwrap()
+                .push((pixels.to_vec(), width, height, sequence, handle));
+            Ok(())
+        });
+        let plane = |resource| PresentPlane {
+            guest_index: 0,
+            token: 0,
+            count: 1,
+            resources_null: false,
+            resource,
+            colour_space: 0,
+        };
+        // Hook scoped to this context and this dst/src pair; the
+        // process-wide slot is cleared below before the env lock
+        // releases, so no other present can observe it.
+        let calls = Arc::new(Mutex::new(0usize));
+        let calls_hook = Arc::clone(&calls);
+        let expected_context = (&g as *const GraphicsContext) as usize as u64;
+        g.set_present_resolve_texture_hook(
+            move |_token, hook_dst, hook_src, width, height, context| {
+                *calls_hook.lock().unwrap() += 1;
+                if context == expected_context
+                    && hook_dst == dst
+                    && hook_src == src
+                    && (width, height) == (2, 2)
+                {
+                    Ok(())
+                } else {
+                    Err(GraphicsError::InvalidDescriptor)
+                }
+            },
+        );
+        // Sequence 21 is past the sampled window (first eight and
+        // every 120th always present pixels).
+        g.present_sequence = 20;
+        g.phoenix_v36_8_draw_seq = 5;
+        g.phoenix_v16_msaa
+            .get_mut(&src)
+            .unwrap()
+            .phoenix_v36_8_draw_seq = 5;
+        g.phoenix_v36_8_present_source = Some((src, 5));
+        unsafe { std::env::set_var("XENORA_PHOENIX_V36_8_PRESENT_RESOLVE", "1") };
+
+        g.present_display_planes(queue, &[plane(dst)]).unwrap();
+        assert_eq!(*calls.lock().unwrap(), 1);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(Vec::new(), 2, 2, 21, Some(dst))]
+        );
+        // No shadow fill on the texture route.
+        assert_eq!(g.resources[&dst].data, vec![0u8; 16]);
+        assert!(g.phoenix_v36_8_present_source.is_none());
+        assert!(g.phoenix_v36_5_native_draw_presented());
+        let pres = g.last_presentation.lock().unwrap().clone();
+        assert_eq!((pres.width, pres.height, pres.frame_index), (2, 2, 21));
+        assert!(pres.pixels.is_empty());
+
+        // With the hook cleared, the same stamped association takes
+        // the pixel readback route again, byte for byte, shadow fill
+        // included.
+        *PRESENT_RESOLVE_TEXTURE_HOOK
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+            .unwrap() = None;
+        g.phoenix_v36_8_present_source = Some((src, 5));
+        g.present_display_planes(queue, &[plane(dst)]).unwrap();
+        unsafe { std::env::remove_var("XENORA_PHOENIX_V36_8_PRESENT_RESOLVE") };
+        assert_eq!(*calls.lock().unwrap(), 1);
+        assert_eq!(
+            seen.lock().unwrap()[1],
+            (vec![77u8; 16], 2, 2, 22, Some(dst))
+        );
+        assert_eq!(g.resources[&dst].data, vec![77u8; 16]);
+    }
+
+    #[test]
+    fn present_query_certain_texture_skips_snapshot_clone() {
+        let _guard = PRESENT_RESOLVE_ENV_LOCK.lock().unwrap();
+        let (mut g, queue, dst, _src) = present_resolve_setup();
+        // Make dst an ordinarily drawn plane (same-handle retained
+        // draw shape): rendered once, one draw since present.
+        let resource = g.resources.get_mut(&dst).unwrap();
+        resource.rendered_epoch = 1;
+        resource.phoenix_v36_4_clear_epoch = 0;
+        resource.draw_count_since_present = 1;
+        resource.data.copy_from_slice(&[9u8; 16]);
+        let seen: Arc<Mutex<Vec<(Vec<u8>, usize, usize, u64, Option<GraphicsHandle>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let seen_presenter = Arc::clone(&seen);
+        g.set_resource_presenter(move |pixels, width, height, sequence, handle| {
+            seen_presenter
+                .lock()
+                .unwrap()
+                .push((pixels.to_vec(), width, height, sequence, handle));
+            Ok(())
+        });
+        let plane = |resource| PresentPlane {
+            guest_index: 0,
+            token: 0,
+            count: 1,
+            resources_null: false,
+            resource,
+            colour_space: 0,
+        };
+        let expected_context = (&g as *const GraphicsContext) as usize as u64;
+        g.set_present_texture_query_hook(move |handle, width, height, context| {
+            context == expected_context && handle == dst && (width, height) == (2, 2)
+        });
+        // Sequence 21: non-sampled, so the query-certain deferral applies.
+        g.present_sequence = 20;
+        g.present_display_planes(queue, &[plane(dst)]).unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(Vec::new(), 2, 2, 21, Some(dst))]
+        );
+        // Shadow untouched (no snapshot clone, no fill).
+        assert_eq!(g.resources[&dst].data, vec![9u8; 16]);
+
+        // Query cleared: the next present materializes through the
+        // ordinary shadow conversion again.
+        *PRESENT_TEXTURE_QUERY_HOOK
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+            .unwrap() = None;
+        g.resources.get_mut(&dst).unwrap().draw_count_since_present = 1;
+        g.present_display_planes(queue, &[plane(dst)]).unwrap();
+        assert_eq!(
+            seen.lock().unwrap()[1],
+            (vec![9u8; 16], 2, 2, 22, Some(dst))
+        );
+    }
+
+    #[test]
+    fn present_texture_bypass_sequence_excludes_sampled_frames() {
+        for seq in [1u64, 8, 120, 240] {
+            assert!(!present_texture_bypass_sequence(seq), "seq {seq}");
+        }
+        for seq in [9u64, 21, 119, 121] {
+            assert!(present_texture_bypass_sequence(seq), "seq {seq}");
+        }
+    }
+
+    #[test]
+    fn present_resolve_clear_only_gate_truth_table() {
+        // (clear, render, draws, cleared_since_last, uniform) -> eligible
+        let cases: [((u64, u64, usize, bool, bool), bool); 8] = [
+            ((1, 0, 0, false, false), true),   // original: no draws
+            ((2, 1, 3, false, false), true),   // original: cleared after render
+            ((41, 87, 3, true, true), true),   // splash shape: credited draws, lagging clear epoch
+            ((41, 87, 3, true, false), false), // shadow holds drawn content
+            ((41, 87, 3, false, true), false), // no clear since last present
+            ((0, 0, 0, true, true), false),    // never cleared
+            ((41, 87, 0, false, false), true), // draws clause needs nothing else
+            ((0, 9, 2, true, true), false),    // uniform shadow without a clear proves nothing
+        ];
+        for ((clear, render, draws, since, uniform), expected) in cases {
+            assert_eq!(
+                present_resolve_clear_only_gate(clear, render, draws, since, uniform),
+                expected,
+                "clear={clear} render={render} draws={draws} since={since} uniform={uniform}"
+            );
+        }
+    }
+
+    #[test]
+    fn present_plane_shadow_is_uniform_samples() {
+        assert!(!present_plane_shadow_is_uniform(&[]));
+        assert!(present_plane_shadow_is_uniform(&[9, 8, 7, 6]));
+        assert!(present_plane_shadow_is_uniform(&[0; 16]));
+        assert!(present_plane_shadow_is_uniform(&[
+            0, 0, 0, 255, 0, 0, 0, 255
+        ]));
+        assert!(!present_plane_shadow_is_uniform(&[
+            0, 0, 0, 255, 1, 0, 0, 255
+        ]));
+        // A varied texel the strided walk reaches in a 5000-texel plane
+        // (step 2: even indices sampled) still breaks uniformity.
+        let mut big = vec![3u8; 5000 * 4];
+        big[4998 * 4] = 4;
+        assert!(!present_plane_shadow_is_uniform(&big));
+    }
+
+    #[test]
+    fn present_clear_epoch_tracker_advances_only_after_record() {
+        let mut tracker = PresentClearEpochTracker::default();
+        let handle = GraphicsHandle {
+            id: 977_001,
+            generation: 1,
+        };
+        assert!(tracker.advanced_since_last_present(7, handle, 41));
+        assert!(!tracker.advanced_since_last_present(7, handle, 0));
+        tracker.record(7, handle, 41);
+        assert!(!tracker.advanced_since_last_present(7, handle, 41));
+        assert!(tracker.advanced_since_last_present(7, handle, 42));
+        // A different context word tracks independently.
+        assert!(tracker.advanced_since_last_present(8, handle, 41));
+    }
+
+    /// Splash steady state from the live log: the display plane is
+    /// credited 3 draws and its render epoch (87) runs permanently
+    /// ahead of its clear epoch (41), yet its shadow still holds only
+    /// the scoped clear. The resolve must apply; a second present
+    /// with no intervening clear must reject again.
+    #[test]
+    fn present_resolve_applies_when_draws_credited_but_shadow_only_clear() {
+        let _guard = PRESENT_RESOLVE_ENV_LOCK.lock().unwrap();
+        *PRESENT_RESOLVE_TEXTURE_HOOK
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+            .unwrap() = None;
+        *PRESENT_TEXTURE_QUERY_HOOK
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+            .unwrap() = None;
+        let (mut g, queue, dst, src) = present_resolve_setup();
+        let seen = capturing_presenter(&mut g);
+        let plane = |resource| PresentPlane {
+            guest_index: 0,
+            token: 0,
+            count: 1,
+            resources_null: false,
+            resource,
+            colour_space: 0,
+        };
+        let splash_dst = g.resources.get_mut(&dst).unwrap();
+        splash_dst.rendered_epoch = 87;
+        splash_dst.phoenix_v36_4_clear_epoch = 41;
+        splash_dst.draw_count_since_present = 3;
+        g.phoenix_v36_8_draw_seq = 5;
+        g.phoenix_v16_msaa
+            .get_mut(&src)
+            .unwrap()
+            .phoenix_v36_8_draw_seq = 5;
+        g.phoenix_v36_8_present_source = Some((src, 5));
+        unsafe { std::env::set_var("XENORA_PHOENIX_V36_8_PRESENT_RESOLVE", "1") };
+
+        g.present_display_planes(queue, &[plane(dst)]).unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![(vec![77u8; 16], 2, 2, 1)]);
+        assert!(g.phoenix_v36_8_present_source.is_none());
+
+        // No clear since that present: restore the as-cleared shadow
+        // and credited draws, restamp, and the gate rejects again.
+        let dst_res = g.resources.get_mut(&dst).unwrap();
+        dst_res.data.copy_from_slice(&[0; 16]);
+        dst_res.draw_count_since_present = 3;
+        g.phoenix_v36_8_present_source = Some((src, 5));
+        g.present_display_planes(queue, &[plane(dst)]).unwrap();
+        unsafe { std::env::remove_var("XENORA_PHOENIX_V36_8_PRESENT_RESOLVE") };
+        assert_eq!(seen.lock().unwrap()[1].0, vec![0u8; 16]);
+        assert!(g.phoenix_v36_8_present_source.is_none());
+    }
+
+    /// Same credited-draws shape, but the shadow holds varied drawn
+    /// pixels: the plane was genuinely drawn into, so the stamped
+    /// source must not overwrite it.
+    #[test]
+    fn present_resolve_rejects_drawn_shadow_despite_credited_draws() {
+        let _guard = PRESENT_RESOLVE_ENV_LOCK.lock().unwrap();
+        *PRESENT_RESOLVE_TEXTURE_HOOK
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+            .unwrap() = None;
+        *PRESENT_TEXTURE_QUERY_HOOK
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+            .unwrap() = None;
+        let (mut g, queue, dst, src) = present_resolve_setup();
+        let seen = capturing_presenter(&mut g);
+        let plane = |resource| PresentPlane {
+            guest_index: 0,
+            token: 0,
+            count: 1,
+            resources_null: false,
+            resource,
+            colour_space: 0,
+        };
+        let varied: [u8; 16] = [
+            10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+        ];
+        let splash_dst = g.resources.get_mut(&dst).unwrap();
+        splash_dst.data.copy_from_slice(&varied);
+        splash_dst.rendered_epoch = 87;
+        splash_dst.phoenix_v36_4_clear_epoch = 41;
+        splash_dst.draw_count_since_present = 3;
+        g.phoenix_v36_8_draw_seq = 5;
+        g.phoenix_v16_msaa
+            .get_mut(&src)
+            .unwrap()
+            .phoenix_v36_8_draw_seq = 5;
+        g.phoenix_v36_8_present_source = Some((src, 5));
+        unsafe { std::env::set_var("XENORA_PHOENIX_V36_8_PRESENT_RESOLVE", "1") };
+
+        g.present_display_planes(queue, &[plane(dst)]).unwrap();
+        unsafe { std::env::remove_var("XENORA_PHOENIX_V36_8_PRESENT_RESOLVE") };
+        assert_eq!(*seen.lock().unwrap(), vec![(varied.to_vec(), 2, 2, 1)]);
+        assert!(g.phoenix_v36_8_present_source.is_none());
+    }
+
+    #[test]
     fn parse_sniffs_stride_64_when_72_byte_parse_undercounts() {
         // Two records spaced 64 bytes (not 72), sharing one frame token.
         // The 72-byte parse reads record 1 in the filler and undercounts;
@@ -5340,7 +6443,7 @@ mod multiplane_present_tests {
             id: 9101,
             generation: 1,
         };
-        let frame = |level: u8| [(7u64, handle, level)];
+        let frame = |level: u8| [(7u64, handle, Some(level))];
         let mut tracker = BlackTransitionTracker::default();
         // Black from the start is not a transition.
         assert!(tracker.observe(1, &frame(0)).is_empty());
@@ -5369,12 +6472,41 @@ mod multiplane_present_tests {
     }
 
     #[test]
+    fn black_transition_skips_unknown_level_frames() {
+        // Texture-routed presents report `None` (no CPU bytes read):
+        // they must neither trigger a transition nor count as the
+        // black frame of one, in either direction.
+        let handle = GraphicsHandle {
+            id: 9103,
+            generation: 1,
+        };
+        let mut tracker = BlackTransitionTracker::default();
+        assert!(tracker.observe(1, &[(7u64, handle, Some(120))]).is_empty());
+        // Unknown level: no transition claimed from the bright frame.
+        assert!(tracker.observe(2, &[(7u64, handle, None)]).is_empty());
+        // Black after an unknown frame: the previous known level is
+        // still the bright one, so the transition fires here.
+        assert!(tracker.observe(3, &[(7u64, handle, Some(0))]).is_empty());
+        for seq in 4..9u64 {
+            assert!(
+                tracker.observe(seq, &[(7u64, handle, Some(0))]).is_empty(),
+                "seq {seq}"
+            );
+        }
+        let reports = tracker.observe(9, &[(7u64, handle, None)]);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].transition_seq, 3);
+        // The due frame itself has no level evidence.
+        assert_eq!(reports[0].current_level, None);
+    }
+
+    #[test]
     fn black_transition_ring_is_capped_at_twelve_and_sees_recovery() {
         let handle = GraphicsHandle {
             id: 9102,
             generation: 1,
         };
-        let frame = |level: u8| [(7u64, handle, level)];
+        let frame = |level: u8| [(7u64, handle, Some(level))];
         let mut tracker = BlackTransitionTracker::default();
         for seq in 1..=14u64 {
             assert!(tracker.observe(seq, &frame(100)).is_empty());

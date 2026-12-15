@@ -6,9 +6,22 @@
 //! `StorageModeShared` `MTLBuffer` via `newBufferWithBytesNoCopy:length:options:deallocator:`,
 //! avoiding host-to-device copies on Apple Silicon while pinning the backing
 //! allocation until the wrapping `MTLBuffer` is dropped.
+//!
+//! Direct-read audit: every host view on [`UmaSharedBuffer`] is bounded by
+//! the *logical* byte count, never the page-rounded backing size —
+//! `as_bytes`/`as_u32_slice` stop at `logical_bytes()`, and the
+//! `*_range` views stop at the caller's subrange of it. The padding up to
+//! the 16 KiB page boundary is Metal-visible (it is part of the wrapped
+//! length) but never host-exposed, so no reader pays to touch pages that
+//! hold no logical data. Callers that consume only part of a buffer
+//! should prefer a range view over the whole-logical view. The one
+//! unavoidable copy is [`UmaSharedBuffer::from_bytes`]'s seed (the source
+//! is a borrowed slice); the allocation itself zero-fills via
+//! `alloc_zeroed` with no explicit fill loop.
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ffi::c_void;
+use std::ops::Range;
 use std::ptr::NonNull;
 
 use objc2::msg_send;
@@ -213,6 +226,19 @@ impl UmaSharedBuffer {
         self.aligned_bytes
     }
 
+    /// Page padding past the logical bytes (`aligned - logical`, always
+    /// below one 16 KiB page): Metal-visible but never host-exposed by
+    /// this type's views.
+    pub const fn padding_bytes(&self) -> usize {
+        self.aligned_bytes - self.logical_bytes
+    }
+
+    /// The logical byte range (`0..logical_bytes()`): the only range any
+    /// host view on this buffer can expose.
+    pub const fn used_range(&self) -> Range<usize> {
+        0..self.logical_bytes
+    }
+
     /// Host virtual address of the page-aligned backing allocation.
     pub fn host_address(&self) -> usize {
         self._backing.ptr.as_ptr() as usize
@@ -239,6 +265,29 @@ impl UmaSharedBuffer {
         // SAFETY: `&mut self` guarantees exclusive host access while no synchronous
         // Metal command using this buffer is active.
         unsafe { std::slice::from_raw_parts_mut(self._backing.ptr.as_ptr(), self.logical_bytes) }
+    }
+
+    /// Read-only view over a subrange of the logical bytes. The range
+    /// must lie within `0..logical_bytes()`; page padding is never
+    /// reachable through any view of this buffer.
+    pub fn as_bytes_range(&self, range: Range<usize>) -> Result<&[u8], MetalError> {
+        let range = checked_logical_range(self.logical_bytes, range)?;
+        // SAFETY: `range.end <= logical_bytes <= aligned_bytes`, and the
+        // backing owns `aligned_bytes` initialized bytes.
+        Ok(unsafe {
+            std::slice::from_raw_parts(self._backing.ptr.as_ptr().add(range.start), range.len())
+        })
+    }
+
+    /// Mutable view over a subrange of the logical bytes; same bounds as
+    /// [`Self::as_bytes_range`]. `&mut self` guarantees exclusive host
+    /// access while no synchronous Metal command is active.
+    pub fn as_bytes_mut_range(&mut self, range: Range<usize>) -> Result<&mut [u8], MetalError> {
+        let range = checked_logical_range(self.logical_bytes, range)?;
+        // SAFETY: as `as_bytes_range`, plus `&mut self` exclusivity.
+        Ok(unsafe {
+            std::slice::from_raw_parts_mut(self._backing.ptr.as_ptr().add(range.start), range.len())
+        })
     }
 
     /// Convenience `u32` view over the logical bytes when byte length is a multiple of 4.
@@ -279,5 +328,46 @@ impl UmaSharedBuffer {
 
     pub(crate) fn metal_buffer(&self) -> &ProtocolObject<dyn MTLBuffer> {
         &self.buffer
+    }
+}
+
+/// Validate a caller range against a logical byte count: the range must
+/// be ordered and end at or before `logical_bytes`. Pure, for unit tests.
+fn checked_logical_range(
+    logical_bytes: usize,
+    range: Range<usize>,
+) -> Result<Range<usize>, MetalError> {
+    if range.start > range.end || range.end > logical_bytes {
+        return Err(MetalError::new(
+            "UmaSharedBuffer range",
+            format!(
+                "range {}..{} outside logical byte length {logical_bytes}",
+                range.start, range.end
+            ),
+        ));
+    }
+    Ok(range)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::checked_logical_range;
+
+    #[test]
+    fn logical_range_accepts_ordered_in_bounds_ranges() {
+        assert_eq!(checked_logical_range(100, 0..100).unwrap(), 0..100);
+        assert_eq!(checked_logical_range(100, 10..42).unwrap(), 10..42);
+        // Empty ranges, including at the logical end, are in bounds.
+        assert_eq!(checked_logical_range(100, 100..100).unwrap(), 100..100);
+        assert_eq!(checked_logical_range(0, 0..0).unwrap(), 0..0);
+    }
+
+    #[test]
+    fn logical_range_rejects_past_end_and_reversed_ranges() {
+        assert!(checked_logical_range(100, 0..101).is_err());
+        assert!(checked_logical_range(100, 99..101).is_err());
+        assert!(checked_logical_range(100, 50..49).is_err());
+        assert!(checked_logical_range(100, 0..usize::MAX).is_err());
+        assert!(checked_logical_range(0, 0..1).is_err());
     }
 }

@@ -116,6 +116,12 @@ fn public_constants_match_the_documentation() {
     assert_eq!(XAUDIO2_COMMIT_NOW, 0);
     assert_eq!(XAUDIO2_DEFAULT_PROCESSOR, 1);
     assert_eq!(XAUDIO2_QUANTUM_DENOMINATOR, 100);
+    // The Xbox-only creation flags (xaudio2Xbox.h, named in the Xbox
+    // XAudio2CreateWithSharedContexts documentation).
+    assert_eq!(XAUDIO2_DO_NOT_USE_SHAPE, 0x0400);
+    assert_eq!(XAUDIO2_DO_NOT_SHARE_SHAPE_CONTEXTS, 0x0800);
+    assert_eq!(XAUDIO2_EXCLUDE_FROM_GAME_DVR_CAPTURE, 0x4000);
+    assert_eq!(XAUDIO2_XBOX_FLAGS, 0x0400 | 0x0800 | 0x4000);
 }
 
 #[test]
@@ -257,11 +263,10 @@ fn malformed_wave_formats_are_invalid_arguments() {
 
 #[test]
 fn valid_but_unsupported_formats_are_not_implemented() {
-    let unsupported: [(&str, [u8; 18]); 3] = [
-        ("8-bit PCM", wave(1, 2, 48_000, 48_000 * 2, 2, 8)),
-        ("32-bit PCM", wave(1, 2, 48_000, 48_000 * 8, 8, 32)),
-        ("three channels", pcm16(3, 48_000)),
-    ];
+    // 8-bit and 32-bit PCM are supported (see the decode vectors in
+    // `format.rs`); the remaining modelled refusal here is a channel
+    // count outside the 1/2/6 layouts the mixer maps.
+    let unsupported: [(&str, [u8; 18]); 1] = [("three channels", pcm16(3, 48_000))];
     for (name, bytes) in unsupported {
         assert!(
             matches!(WaveFormat::parse(&bytes), Err(Error::NotImplemented(_))),
@@ -286,8 +291,10 @@ fn extensible(tag: u32, channels: u16, rate: u32, bits: u16, mask: u32) -> Vec<u
 fn canonical_extensible_formats_use_full_container_precision() {
     for (channels, mask) in [(1, 0), (1, 4), (2, 3), (6, 0), (6, 0x3f), (6, 0x60f)] {
         for (tag, bits, expected) in [
+            (1, 8, SampleFormat::Pcm8),
             (1, 16, SampleFormat::Pcm16),
             (1, 24, SampleFormat::Pcm24),
+            (1, 32, SampleFormat::Pcm32),
             (3, 32, SampleFormat::Float32),
         ] {
             let header = extensible(tag, channels, 96_000, bits, mask);
@@ -633,6 +640,23 @@ fn engine_and_mastering_voice_creation_rules() {
         matches!(rt.create_engine(1, 1), Err(Error::NotImplemented(_))),
         "debug engine flag"
     );
+    // A console sound library opens its engine with the Xbox
+    // no-SHAPE bit set (a movie-sound DLL passes exactly 0x0400 with
+    // processor 1); accepting it must not fail the open.
+    let mut xbox_rt = Runtime::new();
+    let xbox_engine = xbox_rt.create_engine(0x0400, 1).unwrap();
+    let xbox_master = xbox_rt
+        .create_mastering_voice(
+            xbox_engine,
+            0,
+            0,
+            XAUDIO2_EXCLUDE_FROM_GAME_DVR_CAPTURE,
+            0,
+            0,
+            6,
+        )
+        .unwrap();
+    assert_eq!(xbox_rt.mastering_format(xbox_master).unwrap(), (2, 48_000));
     let engine = rt.create_engine(0, XAUDIO2_DEFAULT_PROCESSOR).unwrap();
     let format = WaveFormat::parse(&pcm16(2, 48_000)).unwrap();
     // A source voice needs a mastering voice to send to.
@@ -697,6 +721,24 @@ fn source_voice_creation_validates_every_argument() {
         assert_eq!(rt.voice_creation_flags(voice).unwrap(), flags);
         rt.destroy_voice(voice).unwrap();
     }
+    // The Xbox no-SHAPE bit may ride along with a documented voice
+    // flag; it is stripped and not reported back as a creation flag.
+    let voice = rt
+        .create_source_voice(
+            engine,
+            &f,
+            XAUDIO2_VOICE_NOPITCH | XAUDIO2_DO_NOT_USE_SHAPE,
+            1.0,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        rt.voice_creation_flags(voice).unwrap(),
+        XAUDIO2_VOICE_NOPITCH
+    );
+    rt.destroy_voice(voice).unwrap();
     assert!(
         matches!(
             rt.create_source_voice(engine, &f, XAUDIO2_VOICE_USEFILTER, 2.0, 0, 0, 0),

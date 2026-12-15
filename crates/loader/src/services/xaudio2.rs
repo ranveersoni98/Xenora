@@ -452,6 +452,27 @@ fn expose(
     table
 }
 
+/// Whether sampled `[xaudio2]` tracing is enabled (`XENORA_XAUDIO2_LOG=1`,
+/// latched per process). High-frequency paths (buffer submits, voice
+/// start/stop, `GetState` polls, mixer quanta) log only through
+/// [`xaudio2_sampled_log`] so a guest trace cannot flood the run log;
+/// creation refusals and periodic summaries are the intended signal.
+pub(crate) fn xaudio2_log_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("XENORA_XAUDIO2_LOG").as_deref() == Ok("1"))
+}
+
+/// Sampled-log predicate for one trace site: the first 16 events, then
+/// every 512th. `counter` is a per-site static bumped only when logging
+/// is enabled, so disabled sites cost one latched load and no atomic.
+pub(crate) fn xaudio2_sampled_log(counter: &std::sync::atomic::AtomicU64) -> bool {
+    if !xaudio2_log_enabled() {
+        return false;
+    }
+    let n = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    n < 16 || n % 512 == 0
+}
+
 /// Reports a guest memory failure as a host fault.
 pub(crate) fn fault(error: MemoryError) -> ExitReason {
     ExitReason::MemoryFault(error)
@@ -490,7 +511,9 @@ pub(crate) fn create_engine(
     // (named, or ordinal 1 from the real Bink DLL), and the trace is the
     // run-log discriminator between "never reached" and "reached and
     // refused". Every entry is counted above regardless of the cap.
-    if create_no <= 16 {
+    // With `XENORA_XAUDIO2_LOG=1` the periodic 512th entry is traced too.
+    let traced = create_no <= 16 || (xaudio2_log_enabled() && create_no % 512 == 0);
+    if traced {
         eprintln!(
             "[xaudio2] XAudio2Create entry #{create_no} ppv={out:#x} flags={flags:#x} \
              processor={processor:#x} version={version:#x}"
@@ -507,7 +530,7 @@ pub(crate) fn create_engine(
         Ok(engine) => engine,
         Err(error) => {
             note_create_refusal(&mut xaudio2.diagnostics, error);
-            if create_no <= 16 {
+            if traced {
                 eprintln!(
                     "[xaudio2] XAudio2Create entry #{create_no} refused result={:#x} ({error})",
                     error.hresult()
@@ -541,7 +564,7 @@ pub(crate) fn create_engine(
         xaudio2.diagnostics.pointer += 1;
         return E_POINTER as u64;
     }
-    if create_no <= 16 {
+    if traced {
         eprintln!("[xaudio2] XAudio2Create entry #{create_no} created engine={address:#x}");
     }
     S_OK as u64
@@ -676,5 +699,28 @@ mod create_trace_tests {
         assert_eq!(diagnostics.creates, 3);
         assert_eq!(diagnostics.not_implemented, 1);
         assert_eq!(diagnostics.pointer, 0);
+    }
+
+    #[test]
+    fn create_with_the_xbox_no_shape_flag_succeeds() {
+        // The movie-sound DLL this boundary was traced for opens its
+        // engine as XAudio2Create(out, 0x0400, 1): the Xbox-only
+        // XAUDIO2_DO_NOT_USE_SHAPE bit. It must create the engine, not
+        // refuse the whole sound-system open.
+        let state = Arc::new(ServicesState::new(Arc::new(
+            crate::services::MockClock::new(0),
+        )));
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(OUT, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        assert_eq!(
+            create_engine(&state, &mut memory, OUT, 0x0400, 1, 0),
+            S_OK as u64
+        );
+        assert_ne!(memory.read_u64(OUT).unwrap(), 0);
+        let diagnostics = state.xaudio2_call_diagnostics();
+        assert_eq!(diagnostics.creates, 1);
+        assert_eq!(diagnostics.not_implemented, 0);
     }
 }

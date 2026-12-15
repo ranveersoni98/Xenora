@@ -6,7 +6,7 @@
 //! share, and the mastering voice adds one. The vtables follow the order of
 //! the public interfaces.
 
-use super::xaudio2::{Kind, MODULE, Method, XAudio2, read_struct};
+use super::xaudio2::{Kind, MODULE, Method, XAudio2, read_struct, xaudio2_sampled_log};
 use crate::cpu::{CpuState, ExitReason};
 use crate::imports::{
     CallbackStart, CallbackStep, CallbackTask, ImportRegistry, ServiceStatus, Win64Args,
@@ -833,12 +833,20 @@ fn start(
             return Ok(u64::from(error.hresult()));
         }
     }
-    match xaudio2.operation_context(cpu.gs_base, |runtime| {
+    let result = match xaudio2.operation_context(cpu.gs_base, |runtime| {
         runtime.start(voice, flags, operation_set)
     }) {
-        Ok(()) => Ok(S_OK as u64),
-        Err(error) => Ok(error.hresult() as u64),
+        Ok(()) => S_OK,
+        Err(error) => error.hresult(),
+    };
+    static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if xaudio2_sampled_log(&LOGGED) {
+        eprintln!(
+            "[xaudio2] Start voice={:#x} flags={flags} op_set={operation_set} hr={result:#x}",
+            args.rcx
+        );
     }
+    Ok(u64::from(result))
 }
 
 /// IXAudio2SourceVoice::Stop.
@@ -855,12 +863,20 @@ fn stop(
         xaudio2.diagnostics.invalid_call += 1;
         return Ok(XAUDIO2_E_INVALID_CALL as u64);
     };
-    match xaudio2.operation_context(cpu.gs_base, |runtime| {
+    let result = match xaudio2.operation_context(cpu.gs_base, |runtime| {
         runtime.stop(voice, flags, operation_set)
     }) {
-        Ok(()) => Ok(S_OK as u64),
-        Err(error) => Ok(error.hresult() as u64),
+        Ok(()) => S_OK,
+        Err(error) => error.hresult(),
+    };
+    static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if xaudio2_sampled_log(&LOGGED) {
+        eprintln!(
+            "[xaudio2] Stop voice={:#x} flags={flags} op_set={operation_set} hr={result:#x}",
+            args.rcx
+        );
     }
+    Ok(u64::from(result))
 }
 
 /// IXAudio2SourceVoice::SubmitSourceBuffer.
@@ -886,17 +902,66 @@ fn submit_source_buffer(
     // submitted. The bytes themselves are named, never copied. These
     // pointer checks precede the WMA refusal so an unreadable buffer is
     // reported as the pointer error it is, not as an unmodelled codec.
+    static SUBMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if desc.audio_data == 0 || !memory.can_read(desc.audio_data, desc.audio_bytes as usize) {
         xaudio2.diagnostics.pointer += 1;
+        if xaudio2_sampled_log(&REFUSED) {
+            eprintln!(
+                "[xaudio2] SubmitSourceBuffer refused hr={:#x} voice={:#x} \
+                 audio_data={:#x} audio_bytes={} wma={wma:#x}",
+                E_POINTER, args.rcx, desc.audio_data, desc.audio_bytes,
+            );
+        }
         return Ok(E_POINTER as u64);
     }
     if wma != 0 {
         xaudio2.diagnostics.not_implemented += 1;
+        if xaudio2_sampled_log(&REFUSED) {
+            eprintln!(
+                "[xaudio2] SubmitSourceBuffer refused hr={:#x} voice={:#x} audio_bytes={} wma={wma:#x}",
+                E_NOTIMPL, args.rcx, desc.audio_bytes,
+            );
+        }
         return Ok(E_NOTIMPL as u64);
     }
     match xaudio2.runtime.submit_source_buffer(voice, &desc, wma) {
-        Ok(()) => Ok(S_OK as u64),
-        Err(error) => Ok(error.hresult() as u64),
+        Ok(()) => {
+            if xaudio2_sampled_log(&SUBMITS) {
+                let (channels, sample_rate) = xaudio2.runtime.voice_format(voice).unwrap_or((0, 0));
+                eprintln!(
+                    "[xaudio2] SubmitSourceBuffer voice={:#x} channels={channels} \
+                     sample_rate={sample_rate} audio_data={:#x} audio_bytes={} flags={:#x} \
+                     play_begin={} play_length={} loop_begin={} loop_length={} loop_count={} \
+                     context={:#x}",
+                    args.rcx,
+                    desc.audio_data,
+                    desc.audio_bytes,
+                    desc.flags,
+                    desc.play_begin,
+                    desc.play_length,
+                    desc.loop_begin,
+                    desc.loop_length,
+                    desc.loop_count,
+                    desc.context,
+                );
+            }
+            Ok(S_OK as u64)
+        }
+        Err(error) => {
+            if xaudio2_sampled_log(&REFUSED) {
+                eprintln!(
+                    "[xaudio2] SubmitSourceBuffer refused hr={:#x} ({error}) voice={:#x} \
+                     audio_bytes={} flags={:#x} context={:#x}",
+                    error.hresult(),
+                    args.rcx,
+                    desc.audio_bytes,
+                    desc.flags,
+                    desc.context,
+                );
+            }
+            Ok(error.hresult() as u64)
+        }
     }
 }
 
@@ -1038,6 +1103,16 @@ fn write_voice_state(
         xaudio2.diagnostics.silent += 1;
         return;
     };
+    static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if xaudio2_sampled_log(&LOGGED) {
+        eprintln!(
+            "[xaudio2] GetState voice={voice:?} buffers_queued={} samples_played={} \
+             current_buffer_context={:#x} flags={flags}",
+            voice_state.buffers_queued,
+            voice_state.samples_played,
+            voice_state.current_buffer_context,
+        );
+    }
     if memory.write_bytes(out, &voice_state.to_bytes()).is_err() {
         xaudio2.diagnostics.pointer += 1;
         xaudio2.diagnostics.silent += 1;

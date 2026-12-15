@@ -184,6 +184,262 @@ impl CodePages {
     }
 }
 
+/// FxHash-style multiply-shift hashing for block-cache keys.
+///
+/// `fx_mix` is the rustc-hash recurrence (rotate by 5, xor, multiply by an
+/// odd seed); the slot index then takes the *top* bits of the product with
+/// the Fibonacci multiplier. Taking low bits instead would cluster badly
+/// here: guest block addresses are usually 16-byte aligned and sequential,
+/// so their low bits vary slowly, while the top bits of a multiplied hash
+/// change on every step. One multiply-shift replaces the SipHash13 pass
+/// `HashMap` ran over every dispatcher lookup.
+const FX_HASH_SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+const FX_INDEX_MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
+
+#[inline]
+fn fx_mix(hash: u64, value: u64) -> u64 {
+    (hash.rotate_left(5) ^ value).wrapping_mul(FX_HASH_SEED)
+}
+
+#[inline]
+fn fx_index(hash: u64, shift: u32) -> usize {
+    hash.wrapping_mul(FX_INDEX_MULTIPLIER).wrapping_shr(shift) as usize
+}
+
+/// A block-cache key that can be FxHashed without allocation.
+trait BlockCacheKey: Copy + PartialEq {
+    fn fx_hash(self) -> u64;
+}
+
+impl BlockCacheKey for u64 {
+    #[inline]
+    fn fx_hash(self) -> u64 {
+        fx_mix(0, self)
+    }
+}
+
+impl BlockCacheKey for (u64, usize) {
+    #[inline]
+    fn fx_hash(self) -> u64 {
+        fx_mix(fx_mix(0, self.0), self.1 as u64)
+    }
+}
+
+enum BlockSlot<K, V> {
+    Empty,
+    Tombstone,
+    Full(K, V),
+}
+
+/// Open-addressing hash map for the block caches: linear probing over a
+/// power-of-two slot vector, grown at 3/4 occupancy (live entries plus
+/// tombstones) and rehashed without tombstones. Keys are the small
+/// `Copy` key types above, so probing costs one multiply-shift, one
+/// compare per occupied slot, and no allocation on the hit path.
+struct BlockCacheMap<K, V> {
+    slots: Vec<BlockSlot<K, V>>,
+    /// `64 - log2(slots.len())` while the table is non-empty.
+    shift: u32,
+    len: usize,
+    tombstones: usize,
+}
+
+impl<K: BlockCacheKey, V> BlockCacheMap<K, V> {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            shift: 0,
+            len: 0,
+            tombstones: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn find_slot(&self, key: &K, hash: u64) -> Option<usize> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let mut index = fx_index(hash, self.shift);
+        loop {
+            match &self.slots[index] {
+                BlockSlot::Empty => return None,
+                BlockSlot::Tombstone => {}
+                BlockSlot::Full(existing, _) if existing == key => return Some(index),
+                BlockSlot::Full(..) => {}
+            }
+            index = (index + 1) & mask;
+        }
+    }
+
+    fn get(&self, key: &K) -> Option<&V> {
+        let index = self.find_slot(key, key.fx_hash())?;
+        match &self.slots[index] {
+            BlockSlot::Full(_, value) => Some(value),
+            _ => unreachable!("find_slot only returns a matching full slot"),
+        }
+    }
+
+    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        let index = self.find_slot(key, key.fx_hash())?;
+        match &mut self.slots[index] {
+            BlockSlot::Full(_, value) => Some(value),
+            _ => unreachable!("find_slot only returns a matching full slot"),
+        }
+    }
+
+    fn contains_key(&self, key: &K) -> bool {
+        self.get(key).is_some()
+    }
+
+    /// Insert `value`, replacing any previous entry for `key` and returning
+    /// its old value.
+    fn insert(&mut self, key: K, value: V) -> Option<V> {
+        if self.slots.is_empty() || (self.len + self.tombstones + 1) * 4 > self.slots.len() * 3 {
+            self.grow();
+        }
+        let hash = key.fx_hash();
+        let mask = self.slots.len() - 1;
+        let mut index = fx_index(hash, self.shift);
+        let mut first_tombstone = None;
+        loop {
+            match &self.slots[index] {
+                BlockSlot::Empty => {
+                    let target = first_tombstone.unwrap_or(index);
+                    if first_tombstone.is_some() {
+                        self.tombstones -= 1;
+                    }
+                    self.slots[target] = BlockSlot::Full(key, value);
+                    self.len += 1;
+                    return None;
+                }
+                BlockSlot::Tombstone => {
+                    if first_tombstone.is_none() {
+                        first_tombstone = Some(index);
+                    }
+                }
+                BlockSlot::Full(existing, _) if *existing == key => {
+                    let old =
+                        std::mem::replace(&mut self.slots[index], BlockSlot::Full(key, value));
+                    return match old {
+                        BlockSlot::Full(_, old_value) => Some(old_value),
+                        _ => unreachable!("slot matched as full above"),
+                    };
+                }
+                BlockSlot::Full(..) => {}
+            }
+            index = (index + 1) & mask;
+        }
+    }
+
+    fn remove(&mut self, key: &K) -> Option<V> {
+        let index = self.find_slot(key, key.fx_hash())?;
+        let old = std::mem::replace(&mut self.slots[index], BlockSlot::Tombstone);
+        self.len -= 1;
+        self.tombstones += 1;
+        match old {
+            BlockSlot::Full(_, value) => Some(value),
+            _ => unreachable!("find_slot only returns a matching full slot"),
+        }
+    }
+
+    fn clear(&mut self) {
+        for slot in &mut self.slots {
+            *slot = BlockSlot::Empty;
+        }
+        self.len = 0;
+        self.tombstones = 0;
+    }
+
+    fn shrink_to_fit(&mut self) {
+        if self.len == 0 {
+            self.slots = Vec::new();
+            self.shift = 0;
+            self.tombstones = 0;
+            return;
+        }
+        let mut capacity = 32;
+        while self.len * 2 > capacity {
+            capacity *= 2;
+        }
+        if capacity < self.slots.len() || self.tombstones > 0 {
+            self.rehash(capacity);
+        }
+    }
+
+    fn values(&self) -> impl Iterator<Item = &V> {
+        self.slots.iter().filter_map(|slot| match slot {
+            BlockSlot::Full(_, value) => Some(value),
+            _ => None,
+        })
+    }
+
+    /// Take every entry out, leaving the allocated slots behind for reuse.
+    /// Used by JIT-cache compaction to rank and replay survivors.
+    fn drain_entries(&mut self) -> Vec<(K, V)> {
+        let mut entries = Vec::with_capacity(self.len);
+        for slot in &mut self.slots {
+            if let BlockSlot::Full(key, value) = std::mem::replace(slot, BlockSlot::Empty) {
+                entries.push((key, value));
+            }
+        }
+        self.len = 0;
+        self.tombstones = 0;
+        entries
+    }
+
+    fn grow(&mut self) {
+        let mut capacity = if self.slots.is_empty() {
+            32
+        } else {
+            self.slots.len() * 2
+        };
+        while (self.len + 1) * 4 > capacity * 3 {
+            capacity *= 2;
+        }
+        self.rehash(capacity);
+    }
+
+    fn rehash(&mut self, capacity: usize) {
+        debug_assert!(capacity.is_power_of_two() && capacity > 0);
+        let shift = 64 - capacity.trailing_zeros();
+        let mut slots: Vec<BlockSlot<K, V>> = (0..capacity).map(|_| BlockSlot::Empty).collect();
+        let mask = capacity - 1;
+        for slot in std::mem::take(&mut self.slots) {
+            if let BlockSlot::Full(key, value) = slot {
+                let mut index = fx_index(key.fx_hash(), shift);
+                while matches!(slots[index], BlockSlot::Full(..)) {
+                    index = (index + 1) & mask;
+                }
+                slots[index] = BlockSlot::Full(key, value);
+            }
+        }
+        self.slots = slots;
+        self.shift = shift;
+        self.tombstones = 0;
+    }
+}
+
+impl<K: BlockCacheKey, V> std::ops::Index<&K> for BlockCacheMap<K, V> {
+    type Output = V;
+
+    fn index(&self, key: &K) -> &V {
+        // Mirrors `HashMap`'s indexing contract, which existing callers
+        // (and tests) rely on.
+        match self.get(key) {
+            Some(value) => value,
+            None => panic!("no entry found for key"),
+        }
+    }
+}
+
 /// A translated block and the guest bytes it was translated from.
 ///
 /// A cached block is only valid while those bytes are still executable at the
@@ -197,6 +453,22 @@ struct CachedBlock {
     links: *mut BlockLinks,
     /// Native bytes emitted for this translation, for hot-block reporting.
     native_bytes: usize,
+    /// The engine epoch in which `source` was last proven to still be the
+    /// guest bytes at `start`: at translation time, or by a dispatcher
+    /// source comparison. While the engine epoch is unchanged, every writer
+    /// that could change guest bytes (a store into a code page, the shared
+    /// semantics, a service call, a fault dispatch, the host between runs)
+    /// advances the epoch first, so the dispatcher may skip re-comparing —
+    /// exactly the trust the direct-link stubs already place in a verified
+    /// epoch. [`RETIRED_EPOCH`] means "unverified": the next dispatcher
+    /// selection must compare before use.
+    verified_epoch: u64,
+    /// Dispatcher access stamp of the last selection (monotonic engine
+    /// counter). Approximate LRU: links followed inside a native chain do
+    /// not stamp their targets, but every slice re-enters through the
+    /// dispatcher, so a block in a hot loop is re-stamped at least once per
+    /// slice. Used only to choose compaction victims.
+    last_used: u64,
 }
 
 /// One decoded basic block and exactly the guest bytes its decoder consumed.
@@ -244,6 +516,83 @@ impl CachedBlock {
             let address = self.start.wrapping_add(offset as u64);
             matches!(memory.fetch_instruction_byte(address), Ok(current) if current == byte)
         })
+    }
+}
+
+#[cfg(test)]
+mod block_cache_map_tests {
+    use super::*;
+
+    #[test]
+    fn insert_get_replace_and_remove() {
+        let mut map: BlockCacheMap<u64, u64> = BlockCacheMap::new();
+        assert!(map.is_empty());
+        assert_eq!(map.insert(0x1000, 1), None);
+        assert_eq!(map.insert(0x1040, 2), None);
+        assert_eq!(map.get(&0x1000), Some(&1));
+        assert_eq!(map[&0x1040], 2);
+        assert_eq!(map.insert(0x1000, 3), Some(1));
+        assert_eq!(map.get(&0x1000), Some(&3));
+        assert_eq!(map.len(), 2);
+        assert!(map.contains_key(&0x1040));
+        assert_eq!(map.remove(&0x1000), Some(3));
+        assert_eq!(map.get(&0x1000), None);
+        assert_eq!(map.remove(&0x1000), None);
+        // The tombstone left by removal must not hide entries probed past it.
+        assert_eq!(map.get(&0x1040), Some(&2));
+        assert_eq!(map.insert(0x1000, 4), None);
+        assert_eq!(map.get(&0x1000), Some(&4));
+    }
+
+    #[test]
+    fn sequential_aligned_keys_survive_growth_and_shrink() {
+        let mut map: BlockCacheMap<u64, u64> = BlockCacheMap::new();
+        // Page-aligned bases plus 64-byte steps: the key shape guest block
+        // addresses actually take, and the worst case for low-bit indexing.
+        for index in 0..10_000u64 {
+            let key = 0x1_0000 + index * 64;
+            assert_eq!(map.insert(key, index), None);
+        }
+        assert_eq!(map.len(), 10_000);
+        for index in 0..10_000u64 {
+            let key = 0x1_0000 + index * 64;
+            assert_eq!(map.get(&key), Some(&index), "key {key:#x}");
+        }
+        for index in (0..10_000u64).step_by(2) {
+            assert_eq!(map.remove(&(0x1_0000 + index * 64)), Some(index));
+        }
+        map.shrink_to_fit();
+        assert_eq!(map.len(), 5_000);
+        for index in 0..10_000u64 {
+            let key = 0x1_0000 + index * 64;
+            let expected = if index % 2 == 0 { None } else { Some(index) };
+            assert_eq!(map.get(&key).copied(), expected, "key {key:#x}");
+        }
+        // Reinsertion after removals and shrink still works.
+        assert_eq!(map.insert(0x1_0000, 42), None);
+        assert_eq!(map[&0x1_0000], 42);
+    }
+
+    #[test]
+    fn tuple_keys_distinguish_block_limits() {
+        let mut map: BlockCacheMap<(u64, usize), u64> = BlockCacheMap::new();
+        assert_eq!(map.insert((0x1000, MAX_BLOCK_INSTRUCTIONS), 1), None);
+        assert_eq!(map.insert((0x1000, 7), 2), None);
+        assert_eq!(map.insert((0x1040, 7), 3), None);
+        assert_eq!(map.get(&(0x1000, 7)), Some(&2));
+        assert_eq!(map.get(&(0x1000, MAX_BLOCK_INSTRUCTIONS)), Some(&1));
+        assert_eq!(map.values().count(), 3);
+        let drained = map.drain_entries();
+        assert_eq!(drained.len(), 3);
+        assert!(map.is_empty());
+        assert_eq!(map.get(&(0x1000, 7)), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "no entry found for key")]
+    fn index_of_a_missing_key_panics_like_hashmap() {
+        let map: BlockCacheMap<u64, u64> = BlockCacheMap::new();
+        let _ = map[&0x1000];
     }
 }
 

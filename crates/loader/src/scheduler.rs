@@ -2861,7 +2861,7 @@ impl Scheduler {
                                         g8(0xf8),
                                     ))
                                 })
-                                .take(40)
+                                .take(200)
                                 .collect::<Vec<_>>()
                                 .join(",")
                         } else {

@@ -495,7 +495,10 @@
     #[test]
     fn hot_block_profiling_is_opt_in_and_resettable() {
         let (mut engine, mut memory) = writable_fixture(&mov_eax(1));
-        assert_eq!(rax_after_run(&mut engine, &mut memory, 16), 1);
+        assert_eq!(
+            rax_after_run(&mut engine, &mut memory, MAX_BLOCK_INSTRUCTIONS),
+            1
+        );
         let profile = engine.hot_block_profile();
         assert!(!profile.enabled);
         assert_eq!(profile.recorded_dispatches, 0);
@@ -503,7 +506,10 @@
 
         engine.set_hot_block_profiling(true);
         engine.reset_hot_block_profile();
-        assert_eq!(rax_after_run(&mut engine, &mut memory, 16), 1);
+        assert_eq!(
+            rax_after_run(&mut engine, &mut memory, MAX_BLOCK_INSTRUCTIONS),
+            1
+        );
         let profile = engine.hot_block_profile();
         assert!(profile.enabled);
         assert_eq!(profile.recorded_dispatches, 1);
@@ -4299,11 +4305,11 @@
 
     #[test]
     fn links_respect_every_exact_budget() {
-        let code = counted_loop(30);
-        let total = 2 + 3 * 30 + 1;
+        let code = counted_loop(50);
+        let total = 2 + 3 * 50 + 1;
         for budget in 0..=total + 3 {
             let engine = agree_three_ways(&code, MemoryPermissions::READ_EXECUTE, budget);
-            if budget > 48 {
+            if budget >= 2 * MAX_BLOCK_INSTRUCTIONS {
                 assert!(engine.link_metrics.links_followed > 0, "budget {budget}");
             }
         }
@@ -4409,7 +4415,7 @@
         // the taken branch each follow a link; RET returns through the
         // dispatcher.
         assert!(
-            engine.link_metrics.links_followed >= 9,
+            engine.link_metrics.links_followed >= 5,
             "{:?}",
             engine.link_metrics
         );
@@ -4690,9 +4696,11 @@
         ];
         let immediate = ENTRY + 14;
         let rwx = MemoryPermissions::READ_WRITE_EXECUTE;
-        // 3 entry instructions, then B and 10 passes of A and B: the run
-        // stops at A, whose full block links to B.
-        let cut = 3 + 3 + 10 * 5;
+        // Entry instruction, then loop passes of 5 instructions each. The
+        // cut lands past two full 64-instruction blocks (a link is only
+        // followed with >=64 instructions of headroom remaining), at the
+        // jnz of iteration 27.
+        let cut = 140;
 
         let mut memory = link_memory(&code, rwx);
         let first = crate::cpu::Interpreter::new(link_cpu(), &mut memory, cut).run();
@@ -4705,7 +4713,7 @@
         let mut cpu = link_cpu();
         let first = engine.run(&mut cpu, &mut memory, cut);
         assert_eq!(first.exit_reason, ExitReason::StepLimitExceeded);
-        assert_eq!(cpu.rip, ENTRY + 5);
+        assert_eq!(cpu.rip, ENTRY + 19);
         assert!(engine.link_metrics.links_followed > 0);
         // The host rewrites B while the engine is between runs.
         memory.write_bytes(immediate, &[7]).unwrap();

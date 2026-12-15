@@ -120,7 +120,9 @@ pub use reloc::{
     IMAGE_REL_BASED_ABSOLUTE, IMAGE_REL_BASED_DIR64, RelocationError, RelocationReport,
     apply_relocations,
 };
-pub use services::{Clock, MockClock, ServicesState, SystemClock, register_standard_services};
+pub use services::{
+    Clock, MockClock, ScaledClock, ServicesState, SystemClock, register_standard_services,
+};
 pub use session_report::{
     SESSION_COMPAT_REPORT_SCHEMA_VERSION, SESSION_STAGE_CATEGORIES, SessionCompatibilityInput,
     SessionOutcome, SessionOutcomeKind, SessionStage, SessionStageState,

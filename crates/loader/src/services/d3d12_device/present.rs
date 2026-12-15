@@ -225,6 +225,11 @@ fn present_x(
         eprintln!("[PresentX] unavailable graphics context");
         return;
     };
+    // Drain queued Bink writeback spans into the held graphics context
+    // before fence pump/present resolution, closing the intra-slice
+    // stale-first-frame case (scheduler.rs documents pre/post-slice-only
+    // drains). No-op when no spans are queued.
+    let _ = crate::cpu::drain_bink_writeback_spans_locked(&mut graphics, memory);
     // Hold the objects lock (when taken) through the cell writes so a
     // concurrent release cannot free a cell mid-pump; release both locks
     // before waking waiters.

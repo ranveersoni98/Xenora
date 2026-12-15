@@ -20,7 +20,7 @@ use xenora_loader::services::{
     register_standard_services,
 };
 use xenora_loader::startup::{StartupEvent, run_synthetic_startup_scheduled_with_budget};
-use xenora_loader::{Clock, ExitReason, SystemClock};
+use xenora_loader::{Clock, ExitReason, ScaledClock, SystemClock};
 
 use crate::config::{
     ApplicationConfig, GraphicsBackend, MAX_STANDARD_INPUT_BYTES, STORAGE_SCOPE_ENV, StartupInputs,
@@ -103,7 +103,7 @@ impl RuntimeSession {
     /// Prepare an isolated application with the host's monotonic clock and UTC time.
     /// Use [`Self::new`] for deterministic execution.
     pub fn new_with_system_clock(config: ApplicationConfig) -> Result<Self, FirstFailure> {
-        Self::new_with_clock(config, Arc::new(SystemClock))
+        Self::new_with_clock(config, Arc::new(ScaledClock::system_from_env()))
     }
 
     pub(crate) fn new_with_clock(

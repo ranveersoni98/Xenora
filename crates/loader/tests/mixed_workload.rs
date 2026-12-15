@@ -295,6 +295,7 @@ pub fn add_kernel() -> String {
     xenora_shader::compile(xenora_shader::Architecture::Gfx1030, binary)
         .expect("compile the add fixture")
         .msl
+        .to_string()
 }
 
 #[test]

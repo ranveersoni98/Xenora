@@ -536,6 +536,11 @@ impl NativeCompute {
                                 "-",
                                 "attached=0",
                             );
+                            // No archive to hit: this creation compiles
+                            // from source by definition, so it takes a
+                            // miss-build permit (archive hits in the
+                            // attached path below never do).
+                            let _miss_permit = crate::archive::acquire_miss_build_permit();
                             let created = create_pipeline(base_pipeline_options, &mut reflection);
                             archive_trace.set_outcome(if created.is_ok() { "ok" } else { "err" });
                             drop(archive_trace);
@@ -581,9 +586,9 @@ impl NativeCompute {
                             // while exhaustion (e.g. the archive writer
                             // serializing the whole shard) creates without
                             // searching any archive instead of queueing
-                            // behind the whole-shard serialization (the
-                            // serial compile gate seen during pipeline
-                            // enumeration). The miss compiles from source
+                            // behind the whole-shard serialization. The
+                            // miss compiles from source (under the
+                            // miss-build semaphore; see the probe below)
                             // and simply does not harvest. Strict
                             // fail-on-miss mode keeps the blocking lock so
                             // a persisted entry behind a contended shard
@@ -631,8 +636,42 @@ impl NativeCompute {
                                             shard_handles.len()
                                         ),
                                     );
-                                let created =
-                                    create_pipeline(pipeline_options, &mut reflection);
+                                // PSO gate split (normal mode, shard
+                                // searched): probe with
+                                // `FailOnBinaryArchiveMiss` and no permit —
+                                // an archive hit loads the pipeline and stays
+                                // unthrottled. Any probe error (miss, or an
+                                // unrelated failure the retry reproduces
+                                // deterministically) builds from source under
+                                // the miss-build semaphore, still holding this
+                                // shard's lock (permit acquisition is always
+                                // shard-lock → semaphore, never the reverse).
+                                // Strict fail-on-miss mode keeps its single
+                                // probe-only creation unchanged, and a
+                                // contended shard (normal mode only, since
+                                // strict mode locks blocking) compiles from
+                                // source under the semaphore with nothing
+                                // searched.
+                                let created = if fail_on_miss {
+                                    create_pipeline(pipeline_options, &mut reflection)
+                                } else if contended {
+                                    let _miss_permit =
+                                        crate::archive::acquire_miss_build_permit();
+                                    create_pipeline(pipeline_options, &mut reflection)
+                                } else {
+                                    match create_pipeline(
+                                        pipeline_options
+                                            | MTLPipelineOption::FailOnBinaryArchiveMiss,
+                                        &mut reflection,
+                                    ) {
+                                        Ok(pipeline) => Ok(pipeline),
+                                        Err(_) => {
+                                            let _miss_permit =
+                                                crate::archive::acquire_miss_build_permit();
+                                            create_pipeline(pipeline_options, &mut reflection)
+                                        }
+                                    }
+                                };
                                 archive_trace.set_outcome(if created.is_ok() {
                                     "ok"
                                 } else {
@@ -707,8 +746,18 @@ impl NativeCompute {
                                                 shard_handles.len()
                                             ),
                                         );
-                                    let created =
-                                        create_pipeline(pipeline_options, &mut reflection);
+                                    // Reached only after the selected-shard
+                                    // creation already failed; in normal
+                                    // mode this retry is a miss/error build,
+                                    // so it takes a miss-build permit (strict
+                                    // fail-on-miss keeps its probe-only form).
+                                    let created = if fail_on_miss {
+                                        create_pipeline(pipeline_options, &mut reflection)
+                                    } else {
+                                        let _miss_permit =
+                                            crate::archive::acquire_miss_build_permit();
+                                        create_pipeline(pipeline_options, &mut reflection)
+                                    };
                                     archive_trace.set_outcome(if created.is_ok() {
                                         "ok"
                                     } else {

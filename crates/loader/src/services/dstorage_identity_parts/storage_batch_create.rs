@@ -922,13 +922,36 @@
 
         /// Whether `queue` has held page reads whose hold has expired
         /// by `now` under `hold` (the timed release).
+        ///
+        /// The clock is checked before the structural held count:
+        /// the count scans every queued command on the lane, while
+        /// the clock is one map lookup. Young polls/enqueues on a
+        /// lane building a large held batch therefore cost O(1)
+        /// here instead of O(queued commands) per guest call (the
+        /// conjunction is unchanged: a count scan still runs, and
+        /// still decides, once the clock is present and aged).
         pub(super) fn held_page_expired(&self, queue: u64, hold: Duration, now: Instant) -> bool {
+            let Some(held) = self.held_pages.get(&queue) else {
+                return false;
+            };
+            if now.checked_duration_since(held.since).unwrap_or_default() < hold {
+                return false;
+            }
             self.held_page_count(queue) > 0
-                && self.held_pages.get(&queue).is_some_and(|held| {
-                    now.checked_duration_since(held.since)
-                        .unwrap_or_default()
-                        >= hold
-                })
+        }
+
+        /// Queues whose held batch clock has expired by `now`:
+        /// the timed-release candidates among the lanes carrying a
+        /// held clock. Keys come from `held_pages` (one entry per
+        /// lane with an open batch clock), so with the clock-first
+        /// `held_page_expired` a non-expired result costs no
+        /// per-lane command scan.
+        pub(super) fn expired_held_queues(&self, hold: Duration, now: Instant) -> Vec<u64> {
+            self.held_pages
+                .keys()
+                .copied()
+                .filter(|&queue| self.held_page_expired(queue, hold, now))
+                .collect()
         }
 
         /// Drops the batch clock when no held page read remains

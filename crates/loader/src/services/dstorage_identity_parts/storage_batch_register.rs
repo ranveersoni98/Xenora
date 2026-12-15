@@ -412,15 +412,47 @@ pub(super) fn register(
                         // (tracked per lane, not per transfer key).
                         // Prefix keys are still collected, but only
                         // to forget them after a published release.
-                        let marker_queues = queues_holding_marker(&f, a.rcx, index);
-                        let due_queues: Vec<u64> = marker_queues
-                            .iter()
-                            .copied()
-                            .filter(|&queue| {
-                                poll_due
-                                    || f.storage_batch.held_page_expired(queue, hold, now)
-                            })
-                            .collect();
+                        // The marker scan below is O(total queued
+                        // commands across every lane) and runs under
+                        // the Factory mutex on every pending poll —
+                        // a guest spin-polling a status behind a
+                        // multi-thousand-copy held batch paid that
+                        // scan per iteration while neither release
+                        // condition could fire. Defer it until a
+                        // release is actually due: the poll breaker
+                        // (`poll_due`, from the poll episode clock)
+                        // or a lane whose held batch clock expired
+                        // (clock-first check over the held-clock
+                        // keys, no command scans while young). The
+                        // due set is unchanged: marker queues
+                        // filtered by `poll_due || expired(queue)`.
+                        // The scan still runs on the rare traced
+                        // polls (first poll, every 100k) so the
+                        // `[DS-POLL-PENDING]` marker count stays
+                        // exact when it prints.
+                        let expired_queues: Vec<u64> = if poll_due {
+                            Vec::new()
+                        } else {
+                            f.storage_batch.expired_held_queues(hold, now)
+                        };
+                        let release_due = poll_due || !expired_queues.is_empty();
+                        let trace_poll = polls == 1 || polls % 100_000 == 0;
+                        let marker_queues = if release_due || trace_poll {
+                            queues_holding_marker(&f, a.rcx, index)
+                        } else {
+                            Vec::new()
+                        };
+                        let due_queues: Vec<u64> = if release_due {
+                            marker_queues
+                                .iter()
+                                .copied()
+                                .filter(|&queue| {
+                                    poll_due || expired_queues.contains(&queue)
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
                         // Wait-target discriminator: a guest polling
                         // PENDING forever is otherwise invisible (the
                         // breaker below logs only when a marker queue
@@ -428,10 +460,7 @@ pub(super) fn register(
                         // then every 100k polls, naming how many
                         // queues hold this entry's marker (0 = the
                         // guest polls a status nobody enqueued).
-                        if ds_trace_enabled()
-                            && (polls == 1 || polls % 100_000 == 0)
-                            && ds_trace_budget()
-                        {
+                        if ds_trace_enabled() && trace_poll && ds_trace_budget() {
                             eprintln!(
                                 "[DS-POLL-PENDING] status={:#x} index={index} polls={polls} pending_ms={} marker_queues={} due_queues={}",
                                 a.rcx,
@@ -577,7 +606,15 @@ pub(super) fn register(
                 // the status behind them) before the new command is
                 // accepted, instead of executing against page lists
                 // the guest is still filling in its submit path.
-                let mut held_pages_pending=f.storage_batch.held_page_count(p)>0;
+                // Held-count scan gate: a lane's held batch clock
+                // is inserted at its first held enqueue and removed
+                // only when no held read remains queued (or on
+                // clear after a draining release), so no clock
+                // means no held reads and the O(commands) count
+                // scan is skipped per enqueue while a plain batch
+                // is being built. The count still runs (and still
+                // decides) whenever a clock is open.
+                let mut held_pages_pending=f.storage_batch.held_pages.contains_key(&p)&&f.storage_batch.held_page_count(p)>0;
                 if matches!(slot, 3..=5 | 12)
                     && held_pages_pending
                     && f.storage_batch.queues.get(&p).is_some_and(|lane|!lane.closed)
@@ -1374,6 +1411,101 @@ fn ds_held_page_timed_release_fires_on_poll() {
     assert_eq!(f.storage_batch.statuses[&2].values, [0, PENDING]);
     assert_eq!(f.storage_batch.held_page_count(3), 0);
     assert!(f.storage_batch.queues[&3].commands.is_empty());
+}
+
+/// Clock-first expiry keeps the old conjunction exactly: a young
+/// clock refuses, an absent clock refuses, an aged clock with a
+/// held copy queued accepts (and is the only lane reported by
+/// `expired_held_queues`), and an aged clock over a lane with no
+/// held copy queued refuses again — the structural count still
+/// decides once the clock passes.
+#[cfg(test)]
+#[test]
+fn ds_held_page_expired_clock_first_semantics() {
+    let (_reg, shared, _m, _heap) = ds_held_page_fixture();
+    let hold = Duration::from_secs(2);
+    let now = Instant::now();
+    {
+        let f = shared.lock().unwrap();
+        assert_eq!(f.storage_batch.held_page_count(3), 1);
+        assert!(!f.storage_batch.held_page_expired(3, hold, now));
+        assert_eq!(f.storage_batch.expired_held_queues(hold, now), Vec::<u64>::new());
+        assert!(!f.storage_batch.held_page_expired(9, hold, now));
+    }
+    shared
+        .lock()
+        .unwrap()
+        .storage_batch
+        .held_pages
+        .get_mut(&3)
+        .unwrap()
+        .since = now - Duration::from_secs(3);
+    {
+        let f = shared.lock().unwrap();
+        assert!(f.storage_batch.held_page_expired(3, hold, now));
+        assert_eq!(f.storage_batch.expired_held_queues(hold, now), vec![3]);
+    }
+    // Aged clock but no held copy queued any more: refuse.
+    {
+        let mut f = shared.lock().unwrap();
+        f.storage_batch
+            .queues
+            .get_mut(&3)
+            .unwrap()
+            .commands
+            .retain(|command| !matches!(command, Command::Copy(_)));
+        assert_eq!(f.storage_batch.held_page_count(3), 0);
+        assert!(!f.storage_batch.held_page_expired(3, hold, now));
+        assert_eq!(f.storage_batch.expired_held_queues(hold, now), Vec::<u64>::new());
+        // No clock at all: refuse even with the aged timestamp gone.
+        f.storage_batch.held_pages.remove(&3);
+        assert!(!f.storage_batch.held_page_expired(3, hold, now));
+    }
+}
+
+/// An expired held batch on a lane that does NOT hold the polled
+/// marker must not release the marker's lane on a young poll: the
+/// deferred marker scan runs (an expired lane exists), the due
+/// filter keeps only marker lanes that are themselves due, and
+/// nothing executes.
+#[cfg(test)]
+#[test]
+fn ds_poll_young_with_expired_other_lane_releases_nothing() {
+    let (reg, shared, mut m, heap) = ds_held_page_fixture();
+    {
+        let mut f = shared.lock().unwrap();
+        // Lane 4: one held copy, clock aged past the hold, no marker.
+        let transfer = match &f.storage_batch.queues[&3].commands[0] {
+            Command::Copy(transfer) => Transfer { ..clone_transfer(transfer) },
+            _ => panic!("fixture front is the held copy"),
+        };
+        f.storage_batch.queues.insert(
+            4,
+            Lane {
+                refs: 1,
+                identity: UNKNOWN,
+                capacity: 8,
+                memory_source: true,
+                priority: 0,
+                name: 0,
+                options: 1,
+                closed: false,
+                bytes: PENDING_REQUEST_BYTES,
+                first_failure: 0,
+                commands: VecDeque::from([Command::Copy(transfer)]),
+            },
+        );
+        f.storage_batch.note_held_page(4, Instant::now() - Duration::from_secs(3));
+    }
+    assert_eq!(
+        ds_poll_invoke(&reg, &mut m, "StatusIsComplete", 2, 0),
+        Ok(0)
+    );
+    assert_eq!(ds_held_destination(&m, heap), [0, 0, 0, 0]);
+    let f = shared.lock().unwrap();
+    assert_eq!(f.storage_batch.statuses[&2].values, [PENDING, PENDING]);
+    assert_eq!(f.storage_batch.queues[&3].commands.len(), 2);
+    assert_eq!(f.storage_batch.queues[&4].commands.len(), 1);
 }
 
 /// Explicit Submit releases held page reads to the destination mapped

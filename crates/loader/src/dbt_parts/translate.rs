@@ -677,6 +677,21 @@ pub fn is_native(insn: &Insn) -> bool {
             matches!(insn.size, 1 | 2 | 4 | 8) && matches!(insn.rm, Some(RmOperand::Reg(_)))
         }
         Op::Mul | Op::Imul | Op::Imul2 => matches!(insn.size, 1 | 2 | 4 | 8),
+        // Classic shifts/rotates in all widths and count forms (1, CL,
+        // imm8); the emitter mirrors `x86_exec::shift` exactly, including
+        // the masked-count-zero no-op. Double shifts take a register source
+        // and a CL/imm8 count, in word-or-wider widths only.
+        Op::Shl | Op::Shr | Op::Sar | Op::Rol | Op::Ror | Op::Rcl | Op::Rcr => {
+            matches!(insn.size, 1 | 2 | 4 | 8)
+                && matches!(
+                    insn.encoding,
+                    Encoding::RmImm | Encoding::RmOne | Encoding::RmCl
+                )
+        }
+        Op::Shld | Op::Shrd => {
+            matches!(insn.size, 2 | 4 | 8)
+                && matches!(insn.encoding, Encoding::RmRegCl | Encoding::RmRegImm)
+        }
         Op::Xchg => {
             insn.encoding == Encoding::OpReg || matches!(insn.rm, Some(RmOperand::Reg(_)))
         }

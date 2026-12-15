@@ -230,7 +230,11 @@ Decoding the enumerator (`0x1409305d0` case 3 →
 bucket/tag derived from a murmur-style classifier
 (`0x145493220`) over the entry object's header bytes, and
 returns null when no bucket matches — which is every
-iteration in Xenora. The four payloads therefore come from
+iteration in Xenora. Watching the enumerator target objects
+directly (w51) shows entry 2's enumerator does run its search
+(count dword `0x17b0` at `[entry+0x10]`, classifier byte loads
+fire), so the null comes from the bucket/tag comparison
+inside `next()` itself, not from an empty count gate. The four payloads therefore come from
 the cursor builder's own resolved-object path, one per
 type-16 entry 2–5, leaving entry 1 (child count `<= 0`) and
 the type-12 entry (wrapper mode-0 recursion) as the two

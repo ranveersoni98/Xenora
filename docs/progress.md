@@ -194,7 +194,16 @@ static PE `.data` (guest `0x1468f6a52`, length `0x1262` in the
 relevant call), not a guest-file delivery — so entry 1's zero
 count may be faithful to the image, which would put the
 `df7b0ec5` registration after factory time rather than in this
-fill. The type-16 worker's enumerator (case 3,
+fill. A source-range watch (w50) confirms the only stores to
+that buffer before the relevant builder call are the builder's
+own record-copy stores (cumulative offsets at record `+0x1c`);
+no host or guest service writes the source first, and the
+builder's copy loop is what zeroes child 0's count field from
+the transformed record. Entry 1's zero count is therefore
+faithful to the static transform, and the missing payload
+belongs to the type-12 recursion or to a later phase-path
+registration (the sync-step worker enumeration, which returns
+null on every iteration in Xenora). The type-16 worker's enumerator (case 3,
 `0x144ff08a0`; next-method `0x14074c9c0` → `0x14074c9e0`)
 keys its child availability on a count dword at an
 `[entry+0x10]`-derived holder offset, which reads zero for

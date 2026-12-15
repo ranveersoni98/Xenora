@@ -161,8 +161,10 @@ exits with the program's exit status.
   reports `backend=none`. A clear-only frame has `last_draws=0` even when
   its presentation backend is Metal. The embedded fixtures have their own
   graphics path.
-- **Limits.** The program runs in a separate worker process with a wall
-  deadline: 15 seconds, or `--wall-seconds <1..=3600>` (#448). It has no step
+- **Limits.** The program runs in a separate worker process with a default
+  deadline of 15 seconds. Use `--wall-seconds <1..=3600>` (#448) for a timed
+  run or `--no-wall-limit` to let it run until exit or manual termination.
+  A stalled unlimited run requires manual termination. The program has no step
   limit unless `--max-steps <n>` gives one; a limit that is reached is a
   failure, never an exit. The embedded fixtures keep their own limits: 100
   steps by default, 10,000 at most, and 15 seconds. The file's size is not

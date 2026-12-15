@@ -571,12 +571,20 @@ fn sync_fence_completed_cell(
 /// no fence has a cell yet (an empty `Vec` from `collect` does not
 /// allocate).
 fn fence_cell_snapshot(objects: &Objects) -> Vec<(GraphicsHandle, u64)> {
-    objects
-        .0
-        .values()
-        .filter(|o| o.kind == Kind::Fence)
-        .filter_map(|o| o.fence_completed_cell.map(|cell| (o.handle, cell)))
-        .collect()
+    live_fence_cells(objects).to_vec()
+}
+
+// Pump calls far outnumber cell membership changes. Keep the table's
+// iteration order and never cache the mutable completed values themselves.
+fn live_fence_cells(objects: &Objects) -> &[(GraphicsHandle, u64)] {
+    objects.4.get_or_init(|| {
+        objects
+            .0
+            .values()
+            .filter(|o| o.kind == Kind::Fence)
+            .filter_map(|o| o.fence_completed_cell.map(|cell| (o.handle, cell)))
+            .collect()
+    })
 }
 
 // Scheduler bridge for slot-12 cells. The `Arc<Mutex<Objects>>` is captured
@@ -660,16 +668,11 @@ pub(super) fn sync_all_fence_cells(
     let g = state.graphics.lock().unwrap();
     publish_scheduler_fence_cells(state, &o);
     let mut written = Vec::new();
-    for obj in o.0.values() {
-        if obj.kind != Kind::Fence {
-            continue;
-        }
-        if let Some(cell) = obj.fence_completed_cell {
-            if let Ok(value) = g.fence_completed_value(obj.handle) {
-                if sync_fence_completed_cell(Some(cell), m, value)? {
-                    written.push(cell);
-                }
-            }
+    for &(handle, cell) in live_fence_cells(&o) {
+        if let Ok(value) = g.fence_completed_value(handle)
+            && sync_fence_completed_cell(Some(cell), m, value)?
+        {
+            written.push(cell);
         }
     }
     drop(g);
@@ -746,6 +749,7 @@ fn fence_completed_cell(
         return Ok(existing);
     }
     obj.fence_completed_cell = Some(cell);
+    o.4.take();
     publish_scheduler_fence_cells(state, &o);
     Ok(cell)
 }
@@ -975,6 +979,30 @@ mod fence_wait_tests {
             "a real value must overwrite a sentinel left in the cell"
         );
         assert_eq!(memory.read_u64(cell).unwrap(), 7);
+    }
+
+    #[test]
+    fn fence_cell_snapshot_tracks_allocation_and_final_release() {
+        let state = ServicesState::new(Arc::new(crate::MockClock::new(0)));
+        let (objects, old, handle) = fence_object(&state);
+        let mut memory = GuestMemory::new();
+        let address = memory.map_com_object_allocation(8).unwrap();
+        {
+            let mut table = objects.lock().unwrap();
+            let mut object = table.0.remove(&old).unwrap();
+            object.references = 2;
+            table.0.insert(address, object);
+            assert!(fence_cell_snapshot(&table).is_empty());
+        }
+        let args = null_event_args(address, 0);
+        let cell = fence_completed_cell(&state, &objects, &args, &mut memory).unwrap();
+        assert_eq!(release(&objects, &state, &mut memory, address), Ok(1));
+        assert_eq!(
+            fence_cell_snapshot(&objects.lock().unwrap()),
+            vec![(handle, cell)]
+        );
+        assert_eq!(release(&objects, &state, &mut memory, address), Ok(0));
+        assert!(fence_cell_snapshot(&objects.lock().unwrap()).is_empty());
     }
 
     /// Boundary sync wakes `WaitOnAddress` waiters on a fence cell only

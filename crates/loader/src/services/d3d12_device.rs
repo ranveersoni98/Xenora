@@ -254,6 +254,8 @@ pub(super) struct Objects(
     pub(super) u64,
     pub(super) Vec<u64>,
     pub(super) Vec<u64>,
+    // Invalidated under the objects lock on cell allocation and final release.
+    std::sync::OnceLock<Vec<(GraphicsHandle, u64)>>,
 );
 pub(super) fn read_iid(memory: &GuestMemory, at: u64) -> Result<Option<[u8; 16]>, ExitReason> {
     if at == 0 {
@@ -525,6 +527,9 @@ pub(super) fn release(
             let descriptor_backing = object.descriptor_backing;
             let fence_completed_cell = object.fence_completed_cell;
             objects.0.remove(&cur);
+            if fence_completed_cell.is_some() {
+                objects.4.take();
+            }
             if let Some(address) = descriptor_backing
                 && !memory.release_heap_allocation(PROCESS_HEAP, address)
             {
@@ -553,6 +558,20 @@ pub(super) fn release(
         super::events::signal_event_handle(state, ev);
     }
     result
+}
+
+// Avoid formatting command records or locking stderr on every submission.
+fn command_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("XENORA_COMMAND_TRACE").is_some_and(|v| v == "1"))
+}
+
+macro_rules! trace_command {
+    ($($arg:tt)*) => {
+        if command_trace_enabled() {
+            eprintln!($($arg)*);
+        }
+    };
 }
 
 include!("d3d12_device/device.rs");

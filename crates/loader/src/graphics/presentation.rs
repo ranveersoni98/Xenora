@@ -2780,8 +2780,9 @@ impl GraphicsContext {
                             snapshot.height,
                         )
                     };
-                    snapshot.pixels =
-                        converted_now.unwrap_or_else(|| snapshot.pixels.clone());
+                    if let Some(pixels) = converted_now {
+                        snapshot.pixels = pixels;
+                    }
                     snapshot.draws = r.draw_count_since_present;
                     snapshot.rendered_epoch = r.rendered_epoch;
                     snapshot.presented_epoch = r.presented_epoch;

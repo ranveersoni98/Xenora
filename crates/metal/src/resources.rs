@@ -2957,14 +2957,16 @@ impl NativeCompute {
             }
             blit.endEncoding();
             crate::compute::complete_command(&cmd)?;
-            // Only read bytes written by the blit, not row padding.
+            // A tight blit (including 3840-wide RGBA8) is one contiguous
+            // copy. For padded rows, never read the unwritten padding.
+            let base = dst.contents().cast::<u8>().as_ptr();
+            let (rows, bytes) = if row == tight { (1, len) } else { (h, tight) };
             let mut pixels = Vec::with_capacity(tight * h);
-            for y in 0..h {
+            for y in 0..rows {
+                // SAFETY: the completed blit initialized this span within
+                // the checked-out shared buffer, which is still held here.
                 unsafe {
-                    pixels.extend_from_slice(std::slice::from_raw_parts(
-                        dst.contents().cast::<u8>().as_ptr().add(y * row),
-                        tight,
-                    ));
+                    pixels.extend_from_slice(std::slice::from_raw_parts(base.add(y * row), bytes));
                 }
             }
             r.put_staging_buffer(device_id, dst);
@@ -3013,12 +3015,16 @@ impl NativeCompute {
                     .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
                     .ok_or_else(|| MetalError::new("V37.0 BGRA upload", "staging"))?,
             };
-            for y in 0..h {
+            let base = src.contents().cast::<u8>().as_ptr();
+            let (rows, bytes) = if row == tight { (1, len) } else { (h, tight) };
+            for y in 0..rows {
+                // SAFETY: the exclusive staging buffer spans row * h. The
+                // input spans tight * h and is separate from that buffer.
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         pixels.as_ptr().add(y * tight),
-                        src.contents().cast::<u8>().as_ptr().add(y * row),
-                        tight,
+                        base.add(y * row),
+                        bytes,
                     );
                 }
             }

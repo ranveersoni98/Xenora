@@ -785,6 +785,25 @@ fn a_program_has_no_step_limit_unless_one_is_given() {
 }
 
 #[test]
+fn unlimited_worker_reports_no_deadline_and_preserves_step_limits() {
+    let path = hosted("gate-a2-spin");
+    let run = run_program(&path, &["--no-wall-limit", "--trace"], &["10", "x"]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(run.stderr.contains("wall_limit_ms=none"), "{}", run.stderr);
+    let limited = run_program(
+        &path,
+        &["--no-wall-limit", "--max-steps", "10000"],
+        &["0", "x"],
+    );
+    assert_eq!(limited.code, Some(125), "{}", limited.stderr);
+    assert!(
+        limited.stderr.contains("StepLimitExceeded"),
+        "{}",
+        limited.stderr
+    );
+}
+
+#[test]
 fn a_program_that_never_ends_is_stopped_at_the_wall_deadline() {
     // Given 0 the spin variant never ends. What it wrote first, to standard
     // output and to standard error, is shown.

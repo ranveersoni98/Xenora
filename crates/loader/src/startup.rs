@@ -197,7 +197,12 @@ pub fn run_synthetic_startup_scheduled_with_budget(
             // runs the scheduled entry point on the interpreter instead
             // of DBT slices (identical budgets/scheduler), to isolate
             // DBT translation divergences from scheduler behaviour.
+            eprintln!(
+                "[engine-switch] XENORA_ENGINE={:?}",
+                std::env::var_os("XENORA_ENGINE")
+            );
             if std::env::var_os("XENORA_ENGINE").is_some_and(|v| v == "interpreter") {
+                eprintln!("[engine-switch] XENORA_ENGINE=interpreter: scheduled entry on interpreter");
                 let registry = engine
                     .import_registry
                     .as_ref()

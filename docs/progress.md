@@ -238,7 +238,12 @@ inside `next()` itself, not from an empty count gate. Bucket-tag
 watches (w52) show the classifier bytes are `0x0b`/`0x07` and
 its table is the outer C bucket array itself (tag bytes `0x80`
 empty, `0x12`/`0x55` occupied), so the search runs but matches
-no bucket slot for the C entries. The four payloads therefore come from
+no bucket slot for the C entries. The bucket computation
+(`0x144da9e60`) is a plain `base + stride*index` with no
+masking, and the only bucket loads observed in Xenora land on
+outer buckets 0/1, so the C entries' computed buckets either
+probe the outer table at indices holding other entries' tags
+or fall through the probe loop without a match. The four payloads therefore come from
 the cursor builder's own resolved-object path, one per
 type-16 entry 2–5, leaving entry 1 (child count `<= 0`) and
 the type-12 entry (wrapper mode-0 recursion) as the two

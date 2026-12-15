@@ -194,6 +194,14 @@ keys its child availability on a count dword at an
 `[entry+0x10]`-derived holder offset, which reads zero for
 the C entries in Xenora; whether that count is populated by
 a service Xenora answers differently is the next trace.
+Inner-holder watches (w46/w47) then showed the `holder+0x50`
+inner object's slots are written by host memcpy during the
+builder pass (no guest stores precede their first reads), and
+the array at inner `+0x18` (`0x1c0153a0d0`) is builder output
+records (stride `0x30`, hash-like dwords), not a bucket array:
+no store-helper payloads and no `df7b0ec5` bytes land there
+during the fill. So the type-12 recursion's missing payload
+is not simply filed under a different bucket base.
 Decoding the enumerator (`0x1409305d0` case 3 →
 `0x144ff08a0`, next-method `0x14074c9c0` →
 `0x14074c9e0`) shows it searches a holder hash table by

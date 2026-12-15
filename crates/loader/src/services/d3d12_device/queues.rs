@@ -171,7 +171,7 @@ fn phoenix_v36_2_barrier146(
         let mut raw = [0u8; 32];
         m.read_bytes(a.r8, &mut raw)
             .map_err(ExitReason::MemoryFault)?;
-        eprintln!("[PHOENIX-V36.2-BARRIER146] record=0 bytes={raw:02x?}");
+        trace_command!("[PHOENIX-V36.2-BARRIER146] record=0 bytes={raw:02x?}");
         if phoenix_v36_2_is_legacy_record(&raw) {
             legacy_global = true;
         } else if enabled {
@@ -198,7 +198,7 @@ fn phoenix_v36_2_barrier146(
             .map_err(ExitReason::MemoryFault)?;
         let groups = phoenix_v36_2_parse_group_headers(&headers, count)?;
         for (i, group) in groups.iter().enumerate() {
-            eprintln!(
+            trace_command!(
                 "[PHOENIX-V36.2-BARRIER146] group={i} barriers={} type={} ptr={:#x}",
                 group.num_barriers, group.barrier_type, group.ptr
             );
@@ -228,7 +228,7 @@ fn phoenix_v36_2_barrier146(
                             );
                             return Err(FAULT);
                         }
-                        eprintln!(
+                        trace_command!(
                             "[PHOENIX-V36.2-BARRIER146] group={i} barrier={j} pResource={p:#x}"
                         );
                     }
@@ -287,7 +287,7 @@ fn phoenix_v36_2_barrier146(
             "[PHOENIX-V36.4-DISPLAY-BARRIER] resource={h:?}; candidate association from observed call, experimental"
         );
     }
-    eprintln!(
+    trace_command!(
         "[PHOENIX-V36.2-BARRIER146] recorded global UAV ordering count={count}; experimental console semantics"
     );
     Ok(0)
@@ -444,7 +444,9 @@ fn phoenix_v36_3_execute_x(
         );
     }
     let result = command_method("QueueExecute", state, objects, a, m);
-    eprintln!("[PHOENIX-V36.3-EXECUTE] scheduler result={result:?}");
+    if !matches!(result, Ok(0)) || command_trace_enabled() {
+        eprintln!("[PHOENIX-V36.3-EXECUTE] scheduler result={result:?}");
+    }
     result
 }
 #[cfg(test)]

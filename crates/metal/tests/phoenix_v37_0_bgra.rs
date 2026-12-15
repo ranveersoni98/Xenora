@@ -20,6 +20,28 @@ fn phoenix_v37_0_bgra_clear_upload_readback() {
     assert!(gpu.phoenix_v370_write_bgra(&t, &src[..4]).is_err());
 }
 #[test]
+fn tight_bgra_rows_preserve_distinct_pixels_on_repeated_uploads() {
+    let gpu = NativeCompute::new().unwrap();
+    // 64 BGRA pixels exactly fill a 256-byte staging row.
+    let target = gpu
+        .phoenix_v370_place_typed(64, 9, 1, false, 65536, None, 87, 1)
+        .unwrap();
+    gpu.phoenix_v18_clear_msaa(&target, Some([255, 64, 32, 127]), None, None)
+        .unwrap();
+    assert_eq!(
+        gpu.phoenix_v370_read_color(&target).unwrap(),
+        [32, 64, 255, 127].repeat(64 * 9)
+    );
+    for tag in [3, 197] {
+        let pixels: Vec<u8> = (0..9)
+            .flat_map(|y| (0..64).flat_map(move |x| [x, y, tag, 255]))
+            .collect();
+        gpu.phoenix_v370_write_bgra(&target, &pixels).unwrap();
+        assert_eq!(gpu.phoenix_v370_read_color(&target).unwrap(), pixels);
+    }
+}
+
+#[test]
 fn phoenix_v77_fmt34_r16g16_float_placement() {
     // DXGI 34 (R16G16_FLOAT) placed single-sample textures must be admitted
     // natively as RG16Float; refusal surfaced as DXGI_ERROR_INVALID_CALL to

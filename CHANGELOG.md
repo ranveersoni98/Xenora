@@ -6,6 +6,21 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+### Added
+
+- `xenora run --no-wall-limit` lets a PE program run until exit or manual termination. Timed runs still default to 15 seconds and accept up to 3,600 seconds. Embedded fixtures keep their deadlines.
+
+### Changed
+
+- Graphics synchronization caches the list of live fence cells between allocation and release while reading current completion values on every sync.
+- Full, unclipped native draws transfer owned pixels directly to frame storage. Display-link presentation skips an unused mailbox lock when polling window events.
+- Guest memory checks recent region indices before repeating a binary search. Each hit is validated against the current mappings.
+- Presentation keeps the existing framebuffer when a refresh produces no replacement, avoiding a full copy.
+- The CPU translator reuses the sorted instruction watch list across execution slices and refreshes it when new watches are registered.
+- Zero clears on eligible dense and sparse display buffers fill guest and shadow storage directly, avoiding a temporary framebuffer.
+- Native RGBA8 draws skip the full-coverage mask allocation and borrow contiguous attachment data when possible, avoiding a full framebuffer copy.
+- Routine graphics command, barrier and queue logs now require `XENORA_COMMAND_TRACE=1`, avoiding repeated record formatting and stderr writes. Validation errors and submission failures remain visible.
+
 - Scheduler settle-before-idle: at the no-ready idle point, one forced serialized+legacy pump round (bypassing the interval leg, still respecting `notifying`) runs before the host sleeps, looping only while the wake generation moved or a thread readied (`XENORA_SETTLE_PARK=0` disables). Diagnostic env switches added alongside: `XENORA_QUANTUM` (runner quantum override), `XENORA_FRONT_STREAK` (front-turn rotation cap), `XENORA_CIX_DUMP_FORCE` (per-snapshot thread dumps), and `XENORA_ENGINE=interpreter` (scheduled-startup engine A/B). Verified: scheduler suite 83 passed; guest A/B runs freeze identically at the 123-node graph plateau under DBT, interpreter, fine quantum (256) with front-streak 1, and with settle on — the remaining W2 gap is guest-internal dispatch supply (registration gate at submit-body `+0xC`, dep counters never zero), not host pumping. No completion is claimed.
 - Threadpool callback waits (`WaitForThreadpoolWork/Timer/WaitCallbacks`) now exclude the calling thread's own live instances of the waited object from the associated count, so a callback whose completion producer runs at its own tail (the guest job-latch shape) cannot park on its own association forever; resume paths already ended the instance and are unchanged. Compatible with the reference behaviour this title relies on; the prior self-wait expectation in `disassociated_inline_callback_may_wait_for_own_object` was updated to the new semantics. Verified by the threadpool suite (24 passed, including the new self-deadlock regression test); no guest run has measured the effect yet.
 - Scheduler per-pick trim: the transitive-holder boost now takes one parked snapshot per pick (exact subset at the boost threshold, same id order) instead of two lock+scans plus a full parked-map clone, object-kind waits skip the per-object edge probe (they never contribute edges), and the diagnostic target-string formatting moved off the per-pick edge build. Pick behaviour is identical; verified by the scheduler suite (83 passed, including the new subset-boundary test). No guest run has measured the wall-clock effect yet (estimated ~1–3% of boot host time; guest steps unchanged by construction).

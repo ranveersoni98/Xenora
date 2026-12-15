@@ -49,7 +49,7 @@ impl GuestMemory {
     /// The first region, in table order, that ends after `address`: where
     /// every data access and the resolver start (#102). It is the region a
     /// scan from the front would find. The first [`FRONT_SCAN`] regions are checked in order, as
-    /// that scan would; past them, the region is located by binary search.
+    /// that scan would. Later regions use a checked hint before binary search.
     ///
     /// The table is sorted by base, and no region's base lies strictly
     /// inside another region. Every way the table changes keeps that true:
@@ -88,6 +88,21 @@ impl GuestMemory {
     fn search_ending_after(&self, address: u64) -> Option<usize> {
         let regions = &self.regions;
         let ends_after = |region: &MappedRegion| region.base + region.data.len() as u64 > address;
+        // Repeated heap and stack accesses often revisit the same page.
+        // Relaxed ordering suffices because no mapping or data is published
+        // through the hint. Only the first region at a given base can be
+        // accepted here, preserving table order even for overlapping peers.
+        use std::sync::atomic::Ordering::Relaxed;
+        let page = (address >> 12) as usize;
+        let hint = &self.region_hints.0[(page ^ (page >> 4)) & 15];
+        let index = hint.load(Relaxed);
+        if let Some(region) = regions.get(index)
+            && region.base <= address
+            && ends_after(region)
+            && (index == 0 || regions[index - 1].base < region.base)
+        {
+            return Some(index);
+        }
         let above = regions.partition_point(|region| region.base <= address);
         if let Some(last) = above.checked_sub(1) {
             // The regions based at `b` end at `above`; they are usually one.
@@ -97,6 +112,9 @@ impl GuestMemory {
                 group -= 1;
             }
             if let Some(offset) = regions[group..above].iter().position(ends_after) {
+                if offset == 0 {
+                    hint.store(group, Relaxed);
+                }
                 return Some(group + offset);
             }
         }

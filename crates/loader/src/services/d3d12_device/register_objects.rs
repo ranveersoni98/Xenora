@@ -1333,7 +1333,7 @@ fn barrier146_with_larp_groups(
     let plan = barrier146_larp_plan(objects, a, m);
     let result = phoenix_v36_2_barrier146(state, objects, a, m, enabled)?;
     if !plan.is_empty() {
-        eprintln!(
+        trace_command!(
             "[BARRIER146-LARP] applying {} enhanced entr{} beyond the established global barrier",
             plan.len(),
             if plan.len() == 1 { "y" } else { "ies" }
@@ -2347,11 +2347,13 @@ pub(super) fn register_objects(
                 },
                 "QueueExecuteX" => {
                     let flags = args.get(4, memory).map_err(ExitReason::MemoryFault)? as u32;
-                    eprintln!("[PHOENIX-V36.1-EXECUTEX] queue={:#x} count={} lists={:#x} token={:#x} flags={:#x}",
+                    trace_command!("[PHOENIX-V36.1-EXECUTEX] queue={:#x} count={} lists={:#x} token={:#x} flags={:#x}",
                         args.rcx, args.rdx as u32, args.r8, args.r9, flags);
                     let enabled = std::env::var_os("XENORA_PHOENIX_V36_3_EXECUTE_FLAGS").is_some_and(|v|v=="1");
                     let result = phoenix_v36_3_execute_x(&state, &objects, args, memory, flags, enabled);
-                    eprintln!("[PHOENIX-V36.1-EXECUTEX] result={result:?}");
+                    if !matches!(result, Ok(0)) || command_trace_enabled() {
+                        eprintln!("[PHOENIX-V36.1-EXECUTEX] result={result:?}");
+                    }
                     result
                 }
                 _ => command_method(name, &state, &objects, args, memory),

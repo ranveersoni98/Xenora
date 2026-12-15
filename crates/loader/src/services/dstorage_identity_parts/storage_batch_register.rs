@@ -917,7 +917,13 @@ fn watchdog_memory_slot() -> &'static Mutex<WatchdogMemory> {
 
 fn capture_watchdog_memory(m: &GuestMemory) {
     if let Ok(mut slot) = watchdog_memory_slot().lock() {
-        slot.0 = Some(m.clone());
+        // Keep only the first captured copy. Re-cloning the whole guest
+        // address space on every DS submit/query call churns gigabytes
+        // of host memory for a backstop drain; the slot is refreshed
+        // only after the watchdog drops it while idle (tick below).
+        if slot.0.is_none() {
+            slot.0 = Some(m.clone());
+        }
     }
 }
 
@@ -952,15 +958,6 @@ fn spawn_held_watchdog(shared: &Arc<Mutex<Factory>>, state: &Arc<super::super::S
             let reported = reported;
             loop {
                 std::thread::sleep(Duration::from_secs(1));
-                let mut memory = {
-                    let Ok(slot) = watchdog_memory_slot().lock() else {
-                        continue;
-                    };
-                    match &slot.0 {
-                        Some(m) => m.clone(),
-                        None => continue,
-                    }
-                };
                 // Promote-on-wait for the lock+drain section only:
                 // this thread blocks on file workers and on the
                 // Factory mutex while draining, and the guard
@@ -987,6 +984,26 @@ fn spawn_held_watchdog(shared: &Arc<Mutex<Factory>>, state: &Arc<super::super::S
                     })
                     .map(|(queue, _)| *queue)
                     .collect();
+                if due.is_empty() {
+                    // No held/deferred work: release the captured
+                    // guest-memory copy instead of retaining gigabytes
+                    // for idle ticks. The next DS call re-captures.
+                    if let Ok(mut slot) = watchdog_memory_slot().lock() {
+                        slot.0 = None;
+                    }
+                    continue;
+                }
+                // Clone guest memory only once work is known to be due;
+                // idle ticks above never pay for the copy.
+                let mut memory = {
+                    let Ok(slot) = watchdog_memory_slot().lock() else {
+                        continue;
+                    };
+                    match &slot.0 {
+                        Some(m) => m.clone(),
+                        None => continue,
+                    }
+                };
                 let mut drained_any = false;
                 for queue in due {
                     let batch = f

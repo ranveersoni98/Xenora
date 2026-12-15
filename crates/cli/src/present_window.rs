@@ -2207,8 +2207,11 @@ where
             // idle wakeups stay bounded, and queued AppKit events are
             // delayed by at most that bounded period. A queued packet or
             // a finished worker makes the AppKit call non-blocking.
-            let mailbox_pending = mailbox_has_packet(&lock_mailbox());
-            let first_event = if !display_link_enabled && (mailbox_pending || worker_finished) {
+            // The display-link delegate owns the drain. Avoid contending
+            // with the producer for a queue observation only legacy uses.
+            let poll_events =
+                !display_link_enabled && (worker_finished || mailbox_has_packet(&lock_mailbox()));
+            let first_event = if poll_events {
                 app.nextEventMatchingMask_untilDate_inMode_dequeue(
                     NSEventMask::Any,
                     Some(&distant_past),

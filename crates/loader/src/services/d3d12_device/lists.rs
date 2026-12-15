@@ -51,7 +51,7 @@ fn phoenix_v29_reset_x(
     if let Some(old) = old_parent {
         release(objects, state, m, old)?;
     }
-    eprintln!(
+    trace_command!(
         "[PHOENIX-V29-RESETX] list={:#x} allocator={:#x} previous={old_parent:x?} flags=0x0",
         a.rcx, a.rdx
     );
@@ -142,7 +142,7 @@ fn phoenix_v30_memory_method(
             };
             let value = if is32 { u64::from(a.r9 as u32) } else { a.r9 };
             let op = a.r8 as u32;
-            eprintln!(
+            trace_command!(
                 "[PHOENIX-V30-WAIT-ABI] list={:#x} address={:#x} op={op} value={value:#x} mask={mask:#x} flags={flags:#x} stack4={stack4:#x}",
                 a.rcx, a.rdx
             );
@@ -167,7 +167,7 @@ fn phoenix_v30_memory_method(
                 a.r9 as u32
             };
             let flush = if bottom { a.r9 as u32 } else { 0 };
-            eprintln!(
+            trace_command!(
                 "[PHOENIX-V30-WRITE-ABI] name={name} address={:#x} flush={flush:#x} flags={flags:#x}",
                 a.rdx
             );

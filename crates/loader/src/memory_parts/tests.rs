@@ -1791,6 +1791,22 @@ mod region_lookup_contract_tests {
         }
     }
 
+    #[test]
+    fn region_hint_rechecks_indices_after_a_lower_mapping_is_inserted() {
+        let mut memory = GuestMemory::new();
+        map_run(&mut memory, HIGH, 0, 16);
+        let address = HIGH + 14 * STRIDE;
+        assert_eq!(memory.read_u8(address), Ok(byte_of(14)));
+        assert_eq!(memory.read_u8(address + 1), Ok(byte_of(14)));
+        memory.map_region(LOW, SIZE, P::NO_ACCESS).unwrap();
+        assert_eq!(memory.read_u8(address), Ok(byte_of(14)));
+        assert_eq!(memory.read_u8(address - STRIDE), Ok(byte_of(13)));
+        assert_eq!(
+            memory.read_u8(address + SIZE as u64),
+            Err(MemoryError::UnmappedAddress(address + SIZE as u64))
+        );
+    }
+
     /// Check every mapping of a run and the gaps around it.
     fn check_run(memory: &mut GuestMemory, start: u64, first: usize, count: usize) {
         for index in first..first + count {

@@ -62,7 +62,7 @@ const DEADLINE_GRACE: Duration = Duration::from_secs(2);
 /// the guest.
 const DEADLINE_CODE: u8 = 124;
 const FAILURE_CODE: u8 = 125;
-const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--microsoft-game-config <path>] [--package <module>]... [--module <name>=<path>]... [--system-fixture <name>=<path>]... [--runtime-image <name>=<path>]... [--com-inproc <CLSID>=<module.dll>]... [--fixture-data <name>=<path>]... [--gdk-runtime <none|synthetic|image>] [--runtime-fixture <none|diagnostics>] [--private-runtime-exports] [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--present-window] [--pixels] [--resolution <1080p|1440p>] [--width <n>] [--height <n>] [--fullscreen] [--controller [auto|off|gamepad|keyboard]] [--metalfx [spatial|temporal|interpolation|off]] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
+const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--microsoft-game-config <path>] [--package <module>]... [--module <name>=<path>]... [--system-fixture <name>=<path>]... [--runtime-image <name>=<path>]... [--com-inproc <CLSID>=<module.dll>]... [--fixture-data <name>=<path>]... [--gdk-runtime <none|synthetic|image>] [--runtime-fixture <none|diagnostics>] [--private-runtime-exports] [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600> | --no-wall-limit] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--present-window] [--pixels] [--resolution <1080p|1440p>] [--width <n>] [--height <n>] [--fullscreen] [--controller [auto|off|gamepad|keyboard]] [--metalfx [spatial|temporal|interpolation|off]] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
        --runtime-fixture diagnostics installs Xenora's own authored runtime interface provider for a validated fixture; it is not a Microsoft interface
        --refuse-private-runtime-exports exposes the seven observed DLL names and ordinals but returns unsupported for private calls
        --private-runtime-exports serves the six private names with the measured compatible ABI; it is not a Microsoft interface
@@ -462,6 +462,7 @@ struct Options {
     environment: EnvironmentOptions,
     max_steps: Option<usize>,
     wall_seconds: Option<u64>,
+    no_wall_limit: bool,
     executable_budget: u64,
     mapped_image_budget: u64,
     worker: bool,
@@ -547,6 +548,7 @@ impl Options {
         let mut refuse_private_runtime_exports = false;
         let mut private_runtime_exports = false;
         let mut wall_seconds = None;
+        let mut no_wall_limit = false;
         let mut executable_budget = None;
         let mut mapped_image_budget = None;
         while let Some(arg) = args.next() {
@@ -602,7 +604,10 @@ impl Options {
                             .ok_or("--max-steps needs a number")?,
                     );
                 }
-                Some("--wall-seconds") if wall_seconds.is_none() => {
+                Some("--no-wall-limit") if !no_wall_limit && wall_seconds.is_none() => {
+                    no_wall_limit = true;
+                }
+                Some("--wall-seconds") if wall_seconds.is_none() && !no_wall_limit => {
                     wall_seconds = Some(
                         args.next()
                             .and_then(|arg| arg.to_str()?.parse::<u64>().ok())
@@ -875,6 +880,7 @@ impl Options {
             environment,
             max_steps,
             wall_seconds,
+            no_wall_limit,
             executable_budget: executable_budget.unwrap_or(DEFAULT_EXECUTABLE_BUDGET),
             mapped_image_budget: mapped_image_budget
                 .unwrap_or(xenora_loader::pe::DEFAULT_MAPPED_IMAGE_BUDGET),
@@ -907,8 +913,8 @@ impl Options {
 
     /// The entry step limit and the wall deadline for the kind of run, or why
     /// the options do not suit it. A program has no step limit unless one is
-    /// given: its wall deadline is what bounds it.
-    fn limits(&self, program: bool) -> Result<(usize, Duration), String> {
+    /// given. Only an explicit --no-wall-limit disables the program deadline.
+    fn limits(&self, program: bool) -> Result<(usize, Option<Duration>), String> {
         if !program {
             if !self.fixture_data.is_empty() {
                 return Err("--fixture-data applies to a hosted authored program".into());
@@ -922,6 +928,9 @@ impl Options {
             let steps = self.max_steps.unwrap_or(DEFAULT_STEPS);
             if !(1..=MAX_STEPS).contains(&steps) {
                 return Err(format!("--max-steps must be in 1..={MAX_STEPS}"));
+            }
+            if self.no_wall_limit {
+                return Err("--no-wall-limit applies to programs only".into());
             }
             if self.wall_seconds.is_some() {
                 return Err("--wall-seconds applies to a program, not an embedded fixture".into());
@@ -952,7 +961,7 @@ impl Options {
                         .into(),
                 );
             }
-            return Ok((steps, WALL_LIMIT));
+            return Ok((steps, Some(WALL_LIMIT)));
         }
         if self.present_window && !matches!(self.graphics_backend, Some(graphics::Backend::Metal)) {
             return Err("--present-window requires --graphics-backend metal".into());
@@ -1002,7 +1011,7 @@ impl Options {
         }
         Ok((
             self.max_steps.unwrap_or(usize::MAX),
-            Duration::from_secs(wall),
+            (!self.no_wall_limit).then_some(Duration::from_secs(wall)),
         ))
     }
 }
@@ -1086,12 +1095,18 @@ fn launch_worker(
     options: &Options,
     program: bool,
     steps: usize,
-    wall: Duration,
+    wall: Option<Duration>,
 ) -> Result<ExitCode, Box<dyn Error>> {
     let started = Instant::now();
     // A program's worker stops itself at the deadline, after showing what the
     // program wrote. The supervisor steps in only if it does not.
-    let limit = if program { wall + DEADLINE_GRACE } else { wall };
+    let limit = wall.map(|duration| {
+        if program {
+            duration + DEADLINE_GRACE
+        } else {
+            duration
+        }
+    });
     let mut command = Command::new(std::env::current_exe()?);
     command.args(["run", "--experimental", "--worker"]);
     if program {
@@ -1151,9 +1166,13 @@ fn launch_worker(
         command.args(["--trace", "--metal-hud"]);
     }
     if program {
-        command
-            .arg("--wall-seconds")
-            .arg(wall.as_secs().to_string());
+        if let Some(duration) = wall {
+            command
+                .arg("--wall-seconds")
+                .arg(duration.as_secs().to_string());
+        } else {
+            command.arg("--no-wall-limit");
+        }
         if let Some(steps) = options.max_steps {
             command.arg("--max-steps").arg(steps.to_string());
         }
@@ -1213,7 +1232,13 @@ fn launch_worker(
     // Release the supervisor's copies of the worker endpoints even if launch failed.
     drop(command);
     let (stopped, staged_export) = match launched {
-        Ok((child, export)) => (wait_for_worker(child, started, limit), export),
+        Ok((mut child, export)) => {
+            let result = match limit {
+                Some(duration) => wait_for_worker(child, started, duration),
+                None => child.wait().map(Some),
+            };
+            (result, export)
+        }
         Err(error) => (Err(error), None),
     };
     // Preserve the first trace record and terminal deadline diagnostic.
@@ -1259,7 +1284,10 @@ fn launch_worker(
             None => Err(format!("worker terminated: {status}").into()),
         },
         None if program => {
-            eprintln!("{}", deadline_message(wall));
+            eprintln!(
+                "{}",
+                deadline_message(wall.expect("only timed waits expire"))
+            );
             Ok(ExitCode::from(DEADLINE_CODE))
         }
         None => Err("experimental worker exceeded its 15 second wall deadline".into()),
@@ -1893,7 +1921,7 @@ pub(crate) const MAX_STANDARD_INPUT: usize = 1 << 20;
 fn run_program(
     options: Options,
     steps: usize,
-    wall: Duration,
+    wall: Option<Duration>,
     reporter: &Reporter,
 ) -> Result<ExitCode, Box<dyn Error>> {
     if options.present_window {
@@ -1980,7 +2008,7 @@ impl Options {
 fn run_program_inner(
     options: &Options,
     steps: usize,
-    wall: Duration,
+    wall: Option<Duration>,
     reporter: &Reporter,
     window_observer: Option<graphics::WindowFrameObserver>,
     controller_shared: Option<Arc<controller_input::SharedState>>,
@@ -2013,11 +2041,13 @@ fn run_program_inner(
         _ => None,
     };
     let finishing = Arc::new(Mutex::new(()));
-    start_deadline(
-        wall,
-        Some((Arc::clone(&state), Arc::clone(&finishing))),
-        reporter.clone(),
-    )?;
+    if let Some(duration) = wall {
+        start_deadline(
+            duration,
+            Some((Arc::clone(&state), Arc::clone(&finishing))),
+            reporter.clone(),
+        )?;
+    }
     let bytes = read_program(&options.path, options.digest, options.executable_budget)
         .inspect_err(|error| reporter.failed(FailurePhase::Admission, error))?;
     // Leave parse errors to startup so they retain their existing failure
@@ -2044,7 +2074,7 @@ fn run_program_inner(
             .map_or_else(|| "none".to_owned(), |steps| steps.to_string());
         eprintln!(
             "trace program={name} policy={policy} entry_step_limit={step_limit} wall_limit_ms={}",
-            wall.as_millis()
+            wall.map_or_else(|| "none".to_owned(), |limit| limit.as_millis().to_string())
         );
     }
     // argv[0] is the full program path as invoked, matching what a real
@@ -2366,7 +2396,7 @@ fn run_program_inner(
                 options
                     .max_steps
                     .map_or_else(|| "none".to_owned(), |steps| steps.to_string()),
-                wall.as_millis()
+                wall.map_or_else(|| "none".to_owned(), |limit| limit.as_millis().to_string())
             );
         }
         xenora_loader::package::run_package_startup_with_entry_observer(
@@ -2778,6 +2808,36 @@ mod tests {
         read_program_snapshot,
     };
     use std::ffi::OsString;
+
+    #[test]
+    fn unlimited_program_requires_explicit_opt_in() {
+        let parse = |extra: &[&str]| {
+            Options::parse(
+                ["--pe", "authored.exe", "--experimental"]
+                    .into_iter()
+                    .chain(extra.iter().copied())
+                    .map(OsString::from),
+            )
+        };
+        let unlimited = parse(&["--no-wall-limit"]).unwrap();
+        assert_eq!(unlimited.limits(true).unwrap().1, None);
+        assert!(unlimited.limits(false).is_err());
+        assert_eq!(
+            parse(&[]).unwrap().limits(true).unwrap().1,
+            Some(super::WALL_LIMIT)
+        );
+        assert_eq!(
+            parse(&["--wall-seconds", "3600"])
+                .unwrap()
+                .limits(true)
+                .unwrap()
+                .1,
+            Some(std::time::Duration::from_secs(3600))
+        );
+        assert!(parse(&["--no-wall-limit", "--wall-seconds", "1"]).is_err());
+        assert!(parse(&["--wall-seconds", "1", "--no-wall-limit"]).is_err());
+        assert!(parse(&["--no-wall-limit", "--no-wall-limit"]).is_err());
+    }
 
     #[test]
     fn phoenix_xxii_com_cli_roundtrip_and_refusals() {

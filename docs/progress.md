@@ -73,6 +73,39 @@ never be silently zero-filled; changelog "fixed" wording for this
 freeze requires a live A/B at HEAD showing outstanding below 123
 with presents advancing from dispatched work.
 
+### Splash pump gate trace (2026-12-16, diagnostic evidence)
+
+The splash driver (`0x14081b270`) runs its pump (`0x142237ba0`) only
+while the skip byte at guest `0x14684841e` reads 0. Pump gate 1
+(`0x14293f1e0`) requires key `0xdf7b0ec5` to be present in the hash
+table held at `[mgr+0x2b0]` (cap 2, bucket stride `0x110`); gate 2
+additionally requires the `[mgr+0x2a0]` object's state query to be
+nonzero. Live EA watches (deterministic heap addresses under the
+windowed DBT config: mgr `0x1c0156f290`, table holder
+`0x1c011c6a30`) show the table receives exactly four payload inserts
+at init (keys `9f62d512`, `aee74b7d`, `a137ced5`, `c1fa30c2`) and
+`df7b0ec5` is never stored, so gate 1 fails every frame and the pump
+body never runs. The manager holder is built once by
+`0x14293ee20`/`0x14293efb0` from the name `packcache:/install`
+(→ `packcache:/install.dat`) held in the string global at guest
+`0x147bb4f48`; the audio mount chain in the driver tail
+(`0x142237d50` → `0x141df7a90`, decoded path
+`audio:/Core.Metadata.rpf`, then `audio:/config/packlist_rel.txt`)
+does run and the audio singleton is created, but its registrations
+do not insert `df7b0ec5` into this holder. The per-key activation
+triples for the sibling keys in the static array at guest
+`0x1463011c8` all gate on the same presence check, and the
+`df7b0ec5` activator (`0x141d77d90` → `0x14292d220`) additionally
+requires the key to already be present in the holder. Forcing the
+skip byte to 0 (`XENORA_FORCE_INTRO_SPLASH=1`) does not change the
+insert count; neither does leaving it natural. Root cause of the
+missing fifth registration is still open (evidence class L:
+repeated live traces, no fix claimed). Next steps: trace which
+registration adapter should insert the fifth entry and why its
+found-object resolution or caller never fires, and confirm the
+`packcache:/install.dat` contents Xenora delivers match the
+archive bytes.
+
 ## Remaining work
 
 The proposed 32-byte Xbox descriptor heap layout remains unverified (evidence

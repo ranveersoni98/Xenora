@@ -340,7 +340,7 @@ fragment float4 composite(float4 p [[position]],
         .collect();
     let consumer = gpu
         .prepare_render_pipeline(&PreparedPipelineDesc::single_rgba8(
-            MSL.into(),
+            std::sync::Arc::from(MSL),
             "fullscreen",
             "composite",
         ))

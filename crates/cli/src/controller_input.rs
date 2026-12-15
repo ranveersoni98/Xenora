@@ -650,8 +650,12 @@ fn key_name_to_buttons(name: &str) -> Option<u16> {
         "right" | "rightarrow" | "arrowright" | "dpadright" => buttons::DPAD_RIGHT,
         "leftshoulder" | "lb" | "l1" => buttons::LEFT_SHOULDER,
         "rightshoulder" | "rb" | "r1" => buttons::RIGHT_SHOULDER,
-        "leftthumb" | "leftthumbstick" | "leftstickclick" | "l3" => buttons::LEFT_THUMB,
-        "rightthumb" | "rightthumbstick" | "rightstickclick" | "r3" => buttons::RIGHT_THUMB,
+        "leftthumb" | "leftthumbstick" | "leftstickclick" | "leftthumbstickclick" | "l3" => {
+            buttons::LEFT_THUMB
+        }
+        "rightthumb" | "rightthumbstick" | "rightstickclick" | "rightthumbstickclick" | "r3" => {
+            buttons::RIGHT_THUMB
+        }
         "guide" | "guidebutton" | "home" => buttons::GUIDE,
         _ => return None,
     })

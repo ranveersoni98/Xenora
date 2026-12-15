@@ -173,8 +173,7 @@ impl<C> ScaledClock<C> {
     where
         C: Clock,
     {
-        let factor =
-            parse_clock_slow_factor(std::env::var(CLOCK_SLOW_ENV_VAR).ok().as_deref());
+        let factor = parse_clock_slow_factor(std::env::var(CLOCK_SLOW_ENV_VAR).ok().as_deref());
         Self::new(inner, factor)
     }
 
@@ -194,7 +193,9 @@ impl ScaledClock<SystemClock> {
 impl<C: Clock> Clock for ScaledClock<C> {
     fn now_filetime(&self) -> u64 {
         self.filetime_origin.saturating_add(scale_elapsed_ticks(
-            self.inner.now_filetime().saturating_sub(self.filetime_origin),
+            self.inner
+                .now_filetime()
+                .saturating_sub(self.filetime_origin),
             self.factor,
         ))
     }
@@ -229,7 +230,9 @@ mod scaled_clock_tests {
     #[test]
     fn clock_slow_factor_parsing() {
         assert_eq!(parse_clock_slow_factor(None), 1.0);
-        for raw in ["", " ", "abc", "0", "0.0", "-1", "-0.5", "NaN", "inf", "-inf"] {
+        for raw in [
+            "", " ", "abc", "0", "0.0", "-1", "-0.5", "NaN", "inf", "-inf",
+        ] {
             assert_eq!(parse_clock_slow_factor(Some(raw)), 1.0, "{raw:?}");
         }
         assert_eq!(parse_clock_slow_factor(Some("1")), 1.0);
@@ -249,17 +252,11 @@ mod scaled_clock_tests {
         let scaled = ScaledClock::new(inner, 1.0);
         assert_eq!(scaled.factor(), 1.0);
         assert_eq!(scaled.performance_count(), 7 * TICKS_PER_SECOND);
-        assert_eq!(
-            scaled.now_filetime(),
-            BASE_FILETIME + 7 * TICKS_PER_SECOND
-        );
+        assert_eq!(scaled.now_filetime(), BASE_FILETIME + 7 * TICKS_PER_SECOND);
 
         scaled.inner.advance(3 * TICKS_PER_SECOND);
         assert_eq!(scaled.performance_count(), 10 * TICKS_PER_SECOND);
-        assert_eq!(
-            scaled.now_filetime(),
-            BASE_FILETIME + 10 * TICKS_PER_SECOND
-        );
+        assert_eq!(scaled.now_filetime(), BASE_FILETIME + 10 * TICKS_PER_SECOND);
 
         // Invalid explicit factors sanitize to the same identity.
         for factor in [0.0, -2.0, f64::NAN, f64::INFINITY] {

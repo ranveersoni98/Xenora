@@ -3005,9 +3005,10 @@ mod inline_load_tests {
         // movaps xmm0, [rax] — a 16-byte vector operand is not a scalar
         // inline load.
         assert_eq!(inline_load_size(&decode_one(&[0x0F, 0x28, 0x00])), None);
-        // lock mov eax, [rax] — locked forms are never inline loads.
+        // lock add [rax], eax — locked forms are never inline loads. (A
+        // LOCK-prefixed MOV is architecturally invalid and does not decode.)
         assert_eq!(
-            inline_load_size(&decode_one(&[0xF0, 0x8B, 0x00])),
+            inline_load_size(&decode_one(&[0xF0, 0x01, 0x00])),
             None
         );
     }
@@ -3177,9 +3178,10 @@ mod inline_load_tests {
         // movaps [rax], xmm0 — a 16-byte vector operand is not a scalar
         // inline store.
         assert_eq!(inline_store_size(&decode_one(&[0x0F, 0x29, 0x00])), None);
-        // lock mov [rax], eax — locked forms are never inline stores.
+        // lock add [rax], eax — locked forms are never inline stores. (A
+        // LOCK-prefixed MOV is architecturally invalid and does not decode.)
         assert_eq!(
-            inline_store_size(&decode_one(&[0xF0, 0x89, 0x00])),
+            inline_store_size(&decode_one(&[0xF0, 0x01, 0x00])),
             None
         );
     }
@@ -3457,7 +3459,7 @@ mod inline_load_tests {
         // through the inline load cache.
         let code: [u8; 13] = [
             0x48, 0xB8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, //
-            0x50, 0x58, 0xF4,
+            0x50, 0x59, 0xF4, // push rax; pop rcx
         ];
         let mut memory = GuestMemory::new();
         memory

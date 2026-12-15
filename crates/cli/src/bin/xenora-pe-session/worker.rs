@@ -28,7 +28,8 @@ use xenora_loader::pe::{DEFAULT_MAPPED_IMAGE_BUDGET, ParsedPe};
 use xenora_loader::services::gaming_runtime::select_runtime_backend;
 use xenora_loader::startup::{StartupEvent, StartupLayout, run_synthetic_startup_scheduled};
 use xenora_loader::{
-    Clock, ExitReason, ImportRegistry, ServicesState, SystemClock, register_standard_services,
+    Clock, ExitReason, ImportRegistry, ScaledClock, ServicesState, SystemClock,
+    register_standard_services,
 };
 
 use super::Options;
@@ -108,7 +109,7 @@ pub(super) fn run(options: &Options) -> Result<(), String> {
     let replay_clock = options.deterministic_clock.then(new_replay_clock);
     let clock: Arc<dyn Clock> = match &replay_clock {
         Some(clock) => clock.clone(),
-        None => Arc::new(SystemClock),
+        None => Arc::new(ScaledClock::system_from_env()),
     };
     let services = Arc::new(ServicesState::new(clock));
     let report_graphics_memory = memory_ledger::is_active();

@@ -2737,7 +2737,8 @@ impl<'a> Interpreter<'a> {
                 write_reg(cpu, insn.reg, size, value);
             }
             Op::Movsx | Op::Movsxd => {
-                let value = fast_sign_extend(read_reg(cpu, rm_reg?, insn.rm_size), insn.rm_size);
+                let source = read_reg(cpu, rm_reg?, insn.rm_size);
+                let value = fast_sign_extend(source, insn.rm_size);
                 write_reg(cpu, insn.reg, size, value);
             }
             _ => return None,

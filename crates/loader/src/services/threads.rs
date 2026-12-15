@@ -883,9 +883,16 @@ impl ThreadTable {
         // snapshots, then every 10,000th. The scheduler's own snapshot
         // lines and stall tracking run regardless; only this per-thread
         // multiplier (one line per live thread per snapshot) is sampled.
+        // `XENORA_CIX_DUMP_FORCE=1` disables sampling (diagnostic runs:
+        // one dump per snapshot, so a plateau freeze still shows every
+        // thread's rip/wait state).
         static DUMP_CALLS: AtomicU64 = AtomicU64::new(0);
+        static DUMP_FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let force = *DUMP_FORCE.get_or_init(|| {
+            std::env::var_os("XENORA_CIX_DUMP_FORCE").is_some_and(|v| v == "1")
+        });
         let call = DUMP_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
-        if call > 200 && call % 10_000 != 0 {
+        if !force && call > 200 && call % 10_000 != 0 {
             return;
         }
         for (&id, thread) in &self.threads {

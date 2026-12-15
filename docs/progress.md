@@ -319,6 +319,25 @@ worker loop predicate (`0x145223cb0`) is signed
 (`edx > ecx` signed, or `ecx == 0`): with the builder's
 `[cursor+0x38] = -1` default it exits exactly when the
 child count is 0, which is entry 1's case in both engines.
+The pump itself (`0x142237ba0`) was then decoded in full:
+gate 1 → gate-2 wait loop (callback + `0x1407dd440` + sleep
+100) → `d4f770` → `cfae80` (A.v+0x58, state∈{8,9}) → state
+pair `cf50` (A.v+0xb8 query) and `f1b0` (tail to A.v+0x30,
+A-table state lookup returning entry+0x34 or default 1 when
+the key is absent), with terminal success at state==8, a
+wait loop while `(state & -4) == 4`, and `0x1422367a0(state)`
+otherwise. Every A-state query sits behind a C-membership
+gate (`d4f770` searches C first and only then tail-calls
+A.v+0x50; the activator's `d0b0` likewise), so in Xenora the
+A-state band is unreachable: a live trace (w63) with the
+verified identities (mgr `0x1c0156f290`, A `0x1c015ad090`,
+C `0x1c011c6a30`, key `&0x1563011e4`) shows `d4f770` firing
+once with exactly those arguments and failing at the C
+search, while `c620`/`f1b0`/`cf50` record zero executions
+in over two minutes. The A-state premise therefore cannot
+be the first-order cause here: it is downstream of the same
+missing `0xdf7b0ec5` outer payload, and the registering
+path remains the open question.
 
 ## Remaining work
 

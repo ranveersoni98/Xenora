@@ -426,6 +426,7 @@ fn phoenix_v36_3_execute_x(
         );
         return Err(FAULT);
     }
+    let mut token_queue = None;
     if flags == 3 {
         // Only the observed DIRECT queue shape is admitted. Never force a
         // fence, bypass a pending wait, or fabricate completion.
@@ -438,6 +439,7 @@ fn phoenix_v36_3_execute_x(
         if read32(desc, 0) != 0 {
             return Err(FAULT);
         }
+        token_queue = Some(q.handle);
         eprintln!(
             "[PHOENIX-V36.3-EXECUTE] token={:#x} flags=3; ordered submission, flag semantics experimental",
             a.r9
@@ -446,6 +448,50 @@ fn phoenix_v36_3_execute_x(
     let result = command_method("QueueExecute", state, objects, a, m);
     if !matches!(result, Ok(0)) || command_trace_enabled() {
         eprintln!("[PHOENIX-V36.3-EXECUTE] scheduler result={result:?}");
+    }
+    // The flags=3 token is the handle of a Win32 event the guest signals
+    // when this batch finishes: the observed guest parks in
+    // `WaitForSingleObject(token, INFINITE)` right after the execute.
+    // Registering the queue-drain condition is what releases it. A token
+    // that is not a signallable event is left alone, so a plain non-zero
+    // token keeps its previous (inert) behaviour instead of being guessed
+    // at.
+    if matches!(result, Ok(0)) && flags == 3 && a.r9 != 0
+        && super::events::validate_event_handle(state, a.r9)
+        && let Some(queue) = token_queue
+    {
+        let mut ready = Vec::new();
+        if let Ok(mut g) = state.graphics.lock() {
+            match g.set_queue_completion_event(queue, a.r9) {
+                Ok(true) => ready.push(a.r9),
+                Ok(false) => {
+                    if let Ok(mut polled) = g.poll_ready_fence_events() {
+                        ready.append(&mut polled);
+                    }
+                }
+                Err(error) => eprintln!(
+                    "[PHOENIX-V36.3-TOKEN] queue={queue:?} token={:#x} registration refused: {error:?}",
+                    a.r9
+                ),
+            }
+        }
+        let fired = !ready.is_empty();
+        // Bounded trace: the first handful of tokens and every thousandth
+        // name the registration, whether it fired at submit time or was
+        // deferred until the batch retired. Silent once warmed up so a
+        // long boot does not log per frame.
+        static TOKEN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TOKEN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if seq <= 20 || seq % 1000 == 0 {
+            eprintln!(
+                "[PHOENIX-V36.3-TOKEN] queue={queue:?} token={:#x} deferred={} fired={fired} seq={seq}",
+                a.r9,
+                !fired
+            );
+        }
+        for event in ready {
+            super::events::signal_event_handle(state, event);
+        }
     }
     result
 }

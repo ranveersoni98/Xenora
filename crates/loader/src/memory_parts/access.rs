@@ -88,21 +88,14 @@ impl GuestMemory {
     fn search_ending_after(&self, address: u64) -> Option<usize> {
         let regions = &self.regions;
         let ends_after = |region: &MappedRegion| region.base + region.data.len() as u64 > address;
-        // Repeated heap and stack accesses often revisit the same page.
-        // Relaxed ordering suffices because no mapping or data is published
-        // through the hint. Only the first region at a given base can be
-        // accepted here, preserving table order even for overlapping peers.
-        use std::sync::atomic::Ordering::Relaxed;
-        let page = (address >> 12) as usize;
-        let hint = &self.region_hints.0[(page ^ (page >> 4)) & 15];
-        let index = hint.load(Relaxed);
-        if let Some(region) = regions.get(index)
-            && region.base <= address
-            && ends_after(region)
-            && (index == 0 || regions[index - 1].base < region.base)
-        {
-            return Some(index);
-        }
+        // No region-index hint here. The hinted lookup accepted any region
+        // whose base was at or below the address and which spanned it, but
+        // the search below deliberately resolves from the highest base at
+        // or below the address. When an enclosing region and an overlay
+        // collided in the 16-slot hash, the hint returned the enclosing
+        // region and every read inside the overlay silently came from the
+        // wrong backing. That is a wrong-byte failure with no fault, which
+        // is far worse than the binary search it was optimising.
         let above = regions.partition_point(|region| region.base <= address);
         if let Some(last) = above.checked_sub(1) {
             // The regions based at `b` end at `above`; they are usually one.
@@ -112,9 +105,6 @@ impl GuestMemory {
                 group -= 1;
             }
             if let Some(offset) = regions[group..above].iter().position(ends_after) {
-                if offset == 0 {
-                    hint.store(group, Relaxed);
-                }
                 return Some(group + offset);
             }
         }

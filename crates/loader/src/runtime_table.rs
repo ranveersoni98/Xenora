@@ -17587,6 +17587,21 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let a1 = call.i32(1)?;
         let a2 = call.u64(2)?;
+        // `XENORA_POLL_TRACE=1` names the guest producer of semaphore
+        // tokens (bounded): the polled handles' releases are rare, and
+        // the caller RIP is what identifies the producer function whose
+        // gating condition keeps the other handles at zero.
+        if std::env::var_os("XENORA_POLL_TRACE").is_some_and(|value| value == "1") {
+            static RELEASES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = RELEASES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 500 {
+                let caller = memory.read_u64(cpu.gpr[4]).unwrap_or(0);
+                eprintln!(
+                    "[relsem-rip] handle={a0:#x} amount={a1} teb={:#x} caller={caller:#x} rip={:#x} n={n}",
+                    cpu.gs_base, cpu.rip
+                );
+            }
+        }
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::release_semaphore(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))

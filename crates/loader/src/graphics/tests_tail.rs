@@ -4986,3 +4986,69 @@ mod phoenix_v86_placed_over_borrow_tests {
         );
     }
 }
+
+#[test]
+fn queue_completion_token_waits_for_the_batch_to_retire() {
+    // The guest names an event handle as the token of a console execute
+    // call and then waits on it. The registration must only report ready
+    // once the batch it was made against has actually retired: reporting
+    // early signals an event for work the GPU has not finished, and never
+    // reporting parks the guest forever.
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let a = g
+        .create_command_allocator(d, CommandListType::Direct)
+        .unwrap();
+    let b = g
+        .create_command_allocator(d, CommandListType::Direct)
+        .unwrap();
+    let l = g
+        .create_command_list(d, a, CommandListType::Direct)
+        .unwrap();
+    let p = g
+        .create_command_list(d, b, CommandListType::Direct)
+        .unwrap();
+    let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+    let producer = g.create_command_queue(d, CommandListType::Direct).unwrap();
+    let mut m = GuestMemory::new();
+    m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+        .unwrap();
+    let token: u64 = 0xa7c;
+    // A queue with nothing submitted owes no completion: the caller must
+    // signal the handle itself.
+    assert_eq!(g.set_queue_completion_event(q, token), Ok(true));
+    g.phoenix_v30_record_write(l, &m, 0x10008, 4, 17).unwrap();
+    g.phoenix_v30_record_wait(l, &m, 0x10000, 8, 3, 1, u64::MAX)
+        .unwrap();
+    g.close_command_list(l).unwrap();
+    g.phoenix_v33_enqueue(q, &[l]).unwrap();
+    g.phoenix_v33_pump(&mut m).unwrap();
+    assert!(g.phoenix_v33_pending(q));
+    assert_eq!(g.queue_retired_submissions(q).unwrap(), 0);
+    // The batch is in flight, so the token must be queued, not fired, and
+    // repeated polls must not report it.
+    assert_eq!(g.set_queue_completion_event(q, token), Ok(false));
+    assert_eq!(g.poll_ready_fence_events(), Ok(vec![]));
+    assert_eq!(g.poll_ready_fence_events(), Ok(vec![]));
+    // Retiring the batch is exactly the completion the token names.
+    g.phoenix_v30_record_write(p, &m, 0x10008, 4, 23).unwrap();
+    g.phoenix_v30_record_write(p, &m, 0x10000, 8, 1).unwrap();
+    g.close_command_list(p).unwrap();
+    g.phoenix_v33_enqueue(producer, &[p]).unwrap();
+    g.phoenix_v33_pump(&mut m).unwrap();
+    assert!(!g.phoenix_v33_pending(q));
+    assert_eq!(g.queue_retired_submissions(q).unwrap(), 1);
+    assert_eq!(g.poll_ready_fence_events(), Ok(vec![token]));
+    // One registration releases the handle exactly once.
+    assert_eq!(g.poll_ready_fence_events(), Ok(vec![]));
+    g.reset_command_list(l, a).unwrap();
+}
+
+#[test]
+fn queue_completion_event_rejects_unknown_queue() {
+    let mut g = GraphicsContext::new();
+    assert_eq!(
+        g.set_queue_completion_event(GraphicsHandle::NULL, 0xa7c),
+        Err(GraphicsError::InvalidQueueHandle)
+    );
+}

@@ -922,13 +922,15 @@ fn watchdog_memory_slot() -> &'static Mutex<WatchdogMemory> {
 
 fn capture_watchdog_memory(m: &GuestMemory) {
     if let Ok(mut slot) = watchdog_memory_slot().lock() {
-        // Keep only the first captured copy. Re-cloning the whole guest
-        // address space on every DS submit/query call churns gigabytes
-        // of host memory for a backstop drain; the slot is refreshed
-        // only after the watchdog drops it while idle (tick below).
-        if slot.0.is_none() {
-            slot.0 = Some(m.clone());
-        }
+        // Always refresh the captured copy. The watchdog drains held
+        // batches against this clone and publishes completions into
+        // guest memory through it; a first-capture-only clone goes
+        // stale while work is due, so drained completions land in a
+        // snapshot the guest never sees (the 4200-vs-4226 lost-batch
+        // freeze: held PAGE_DESTINATION batches drained into stale
+        // memory, their guest callbacks never fired, and the
+        // frontend semaphores they post stayed at zero forever).
+        slot.0 = Some(m.clone());
     }
 }
 

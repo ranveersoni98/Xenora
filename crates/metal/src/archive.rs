@@ -9,12 +9,12 @@
 //! `MTL_SHADER_VALIDATION` mode matching so cached pipelines never silently
 //! cross validation configurations.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use objc2::Message;
 use objc2::rc::{Retained, autoreleasepool};
@@ -40,6 +40,376 @@ pub const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 /// grows with shard count) while leaving ample headroom over current shard
 /// counts.
 pub const MAX_ATTACHED_BINARY_ARCHIVES: usize = 64;
+
+/// Default total size ceiling for one binary-archive directory (the
+/// attached shards, the `libraries/` persisted-metallib sub-cache, and
+/// the small run manifests beside them), enforced oldest-first by
+/// [`cleanup_archive_dir`]. Local Xenora policy bound, not an Apple
+/// limit: sixteen 64 MiB shards alone can reach 1 GiB, so 2 GiB leaves
+/// headroom for shards plus libraries while still bounding a directory
+/// that previously grew without any total bound at all (killed runs
+/// stranding multi-gigabyte serialize temp files, a forever-appended
+/// drawn-pipelines manifest, and library metallibs that were only ever
+/// added, never evicted). Override with
+/// `XENORA_BINARY_ARCHIVE_DIR_MAX_BYTES` (bytes; `0` disables the
+/// ceiling, unparseable values fall back to this default).
+pub const DEFAULT_ARCHIVE_DIR_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Age below which a cache file is treated as possibly owned by a live
+/// concurrent run and left alone by cleanup/eviction. A killed run's
+/// stranded temp file is therefore removed on the *next* startup that
+/// finds it older than this grace, not instantly; that one-run delay is
+/// the price of never deleting a temp file another live process is
+/// mid-serialize on. Local policy bound.
+const ARCHIVE_DIR_RECENT_GRACE: Duration = Duration::from_secs(60);
+
+/// Periodic ceiling scans during a run run once per this many
+/// successful saves (the first save of a process included), so the
+/// directory scan cost is amortized instead of paid per autosave.
+const ARCHIVE_CEILING_SCAN_EVERY_SAVES: u64 = 64;
+
+static ARCHIVE_CEILING_SAVE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Pure parse of `XENORA_BINARY_ARCHIVE_DIR_MAX_BYTES`: unset or
+/// unparseable yields [`DEFAULT_ARCHIVE_DIR_MAX_BYTES`], `"0"` yields
+/// `None` (ceiling disabled), any other value must parse to a positive
+/// byte count.
+fn archive_dir_max_bytes_from(value: Option<&str>) -> Option<u64> {
+    match value {
+        None => Some(DEFAULT_ARCHIVE_DIR_MAX_BYTES),
+        Some(raw) => match raw.trim() {
+            "0" => None,
+            other => other
+                .parse::<u64>()
+                .ok()
+                .filter(|bytes| *bytes > 0)
+                .or(Some(DEFAULT_ARCHIVE_DIR_MAX_BYTES)),
+        },
+    }
+}
+
+/// Latched archive-directory ceiling (see
+/// [`DEFAULT_ARCHIVE_DIR_MAX_BYTES`]).
+pub(crate) fn archive_dir_max_bytes() -> Option<u64> {
+    static MAX_BYTES: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MAX_BYTES.get_or_init(|| {
+        archive_dir_max_bytes_from(
+            std::env::var("XENORA_BINARY_ARCHIVE_DIR_MAX_BYTES")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+/// What one [`cleanup_archive_dir`] pass removed. `remaining_bytes` is
+/// the accounted cache-pattern total left in the directory (files
+/// outside the recognized cache patterns are neither counted nor
+/// touched).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArchiveDirCleanupStats {
+    pub stale_files_removed: u64,
+    pub stale_bytes_removed: u64,
+    pub evicted_files: u64,
+    pub evicted_bytes: u64,
+    pub remaining_bytes: u64,
+}
+
+/// One recognized cache file found by [`scan_archive_cache_dir`].
+struct ArchiveCacheCandidate {
+    path: PathBuf,
+    size: u64,
+    modified: Option<SystemTime>,
+    stale_temp_pid: Option<u32>,
+    is_uuid_metallib: bool,
+    is_library_metallib: bool,
+}
+
+/// PID embedded in one of this crate's own temp names
+/// (`".{file}.tmp.{pid}.{seq}"`, written by `serialize_shard_to_path`
+/// and `write_library_manifest`), or `None` when the name does not
+/// match that shape exactly. Anything else is never treated as our
+/// temp file.
+fn stale_temp_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix('.')?;
+    let (_head, tail) = rest.split_once(".tmp.")?;
+    let mut parts = tail.split('.');
+    let pid: u32 = parts.next()?.parse().ok()?;
+    let seq = parts.next()?;
+    if seq.is_empty() || !seq.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some(pid)
+}
+
+/// Whether `name` is an uppercase/lowercase hex UUID stem plus
+/// `.metallib` (the `XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX.metallib`
+/// shape). No code in this tree ever installs such a name -- installed
+/// names are `shard-NN.metallib` at the root and 64-hex
+/// `{id}.metallib` under `libraries/` -- so a file of this shape in
+/// the archive directory is driver scratch (four ~1.7 GiB instances
+/// and later zero-length instances were found beside the shards after
+/// killed runs) or foreign junk, never a cache entry this crate
+/// loads: shard paths are fixed names and library loads are hex
+/// names in the sub-cache.
+fn is_uuid_metallib_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".metallib") else {
+        return false;
+    };
+    let mut groups = stem.split('-');
+    let shape = [8usize, 4, 4, 4, 12];
+    shape.iter().all(|&len| {
+        groups
+            .next()
+            .is_some_and(|group| group.len() == len && group.bytes().all(|b| b.is_ascii_hexdigit()))
+    }) && groups.next().is_none()
+}
+
+fn is_shard_metallib_name(name: &str) -> bool {
+    name.strip_prefix("shard-")
+        .and_then(|rest| rest.strip_suffix(".metallib"))
+        .is_some_and(|digits| {
+            !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
+
+fn is_hex64_stem(stem: &str) -> bool {
+    stem.len() == 64 && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Names this crate installs at an archive root: shards, the drawn
+/// manifest/summary text files, and the run's used-pipeline list.
+fn is_root_cache_name(name: &str) -> bool {
+    is_shard_metallib_name(name)
+        || matches!(
+            name,
+            "drawn-pipelines.txt" | "drawn-summary.txt" | "pso-used-pipelines.txt"
+        )
+}
+
+/// Names this crate installs in the `libraries/` sub-cache:
+/// `{64-hex}.metallib` plus its `{64-hex}.funcs` manifest.
+fn is_library_cache_name(name: &str) -> bool {
+    match name.rsplit_once('.') {
+        Some((stem, "metallib" | "funcs")) => is_hex64_stem(stem),
+        _ => false,
+    }
+}
+
+/// Scans an archive root and its `libraries/` sub-directory (one level
+/// each, no deeper recursion, symlinks skipped) for regular files
+/// under a recognized cache pattern. Files matching no pattern are
+/// invisible here and therefore never counted or removed, so pointing
+/// `XENORA_BINARY_ARCHIVE_DIR` at a directory with unrelated files
+/// cannot make cleanup delete them.
+fn scan_archive_cache_dir(root: &Path) -> Vec<ArchiveCacheCandidate> {
+    let mut candidates = Vec::new();
+    for (dir, in_libraries) in [
+        (root.to_path_buf(), false),
+        (root.join(LIBRARY_CACHE_DIR_NAME), true),
+    ] {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let name = match path.file_name().and_then(|name| name.to_str()) {
+                Some(name) => name.to_string(),
+                None => continue,
+            };
+            let temp_pid = stale_temp_pid(&name);
+            let uuid = !in_libraries && is_uuid_metallib_name(&name);
+            let library_metallib =
+                in_libraries && is_library_cache_name(&name) && name.ends_with(".metallib");
+            let recognized = temp_pid.is_some()
+                || uuid
+                || if in_libraries {
+                    is_library_cache_name(&name)
+                } else {
+                    is_root_cache_name(&name)
+                };
+            if !recognized {
+                continue;
+            }
+            candidates.push(ArchiveCacheCandidate {
+                path,
+                size: meta.len(),
+                modified: meta.modified().ok(),
+                stale_temp_pid: temp_pid,
+                is_uuid_metallib: uuid,
+                is_library_metallib: library_metallib,
+            });
+        }
+    }
+    candidates
+}
+
+/// Whether a file modified at `modified` counts as recent under
+/// `grace` at `now`. Missing timestamps count as old (evictable);
+/// future timestamps count as recent (kept).
+fn archive_file_is_recent(modified: Option<SystemTime>, now: SystemTime, grace: Duration) -> bool {
+    match modified {
+        None => false,
+        Some(time) => now.duration_since(time).is_ok_and(|age| age < grace),
+    }
+}
+
+/// Removes stale temp/UUID-scratch files, then evicts oldest-first
+/// until the accounted cache-pattern total is at or under
+/// `max_bytes` (`None` disables eviction; stale removal still runs).
+/// Files inside `grace` of `now` and files in `protected` are never
+/// removed. Evicting a library metallib also removes its sibling
+/// `.funcs` manifest when present.
+fn cleanup_archive_dir_inner(
+    root: &Path,
+    max_bytes: Option<u64>,
+    grace: Duration,
+    protected: &[PathBuf],
+    now: SystemTime,
+) -> ArchiveDirCleanupStats {
+    let mut stats = ArchiveDirCleanupStats::default();
+    let protected: HashSet<&Path> = protected.iter().map(PathBuf::as_path).collect();
+    let own_pid = std::process::id();
+    let mut remaining_bytes = 0u64;
+    let mut remaining: Vec<ArchiveCacheCandidate> = Vec::new();
+    for candidate in scan_archive_cache_dir(root) {
+        remaining_bytes = remaining_bytes.saturating_add(candidate.size);
+        let stale = (candidate.stale_temp_pid.is_some_and(|pid| pid != own_pid)
+            || candidate.is_uuid_metallib)
+            && !protected.contains(candidate.path.as_path())
+            && !archive_file_is_recent(candidate.modified, now, grace);
+        if stale && fs::remove_file(&candidate.path).is_ok() {
+            stats.stale_files_removed = stats.stale_files_removed.saturating_add(1);
+            stats.stale_bytes_removed = stats.stale_bytes_removed.saturating_add(candidate.size);
+            remaining_bytes = remaining_bytes.saturating_sub(candidate.size);
+        } else {
+            remaining.push(candidate);
+        }
+    }
+    if let Some(max) = max_bytes {
+        // Oldest first; a missing timestamp sorts as the epoch (oldest);
+        // path order breaks ties so the result is deterministic.
+        remaining.sort_by(|a, b| {
+            a.modified
+                .unwrap_or(SystemTime::UNIX_EPOCH)
+                .cmp(&b.modified.unwrap_or(SystemTime::UNIX_EPOCH))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        let mut removed: HashSet<PathBuf> = HashSet::new();
+        for candidate in &remaining {
+            if remaining_bytes <= max {
+                break;
+            }
+            if removed.contains(&candidate.path)
+                || protected.contains(candidate.path.as_path())
+                || archive_file_is_recent(candidate.modified, now, grace)
+            {
+                continue;
+            }
+            if fs::remove_file(&candidate.path).is_err() {
+                continue;
+            }
+            removed.insert(candidate.path.clone());
+            let mut freed = candidate.size;
+            if candidate.is_library_metallib
+                && let sibling = candidate.path.with_extension("funcs")
+                && let Ok(sibling_meta) = fs::symlink_metadata(&sibling)
+                && sibling_meta.file_type().is_file()
+                && fs::remove_file(&sibling).is_ok()
+            {
+                freed = freed.saturating_add(sibling_meta.len());
+                removed.insert(sibling);
+            }
+            stats.evicted_files = stats.evicted_files.saturating_add(1);
+            stats.evicted_bytes = stats.evicted_bytes.saturating_add(freed);
+            remaining_bytes = remaining_bytes.saturating_sub(freed);
+        }
+    }
+    stats.remaining_bytes = remaining_bytes;
+    stats
+}
+
+/// Startup hygiene for one binary-archive directory: removes stale
+/// temp files stranded by earlier killed runs (this crate's own
+/// `.{name}.tmp.{pid}.{seq}` pattern plus never-installed UUID-named
+/// metallib scratch), then enforces the
+/// [`archive_dir_max_bytes`] ceiling oldest-first. Recent files
+/// (modified within [`ARCHIVE_DIR_RECENT_GRACE`]) are skipped so a
+/// concurrently running process's in-flight writes are left alone.
+/// Best-effort and fail-open: unreadable directories and per-file
+/// removal failures are skipped, never propagated.
+pub fn cleanup_archive_dir(dir: &Path) -> ArchiveDirCleanupStats {
+    let stats = cleanup_archive_dir_inner(
+        dir,
+        archive_dir_max_bytes(),
+        ARCHIVE_DIR_RECENT_GRACE,
+        &[],
+        SystemTime::now(),
+    );
+    if stats.stale_files_removed > 0 || stats.evicted_files > 0 {
+        eprintln!(
+            "xenora-metal: binary archive dir {} cleanup: removed {} stale file(s) \
+             ({} bytes), evicted {} file(s) ({} bytes), {} bytes remain",
+            dir.display(),
+            stats.stale_files_removed,
+            stats.stale_bytes_removed,
+            stats.evicted_files,
+            stats.evicted_bytes,
+            stats.remaining_bytes,
+        );
+    }
+    stats
+}
+
+/// Archive root whose ceiling a save into `parent` should enforce:
+/// library-metallib saves land in `parent` itself when it is the
+/// `libraries/` sub-cache, and the ceiling spans the parent root.
+fn archive_ceiling_root(parent: &Path) -> &Path {
+    if parent
+        .file_name()
+        .is_some_and(|name| name == LIBRARY_CACHE_DIR_NAME)
+        && let Some(grandparent) = parent.parent().filter(|dir| !dir.as_os_str().is_empty())
+    {
+        return grandparent;
+    }
+    parent
+}
+
+/// Amortized mid-run ceiling enforcement after a successful save:
+/// every [`ARCHIVE_CEILING_SCAN_EVERY_SAVES`]-th save (the first
+/// included) rescans the archive root and evicts oldest-first down to
+/// the ceiling, never removing the just-saved `protected` path or
+/// recent files. The scan itself is filesystem-only and takes no
+/// archive locks, so it is safe to call with a shard lock held.
+fn maybe_enforce_archive_dir_ceiling(parent: &Path, protected: &Path) {
+    let seq = ARCHIVE_CEILING_SAVE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    if !seq.is_multiple_of(ARCHIVE_CEILING_SCAN_EVERY_SAVES) {
+        return;
+    }
+    let root = archive_ceiling_root(parent);
+    let stats = cleanup_archive_dir_inner(
+        root,
+        archive_dir_max_bytes(),
+        ARCHIVE_DIR_RECENT_GRACE,
+        std::slice::from_ref(&protected.to_path_buf()),
+        SystemTime::now(),
+    );
+    if stats.evicted_files > 0 {
+        eprintln!(
+            "xenora-metal: binary archive dir {} ceiling: evicted {} file(s) \
+             ({} bytes), {} bytes remain",
+            root.display(),
+            stats.evicted_files,
+            stats.evicted_bytes,
+            stats.remaining_bytes,
+        );
+    }
+}
 
 /// Number of functions recorded into one shard since its last successful
 /// save at which that shard is saved again automatically during pipeline
@@ -873,12 +1243,13 @@ fn write_library_manifest(path: &Path, names: &[String]) -> Result<(), MetalErro
         contents.push_str(name);
         contents.push('\n');
     }
-    fs::write(&temp_path, &contents).map_err(|error| {
-        MetalError::new(
+    if let Err(error) = fs::write(&temp_path, &contents) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(MetalError::new(
             "write_library_manifest",
             format!("failed to write manifest temp file: {error}"),
-        )
-    })?;
+        ));
+    }
     if let Err(error) = fs::OpenOptions::new()
         .write(true)
         .open(&temp_path)
@@ -3584,6 +3955,10 @@ fn serialize_shard_to_path(inner: &ArchiveInner, path: &Path) -> Result<u64, Met
     apply_measured_bytes_per_add_estimate(&mut state, written_len);
     state.base_len = written_len;
     state.stats.save_count = state.stats.save_count.saturating_add(1);
+    drop(state);
+    // Bound the whole archive directory (shards + libraries), not just
+    // this shard: library metallibs otherwise only ever accumulate.
+    maybe_enforce_archive_dir_ceiling(parent, path);
     Ok(written_len)
 }
 
@@ -3824,19 +4199,21 @@ mod tests {
         ArchiveSaveEnqueue, ArchiveState, AsyncSaveQueue,
         BINARY_ARCHIVE_COMPILER_OPTIONS_FINGERPRINT, BINARY_ARCHIVE_LAYOUT_VERSION,
         BinaryArchiveStats, CachedLibraryLoad, CompletedArchiveSave, CountingSemaphore,
-        DEFAULT_BYTES_PER_ADD_ESTIMATE, DEFAULT_MISS_BUILD_PARALLELISM, HARVEST_SIZE_BUDGET_BYTES,
-        HarvestAdmission, MAX_ARCHIVE_BYTES, MAX_ATTACHED_BINARY_ARCHIVES,
+        DEFAULT_ARCHIVE_DIR_MAX_BYTES, DEFAULT_BYTES_PER_ADD_ESTIMATE,
+        DEFAULT_MISS_BUILD_PARALLELISM, HARVEST_SIZE_BUDGET_BYTES, HarvestAdmission,
+        LIBRARY_CACHE_DIR_NAME, MAX_ARCHIVE_BYTES, MAX_ATTACHED_BINARY_ARCHIVES,
         MAX_BYTES_PER_ADD_ESTIMATE, MAX_HARVESTED_FUNCTIONS_PER_SHARD, MAX_MISS_BUILD_PARALLELISM,
         MIN_BYTES_PER_ADD_ESTIMATE, RENDER_ARCHIVE_AUTOSAVE_EVERY_ADDS,
         RENDER_ARCHIVE_AUTOSAVE_MIN_INTERVAL_MS, RENDER_ARCHIVE_UNMEASURED_AUTOSAVE_EVERY_ADDS,
-        Sha256, apply_measured_bytes_per_add_estimate, archive_writer_qos_keeping_from,
-        binary_archive_identity_dir, ensure_not_serialized, fnv1a_64, fold_stats_for_replacement,
-        harvest_admission, library_cache_dir_from_save_path, library_cache_id,
+        Sha256, apply_measured_bytes_per_add_estimate, archive_dir_max_bytes_from,
+        archive_writer_qos_keeping_from, binary_archive_identity_dir, cleanup_archive_dir_inner,
+        ensure_not_serialized, fnv1a_64, fold_stats_for_replacement, harvest_admission,
+        is_uuid_metallib_name, library_cache_dir_from_save_path, library_cache_id,
         library_compile_is_serial, library_manifest_matches, library_manifest_path,
         library_metallib_path, library_options_cache_eligible, load_cached_library,
         miss_build_permits_for, periodic_save_debounce_due, persist_library_metallib,
         record_completed_save, render_autosave_due, sanitize_device_slug, serialized_size_estimate,
-        shard_file_names, shard_index, sorted_library_function_names,
+        shard_file_names, shard_index, sorted_library_function_names, stale_temp_pid,
         updated_bytes_per_add_estimate, validate_attached_archive_count,
         validate_serialized_archive_len, with_serial_library_compile, write_library_manifest,
     };
@@ -5219,6 +5596,159 @@ mod tests {
             ),
             "restored manifest serves the metallib again"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn archive_cleanup_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "xenora-archive-cleanup-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn archive_dir_ceiling_env_parse_table() {
+        assert_eq!(
+            archive_dir_max_bytes_from(None),
+            Some(DEFAULT_ARCHIVE_DIR_MAX_BYTES)
+        );
+        assert_eq!(archive_dir_max_bytes_from(Some("0")), None);
+        assert_eq!(archive_dir_max_bytes_from(Some(" 12345 ")), Some(12345));
+        assert_eq!(
+            archive_dir_max_bytes_from(Some("junk")),
+            Some(DEFAULT_ARCHIVE_DIR_MAX_BYTES)
+        );
+        assert_eq!(
+            archive_dir_max_bytes_from(Some("-1")),
+            Some(DEFAULT_ARCHIVE_DIR_MAX_BYTES)
+        );
+    }
+
+    #[test]
+    fn archive_temp_and_uuid_name_classification() {
+        assert_eq!(stale_temp_pid(".shard-00.metallib.tmp.4242.7"), Some(4242));
+        assert_eq!(stale_temp_pid(".abc.funcs.tmp.99.0"), Some(99));
+        // Not our temp shape: user files and malformed lookalikes stay.
+        assert_eq!(stale_temp_pid("shard-00.metallib.tmp.1.2"), None);
+        assert_eq!(stale_temp_pid(".shard-00.metallib.tmp.x.2"), None);
+        assert_eq!(stale_temp_pid(".hidden"), None);
+        assert_eq!(stale_temp_pid(".DS_Store"), None);
+
+        assert!(is_uuid_metallib_name(
+            "4763F7A8-FF63-41EB-8EE3-9D15C8563CFE.metallib"
+        ));
+        assert!(is_uuid_metallib_name(
+            "4763f7a8-ff63-41eb-8ee3-9d15c8563cfe.metallib"
+        ));
+        assert!(!is_uuid_metallib_name("shard-00.metallib"));
+        assert!(!is_uuid_metallib_name(
+            "4763F7A8-FF63-41EB-8EE3-9D15C8563CF.metallib"
+        ));
+        assert!(!is_uuid_metallib_name(
+            "4763F7A8-FF63-41EB-8EE3-9D15C8563CFE.funcs"
+        ));
+    }
+
+    #[test]
+    fn archive_cleanup_removes_stale_only_and_never_user_files() {
+        let dir = archive_cleanup_test_dir("stale");
+        let libraries = dir.join(LIBRARY_CACHE_DIR_NAME);
+        std::fs::create_dir_all(&libraries).expect("create libraries dir");
+        // Stranded temp from a dead pid, a UUID scratch file, and a
+        // live own-pid temp that must be kept.
+        let dead_temp = dir.join(".shard-00.metallib.tmp.999999.3");
+        let uuid_scratch = dir.join("4763F7A8-FF63-41EB-8EE3-9D15C8563CFE.metallib");
+        let own_temp = dir.join(format!(".shard-01.metallib.tmp.{}.0", std::process::id()));
+        let user_file = dir.join("notes.txt");
+        let foreign_metallib = dir.join("keep.metallib");
+        for path in [
+            &dead_temp,
+            &uuid_scratch,
+            &own_temp,
+            &user_file,
+            &foreign_metallib,
+        ] {
+            std::fs::write(path, b"x").expect("seed file");
+        }
+        let lib_temp = libraries.join(".deadbeef.metallib.tmp.999999.1");
+        std::fs::write(&lib_temp, b"x").expect("seed library temp");
+
+        let now = std::time::SystemTime::now();
+        // A one-hour grace keeps every just-written file (live-run
+        // protection) even though the dead temp's pid is gone.
+        let recent = cleanup_archive_dir_inner(&dir, None, Duration::from_secs(3600), &[], now);
+        assert_eq!(
+            recent.stale_files_removed, 0,
+            "recent grace keeps all files"
+        );
+        assert!(dead_temp.exists() && uuid_scratch.exists());
+
+        // Zero grace: dead-pid temps and UUID scratch go, own-pid temp
+        // and non-cache-pattern files stay.
+        let stats = cleanup_archive_dir_inner(&dir, None, Duration::ZERO, &[], now);
+        assert_eq!(stats.stale_files_removed, 3);
+        assert!(!dead_temp.exists(), "dead temp removed");
+        assert!(!uuid_scratch.exists(), "uuid scratch removed");
+        assert!(!lib_temp.exists(), "library temp removed");
+        assert!(own_temp.exists(), "own-pid temp kept");
+        assert!(user_file.exists(), "user file kept");
+        assert!(foreign_metallib.exists(), "foreign metallib kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_cleanup_evicts_oldest_first_to_ceiling_with_library_pair() {
+        let dir = archive_cleanup_test_dir("evict");
+        let libraries = dir.join(LIBRARY_CACHE_DIR_NAME);
+        std::fs::create_dir_all(&libraries).expect("create libraries dir");
+        // The library pair is created first (oldest), then shards in
+        // order shard-00 .. shard-02. Equal mtimes break ties by path.
+        let hex = "a".repeat(64);
+        let lib_metallib = libraries.join(format!("{hex}.metallib"));
+        let lib_manifest = libraries.join(format!("{hex}.funcs"));
+        std::fs::write(&lib_metallib, vec![0u8; 50]).expect("seed library");
+        std::fs::write(&lib_manifest, b"f\n").expect("seed manifest");
+        for name in [
+            "shard-00.metallib",
+            "shard-01.metallib",
+            "shard-02.metallib",
+        ] {
+            std::fs::write(dir.join(name), vec![0u8; 100]).expect("seed shard");
+        }
+        let user_file = dir.join("notes.txt");
+        std::fs::write(&user_file, vec![0u8; 10_000]).expect("seed user file");
+
+        // Accounted total is 352 bytes; a 202-byte ceiling must evict
+        // the oldest shard (100) plus the library pair (52) and stop,
+        // leaving the two newest shards untouched.
+        let protected = dir.join("shard-02.metallib");
+        let stats = cleanup_archive_dir_inner(
+            &dir,
+            Some(202),
+            Duration::ZERO,
+            std::slice::from_ref(&protected),
+            std::time::SystemTime::now(),
+        );
+        assert!(
+            stats.remaining_bytes <= 202,
+            "ceiling met, remaining={}",
+            stats.remaining_bytes
+        );
+        assert!(!lib_metallib.exists(), "oldest library evicted");
+        assert!(!lib_manifest.exists(), "library manifest evicted with it");
+        assert!(!dir.join("shard-00.metallib").exists(), "oldest evicted");
+        assert!(
+            dir.join("shard-01.metallib").exists(),
+            "newer shard survives once the ceiling is met"
+        );
+        assert!(protected.exists(), "protected shard survives");
+        assert!(user_file.exists(), "user file never evicted");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

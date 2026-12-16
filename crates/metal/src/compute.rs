@@ -1185,6 +1185,20 @@ impl NativeCompute {
         &self,
         paths: &[std::path::PathBuf],
     ) -> Result<(), MetalError> {
+        // Startup hygiene once per distinct shard directory, before any
+        // shard is opened: strand-temp/UUID-scratch removal and the
+        // total-size ceiling live in `archive::cleanup_archive_dir`.
+        // Recent files are skipped there, so a live concurrent run's
+        // in-flight writes are not disturbed.
+        let mut cleaned_dirs: Vec<std::path::PathBuf> = Vec::new();
+        for path in paths {
+            if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty())
+                && !cleaned_dirs.iter().any(|dir| dir == parent)
+            {
+                cleaned_dirs.push(parent.to_path_buf());
+                crate::archive::cleanup_archive_dir(parent);
+            }
+        }
         let defer_zero = std::env::var_os("XENORA_DEFER_ARCHIVE_ZERO").is_none_or(|v| v != "0");
         let results: Vec<_> = paths
             .iter()

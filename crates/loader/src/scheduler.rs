@@ -4088,20 +4088,20 @@ impl Scheduler {
         if !self.stall_breaker_enabled {
             return;
         }
-        // Post-first-present gate: during pipeline enumeration many
-        // futex waiters are legitimately parked for millions of turns
-        // while their holder enumerates; forcing tokens there only
-        // churns CAS-fail/re-park cycles and stalls the tail (wr15
-        // evidence: semaphore waiter cycling resume/park on forced
-        // tokens while enumeration froze at 50124 pipelines with
-        // presents=0). The graph-freeze waiters this breaker exists
-        // for park only after the first present.
-        if self
-            .milestone_first_present_pipelines
+        // Post-first-draw gate: during startup/pipeline enumeration
+        // (including after the initial clear-only present where
+        // `presents=1, draws=0`), futex waiters are legitimately parked
+        // while their holder initializes; forcing tokens there churns
+        // CAS-fail/re-park cycles and can wedge init threads (observed
+        // live at bucket=50 with `presents=1, draws=0`). The graph-freeze
+        // waiters this breaker targets park only after real draws begin.
+        let (presents, _, draws) = self
+            .state
+            .graphics
             .lock()
-            .expect("first-present pipelines")
-            .is_none()
-        {
+            .expect("guest graphics state")
+            .milestone_counters();
+        if presents == 0 || draws == 0 {
             return;
         }
         let parked: Vec<u32> = {
@@ -4148,8 +4148,24 @@ impl Scheduler {
             // 16816: token on its semaphore, resume 2 generations
             // later, NULL head deref). Same unsafe class as the ring
             // ticket below, generalised: no Objects waiter is ever
-            // force-tokened.
-            if table.wait_is_object_wait(id) {
+            // force-tokened — with one narrow exception below.
+            //
+            // Futex-manager exception: waiters parked in the guest
+            // futex manager's semaphore wait loop (saved stack carries
+            // the wait-loop return address `0x150056a0d`) DO recheck:
+            // after every wake the packed acquire re-CASes its lock
+            // word and re-parks if still held, so a forced token is at
+            // worst a spurious wakeup. The manager's LeaveCS
+            // positive-word branch deliberately leaves its semaphore
+            // unposted and relies on exactly that recheck running on
+            // another core; under cooperative scheduling the waiter
+            // never rechecks and the whole chain wedges (slot-4 CS:
+            // five threads parked INFINITE, zero posts, main frozen).
+            // Exempt only this stack-marked shape; the ring-ticket
+            // exclusion below still takes precedence.
+            if table.wait_is_object_wait(id)
+                && !table.wait_stack_references_futex_manager_wait(memory, id)
+            {
                 static SKIPPED_OBJ: std::sync::atomic::AtomicU64 =
                     std::sync::atomic::AtomicU64::new(0);
                 let n = SKIPPED_OBJ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;

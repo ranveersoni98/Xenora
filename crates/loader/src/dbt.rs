@@ -171,6 +171,75 @@ fn watch_rip_registry_version() -> u64 {
     WATCH_RIP_REGISTRY_VERSION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Graph node field trace (diagnostic). `XENORA_NODE_TRACE_RIP` names a
+/// live guest block address — the graph executor entry — and
+/// `XENORA_NODE_TRACE_MAX` caps the printed lines (default 512). At each
+/// hit the object in RCX is sampled: the completion callback `+0x50`,
+/// the dependent-walk byte `+0xd8`, the dependent count `+0x72`, the
+/// dependency bookkeeping `+0xc9/+0xca/+0xcb/+0xcc`, the pool index
+/// `+0xce`, the pending word `+0x8`, and the state word `+0xf0`,
+/// alongside RDX/R8/R9. The executor is the single funnel every graph
+/// node passes through, and the nodes themselves are heap objects whose
+/// address changes between otherwise identical launches, so a fixed VA
+/// watch cannot reach these fields across runs while this hook can.
+fn node_trace_rip() -> Option<u64> {
+    static RIP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *RIP.get_or_init(|| parse_watch_hex_env("XENORA_NODE_TRACE_RIP"))
+}
+
+fn node_trace_max() -> u64 {
+    static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var_os("XENORA_NODE_TRACE_MAX")
+            .and_then(|value| value.to_str().map(str::to_owned))
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .unwrap_or(512)
+    })
+}
+
+/// Print one `[node-trace]` line when the current block entry is the
+/// traced address. Returns immediately for every other block.
+fn node_trace_before_block(cpu: &crate::cpu::CpuState, memory: &GuestMemory) {
+    static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Some(rip) = node_trace_rip() else {
+        return;
+    };
+    if cpu.rip != rip {
+        return;
+    }
+    let n = HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n >= node_trace_max() {
+        if n == node_trace_max() {
+            eprintln!("[node-trace] cap reached rip={rip:#x} hits={}", n + 1);
+        }
+        return;
+    }
+    let node = cpu.get(crate::cpu::Register::Rcx);
+    let u8_at = |off: u64| memory.read_u8(node.wrapping_add(off)).unwrap_or(0xff);
+    let u16_at = |off: u64| memory.read_u16(node.wrapping_add(off)).unwrap_or(0xffff);
+    let u32_at = |off: u64| memory.read_u32(node.wrapping_add(off)).unwrap_or(u32::MAX);
+    let u64_at = |off: u64| memory.read_u64(node.wrapping_add(off)).unwrap_or(0);
+    eprintln!(
+        "[node-trace] rip={rip:#x} hits={} node={node:#x} rdx={:#x} r8={:#x} r9={:#x} pend={} typ={:#x} fn50={:#x} d8={:#x} dep72={} c9={} ca={} cb={} cc={} ce={:#x} f0={:#x} e0={}",
+        n + 1,
+        cpu.get(crate::cpu::Register::Rdx),
+        cpu.get(crate::cpu::Register::R8),
+        cpu.get(crate::cpu::Register::R9),
+        u16_at(0x8),
+        u8_at(0xb),
+        u64_at(0x50),
+        u8_at(0xd8),
+        u8_at(0x72),
+        u8_at(0xc9),
+        u8_at(0xca),
+        u8_at(0xcb),
+        u8_at(0xcc),
+        u16_at(0xce),
+        u32_at(0xf0),
+        u8_at(0xe0),
+    );
+}
+
 /// Env watch RIPs merged with the programmatic registry (env wins on a
 /// duplicate RIP, keeping its counter), sorted by RIP so the per-block
 /// lookup in `execute` is a binary search instead of a linear scan over
@@ -1526,6 +1595,10 @@ impl DbtEngine {
             if hooks.bink_writeback_watch {
                 crate::cpu::bink_writeback_before_block(cpu, memory);
             }
+
+            // Graph node field trace at the traced block entry
+            // (diagnostic, see `node_trace_before_block`).
+            node_trace_before_block(cpu, memory);
 
             // Intro-splash forcing at the driver block entry, gated only
             // by its own env switch (see `intro_splash_force_armed`):

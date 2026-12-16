@@ -3377,17 +3377,52 @@ impl Scheduler {
                         } else {
                             memory.read_u64(node.saturating_add(0xf0)).ok()
                         };
+                        // The node pointer and its frozen body slot matter
+                        // as much as the counters: a node whose `+0x50`
+                        // still holds the shared default body cannot run
+                        // its registered work even when its dependency
+                        // count reaches zero, and the heap address is what
+                        // ties this table entry to the executor trace.
+                        let body = if node == 0 {
+                            None
+                        } else {
+                            memory.read_u64(node.saturating_add(0x50)).ok()
+                        };
+                        let admit = if node == 0 {
+                            None
+                        } else {
+                            memory.read_u8(node.saturating_add(0xf4)).ok()
+                        };
+                        // `+0xdc` is the word the publish helper
+                        // (`0x141b8e670`) reads as the table key and
+                        // returns on when zero: a node whose key never
+                        // got written cannot be published no matter how
+                        // its counters read.
+                        let key_dc = if node == 0 {
+                            None
+                        } else {
+                            memory.read_u32(node.saturating_add(0xdc)).ok()
+                        };
+                        let pend8 = if node == 0 {
+                            None
+                        } else {
+                            memory.read_u16(node.saturating_add(0x8)).ok()
+                        };
                         match deps {
                             Some(0) => ready = ready.saturating_add(1),
                             Some(_) => stuck = stuck.saturating_add(1),
                             None => {}
                         }
-                        if dump.len() < 1200 {
+                        if dump.len() < 1600 {
                             use std::fmt::Write as _;
                             let _ = write!(
                                 dump,
-                                "{}{key:#010x}:dep{}:st{} ",
+                                "{}{key:#010x}@{node:#x}#{}:k{}:pd{}:f4{}:dep{}:st{} ",
                                 if dump.is_empty() { "" } else { "," },
+                                body.map_or_else(|| "?".to_owned(), |b| format!("{b:#x}")),
+                                key_dc.map_or_else(|| "?".to_owned(), |k| format!("{k:#x}")),
+                                pend8.map_or_else(|| "?".to_owned(), |p| p.to_string()),
+                                admit.map_or_else(|| "?".to_owned(), |a| a.to_string()),
                                 deps.map_or_else(|| "?".to_owned(), |d| d.to_string()),
                                 state.map_or_else(|| "?".to_owned(), |s| format!("{s:#x}")),
                             );

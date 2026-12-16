@@ -539,7 +539,86 @@ window-limited. Next trace: PC-watch the activation
 chain entries (handler/init/registrar/scan/validator/
 cb-init) under DBT to confirm they stay at zero, then
 identify which pool-slot enqueue should carry the eb0
-body.
+body. The activation chain is now confirmed zero under
+DBT PC-watch as well (w80: handler, tail initiator,
+init, ctor, registrar wrapper/insert, scan thunk/scan,
+validator, cb-init all 0 hits past the submit burst,
+eb0 body control also 0). The submit-vector writer was
+then identified live (w81): vector base stores at pc
+`0x150143d3c` (×8 grow), cap at `0x150143d35`, count at
+`0x150143f97` (×115, final `0x73`), all inside finalize
+fn `0x140143bb0` (no direct callers; indirect entry),
+which iterates `[owner+0x40]` (count `[owner+0x3c]`) in
+dep-source groups (`[owner+0xc]` count, `[owner+0x10]`
+array, per-group word at dep object `+0xa0`) and appends
+a node to `[owner+0x88]` only when its slot dep count
+(`[slot+0xf08]`) is zero, its dep-source object is null,
+and `[node+0xe0]` is zero; otherwise it takes the dep
+path (`incb [node+0xc9]` sites at `0x140143d6e`/`df5`)
+and never appends. Eb0's exclusion gate is the remaining
+question. A first field-watch attempt (w82) is invalid
+evidence and is discarded: that run's heap shifted
+(owner `0x1c086761a0`, eb0 node `0x1c0872cad0` vs the
+w76-w81 lineage `0x1c086766a0`/`0x1c0872cf10`), so its
+baked VA ranges watched the wrong addresses — apply-line
+node addresses must be re-verified in every run before
+trusting a field watch. The rerun (w83) keeps the w81
+config shape (no PC-watch) with the eb0 field range and
+owner dep cells. That rerun (w83, lineage addresses
+verified from the apply line) caught the finalize burst
+processing the eb0 node live: `[owner+0xc]` reads 0 and
+`[owner+0x10]` is null throughout (×249 loop-top loads),
+the node's `+0xd8` bit7 reads 0 and `+0xe0` reads 0, and
+the dep-loop increment at `0x150143df5` fires twice on
+`+0xc9` (0→1→2, matching eb0's two linked deps
+`0x9384e45e`/`0x2f4335a5` from its thunk); arm then reads
+`c9=2` and sets `cb=2, cc=2`. After arm, no dispatch-node
+decrement ever touches eb0's `+0xcb`. Neither dep node is
+in the 115-node submit vector either (verified against
+the dump segment), so eb0 sits at the end of a dep chain
+whose roots are vector nodes; the break is in completion
+propagation from those roots down the chain. Next trace
+(w84): field watches on both dep nodes plus eb0, looking
+for their `c9` increments, arm `cb` sets, and dispatch-node
+decrement pcs. That trace (w84) showed finalize giving
+dep A (`0x9384e45e`) `c9=1` and dep B (`0x2f4335a5`)
+`c9=4`, arm setting their `cb` accordingly, and exactly
+one dispatch-node decrement in the whole window — on B
+(`cb 4→3` at `0x154e53893`, line 31237) — with none on A
+or eb0. Completion propagation (`0x144e53c30`) appends
+the completed node to owner-ctx queues and, when its
+flag arg is set, walks `[node+0x78]` dependents
+decrementing each dependent slot's pending word at
+`+0x8`; the chain stalls between the vector roots'
+completions and the A/B/eb0 pool slots. Next trace
+(w85): propagation/executor/dispatch-node entry
+registers with the raised regs cap, alongside the same
+field watches. That run (w85) showed propagation
+firing 126× from executor completions of vector nodes,
+but with its dependent-walk flag (`r8b`, set from
+`[rsp+0x30] != node+0x68` in the executor) set in only
+8 of 126 calls; executor entry `rcx` values are vector
+nodes only. Its baked VA ranges again missed the shifted
+heap layout of that run (eb0 node `0x1c0872d020`, dep A
+`0x1c086ed1f0`), so w85 field sections are discarded as
+node-specific evidence — the register-level propagation
+statistics stand. Heap layout shifts between otherwise
+identical launches (w82, w85) mean every field watch
+must re-verify the apply-line node address before its
+data is trusted. A verbatim-config long run (w86) checks
+whether the dep chain completes given more wall time.
+It does not (w86, lineage verified): ~6 minutes past
+the burst the counters are frozen exactly as in w84 —
+B `cb=3` after its single decrement, A `cb=1`, eb0
+`cb=2`, no further dispatch-node touches, eb0 body
+still zero. The stall is therefore not a timing wait:
+the remaining dep completions never propagate to the
+A/B/eb0 pool slots in this layout. Next trace target:
+the pool-slot objects themselves (slot pending word at
+`+0x8`, dependent list at `+0x78`, count at `+0x72`)
+for the flag=1 propagation calls, to see which
+dependent slots their walks decrement and why the
+A/B/eb0 slots are not among them.
 
 ## Remaining work
 

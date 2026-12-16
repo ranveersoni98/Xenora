@@ -25,14 +25,15 @@
 //! * The schedule layer publishes Enter as A on exactly its
 //!   `[start, end)` windows (first test, tick-exact).
 //! * In the poll loop a scheduled press is physical-level input to
-//!   tap retention. The first scheduled Enter below is a 120 ms
-//!   tap (< 150 ms), so it stays published down after its window
-//!   ends. The second scheduled press at 328 ms lands inside that
-//!   retention, so the guest sees down, then a 48 ms lift up
-//!   (6 poll ticks), then down again — a visible up-gap, asserted
-//!   as >= 40 ms between the surrounding down samples and >= 32 ms
-//!   of observed up span (48 ms published, minus sampler/poll
-//!   quantization at the edges), with at least 8 up samples.
+//!   tap retention, in `off` scripted-only mode as well as in
+//!   `auto`/`keyboard`. The sampler below read-acks each press
+//!   promptly, so per the acked-release rule (see the
+//!   `controller_input` unit tests) each 120 ms press publishes up
+//!   at its window end: the guest sees down, up (the gap between
+//!   the two scheduled windows, asserted as >= 8 up samples
+//!   spanning >= 32 ms), then down again. A press the guest never
+//!   reads still latches down (unit-tested in
+//!   `controller_input::tests`).
 //! * A physical Enter re-press inside retention gets the same
 //!   48 ms lift; the physical phase asserts the same bounds.
 //!
@@ -354,7 +355,7 @@ fn scheduled_phase(mode: ControllerMode) {
     assert_eq!(
         runs.len(),
         2,
-        "{label}: expected down, lift-up, down from the schedule; runs={runs:?}"
+        "{label}: expected two down runs from the schedule; runs={runs:?}"
     );
     for run in &runs {
         assert!(
@@ -372,16 +373,35 @@ fn scheduled_phase(mode: ControllerMode) {
         runs[0].first_ms >= 40,
         "{label}: A down before the scheduled window: {runs:?}"
     );
-    // Retention tail: the first tap stays published down long
-    // after its 200 ms window ends, until the second press lifts
-    // it at ~328 ms. This is the pre-fix bypass behaviour's
-    // absence made visible.
+    // Acked release: the sampler reads (and therefore read-acks)
+    // each publication promptly, so per the unit-tested
+    // acked-release rule each scheduled press publishes up at its
+    // window end instead of being retained into a lift before the
+    // next press. (An earlier revision of this phase asserted that
+    // retention tail + lift; that expectation predates the
+    // acked-release rule and failed at HEAD~1 in the auto phase.)
+    // Assert the guest-observable shape that remains: each press
+    // releases before the next window and the up-gap between the
+    // windows is sampled.
     assert!(
-        runs[0].last_ms >= 264,
-        "{label}: first A-down run ended at {} ms, before the retention tail to the lift; runs={runs:?}",
-        runs[0].last_ms
+        runs[0].last_ms < SECOND_START_MS,
+        "{label}: first A-down run stuck down into the second window; runs={runs:?}"
     );
-    assert_visible_lift(&samples, &runs, label);
+    assert!(
+        runs[1].first_ms + 40 >= SECOND_START_MS,
+        "{label}: second A-down run started before its scheduled window; runs={runs:?}"
+    );
+    let ups = up_samples_between(&samples, &runs[0], &runs[1]);
+    assert!(
+        ups.len() >= 8,
+        "{label}: up-gap between down runs under-sampled ({} up samples); runs={runs:?}",
+        ups.len()
+    );
+    let span = ups.last().unwrap().0 - ups.first().unwrap().0;
+    assert!(
+        span >= 32,
+        "{label}: observed up span is {span} ms between scheduled windows; runs={runs:?}"
+    );
 }
 
 fn physical_retention_phase() {
@@ -472,8 +492,11 @@ fn poll_loop_publishes_scheduled_and_physical_enter_edges() {
         controller_input::KEYS_ENV_VAR,
         Some(std::ffi::OsStr::new(SCHEDULE)),
     );
-    scheduled_phase(ControllerMode::Auto);
+    // Off first: scripted-only publication with no physical mode
+    // requested is the headless/unattended path this regression net
+    // exists for; run it before the windowed modes.
     scheduled_phase(ControllerMode::Off);
+    scheduled_phase(ControllerMode::Auto);
     scheduled_phase(ControllerMode::Keyboard);
 
     // The physical phase must start with no schedule at all; the

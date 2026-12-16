@@ -334,6 +334,127 @@ fn notify_trace_before_block(cpu: &crate::cpu::CpuState, memory: &GuestMemory) {
     );
 }
 
+/// Singleton-walk trace (diagnostic). `XENORA_SING_TRACE_RIP` names a
+/// live guest block address and `XENORA_SING_TRACE_MAX` caps lines
+/// (default 4096). At the traced entry it prints the callee-saved
+/// registers (RBX/RBP/R12-R15) plus the guest singleton at live VA
+/// `0x15abcd238`: its count at `+0x4`, table pointer at `+0x8`, and for
+/// the first three table entries (stride 0xc0) the key word at `+0x90`,
+/// next index at `+0x94` and flag byte at `+0xa1`.
+fn sing_trace_rip() -> Option<u64> {
+    static RIP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *RIP.get_or_init(|| parse_watch_hex_env("XENORA_SING_TRACE_RIP"))
+}
+
+fn sing_trace_max() -> u64 {
+    static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var_os("XENORA_SING_TRACE_MAX")
+            .and_then(|value| value.to_str().map(str::to_owned))
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .unwrap_or(4096)
+    })
+}
+
+fn sing_trace_before_block(cpu: &crate::cpu::CpuState, memory: &GuestMemory) {
+    static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Some(rip) = sing_trace_rip() else {
+        return;
+    };
+    if cpu.rip != rip {
+        return;
+    }
+    let n = HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n >= sing_trace_max() {
+        if n == sing_trace_max() {
+            eprintln!("[sing-trace] cap reached rip={rip:#x} hits={}", n + 1);
+        }
+        return;
+    }
+    use crate::cpu::Register;
+    let reg = |r: Register| cpu.get(r);
+    let hits = n + 1;
+    let sing = memory.read_u64(0x15abcd238).unwrap_or(0);
+    let count = if sing == 0 {
+        0
+    } else {
+        memory.read_u32(sing.wrapping_add(4)).unwrap_or(0)
+    };
+    let table = if sing == 0 {
+        0
+    } else {
+        memory.read_u64(sing.wrapping_add(8)).unwrap_or(0)
+    };
+    let mut ents = String::new();
+    if table != 0 {
+        for i in 0..3u64 {
+            let e = table.wrapping_add(i * 0xc0);
+            let k = memory.read_u32(e.wrapping_add(0x90)).unwrap_or(0);
+            let nx = memory.read_u32(e.wrapping_add(0x94)).unwrap_or(0) as i32;
+            let fl = memory.read_u8(e.wrapping_add(0xa1)).unwrap_or(0xff);
+            if !ents.is_empty() {
+                ents.push(' ');
+            }
+            ents.push_str(&format!("[{i} k={k:#x} nx={nx} f={fl:#x}]"));
+        }
+    }
+    let rsi_val = reg(Register::Rsi);
+    let (rsi_cap, rsi_cnt, rsi_ptr) = if rsi_val == 0 {
+        (0, 0, 0)
+    } else {
+        (
+            memory.read_u32(rsi_val).unwrap_or(0),
+            memory.read_u32(rsi_val.wrapping_add(4)).unwrap_or(0),
+            memory.read_u64(rsi_val.wrapping_add(8)).unwrap_or(0),
+        )
+    };
+    let (f4a, f5a, f6a, f7a, f92) = if rsi_val == 0 {
+        (0, 0, 0, 0, 0)
+    } else {
+        (
+            memory.read_u16(rsi_val.wrapping_add(0x4a)).unwrap_or(0),
+            memory.read_u16(rsi_val.wrapping_add(0x5a)).unwrap_or(0),
+            memory.read_u16(rsi_val.wrapping_add(0x6a)).unwrap_or(0),
+            memory.read_u16(rsi_val.wrapping_add(0x7a)).unwrap_or(0),
+            memory.read_u16(rsi_val.wrapping_add(0x92)).unwrap_or(0),
+        )
+    };
+    let (s98, sa7) = if rsi_val == 0 {
+        (0, 0)
+    } else {
+        (
+            memory.read_u64(rsi_val.wrapping_add(0x98)).unwrap_or(0),
+            memory.read_u8(rsi_val.wrapping_add(0xa7)).unwrap_or(0),
+        )
+    };
+    let rsp_now = reg(Register::Rsp);
+    let stk62 = memory.read_u16(rsp_now.wrapping_add(0x62)).unwrap_or(0);
+    let stk52 = memory.read_u16(rsp_now.wrapping_add(0x52)).unwrap_or(0);
+    let stk42 = memory.read_u16(rsp_now.wrapping_add(0x42)).unwrap_or(0);
+    let stk32 = memory.read_u16(rsp_now.wrapping_add(0x32)).unwrap_or(0);
+    let stk58 = memory.read_u64(rsp_now.wrapping_add(0x58)).unwrap_or(0);
+    let stk48v = memory.read_u64(rsp_now.wrapping_add(0x48)).unwrap_or(0);
+    let stk_ac = memory.read_u32(rsp_now.wrapping_add(0xac)).unwrap_or(0);
+    let stk_b0 = memory.read_u64(rsp_now.wrapping_add(0xb0)).unwrap_or(0);
+    let stk_bc = memory.read_u32(rsp_now.wrapping_add(0xbc)).unwrap_or(0);
+    let stk_c0 = memory.read_u64(rsp_now.wrapping_add(0xc0)).unwrap_or(0);
+    eprintln!(
+        "[sing-trace] rip={rip:#x} hits={hits} rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rsp={:#x} rbp={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x} rsicap={rsi_cap} rsicnt={rsi_cnt} rsiptr={rsi_ptr:#x} f4a={f4a} f5a={f5a} f6a={f6a} f7a={f7a} f92={f92} s98={s98:#x} sa7={sa7:#x} stk62={stk62} stk52={stk52} stk42={stk42} stk32={stk32} stk58={stk58:#x} stk48={stk48v:#x} stkac={stk_ac} stkb0={stk_b0:#x} stkbc={stk_bc} stkc0={stk_c0:#x} sing={sing:#x} cnt={count} tab={table:#x} {ents}",
+        reg(Register::Rax),
+        reg(Register::Rbx),
+        reg(Register::Rcx),
+        reg(Register::Rdx),
+        reg(Register::Rsi),
+        reg(Register::Rdi),
+        reg(Register::Rsp),
+        reg(Register::Rbp),
+        reg(Register::R12),
+        reg(Register::R13),
+        reg(Register::R14),
+        reg(Register::R15),
+    );
+}
+
 fn watch_rip_registry_version() -> u64 {
     WATCH_RIP_REGISTRY_VERSION.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -1774,6 +1895,10 @@ impl DbtEngine {
             // Dependency-notification trace at its own traced block entry
             // (diagnostic, see `notify_trace_before_block`).
             notify_trace_before_block(cpu, memory);
+
+            // Singleton-walk trace at its own traced block entry
+            // (diagnostic, see `sing_trace_before_block`).
+            sing_trace_before_block(cpu, memory);
 
             // Intro-splash forcing at the driver block entry, gated only
             // by its own env switch (see `intro_splash_force_armed`):

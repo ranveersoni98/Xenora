@@ -188,17 +188,13 @@ fn phoenix_storage_batch_copy_and_status() {
         invoke(&mut m, PRIVATE, "QueueEnqueueStatus", q, a, 0, 0),
         Ok(0)
     );
-    // Poll-triggered late release: polling the marker executes the
-    // held batch through it without a submit.
+    // A young status poll must not execute unsubmitted work.
+    // Explicit submission publishes the copy before completion.
     assert_eq!(
         invoke(&mut m, PRIVATE, "StatusIsComplete", a, 0, 0, 0),
-        Ok(1)
-    );
-    assert_eq!(
-        invoke(&mut m, PRIVATE, "StatusGetHResult", a, 0, 0, 0),
         Ok(0)
     );
-    assert_eq!(m.read_u32(p + 0x210).unwrap(), u32::from_le_bytes(*b"test"));
+    assert_eq!(m.read_u32(p + 0x210).unwrap(), 0);
     assert_eq!(invoke(&mut m, PRIVATE, "QueueSubmit", q, 0, 0, 0), Ok(0));
     assert_eq!(m.read_u32(p + 0x210).unwrap(), u32::from_le_bytes(*b"test"));
     assert_eq!(
@@ -223,7 +219,7 @@ fn phoenix_storage_batch_copy_and_status() {
     // request is ignored.
     for (at, value, expected) in [
         (0, (1 << 22) | 2, 0x8007000d),
-        (0, (1 << 22) | (1 << 21), 0x80004001),
+        (0, (1 << 22) | (1 << 21), CIV_INVALIDARG),
         (52, 4, 0),
         (24, 5, 0),
         (48, 0x1000001, CIV_INVALIDARG),
@@ -486,11 +482,11 @@ fn phoenix_storage_batch_signal_fence_after_copy_and_retains_until_drain() {
         ds(&reg, &mut m, "QueueEnqueueStatus", [queue, status, 0, 0]),
         Ok(0)
     );
-    // Poll-triggered late release executes the copy at the poll;
-    // the fence signals queued afterwards still wait for submit.
+    // A young poll leaves the copy and marker pending.
+    // Neither copy completion nor fence signaling precedes submit.
     assert_eq!(
         ds(&reg, &mut m, "StatusIsComplete", [status, 0, 0, 0]),
-        Ok(1)
+        Ok(0)
     );
     // Unavailable signals take no reference and retain queue order.
     assert_eq!(ds(&reg, &mut m, "QueueSignal", [queue, 0, 7, 0]), Ok(0));
@@ -517,9 +513,8 @@ fn phoenix_storage_batch_signal_fence_after_copy_and_retains_until_drain() {
         ),
         Ok(3)
     );
-    // The copy already ran at the poll above; only the fence signal
-    // (queued after the marker) waits for the submit.
-    assert_eq!(m.read_u32(p + 0x210).unwrap(), u32::from_le_bytes(*b"test"));
+    // The copy and fence signal both remain queued until submit.
+    assert_eq!(m.read_u32(p + 0x210).unwrap(), 0);
     assert_eq!(ds(&reg, &mut m, "QueueSubmit", [queue, 0, 0, 0]), Ok(0));
     assert_eq!(m.read_u32(p + 0x210).unwrap(), u32::from_le_bytes(*b"test"));
     assert_eq!(
@@ -651,7 +646,9 @@ fn phoenix_storage_batch_signal_fence_after_copy_and_retains_until_drain() {
         ds(&reg, &mut m, "StatusGetHResult", [status, 0, 0, 0]),
         Ok(0)
     );
-    assert!(matches!(
+    // A released fence must no longer return a completion value.
+    // Unknown objects now return E_INVALIDARG instead of faulting.
+    assert_eq!(
         invoke(
             &reg,
             &mut m,
@@ -663,8 +660,8 @@ fn phoenix_storage_batch_signal_fence_after_copy_and_retains_until_drain() {
             0,
             g + 0x300
         ),
-        Err(_)
-    ));
+        Ok(CIV_INVALIDARG)
+    );
     assert_eq!(ds(&reg, &mut m, "QueueRelease", [queue, 0, 0, 0]), Ok(0));
     assert_eq!(ds(&reg, &mut m, "StatusRelease", [status, 0, 0, 0]), Ok(0));
 }

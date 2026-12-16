@@ -288,8 +288,16 @@ fn check_file_batch(config: phoenix_storage_batch::FileWorkerConfig) {
             ),
             Ok(0)
         );
-        // Poll-triggered late release: each poll completes its
-        // marker (and the requests before it) without a submit.
+        // A young poll observes pending work without executing it.
+        assert_eq!(
+            run(&mut m, PRIVATE, "StatusIsComplete", [status, index, 0, 0]),
+            Ok(0)
+        );
+        assert_eq!(
+            run(&mut m, PRIVATE, "QueueSubmit", [queue, 0, 0, 0]),
+            Ok(0)
+        );
+        // Submission publishes the marker and its preceding work.
         assert_eq!(
             run(&mut m, PRIVATE, "StatusIsComplete", [status, index, 0, 0]),
             Ok(1)

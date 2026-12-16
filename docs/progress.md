@@ -452,7 +452,21 @@ identity and its apply desc[0] therefore remain
 unobserved; the discriminator that will work is a
 filter on the splash owner's nodes-array base
 (`[owner+0x40]`, value still to be captured in-run)
-combined with a narrow desc-cell watch.
+combined with a narrow desc-cell watch. Capturing
+`[owner+0x40]` in-run (w71) then showed lookup reallocs
+the nodes array on every insertion (stores at
+`0x15258d8ac`: `0x1c0145bfe8` → `0x1c075b4fa0` →
+`0x1c01551230` → …), so no single RCX filter value can
+isolate splash applies; the final array is
+`0x1c07c23180` with count `0xf9` at `[owner+0x3c]`.
+Stack-cell VA watches for desc[0] (w72/w73) both flooded
+the 100k cap on CRT lock-frame traffic at the same stack
+depth within seconds, before any apply desc load — the
+stack-address approach is unusable at this depth. The
+viable discriminator is interpreter per-instruction
+PC-watch at the apply desc[0] load (`0x15183e4e8`),
+correlated in log order with the eb0 thunk entry
+(`0x155b465d0`, fires once), which has no flood problem.
 
 ## Remaining work
 

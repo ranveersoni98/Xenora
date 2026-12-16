@@ -51,6 +51,7 @@ exact revision and known limitations.
 
 ### Changed
 
+- Zero-timeout guest waits (`WaitForSingleObject(h, 0)` busy-polls, observed at 436k–696k polls per 30 s on the title's task semaphores) now take cheaper fast paths with unchanged semantics: the graphics fence-event poll is skipped when no fence-event/queue-completion registration or held queue signal is pending (the poll could only return empty), a not-ready single-object poll returns `WAIT_TIMEOUT` from one readiness peek instead of a pulse snapshot, an anti-barging thread-table scan and several allocations (ready objects still take the full evaluation, preserving consumption, latch reservation and the mutex recursion limit), the pending-child check avoids the object-table lock when no child is pending, and trace detail strings are formatted only when a trace filter names the handle. Loader events/graphics unit tests pass (including the anti-barging and pulse suites); no guest-run timing has measured the effect yet, so no boot-time or frame-rate improvement is claimed.
 - Graphics synchronization caches the list of live fence cells between allocation and release while reading current completion values on every sync.
 - Full, unclipped native draws transfer owned pixels directly to frame storage. Display-link presentation skips an unused mailbox lock when polling window events.
 - Guest memory checks recent region indices before repeating a binary search. Each hit is validated against the current mappings.

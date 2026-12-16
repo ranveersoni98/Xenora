@@ -3367,10 +3367,72 @@ impl Scheduler {
                         };
                         total = total.saturating_add(1);
                         let node = memory.read_u64(slot.saturating_add(8)).unwrap_or(0);
+                        // The scheduler arms a node exactly when its
+                        // dependency counter `+0xc9` is nonzero, then clears
+                        // it to `+0xca` satisfied and `+0xcc` unsatisfied
+                        // (see `0x14500a192`). Those four bytes, not the
+                        // `+0x72` flag read before, decide whether a node
+                        // ever leaves state 2.
                         let deps = if node == 0 {
                             None
                         } else {
                             memory.read_u8(node.saturating_add(0x72)).ok()
+                        };
+                        let dep_count = if node == 0 {
+                            None
+                        } else {
+                            memory.read_u8(node.saturating_add(0xc9)).ok()
+                        };
+                        let dep_done = if node == 0 {
+                            None
+                        } else {
+                            memory.read_u8(node.saturating_add(0xca)).ok()
+                        };
+                        let dep_left = if node == 0 {
+                            None
+                        } else {
+                            memory.read_u8(node.saturating_add(0xcc)).ok()
+                        };
+                        // The dependency array itself: `+0xf08` is the u16
+                        // count, `+0xf0a` the u16 capacity and `+0xf10` the
+                        // u32 reverse-edge count. `0x141903010` appends one
+                        // entry per declared dependency, so a node whose
+                        // array is empty while its thunk declared deps has
+                        // lost those edges before arming.
+                        let dep_array = if node == 0 {
+                            None
+                        } else {
+                            memory.read_u16(node.saturating_add(0xf08)).ok()
+                        };
+                        let dep_cap = if node == 0 {
+                            None
+                        } else {
+                            memory.read_u16(node.saturating_add(0xf0a)).ok()
+                        };
+                        let rev_count = if node == 0 {
+                            None
+                        } else {
+                            memory.read_u32(node.saturating_add(0xf10)).ok()
+                        };
+                        let dep_remain = if node == 0 {
+                            None
+                        } else {
+                            memory.read_u8(node.saturating_add(0xcb)).ok()
+                        };
+                        let pool_index = if node == 0 {
+                            None
+                        } else {
+                            memory.read_u16(node.saturating_add(0xce)).ok()
+                        };
+                        let dependents = if node == 0 {
+                            None
+                        } else {
+                            memory.read_u16(node.saturating_add(0x98)).ok()
+                        };
+                        let kind_e0 = if node == 0 {
+                            None
+                        } else {
+                            memory.read_u8(node.saturating_add(0xe0)).ok()
                         };
                         let state = if node == 0 {
                             None
@@ -3408,22 +3470,36 @@ impl Scheduler {
                         } else {
                             memory.read_u16(node.saturating_add(0x8)).ok()
                         };
-                        match deps {
-                            Some(0) => ready = ready.saturating_add(1),
-                            Some(_) => stuck = stuck.saturating_add(1),
-                            None => {}
+                        match (dep_count, dep_done, dep_remain) {
+                            (Some(0), _, _) => ready = ready.saturating_add(1),
+                            (_, _, Some(0)) => ready = ready.saturating_add(1),
+                            (Some(total), Some(done), _) if done >= total => {
+                                ready = ready.saturating_add(1);
+                            }
+                            (Some(_), Some(_), _) => stuck = stuck.saturating_add(1),
+                            _ => {}
                         }
-                        if dump.len() < 1600 {
+                        if dump.len() < 20000 {
                             use std::fmt::Write as _;
                             let _ = write!(
                                 dump,
-                                "{}{key:#010x}@{node:#x}#{}:k{}:pd{}:f4{}:dep{}:st{} ",
+                                "{}{key:#010x}@{node:#x}#{}:k{}:pd{}:f4{}:dep{}:dc{}/{}/{}:da{}/{}:rv{}:cb{}:ce{}:dn{}:e0{}:st{} ",
                                 if dump.is_empty() { "" } else { "," },
                                 body.map_or_else(|| "?".to_owned(), |b| format!("{b:#x}")),
                                 key_dc.map_or_else(|| "?".to_owned(), |k| format!("{k:#x}")),
                                 pend8.map_or_else(|| "?".to_owned(), |p| p.to_string()),
                                 admit.map_or_else(|| "?".to_owned(), |a| a.to_string()),
                                 deps.map_or_else(|| "?".to_owned(), |d| d.to_string()),
+                                dep_count.map_or_else(|| "?".to_owned(), |d| d.to_string()),
+                                dep_done.map_or_else(|| "?".to_owned(), |d| d.to_string()),
+                                dep_left.map_or_else(|| "?".to_owned(), |d| d.to_string()),
+                                dep_array.map_or_else(|| "?".to_owned(), |d| d.to_string()),
+                                dep_cap.map_or_else(|| "?".to_owned(), |d| d.to_string()),
+                                rev_count.map_or_else(|| "?".to_owned(), |d| d.to_string()),
+                                dep_remain.map_or_else(|| "?".to_owned(), |d| d.to_string()),
+                                pool_index.map_or_else(|| "?".to_owned(), |d| d.to_string()),
+                                dependents.map_or_else(|| "?".to_owned(), |d| d.to_string()),
+                                kind_e0.map_or_else(|| "?".to_owned(), |d| d.to_string()),
                                 state.map_or_else(|| "?".to_owned(), |s| format!("{s:#x}")),
                             );
                         }

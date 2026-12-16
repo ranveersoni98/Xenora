@@ -337,7 +337,9 @@ fn scheduled_phase(mode: ControllerMode) {
     let label = match mode {
         ControllerMode::Auto => "auto",
         ControllerMode::Keyboard => "keyboard",
-        ControllerMode::Off => unreachable!("poll_loop phase runs in auto or keyboard mode"),
+        // Off scripted-only mode: the schedule is the only input,
+        // published headless exactly like the fallback slot 0.
+        ControllerMode::Off => "off",
     };
     let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
     let shared = Arc::new(SharedState::new());
@@ -471,6 +473,7 @@ fn poll_loop_publishes_scheduled_and_physical_enter_edges() {
         Some(std::ffi::OsStr::new(SCHEDULE)),
     );
     scheduled_phase(ControllerMode::Auto);
+    scheduled_phase(ControllerMode::Off);
     scheduled_phase(ControllerMode::Keyboard);
 
     // The physical phase must start with no schedule at all; the

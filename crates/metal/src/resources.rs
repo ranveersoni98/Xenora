@@ -3144,6 +3144,26 @@ kernel void xenora_stencil_write(texture2d<uint, access::write> t [[texture(0)]]
         src: &ProtocolObject<dyn MTLTexture>,
         dst: &ProtocolObject<dyn MTLTexture>,
     ) -> Result<(), MetalError> {
+        let cmd = self.phoenix_v368_resolve_pass_queued(src, dst)?;
+        crate::compute::wait_and_check_command(&cmd)
+    }
+
+    /// Queued form of [`Self::phoenix_v368_resolve_pass`]: encodes the
+    /// empty resolve pass and commits it on the shared queue, then
+    /// returns the command buffer without waiting. Queue ordering
+    /// guarantees the resolve executes before any later-submitted
+    /// command buffer that reads `dst` (the present encode included),
+    /// so consumers on this queue observe resolved texels without a
+    /// CPU wait; the caller must check completion through
+    /// `crate::compute::wait_and_check_command` before reusing `dst`
+    /// for another resolve and before trusting the destination beyond
+    /// same-queue consumers. Callers validate both textures first, as
+    /// for the synchronous form.
+    fn phoenix_v368_resolve_pass_queued(
+        &self,
+        src: &ProtocolObject<dyn MTLTexture>,
+        dst: &ProtocolObject<dyn MTLTexture>,
+    ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>, MetalError> {
         use objc2_metal::{MTLLoadAction, MTLRenderPassDescriptor, MTLStoreAction};
         autoreleasepool(|_| {
             let pass = MTLRenderPassDescriptor::renderPassDescriptor();
@@ -3160,7 +3180,8 @@ kernel void xenora_stencil_write(texture2d<uint, access::write> t [[texture(0)]]
                 .renderCommandEncoderWithDescriptor(&pass)
                 .ok_or_else(|| MetalError::new("V36.8 resolve", "render encoder"))?;
             enc.endEncoding();
-            crate::compute::complete_command(&cmd)
+            cmd.commit();
+            Ok(cmd)
         })
     }
 
@@ -3180,6 +3201,26 @@ kernel void xenora_stencil_write(texture2d<uint, access::write> t [[texture(0)]]
         source: &PhoenixV16Msaa,
         dst: &Retained<ProtocolObject<dyn MTLTexture>>,
     ) -> Result<(), MetalError> {
+        let cmd = self.phoenix_v368_resolve_rgba8_into_queued(source, dst)?;
+        crate::compute::wait_and_check_command(&cmd)
+    }
+
+    /// Queued form of [`Self::phoenix_v368_resolve_rgba8_into`]:
+    /// validates identically, encodes the resolve pass, commits it on
+    /// the shared queue and returns the command buffer without
+    /// waiting. The present-resolve hook uses this form so the guest
+    /// present thread never drains the queue per frame: same-queue
+    /// ordering still runs the resolve before the presenting command
+    /// buffer that samples `dst`, and the caller checks completion
+    /// with `crate::compute::wait_and_check_command` before reusing
+    /// `dst` for the next resolve into it. Every texel is still
+    /// overwritten by the resolve before any same-queue consumer can
+    /// read it, so no unresolved data is ever sampled.
+    pub fn phoenix_v368_resolve_rgba8_into_queued(
+        &self,
+        source: &PhoenixV16Msaa,
+        dst: &Retained<ProtocolObject<dyn MTLTexture>>,
+    ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>, MetalError> {
         let (w, h) = Self::phoenix_v368_resolve_source_extent(source)?;
         if !phoenix_resolve_dst_matches(
             dst.pixelFormat(),
@@ -3192,7 +3233,7 @@ kernel void xenora_stencil_write(texture2d<uint, access::write> t [[texture(0)]]
                 "destination format/extent/sample mismatch",
             ));
         }
-        self.phoenix_v368_resolve_pass(&source._texture.0, dst)
+        self.phoenix_v368_resolve_pass_queued(&source._texture.0, dst)
     }
 
     /// Resolve the retained RGBA8 MSAA texture into a freshly allocated
@@ -3397,6 +3438,24 @@ impl NativeCompute {
         r: &PhoenixV16Msaa,
         dst: &Retained<ProtocolObject<dyn MTLTexture>>,
     ) -> Result<(), MetalError> {
+        let cmd = self.phoenix_v370_copy_color_to_texture_queued(r, dst)?;
+        crate::compute::wait_and_check_command(&cmd)
+    }
+
+    /// Queued form of [`Self::phoenix_v370_copy_color_to_texture`]:
+    /// validates identically, encodes the texture-to-texture blit,
+    /// commits it on the shared queue and returns the command buffer
+    /// without waiting. Same-queue ordering runs the copy before the
+    /// presenting command buffer that samples `dst`; the caller checks
+    /// completion with `crate::compute::wait_and_check_command` before
+    /// reusing `dst` for the next copy into it. Every destination
+    /// texel is still overwritten before any same-queue consumer can
+    /// read it.
+    pub fn phoenix_v370_copy_color_to_texture_queued(
+        &self,
+        r: &PhoenixV16Msaa,
+        dst: &Retained<ProtocolObject<dyn MTLTexture>>,
+    ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>, MetalError> {
         let src = &r._texture.0;
         let w = src.width();
         let h = src.height();
@@ -3454,7 +3513,8 @@ impl NativeCompute {
                 );
             }
             blit.endEncoding();
-            crate::compute::complete_command(&cmd)
+            cmd.commit();
+            Ok(cmd)
         })
     }
 }
@@ -5462,6 +5522,15 @@ mod staging_readback_tests {
         gpu.phoenix_v368_resolve_rgba8_into(&msaa, &dst)
             .expect("resolve into texture");
         assert_eq!(shared_texture_bytes(&dst, 8, 8, 4), expected);
+        // Queued variant: commit-only resolve, completion checked
+        // through the shared wait helper before the bytes are read;
+        // the resolved texels are byte-identical to the sync route.
+        let queued_dst = shared_test_texture(&gpu, MTLPixelFormat::RGBA8Unorm, 8, 8);
+        let queued_cmd = gpu
+            .phoenix_v368_resolve_rgba8_into_queued(&msaa, &queued_dst)
+            .expect("queued resolve into texture");
+        crate::compute::wait_and_check_command(&queued_cmd).expect("queued resolve completion");
+        assert_eq!(shared_texture_bytes(&queued_dst, 8, 8, 4), expected);
         // Fresh-texture variant resolves the same bytes.
         let owned = gpu
             .phoenix_v368_resolve_rgba8_texture(&msaa)
@@ -5471,6 +5540,10 @@ mod staging_readback_tests {
         // single-sample source (not an MSAA texture at all).
         let short = shared_test_texture(&gpu, MTLPixelFormat::RGBA8Unorm, 8, 4);
         assert!(gpu.phoenix_v368_resolve_rgba8_into(&msaa, &short).is_err());
+        assert!(
+            gpu.phoenix_v368_resolve_rgba8_into_queued(&msaa, &short)
+                .is_err()
+        );
         let single = gpu
             .phoenix_v370_place_typed(8, 8, 1, false, 65536, None, 28, 1)
             .expect("single-sample placement");
@@ -5492,6 +5565,14 @@ mod staging_readback_tests {
         gpu.phoenix_v370_copy_color_to_texture(&src, &dst)
             .expect("copy into texture");
         assert_eq!(shared_texture_bytes(&dst, 17, 2, 4), expected);
+        // Queued variant: commit-only copy, completion checked through
+        // the shared wait helper; bytes identical to the sync route.
+        let queued_dst = shared_test_texture(&gpu, MTLPixelFormat::RGBA8Unorm, 17, 2);
+        let queued_cmd = gpu
+            .phoenix_v370_copy_color_to_texture_queued(&src, &queued_dst)
+            .expect("queued copy into texture");
+        crate::compute::wait_and_check_command(&queued_cmd).expect("queued copy completion");
+        assert_eq!(shared_texture_bytes(&queued_dst, 17, 2, 4), expected);
         // Refusals: channel-swapped destination format and a
         // mismatched destination extent never receive a blit.
         let swapped = shared_test_texture(&gpu, MTLPixelFormat::BGRA8Unorm, 17, 2);

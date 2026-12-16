@@ -26,7 +26,14 @@
 //! WASD left stick, Enter/Space A, arrows D-pad, Esc Start, Tab Back) and
 //! publishes through the same setter, so a guest polling
 //! XInput/GameInput sees keyboard input with no guest keyboard
-//! service. `off` (the default) starts no thread.
+//! service. `off` (the default) normally starts no thread, with one
+//! exception: setting any scripted-input variable (`XENORA_KEYS`,
+//! `XENORA_KEYS_FILE`, or `XENORA_SYNTH_START_PRESS=1`) starts the poll
+//! thread in a scripted-only mode that publishes slot 0 with no
+//! physical pads and no keyboard fallback, so unattended and headless
+//! runs receive the scripted presses exactly like windowed ones.
+//! Explicit `--controller off` keeps the no-thread behaviour only
+//! when no scripted-input variable is set.
 //!
 //! Scheduled key presses (`XENORA_KEYS` / `XENORA_KEYS_FILE`) are an
 //! opt-in "press A to continue" originator for titles whose first
@@ -35,7 +42,8 @@
 //! separated) are timed from the first poll (the controller start),
 //! and during each entry's hold window its buttons are OR-ed into the
 //! published slot-0 XInput state alongside live input, in both
-//! `auto` (the fallback pad slot 0) and `keyboard` modes. Injection is
+//! `auto` (the fallback pad slot 0) and `keyboard` modes, and as the
+//! only input in `off` scripted-only mode. Injection is
 //! straight into the published XInput state, so it is
 //! focus-independent — no window key events are synthesized. It is
 //! default OFF: with neither variable set no schedule exists. Keys
@@ -76,7 +84,11 @@
 //! counters (`FramePresentation.frame_index` / `.draw_count`, read
 //! without cloning the presented-frame history) — 30 consecutive
 //! presented frames with at least 6 draws. After detection the
-//! gate presses A for 200 ms every 3 s, then stops permanently on
+//! gate presses its configured button sequence (`XENORA_MENU_GATE_BUTTONS`,
+//! e.g. `Down,A` for screens that need a navigation press before the
+//! accept press; default A only) for 200 ms every 3 s — a sequence is
+//! split evenly inside the 200 ms window, one button at a time —
+//! then stops permanently on
 //! the first presented frame with more than 50 draws (gameplay
 //! has begun) or 180 s after detection, whichever comes first.
 //! The timed supercycle remains as the fallback only until the
@@ -118,7 +130,11 @@ pub const CONTROLLER_ENV_VAR: &str = "XENORA_CONTROLLER";
 /// How a physical Mac game controller reaches the run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ControllerMode {
-    /// No polling thread; the default when neither flag nor env is set.
+    /// No physical polling; the default when neither flag nor env is
+    /// set. A scripted-input env var (`XENORA_KEYS`,
+    /// `XENORA_KEYS_FILE`, `XENORA_SYNTH_START_PRESS=1`) still starts
+    /// the poll thread in scripted-only mode (see
+    /// [`Self::poll_requested`]).
     #[default]
     Off,
     /// Poll `GCController` pads into guest XInput/GameInput slots 0..3.
@@ -164,6 +180,18 @@ impl ControllerMode {
     #[must_use]
     pub const fn requested(self) -> bool {
         !matches!(self, Self::Off)
+    }
+
+    /// Whether the poll thread should start at all. A requested mode
+    /// always starts it; `Off` starts it only for scripted-only
+    /// publishing when a scripted-input env var is set
+    /// (`scripted_env`, from [`scripted_input_requested_from_env`]),
+    /// so unattended/headless runs with `XENORA_KEYS` or
+    /// `XENORA_SYNTH_START_PRESS=1` still publish slot 0 while a
+    /// plain `--controller off` starts no thread.
+    #[must_use]
+    pub const fn poll_requested(self, scripted_env: bool) -> bool {
+        self.requested() || scripted_env
     }
 }
 
@@ -729,6 +757,32 @@ fn retained_snapshot_scripted(
     state
 }
 
+/// The slot-0 snapshot published in `Off` scripted-only mode: a
+/// neutral pad carrying only the scripted buttons (scheduled and/or
+/// synthetic) for this tick, rewritten through scripted tap retention
+/// exactly like the `auto` fallback slot-0 publication, so an
+/// unattended/headless run observes the same latch-until-read-acked
+/// behaviour as a windowed one. `(current_ordinal, last_read_ordinal)`
+/// is the slot's loader read-ack pair, sampled before publication.
+fn off_mode_scripted_snapshot(
+    retention: &mut TapRetention,
+    scripted_buttons: u16,
+    now_ms: u64,
+    current_ordinal: u64,
+    last_read_ordinal: u64,
+) -> XInputControllerState {
+    let mut state = XInputControllerState::default();
+    state.buttons = scripted_buttons;
+    retained_snapshot_scripted(
+        retention,
+        state,
+        scripted_buttons,
+        now_ms,
+        current_ordinal,
+        last_read_ordinal,
+    )
+}
+
 /// The full latched keyboard snapshot for `auto` slot 0 when no
 /// physical pad is present, consuming the latched-keys snapshot
 /// exactly once per call.
@@ -862,8 +916,53 @@ const MENU_PRESS_INTERVAL_MS: u64 = 3_000;
 const MENU_PRESS_HOLD_MS: u64 = 200;
 /// Menu pressing stops permanently this long after detection.
 const MENU_ACTIVE_WINDOW_MS: u64 = 180_000;
-/// The button a menu press asks for: A (accept).
+/// The button a menu press asks for by default: A (accept).
 const MENU_BUTTONS: u16 = xenora_input::buttons::A;
+/// Environment variable naming the menu-gate press sequence: button
+/// names (the [`key_name_to_buttons`] vocabulary) separated by commas
+/// or semicolons, e.g. `Down,A` for a setup screen that needs a
+/// navigation press before the accept press. Unset, blank, or
+/// all-invalid values keep the default A-only press.
+pub const MENU_GATE_BUTTONS_ENV_VAR: &str = "XENORA_MENU_GATE_BUTTONS";
+/// Maximum buttons in one menu-gate press sequence; extra names in
+/// `XENORA_MENU_GATE_BUTTONS` are dropped.
+const MAX_MENU_GATE_BUTTONS: usize = 4;
+
+/// Parses a `XENORA_MENU_GATE_BUTTONS` value into the ordered button
+/// sequence one menu press walks through. Names follow
+/// [`key_name_to_buttons`]; blank and unknown names are skipped, at
+/// most [`MAX_MENU_GATE_BUTTONS`] buttons are kept, and an empty
+/// result (unset, blank, or all-invalid) defaults to the single
+/// accept button ([`MENU_BUTTONS`]).
+#[must_use]
+pub fn parse_menu_gate_buttons(value: Option<&str>) -> Vec<u16> {
+    let mut buttons = Vec::new();
+    if let Some(value) = value {
+        for token in value.split([',', ';']) {
+            let token = token.trim();
+            if token.is_empty() {
+                continue;
+            }
+            if let Some(word) = key_name_to_buttons(token) {
+                buttons.push(word);
+                if buttons.len() == MAX_MENU_GATE_BUTTONS {
+                    break;
+                }
+            }
+        }
+    }
+    if buttons.is_empty() {
+        buttons.push(MENU_BUTTONS);
+    }
+    buttons
+}
+
+/// The configured menu-gate press sequence from
+/// `XENORA_MENU_GATE_BUTTONS`; see [`parse_menu_gate_buttons`].
+#[must_use]
+pub fn menu_gate_buttons_from_env() -> Vec<u16> {
+    parse_menu_gate_buttons(std::env::var(MENU_GATE_BUTTONS_ENV_VAR).ok().as_deref())
+}
 
 /// One-shot transitions [`MenuGate::update`] reports so the poll
 /// loop can log them exactly once (bounded: detection and the two
@@ -894,9 +993,11 @@ enum MenuGateEvent {
 /// each carry at least [`MENU_MIN_DRAWS`] draws; repeated polls of
 /// the same `frame_index` count once, and a frame below the draw
 /// floor (or a >[`MENU_HEAVY_DRAWS`] frame before detection)
-/// resets the streak. After detection it publishes
-/// [`MENU_BUTTONS`] for [`MENU_PRESS_HOLD_MS`] every
-/// [`MENU_PRESS_INTERVAL_MS`] (grid-aligned to the detection
+/// resets the streak. After detection it publishes the configured
+/// press sequence ([`MenuGate::with_buttons`]; a multi-button
+/// sequence such as Down-then-A is split evenly inside the one
+/// press window, one button at a time) for [`MENU_PRESS_HOLD_MS`]
+/// every [`MENU_PRESS_INTERVAL_MS`] (grid-aligned to the detection
 /// tick, computed arithmetically so a stalled poll loop cannot
 /// spin), until a presented frame over [`MENU_HEAVY_DRAWS`] draws
 /// or [`MENU_ACTIVE_WINDOW_MS`] after detection stops it
@@ -908,7 +1009,7 @@ enum MenuGateEvent {
 /// keeps the timed supercycle; from the first presented frame on,
 /// only this gate (plus any scheduled `XENORA_KEYS` presses)
 /// originates synthetic input.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 struct MenuGate {
     /// Last distinct presented `frame_index` counted. `0` initially
     /// also matches the never-presented default sample, which is
@@ -921,9 +1022,61 @@ struct MenuGate {
     next_press_ms: u64,
     press_active: bool,
     stopped: bool,
+    /// Ordered buttons one press walks through (see
+    /// [`MenuGate::with_buttons`]); only the first
+    /// `press_sequence_len` entries are live. The default is the
+    /// single accept button.
+    press_sequence: [u16; MAX_MENU_GATE_BUTTONS],
+    press_sequence_len: usize,
+}
+
+impl Default for MenuGate {
+    fn default() -> Self {
+        Self {
+            last_frame_index: 0,
+            saw_presented_frame: false,
+            consecutive_menu_frames: 0,
+            detected: false,
+            screen_since_ms: 0,
+            next_press_ms: 0,
+            press_active: false,
+            stopped: false,
+            press_sequence: [MENU_BUTTONS; MAX_MENU_GATE_BUTTONS],
+            press_sequence_len: 1,
+        }
+    }
 }
 
 impl MenuGate {
+    /// A gate pressing `buttons` in sequence within each press
+    /// window (see [`parse_menu_gate_buttons`]). An empty slice
+    /// keeps the default accept-only sequence; more than
+    /// [`MAX_MENU_GATE_BUTTONS`] buttons are truncated.
+    fn with_buttons(buttons: &[u16]) -> Self {
+        let mut gate = Self::default();
+        if !buttons.is_empty() {
+            let len = buttons.len().min(MAX_MENU_GATE_BUTTONS);
+            gate.press_sequence[..len].copy_from_slice(&buttons[..len]);
+            gate.press_sequence_len = len;
+        }
+        gate
+    }
+
+    /// The sequence button published at `window_offset_ms` into the
+    /// current press window: the window is split evenly between the
+    /// sequence buttons, so the default single-button sequence
+    /// publishes it for the whole window and a two-button sequence
+    /// (Down, A) publishes the first button for the first half and
+    /// the second for the second half.
+    fn press_button_at(&self, window_offset_ms: u64) -> u16 {
+        let len = self.press_sequence_len.clamp(1, MAX_MENU_GATE_BUTTONS);
+        let step = usize::try_from(
+            window_offset_ms.saturating_mul(u64::try_from(len).unwrap_or(1)) / MENU_PRESS_HOLD_MS,
+        )
+        .unwrap_or(0);
+        self.press_sequence[step.min(len - 1)]
+    }
+
     fn update(&mut self, sample: Option<(u64, u64)>, now_ms: u64) -> (u16, MenuGateEvent) {
         if self.stopped {
             return (0, MenuGateEvent::None);
@@ -989,7 +1142,7 @@ impl MenuGate {
                     event = MenuGateEvent::PressStarted;
                 }
             }
-            return (MENU_BUTTONS, event);
+            return (self.press_button_at(window_offset), event);
         }
         self.press_active = false;
         self.next_press_ms = window_start.saturating_add(MENU_PRESS_INTERVAL_MS);
@@ -1032,6 +1185,44 @@ pub const KEYS_ENV_VAR: &str = "XENORA_KEYS";
 /// Environment variable naming a file with the same schedule format,
 /// reloaded (and its timeline restarted) when its stamp changes.
 pub const KEYS_FILE_ENV_VAR: &str = "XENORA_KEYS_FILE";
+/// Environment variable enabling synthetic A/Start pulses
+/// (`XENORA_SYNTH_START_PRESS=1` only; any other value is off).
+pub const SYNTH_START_PRESS_ENV_VAR: &str = "XENORA_SYNTH_START_PRESS";
+
+/// Whether a `XENORA_SYNTH_START_PRESS` value enables synthetic
+/// presses: only exactly `1` does.
+fn synth_press_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|value| value == std::ffi::OsStr::new("1"))
+}
+
+/// Whether any scripted-input env var is set with a usable value: a
+/// non-blank `XENORA_KEYS` schedule text, a non-empty
+/// `XENORA_KEYS_FILE` path (even before the file exists), or
+/// `XENORA_SYNTH_START_PRESS=1`. A set var requests slot-0 scripted
+/// publication even in `Off`/headless runs (see
+/// [`ControllerMode::poll_requested`]); with none set, `Off` starts
+/// no thread at all.
+#[must_use]
+pub fn scripted_input_requested_from_values(
+    keys: Option<&str>,
+    keys_file: Option<&std::ffi::OsStr>,
+    synth: Option<&std::ffi::OsStr>,
+) -> bool {
+    keys.is_some_and(|value| !value.trim().is_empty())
+        || keys_file.is_some_and(|value| !value.is_empty())
+        || synth_press_enabled(synth)
+}
+
+/// Whether the process environment requests scripted slot-0
+/// publication; see [`scripted_input_requested_from_values`].
+#[must_use]
+pub fn scripted_input_requested_from_env() -> bool {
+    scripted_input_requested_from_values(
+        std::env::var(KEYS_ENV_VAR).ok().as_deref(),
+        std::env::var_os(KEYS_FILE_ENV_VAR).as_deref(),
+        std::env::var_os(SYNTH_START_PRESS_ENV_VAR).as_deref(),
+    )
+}
 /// Default hold when an entry omits it. 120 ms is under
 /// [`TAP_MAX_DOWN_MS`] (150 ms), so a default scheduled press is
 /// also a manual-shaped tap; either way its published press is
@@ -1510,6 +1701,11 @@ pub fn start(
         eprintln!(
             "[controller] polling physical game controllers for guest XInput slots 0-3 at ~125 Hz"
         );
+    } else if scripted_input_requested_from_env() {
+        eprintln!(
+            "[controller] scripted-only mode: publishing scheduled/synthetic presses \
+             to guest XInput slot 0 (no physical polling)"
+        );
     }
     let thread_stop = Arc::clone(&stop);
     let handle = std::thread::Builder::new()
@@ -1542,17 +1738,36 @@ fn poll_loop(
     // the keyboard virtual pad in keyboard mode.
     let mut auto_tap_retention = [TapRetention::default(); MAX_PADS];
     let mut keyboard_tap_retention = TapRetention::default();
+    let mut off_tap_retention = TapRetention::default();
     // Opt-in synthetic A/Start pulses for titles whose idle/landing
     // screen waits for a first button press (measured GTA VI shape: the
     // idle screen waits for Start/A forever with no pad connected).
-    let synth_press = std::env::var_os("XENORA_SYNTH_START_PRESS").is_some_and(|v| v == "1");
+    let synth_press = synth_press_enabled(std::env::var_os(SYNTH_START_PRESS_ENV_VAR).as_deref());
     let mut synth_tick: u64 = 0;
     // State-gated menu presses (same opt-in): replaces the timed
     // supercycle once presented frames exist; the supercycle stays
     // as fallback until the first presented frame is observed.
     // The presented-frame Arc is cached on first use (see
     // `presented_frame_sample`); both are O(1) scalars per tick.
-    let mut menu_gate = MenuGate::default();
+    // The press sequence defaults to A only; `XENORA_MENU_GATE_BUTTONS`
+    // configures e.g. Down-then-A for setup screens.
+    let menu_gate_buttons = menu_gate_buttons_from_env();
+    let menu_gate_label = if menu_gate_buttons == [MENU_BUTTONS] {
+        "A".to_owned()
+    } else {
+        std::env::var(MENU_GATE_BUTTONS_ENV_VAR)
+            .map(|value| value.trim().to_owned())
+            .unwrap_or_else(|_| "A".to_owned())
+    };
+    if menu_gate_label != "A" {
+        eprintln!(
+            "[controller] menu-gate press sequence configured via \
+             XENORA_MENU_GATE_BUTTONS={menu_gate_label} (split evenly within each \
+             {} ms state-gated press; timed supercycle unchanged)",
+            MENU_PRESS_HOLD_MS
+        );
+    }
+    let mut menu_gate = MenuGate::with_buttons(&menu_gate_buttons);
     let mut menu_presentation: Option<Arc<Mutex<FramePresentation>>> = None;
     // Opt-in scheduled presses (default OFF: no schedule unless
     // XENORA_KEYS / XENORA_KEYS_FILE is set), anchored at this first
@@ -1570,7 +1785,12 @@ fn poll_loop(
         );
     }
     while !stop.load(Ordering::Acquire) {
-        poll_native_into(&mut pads);
+        // `Off` is scripted-only: never read physical pads, so the
+        // reused pad buffer stays empty and every merge below sees
+        // no physical input (explicit off stays off).
+        if mode != ControllerMode::Off {
+            poll_native_into(&mut pads);
+        }
         let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         // One menu-gate update per tick (only under the synth
         // opt-in, so the sampling lock is never taken otherwise).
@@ -1581,11 +1801,11 @@ fn poll_loop(
             let (buttons, event) = menu_gate.update(sample, now_ms);
             match event {
                 MenuGateEvent::Detected => eprintln!(
-                    "[controller] menu mode: start screen detected ({MENU_DETECT_FRAMES} consecutive presented frames with >= {MENU_MIN_DRAWS} draws); pressing A every {} s",
+                    "[controller] menu mode: start screen detected ({MENU_DETECT_FRAMES} consecutive presented frames with >= {MENU_MIN_DRAWS} draws); pressing {menu_gate_label} every {} s",
                     MENU_PRESS_INTERVAL_MS / 1_000
                 ),
                 MenuGateEvent::PressStarted => eprintln!(
-                    "[controller] menu mode: A press (state-gated; latched until read-acked)"
+                    "[controller] menu mode: {menu_gate_label} press (state-gated; latched until read-acked)"
                 ),
                 MenuGateEvent::StoppedHeavy => eprintln!(
                     "[controller] menu mode: stopped permanently (presented frame with > {MENU_HEAVY_DRAWS} draws)"
@@ -1612,7 +1832,7 @@ fn poll_loop(
             );
         }
         let scheduled_buttons = scheduled_keys.buttons_at(now_ms);
-        if pads.is_empty() && !logged_empty {
+        if mode != ControllerMode::Off && pads.is_empty() && !logged_empty {
             logged_empty = true;
             eprintln!("[controller] no controller found (polling continues for hotplug)");
         }
@@ -1748,7 +1968,40 @@ fn poll_loop(
                     state.set_xinput_controller(0, Some(snapshot));
                 }
             }
-            ControllerMode::Off => {}
+            ControllerMode::Off => {
+                // Scripted-only publishing: this thread runs in
+                // `Off` only when a scripted-input env var requested
+                // it (`poll_requested`), mainly headless/unattended
+                // runs with no window. Publish the neutral slot-0
+                // scripted snapshot every tick — scheduled presses,
+                // the timed synthetic supercycle (fallback until the
+                // first presented frame), and the state-gated menu
+                // press merged exactly like the `auto` fallback
+                // slot 0, minus any physical pad/keyboard input.
+                if let Some(state) = guest.upgrade() {
+                    if synth_press {
+                        synth_tick = synth_tick.wrapping_add(1);
+                    }
+                    let timed_buttons = synth_buttons_for_tick(timed_synth_enabled, 0, synth_tick);
+                    if timed_buttons != 0
+                        && let Some(label) = synth_pulse_started(synth_tick)
+                    {
+                        eprintln!(
+                            "[controller] synthetic {label} pulse (XENORA_SYNTH_START_PRESS=1)"
+                        );
+                    }
+                    let scripted_buttons = scheduled_buttons | timed_buttons | menu_buttons;
+                    let (current_ordinal, last_read_ordinal) = state.xinput_ordinals(0);
+                    let snapshot = off_mode_scripted_snapshot(
+                        &mut off_tap_retention,
+                        scripted_buttons,
+                        now_ms,
+                        current_ordinal,
+                        last_read_ordinal,
+                    );
+                    state.set_xinput_controller(0, Some(snapshot));
+                }
+            }
         }
         shared.store_pads_slice(&pads);
         std::mem::swap(&mut previous, &mut pads);
@@ -1766,7 +2019,9 @@ fn poll_loop(
             ControllerMode::Keyboard => {
                 state.set_xinput_controller(0, None);
             }
-            ControllerMode::Off => {}
+            ControllerMode::Off => {
+                state.set_xinput_controller(0, None);
+            }
         }
     }
 }
@@ -1959,8 +2214,10 @@ mod tests {
     use super::{
         ControllerMode, KeyEdge, KeyScheduleEntry, MenuGate, MenuGateEvent, RawPad, ScheduledKeys,
         SharedState, TapRetention, auto_fallback_keyboard_state, auto_slot_snapshot, key_edges,
-        key_edges_into, mode_from_env_value, parse_key_schedule, pressed_keys_to_xinput,
-        raw_to_xinput, synth_buttons_for_tick, synth_pulse_buttons, synth_pulse_started,
+        key_edges_into, mode_from_env_value, off_mode_scripted_snapshot, parse_key_schedule,
+        parse_menu_gate_buttons, pressed_keys_to_xinput, raw_to_xinput,
+        scripted_input_requested_from_values, synth_buttons_for_tick, synth_pulse_buttons,
+        synth_pulse_started,
     };
     use xenora_input::controller::element;
     use xenora_loader::services::XInputControllerState;
@@ -2002,6 +2259,88 @@ mod tests {
             ControllerMode::Off
         );
         assert!(mode_from_env_value(Some("bogus")).is_err());
+    }
+
+    #[test]
+    fn scripted_env_values_request_poll_even_when_mode_is_off() {
+        use std::ffi::OsStr;
+        // Nothing set: plain Off starts no thread, as before.
+        assert!(!scripted_input_requested_from_values(None, None, None));
+        assert!(!ControllerMode::Off.poll_requested(false));
+        // Any scripted env var requests the poll thread even in Off
+        // (headless/unattended runs), for each source alone.
+        assert!(
+            scripted_input_requested_from_values(Some("1:Enter"), None, None),
+            "XENORA_KEYS"
+        );
+        assert!(
+            scripted_input_requested_from_values(None, Some(OsStr::new("keys.txt")), None),
+            "XENORA_KEYS_FILE (even before the file exists)"
+        );
+        assert!(
+            scripted_input_requested_from_values(None, None, Some(OsStr::new("1"))),
+            "XENORA_SYNTH_START_PRESS=1"
+        );
+        assert!(ControllerMode::Off.poll_requested(true));
+        // Blank/unusable values request nothing.
+        assert!(!scripted_input_requested_from_values(Some(""), None, None));
+        assert!(!scripted_input_requested_from_values(
+            Some("  "),
+            None,
+            None
+        ));
+        assert!(!scripted_input_requested_from_values(
+            None,
+            Some(OsStr::new("")),
+            None
+        ));
+        assert!(!scripted_input_requested_from_values(
+            None,
+            None,
+            Some(OsStr::new("0"))
+        ));
+        assert!(!scripted_input_requested_from_values(
+            None,
+            None,
+            Some(OsStr::new(""))
+        ));
+        // A requested physical mode polls regardless of script envs.
+        assert!(ControllerMode::Auto.poll_requested(false));
+        assert!(ControllerMode::Keyboard.poll_requested(false));
+    }
+
+    #[test]
+    fn off_mode_scripted_snapshot_publishes_scheduled_press_until_read_acked() {
+        use xenora_input::buttons;
+        // One scheduled A press in its default 120 ms hold window,
+        // anchored at controller start like the poll loop anchors it.
+        let keys = ScheduledKeys::new(Some("0:A"), None, 0);
+        assert!(keys.is_configured());
+        let mut retention = TapRetention::default();
+        // Tick 0 (rising edge, ordinal not yet captured): A publishes.
+        let at_down = off_mode_scripted_snapshot(&mut retention, keys.buttons_at(0), 0, 0, 0);
+        assert_eq!(at_down.buttons, buttons::A);
+        assert_eq!(
+            at_down,
+            XInputControllerState {
+                buttons: buttons::A,
+                ..XInputControllerState::default()
+            }
+        );
+        // Tick 8: the down publication is current (ordinal 1) and
+        // still inside the scheduled window.
+        let still_down = off_mode_scripted_snapshot(&mut retention, keys.buttons_at(8), 8, 1, 0);
+        assert_eq!(still_down.buttons, buttons::A);
+        // The 120 ms window has ended (buttons_at is 0 again) but
+        // the guest has not read the press yet: the scripted latch
+        // keeps it published down, like auto/keyboard modes.
+        assert_eq!(keys.buttons_at(192), 0);
+        let latched = off_mode_scripted_snapshot(&mut retention, keys.buttons_at(192), 192, 1, 0);
+        assert_eq!(latched.buttons, buttons::A);
+        // Once the guest read-acks ordinal 1, the press releases.
+        let released = off_mode_scripted_snapshot(&mut retention, keys.buttons_at(200), 200, 1, 1);
+        assert_eq!(released.buttons, 0);
+        assert_eq!(released, XInputControllerState::default());
     }
 
     #[test]
@@ -3185,6 +3524,83 @@ mod tests {
         assert_eq!(
             gate.update(None, 990 + 12_000),
             (buttons::A, MenuGateEvent::PressStarted)
+        );
+    }
+
+    #[test]
+    fn menu_gate_buttons_parse_defaults_to_a_and_skips_garbage() {
+        use xenora_input::buttons;
+        assert_eq!(parse_menu_gate_buttons(None), [buttons::A]);
+        assert_eq!(parse_menu_gate_buttons(Some("")), [buttons::A]);
+        assert_eq!(parse_menu_gate_buttons(Some("  ")), [buttons::A]);
+        assert_eq!(parse_menu_gate_buttons(Some("bogus")), [buttons::A]);
+        assert_eq!(
+            parse_menu_gate_buttons(Some("Down,A")),
+            [buttons::DPAD_DOWN, buttons::A]
+        );
+        assert_eq!(
+            parse_menu_gate_buttons(Some(" down ; bogus , a ")),
+            [buttons::DPAD_DOWN, buttons::A]
+        );
+        // At most MAX_MENU_GATE_BUTTONS buttons are kept.
+        assert_eq!(
+            parse_menu_gate_buttons(Some("Down,Up,Left,Right,A")),
+            [
+                buttons::DPAD_DOWN,
+                buttons::DPAD_UP,
+                buttons::DPAD_LEFT,
+                buttons::DPAD_RIGHT
+            ]
+        );
+    }
+
+    #[test]
+    fn menu_gate_sequence_splits_down_then_a_inside_each_press_window() {
+        use xenora_input::buttons;
+        let mut gate = MenuGate::with_buttons(&[buttons::DPAD_DOWN, buttons::A]);
+        for index in 1..=29u64 {
+            assert_eq!(
+                gate.update(Some((index, 10)), index * 33),
+                (0, MenuGateEvent::None),
+                "frame {index}"
+            );
+        }
+        // Detection press: first half of the 200 ms window is Down,
+        // second half is A — never a Down|A chord.
+        let detected_at = 990u64;
+        assert_eq!(
+            gate.update(Some((30, 10)), detected_at),
+            (buttons::DPAD_DOWN, MenuGateEvent::Detected)
+        );
+        assert_eq!(
+            gate.update(None, detected_at + 99),
+            (buttons::DPAD_DOWN, MenuGateEvent::None)
+        );
+        assert_eq!(
+            gate.update(None, detected_at + 100),
+            (buttons::A, MenuGateEvent::None)
+        );
+        assert_eq!(
+            gate.update(None, detected_at + 199),
+            (buttons::A, MenuGateEvent::None)
+        );
+        // Window ends at 200 ms; cadence is unchanged (next press
+        // starts the sequence again 3 s after detection).
+        assert_eq!(
+            gate.update(None, detected_at + 200),
+            (0, MenuGateEvent::None)
+        );
+        assert_eq!(
+            gate.update(None, detected_at + 2_999),
+            (0, MenuGateEvent::None)
+        );
+        assert_eq!(
+            gate.update(None, detected_at + 3_000),
+            (buttons::DPAD_DOWN, MenuGateEvent::PressStarted)
+        );
+        assert_eq!(
+            gate.update(None, detected_at + 3_100),
+            (buttons::A, MenuGateEvent::None)
         );
     }
 

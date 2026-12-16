@@ -69,8 +69,20 @@ pub(super) fn move_file_ex_typed(
         return state.fail(teb, INVALID_NAME, 0);
     };
     let mut objects = state.objects.lock().expect("guest object state");
-    match move_file(&mut objects, &source, &target, flags & REPLACE_EXISTING != 0) {
-        Ok(()) => Ok(1),
+    seed_persisted_guest_subtree_from_env(&mut objects, &source);
+    match move_file(
+        &mut objects,
+        &source,
+        &target,
+        flags & REPLACE_EXISTING != 0,
+    ) {
+        Ok(()) => {
+            // Mirror the rename to the host: the destination lands
+            // under its final name and the source host image goes.
+            persist_guest_file_from_env_traced(&objects, &target);
+            unlink_persisted_host_file_from_env(&source);
+            Ok(1)
+        }
         Err(error) => state.fail(teb, error, 0),
     }
 }
@@ -95,8 +107,13 @@ pub(super) fn move_file_typed(
         return state.fail(teb, INVALID_NAME, 0);
     };
     let mut objects = state.objects.lock().expect("guest object state");
+    seed_persisted_guest_subtree_from_env(&mut objects, &source);
     match move_file(&mut objects, &source, &target, false) {
-        Ok(()) => Ok(1),
+        Ok(()) => {
+            persist_guest_file_from_env_traced(&objects, &target);
+            unlink_persisted_host_file_from_env(&source);
+            Ok(1)
+        }
         Err(error) => state.fail(teb, error, 0),
     }
 }
@@ -133,6 +150,7 @@ pub(super) fn delete_file_typed(
         return state.fail(teb, INVALID_NAME, 0);
     };
     let mut objects = state.objects.lock().expect("guest object state");
+    seed_persisted_guest_subtree_from_env(&mut objects, &path);
     if objects.directories.contains(&path) {
         return state.fail(teb, ERROR_ACCESS_DENIED, 0);
     }
@@ -150,9 +168,9 @@ pub(super) fn delete_file_typed(
     if !objects.drive_remove(&path) {
         return state.fail(teb, FILE_NOT_FOUND, 0);
     }
+    unlink_persisted_host_file_from_env(&path);
     Ok(1)
 }
-
 
 // Narrow UTF-8 guest-drive counterpart of DeleteFileW.
 pub(super) fn delete_file_a_batch196(
@@ -165,6 +183,7 @@ pub(super) fn delete_file_a_batch196(
         return state.fail(teb, INVALID_NAME, 0);
     };
     let mut objects = state.objects.lock().expect("guest object state");
+    seed_persisted_guest_subtree_from_env(&mut objects, &path);
     if objects.directories.contains(&path) {
         return state.fail(teb, ERROR_ACCESS_DENIED, 0);
     }
@@ -182,6 +201,7 @@ pub(super) fn delete_file_a_batch196(
     if !objects.drive_remove(&path) {
         return state.fail(teb, FILE_NOT_FOUND, 0);
     }
+    unlink_persisted_host_file_from_env(&path);
     Ok(1)
 }
 
@@ -429,6 +449,7 @@ pub(super) fn set_end_of_file_typed(
     if is_nul_path(&file.path) {
         return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
     }
+    let persisted_path = file.path.clone();
     let position = file.position.load(Ordering::Relaxed);
     if position > MAX_LOGICAL_FILE_SIZE {
         return state.fail(teb, DISK_FULL, 0);
@@ -442,6 +463,9 @@ pub(super) fn set_end_of_file_typed(
         .map_or(file.path.as_str(), String::as_str);
     let times = file_times.entry(canonical.to_owned()).or_insert([now; 3]);
     times[2] = now;
+    // The truncation is the new host image too, not only the next
+    // write or flush.
+    persist_guest_file_from_env_traced(&objects, &persisted_path);
     Ok(1)
 }
 

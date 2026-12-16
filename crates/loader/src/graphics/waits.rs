@@ -94,6 +94,23 @@ impl GraphicsContext {
             .collect()
     }
 
+    /// Whether [`Self::poll_ready_fence_events`] has any work that could
+    /// change state: a fence-event registration, a queue-completion
+    /// registration, or a held queue signal awaiting a drain. When this
+    /// is false a poll is a pure no-op (every drain finds an empty front
+    /// and both registration lists are empty), so hot pollers — a guest
+    /// busy-waiting with zero-timeout `WaitForSingleObject` polls
+    /// `poll_graphics_fence_events` on every iteration — can skip the
+    /// poll's per-queue drains and allocations entirely.
+    pub fn has_pending_fence_work(&self) -> bool {
+        !self.fence_events.is_empty()
+            || !self.queue_completion_events.is_empty()
+            || self
+                .queues
+                .values()
+                .any(|queue| !queue.pending_signals.is_empty())
+    }
+
     /// Register a Win32 event handle to signal when `fence` reaches `value`.
     /// Returns `Ok(true)` if the fence has already reached `value` (caller should
     /// signal the event handle immediately), or `Ok(false)` if queued.
@@ -886,6 +903,31 @@ mod wait_promptness_tests {
         assert_eq!(g.fence_completed_value(out2).unwrap(), 7);
         assert_eq!(g.fence_completed_value(out3).unwrap(), 9);
         assert!(g.queues[&queue].pending_signals.is_empty());
+    }
+
+    #[test]
+    fn has_pending_fence_work_tracks_held_signals_and_registrations() {
+        let mut g = GraphicsContext::new();
+        assert!(!g.has_pending_fence_work());
+        let device = g.create_device().unwrap();
+        let queue = g
+            .create_command_queue(device, CommandListType::Direct)
+            .unwrap();
+        let gate = g.create_fence(device, 0).unwrap();
+        let out = g.create_fence(device, 0).unwrap();
+        // A held signal behind an unmet wait is pending fence work: the
+        // poll's drain is what would apply it once the wait is met.
+        g.queue_wait(queue, gate, 3).unwrap();
+        g.queue_signal(queue, out, 5).unwrap();
+        assert!(g.has_pending_fence_work());
+        g.fence_signal(gate, 3).unwrap();
+        assert!(!g.has_pending_fence_work());
+        // A fence-event registration is pending until a poll reports it.
+        assert!(!g.set_fence_event_on_completion(out, 7, 0x123).unwrap());
+        assert!(g.has_pending_fence_work());
+        g.fence_signal(out, 7).unwrap();
+        assert_eq!(g.poll_ready_fence_events().unwrap(), vec![0x123]);
+        assert!(!g.has_pending_fence_work());
     }
 
     /// The present-time pass still runs the normal drain first: a held

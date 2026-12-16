@@ -180,6 +180,20 @@ fn wait_command(command: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), Me
     check_command_status(command, command.status())
 }
 
+/// Public form of [`wait_command`] for callers that commit a command
+/// buffer through a queued variant (see
+/// `NativeCompute::phoenix_v368_resolve_rgba8_into_queued` and
+/// `NativeCompute::phoenix_v370_copy_color_to_texture_queued` in
+/// `resources.rs`) and check its completion later, at the point the
+/// destination it wrote is reused. Kept as a named wrapper so the
+/// queued present-resolve path has one explicit, shared completion
+/// check instead of reaching for `waitUntilCompleted` ad hoc.
+pub fn wait_and_check_command(
+    command: &ProtocolObject<dyn MTLCommandBuffer>,
+) -> Result<(), MetalError> {
+    wait_command(command)
+}
+
 pub(crate) fn is_terminal(status: MTLCommandBufferStatus) -> bool {
     matches!(
         status,

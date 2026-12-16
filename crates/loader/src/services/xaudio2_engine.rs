@@ -231,7 +231,12 @@ fn create_source_voice(
     let max_ratio = f32::from_bits(args.get(4, memory).map_err(fault)? as u32);
     let callback = args.get(5, memory).map_err(fault)?;
     let send_list = args.get(6, memory).map_err(fault)?;
-    let effect_chain = args.get(7, memory).map_err(fault)?;
+    // The effect chain is read (so an unreadable guest stack faults
+    // exactly as the other stack arguments do) and then ignored,
+    // exactly as the callback and send list are zeroed for the core
+    // below: no effect is modelled, and the reference implementations
+    // create the voice regardless of the chain pointer.
+    let _effect_chain = args.get(7, memory).map_err(fault)?;
     if out == 0 {
         return Ok(E_POINTER as u64);
     }
@@ -299,15 +304,10 @@ fn create_source_voice(
             return Ok(error.hresult() as u64);
         }
     };
-    let voice = match xaudio2.runtime.create_source_voice(
-        engine,
-        &format,
-        flags,
-        max_ratio,
-        0,
-        0,
-        effect_chain,
-    ) {
+    let voice = match xaudio2
+        .runtime
+        .create_source_voice(engine, &format, flags, max_ratio, 0, 0, 0)
+    {
         Ok(voice) => voice,
         Err(error) => {
             note_create_refusal(&mut xaudio2.diagnostics, error);
@@ -400,7 +400,11 @@ fn create_submix_voice(
     let flags = args.get(4, memory).map_err(fault)? as u32;
     let stage = args.get(5, memory).map_err(fault)? as u32;
     let send_list = args.get(6, memory).map_err(fault)?;
-    let effect_chain = args.get(7, memory).map_err(fault)?;
+    // The effect chain is read (so an unreadable guest stack faults as
+    // the other stack arguments do) and then ignored: no effect is
+    // modelled, and the reference implementations create the voice
+    // regardless of the chain pointer.
+    let _effect_chain = args.get(7, memory).map_err(fault)?;
     let mut xaudio2 = state.xaudio2();
     xaudio2.diagnostics.voice_creates += 1;
     let Some(engine) = xaudio2.engine_of(args.rcx) else {
@@ -414,10 +418,6 @@ fn create_submix_voice(
     if xaudio2.callback_from_thread(cpu.gs_base) {
         xaudio2.diagnostics.invalid_call += 1;
         return Ok(XAUDIO2_E_INVALID_CALL as u64);
-    }
-    if effect_chain != 0 {
-        xaudio2.diagnostics.not_implemented += 1;
-        return Ok(E_NOTIMPL as u64);
     }
     let sends = match xaudio2.read_sends(memory, send_list) {
         Ok(sends) => sends,
@@ -861,24 +861,38 @@ mod callback_performance_tests {
     }
 
     #[test]
-    fn mastering_creation_refusal_is_counted_not_silent() {
+    fn mastering_creation_accepts_eight_channels_and_counts_refusals() {
         let (state, mut memory, cpu) = setup();
-        // An eight-channel mastering request is outside the modelled
-        // mono/stereo/5.1 set: the call reports E_NOTIMPL, nulls the out
-        // pointer, and lands under both the entry and refusal counters —
-        // never a silent success a sound-system open could mistake for a
-        // live voice.
+        // An eight-channel mastering request is inside the documented
+        // channel bound: the call creates the voice (the output stage
+        // folds the layout to stereo) and writes a live pointer.
         memory.write_bytes(SCRATCH, &[0xAA; 8]).unwrap();
         assert_eq!(
             create_mastering_voice(&state, &mut memory, &args(ENGINE, SCRATCH, 8), &cpu).unwrap(),
-            E_NOTIMPL as u64
+            S_OK as u64
+        );
+        let mut out = [0u8; 8];
+        memory.read_bytes(SCRATCH, &mut out).unwrap();
+        assert_ne!(out, [0u8; 8]);
+        let diagnostics = state.xaudio2().diagnostics;
+        assert_eq!(diagnostics.voice_creates, 1);
+        assert_eq!(diagnostics.not_implemented, 0);
+        assert_eq!(diagnostics.invalid_arg, 0);
+        // A channel count past the documented maximum is still an
+        // honest refusal: E_INVALIDARG, a nulled out pointer, and the
+        // refusal counted under its named counter.
+        let (state, mut memory, cpu) = setup();
+        memory.write_bytes(SCRATCH, &[0xAA; 8]).unwrap();
+        assert_eq!(
+            create_mastering_voice(&state, &mut memory, &args(ENGINE, SCRATCH, 65), &cpu).unwrap(),
+            E_INVALIDARG as u64
         );
         let mut out = [0u8; 8];
         memory.read_bytes(SCRATCH, &mut out).unwrap();
         assert_eq!(out, [0u8; 8]);
         let diagnostics = state.xaudio2().diagnostics;
         assert_eq!(diagnostics.voice_creates, 1);
-        assert_eq!(diagnostics.not_implemented, 1);
-        assert_eq!(diagnostics.invalid_arg, 0);
+        assert_eq!(diagnostics.not_implemented, 0);
+        assert_eq!(diagnostics.invalid_arg, 1);
     }
 }

@@ -6,7 +6,9 @@
 //! share, and the mastering voice adds one. The vtables follow the order of
 //! the public interfaces.
 
-use super::xaudio2::{Kind, MODULE, Method, XAudio2, read_struct, xaudio2_sampled_log};
+use super::xaudio2::{
+    Kind, MODULE, Method, XAudio2, note_create_refusal, read_struct, xaudio2_sampled_log,
+};
 use crate::cpu::{CpuState, ExitReason};
 use crate::imports::{
     CallbackStart, CallbackStep, CallbackTask, ImportRegistry, ServiceStatus, Win64Args,
@@ -902,9 +904,14 @@ fn submit_source_buffer(
     // submitted. The bytes themselves are named, never copied. These
     // pointer checks precede the WMA refusal so an unreadable buffer is
     // reported as the pointer error it is, not as an unmodelled codec.
+    // A zero-byte buffer names no range, so it is accepted without the
+    // pointer check: it carries no frames and completes (with its
+    // end-of-stream flag when set) when the voice reaches it.
     static SUBMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if desc.audio_data == 0 || !memory.can_read(desc.audio_data, desc.audio_bytes as usize) {
+    if desc.audio_bytes != 0
+        && (desc.audio_data == 0 || !memory.can_read(desc.audio_data, desc.audio_bytes as usize))
+    {
         xaudio2.diagnostics.pointer += 1;
         if xaudio2_sampled_log(&REFUSED) {
             eprintln!(
@@ -949,6 +956,10 @@ fn submit_source_buffer(
             Ok(S_OK as u64)
         }
         Err(error) => {
+            // Count the refusal under its named counter (the queue-full
+            // InvalidCall included) so a refused submission is visible
+            // in the diagnostics as well as in the sampled trace.
+            note_create_refusal(&mut xaudio2.diagnostics, error);
             if xaudio2_sampled_log(&REFUSED) {
                 eprintln!(
                     "[xaudio2] SubmitSourceBuffer refused hr={:#x} ({error}) voice={:#x} \
@@ -1392,6 +1403,37 @@ mod discontinuity_submit_tests {
             submit_source_buffer(&state, &mut memory, &args(VOICE, SCRATCH, 0), &cpu).unwrap(),
             S_OK as u64
         );
+    }
+
+    #[test]
+    fn submit_accepts_a_zero_byte_end_of_stream_buffer() {
+        let (state, mut memory, cpu) = setup();
+        // Zero bytes and a null audio address: the buffer names no
+        // range, so the pointer check does not refuse it; it enqueues
+        // and completes with a stream end (flags carry EOS, 0x40).
+        let mut buffer = [0u8; 44];
+        buffer[0..4].copy_from_slice(&0x40u32.to_le_bytes());
+        buffer[36..44].copy_from_slice(&9u64.to_le_bytes());
+        memory.write_bytes(SCRATCH, &buffer).unwrap();
+        assert_eq!(
+            submit_source_buffer(&state, &mut memory, &args(VOICE, SCRATCH, 0), &cpu).unwrap(),
+            S_OK as u64
+        );
+        let mut audio = state.xaudio2();
+        let voice = audio.voice_of(VOICE, Kind::Source).unwrap();
+        assert_eq!(audio.runtime.state(voice, 0).unwrap().buffers_queued, 1);
+        audio.runtime.start(voice, 0, 0).unwrap();
+        let events = audio.runtime.consume(voice, 32).unwrap();
+        assert_eq!(
+            events,
+            vec![
+                Event::BufferStart { context: 9 },
+                Event::BufferEnd { context: 9 },
+                Event::StreamEnd,
+            ]
+        );
+        assert_eq!(audio.diagnostics.pointer, 0);
+        assert_eq!(audio.diagnostics.invalid_arg, 0);
     }
 }
 

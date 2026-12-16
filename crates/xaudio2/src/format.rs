@@ -133,9 +133,17 @@ impl WaveFormat {
             return reject_xma2(bytes, channels, block_align, bits);
         }
         if tag == EXTENSIBLE_TAG {
-            tag = extensible_subtype(bytes, channels, bits)?;
+            tag = extensible_subtype(bytes, bits)?;
         }
 
+        // The guest's block align and average byte rate are not trusted
+        // as the frame stride: a linear format's stride is derived from
+        // its channel count and bit depth, and the reference
+        // implementations derive it the same way instead of refusing a
+        // header whose redundant fields disagree. ADPCM keeps its
+        // guest block align, which validate checks against the block
+        // layout the decoder reads.
+        let mut normalized_align = block_align;
         let format = if tag == ADPCM_TAG {
             if bits != 4 {
                 return Err(Error::InvalidArg(
@@ -173,16 +181,14 @@ impl WaveFormat {
                 ));
             }
             let expected_align = u32::from(channels) * u32::from(bits) / 8;
-            if u32::from(block_align) != expected_align {
-                return Err(Error::InvalidArg(
-                    "the block alignment does not match the format",
-                ));
-            }
-            if sample_rate.checked_mul(expected_align) != Some(average_bytes) {
-                return Err(Error::InvalidArg(
-                    "the average byte rate does not match the format",
-                ));
-            }
+            // Channels are bounded by validate_common above (at most
+            // 64) and bits by the tag checks, so the derived stride
+            // always fits the u16 the model stores. The guest's own
+            // block align and average byte rate are ignored, as they
+            // are by the reference implementations.
+            let _ = average_bytes;
+            normalized_align = u16::try_from(expected_align)
+                .map_err(|_| Error::InvalidArg("the block alignment does not match the format"))?;
             match (tag, bits) {
                 (PCM_TAG, 8) => SampleFormat::Pcm8,
                 (PCM_TAG, 16) => SampleFormat::Pcm16,
@@ -196,7 +202,7 @@ impl WaveFormat {
             format,
             channels,
             sample_rate,
-            block_align,
+            block_align: normalized_align,
         };
         wave.validate()?;
         if matches!(format, SampleFormat::MsAdpcm { .. }) {
@@ -243,11 +249,11 @@ impl WaveFormat {
                 "the block alignment does not match the format",
             ));
         }
-        let supported = match self.format {
-            SampleFormat::MsAdpcm { .. } => matches!(self.channels, 1 | 2),
-            _ => matches!(self.channels, 1 | 2 | 6),
-        };
-        if !supported {
+        // Any channel count inside the documented maximum is modelled
+        // for the linear encodings. Microsoft ADPCM stays mono/stereo:
+        // its block header carries at most two channels of predictor
+        // state, and the decoder's per-channel state is bounded to two.
+        if matches!(self.format, SampleFormat::MsAdpcm { .. }) && !matches!(self.channels, 1 | 2) {
             return Err(Error::NotImplemented(
                 "the channel count is not modelled for this encoding",
             ));
@@ -361,7 +367,7 @@ impl WaveFormat {
     }
 }
 
-fn extensible_subtype(bytes: &[u8], channels: u16, container_bits: u16) -> Result<u16, Error> {
+fn extensible_subtype(bytes: &[u8], container_bits: u16) -> Result<u16, Error> {
     if bytes[28..40] != SUBTYPE_GUID_TAIL {
         return Err(Error::NotImplemented(
             "the extensible format subtype is not modelled",
@@ -376,33 +382,16 @@ fn extensible_subtype(bytes: &[u8], channels: u16, container_bits: u16) -> Resul
             ));
         }
     };
-    let valid_bits = read_u16(bytes, 18);
-    if container_bits == 0
-        || !container_bits.is_multiple_of(8)
-        || valid_bits == 0
-        || valid_bits > container_bits
-    {
-        return Err(Error::InvalidArg(
-            "invalid extensible container or valid bit count",
-        ));
-    }
-    if valid_bits != container_bits {
-        return Err(Error::NotImplemented(
-            "different valid bits and container widths are not modelled",
-        ));
-    }
-    let mask = read_u32(bytes, 20);
-    if mask != 0 && mask.count_ones() != u32::from(channels) {
-        return Err(Error::InvalidArg(
-            "the extensible channel mask count is invalid",
-        ));
-    }
-    // Both canonical 5.1 layouts have equivalent channel ordering for this
-    // bounded graph; the default mapping treats back and side speakers alike.
-    if mask != 0 && !matches!((channels, mask), (1, 0x4) | (2, 0x3) | (6, 0x3f | 0x60f)) {
-        return Err(Error::NotImplemented(
-            "the extensible speaker layout is not modelled",
-        ));
+    // The container width is the sample width the decoder reads, and
+    // it stays bounded to a nonzero multiple of eight bits. The valid
+    // bit count and the speaker mask are ignored, as they are by the
+    // reference implementations: a guest extensible header whose valid
+    // bits differ from its container width, or whose mask names a
+    // layout outside the canonical set, is decoded at its container
+    // width instead of refused. Channel and rate bounds were already
+    // applied by validate_common before this call.
+    if container_bits == 0 || !container_bits.is_multiple_of(8) {
+        return Err(Error::InvalidArg("invalid extensible container bit count"));
     }
     Ok(tag)
 }

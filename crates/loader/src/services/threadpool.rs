@@ -223,6 +223,25 @@ pub(crate) struct ThreadpoolState {
     /// pushes a second instance on the same thread; the outer token must
     /// survive until its own callback returns.
     callback_instances: BTreeMap<u64, Vec<CallbackInstance>>,
+    /// Conservative earliest-armed deadline across legacy timers, modern
+    /// timers and armed wait timeouts (performance-count ticks), the
+    /// scheduler's per-turn due probe. When `deadline_hint_valid`, the
+    /// hint is never later than the true minimum deadline: every site
+    /// that arms a due lowers it ([`ThreadpoolState::note_deadline`]),
+    /// sites that cancel or reschedule leave it stale-low, and the pump
+    /// (or a probe that finds it invalid) recomputes the exact minimum
+    /// and stores it here. A stale-low hint only costs one early pump;
+    /// a hint later than the true minimum would let `idle` oversleep a
+    /// due timer, so arm sites must never raise it. Every due-arming
+    /// site is enumerated in `note_deadline`'s callers: `set_timer`,
+    /// `set_wait`, the `CreateTimerQueueTimer` insert, and periodic
+    /// reschedules in `finish_timer` (legacy periodic reschedules in
+    /// `queue_due_legacy_timers` are covered by the pump's exact
+    /// recompute immediately after queueing).
+    deadline_hint: Option<u64>,
+    /// `deadline_hint` holds an exact-or-conservative value (vs. the
+    /// initial unknown state, where the probe must scan once).
+    deadline_hint_valid: bool,
 }
 
 impl ThreadpoolState {
@@ -349,25 +368,52 @@ impl ThreadpoolState {
         total.saturating_sub(own as u32)
     }
 
-    /// TEBs of threads currently draining `object` inline: threads with a
+    /// Whether every thread currently draining `object` inline is
+    /// parked in `blocked_tebs`. Inline drainers are threads with a
     /// live instance for the object that are not pool workers of that
-    /// same object. A pool worker nested inside its own callback that
-    /// drains another object inline still counts for that other object,
-    /// because the exclusion set is built per object.
-    fn drainer_tebs(&self, object: CallbackObject) -> Vec<u64> {
-        let pool_tebs: BTreeSet<u64> = self
-            .pool_workers
-            .iter()
-            .filter(|worker| worker.kind == object)
-            .map(|worker| worker.teb)
-            .collect();
-        self.callback_instances
-            .iter()
-            .filter(|(teb, stack)| {
-                !pool_tebs.contains(*teb) && stack.iter().any(|instance| instance.object == object)
-            })
-            .map(|(teb, _)| *teb)
-            .collect()
+    /// same object (the exclusion is per object: a pool worker nested
+    /// inside its own callback that drains another object inline still
+    /// counts for that other object). Allocation-free with early exit:
+    /// the first drainer found runnable settles the answer, and the
+    /// common no-candidate case never reaches here at all (see
+    /// `note_pump_turn`), where the previous form rebuilt a pool-TEB
+    /// set and a drainer list for every object on every pump.
+    fn drainers_all_blocked(&self, object: CallbackObject, blocked_tebs: &BTreeSet<u64>) -> bool {
+        let mut any_drainer = false;
+        for (teb, stack) in &self.callback_instances {
+            if !stack.iter().any(|instance| instance.object == object) {
+                continue;
+            }
+            if self
+                .pool_workers
+                .iter()
+                .any(|worker| worker.kind == object && worker.teb == *teb)
+            {
+                continue;
+            }
+            any_drainer = true;
+            if !blocked_tebs.contains(teb) {
+                return false;
+            }
+        }
+        any_drainer
+    }
+
+    /// Whether any object has an inline drainer with same-object work
+    /// still pending — the only state in which the pump needs the
+    /// blocked-thread snapshot for `note_pump_turn`.
+    fn has_drain_candidate(&self) -> bool {
+        self.works
+            .values()
+            .any(|work| work.inline_drainers > 0 && work.pending > 0)
+            || self
+                .timers
+                .values()
+                .any(|timer| timer.inline_drainers > 0 && timer.pending > 0)
+            || self
+                .waits
+                .values()
+                .any(|wait| wait.inline_drainers > 0 && wait.pending > 0)
     }
 
     /// One pump turn of inline-drain stall accounting. For every object
@@ -379,36 +425,42 @@ impl ThreadpoolState {
     /// resets the count). Objects nobody drains are cleared so a later
     /// drain episode starts unstalled.
     fn note_pump_turn(&mut self, blocked_tebs: &BTreeSet<u64>) {
+        // Only stall candidates pay the drainer scan; an object that is
+        // not a candidate and already carries cleared stall state would
+        // be rewritten with the values it already holds, so it is not
+        // queued for an update at all. (The cleared values are also
+        // reset by `note_drain_progress` and `end_inline_drainer`.)
         let mut updates: Vec<(CallbackObject, bool, bool)> = Vec::new();
         for (id, work) in &self.works {
-            updates.push((
-                CallbackObject::Work(*id),
-                work.inline_drainers > 0 && work.pending > 0,
-                {
-                    let drainers = self.drainer_tebs(CallbackObject::Work(*id));
-                    !drainers.is_empty() && drainers.iter().all(|teb| blocked_tebs.contains(teb))
-                },
-            ));
+            let candidate = work.inline_drainers > 0 && work.pending > 0;
+            if candidate || work.stall_turns != 0 || work.drain_blocked {
+                updates.push((
+                    CallbackObject::Work(*id),
+                    candidate,
+                    candidate && self.drainers_all_blocked(CallbackObject::Work(*id), blocked_tebs),
+                ));
+            }
         }
         for (id, timer) in &self.timers {
-            updates.push((
-                CallbackObject::Timer(*id),
-                timer.inline_drainers > 0 && timer.pending > 0,
-                {
-                    let drainers = self.drainer_tebs(CallbackObject::Timer(*id));
-                    !drainers.is_empty() && drainers.iter().all(|teb| blocked_tebs.contains(teb))
-                },
-            ));
+            let candidate = timer.inline_drainers > 0 && timer.pending > 0;
+            if candidate || timer.stall_turns != 0 || timer.drain_blocked {
+                updates.push((
+                    CallbackObject::Timer(*id),
+                    candidate,
+                    candidate
+                        && self.drainers_all_blocked(CallbackObject::Timer(*id), blocked_tebs),
+                ));
+            }
         }
         for (id, wait) in &self.waits {
-            updates.push((
-                CallbackObject::Wait(*id),
-                wait.inline_drainers > 0 && wait.pending > 0,
-                {
-                    let drainers = self.drainer_tebs(CallbackObject::Wait(*id));
-                    !drainers.is_empty() && drainers.iter().all(|teb| blocked_tebs.contains(teb))
-                },
-            ));
+            let candidate = wait.inline_drainers > 0 && wait.pending > 0;
+            if candidate || wait.stall_turns != 0 || wait.drain_blocked {
+                updates.push((
+                    CallbackObject::Wait(*id),
+                    candidate,
+                    candidate && self.drainers_all_blocked(CallbackObject::Wait(*id), blocked_tebs),
+                ));
+            }
         }
         for (object, stalled_candidate, all_blocked) in updates {
             let apply = |stall_turns: &mut u32, drain_blocked: &mut bool| {
@@ -581,6 +633,53 @@ impl ThreadpoolState {
             .values()
             .filter(|timer| !timer.deleted)
             .filter_map(|timer| timer.due)
+            .min()
+    }
+
+    /// Lower the cached deadline hint to `due` (never raise it; see the
+    /// field doc on `deadline_hint`). Callers: every site that arms a
+    /// new due — `set_timer`, `set_wait`, `finish_timer`'s periodic
+    /// reschedule, and the `CreateTimerQueueTimer` insert.
+    fn note_deadline(&mut self, due: u64) {
+        self.deadline_hint = Some(self.deadline_hint.map_or(due, |hint| hint.min(due)));
+        self.deadline_hint_valid = true;
+    }
+
+    /// Exact next deadline across legacy timers, modern timers and
+    /// armed wait timeouts, mirroring the scan the public
+    /// `legacy_deadline` probe used to run on every scheduler turn.
+    /// The pump stores the result in `deadline_hint` after queueing due
+    /// legacy timers, so the scan is paid once per pump at most, and
+    /// only when the hint is unknown or already due.
+    fn exact_min_deadline(&self, now: u64) -> Option<u64> {
+        let timer_due = self
+            .timers
+            .values()
+            .filter(|timer| !timer.closed && timer.pending > 0)
+            .filter_map(|timer| timer.due)
+            .min();
+        let wait_due = self
+            .waits
+            .values()
+            .filter_map(|wait| {
+                if wait.pending == 0 || wait.wait_handle.is_none() {
+                    return None;
+                }
+                match wait.timeout_ms.unwrap_or(super::events::INFINITE) {
+                    super::events::INFINITE => None,
+                    0 => Some(now),
+                    ms => Some(
+                        wait.armed_at
+                            .unwrap_or(now)
+                            .saturating_add(u64::from(ms).saturating_mul(TICKS_PER_MILLI)),
+                    ),
+                }
+            })
+            .min();
+        self.legacy_deadline()
+            .into_iter()
+            .chain(timer_due)
+            .chain(wait_due)
             .min()
     }
 
@@ -767,6 +866,9 @@ impl ThreadpoolState {
     }
 
     fn set_timer(&mut self, id: u64, due: Option<u64>, period_ms: u32) -> bool {
+        if let Some(due) = due {
+            self.note_deadline(due);
+        }
         let Some(timer) = self.timers.get_mut(&id) else {
             return false;
         };
@@ -889,6 +991,11 @@ impl ThreadpoolState {
         if !timer.closed && timer.period_ms > 0 && timer.due.is_some() {
             let period_ticks = u64::from(timer.period_ms).saturating_mul(TICKS_PER_MILLI);
             let next_due = now.saturating_add(period_ticks.max(1));
+            self.deadline_hint = Some(
+                self.deadline_hint
+                    .map_or(next_due, |hint| hint.min(next_due)),
+            );
+            self.deadline_hint_valid = true;
             timer.due = Some(next_due);
             timer.pending = 1;
             self.timer_queue.push_back(id);
@@ -923,6 +1030,17 @@ impl ThreadpoolState {
     }
 
     fn set_wait(&mut self, id: u64, handle: u64, timeout_ms: Option<u32>, now: u64) -> bool {
+        if handle != 0 {
+            // Mirror `wait_deadline`/`exact_min_deadline` for the armed
+            // registration: only a finite timeout has a deadline.
+            match timeout_ms.unwrap_or(super::events::INFINITE) {
+                super::events::INFINITE => {}
+                0 => self.note_deadline(now),
+                ms => self.note_deadline(
+                    now.saturating_add(u64::from(ms).saturating_mul(TICKS_PER_MILLI)),
+                ),
+            }
+        }
         let Some(wait) = self.waits.get_mut(&id) else {
             return false;
         };
@@ -1664,36 +1782,21 @@ impl CallbackTask for WaitWait {
 /// guest thread is blocked.
 pub(crate) fn legacy_deadline(state: &ServicesState) -> Option<u64> {
     let now = state.clock.performance_count();
-    let tp = state.threadpool().lock().expect("threadpool state");
-    let timer_due = tp
-        .timers
-        .values()
-        .filter(|timer| !timer.closed && timer.pending > 0)
-        .filter_map(|timer| timer.due)
-        .min();
-    let wait_due = tp
-        .waits
-        .values()
-        .filter_map(|wait| {
-            if wait.pending == 0 || wait.wait_handle.is_none() {
-                return None;
-            }
-            match wait.timeout_ms.unwrap_or(super::events::INFINITE) {
-                super::events::INFINITE => None,
-                0 => Some(now),
-                ms => Some(
-                    wait.armed_at
-                        .unwrap_or(now)
-                        .saturating_add(u64::from(ms).saturating_mul(TICKS_PER_MILLI)),
-                ),
-            }
-        })
-        .min();
-    tp.legacy_deadline()
-        .into_iter()
-        .chain(timer_due)
-        .chain(wait_due)
-        .min()
+    let mut tp = state.threadpool().lock().expect("threadpool state");
+    if tp.deadline_hint_valid {
+        // Conservative (never later than the true minimum; see the
+        // `deadline_hint` field doc): the scheduler's due-or-not probe
+        // and `idle`'s sleep target stay safe on the cached value, and
+        // a stale-low hint is corrected by the pump's exact recompute
+        // on the turn it triggers. This probe runs on scheduler turns
+        // where the interval leg did not already fire the pump, so it
+        // must not rescan every timer/wait object per turn.
+        return tp.deadline_hint;
+    }
+    let exact = tp.exact_min_deadline(now);
+    tp.deadline_hint = exact;
+    tp.deadline_hint_valid = true;
+    exact
 }
 
 /// Maximum guest workers one pump turn may spawn across all threadpool
@@ -1755,33 +1858,85 @@ pub(crate) fn pump_legacy(
     parent_teb: u64,
     memory: &mut GuestMemory,
 ) -> Result<(), ExitReason> {
-    let blocked = blocked_tebs(state);
-    {
+    // Phase 1 (threadpool lock): refresh finished workers once, queue
+    // due legacy timers, refresh the exact deadline hint, and learn
+    // whether any inline drain is stalled behind pending same-object
+    // work. The legacy-timer scan and exact recompute run only when
+    // the hint is unknown or already due; a valid future hint proves
+    // nothing is due (it is never later than the true minimum), and a
+    // valid `None` proves nothing is armed. No guest thread runs
+    // during the pump, so phase 2 sees the same threadpool state.
+    let needs_blocked_snapshot = {
         let mut tp = state.threadpool().lock().expect("threadpool state");
         let now = state.clock.performance_count();
         tp.refresh_legacy_workers();
         tp.refresh_pool_workers(now);
-        tp.queue_due_legacy_timers(now);
+        if !tp.deadline_hint_valid || tp.deadline_hint.is_none_or(|hint| hint <= now) {
+            tp.queue_due_legacy_timers(now);
+            tp.deadline_hint = tp.exact_min_deadline(now);
+            tp.deadline_hint_valid = true;
+        }
+        tp.has_drain_candidate()
+    };
+    // Phase 2: the blocked-thread snapshot (thread-table lock alone,
+    // never nested inside the threadpool lock) is only consumed by
+    // `note_pump_turn` for stall candidates, so skip its scan and
+    // allocation entirely when nobody is draining behind pending work.
+    let blocked = if needs_blocked_snapshot {
+        blocked_tebs(state)
+    } else {
+        BTreeSet::new()
+    };
+    {
+        let mut tp = state.threadpool().lock().expect("threadpool state");
         tp.note_pump_turn(&blocked);
     }
+    // Spawn loop. A queue whose spawn attempt fails this turn stays
+    // failed for the rest of the turn: no guest thread runs while the
+    // pump executes, so nothing can enqueue work, arm a due timer, or
+    // signal a wait handle from guest code in between (a host-side
+    // signal landing mid-pump is picked up by the next pump, at most
+    // one interval/deadline leg later, exactly as for any other
+    // mid-turn signal). The per-spawn worker refreshes are likewise
+    // dropped: phase 1 already refreshed this turn, and no guest
+    // thread can exit while the pump runs. Round-robin order and the
+    // `MAX_PUMP_SPAWNS` bound are unchanged.
     let mut spawned = 0;
+    let (mut legacy_exhausted, mut work_exhausted, mut timer_exhausted, mut wait_exhausted) =
+        (false, false, false, false);
     while spawned < MAX_PUMP_SPAWNS {
         let mut progress = false;
-        if spawn_legacy_job(state, parent_teb, memory)? {
-            progress = true;
-            spawned += 1;
+        if !legacy_exhausted {
+            if spawn_legacy_job(state, parent_teb, memory)? {
+                progress = true;
+                spawned += 1;
+            } else {
+                legacy_exhausted = true;
+            }
         }
-        if spawned < MAX_PUMP_SPAWNS && spawn_one_pool_work(state, parent_teb, memory)? {
-            progress = true;
-            spawned += 1;
+        if spawned < MAX_PUMP_SPAWNS && !work_exhausted {
+            if spawn_one_pool_work(state, parent_teb, memory)? {
+                progress = true;
+                spawned += 1;
+            } else {
+                work_exhausted = true;
+            }
         }
-        if spawned < MAX_PUMP_SPAWNS && spawn_one_pool_timer(state, parent_teb, memory)? {
-            progress = true;
-            spawned += 1;
+        if spawned < MAX_PUMP_SPAWNS && !timer_exhausted {
+            if spawn_one_pool_timer(state, parent_teb, memory)? {
+                progress = true;
+                spawned += 1;
+            } else {
+                timer_exhausted = true;
+            }
         }
-        if spawned < MAX_PUMP_SPAWNS && spawn_one_pool_wait(state, parent_teb, memory)? {
-            progress = true;
-            spawned += 1;
+        if spawned < MAX_PUMP_SPAWNS && !wait_exhausted {
+            if spawn_one_pool_wait(state, parent_teb, memory)? {
+                progress = true;
+                spawned += 1;
+            } else {
+                wait_exhausted = true;
+            }
         }
         if !progress {
             break;
@@ -1963,9 +2118,11 @@ fn spawn_one_pool_work(
     parent_teb: u64,
     memory: &mut GuestMemory,
 ) -> Result<bool, ExitReason> {
+    // No pool-worker refresh here: `pump_legacy` refreshed once this
+    // turn and no guest thread runs during the pump, so no worker can
+    // have exited since. (Guest-context wait paths still refresh.)
     let queued = {
         let mut tp = state.threadpool().lock().expect("threadpool state");
-        tp.refresh_pool_workers(state.clock.performance_count());
         tp.pop_work_for_pool()
     };
     let Some((work, callback, context, escape_parallel)) = queued else {
@@ -2000,7 +2157,8 @@ fn spawn_one_pool_timer(
     let queued = {
         let mut tp = state.threadpool().lock().expect("threadpool state");
         let now = state.clock.performance_count();
-        tp.refresh_pool_workers(now);
+        // Refresh already done once by `pump_legacy` this turn (see
+        // `spawn_one_pool_work`); `now` is re-read only for due checks.
         tp.pop_timer_for_pool(now)
     };
     let Some((timer, callback, context, escape_parallel)) = queued else {
@@ -2032,9 +2190,11 @@ fn spawn_one_pool_wait(
     parent_teb: u64,
     memory: &mut GuestMemory,
 ) -> Result<bool, ExitReason> {
+    // No pool-worker refresh here: `pump_legacy` refreshed once this
+    // turn and no guest thread runs during the pump (see
+    // `spawn_one_pool_work`).
     let queued = {
         let mut tp = state.threadpool().lock().expect("threadpool state");
-        tp.refresh_pool_workers(state.clock.performance_count());
         tp.pop_wait_for_pool(state, parent_teb)
     };
     let Some((wait, callback, context, wait_result, escape_parallel)) = queued else {
@@ -2177,17 +2337,19 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 return s.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, 0);
             };
             tp.next_id = id;
+            let due_tick = now.saturating_add(u64::from(due).saturating_mul(TICKS_PER_MILLI));
             tp.legacy_timers.insert(
                 id,
                 LegacyTimer {
                     callback: args.r8,
                     context: args.r9,
-                    due: Some(now.saturating_add(u64::from(due).saturating_mul(TICKS_PER_MILLI))),
+                    due: Some(due_tick),
                     period,
                     running: 0,
                     deleted: false,
                 },
             );
+            tp.note_deadline(due_tick);
             memory
                 .write_u64(args.rcx, id)
                 .map_err(ExitReason::MemoryFault)?;

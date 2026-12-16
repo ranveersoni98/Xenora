@@ -101,6 +101,9 @@ impl FileStreams {
         // references the resolved file, and even a creation through a
         // dangling link creates the target the link names.
         let path = drive.drive_follow(&path, true).unwrap_or(path);
+        // A stream open must see a persisted file a previous run left
+        // on the host, exactly as a `CreateFile` open does.
+        super::files::seed_persisted_guest_subtree_from_env(drive, &path);
         // The NUL device is no drive entry: it exists under every open and
         // creates nothing, exactly as the descriptor open models it.
         let device = is_nul_path(&path);

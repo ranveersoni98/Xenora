@@ -2447,20 +2447,19 @@ mod tests {
         };
         let out = 0x1200;
 
-        // Before sign-in no slot is populated: the legacy stack reports
-        // the documented not-connected error and writes nothing.
+        // Before sign-in no host slot is populated, but reading
+        // slot 0 already adopts the neutral fallback stand-in: the
+        // legacy stack reports a connected zeroed pad (packet 1)
+        // instead of the not-connected error.
         memory.write_bytes(out, &[0xaa; 16]).unwrap();
-        assert_eq!(
-            xinput_state(0, out, &mut memory),
-            Ok(ERROR_DEVICE_NOT_CONNECTED)
-        );
-        let mut untouched = [0u8; 16];
-        memory.read_bytes(out, &mut untouched).unwrap();
-        assert_eq!(untouched, [0xaa; 16]);
+        assert_eq!(xinput_state(0, out, &mut memory), Ok(0));
+        let mut adopted = [0u8; 16];
+        memory.read_bytes(out, &mut adopted).unwrap();
+        assert_eq!(&adopted, &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 
-        // Sign-in populates the legacy slot with the neutral fallback
-        // pad (zero buttons, triggers and axes); other slots stay
-        // disconnected.
+        // Sign-in populates the legacy slot with the same neutral
+        // fallback pad (zero buttons, triggers and axes); other
+        // slots stay disconnected.
         let block = 0x1400;
         memory.write_u64(block, 0).unwrap();
         assert_eq!(call(MODULE, "XUserAddAsync", 0, block, &mut memory), Ok(0));

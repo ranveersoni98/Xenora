@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use crate::buffer::Event;
 use crate::clock::ProcessingEvent;
-use crate::consts::{XAUDIO2_END_OF_STREAM, XAUDIO2_LOOP_INFINITE};
+use crate::consts::{XAUDIO2_END_OF_STREAM, XAUDIO2_LOOP_INFINITE, XAUDIO2_MAX_AUDIO_CHANNELS};
 use crate::hresult::Error;
 use crate::runtime::Runtime;
 use crate::voice::{
@@ -20,7 +20,10 @@ pub const OUTPUT_RATE: u32 = 48_000;
 const RATIO_SCALE: u64 = 1 << 33;
 const MAX_RENDER_FRAMES: usize = 4096;
 const PCM_CACHE_FRAMES: u32 = 256;
-const MAX_CHANNELS: usize = 6;
+/// Largest channel count a voice may carry: the documented maximum.
+/// The interpolation scratch and the bus history are sized to it so a
+/// voice in any accepted layout renders without leaving the arrays.
+const MAX_CHANNELS: usize = XAUDIO2_MAX_AUDIO_CHANNELS as usize;
 
 /// Interpolation used when a source frame position is fractional.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +105,15 @@ where
         cursor: u32,
         output: &mut [f32],
     ) -> Result<(), Error> {
+        // An empty play region (a zero-byte submission, or a play
+        // region that begins at the buffer end) has no frame to read:
+        // it renders as silence at this cursor and completes through
+        // the ordinary boundary advance, which pops it and reports
+        // its end (and the stream end when flagged).
+        if cursor >= buffer.play_end {
+            output.fill(0.0);
+            return Ok(());
+        }
         let slot = if let Some(slot) = self.spans.iter().position(|entry| {
             entry
                 .as_ref()
@@ -415,11 +427,23 @@ impl FrameSpan {
 }
 
 /// Last two bus sample frames, retained between render intervals for causal SRC.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct MixHistory {
     start: u128,
     count: usize,
     frames: [[f64; MAX_CHANNELS]; 2],
+}
+
+// Written by hand because arrays past 32 elements do not implement
+// Default, and MAX_CHANNELS is the documented 64-channel maximum.
+impl Default for MixHistory {
+    fn default() -> Self {
+        MixHistory {
+            start: 0,
+            count: 0,
+            frames: [[0.0; MAX_CHANNELS]; 2],
+        }
+    }
 }
 
 impl MixHistory {
@@ -993,7 +1017,14 @@ impl Runtime {
                         right + weight * (center + surround_right),
                     )
                 }
-                _ => return Err(Error::NotImplemented("unsupported output layout").into()),
+                // Any other accepted mastering layout folds to stereo
+                // by alternating channels into the left and right sums,
+                // so an admitted voice renders instead of failing the
+                // whole segment at the output stage.
+                _ => (
+                    frame.iter().step_by(2).sum(),
+                    frame.iter().skip(1).step_by(2).sum(),
+                ),
             };
             // Leave headroom for every engine and the shared WASAPI bus.
             let limit = f64::MAX / (2.0 * crate::MAX_ENGINES as f64);

@@ -5534,3 +5534,311 @@
         eprint!("{stderr}");
         assert!(output.status.success(), "{stderr}");
     }
+
+    // Suspect guest loop shapes behind the node 0xb8d56eb tail stall:
+    // (a) cmpq imm8 against an incq counter after a decb, (b) an incq
+    // zeroing loop whose ZF alone steers the jne, and (c) a locked
+    // xadd/decw sequence whose CF must survive decl. Each shape runs the
+    // same bytes on the interpreter and on fresh DBT engines with linking
+    // off and on; Outcome compares exit, every register and flag in the
+    // final state, and the data+stack bytes. Encodings were checked
+    // against clang -target x86_64 (llvm-mc equivalent) output.
+
+    fn suspect_memory(code: &[u8]) -> GuestMemory {
+        let mut memory = link_memory(code, MemoryPermissions::READ_EXECUTE);
+        // Non-zero fill so zeroing stores (shape b) are observable.
+        memory
+            .write_bytes(LINK_STACK_TOP - 0x1000, &[0xA5u8; 0x1000])
+            .unwrap();
+        memory
+    }
+
+    fn suspect_agree(
+        code: &[u8],
+        cpu: &CpuState,
+        budget: usize,
+        setup: &dyn Fn(&mut GuestMemory),
+        label: &str,
+    ) {
+        let mut interp_memory = suspect_memory(code);
+        setup(&mut interp_memory);
+        let expected = outcome(
+            crate::cpu::Interpreter::new(cpu.clone(), &mut interp_memory, budget).run(),
+            &interp_memory,
+        );
+        for linking in [false, true] {
+            let mut memory = suspect_memory(code);
+            setup(&mut memory);
+            let mut engine = DbtEngine::new(256 * 1024).unwrap();
+            engine.set_block_linking(linking);
+            let mut translated = cpu.clone();
+            let actual = outcome(engine.run(&mut translated, &mut memory, budget), &memory);
+            assert_eq!(
+                actual, expected,
+                "{label} linking={linking} budget={budget} code={code:02x?} initial={cpu:?}"
+            );
+        }
+    }
+
+    // (a) L: mov al, [rsi+r8]; dec al; mov [rdi+r8], al; inc r8;
+    //     cmp r8, imm8; jne L; hlt. 19 bytes per iteration.
+    fn suspect_shape_a(imm8: u8) -> Vec<u8> {
+        vec![
+            0x42, 0x8A, 0x04, 0x06, // mov al, [rsi + r8]
+            0xFE, 0xC8, // dec al
+            0x42, 0x88, 0x04, 0x07, // mov [rdi + r8], al
+            0x49, 0xFF, 0xC0, // inc r8
+            0x49, 0x83, 0xF8, imm8, // cmp r8, imm8 (sign-extended)
+            0x75, 0xED, // jne L (-19)
+            0xF4,
+        ]
+    }
+
+    fn suspect_shape_a_cpu(r8: u64, rsi: u64, rdi: u64) -> CpuState {
+        let mut cpu = link_cpu();
+        cpu.set(Register::R8, r8);
+        cpu.set(Register::Rsi, rsi);
+        cpu.set(Register::Rdi, rdi);
+        cpu.flags = RFlags {
+            cf: true,
+            pf: true,
+            af: true,
+            zf: false,
+            sf: true,
+            of: true,
+        };
+        cpu
+    }
+
+    #[test]
+    fn suspect_loop_a_byte_transform_cmp_imm8_cases() {
+        let edge_bytes: &[u8] = &[0x00, 0x01, 0x7F, 0x80, 0xFF, 0x41, 0xFE, 0x02];
+        let setup = |memory: &mut GuestMemory| {
+            memory.write_bytes(LINK_DATA, edge_bytes).unwrap();
+        };
+        // Exact-boundary trip counts against cmp imm8 = 8 (do-while).
+        for (label, start) in [("a trips=1", 7u64), ("a trips=5", 3), ("a trips=8", 0)] {
+            let cpu = suspect_shape_a_cpu(start, LINK_DATA, LINK_DATA + 0x20);
+            suspect_agree(&suspect_shape_a(8), &cpu, 4096, &setup, label);
+        }
+        // trips=0 in a do-while: start == bound still executes the body
+        // once per iteration; compare the partial state at a fixed budget
+        // (4 full iterations plus load/dec/store of the fifth) instead of
+        // demanding a halt the guest shape cannot reach promptly.
+        let cpu = suspect_shape_a_cpu(8, LINK_DATA, LINK_DATA + 0x20);
+        suspect_agree(&suspect_shape_a(8), &cpu, 23, &setup, "a trips=0 do-while");
+        // Wrap: imm8 = -1 sign-extends to u64::MAX. Starting at MAX-2, the
+        // [reg+r8] addresses wrap to LINK_DATA+0/+1 and the second inc
+        // lands exactly on the bound. A zero-extended imm (255) never
+        // compares equal here until it wraps through 0.
+        let cpu = suspect_shape_a_cpu(u64::MAX - 2, LINK_DATA + 2, LINK_DATA + 0x22);
+        suspect_agree(&suspect_shape_a(0xFF), &cpu, 4096, &setup, "a imm=-1 wrap trips=2");
+        // imm8 = -128 (0x80) is the sign-extension edge: one trip from
+        // bound-1, effective addresses wrap below the stack pointers.
+        let stack_base = LINK_STACK_TOP - 0x1000;
+        let cpu = suspect_shape_a_cpu(
+            (-128i64 as u64) - 1,
+            stack_base + 0x100,
+            stack_base + 0x180,
+        );
+        suspect_agree(
+            &suspect_shape_a(0x80),
+            &cpu,
+            4096,
+            &|_memory: &mut GuestMemory| {},
+            "a imm=-128 trips=1",
+        );
+        // Largest positive imm8, one exact trip.
+        let cpu = suspect_shape_a_cpu(126, stack_base + 0x200, stack_base + 0x280);
+        suspect_agree(
+            &suspect_shape_a(127),
+            &cpu,
+            4096,
+            &|_memory: &mut GuestMemory| {},
+            "a imm=127 trips=1",
+        );
+    }
+
+    #[test]
+    fn suspect_loop_a_every_budget_flags() {
+        // 4 trips * 5 instructions + hlt = 21 retired; budgets past the
+        // halt expose the same final state. Input bytes at the first
+        // offsets are dec-edges (0x00 wraps to 0xFF with OF, 0x80 -> 0x7F
+        // with OF), so a budget cut right after dec/inc must still show
+        // CF preserved from the initial state until cmp overwrites it.
+        let setup = |memory: &mut GuestMemory| {
+            memory
+                .write_bytes(LINK_DATA + 4, &[0x00, 0x80, 0x01, 0x7F])
+                .unwrap();
+        };
+        let code = suspect_shape_a(8);
+        let cpu = suspect_shape_a_cpu(4, LINK_DATA, LINK_DATA + 0x20);
+        for budget in 1..=22 {
+            suspect_agree(&code, &cpu, budget, &setup, "a every-budget");
+        }
+    }
+
+    // (b) mov rax, -N; L: movb $0, [rsp+rax+disp8]; inc rax; jne L; hlt.
+    fn suspect_shape_b(n: i32, disp8: i8) -> Vec<u8> {
+        let mut code = vec![0x48, 0xC7, 0xC0]; // mov rax, sign-extended imm32
+        code.extend_from_slice(&(-n).to_le_bytes());
+        code.extend_from_slice(&[
+            0xC6, 0x44, 0x04, disp8 as u8, 0x00, // mov byte [rsp + rax + disp], 0
+            0x48, 0xFF, 0xC0, // inc rax
+            0x75, 0xF6, // jne L (-10)
+            0xF4,
+        ]);
+        code
+    }
+
+    fn suspect_shape_b_cpu(initial_cf: bool) -> CpuState {
+        let mut cpu = link_cpu();
+        // Zeroing ends at rsp+disp-1; keep the whole span (including the
+        // forward walk of the trips=0 case) inside the mapped stack.
+        cpu.set(Register::Rsp, LINK_STACK_TOP - 0x100);
+        cpu.flags = RFlags {
+            cf: initial_cf,
+            pf: true,
+            af: true,
+            zf: false,
+            sf: true,
+            of: true,
+        };
+        cpu
+    }
+
+    #[test]
+    fn suspect_loop_b_zeroing_inc_jne_cases() {
+        let noop = |_memory: &mut GuestMemory| {};
+        // CF starts clear: the terminating inc (-1 -> 0) carries out of
+        // bit 63 on the host, so a dec/inc lowering that let host C leak
+        // into guest CF would halt with CF=1 instead of 0.
+        for (label, n) in [("b trips=1 wrap-to-zero", 1i32), ("b trips=5", 5), ("b trips=16", 16)] {
+            let cpu = suspect_shape_b_cpu(false);
+            suspect_agree(&suspect_shape_b(n, 0x40), &cpu, 4096, &noop, label);
+        }
+        // CF starts set and inc must preserve it to the halt.
+        let cpu = suspect_shape_b_cpu(true);
+        suspect_agree(&suspect_shape_b(3, 0x40), &cpu, 4096, &noop, "b cf-preserved trips=3");
+        // Negative disp8 form.
+        let cpu = suspect_shape_b_cpu(false);
+        suspect_agree(&suspect_shape_b(3, -0x10), &cpu, 4096, &noop, "b disp=-16 trips=3");
+        // trips=0 for this do-while: rax=0, inc -> 1, jne always taken.
+        // Compare partial state after mov + 3 iterations + 1 store;
+        // the stores walk forward from rsp+0x40 inside the stack region.
+        let cpu = suspect_shape_b_cpu(false);
+        suspect_agree(&suspect_shape_b(0, 0x40), &cpu, 11, &noop, "b trips=0 do-while");
+    }
+
+    #[test]
+    fn suspect_loop_b_every_budget_flags() {
+        // mov + 3 * (store, inc, jne) + hlt = 11 retired instructions.
+        // A cut after each inc must show ZF steering the jne and CF
+        // still clear (only the final inc produces host carry-out).
+        let code = suspect_shape_b(3, 0x40);
+        let cpu = suspect_shape_b_cpu(false);
+        let noop = |_memory: &mut GuestMemory| {};
+        for budget in 1..=12 {
+            suspect_agree(&code, &cpu, budget, &noop, "b every-budget");
+        }
+    }
+
+    // (c) L: lock xaddl [rdi], eax; add eax, -4; lock decw [rdi+4];
+    //     decl ecx; jne L; hlt.
+    const SUSPECT_SHAPE_C: [u8; 17] = [
+        0xF0, 0x0F, 0xC1, 0x07, // lock xadd [rdi], eax
+        0x83, 0xC0, 0xFC, // add eax, -4
+        0x66, 0xF0, 0xFF, 0x4F, 0x04, // lock decw [rdi + 4]
+        0xFF, 0xC9, // dec ecx
+        0x75, 0xF0, // jne L (-16)
+        0xF4,
+    ];
+
+    fn suspect_shape_c_cpu(trips_ecx: u32, eax: u32) -> CpuState {
+        let mut cpu = link_cpu();
+        cpu.set(Register::Rdi, LINK_DATA);
+        cpu.set(Register::Rcx, u64::from(trips_ecx));
+        cpu.set(Register::Rax, u64::from(eax));
+        cpu.flags = RFlags {
+            cf: false,
+            pf: true,
+            af: true,
+            zf: false,
+            sf: true,
+            of: true,
+        };
+        cpu
+    }
+
+    fn suspect_shape_c_setup(mem_dword: u32, mem_word: u16) -> impl Fn(&mut GuestMemory) {
+        move |memory: &mut GuestMemory| {
+            memory.write_u32(LINK_DATA, mem_dword).unwrap();
+            memory.write_u16(LINK_DATA + 4, mem_word).unwrap();
+        }
+    }
+
+    #[test]
+    fn suspect_loop_c_locked_rmw_cases() {
+        // trips=1, no borrow: add sets CF=0; both decs must leave it 0.
+        let cpu = suspect_shape_c_cpu(1, 12);
+        suspect_agree(
+            &SUSPECT_SHAPE_C,
+            &cpu,
+            4096,
+            &suspect_shape_c_setup(100, 10),
+            "c trips=1",
+        );
+        // trips=1, add borrows (2-4): CF=1 from add must survive
+        // lock decw (1 -> 0) and decl (1 -> 0) to the halt.
+        let cpu = suspect_shape_c_cpu(1, 7);
+        suspect_agree(
+            &SUSPECT_SHAPE_C,
+            &cpu,
+            4096,
+            &suspect_shape_c_setup(2, 1),
+            "c trips=1 add-borrow cf-survives",
+        );
+        // Exact-boundary multi-trip run.
+        let cpu = suspect_shape_c_cpu(5, 24);
+        suspect_agree(
+            &SUSPECT_SHAPE_C,
+            &cpu,
+            4096,
+            &suspect_shape_c_setup(100, 10),
+            "c trips=5",
+        );
+        // Wrap: xadd operand goes negative (u32 FFFFFFFE...) and the
+        // memory dword wraps 3 + 0xFFFFFFFE = 1, then 1 + 0xFFFFFFFF = 0.
+        let cpu = suspect_shape_c_cpu(3, 1);
+        suspect_agree(
+            &SUSPECT_SHAPE_C,
+            &cpu,
+            4096,
+            &suspect_shape_c_setup(2, 3),
+            "c trips=3 wrap",
+        );
+        // trips=0: decl wraps ecx 0 -> 0xFFFFFFFF (32-bit, zero-extended),
+        // jne-loop is unbounded; compare at a fixed budget (2 full
+        // iterations plus xadd/add/decw of the third).
+        let cpu = suspect_shape_c_cpu(0, 20);
+        suspect_agree(
+            &SUSPECT_SHAPE_C,
+            &cpu,
+            13,
+            &suspect_shape_c_setup(50, 10),
+            "c trips=0 decl-wrap",
+        );
+    }
+
+    #[test]
+    fn suspect_loop_c_every_budget_flags() {
+        // 3 trips * 5 instructions + hlt = 16 retired. Every cut sits
+        // after some prefix of xadd/add/decw/decl, so the flags each
+        // locked step leaves (and the CF both decs must preserve from
+        // the borrowing add) are compared, not just the halt state.
+        let cpu = suspect_shape_c_cpu(3, 1);
+        let setup = suspect_shape_c_setup(2, 3);
+        for budget in 1..=17 {
+            suspect_agree(&SUSPECT_SHAPE_C, &cpu, budget, &setup, "c every-budget");
+        }
+    }

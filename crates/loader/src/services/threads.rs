@@ -800,6 +800,39 @@ impl ThreadTable {
         })
     }
 
+    /// Whether thread `id`'s saved stack references the guest futex
+    /// manager's semaphore-wait return address (`0x140056a0d` preferred
+    /// VA, `0x150056a0d` under the `0x150000000` image base): the packed
+    /// acquire (`0x140006180`) parks through the wait loop at
+    /// `0x1400569f0`, whose `WaitForSingleObject` call site leaves that
+    /// return address at the stack top. Unlike handle waits in general,
+    /// these waiters re-CAS their lock word after every wake (the
+    /// manager's LeaveCS positive-word branch deliberately leaves the
+    /// semaphore unposted and relies on the awakened thread's recheck),
+    /// so a forced token is a spurious wakeup plus re-park at worst.
+    /// The stall-breaker uses this to exempt exactly this shape from
+    /// the blanket object-wait exclusion.
+    pub(crate) fn wait_stack_references_futex_manager_wait(
+        &self,
+        memory: &GuestMemory,
+        id: u32,
+    ) -> bool {
+        let Some(thread) = self.threads.get(&id) else {
+            return false;
+        };
+        let Some(cpu) = thread.cpu.as_ref() else {
+            return false;
+        };
+        let rsp = cpu.get(Register::Rsp);
+        const WAIT_RET_VAS: [u64; 2] = [0x1400_56a0d, 0x1500_56a0d];
+        (0..16_u64).any(|i| {
+            memory
+                .read_u64(rsp + i * 8)
+                .map(|word| WAIT_RET_VAS.contains(&word))
+                .unwrap_or(false)
+        })
+    }
+
     /// Whether thread `id` is parked in an Objects (handle) wait. The
     /// stall-breaker must never inject tokens into these waiters: an
     /// object-wait return is itself the acquisition/completion signal

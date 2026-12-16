@@ -620,6 +620,183 @@ for the flag=1 propagation calls, to see which
 dependent slots their walks decrement and why the
 A/B/eb0 slots are not among them.
 
+The next run (w87) resolved the executor's own decision points
+from static decode instead of another field watch. The completion
+path of the executor (`0x140063cd0`) compares its fourth argument
+against the address of the completing node's `+0x68` field, and
+only when the two agree — the direct-dispatch call site
+`0x144eaa040`, which passes `node+0x68` — does it test `+0xd8`
+bit 3 and, when set, walk the `+0x72`-entry list at `+0x78`
+issuing `lock inc word [entry+0x8]`. The two other call sites
+pass zero (`0x14256fe07`, the wake path) or a pointer to a
+returned word (`0x1425703aa`), so they can never take that
+branch. The propagation call (`0x144e53c30`) decrements the
+same `+0x8` word only when its own flag argument is set. This
+explains the 8-of-126 flag statistic measured in w85 without
+invoking a mistranslation: most completions arrive through the
+wake path by design.
+
+w87 also produced the first end-state picture of a stalled run
+that reaches the job graph. The job-graph table dump
+(`ctx=0x1c08671620`, 70 occupied slots) reports every node with
+a zero remaining-dependency count and state `+0xf0 = 2`
+(armed): `total=70 ready=70 stuck=0`. The pool object at
+`owner+0xb8` simultaneously reports an unallocated work queue
+(`qcap=0 qcnt=0`) with `st1850=1` and `claimed_cnt=0`, and the
+frame counters show black presents (`presents=2685`,
+`draws=8050`, `bink_open_calls=0`, `splash_ptr=0x0`) on the
+present-resolve texture route with `genuine_draw=true`. So at
+this point no node is dependency-starved; the armed nodes are
+never enqueued into the pool queue. The only writers of that
+queue are the three enqueue call sites in the batch submitter
+(`0x144e53470`, reached from `0x1400560b0`, which the executor
+itself calls on completion), so the next measurement is whether
+that submitter and the pool slot run (`0x144e53ef0`) are
+entered at all, and with what batch content.
+
+The followed-up run (w88) answers that measurement and finds the
+admission gate. The submitter (`0x144e53470`) and the pool slot run
+(`0x144e53ef0`) are entered, but every batch entry is skipped at
+
+```
+144e53610: cmpb $0x0, 0xf4(%r12)   ; node +0xf4
+144e53619: je   0x144e536a3        ; 0 -> (with +0xf8 == 0) enqueue
+144e5361f: incq %rbp               ; nonzero -> skip entry
+```
+
+and the guest's own node dump reports `+0xf4 = 3` for every dumped
+node, so no entry is admitted and the pool queue stays unallocated.
+The only guest site that moves a node to the admissible state
+`+0xf4 = 0` is `0x140149f59`, which stores zero immediately before
+dispatching the hash-addressed call `0x12c8a67a` through
+`0x141c86590`; that dispatch happens on the arm path, and a node it
+never reaches stays at 3. Two demotion sites bracket the states:
+`0x1401470b4` rewrites `3 -> 2` for entries whose dependency
+predicate (`0x140145400`) matches, and `0x14258d847` stores 3 from
+the wake path. w88 also shows the worker threads parked rather than
+spinning: three `[phoenix-cix-thread]` samples sit in
+`Blocked(...) wait=objects` on semaphores with count 0 and one on a
+signalled-false event, while `graph_outstanding=0x7b` (123) and the
+slot table reports `total=70 ready=70 stuck=0`. So the stall is
+"armed nodes are never admitted to the pool queue", not
+dependency starvation, and the admission flag is only cleared by an
+arm-path hash dispatch the run performs once.
+
+w88 frame evidence: `presents=3996`, `draws=11983`,
+`bink_open_calls=0`, `splash_ptr=0x0`, last frame buckets around
+`presented=21` per bucket with `max_gap_ms=66.7`, Metal HUD ~19.7 fps,
+and the captured window (`w88-late-071408.png`) is fully black apart
+from the HUD. No splash, loading, legal, brightness, subtitle,
+navigation, Bink or character-loading phase was reached; no phase
+meets the 30 presented-fps requirement.
+
+The node-field trace produced no output in w88 for an arithmetic
+reason worth recording: the traced address was written as
+`0x15063cd0`, one hex digit short of the executor's live address
+`0x150063cd0` (RVA `0x140063cd0` + `0x10000000`), a difference of
+`0x13b000000`. w89 corrects the address and the trace fires: 123
+executor entries, each a distinct pool slot (`+0xce` 0x0..0x7a),
+each with `+0x8 = 0`, `+0xd8 = 0`, `+0x72 = 0`, `+0xc9..+0xcc = 0`,
+`+0xf0 = 2` at entry, and `r9 = node + 0x68` on every entry. So the
+direct-dispatch branch that gates the dependent walk is always
+taken, but no executed node carries `+0xd8` bit 3 and no executed
+node has a dependent list at all: this run's executable job set is
+flat. Sixteen of the 123 bodies are the shared stub `0x15095eb60`,
+the rest are distinct real functions.
+
+The job-graph table gives the complementary half. Across the whole
+w89 run the splash node `0x8512cc92` appears 63 times in state
+`0x1000300000000` (idle) and 34 times in `0x1000300000002` (armed),
+never in `...04` (completed); its dependency `0x2f4335a5` follows the
+same idle→armed sequence and `0x9384e45e` is only ever seen idle.
+Its `dep` field is zero in every sample, so it is not waiting on a
+dependency count. Completed states do occur elsewhere in the same
+table (32 samples of `...04`), so completion is observable and the
+table is live. The splash job is therefore armed and dependency-free
+and still never dispatched, which matches the pool admission gate
+above (`+0xf4` must be 0, all dumped nodes read 3).
+
+Where the armed nodes should land is also measured: the pool object
+hanging off the graph owner (`0x1c08676cf0`) reports
+`qcap=0 qcnt=0` in all 107 samples of the w89 run. Its work queue was
+never allocated, so there is no queue to enqueue into, and the
+`[phoenix-cix-thread]` worker samples sit in `Blocked(...)`
+`wait=objects` on semaphores whose count stays 0. The next question is
+which guest init allocates that queue and why it is never entered —
+the same shape as the earlier lazy-init global that was never
+dispatched.
+
+### How the job graph actually starts (w90)
+
+Reading the executor's callers settles what "dispatch" means here. The
+executor body `0x140063cd0` is not a top-level entry. It is reached
+through the run thunk `0x144eaa040`:
+
+```
+144eaa040: mov %rcx, %r9        ; r9 = item
+144eaa047: add $-0x68, %rcx     ; node = item - 0x68
+144eaa04b: movzbl 0xb(%r9), %r8d
+144eaa050: movzbl 0xc(%r9), %edx
+144eaa055: call 0x140063cd0     ; executor(node, [node+0xc], [node+0xb])
+```
+
+So the queue holds `node + 0x68`, and `[node+0x68]` is the run pointer.
+The wake-path builder (`0x14258d750`) writes exactly that: `node+0x68 =
+0x144eaa040`, `node+0xdc = key`, `node+0x74 = 0x1005`, `node+0xc8 = 5`.
+This also explains the earlier "dependent walk only when `r9 ==
+node+0x68`" observation: the executor is handed `node+0x68` by
+construction, never `node`.
+
+Work therefore enters the graph through one funnel. `0x144e53470`
+(the batch submitter) has exactly two direct call sites, both inside
+the graph-run entry `0x1400560b0` (`0x140056184`, `0x140056496`). That
+entry takes the ctx spinlock at `[ctx+0xa90]+0x308`, settles through
+`0x14256fe30`, submits, and has thirteen callers: the executor itself
+twice, the pool slot run `0x144e53ef0` near its tail, and ten task-system
+entry points.
+
+The splash node is armed and skipped, not starved. In both w90 and w91
+the graph table holds `0x8512cc92@0x1c0872cf10#0x1521b8eb0`, i.e. the
+right body (`0x1521b8eb0`) and publish key (`0x8512cc92`), `pend=0`,
+`dep=0`, `f4=3`, and its state moves `0 -> 2` (idle to armed: 65 idle
+samples, 26 armed in w91) and never reaches 4 (completed). The executor
+does run real work in the same window — 120 traced entries in w91, 123
+in w89, 15 of them on the shared stub `0x15095eb60` — but not one of
+them is this node (`0` traces with `fn50=0x1521b8eb0`, `0` traces on
+node `0x1c0872cf10`). A dependency count of zero rules out counter
+starvation, so the skip is a decision, not a wait.
+
+The decision input is the dependency registry entry. The splash thunk
+links the node to `0x9384e45e` and `0x2f4335a5` through
+`0x141549b40` + `0x1413ec8b0`, and in w89 `0x2f4335a5` reached armed
+while `0x9384e45e` never left idle. That unresolved dependency is the
+current candidate for the skip, and it is where a live trace of
+`0x1413ec8b0` should start.
+
+Two corrections to earlier notes. First, run depth is not the
+nondeterministic variable it looked like: w91 sampled at 30 s and 60 s
+showed `graph_outstanding=0` and zero trace hits, then the same run at
+roughly 3.5 minutes showed `graph_outstanding=0x7b` and 120 executor
+entries. The boot is slow, not racy; early samples must not be read as
+a stall. Second, `+0xf4 = 3` is not an admission gate — every node in
+the table carries it, including nodes that ran.
+
+The main thread is alive throughout. Its sampled RIPs walk real code
+(`0x150069de9`, `0x1500877cc`, `0x150143596`, `0x150148558`) rather than
+spinning in one place, and it is the thread that creates the task
+semaphores `0x768`/`0x770` (count 0, max 32767) at wake generation 445.
+Task worker `16724` polls those two with zero-timeout
+`WaitForSingleObject` and finds count 0: 695,805 polls in 30 s, which
+is what the `[fence-stall] events-poll` line reports. No fault lines
+and no file-open errors appear in the run.
+
+The unsigned typed SRV path is also visible and may matter for the
+black window rather than for the boot gate: guest formats 28, 29, 30,
+41, 42, 43, 87 and 91 take the `PHOENIX_NATIVE_BATCH_V9` branch in
+`d3d12_device/views.rs` and are reported as `execution=unsupported`;
+w91 logs twenty-one such views. No causal link to the splash skip is
+established.
+
 ## Remaining work
 
 The proposed 32-byte Xbox descriptor heap layout remains unverified (evidence

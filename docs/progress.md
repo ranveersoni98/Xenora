@@ -406,7 +406,24 @@ so neither writer can ever set its `c9`, dispatch-node
 wraps `cb` `0→0xFF` forever, and the activation chain
 downstream of eb0 (handler → init → registrar/validator →
 cb-init) never runs. The divergence to chase is now
-eb0's descriptor at apply time, not the counters.
+eb0's descriptor at apply time, not the counters. Apply
+(`0x14183e4d0`) was then decoded in full: with
+`desc[0] != 0` it calls `desc[2]` as a function on the
+aligned node and copies fnA/fnB/fnC to
+`[node+0x50/+0x58/+0x60]`; with `desc[0] == 0` and
+`fnA != 0` it stores fnA at `align16(node+0xf)`, the
+default stub `0x14095eb60` at `[node+0x50]`,
+`0x145220e00` at `[node+0x58]`, and zeroes `[node+0x60]`.
+The eb0 thunk (`0x145b465d0`) builds desc[0] as a nonzero
+stack pointer with fnA=`0x1421b8eb0`, so the zero must
+arise in builder `0x141c86590`'s handling (it ymm-copies
+the 32-byte descriptor to a stack local, calls lookup,
+inlines dep-append, copies readiness masks, and calls
+apply further down — that call site is not yet decoded).
+An interpreter confirmation run (w68) stalled before
+registration (presents=1, driver called once) and is
+inconclusive for arm/dispatch counts; earlier interpreter
+counts stand.
 
 ## Remaining work
 

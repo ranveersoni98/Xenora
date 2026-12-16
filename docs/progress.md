@@ -482,6 +482,34 @@ run base that reliably reaches registration (w60-class,
 which reached cursor-builder calls by bucket 49) with the
 thunk/apply/desc0 PC set, accepting interp variance by
 retrying until registration PCs fire.
+Follow-up the same night (w76/w77, evidence class L)
+resolved the eb0 identity question with a new keyed
+diagnostic: watch-rip register printing gained an RSI
+filter (`XENORA_WATCH_RIP_RSI`, the apply entry carries
+the node hash in RSI) and an env-gated R8 dereference
+(`XENORA_WATCH_RIP_DEREF_R8=1` prints the four descriptor
+qwords at each printed hit), plus an env regs cap. Live:
+the eb0 thunk fires once; its apply is hit 180 with
+index `0xb3`, hash in RSI, node `0x1c0872cf10`, and
+descriptor words `[0x20000fd57, 0x1521b8eb0, stub, stub]`
+— `desc[0]` is nonzero, so the earlier inference that
+eb0's descriptor zeroes in Xenora (and with it the
+cb-init/refill dep-source dependence for eb0) is
+superseded. A VA watch on the node's fn50/fn58/fn60
+cells then showed apply storing the correct values at
+`0x15183e4ff/507/50f` and no later store overwriting
+fn50 in the observed window. Dump node 87 is a different
+node (`0x1c08720930`, `ce=0x71`, stub fn50); the eb0 node
+is present in the owner hash table (slot 18) but absent
+from the 115-node submit vector at `[owner+0x88]`, and
+14 vector nodes carry the stub fn50 by design. The open
+question moves to dispatch supply for the hash-table
+node: how its body is reached when submit/classify walk
+the vector, given `cb`/`c9` read zero, arm ran once at
+init, and the dump's node fields (`ca/cb/cc/cd`) are all
+zero. Next trace: VA-watch the eb0 node's c8..f8 field
+range together with arm/classify/dispatch-node counts
+on a run that reliably reaches fill.
 
 ## Remaining work
 

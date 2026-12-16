@@ -117,17 +117,54 @@ fn env_watch_rips() -> &'static [(u64, std::sync::Arc<std::sync::atomic::AtomicU
         .as_slice()
 }
 
+fn parse_watch_hex_text(text: &str) -> Option<u64> {
+    u64::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok()
+}
+
+fn parse_watch_hex_env(name: &str) -> Option<u64> {
+    std::env::var_os(name)
+        .and_then(|value| value.to_str().map(str::to_owned))
+        .and_then(|text| parse_watch_hex_text(&text))
+}
+
 /// Optional RCX filter for `[watch-rip-regs]`: when
 /// `XENORA_WATCH_RIP_RCX` names a hex guest address, regs also print on
 /// hits whose RCX equals it (past the first-8 cap), so a specific call
 /// site's arguments stay visible without flooding the log.
 fn watch_rip_rcx_filter() -> Option<u64> {
     static FILTER: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *FILTER.get_or_init(|| {
-        std::env::var_os("XENORA_WATCH_RIP_RCX")
+    *FILTER.get_or_init(|| parse_watch_hex_env("XENORA_WATCH_RIP_RCX"))
+}
+
+/// Optional RSI filter for `[watch-rip-regs]`, the RSI counterpart of
+/// [`watch_rip_rcx_filter`]. The graph apply entry carries the node
+/// hash in RSI (live w69: sequential registration indices with
+/// per-hit hashes), so `XENORA_WATCH_RIP_RSI=0x8512cc92` isolates one
+/// node's apply past the regs cap.
+fn watch_rip_rsi_filter() -> Option<u64> {
+    static FILTER: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *FILTER.get_or_init(|| parse_watch_hex_env("XENORA_WATCH_RIP_RSI"))
+}
+
+/// How many hits per watched RIP print registers before the RCX/RSI
+/// filters take over (default 8). `XENORA_WATCH_RIP_REGS_MAX` overrides.
+fn watch_rip_regs_cap() -> u64 {
+    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var_os("XENORA_WATCH_RIP_REGS_MAX")
             .and_then(|value| value.to_str().map(str::to_owned))
-            .and_then(|text| u64::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok())
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .unwrap_or(8)
     })
+}
+
+/// When `XENORA_WATCH_RIP_DEREF_R8=1`, each printed `[watch-rip-regs]`
+/// line is followed by the first four qwords at R8 — the descriptor
+/// argument slot at the graph apply entry — so desc[0] is observable
+/// without a stack VA watch (which floods on lock-frame traffic).
+fn watch_rip_deref_r8() -> bool {
+    static DEREF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DEREF.get_or_init(|| std::env::var_os("XENORA_WATCH_RIP_DEREF_R8").is_some_and(|v| v == "1"))
 }
 
 fn watch_rip_registry_version() -> u64 {
@@ -227,7 +264,7 @@ fn watched_rip_range(
 
 #[cfg(test)]
 mod watch_rip_range_tests {
-    use super::{merged_watch_rips, watched_rip_range};
+    use super::{merged_watch_rips, parse_watch_hex_text, watched_rip_range};
     use std::sync::{Arc, atomic::AtomicU64};
 
     fn sorted_watch(rips: &[u64]) -> Vec<(u64, Arc<AtomicU64>)> {
@@ -273,6 +310,17 @@ mod watch_rip_range_tests {
             &old,
             &entries[watched_rip_range(entries, first).0].1
         ));
+    }
+
+    #[test]
+    fn watch_hex_text_parses_filter_values() {
+        // The RSI filter isolates the eb0-hash apply hit; a parse
+        // regression here silently loses that discriminator.
+        assert_eq!(parse_watch_hex_text("0x8512cc92"), Some(0x8512cc92));
+        assert_eq!(parse_watch_hex_text("8512CC92"), Some(0x8512cc92));
+        assert_eq!(parse_watch_hex_text(" 0x1c086766a0 "), Some(0x1c086766a0));
+        assert_eq!(parse_watch_hex_text(""), None);
+        assert_eq!(parse_watch_hex_text("0xzz"), None);
     }
 
     #[test]
@@ -1508,8 +1556,9 @@ impl DbtEngine {
                         if n == 0 || n % 1000 == 999 {
                             eprintln!("[watch-rip] rip={rip:#x} hits={}", n + 1);
                         }
-                        if n < 8
+                        if n < watch_rip_regs_cap()
                             || watch_rip_rcx_filter() == Some(cpu.get(crate::cpu::Register::Rcx))
+                            || watch_rip_rsi_filter() == Some(cpu.get(crate::cpu::Register::Rsi))
                         {
                             eprintln!(
                                 "[watch-rip-regs] rip={rip:#x} hits={} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} r8={:#x} r9={:#x} rsp={:#x}",
@@ -1522,6 +1571,19 @@ impl DbtEngine {
                                 cpu.get(crate::cpu::Register::R9),
                                 cpu.get(crate::cpu::Register::Rsp),
                             );
+                            if watch_rip_deref_r8() {
+                                let r8 = cpu.get(crate::cpu::Register::R8);
+                                let words = [0u64, 8, 16, 24]
+                                    .map(|off| memory.read_u64(r8.wrapping_add(off)).unwrap_or(0));
+                                eprintln!(
+                                    "[watch-rip-deref] rip={rip:#x} hits={} r8={r8:#x} words=[{:#x},{:#x},{:#x},{:#x}]",
+                                    n + 1,
+                                    words[0],
+                                    words[1],
+                                    words[2],
+                                    words[3]
+                                );
+                            }
                         }
                     }
                 }

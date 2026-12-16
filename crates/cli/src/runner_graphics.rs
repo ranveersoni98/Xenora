@@ -147,8 +147,31 @@ type PendingTextureSlot = Arc<Mutex<HashMap<GraphicsHandle, PendingTextureFrame>
 /// cover the mailbox depth plus the packet being encoded.
 const PRESENT_RESOLVE_DST_RING: usize = 3;
 
+/// A committed resolve/copy command buffer whose completion has not
+/// been checked yet. Retained per ring slot by the present-resolve
+/// hook; checked through `xenora_metal::wait_and_check_command` when
+/// the slot is next selected for reuse.
+struct QueuedResolveCommand(
+    objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLCommandBuffer>>,
+);
+
+// SAFETY: as with the metal crate's committed-command holders, the
+// owned retain may move between threads under exclusive access:
+// every completion check in this file runs while holding the cache
+// mutex, and dropping the wrapper only releases the ARC retain.
+// Deliberately not `Sync`: the wrapper is never shared by reference
+// across threads.
+unsafe impl Send for QueuedResolveCommand {}
+
 struct PresentResolveDstRing {
     dsts: Vec<Arc<xenora_metal::resources::PhoenixV16Msaa>>,
+    /// Parallel to `dsts`: the last queued resolve/copy committed
+    /// into that slot, unchecked. `present_resolve_dst_for` waits on
+    /// and clears the selected slot's entry before handing the slot
+    /// out again, so an errored resolve/copy surfaces as a hook error
+    /// (loader falls back to the pixel readback route for that
+    /// present) instead of being silently presented.
+    pending: Vec<Option<QueuedResolveCommand>>,
     next: usize,
 }
 
@@ -164,7 +187,7 @@ fn present_resolve_dst_for(
     cache: &PresentResolveDstCache,
     width: usize,
     height: usize,
-) -> Result<Arc<xenora_metal::resources::PhoenixV16Msaa>, GraphicsError> {
+) -> Result<(Arc<xenora_metal::resources::PhoenixV16Msaa>, usize), GraphicsError> {
     use objc2_metal::MTLTexture as _;
     let bytes = width
         .checked_mul(height)
@@ -182,6 +205,7 @@ fn present_resolve_dst_for(
         .entry((width, height))
         .or_insert_with(|| PresentResolveDstRing {
             dsts: Vec::new(),
+            pending: Vec::new(),
             next: 0,
         });
     if ring.dsts.is_empty() {
@@ -190,16 +214,48 @@ fn present_resolve_dst_for(
                 .phoenix_v370_place_typed(width, height, 1, false, bytes, None, 28, 1)
                 .map_err(backend_error)?;
             ring.dsts.push(Arc::new(allocated));
+            ring.pending.push(None);
         }
     }
     let index = ring.next % ring.dsts.len();
     ring.next = ring.next.wrapping_add(1);
+    // Completion check for the slot's previous queued resolve/copy:
+    // waited on here, at reuse (three presents later), where it has
+    // long completed in steady state, instead of on the present path
+    // of the frame that committed it. An error propagates as a hook
+    // error and the loader falls back to the pixel readback route for
+    // this present; the taken entry stays cleared either way.
+    if let Some(cmd) = ring.pending[index].take() {
+        xenora_metal::wait_and_check_command(&cmd.0).map_err(backend_error)?;
+    }
     let dst = Arc::clone(&ring.dsts[index]);
     debug_assert_eq!(
         (dst.texture().width(), dst.texture().height()),
         (width, height)
     );
-    Ok(dst)
+    Ok((dst, index))
+}
+
+/// Record the queued resolve/copy command for ring `slot` at
+/// `(width, height)` so the next selection of that slot checks its
+/// completion in `present_resolve_dst_for`. If the ring was evicted
+/// by the cache bound between selection and store, the command is
+/// dropped unchecked; that drop is confined to an extent-churn
+/// corner (the cache only clears at four distinct extents) and the
+/// dropped command's textures stay retained by the queued packet.
+fn store_pending_resolve_command(
+    cache: &PresentResolveDstCache,
+    width: usize,
+    height: usize,
+    slot: usize,
+    cmd: QueuedResolveCommand,
+) {
+    let mut map = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(ring) = map.get_mut(&(width, height))
+        && slot < ring.pending.len()
+    {
+        ring.pending[slot] = Some(cmd);
+    }
 }
 
 /// One cached reprepared pipeline plus the descriptor identity it
@@ -1715,12 +1771,17 @@ fn install_metal_backend(
         // copy (single-sample source) the stamped source token into
         // a retained destination texture from the ring and publish
         // it as the pending packet for the destination plane. Both
-        // metal calls complete synchronously, so the ring slot is
-        // safe to reuse once the rotation comes back to it, and the
-        // loader skips readback/shadow/snapshot bytes for this
+        // metal calls are queued (committed, not waited on): the
+        // shared queue runs them before the presenting command buffer
+        // that samples the destination, and the ring slot's previous
+        // command is completion-checked when the slot is next
+        // selected (`present_resolve_dst_for`), so the guest present
+        // thread no longer drains the whole queue once per present.
+        // The loader skips readback/shadow/snapshot bytes for this
         // present. Any refusal (foreign token, shared heap, alloc
-        // failure) propagates as `Err` and the loader falls back to
-        // the pixel readback route.
+        // failure, or a failed previous queued command) propagates
+        // as `Err` and the loader falls back to the pixel readback
+        // route.
         let resolve_gpu = Arc::clone(&gpu);
         let resolve_pending = Arc::clone(&pending_texture);
         let resolve_dst_cache: PresentResolveDstCache = Arc::new(Mutex::new(HashMap::new()));
@@ -1730,16 +1791,24 @@ fn install_metal_backend(
                 let native = token
                     .downcast_ref::<xenora_metal::resources::PhoenixV16Msaa>()
                     .ok_or(GraphicsError::InvalidDescriptor)?;
-                let dst = present_resolve_dst_for(&resolve_gpu, &resolve_dst_cache, width, height)?;
-                if native.texture().sampleCount() > 1 {
+                let (dst, slot) =
+                    present_resolve_dst_for(&resolve_gpu, &resolve_dst_cache, width, height)?;
+                let cmd = if native.texture().sampleCount() > 1 {
                     resolve_gpu
-                        .phoenix_v368_resolve_rgba8_into(native, dst.texture())
-                        .map_err(backend_error)?;
+                        .phoenix_v368_resolve_rgba8_into_queued(native, dst.texture())
+                        .map_err(backend_error)?
                 } else {
                     resolve_gpu
-                        .phoenix_v370_copy_color_to_texture(native, dst.texture())
-                        .map_err(backend_error)?;
-                }
+                        .phoenix_v370_copy_color_to_texture_queued(native, dst.texture())
+                        .map_err(backend_error)?
+                };
+                store_pending_resolve_command(
+                    &resolve_dst_cache,
+                    width,
+                    height,
+                    slot,
+                    QueuedResolveCommand(cmd),
+                );
                 resolve_pending
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)

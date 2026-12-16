@@ -2049,18 +2049,24 @@ fn run_program_inner(
         None
     };
     let state = Arc::new(ServicesState::new(Arc::new(ScaledClock::system_from_env())));
-    // Physical-controller polling on its own thread; the RAII handle joins
-    // it on every exit path of this function. Absent unless --controller
-    // requested it (limits() already requires --present-window then, so a
-    // shared state exists on exactly those runs).
-    let _controller_poll = match &controller_shared {
-        Some(shared) if options.controller.requested() => Some(controller_input::start(
-            Arc::downgrade(&state),
-            Arc::clone(shared),
-            options.controller,
-        )),
-        _ => None,
-    };
+    // Controller polling on its own thread; the RAII handle joins it
+    // on every exit path of this function. Present unless a physical
+    // mode was requested (limits() already requires --present-window
+    // then, so a shared state exists on exactly those runs) or a
+    // scripted-input env var is set: `XENORA_KEYS` /
+    // `XENORA_KEYS_FILE` / `XENORA_SYNTH_START_PRESS=1` start the
+    // thread in Off scripted-only mode even headless, publishing
+    // slot 0 with no physical input. Plain `--controller off` with
+    // no script envs set still starts no thread.
+    let _controller_poll = options
+        .controller
+        .poll_requested(controller_input::scripted_input_requested_from_env())
+        .then(|| {
+            let shared = controller_shared
+                .clone()
+                .unwrap_or_else(|| Arc::new(controller_input::SharedState::new()));
+            controller_input::start(Arc::downgrade(&state), shared, options.controller)
+        });
     let finishing = Arc::new(Mutex::new(()));
     if let Some(duration) = wall {
         start_deadline(

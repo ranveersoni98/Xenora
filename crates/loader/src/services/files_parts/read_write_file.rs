@@ -508,7 +508,7 @@ pub(super) fn read_write_file_typed(
         // cloned so its borrow of the object table ends before the
         // helper re-borrows the table to read the file back.
         let persisted_path = file.path.clone();
-        persist_guest_file_from_env(&objects, &persisted_path);
+        persist_guest_file_from_env_traced(&objects, &persisted_path);
     }
     Ok(1)
 }

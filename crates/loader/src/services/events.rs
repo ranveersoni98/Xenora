@@ -719,14 +719,21 @@ pub(super) fn wait_for_single(
         trace_handle_transition("wait_single_resumed", handle, teb, "result_ready");
         return result.map(|value| value as u32);
     }
-    trace_handle_transition(
-        "wait_single_entry",
-        handle,
-        teb,
-        &format!("timeout={timeout}"),
-    );
+    // The trace details are formatted only when a trace filter names
+    // this handle: formatting first (the previous shape) allocated a
+    // String on every poll, including the settled-off busy-poll path.
+    if event_trace_handle_filter() == Some(handle) {
+        trace_handle_transition(
+            "wait_single_entry",
+            handle,
+            teb,
+            &format!("timeout={timeout}"),
+        );
+    }
     trace_polled_object(state, handle, teb, timeout);
-    trace_handle_range("wait", handle, teb, &format!("timeout={timeout}"));
+    if handle_trace_wanted(handle) {
+        trace_handle_range("wait", handle, teb, &format!("timeout={timeout}"));
+    }
     // Alertable waits use the ordinary object-wait path (queued APCs are
     // not delivered by them yet; refusing outright would fail the guest
     // call instead of blocking until signal/timeout).
@@ -925,6 +932,14 @@ pub(super) fn run_pending_children_for_wait(
     handles: &[u64],
     memory: &mut crate::memory::GuestMemory,
 ) {
+    // When no child is pending there is nothing for the object-table
+    // walk below to find, so a busy-polling wait does not take the
+    // object-table lock merely to confirm that. A contended lock falls
+    // through to the exact walk below rather than racing the spawner.
+    match state.pending_children.try_lock() {
+        Ok(children) if children.is_empty() => return,
+        Ok(_) | Err(_) => {}
+    }
     for handle in handles {
         let process_id = {
             let objects = state.objects.lock().expect("guest object state");
@@ -1112,6 +1127,27 @@ fn wait_for_resolved_objects(
     );
     if already_parked && let Some(result) = resume_parked_wait(state, teb) {
         return result;
+    }
+    // Zero-timeout single-object fast path (the busy-poll shape: a guest
+    // spinning on `WaitForSingleObject(h, 0)`). A fresh wait never reads
+    // a pulse snapshot — pulses only ready waiters parked before them —
+    // and this call never parks, so the snapshot and the anti-barging
+    // reservation scan below are needed only when the object is actually
+    // ready. Peek at readiness under the object's own lock (the decision
+    // linearises at that hold, exactly as in `try_satisfy_pulsed`): when
+    // not ready the poll is a plain `WAIT_TIMEOUT` with no snapshot, no
+    // thread-table walk and none of the evaluation's allocations.
+    // A ready object falls through to the full evaluation unchanged, so
+    // consumption, anti-barging preservation and the mutex recursion
+    // limit keep their existing semantics.
+    if timeout == 0 && !already_parked && waitables.len() == 1 {
+        let ready = waitables[0]
+            .lock()
+            .expect("guest waitable state")
+            .is_ready(teb);
+        if !ready {
+            return Ok(WAIT_TIMEOUT);
+        }
     }
     // Snapshotted before the fresh evaluation: a pulse with no waiter
     // parked yet is at or below every snapshot, so it never latches for
@@ -2388,6 +2424,24 @@ pub(super) fn note_fence_poll_error(key: &str, error: &crate::graphics::Graphics
 }
 
 pub(super) fn poll_graphics_fence_events(state: &ServicesState) {
+    // Fast path: with no fence-event registration, no queue-completion
+    // registration and no held queue signal, the poll below can only
+    // return an empty ready list (see `GraphicsContext::
+    // has_pending_fence_work`). Busy-polling guests reach this function
+    // several times per zero-timeout wait (the `resume_wait` entry check
+    // and `wait_for_objects`), so skipping the poll's per-queue drains,
+    // clock reads and Vec allocations there is the difference between a
+    // poll costing two graphics-lock holds with allocation and one
+    // costing a predicate scan. The stall diagnostic still counts the
+    // poll as not-ready, exactly as the empty poll result did.
+    {
+        let graphics = state.graphics.lock().expect("guest graphics state");
+        if !graphics.has_pending_fence_work() {
+            drop(graphics);
+            note_fence_poll_outcome_keyed(FENCE_POLL_SITE_EVENTS, 0, false);
+            return;
+        }
+    }
     let (polled, pending) = {
         let mut graphics = state.graphics.lock().expect("guest graphics state");
         let polled = graphics.poll_ready_fence_events();
@@ -2820,6 +2874,22 @@ mod tests {
         // An unsignaled zero-timeout poll times out without inventing one.
         let clear = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
         assert_eq!(poll(&state, &mut memory, clear), WAIT_TIMEOUT);
+    }
+
+    #[test]
+    fn zero_timeout_poll_on_empty_semaphore_times_out_without_consuming_later_post() {
+        let (state, mut memory) = test_state();
+        // The busy-poll shape: repeated zero-timeout polls of an empty
+        // semaphore take the not-ready fast path and must neither invent
+        // a unit nor disturb the count a later release posts.
+        let semaphore =
+            create_semaphore_typed(&state, &memory, TEST_TEB, 0, 0, 1, 0, true).unwrap();
+        for _ in 0..3 {
+            assert_eq!(poll(&state, &mut memory, semaphore), WAIT_TIMEOUT);
+        }
+        release_semaphore_typed(&state, &mut memory, TEST_TEB, semaphore, 1, 0).unwrap();
+        assert_eq!(poll(&state, &mut memory, semaphore), WAIT_OBJECT_0);
+        assert_eq!(poll(&state, &mut memory, semaphore), WAIT_TIMEOUT);
     }
 
     #[test]

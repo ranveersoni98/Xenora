@@ -928,6 +928,17 @@ pub fn xinput_get_state(
     user_index: u32,
     state: OutPtr<16>,
 ) -> Result<u32, crate::cpu::ExitReason> {
+    // Adopt the neutral fallback stand-in before reading slot 0, like
+    // the GameInput hub hand-out does, so a title polling XInput
+    // before `GameInputCreate` (or with no controller host at all,
+    // the `Off`/headless shape) sees a connected pad instead of
+    // ERROR_DEVICE_NOT_CONNECTED. The same argument validation
+    // `get_state` performs runs first, so a rejected read publishes
+    // nothing; `ensure` itself stays out of the way while any real
+    // pad publication exists in any slot.
+    if user_index == 0 && state.0 != 0 && context.memory.can_write(state.0, XINPUT_STATE_BYTES) {
+        let _ = context.state.xinput_ensure_fallback_publication();
+    }
     Ok(get_state(
         &context.state.xinput,
         context.state.xinput_input_enabled(),
@@ -1058,6 +1069,17 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 ImportName::Ordinal(100),
                 ServiceStatus::Partial,
                 Arc::new(move |args, _, memory| {
+                    // Same fallback adoption as the named
+                    // `XInputGetState` handler above: this ordinal
+                    // is the same read surface, so a slot-0 read
+                    // adopts the stand-in after the same argument
+                    // validation and before the read.
+                    if args.rcx as u32 == 0
+                        && args.rdx != 0
+                        && memory.can_write(args.rdx, XINPUT_STATE_BYTES)
+                    {
+                        let _ = slots.xinput_ensure_fallback_publication();
+                    }
                     Ok(u64::from(get_state(
                         &slots.xinput,
                         slots.xinput_input_enabled(),
@@ -1667,21 +1689,115 @@ mod tests {
     }
 
     #[test]
-    fn valid_slots_report_no_connected_controller_without_mutating_output() {
+    fn valid_slots_without_publication_find_only_the_slot0_fallback() {
         let (_, registry) = fixture();
         let mut memory = writable_memory();
         memory.write_bytes(0x1ff0, &[0xaa; 16]).unwrap();
         for module in MODULES {
-            for index in 0..4 {
+            // Slot 0 adopts the neutral fallback stand-in on read
+            // (no host publication at all, the `Off` shape): it
+            // reports connected with a zeroed state. Slots 1..3 have
+            // no fallback and stay disconnected without writing.
+            assert_eq!(call(&registry, &mut memory, module, 0, 0x1ff0), 0);
+            for index in 1..4 {
                 assert_eq!(
                     call(&registry, &mut memory, module, index, 0x1ff0),
                     u64::from(ERROR_DEVICE_NOT_CONNECTED)
                 );
             }
         }
+        // Every module's slot-0 read rewrote the same neutral
+        // fallback snapshot (packet 1, all-zero gamepad state); the
+        // disconnected slot-1..3 reads never touched the output
+        // after their slot-0 round.
         let mut output = [0; 16];
         memory.read_bytes(0x1ff0, &mut output).unwrap();
-        assert_eq!(output, [0xaa; 16]);
+        assert_eq!(output, [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn get_state_zero_adopts_fallback_without_any_prior_publication() {
+        // The headless/`Off` shape: no host ever published a pad
+        // and no GameInput hub was created, yet a guest polling
+        // XInputGetState(0) must see a connected neutral pad (the
+        // fallback stand-in), not ERROR_DEVICE_NOT_CONNECTED.
+        let (state, registry) = fixture();
+        assert!(state.xinput_publication_slot(0).is_none());
+        let mut memory = writable_memory();
+        memory.write_bytes(0x1200, &[0xaa; 16]).unwrap();
+        assert_eq!(call(&registry, &mut memory, "xinput1_4.dll", 0, 0x1200), 0);
+        let mut output = [0; 16];
+        memory.read_bytes(0x1200, &mut output).unwrap();
+        assert_eq!(output, [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let fallback = state.xinput_publication_slot(0).unwrap();
+        assert!(fallback.fallback);
+        assert_eq!(fallback.connection.slot(), 0);
+        assert_eq!(state.last_read_ordinal(0), fallback.ordinal);
+        // Slots 1..3 have no fallback: still disconnected.
+        for index in 1..4 {
+            assert_eq!(
+                call(&registry, &mut memory, "xinput1_4.dll", index, 0x1200),
+                u64::from(ERROR_DEVICE_NOT_CONNECTED)
+            );
+        }
+        // The ordinal-100 GetStateEx form is the same read surface
+        // and adopts the stand-in the same way on a fresh state.
+        let (state, registry) = fixture();
+        assert_eq!(
+            call_state_ex(&registry, &mut memory, "xinput1_3.dll", 0, 0x1200),
+            Some(0)
+        );
+        let fallback = state.xinput_publication_slot(0).unwrap();
+        assert!(fallback.fallback);
+        // While a real pad exists on another slot there is no
+        // fallback to adopt: slot 0 stays disconnected and the
+        // real slot reads normally.
+        let (state, registry) = fixture();
+        assert!(state.set_xinput_controller(
+            2,
+            Some(XInputControllerState {
+                buttons: 0x1000,
+                ..XInputControllerState::default()
+            })
+        ));
+        assert_eq!(
+            call(&registry, &mut memory, "xinput1_4.dll", 0, 0x1200),
+            u64::from(ERROR_DEVICE_NOT_CONNECTED)
+        );
+        assert!(state.xinput_publication_slot(0).is_none());
+        assert_eq!(call(&registry, &mut memory, "xinput1_4.dll", 2, 0x1200), 0);
+        assert_eq!(memory.read_u16(0x1204).unwrap(), 0x1000);
+    }
+
+    #[test]
+    fn get_state_rejects_bad_arguments_without_adopting_the_fallback() {
+        let (state, registry) = fixture();
+        let mut memory = writable_memory();
+        // Null or unwritable output and out-of-range index are
+        // rejected by the same validation `get_state` performs,
+        // before any fallback adoption publishes slot 0.
+        assert_eq!(
+            call(&registry, &mut memory, "xinput1_4.dll", 0, 0),
+            u64::from(ERROR_BAD_ARGUMENTS)
+        );
+        assert_eq!(
+            call(&registry, &mut memory, "xinput1_4.dll", 0, 0x1ff1),
+            u64::from(ERROR_BAD_ARGUMENTS)
+        );
+        assert_eq!(
+            call(&registry, &mut memory, "xinput1_4.dll", 4, 0x1200),
+            u64::from(ERROR_BAD_ARGUMENTS)
+        );
+        assert!(state.xinput_publication_slot(0).is_none());
+        let mut read_only = GuestMemory::new();
+        read_only
+            .map_region(0x1000, 0x1000, MemoryPermissions::READ_ONLY)
+            .unwrap();
+        assert_eq!(
+            call(&registry, &mut read_only, "xinputuap.dll", 0, 0x1200),
+            u64::from(ERROR_BAD_ARGUMENTS)
+        );
+        assert!(state.xinput_publication_slot(0).is_none());
     }
 
     #[test]
@@ -1735,10 +1851,13 @@ mod tests {
         assert_eq!(call(&registry, &mut memory, "xinputuap.dll", 0, 0x1200), 0);
         assert_eq!(memory.read_u32(0x1200).unwrap(), 2);
         assert!(state.set_xinput_controller(0, None));
-        assert_eq!(
-            call(&registry, &mut memory, "xinputuap.dll", 0, 0x1200),
-            u64::from(ERROR_DEVICE_NOT_CONNECTED)
-        );
+        // Slot 0 does not stay disconnected after an explicit
+        // disconnect either: the read re-adopts the neutral
+        // fallback stand-in, a changed publication (packet 3,
+        // zeroed state) rather than ERROR_DEVICE_NOT_CONNECTED.
+        assert_eq!(call(&registry, &mut memory, "xinputuap.dll", 0, 0x1200), 0);
+        assert_eq!(memory.read_u32(0x1200).unwrap(), 3);
+        assert_eq!(memory.read_u16(0x1204).unwrap(), 0);
     }
 
     #[test]
@@ -1828,21 +1947,35 @@ mod tests {
         assert_eq!(state.last_read_ordinal(1), slot1.ordinal);
         assert_eq!(state.last_read_ordinal(0), second.ordinal);
 
-        // The ack persists across a disconnect; a failed read while
-        // disconnected does not move it, and the reconnected slot's
-        // new publication (same bytes, new episode) is unread until
-        // the guest reads it.
+        // The ack persists across a disconnect. A slot-0 read while
+        // disconnected does not fail and does not move the old ack
+        // by itself: it first re-adopts the neutral fallback
+        // stand-in (a new episode), and reading that publication
+        // acks the fallback's own ordinal. The reconnected slot's
+        // next publication is unread until the guest reads it.
         assert!(state.set_xinput_controller(0, None));
         assert_eq!(state.last_read_ordinal(0), second.ordinal);
+        assert_eq!(state.xinput_ordinals(0), (0, second.ordinal));
+        // Slot 1's real pad is still connected, so the fallback
+        // stand-in stays unadopted and slot 0 still refuses.
         assert_eq!(
             call(&registry, &mut memory, "xinput1_4.dll", 0, 0x1200),
             u64::from(ERROR_DEVICE_NOT_CONNECTED)
         );
         assert_eq!(state.last_read_ordinal(0), second.ordinal);
+        assert!(state.set_xinput_controller(1, None));
+        // With the last real pad gone, the next slot-0 read adopts
+        // the stand-in instead of refusing.
+        assert_eq!(call(&registry, &mut memory, "xinput1_4.dll", 0, 0x1200), 0);
+        let fallback = state.xinput_publication_slot(0).unwrap();
+        assert!(fallback.fallback);
+        assert_eq!(fallback.gamepad, XInputControllerState::default());
+        assert_eq!(fallback.ordinal, slot1.ordinal + 1);
+        assert_eq!(state.last_read_ordinal(0), fallback.ordinal);
         assert!(state.set_xinput_controller(0, Some(b)));
         let reconnected = state.xinput_publication_slot(0).unwrap();
-        assert_eq!(reconnected.ordinal, slot1.ordinal + 1);
-        assert_eq!(state.last_read_ordinal(0), second.ordinal);
+        assert_eq!(reconnected.ordinal, fallback.ordinal + 1);
+        assert_eq!(state.last_read_ordinal(0), fallback.ordinal);
         assert_eq!(call(&registry, &mut memory, "xinput1_4.dll", 0, 0x1200), 0);
         assert_eq!(state.last_read_ordinal(0), reconnected.ordinal);
 

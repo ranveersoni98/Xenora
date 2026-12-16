@@ -2396,6 +2396,18 @@ pub struct Interpreter<'a> {
     /// instruction. The latch is process-wide and one-way, so the
     /// captured value cannot diverge from re-reading it.
     pub intro_splash_force: bool,
+    /// Splash-driver guest RIP derived from `memory.main_image` at
+    /// construction (`base + INTRO_SPLASH_DRIVER_RVA`, saturating, as
+    /// in [`force_intro_splash_before_block`]), or `None` when no main
+    /// image is recorded. `step` compares RIP against this field before
+    /// calling the forcing helper, so an armed run pays one plain-field
+    /// compare per instruction instead of the helper's `OnceLock` read,
+    /// `main_image` copy and saturating add. `main_image` is assigned
+    /// only during image setup (PE/package/startup mapping), never while
+    /// a slice executes, and the scheduler builds a fresh `Interpreter`
+    /// per slice, so the latched value cannot go stale within a slice;
+    /// on a driver-RIP match `step` still calls the helper unchanged.
+    pub intro_splash_driver_rip: Option<u64>,
     /// Direct-mapped decoded-instruction cache: 256 slots keyed by
     /// `(rip >> 2) & 255`. An entry is reused only when its `rip`
     /// matches and the current `instruction_bytes` slice memcmp-equals
@@ -2429,6 +2441,9 @@ impl<'a> Interpreter<'a> {
         let rip_watch_empty = Self::rip_watch_addresses().is_empty();
         let bink_watch_enabled = bink_writeback_watch_enabled();
         let intro_splash_force = intro_splash_force_armed();
+        let intro_splash_driver_rip = memory
+            .main_image
+            .map(|image| image.base.saturating_add(INTRO_SPLASH_DRIVER_RVA));
         Self {
             cpu,
             memory,
@@ -2443,6 +2458,7 @@ impl<'a> Interpreter<'a> {
             rip_watch_empty,
             bink_watch_enabled,
             intro_splash_force,
+            intro_splash_driver_rip,
             decode_cache: [None; DECODE_CACHE_ENTRIES],
         }
     }
@@ -3134,7 +3150,7 @@ impl<'a> Interpreter<'a> {
         if self.bink_watch_enabled {
             bink_writeback_before_block(&self.cpu, self.memory);
         }
-        if self.intro_splash_force {
+        if self.intro_splash_force && Some(self.cpu.rip) == self.intro_splash_driver_rip {
             force_intro_splash_before_block(self.memory, self.cpu.rip);
         }
         let rip = self.cpu.rip;

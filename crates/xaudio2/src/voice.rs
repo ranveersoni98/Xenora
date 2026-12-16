@@ -9,7 +9,7 @@
 use std::collections::VecDeque;
 
 use crate::buffer::{BufferDesc, Event};
-use crate::consts::{XAUDIO2_END_OF_STREAM, XAUDIO2_LOOP_INFINITE};
+use crate::consts::{XAUDIO2_END_OF_STREAM, XAUDIO2_LOOP_INFINITE, XAUDIO2_MAX_AUDIO_CHANNELS};
 use crate::engine::EngineId;
 use crate::format::WaveFormat;
 use crate::hresult::Error;
@@ -132,7 +132,7 @@ pub(crate) struct SourceState {
     pub callbacks_enabled: bool,
     pub pending_advance: u32,
     /// Last input frame retained at a continuous buffer boundary for cubic SRC.
-    pub previous_frame: Option<[f32; 6]>,
+    pub previous_frame: Option<[f32; XAUDIO2_MAX_AUDIO_CHANNELS as usize]>,
     /// The buffers the voice holds, the playing one first.
     pub queue: VecDeque<QueuedBuffer>,
 }

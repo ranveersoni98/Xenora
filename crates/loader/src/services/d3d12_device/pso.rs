@@ -1914,6 +1914,21 @@ type Slot86DeferredRetryKey = (usize, u64);
 static SLOT86_DEFERRED_RETRIES: Mutex<BTreeMap<Slot86DeferredRetryKey, Slot86DeferredRetryEntry>> =
     Mutex::new(BTreeMap::new());
 
+/// Boot-volume counters for the slot-86 creation burst, printed once
+/// per finish-time flush (`slot86_flush_used_pipelines`) so a run log
+/// proves how many creation attempts the guest enumeration made and
+/// how the early memo / snapshot sharing absorbed them -- counts that
+/// were previously only estimable from code comments. Diagnostic
+/// only: increments are relaxed atomics on paths that already run,
+/// and no counter feeds any decision.
+static SLOT86_CREATION_ATTEMPTS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static SLOT86_EARLY_MEMO_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SLOT86_DEFERRED_REGISTRATIONS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static SLOT86_SHARING_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SLOT86_SHARING_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn slot86_deferred_retry_key(objects: &Mutex<Objects>, pipeline: u64) -> Slot86DeferredRetryKey {
     (std::ptr::addr_of!(*objects) as usize, pipeline)
 }
@@ -2175,6 +2190,7 @@ fn slot86_register_deferred_retry(
     // enqueues a creation prewarm: its one compile already ran.
     terminal_refusal: Option<String>,
 ) {
+    SLOT86_DEFERRED_REGISTRATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let terminal = terminal_refusal.is_some();
     // Peek-first sharing: a hit clones only the shared `Arc` out of a
     // short lock -- no snapshot is built, no codes are cloned, and no
@@ -2186,8 +2202,12 @@ fn slot86_register_deferred_retry(
         .cache_key
         .and_then(|cache_key| slot86_sharing_peek(cache_key))
     {
-        Some(entry) => entry.snapshot,
+        Some(entry) => {
+            SLOT86_SHARING_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            entry.snapshot
+        }
         None => {
+            SLOT86_SHARING_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let (built, used_digest, lasting) = slot86_build_snapshot(parts);
             match parts.cache_key {
                 Some(cache_key) => {
@@ -2620,6 +2640,14 @@ fn slot86_flush_used_to(used: &mut Slot86UsedPipelines, path: &std::path::Path) 
 /// (or a failed write, which keeps the pending batch) logs one line
 /// so a run log proves the hint persisted without inspecting the file.
 pub fn slot86_flush_used_pipelines() {
+    eprintln!(
+        "[SLOT86-CREATION-COUNTS] attempts={} early_memo_hits={} deferred_registrations={} sharing_hits={} sharing_misses={}",
+        SLOT86_CREATION_ATTEMPTS.load(std::sync::atomic::Ordering::Relaxed),
+        SLOT86_EARLY_MEMO_HITS.load(std::sync::atomic::Ordering::Relaxed),
+        SLOT86_DEFERRED_REGISTRATIONS.load(std::sync::atomic::Ordering::Relaxed),
+        SLOT86_SHARING_HITS.load(std::sync::atomic::Ordering::Relaxed),
+        SLOT86_SHARING_MISSES.load(std::sync::atomic::Ordering::Relaxed),
+    );
     if !slot86_prewarm_enabled() {
         return;
     }
@@ -4136,9 +4164,11 @@ fn slot86_create_pipeline_state(
     // probe) has already run, so a hit cannot change any rejection
     // the existing path would produce; any uncertainty falls
     // through to the existing path unchanged.
+    SLOT86_CREATION_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let early_key = slot86_early_memo_key_for(state, objects, a.rcx, &raw);
     if let Some(key) = &early_key {
         if slot86_early_memo_try_hit(objects, key, a.rcx, &parsed, m, a.r9)? {
+            SLOT86_EARLY_MEMO_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if trace {
                 eprintln!(
                     "[SLOT86-EARLY-MEMO] exact repeat reused existing pipeline object without re-reading shader containers"

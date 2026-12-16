@@ -118,7 +118,7 @@ pub(super) fn flush_file_buffers_typed(
     // path is inside the persisted subtree. Best-effort, like the
     // write-through hooks: the flush still reports success.
     let path = file.path.clone();
-    persist_guest_file_from_env(&objects, &path);
+    persist_guest_file_from_env_traced(&objects, &path);
     Ok(1)
 }
 
@@ -184,7 +184,10 @@ pub(super) fn get_file_attributes_ex_typed(
     if output == 0 {
         return state.fail(teb, ERROR_NOACCESS, 0);
     }
-    let objects = state.objects.lock().expect("guest object state");
+    let mut objects = state.objects.lock().expect("guest object state");
+    // A probe must see a file a previous run persisted even when no
+    // open preceded it.
+    seed_persisted_guest_subtree_from_env(&mut objects, &path);
     let (attributes, size) = if path.is_empty() || objects.directories.contains(&path) {
         (0x10u32, 0u64)
     } else if objects.symlinks.contains_key(&path) {
@@ -283,7 +286,8 @@ pub(super) fn get_file_attributes_typed(
             !narrow
         );
     }
-    let objects = state.objects.lock().expect("guest object state");
+    let mut objects = state.objects.lock().expect("guest object state");
+    seed_persisted_guest_subtree_from_env(&mut objects, &path);
     // The empty drive key is the C: root. GetFileAttributesEx already
     // recognizes it as a directory; the basic query must agree.
     if path.is_empty() || objects.directories.contains(&path) {

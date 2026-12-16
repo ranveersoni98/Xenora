@@ -29,7 +29,8 @@ pub struct BufferDesc {
     pub audio_data: u64,
     /// The first frame of the play region, counted from the start of the buffer.
     pub play_begin: u32,
-    /// The length of the play region in frames. Zero means the whole buffer.
+    /// The length of the play region in frames. Zero means from
+    /// `play_begin` to the end of the buffer.
     pub play_length: u32,
     /// The first frame of the loop region.
     pub loop_begin: u32,
@@ -72,11 +73,14 @@ impl BufferDesc {
         if self.flags & !XAUDIO2_END_OF_STREAM != 0 {
             return Err(Error::InvalidArg("the buffer carries an unknown flag"));
         }
-        if self.audio_data == 0 {
+        // A zero-byte buffer is a valid submission: it carries no
+        // frames, completes at once when the voice reaches it, and a
+        // guest sends one to end a stream (with XAUDIO2_END_OF_STREAM)
+        // without payload. The reference implementations enqueue it
+        // the same way, without reading its address, so a null address
+        // is refused only when bytes are actually named.
+        if self.audio_bytes != 0 && self.audio_data == 0 {
             return Err(Error::Pointer("the buffer audio address is null"));
-        }
-        if self.audio_bytes == 0 {
-            return Err(Error::InvalidArg("the buffer holds no audio data"));
         }
         if self.audio_bytes > XAUDIO2_MAX_BUFFER_BYTES {
             return Err(Error::InvalidArg(
@@ -101,13 +105,16 @@ impl BufferDesc {
         }
 
         let (play_begin, play_end) = if self.play_length == 0 {
-            // A play length of zero plays the whole buffer, so the play region must start at zero.
-            if self.play_begin != 0 {
+            // A play length of zero plays from play_begin to the end of
+            // the buffer, exactly as the reference implementations
+            // derive it; it no longer requires play_begin to be zero.
+            // A zero-byte buffer derives the empty region (0, 0) here.
+            if self.play_begin > frames {
                 return Err(Error::InvalidArg(
-                    "a whole-buffer play region must start at frame zero",
+                    "the play region begins past the end of the buffer",
                 ));
             }
-            (0, frames)
+            (self.play_begin, frames)
         } else {
             let end = self
                 .play_begin
@@ -124,9 +131,10 @@ impl BufferDesc {
         let mut loop_begin = 0;
         let mut loop_end = None;
         if self.loop_count == 0 {
-            if self.loop_begin != 0 || self.loop_length != 0 {
-                return Err(Error::InvalidArg("a loop region needs a loop count"));
-            }
+            // With no loop count the guest's loop fields are ignored,
+            // as the reference implementations ignore them: stale or
+            // uninitialised loop fields on a non-looping buffer must
+            // not refuse the submission.
         } else {
             if self.loop_count > XAUDIO2_MAX_LOOP_COUNT && self.loop_count != XAUDIO2_LOOP_INFINITE
             {

@@ -73,16 +73,22 @@ const CVIII_SECTOR: u64 = 4096;
 // synthetic files onto the host.
 //
 // Writes go through on each successful Win32 `WriteFile` and CRT
-// `drive_write`, and again on `FlushFileBuffers`; a host file left by an
-// earlier run is seeded into the synthetic drive at `CreateFile` open.
+// `drive_write`, and again on `FlushFileBuffers` and after a
+// `SetEndOfFile` truncation; a host file left by an earlier run is
+// seeded into the synthetic drive at `CreateFile` open, at the
+// `GetFileAttributes{,Ex}` probes, at `FindFirstFile`/`FindNextFile`
+// enumeration (the persisted directory and its contents), and at CRT
+// `fopen`/`_open`. Seeding never overwrites a synthetic entry that
+// already exists. A successful guest move persists the destination
+// below the host root and unlinks the source host file; a successful
+// guest delete unlinks the host file.
 // Sizes stay bounded by the synthetic drive's own limits: a host file
 // larger than `MAX_BYTES` is neither seeded nor written, and seeding
 // obeys the drive's file and directory counts like any guest creation.
 // Host writes are atomic (a temporary sibling renamed over the target)
 // and best-effort: a failed host write never fails the guest write,
-// whose synthetic-drive result has already been decided. Deletion,
-// rename, `SetEndOfFile` truncation and CRT-open seeding are not
-// mirrored by this slice; a later write or flush re-persists the file.
+// whose synthetic-drive result has already been decided, but the
+// failure is logged (`[file-persist]`) instead of discarded.
 const GUEST_DRIVE_ROOT_ENV: &str = "XENORA_GUEST_DRIVE_ROOT";
 const PERSISTED_GUEST_DIR: &str = "data\\7952987a";
 const PERSISTED_GUEST_PREFIX: &str = "data\\7952987a\\";
@@ -234,6 +240,56 @@ fn persist_guest_file_from_env(objects: &super::ObjectState, key: &str) -> bool 
     persist_guest_file(&root, objects, key)
 }
 
+/// `persist_guest_file_from_env` for the write-through call sites: a
+/// path outside the subtree, persistence switched off, a streamed
+/// (host-admitted) file and a vanished synthetic entry are all
+/// not-applicable, never failures, so they stay silent. An attempted
+/// host write that fails is logged rather than discarded; the guest
+/// write that triggered the mirror has already succeeded on the
+/// synthetic drive and keeps its result either way.
+fn persist_guest_file_from_env_traced(objects: &super::ObjectState, key: &str) {
+    if !is_persisted_guest_key(key) || objects.cxiii_streams.contains_key(key) {
+        return;
+    }
+    if guest_drive_root().is_none() {
+        return;
+    }
+    if objects.drive_file_bytes(key).is_none() {
+        return;
+    }
+    if !persist_guest_file_from_env(objects, key) {
+        eprintln!("[file-persist] host write failed path={key:?}");
+    }
+}
+
+/// Unlink the host image of one persisted guest key below `root`. A
+/// host file that is already gone is the goal state, hence success.
+fn unlink_persisted_host_file(root: &std::path::Path, key: &str) -> bool {
+    let Some(host) = persisted_host_path(root, key) else {
+        return false;
+    };
+    match std::fs::remove_file(&host) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+/// `unlink_persisted_host_file` below the environment-selected root,
+/// logging an attempted unlink that fails. Outside the subtree (or
+/// with persistence off) there is no host image to remove.
+fn unlink_persisted_host_file_from_env(key: &str) {
+    if !is_persisted_guest_key(key) {
+        return;
+    }
+    let Some(root) = guest_drive_root() else {
+        return;
+    };
+    if !unlink_persisted_host_file(&root, key) {
+        eprintln!("[file-persist] host delete failed path={key:?}");
+    }
+}
+
 /// Create `dir` and any missing ancestors as synthetic directories,
 /// bounded by the drive's directory count. False when a component is
 /// already a file or link, or the count is exhausted.
@@ -266,6 +322,21 @@ fn ensure_drive_dirs(objects: &mut super::ObjectState, dir: &str) -> bool {
 /// the rest of the run, exactly as the in-memory file a guest already
 /// wrote must not be replaced by the older host copy.
 fn seed_persisted_guest_file(root: &std::path::Path, objects: &mut super::ObjectState, key: &str) {
+    let Some(host) = persisted_host_path(root, key) else {
+        return;
+    };
+    seed_persisted_guest_file_at(&host, objects, key);
+}
+
+/// `seed_persisted_guest_file` from an exact host path: the subtree
+/// walk knows the on-disk spelling (whose case a lowercase guest key
+/// need not reproduce on a case-sensitive host filesystem), so it
+/// seeds from the entry it enumerated instead of re-deriving the path.
+fn seed_persisted_guest_file_at(
+    host: &std::path::Path,
+    objects: &mut super::ObjectState,
+    key: &str,
+) {
     if !is_persisted_guest_key(key)
         || objects.files.contains_key(key)
         || objects.hardlinks.contains_key(key)
@@ -274,16 +345,13 @@ fn seed_persisted_guest_file(root: &std::path::Path, objects: &mut super::Object
     {
         return;
     }
-    let Some(host) = persisted_host_path(root, key) else {
-        return;
-    };
-    let Ok(metadata) = std::fs::metadata(&host) else {
+    let Ok(metadata) = std::fs::metadata(host) else {
         return;
     };
     if !metadata.is_file() || metadata.len() > MAX_BYTES as u64 {
         return;
     }
-    let Ok(bytes) = std::fs::read(&host) else {
+    let Ok(bytes) = std::fs::read(host) else {
         return;
     };
     if bytes.len() > MAX_BYTES || !ensure_drive_dirs(objects, parent(key)) {
@@ -319,6 +387,120 @@ fn seed_guest_path_from_env(objects: &mut super::ObjectState, key: &str) {
     } else if key == "data" || key == PERSISTED_GUEST_DIR {
         if let Some(root) = guest_drive_root() {
             seed_persisted_guest_dir(&root, objects, key);
+        }
+    }
+}
+
+/// The host path a persisted-subtree key names, directory keys
+/// included (`persisted_host_path` itself admits only files below the
+/// subtree): the empty root key names the host root, `data` and
+/// `data\7952987a` their two literal directories.
+fn persisted_host_path_for_key(root: &std::path::Path, key: &str) -> Option<std::path::PathBuf> {
+    if key.is_empty() {
+        return Some(root.to_path_buf());
+    }
+    if key == "data" {
+        return Some(root.join("data"));
+    }
+    if key == PERSISTED_GUEST_DIR {
+        return Some(root.join("data").join("7952987A"));
+    }
+    persisted_host_path(root, key)
+}
+
+/// Seed the persisted subtree at `key` from the host tree below
+/// `root`: a file key seeds that one file, a directory key seeds the
+/// directory and everything below it on the host (bounded in depth
+/// and entries, and never outside the persisted subtree), and the
+/// empty root key only materialises the `data` directories so a root
+/// enumeration lists them without walking the host saves root. A key
+/// the host does not hold seeds its parent directory instead, so a
+/// probe of a missing sibling still enumerates the siblings that do
+/// exist. Every seeding step is idempotent: a synthetic entry that
+/// already exists is never overwritten.
+fn seed_persisted_guest_subtree(
+    root: &std::path::Path,
+    objects: &mut super::ObjectState,
+    key: &str,
+) {
+    if key.is_empty() {
+        seed_persisted_guest_dir(root, objects, "data");
+        seed_persisted_guest_dir(root, objects, PERSISTED_GUEST_DIR);
+        return;
+    }
+    if key != "data" && key != PERSISTED_GUEST_DIR && !is_persisted_guest_key(key) {
+        return;
+    }
+    let Some(host) = persisted_host_path_for_key(root, key) else {
+        return;
+    };
+    if host.is_file() {
+        seed_persisted_guest_file_at(&host, objects, key);
+        return;
+    }
+    if !host.is_dir() {
+        let parent_key = parent(key);
+        if parent_key != key && !parent_key.is_empty() {
+            seed_persisted_guest_subtree(root, objects, parent_key);
+        }
+        return;
+    }
+    // The walk stays inside the persisted subtree: `data` itself is
+    // the only key outside `data\7952987a\...` the walk may create,
+    // and host entries beside the subtree are skipped outright.
+    let mut stack = vec![(host, key.to_owned(), 0usize)];
+    let mut visited = 0usize;
+    while let Some((host_dir, guest_dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&host_dir) else {
+            continue;
+        };
+        for entry in entries {
+            visited += 1;
+            if visited > 4096 {
+                return;
+            }
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name.is_empty()
+                || matches!(name.as_str(), "." | "..")
+                || name.contains('/')
+                || name.contains('\\')
+                || name.contains('\0')
+            {
+                continue;
+            }
+            let guest_child = format!("{guest_dir}\\{}", name.to_lowercase());
+            if guest_child != PERSISTED_GUEST_DIR && !is_persisted_guest_key(&guest_child) {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                if ensure_drive_dirs(objects, &guest_child) && depth < 16 {
+                    stack.push((entry.path(), guest_child, depth + 1));
+                }
+            } else if kind.is_file() {
+                seed_persisted_guest_file_at(&entry.path(), objects, &guest_child);
+            }
+        }
+    }
+}
+
+/// `seed_persisted_guest_subtree` below the environment-selected
+/// root, for the probe entrances that are not `CreateFile`: the
+/// attributes queries, the find-first/find-next enumeration and the
+/// CRT stream/descriptor opens. A no-op when persistence is off or
+/// the key is outside the persisted subtree and its two directories.
+pub(super) fn seed_persisted_guest_subtree_from_env(objects: &mut super::ObjectState, key: &str) {
+    if key.is_empty() || key == "data" || key == PERSISTED_GUEST_DIR || is_persisted_guest_key(key)
+    {
+        if let Some(root) = guest_drive_root() {
+            seed_persisted_guest_subtree(&root, objects, key);
         }
     }
 }
@@ -490,11 +672,15 @@ include!("files_parts/phoenix_tail.rs");
 #[cfg(test)]
 mod guest_drive_persistence_tests {
     use super::super::ObjectState;
+    use super::super::crt_files::FileStreams;
     use super::{
-        DriveEntry, MAX_BYTES, create_directory_typed, create_file_typed,
-        documents_guest_drive_root, flush_file_buffers_typed, guest_drive_root,
-        guest_drive_root_from_var, guest_drive_root_resolved, is_persisted_guest_key,
-        persist_guest_file, persisted_host_path, read_write_file_typed, seed_persisted_guest_file,
+        DriveEntry, MAX_BYTES, create_directory_typed, create_file_typed, delete_file_typed,
+        documents_guest_drive_root, find_close_typed, find_first_file_typed, find_next_file_typed,
+        flush_file_buffers_typed, get_file_attributes_ex_typed, get_file_attributes_typed,
+        guest_drive_root, guest_drive_root_from_var, guest_drive_root_resolved,
+        is_persisted_guest_key, move_file_ex_typed, persist_guest_file, persisted_host_path,
+        read_write_file_typed, seed_persisted_guest_file, set_end_of_file_typed,
+        set_file_pointer_ex_typed,
     };
     use crate::memory::{GuestMemory, MemoryPermissions};
     use crate::services::{MockClock, ServicesState};
@@ -579,6 +765,66 @@ mod guest_drive_persistence_tests {
         memory
             .write_u8(address + text.len() as u64, 0)
             .expect("path terminator");
+    }
+
+    fn wide_at(memory: &mut GuestMemory, address: u64, text: &str) {
+        for (index, unit) in text.encode_utf16().enumerate() {
+            memory
+                .write_u16(address + 2 * index as u64, unit)
+                .expect("write wide path");
+        }
+        memory
+            .write_u16(address + 2 * text.encode_utf16().count() as u64, 0)
+            .expect("wide path terminator");
+    }
+
+    /// Create `path` with `payload` through the typed CreateFile/
+    /// WriteFile services and close the handle by dropping it from
+    /// the object table, so a later move or delete is not refused
+    /// for sharing.
+    fn typed_create_write_close(
+        state: &Arc<ServicesState>,
+        memory: &mut GuestMemory,
+        path: &str,
+        payload: &[u8],
+    ) {
+        narrow_at(memory, 0x1080, path);
+        let handle = create_file_typed(
+            state,
+            0,
+            memory,
+            0x1080,
+            0x4000_0000, // GENERIC_WRITE
+            3,
+            0,
+            2, // CREATE_ALWAYS
+            0,
+            0,
+            true,
+        )
+        .expect("CreateFileA CREATE_ALWAYS");
+        assert_ne!(handle, u64::MAX);
+        memory.write_bytes(0x1200, payload).expect("write payload");
+        assert_eq!(
+            read_write_file_typed(
+                state,
+                0,
+                memory,
+                handle,
+                0x1200,
+                payload.len() as u32,
+                0x1240,
+                0,
+                true,
+            ),
+            Ok(1)
+        );
+        state
+            .objects
+            .lock()
+            .expect("guest object state")
+            .handles
+            .remove(&handle);
     }
 
     /// The explicit-variable parse mirrors the XGameSave rule: unset,
@@ -900,5 +1146,301 @@ mod guest_drive_persistence_tests {
             .read_bytes(0x1200, &mut read_back)
             .expect("read back");
         assert_eq!(read_back.as_slice(), payload);
+    }
+
+    /// The non-`CreateFile` entrances see a previous run's host image
+    /// from a fresh synthetic drive: an attributes probe (both
+    /// forms), a `FindFirstFile` enumeration of the persisted
+    /// directory, a CRT `fopen` and a CRT `_open`, each against its
+    /// own fresh state so no earlier entrance can seed for a later
+    /// one.
+    #[test]
+    fn persisted_file_is_visible_to_probes_find_and_crt_opens_from_fresh_state() {
+        let _lock = ENV_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let root = temp_root("probe-visibility");
+        let _cleanup = Cleanup(root.clone());
+        let _env = GuestDriveEnvGuard::set(&root);
+        let payload: &[u8] = b"brightness=0.7\naccepted=1\n";
+        let host_dir = root.join("data").join("7952987A");
+        std::fs::create_dir_all(&host_dir).unwrap();
+        std::fs::write(host_dir.join("settings.ini"), payload).unwrap();
+        std::fs::write(host_dir.join("save1.dat"), b"slot-one").unwrap();
+
+        // GetFileAttributes{,Ex} against a fresh drive.
+        {
+            let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+            let mut memory = mapped_memory();
+            narrow_at(&mut memory, 0x1000, "C:\\data\\7952987A\\settings.ini");
+            assert_eq!(
+                get_file_attributes_typed(&state, &mut memory, 0, 0x1000, true),
+                Ok(0x80)
+            );
+            assert_eq!(
+                get_file_attributes_ex_typed(&state, &mut memory, 0, 0x1000, 0, 0x2000, true),
+                Ok(1)
+            );
+            assert_eq!(memory.read_u32(0x2000).expect("attributes"), 0x80);
+            assert_eq!(
+                memory.read_u32(0x2000 + 32).expect("size low"),
+                payload.len() as u32
+            );
+            assert_eq!(memory.read_u32(0x2000 + 28).expect("size high"), 0);
+        }
+
+        // FindFirstFile enumeration of the persisted directory
+        // against a fresh drive: the host files appear, sorted with
+        // the dot entries the enumeration always begins with.
+        {
+            let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+            let mut memory = mapped_memory();
+            narrow_at(&mut memory, 0x1000, "C:\\data\\7952987A\\*");
+            let search = find_first_file_typed(&state, 0, &mut memory, 0x1000, 0x2000, true)
+                .expect("find first in the seeded directory");
+            assert_ne!(search, u64::MAX);
+            let mut found = Vec::new();
+            loop {
+                let mut name = Vec::new();
+                for index in 0..260u64 {
+                    let byte = memory.read_u8(0x2000 + 44 + index).expect("find name");
+                    if byte == 0 {
+                        break;
+                    }
+                    name.push(byte);
+                }
+                found.push(String::from_utf8(name).unwrap());
+                match find_next_file_typed(&state, 0, &mut memory, search, 0x2000, true) {
+                    Ok(1) => {}
+                    Ok(0) => break,
+                    other => panic!("unexpected FindNextFileA result: {other:?}"),
+                }
+            }
+            assert_eq!(
+                found,
+                vec![
+                    ".".to_owned(),
+                    "..".to_owned(),
+                    "save1.dat".to_owned(),
+                    "settings.ini".to_owned(),
+                ]
+            );
+            assert_eq!(find_close_typed(&state, 0, search), Ok(1));
+        }
+
+        // CRT `fopen`/`_open` against a fresh drive object.
+        {
+            let mut drive = ObjectState::default();
+            let mut streams = FileStreams::default();
+            let mut memory = mapped_memory();
+            let file = streams
+                .open(
+                    &mut memory,
+                    &mut drive,
+                    b"C:\\data\\7952987A\\settings.ini",
+                    b"rb",
+                    false,
+                )
+                .expect("fopen sees the persisted file");
+            assert_eq!(
+                streams.read_stream_bytes(&drive, file, payload.len()),
+                Ok(payload.to_vec())
+            );
+
+            let mut drive = ObjectState::default();
+            let mut streams = FileStreams::default();
+            let fd = streams
+                .open_descriptor(
+                    &mut drive,
+                    b"C:\\data\\7952987A\\settings.ini",
+                    0x8000, // _O_BINARY, read-only
+                    false,
+                )
+                .expect("_open sees the persisted file");
+            assert_eq!(
+                streams.descriptor_read(&drive, fd, payload.len()),
+                Ok(payload.to_vec())
+            );
+        }
+
+        // Idempotence: a synthetic entry written this run is never
+        // overwritten by the older host image a later probe seeds.
+        {
+            let mut drive = ObjectState::default();
+            assert!(drive.drive_create_dir("data"));
+            assert!(drive.drive_create_dir("data\\7952987a"));
+            assert!(drive.drive_create("data\\7952987a\\settings.ini"));
+            assert_eq!(
+                drive.drive_write("data\\7952987a\\settings.ini", 0, b"this-run"),
+                Some(true)
+            );
+            let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+            state
+                .objects
+                .lock()
+                .expect("guest object state")
+                .files
+                .insert(
+                    "data\\7952987a\\settings.ini".to_owned(),
+                    drive
+                        .files
+                        .get("data\\7952987a\\settings.ini")
+                        .expect("synthetic settings file")
+                        .clone(),
+                );
+            drop(drive);
+            // `drive_write` above mirrored "this-run" to the host;
+            // restore the older, longer host image so the probe
+            // below can only answer 8 by keeping the synthetic entry.
+            std::fs::write(host_dir.join("settings.ini"), payload).unwrap();
+            let mut memory = mapped_memory();
+            narrow_at(&mut memory, 0x1000, "C:\\data\\7952987A\\settings.ini");
+            assert_eq!(
+                get_file_attributes_ex_typed(&state, &mut memory, 0, 0x1000, 0, 0x2000, true),
+                Ok(1)
+            );
+            assert_eq!(memory.read_u32(0x2000 + 32).expect("size low"), 8);
+        }
+    }
+
+    /// A written `.tmp` settings file renamed over the final name
+    /// with `MoveFileExW` semantics (`REPLACE_EXISTING`) lands under
+    /// the final name on the host and leaves no `.tmp` host file; a
+    /// later `SetEndOfFile` truncation is mirrored the same way.
+    #[test]
+    fn move_file_ex_replace_existing_lands_final_name_on_host() {
+        let _lock = ENV_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let root = temp_root("move-mirror");
+        let _cleanup = Cleanup(root.clone());
+        let _env = GuestDriveEnvGuard::set(&root);
+        let fresh_payload: &[u8] = b"brightness=0.9\naccepted=1\n";
+        let host_dir = root.join("data").join("7952987A");
+
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut memory = mapped_memory();
+        narrow_at(&mut memory, 0x1040, "C:\\data");
+        assert_eq!(
+            create_directory_typed(&state, &mut memory, 0, 0x1040, 0, true),
+            Ok(1)
+        );
+        narrow_at(&mut memory, 0x1040, "C:\\data\\7952987A");
+        assert_eq!(
+            create_directory_typed(&state, &mut memory, 0, 0x1040, 0, true),
+            Ok(1)
+        );
+        typed_create_write_close(
+            &state,
+            &mut memory,
+            "C:\\data\\7952987A\\settings.tmp",
+            fresh_payload,
+        );
+        typed_create_write_close(
+            &state,
+            &mut memory,
+            "C:\\data\\7952987A\\settings.ini",
+            b"stale=true\n",
+        );
+        assert_eq!(
+            std::fs::read(host_dir.join("settings.tmp")).unwrap(),
+            fresh_payload
+        );
+        assert_eq!(
+            std::fs::read(host_dir.join("settings.ini")).unwrap(),
+            b"stale=true\n"
+        );
+
+        narrow_at(&mut memory, 0x1400, "C:\\data\\7952987A\\settings.tmp");
+        narrow_at(&mut memory, 0x1500, "C:\\data\\7952987A\\settings.ini");
+        assert_eq!(
+            move_file_ex_typed(&state, &mut memory, 0, 0x1400, 0x1500, 1, true),
+            Ok(1)
+        );
+        assert!(!host_dir.join("settings.tmp").exists());
+        assert_eq!(
+            std::fs::read(host_dir.join("settings.ini")).unwrap(),
+            fresh_payload
+        );
+
+        // Truncation at position 4 mirrors to the host image.
+        narrow_at(&mut memory, 0x1600, "C:\\data\\7952987A\\settings.ini");
+        let handle = create_file_typed(
+            &state,
+            0,
+            &mut memory,
+            0x1600,
+            0x8000_0000 | 0x4000_0000,
+            3,
+            0,
+            3, // OPEN_EXISTING
+            0,
+            0,
+            true,
+        )
+        .expect("open the moved file");
+        assert_eq!(
+            set_file_pointer_ex_typed(&state, &mut memory, 0, handle, 4, 0, 0),
+            Ok(1)
+        );
+        assert_eq!(set_end_of_file_typed(&state, 0, handle), Ok(1));
+        assert_eq!(
+            std::fs::read(host_dir.join("settings.ini")).unwrap(),
+            &fresh_payload[..4]
+        );
+    }
+
+    /// A guest delete of a persisted file unlinks the host image, so
+    /// a later run cannot resurrect it by seeding.
+    #[test]
+    fn delete_file_removes_the_host_file() {
+        let _lock = ENV_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let root = temp_root("delete-mirror");
+        let _cleanup = Cleanup(root.clone());
+        let _env = GuestDriveEnvGuard::set(&root);
+        let payload: &[u8] = b"accepted=1\n";
+        let host_dir = root.join("data").join("7952987A");
+
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut memory = mapped_memory();
+        narrow_at(&mut memory, 0x1040, "C:\\data");
+        assert_eq!(
+            create_directory_typed(&state, &mut memory, 0, 0x1040, 0, true),
+            Ok(1)
+        );
+        narrow_at(&mut memory, 0x1040, "C:\\data\\7952987A");
+        assert_eq!(
+            create_directory_typed(&state, &mut memory, 0, 0x1040, 0, true),
+            Ok(1)
+        );
+        typed_create_write_close(
+            &state,
+            &mut memory,
+            "C:\\data\\7952987A\\settings.ini",
+            payload,
+        );
+        assert_eq!(
+            std::fs::read(host_dir.join("settings.ini")).unwrap(),
+            payload
+        );
+
+        wide_at(&mut memory, 0x1400, "C:\\data\\7952987A\\settings.ini");
+        assert_eq!(delete_file_typed(&state, &mut memory, 0, 0x1400), Ok(1));
+        assert!(!host_dir.join("settings.ini").exists());
+
+        // A fresh drive probes the name as missing: the host image
+        // is gone, so seeding cannot bring the file back.
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut memory = mapped_memory();
+        narrow_at(&mut memory, 0x1000, "C:\\data\\7952987A\\settings.ini");
+        assert_eq!(
+            get_file_attributes_typed(&state, &mut memory, 0, 0x1000, true),
+            Ok(u32::MAX as u64)
+        );
     }
 }

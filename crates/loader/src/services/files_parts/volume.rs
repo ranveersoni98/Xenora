@@ -73,7 +73,14 @@ pub(super) fn find_first_volume_typed(
         times: EPOCH_FILETIME3,
         tag: 0,
     }];
-    objects.insert_handle(handle, GuestObject::Search(Search { entries, next: 1 }));
+    objects.insert_handle(
+        handle,
+        GuestObject::Search(Search {
+            entries,
+            next: 1,
+            directory: String::new(),
+        }),
+    );
     Ok(handle)
 }
 

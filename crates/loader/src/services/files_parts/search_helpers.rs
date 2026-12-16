@@ -13,6 +13,10 @@ struct SearchEntry {
 pub(super) struct Search {
     entries: Vec<SearchEntry>,
     next: usize,
+    // The resolved directory the enumeration walks, so a find-next
+    // can re-seed the persisted subtree it enumerates (idempotent;
+    // entries already snapshotted are unchanged).
+    directory: String,
 }
 
 fn write_find_data(
@@ -191,6 +195,9 @@ fn find_first(
     // them: the search compares like with like.
     let directory = resolved;
     let mut objects = state.objects.lock().expect("guest object state");
+    // Enumerating a persisted directory must list what a previous
+    // run left on the host, not only what this run created.
+    seed_persisted_guest_subtree_from_env(&mut objects, &directory);
     if !directory.is_empty() && !objects.directories.contains(directory.as_str()) {
         return Err(PATH_NOT_FOUND);
     }
@@ -286,7 +293,14 @@ fn find_first(
     if write(memory, output, first).is_err() {
         return Err(ERROR_NOACCESS);
     }
-    objects.insert_handle(handle, GuestObject::Search(Search { entries, next: 1 }));
+    objects.insert_handle(
+        handle,
+        GuestObject::Search(Search {
+            entries,
+            next: 1,
+            directory,
+        }),
+    );
     Ok(handle)
 }
 

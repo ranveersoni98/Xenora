@@ -282,7 +282,6 @@ const ERROR_BUFFER_OVERFLOW: u32 = 111;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ALL_PROCESSOR_GROUPS: u32 = 0xffff;
 const RELATION_PROCESSOR_CORE: u32 = 0;
-const RELATION_NUMA_NODE: u32 = 1;
 const RELATION_PROCESSOR_PACKAGE: u32 = 3;
 const RELATION_ALL: u32 = 0xffff;
 const WIN32_NT_PLATFORM: u32 = 2;
@@ -669,6 +668,14 @@ pub(super) fn get_logical_processor_information_ex_typed(
     Ok(1)
 }
 
+/// `GetLogicalProcessorInformation`: one `RelationProcessorCore` entry per
+/// modeled processor (each carrying only that processor's bit, as on a
+/// one-logical-processor-per-core machine) plus one
+/// `RelationProcessorPackage` entry carrying the whole profile mask.
+/// A guest enumerating cores by counting `RelationProcessorCore` entries
+/// and popcounting their masks (the title's topology init does exactly
+/// this) must see one core per processor; describing every entry with
+/// the full mask instead reported a single eight-processor core.
 pub(super) fn get_logical_processor_information_typed(
     state: &ServicesState,
     memory: &mut GuestMemory,
@@ -679,33 +686,28 @@ pub(super) fn get_logical_processor_information_typed(
     if size_at == 0 {
         return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
     }
-    let needed = 3 * LEGACY_PROCESSOR_ENTRY_SIZE;
+    let processors = guest_processors(&state.guest_profile);
+    let needed = (u64::from(processors) + 1) * LEGACY_PROCESSOR_ENTRY_SIZE;
     let capacity = u64::from(memory.read_u32(size_at).map_err(fault)?);
     memory.write_u32(size_at, needed as u32).map_err(fault)?;
     if capacity < needed {
         return state.fail(teb, ERROR_INSUFFICIENT_BUFFER, 0);
     }
-    for (index, relationship) in [
-        RELATION_NUMA_NODE,
-        RELATION_PROCESSOR_CORE,
-        RELATION_PROCESSOR_PACKAGE,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let at = buffer + index as u64 * LEGACY_PROCESSOR_ENTRY_SIZE;
-        // Processor mask: every profile processor (see the Ex form above).
-        memory
-            .write_u64(at, guest_processor_mask(&state.guest_profile))
-            .map_err(fault)?;
+    for index in 0..=processors {
+        let at = buffer + u64::from(index) * LEGACY_PROCESSOR_ENTRY_SIZE;
+        let (mask, relationship) = if index < processors {
+            (1u64 << index, RELATION_PROCESSOR_CORE)
+        } else {
+            (
+                guest_processor_mask(&state.guest_profile),
+                RELATION_PROCESSOR_PACKAGE,
+            )
+        };
+        memory.write_u64(at, mask).map_err(fault)?;
         memory.write_u32(at + 8, relationship).map_err(fault)?;
-        // The union's active member starts at offset 16. SMT is
-        // off for the modeled core; the NUMA node is node zero.
-        match relationship {
-            RELATION_PROCESSOR_CORE => memory.write_bytes(at + 16, &[0]).map_err(fault)?,
-            RELATION_NUMA_NODE => memory.write_u32(at + 16, 0).map_err(fault)?,
-            _ => {}
-        }
+        // The union at offset 16 stays zero: SMT is off for the modeled
+        // cores, and the guest buffer is not assumed pre-zeroed.
+        memory.write_bytes(at + 16, &[0; 16]).map_err(fault)?;
     }
     Ok(1)
 }
@@ -901,8 +903,10 @@ mod tests {
         assert_eq!(current, 0);
         assert!(current < 4 && (MASK >> current) & 1 == 1);
 
-        // Logical-processor information (Ex and legacy): every entry's
-        // mask covers the same four processors.
+        // Logical-processor information: the Ex form reports one core
+        // entry and one package entry, each covering all four
+        // processors; the legacy form reports one core entry per
+        // processor (single-bit masks) plus the package entry.
         memory.write_u32(BASE + 0x200, 96).expect("ex size");
         assert_eq!(
             get_logical_processor_information_ex_typed(
@@ -923,7 +927,29 @@ mod tests {
                 .expect("package mask"),
             MASK
         );
+        // Legacy: capacity 96 is too small now (4 cores + package needs
+        // 160 bytes), so the size query answers the needed size with
+        // ERROR_INSUFFICIENT_BUFFER; a full buffer then enumerates one
+        // single-bit core entry per processor plus the package entry.
         memory.write_u32(BASE + 0x200, 96).expect("legacy size");
+        assert_eq!(
+            get_logical_processor_information_typed(
+                &state,
+                &mut memory,
+                0,
+                BASE + 0x300,
+                BASE + 0x200
+            )
+            .expect("logical legacy too small"),
+            0
+        );
+        assert_eq!(
+            memory.read_u32(BASE + 0x200).expect("legacy needed"),
+            5 * LEGACY_PROCESSOR_ENTRY_SIZE as u32
+        );
+        memory
+            .write_u32(BASE + 0x200, 5 * LEGACY_PROCESSOR_ENTRY_SIZE as u32)
+            .expect("legacy size");
         assert_eq!(
             get_logical_processor_information_typed(
                 &state,
@@ -935,15 +961,30 @@ mod tests {
             .expect("logical legacy"),
             1
         );
-        for index in 0..3u64 {
+        for index in 0..4u64 {
+            let at = BASE + 0x300 + index * LEGACY_PROCESSOR_ENTRY_SIZE;
             assert_eq!(
-                memory
-                    .read_u64(BASE + 0x300 + index * LEGACY_PROCESSOR_ENTRY_SIZE)
-                    .expect("legacy mask"),
-                MASK,
-                "legacy entry {index}"
+                memory.read_u64(at).expect("legacy core mask"),
+                1u64 << index,
+                "legacy core entry {index}"
+            );
+            assert_eq!(
+                memory.read_u32(at + 8).expect("legacy core relationship"),
+                RELATION_PROCESSOR_CORE,
+                "legacy core relationship {index}"
             );
         }
+        let package_at = BASE + 0x300 + 4 * LEGACY_PROCESSOR_ENTRY_SIZE;
+        assert_eq!(
+            memory.read_u64(package_at).expect("legacy package mask"),
+            MASK
+        );
+        assert_eq!(
+            memory
+                .read_u32(package_at + 8)
+                .expect("legacy package relationship"),
+            RELATION_PROCESSOR_PACKAGE
+        );
 
         // CPUID leaf 1 EBX: bits 23:16 are the logical-processor count of
         // the default profile; brand/APIC fields stay zero.

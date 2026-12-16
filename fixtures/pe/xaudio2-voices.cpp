@@ -118,7 +118,6 @@ static_assert(sizeof(IXAudio2MasteringVoiceVtbl) == 20 * 8, "mastering voice has
 extern "C" __declspec(dllimport) HRESULT __stdcall XAudio2Create(IXAudio2 **, u32, u32);
 
 static const HRESULT S_OK = 0;
-static const HRESULT E_NOTIMPL = (HRESULT)0x80004001;
 static const HRESULT E_NOINTERFACE = (HRESULT)0x80004002;
 static const HRESULT E_POINTER = (HRESULT)0x80004003;
 static const HRESULT E_INVALIDARG = (HRESULT)0x80070057;
@@ -190,7 +189,8 @@ static void verify_get_state_validation(IXAudio2 *engine, const WAVEFORMATEX &fo
 static void round_trip(bool first) {
     IXAudio2 *x = nullptr;
     expect(XAudio2Create(nullptr, 0, 1) == E_POINTER);
-    expect(XAudio2Create(&x, 1, 1) == E_NOTIMPL && x == nullptr);  // debug-engine flag
+    expect(XAudio2Create(&x, 1, 1) == S_OK && x != nullptr);  // debug-engine flag: recorded no-op
+    expect(x->v->Release(x) == 0);
     expect(XAudio2Create(&x, 0, 1) == S_OK && x != nullptr);
 
     // IUnknown: QueryInterface adds a reference; Release returns the new count.
@@ -219,7 +219,7 @@ static void round_trip(bool first) {
     IXAudio2MasteringVoice *m2 = nullptr;
     expect(x->v->CreateMasteringVoice(x, &m2, 2, 48000, 0, nullptr, nullptr, 6) == INVALID_CALL);
     expect(m->v->SetEffectChain(m, (Any)0x1000) == E_POINTER);
-    expect(m->v->SetEffectChain(m, nullptr) == E_NOTIMPL);
+    expect(m->v->SetEffectChain(m, nullptr) == S_OK);  // no effect modelled: recorded no-op
     expect(x->v->CreateSubmixVoice(x, &submix, 2, 48000, 0, 1, nullptr, nullptr) == S_OK && submix);
     IXAudio2Voice *mix = (IXAudio2Voice *)submix;
     float levels[2] = {0.5f, 1.0f}, result_levels[2] = {};
@@ -232,10 +232,14 @@ static void round_trip(bool first) {
     expect(result_matrix[0] == 1.0f && result_matrix[1] == 0.0f && result_matrix[2] == 0.0f && result_matrix[3] == 0.5f);
     expect(x->v->CommitChanges(x, 7) == S_OK);
 
-    // Format validation through guest memory.
+    // Format validation through guest memory. A block align that
+    // disagrees with the derived stride no longer refuses the header:
+    // the stride is derived from channels and bit depth.
     WAVEFORMATEX bad = f;
     bad.align = 3;
-    expect(x->v->CreateSourceVoice(x, &s, &bad, 0, 2.0f, nullptr, nullptr, nullptr) == E_INVALIDARG);
+    expect(x->v->CreateSourceVoice(x, &s, &bad, 0, 2.0f, nullptr, nullptr, nullptr) == S_OK && s);
+    s->v->DestroyVoice(s);
+    s = nullptr;
     WAVEFORMATEX adpcm = f;
     adpcm.tag = 2;
     expect(x->v->CreateSourceVoice(x, &s, &adpcm, 0, 2.0f, nullptr, nullptr, nullptr) == E_INVALIDARG);

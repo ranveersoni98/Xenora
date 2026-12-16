@@ -244,8 +244,20 @@ impl CallbackTask for Pending {
     }
 }
 
+/// Title-hook dispatch installs by default, matching the reference
+/// clones (native-victory-macos, the GDK reference-neonframes), which dispatch
+/// through `__XMemAllocationHooks__` unconditionally and fall back to
+/// their default allocator when the table is absent. Existing run
+/// scripts set `XENORA_CLXIV_XMEM_HOOKS=1`; that value stays accepted.
+/// Only the explicit opt-out `=0` disables installation, leaving the
+/// plain `XMemAlloc`/`XMemFree` handlers in charge.
+fn hooks_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value != Some(std::ffi::OsStr::new("0"))
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    if std::env::var_os("XENORA_CLXIV_XMEM_HOOKS").as_deref() != Some(std::ffi::OsStr::new("1")) {
+    if !hooks_enabled(std::env::var_os("XENORA_CLXIV_XMEM_HOOKS").as_deref()) {
+        eprintln!("[CLXIV] XMemAlloc/XMemFree hook dispatch disabled by XENORA_CLXIV_XMEM_HOOKS=0");
         return;
     }
     if !registry.can_attach_phoenix_callback("xmem.dll", "XMemAlloc")
@@ -278,21 +290,36 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         let Some((entry, free)) = hook_pair else {
             return Ok(CallbackStart::Return(default_alloc(&host, m, a.rcx, a.rdx)));
         };
-        // Allocation failures (unrepresentable size, full live table, a
-        // callback already pending on this thread, a poisoned lock)
-        // return null rather than trapping the guest thread.
+        // Unrepresentable sizes return null. A full live table, a hook
+        // callback already pending on this thread (a re-entrant call
+        // from inside the title hook itself, e.g. arena growth), or a
+        // poisoned bookkeeping lock fall back to the default allocator
+        // instead of returning null: the reference model (`XMemAlloc`
+        // in the native clones) answers through the hook when one is
+        // installed and through the system allocator otherwise, never
+        // null for an ordinary size, and a null here makes the title
+        // arena report exhaustion for a block the system allocator
+        // could have supplied.
         let Ok(bytes) = usize::try_from(a.rcx) else {
             return Ok(CallbackStart::Return(0));
         };
-        let Ok(mut st) = s.lock() else {
-            return Ok(CallbackStart::Return(0));
+        let hook_busy = match s.lock() {
+            Ok(mut st) => {
+                if st.live.len() >= MAX_LIVE || st.busy.contains(&teb) {
+                    true
+                } else {
+                    st.busy.insert(teb);
+                    false
+                }
+            }
+            Err(_) => true,
         };
-        if st.live.len() >= MAX_LIVE || !st.busy.insert(teb) {
+        if hook_busy {
             eprintln!(
-                "[CLXIV] XMemAlloc hook unavailable size={:#x} attr={:#x}; returning null",
+                "[CLXIV] XMemAlloc hook unavailable size={:#x} attr={:#x}; using default allocator",
                 a.rcx, a.rdx
             );
-            return Ok(CallbackStart::Return(0));
+            return Ok(CallbackStart::Return(default_alloc(&host, m, a.rcx, a.rdx)));
         }
         eprintln!(
             "[CLXIV] XMemAlloc hook entry={entry:#x} size={:#x} attr={:#x} teb={teb:#x}",
@@ -328,7 +355,14 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             return Ok(CallbackStart::Return(0));
         };
         if !st.busy.insert(teb) {
-            eprintln!("[CLXIV] XMemFree hook busy ptr={ptr:#x} ignored");
+            // Re-entrant free from inside a pending hook callback on
+            // this thread: the hook cannot be nested, so the title
+            // arena keeps the block, but Xenora's tracking entry is
+            // dropped. Keeping it would make a later hook allocation
+            // that legitimately reuses the address look like an
+            // overlap and be rejected with null.
+            st.live.remove(&ptr);
+            eprintln!("[CLXIV] XMemFree hook busy ptr={ptr:#x} tracking dropped");
             return Ok(CallbackStart::Return(0));
         }
         eprintln!(
@@ -350,6 +384,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::import_table::ImportName;
+    use crate::imports::Win64Args;
     use crate::memory::MainImage;
     fn image() -> GuestMemory {
         let mut m = GuestMemory::new();
@@ -560,5 +596,336 @@ mod tests {
             CallbackStep::Return(0)
         ));
         assert_eq!(shared.lock().unwrap().live.len(), 1);
+    }
+
+    #[test]
+    fn phoenix_clxiv_hooks_enabled_by_default_with_zero_opt_out() {
+        // Unset installs dispatch (the reference-clone behaviour), the
+        // value existing run scripts set keeps installing, and only the
+        // explicit opt-out disables it.
+        assert!(hooks_enabled(None));
+        assert!(hooks_enabled(Some(std::ffi::OsStr::new("1"))));
+        assert!(!hooks_enabled(Some(std::ffi::OsStr::new("0"))));
+    }
+
+    /// Serialize the tests that set `XENORA_CLXIV_XMEM_HOOKS`: cargo runs
+    /// tests on several threads in one process, and a leaked value would
+    /// flip another test's install decision. The previous value is
+    /// restored before the guard drops.
+    fn with_xmem_hooks_env<T>(value: Option<&str>, body: impl FnOnce() -> T) -> T {
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = std::env::var_os("XENORA_CLXIV_XMEM_HOOKS");
+        match value {
+            Some(v) => unsafe { std::env::set_var("XENORA_CLXIV_XMEM_HOOKS", v) },
+            None => unsafe { std::env::remove_var("XENORA_CLXIV_XMEM_HOOKS") },
+        }
+        let out = body();
+        match previous {
+            Some(v) => unsafe { std::env::set_var("XENORA_CLXIV_XMEM_HOOKS", v) },
+            None => unsafe { std::env::remove_var("XENORA_CLXIV_XMEM_HOOKS") },
+        }
+        out
+    }
+
+    fn plain_xmem_registry() -> (ImportRegistry, Arc<ServicesState>) {
+        let state = Arc::new(ServicesState::new(Arc::new(
+            crate::services::MockClock::new(0),
+        )));
+        let mut registry = ImportRegistry::new();
+        registry.register("xmem.dll", "XMemAlloc", |_, _, _| Ok(0));
+        registry.register("xmem.dll", "XMemFree", |_, _, _| Ok(0));
+        (registry, state)
+    }
+
+    fn try_register(value: Option<&str>) -> ImportRegistry {
+        let (mut registry, state) = plain_xmem_registry();
+        with_xmem_hooks_env(value, || register(&mut registry, &state));
+        registry
+    }
+
+    #[test]
+    fn phoenix_clxiv_register_installs_by_default_unless_opted_out() {
+        // Unset: both plain handlers gain the hook callback.
+        let registry = try_register(None);
+        assert!(!registry.can_attach_phoenix_callback("xmem.dll", "XMemAlloc"));
+        assert!(!registry.can_attach_phoenix_callback("xmem.dll", "XMemFree"));
+        // `=1` (existing run scripts) still installs.
+        let registry = try_register(Some("1"));
+        assert!(!registry.can_attach_phoenix_callback("xmem.dll", "XMemAlloc"));
+        assert!(!registry.can_attach_phoenix_callback("xmem.dll", "XMemFree"));
+        // `=0`: nothing installs; both plain handlers stay attachable.
+        let registry = try_register(Some("0"));
+        assert!(registry.can_attach_phoenix_callback("xmem.dll", "XMemAlloc"));
+        assert!(registry.can_attach_phoenix_callback("xmem.dll", "XMemFree"));
+    }
+
+    #[test]
+    fn phoenix_clxiv_default_install_dispatches_through_title_hooks() {
+        let registry = try_register(None);
+        let mut m = image();
+        // Executable page holding the two title hook routines.
+        m.map_region_with_data(
+            0x1234_5000,
+            4096,
+            MemoryPermissions::READ_EXECUTE,
+            &[0u8; 4096],
+        )
+        .unwrap();
+        m.write_u64(0x1234_0400, 0x1234_5000).unwrap();
+        m.write_u64(0x1234_0408, 0x1234_5010).unwrap();
+        let args = Win64Args {
+            rcx: 0x100,
+            rdx: 0,
+            r8: 0,
+            r9: 0,
+            rsp: 0,
+        };
+        let start = registry
+            .start_callback_task(
+                "xmem.dll",
+                &ImportName::Name("XMemAlloc".into()),
+                &args,
+                7,
+                &mut m,
+                0,
+            )
+            .unwrap();
+        let CallbackStart::Call {
+            mut task,
+            entry,
+            args: call_args,
+        } = start
+        else {
+            panic!("expected a call into the title alloc hook");
+        };
+        assert_eq!(entry, 0x1234_5000);
+        assert_eq!(call_args, [0x100, 0, 0, 0]);
+        // The hook returns a writable block inside the mapped image page;
+        // resume records it as hook-owned, so its free dispatches to the
+        // title's free hook rather than the plain fallback.
+        assert!(matches!(
+            task.resume(0x1234_0800, 7, &mut m).unwrap(),
+            CallbackStep::Return(0x1234_0800)
+        ));
+        // Dispatch drops the completed task (clearing its busy flag)
+        // before the guest runs again; mirror that before the free.
+        drop(task);
+        let free_args = Win64Args {
+            rcx: 0x1234_0800,
+            ..args
+        };
+        let start = registry
+            .start_callback_task(
+                "xmem.dll",
+                &ImportName::Name("XMemFree".into()),
+                &free_args,
+                7,
+                &mut m,
+                0,
+            )
+            .unwrap();
+        assert!(matches!(
+            start,
+            CallbackStart::Call {
+                entry: 0x1234_5010,
+                args: [0x1234_0800, 0, 0, 0],
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn phoenix_clxiv_missing_or_broken_hook_table_falls_back_to_default_alloc() {
+        let registry = try_register(None);
+        let args = Win64Args {
+            rcx: 0x1000,
+            rdx: 0,
+            r8: 0,
+            r9: 0,
+            rsp: 0,
+        };
+        // Missing table (zeroed hook slot): the default allocator answers
+        // with a mapped block instead of trapping or calling guest code.
+        let mut m = image();
+        let start = registry
+            .start_callback_task(
+                "xmem.dll",
+                &ImportName::Name("XMemAlloc".into()),
+                &args,
+                7,
+                &mut m,
+                0,
+            )
+            .unwrap();
+        let CallbackStart::Return(ptr) = start else {
+            panic!("missing hook table must fall back, not call guest code");
+        };
+        assert!(
+            ptr != 0 && m.validate_access(ptr, 0x1000, "write").is_ok(),
+            "{ptr:#x}"
+        );
+        // Freeing that fallback block through the installed dispatch
+        // releases it via the plain path and answers the void success.
+        let free_args = Win64Args { rcx: ptr, ..args };
+        assert!(matches!(
+            registry
+                .start_callback_task(
+                    "xmem.dll",
+                    &ImportName::Name("XMemFree".into()),
+                    &free_args,
+                    7,
+                    &mut m,
+                    0,
+                )
+                .unwrap(),
+            CallbackStart::Return(0)
+        ));
+        // Broken table (alloc pointer set, free pointer null): same
+        // null-safe fallback to the default allocator, never a trap.
+        let mut m = image();
+        m.write_u64(0x1234_0400, 0x1234_5000).unwrap();
+        let start = registry
+            .start_callback_task(
+                "xmem.dll",
+                &ImportName::Name("XMemAlloc".into()),
+                &args,
+                7,
+                &mut m,
+                0,
+            )
+            .unwrap();
+        assert!(matches!(start, CallbackStart::Return(ptr) if ptr != 0));
+    }
+
+    #[test]
+    fn phoenix_clxiv_reentrant_alloc_falls_back_to_default_allocator() {
+        // A second XMemAlloc on a thread whose hook callback is still
+        // pending (the title hook growing its arena through the import)
+        // must be answered by the default allocator, not null: the
+        // reference model never returns null for an ordinary size.
+        let registry = try_register(None);
+        let mut m = image();
+        m.map_region_with_data(
+            0x1234_5000,
+            4096,
+            MemoryPermissions::READ_EXECUTE,
+            &[0u8; 4096],
+        )
+        .unwrap();
+        m.write_u64(0x1234_0400, 0x1234_5000).unwrap();
+        m.write_u64(0x1234_0408, 0x1234_5010).unwrap();
+        let args = Win64Args {
+            rcx: 0x100,
+            rdx: 0,
+            r8: 0,
+            r9: 0,
+            rsp: 0,
+        };
+        let first = registry
+            .start_callback_task(
+                "xmem.dll",
+                &ImportName::Name("XMemAlloc".into()),
+                &args,
+                7,
+                &mut m,
+                0,
+            )
+            .unwrap();
+        let CallbackStart::Call { mut task, .. } = first else {
+            panic!("expected the first alloc to dispatch to the title hook");
+        };
+        // The first callback is still pending, so this thread is busy.
+        let second = registry
+            .start_callback_task(
+                "xmem.dll",
+                &ImportName::Name("XMemAlloc".into()),
+                &args,
+                7,
+                &mut m,
+                0,
+            )
+            .unwrap();
+        assert!(
+            matches!(second, CallbackStart::Return(ptr) if ptr != 0),
+            "re-entrant alloc must fall back to a default block, not null"
+        );
+        drop(task);
+    }
+
+    #[test]
+    fn phoenix_clxiv_busy_free_drops_tracking() {
+        // A free arriving while the same thread's hook callback is
+        // pending cannot nest the hook; the tracking entry is dropped
+        // so a later hook allocation reusing the address is not
+        // rejected as an overlap.
+        let registry = try_register(None);
+        let mut m = image();
+        m.map_region_with_data(
+            0x1234_5000,
+            4096,
+            MemoryPermissions::READ_EXECUTE,
+            &[0u8; 4096],
+        )
+        .unwrap();
+        m.write_u64(0x1234_0400, 0x1234_5000).unwrap();
+        m.write_u64(0x1234_0408, 0x1234_5010).unwrap();
+        let args = Win64Args {
+            rcx: 0x100,
+            rdx: 0,
+            r8: 0,
+            r9: 0,
+            rsp: 0,
+        };
+        let CallbackStart::Call { mut task, .. } = registry
+            .start_callback_task(
+                "xmem.dll",
+                &ImportName::Name("XMemAlloc".into()),
+                &args,
+                7,
+                &mut m,
+                0,
+            )
+            .unwrap()
+        else {
+            panic!("expected the alloc to dispatch to the title hook");
+        };
+        assert!(matches!(
+            task.resume(0x1234_0800, 7, &mut m).unwrap(),
+            CallbackStep::Return(0x1234_0800)
+        ));
+        // `task` is still alive, so the thread is busy: this free must
+        // drop tracking without dispatching the free hook.
+        let free_args = Win64Args {
+            rcx: 0x1234_0800,
+            ..args
+        };
+        let busy_free = registry
+            .start_callback_task(
+                "xmem.dll",
+                &ImportName::Name("XMemFree".into()),
+                &free_args,
+                7,
+                &mut m,
+                0,
+            )
+            .unwrap();
+        assert!(matches!(busy_free, CallbackStart::Return(0)));
+        drop(task);
+        // Tracking was dropped: a second free takes the untracked path
+        // (still a plain return, never a hook dispatch for this ptr).
+        let again = registry
+            .start_callback_task(
+                "xmem.dll",
+                &ImportName::Name("XMemFree".into()),
+                &free_args,
+                7,
+                &mut m,
+                0,
+            )
+            .unwrap();
+        assert!(matches!(again, CallbackStart::Return(0)));
     }
 }

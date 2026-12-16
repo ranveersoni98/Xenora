@@ -10,9 +10,8 @@ use std::collections::VecDeque;
 
 use crate::consts::{
     XAUDIO2_MAX_AUDIO_CHANNELS, XAUDIO2_MAX_FREQ_RATIO, XAUDIO2_MAX_SAMPLE_RATE,
-    XAUDIO2_MIN_FREQ_RATIO, XAUDIO2_MIN_SAMPLE_RATE, XAUDIO2_QUANTUM_DENOMINATOR,
-    XAUDIO2_VOICE_MUSIC, XAUDIO2_VOICE_NOPITCH, XAUDIO2_VOICE_NOSRC, XAUDIO2_VOICE_USEFILTER,
-    XAUDIO2_XBOX_FLAGS,
+    XAUDIO2_MIN_FREQ_RATIO, XAUDIO2_MIN_SAMPLE_RATE, XAUDIO2_VOICE_MUSIC, XAUDIO2_VOICE_NOPITCH,
+    XAUDIO2_VOICE_NOSRC, XAUDIO2_VOICE_USEFILTER, XAUDIO2_XBOX_FLAGS,
 };
 use crate::format::WaveFormat;
 use crate::hresult::Error;
@@ -76,17 +75,16 @@ pub(crate) struct Engine {
 impl Runtime {
     /// Creates an engine.
     ///
-    /// The Xbox-only creation flags in `XAUDIO2_XBOX_FLAGS` are recorded
-    /// and accepted: they select SHAPE sharing and Game DVR behaviour
-    /// Xenora does not have, and a console sound library passes one of
-    /// them (`0x0400`) when it opens its engine, so refusing it fails
-    /// the whole open. Any other nonzero flag (such as the desktop
-    /// debug-engine flag) stays an honest refusal. The processor is
-    /// recorded. The runtime holds a bounded number of engines.
+    /// Every creation flag is recorded and accepted as a no-op: the
+    /// Xbox-only bits in `XAUDIO2_XBOX_FLAGS` select SHAPE sharing and
+    /// Game DVR behaviour Xenora does not have, and a console sound
+    /// library passes one of them (`0x0400`) when it opens its engine,
+    /// so refusing it fails the whole open. The non-Xbox bits (such as
+    /// the desktop debug-engine flag) are recorded the same way rather
+    /// than refused, matching the reference implementations, which
+    /// ignore the flag word. The processor is recorded. The runtime
+    /// holds a bounded number of engines.
     pub fn create_engine(&mut self, flags: u32, processor: u32) -> Result<EngineId, Error> {
-        if flags & !XAUDIO2_XBOX_FLAGS != 0 {
-            return Err(Error::NotImplemented("engine flags are not implemented"));
-        }
         if self.engines.live() >= MAX_ENGINES {
             return Err(Error::OutOfMemory("the engine limit is reached"));
         }
@@ -148,37 +146,29 @@ impl Runtime {
         // One synthetic output device exists in this runtime, so any
         // device id is accepted and ignored rather than refused: a
         // guest naming a device must not fail engine boot for a host
-        // detail Xenora does not model. Flags and effect chains stay
-        // honest refusals because neither is modelled.
-        let _ = device_id;
-        // The Xbox flags (notably the Game DVR exclusion bit) are
-        // accepted and have no rendering effect here; any other flag,
-        // and every effect chain, stays an honest refusal.
-        if flags & !XAUDIO2_XBOX_FLAGS != 0 || effect_chain != 0 {
-            return Err(Error::NotImplemented(
-                "mastering voice flags and effect chains are not implemented",
-            ));
-        }
+        // detail Xenora does not model. Creation flags (Xbox and
+        // non-Xbox alike) and the effect chain are likewise recorded
+        // no-ops: no effect is modelled, and the reference
+        // implementations ignore both arguments, so a guest that opens
+        // its mastering voice with either set must not fail the open.
+        let _ = (device_id, flags, effect_chain);
+        // Zero channels and zero rate ask for the device defaults,
+        // stereo at 48 kHz, exactly as the reference implementations
+        // map them. Any other channel count inside the documented
+        // maximum is accepted; the output stage folds layouts it does
+        // not name down to stereo at render time.
         let channels = match channels {
             0 => 2,
-            1 | 2 | 6 => channels,
-            3..=5 | 7..=XAUDIO2_MAX_AUDIO_CHANNELS => {
-                return Err(Error::NotImplemented(
-                    "only mono, stereo and 5.1 mastering voices are modelled",
-                ));
-            }
+            1..=XAUDIO2_MAX_AUDIO_CHANNELS => channels,
             _ => return Err(Error::InvalidArg("the channel count is out of range")),
         };
-        // Any valid mastering rate is accepted: the mixer resamples
+        // Any rate inside the documented range is accepted, not only
+        // multiples of the quantum denominator: the mixer resamples
         // between the source rate, the mastering (bus) rate and the
         // fixed 48 kHz output rate, so no rate needs its own model.
         let sample_rate = match sample_rate {
             0 => 48_000,
-            rate if (XAUDIO2_MIN_SAMPLE_RATE..=XAUDIO2_MAX_SAMPLE_RATE).contains(&rate)
-                && rate % XAUDIO2_QUANTUM_DENOMINATOR == 0 =>
-            {
-                rate
-            }
+            rate if (XAUDIO2_MIN_SAMPLE_RATE..=XAUDIO2_MAX_SAMPLE_RATE).contains(&rate) => rate,
             _ => return Err(Error::InvalidArg("the sample rate is out of range")),
         };
         let engine_state = self
@@ -235,30 +225,34 @@ impl Runtime {
         {
             return Err(Error::InvalidCall("the engine has no mastering voice"));
         }
-        // `XAUDIO2_VOICE_NOPITCH` and `XAUDIO2_VOICE_NOSRC` are accepted and
-        // recorded (a streaming voice that never pitches or resamples is a
-        // documented shape, and movie-sound voices commonly ask for them);
-        // the mixer still converts rates, so NOSRC is honoured by recording
-        // the flag rather than by refusing mismatched destinations. The
-        // filter flag stays an honest refusal because no filter is modelled,
-        // MUSIC is documented as unsupported on Windows, and any other bit
-        // is not a defined flag at all. The Xbox flags are stripped before
-        // these checks: SHAPE use is already impossible here (XMA decoding
-        // is refused at format parsing), so they change nothing.
+        // `XAUDIO2_VOICE_NOPITCH`, `XAUDIO2_VOICE_NOSRC` and
+        // `XAUDIO2_VOICE_USEFILTER` are accepted and recorded (a
+        // streaming voice that never pitches or resamples is a
+        // documented shape, and movie-sound voices commonly ask for
+        // them); the mixer still converts rates and applies no filter,
+        // so each flag is honoured by recording it rather than by
+        // refusing the voice. MUSIC is documented as unsupported on
+        // Windows, and any other bit is not a defined flag at all. The
+        // Xbox flags are stripped before these checks: SHAPE use is
+        // already impossible here (XMA decoding is refused at format
+        // parsing), so they change nothing.
         let flags = flags & !XAUDIO2_XBOX_FLAGS;
-        if flags & (XAUDIO2_VOICE_USEFILTER | XAUDIO2_VOICE_MUSIC) != 0 {
+        if flags & XAUDIO2_VOICE_MUSIC != 0 {
             return Err(Error::NotImplemented(
-                "source voice filters and music voices are not implemented",
+                "music source voices are not implemented",
             ));
         }
-        if flags & !(XAUDIO2_VOICE_NOPITCH | XAUDIO2_VOICE_NOSRC) != 0 {
+        if flags & !(XAUDIO2_VOICE_NOPITCH | XAUDIO2_VOICE_NOSRC | XAUDIO2_VOICE_USEFILTER) != 0 {
             return Err(Error::InvalidArg("unknown source voice flags"));
         }
-        if callback != 0 || send_list != 0 || effect_chain != 0 {
-            return Err(Error::NotImplemented(
-                "source voice callbacks, send lists and effect chains are not implemented",
-            ));
-        }
+        // The callback, the send list and the effect chain are guest
+        // boundary objects the loader layer translates before it calls
+        // this core (it passes zeroes here and applies the callback and
+        // the sends itself), so the core accepts and ignores them
+        // exactly as it ignores the engine flags above: refusing a
+        // non-zero chain here would fail a voice the loader has
+        // already modelled.
+        let _ = (callback, send_list, effect_chain);
         if !max_frequency_ratio.is_finite()
             || max_frequency_ratio < XAUDIO2_MIN_FREQ_RATIO
             || max_frequency_ratio > XAUDIO2_MAX_FREQ_RATIO
@@ -306,20 +300,15 @@ impl Runtime {
         flags: u32,
         stage: u32,
     ) -> Result<VoiceId, Error> {
-        // As on the engine, the Xbox creation flags are accepted and
-        // have no rendering effect here; any other flag is refused.
-        if flags & !XAUDIO2_XBOX_FLAGS != 0 {
-            return Err(Error::NotImplemented("submix flags are not implemented"));
-        }
+        // As on the engine, every creation flag is accepted and has no
+        // rendering effect here (Xbox and non-Xbox bits alike), matching
+        // the reference implementations, which ignore the flag word.
+        let _ = flags;
         if channels == 0
             || channels > XAUDIO2_MAX_AUDIO_CHANNELS
             || !(XAUDIO2_MIN_SAMPLE_RATE..=XAUDIO2_MAX_SAMPLE_RATE).contains(&sample_rate)
-            || !sample_rate.is_multiple_of(XAUDIO2_QUANTUM_DENOMINATOR)
         {
             return Err(Error::InvalidArg("invalid submix format"));
-        }
-        if !matches!(channels, 1 | 2 | 6) {
-            return Err(Error::NotImplemented("unsupported submix channel count"));
         }
         let state = self
             .engines

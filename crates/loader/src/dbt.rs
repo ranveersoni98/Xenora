@@ -167,6 +167,173 @@ fn watch_rip_deref_r8() -> bool {
     *DEREF.get_or_init(|| std::env::var_os("XENORA_WATCH_RIP_DEREF_R8").is_some_and(|v| v == "1"))
 }
 
+/// Dependency-container trace (diagnostic). `XENORA_DEP_TRACE_RIP` names
+/// a live guest block address — the accumulator entry `0x1413ec8b0` —
+/// and `XENORA_DEP_TRACE_MAX` caps the printed lines (default 256).
+///
+/// `0x1413ec8b0(rcx=value, edx=flag)` fetches the current dependency
+/// container from thread-local state and appends `rcx` to its last
+/// element:
+///
+/// ```
+/// 1412ec210: mov %gs:0x58, %rax     ; per-thread root
+/// 1412ec219: mov (%rax), %rax
+/// 1412ec21c: mov 0x128(%rax), %rax  ; container
+/// (add_dep) mov 0x3c(%rax), %ecx   ; element count
+///            mov 0x40(%rax), %rax   ; element table
+///            dec %ecx
+///            mov (%rax,%rcx,8), %rcx
+///            jmp 0x141903010        ; insert into that element
+/// ```
+///
+/// A count of zero makes `dec` index `-1`, so the append lands on
+/// `table[-1]` — an edge silently lost rather than an error. The trace
+/// resolves the same chain from `gs_base` and samples the count, the
+/// table, the last element, the word a zero-count read would consume,
+/// and the two register arguments.
+fn dep_trace_rip() -> Option<u64> {
+    static RIP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *RIP.get_or_init(|| parse_watch_hex_env("XENORA_DEP_TRACE_RIP"))
+}
+
+fn dep_trace_max() -> u64 {
+    static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var_os("XENORA_DEP_TRACE_MAX")
+            .and_then(|value| value.to_str().map(str::to_owned))
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .unwrap_or(256)
+    })
+}
+
+fn dep_trace_before_block(cpu: &crate::cpu::CpuState, memory: &GuestMemory) {
+    static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Some(rip) = dep_trace_rip() else {
+        return;
+    };
+    if cpu.rip != rip {
+        return;
+    }
+    let n = HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n >= dep_trace_max() {
+        if n == dep_trace_max() {
+            eprintln!("[dep-trace] cap reached rip={rip:#x} hits={}", n + 1);
+        }
+        return;
+    }
+    let read = |addr: u64| memory.read_u64(addr).unwrap_or(0);
+    let gs_root = { cpu.gs_base };
+    let tls_root = read(gs_root.wrapping_add(0x58));
+    let ctx = read(tls_root);
+    let container = read(ctx.wrapping_add(0x128));
+    let count = memory
+        .read_u32(container.wrapping_add(0x3c))
+        .unwrap_or(u32::MAX);
+    let table = read(container.wrapping_add(0x40));
+    let last = if count == 0 {
+        0
+    } else {
+        read(table.wrapping_add(u64::from(count - 1) * 8))
+    };
+    // What a zero-count `dec`/index would consume: `table[-1]`.
+    let underflow = read(table.wrapping_sub(8));
+    let hits = n + 1;
+    let arg0 = cpu.get(crate::cpu::Register::Rcx);
+    let arg1 = cpu.get(crate::cpu::Register::Rdx);
+    eprintln!(
+        "[dep-trace] rip={rip:#x} hits={hits} rcx={arg0:#x} rdx={arg1:#x} gs={gs_root:#x} tls={tls_root:#x} ctx={ctx:#x} cont={container:#x} count={count} table={table:#x} last={last:#x} underflow={underflow:#x}"
+    );
+}
+
+/// Dependency-notification trace (diagnostic). `XENORA_NOTIFY_TRACE_RIP`
+/// names a live guest block address and `XENORA_NOTIFY_TRACE_MAX` caps
+/// the printed lines (default 4096).
+///
+/// Aimed at `0x1413ec8b0`'s counterpart in the submitter,
+/// `0x144e53880(ctx, node, flag)`: the guest's "one dependency
+/// satisfied" notification. It decrements the node's remaining counter
+/// at `+0xcb` (and unsatisfied at `+0xcc` when `flag` is zero), then —
+/// when the counter reaches zero and the requirement mask at
+/// `+0xe4`/`+0xe1`/`+0xe2` passes against the node's environment at
+/// `+0x80` — claims the node in the pool bitmap and returns 1. The
+/// trace samples the RDX node at entry: publish key at `+0xdc`, total
+/// `+0xc9`, satisfied `+0xca`, remaining `+0xcb`, unsatisfied `+0xcc`,
+/// dependent count at `+0x98`, kind byte `+0xe0`, requirement mask
+/// `+0xe4`, pool index `+0xce`, state `+0xf0`, admission byte `+0xf4`
+/// and reverse-flag byte `+0xf8`, plus the R8 flag argument and the
+/// first four dependent keys from the array at `+0x90`.
+fn notify_trace_rip() -> Option<u64> {
+    static RIP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *RIP.get_or_init(|| parse_watch_hex_env("XENORA_NOTIFY_TRACE_RIP"))
+}
+
+fn notify_trace_max() -> u64 {
+    static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var_os("XENORA_NOTIFY_TRACE_MAX")
+            .and_then(|value| value.to_str().map(str::to_owned))
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .unwrap_or(4096)
+    })
+}
+
+fn notify_trace_before_block(cpu: &crate::cpu::CpuState, memory: &GuestMemory) {
+    static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Some(rip) = notify_trace_rip() else {
+        return;
+    };
+    if cpu.rip != rip {
+        return;
+    }
+    let n = HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n >= notify_trace_max() {
+        if n == notify_trace_max() {
+            eprintln!("[notify-trace] cap reached rip={rip:#x} hits={}", n + 1);
+        }
+        return;
+    }
+    let node = cpu.get(crate::cpu::Register::Rdx);
+    let flag = cpu.get(crate::cpu::Register::R8);
+    let u8_at = |off: u64| memory.read_u8(node.wrapping_add(off)).unwrap_or(0xff);
+    let u16_at = |off: u64| memory.read_u16(node.wrapping_add(off)).unwrap_or(0xffff);
+    let key = memory.read_u32(node.wrapping_add(0xdc)).unwrap_or(u32::MAX);
+    let deps_ptr = memory.read_u64(node.wrapping_add(0x90)).unwrap_or(0);
+    let dep_cnt = u16_at(0x98);
+    let mut dep_keys = String::new();
+    if deps_ptr != 0 {
+        for i in 0..4u64 {
+            if u64::from(dep_cnt) <= i {
+                break;
+            }
+            let dep = memory.read_u64(deps_ptr.wrapping_add(i * 8)).unwrap_or(0);
+            let dep_key = if dep == 0 {
+                0
+            } else {
+                memory.read_u32(dep.wrapping_add(0xdc)).unwrap_or(0)
+            };
+            if !dep_keys.is_empty() {
+                dep_keys.push(',');
+            }
+            dep_keys.push_str(&format!("{dep_key:#x}@{dep:#x}"));
+        }
+    }
+    let hits = n + 1;
+    eprintln!(
+        "[notify-trace] rip={rip:#x} hits={hits} node={node:#x} key={key:#x} flag={flag:#x} c9={} ca={} cb={} cc={} dcnt98={} e0={:#x} e4={:#x} ce={:#x} f0={:#x} f4={:#x} f8={:#x} deps=[{dep_keys}]",
+        u8_at(0xc9),
+        u8_at(0xca),
+        u8_at(0xcb),
+        u8_at(0xcc),
+        dep_cnt,
+        u8_at(0xe0),
+        u16_at(0xe4),
+        u16_at(0xce),
+        memory.read_u32(node.wrapping_add(0xf0)).unwrap_or(u32::MAX),
+        u8_at(0xf4),
+        u8_at(0xf8),
+    );
+}
+
 fn watch_rip_registry_version() -> u64 {
     WATCH_RIP_REGISTRY_VERSION.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -1599,6 +1766,14 @@ impl DbtEngine {
             // Graph node field trace at the traced block entry
             // (diagnostic, see `node_trace_before_block`).
             node_trace_before_block(cpu, memory);
+
+            // Dependency-container trace at its own traced block entry
+            // (diagnostic, see `dep_trace_before_block`).
+            dep_trace_before_block(cpu, memory);
+
+            // Dependency-notification trace at its own traced block entry
+            // (diagnostic, see `notify_trace_before_block`).
+            notify_trace_before_block(cpu, memory);
 
             // Intro-splash forcing at the driver block entry, gated only
             // by its own env switch (see `intro_splash_force_armed`):

@@ -23,6 +23,7 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 /// On-disk format revision. Any incompatible layout change must increment it.
 pub const CACHE_VERSION: u32 = 1;
@@ -41,6 +42,10 @@ pub const MAX_NATIVE_WORDS: usize = 16 * 1024;
 /// may store. The version is part of the identity: any emitter change that
 /// alters machine code must change this string.
 pub const TRANSLATOR_ID: &[u8] = b"xenora-dbt-portable-v3-aarch64";
+
+/// SHA-256 of [`TRANSLATOR_ID`], computed once: `current()` runs on every
+/// cache lookup, so re-hashing the identity per call was pure overhead.
+static TRANSLATOR_DIGEST: std::sync::OnceLock<[u8; DIGEST_LEN]> = std::sync::OnceLock::new();
 
 /// Build the identity for one guest image using the portable translator.
 pub fn default_identity(guest_code: &[u8]) -> CacheIdentity {
@@ -105,9 +110,14 @@ pub struct CacheLimits {
 
 impl Default for CacheLimits {
     fn default() -> Self {
+        // Sized for a real guest boot working set (tens of thousands of
+        // translated blocks at roughly 1 KiB per entry), not the toy
+        // 64-entry/8 MiB bound this replaced: at 64 entries the cache
+        // evicted on nearly every insert and could never serve a warm
+        // hit for boot code. The bound still caps total disk use.
         Self {
-            max_entries: 64,
-            max_bytes: 8 * 1024 * 1024,
+            max_entries: 262_144,
+            max_bytes: 512 * 1024 * 1024,
         }
     }
 }
@@ -189,11 +199,18 @@ impl CacheIdentity {
     }
 
     fn file_key(&self, start_rip: u64, block_limit: usize) -> u64 {
-        let mut bytes = Vec::with_capacity(HEADER_LEN + 16);
-        self.write_to(&mut bytes);
-        push_u64(&mut bytes, start_rip);
-        push_u64(&mut bytes, block_limit as u64);
-        let digest = Sha256::digest(&bytes);
+        // Allocation-free equivalent of hashing `write_to` plus the two
+        // trailing words, in the same field order: this runs on every
+        // lookup, including remembered misses during boot spin loops.
+        let mut hasher = Sha256::new();
+        hasher.update(MAGIC);
+        hasher.update(self.version.to_le_bytes());
+        hasher.update(self.architecture);
+        hasher.update(self.translator);
+        hasher.update(self.guest);
+        hasher.update(start_rip.to_le_bytes());
+        hasher.update((block_limit as u64).to_le_bytes());
+        let digest = hasher.finalize();
         u64::from_le_bytes(digest[..8].try_into().unwrap())
     }
 
@@ -208,7 +225,7 @@ impl CacheIdentity {
             || self.architecture[target.len()..]
                 .iter()
                 .any(|&byte| byte != 0)
-            || self.translator != fixed_bytes(TRANSLATOR_ID)
+            || self.translator != *TRANSLATOR_DIGEST.get_or_init(|| fixed_bytes(TRANSLATOR_ID))
         {
             return Err(CacheError::IdentityMismatch);
         }
@@ -276,6 +293,19 @@ impl CachedTranslation {
             .is_none()
         {
             return Err(CacheError::Format("source range"));
+        }
+        // Fast path: one region resolution plus one slice compare for the
+        // span when it lies in a single eligible mapping. `None` (split
+        // span, sparse/shared backing, short tail) falls back to the
+        // per-byte fetch below, preserving its exact selection/faults.
+        if let Some(matches) =
+            memory.contiguous_code_matches::<MAX_SOURCE_BYTES>(self.start_rip, &self.source)
+        {
+            return if matches {
+                Ok(())
+            } else {
+                Err(CacheError::SourceChanged)
+            };
         }
         for (offset, &byte) in self.source.iter().enumerate() {
             let address = self.start_rip.wrapping_add(offset as u64);
@@ -442,6 +472,13 @@ pub struct PersistentTranslationCache {
     limits: CacheLimits,
     stats: CacheStats,
     misses: Mutex<HashSet<u64>>,
+    /// `(entries, bytes)` from this handle's last full directory scan,
+    /// updated by every insert/invalidate through this handle. `None`
+    /// until the first insert scans once. Inserts by *other* handles
+    /// are seen at that scan or when this handle next needs eviction
+    /// room, so concurrent writers can overshoot the bound between
+    /// scans; a single guest process is the intended writer.
+    stored: Mutex<Option<(usize, u64)>>,
 }
 
 impl PersistentTranslationCache {
@@ -453,6 +490,7 @@ impl PersistentTranslationCache {
             limits,
             stats: CacheStats::default(),
             misses: Mutex::default(),
+            stored: Mutex::default(),
         })
     }
 
@@ -487,8 +525,43 @@ impl PersistentTranslationCache {
         }
     }
 
+    fn stored_totals(&self) -> Option<(usize, u64)> {
+        self.stored.lock().ok().and_then(|stored| *stored)
+    }
+
+    fn set_stored(&self, totals: (usize, u64)) {
+        if let Ok(mut stored) = self.stored.lock() {
+            *stored = Some(totals);
+        }
+    }
+
+    /// One full directory count. Called on a handle's first insert and
+    /// again only when eviction room is actually needed, instead of on
+    /// every insert (which made publishing N blocks cost N directory
+    /// scans, i.e. quadratic in the cache size).
+    fn scan_stored(&self, exclude: Option<&Path>) -> Result<(usize, u64), CacheError> {
+        let mut entries = 0usize;
+        let mut total = 0u64;
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let path = entry.path();
+            if exclude.is_some_and(|excluded| path == excluded) {
+                continue;
+            }
+            if !path.extension().is_some_and(|extension| extension == "bin") {
+                continue;
+            }
+            entries += 1;
+            total = total.saturating_add(entry.metadata()?.len());
+        }
+        Ok((entries, total))
+    }
+
     /// Store or replace one entry atomically. A partially written temporary
-    /// file from an interrupted earlier run is removed while holding the lock.
+    /// file from an interrupted earlier run is removed while holding the
+    /// lock on this handle's first insert; later inserts reuse the same
+    /// temp name after a failed write (the writes counter only advances
+    /// on success), so a failed temp is truncated by the next attempt.
     pub fn insert(
         &self,
         identity: &CacheIdentity,
@@ -496,12 +569,81 @@ impl PersistentTranslationCache {
     ) -> Result<(), CacheError> {
         identity.current()?;
         let bytes = translation.encode(identity)?;
-        let _lock = FileLock::new(&self.lock_path(), true)?;
-        self.recover_temporaries()?;
-        self.enforce_limits(bytes.len() as u64)?;
+        let incoming = bytes.len() as u64;
+        if incoming > self.limits.max_bytes || self.limits.max_entries == 0 {
+            return Err(CacheError::StorageBound);
+        }
         let key = identity.file_key(translation.start_rip, translation.block_limit);
-        self.forget_miss(key);
         let final_path = self.entry_path(key);
+        let _lock = FileLock::new(&self.lock_path(), true)?;
+        if self.stored_totals().is_none() {
+            self.recover_temporaries()?;
+            let scanned = self.scan_stored(None)?;
+            self.set_stored(scanned);
+        }
+        self.forget_miss(key);
+        // Totals excluding the entry being replaced, so replacing an
+        // entry at the limit does not evict an unrelated one.
+        let existing = fs::metadata(&final_path).ok();
+        let (mut base_entries, mut base_bytes) = match (self.stored_totals(), &existing) {
+            (Some((entries, total)), Some(meta)) => {
+                (entries.saturating_sub(1), total.saturating_sub(meta.len()))
+            }
+            (Some(totals), None) => totals,
+            // Unreachable: totals were just initialized above. Treat an
+            // unreadable counter lock as an empty base and let the
+            // eviction scan below re-derive accurate totals.
+            (None, _) => (0, 0),
+        };
+        if base_entries.saturating_add(1) > self.limits.max_entries
+            || base_bytes.saturating_add(incoming) > self.limits.max_bytes
+        {
+            // Eviction is the only remaining full scan: re-derive totals
+            // excluding the replaced entry, then remove oldest-written
+            // entries first (file mtime, name as tiebreak). This replaces
+            // the previous name-ordered eviction, which was effectively
+            // random by content hash. Reads do not refresh mtimes, so
+            // this is FIFO by write time, not true LRU.
+            let scanned = self.scan_stored(Some(&final_path))?;
+            base_entries = scanned.0;
+            base_bytes = scanned.1;
+            let mut candidates: Vec<(SystemTime, String, u64, PathBuf)> = Vec::new();
+            for entry in fs::read_dir(&self.root)? {
+                let entry = entry?;
+                let path = entry.path();
+                if path == final_path {
+                    continue;
+                }
+                if !path.extension().is_some_and(|extension| extension == "bin") {
+                    continue;
+                }
+                let metadata = entry.metadata()?;
+                candidates.push((
+                    metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                    entry.file_name().to_string_lossy().into_owned(),
+                    metadata.len(),
+                    path,
+                ));
+            }
+            candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let mut candidates = candidates.into_iter();
+            while base_entries.saturating_add(1) > self.limits.max_entries
+                || base_bytes.saturating_add(incoming) > self.limits.max_bytes
+            {
+                let Some((_, _, length, path)) = candidates.next() else {
+                    break;
+                };
+                fs::remove_file(&path)?;
+                base_entries = base_entries.saturating_sub(1);
+                base_bytes = base_bytes.saturating_sub(length);
+                self.stats.evictions.fetch_add(1, Ordering::Relaxed);
+            }
+            if base_entries.saturating_add(1) > self.limits.max_entries
+                || base_bytes.saturating_add(incoming) > self.limits.max_bytes
+            {
+                return Err(CacheError::StorageBound);
+            }
+        }
         let temporary = self.root.join(format!(
             ".tmp-{key:016x}-{}-{}",
             std::process::id(),
@@ -514,6 +656,10 @@ impl PersistentTranslationCache {
         }
         fs::rename(&temporary, &final_path)?;
         File::open(&self.root)?.sync_all()?;
+        self.set_stored((
+            base_entries.saturating_add(1),
+            base_bytes.saturating_add(incoming),
+        ));
         self.stats.writes.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -587,8 +733,15 @@ impl PersistentTranslationCache {
         let key = identity.file_key(start_rip, block_limit);
         self.forget_miss(key);
         let path = self.entry_path(key);
+        let removed_len = fs::metadata(&path).map(|meta| meta.len()).ok();
         match fs::remove_file(&path) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if let (Some(length), Some((entries, total))) = (removed_len, self.stored_totals())
+                {
+                    self.set_stored((entries.saturating_sub(1), total.saturating_sub(length)));
+                }
+                Ok(())
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
         }
@@ -602,37 +755,6 @@ impl PersistentTranslationCache {
             if name.starts_with(".tmp-") {
                 fs::remove_file(entry.path())?;
             }
-        }
-        Ok(())
-    }
-
-    fn enforce_limits(&self, incoming: u64) -> Result<(), CacheError> {
-        let mut entries = Vec::new();
-        let mut total = 0u64;
-        for entry in fs::read_dir(&self.root)? {
-            let entry = entry?;
-            if !entry
-                .path()
-                .extension()
-                .is_some_and(|extension| extension == "bin")
-            {
-                continue;
-            }
-            let length = entry.metadata()?.len();
-            total = total.saturating_add(length);
-            entries.push((entry.file_name(), length, entry.path()));
-        }
-        while (!entries.is_empty() && total.saturating_add(incoming) > self.limits.max_bytes)
-            || entries.len() >= self.limits.max_entries
-        {
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-            let removed = entries.remove(0);
-            fs::remove_file(&removed.2)?;
-            total = total.saturating_sub(removed.1);
-            self.stats.evictions.fetch_add(1, Ordering::Relaxed);
-        }
-        if total.saturating_add(incoming) > self.limits.max_bytes {
-            return Err(CacheError::StorageBound);
         }
         Ok(())
     }
@@ -1012,6 +1134,27 @@ mod tests {
                     .is_some_and(|e| e == "bin"))
                 .count(),
             2
+        );
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn replacing_the_only_entry_at_the_limit_evicts_nothing() {
+        let path = root("replace-at-limit");
+        let limits = CacheLimits {
+            max_entries: 1,
+            max_bytes: u64::MAX,
+        };
+        let cache = PersistentTranslationCache::open(&path, limits).unwrap();
+        let identity = identity();
+        cache.insert(&identity, &nop_translation(0x1000)).unwrap();
+        cache.insert(&identity, &nop_translation(0x1000)).unwrap();
+        assert_eq!(cache.stats().evictions(), 0);
+        assert_eq!(
+            cache
+                .lookup(&identity, 0x1000, 16, &nop_memory(0x1000))
+                .unwrap(),
+            Some(nop_translation(0x1000))
         );
         fs::remove_dir_all(path).unwrap();
     }

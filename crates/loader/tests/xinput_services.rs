@@ -94,8 +94,15 @@ fn a_pad(buttons: u16) -> XInputControllerState {
 #[test]
 fn disconnected_slots_refuse_and_bad_arguments_are_rejected() {
     let mut harness = harness();
+    // Slot 0 is the one exception: reading it with nothing
+    // published adopts the neutral fallback stand-in, so it
+    // reports a connected zeroed pad instead of refusing.
+    assert_eq!(invoke(&mut harness, "XInputGetState", 0, OUTPUT, 0), 0);
+    let bytes = read(&harness, OUTPUT, 16);
+    assert_eq!(&bytes[4..], &[0u8; 12], "neutral fallback pad state");
+    // Slots 1..3 have no fallback and refuse.
     assert_eq!(
-        invoke(&mut harness, "XInputGetState", 0, OUTPUT, 0),
+        invoke(&mut harness, "XInputGetState", 1, OUTPUT, 0),
         ERROR_DEVICE_NOT_CONNECTED
     );
     assert_eq!(
@@ -106,12 +113,14 @@ fn disconnected_slots_refuse_and_bad_arguments_are_rejected() {
         invoke(&mut harness, "XInputGetState", 0, 0, 0),
         ERROR_BAD_ARGUMENTS
     );
+    // Vibration/capabilities refusal is exercised on slot 1, which
+    // no fallback adoption ever connected.
     assert_eq!(
-        invoke(&mut harness, "XInputSetState", 0, INPUT, 0),
+        invoke(&mut harness, "XInputSetState", 1, INPUT, 0),
         ERROR_DEVICE_NOT_CONNECTED
     );
     assert_eq!(
-        invoke(&mut harness, "XInputGetCapabilities", 0, 0, OUTPUT),
+        invoke(&mut harness, "XInputGetCapabilities", 1, 0, OUTPUT),
         ERROR_DEVICE_NOT_CONNECTED
     );
 }

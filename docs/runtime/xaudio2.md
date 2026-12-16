@@ -85,18 +85,24 @@ Public sources: [buffer layout](https://learn.microsoft.com/en-us/windows/win32/
 ## Voices and deferred operations
 
 An engine has one mastering voice and supports bounded source and submix
-voice tables. Mastering formats support mono, stereo and 5.1 at 44.1 or 48 kHz.
-Submix input rates are multiples of 100 Hz in the documented rate range.
-Xenora bounds an engine to 256 sources, 64 submixes and 32 sends per voice.
-Sources can send to submixes or the mastering voice. Submix sends must point
-to a later processing stage or the mastering voice. All destinations of a
-voice must belong to its engine and have the same input sample rate. Active
-sends keep their destination alive. Effects and send filters are unsupported.
-Source voices accept the documented `XAUDIO2_VOICE_NOPITCH` and
-`XAUDIO2_VOICE_NOSRC` creation flags, record them, and report them through
-`GetVoiceDetails`; the mixer still sample-rate-converts a `NOSRC` voice, so
-the flag changes no audible routing here. `XAUDIO2_VOICE_USEFILTER` and
-`XAUDIO2_VOICE_MUSIC` creation remain explicit refusals. A voice callback
+voice tables. Mastering and submix formats accept any channel count up to
+the documented 64-channel maximum and any rate in the documented range; a
+mastering request with zero channels or a zero rate maps to stereo at
+48 kHz. Engine, mastering and submix creation flags (Xbox and non-Xbox
+alike) and effect chains are recorded no-ops, as the reference
+implementations ignore them. Xenora bounds an engine to 256 sources, 64
+submixes and 32 sends per voice. Sources can send to submixes or the
+mastering voice. Submix sends must point to a later processing stage or
+the mastering voice. All destinations of a voice must belong to its engine
+and have the same input sample rate. Active sends keep their destination
+alive. No effect or filter is modelled, but the effect-chain and
+effect/filter setters answer `S_OK` as no-ops on a live voice with a
+readable record, again as the reference implementations do. Source voices
+accept the documented `XAUDIO2_VOICE_NOPITCH`, `XAUDIO2_VOICE_NOSRC` and
+`XAUDIO2_VOICE_USEFILTER` creation flags, record them, and report them
+through `GetVoiceDetails`; the mixer still sample-rate-converts a `NOSRC`
+voice and applies no filter, so those flags change no audible routing
+here. `XAUDIO2_VOICE_MUSIC` creation remains an explicit refusal. A voice callback
 object is checked for a readable object and vtable at creation; event slots
 the guest leaves unfilled are skipped at dispatch instead of refusing the
 voice, so a refill-only streaming callback (the movie-sound shape) plays.
@@ -131,10 +137,14 @@ Public sources: [operation sets](https://learn.microsoft.com/en-us/windows/win32
 
 ## Formats and queued buffers
 
-The supported linear formats are PCM16, packed PCM24 and finite IEEE float32
-in mono, stereo or six-channel 5.1, at source rates from 1,000 to 200,000 Hz.
-Canonical WAVEFORMATEXTENSIBLE PCM and float forms are accepted, with matching
-valid-bit counts and implicit or canonical channel masks. The Microsoft RIFF
+The supported linear formats are PCM8, PCM16, packed PCM24, PCM32 and finite
+IEEE float32 at any channel count up to the documented 64-channel maximum,
+at source rates from 1,000 to 200,000 Hz. The frame stride is derived from
+the channel count and bit depth; a guest block alignment or average byte
+rate that disagrees with the derived values is ignored, as the reference
+implementations ignore them. WAVEFORMATEXTENSIBLE PCM and float forms are
+accepted at their container bit width; the valid-bit count and speaker
+mask are ignored. The Microsoft RIFF
 ADPCM subset supports mono and stereo blocks with the seven standard
 predictors and 32–512 samples per block. A terminal partial block must include
 its complete per-channel header. The decoder reads only submitted bytes,
@@ -147,8 +157,14 @@ checked for structural allocation and range bounds before explicit refusal.
 No XMA codec or proprietary DSP is implemented.
 
 The model checks buffer lengths, alignment, offset overflow, play/loop
-regions, flags and the 64-buffer queue limit. Compressed-buffer regions are
-translated from aligned blocks to decoded frame positions. The guest owns
+regions, flags and the 64-buffer queue limit (a submission past the limit
+is refused with `XAUDIO2_E_INVALID_CALL`, counted and logged at the loader
+boundary). A zero-byte buffer is accepted: it enqueues, completes when the
+voice reaches it, and reports a stream end when its end-of-stream flag is
+set. A play length of zero plays from `PlayBegin` to the end of the
+buffer. Loop fields on a buffer with a zero loop count are ignored.
+Compressed-buffer regions are translated from aligned blocks to decoded
+frame positions. The guest owns
 audio payload bytes until the buffer completes or the voice stops or is
 destroyed. The loader validates the entire readable range on submission;
 the mixer obtains the required bytes through `GuestMemory` during rendering.

@@ -14,7 +14,7 @@ use crate::memory::GuestMemory;
 use crate::runtime::Call;
 use crate::services::ServicesState;
 use xenora_xaudio2::VoiceId;
-use xenora_xaudio2::hresult::{E_INVALIDARG, E_NOTIMPL, E_POINTER, S_OK, XAUDIO2_E_INVALID_CALL};
+use xenora_xaudio2::hresult::{E_INVALIDARG, E_POINTER, S_OK, XAUDIO2_E_INVALID_CALL};
 
 /// The voice methods the source voice and the mastering voice share.
 pub(crate) const VOICE_METHODS: [(&str, Method); 19] = [
@@ -109,8 +109,9 @@ const EFFECT_STATE_SIZE: usize = 4;
 /// Resolves the voice a call names, or reports the invalid call instead of
 /// answering for a voice the guest no longer owns. Effects and filters are
 /// not modelled (see `docs/runtime/xaudio2.md`), so every well-formed call
-/// below still ends in E_NOTIMPL; this keeps a stale or destroyed voice
-/// from being masked by that refusal.
+/// below is accepted as a recorded no-op (S_OK) exactly as the reference
+/// implementations answer their effect and filter setters; this keeps a
+/// stale or destroyed voice from being masked by that acceptance.
 fn live_voice(audio: &mut XAudio2, rcx: u64) -> Option<VoiceId> {
     let voice = audio.any_voice_of(rcx);
     if voice.is_none() {
@@ -122,12 +123,6 @@ fn live_voice(audio: &mut XAudio2, rcx: u64) -> Option<VoiceId> {
 /// Whether a guest range of the given length is mapped and readable.
 fn readable(memory: &GuestMemory, pointer: u64, length: usize) -> bool {
     pointer != 0 && memory.can_read(pointer, length)
-}
-
-/// Reports E_NOTIMPL for a well-formed effect or filter request.
-fn not_implemented(audio: &mut XAudio2) -> u64 {
-    audio.diagnostics.not_implemented += 1;
-    E_NOTIMPL as u64
 }
 
 /// Reports E_POINTER for a null or unreadable guest structure.
@@ -158,7 +153,7 @@ fn set_effect_chain(
     if args.rdx != 0 && !readable(memory, args.rdx, EFFECT_CHAIN_SIZE) {
         return Ok(bad_pointer(&mut audio));
     }
-    Ok(not_implemented(&mut audio))
+    Ok(S_OK as u64)
 }
 
 /// IXAudio2Voice::EnableEffect.
@@ -172,7 +167,7 @@ fn enable_effect(
     let Some(_voice) = live_voice(&mut audio, args.rcx) else {
         return Ok(XAUDIO2_E_INVALID_CALL as u64);
     };
-    Ok(not_implemented(&mut audio))
+    Ok(S_OK as u64)
 }
 
 /// IXAudio2Voice::DisableEffect.
@@ -186,7 +181,7 @@ fn disable_effect(
     let Some(_voice) = live_voice(&mut audio, args.rcx) else {
         return Ok(XAUDIO2_E_INVALID_CALL as u64);
     };
-    Ok(not_implemented(&mut audio))
+    Ok(S_OK as u64)
 }
 
 /// IXAudio2Voice::GetEffectState.
@@ -229,13 +224,14 @@ fn set_effect_parameters(
     if args.r8 == 0 || size == 0 || !memory.can_read(args.r8, size) {
         return Ok(bad_pointer(&mut audio));
     }
-    Ok(not_implemented(&mut audio))
+    Ok(S_OK as u64)
 }
 
 /// IXAudio2Voice::GetEffectParameters.
 ///
-/// The HRESULT form of the getter is not modelled either: Xenora voices
-/// have no effects to report parameters for, and no parameters are written.
+/// The HRESULT form of the getter answers S_OK as a no-op, as the
+/// reference implementations do: Xenora voices have no effects to
+/// report parameters for, and no parameters are written.
 fn get_effect_parameters(
     state: &ServicesState,
     memory: &mut GuestMemory,
@@ -250,14 +246,14 @@ fn get_effect_parameters(
     if args.r8 == 0 || size == 0 || !memory.can_read(args.r8, size) {
         return Ok(bad_pointer(&mut audio));
     }
-    Ok(not_implemented(&mut audio))
+    Ok(S_OK as u64)
 }
 
 /// IXAudio2Voice::SetFilterParameters.
 ///
-/// Fails in XAudio2 unless the voice was created with the use-filter flag,
-/// which Xenora creation refuses; a readable record still reports the
-/// honest E_NOTIMPL rather than pretending a filter was applied.
+/// Creation accepts the use-filter flag as a recorded no-op, and this
+/// setter answers S_OK the same way: a readable record is accepted and
+/// no filter is applied, matching the reference implementations.
 fn set_filter_parameters(
     state: &ServicesState,
     memory: &mut GuestMemory,
@@ -271,7 +267,7 @@ fn set_filter_parameters(
     if !readable(memory, args.rdx, FILTER_PARAMETERS_SIZE) {
         return Ok(bad_pointer(&mut audio));
     }
-    Ok(not_implemented(&mut audio))
+    Ok(S_OK as u64)
 }
 
 /// IXAudio2Voice::GetFilterParameters.
@@ -297,7 +293,8 @@ fn get_filter_parameters(
 /// IXAudio2Voice::SetOutputFilterParameters.
 ///
 /// The destination voice is the second argument and the parameter record
-/// the third; both are validated before the unmodelled filter is refused.
+/// the third; both are validated before the unmodelled filter call is
+/// accepted as a no-op.
 fn set_output_filter_parameters(
     state: &ServicesState,
     memory: &mut GuestMemory,
@@ -314,7 +311,7 @@ fn set_output_filter_parameters(
     if !readable(memory, args.r8, FILTER_PARAMETERS_SIZE) {
         return Ok(bad_pointer(&mut audio));
     }
-    Ok(not_implemented(&mut audio))
+    Ok(S_OK as u64)
 }
 
 /// IXAudio2Voice::GetOutputFilterParameters.
@@ -621,7 +618,7 @@ mod effect_filter_tests {
     }
 
     #[test]
-    fn effect_and_filter_setters_validate_voice_then_pointer_then_refuse() {
+    fn effect_and_filter_setters_validate_voice_then_pointer_then_accept() {
         let (state, mut memory, cpu) = setup();
         // Unknown voice: the invalid call, not the unmodelled feature.
         for result in [
@@ -654,9 +651,12 @@ mod effect_filter_tests {
             .unwrap(),
             XAUDIO2_E_INVALID_CALL as u64
         );
-        // Well-formed requests on a live voice: the honest refusal.
+        // Well-formed requests on a live voice: recorded no-ops that
+        // answer S_OK, like the reference implementations, and count
+        // no refusal.
         for result in [
             enable_effect(&state, &mut memory, &args(VOICE, 0, 0, 0), &cpu),
+            disable_effect(&state, &mut memory, &args(VOICE, 0, 0, 0), &cpu),
             set_filter_parameters(&state, &mut memory, &args(VOICE, SCRATCH, 0, 0), &cpu),
             set_effect_parameters(&state, &mut memory, &args(VOICE, 0, SCRATCH, 4), &cpu),
             set_effect_chain(&state, &mut memory, &args(VOICE, 0, 0, 0), &cpu),
@@ -667,10 +667,10 @@ mod effect_filter_tests {
                 &cpu,
             ),
         ] {
-            assert_eq!(result.unwrap(), E_NOTIMPL as u64);
+            assert_eq!(result.unwrap(), S_OK as u64);
         }
         let diagnostics = state.xaudio2().diagnostics;
-        assert_eq!(diagnostics.not_implemented, 5);
+        assert_eq!(diagnostics.not_implemented, 0);
         assert_eq!(diagnostics.pointer, 3);
         assert_eq!(diagnostics.invalid_call, 4);
     }

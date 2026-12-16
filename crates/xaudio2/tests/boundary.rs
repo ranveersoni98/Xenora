@@ -231,7 +231,7 @@ fn pcm_does_not_require_the_waveformatex_extension_size() {
 
 #[test]
 fn malformed_wave_formats_are_invalid_arguments() {
-    let bad: [(&str, [u8; 18]); 9] = [
+    let bad: [(&str, [u8; 18]); 7] = [
         ("zero channels", wave(1, 0, 48_000, 0, 0, 16)),
         (
             "too many channels",
@@ -242,8 +242,6 @@ fn malformed_wave_formats_are_invalid_arguments() {
             "rate above maximum",
             wave(1, 2, 200_001, 200_001 * 4, 4, 16),
         ),
-        ("block align", wave(1, 2, 48_000, 48_000 * 4, 3, 16)),
-        ("byte rate", wave(1, 2, 48_000, 48_000 * 4 + 1, 4, 16)),
         ("pcm bits 0", wave(1, 2, 48_000, 0, 0, 0)),
         ("pcm bits 12", wave(1, 2, 48_000, 48_000 * 3, 3, 12)),
         ("float bits 16", wave(3, 2, 48_000, 48_000 * 4, 4, 16)),
@@ -262,18 +260,26 @@ fn malformed_wave_formats_are_invalid_arguments() {
 }
 
 #[test]
-fn valid_but_unsupported_formats_are_not_implemented() {
-    // 8-bit and 32-bit PCM are supported (see the decode vectors in
-    // `format.rs`); the remaining modelled refusal here is a channel
-    // count outside the 1/2/6 layouts the mixer maps.
-    let unsupported: [(&str, [u8; 18]); 1] = [("three channels", pcm16(3, 48_000))];
-    for (name, bytes) in unsupported {
-        assert!(
-            matches!(WaveFormat::parse(&bytes), Err(Error::NotImplemented(_))),
-            "{name}: {:?}",
-            WaveFormat::parse(&bytes)
-        );
+fn linear_formats_accept_any_channel_count_and_derive_their_stride() {
+    // Channel counts outside the old 1/2/6 set parse for the linear
+    // encodings, bounded only by the documented 64-channel maximum
+    // (the malformed-header test above keeps refusing 65).
+    for channels in [3u16, 4, 5, 7, 8, 64] {
+        let format = WaveFormat::parse(&pcm16(channels, 48_000)).unwrap();
+        assert_eq!(format.channels, channels);
+        assert_eq!(format.block_align, channels * 2);
     }
+    // A guest block align or average byte rate that disagrees with the
+    // derived stride no longer refuses the header: the stride the
+    // model stores (and decodes with) is channels * bits / 8.
+    let format = WaveFormat::parse(&wave(1, 2, 48_000, 123_45, 999, 16)).unwrap();
+    assert_eq!(format.format, SampleFormat::Pcm16);
+    assert_eq!(format.block_align, 4);
+    let format = WaveFormat::parse(&wave(1, 2, 48_000, 0, 0, 16)).unwrap();
+    assert_eq!(format.block_align, 4);
+    let format = WaveFormat::parse(&wave(3, 1, 44_100, 1, 7, 32)).unwrap();
+    assert_eq!(format.format, SampleFormat::Float32);
+    assert_eq!(format.block_align, 4);
 }
 
 fn extensible(tag: u32, channels: u16, rate: u32, bits: u16, mask: u32) -> Vec<u8> {
@@ -329,38 +335,34 @@ fn canonical_extensible_formats_use_full_container_precision() {
 }
 
 #[test]
-fn extensible_rejects_malformed_counts_and_unsupported_subtypes_or_layouts() {
+fn extensible_ignores_valid_bits_and_mask_but_keeps_subtype_checks() {
     let header = extensible(1, 2, 48_000, 24, 3);
+    // The extension size stays structural: a wrong cbSize is refused
+    // before any extension byte is read.
     let mut changed = header.clone();
     changed[16..18].copy_from_slice(&21u16.to_le_bytes());
     assert!(matches!(
         WaveFormat::parse(&changed),
         Err(Error::InvalidArg(_))
     ));
-    let mut changed = header.clone();
-    changed[18..20].copy_from_slice(&25u16.to_le_bytes());
-    assert!(matches!(
-        WaveFormat::parse(&changed),
-        Err(Error::InvalidArg(_))
-    ));
-    let mut changed = header.clone();
-    changed[18..20].copy_from_slice(&20u16.to_le_bytes());
-    assert!(matches!(
-        WaveFormat::parse(&changed),
-        Err(Error::NotImplemented(_))
-    ));
-    let mut changed = header.clone();
-    changed[20..24].copy_from_slice(&7u32.to_le_bytes());
-    assert!(matches!(
-        WaveFormat::parse(&changed),
-        Err(Error::InvalidArg(_))
-    ));
-    let mut changed = header.clone();
-    changed[20..24].copy_from_slice(&9u32.to_le_bytes());
-    assert!(matches!(
-        WaveFormat::parse(&changed),
-        Err(Error::NotImplemented(_))
-    ));
+    // Valid bits above, below, or absent beside the container width
+    // no longer refuse the header: the container width is the sample
+    // width, as the reference implementations decode it.
+    for valid_bits in [0u16, 20, 25] {
+        let mut changed = header.clone();
+        changed[18..20].copy_from_slice(&valid_bits.to_le_bytes());
+        let format = WaveFormat::parse(&changed).unwrap();
+        assert_eq!(format.format, SampleFormat::Pcm24);
+        assert_eq!(format.block_align, 6);
+    }
+    // A channel mask whose popcount disagrees with the channel count,
+    // or that names a non-canonical layout, is likewise ignored.
+    for mask in [0u32, 7, 9, 0xffff_ffff] {
+        let mut changed = header.clone();
+        changed[20..24].copy_from_slice(&mask.to_le_bytes());
+        assert!(WaveFormat::parse(&changed).is_ok(), "mask {mask:#x}");
+    }
+    // The subtype GUID tag and tail still gate the format.
     let mut changed = header.clone();
     changed[24..28].copy_from_slice(&0x10001u32.to_le_bytes());
     assert!(matches!(
@@ -636,10 +638,11 @@ fn adpcm_queue_counts_decoded_frames_and_rejects_incomplete_headers() {
 #[test]
 fn engine_and_mastering_voice_creation_rules() {
     let mut rt = Runtime::new();
-    assert!(
-        matches!(rt.create_engine(1, 1), Err(Error::NotImplemented(_))),
-        "debug engine flag"
-    );
+    // A non-Xbox engine flag (the desktop debug-engine bit) is
+    // recorded as a no-op, like the Xbox bits below: refusing it
+    // would fail a sound-system open over a flag Xenora does not
+    // model either way.
+    assert!(rt.create_engine(1, 1).is_ok(), "debug engine flag");
     // A console sound library opens its engine with the Xbox
     // no-SHAPE bit set (a movie-sound DLL passes exactly 0x0400 with
     // processor 1); accepting it must not fail the open.
@@ -664,24 +667,45 @@ fn engine_and_mastering_voice_creation_rules() {
         rt.create_source_voice(engine, &format, 0, 2.0, 0, 0, 0),
         Err(Error::InvalidCall(_))
     ));
-    for (args, expect_ok) in [
-        ((3u32, 48_000u32, 0u32, 0u64, 0u64), false), // three channels
-        ((2, 22_050, 0, 0, 0), false),                // rate not a multiple of 100
-        ((2, 200_100, 0, 0, 0), false),               // rate above the maximum
-        ((2, 48_000, 1, 0, 0), false),                // flags
-        ((2, 48_000, 0, 0, 0x1000), false),           // effect chain stays refused
+    // Zero channels/rate map to the device defaults (stereo, 48 kHz);
+    // any other channel count inside the documented maximum and any
+    // rate inside the documented range (multiple of 100 or not) is
+    // accepted, with creation flags, a nonzero device id and a
+    // nonzero effect chain all recorded as no-ops.
+    for (channels, rate) in [
+        (0u32, 0u32),
+        (3, 48_000),
+        (2, 22_050),
+        (8, 44_100),
+        (1, 1_000),
+        (6, 200_000),
     ] {
-        let (channels, rate, flags, device, effects) = args;
-        let result = rt.create_mastering_voice(engine, channels, rate, flags, device, effects, 6);
-        assert_eq!(result.is_ok(), expect_ok, "{args:?}: {result:?}");
-        assert!(matches!(
-            result,
-            Err(Error::NotImplemented(_)) | Err(Error::InvalidArg(_))
-        ));
+        let mut fresh = Runtime::new();
+        let fresh_engine = fresh.create_engine(0, 1).unwrap();
+        let master = fresh
+            .create_mastering_voice(fresh_engine, channels, rate, 1, 0x1000, 0x1000, 6)
+            .unwrap();
+        let expected = (
+            if channels == 0 { 2 } else { channels },
+            if rate == 0 { 48_000 } else { rate },
+        );
+        assert_eq!(fresh.mastering_format(master).unwrap(), expected);
+    }
+    // Rates and channel counts outside the documented bounds stay
+    // refused as invalid arguments.
+    for (channels, rate) in [(65u32, 48_000u32), (2, 999), (2, 200_100)] {
+        let mut fresh = Runtime::new();
+        let fresh_engine = fresh.create_engine(0, 1).unwrap();
+        assert!(
+            matches!(
+                fresh.create_mastering_voice(fresh_engine, channels, rate, 0, 0, 0, 6),
+                Err(Error::InvalidArg(_))
+            ),
+            "channels={channels} rate={rate}"
+        );
     }
     // A nonzero device id is accepted and ignored (one synthetic output
-    // device) and any valid multiple-of-100 mastering rate is accepted
-    // (the mixer resamples); effect chains above stay refused.
+    // device).
     let master = rt
         .create_mastering_voice(engine, 2, 32_000, 0, 0x1000, 0, 6)
         .unwrap();
@@ -739,13 +763,17 @@ fn source_voice_creation_validates_every_argument() {
         XAUDIO2_VOICE_NOPITCH
     );
     rt.destroy_voice(voice).unwrap();
-    assert!(
-        matches!(
-            rt.create_source_voice(engine, &f, XAUDIO2_VOICE_USEFILTER, 2.0, 0, 0, 0),
-            Err(Error::NotImplemented(_))
-        ),
-        "filter flag stays an honest refusal"
+    // The filter flag is accepted and recorded like NOPITCH/NOSRC: no
+    // filter is modelled, but refusing it fails a voice creation a
+    // movie-sound open depends on.
+    let voice = rt
+        .create_source_voice(engine, &f, XAUDIO2_VOICE_USEFILTER, 2.0, 0, 0, 0)
+        .unwrap();
+    assert_eq!(
+        rt.voice_creation_flags(voice).unwrap(),
+        XAUDIO2_VOICE_USEFILTER
     );
+    rt.destroy_voice(voice).unwrap();
     assert!(
         matches!(
             rt.create_source_voice(engine, &f, XAUDIO2_VOICE_MUSIC, 2.0, 0, 0, 0),
@@ -760,27 +788,16 @@ fn source_voice_creation_validates_every_argument() {
         ),
         "unknown flag bit"
     );
-    assert!(
-        matches!(
-            rt.create_source_voice(engine, &f, 0, 2.0, 0x10, 0, 0),
-            Err(Error::NotImplemented(_))
-        ),
-        "callback until #888 PR 3"
-    );
-    assert!(
-        matches!(
-            rt.create_source_voice(engine, &f, 0, 2.0, 0, 0x10, 0),
-            Err(Error::NotImplemented(_))
-        ),
-        "send list"
-    );
-    assert!(
-        matches!(
-            rt.create_source_voice(engine, &f, 0, 2.0, 0, 0, 0x10),
-            Err(Error::NotImplemented(_))
-        ),
-        "effect chain"
-    );
+    // The core accepts and ignores a callback pointer, a send list and
+    // an effect chain: the loader layer translates the callback and
+    // the sends itself (passing zeroes here) and no effect is
+    // modelled, so none of them refuses the voice.
+    for (callback, sends, chain) in [(0x10u64, 0u64, 0u64), (0, 0x10, 0), (0, 0, 0x10)] {
+        let voice = rt
+            .create_source_voice(engine, &f, 0, 2.0, callback, sends, chain)
+            .unwrap();
+        rt.destroy_voice(voice).unwrap();
+    }
     for ratio in [0.0f32, -1.0, 1.0 / 2048.0, 1024.5, f32::NAN, f32::INFINITY] {
         assert!(
             matches!(
@@ -794,6 +811,25 @@ fn source_voice_creation_validates_every_argument() {
         rt.create_source_voice(engine, &f, 0, ratio, 0, 0, 0)
             .unwrap();
     }
+}
+
+#[test]
+fn submix_creation_accepts_flags_and_any_bounded_layout() {
+    let mut rt = Runtime::new();
+    let engine = rt.create_engine(0, 1).unwrap();
+    rt.create_mastering_voice(engine, 0, 0, 0, 0, 0, 6).unwrap();
+    // Non-Xbox flags, a four-channel layout and a rate that is not a
+    // multiple of 100 are all accepted as recorded no-ops / formats.
+    let submix = rt.create_submix_voice(engine, 4, 22_050, 1, 0).unwrap();
+    assert_eq!(rt.voice_format(submix).unwrap(), (4, 22_050));
+    assert!(matches!(
+        rt.create_submix_voice(engine, 65, 48_000, 0, 0),
+        Err(Error::InvalidArg(_))
+    ));
+    assert!(matches!(
+        rt.create_submix_voice(engine, 2, 999, 0, 0),
+        Err(Error::InvalidArg(_))
+    ));
 }
 
 #[test]
@@ -873,26 +909,13 @@ type SubmitCase = (&'static str, BufferDesc, fn(&Error) -> bool);
 #[test]
 fn submit_validates_the_buffer_against_the_voice_format() {
     let (mut rt, voice) = started_voice(); // 4-byte frames, 100 frames below
-    let cases: [SubmitCase; 12] = [
-        ("zero bytes", buffer(0, (0, 0), (0, 0, 0), 1), |e| {
-            matches!(e, Error::InvalidArg(_))
-        }),
+    let cases: [SubmitCase; 9] = [
         ("partial frame", buffer(402, (0, 0), (0, 0, 0), 1), |e| {
             matches!(e, Error::InvalidArg(_))
         }),
         (
             "play beyond end",
             buffer(400, (90, 11), (0, 0, 0), 1),
-            |e| matches!(e, Error::InvalidArg(_)),
-        ),
-        (
-            "whole buffer needs begin 0",
-            buffer(400, (5, 0), (0, 0, 0), 1),
-            |e| matches!(e, Error::InvalidArg(_)),
-        ),
-        (
-            "loop region without count",
-            buffer(400, (0, 0), (10, 10, 0), 1),
             |e| matches!(e, Error::InvalidArg(_)),
         ),
         (
@@ -956,6 +979,78 @@ fn submit_validates_the_buffer_against_the_voice_format() {
     // A loop region may begin before the play region if it ends inside it.
     rt.submit_source_buffer(voice, &buffer(400, (20, 50), (10, 30, 1), 1), 0)
         .unwrap();
+}
+
+#[test]
+fn zero_byte_buffers_enqueue_and_complete_with_stream_end() {
+    let (mut rt, voice) = started_voice();
+    // A zero-byte buffer with a null address and the end-of-stream
+    // flag enqueues like any other buffer, then completes at once:
+    // start, end and stream-end events, and no samples played.
+    let desc = BufferDesc {
+        flags: XAUDIO2_END_OF_STREAM,
+        audio_data: 0,
+        ..buffer(0, (0, 0), (0, 0, 0), 7)
+    };
+    rt.submit_source_buffer(voice, &desc, 0).unwrap();
+    assert_eq!(rt.state(voice, 0).unwrap().buffers_queued, 1);
+    assert_eq!(
+        rt.consume(voice, 16).unwrap(),
+        vec![
+            Event::BufferStart { context: 7 },
+            Event::BufferEnd { context: 7 },
+            Event::StreamEnd,
+        ]
+    );
+    assert_eq!(rt.state(voice, 0).unwrap().buffers_queued, 0);
+    assert_eq!(rt.state(voice, 0).unwrap().samples_played, 0);
+    // Without the flag a zero-byte buffer still enqueues and ends,
+    // with no stream end.
+    rt.submit_source_buffer(voice, &buffer(0, (0, 0), (0, 0, 0), 8), 0)
+        .unwrap();
+    assert_eq!(
+        rt.consume(voice, 16).unwrap(),
+        vec![
+            Event::BufferStart { context: 8 },
+            Event::BufferEnd { context: 8 },
+        ]
+    );
+}
+
+#[test]
+fn play_length_zero_plays_from_play_begin_to_the_buffer_end() {
+    let (mut rt, voice) = started_voice(); // 100 frames of 4 bytes below
+    rt.submit_source_buffer(voice, &buffer(400, (90, 0), (0, 0, 0), 3), 0)
+        .unwrap();
+    let events = rt.consume(voice, 1_000).unwrap();
+    assert_eq!(
+        events,
+        vec![
+            Event::BufferStart { context: 3 },
+            Event::BufferEnd { context: 3 },
+        ]
+    );
+    // Only the frames from play_begin to the end played.
+    assert_eq!(rt.state(voice, 0).unwrap().samples_played, 10);
+    assert_eq!(rt.state(voice, 0).unwrap().buffers_queued, 0);
+}
+
+#[test]
+fn loop_fields_are_ignored_without_a_loop_count() {
+    let (mut rt, voice) = started_voice();
+    // Stale loop_begin/loop_length with loop_count 0 no longer refuse
+    // the submission, and no loop events are produced.
+    rt.submit_source_buffer(voice, &buffer(400, (0, 0), (10, 10, 0), 4), 0)
+        .unwrap();
+    let events = rt.consume(voice, 1_000).unwrap();
+    assert_eq!(
+        events,
+        vec![
+            Event::BufferStart { context: 4 },
+            Event::BufferEnd { context: 4 },
+        ]
+    );
+    assert_eq!(rt.state(voice, 0).unwrap().samples_played, 100);
 }
 
 #[test]

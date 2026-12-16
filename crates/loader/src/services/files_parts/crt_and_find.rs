@@ -108,6 +108,13 @@ pub(super) fn crt_findnext_typed(
 ) -> Result<u64, ExitReason> {
     let error = {
         let mut objects = state.objects.lock().expect("guest object state");
+        let directory = match objects.handles.get(&handle) {
+            Some(GuestObject::Search(search)) => Some(search.directory.clone()),
+            _ => None,
+        };
+        if let Some(directory) = directory.as_deref() {
+            seed_persisted_guest_subtree_from_env(&mut objects, directory);
+        }
         let Some(GuestObject::Search(search)) = objects.handles.get_mut(&handle) else {
             drop(objects);
             super::crt::set_errno(memory, teb, super::crt_files::EINVAL)?;
@@ -210,6 +217,13 @@ pub(super) fn find_next_file_typed(
     narrow: bool,
 ) -> Result<u64, ExitReason> {
     let mut objects = state.objects.lock().expect("guest object state");
+    let directory = match objects.handles.get(&handle) {
+        Some(GuestObject::Search(search)) => Some(search.directory.clone()),
+        _ => None,
+    };
+    if let Some(directory) = directory.as_deref() {
+        seed_persisted_guest_subtree_from_env(&mut objects, directory);
+    }
     let Some(GuestObject::Search(search)) = objects.handles.get_mut(&handle) else {
         return state.fail(teb, ERROR_INVALID_HANDLE, 0);
     };

@@ -1940,11 +1940,12 @@ impl ServicesState {
         if !group_valid || mask == 0 || mask & !self.processor_mask() != 0 {
             return self.fail(teb, ERROR_INVALID_PARAMETER, 0);
         }
-        // Restricting a thread to fewer processors has no meaning when guest
-        // threads take turns on one host thread, so it is refused, not ignored.
-        if mask != self.processor_mask() {
-            return self.fail(teb, ERROR_NOT_SUPPORTED, 0);
-        }
+        // A subset of the profile processors succeeds, as on Windows:
+        // guest thread pools pin workers to one processor each (the
+        // title's CreateThread wrapper sets a single-bit mask), and
+        // refusing every such mask fails each placement. The mask has
+        // no scheduling effect here (guest threads take turns on one
+        // host thread); the previous affinity is still reported.
         if previous != 0
             && memory
                 .write_bytes(previous, &self.group_affinity())
@@ -2069,8 +2070,9 @@ pub(super) fn get_thread_group_affinity_typed(
 }
 
 /// SetThreadGroupAffinity validates the one group exactly as documented:
-/// restricting a thread to fewer processors has no meaning when guest
-/// threads take turns on one host thread, so it is refused, not ignored.
+/// any nonzero subset of the profile processors in group zero succeeds
+/// (the placement has no scheduling effect in the cooperative model),
+/// and the previous affinity is reported through the out parameter.
 pub(super) fn set_thread_group_affinity_typed(
     state: &ServicesState,
     memory: &mut GuestMemory,

@@ -533,7 +533,7 @@ impl super::ObjectState {
         // subtree (see `persist_guest_file_from_env` in files.rs): the
         // CRT write path lands here, so a stream close that flushes
         // through `drive_write` persists without needing a close hook.
-        persist_guest_file_from_env(self, &canonical);
+        persist_guest_file_from_env_traced(self, &canonical);
         Some(true)
     }
 

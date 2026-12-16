@@ -38,6 +38,9 @@ impl FileStreams {
         // The descriptor open follows symlinks exactly as the stream one
         // does: the resolved file is what the descriptor names.
         let path = drive.drive_follow(&path, true).unwrap_or(path);
+        // As the stream open above: a descriptor open sees the file a
+        // previous run persisted on the host.
+        super::files::seed_persisted_guest_subtree_from_env(drive, &path);
         // The NUL device is no drive entry: it exists under every open,
         // creates nothing and truncates nothing.
         let device = is_nul_path(&path);

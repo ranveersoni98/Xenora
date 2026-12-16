@@ -674,15 +674,15 @@ mod create_trace_tests {
             .map_region(OUT, 0x1000, MemoryPermissions::READ_WRITE)
             .unwrap();
 
-        // A nonzero engine flag is an honest E_NOTIMPL refusal: the out
-        // pointer is nulled, the entry is counted, and the refusal lands
-        // under its named counter instead of passing silently.
+        // A nonzero (non-Xbox) engine flag is recorded as a no-op and
+        // creates the engine, exactly as the Xbox bits do; the entry
+        // is counted either way.
         memory.write_u64(OUT, 0xAAAA).unwrap();
         assert_eq!(
             create_engine(&state, &mut memory, OUT, 1, 1, 0),
-            xenora_xaudio2::hresult::E_NOTIMPL as u64
+            S_OK as u64
         );
-        assert_eq!(memory.read_u64(OUT).unwrap(), 0);
+        assert_ne!(memory.read_u64(OUT).unwrap(), 0);
         // A null out pointer is counted as an entry too.
         assert_eq!(
             create_engine(&state, &mut memory, 0, 0, 1, 0),
@@ -697,7 +697,7 @@ mod create_trace_tests {
 
         let diagnostics = state.xaudio2_call_diagnostics();
         assert_eq!(diagnostics.creates, 3);
-        assert_eq!(diagnostics.not_implemented, 1);
+        assert_eq!(diagnostics.not_implemented, 0);
         assert_eq!(diagnostics.pointer, 0);
     }
 

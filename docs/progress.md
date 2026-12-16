@@ -797,6 +797,285 @@ black window rather than for the boot gate: guest formats 28, 29, 30,
 w91 logs twenty-one such views. No causal link to the splash skip is
 established.
 
+### The dependency wiring is sound (w92)
+
+The candidate that the previous note left open — an `add_dep` call
+silently dropping an edge because the thread-local node stack was empty
+— is **falsified by measurement**. A new trace (`[dep-trace]`,
+`XENORA_DEP_TRACE_RIP`) samples the same chain the guest walks:
+
+```
+1412ec210: mov %gs:0x58, %rax     ; per-thread root
+1412ec219: mov (%rax), %rax
+1412ec21c: mov 0x128(%rax), %rax  ; container (the graph owner object)
+1413ec8c0: mov 0x3c(%rax), %ecx   ; node count
+1413ec8c3: mov 0x40(%rax), %rax   ; node table
+1413ec8cd: dec %ecx
+1413ec8cf: mov (%rax,%rcx,8), %rcx; node being built
+1413ec8d9: jmp 0x141903010        ; append the dependency to it
+```
+
+201 hits in one run: the container was always the graph owner object
+`0x1c086766a0`, its count ran from 70 to 249 as nodes were created, and
+**not one hit had `count == 0`**. The underflow case (`dec` indexing
+`table[-1]`) does not occur on this path.
+
+The insert itself was decoded and adds a second, automatic wiring rule.
+`0x141903010(list, value, flag)` resolves the node described by
+`list+0x80`/`list+0x88`, appends `value` to that node's dependency array
+at `+0xf00` (u16 count `+0xf08`, capacity `+0xf0a`), marks the node
+dirty at `+0xf6` bit 0, and — when `flag == 1` — records a reverse edge
+`{u16 index, u8 flag}` in the array at `+0xf18` counted by `+0xf10`.
+Node creation (`0x141c86590`) performs the same append, so a node
+created inside another becomes its dependency without any explicit
+call. Both rules ran with a valid stack.
+
+### Why an armed node does not run (w92)
+
+The scheduler pass at `0x14500a192` decides the state, and it is
+counter-driven:
+
+```
+for each node in owner->nodes[0x40], count owner->[0x3c]:
+    n[0xcb] = n[0xc9]            ; remaining
+    n[0xcc] = n[0xc9] - n[0xca]  ; unsatisfied
+    n[0xcd] = 0; n[0xf5] = 0
+    if n[0xc9] != 0: n[0xf0] = 2 ; armed, has dependencies
+    else:            n[0xf0] = 1 ; ready, no dependencies
+    n[0x70] (+= 1 or 2)          ; per-pass score
+```
+
+So state 2 does not mean "waiting to be dispatched"; it means "has
+dependencies". States 1, 2, 3 and 4 are "ready", "armed", "refused" and
+"completed": the executor's apply path `0x140063cd0` writes 3 when its
+requirement mask fails (`node+0xe4 & graph+0x5e == 0`) and 4 on
+completion. A node therefore leaves 2 through `+0xca` catching `+0xc9`.
+
+The splash chain was then reconstructed from the binary. Each node is
+built by a small thunk of a fixed shape, and the decoded edges are:
+
+```
+0x8512cc92  splash   body 0x1521b8eb0  deps 0x9384e45e, 0x2f4335a5
+0x9384e45e           body 0x142247710  dep  0xb198ec07     (thunk 0x145b44e50)
+0xb198ec07           body 0x15220f4c0
+```
+
+Live, the chain behaves uniformly: in w92 the splash node is idle
+(state 0) in 67 samples and armed (state 2) in 59, the same split
+applies to `0xb198ec07`, and **no node in the table ever reached state
+4**. In the first 90 s of a run every one of the 70 nodes reads
+`+0xc9 = +0xca = +0xcc = 0`, so the counters are populated later, when
+arming happens. The open question is now exactly one field: whether
+`+0xca` ever reaches `+0xc9` for these nodes, which the dump reports as
+`dc<total>/<done>/<unsatisfied>` together with the dependency array
+count `da<count>/<capacity>` and the reverse-edge count `rv<count>`.
+
+Correction to the earlier note: `+0x72` is **not** the dependency
+counter. The real counters are `+0xc9` (total), `+0xca` (satisfied),
+`+0xcb` (remaining) and `+0xcc` (unsatisfied), and the dependency array
+count is `+0xf08`.
+
+### Readiness propagation and the pool queue (w94)
+
+The w92 dependency-container trace (`[dep-trace]`,
+`XENORA_DEP_TRACE_RIP=0x1513ec8b0`) falsified the dropped-edge
+hypothesis directly: 201 hits, container always the graph owner
+object, node count 70→249, and **zero** hits with `count == 0`. The
+`table[-1]` underflow in `add_dep` never occurs on this path.
+
+The submitter chain was then decoded statically. `0x144e53470`
+processes the owner's pending list (count `+0x4`, table `+0x8`, kind
+bytes `+0x3d8`): kind 2 goes to `0x144e53880` directly; other kinds go
+through `0x144e53760`, which walks the completed node's dependents
+array at `+0x90` (count u16 `+0x98`, done-bits `+0xa0`, per-dependent
+kind bytes `+0xc0`) and calls `0x144e53880(ctx, dependent, flag)` for
+each. That notification decrements the dependent's `+0xcb` remaining
+(and `+0xcc` unsatisfied when the flag is zero); at zero it applies
+the requirement gates (`+0xe4`/`+0xe1`/`+0xe2` against the environment
+object at `+0x80`, plus the optional `+0xe8` callback), claims the
+node in the pool bitmap (`pool+0x1870`, range `+0x1a90..+0x1a92`), and
+returns 1 so the submitter runs the pool batch (`0x144e53ef0`), which
+executes items through the run thunk into the executor.
+
+Live state at armed depth (w94, ~3 min in): the splash node reads
+`dc2/0/2` (`+0xc9=2, +0xca=0, +0xcc=2`), state 2, and stays there; 48
+of 70 nodes are stuck in the same posture while 22 read ready. The
+pool object at `[owner+0xb8]` reports its work queue as never
+allocated in all 91 samples (`qcap=0 qcnt=0`, queue pointer `+0x1868`
+zero) even though its state byte `+0x1850` is 1 and the claimed range
+advanced to 77..226. Which of these is cause and which effect — the
+notifications never arriving, or the pool drain never consuming
+claimed nodes so their dependents never advance — is what the
+`[notify-trace]` instrument (`XENORA_NOTIFY_TRACE_RIP`, sampling
+`0x144e53880` entry) was added to answer: it prints the notified
+node's key and counters per hit, so propagation (or its absence) is
+visible node by node. Static scan places the guest writes that
+allocate the pool queue near `0x142e63c40`, `0x142e63e40` and
+`0x1453187a0`; tracing which host service those call, and what Xenora
+returns for it, is the parallel line of investigation (reference
+clones under `~/Developer/clones-vi/` included).
+
+Result so far, stated plainly: in w94 the run reached
+`presents=2250`, best `[fps]` bucket `presented=30` in a single
+bucket, `bink_open_calls=0`, `splash_ptr=0x0`. The window is held at
+the black front-end; no phase of splash → loading → legal →
+brightness → subtitle → navigation → Bink → character loading →
+in-game has been reached, and no settings have been written.
+
+### The stall point, measured node by node (w95)
+
+A `[notify-trace]` run (entry `0x144e53880`, the dependency-satisfied
+notification) plus the extended `[job-graph]` dump pins the stall to
+one missing notification. The decoded chain, all live-confirmed:
+
+```
+0xb8d56eb    COMPLETED (state 4)   deps satisfied, ran stub body
+   │  ✗ notification never delivered (cb stays 1, notify hits 0)
+0x260f14aa   dc1/0/1 cb=1          dep: 0xb8d56eb (thunk 0x145b47440 family)
+   │
+0xb198ec07   dc3/0/1 cb=1          deps 0x23b78c15, 0x2dbcca75, 0x260f14aa
+   │
+0x9384e45e   dc1/0/1 cb=1          dep 0xb198ec07
+   │
+0x8512cc92   dc2/0/2 cb=2          deps 0x9384e45e, 0x2f4335a5 (splash)
+```
+
+In w95 the executor ran 120 entries and the notification fired
+exactly 21 times, then both stopped while presents kept climbing
+(7330 by last sample, all black frames). `0xb198ec07` was notified
+twice (its `cb` went 3→1; only one of those entries was seen by the
+block-entry hook, so the hook can miss entries reached by tail jumps
+or block chaining — counts from it are lower bounds).
+
+Object layout settled by decoding the builder `0x14258d750`: per node
+there is a 0x100 wrapper (key `+0xdc`, body slots `+0x50..+0x60` filled
+from the thunk descriptor by `0x14183e4d0`, run thunk at `+0x68`,
+owner `+0x80`, index `+0x88`, counters `+0xc9..+0xcc`, dependents
+`+0x90/+0x98`, state `+0xf0`, class `+0xf4`=3) paired with a 0xf30
+task object (dependency array `+0xf00`, reverse edges `+0xf18`).
+Creation appends the wrapper to the owner table at `+0x40` and the
+task object to `+0x20`/`+0x30`.
+
+Three questions were posed and worked:
+
+1. **Who populates the executor's dependent array (`+0x78`, count
+   `+0x72`)?** Not the builder (zeroes `+0x70`), not the descriptor
+   apply (`+0x50/+0x58/+0x60` only), not insert (writes task-object
+   reverse edges at `+0xf18`). A disp32 scan found zero writes to
+   `+0x72` in the whole image; disp8-form writes exist but none in
+   the graph functions examined. Every executor entry sampled
+   `dep72=0`, so the executor's post-completion walk iterates zero
+   dependents for this node class.
+2. **Who enqueues completed nodes onto the owner pending list**
+   (count `+0x4`, table `+0x8`, kind bytes `+0x3d8`) that the
+   submitter walks via `0x144e53760`? Unresolved. The submitter and
+   graph-run entry (`0x1400560b0`, decoded in full: fast path
+   spinlock `[pool+0x308]` + submitter; contended path copies the
+   context to the stack, pushes it on the lock-free ring at
+   `0x1455ad990`, pops via `0x1455ad9d0`, submits) only consume it.
+   `0x144e546d0` is a separate propagation for the `f4==0` class
+   using the satisfied counter at `+0xcd`; our nodes are class 3.
+3. **Is the tick gated on a host service?** The arming pass at
+   `0x14500a0f0` (reached without a direct call site) recomputes
+   `cb/cc/state` per node and ends with a `lock xaddl` on `[owner+0x48]`
+   that only continues when the old latch reads `0x80000001`. No
+   immediate-write producer for that latch was found in the image
+   (the one `lock xaddl $0x80000000` site at `0x145098975` belongs to
+   a different context shape). The main thread samples inside the
+   same large tick function and in zero-timeout semaphore polls
+   whose counts never rise.
+
+Pool-queue allocation was independently traced and is **not** a host
+service failure: the guest grow path (`0x14003f850 → 0x141b9b280`)
+stores capacity unconditionally and faults rather than silently
+skipping on allocation failure, and XMemAlloc demonstrably succeeds
+in the same runs. The queue is never allocated because enqueue's
+callers gate on readiness that never arrives — `qcap=0` is a symptom.
+
+Next experiment: the identical run under the interpreter
+(`XENORA_ENGINE=interpreter`, w96). If the chain progresses further
+there, the fault is a DBT translation error in the notification
+path; if it stalls at the same node, the missing piece is a host
+tick/service the guest's own propagation waits on.
+
+### Producer chain decoded; XMem hook re-entry fallback (2026-12-16)
+
+Static decode (llvm-objdump, image addresses) closes the three open
+questions from w95. **Enqueue/submit**: the executor
+(`0x140063cd0`) sets state 4 *before* running the body
+(`0x140063e3a`), then on a nonzero body return enqueues the node
+onto its stack-local pending context via `0x144e53c30` at
+`0x140063f23` (kind byte 1) and immediately submits via
+`0x1400560b0` at `0x140063f34`; a zero body return takes the
+`0x140063f9d` leg, which enqueues nothing. `0x1400560b0` fast-path
+spinlocks `[pool+0x308]` (`lock cmpxchg` at `0x140056136`) and calls
+the submitter `0x144e53470`; the contended/recursive leg copies the
+whole context into the global ring at `[0x14764a8e8]`
+(`0x1400561a7`…), which later `0x1400560b0` calls pop and submit
+(`0x140056471`). **Dependents array (`+0x90`/`+0x98`)**: built by
+the finalize walk `0x140143bb0`, which appends each dependent node
+to its dependency's `+0x90` array at `0x140143e45` (kind bytes to
+`+0xc0`, flag 0 also sets `+0xd8` bit 1), counting `+0xc9`/`+0xca`
+per edge at `0x140143df5`/`0x140143e06`, gated by a signed
+dep-index-vs-parent-`+0xa0` compare at `0x140143dea` (`jl` skips
+both the count and the append) and an owner compare at
+`0x140143dd6`. **Tick (`+0x72`/`+0x78`)**: `0x14509b3e0` populates
+`+0x72`/`+0x78` from the `[owner+0x10]` segment lists at
+`0x14509b6ac`–`0x14509b6c0` and submits ready nodes via
+`0x1400560b0` at `0x14509b55b`; it is latch-gated on `[owner+0x48]`
+(0 free, 1 holder, `0x80000001` holder+waiter): a contender adds
+`0x80000000` (`lock xadd` at `0x14509b6ea`) and parks INFINITE in
+`WaitForSingleObject([owner+0x50])` through thunk `0x1401784d0`
+(IAT `0x146793b20`); wakes come from `SetEvent([owner+0x50])`
+through thunk `0x140005930` (IAT `0x146793b18`) in the arming tail
+(`0x14500a24f`, only when the `lock xadd -1` at `0x14500a238`
+returns old `0x80000001`) and in the completion latch
+`0x144e53a50` when `[owner+0xb0]` outstanding reaches zero. There
+is no separate host tick: every leg above is guest code reached
+from executor completions, tick callers `0x1403234cc`,
+`0x1406edc76`, `0x142097ae3`, `0x1429e0986`, and the wake path
+`0x14256fe07`.
+
+Live w97 fields narrow the break further: node `0xb8d56eb` reaches
+state 4 with `dc2/0/0`, `cb=0`, `dn=2` (dependents `0x260f14aa`
+and `0x8b2d60ef` present, confirmed by its `[notify-trace]` line),
+body slot the shared stub `0x14095eb60` (by design for its
+descriptor: the stub tail-jumps `[node+0]`, which descriptor-apply
+`0x14183e536` set to the real body `0x1421b8f70`, and that body
+returns 1 unconditionally at `0x1421b9160`). No executor entry for
+`ce=0x5a` appears in the 122 traced entries, and no notification
+for `0x260f14aa` fires, so the divergence is after the body call
+begins: either the body never returns on its Xenora thread, the
+executor's post-body leg (`0x140063e92` test, `0x140063f23`
+enqueue) is mistranslated, or the `0x1400560b0` spin/ring leg
+loses the context. Xenora's side of the tick latch was re-read:
+`SetEvent` signals and bumps the wake generation
+(`wake_object_waiters`), INFINITE event waits park and resume
+through the tested machinery, and the w97 log contains no CLXIV
+alloc failure (two clean 32 MiB-class hook allocations).
+
+Service fix landed in this directory: the
+`__XMemAllocationHooks__` dispatch no longer returns null for a
+re-entrant alloc from inside a pending title-hook callback (or a
+full live table / poisoned lock); it falls back to the default
+allocator, matching the reference clones, and a busy re-entrant
+free drops its tracking entry instead of leaving a stale overlap
+reject. Verified by `cargo test -p xenora-loader --lib
+phoenix_clxiv -j2` (14 passed, including two new tests); rustfmt
+clean on the file. This does **not** by itself prove the
+`0xb8d56eb` link: the w97 log shows the busy path never fired
+there, so the live A/B expectation for this change alone is an
+unchanged 21-notification stall. Next discriminator (one run):
+trace executor-entry-adjacent PCs for `ce=0x5a` — body return at
+`0x140063e92`, enqueue call `0x140063f23`, spinlock cmpxchg
+`0x140056136`, and `bt` done-bit test `0x144e537aa` — which splits
+body-park (service) from post-body translation (DBT) from
+ring-loss (scheduler); patch sites for the latter two are
+`crates/loader/src/dbt_parts/emitter.rs` (locked-RMW/BT lowering)
+and `crates/loader/src/scheduler.rs` (settle/idle resume of the
+tick waiter), both outside this change's file scope. No splash or
+Bink reachability is claimed.
+
 ## Remaining work
 
 The proposed 32-byte Xbox descriptor heap layout remains unverified (evidence

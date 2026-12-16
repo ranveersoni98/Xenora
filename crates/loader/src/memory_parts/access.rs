@@ -45,6 +45,22 @@ impl ResolvedPieces {
 
 }
 
+/// Whether an interpreter VA watch (`XENORA_WATCH_VA`) can possibly be
+/// armed, latched once per process. `watch_interp_access` records only
+/// when the calling thread's watch PC is set, and that PC is set only
+/// when the VA ranges parsed non-empty (`dbt_parts/runtime.rs`
+/// `watch_instruction`), which requires the env var to be present. With
+/// the var absent the callee is therefore a guaranteed no-op, so hot
+/// access paths may skip the call (and its thread-local PC read)
+/// entirely; with the var present — valid or not — callers still call
+/// through unchanged. The latch mirrors the watch state's own
+/// process-wide `OnceLock`: watches are configured from the environment
+/// at process start, never mutated mid-run.
+fn interp_va_watch_possible() -> bool {
+    static POSSIBLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *POSSIBLE.get_or_init(|| std::env::var_os("XENORA_WATCH_VA").is_some())
+}
+
 impl GuestMemory {
     /// The first region, in table order, that ends after `address`: where
     /// every data access and the resolver start (#102). It is the region a
@@ -254,6 +270,29 @@ impl GuestMemory {
             .checked_add(len as u64)
             .ok_or(MemoryError::Overflow)?;
         if len == 0 {
+            // Fast accept only: a member of the highest-base group at or
+            // below `address` whose end reaches `address` satisfies
+            // `contains(address, 0)` exactly (base <= address <= end),
+            // so the linear scan below would accept too. Any other
+            // shape falls through to that scan unchanged, keeping the
+            // zero-length rule (including the inclusive region end)
+            // bit-for-bit the resolver's.
+            let above = self
+                .regions
+                .partition_point(|region| region.base <= address);
+            if above > 0 {
+                let base = self.regions[above - 1].base;
+                let mut group = above - 1;
+                while group > 0 && self.regions[group - 1].base == base {
+                    group -= 1;
+                }
+                if self.regions[group..above]
+                    .iter()
+                    .any(|region| address <= region.base + region.data.len() as u64)
+                {
+                    return Ok(());
+                }
+            }
             return if self.regions.iter().any(|r| r.contains(address, 0)) {
                 Ok(())
             } else {
@@ -488,18 +527,33 @@ impl GuestMemory {
             && self.regions[index].permissions.write
             && !self.regions[index].guard
         {
-            let plan = self.regions[index].data.plan_write(range.start, src);
-            self.wave50_check_new_pages(plan.needed_pages)?;
-            self.regions[index].data.write_planned(range.start, src, &plan);
+            // Dense backing needs no write plan: `plan_write`'s dense arm
+            // always reports zero new pages (so the budget check passes
+            // trivially) and `write_planned`'s dense arm is exactly this
+            // copy, as `guest_write_bytes` already fast-paths. Every
+            // other backing keeps the planned path unchanged.
+            if matches!(self.regions[index].data, RegionData::Dense(_)) {
+                if let RegionData::Dense(bytes) = &mut self.regions[index].data {
+                    bytes[range].copy_from_slice(src);
+                }
+            } else {
+                let plan = self.regions[index].data.plan_write(range.start, src);
+                self.wave50_check_new_pages(plan.needed_pages)?;
+                self.regions[index]
+                    .data
+                    .write_planned(range.start, src, &plan);
+            }
             crate::graphics::note_cpu_store(self, address, src.len());
-            crate::dbt::watch_interp_access("store", address, src);
+            if interp_va_watch_possible() {
+                crate::dbt::watch_interp_access("store", address, src);
+            }
             return Ok(());
         }
         let result = self.write_checked(address, src, Some("write"));
         if let Err(MemoryError::UnmappedAddress(at)) = result {
             self.write_fault = Some(at);
         }
-        if result.is_ok() {
+        if result.is_ok() && interp_va_watch_possible() {
             crate::dbt::watch_interp_access("store", address, src);
         }
         result
@@ -557,7 +611,9 @@ impl GuestMemory {
         } else {
             self.read_checked(address, dst, Some("read"))?;
         }
-        crate::dbt::watch_interp_access("load", address, dst);
+        if interp_va_watch_possible() {
+            crate::dbt::watch_interp_access("load", address, dst);
+        }
         Ok(())
     }
 
@@ -743,7 +799,9 @@ impl GuestMemory {
                 )
             };
             dst.copy_from_slice(src);
-            crate::dbt::watch_interp_access("load", address, dst);
+            if interp_va_watch_possible() {
+                crate::dbt::watch_interp_access("load", address, dst);
+            }
             return Ok(());
         }
         // Slow transfers and extended-state accesses are traced in read_bytes/write_bytes.
@@ -779,7 +837,9 @@ impl GuestMemory {
             {
                 bytes[range].copy_from_slice(src);
                 crate::graphics::note_cpu_store(self, address, src.len());
-                crate::dbt::watch_interp_access("store", address, src);
+                if interp_va_watch_possible() {
+                    crate::dbt::watch_interp_access("store", address, src);
+                }
                 return Ok(());
             }
         }

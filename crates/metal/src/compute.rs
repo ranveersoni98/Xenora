@@ -1669,6 +1669,18 @@ impl NativeCompute {
         aggregate
     }
 
+    /// Process-global hashed-library cache telemetry (memory hits,
+    /// verified persisted-metallib hits, disk misses/invalid entries,
+    /// and persisted stores). Counters are cumulative for the life of
+    /// the process across every device context, mirroring
+    /// [`crate::archive::library_cache_stats`]; exposed so a hosted
+    /// session can prove warm library-cache hit rates in a run log
+    /// instead of inferring them from file timestamps.
+    #[must_use]
+    pub fn library_cache_stats(&self) -> crate::archive::LibraryCacheStats {
+        crate::archive::library_cache_stats()
+    }
+
     /// Returns per-archive telemetry for every attached archive, in attach
     /// order, including cumulative bases from serialize-once replacements.
     /// Empty when no archive is attached.

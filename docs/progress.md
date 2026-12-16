@@ -437,7 +437,22 @@ reached from either caller as decoded — either dump
 node 87 is not the eb0 thunk's node (registration order
 ≠ address order), or a third apply path (indirect/tail)
 exists. That identification needs a live apply-args trace
-keyed on hash `0x8512cc92` before any fix is attempted.
+keyed on hash `0x8512cc92` before any fix is attempted. A
+live DBT trace (w69) then showed the eb0 thunk firing
+exactly once (owner `0x1c086766a0` in rsi) and apply's
+first eight hits walking indices 0–7 with a constant
+descriptor stack address (`0x20000fc40`) but varying
+owner arrays in rcx — sequential registration across
+graphs, so eb0's apply is far past the printed cap. A
+follow-up stack-descriptor watch (w70) flooded the VA
+cap on CRT lock-frame traffic at the same stack depth
+before any apply desc load was captured, and its RCX
+filter targeted the wrong graph's array. The eb0 node
+identity and its apply desc[0] therefore remain
+unobserved; the discriminator that will work is a
+filter on the splash owner's nodes-array base
+(`[owner+0x40]`, value still to be captured in-run)
+combined with a narrow desc-cell watch.
 
 ## Remaining work
 

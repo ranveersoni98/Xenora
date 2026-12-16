@@ -365,7 +365,29 @@ the cursor builder then reads 0 there, and no later
 builder pass writes a nonzero count to that address —
 the second-pass rescue hypothesis is dead. The builder
 callers are the thunk at `0x14025d6c1` (forwards
-registers, prepares stack args) and `0x1421587fa`.
+registers, prepares stack args) and `0x1421587fa`. The
+splash driver itself (`0x14081b270`) was then decoded in
+full: it stores its context, calls `0x1421b7a40` and
+`0x14222d390(2)`, then reads the skip byte via
+`0x141c1ace0` (a one-instruction getter for
+`0x14684841e`); when set it skips the pump block entirely
+and runs only the tail — activator/audio mount
+(`0x142237d50`), `0x1421b8960`, and `0x140813660` which
+stores state 3 at `[ctx+0x12]`. Live (w67): the skip byte
+is stored once at factory (`0x152236d72` → 1) and loaded
+every frame, the pump entry never fires, apply/lookup run
+at registration (≥8 hits each), and node eb0's body thunk
+never enters — while arm/dispatch-node DBT zeros are
+inconclusive (tail-chained block entries are missed by
+DBT watch-rip; interpreter counts from earlier segments
+stand: arm once at init, dispatch-node decrementing
+`cb` from 0). Arm (`0x14500a0f0`) copies
+`cb=[node+0xc9]` per node; lookup (`0x14258d750`) zeroes
+`[node+0xc9]` at alloc; no writer of a nonzero value has
+been found in the linker or stamp paths, and the owner
+dep-source fields (`+0xc`/`+0x10`) feeding submit classify
+have no identified writer either (owner-global rip-ref
+sites are per-node registration thunks).
 
 ## Remaining work
 

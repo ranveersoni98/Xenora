@@ -489,6 +489,29 @@ pub(crate) enum EventWaitProbe {
     Ready,
 }
 
+/// Generalized INFINITE object-wait readiness snapshot for the
+/// scheduler's settle-before-idle re-probe: like [`EventWaitProbe`]
+/// but for every deadline-less `Objects` shape (any object count,
+/// wait-any or wait-all). Finite deadlines are `NotApplicable`: a
+/// timed wait completes by age alone and keeps its deadline path
+/// untouched. The snapshot never consumes — readiness is read under
+/// `try_lock` only, and a contended lock reports `Ready`
+/// (optimistic dispatch), exactly as the ordinary probe's `Objects`
+/// arm does: the retry re-evaluates authoritatively and re-parks on
+/// a false positive, while a conclusive not-ready could strand a
+/// signaled auto-reset waiter behind the host sleep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InfiniteObjectWaitProbe {
+    /// Not a deadline-less object wait (or no such wait/thread).
+    NotApplicable,
+    /// The waited objects are not ready for this thread right now.
+    NotReady,
+    /// The waited objects satisfy the wait right now, or an object
+    /// lock is contended and readiness is unknown — dispatch the
+    /// retry and let the resume predicate decide.
+    Ready,
+}
+
 /// Cheap readiness snapshot for the scheduler's wake probe: everything the
 /// scheduler needs to decide a retry without holding the thread table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -662,6 +685,59 @@ impl ThreadTable {
             // under the object lock and re-parks if still unsatisfied,
             // so a false positive costs one counted instruction.
             Err(_) => EventWaitProbe::Ready,
+        }
+    }
+
+    /// Deadline-less object-wait snapshot (see
+    /// [`InfiniteObjectWaitProbe`]): the settle-before-idle re-probe
+    /// the scheduler runs after its pumps, before the host may sleep
+    /// or declare deadlock. Mirrors the `Objects` arm of
+    /// [`ThreadTable::wait_probe_snapshot`] (pulse epochs, optimistic
+    /// contended-lock answer, wait-any/wait-all satisfaction) minus
+    /// the expired-deadline arm — a deadline-less wait has none.
+    /// Consumes nothing: every object is read under `try_lock` only.
+    pub(crate) fn infinite_object_wait_probe_snapshot(
+        &self,
+        id: u32,
+        now: u64,
+    ) -> InfiniteObjectWaitProbe {
+        let _ = now;
+        let Some(thread) = self.threads.get(&id) else {
+            return InfiniteObjectWaitProbe::NotApplicable;
+        };
+        let teb = thread.teb;
+        let Some(Pending::Objects(wait)) = self.waits.get(&teb) else {
+            return InfiniteObjectWaitProbe::NotApplicable;
+        };
+        // INFINITE (deadline-less) only: finite waits keep the
+        // ordinary probe and deadline paths unchanged.
+        if wait.deadline.is_some() {
+            return InfiniteObjectWaitProbe::NotApplicable;
+        }
+        let ready = |index: usize, object: &Arc<Mutex<Waitable>>| {
+            let snapshot = wait.pulse_epochs.get(index).copied();
+            match object.try_lock() {
+                Ok(guard) => guard.is_ready_with_pulse(teb, snapshot),
+                Err(_) => true,
+            }
+        };
+        let satisfied = if wait.all {
+            !wait.objects.is_empty()
+                && wait
+                    .objects
+                    .iter()
+                    .enumerate()
+                    .all(|(index, object)| ready(index, object))
+        } else {
+            wait.objects
+                .iter()
+                .enumerate()
+                .any(|(index, object)| ready(index, object))
+        };
+        if satisfied {
+            InfiniteObjectWaitProbe::Ready
+        } else {
+            InfiniteObjectWaitProbe::NotReady
         }
     }
 
@@ -2623,6 +2699,76 @@ mod tests {
                 .unwrap()
                 .event_wait_probe_snapshot(999_999, 0),
             EventWaitProbe::NotApplicable
+        );
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn infinite_object_wait_probe_covers_multi_object_shapes() {
+        // Settle-before-idle re-probe snapshot: every deadline-less
+        // object shape (multi-object wait-any/wait-all included, which
+        // the single-object event probe leaves NotApplicable) reads
+        // Ready only when its wait is satisfied, finite deadlines stay
+        // NotApplicable, and nothing is consumed.
+        let state = ServicesState::new(Arc::new(super::super::MockClock::new(0)));
+        let mut memory = GuestMemory::new();
+        let mut main = CpuState::new(0x1000, 0x2000);
+        main.gs_base = 0x3000;
+        let id = state.attach_scheduler(&main, &memory).unwrap();
+        let teb = main.gs_base;
+        let event = |signaled: bool| {
+            Arc::new(Mutex::new(Waitable::Event {
+                manual_reset: false,
+                signaled,
+                pulse_epoch: 0,
+            }))
+        };
+        let park = |objects: Vec<Arc<Mutex<Waitable>>>, all: bool, deadline: Option<u64>| {
+            let epochs = vec![0; objects.len()];
+            state.threads.lock().unwrap().waits.insert(
+                teb,
+                Pending::Objects(PendingWait {
+                    objects,
+                    pulse_epochs: epochs,
+                    all,
+                    deadline,
+                }),
+            );
+        };
+        let probe = |state: &ServicesState| {
+            state
+                .threads
+                .lock()
+                .unwrap()
+                .infinite_object_wait_probe_snapshot(id, 0)
+        };
+        // Multi-object wait-any: one signaled member satisfies it.
+        park(vec![event(false), event(true)], false, None);
+        assert_eq!(probe(&state), InfiniteObjectWaitProbe::Ready);
+        // Multi-object wait-any: nothing signaled.
+        park(vec![event(false), event(false)], false, None);
+        assert_eq!(probe(&state), InfiniteObjectWaitProbe::NotReady);
+        // Wait-all: every member must be signaled.
+        park(vec![event(true), event(false)], true, None);
+        assert_eq!(probe(&state), InfiniteObjectWaitProbe::NotReady);
+        park(vec![event(true), event(true)], true, None);
+        assert_eq!(probe(&state), InfiniteObjectWaitProbe::Ready);
+        // Finite deadlines are out of scope even when satisfied or
+        // expired — they keep the ordinary probe/deadline paths.
+        park(vec![event(true)], false, Some(1_000));
+        assert_eq!(probe(&state), InfiniteObjectWaitProbe::NotApplicable);
+        park(vec![event(true)], false, Some(1));
+        assert_eq!(probe(&state), InfiniteObjectWaitProbe::NotApplicable);
+        // No wait / unknown thread.
+        state.threads.lock().unwrap().waits.remove(&teb);
+        assert_eq!(probe(&state), InfiniteObjectWaitProbe::NotApplicable);
+        assert_eq!(
+            state
+                .threads
+                .lock()
+                .unwrap()
+                .infinite_object_wait_probe_snapshot(999_999, 0),
+            InfiniteObjectWaitProbe::NotApplicable
         );
         state.detach_scheduler(&mut memory, None);
     }

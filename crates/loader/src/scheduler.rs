@@ -2196,7 +2196,27 @@ impl Scheduler {
                     // waiter is dispatched and front-picked there.
                     self.note_signal_completed_waiters(memory);
                 }
-                if self.state.hooks.wake_generation() != generation_before || self.has_ready() {
+                // Re-probe parked INFINITE object waits after the settle
+                // pumps, before the host sleeps (`idle` below): a pump
+                // completion can signal an auto-reset event/semaphore
+                // without moving the wake generation (or the signal can
+                // land after this turn's forced `wake` pass already
+                // refused the waiter), and neither the generation leg
+                // nor `has_ready` would then keep the host awake — the
+                // waiter would sleep through its own signal until some
+                // unrelated deadline, or be declared deadlocked. The
+                // probe is non-consuming (readiness is read, never
+                // taken); a newly recorded ready waiter loops instead
+                // of sleeping, and the next turn's forced pass
+                // dispatches it authoritatively (a false-positive probe
+                // re-parks there and is not newly recorded again, so
+                // the loop cannot spin on it). Finite waits are out of
+                // scope here and keep their deadline path untouched.
+                let infinite_object_ready = self.note_infinite_object_waiters();
+                if self.state.hooks.wake_generation() != generation_before
+                    || self.has_ready()
+                    || infinite_object_ready
+                {
                     return Turn::Continue;
                 }
             }
@@ -4258,6 +4278,56 @@ impl Scheduler {
         merge_signal_completed(&mut recorded, &completed);
     }
 
+    /// Settle-before-idle re-probe (`turn`'s no-ready branch): record
+    /// blocked threads parked in a deadline-less object wait whose
+    /// objects now read ready (see
+    /// `ThreadTable::infinite_object_wait_probe_snapshot` — every
+    /// object count and wait-any/wait-all shape, finite waits
+    /// excluded), oldest waiter first, deduplicated into
+    /// `wake_front_inserted` exactly as
+    /// `note_signal_completed_waiters` merges. Returns whether at
+    /// least one ready waiter was *newly* recorded: the caller loops
+    /// (`Turn::Continue`) instead of host-sleeping so the next turn's
+    /// forced `wake` pass dispatches the waiter authoritatively,
+    /// while a waiter already recorded from an earlier probe does
+    /// not re-trigger the loop — its retry already re-parked (or is
+    /// about to run), and re-looping on it would spin. The probe
+    /// consumes nothing; claim/dispatch stays with `wake`'s retry
+    /// under its existing lock discipline, never fabricated here.
+    fn note_infinite_object_waiters(&self) -> bool {
+        let mut blocked: Vec<(u64, u32)> = {
+            let table = self.state.threads.lock().expect("guest thread table");
+            table
+                .threads
+                .iter()
+                .filter(|(_, thread)| thread.suspend == 0)
+                .filter_map(|(&id, thread)| match thread.run {
+                    RunState::Blocked(sequence) => Some((sequence, id)),
+                    RunState::Ready => None,
+                })
+                .collect()
+        };
+        if blocked.is_empty() {
+            return false;
+        }
+        blocked.sort_unstable();
+        let completed: Vec<u32> = blocked
+            .into_iter()
+            .map(|(_, id)| id)
+            .filter(|&id| self.infinite_object_wait_ready(id))
+            .collect();
+        if completed.is_empty() {
+            return false;
+        }
+        let mut recorded = self
+            .wake_front_inserted
+            .lock()
+            .expect("wake front-inserted");
+        let newly_recorded = completed.iter().any(|id| !recorded.contains(id));
+        merge_signal_completed(&mut recorded, &completed);
+        newly_recorded
+    }
+
     /// Transitive holder head for the boost in `next_ready` (see
     /// `transitive_holder_head`): build the waits-for edges the
     /// parked-long chains can reach (`transitive_edges`, scoped and
@@ -4677,6 +4747,25 @@ impl Scheduler {
             table.event_wait_probe_snapshot(id, now)
         };
         matches!(snapshot, crate::services::threads::EventWaitProbe::Ready)
+    }
+
+    /// Unstaggered readiness for any parked deadline-less object wait
+    /// (see `InfiniteObjectWaitProbe` in `services::threads`): the
+    /// settle-before-idle re-probe's per-waiter snapshot, covering the
+    /// multi-object and wait-all INFINITE shapes the single-object
+    /// event probe above leaves `NotApplicable`. Non-consuming:
+    /// readiness is read, never taken, and a contended object lock
+    /// reads ready (optimistic) so the authoritative retry decides.
+    fn infinite_object_wait_ready(&self, id: u32) -> bool {
+        let now = self.state.clock.performance_count();
+        let snapshot = {
+            let table = self.state.threads.lock().expect("guest thread table");
+            table.infinite_object_wait_probe_snapshot(id, now)
+        };
+        matches!(
+            snapshot,
+            crate::services::threads::InfiniteObjectWaitProbe::Ready
+        )
     }
 
     /// Waits-for edges for deadlock-cycle detection and the transitive
@@ -5105,14 +5194,16 @@ impl Scheduler {
                 // retry generation-due at once, yet the throttle would
                 // still suppress it for up to 32 turns — long enough
                 // for a runnable spinner to starve the waiter the signal
-                // was meant to wake. So when (and only when) a candidate
-                // is generation-due but rate-limited, its actual pending
-                // readiness is probe-confirmed first; a ready wait
-                // bypasses the throttle and takes the usual 1-instruction
-                // retry, whose resume predicate stays authoritative.
-                // The probe is not staggered here (promptness is the
-                // point) and runs only for that narrow case, never for
-                // every candidate every turn. Oldest-waiter order,
+                // was meant to wake. So a rate-limited candidate's
+                // actual pending readiness is probe-confirmed first; a
+                // ready wait bypasses the throttle and takes the usual
+                // 1-instruction retry, whose resume predicate stays
+                // authoritative. The confirmation probe is not
+                // staggered here (promptness is the point) and runs only
+                // for rate-limited candidates, never for every candidate
+                // every turn — generalized below past the generation-due
+                // case to any rate-limited candidate (see the
+                // `probe_confirmed` computation). Oldest-waiter order,
                 // forced passes, suspended handling, budgets and the
                 // notification exclusion below are all unchanged.
                 let generation_due = wake_retry_due(last_tried, generation, forced);
@@ -5143,15 +5234,40 @@ impl Scheduler {
                     ),
                     signal_recorded_front.contains(&id),
                 );
+                let rate_limited = wake_retry_rate_limited(last_dispatch, report.turns);
+                // Generalized probe-confirmed bypass: a rate-limited
+                // candidate whose actual pending wait probes ready is
+                // dispatched this pass whether or not the wake
+                // generation moved (or an unrelated deadline is due).
+                // The generation-due-only confirmation this generalizes
+                // left a waiter that was signaled while probe-staggered
+                // (its last refused retry already sampled the current
+                // generation, so `generation_due` is false) suppressed
+                // for the rest of its 32-turn window — and, when a
+                // spinner kept consuming or resetting the auto-reset
+                // signal first, indefinitely. The probe is unstaggered
+                // by design here but runs only for rate-limited
+                // candidates (dispatched within the last
+                // `WAKE_RETRY_MIN_TURNS` turns), never for every
+                // candidate every pass; a not-ready probe changes
+                // nothing, and a ready probe only earns the usual
+                // 1-instruction retry, whose resume predicate stays
+                // authoritative (finite waits dispatch here only when
+                // the snapshot itself says ready — object satisfied or
+                // deadline expired — never on age alone from here).
+                let probed_ready =
+                    !forced && !probe_ready && rate_limited && self.probe_wait_ready(memory, id);
+                let probe_confirmed = wake_probe_ready_confirmed(rate_limited, probed_ready);
+                let probe_ready = probe_ready || probe_confirmed;
                 if !wake_candidate_eligible(forced, generation_due, deadline_due, probe_ready) {
                     continue;
                 }
-                let rate_limited = wake_retry_rate_limited(last_dispatch, report.turns);
-                let confirmed_ready = !forced
-                    && !probe_ready
-                    && generation_due
-                    && rate_limited
-                    && self.probe_wait_ready(memory, id);
+                // Retained as `wake_may_dispatch`'s generation-due leg:
+                // a generalized confirmation already folded into
+                // `probe_ready` above dispatches through that tier, so
+                // this only restates the same probe for the pure
+                // predicate — no second probe is paid.
+                let confirmed_ready = probe_confirmed && generation_due;
                 if !wake_may_dispatch(
                     self.thread_suspended(id),
                     forced,
@@ -5928,8 +6044,23 @@ fn sleep_coalesce_enabled_from(raw: Option<&str>) -> bool {
 /// <https://raw.githubusercontent.com/larpcity/larp/main/crates/larp-gpu/src/framewaits.rs>.
 const WAKE_EVENT_PROBE_BUDGET: usize = 8;
 
+/// Candidate-set size at or below which every candidate takes the
+/// unstaggered event probe on every pass (see `wake_event_probe_due`):
+/// a small blocked set — the common case, and the live stall shape of
+/// one INFINITE waiter signaled among a handful of parked threads —
+/// must never wait out a rotating budget window, whose turn-keyed
+/// advance can alias against the wake gate's own cadence and miss the
+/// same index pass after pass. Larger sets keep the bounded rotating
+/// window: probing every one of many pool-exhaustion pollers per pass
+/// would steal the very turns that free the pool.
+const WAKE_EVENT_PROBE_UNBOUNDED_MAX_CANDIDATES: usize = 32;
+
 /// Whether candidate `index` (oldest-first, of `candidates` blocked
-/// waiters) may take the unstaggered event probe on this pass. At most
+/// waiters) may take the unstaggered event probe on this pass. At or
+/// below [`WAKE_EVENT_PROBE_UNBOUNDED_MAX_CANDIDATES`] candidates,
+/// always: the whole (small) blocked set is probed every pass, so a
+/// signaled INFINITE waiter is confirmed on the first pass after its
+/// signal regardless of its index. Above it, at most
 /// [`WAKE_EVENT_PROBE_BUDGET`] probes run per pass, in a window that
 /// advances by the budget each turn, so every candidate is probed at
 /// least once every `ceil(candidates / WAKE_EVENT_PROBE_BUDGET)`
@@ -5938,7 +6069,7 @@ const WAKE_EVENT_PROBE_BUDGET: usize = 8;
 /// Generation-due and forced dispatches, which do not probe, are
 /// unaffected, as is the front-woken pick tier for completed waiters.
 fn wake_event_probe_due(index: usize, candidates: usize, turns: usize) -> bool {
-    if candidates <= WAKE_EVENT_PROBE_BUDGET {
+    if candidates <= WAKE_EVENT_PROBE_UNBOUNDED_MAX_CANDIDATES {
         return true;
     }
     let start = turns.wrapping_mul(WAKE_EVENT_PROBE_BUDGET) % candidates;
@@ -5976,10 +6107,12 @@ fn wake_candidate_eligible(
 ///   earlier in the same pass);
 /// - forced passes, probe-ready waits, and non-rate-limited retries
 ///   always dispatch;
-/// - a rate-limited retry dispatches only when the wake generation
-///   moved (`generation_due`) AND the waiter's actual pending wait
-///   probes ready (`confirmed_ready`, from `probe_wait_ready` — the
-///   caller computes it only in exactly that case). This closes the
+/// - a rate-limited retry dispatches when the waiter's actual
+///   pending wait probes ready, folded by the caller into
+///   `probe_ready` (`wake_probe_ready_confirmed`, generalized past
+///   the generation-due case below); the `confirmed_ready` leg here
+///   is the same confirmation stated for a generation-due
+///   caller-computed probe. This closes the
 ///   gap where a signal lands just after a refused retry: the
 ///   generation move makes the retry due, but the 32-turn throttle
 ///   would still suppress it while a spinner runs. The retry itself
@@ -6556,6 +6689,22 @@ fn wake_probe_ready_with_signal(probe_ready: bool, signal_recorded: bool) -> boo
     probe_ready || signal_recorded
 }
 
+/// Generalized probe-confirmed bypass tier (`wake`'s `probe_confirmed`
+/// computation): a candidate inside its 32-turn retry-rate-limit
+/// window whose pending wait the unstaggered probe snapshot reports
+/// ready counts as probe-ready for eligibility and dispatch, whether
+/// or not the wake generation moved since its last refused retry and
+/// whether or not an unrelated waiter's deadline is due. The caller
+/// pays the probe only in exactly that case (`probed_ready` is
+/// computed only when rate-limited and no earlier probe tier fired),
+/// so a not-ready snapshot costs one probe and changes nothing; a
+/// ready snapshot only earns the authoritative 1-instruction retry.
+/// Pure so the composition `wake` applies is testable without a
+/// scheduler.
+fn wake_probe_ready_confirmed(rate_limited: bool, probed_ready: bool) -> bool {
+    rate_limited && probed_ready
+}
+
 #[cfg(test)]
 mod wake_gate_tests {
     use super::{
@@ -6565,7 +6714,8 @@ mod wake_gate_tests {
         pick_ready, ring_head_index, sleep_coalesce_defer, sleep_coalesce_enabled_from,
         sleep_coalesce_until, turn_pump_due, wake_candidate_eligible, wake_event_probe_due,
         wake_gate_open, wake_may_dispatch, wake_probe_mask_due, wake_probe_ready,
-        wake_probe_ready_with_signal, wake_retry_due, wake_retry_rate_limited,
+        wake_probe_ready_confirmed, wake_probe_ready_with_signal, wake_retry_due,
+        wake_retry_rate_limited,
     };
     use std::collections::VecDeque;
 
@@ -6597,31 +6747,43 @@ mod wake_gate_tests {
     }
 
     #[test]
-    fn event_probe_is_budgeted_per_pass_but_rotates_to_every_candidate() {
-        // At/below the budget: always due (today's behaviour).
-        for index in 0..8 {
-            assert!(wake_event_probe_due(index, 8, 123));
+    fn event_probe_is_unbounded_for_small_sets_and_budgeted_above_them() {
+        // Small blocked sets (at or below the unbounded threshold):
+        // every candidate is probed on every pass, so a signaled
+        // INFINITE waiter never waits out a rotating window — the
+        // live stall shape this raises the budget for.
+        for candidates in [0_usize, 1, 8, 9, 20, 32] {
+            for index in 0..candidates.max(1) {
+                for turns in [0_usize, 1, 31, 123] {
+                    assert!(
+                        wake_event_probe_due(index, candidates, turns),
+                        "index={index} candidates={candidates} turns={turns}"
+                    );
+                }
+            }
         }
         assert!(wake_event_probe_due(0, 0, 0));
-        // Above it: at most the budget probed per pass, and the window
-        // rotates so every candidate is reached within a bounded
-        // number of passes (20 candidates -> 3 passes).
+        // Above the threshold: at most the budget probed per pass, and
+        // the window rotates so every candidate is reached within a
+        // bounded number of passes (64 candidates -> 8 passes).
         for turns in 0..64 {
-            let due = (0..20)
-                .filter(|&index| wake_event_probe_due(index, 20, turns))
+            let due = (0..64)
+                .filter(|&index| wake_event_probe_due(index, 64, turns))
                 .count();
             assert_eq!(due, 8, "turns={turns}");
         }
-        for index in 0..20 {
+        for index in 0..64 {
             assert!(
-                (0..3).any(|turns| wake_event_probe_due(index, 20, turns)),
+                (0..8).any(|turns| wake_event_probe_due(index, 64, turns)),
                 "index={index} never probed"
             );
         }
-        // Wrap-around window: 9 candidates at turn 1 starts at index 8.
-        assert!(wake_event_probe_due(8, 9, 1));
-        assert!(wake_event_probe_due(0, 9, 1));
-        assert!(!wake_event_probe_due(7, 9, 1));
+        // Wrap-around window: 33 candidates at turn 1 starts at index 8,
+        // probing indices 8..=15 only.
+        assert!(wake_event_probe_due(8, 33, 1));
+        assert!(wake_event_probe_due(15, 33, 1));
+        assert!(!wake_event_probe_due(7, 33, 1));
+        assert!(!wake_event_probe_due(16, 33, 1));
     }
 
     #[test]
@@ -6924,8 +7086,10 @@ mod wake_gate_tests {
         // No generation move, no due deadline, probe not ready: not
         // even eligible, whatever the throttle state — the retry is
         // never dispatched and the trampoline never burns an
-        // instruction. (`confirmed_ready` is irrelevant here because
-        // `wake` only probes it for generation-due candidates.)
+        // instruction. (`confirmed_ready` alone never dispatches here:
+        // `wake` folds a generalized probe confirmation into
+        // `probe_ready` instead — see
+        // `infinite_waiter_signaled_while_staggered_dispatches_promptly_when_probe_confirmed`.)
         assert!(!wake_retry_due(Some(7), 7, false));
         assert!(!wake_candidate_eligible(false, false, false, false));
         // Eligibility is the caller's gate (wake_candidate_eligible);
@@ -7111,6 +7275,89 @@ mod wake_gate_tests {
             false,
             true
         ));
+    }
+
+    #[test]
+    fn infinite_waiter_signaled_while_staggered_dispatches_promptly_when_probe_confirmed() {
+        // Regression (live INFINITE waiter parked for minutes beside
+        // running producers): the waiter was dispatched and refused at
+        // turn 100 sampling generation 7, and its producer then
+        // signaled its auto-reset object *without* a generation move
+        // reaching this waiter (last_tried still equals the current
+        // generation, so `generation_due` is false), it is not its
+        // staggered probe turn, and an unrelated waiter's deadline is
+        // due. Before the generalized confirmation, only the
+        // generation-due leg probed unstaggered, so the candidate was
+        // skipped (stagger/budget) or throttled (32-turn window) pass
+        // after pass. `probed_ready` below stands in for
+        // `Scheduler::probe_wait_ready` reading the signaled object.
+        let last_dispatch = Some(100);
+        // Promptness: dispatchable on the very next pass (turn 101)
+        // and on each of the few following passes — not at turn 132,
+        // when the rate-limit window would have expired on its own.
+        for turns in 101..105 {
+            assert!(wake_retry_rate_limited(last_dispatch, turns));
+            assert!(!wake_retry_due(Some(7), 7, false));
+            // Staggered + event tiers absent (not probe turn, deadline
+            // poisoned, event tier not confirming this pass).
+            let probe_ready_tiers = wake_probe_ready(
+                false, // forced: a producer/spinner is Ready
+                false, // generation_due
+                true,  // deadline_due: another waiter's deadline
+                false, // probe_turn: not this waiter's stagger turn
+                false, // staggered_ready
+                false, // event_ready
+            );
+            assert!(!probe_ready_tiers, "turns={turns}");
+            // The probe snapshot says the object is ready.
+            let probe_confirmed = wake_probe_ready_confirmed(true, true);
+            assert!(probe_confirmed);
+            let probe_ready = probe_ready_tiers || probe_confirmed;
+            assert!(wake_candidate_eligible(false, false, true, probe_ready));
+            assert!(wake_may_dispatch(
+                false,
+                false,
+                probe_ready,
+                false,
+                false,
+                true
+            ));
+        }
+        // Same shape with the probe snapshot reading not-ready: no
+        // dispatch inside the window (the trampoline does not burn),
+        // whether or not an unrelated deadline is due.
+        let probe_confirmed = wake_probe_ready_confirmed(true, false);
+        assert!(!probe_confirmed);
+        let probe_ready = false || probe_confirmed;
+        assert!(!wake_candidate_eligible(false, false, false, probe_ready));
+        assert!(!wake_may_dispatch(
+            false,
+            false,
+            probe_ready,
+            false,
+            false,
+            true
+        ));
+        // Suspended probe-confirmed waiters are still never dispatched.
+        assert!(!wake_may_dispatch(
+            true,
+            false,
+            wake_probe_ready_confirmed(true, true),
+            false,
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn probe_confirmed_bypass_requires_an_active_rate_limit_window() {
+        // The generalized tier never fires for a candidate that is not
+        // rate-limited (its ordinary paths already dispatch) and never
+        // on a not-ready snapshot.
+        assert!(!wake_probe_ready_confirmed(false, true));
+        assert!(!wake_probe_ready_confirmed(false, false));
+        assert!(!wake_probe_ready_confirmed(true, false));
+        assert!(wake_probe_ready_confirmed(true, true));
     }
 
     #[test]

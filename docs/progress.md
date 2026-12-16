@@ -510,6 +510,36 @@ init, and the dump's node fields (`ca/cb/cc/cd`) are all
 zero. Next trace: VA-watch the eb0 node's c8..f8 field
 range together with arm/classify/dispatch-node counts
 on a run that reliably reaches fill.
+A field-range VA watch on the eb0 node (`+0xc0..+0x100`,
+w78) then showed post-apply stores only to `+0xdc`
+(hash), `+0xd8` (builder flags), `+0xf6` (linker,
+×2 at `0x1519030aa`), `+0xc8`, `+0xe1/+0xe2` (stamp),
+and `+0xce` — and no load or store of `+0xc9/+0xcb/
++0xcc/+0xcd/+0xf0` after lookup's zeroing: in the DBT
+window arm never visits the eb0 node (it would load
+`c9` and store `cb/cc/cd/f5`), dispatch-node never
+decrements its `cb`, and classify never reads its
+readiness fields. Watch-rip counts for arm/classify/
+dispatch-node/executor/eb0-body are all zero under DBT,
+but dispatcher-entry zeros are inconclusive for chained
+entries, so the next discriminator is DBT block-entry
+PC-watch at those entries (fires on chained entries
+too; w61 matched interpreter counts with it). That
+DBT PC-watch run (w79) then reproduced the interpreter
+map: arm 3×, submit body 1× (after fill, followed by
+the classify burst), classify visit 115×, dispatch
+127×, executor 120×, dispatch-node 44× — and eb0 body
+thunk still 0×. So the vector machinery runs once on
+the filled graph while the hash-table eb0 node (absent
+from the 115-node vector) is never dispatched; its
+body is the root dispatch that never happens. The
+arm hits in w79 land after the w78 field-watch window,
+so the w78 "arm never visits" reading is
+window-limited. Next trace: PC-watch the activation
+chain entries (handler/init/registrar/scan/validator/
+cb-init) under DBT to confirm they stay at zero, then
+identify which pool-slot enqueue should carry the eb0
+body.
 
 ## Remaining work
 

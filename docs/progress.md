@@ -467,6 +467,21 @@ viable discriminator is interpreter per-instruction
 PC-watch at the apply desc[0] load (`0x15183e4e8`),
 correlated in log order with the eb0 thunk entry
 (`0x155b465d0`, fires once), which has no flood problem.
+Both follow-ups were inconclusive (w74/w75): the
+interpreter run stalled before registration (pool
+builder-transform threads still stepping at bucket 192,
+presents=1 — interpreter scheduling variance, earlier
+interpreter counts stand), and the DBT run with a 3M VA
+cap on the desc[0] cell flooded on lock-frame traffic
+enough to slow the guest itself (only bucket 2 of [fps]
+telemetry by kill time, zero apply desc loads captured;
+its inherited RCX filter also suppressed all apply/thunk
+register lines). The eb0 apply desc[0] remains unobserved;
+the viable discriminator is now interpreter PC-watch on a
+run base that reliably reaches registration (w60-class,
+which reached cursor-builder calls by bucket 49) with the
+thunk/apply/desc0 PC set, accepting interp variance by
+retrying until registration PCs fire.
 
 ## Remaining work
 

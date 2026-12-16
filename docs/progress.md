@@ -387,7 +387,26 @@ stand: arm once at init, dispatch-node decrementing
 been found in the linker or stamp paths, and the owner
 dep-source fields (`+0xc`/`+0x10`) feeding submit classify
 have no identified writer either (owner-global rip-ref
-sites are per-node registration thunks).
+sites are per-node registration thunks). A disp32 census
+for `+0xc9` stores (176 candidates, filtered to the graph
+cluster) then found the two writers: cb-init
+(`0x140056c50`, sole caller validator `0x144e898cf`:
+`[node+0xa8]=[node+0xb0]=[[node+0x10]+0x18]`,
+`[node+0xc9]=byte[dep_source+1]`, `[0xc8]=[0xca]=0`) and
+the refill helper (`0x144e7f7f0`, sole caller the
+completion-propagation loop at `0x144e7f69b`: increments
+`[node+0xca]`, and at threshold copies
+`[node+0xb0]` to `[node+0xa8]` and sets
+`[node+0xc9]=byte[dep_source+1]`). Both therefore depend
+on dep-source state (`[node+0x10]` descriptor /
+`[node+0xb0]`) that the apply fn (`0x14183e4d0`) only
+populates when `desc[0] != 0`; eb0's descriptor has
+`desc[0]==0` in Xenora (its `fn50` is the default stub),
+so neither writer can ever set its `c9`, dispatch-node
+wraps `cb` `0→0xFF` forever, and the activation chain
+downstream of eb0 (handler → init → registrar/validator →
+cb-init) never runs. The divergence to chase is now
+eb0's descriptor at apply time, not the counters.
 
 ## Remaining work
 

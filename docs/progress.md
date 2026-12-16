@@ -423,7 +423,21 @@ apply further down — that call site is not yet decoded).
 An interpreter confirmation run (w68) stalled before
 registration (presents=1, driver called once) and is
 inconclusive for arm/dispatch counts; earlier interpreter
-counts stand.
+counts stand. Builder `0x141c86590` never calls apply: it
+ymm-copies the thunk descriptor to a stack local, calls
+lookup, inlines dep-append, copies readiness masks, and
+returns the node. Apply's only two direct callers are
+lookup (`0x14258da96`, desc = its own 32-byte ymm copy of
+the builder local, `desc[0]` preserved) and the flag-walk
+(`0x14183e3f0` call at `0x14183e471`, stride `0x7d0` over
+the table at `[owner+0x428]`, desc[0] = &stack struct,
+also nonzero). Both therefore pass nonzero `desc[0]`, so
+the defaults path that eb0's stub fn50 implies cannot be
+reached from either caller as decoded — either dump
+node 87 is not the eb0 thunk's node (registration order
+≠ address order), or a third apply path (indirect/tail)
+exists. That identification needs a live apply-args trace
+keyed on hash `0x8512cc92` before any fix is attempted.
 
 ## Remaining work
 

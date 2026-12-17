@@ -916,6 +916,34 @@ const MENU_PRESS_INTERVAL_MS: u64 = 3_000;
 const MENU_PRESS_HOLD_MS: u64 = 200;
 /// Menu pressing stops permanently this long after detection.
 const MENU_ACTIVE_WINDOW_MS: u64 = 180_000;
+
+/// Overridable menu-detection draw threshold (`XENORA_MENU_GATE_DRAWS`).
+/// The reference ports press A blindly every 2 s to cover the account
+/// picker; Xenora's gate instead needs a menu-shaped frame, and its
+/// front end averages ~3 draws per present, below the 6 default, so the
+/// gate never detects without an override.
+fn menu_min_draws() -> u64 {
+    static VALUE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("XENORA_MENU_GATE_DRAWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(MENU_MIN_DRAWS)
+    })
+}
+
+/// Overridable stop window after detection (`XENORA_MENU_GATE_WINDOW_MS`):
+/// the boot's screens can stall for minutes between presses on this
+/// runtime, so the 180 s default may expire before the picker accepts.
+fn menu_active_window_ms() -> u64 {
+    static VALUE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("XENORA_MENU_GATE_WINDOW_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(MENU_ACTIVE_WINDOW_MS)
+    })
+}
 /// The button a menu press asks for by default: A (accept).
 const MENU_BUTTONS: u16 = xenora_input::buttons::A;
 /// Environment variable naming the menu-gate press sequence: button
@@ -1095,7 +1123,7 @@ impl MenuGate {
                     return (0, MenuGateEvent::StoppedHeavy);
                 }
                 self.consecutive_menu_frames = 0;
-            } else if draw_count >= MENU_MIN_DRAWS {
+            } else if draw_count >= menu_min_draws() {
                 self.consecutive_menu_frames = self.consecutive_menu_frames.saturating_add(1);
                 if !self.detected && self.consecutive_menu_frames >= MENU_DETECT_FRAMES {
                     self.detected = true;
@@ -1110,7 +1138,7 @@ impl MenuGate {
         if !self.detected {
             return (0, event);
         }
-        if now_ms.saturating_sub(self.screen_since_ms) >= MENU_ACTIVE_WINDOW_MS {
+        if now_ms.saturating_sub(self.screen_since_ms) >= menu_active_window_ms() {
             self.stopped = true;
             self.press_active = false;
             return (0, MenuGateEvent::StoppedTimeout);

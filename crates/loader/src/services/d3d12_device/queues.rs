@@ -460,7 +460,16 @@ fn phoenix_v36_3_execute_x(
             );
         }
     }
-    let result = command_method("QueueExecute", state, objects, a, m);
+    let result = match command_method("QueueExecute", state, objects, a, m) {
+        // The Xenora fault sentinel (`IllegalInstruction(0xFE)`) is a
+        // debugger trap, not console behaviour: hardware answers a
+        // refused ExecuteCommandLists with an HRESULT the title handles
+        // (close/reset the list and retry). Delivering E_FAIL keeps the
+        // guest's own recovery in charge instead of ending the process;
+        // memory faults still propagate (they model guest AVs).
+        Err(ExitReason::IllegalInstruction(0xfe)) => Ok(0x8000_4005),
+        other => other,
+    };
     if !matches!(result, Ok(0)) || command_trace_enabled() {
         eprintln!("[PHOENIX-V36.3-EXECUTE] scheduler result={result:?}");
     }

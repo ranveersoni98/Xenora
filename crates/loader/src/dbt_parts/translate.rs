@@ -293,6 +293,21 @@ fn is_memory_indirect_dispatch(insn: &Insn) -> bool {
 
 /// Index of the loop head when this block is one iteration of a polling
 /// loop (see [`polling_loop_backedge`]), else `None`.
+/// Whether the native CLZERO lowering is enabled. Off by default: the
+/// first native version (eight XZR stores over a proven writable span)
+/// passed the CLZERO differential suite but crashed a live title run
+/// within ~1.5 minutes (thread 16724, access violation at rip 0), while
+/// the same binary with `XENORA_CLZERO_NATIVE=0` ran past that point.
+/// The cause is not yet identified, so the proven shared-semantics
+/// helper stays the default; `XENORA_CLZERO_NATIVE=1` re-enables the
+/// experiment for debugging.
+fn clzero_native_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("XENORA_CLZERO_NATIVE").is_some_and(|value| value == "1")
+    })
+}
+
 fn polling_loop_head(insns: &[Insn]) -> Option<usize> {
     let last = insns.last()?;
     if !matches!(last.op, Op::Jmp | Op::Jcc) || last.encoding != Encoding::Rel {
@@ -771,6 +786,11 @@ pub fn is_native(insn: &Insn) -> bool {
             wide && insn.vex.is_some() && insn.encoding == Encoding::RegVvvvRm
         }
         Op::Pop => insn.encoding == Encoding::OpReg,
+        // Native fast path for the title's clear loops: the emitter zeros a
+        // proven writable dense span inline and falls back to the shared
+        // semantics for every other backing. `XENORA_CLZERO_NATIVE=0`
+        // restores the helper-only path for A/B runs.
+        Op::Clzero => clzero_native_enabled(),
         Op::Mov
         | Op::Movbe
         | Op::Movzx

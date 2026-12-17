@@ -62,6 +62,8 @@ exact revision and known limitations.
 
 ### Changed
 
+- Owned BGRA8 presentation snapshots and sampled BGRA8 surfaces now swap red and blue channels in place with Accelerate vImage. The snapshot path avoids allocating a second full frame.
+
 - Compression, profile and save checksums share a streaming IEEE CRC-32 implementation that uses ARM64 CRC instructions on supported processors.
 - ARM64 block exits skip a redundant instruction-pointer load for single successors and reuse the first branch target for conditional links. Screen pipeline binds now run ahead of speculative screen work in request order.
 

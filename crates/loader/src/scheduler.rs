@@ -437,6 +437,9 @@ pub struct Scheduler {
     /// Hybrid word wake: thread ids with a live ULW helper watching their
     /// futex word (shared with the helper so it can clear itself).
     word_armed: std::sync::Arc<Mutex<std::collections::BTreeSet<u32>>>,
+    /// Persistent host worker for guest slices (`XENORA_THREADS=host`);
+    /// created on first use, joined when the scheduler drops.
+    host_worker: Mutex<Option<HostSliceWorker>>,
     stall_breaker_enabled: bool,
     // Latch-stall alarm state (see `LatchStallState`): episodes tracked
     // across `cix_snapshot` samples, one-shot per episode. Only fed from
@@ -1304,6 +1307,103 @@ impl<T> TokenBound<T> {
     }
 }
 
+/// A persistent host worker that executes guest slices handed to it by the
+/// scheduler thread (`XENORA_THREADS=host`). The payload crosses as raw
+/// addresses because the engine, memory and CPU are borrows of the
+/// scheduler's stack: the protocol - exactly one job in flight, and the
+/// completion received before the scheduler touches them again - keeps the
+/// reconstruction exclusive, the same invariant [`TokenBound`] documents.
+struct HostSliceWorker {
+    jobs: Option<std::sync::mpsc::Sender<HostSliceJob>>,
+    done: std::sync::mpsc::Receiver<TokenBound<ExecutionResult>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+/// One slice handed to the worker: raw addresses valid until the matching
+/// completion is received.
+struct HostSliceJob {
+    engine: usize,
+    memory: usize,
+    cpu: usize,
+    graphics: usize,
+    limit: usize,
+}
+
+impl HostSliceWorker {
+    fn new() -> Self {
+        let (jobs, job_rx) = std::sync::mpsc::channel::<HostSliceJob>();
+        let (done_tx, done) = std::sync::mpsc::channel::<TokenBound<ExecutionResult>>();
+        let handle = std::thread::Builder::new()
+            .name("xenora-guest-slice".to_owned())
+            .spawn(move || {
+                while let Ok(job) = job_rx.recv() {
+                    // SAFETY: the scheduler sends one job and blocks on the
+                    // completion before touching any of these values again,
+                    // so this thread has exclusive access for the job's
+                    // duration; the erased lifetimes never outlive the job.
+                    let engine = unsafe { &mut *(job.engine as *mut SliceEngine<'static>) };
+                    let memory = unsafe { &mut *(job.memory as *mut GuestMemory) };
+                    let cpu = unsafe { &mut *(job.cpu as *mut CpuState) };
+                    let graphics = unsafe {
+                        &*(job.graphics
+                            as *const std::sync::Arc<
+                                std::sync::Mutex<crate::graphics::GraphicsContext>,
+                            >)
+                    };
+                    let result = crate::graphics::GraphicsContext::with_guest_write_epochs(
+                        graphics,
+                        memory,
+                        |memory| engine.run_slice(cpu, memory, job.limit),
+                    );
+                    if done_tx.send(TokenBound(result)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("spawn guest slice worker");
+        Self {
+            jobs: Some(jobs),
+            done,
+            handle: Some(handle),
+        }
+    }
+
+    fn run(
+        &self,
+        engine: &mut SliceEngine<'_>,
+        memory: &mut GuestMemory,
+        cpu: &mut CpuState,
+        graphics: &std::sync::Arc<std::sync::Mutex<crate::graphics::GraphicsContext>>,
+        limit: usize,
+    ) -> ExecutionResult {
+        self.jobs
+            .as_ref()
+            .expect("guest slice worker running")
+            .send(HostSliceJob {
+                engine: engine as *mut SliceEngine<'_> as usize,
+                memory: memory as *mut GuestMemory as usize,
+                cpu: cpu as *mut CpuState as usize,
+                graphics: graphics as *const _ as usize,
+                limit,
+            })
+            .expect("guest slice worker");
+        self.done
+            .recv()
+            .expect("guest slice completion")
+            .into_inner()
+    }
+}
+
+impl Drop for HostSliceWorker {
+    fn drop(&mut self) {
+        // Close the channel so the worker leaves its loop, then join it.
+        drop(self.jobs.take());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 fn stall_breaker_enabled_from(raw: Option<&str>) -> bool {
     let Some(raw) = raw else { return false };
     let raw = raw.trim();
@@ -1866,6 +1966,7 @@ impl Scheduler {
             blocked_since_turn: Mutex::new(std::collections::BTreeMap::new()),
             forced_semaphore_turn: Mutex::new(std::collections::BTreeMap::new()),
             word_armed: std::sync::Arc::new(Mutex::new(std::collections::BTreeSet::new())),
+            host_worker: Mutex::new(None),
             stall_breaker_enabled: stall_breaker_enabled_from(
                 std::env::var("XENORA_STALL_BREAKER").ok().as_deref(),
             ),
@@ -5880,30 +5981,16 @@ impl Scheduler {
                 );
             }
         }
-        // Hybrid (`XENORA_THREADS=host`): the slice runs on a host thread
-        // while this thread waits for it, handing exclusive access over
-        // with `TokenBound`. Guest semantics are unchanged - exactly one
-        // thread touches the engine, memory and CPU at a time - and the
-        // scoped thread joins before anything below reuses them.
+        // Hybrid (`XENORA_THREADS=host`): the slice runs on a persistent
+        // host worker while this thread waits for it. Guest semantics are
+        // unchanged - exactly one thread touches the engine, memory and
+        // CPU at a time - and the completion is received before anything
+        // below reuses them.
         let hosted = threads_are_hosted();
         let result = if hosted {
-            // Reborrows, not moves: the borrows end with the scope, so the
-            // originals stay usable below.
-            let bound = TokenBound((&mut *engine, &mut cpu, &mut *memory, limit));
-            std::thread::scope(|scope| {
-                let graphics = TokenBound(&self.state.graphics);
-                let worker = scope.spawn(move || {
-                    let (engine, cpu, memory, limit) = bound.into_inner();
-                    let graphics = graphics.into_inner();
-                    let result = crate::graphics::GraphicsContext::with_guest_write_epochs(
-                        graphics,
-                        memory,
-                        |memory| engine.run_slice(cpu, memory, limit),
-                    );
-                    TokenBound(result)
-                });
-                worker.join().expect("hosted slice worker").into_inner()
-            })
+            let mut slot = self.host_worker.lock().expect("host slice worker");
+            let worker = slot.get_or_insert_with(HostSliceWorker::new);
+            worker.run(engine, memory, &mut cpu, &self.state.graphics, limit)
         } else {
             crate::graphics::GraphicsContext::with_guest_write_epochs(
                 &self.state.graphics,

@@ -1278,6 +1278,32 @@ fn parse_stall_threshold_s(cix_trace: bool, raw: Option<&str>) -> u64 {
 /// breaker is kept only as an explicit diagnostic for the lost-post graph
 /// freeze it was written for, never as a default. The previous default-on
 /// (`!= "0"`) inverted that: a live run needed the env var to stop it.
+/// Whether guest slices run on host threads (`XENORA_THREADS=host`).
+fn threads_are_hosted() -> bool {
+    static HOSTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HOSTED.get_or_init(|| std::env::var_os("XENORA_THREADS").is_some_and(|v| v == "host"))
+}
+
+/// Exclusive-access wrapper for values that cross host threads while only
+/// one thread may touch them. The scheduler hands the wrapped payload to a
+/// single host thread and joins it before reuse, so no data race is
+/// possible even though the inner types (the DBT engine and CPU state) are
+/// not `Send` by themselves.
+struct TokenBound<T>(T);
+
+// SAFETY: access is serialized by construction - the value moves to one
+// worker thread and is joined before the scheduler touches it again - and
+// the wrapper is never shared between threads.
+unsafe impl<T> Send for TokenBound<T> {}
+
+impl<T> TokenBound<T> {
+    /// Unwrap in one step, so a closure captures the whole (Send) wrapper
+    /// instead of the inner field through disjoint capture.
+    fn into_inner(self) -> T {
+        self.0
+    }
+}
+
 fn stall_breaker_enabled_from(raw: Option<&str>) -> bool {
     let Some(raw) = raw else { return false };
     let raw = raw.trim();
@@ -1792,7 +1818,7 @@ impl Scheduler {
         let cix_trace = std::env::var_os("XENORA_CIX_SCHED_TRACE").is_some();
         // Hybrid parking is opt-in (`XENORA_THREADS=host`): idle waits then
         // return on the next guest signal instead of after a timed sleep.
-        if std::env::var_os("XENORA_THREADS").is_some_and(|v| v == "host") {
+        if threads_are_hosted() {
             state.hooks.attach_parker();
         }
         let stall_s =
@@ -5854,11 +5880,37 @@ impl Scheduler {
                 );
             }
         }
-        let result = crate::graphics::GraphicsContext::with_guest_write_epochs(
-            &self.state.graphics,
-            memory,
-            |memory| engine.run_slice(&mut cpu, memory, limit),
-        );
+        // Hybrid (`XENORA_THREADS=host`): the slice runs on a host thread
+        // while this thread waits for it, handing exclusive access over
+        // with `TokenBound`. Guest semantics are unchanged - exactly one
+        // thread touches the engine, memory and CPU at a time - and the
+        // scoped thread joins before anything below reuses them.
+        let hosted = threads_are_hosted();
+        let result = if hosted {
+            // Reborrows, not moves: the borrows end with the scope, so the
+            // originals stay usable below.
+            let bound = TokenBound((&mut *engine, &mut cpu, &mut *memory, limit));
+            std::thread::scope(|scope| {
+                let graphics = TokenBound(&self.state.graphics);
+                let worker = scope.spawn(move || {
+                    let (engine, cpu, memory, limit) = bound.into_inner();
+                    let graphics = graphics.into_inner();
+                    let result = crate::graphics::GraphicsContext::with_guest_write_epochs(
+                        graphics,
+                        memory,
+                        |memory| engine.run_slice(cpu, memory, limit),
+                    );
+                    TokenBound(result)
+                });
+                worker.join().expect("hosted slice worker").into_inner()
+            })
+        } else {
+            crate::graphics::GraphicsContext::with_guest_write_epochs(
+                &self.state.graphics,
+                memory,
+                |memory| engine.run_slice(&mut cpu, memory, limit),
+            )
+        };
         // Apply any Bink writeback plane spans the return watch queued
         // during this slice (interpreter step or DBT block entries):
         // the counted-store scope above publishes stores against the

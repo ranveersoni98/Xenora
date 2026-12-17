@@ -14,8 +14,123 @@
 //! before its park is remembered in the generation word, so the park
 //! returns immediately instead of sleeping forever.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// `os_sync_wait_on_address_with_timeout` clock: Mach absolute time.
+const OS_CLOCK_MACH_ABSOLUTE_TIME: u32 = 32;
+
+unsafe extern "C" {
+    fn os_sync_wait_on_address(addr: *mut u8, value: u64, size: usize, flags: u32) -> i32;
+    fn os_sync_wait_on_address_with_timeout(
+        addr: *mut u8,
+        value: u64,
+        size: usize,
+        flags: u32,
+        clock: u32,
+        timeout_ns: u64,
+    ) -> i32;
+    fn os_sync_wake_by_address_any(addr: *mut u8, size: usize, flags: u32) -> i32;
+    fn os_sync_wake_by_address_all(addr: *mut u8, size: usize, flags: u32) -> i32;
+}
+
+/// Shared wait: blocks while the `size`-byte word at `addr` equals
+/// `expected`. The kernel compares under its own lock, so a store that
+/// lands before the wait returns immediately (no lost wakeup), and a
+/// spurious return is possible exactly as with `WaitOnAddress` - callers
+/// re-check. Returns whether the word changed; `false` on timeout.
+fn wait_word(
+    addr: *mut u8,
+    size: usize,
+    expected: u64,
+    reload: impl Fn() -> u64,
+    timeout: Option<Duration>,
+) -> bool {
+    if timeout.is_some_and(|timeout| timeout.is_zero()) {
+        return reload() != expected;
+    }
+    let deadline = timeout.map(|timeout| Instant::now() + timeout);
+    loop {
+        // SAFETY: the caller guarantees `addr` is a live, aligned
+        // `size`-byte atomic word that outlives this call.
+        let result = unsafe {
+            match deadline {
+                None => os_sync_wait_on_address(addr, expected, size, 0),
+                Some(deadline) => {
+                    let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                        return reload() != expected;
+                    };
+                    if left.is_zero() {
+                        return reload() != expected;
+                    }
+                    os_sync_wait_on_address_with_timeout(
+                        addr,
+                        expected,
+                        size,
+                        0,
+                        OS_CLOCK_MACH_ABSOLUTE_TIME,
+                        left.as_nanos().min(u128::from(u64::MAX)) as u64,
+                    )
+                }
+            }
+        };
+        if result >= 0 {
+            return true;
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(4) => {}            // EINTR: retry with remaining time
+            Some(60) => return false, // ETIMEDOUT
+            _ => return true,        // EFAULT and the like: let the caller look
+        }
+    }
+}
+
+/// Mach user-space word wait on a 32-bit word (see [`wait_word`]).
+pub(crate) fn wait_on_u32(addr: &AtomicU32, expected: u32, timeout: Option<Duration>) -> bool {
+    wait_word(
+        addr.as_ptr().cast(),
+        4,
+        u64::from(expected),
+        || u64::from(addr.load(Ordering::Acquire)),
+        timeout,
+    )
+}
+
+/// Mach user-space word wait on a 64-bit word (see [`wait_word`]).
+pub(crate) fn wait_on_u64(addr: &AtomicU64, expected: u64, timeout: Option<Duration>) -> bool {
+    wait_word(
+        addr.as_ptr().cast(),
+        8,
+        expected,
+        || addr.load(Ordering::Acquire),
+        timeout,
+    )
+}
+
+/// Wakes one (`all == false`) or every thread waiting on `addr`.
+pub(crate) fn wake_u32(addr: &AtomicU32, all: bool) {
+    // SAFETY: `addr` is a live, aligned 4-byte atomic.
+    unsafe {
+        if all {
+            os_sync_wake_by_address_all(addr.as_ptr().cast(), 4, 0);
+        } else {
+            os_sync_wake_by_address_any(addr.as_ptr().cast(), 4, 0);
+        }
+    }
+}
+
+/// Wakes one (`all == false`) or every thread waiting on `addr`.
+pub(crate) fn wake_u64(addr: &AtomicU64, all: bool) {
+    // SAFETY: `addr` is a live, aligned 8-byte atomic.
+    unsafe {
+        if all {
+            os_sync_wake_by_address_all(addr.as_ptr().cast(), 8, 0);
+        } else {
+            os_sync_wake_by_address_any(addr.as_ptr().cast(), 8, 0);
+        }
+    }
+}
 
 /// The single execution token: only its holder runs guest code.
 #[derive(Default)]
@@ -247,6 +362,44 @@ mod tests {
             1,
             "two guest threads ran together"
         );
+    }
+
+    #[test]
+    fn word_wait_returns_immediately_when_value_differs() {
+        let word = AtomicU32::new(5);
+        assert!(wait_on_u32(&word, 4, Some(Duration::from_millis(100))));
+    }
+
+    #[test]
+    fn word_wake_releases_a_waiter() {
+        let word = Arc::new(AtomicU32::new(0));
+        let waiter_word = Arc::clone(&word);
+        let waiter =
+            std::thread::spawn(move || wait_on_u32(&waiter_word, 0, Some(Duration::from_secs(5))));
+        std::thread::sleep(Duration::from_millis(20));
+        word.store(1, Ordering::SeqCst);
+        wake_u32(&word, false);
+        assert!(waiter.join().unwrap());
+    }
+
+    #[test]
+    fn word_wait_times_out_without_wake() {
+        let word = AtomicU32::new(0);
+        let start = std::time::Instant::now();
+        assert!(!wait_on_u32(&word, 0, Some(Duration::from_millis(30))));
+        assert!(start.elapsed() >= Duration::from_millis(20));
+    }
+
+    #[test]
+    fn word_wait_64_wakes() {
+        let word = Arc::new(AtomicU64::new(7));
+        let waiter_word = Arc::clone(&word);
+        let waiter =
+            std::thread::spawn(move || wait_on_u64(&waiter_word, 7, Some(Duration::from_secs(5))));
+        std::thread::sleep(Duration::from_millis(20));
+        word.store(8, Ordering::SeqCst);
+        wake_u64(&word, true);
+        assert!(waiter.join().unwrap());
     }
 
     #[test]

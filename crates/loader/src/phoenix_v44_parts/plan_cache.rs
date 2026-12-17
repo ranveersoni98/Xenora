@@ -8,9 +8,9 @@
 // keep their diagnostic side effects (phoenix_v70_diag totals) on every
 // attempt. The explicit create (device/render-target gates, compile)
 // still runs per attempt, so gate-versus-planning ordering is unchanged.
-// Bounded: charged bytes (key + plan) with `pop_first` eviction, plus
-// the entry cap as a secondary guard (mirrors `SLOT86_PIPELINE_CACHE`
-// in pso.rs). The former stop-inserting entry cap bounded entries but
+// Bounded: charged bytes (key + plan) with least-recently-used eviction,
+// plus the entry cap as a secondary guard (mirrors
+// `SLOT86_PIPELINE_CACHE` in pso.rs). The former stop-inserting entry cap bounded entries but
 // not bytes: each entry pins a content digest plus both
 // translated plans, so 4096 entries could retain multiple GiB.
 const PHOENIX_V44_PLAN_CACHE_MAX: usize = 4096;
@@ -25,7 +25,7 @@ struct PhoenixV44CachedPlan {
     textures: Vec<PhoenixV44Texture>,
 }
 struct PhoenixV44PlanCache {
-    map: std::collections::BTreeMap<Vec<u8>, (usize, PhoenixV44CachedPlan)>,
+    map: crate::graphics::Lru<Vec<u8>, (usize, PhoenixV44CachedPlan)>,
     /// Summed charged bytes of all entries (key + plan); maintained on
     /// every insert/replace/evict so the budget check is O(1).
     charge: crate::graphics::GraphicsCacheCharge,
@@ -34,9 +34,9 @@ struct PhoenixV44PlanCache {
 
 static PHOENIX_V44_PLAN_CACHE: std::sync::Mutex<PhoenixV44PlanCache> =
     std::sync::Mutex::new(PhoenixV44PlanCache {
-        map: std::collections::BTreeMap::new(),
+        map: crate::graphics::Lru::new(),
         charge: crate::graphics::GraphicsCacheCharge::new(),
-    bytes: 0,
+        bytes: 0,
     });
 
 fn phoenix_v44_plan_cache_entry_bytes(key: &[u8], plan: &PhoenixV44CachedPlan) -> usize {
@@ -53,7 +53,7 @@ fn phoenix_v44_plan_cache_entry_bytes(key: &[u8], plan: &PhoenixV44CachedPlan) -
 
 fn phoenix_v44_plan_cache_get(key: &[u8]) -> Option<PhoenixV44CachedPlan> {
     match PHOENIX_V44_PLAN_CACHE.lock() {
-        Ok(cache) => cache.map.get(key).map(|(_, plan)| plan.clone()),
+        Ok(mut cache) => cache.map.get(key).map(|(_, plan)| plan.clone()),
         Err(_) => None,
     }
 }
@@ -73,7 +73,7 @@ fn phoenix_v44_plan_cache_put(key: Vec<u8>, plan: PhoenixV44CachedPlan) {
             if cache.map.len() < PHOENIX_V44_PLAN_CACHE_MAX && cache.charge.resize(next) {
                 break;
             }
-            let Some((_, (evicted_bytes, _))) = cache.map.pop_first() else {
+            let Some((_, (evicted_bytes, _))) = cache.map.pop_lru() else {
                 cache.charge.resize(0);
                 return;
             };

@@ -54,14 +54,13 @@ fn mrt_seed_take(size: usize) -> Vec<u8> {
 /// across a compile). That work is parallel-safe by construction and
 /// is now bounded-parallel instead of serialized. The sixth (the V43
 /// stage compiler) additionally prepares a Metal pipeline; its
-/// Metal-touching phases keep their fail-closed serialization inside
-/// `xenora-metal` — `newLibraryWithSource` on a library-cache miss
-/// runs under a serial gate (`with_serial_library_compile` in
-/// `archive.rs`, the converter-analogue call), archive searches hold
-/// the per-shard lock, archive hits probe unthrottled, and miss builds
-/// take a bounded semaphore. Parallel-safety of concurrent
-/// `newLibraryWithSource` is *not* claimed from code reading alone;
-/// that is why it stays serial on miss regardless of the permits here.
+/// Metal-touching phases stay bounded inside `xenora-metal`:
+/// `newLibraryWithSource` on a library-cache miss runs under a bounded
+/// compile semaphore (`with_serial_library_compile` in `archive.rs`,
+/// default two overlapping compiles, `XENORA_PSO_SERIAL_COMPILE=1`
+/// restores the former one-at-a-time gate), archive searches hold the
+/// per-shard lock, archive hits probe unthrottled, and miss builds take
+/// a bounded semaphore.
 ///
 /// Environment (`XENORA_PSO_SERIAL_COMPILE`, latched on first use):
 /// unset/other = bounded (permits below); `1` = the legacy fully

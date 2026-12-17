@@ -134,6 +134,13 @@ fn translation_cache_charge(shader: &CompiledShader) -> usize {
         .saturating_add(shader.used_sampler_slots.len())
 }
 
+// Keep the original key bytes without formatting a Debug string on every cache hit.
+fn translation_architecture_tag(architecture: Architecture) -> &'static [u8] {
+    match architecture {
+        Architecture::Gfx1030 => b"Gfx1030",
+    }
+}
+
 /// Feed the lifter-read environment switches into a cache-key hasher:
 /// `lift` accepts different instruction forms depending on them, so a key
 /// without them could serve a translation made under other settings.

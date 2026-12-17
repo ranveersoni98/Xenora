@@ -251,7 +251,7 @@ pub fn compile_with(
     // a concatenated key copy: see `TranslationCache` in lib.rs.
     use sha2::Digest;
     let mut hasher = sha2::Sha256::new();
-    hasher.update(format!("{architecture:?}").as_bytes());
+    hasher.update(crate::translation_architecture_tag(architecture));
     hasher.update([0u8]);
     hasher.update((bytes.len() as u32).to_le_bytes());
     hasher.update(bytes);
@@ -579,21 +579,22 @@ fn compile_with_uncached(
     let packed_f16 = flags.packed_f16;
     let half_conversion = flags.half_conversion;
     let integer_to_half = flags.integer_to_half;
-    let mut helpers = String::new();
+    let mut msl = String::with_capacity(operations.len() * 64 + 512);
+    msl.push_str("#include <metal_stdlib>\nusing namespace metal;\n");
     if flags.ds_add_f32 {
-        helpers.push_str(include_str!("../lds_f32_add.metal"));
+        msl.push_str(include_str!("../lds_f32_add.metal"));
     }
     if ternaries {
-        helpers.push_str(MED3_F32_HELPERS);
+        msl.push_str(MED3_F32_HELPERS);
     }
     if samples || image_stores {
-        helpers.push_str(SAMPLE_DOMAIN_HELPERS);
+        msl.push_str(SAMPLE_DOMAIN_HELPERS);
     }
     if image_stores {
-        helpers.push_str(IMAGE_STORE_HELPERS);
+        msl.push_str(IMAGE_STORE_HELPERS);
     }
     if dots {
-        helpers.push_str(DOT_HELPERS);
+        msl.push_str(DOT_HELPERS);
     }
     let med3_f16 = flags.med3_f16;
     let ldexp_f16 = flags.ldexp_f16;
@@ -601,47 +602,47 @@ fn compile_with_uncached(
     let pkrtz = flags.pkrtz;
     let half_fract = flags.half_fract;
     if packed_f16 || integer_to_half || half_fract || half_binary || med3_f16 {
-        helpers.push_str(F16_CLASSIFY_HELPERS);
+        msl.push_str(F16_CLASSIFY_HELPERS);
     }
     if packed_f16 || half_binary || med3_f16 {
-        helpers.push_str(F16_ARITHMETIC_HELPERS);
+        msl.push_str(F16_ARITHMETIC_HELPERS);
     }
     if packed_f16 {
-        helpers.push_str(F16_PACKED_HELPERS);
+        msl.push_str(F16_PACKED_HELPERS);
     }
     if integer_to_half {
-        helpers.push_str(F16_INTEGER_HELPERS);
+        msl.push_str(F16_INTEGER_HELPERS);
     }
     if half_conversion {
-        helpers.push_str(F16_CONVERSION_HELPERS);
+        msl.push_str(F16_CONVERSION_HELPERS);
     }
     let half_rounding = flags.half_rounding;
     if half_rounding {
-        helpers.push_str(F16_ROUNDING_HELPERS);
+        msl.push_str(F16_ROUNDING_HELPERS);
     }
     if half_fract {
-        helpers.push_str(F16_FRACT_HELPERS);
+        msl.push_str(F16_FRACT_HELPERS);
     }
     if pkrtz {
-        helpers.push_str(PKRTZ_HELPERS);
+        msl.push_str(PKRTZ_HELPERS);
     }
     if ldexp_f16 {
-        helpers.push_str(F16_LDEXP_HELPERS);
+        msl.push_str(F16_LDEXP_HELPERS);
     }
     if med3_f16 {
-        helpers.push_str(F16_MED3_HELPERS);
+        msl.push_str(F16_MED3_HELPERS);
     }
     let f32_fract = flags.f32_fract;
     if f32_fract {
-        helpers.push_str(F32_FRACT_HELPERS);
+        msl.push_str(F32_FRACT_HELPERS);
     }
     let float_int = flags.float_int;
     if float_int {
-        helpers.push_str(FLOAT_INT_HELPERS);
+        msl.push_str(FLOAT_INT_HELPERS);
     }
     let saturating = flags.saturating;
     if saturating {
-        helpers.push_str(PACKED_SAT_HELPERS);
+        msl.push_str(PACKED_SAT_HELPERS);
     }
     let atomics = flags.atomics;
     let output_type = if atomics {
@@ -657,10 +658,9 @@ fn compile_with_uncached(
     } else {
         ("", "")
     };
-    let mut msl = String::with_capacity(helpers.len() + operations.len() * 64 + 512);
     let _ = write!(
         msl,
-        "#include <metal_stdlib>\nusing namespace metal;\n{helpers}{threadgroup_limit}kernel void {ENTRY_POINT}(\n    device const uint* input [[buffer(0)]],\n    {output_type} [[buffer(1)]],\n{sampled}    uint index [[thread_position_in_grid]]{grid}{thread_index}) {{\n"
+        "{threadgroup_limit}kernel void {ENTRY_POINT}(\n    device const uint* input [[buffer(0)]],\n    {output_type} [[buffer(1)]],\n{sampled}    uint index [[thread_position_in_grid]]{grid}{thread_index}) {{\n"
     );
     if uses_ds {
         // One synthetic workgroup is one RDNA wave. A Metal threadgroup may
@@ -727,6 +727,11 @@ fn compile_with_uncached(
             },
         });
         let thread = |value: Value| value.to_string();
+        // Stream common assignments into both outputs without allocating a pair of lines.
+        let mut assign = |step: fmt::Arguments<'_>, expression: fmt::Arguments<'_>| {
+            let _ = writeln!(ir, "{offset:04x}: {dest} = {step}");
+            let _ = writeln!(msl, "    uint {dest} = {expression};");
+        };
         let (step, statement) = match operation {
             Op::Load(width) => {
                 let mnemonic = match width {
@@ -739,13 +744,11 @@ fn compile_with_uncached(
                         unreachable!("multiword loads lower to component operations")
                     }
                 };
-                (
-                    format!("{dest} = {mnemonic} input[index]"),
-                    format!(
-                        "uint {dest} = {};",
-                        operation.expression(&thread, "index", "")
-                    ),
-                )
+                assign(
+                    format_args!("{mnemonic} input[index]"),
+                    format_args!("{}", operation.expression(&thread, "index", "")),
+                );
+                continue;
             }
             Op::ScalarTest64Eq {
                 not_equal,
@@ -782,10 +785,13 @@ fn compile_with_uncached(
                 format!("{dest} = load.uniform.u32 input[{word}], {old}"),
                 format!("uint {dest} = {};", operation.expression(&thread, "", "")),
             ),
-            Op::Constant(value) => (
-                format!("{dest} = const.u32 0x{value:08x}"),
-                format!("uint {dest} = {};", operation.expression(&thread, "", "")),
-            ),
+            Op::Constant(value) => {
+                assign(
+                    format_args!("const.u32 0x{value:08x}"),
+                    format_args!("0x{value:08x}u"),
+                );
+                continue;
+            }
             Op::Unary(operator, source) => {
                 let mnemonic = match operator {
                     VectorUnary::Not => "not.b32",
@@ -826,21 +832,23 @@ fn compile_with_uncached(
                     VectorUnary::FrexpMantF32 => "frexp.mant.f32",
                     VectorUnary::FrexpExpI32F32 => "frexp.exp.i32.f32",
                 };
-                (
-                    format!("{dest} = {mnemonic} {source}"),
-                    format!("uint {dest} = {};", operation.expression(&thread, "", "")),
-                )
+                assign(
+                    format_args!("{mnemonic} {source}"),
+                    format_args!("{}", operation.expression(&thread, "", "")),
+                );
+                continue;
             }
-            Op::Binary(operator, left, right) => (
-                format!("{dest} = {} {left}, {right}", operator.operator().0),
-                format!(
-                    "uint {dest} = {};",
-                    operation.expression_with_finite_facts(&thread, "", "", &|value| finite_facts
-                        .get(value.0)
-                        .copied()
-                        .unwrap_or(false),)
-                ),
-            ),
+            Op::Binary(operator, left, right) => {
+                let expression =
+                    operation.expression_with_finite_facts(&thread, "", "", &|value| {
+                        finite_facts.get(value.0).copied().unwrap_or(false)
+                    });
+                assign(
+                    format_args!("{} {left}, {right}", operator.operator().0),
+                    format_args!("{expression}"),
+                );
+                continue;
+            }
             Op::Ternary(kind, first, second, third) => (
                 format!(
                     "{dest} = {} {first}, {second}, {third}",

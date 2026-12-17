@@ -73,7 +73,10 @@ fn command_method(
                 // Whole array is validated below before any execution, and
                 // the downstream queues already bound admitted jobs at
                 // MAX_SUBMISSION_LISTS, so large batches are not chunked.
-                if count > crate::graphics::MAX_SUBMISSION_LISTS || a.r8 == 0 || !m.can_read(a.r8, count * 8) {
+                if count > crate::graphics::MAX_SUBMISSION_LISTS
+                    || a.r8 == 0
+                    || !m.can_read(a.r8, count * 8)
+                {
                     if trace {
                         eprintln!("[graphics-submit] rejected invalid list array count={count}");
                     }
@@ -109,7 +112,9 @@ fn command_method(
                 // with CommandListNotRecording and the guest asserts on
                 // the error, so hold the batch and let the V36 pump run
                 // it once every list has closed, in submitted order.
-                if lists.iter().any(|&list| g.command_list_recording(list)) {
+                if g.has_deferred_execute(obj.handle)
+                    || lists.iter().any(|&list| g.command_list_recording(list))
+                {
                     g.defer_execute(obj.handle, lists);
                     return Ok(0);
                 }
@@ -196,7 +201,16 @@ fn command_method(
                         }
                         Ok(0)
                     }
-                    Err(_) => {
+                    Err(error) => {
+                        // Name the refusal: a failed queue poisons every
+                        // later signal and the title asserts on the error,
+                        // so the exact cause must be visible in the log.
+                        eprintln!(
+                            "[queue-submit] QueueSignal refused queue={:#x} fence={:#x} value={:#x}: {error:?}",
+                            obj.handle.to_u64(),
+                            fence_handle.to_u64(),
+                            a.r8
+                        );
                         // BMV #532: the signal may have landed on the CPU
                         // even though the submission failed (failed queue).
                         // Pump best-effort so drained signals publish

@@ -2574,8 +2574,9 @@ fn system_put_string(
 /// Analytics info `(this, out)`: a 144-byte record (two 8-byte OS versions,
 /// 64-byte family, 64-byte form) in the caller's buffer, whose address is
 /// also the return value; null out returns null. OS version is the fixed
-/// reference value (10.0.22000.0), family "Xbox"; Xenora has no console
-/// model name, so the form field stays empty.
+/// reference value (10.0.22000.0), family "Xbox", and the form names the
+/// console profile (`XENORA_CONSOLE`, default Series X), matching the
+/// reference implementations, which report the console name there.
 fn analytics_info(
     inner: &Arc<Mutex<Inner>>,
     args: &Win64Args,
@@ -2595,6 +2596,15 @@ fn analytics_info(
         record[base + 4..base + 6].copy_from_slice(&22000_u16.to_le_bytes());
     }
     record[16..20].copy_from_slice(b"Xbox");
+    // The form field (offset 80) is the console profile name; a PC build
+    // would leave it empty, and a title reading it to pick a device flow
+    // must not see an empty form on a console profile.
+    let console = if std::env::var_os("XENORA_CONSOLE").is_some_and(|v| v == "series-s") {
+        "Xbox Series S"
+    } else {
+        "Xbox Series X"
+    };
+    record[80..80 + console.len()].copy_from_slice(console.as_bytes());
     memory.write_bytes(out, &record).map_err(fault)?;
     Ok(out)
 }

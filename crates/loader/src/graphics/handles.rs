@@ -4799,6 +4799,10 @@ pub struct GraphicsContext {
     /// QueueExecute batches held back because a list was still
     /// recording; the V36 pump runs them once all their lists close.
     deferred_executes: Vec<DeferredExecute>,
+    /// Guest TEB of the thread that last opened a command list; the
+    /// scheduler reads it (through `recording_owner_teb`) to prefer that
+    /// thread while a list is open.
+    recording_owner_teb: Option<u64>,
     resources: HashMap<GraphicsHandle, GraphicsResource>,
     /// Version counter for the sorted guest-write range table cached
     /// below. Bumped on every mutation that can change the table's

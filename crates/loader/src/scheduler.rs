@@ -1787,6 +1787,11 @@ impl Scheduler {
     /// boundary that reaches it.
     pub fn new(state: Arc<ServicesState>, quantum: usize) -> Self {
         let cix_trace = std::env::var_os("XENORA_CIX_SCHED_TRACE").is_some();
+        // Hybrid parking is opt-in (`XENORA_THREADS=host`): idle waits then
+        // return on the next guest signal instead of after a timed sleep.
+        if std::env::var_os("XENORA_THREADS").is_some_and(|v| v == "host") {
+            state.hooks.attach_parker();
+        }
         let stall_s =
             parse_stall_threshold_s(cix_trace, std::env::var("XENORA_STALL_S").ok().as_deref());
         Self {
@@ -3340,8 +3345,40 @@ impl Scheduler {
             let graph_latch48 = graph_fields_watch.and_then(|(_, latch, _, _)| latch);
             let graph_nodes_count = graph_fields_watch.and_then(|(_, _, nodes, _)| nodes);
             let graph_latch_count = graph_fields_watch.and_then(|(_, _, _, latches)| latches);
+            // Engagement-screen watch (diagnostic): mirrors BareMetalVI's
+            // `EngagementMenu::is_engaged` -- the account-picker callback
+            // registered for event 0xe in the event hub's listener list
+            // means the start screen is interactive. `XENORA_ENGAGEMENT_HUB`
+            // names the hub global, `XENORA_ENGAGEMENT_CALLBACK` the callback
+            // address; `XENORA_ENGAGEMENT_EVENT` overrides event id 0xe.
+            static ENGAGEMENT: std::sync::OnceLock<Option<(u64, u64, u32)>> =
+                std::sync::OnceLock::new();
+            let engagement = *ENGAGEMENT.get_or_init(|| {
+                let parse = |name: &str| {
+                    std::env::var(name).ok().and_then(|v| {
+                        u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()
+                    })
+                };
+                Some((
+                    parse("XENORA_ENGAGEMENT_HUB")?,
+                    parse("XENORA_ENGAGEMENT_CALLBACK")?,
+                    std::env::var("XENORA_ENGAGEMENT_EVENT")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0xe),
+                ))
+            });
+            let engagement_str = match engagement {
+                Some((hub_global, callback, event)) => {
+                    format!(
+                        "{}",
+                        engagement_registered(memory, hub_global, callback, event)
+                    )
+                }
+                None => "none".to_owned(),
+            };
             eprintln!(
-                "[phoenix-cix] heartbeat={value} quit_byte={quit} jobs_outstanding={jobs} jobs_word={jobs_word} jobs_flag={jobs_flag} splash_open={splash_open} splash_ptr={splash_ptr} boot_mgr_ptr={boot_mgr_ptr} boot_flow={boot_flow} boot_mgr_words=[{boot_mgr_words}] streaming_starved={streaming_starved} stream_used={stream_used} stream_budget={stream_budget} stream_peak={stream_peak} latch_watch={latch_watch:x?} latch_global={latch_global_watch:x?} graph_outstanding={graph_outstanding:x?} graph_latch48={graph_latch48:x?} ring_count={ring_count:x?} ring_head_vtable={ring_head_vtable:x?} guest_words=[{guest_words}] graph_owner_dump={graph_owner_dump_str} pool_dump={pool_dump_str}",
+                "[phoenix-cix] heartbeat={value} quit_byte={quit} jobs_outstanding={jobs} jobs_word={jobs_word} jobs_flag={jobs_flag} splash_open={splash_open} splash_ptr={splash_ptr} boot_mgr_ptr={boot_mgr_ptr} boot_flow={boot_flow} boot_mgr_words=[{boot_mgr_words}] streaming_starved={streaming_starved} stream_used={stream_used} stream_budget={stream_budget} stream_peak={stream_peak} latch_watch={latch_watch:x?} latch_global={latch_global_watch:x?} graph_outstanding={graph_outstanding:x?} graph_latch48={graph_latch48:x?} ring_count={ring_count:x?} ring_head_vtable={ring_head_vtable:x?} guest_words=[{guest_words}] graph_owner_dump={graph_owner_dump_str} pool_dump={pool_dump_str} engagement={engagement_str}",
                 graph_owner_dump_str = graph_owner_dump.as_deref().unwrap_or("none"),
                 pool_dump_str = pool_dump.as_deref().unwrap_or("none"),
             );
@@ -4241,8 +4278,8 @@ impl Scheduler {
                 // `XENORA_STALL_BREAKER_FORCE_SUBMIT=1` wakes the submitter
                 // regardless. Live A/B: the guest asserts (0x80000003) on
                 // the refused submit, so this stays opt-in only.
-                let force_submit = std::env::var_os("XENORA_STALL_BREAKER_FORCE_SUBMIT")
-                    .is_some_and(|v| v == "1");
+                let force_submit =
+                    std::env::var_os("XENORA_STALL_BREAKER_FORCE_SUBMIT").is_some_and(|v| v == "1");
                 let ready = state_permits || force_submit;
                 if !ready {
                     static SKIPPED_SUBMIT: std::sync::atomic::AtomicU64 =
@@ -4670,7 +4707,29 @@ impl Scheduler {
         let last_releaser = *self.last_releaser_pick.lock().expect("releaser pick");
         let releaser_eff = effective_releaser_credit(transitive, releaser, last_releaser);
         let effective = transitive.or(releaser_eff);
+        // Opt-in recording-owner priority: while a command list is open,
+        // prefer the thread that owns it, so the list closes promptly
+        // instead of holding the submitter indefinitely. Taken before the
+        // thread-table lock (graphics is always locked before threads).
+        let owner_teb =
+            if std::env::var_os("XENORA_RECORDING_OWNER_BOOST").is_some_and(|v| v == "1") {
+                self.state
+                    .graphics
+                    .lock()
+                    .ok()
+                    .and_then(|graphics| graphics.recording_owner_teb())
+            } else {
+                None
+            };
         let mut table = self.state.threads.lock().expect("guest thread table");
+        let owner_pick = owner_teb.and_then(|teb| {
+            table.queue.iter().copied().find(|id| {
+                table
+                    .threads
+                    .get(id)
+                    .is_some_and(|thread| thread.teb == teb && thread.suspend == 0)
+            })
+        });
         // One-pick priority for waiters `wake` just completed and
         // front-inserted (see `wake_front_inserted`): taken here so the
         // record never outlives the pick it was minted for.
@@ -4688,7 +4747,11 @@ impl Scheduler {
                 *self.aging_streak.lock().expect("aging streak"),
                 self.aging_k,
             );
-        let effective_pick = if force_fifo { None } else { effective };
+        let effective_pick = if force_fifo {
+            None
+        } else {
+            owner_pick.or(effective)
+        };
         let front_pick: &[u32] = if force_fifo { &[] } else { &front_woken };
         // Single queue pass returning the slot to remove (see
         // `pick_ready`): no second position scan, and the picked
@@ -5610,7 +5673,24 @@ impl Scheduler {
             .min()
         {
             let now = self.state.clock.performance_count();
-            self.state.clock.sleep(deadline.saturating_sub(now));
+            let remaining = deadline.saturating_sub(now);
+            // Hybrid (`XENORA_THREADS=host`): wait on the generation-counted
+            // parker, so any guest signal returns the idle loop at once
+            // instead of after the full sleep. The deadline stays the same
+            // upper bound (100-ns ticks), and the wake generation is still
+            // bumped after either wait, as before.
+            match self.state.hooks.parker() {
+                Some(parker) => {
+                    let generation = self.state.hooks.wake_generation();
+                    parker.park_for(
+                        generation,
+                        Some(std::time::Duration::from_nanos(
+                            remaining.saturating_mul(100),
+                        )),
+                    );
+                }
+                None => self.state.clock.sleep(remaining),
+            }
             // Time passing alone can complete timed waits on the next pass.
             self.bump_wake_generation();
             return Turn::Continue;
@@ -6423,6 +6503,58 @@ fn blocked_turns(parked_turn: usize, turns: usize) -> usize {
 
 fn blocked_exceeds_boost(parked_turn: usize, turns: usize) -> bool {
     blocked_turns(parked_turn, turns) > BLOCKED_BOOST_TURNS
+}
+
+/// Whether the account-picker `callback` is registered for `event` in the
+/// event hub held at `hub_global` (the same structure and walk as
+/// BareMetalVI's `EngagementMenu::is_engaged`): hub -> bucket array at
+/// `+0x20`, bucket count at `+0x28`; nodes hold the event id at `+0`, the
+/// listener list at `+8` and the next node at `+0x28`; listener entries
+/// hold the callback at `+8` and the next entry at `+0x10`. Both walks
+/// are bounded and any unreadable word ends the walk as not engaged.
+fn engagement_registered(memory: &GuestMemory, hub_global: u64, callback: u64, event: u32) -> bool {
+    let Some(hub) = memory.read_u64(hub_global).ok().filter(|hub| *hub != 0) else {
+        return false;
+    };
+    let Ok(buckets) = memory.read_u64(hub + 0x20) else {
+        return false;
+    };
+    let count = memory.read_u64(hub + 0x28).unwrap_or(0) as u32;
+    if buckets == 0 || count == 0 {
+        return false;
+    }
+    let mut node = memory
+        .read_u64(buckets + u64::from(event % count) * 8)
+        .unwrap_or(0);
+    let mut listener = 0u64;
+    for _ in 0..256 {
+        if node == 0 {
+            break;
+        }
+        if memory.read_u32(node).unwrap_or(0) == event {
+            listener = memory.read_u64(node + 8).unwrap_or(0);
+            break;
+        }
+        let next = memory.read_u64(node + 0x28).unwrap_or(0);
+        if next == node {
+            break;
+        }
+        node = next;
+    }
+    for _ in 0..256 {
+        if listener == 0 {
+            break;
+        }
+        if memory.read_u64(listener + 8) == Ok(callback) {
+            return true;
+        }
+        let next = memory.read_u64(listener + 0x10).unwrap_or(0);
+        if next == listener {
+            break;
+        }
+        listener = next;
+    }
+    false
 }
 
 fn any_long_blocked_in(parked: &std::collections::BTreeMap<u32, usize>, turns: usize) -> bool {

@@ -18,11 +18,31 @@ impl GraphicsContext {
         self.command_lists.values().any(|cl| cl.is_recording)
     }
 
+    /// Guest TEB of the thread that last opened (reset) a command list, if
+    /// any list is still recording. The scheduler can prefer that thread so
+    /// the list closes promptly instead of waiting behind other work.
+    pub(crate) fn recording_owner_teb(&self) -> Option<u64> {
+        if !self.any_command_list_recording() {
+            return None;
+        }
+        self.recording_owner_teb
+    }
+
     /// Whether `list` is in recording state.
     pub(crate) fn command_list_recording(&self, list: GraphicsHandle) -> bool {
         self.command_lists
             .get(&list)
             .is_some_and(|cl| cl.is_recording)
+    }
+
+    /// Whether a batch is already held for `queue`. A queue with held work
+    /// must hold every later batch too, or fence signals could execute out
+    /// of order (a non-monotonic signal is refused, and the title asserts on
+    /// the failure).
+    pub(crate) fn has_deferred_execute(&self, queue: GraphicsHandle) -> bool {
+        self.deferred_executes
+            .iter()
+            .any(|deferred| deferred.queue == queue)
     }
 
     /// Hold `lists` for `queue` until every one of them has closed.
@@ -39,21 +59,23 @@ impl GraphicsContext {
         if self.deferred_executes.is_empty() {
             return Ok(());
         }
-        let mut ready = Vec::new();
+        // Strict FIFO per queue: the first held batch of a queue runs only
+        // when its lists have closed, and later batches of that queue wait
+        // behind it even if their own lists are closed, so the guest's
+        // fence signals keep their submitted order.
         let mut waiting = Vec::new();
+        let mut held_queues = std::collections::HashSet::new();
         for deferred in std::mem::take(&mut self.deferred_executes) {
-            if deferred
-                .lists
-                .iter()
-                .all(|&list| self.command_lists.get(&list).is_some_and(|cl| !cl.is_recording))
-            {
-                ready.push(deferred);
-            } else {
+            let ready = !held_queues.contains(&deferred.queue)
+                && deferred
+                    .lists
+                    .iter()
+                    .all(|&list| self.command_lists.get(&list).is_some_and(|cl| !cl.is_recording));
+            if !ready {
+                held_queues.insert(deferred.queue);
                 waiting.push(deferred);
+                continue;
             }
-        }
-        self.deferred_executes = waiting;
-        for deferred in ready {
             eprintln!(
                 "[deferred-execute] running queue={:?} lists={:?}",
                 deferred.queue, deferred.lists
@@ -67,6 +89,7 @@ impl GraphicsContext {
                 );
             }
         }
+        self.deferred_executes = waiting;
         Ok(())
     }
 

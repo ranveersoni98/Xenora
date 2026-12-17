@@ -263,3 +263,94 @@ mod phoenix_cxiii_tests {
         assert_eq!(mem.read_u8(0x2000).unwrap(),0x99);
     }
 }
+
+#[cfg(test)]
+mod streamed_async_offset_tests {
+    use super::*;
+    use crate::services::MockClock;
+    use crate::memory::MemoryPermissions;
+
+    #[test]
+    fn streamed_async_reads_preserve_explicit_offset() {
+        let path = std::env::temp_dir().join(format!(
+            "xenora-async-offset-{}-{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        struct Cleanup(std::path::PathBuf);
+
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let _cleanup = Cleanup(path.clone());
+        std::fs::write(&path, b"AAAABBBBCCCCDDDD").unwrap();
+
+        let state = Arc::new(
+            ServicesState::new(Arc::new(MockClock::new(0)))
+        );
+
+        state.provision_asset_stream(
+            "async-fixture.bin",
+            std::fs::File::open(&path).unwrap()
+        ).unwrap();
+
+        let mut mem = GuestMemory::new();
+
+        mem.map_region(
+            0x1000,
+            0x4000,
+            MemoryPermissions::READ_WRITE
+        ).unwrap();
+
+        let name: Vec<u8> = "C:\\async-fixture.bin\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+
+        mem.write_bytes(0x1000, &name).unwrap();
+
+        let h = create_file_typed(
+            &state, 0, &mut mem, 0x1000,
+            READ, 1, 0, 3, 0x40000000, 0, false
+        ).unwrap();
+
+        assert_ne!(h, INVALID_HANDLE);
+
+        let ov = 0x1200;
+        mem.write_bytes(ov, &[0; 32]).unwrap();
+
+        for (offset, expected) in [
+            (4u64, *b"BBBB"),
+            (4u64, *b"BBBB"),
+            (12u64, *b"DDDD"),
+            (0u64, *b"AAAA"),
+        ] {
+            mem.write_u64(ov + 16, offset).unwrap();
+
+            assert_eq!(
+                read_write_file_typed(
+                    &state, 0, &mut mem, h,
+                    0x2000, 4, 0x1100, ov, false
+                ),
+                Ok(1)
+            );
+
+            assert_eq!(mem.read_u64(ov).unwrap(), 0);
+            assert_eq!(mem.read_u64(ov + 8).unwrap(), 4);
+            assert_eq!(mem.read_u64(ov + 16).unwrap(), offset);
+            assert_eq!(mem.read_u32(0x1100).unwrap(), 4);
+
+            let mut actual = [0u8; 4];
+            mem.read_bytes(0x2000, &mut actual).unwrap();
+
+            assert_eq!(actual, expected);
+        }
+    }
+}

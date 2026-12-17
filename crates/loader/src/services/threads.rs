@@ -2087,6 +2087,14 @@ impl ServicesState {
         } else {
             thread.suspend = previous + 1;
         }
+        if resume && previous > 0 && thread.suspend == 0
+            && std::env::var_os("XENORA_THREAD_RESUME_TRACE").is_some()
+        {
+            eprintln!(
+                "[thread-resume] handle={handle:#x} start={:#x} teb={:#x} previous={} current={}",
+                thread.start, thread.teb, previous, thread.suspend
+            );
+        }
         drop(table);
         self.hooks.signal();
         Ok(u64::from(previous))

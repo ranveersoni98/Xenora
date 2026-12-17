@@ -10,7 +10,7 @@ impl QueueHandles {
                 && let Some(exit_code) = pool_worker_exit_code(worker)
             {
                 worker.finished = true;
-                finished.push((worker.owner, worker.port, worker.kind));
+                finished.push((worker.id, worker.owner, worker.port, worker.kind));
                 match worker.kind {
                     CallbackKind::XAsyncRunWork { block } => {
                         completed_runs.push((block, None, exit_code));
@@ -22,10 +22,15 @@ impl QueueHandles {
                 }
             }
         }
+        // Worker retirement changes dispatch eligibility even
+        // when no queue termination transition occurs.
+        let mut changed = !finished.is_empty();
         let mut owners = BTreeSet::new();
-        for (owner, port, kind) in finished {
+        for (id, owner, port, kind) in finished {
             self.clear_waiter_in_flight(kind);
-            if let Some(termination) = self.terminations.get_mut(&owner) {
+            if let Some(termination) = self.terminations.get_mut(&owner)
+                && !termination.uncounted_pool_workers.remove(&id)
+            {
                 match port {
                     0 => {
                         termination.work_remaining = termination.work_remaining.saturating_sub(1);
@@ -39,12 +44,12 @@ impl QueueHandles {
                 owners.insert(owner);
             }
         }
-        let mut changed = false;
         for owner in owners {
             changed |= self.maybe_queue_termination_callback(owner, now, now_ticks);
         }
         // Keep results even when refresh is called from termination or manual dispatch.
         self.completed_run_results.extend(completed_runs);
+        self.worker_notification_pending |= changed;
         changed
     }
 
@@ -190,8 +195,15 @@ impl QueueHandles {
         // has not exited is part of the termination drain even when the
         // cooperative scheduler has not given it its first turn yet.
         let mut pool_worker_ids = Vec::new();
+        let mut uncounted_pool_workers = BTreeSet::new();
+
         for worker in &self.pool_workers {
-            if worker.owner != queue.id || worker.finished || pool_worker_finished(worker) {
+            if worker.owner != queue.id || worker.finished {
+                continue;
+            }
+
+            if pool_worker_finished(worker) {
+                uncounted_pool_workers.insert(worker.id);
                 continue;
             }
             // A task terminating its own queue must not wait on itself: the
@@ -201,6 +213,7 @@ impl QueueHandles {
             // harmlessly through the saturating decrement in
             // refresh_pool_workers.
             if caller_thread_id == Some(worker.id) {
+                uncounted_pool_workers.insert(worker.id);
                 continue;
             }
             match worker.port {
@@ -231,6 +244,7 @@ impl QueueHandles {
                 }),
                 work_remaining,
                 completion_remaining,
+                uncounted_pool_workers,
                 callback_queued: false,
                 complete: false,
             },
@@ -272,11 +286,11 @@ impl QueueHandles {
         now: Instant,
         now_ticks: Option<u64>,
     ) -> bool {
-        self.serialized_dispatches
+        let serialized_released = self.serialized_dispatches
             .remove(&(ready.owner, ready.port));
         self.clear_waiter_in_flight(ready.kind);
         if !self.terminated.contains(&ready.owner) {
-            return false;
+            return serialized_released;
         }
         if ready.termination {
             if let Some(termination) = self.terminations.get_mut(&ready.owner) {
@@ -289,7 +303,9 @@ impl QueueHandles {
             }
             return true;
         }
+        let mut work_drained = false;
         if let Some(termination) = self.terminations.get_mut(&ready.owner) {
+            let previous_work = termination.work_remaining;
             match ready.port {
                 0 => termination.work_remaining = termination.work_remaining.saturating_sub(1),
                 1 => {
@@ -298,8 +314,15 @@ impl QueueHandles {
                 }
                 _ => {}
             }
+            work_drained = previous_work != 0
+                && termination.work_remaining == 0;
         }
-        self.maybe_queue_termination_callback(ready.owner, now, now_ticks)
+
+        let termination_changed = self.maybe_queue_termination_callback(
+            ready.owner, now, now_ticks
+        );
+
+        termination_changed || work_drained
     }
 
     fn termination_complete(&mut self, handle: u64, now: Instant, now_ticks: Option<u64>) -> bool {

@@ -61,25 +61,75 @@ fn install(
 /// Registers, stack top and the code around RIP at the point of an exception,
 /// so the guest check that precedes a deliberate int3 can be read directly.
 fn phoenix_v52_exception_context(dispatch: &Dispatch, memory: &GuestMemory) {
-    if std::env::var_os("XENORA_EXCEPTION_TRACE").is_none() { return; }
-    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ");
+    if std::env::var_os("XENORA_EXCEPTION_TRACE").is_none() {
+        return;
+    }
+    let hex = |b: &[u8]| {
+        b.iter()
+            .map(|x| format!("{x:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     let code = memory.read_u32(dispatch.scratch + RECORD_AT).unwrap_or(0);
     let o = &dispatch.origin;
     let rip = o.rip;
     let rsp = o.get(Register::Rsp);
     let mut before = [0u8; 48];
     let mut after = [0u8; 16];
-    let before_ok = memory.read_bytes(rip.saturating_sub(48), &mut before).is_ok();
+    let before_ok = memory
+        .read_bytes(rip.saturating_sub(48), &mut before)
+        .is_ok();
     let after_ok = memory.read_bytes(rip, &mut after).is_ok();
     let stack: Vec<String> = (0..6u64)
-        .map(|i| memory.read_u64(rsp.wrapping_add(i * 8)).map_or("?".to_string(), |v| format!("{v:#x}")))
+        .map(|i| {
+            memory
+                .read_u64(rsp.wrapping_add(i * 8))
+                .map_or("?".to_string(), |v| format!("{v:#x}"))
+        })
         .collect();
     eprintln!(
         "[PHOENIX-V52-EXC] code={code:#010x} rip={rip:#x} rsp={rsp:#x} rax={:#x} rcx={:#x} rdx={:#x} r8={:#x} r9={:#x} frames={}",
-        o.get(Register::Rax), o.get(Register::Rcx), o.get(Register::Rdx), o.get(Register::R8), o.get(Register::R9), dispatch.frames);
+        o.get(Register::Rax),
+        o.get(Register::Rcx),
+        o.get(Register::Rdx),
+        o.get(Register::R8),
+        o.get(Register::R9),
+        dispatch.frames
+    );
+    // The faulting instruction often names a register the first line does
+    // not print (a null descriptor in RDI, an index in RBX): give the rest
+    // of the GPRs so the bad pointer is readable from the log alone.
+    eprintln!(
+        "[PHOENIX-V52-EXC] rbx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x}",
+        o.get(Register::Rbx),
+        o.get(Register::Rsi),
+        o.get(Register::Rdi),
+        o.get(Register::Rbp),
+        o.get(Register::R10),
+        o.get(Register::R11),
+        o.get(Register::R12),
+        o.get(Register::R13),
+        o.get(Register::R14),
+        o.get(Register::R15)
+    );
     eprintln!("[PHOENIX-V52-EXC] stack[rsp..]={}", stack.join(" "));
-    eprintln!("[PHOENIX-V52-EXC] code_before_rip({:#x})={}", rip.saturating_sub(48), if before_ok { hex(&before) } else { "unreadable".to_string() });
-    eprintln!("[PHOENIX-V52-EXC] code_at_rip={}", if after_ok { hex(&after) } else { "unreadable".to_string() });
+    eprintln!(
+        "[PHOENIX-V52-EXC] code_before_rip({:#x})={}",
+        rip.saturating_sub(48),
+        if before_ok {
+            hex(&before)
+        } else {
+            "unreadable".to_string()
+        }
+    );
+    eprintln!(
+        "[PHOENIX-V52-EXC] code_at_rip={}",
+        if after_ok {
+            hex(&after)
+        } else {
+            "unreadable".to_string()
+        }
+    );
 }
 
 fn unhandled(
@@ -253,4 +303,3 @@ fn default_action(
     *cpu = stop;
     Err(ExitReason::ProcessExit(code))
 }
-

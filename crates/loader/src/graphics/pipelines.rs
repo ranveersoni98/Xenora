@@ -497,6 +497,7 @@ impl GraphicsContext {
             allocators: HashMap::new(),
             command_lists: HashMap::new(),
             deferred_executes: Vec::new(),
+            recording_owner_teb: None,
             resources: HashMap::new(),
             range_table_version: 0,
             range_table_cache: None,

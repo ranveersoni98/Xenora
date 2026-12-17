@@ -173,9 +173,32 @@ pub(crate) struct SchedulerHooks {
     /// taken elsewhere. The scheduler reads this same counter to decide
     /// whether a blocked thread's wait is worth re-dispatching.
     generation: AtomicU64,
+    /// Hybrid parking (`XENORA_THREADS=host`): when attached, every wake
+    /// also wakes a parked scheduler through this generation-counted
+    /// parker, so an idle wait returns on the signal instead of a timed
+    /// sleep. Empty (one branch in `signal`) on the cooperative default.
+    parker: std::sync::OnceLock<crate::host_threads::HostParker>,
 }
 
 impl SchedulerHooks {
+    /// Attach the hybrid parker once; returns whether it is attached.
+    pub(crate) fn attach_parker(&self) -> bool {
+        self.parker
+            .set(crate::host_threads::HostParker::new())
+            .is_ok()
+            || self.parker.get().is_some()
+    }
+
+    /// The hybrid parker, when attached.
+    pub(crate) fn parker(&self) -> Option<&crate::host_threads::HostParker> {
+        self.parker.get()
+    }
+
+    fn wake_parker(&self) {
+        if let Some(parker) = self.parker.get() {
+            parker.wake();
+        }
+    }
     pub(crate) fn is_attached(&self) -> bool {
         self.attached.load(Ordering::SeqCst)
     }
@@ -206,6 +229,7 @@ impl SchedulerHooks {
     /// counted instruction.
     pub(super) fn signal(&self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
+        self.wake_parker();
         if self.is_attached() {
             self.switch.fetch_max(SWITCH_SIGNAL, Ordering::SeqCst);
         }
@@ -218,6 +242,7 @@ impl SchedulerHooks {
     /// bump never waits for attachment or a registered waiter.
     pub(crate) fn bump_wake_generation(&self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
+        self.wake_parker();
     }
 
     /// Current wake generation.
@@ -920,11 +945,7 @@ impl ThreadTable {
     /// available marker at guest `0x140006363`), which the recording
     /// thread only writes after closing its lists. `None` when the
     /// slot does not hold a plausible guest heap pointer.
-    pub(crate) fn wait_submit_futex_word(
-        &self,
-        memory: &GuestMemory,
-        id: u32,
-    ) -> Option<u64> {
+    pub(crate) fn wait_submit_futex_word(&self, memory: &GuestMemory, id: u32) -> Option<u64> {
         let words = self.wait_stack_qwords(memory, id, 6);
         let obj = *words.get(5)?;
         // Guest addresses span several GiB here (heap objects live at
@@ -2240,7 +2261,9 @@ impl ServicesState {
         } else {
             thread.suspend = previous + 1;
         }
-        if resume && previous > 0 && thread.suspend == 0
+        if resume
+            && previous > 0
+            && thread.suspend == 0
             && std::env::var_os("XENORA_THREAD_RESUME_TRACE").is_some()
         {
             eprintln!(

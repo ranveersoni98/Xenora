@@ -3304,9 +3304,15 @@ impl GraphicsContext {
                         snapshot.texture_routed = true;
                         snapshot.source = "present-resolved-texture";
                         snapshot.first_texel = [0; 4];
-                        eprintln!(
-                            "[PHOENIX-V36.8-PRESENT-RESOLVE-TEXTURE] dst={dst:?} src={src_handle:?} src_base={src_base:#x} draw_seq={seq} samples={src_samples} admission={admission} clear_epoch={clear_epoch} render_epoch={render_epoch} bytes={byte_len} genuine_draw=true; texture route: source resolved/copied into retained destination texture, no readback, no shadow fill"
-                        );
+                        // Sampled like the other present traces (first
+                        // frames plus a periodic cadence): this fires on
+                        // every texture-routed present, and the line is
+                        // pure diagnostics on the guest present thread.
+                        if present_trace_sampled(seq) {
+                            eprintln!(
+                                "[PHOENIX-V36.8-PRESENT-RESOLVE-TEXTURE] dst={dst:?} src={src_handle:?} src_base={src_base:#x} draw_seq={seq} samples={src_samples} admission={admission} clear_epoch={clear_epoch} render_epoch={render_epoch} bytes={byte_len} genuine_draw=true; texture route: source resolved/copied into retained destination texture, no readback, no shadow fill"
+                            );
+                        }
                     }
                     (Some(bytes), _) => {
                         // Move the readback allocation into the snapshot
@@ -3349,9 +3355,13 @@ impl GraphicsContext {
                         } else {
                             (0, false)
                         };
-                        eprintln!(
-                            "[PHOENIX-V36.8-PRESENT-RESOLVE] dst={dst:?} src={src_handle:?} src_base={src_base:#x} draw_seq={seq} samples={src_samples} admission={admission} clear_epoch={clear_epoch} render_epoch={render_epoch} bytes={byte_len} src_hash={src_hash:016x} src_varied={src_varied} dst_pre_hash={dst_pre_hash:016x} dst_pre_varied={dst_pre_varied} genuine_draw=true; experimental present-time association, no guest copy/resolve call"
-                        );
+                        // Sampled like the other present traces; this is
+                        // per-present diagnostics on the present thread.
+                        if present_trace_sampled(seq) {
+                            eprintln!(
+                                "[PHOENIX-V36.8-PRESENT-RESOLVE] dst={dst:?} src={src_handle:?} src_base={src_base:#x} draw_seq={seq} samples={src_samples} admission={admission} clear_epoch={clear_epoch} render_epoch={render_epoch} bytes={byte_len} src_hash={src_hash:016x} src_varied={src_varied} dst_pre_hash={dst_pre_hash:016x} dst_pre_varied={dst_pre_varied} genuine_draw=true; experimental present-time association, no guest copy/resolve call"
+                            );
+                        }
                     }
                     (None, reject) => {
                         let entry_evidence = self

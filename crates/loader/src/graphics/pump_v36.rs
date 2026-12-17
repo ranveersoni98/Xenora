@@ -118,11 +118,11 @@ impl GraphicsContext {
             .saturating_add(lists.len()) > MAX_SUBMISSION_LISTS {
             return Err(GraphicsError::FenceLimitExceeded);
         }
-        for (i, &list) in lists.iter().enumerate() {
+        // A repeated list is legal (D3D12 runs it per occurrence, in
+        // order) and the title submits [list, list] batches on its
+        // front end; each occurrence is preflighted the same way.
+        for &list in lists {
             self.preflight_command_submission(queue, list)?;
-            if lists[..i].contains(&list) {
-                return Err(GraphicsError::Unsupported("duplicate command list"));
-            }
         }
         let q = self.queues.get_mut(&queue).unwrap();
         for &list in lists {
@@ -596,6 +596,10 @@ impl GraphicsContext {
         memory: &mut GuestMemory,
         fence_cells: &[(GraphicsHandle, u64)],
     ) -> Result<(), GraphicsError> {
+        // Batches the title submitted while a list was still recording
+        // run here once every list of the batch has closed, before this
+        // pump advances the queues.
+        self.run_deferred_executes()?;
         let mut queues: Vec<_> = self
             .queues
             .iter()

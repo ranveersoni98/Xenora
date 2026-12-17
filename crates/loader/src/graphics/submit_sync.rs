@@ -1863,10 +1863,11 @@ impl GraphicsContext {
     /// replaces the repeated all-queues scan, never a validation. With
     /// `None` the membership test is the original all-queues scan.
     /// A supplied snapshot is sound only for the batch that took it:
-    /// `execute_command_lists` rejects duplicates up front and aborts on
-    /// the first execution failure, so between the snapshot and a later
-    /// list's preflight the only in-flight mutations are earlier lists
-    /// of the same batch, which are never the list being checked.
+    /// `execute_command_lists` aborts on the first execution failure,
+    /// and a successful execution retires its entry before the next
+    /// occurrence is checked (a repeated list re-runs the same
+    /// preflight against the same snapshot), so the snapshot never
+    /// misses an in-flight list of this batch.
     fn preflight_command_submission_with_in_flight(
         &self,
         queue: GraphicsHandle,
@@ -1941,17 +1942,15 @@ impl GraphicsContext {
         // membership in O(1) instead of rescanning every queue's
         // in-flight vec for every list, twice (batch pass + execution).
         let in_flight_snapshot = self.in_flight_list_snapshot();
-        for (index, &list) in lists.iter().enumerate() {
+        // A repeated list is not an error: D3D12 runs it once per
+        // occurrence, in order (the title submits [list, list] batches).
+        // Each occurrence is still preflighted against the same snapshot.
+        for &list in lists {
             self.preflight_command_submission_with_in_flight(
                 queue,
                 list,
                 Some(&in_flight_snapshot),
             )?;
-            if lists[..index].contains(&list) {
-                return Err(GraphicsError::Unsupported(
-                    "duplicate list in synchronous batch",
-                ));
-            }
         }
         // Resolve the backend once for the batch (previously re-cloned
         // per list via `execute_command_list`, whose ReadOnly-memory

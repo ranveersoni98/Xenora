@@ -694,6 +694,23 @@ fn run_startup_with(
     )?;
 
     let mut engine = DbtEngine::new_hosted()?;
+    // Optional on-disk translation cache (`XENORA_DBT_CACHE_DIR`): every
+    // boot otherwise retranslates the whole image. Identity covers the
+    // translator revision and the guest image digest, and every restored
+    // block is verified before publication, so a stale entry is rejected
+    // rather than misused. Off unless the directory is named.
+    if let Some(root) = std::env::var_os("XENORA_DBT_CACHE_DIR") {
+        match crate::dbt_cache::PersistentTranslationCache::open(
+            std::path::PathBuf::from(root),
+            crate::dbt_cache::CacheLimits::default(),
+        ) {
+            Ok(cache) => engine.attach_persistent_cache(
+                cache,
+                crate::dbt_cache::default_identity(bytes),
+            ),
+            Err(error) => eprintln!("[dbt-cache] not attached: {error}"),
+        }
+    }
     engine.set_import_registry(imports);
 
     #[cfg(test)]

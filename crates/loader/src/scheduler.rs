@@ -4230,25 +4230,27 @@ impl Scheduler {
                 // used: the next frame may already be recording while
                 // this submitter's lists are safely closed.
                 let probe = table.wait_submit_futex_word(memory, id);
-                // Ready only when no command list is recording at this
-                // very instant (re-checked here, not at pass start):
-                // then every list the submitter could submit is closed.
-                // The futex word itself stays held while the recording
-                // thread is inside its section (live value 0x2), so a
-                // word-value test alone can never distinguish "safe to
-                // submit" from "holder still recording".
-                let recording_now = {
-                    let graphics = self.state.graphics.lock().expect("guest graphics state");
-                    graphics.recording_command_lists()
-                };
-                let ready = recording_now.is_empty();
+                // Word-keyed wake: the manager's own state byte decides.
+                // A positive state is an available permit (the real wake
+                // helper would have posted it), so a parked waiter with a
+                // positive state is a lost post and can be woken safely.
+                // Bit 7 set means the waiter is still marked waiting and
+                // must not be granted a permit it did not receive.
+                let futex_state = table.wait_submit_futex_state(memory, id);
+                let state_permits = futex_state.is_some_and(|(_, _, state)| state & 0x80 == 0);
+                // `XENORA_STALL_BREAKER_FORCE_SUBMIT=1` wakes the submitter
+                // regardless. Live A/B: the guest asserts (0x80000003) on
+                // the refused submit, so this stays opt-in only.
+                let force_submit = std::env::var_os("XENORA_STALL_BREAKER_FORCE_SUBMIT")
+                    .is_some_and(|v| v == "1");
+                let ready = state_permits || force_submit;
                 if !ready {
                     static SKIPPED_SUBMIT: std::sync::atomic::AtomicU64 =
                         std::sync::atomic::AtomicU64::new(0);
                     let n = SKIPPED_SUBMIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                     if n == 1 || n % 1024 == 0 {
                         eprintln!(
-                            "[stall-breaker] skipped forced token for graphics-submit thread={id} occurrence={n} probe={probe:#x?} recording={recording_now:?} (a command list is recording)"
+                            "[stall-breaker] skipped forced token for graphics-submit thread={id} occurrence={n} probe={probe:x?} futex_state={futex_state:x?} (no permit in the manager's state byte)"
                         );
                     }
                     continue;

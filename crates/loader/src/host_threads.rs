@@ -139,7 +139,8 @@ pub(crate) fn wake_u64(addr: &AtomicU64, all: bool) {
 /// the wake source - no fabricated permit. Opt-in via
 /// `XENORA_WORD_WATCH=1`; entries exist only while a waiter is parked.
 pub(crate) struct WordWatch {
-    entries: Mutex<std::collections::BTreeMap<u64, (usize, usize)>>,
+    /// guest address -> (host address, value observed at park, waiters)
+    entries: Mutex<std::collections::BTreeMap<u64, (usize, u32, usize)>>,
     /// Waiters registered, readable without the lock: the guest store path
     /// pays one relaxed load and returns while no waiter is parked.
     active: AtomicU32,
@@ -166,12 +167,15 @@ impl WordWatch {
     }
 
     /// Register a waiter on the 4-byte word at guest `address` whose host
-    /// address is `host`. The returned guard unregisters on drop.
-    pub(crate) fn watch(&'static self, address: u64, host: usize) -> WordWatchGuard {
+    /// address is `host`, with the value the waiter observed before
+    /// parking: a store only wakes it when the word no longer reads
+    /// `expected`. The returned guard unregisters on drop.
+    pub(crate) fn watch(&'static self, address: u64, host: usize, expected: u32) -> WordWatchGuard {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = entries.entry(address).or_insert((host, 0));
+        let entry = entries.entry(address).or_insert((host, expected, 0));
         entry.0 = host;
-        entry.1 += 1;
+        entry.1 = expected;
+        entry.2 += 1;
         drop(entries);
         self.active.fetch_add(1, Ordering::Relaxed);
         WordWatchGuard {
@@ -188,12 +192,18 @@ impl WordWatch {
             return;
         }
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        for (&watched, &(host, _)) in entries.range(address..address.saturating_add(len.max(1))) {
+        for (&watched, &(host, expected, _)) in
+            entries.range(address..address.saturating_add(len.max(1)))
+        {
             let _ = watched;
             // SAFETY: the waiter holds a guard, so the host word is the
             // dense region storage of this guest address, alive and
-            // aligned for the whole wait.
-            unsafe { os_sync_wake_by_address_all(host as *mut u8, 4, 0) };
+            // aligned for the whole wait. Only a word that actually left
+            // its parked value wakes: a same-value store is no release.
+            let word = unsafe { &*(host as *const AtomicU32) };
+            if word.load(Ordering::Acquire) != expected {
+                unsafe { os_sync_wake_by_address_all(host as *mut u8, 4, 0) };
+            }
         }
     }
 }
@@ -208,8 +218,8 @@ impl Drop for WordWatchGuard {
     fn drop(&mut self) {
         let mut entries = self.watch.entries.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = entries.get_mut(&self.address) {
-            entry.1 = entry.1.saturating_sub(1);
-            if entry.1 == 0 {
+            entry.2 = entry.2.saturating_sub(1);
+            if entry.2 == 0 {
                 entries.remove(&self.address);
             }
         }
@@ -472,7 +482,7 @@ mod tests {
         let watch = Box::leak(Box::new(WordWatch::new()));
         let word = Arc::new(AtomicU32::new(0));
         let guest = 0x1234_5678u64;
-        let guard = watch.watch(guest, word.as_ptr() as usize);
+        let guard = watch.watch(guest, word.as_ptr() as usize, 0);
         let waiter_word = Arc::clone(&word);
         let waiter =
             std::thread::spawn(move || wait_on_u32(&waiter_word, 0, Some(Duration::from_secs(5))));
@@ -487,7 +497,7 @@ mod tests {
     fn word_watch_unregisters_on_guard_drop() {
         let watch = Box::leak(Box::new(WordWatch::new()));
         let word = AtomicU32::new(0);
-        let guard = watch.watch(0x1000, word.as_ptr() as usize);
+        let guard = watch.watch(0x1000, word.as_ptr() as usize, 0);
         assert!(!watch.entries.lock().unwrap().is_empty());
         drop(guard);
         assert!(watch.entries.lock().unwrap().is_empty());

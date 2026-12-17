@@ -943,6 +943,31 @@ impl ThreadTable {
         }
     }
 
+    /// The futex manager's slot state for the graphics-submitter waiter:
+    /// `(manager, index, state byte at manager + 0x3f8 + index)`.
+    ///
+    /// From the wait-loop frame (`0x144e7f340` pushes RSI=manager and
+    /// RDI=slot index before calling the wait loop): the saved stack
+    /// holds, at slot 5, the semaphore object; slot 6, the index; slot 7,
+    /// the manager base. The state byte is the manager's own permit word:
+    /// bit 7 set means the waiter is marked waiting; a positive value is
+    /// an available permit. Only a positive state is a safe wake.
+    pub(crate) fn wait_submit_futex_state(
+        &self,
+        memory: &GuestMemory,
+        id: u32,
+    ) -> Option<(u64, u8, u8)> {
+        let words = self.wait_stack_qwords(memory, id, 8);
+        let obj = *words.get(5)?;
+        let index = (*words.get(6)? & 0x7f) as u8;
+        let manager = *words.get(7)?;
+        if !(0x1000..0x8_0000_0000).contains(&obj) || !(0x1000..0x8_0000_0000).contains(&manager) {
+            return None;
+        }
+        let state = memory.read_u8(manager + 0x3f8 + u64::from(index)).ok()?;
+        Some((manager, index, state))
+    }
+
     /// First `count` stack qwords of parked thread `id` (empty when the
     /// thread or its saved CPU is gone). Diagnostic for the stall-breaker:
     /// with `XENORA_STALL_BREAKER_STACK=1` the scheduler prints these

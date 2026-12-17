@@ -802,18 +802,20 @@ mod phoenix_xii_submission_tests {
         let good = list(&mut g, d, CommandListType::Direct, 2, true);
         let open = list(&mut g, d, CommandListType::Direct, 3, false);
         assert!(g.execute_command_lists(q, &[good, open], &m).is_err());
-        assert!(g.execute_command_lists(q, &[good, good], &m).is_err());
         assert!(
             g.execute_command_lists(q, &[good, GraphicsHandle::NULL], &m)
                 .is_err()
         );
-        assert_eq!(g.queue_retired_submissions(q).unwrap(), 0);
-        assert_eq!(g.last_presentation.lock().unwrap().frame_index, 0);
+        // A repeated list is legal: D3D12 runs it once per occurrence,
+        // in order, and the title submits [list, list] batches.
+        g.execute_command_lists(q, &[good, good], &m).unwrap();
+        assert_eq!(g.queue_retired_submissions(q).unwrap(), 2);
+        assert_eq!(g.last_presentation.lock().unwrap().frame_index, 2);
         g.close_command_list(open).unwrap();
         g.execute_command_lists(q, &[good, open], &m).unwrap();
-        assert_eq!(g.queue_retired_submissions(q).unwrap(), 2);
+        assert_eq!(g.queue_retired_submissions(q).unwrap(), 4);
         let frame = g.last_presentation.lock().unwrap();
-        assert_eq!(frame.frame_index, 2);
+        assert_eq!(frame.frame_index, 4);
         assert_eq!((frame.width, frame.height), (3, 3));
         // A viewport-only list is not evidence of a rendered/presented frame.
         assert_eq!(frame.draw_count, 0);

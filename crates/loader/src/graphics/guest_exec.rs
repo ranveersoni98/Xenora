@@ -1,3 +1,14 @@
+/// A QueueExecute batch held back because one of its lists was still
+/// recording when the title submitted it. The title expects the
+/// recording thread to close the list concurrently (real threads on
+/// hardware); the cooperative scheduler defers the batch instead and
+/// runs it from the next pump once every list has closed, preserving
+/// the submitted order.
+pub(crate) struct DeferredExecute {
+    pub queue: GraphicsHandle,
+    pub lists: Vec<GraphicsHandle>,
+}
+
 impl GraphicsContext {
     /// Whether any command list is currently in recording state. The
     /// scheduler stall-breaker consults this before waking the
@@ -5,6 +16,58 @@ impl GraphicsContext {
     /// every list is closed.
     pub(crate) fn any_command_list_recording(&self) -> bool {
         self.command_lists.values().any(|cl| cl.is_recording)
+    }
+
+    /// Whether `list` is in recording state.
+    pub(crate) fn command_list_recording(&self, list: GraphicsHandle) -> bool {
+        self.command_lists
+            .get(&list)
+            .is_some_and(|cl| cl.is_recording)
+    }
+
+    /// Hold `lists` for `queue` until every one of them has closed.
+    pub(crate) fn defer_execute(&mut self, queue: GraphicsHandle, lists: Vec<GraphicsHandle>) {
+        eprintln!(
+            "[deferred-execute] queue={queue:?} lists={lists:?} (a list is still recording)"
+        );
+        self.deferred_executes.push(DeferredExecute { queue, lists });
+    }
+
+    /// Execute every deferred batch whose lists have all closed. Called
+    /// from the V36 pump, which owns both the queue and guest memory.
+    pub(crate) fn run_deferred_executes(&mut self) -> Result<(), GraphicsError> {
+        if self.deferred_executes.is_empty() {
+            return Ok(());
+        }
+        let mut ready = Vec::new();
+        let mut waiting = Vec::new();
+        for deferred in std::mem::take(&mut self.deferred_executes) {
+            if deferred
+                .lists
+                .iter()
+                .all(|&list| self.command_lists.get(&list).is_some_and(|cl| !cl.is_recording))
+            {
+                ready.push(deferred);
+            } else {
+                waiting.push(deferred);
+            }
+        }
+        self.deferred_executes = waiting;
+        for deferred in ready {
+            eprintln!(
+                "[deferred-execute] running queue={:?} lists={:?}",
+                deferred.queue, deferred.lists
+            );
+            if let Err(error) = self.phoenix_v36_enqueue(deferred.queue, &deferred.lists) {
+                // Drop the batch rather than requeueing forever: the guest
+                // already believes the submit succeeded.
+                eprintln!(
+                    "[deferred-execute] failed queue={:?}: {error:?}",
+                    deferred.queue
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Handles of every command list currently in recording state
@@ -93,7 +156,11 @@ impl GraphicsContext {
         }
         if lists.len()>MAX_SUBMISSION_LISTS{return Err(GraphicsError::Unsupported("more than 4096 command lists per submission"));}
         if !self.queues.contains_key(&queue){return Err(GraphicsError::InvalidQueueHandle);}
-        for (i,&list) in lists.iter().enumerate(){self.preflight_command_submission(queue,list)?;if lists[..i].contains(&list){return Err(GraphicsError::Unsupported("duplicate command list"));}}
+        // A list may appear twice in one ExecuteCommandLists batch: D3D12
+        // executes it once per occurrence in order, and the title submits
+        // such batches (live: [list23, list23]) on its front end. The
+        // per-occurrence preflight below still validates each execution.
+        for &list in lists{self.preflight_command_submission(queue,list)?;}
         let closure=self.backend.clone();let id=self.backend_id;
         let renderer:Option<&BackendRenderer<'_>>=match &closure {
             Some(r)=>{let renderer:&BackendRenderer<'_>=r.as_ref();Some(renderer)},

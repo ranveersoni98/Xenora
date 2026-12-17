@@ -4796,6 +4796,9 @@ pub struct GraphicsContext {
     native_fences: Option<NativeFenceFactory>,
     allocators: HashMap<GraphicsHandle, GraphicsCommandAllocator>,
     command_lists: HashMap<GraphicsHandle, GraphicsCommandList>,
+    /// QueueExecute batches held back because a list was still
+    /// recording; the V36 pump runs them once all their lists close.
+    deferred_executes: Vec<DeferredExecute>,
     resources: HashMap<GraphicsHandle, GraphicsResource>,
     /// Version counter for the sorted guest-write range table cached
     /// below. Bumped on every mutation that can change the table's

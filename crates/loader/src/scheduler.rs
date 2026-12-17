@@ -434,6 +434,9 @@ pub struct Scheduler {
     // Stall-breaker (see `force_longparked_semaphore_tokens`): last
     // forced-token turn per thread id, rate-limiting injections.
     forced_semaphore_turn: Mutex<std::collections::BTreeMap<u32, usize>>,
+    /// Hybrid word wake: thread ids with a live ULW helper watching their
+    /// futex word (shared with the helper so it can clear itself).
+    word_armed: std::sync::Arc<Mutex<std::collections::BTreeSet<u32>>>,
     stall_breaker_enabled: bool,
     // Latch-stall alarm state (see `LatchStallState`): episodes tracked
     // across `cix_snapshot` samples, one-shot per episode. Only fed from
@@ -1836,6 +1839,7 @@ impl Scheduler {
             wake_front_inserted: Mutex::new(Vec::new()),
             blocked_since_turn: Mutex::new(std::collections::BTreeMap::new()),
             forced_semaphore_turn: Mutex::new(std::collections::BTreeMap::new()),
+            word_armed: std::sync::Arc::new(Mutex::new(std::collections::BTreeSet::new())),
             stall_breaker_enabled: stall_breaker_enabled_from(
                 std::env::var("XENORA_STALL_BREAKER").ok().as_deref(),
             ),
@@ -4315,8 +4319,71 @@ impl Scheduler {
                 let words = table.wait_stack_qwords(memory, id, 24);
                 eprintln!("[stall-breaker-stack] thread={id} words={words:x?}");
             }
+            // Hybrid word wake (`XENORA_THREADS=host`): for the futex
+            // manager shape (proven to recheck after a wake), watch the word
+            // with Mach ULW from a host helper and let a real guest release
+            // wake the waiter, instead of fabricating a semaphore token.
+            if std::env::var_os("XENORA_THREADS").is_some_and(|v| v == "host")
+                && table.wait_stack_references_futex_manager_wait(memory, id)
+                && self.arm_word_wake(memory, id)
+            {
+                continue;
+            }
             table.force_semaphore_token_for_id(&self.state, id);
         }
+    }
+
+    /// Start (once per thread) a bounded host helper that sleeps on the
+    /// parked futex word through Mach ULW and marks the TEB woken when the
+    /// guest really changes the word. Returns whether a helper is watching
+    /// (`false`: no registry, no readable word, or already armed).
+    fn arm_word_wake(&self, memory: &GuestMemory, id: u32) -> bool {
+        let Some(watch) = crate::host_threads::WordWatch::global() else {
+            return false;
+        };
+        let (teb, word) = {
+            let table = self.state.threads.lock().expect("guest thread table");
+            let Some(teb) = table.threads.get(&id).map(|thread| thread.teb) else {
+                return false;
+            };
+            (teb, table.wait_submit_futex_word(memory, id))
+        };
+        let Some((guest_addr, expected)) = word else {
+            return false;
+        };
+        let Some((host, _, _)) = memory.dense_write_span(guest_addr, 4) else {
+            return false;
+        };
+        if !self.word_armed.lock().expect("word armed").insert(id) {
+            return true;
+        }
+        let armed = std::sync::Arc::clone(&self.word_armed);
+        let state = std::sync::Arc::clone(&self.state);
+        let host = host as usize;
+        std::thread::spawn(move || {
+            let _guard = watch.watch(guest_addr, host, expected as u32);
+            // SAFETY: `dense_write_span` proved the dense region holds this
+            // word; the guard keeps the registry entry for the same span.
+            let word = unsafe { &*(host as *const std::sync::atomic::AtomicU32) };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                if crate::host_threads::wait_on_u32(
+                    word,
+                    expected as u32,
+                    Some(std::time::Duration::from_millis(100)),
+                ) {
+                    eprintln!(
+                        "[word-wake] teb={teb:#x} futex word {expected:#x} -> {:#x}: waiter readied",
+                        word.load(std::sync::atomic::Ordering::Acquire)
+                    );
+                    state.note_word_woken(teb);
+                    state.hooks.bump_wake_generation();
+                    break;
+                }
+            }
+            armed.lock().expect("word armed").remove(&id);
+        });
+        true
     }
 
     /// Forget `id`'s park turn (it left Blocked: preempted, notified,

@@ -432,7 +432,9 @@ fn emit_link_exit(
     block_start: u64,
 ) {
     let slots = &mut links.slots;
-    asm.ldr_uoff_64(X9, X19, RIP_OFFSET);
+    if successors.len() > 1 {
+        asm.ldr_uoff_64(X9, X19, RIP_OFFSET);
+    }
     // With two successors, the first (a Jcc's target) is tested and the
     // second is taken otherwise. No target-start check follows: `install_link`
     // only ever installs a target whose `start` equals this slot's successor
@@ -457,7 +459,8 @@ fn emit_link_exit(
             asm.load_imm_64(X11, address);
         }
     }
-    // X9 = guest RIP, X11 = the slot of that successor.
+    // X11 holds the selected slot. For a conditional exit, X9 and X10
+    // retain the guest RIP and the first target across the X12-X14 guards.
     let check = asm.current_offset();
     if let Some(branch) = to_check {
         asm.patch_b(branch, check as i32 - branch as i32);
@@ -501,8 +504,7 @@ fn emit_link_exit(
                 links.branch_words[0] = Some(asm.current_offset());
                 asm.nop();
             }
-            [first, _] => {
-                asm.load_imm_64(X10, *first);
+            [_, _] => {
                 asm.cmp_reg_64(X9, X10);
                 let second = asm.current_offset();
                 asm.b_cond(Condition::Ne, 0);

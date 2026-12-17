@@ -2865,7 +2865,9 @@ struct Slot86PrewarmInner {
     /// Bind-requested (promoted at bind) and previously-used jobs,
     /// FIFO, always popped before `queue`.
     priority_queue: VecDeque<Slot86PrewarmJob>,
-    /// Screen-class jobs, FIFO, ahead of both lanes above. Only the
+    /// Prefix of the screen queue promoted by live binds, in bind order.
+    screen_requested: usize,
+    /// Screen-class jobs, FIFO within each priority class. Only the
     /// dedicated screen worker pops this lane (see
     /// `slot86_prewarm_pop_screen`); the UTILITY workers never do.
     screen_queue: VecDeque<Slot86PrewarmJob>,
@@ -2890,6 +2892,7 @@ struct Slot86PrewarmInner {
 static SLOT86_PREWARM_INNER: Mutex<Slot86PrewarmInner> = Mutex::new(Slot86PrewarmInner {
     queue: VecDeque::new(),
     priority_queue: VecDeque::new(),
+    screen_requested: 0,
     screen_queue: VecDeque::new(),
     active_cache_keys: BTreeMap::new(),
     succeeded_cache_keys: BTreeMap::new(),
@@ -2912,7 +2915,24 @@ fn slot86_prewarm_pop_front(inner: &mut Slot86PrewarmInner) -> Option<(Slot86Pre
 
 /// Pops the next screen-lane job (dedicated worker only).
 fn slot86_prewarm_pop_screen(inner: &mut Slot86PrewarmInner) -> Option<Slot86PrewarmJob> {
-    inner.screen_queue.pop_front()
+    let job = inner.screen_queue.pop_front()?;
+    inner.screen_requested = inner.screen_requested.saturating_sub(1);
+    Some(job)
+}
+
+fn slot86_promote_screen(inner: &mut Slot86PrewarmInner, key: &Slot86DeferredRetryKey) -> bool {
+    let Some(at) = inner.screen_queue.iter().position(|job| job.key == *key) else {
+        return false;
+    };
+    if at >= inner.screen_requested {
+        // Keep earlier binds ahead and preserve creation order in the remaining tail.
+        if at != inner.screen_requested {
+            let job = inner.screen_queue.remove(at).expect("position found above");
+            inner.screen_queue.insert(inner.screen_requested, job);
+        }
+        inner.screen_requested += 1;
+    }
+    true
 }
 
 /// Moves `key`'s queued job from the normal lane to the back of the
@@ -2941,8 +2961,8 @@ fn slot86_prewarm_promote(key: &Slot86DeferredRetryKey) {
         let mut inner = SLOT86_PREWARM_INNER
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let screen_queued = inner.screen_queue.iter().any(|job| job.key == *key);
-        let promoted = slot86_prewarm_promote_in(&mut inner, key);
+        let screen_queued = slot86_promote_screen(&mut inner, key);
+        let promoted = !screen_queued && slot86_prewarm_promote_in(&mut inner, key);
         (promoted, screen_queued)
     };
     if promoted {
@@ -3035,7 +3055,7 @@ fn slot86_prewarm_try_enqueue(
     // First use derives the deferred compile-dedup key (memoized in
     // the snapshot); resolving it before the pool lock keeps the
     // one-time encoding/digest out of the enqueue lock holder.
-    let dedup_key = slot86_snapshot_dedup_key(&snapshot).cloned();
+    let dedup_key = slot86_snapshot_dedup_key(&snapshot);
     // Cross-handle terminal memo (SLOT86_TERMINAL_MEMO): this content
     // already refused deterministically under another handle. Terminalize
     // this entry in place and shed the enqueue -- no compile is queued
@@ -3045,7 +3065,7 @@ fn slot86_prewarm_try_enqueue(
     // an in-flight or prewarmed entry falls through to the ordinary
     // claim logic below. Runs before the pool lock, and the memo lock is
     // released before the registry lock is taken.
-    if let Some(memo_key) = &dedup_key {
+    if let Some(memo_key) = dedup_key {
         if let Some(reason) = slot86_terminal_memo_get(memo_key) {
             let terminalized = {
                 let Ok(mut retries) = SLOT86_DEFERRED_RETRIES.lock() else {
@@ -3088,7 +3108,7 @@ fn slot86_prewarm_try_enqueue(
     if lane_full {
         return false;
     }
-    if let Some(dedup_key) = &dedup_key {
+    if let Some(dedup_key) = dedup_key {
         if inner.active_cache_keys.contains_key(dedup_key) {
             return false;
         }
@@ -3122,7 +3142,7 @@ fn slot86_prewarm_try_enqueue(
             return false;
         }
     }
-    if let Some(dedup_key) = &dedup_key {
+    if let Some(dedup_key) = dedup_key {
         inner.active_cache_keys.insert(dedup_key.clone(), ());
     }
     let job = Slot86PrewarmJob {
@@ -7168,6 +7188,7 @@ mod pso_tests {
         let mut inner = Slot86PrewarmInner {
             queue: VecDeque::from([make_job(101), make_job(102)]),
             priority_queue: VecDeque::from([make_job(103)]),
+            screen_requested: 0,
             screen_queue: VecDeque::from([make_job(104)]),
             active_cache_keys: BTreeMap::new(),
             succeeded_cache_keys: BTreeMap::new(),
@@ -7197,11 +7218,22 @@ mod pso_tests {
         assert!(!priority_lane, "normal-lane pop stays at UTILITY QoS");
         assert!(slot86_prewarm_pop_front(&mut inner).is_none());
 
+        inner.screen_queue.extend([make_job(105), make_job(106), make_job(107)]);
+        assert!(slot86_promote_screen(&mut inner, &(0, 107)));
+        assert!(slot86_promote_screen(&mut inner, &(0, 106)));
+        assert!(slot86_promote_screen(&mut inner, &(0, 107)));
+        assert!(!slot86_promote_screen(&mut inner, &(0, 999)));
+        for ptr in [107, 106, 105] {
+            assert_eq!(slot86_prewarm_pop_screen(&mut inner).unwrap().key, (0, ptr));
+        }
+        assert_eq!(inner.screen_requested, 0);
+
         // Bind-time promotion moves a still-queued normal job behind
         // no other normal work, ahead of jobs queued before it.
         let mut inner = Slot86PrewarmInner {
             queue: VecDeque::from([make_job(201), make_job(202), make_job(203)]),
             priority_queue: VecDeque::new(),
+            screen_requested: 0,
             screen_queue: VecDeque::new(),
             active_cache_keys: BTreeMap::new(),
             succeeded_cache_keys: BTreeMap::new(),

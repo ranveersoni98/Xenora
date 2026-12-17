@@ -600,8 +600,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "xenora-checksum"
+version = "0.1.0"
+
+[[package]]
 name = "xenora-compress"
 version = "0.1.0"
+dependencies = [
+ "xenora-checksum",
+]
 
 [[package]]
 name = "xenora-decoder"
@@ -701,6 +708,7 @@ name = "xenora-profile"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "xenora-checksum",
 ]
 
 [[package]]
@@ -712,6 +720,7 @@ name = "xenora-save"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "xenora-checksum",
 ]
 
 [[package]]

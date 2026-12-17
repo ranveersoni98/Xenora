@@ -441,6 +441,52 @@ impl Emitter<'_> {
         );
     }
 
+    /// CLZERO: zero the 64-byte line containing RAX (masked to the line,
+    /// address-size aware). On a proven writable dense span outside the
+    /// code hull this is eight XZR stores; every other case (unmapped,
+    /// read-only, code page, sparse/physical backing, LOCK-like polling
+    /// body) branches to the shared semantics, which validates, writes
+    /// through the guest path and invalidates as before.
+    fn clzero(&mut self, insn: &Insn, completed: usize) {
+        self.load_reg(
+            X1,
+            RegOperand {
+                index: 0,
+                high: false,
+            },
+        );
+        if insn.addr32 {
+            self.asm.mov_reg_32(X1, X1);
+        }
+        self.asm.load_imm_64(X10, !63u64);
+        self.asm.and_reg_64(X1, X1, X10);
+        let mut misses = Vec::new();
+        self.emit_fast_cache_checks(64, &mut misses, true);
+        let done_branch;
+        {
+            let asm = &mut *self.asm;
+            asm.load_imm_64(X10, !FAST_WRITABLE_BIT);
+            asm.and_reg_64(X13, X13, X10);
+            asm.sub_reg_64(X14, X1, X9);
+            asm.add_reg_64(X14, X13, X14);
+            let mut offset = 0u32;
+            for _ in 0..8 {
+                asm.str_uoff_64(XZR, X14, offset);
+                offset += 8;
+            }
+            done_branch = asm.current_offset();
+            asm.b(0);
+        }
+        let miss_label = self.asm.current_offset();
+        self.call_semantics(insn, completed);
+        let done = self.asm.current_offset();
+        self.asm.patch_b(done_branch, done as i32 - done_branch as i32);
+        for (index, condition) in misses {
+            self.asm
+                .patch_b_cond(index, condition, miss_label as i32 - index as i32);
+        }
+    }
+
     /// Set the writable mark ([`FAST_WRITABLE_BIT`]) on the cached span if
     /// — and only if — the address in X1 (recomputed by the caller after
     /// the store probe returns, since a helper call clobbers X1) still lies
@@ -2861,6 +2907,12 @@ impl Emitter<'_> {
             return;
         }
         match insn.op {
+            // The title's big clears run CLZERO in tight loops
+            // (0x144e8aa70 and friends): one helper call per 64 bytes is
+            // the single hottest per-instruction cost in the front-end
+            // clear phase, which keeps a command list recording for
+            // hundreds of millions of steps while the submitter waits.
+            Op::Clzero => self.clzero(insn, completed),
             Op::Vzeroupper | Op::Vzeroall => {
                 self.asm.neon3(NEON_EOR, 31, 31, 31);
                 if insn.op == Op::Vzeroall {

@@ -7,6 +7,16 @@ impl GraphicsContext {
         self.command_lists.values().any(|cl| cl.is_recording)
     }
 
+    /// Handles of every command list currently in recording state
+    /// (diagnostic for the stall-breaker's submitter gate).
+    pub(crate) fn recording_command_lists(&self) -> Vec<GraphicsHandle> {
+        self.command_lists
+            .iter()
+            .filter(|(_, cl)| cl.is_recording)
+            .map(|(&handle, _)| handle)
+            .collect()
+    }
+
     pub(crate) fn note_guest_submission(&mut self, queue: GraphicsHandle, lists: &[GraphicsHandle]) {
         if let Some(q) = self.queues.get_mut(&queue) {
             q.sent_lists.extend(lists.iter().copied());

@@ -1076,6 +1076,45 @@ and `crates/loader/src/scheduler.rs` (settle/idle resume of the
 tick waiter), both outside this change's file scope. No splash or
 Bink reachability is claimed.
 
+### The submitter lost post, narrowed (2026-12-17, diagnostic evidence)
+
+All of this is evidence class L (live traces plus static decode); no fix is claimed.
+
+Run matrix with the breaker on (`XENORA_STALL_BREAKER=1`): a run that
+force-woke the graphics submitter (thread shape carrying the submit
+caller chain `0x140a1c2d7`/`0x140006380`) crashed in
+`QueueExecuteX` with `CommandListNotRecording` after submitting two
+lists, one still recording; with the submitter excluded outright the
+graph froze at the w95 plateau (splash `dc2/0/2 cb2`, no notification
+for `0x260f14aa`); with the breaker off it freezes at the same
+plateau. So the forced wake is the only lever that has ever moved
+that chain, and the honest exclusion set is what decides between
+"advance" and "AV".
+
+The futex word itself was then read live from the submitter's saved
+stack (slot 5 -> futex object, word at `+8`): it reads `0x2`
+("locked with waiters") and never returns to `0`, so the serving
+advance that would release the waiter never completes, even though
+`[event-trace]` shows real `ReleaseSemaphore` posts on its semaphore
+early in the run and then none. The wake helper
+(`0x1400062d0`) only posts when the manager state byte is positive;
+in the waiting state it stamps the state and returns without posting,
+relying on the waiter's recheck on another core - which cooperative
+scheduling cannot provide.
+
+DBT was checked for the CAS legs by new differential tests, all
+native and interpreter-identical at every budget: the wake helper's
+`cmp`/`sbb`/`orb` slot pick, `lock cmpxchgq` aftermath (register and
+RIP-relative forms, hit and miss), a CAS retry loop, and an inline
+CASAL loop shape. The lock semantics in isolation are therefore not
+the defect; the outstanding question is cross-thread progress of the
+manager word under the cooperative scheduler.
+
+WinMac reference for the same title: it reaches the account page,
+plays Bink, and shows the setup pages (verified by screenshots and
+its logs). Its bridge ABI must match its exe; a stale bridge makes
+the title abort in Game Init with an intentional null store.
+
 ## Remaining work
 
 The proposed 32-byte Xbox descriptor heap layout remains unverified (evidence

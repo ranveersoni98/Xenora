@@ -4230,14 +4230,25 @@ impl Scheduler {
                 // used: the next frame may already be recording while
                 // this submitter's lists are safely closed.
                 let probe = table.wait_submit_futex_word(memory, id);
-                let ready = probe.is_some_and(|word| word & 0x7f == 0x7f);
+                // Ready only when no command list is recording at this
+                // very instant (re-checked here, not at pass start):
+                // then every list the submitter could submit is closed.
+                // The futex word itself stays held while the recording
+                // thread is inside its section (live value 0x2), so a
+                // word-value test alone can never distinguish "safe to
+                // submit" from "holder still recording".
+                let recording_now = {
+                    let graphics = self.state.graphics.lock().expect("guest graphics state");
+                    graphics.recording_command_lists()
+                };
+                let ready = recording_now.is_empty();
                 if !ready {
                     static SKIPPED_SUBMIT: std::sync::atomic::AtomicU64 =
                         std::sync::atomic::AtomicU64::new(0);
                     let n = SKIPPED_SUBMIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                     if n == 1 || n % 1024 == 0 {
                         eprintln!(
-                            "[stall-breaker] skipped forced token for graphics-submit thread={id} occurrence={n} probe={probe:#x?} (serving ticket not advanced)"
+                            "[stall-breaker] skipped forced token for graphics-submit thread={id} occurrence={n} probe={probe:#x?} recording={recording_now:?} (a command list is recording)"
                         );
                     }
                     continue;

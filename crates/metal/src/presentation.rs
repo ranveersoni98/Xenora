@@ -20,7 +20,7 @@ use objc2_foundation::{NSDictionary, NSString};
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus,
     MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLDrawable, MTLLoadAction, MTLOrigin,
-    MTLPixelFormat, MTLPrimitiveType, MTLPurgeableState, MTLRegion, MTLRenderCommandEncoder,
+    MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
     MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResidencySet,
     MTLResource, MTLResourceOptions, MTLSharedEvent, MTLSize, MTLStorageMode, MTLStoreAction,
     MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLViewport,
@@ -1042,26 +1042,6 @@ fn staging_needs_allocation(cached_len: Option<usize>, needed: usize) -> bool {
     cached_len.is_none_or(|len| len < needed)
 }
 
-/// Set a presentation ring staging buffer's purgeable state, guarded on
-/// the selector (present on every device that vends `MTLBuffer`; the
-/// guard keeps a hypothetical runtime without it from aborting on
-/// `msg_send`). Mirrors `set_pooled_buffer_purgeable` in `resources.rs`.
-/// Only the internal staging/source rings are ever marked this way —
-/// never a drawable, headless ring texture, or caller texture, whose
-/// contents are read outside this file's frame lifecycle.
-fn set_ring_buffer_purgeable(buffer: &ProtocolObject<dyn MTLBuffer>, state: MTLPurgeableState) {
-    if buffer.respondsToSelector(sel!(setPurgeableState:)) {
-        let _ = buffer.setPurgeableState(state);
-    }
-}
-
-/// Texture counterpart of [`set_ring_buffer_purgeable`].
-fn set_ring_texture_purgeable(texture: &ProtocolObject<dyn MTLTexture>, state: MTLPurgeableState) {
-    if texture.respondsToSelector(sel!(setPurgeableState:)) {
-        let _ = texture.setPurgeableState(state);
-    }
-}
-
 /// Copy tightly packed RGBA8 texels into `dst` as BGRA8: the exact
 /// per-pixel permutation `[r, g, b, a] -> [b, g, r, a]`. Both slices
 /// must have equal length, a multiple of 4 (the call site passes one
@@ -2079,10 +2059,6 @@ impl MetalPresenter {
             && cached.usage.contains(required_usage)
         {
             self.stats.source_texture_reuses += 1;
-            // Checkout: undo the `Volatile` marking applied when the
-            // slot's last frame retired, synchronously, before the
-            // caller replaces the region before sampling it.
-            set_ring_texture_purgeable(&cached.texture, MTLPurgeableState::NonVolatile);
             return Ok(cached.texture.clone());
         }
         // SAFETY: Dimensions were validated above and RGBA8Unorm is valid on all Apple GPUs.
@@ -2106,10 +2082,6 @@ impl MetalPresenter {
                 )
             })?;
         self.stats.source_texture_allocations += 1;
-        // Fresh textures are `NonVolatile` by default; set it anyway so
-        // every texture handed out here carries the same invariant
-        // (mirrors `staging_buffer_for` in `texture_pipeline.rs`).
-        set_ring_texture_purgeable(&texture, MTLPurgeableState::NonVolatile);
         self.source_ring[slot] = Some(CachedSourceTexture {
             width,
             height,
@@ -2661,21 +2633,6 @@ impl MetalPresenter {
             }
             let frame = self.submitted.pop_front().expect("front checked above");
             self.retired_sequence = frame.sequence;
-            let retired_seq = frame.sequence;
-            drop(frame);
-            // NOTE: ring slots are intentionally NOT marked purgeable
-            // here. An earlier version marked the retired sequence's
-            // staging buffer `Empty` and source texture `Volatile`;
-            // the debug layer aborts `setPurgeableState:` while the
-            // resource is referenced by a command buffer, and the
-            // acquiring `PresentFrame` retains its command buffer
-            // across `finish()`/`retire_through`, so the marking raced
-            // that reference (observed abort under
-            // `scripts/test-gpu.sh`). The rings are bounded (flight
-            // limit ≤ ring depth), so the reclaim is not worth the
-            // lifetime hazard; checkout `NonVolatile` restores remain
-            // as harmless invariants for any future marking site.
-            let _ = retired_seq;
         }
         Ok(())
     }
@@ -3003,10 +2960,6 @@ impl PresentFrame<'_> {
                 .get(slot)
                 .and_then(Option::as_ref)
                 .expect("staging buffer present after allocation check");
-            // Checkout: undo the `Empty` marking applied when the
-            // slot's last frame retired, synchronously, before the
-            // CPU writes the upload bytes below.
-            set_ring_buffer_purgeable(staging, MTLPurgeableState::NonVolatile);
             // SAFETY: the buffer's length is at least `expected` (fresh
             // allocations are exact-length; cached buffers passed
             // `staging_needs_allocation` above), it uses shared storage,
@@ -3173,7 +3126,7 @@ impl PresentFrame<'_> {
         // source, leaving the conventional path byte-identical. This also
         // covers the headless ring: the quad still writes the ring
         // texture, it just samples the intermediate first.
-        let mut sampled_texture = src_texture.clone();
+        let mut sampled_texture = &*src_texture;
         match &metalfx_prepared {
             Some(PreparedMetalFxStage::Spatial(prepared))
                 if self
@@ -3182,7 +3135,7 @@ impl PresentFrame<'_> {
                     .encode(&self.command, &src_texture) =>
             {
                 self.spatial_encoded = true;
-                sampled_texture = prepared.output_texture.clone();
+                sampled_texture = &prepared.output_texture;
             }
             Some(PreparedMetalFxStage::Lanczos(prepared)) => {
                 self.lanczos_requested = true;
@@ -3192,14 +3145,14 @@ impl PresentFrame<'_> {
                     .encode(&self.command, &src_texture)
                 {
                     self.lanczos_encoded = true;
-                    sampled_texture = prepared.output_texture.clone();
+                    sampled_texture = &prepared.output_texture;
                 }
             }
             _ => {}
         }
 
         self.encode_present_quad(
-            &sampled_texture,
+            sampled_texture,
             viewport_rect,
             filter,
             stage,
@@ -3217,7 +3170,7 @@ impl PresentFrame<'_> {
     /// with no CPU swizzle. Updates encode timing/extent stats.
     fn encode_present_quad(
         &mut self,
-        sampled_texture: &Retained<ProtocolObject<dyn MTLTexture>>,
+        sampled_texture: &ProtocolObject<dyn MTLTexture>,
         viewport_rect: (usize, usize, usize, usize),
         filter: UpscaleFilter,
         stage: PresentationStageDesc,
@@ -3399,7 +3352,7 @@ impl PresentFrame<'_> {
         // be in the source usage; otherwise the conventional quad
         // samples the source, exactly like a spatial encode failure in
         // the bytes path.
-        let mut sampled_texture: Retained<ProtocolObject<dyn MTLTexture>> = Message::retain(source);
+        let mut scaled_texture = None;
         if self.presenter.metalfx_mode == MetalFxMode::Spatial {
             self.spatial_requested = true;
             match self.presenter.prepare_metalfx_stage(
@@ -3412,13 +3365,13 @@ impl PresentFrame<'_> {
                         && self.presenter.spatial_stage.encode(&self.command, source) =>
                 {
                     self.spatial_encoded = true;
-                    sampled_texture = prepared.output_texture.clone();
+                    scaled_texture = Some(prepared.output_texture);
                 }
                 PreparedMetalFxStage::Lanczos(prepared) => {
                     self.lanczos_requested = true;
                     if self.presenter.lanczos_stage.encode(&self.command, source) {
                         self.lanczos_encoded = true;
-                        sampled_texture = prepared.output_texture.clone();
+                        scaled_texture = Some(prepared.output_texture);
                     }
                 }
                 PreparedMetalFxStage::Conventional { lanczos_requested } => {
@@ -3462,9 +3415,10 @@ impl PresentFrame<'_> {
             )
         {
             self.temporal_encoded = true;
-            sampled_texture = output_texture;
+            scaled_texture = Some(output_texture);
         }
 
+        let sampled_texture = scaled_texture.as_deref().unwrap_or(source);
         let route = present_texture_route(
             facts.format,
             self.texture.pixelFormat(),
@@ -3472,7 +3426,7 @@ impl PresentFrame<'_> {
             (dst_width, dst_height),
             viewport_rect == (0, 0, dst_width, dst_height),
             self.texture.isFramebufferOnly(),
-            std::ptr::eq(&*sampled_texture, source),
+            std::ptr::eq(sampled_texture, source),
         );
         if route == PresentTextureRoute::Blit {
             self.encode_present_blit(source)?;
@@ -3494,7 +3448,7 @@ impl PresentFrame<'_> {
         }
 
         let stage = self.encode_present_quad(
-            &sampled_texture,
+            sampled_texture,
             viewport_rect,
             filter,
             stage,

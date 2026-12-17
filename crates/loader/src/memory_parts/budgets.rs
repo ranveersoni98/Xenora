@@ -196,15 +196,10 @@ impl GuestMemory {
         true
     }
 
-
     /// CLXXVII: identify a readable span contained in one live
     /// software sparse allocation, excluding physical mappings.
     /// This is admission-time provenance, not a lifetime token.
-    pub(crate) fn clxxvii_sparse_backing(
-        &self,
-        base: u64,
-        size: u64,
-    ) -> Option<(u64, u64)> {
+    pub(crate) fn clxxvii_sparse_backing(&self, base: u64, size: u64) -> Option<(u64, u64)> {
         if size == 0 {
             return None;
         }
@@ -216,7 +211,8 @@ impl GuestMemory {
             r.allocation == AllocationKind::Wave49Committed
                 && matches!(&r.data, RegionData::Wave49 { .. })
                 && base >= r.base
-                && r.base.checked_add(r.data.len() as u64)
+                && r.base
+                    .checked_add(r.data.len() as u64)
                     .is_some_and(|hi| end <= hi)
         })?;
 
@@ -224,9 +220,11 @@ impl GuestMemory {
             return None;
         }
 
-        if self.cxxvii_mapped_ranges.iter().any(
-            |(&lo, &(hi, _, _))| base < hi && lo < end
-        ) {
+        if self
+            .cxxvii_mapped_ranges
+            .iter()
+            .any(|(&lo, &(hi, _, _))| base < hi && lo < end)
+        {
             return None;
         }
 
@@ -430,14 +428,19 @@ impl GuestMemory {
             .regions
             .iter()
             .filter(|region| {
-                region.allocation == allocation
-                    && matches!(region.data, RegionData::Wave49 { .. })
+                region.allocation == allocation && matches!(region.data, RegionData::Wave49 { .. })
             })
             .count();
         if sparse_regions >= 262_144 {
             return Err(MemoryError::AllocationFailed);
         }
-        self.insert_region(base, size, permissions, &[], AllocationKind::Wave49Committed)?;
+        self.insert_region(
+            base,
+            size,
+            permissions,
+            &[],
+            AllocationKind::Wave49Committed,
+        )?;
         let region = self
             .regions
             .iter_mut()
@@ -618,13 +621,14 @@ impl GuestMemory {
         const DENSE_DIRECT_MAX: u64 = 4 << 20;
         if size > 0 && (commit as u64) > DENSE_DIRECT_MAX {
             if let Ok(base) = self.find_dynamic_base_aligned(commit, alignment)
-                && self.insert_wave49_sparse_retagged(
-                    base,
-                    commit,
-                    MemoryPermissions::READ_WRITE,
-                    AllocationKind::Heap(heap),
-                )
-                .is_ok()
+                && self
+                    .insert_wave49_sparse_retagged(
+                        base,
+                        commit,
+                        MemoryPermissions::READ_WRITE,
+                        AllocationKind::Heap(heap),
+                    )
+                    .is_ok()
             {
                 self.heap_exact_bytes.insert((heap, base), size);
                 return Ok(base);
@@ -666,10 +670,7 @@ impl GuestMemory {
     /// block and recorded in the exact-size table under PROCESS_HEAP
     /// (so heap size queries and the shared release path keep working),
     /// but accounted under AllocationKind::HostCom with its own budget.
-    pub(crate) fn map_com_object_allocation(
-        &mut self,
-        size: usize,
-    ) -> Result<u64, MemoryError> {
+    pub(crate) fn map_com_object_allocation(&mut self, size: usize) -> Result<u64, MemoryError> {
         let commit = heap_commit(size);
         let base = self.map_dynamic_allocation_aligned(
             0,
@@ -787,8 +788,7 @@ impl GuestMemory {
     ) -> Result<u64, MemoryError> {
         // Bound retained host storage independently for each allocation kind.
         let allocated = self.dynamic_bytes(allocation);
-        if size > clxviii_dynamic_budget(allocation)
-            .saturating_sub(allocated)
+        if size > clxviii_dynamic_budget(allocation).saturating_sub(allocated)
             || (matches!(allocation, AllocationKind::Heap(_))
                 // PHOENIX_V70_CAPACITY: guest shader warmups materialize
                 // thousands of live COM objects (each a small heap-region
@@ -1249,7 +1249,10 @@ mod xmem_budget_tests {
         // Small backing keeps the exact dense COM-object path.
         let small = memory.map_descriptor_backing_allocation(0x1000).unwrap();
         assert!(matches!(region_data(&memory, small), RegionData::Dense(_)));
-        assert_eq!(memory.heap_allocation_size(PROCESS_HEAP, small), Some(0x1000));
+        assert_eq!(
+            memory.heap_allocation_size(PROCESS_HEAP, small),
+            Some(0x1000)
+        );
         assert!(memory.release_heap_allocation(PROCESS_HEAP, small));
         assert!(!memory.release_heap_allocation(PROCESS_HEAP, small));
 
@@ -1296,6 +1299,15 @@ mod xmem_budget_tests {
             RegionData::Dense(_)
         ));
         assert!(memory.dense_read_span(0x5000_0000_0000, 8).is_some());
+        // The writable span names the guest word's own host address, so a
+        // word-keyed wait can target it; a store through it is visible to
+        // the guest memory API.
+        let (host, guest_base, _) = memory.dense_write_span(0x5000_0000_0000, 8).unwrap();
+        assert_eq!(guest_base, 0x5000_0000_0000);
+        // SAFETY: the span was proved dense, writable and inside the region,
+        // and nothing mutates the memory while the pointer is used.
+        unsafe { *host = 0x5a };
+        assert_eq!(memory.read_u8(0x5000_0000_0000), Ok(0x5a));
 
         // Large range: demand-backed, far slot writable/readable, no
         // dense fast path, allocation identity stays at the exact base.
@@ -1304,7 +1316,10 @@ mod xmem_budget_tests {
         memory
             .map_descriptor_heap_range(base, size, MemoryPermissions::READ_WRITE)
             .unwrap();
-        assert!(matches!(region_data(&memory, base), RegionData::Wave49 { .. }));
+        assert!(matches!(
+            region_data(&memory, base),
+            RegionData::Wave49 { .. }
+        ));
         assert!(memory.dense_read_span(base, 8).is_none());
         assert_eq!(memory.read_u8(base + size as u64 - 1), Ok(0));
         memory.write_u8(base + size as u64 - 1, 0x5a).unwrap();
@@ -1354,7 +1369,10 @@ mod xmem_budget_tests {
                 .unwrap(),
             base
         );
-        assert_eq!(memory.heap_allocation_size(PROCESS_HEAP, base), Some(0x1000));
+        assert_eq!(
+            memory.heap_allocation_size(PROCESS_HEAP, base),
+            Some(0x1000)
+        );
         // Growth past the span allocates anew and copies the live
         // bytes, including the previously written tail.
         let grown = memory
@@ -1372,9 +1390,11 @@ mod xmem_budget_tests {
         );
         // In-place-only growth of a sparse block fails closed and
         // leaves the block live.
-        assert!(memory
-            .resize_heap_allocation(PROCESS_HEAP, grown, size + 0x2000, true)
-            .is_err());
+        assert!(
+            memory
+                .resize_heap_allocation(PROCESS_HEAP, grown, size + 0x2000, true)
+                .is_err()
+        );
         assert!(memory.release_heap_allocation(PROCESS_HEAP, grown));
         assert!(!memory.release_heap_allocation(PROCESS_HEAP, grown));
         assert!(memory.release_heap_allocation(PROCESS_HEAP, second));
@@ -1430,7 +1450,12 @@ mod xmem_budget_tests {
         // address, so the insertion must be refused.
         let mut memory = GuestMemory::new();
         memory
-            .map_region_with_data(BASE, 0x2000, MemoryPermissions::READ_EXECUTE, &[0x90; 0x2000])
+            .map_region_with_data(
+                BASE,
+                0x2000,
+                MemoryPermissions::READ_EXECUTE,
+                &[0x90; 0x2000],
+            )
             .unwrap();
         let empty = memory.map_heap_allocation(PROCESS_HEAP, 0).unwrap();
         assert_eq!(empty, BASE);

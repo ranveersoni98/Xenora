@@ -1,34 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Small independent CRC-32 (IEEE reflected) implementation.
-
-const fn table() -> [u32; 256] {
-    let mut table = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            c = if c & 1 != 0 {
-                0xedb8_8320 ^ (c >> 1)
-            } else {
-                c >> 1
-            };
-            bit += 1;
-        }
-        table[i] = c;
-        i += 1;
-    }
-    table
-}
-
-static TABLE: [u32; 256] = table();
+//! IEEE CRC-32 and Cabinet checksums.
 
 pub fn crc32_update(crc: u32, data: &[u8]) -> u32 {
-    let mut value = !crc;
-    for &byte in data {
-        value = TABLE[((value ^ u32::from(byte)) & 0xff) as usize] ^ (value >> 8);
-    }
-    !value
+    !xenora_checksum::update_raw(!crc, data)
 }
 
 pub fn crc32(data: &[u8]) -> u32 {

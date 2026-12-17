@@ -62,6 +62,9 @@ exact revision and known limitations.
 
 ### Changed
 
+- Compression, profile and save checksums share a streaming IEEE CRC-32 implementation that uses ARM64 CRC instructions on supported processors.
+- ARM64 block exits skip a redundant instruction-pointer load for single successors and reuse the first branch target for conditional links. Screen pipeline binds now run ahead of speculative screen work in request order.
+
 - Native frame draws reuse Metal pipeline states across dynamic culling, winding and depth-test changes. Eviction prefers unused prewarms and then the least recently drawn state. Small transient vertex and instance streams use Metal inline bytes.
 - Presentation borrows source textures during encoding and skips redundant purgeability calls on internal rings. Persistent ARM64 translations transfer their verified guest bytes without cloning them on cache writes and restores.
 

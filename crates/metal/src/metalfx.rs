@@ -257,7 +257,7 @@ use objc2_metal_fx::{
     MTLFXSpatialScaler, MTLFXSpatialScalerBase, MTLFXSpatialScalerColorProcessingMode,
     MTLFXSpatialScalerDescriptor,
 };
-use objc2_metal_performance_shaders::MPSImageLanczosScale;
+use objc2_metal_performance_shaders::{MPSImageEdgeMode, MPSImageLanczosScale};
 
 use crate::compute::MetalError;
 use crate::presentation::{
@@ -2485,6 +2485,10 @@ impl MetalFxLanczosStage {
                 let kernel = unsafe {
                     MPSImageLanczosScale::initWithDevice(MPSImageLanczosScale::alloc(), device)
                 };
+                // Match the presentation sampler at image boundaries. Zero padding
+                // mixes transparent black into opaque edge texels during scaling.
+                // SAFETY: configure this new kernel before sharing or encoding it.
+                unsafe { kernel.setEdgeMode(MPSImageEdgeMode::Clamp) };
                 self.kernel_creations += 1;
                 self.kernel = Some(kernel.clone());
                 self.kernel_device = Some(Message::retain(device));

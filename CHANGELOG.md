@@ -26,6 +26,8 @@ exact revision and known limitations.
 
 ### Fixed
 
+- Metal Performance Shaders now clamps the Lanczos filter at frame boundaries, preserving opaque edge pixels during spatial upscaling.
+
 - Scheduler wake bookkeeping no longer treats a wait that was refused during a slice as already reflecting signals that arrived during that slice: the wait-refusal note and the blocked-state wake-gate snapshot now record the wake generation observed before evaluation, so a notification landing mid-slice forces a retry instead of waiting for a later probe. The periodic milestone line also reports `bink_real_open_hits`, and `XENORA_THREAD_RESUME_TRACE=1` logs resumed threads with their start/TEB and suspend count.
 - Threadpool waits now preserve a consumed wait result across temporary worker-allocation retries (`retry_wait_result`) and requeue the wait with an immediate deadline, so an auto-reset signal consumed by a first attempt is not lost when the second worker spawn is retried.
 - Synthetic XTaskQueue callbacks no longer lose scheduler wakeups: worker retirement and serialized-slot release report changes, queued termination completion work drains notify the scheduler wake generation, termination excludes already-exited and caller-owned pool workers from its counted drain without double-decrementing when they later retire, and waiter polling reserves callback capacity across all waiters in one pass so a full port does not consume an event signal for a waiter that cannot be queued.

@@ -1,4 +1,12 @@
 impl GraphicsContext {
+    /// Whether any command list is currently in recording state. The
+    /// scheduler stall-breaker consults this before waking the
+    /// graphics-submitter shape: a fabricated token is only safe once
+    /// every list is closed.
+    pub(crate) fn any_command_list_recording(&self) -> bool {
+        self.command_lists.values().any(|cl| cl.is_recording)
+    }
+
     pub(crate) fn note_guest_submission(&mut self, queue: GraphicsHandle, lists: &[GraphicsHandle]) {
         if let Some(q) = self.queues.get_mut(&queue) {
             q.sent_lists.extend(lists.iter().copied());

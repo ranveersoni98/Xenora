@@ -422,7 +422,31 @@ fn compiles_nonadjacent_interpolation_phases_and_reused_pixel_vgpr() {
 }
 
 #[test]
-fn compiles_flat_p0_parameter_reads_and_refuses_delta_and_mixed_reads() {
+fn graphics_cache_reuses_equal_abis_and_checks_each_stage_independently() {
+    use xenora_shader::{GraphicsAbi, compile_graphics_with_stage_abi};
+
+    let cached = compile_graphics(Gfx1030, CONSTANT_VS, CONSTANT_PS).unwrap();
+    let compile_pair =
+        |vs, ps| compile_graphics_with_stage_abi(Gfx1030, CONSTANT_VS, CONSTANT_PS, vs, ps);
+    let vertex = GraphicsAbi::synthetic();
+    let pixel = GraphicsAbi::synthetic();
+    let shared = compile_pair(&vertex, &vertex).unwrap();
+    let distinct = compile_pair(&vertex, &pixel).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&cached.msl, &shared.msl));
+    assert!(std::sync::Arc::ptr_eq(&cached.msl, &distinct.msl));
+
+    let mut invalid = GraphicsAbi::synthetic();
+    invalid.vertex_buffers.push(invalid.vertex_buffers[0]);
+    for result in [
+        compile_pair(&invalid, &pixel),
+        compile_pair(&vertex, &invalid),
+    ] {
+        assert!(matches!(result, Err(CompileError::GraphicsAbi { .. })));
+    }
+}
+
+#[test]
+fn compiles_flat_and_split_parameter_reads_and_refuses_delta_selectors() {
     // Flat single-phase reads: v_interp_mov_f32 with the P0 selector (2)
     // loads the first-vertex parameter directly, with no p1/p2 pairing.
     // Encodings derived like the decoder's phoenix_v12 form
@@ -481,8 +505,8 @@ fn compiles_flat_p0_parameter_reads_and_refuses_delta_and_mixed_reads() {
         );
     }
 
-    // The same attribute read both flat (P0 mov) and perspective
-    // (p1/p2 pair) cannot carry one Metal qualifier: link refusal.
+    // One split attribute needs separate Metal varyings. The P0 move
+    // reads x from the flat field and the p1/p2 pair reads perspective y.
     let mixed_words: [u32; 6] = [
         0xc80a0002, // v_interp_mov_f32 v2, p0, attr0.x (flat)
         0xc80c0100, // v_interp_p1_f32 v3, v0, attr0.y (perspective)
@@ -492,7 +516,31 @@ fn compiles_flat_p0_parameter_reads_and_refuses_delta_and_mixed_reads() {
         0xbf810000,
     ];
     let mixed: Vec<u8> = mixed_words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let error = compile_graphics(Gfx1030, VARYING_VS, &mixed).unwrap_err();
+    let split = compile_graphics(Gfx1030, VARYING_VS, &mixed).unwrap();
+    assert!(split.msl.contains("parameter0_flat [[user(locn8), flat]]"));
+    assert!(
+        split
+            .msl
+            .contains("parameter0 [[user(locn0), center_perspective]]")
+    );
+    assert!(split.msl.contains("input.parameter0_flat[0]"));
+    assert!(split.msl.contains("input.parameter0[1]"));
+    assert!(!split.msl.contains("input.parameter0_flat[1]"));
+    assert!(!split.msl.contains("input.parameter0[0]"));
+
+    // Two split attributes still exceed the linker's supported contract.
+    let mut vertex = VARYING_VS[..VARYING_VS.len() - 4].to_vec();
+    vertex.extend(
+        [0xf800_021fu32, 0x0706_0504, 0xbf81_0000]
+            .into_iter()
+            .flat_map(u32::to_le_bytes),
+    );
+    let mut two = mixed[..12].to_vec();
+    for word in &mixed_words[..3] {
+        two.extend_from_slice(&(word | (1 << 10)).to_le_bytes());
+    }
+    two.extend_from_slice(&mixed[12..]);
+    let error = compile_graphics(Gfx1030, &vertex, &two).unwrap_err();
     assert!(
         matches!(error, CompileError::GraphicsLink { .. }),
         "{error}"

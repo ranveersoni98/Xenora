@@ -228,6 +228,27 @@ impl Drop for WordWatchGuard {
     }
 }
 
+/// Sleeps on a guest word until it changes: registers the word with the
+/// [`WordWatch`] first (so a store between the caller's value check and the
+/// wait is still seen), then blocks in [`wait_on_u32`] on the word's own
+/// host address. Returns whether the word changed (false on timeout).
+pub(crate) fn park_on_word(
+    watch: &'static WordWatch,
+    address: u64,
+    host: usize,
+    expected: u32,
+    timeout: Option<Duration>,
+) -> bool {
+    let guard = watch.watch(address, host, expected);
+    // SAFETY: the caller passes the host address of the dense guest word
+    // (from `dense_write_span`), aligned and alive for the wait; the guard
+    // keeps the registry entry alive for the same span.
+    let word = unsafe { &*(host as *const AtomicU32) };
+    let changed = wait_on_u32(word, expected, timeout);
+    drop(guard);
+    changed
+}
+
 /// Notify the word registry (when enabled) that the guest stored `len`
 /// bytes at `address`. One relaxed load while no waiter is parked.
 pub(crate) fn note_guest_store(address: u64, len: u64) {
@@ -479,7 +500,7 @@ mod tests {
 
     #[test]
     fn word_watch_wakes_a_waiter_on_guest_store() {
-        let watch = Box::leak(Box::new(WordWatch::new()));
+        let watch: &'static WordWatch = Box::leak(Box::new(WordWatch::new()));
         let word = Arc::new(AtomicU32::new(0));
         let guest = 0x1234_5678u64;
         let guard = watch.watch(guest, word.as_ptr() as usize, 0);
@@ -494,8 +515,37 @@ mod tests {
     }
 
     #[test]
+    fn word_waiter_wakes_on_registered_store() {
+        let watch: &'static WordWatch = Box::leak(Box::new(WordWatch::new()));
+        let word = Arc::new(AtomicU32::new(0));
+        let host = word.as_ptr() as usize;
+        let store_word = Arc::clone(&word);
+        let waiter = std::thread::spawn(move || {
+            park_on_word(watch, 0x5000, host, 0, Some(Duration::from_secs(5)))
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        store_word.store(7, Ordering::SeqCst);
+        watch.on_store(0x5000, 4);
+        assert!(waiter.join().unwrap());
+    }
+
+    #[test]
+    fn word_waiter_ignores_same_value_store() {
+        let watch: &'static WordWatch = Box::leak(Box::new(WordWatch::new()));
+        let word = Arc::new(AtomicU32::new(3));
+        let host = word.as_ptr() as usize;
+        let waiter = std::thread::spawn(move || {
+            park_on_word(watch, 0x6000, host, 3, Some(Duration::from_millis(50)))
+        });
+        std::thread::sleep(Duration::from_millis(10));
+        // The word still reads the parked value: no wake, the wait times out.
+        watch.on_store(0x6000, 4);
+        assert!(!waiter.join().unwrap());
+    }
+
+    #[test]
     fn word_watch_unregisters_on_guard_drop() {
-        let watch = Box::leak(Box::new(WordWatch::new()));
+        let watch: &'static WordWatch = Box::leak(Box::new(WordWatch::new()));
         let word = AtomicU32::new(0);
         let guard = watch.watch(0x1000, word.as_ptr() as usize, 0);
         assert!(!watch.entries.lock().unwrap().is_empty());

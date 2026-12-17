@@ -82,6 +82,8 @@ impl QueueHandles {
         now_ticks: Option<u64>,
     ) -> bool {
         let mut to_push: Vec<(u64, ScheduledCallback)> = Vec::new();
+        let mut staged_per_port = BTreeMap::<u64, usize>::new();
+
         for (&owner, list) in &mut self.waiters {
             if self.terminated.contains(&owner) {
                 continue;
@@ -102,7 +104,12 @@ impl QueueHandles {
                     continue;
                 };
                 let pending_len = self.pending.get(&port_handle).map_or(0, VecDeque::len);
-                if pending_len >= MAX_CALLBACKS_PER_PORT {
+                let staged = staged_per_port
+                    .get(&port_handle).copied().unwrap_or(0);
+
+                if pending_len.saturating_add(staged)
+                    >= MAX_CALLBACKS_PER_PORT
+                {
                     continue;
                 }
                 let ready = {
@@ -115,6 +122,9 @@ impl QueueHandles {
                     }
                 };
                 if ready {
+                    *staged_per_port.entry(port_handle)
+                        .or_default() += 1;
+
                     waiter.in_flight = true;
                     to_push.push((
                         port_handle,

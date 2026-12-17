@@ -246,6 +246,460 @@ mod lost_wakeup_dispatch_task_tests {
         state.detach_scheduler(&mut memory, None);
     }
 
+
+    #[test]
+    fn lost_wakeup_work_drain_releases_completion() {
+        let state = Arc::new(ServicesState::new(
+            Arc::new(MockClock::new(0))
+        ));
+        let mut memory = GuestMemory::new();
+
+        memory.map_region(
+            0x1000, 0x1000, MemoryPermissions::READ_WRITE
+        ).unwrap();
+
+        memory.map_region_with_data(
+            0x3000, 0x1000,
+            MemoryPermissions::READ_EXECUTE,
+            &[0xc3]
+        ).unwrap();
+
+        let main = CpuState::default();
+        state.attach_scheduler(&main, &memory).unwrap();
+
+        let handle = {
+            let mut queues = state.gdk_queues.lock().unwrap();
+
+            queues.open(
+                None, None, [MANUAL, MANUAL],
+                0x1000, &mut memory
+            ).unwrap();
+
+            let handle = memory.read_u64(0x1000).unwrap();
+            let queue = queues.queues[&handle];
+
+            for port in 0..2 {
+                queues.pending.entry(queue.ports[port])
+                    .or_default()
+                    .push_back(ScheduledCallback {
+                        owner: queue.id,
+                        termination: false,
+                        kind: CallbackKind::Standard,
+                        ready_at: Instant::now(),
+                        ready_ticks: Some(0),
+                        invoke_args: None,
+                        callback: GuestCallback {
+                            entry: 0x3000,
+                            context: port as u64 + 1,
+                            cancelled: false,
+                        },
+                    });
+            }
+
+            queues.terminate(
+                handle, 0x33, 0x3000,
+                Instant::now(), Some(0), None
+            ).unwrap();
+
+            handle
+        };
+
+        let args = |port| Win64Args {
+            rcx: handle,
+            rdx: port,
+            r8: 0,
+            r9: 0,
+            rsp: 0x1800,
+        };
+
+        // Completion must not overtake unfinished work.
+        assert!(matches!(
+            dispatch_start(
+                &state, &args(1), 0, &mut memory
+            ).unwrap(),
+            CallbackStart::Return(0)
+        ));
+
+        let CallbackStart::Call { mut task, .. } =
+            dispatch_start(
+                &state, &args(0), 0, &mut memory
+            ).unwrap()
+        else {
+            panic!("work callback was not dispatched");
+        };
+
+        let generation = state.hooks.wake_generation();
+
+        assert!(matches!(
+            task.resume(0, 0, &mut memory).unwrap(),
+            CallbackStep::Return(1)
+        ));
+
+        assert!(
+            state.hooks.wake_generation() > generation,
+            "work drain must notify completion waiters"
+        );
+
+        let CallbackStart::Call { mut task, .. } =
+            dispatch_start(
+                &state, &args(1), 0, &mut memory
+            ).unwrap()
+        else {
+            panic!("completion callback was not released");
+        };
+
+        assert!(matches!(
+            task.resume(0, 0, &mut memory).unwrap(),
+            CallbackStep::Return(1)
+        ));
+
+        let CallbackStart::Call { mut task, .. } =
+            dispatch_start(
+                &state, &args(1), 0, &mut memory
+            ).unwrap()
+        else {
+            panic!("termination callback was not released");
+        };
+
+        assert!(matches!(
+            task.resume(0, 0, &mut memory).unwrap(),
+            CallbackStep::Return(1)
+        ));
+
+        assert!(
+            state.gdk_queues.lock().unwrap()
+                .termination_complete(
+                    handle, Instant::now(), Some(0)
+                )
+        );
+
+        state.detach_scheduler(&mut memory, None);
+    }
+
+
+    #[test]
+    fn lost_wakeup_pool_retirement_notifies_once() {
+        let mut queues = QueueHandles::default();
+        let mut memory = GuestMemory::new();
+
+        memory.map_region(
+            0x1000, 0x1000,
+            MemoryPermissions::READ_WRITE
+        ).unwrap();
+
+        queues.open(
+            None, None, [MANUAL, MANUAL],
+            0x1000, &mut memory
+        ).unwrap();
+
+        let handle = memory.read_u64(0x1000).unwrap();
+        let owner = queues.queues[&handle].id;
+
+        let object = Arc::new(Mutex::new(
+            Waitable::Thread {
+                id: 7,
+                exit_code: None,
+            }
+        ));
+
+        queues.pool_workers.push(PoolWorker {
+            id: 7,
+            owner,
+            port: 0,
+            kind: CallbackKind::XAsyncRunWork {
+                block: 0x1800,
+            },
+            object: Arc::clone(&object),
+            finished: false,
+        });
+
+        let now = Instant::now();
+
+        assert!(!queues.refresh_pool_workers(
+            now, Some(0)
+        ));
+
+        *object.lock().unwrap() = Waitable::Thread {
+            id: 7,
+            exit_code: Some(0),
+        };
+
+        assert!(queues.refresh_pool_workers(
+            now, Some(0)
+        ));
+
+        assert_eq!(
+            queues.completed_run_results,
+            vec![(0x1800, None, 0)]
+        );
+
+        assert!(!queues.refresh_pool_workers(
+            now, Some(0)
+        ));
+
+        assert_eq!(
+            queues.completed_run_results.len(), 1
+        );
+    }
+
+    #[test]
+    fn lost_wakeup_serialized_release_notifies() {
+        let state = Arc::new(ServicesState::new(
+            Arc::new(MockClock::new(0))
+        ));
+        let mut memory = GuestMemory::new();
+
+        memory.map_region(
+            0x1000, 0x1000,
+            MemoryPermissions::READ_WRITE
+        ).unwrap();
+
+        let main = CpuState::default();
+        state.attach_scheduler(&main, &memory).unwrap();
+
+        let owner = {
+            let mut queues = state.gdk_queues.lock().unwrap();
+
+            queues.open(
+                None, None,
+                [SERIALIZED_THREAD_POOL, MANUAL],
+                0x1000, &mut memory
+            ).unwrap();
+
+            let handle = memory.read_u64(0x1000).unwrap();
+            let owner = queues.queues[&handle].id;
+
+            queues.serialized_dispatches.insert((owner, 0));
+
+            owner
+        };
+
+        let generation = state.hooks.wake_generation();
+
+        let mut task = DispatchTask {
+            state: Arc::clone(&state),
+            owner,
+            port: 0,
+            termination: false,
+            kind: CallbackKind::Standard,
+            follow_up: VecDeque::new(),
+            in_follow_up: false,
+        };
+
+        assert!(matches!(
+            task.resume(0, 0, &mut memory).unwrap(),
+            CallbackStep::Return(1)
+        ));
+
+        assert!(
+            state.hooks.wake_generation() > generation,
+            "serialized slot release must notify waiters"
+        );
+
+        assert!(
+            !state.gdk_queues.lock().unwrap()
+                .serialized_dispatches.contains(&(owner, 0))
+        );
+
+        state.detach_scheduler(&mut memory, None);
+    }
+
+
+    #[test]
+    fn lost_wakeup_waiter_capacity_preserves_signal() {
+        let mut queues = QueueHandles::default();
+        let mut memory = GuestMemory::new();
+
+        memory.map_region(
+            0x1000, 0x1000,
+            MemoryPermissions::READ_WRITE
+        ).unwrap();
+
+        memory.map_region_with_data(
+            0x3000, 0x1000,
+            MemoryPermissions::READ_EXECUTE,
+            &[0xc3]
+        ).unwrap();
+
+        queues.open(
+            None, None, [MANUAL, MANUAL],
+            0x1000, &mut memory
+        ).unwrap();
+
+        let handle = memory.read_u64(0x1000).unwrap();
+        let queue = queues.queues[&handle];
+        let port = queue.ports[0];
+        let now = Instant::now();
+
+        // Leave exactly one available callback slot.
+        for _ in 0..(MAX_CALLBACKS_PER_PORT - 1) {
+            queues.pending.entry(port).or_default()
+                .push_back(ScheduledCallback {
+                    owner: queue.id,
+                    termination: false,
+                    kind: CallbackKind::Standard,
+                    ready_at: now,
+                    ready_ticks: Some(0),
+                    invoke_args: None,
+                    callback: GuestCallback {
+                        entry: 0x3000,
+                        context: 0,
+                        cancelled: false,
+                    },
+                });
+        }
+
+        let events: Vec<_> = (0..2).map(|_| {
+            Arc::new(Mutex::new(Waitable::Event {
+                manual_reset: false,
+                signaled: true,
+                pulse_epoch: 0,
+            }))
+        }).collect();
+
+        for (i, event) in events.iter().enumerate() {
+            queues.register_waiter(
+                handle, 0, Arc::clone(event),
+                i as u64, 0x3000,
+                0x1008 + i as u64 * 8,
+                &mut memory
+            ).unwrap();
+        }
+
+        assert!(queues.poll_waiters(
+            None, 0, now, Some(0)
+        ));
+
+        assert_eq!(
+            queues.pending[&port].len(),
+            MAX_CALLBACKS_PER_PORT
+        );
+
+        assert!(queues.waiters[&queue.id][0].in_flight);
+        assert!(!queues.waiters[&queue.id][1].in_flight);
+
+        assert!(matches!(
+            *events[1].lock().unwrap(),
+            Waitable::Event { signaled: true, .. }
+        ), "full queue must not consume a signal");
+
+        // Release a slot: second waiter must now be admitted.
+        queues.pending.get_mut(&port).unwrap().pop_front();
+
+        assert!(queues.poll_waiters(
+            None, 0, now, Some(0)
+        ));
+
+        assert!(queues.waiters[&queue.id][1].in_flight);
+
+        assert!(matches!(
+            *events[1].lock().unwrap(),
+            Waitable::Event { signaled: false, .. }
+        ));
+    }
+
+
+    #[test]
+    fn lost_wakeup_uncounted_worker_preserves_drain() {
+        for already_exited in [false, true] {
+            let mut queues = QueueHandles::default();
+            let mut memory = GuestMemory::new();
+
+            memory.map_region(
+                0x1000, 0x1000,
+                MemoryPermissions::READ_WRITE
+            ).unwrap();
+
+            queues.open(
+                None, None, [MANUAL, MANUAL],
+                0x1000, &mut memory
+            ).unwrap();
+
+            let handle = memory.read_u64(0x1000).unwrap();
+            let owner = queues.queues[&handle].id;
+
+            let excluded = Arc::new(Mutex::new(
+                Waitable::Thread {
+                    id: 7,
+                    exit_code: already_exited.then_some(0),
+                }
+            ));
+
+            let counted = Arc::new(Mutex::new(
+                Waitable::Thread {
+                    id: 8,
+                    exit_code: None,
+                }
+            ));
+
+            for (id, object) in [
+                (7, Arc::clone(&excluded)),
+                (8, Arc::clone(&counted)),
+            ] {
+                queues.pool_workers.push(PoolWorker {
+                    id,
+                    owner,
+                    port: 0,
+                    kind: CallbackKind::Standard,
+                    object,
+                    finished: false,
+                });
+            }
+
+            let now = Instant::now();
+
+            let caller = if already_exited {
+                Some(99)
+            } else {
+                Some(7)
+            };
+
+            let (_, workers) = queues.terminate(
+                handle, 0, 0, now, Some(0), caller
+            ).unwrap();
+
+            assert_eq!(workers, vec![8]);
+
+            assert_eq!(
+                queues.terminations[&owner].work_remaining,
+                1
+            );
+
+            *excluded.lock().unwrap() = Waitable::Thread {
+                id: 7,
+                exit_code: Some(0),
+            };
+
+            queues.refresh_pool_workers(now, Some(0));
+
+            assert_eq!(
+                queues.terminations[&owner].work_remaining,
+                1,
+                "uncounted worker must not decrement drain"
+            );
+
+            assert!(!queues.termination_complete(
+                handle, now, Some(0)
+            ));
+
+            *counted.lock().unwrap() = Waitable::Thread {
+                id: 8,
+                exit_code: Some(0),
+            };
+
+            queues.refresh_pool_workers(now, Some(0));
+
+            assert_eq!(
+                queues.terminations[&owner].work_remaining,
+                0
+            );
+
+            assert!(queues.termination_complete(
+                handle, now, Some(0)
+            ));
+        }
+    }
+
     fn queues_owner_id(state: &Arc<ServicesState>, handle: u64) -> u64 {
         let queues = state.gdk_queues.lock().expect("GDK queue handle table");
         queues.queues[&handle].id

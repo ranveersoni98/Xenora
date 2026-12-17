@@ -268,15 +268,21 @@ pub(super) fn read_write_file_typed(
         memory
             .write_u64(overlapped + 8, transferred as u64)
             .map_err(ExitReason::MemoryFault)?;
-        memory
-            .write_u64(overlapped + 16, next)
-            .map_err(ExitReason::MemoryFault)?;
+        // Synchronous offset reads advance the offset.
+        // Asynchronous requests retain their caller-owned offset.
+        if !file.overlapped {
+            memory
+                .write_u64(overlapped + 16, next)
+                .map_err(ExitReason::MemoryFault)?;
+        }
         if transferred_out != 0 {
             memory
                 .write_u32(transferred_out, transferred as u32)
                 .map_err(ExitReason::MemoryFault)?;
         }
-        file.position.store(next, Ordering::Relaxed);
+        if !file.overlapped {
+            file.position.store(next, Ordering::Relaxed);
+        }
         if std::env::var_os("XENORA_CXI_IO_TRACE").is_some() {
             eprintln!(
                 "[phoenix-cxi] ReadFile handle={handle:#x} path={:?} offset={position:#x} requested={count} transferred={transferred} next={next:#x}",

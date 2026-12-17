@@ -2307,9 +2307,9 @@ impl Scheduler {
                         (current, new) => current.or(new),
                     };
                 }
-                // The wait was just evaluated and refused, so it already
-                // reflects every signal up to the current generation.
-                self.note_wake_tried(id);
+                // Preserve the generation observed before evaluation.
+                // Notifications arriving during the slice require a retry.
+                self.note_wake_tried(id, generation_before);
                 Turn::Continue
             }
             Stop::Preempted { front } => {
@@ -3809,7 +3809,8 @@ impl Scheduler {
         };
         let tier_picks = self.tier_pick_counters.snapshot();
         eprintln!(
-            "[phoenix-cix] milestone phase={phase} presents={presents} pipelines_created={pipelines_created} pipelines_after_first_present={pipelines_after_first_present} draws={draws} storage_completed={storage_completed} storage_failed={storage_failed} jobs_outstanding={jobs_outstanding} bink_open_calls={bink_open_calls} tier_picks_front_woken={} tier_picks_transitive={} tier_picks_releaser={} tier_picks_fifo={} wake_pass_runs={} wake_gate_skips={}",
+            "[phoenix-cix] milestone phase={phase} presents={presents} pipelines_created={pipelines_created} pipelines_after_first_present={pipelines_after_first_present} draws={draws} storage_completed={storage_completed} storage_failed={storage_failed} jobs_outstanding={jobs_outstanding} bink_open_calls={bink_open_calls} bink_real_open_hits={} tier_picks_front_woken={} tier_picks_transitive={} tier_picks_releaser={} tier_picks_fifo={} wake_pass_runs={} wake_gate_skips={}",
+            crate::module_store::bink_real_open_hits(),
             tier_picks.front_woken,
             tier_picks.transitive,
             tier_picks.releaser,
@@ -3926,8 +3927,7 @@ impl Scheduler {
         }
     }
 
-    fn note_wake_tried(&self, id: u32) {
-        let generation = self.state.hooks.wake_generation();
+    fn note_wake_tried(&self, id: u32, generation: u64) {
         self.wake_last_tried
             .lock()
             .expect("wake generations")
@@ -5042,9 +5042,14 @@ impl Scheduler {
     /// (suspended included, so a resumed waiter's probe turn still
     /// opens the gate), and the earliest pending wait deadline.
     /// Called only from `blocked`, after its table lock has dropped.
-    fn note_wake_gate_snapshot(&self, blocked_ids: Vec<u32>, next_deadline: Option<u64>) {
+    fn note_wake_gate_snapshot(
+        &self,
+        blocked_ids: Vec<u32>,
+        next_deadline: Option<u64>,
+        generation: u64,
+    ) {
         let mut cache = self.wake_gate_cache.lock().expect("wake gate cache");
-        cache.generation = Some(self.state.hooks.wake_generation());
+        cache.generation = Some(generation);
         cache.probe_mask = blocked_ids.iter().fold(0u32, |mask, &id| {
             mask | (1u32 << (id % WAKE_PROBE_STAGGER_TURNS as u32))
         });
@@ -5310,7 +5315,7 @@ impl Scheduler {
                         // measure counts the whole park, not the
                         // latest retry.
                         self.note_blocked_since(id, report.turns);
-                        self.note_wake_tried(id);
+                        self.note_wake_tried(id, generation_before);
                     }
                     Stop::Ended => {
                         self.clear_spin(id);
@@ -5390,6 +5395,9 @@ impl Scheduler {
     /// in place, so `wake` needs no second `Vec<u32>` allocation (and
     /// collect pass) per turn.
     fn blocked(&self, report: &mut ScheduleReport) -> (Vec<(u64, u32)>, bool) {
+        // Capture the generation before observing blocked threads.
+        // Concurrent notifications must invalidate this snapshot.
+        let snapshot_generation = self.state.hooks.wake_generation();
         // Snapshot under the table lock first: which blocked threads are
         // unexpired finite sleeps (`cix_defer_sleep`), and whether any
         // other thread is queued ready (the coalescing gate below).
@@ -5448,7 +5456,7 @@ impl Scheduler {
                 .map(|(sequence, id, _)| (sequence, id))
                 .collect();
             blocked.sort_unstable();
-            self.note_wake_gate_snapshot(all_blocked, next_deadline);
+            self.note_wake_gate_snapshot(all_blocked, next_deadline, snapshot_generation);
             return (blocked, deadline_due);
         }
         let now = self.state.clock.performance_count();
@@ -5488,7 +5496,7 @@ impl Scheduler {
         }
         drop(parks);
         blocked.sort_unstable();
-        self.note_wake_gate_snapshot(all_blocked, next_deadline);
+        self.note_wake_gate_snapshot(all_blocked, next_deadline, snapshot_generation);
         (blocked, deadline_due)
     }
 

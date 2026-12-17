@@ -945,7 +945,11 @@ impl ThreadTable {
     /// available marker at guest `0x140006363`), which the recording
     /// thread only writes after closing its lists. `None` when the
     /// slot does not hold a plausible guest heap pointer.
-    pub(crate) fn wait_submit_futex_word(&self, memory: &GuestMemory, id: u32) -> Option<u64> {
+    pub(crate) fn wait_submit_futex_word(
+        &self,
+        memory: &GuestMemory,
+        id: u32,
+    ) -> Option<(u64, u64)> {
         let words = self.wait_stack_qwords(memory, id, 6);
         let obj = *words.get(5)?;
         // Guest addresses span several GiB here (heap objects live at
@@ -956,10 +960,10 @@ impl ThreadTable {
         let at8 = memory.read_u64(obj + 8).ok();
         let at0 = memory.read_u64(obj).ok();
         match (at8, at0) {
-            (Some(word), _) if word & 0x7f == 0x7f => Some(word),
-            (_, Some(word)) if word & 0x7f == 0x7f => Some(word),
-            (Some(word), _) => Some(word),
-            (_, Some(word)) => Some(word),
+            (Some(word), _) if word & 0x7f == 0x7f => Some((obj + 8, word)),
+            (_, Some(word)) if word & 0x7f == 0x7f => Some((obj, word)),
+            (Some(word), _) => Some((obj + 8, word)),
+            (_, Some(word)) => Some((obj, word)),
             _ => None,
         }
     }

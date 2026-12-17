@@ -121,6 +121,12 @@ pub struct ServicesState {
     crt_clock: Mutex<crt_clock::ClockServices>,
     pub(crate) threads: Mutex<threads::ThreadTable>,
     pub(crate) hooks: Arc<threads::SchedulerHooks>,
+    /// Hybrid word wake (`XENORA_THREADS=host`): TEBs whose parked futex
+    /// word really changed. The resume path completes such a wait without
+    /// consuming a semaphore count, because the guest's own post-wake
+    /// recheck (the futex manager's design) decides what happens next.
+    /// Empty on the cooperative default.
+    pub(crate) word_woken: Mutex<std::collections::BTreeSet<u64>>,
     /// Functions registered with `atexit`, run in reverse order by `_cexit`.
     atexit: Mutex<Vec<u64>>,
     exe_tls_exit: Mutex<(bool, Option<u64>)>,
@@ -372,6 +378,24 @@ impl ConsoleState {
 }
 
 impl ServicesState {
+    /// Record that `teb`'s parked futex word changed (hybrid mode).
+    pub(crate) fn note_word_woken(&self, teb: u64) {
+        self.word_woken
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(teb);
+    }
+
+    /// Take and clear the word-woken mark for `teb`.
+    pub(crate) fn take_word_woken(&self, teb: u64) -> bool {
+        self.word_woken
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&teb)
+    }
+}
+
+impl ServicesState {
     pub fn new(clock: Arc<dyn Clock>) -> Self {
         let objects_clock = Arc::clone(&clock);
         Self {
@@ -435,6 +459,7 @@ impl ServicesState {
             winrt: Mutex::default(),
             threads: Mutex::default(),
             hooks: Arc::default(),
+            word_woken: Mutex::default(),
             atexit: Mutex::default(),
             exe_tls_exit: Mutex::default(),
             environment: Mutex::default(),

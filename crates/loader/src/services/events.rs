@@ -1285,7 +1285,17 @@ fn resume_parked_wait_reserved(
         teb,
         reserved,
     );
-    let result = satisfied.or_else(|| expired.then_some(Ok(WAIT_TIMEOUT)));
+    // Hybrid word wake: the parked futex word really changed (a host
+    // helper observed the guest's own release store), so the guest's
+    // post-wake recheck may run. The wait completes without consuming a
+    // semaphore count: the futex manager's protocol is that the woken
+    // thread re-checks its lock word and re-parks if it is still held.
+    // Only single-object waits are eligible; wait-all keeps its latch
+    // semantics.
+    let word_woken = !pending.all && pending.objects.len() == 1 && state.take_word_woken(teb);
+    let result = satisfied
+        .or_else(|| word_woken.then_some(Ok(WAIT_OBJECT_0)))
+        .or_else(|| expired.then_some(Ok(WAIT_TIMEOUT)));
     // Correlated resume trace (sampled like park, or filtered to one
     // waitable): log completed waits with waiter TEB, inner identities
     // and the wake generation at resume.

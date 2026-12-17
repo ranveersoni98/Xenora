@@ -275,6 +275,109 @@
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// Opt-in timing for the persistent translation cache: the same set of
+    /// distinct blocks is translated with no cache, translated with a cold
+    /// cache (translation + insert), and re-selected with a warm cache
+    /// (lookup + verification + publication). Run in release on an idle
+    /// host:
+    ///
+    /// ```text
+    /// cargo test --release -p xenora-loader --lib persistent_cache_timing -- --ignored --nocapture
+    /// ```
+    ///
+    /// Every block is checked: each run must halt after executing its own
+    /// two instructions, and the cache counters must show exactly the
+    /// expected writes and hits.
+    #[test]
+    #[ignore = "manual persistent-cache timing run; release build on an otherwise idle host"]
+    fn persistent_cache_timing() {
+        use std::time::Instant;
+
+        const BLOCKS: usize = 512;
+        // One `mov eax, imm32` per page-sized region: a single-instruction
+        // block whose emitted code is portable (no helper call, memory
+        // operand, static successor or host exit address), exactly the
+        // `portable_program` shape the cache accepts.
+        let mut memory = GuestMemory::new();
+        let mut code = Vec::with_capacity(BLOCKS * 5);
+        for index in 0..BLOCKS {
+            let mut block = [0xB8, 0x00, 0x00, 0x00, 0x00];
+            block[1..5].copy_from_slice(&(index as u32).to_le_bytes());
+            code.extend_from_slice(&block);
+            memory
+                .map_region_with_data(
+                    ENTRY + (index as u64) * 0x1000,
+                    block.len(),
+                    MemoryPermissions::READ_EXECUTE,
+                    &block,
+                )
+                .unwrap();
+        }
+        let identity = default_identity(&code);
+
+        let run_all = |engine: &mut DbtEngine, memory: &mut GuestMemory| {
+            for index in 0..BLOCKS {
+                let mut cpu = CpuState::new(ENTRY + (index as u64) * 0x1000, 0);
+                let result = engine.run(&mut cpu, memory, 1);
+                assert_eq!(
+                    result.exit_reason,
+                    ExitReason::StepLimitExceeded,
+                    "block {index}"
+                );
+                assert_eq!(result.instructions_executed, 1, "block {index}");
+                assert_eq!(cpu.get(Register::Rax), index as u64, "block {index}");
+            }
+        };
+        let median = |mut samples: Vec<f64>| {
+            samples.sort_by(f64::total_cmp);
+            samples[samples.len() / 2]
+        };
+
+        let mut plain_samples = Vec::new();
+        let mut cold_samples = Vec::new();
+        let mut warm_samples = Vec::new();
+        for sample in 0..5 {
+            let started = Instant::now();
+            let mut plain = DbtEngine::new(4 * 1024 * 1024).unwrap();
+            run_all(&mut plain, &mut memory);
+            plain_samples.push(started.elapsed().as_nanos() as f64 / BLOCKS as f64);
+
+            let root = cache_root(&format!("timing-cold-{sample}"));
+            let started = Instant::now();
+            let mut cold = DbtEngine::new(4 * 1024 * 1024).unwrap();
+            cold.attach_persistent_cache(
+                PersistentTranslationCache::open(&root, CacheLimits::default()).unwrap(),
+                identity.clone(),
+            );
+            run_all(&mut cold, &mut memory);
+            cold_samples.push(started.elapsed().as_nanos() as f64 / BLOCKS as f64);
+            assert_eq!(cold.persistent_cache_snapshot().unwrap().writes, BLOCKS as u64);
+
+            let started = Instant::now();
+            let mut warm = DbtEngine::new(4 * 1024 * 1024).unwrap();
+            warm.attach_persistent_cache(
+                PersistentTranslationCache::open(&root, CacheLimits::default()).unwrap(),
+                identity.clone(),
+            );
+            run_all(&mut warm, &mut memory);
+            warm_samples.push(started.elapsed().as_nanos() as f64 / BLOCKS as f64);
+            let snapshot = warm.persistent_cache_snapshot().unwrap();
+            assert_eq!(snapshot.hits, BLOCKS as u64);
+            assert_eq!(snapshot.writes, 0);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+        let (plain, cold_insert, warm_hit) = (
+            median(plain_samples),
+            median(cold_samples),
+            median(warm_samples),
+        );
+        println!(
+            "dbt-cache blocks={BLOCKS} plain_ns_per_block={plain:.0} cold_insert_ns_per_block={cold_insert:.0} warm_hit_ns_per_block={warm_hit:.0} warm_vs_plain={:.3} warm_vs_cold_insert={:.3}",
+            warm_hit / plain,
+            warm_hit / cold_insert,
+        );
+    }
+
     #[test]
     fn modified_guest_code_rejects_the_cached_block() {
         let root = cache_root("modified-code");

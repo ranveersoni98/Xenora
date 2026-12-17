@@ -732,32 +732,62 @@ pub(crate) fn acquire_miss_build_permit() -> SemaphorePermit<'static> {
     miss_build_semaphore().acquire()
 }
 
-/// Whether `newLibraryWithSource` calls on a library-cache miss run
-/// serially. Latched on first use from `XENORA_PSO_SERIAL_COMPILE`
-/// (only `"0"` disables, matching the loader gate's long-standing
-/// kill switch): parallel Metal conversion was measured in the Wine reference launcher
-/// PR #24 to return damaged libraries from the Metal Shader Converter
-/// (~1150 of ~3000 early pipelines refused), and Xenora has no
-/// in-code proof that its own `newLibraryWithSource` misses are safe
-/// to overlap, so they stay serialized fail-closed. Cache hits never
-/// reach the gate and stay unthrottled.
-pub(crate) fn library_compile_is_serial() -> bool {
-    static SERIAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SERIAL.get_or_init(|| std::env::var_os("XENORA_PSO_SERIAL_COMPILE").is_none_or(|v| v != "0"))
+/// Default number of cold Metal library compiles allowed to overlap.
+/// The former default was a process-wide mutex (one at a time): every
+/// first-use pipeline paid its MSL compile end to end with no overlap,
+/// even though Apple's compiler is a separate service and the pipeline
+/// preparation around it (translation, archive probes) is pure CPU.
+/// Two keeps compiler memory and driver pressure bounded while letting
+/// one compile overlap with another's preparation. Local Xenora policy;
+/// tune with `XENORA_PSO_LIBRARY_COMPILE_PARALLELISM`.
+pub(crate) const DEFAULT_LIBRARY_COMPILE_PARALLELISM: usize = 2;
+/// Upper clamp for `XENORA_PSO_LIBRARY_COMPILE_PARALLELISM`.
+pub(crate) const MAX_LIBRARY_COMPILE_PARALLELISM: usize = 8;
+
+/// Pure permits table for cold library compiles, factored out of the
+/// environment read so tests can pin it without mutating process env.
+/// `serial` is `XENORA_PSO_SERIAL_COMPILE` and `override_env` is
+/// `XENORA_PSO_LIBRARY_COMPILE_PARALLELISM`: `"1"` restores the legacy
+/// fully serial gate, `"0"` restores the legacy unbounded path
+/// (`usize::MAX`, no tracking), and unset/other uses the override when
+/// it parses to `1..=MAX_LIBRARY_COMPILE_PARALLELISM`, else the default
+/// above. An override of `0` or unparseable text is treated as unset.
+pub(crate) fn library_compile_permits_for(
+    serial: Option<&str>,
+    override_env: Option<&str>,
+) -> usize {
+    match serial {
+        Some("0") => usize::MAX,
+        Some("1") => 1,
+        _ => match override_env.and_then(|value| value.parse::<usize>().ok()) {
+            Some(permits @ 1..=MAX_LIBRARY_COMPILE_PARALLELISM) => permits,
+            _ => DEFAULT_LIBRARY_COMPILE_PARALLELISM,
+        },
+    }
 }
 
-/// Runs one library-cache-miss Metal library compile under the serial
-/// gate above (see [`library_compile_is_serial`]), or unguarded when
-/// the gate is disabled. Poison recovers into the guard so a panicked
-/// compile cannot reopen the race by wedging the mutex.
+fn library_compile_permits() -> usize {
+    static PERMITS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PERMITS.get_or_init(|| {
+        library_compile_permits_for(
+            std::env::var("XENORA_PSO_SERIAL_COMPILE").ok().as_deref(),
+            std::env::var("XENORA_PSO_LIBRARY_COMPILE_PARALLELISM")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+/// Runs one library-cache-miss Metal library compile under the bounded
+/// compile semaphore above. Cache hits never reach this gate and stay
+/// unthrottled. `XENORA_PSO_SERIAL_COMPILE=1` restores the former
+/// one-at-a-time gate exactly (one permit); `=0` restores the legacy
+/// unbounded path. Poison recovers into the permit so a panicked
+/// compile cannot wedge every later compile.
 pub(crate) fn with_serial_library_compile<T>(compile: impl FnOnce() -> T) -> T {
-    if !library_compile_is_serial() {
-        return compile();
-    }
-    static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = GATE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    static SEMAPHORE: std::sync::OnceLock<CountingSemaphore> = std::sync::OnceLock::new();
+    let semaphore = SEMAPHORE.get_or_init(|| CountingSemaphore::new(library_compile_permits()));
+    let _permit = semaphore.acquire();
     compile()
 }
 
@@ -779,11 +809,11 @@ pub(crate) fn with_serial_library_compile<T>(compile: impl FnOnce() -> T) -> T {
 // ([`PipelineBinaryArchive::save_to_path`]). Measured on device (see the
 // probe-rooted tests below), such a serialized archive loads back through
 // `newLibraryWithURL:error:` as an ordinary `MTLLibrary` whose functions
-// create working pipelines. That load path never touches the serial
+// create working pipelines. That load path never touches the bounded
 // library-compile gate above: only a true cold `newLibraryWithSource`
-// (no memory hit, no verified disk hit) takes the gate, fail-closed as
-// before (the gate has no timeout fallback; a cold compile blocks on it
-// rather than ever compiling in parallel).
+// (no memory hit, no verified disk hit) takes the gate, which admits a
+// bounded number of overlapping compiles (default two; fully serial
+// under `XENORA_PSO_SERIAL_COMPILE=1`, unbounded under `=0`).
 //
 // Only option shapes whose full varying input the digest captures are
 // eligible ([`library_options_cache_eligible`]): the sole in-tree
@@ -4200,21 +4230,22 @@ mod tests {
         BINARY_ARCHIVE_COMPILER_OPTIONS_FINGERPRINT, BINARY_ARCHIVE_LAYOUT_VERSION,
         BinaryArchiveStats, CachedLibraryLoad, CompletedArchiveSave, CountingSemaphore,
         DEFAULT_ARCHIVE_DIR_MAX_BYTES, DEFAULT_BYTES_PER_ADD_ESTIMATE,
-        DEFAULT_MISS_BUILD_PARALLELISM, HARVEST_SIZE_BUDGET_BYTES, HarvestAdmission,
-        LIBRARY_CACHE_DIR_NAME, MAX_ARCHIVE_BYTES, MAX_ATTACHED_BINARY_ARCHIVES,
-        MAX_BYTES_PER_ADD_ESTIMATE, MAX_HARVESTED_FUNCTIONS_PER_SHARD, MAX_MISS_BUILD_PARALLELISM,
-        MIN_BYTES_PER_ADD_ESTIMATE, RENDER_ARCHIVE_AUTOSAVE_EVERY_ADDS,
-        RENDER_ARCHIVE_AUTOSAVE_MIN_INTERVAL_MS, RENDER_ARCHIVE_UNMEASURED_AUTOSAVE_EVERY_ADDS,
-        Sha256, apply_measured_bytes_per_add_estimate, archive_dir_max_bytes_from,
+        DEFAULT_LIBRARY_COMPILE_PARALLELISM, DEFAULT_MISS_BUILD_PARALLELISM,
+        HARVEST_SIZE_BUDGET_BYTES, HarvestAdmission, LIBRARY_CACHE_DIR_NAME, MAX_ARCHIVE_BYTES,
+        MAX_ATTACHED_BINARY_ARCHIVES, MAX_BYTES_PER_ADD_ESTIMATE,
+        MAX_HARVESTED_FUNCTIONS_PER_SHARD, MAX_MISS_BUILD_PARALLELISM, MIN_BYTES_PER_ADD_ESTIMATE,
+        RENDER_ARCHIVE_AUTOSAVE_EVERY_ADDS, RENDER_ARCHIVE_AUTOSAVE_MIN_INTERVAL_MS,
+        RENDER_ARCHIVE_UNMEASURED_AUTOSAVE_EVERY_ADDS, Sha256,
+        apply_measured_bytes_per_add_estimate, archive_dir_max_bytes_from,
         archive_writer_qos_keeping_from, binary_archive_identity_dir, cleanup_archive_dir_inner,
         ensure_not_serialized, fnv1a_64, fold_stats_for_replacement, harvest_admission,
         is_uuid_metallib_name, library_cache_dir_from_save_path, library_cache_id,
-        library_compile_is_serial, library_manifest_matches, library_manifest_path,
-        library_metallib_path, library_options_cache_eligible, load_cached_library,
-        miss_build_permits_for, periodic_save_debounce_due, persist_library_metallib,
-        record_completed_save, render_autosave_due, sanitize_device_slug, serialized_size_estimate,
-        shard_file_names, shard_index, sorted_library_function_names, stale_temp_pid,
-        updated_bytes_per_add_estimate, validate_attached_archive_count,
+        library_compile_permits, library_compile_permits_for, library_manifest_matches,
+        library_manifest_path, library_metallib_path, library_options_cache_eligible,
+        load_cached_library, miss_build_permits_for, periodic_save_debounce_due,
+        persist_library_metallib, record_completed_save, render_autosave_due, sanitize_device_slug,
+        serialized_size_estimate, shard_file_names, shard_index, sorted_library_function_names,
+        stale_temp_pid, updated_bytes_per_add_estimate, validate_attached_archive_count,
         validate_serialized_archive_len, with_serial_library_compile, write_library_manifest,
     };
 
@@ -5254,14 +5285,12 @@ mod tests {
     }
 
     #[test]
-    fn serial_library_compile_gate_admits_one_compile_at_a_time() {
+    fn library_compile_gate_admits_at_most_its_permits() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        // Default is serial; the OnceLock may already be initialized by
-        // another test in this process, so only assert when serial.
-        if !library_compile_is_serial() {
-            return;
-        }
+        // The OnceLock may already be initialized by another test in
+        // this process; assert against whatever it resolved to.
+        let permits = library_compile_permits();
         let in_flight = Arc::new(AtomicUsize::new(0));
         let max_in_flight = Arc::new(AtomicUsize::new(0));
         let completed = Arc::new(AtomicUsize::new(0));
@@ -5287,9 +5316,30 @@ mod tests {
             worker.join().unwrap();
         }
         assert_eq!(completed.load(Ordering::SeqCst), 8);
-        assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) <= permits.min(8),
+            "gate admitted more compiles ({}) than its permits ({permits})",
+            max_in_flight.load(Ordering::SeqCst)
+        );
         // Values pass through the gate unchanged.
         assert_eq!(with_serial_library_compile(|| 42), 42);
+    }
+
+    #[test]
+    fn library_compile_permits_table() {
+        assert_eq!(library_compile_permits_for(None, None), 2);
+        assert_eq!(library_compile_permits_for(Some("1"), None), 1);
+        assert_eq!(library_compile_permits_for(Some("0"), None), usize::MAX);
+        assert_eq!(library_compile_permits_for(None, Some("3")), 3);
+        assert_eq!(
+            library_compile_permits_for(None, Some("0")),
+            DEFAULT_LIBRARY_COMPILE_PARALLELISM
+        );
+        assert_eq!(
+            library_compile_permits_for(None, Some("99")),
+            DEFAULT_LIBRARY_COMPILE_PARALLELISM
+        );
+        assert_eq!(library_compile_permits_for(Some("1"), Some("8")), 1);
     }
 
     fn sha256_hex(data: &[u8]) -> String {

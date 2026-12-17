@@ -32,6 +32,7 @@ const MAX_FENCE_EVENTS: usize = 256;
 
 include!("graphics/handles.rs");
 include!("graphics/pipelines.rs");
+include!("graphics/lru.rs");
 include!("graphics/pump_v33.rs");
 include!("graphics/pump_v36.rs");
 include!("graphics/guest_exec.rs");

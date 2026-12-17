@@ -20,10 +20,10 @@ use objc2_foundation::{NSDictionary, NSString};
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus,
     MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLDrawable, MTLLoadAction, MTLOrigin,
-    MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
-    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResidencySet,
-    MTLResource, MTLResourceOptions, MTLSharedEvent, MTLSize, MTLStorageMode, MTLStoreAction,
-    MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLViewport,
+    MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResidencySet, MTLResource,
+    MTLResourceOptions, MTLSharedEvent, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture,
+    MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLViewport,
 };
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use xenora_texture::{FilterMode, SamplerDesc};
@@ -353,10 +353,7 @@ pub struct PresentationStats {
     /// Submitted spatial requests handled by conventional scaling.
     pub spatial_bypassed_frames: u64,
     /// Submitted frames that actually encoded a MetalFX temporal pass
-    /// via an installed [`TemporalScalerStage`]. Zero in-tree today: no
-    /// stage implementation is installed anywhere (see
-    /// [`TemporalScalerStage`]), so this counter staying zero is the
-    /// expected preparation state, not a silent failure.
+    /// via an installed [`TemporalScalerStage`].
     pub temporal_encoded_frames: u64,
     /// Submitted `Temporal`-mode texture frames carrying temporal packet
     /// inputs that were presented conventionally instead (incomplete
@@ -935,19 +932,13 @@ pub struct MetalPresenter {
     /// caller passes an explicit CLI mode. `Off` (the default) leaves the
     /// present path byte-identical; `Spatial` enables the encode stage;
     /// `Temporal` engages only through an installed
-    /// [`TemporalScalerStage`] with complete packet inputs (none
-    /// installed in-tree yet, so it presents conventionally);
-    /// `Interpolation` stays refused-logged in `metalfx.rs`.
+    /// [`TemporalScalerStage`] with complete packet inputs.
     metalfx_mode: MetalFxMode,
     spatial_stage: MetalFxSpatialStage,
     lanczos_stage: MetalFxLanczosStage,
-    /// Optional MetalFX temporal stage (see [`TemporalScalerStage`]),
-    /// installed via [`Self::set_temporal_stage`]. `None` until a
-    /// `metalfx.rs` implementation lands, which keeps every frame on
-    /// the conventional path exactly as before this plumbing existed:
-    /// `temporal_route` never selects temporal without an installed
-    /// stage, so no frame can be blacked out by its absence.
+    /// Native by default. Callers can replace or disable it.
     temporal_stage: Option<Box<dyn TemporalScalerStage>>,
+    interpolator: Option<crate::temporal::Interpolator>,
     /// Whether a temporal-stage fallback refusal has been logged for
     /// this presenter; reset never (one line per presenter lifetime is
     /// the bound, like the spatial stage's per-reason lines).
@@ -1116,9 +1107,8 @@ pub fn swap_red_blue_in_place(pixels: &mut [u8]) -> Result<(), MetalError> {
     };
     // SAFETY: Accelerate allows in-place permutation for identical data
     // pointers and row strides. The exclusive slice covers the whole row.
-    let status = unsafe {
-        vImagePermuteChannels_ARGB8888(&buffer, &buffer, [2, 1, 0, 3].as_ptr(), 0)
-    };
+    let status =
+        unsafe { vImagePermuteChannels_ARGB8888(&buffer, &buffer, [2, 1, 0, 3].as_ptr(), 0) };
     if status != 0 {
         return Err(MetalError::new(
             "vImagePermuteChannels_ARGB8888",
@@ -1210,6 +1200,8 @@ pub struct PresentFrame<'a> {
     lanczos_encoded: bool,
     temporal_requested: bool,
     temporal_encoded: bool,
+    intermediate_encoded: bool,
+    intermediate_warmup: bool,
     sequence: u64,
     texture: Retained<ProtocolObject<dyn MTLTexture>>,
     drawable: Option<Retained<ProtocolObject<dyn CAMetalDrawable>>>,
@@ -1251,13 +1243,8 @@ unsafe impl Sync for TextureFrameSource {}
 /// Optional temporal-upscaling inputs carried beside a frame's colour
 /// texture (the presenter-side half of a temporal present packet).
 ///
-/// This is preparation plumbing, not a working temporal scaler: no
-/// producer in-tree fills these fields yet (guest capture is future
-/// work, see below), and no [`TemporalScalerStage`] implementation is
-/// installed anywhere, so every frame routed through here still
-/// presents conventionally today. The type exists so a future
-/// guest-capture owner can hand real depth/motion/jitter to the
-/// presenter without changing the present API again.
+/// The native stage consumes explicitly provided textures. Guest capture
+/// does not yet populate this packet.
 ///
 /// [`TemporalFrameInputs::default`] (and `None` where an `Option` is
 /// taken) is the colour-only packet: no depth, no motion, zero jitter,
@@ -1385,8 +1372,7 @@ pub enum TemporalRoute {
 /// is testable without a GPU:
 ///
 /// * engages only for `MetalFxMode::Temporal` with a stage installed
-///   ([`TemporalScalerStage`] — none exists in-tree yet, so this is
-///   `Conventional` for every real frame today);
+///   ([`TemporalScalerStage`]);
 /// * a live window resize always takes the conventional quad, so no
 ///   stage is recreated mid-burst (mirrors `metalfx_route`);
 /// * the packet must carry complete finite inputs: depth and motion
@@ -1450,7 +1436,7 @@ pub fn temporal_route(
 /// Log a temporal-stage fallback once per presenter lifetime (the
 /// `temporal_fallback_logged` flag is the presenter's), mirroring the
 /// spatial stage's one-line-per-reason refusal shape without a
-/// per-reason registry for a not-yet-installed stage.
+/// per-reason registry.
 fn log_temporal_fallback_once(logged: &mut bool, reason: &'static str) {
     if !*logged {
         *logged = true;
@@ -1509,12 +1495,7 @@ pub struct TemporalScalerPrepared {
 /// The encode contract a MetalFX temporal implementation must satisfy
 /// to be installed on a presenter ([`MetalPresenter::set_temporal_stage`]).
 ///
-/// This trait is the presenter-side seam prepared here; the
-/// implementation itself belongs to `metalfx.rs` (its owner records
-/// the `MTLFXTemporalScaler` bindings, the descriptor/scaler
-/// lifecycle and the per-frame encode). Until such an implementation
-/// is installed, `temporal_route` never selects temporal and the
-/// presenter behaves exactly as it did before this plumbing existed.
+/// The default implementation is backed by MetalFX.
 ///
 /// Contract, mirroring `MetalFxSpatialStage::{ensure,encode}`:
 ///
@@ -1536,6 +1517,10 @@ pub struct TemporalScalerPrepared {
 ///   this seam exists to prevent — incomplete packets never reach
 ///   `encode` because `temporal_route` refuses them first.
 pub trait TemporalScalerStage: Send {
+    /// Invalidate history after a gap or abandoned frame.
+    fn reset_history(&mut self) {}
+    /// A submitted temporal pass is now part of the ordered frame history.
+    fn submitted(&mut self) {}
     fn ensure(
         &mut self,
         device: &ProtocolObject<dyn MTLDevice>,
@@ -1697,7 +1682,8 @@ impl NativeCompute {
             metalfx_mode: metalfx_mode_from_env(),
             spatial_stage: MetalFxSpatialStage::new(),
             lanczos_stage: MetalFxLanczosStage::new(),
-            temporal_stage: None,
+            temporal_stage: Some(Box::new(crate::temporal::Temporal::default())),
+            interpolator: None,
             temporal_fallback_logged: false,
             live_resize: false,
             live_resize_fallback_logged: false,
@@ -1813,13 +1799,7 @@ impl MetalPresenter {
         self.metalfx_mode
     }
 
-    /// Install (or clear) the MetalFX temporal stage this presenter
-    /// may encode through. Passing `None` restores the exact
-    /// pre-plumbing behaviour: `Temporal`-mode frames present
-    /// conventionally, as they always have. No implementation is
-    /// installed anywhere in-tree yet — this setter is the seam the
-    /// `metalfx.rs` owner fills with a `MTLFXTemporalScaler`-backed
-    /// stage (see [`TemporalScalerStage`] for the contract).
+    /// Replace the native stage or disable temporal scaling with `None`.
     pub fn set_temporal_stage(&mut self, stage: Option<Box<dyn TemporalScalerStage>>) {
         self.temporal_stage = stage;
     }
@@ -2051,7 +2031,13 @@ impl MetalPresenter {
             depth.pixelFormat(),
             motion.pixelFormat(),
         );
-        let prepared = stage.ensure(&self.device, config)?;
+        let Some(prepared) = stage.ensure(&self.device, config) else {
+            log_temporal_fallback_once(
+                &mut self.temporal_fallback_logged,
+                "unsupported scaler configuration",
+            );
+            return None;
+        };
         if !color.usage().contains(prepared.required_color_usage)
             || !depth.usage().contains(prepared.required_depth_usage)
             || !motion.usage().contains(prepared.required_motion_usage)
@@ -2371,6 +2357,8 @@ impl MetalPresenter {
                 lanczos_encoded: false,
                 temporal_requested: false,
                 temporal_encoded: false,
+                intermediate_encoded: false,
+                intermediate_warmup: false,
                 presenter: self,
                 sequence,
                 texture,
@@ -2519,6 +2507,8 @@ impl MetalPresenter {
                 lanczos_encoded: false,
                 temporal_requested: false,
                 temporal_encoded: false,
+                intermediate_encoded: false,
+                intermediate_warmup: false,
                 presenter: self,
                 sequence,
                 texture,
@@ -3312,6 +3302,59 @@ impl PresentFrame<'_> {
         self.encode_present_texture_with_temporal(source, filter, aspect_fit, None)
     }
 
+    /// Encode one intermediate frame between two real, ordered color
+    /// textures. Submit this frame before presenting the current real frame.
+    /// The caller must keep inputs alive through completion, supply matching
+    /// camera and motion data, and reset history after any discontinuity
+    /// (`TemporalFrameInputs::reset`).
+    ///
+    /// This is the explicit opt-in for frame interpolation: the automatic
+    /// present path never generates frames, and the display-link switch is
+    /// independent of it. For the first
+    /// [`crate::temporal::WARMUP_SUBMISSIONS`] submissions after creation or
+    /// a reset, MetalFX has too little history and the encoded texture
+    /// repeats the current frame; [`Self::intermediate_is_warmup`] reports
+    /// that window so a caller can skip presenting the duplicate. Those
+    /// warm-up submissions still have to run to build history.
+    ///
+    /// This method encodes only. It does not schedule an additional drawable.
+    pub fn encode_intermediate_frame(
+        &mut self,
+        previous: &ProtocolObject<dyn MTLTexture>,
+        current: &ProtocolObject<dyn MTLTexture>,
+        inputs: &TemporalFrameInputs,
+        camera: crate::temporal::Camera,
+    ) -> Result<PresentationStageDesc, MetalError> {
+        if self.presenter.live_resize {
+            return Err(MetalError::new("MetalFX interpolation", "live resize"));
+        }
+        let intermediate = crate::temporal::Interpolator::encode(
+            &mut self.presenter.interpolator,
+            &self.command,
+            previous,
+            current,
+            inputs,
+            camera,
+        )
+        .map_err(|reason| MetalError::new("MetalFX interpolation", reason))?;
+        self.intermediate_warmup = self
+            .presenter
+            .interpolator
+            .as_ref()
+            .is_some_and(|interpolator| interpolator.is_warming_up());
+        let stage = self.encode_present_texture(&intermediate, UpscaleFilter::Bilinear, None)?;
+        self.intermediate_encoded = true;
+        Ok(stage)
+    }
+
+    /// Whether the intermediate frame just encoded is warm-up output that
+    /// repeats the current frame instead of an in-between. It was still
+    /// submitted to build MetalFX history; a caller may skip presenting it.
+    #[must_use]
+    pub const fn intermediate_is_warmup(&self) -> bool {
+        self.intermediate_warmup
+    }
+
     /// [`Self::encode_present_texture`] with optional temporal inputs:
     /// when `temporal` carries complete depth+motion inputs, the
     /// presenter is in `MetalFxMode::Temporal`, a
@@ -3319,7 +3362,7 @@ impl PresentFrame<'_> {
     /// strict upscale (all decided by [`temporal_route`]), the frame
     /// encodes through that stage and the quad samples its output.
     /// Every other case — including `temporal: None`, incomplete
-    /// inputs, no installed stage (the in-tree state today), live
+    /// inputs, no installed stage, live
     /// resize, or a stage refusal — presents exactly as
     /// `encode_present_texture` does. The stage descriptor's
     /// `temporal_jitter` carries the packet jitter verbatim when
@@ -3414,16 +3457,13 @@ impl PresentFrame<'_> {
             }
         }
 
-        // Optional MetalFX temporal stage (preparation plumbing; no
-        // stage implementation is installed in-tree yet, so
-        // `temporal_route` selects it for no real frame today). A
-        // `Temporal`-mode frame carrying packet inputs counts as
-        // temporal-requested for the bypassed-frames evidence whether
-        // or not it engages; engagement needs complete finite inputs
-        // and an installed stage. Any refusal leaves `sampled_texture`
-        // as the caller's source, so the frame presents conventionally
-        // (quad, or the blit below when its prerequisites hold) —
-        // never a black frame, and motion is never fabricated.
+        // Do not reconstruct a frame from colour alone.
+        if self.presenter.metalfx_mode == MetalFxMode::Temporal && temporal.is_none() {
+            log_temporal_fallback_once(
+                &mut self.presenter.temporal_fallback_logged,
+                "colour-only texture",
+            );
+        }
         if self.presenter.metalfx_mode == MetalFxMode::Temporal && temporal.is_some() {
             self.temporal_requested = true;
         }
@@ -3637,6 +3677,11 @@ impl PresentFrame<'_> {
                 self.presenter.queue_residency_last_refresh = layer_keepalive_now;
             }
             self.command.commit();
+            if self.intermediate_encoded {
+                if let Some(effect) = &mut self.presenter.interpolator {
+                    effect.submitted();
+                }
+            }
             self.presenter.next_sequence = next_sequence;
             self.presenter.stats.frames_submitted += 1;
             if self.spatial_encoded {
@@ -3648,6 +3693,13 @@ impl PresentFrame<'_> {
                 self.presenter.stats.lanczos_encoded_frames += 1;
             } else if self.lanczos_requested {
                 self.presenter.stats.lanczos_bypassed_frames += 1;
+            }
+            if let Some(stage) = &mut self.presenter.temporal_stage {
+                if self.temporal_encoded {
+                    stage.submitted();
+                } else {
+                    stage.reset_history();
+                }
             }
             if self.temporal_encoded {
                 self.presenter.stats.temporal_encoded_frames += 1;
@@ -5126,7 +5178,7 @@ mod tests {
                 "mode {mode:?} must never engage temporal"
             );
         }
-        // No stage installed: the in-tree state today.
+        // Explicitly disabled stage.
         assert_eq!(
             temporal_route(
                 MetalFxMode::Temporal,

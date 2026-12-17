@@ -10,6 +10,9 @@ mod compute;
 pub mod presentation;
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub mod temporal;
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub mod sampler;
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]

@@ -5,88 +5,11 @@
 //! The Swift app and this CLI expose the same option values (`off`,
 //! `spatial`, `temporal`, `interpolation`). `off` is the default and leaves
 //! the present path byte-identical to conventional bilinear scaling.
-//! `spatial` is the only scaler wired for encoding here: the present stream
-//! carries colour only, which is all the spatial scaler needs.
-//! `temporal` and `interpolation` are parsed but refused: temporal scaling
-//! needs depth, motion vectors and jitter the stream does not carry, and
-//! generated interpolation frames would change what HUD frame counters
-//! mean. Both log a one-time refusal and fall back; neither is ever
-//! silently on.
-//!
-//! ## Bindings
-//!
-//! `objc2-metal` 0.3.2 contains no MetalFX types; they live in the sibling
-//! crate `objc2-metal-fx` 0.3.2, depended on here with only the
-//! `MTLFXSpatialScaler` feature enabled. Verified signatures in that
-//! crate's generated `MTLFXSpatialScaler` module:
-//!
-//! - `MTLFXSpatialScalerDescriptor::new()`, setters `setInputWidth:`,
-//!   `setInputHeight:`, `setOutputWidth:`, `setOutputHeight:`,
-//!   `setColorTextureFormat:`, `setOutputTextureFormat:`,
-//!   `setColorProcessingMode:`; factory `newSpatialScalerWithDevice:`
-//!   returning `Option<Retained<ProtocolObject<dyn MTLFXSpatialScaler>>>`;
-//!   class query `supportsDevice:` (macOS 13+).
-//! - `MTLFXSpatialScaler` (protocol, extends `MTLFXSpatialScalerBase`):
-//!   usage getters `colorTextureUsage` / `outputTextureUsage`,
-//!   `setColorTexture:`, `setOutputTexture:`,
-//!   `setInputContentWidth/Height:`, and `encodeToCommandBuffer:`.
-//!   All generated methods are `unsafe` in the binding, so call sites wrap
-//!   them in `unsafe` blocks with the texture/format invariants stated.
-//!
-//! The old temporal-only bindings note is kept for reference; the temporal
-//! scaler feature is deliberately not enabled:
-//!
-//! - `MTLFXTemporalScalerDescriptor::new()`, setters `setInputWidth:`,
-//!   `setInputHeight:`, `setOutputWidth:`, `setOutputHeight:`,
-//!   `setColorTextureFormat:`, `setDepthTextureFormat:`,
-//!   `setMotionTextureFormat:`, `setOutputTextureFormat:`,
-//!   `setAutoExposureEnabled:`; factory
-//!   `newTemporalScalerWithDevice:` returning
-//!   `Option<Retained<ProtocolObject<dyn MTLFXTemporalScaler>>>`;
-//!   class query `supportsDevice:` (macOS 13+).
-//! - `MTLFXTemporalScaler` (protocol, extends `MTLFXTemporalScalerBase`):
-//!   `setColorTexture:`, `setDepthTexture:`, `setMotionTexture:`,
-//!   `setOutputTexture:`, `setInputContentWidth/Height:`,
-//!   `setJitterOffsetX/Y:`, `setMotionVectorScaleX/Y:`, `setReset:`,
-//!   and `encodeToCommandBuffer:`.
-//!
-//! Apple documents this flow at
-//! <https://developer.apple.com/documentation/metalfx/mtlfxtemporalscaler>
-//! and
-//! <https://developer.apple.com/documentation/metalfx/mtlfxtemporalscalerdescriptor>:
-//! configure a descriptor, create the scaler once per size, then per frame
-//! set the input/output textures and encode into the command buffer.
-//! MetalFX is Metal-only (`MTLFX` protocols over `MTLDevice` /
-//! `MTLCommandBuffer`); no MPS involvement is required. Note the temporal
-//! descriptor has no `colorSpace` property (that belongs to the spatial
-//! scaler's color processing mode); colour is described by pixel formats.
-//!
-//! Requesting `temporal` therefore still logs a one-time refusal and falls
-//! back to conventional scaling: the present stream carries colour only
-//! (no depth, motion vectors or jitter), which the Swift guest window also
-//! treats as insufficient for temporal scaling (see
-//! `docs/app/metalfx-presentation.md`).
-//!
-//! Research note (saltignefer/MetalX, inspected 2026-12-13): MetalX does
-//! *not* take a zero-motion shortcut on the guest path. Its
-//! `MetalFxUpscaler::process`
-//! (`crates/victory-gpu/src/backend/metal_fx.rs`) engages temporal only
-//! when both real depth and real motion textures are present, feeds the
-//! title's depth-reversed flag, jitter and motion scale through
-//! (`geometry`), and sets `reset = geometry.reset || changed ||
-//! !history_valid` — history counts valid only after an encode onto a
-//! real command buffer, and any encode error falls back to spatial. The
-//! native bridge (`native/victorymetal/src/unix/metalfx_unix.m`) binds
-//! colour/depth/motion/output plus jitter, motion-vector scale,
-//! depth-reversed and reset per frame. No zero-depth/zero-motion or
-//! reset-every-frame temporal path is documented there, so none is
-//! fabricated here: `temporal` stays refused on this colour-only stream.
-//! The implementable lessons taken from MetalX instead are its
-//! user-interactive thread QoS (below) and its reset-on-change policy
-//! shape, which the spatial stage already mirrors by recreating the
-//! scaler on any configuration change. MetalX's reported 49% async
-//! compute overlap is a property of its guest command-buffer graph, not
-//! of a present-path scaler stage, so it is not reproduced here.
+//! Spatial scaling works with colour alone. The native stages in
+//! [`crate::temporal`] require explicitly supplied depth and motion.
+//! The presenter can encode an intermediate frame from consecutive
+//! colours and camera parameters on supported macOS 26 devices. The
+//! colour-only CLI cannot generate those inputs or schedule extra presents.
 //!
 //! ## Spatial encode integration
 //!
@@ -126,7 +49,8 @@
 //! extent-independent (created once per device); only the intermediate
 //! is recreated per output extent, and a same-extent private spatial
 //! intermediate is reused where its usage allows. `off` never engages
-//! it, `temporal`/`interpolation` stay refused, equal extents stay
+//! it, `temporal` has its own stage instead (never this fallback),
+//! `interpolation` is explicit per-call only, equal extents stay
 //! conventional, and every failure logs once per reason and falls back
 //! to the quad. Routing is the pure [`metalfx_route`] function.
 //!
@@ -168,8 +92,9 @@
 //! the live texture before every encode; a mismatch falls back to
 //! the conventional quad (logged once) instead of encoding a
 //! stale-size scaler into a black or stretched frame. Frame
-//! generation itself is not adopted: `interpolation` stays refused
-//! above. No larp-amd measurement is claimed for Xenora.
+//! generation is not part of this spatial route: `interpolation` is
+//! only reachable through the explicit intermediate-frame API in
+//! [`crate::temporal`]. No larp-amd measurement is claimed for Xenora.
 //!
 //! Research note (paveledits/ScarlettMac `d39973f`, inspected
 //! 2026-12-13): ScarlettMac's December 12 report
@@ -182,7 +107,7 @@
 //! warm-up walk-to-walk delta (27.24 cold-compiling to 29.13 warm)
 //! is larger, so on this evidence temporal's premium over spatial at
 //! equal internal resolution is small and Xenora's colour-only
-//! refusal of `temporal` (no guest depth/motion/jitter in the
+//! fallback for `temporal` (no guest depth/motion/jitter in the
 //! present stream) forfeits little measurable present-path time.
 //! The transferable lever is therefore the internal resolution
 //! itself, which Xenora already exposes as `XENORA_RENDER_SCALE`
@@ -285,10 +210,13 @@ pub enum MetalFxMode {
     /// then samples. Default OFF unless requested.
     Spatial,
     /// Apple's temporal upscaler (`MTLFXTemporalScaler`), when available.
-    /// Parsed but refused on the colour-only present stream (see module docs).
+    /// Engages only when the caller supplies depth, motion vectors and
+    /// finite jitter; a colour-only stream falls back (see module docs).
     Temporal,
     /// Frame interpolation. Parsed so the option keeps parity with the app,
-    /// but refused with a logged reason in this slice; never silently on.
+    /// but the automatic present path cannot supply its inputs and refuses
+    /// it with a logged reason; generated frames come only from the explicit
+    /// intermediate-frame API. Never silently on.
     Interpolation,
 }
 
@@ -2145,8 +2073,9 @@ impl MetalFxSpatialStage {
 /// see [`metalfx_route`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MetalFxRoute {
-    /// Conventional quad scaling (also: `off`, temporal/interpolation
-    /// refusals, equal extents, invalid extents, live resize).
+    /// Conventional quad scaling (also: `off`, `temporal` and
+    /// `interpolation` requests on this spatial route, equal extents,
+    /// invalid extents, live resize).
     Conventional,
     /// `MTLFXSpatialScaler` upscale into the private intermediate.
     Spatial,
@@ -2157,8 +2086,9 @@ pub enum MetalFxRoute {
 }
 
 /// Route decision for one present frame, mirroring the Swift plan:
-/// only `Spatial` engages a MetalFX stage (`Off` never does;
-/// `Temporal`/`Interpolation` stay refused), extents must be valid
+/// only `Spatial` engages a MetalFX stage here (`Off` never does;
+/// `Temporal` has its own stage and `Interpolation` is explicit-only),
+/// extents must be valid
 /// and not equal, a live window resize always takes the conventional
 /// quad (the caller keeps the old scaler/intermediate untouched until
 /// the size settles), a destination smaller than the source on either
@@ -2649,9 +2579,9 @@ impl MetalFxLanczosStage {
 
 /// Validation post-processor attached when spatial or temporal scaling is
 /// requested on a supported OS. It validates stage extents and counts
-/// frames. For `Temporal` it also logs the refusal once (the colour-only
-/// stream has no depth/motion/jitter) and leaves the conventional path
-/// untouched. For `Spatial` it encodes nothing itself — the presenter
+/// frames. `Temporal` keeps the conventional path untouched when the stream
+/// carries no depth/motion/jitter; the presenter logs that fallback and
+/// drives its own temporal stage. For `Spatial` it encodes nothing itself — the presenter
 /// reads [`MetalFxMode`] back through the trait and drives
 /// [`MetalFxSpatialStage`] in its encode path, which the
 /// `PresentationPostProcessor` hook cannot do.
@@ -2659,7 +2589,6 @@ impl MetalFxLanczosStage {
 pub struct MetalFxPostProcessor {
     mode: MetalFxMode,
     frames_seen: u64,
-    refusal_logged: bool,
     last_source_extent: (usize, usize),
     last_target_extent: (usize, usize),
 }
@@ -2670,7 +2599,6 @@ impl MetalFxPostProcessor {
         Self {
             mode,
             frames_seen: 0,
-            refusal_logged: false,
             last_source_extent: (0, 0),
             last_target_extent: (0, 0),
         }
@@ -2702,18 +2630,6 @@ impl PresentationPostProcessor for MetalFxPostProcessor {
         self.frames_seen += 1;
         self.last_source_extent = stage.source_extent;
         self.last_target_extent = stage.target_extent;
-        if self.mode == MetalFxMode::Temporal && !self.refusal_logged {
-            self.refusal_logged = true;
-            eprintln!(
-                "[metalfx] temporal upscaling requested ({}x{} -> {}x{}) but the \
-                 present stream carries colour only (no depth, motion vectors \
-                 or jitter); falling back to conventional scaling",
-                self.last_source_extent.0,
-                self.last_source_extent.1,
-                self.last_target_extent.0,
-                self.last_target_extent.1,
-            );
-        }
         Ok(())
     }
 }
@@ -2723,10 +2639,12 @@ impl PresentationPostProcessor for MetalFxPostProcessor {
 ///
 /// - `Off` → `None`; the present path is unchanged.
 /// - `Interpolation` → logs the refusal reason and returns `None`
-///   (conventional scaling; never silently on).
+///   (conventional scaling; generated frames need the explicit
+///   intermediate-frame API, never this automatic route).
 /// - `Temporal` on macOS < 13 → logs the version refusal, returns `None`.
-/// - `Temporal` on macOS 13+ → a validating post-processor that logs the
-///   colour-only refusal once (see module docs) and falls back.
+/// - `Temporal` on macOS 13+ → a validating post-processor; the presenter
+///   drives the native temporal stage and falls back when the packet is
+///   colour-only.
 /// - `Spatial` on macOS < 13 → logs the version refusal, returns `None`.
 /// - `Spatial` on macOS 13+ → a validating post-processor whose mode the
 ///   presenter reads back to enable its spatial encode stage.
@@ -2735,8 +2653,8 @@ pub fn post_processor_for_mode(mode: MetalFxMode) -> Option<Box<dyn Presentation
         MetalFxMode::Off => None,
         MetalFxMode::Interpolation => {
             eprintln!(
-                "[metalfx] frame interpolation requested but refused in this slice: \
-                 generated presents need their own HUD accounting design; falling \
+                "[metalfx] colour-only presentation cannot interpolate: \
+                 missing motion, depth and camera inputs; falling \
                  back to conventional scaling"
             );
             None
@@ -3063,7 +2981,7 @@ mod tests {
             metalfx_route(MetalFxMode::Off, up.0, up.1, false, false),
             MetalFxRoute::Conventional
         );
-        // Temporal/interpolation stay refused (conventional), never Lanczos.
+        // Temporal/interpolation never take this spatial/Lanczos route.
         assert_eq!(
             metalfx_route(MetalFxMode::Temporal, down.0, down.1, true, false),
             MetalFxRoute::Conventional

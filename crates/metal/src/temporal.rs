@@ -1,0 +1,506 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Native MetalFX stages for explicitly supplied motion and depth.
+use crate::presentation::{
+    TemporalFrameInputs, TemporalScalerConfig, TemporalScalerPrepared, TemporalScalerStage,
+};
+use objc2::{rc::Retained, runtime::ProtocolObject};
+use objc2_metal::*;
+use objc2_metal_fx::*;
+
+type Texture = ProtocolObject<dyn MTLTexture>;
+type Device = ProtocolObject<dyn MTLDevice>;
+type Command = ProtocolObject<dyn MTLCommandBuffer>;
+
+/// Submissions MetalFX needs before its frame-interpolator output is a real
+/// in-between frame. On an Apple M5 with macOS 27.3 the first two encodes
+/// reproduced the current frame and only the third placed a moving edge
+/// exactly halfway between the real frames. The count belongs to MetalFX,
+/// so callers must treat it as warm-up output to skip, not as a promised
+/// delay, and history resets restart it.
+pub const WARMUP_SUBMISSIONS: u32 = 2;
+
+fn output(
+    device: &Device,
+    extent: (usize, usize),
+    usage: MTLTextureUsage,
+) -> Option<Retained<Texture>> {
+    // SAFETY: the presenter validates bounded, nonempty target dimensions.
+    let desc = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            MTLPixelFormat::RGBA8Unorm,
+            extent.0,
+            extent.1,
+            false,
+        )
+    };
+    desc.setStorageMode(MTLStorageMode::Private);
+    desc.setUsage(usage | MTLTextureUsage::ShaderRead);
+    device.newTextureWithDescriptor(&desc)
+}
+
+struct History {
+    config: TemporalScalerConfig,
+    scaler: Retained<ProtocolObject<dyn MTLFXTemporalScaler>>,
+    texture: Retained<Texture>,
+    first: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Temporal(Option<History>);
+
+// SAFETY: the presenter owns the stage exclusively and only accesses it
+// through &mut self. MetalFX work is ordered on its single Metal queue.
+unsafe impl Send for Temporal {}
+
+impl TemporalScalerStage for Temporal {
+    fn ensure(
+        &mut self,
+        device: &Device,
+        config: TemporalScalerConfig,
+    ) -> Option<TemporalScalerPrepared> {
+        if !crate::metalfx::temporal_scaler_os_supported()
+            || !matches!(
+                config.color_format,
+                MTLPixelFormat::RGBA8Unorm
+                    | MTLPixelFormat::BGRA8Unorm
+                    | MTLPixelFormat::RGBA16Float
+            )
+            || !matches!(
+                config.depth_format,
+                MTLPixelFormat::Depth32Float | MTLPixelFormat::R32Float
+            )
+            || config.motion_format != MTLPixelFormat::RG16Float
+        {
+            return None;
+        }
+        // SAFETY: OS availability checked above, texture formats constrained,
+        // and the presenter validates geometry before requesting a stage.
+        unsafe {
+            if self.0.as_ref().is_none_or(|h| h.config != config) {
+                self.0 = None;
+                if !MTLFXTemporalScalerDescriptor::supportsDevice(device) {
+                    return None;
+                }
+                let d = MTLFXTemporalScalerDescriptor::new();
+                d.setInputWidth(config.input.0);
+                d.setInputHeight(config.input.1);
+                d.setOutputWidth(config.output.0);
+                d.setOutputHeight(config.output.1);
+                d.setColorTextureFormat(config.color_format);
+                d.setMotionTextureFormat(config.motion_format);
+                d.setDepthTextureFormat(config.depth_format);
+                d.setOutputTextureFormat(config.output_format);
+                d.setAutoExposureEnabled(true);
+                let scaler = d.newTemporalScalerWithDevice(device)?;
+                let texture = output(device, config.output, scaler.outputTextureUsage())?;
+                self.0 = Some(History {
+                    scaler,
+                    texture,
+                    config,
+                    first: true,
+                });
+            }
+            let h = self.0.as_ref()?;
+            Some(TemporalScalerPrepared {
+                required_color_usage: h.scaler.colorTextureUsage(),
+                required_depth_usage: h.scaler.depthTextureUsage(),
+                required_motion_usage: h.scaler.motionTextureUsage(),
+                output_texture: h.texture.clone(),
+            })
+        }
+    }
+
+    fn encode(&mut self, command: &Command, color: &Texture, inputs: &TemporalFrameInputs) -> bool {
+        let (Some(h), Some(depth), Some(motion)) = (&mut self.0, &inputs.depth, &inputs.motion)
+        else {
+            return false;
+        };
+        let scale = inputs.motion_vector_scale;
+        if scale.contains(&0.0) || inputs.exposure.is_some_and(|v| v <= 0.0) {
+            return false;
+        }
+        let s = &h.scaler;
+        // SAFETY: the presenter checked device, size, format and required usages.
+        // All input textures are retained through command completion.
+        unsafe {
+            s.setColorTexture(Some(color));
+            s.setDepthTexture(Some(&depth.0));
+            s.setMotionTexture(Some(&motion.0));
+            s.setOutputTexture(Some(&h.texture));
+            s.setJitterOffsetX(inputs.jitter[0]);
+            s.setJitterOffsetY(inputs.jitter[1]);
+            s.setMotionVectorScaleX(scale[0]);
+            s.setMotionVectorScaleY(scale[1]);
+            s.setPreExposure(inputs.exposure.unwrap_or(1.0));
+            s.setDepthReversed(inputs.depth_reversed);
+            s.setReset(h.first || inputs.reset);
+            s.encodeToCommandBuffer(command);
+        }
+        // A dropped command buffer must not become the next frame's history.
+        h.first = true;
+        true
+    }
+    fn submitted(&mut self) {
+        if let Some(h) = &mut self.0 {
+            h.first = false;
+        }
+    }
+    fn reset_history(&mut self) {
+        if let Some(h) = &mut self.0 {
+            h.first = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presentation::UpscaleFilter;
+    use crate::{
+        NativeCompute,
+        metalfx::MetalFxMode,
+        presentation::{MetalPresenter, TextureFrameSource},
+    };
+    fn plane(gpu: &NativeCompute, format: MTLPixelFormat, pixel: [u8; 4]) -> Retained<Texture> {
+        let desc = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                format, 320, 180, false,
+            )
+        };
+        desc.setStorageMode(MTLStorageMode::Shared);
+        desc.setUsage(
+            MTLTextureUsage::ShaderRead
+                | MTLTextureUsage::ShaderWrite
+                | MTLTextureUsage::RenderTarget,
+        );
+        let t = gpu.device().newTextureWithDescriptor(&desc).unwrap();
+        let data = pixel.repeat(320 * 180);
+        let region = MTLRegion {
+            origin: MTLOrigin { x: 0, y: 0, z: 0 },
+            size: MTLSize {
+                width: 320,
+                height: 180,
+                depth: 1,
+            },
+        };
+        // SAFETY: all fixture formats have four bytes per texel.
+        unsafe {
+            t.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                region,
+                0,
+                std::ptr::NonNull::new(data.as_ptr().cast_mut().cast()).unwrap(),
+                1280,
+            );
+        }
+        t
+    }
+    #[test]
+    #[ignore = "requires a MetalFX interpolation-capable device"]
+    fn interpolated_plane_readback() {
+        let gpu = NativeCompute::new().unwrap();
+        let mut presenter = gpu.new_headless_presenter(320, 180).unwrap();
+        // A full-screen plane with a bright vertical stripe moving eight
+        // pixels right per frame. Current-to-previous motion is (-8, 0).
+        let pattern = |x: usize| {
+            let tex = plane(&gpu, MTLPixelFormat::RGBA8Unorm, [0, 0, 0, 255]);
+            let mut row = [16u8, 16, 16, 255].repeat(320);
+            for p in row.chunks_exact_mut(4).skip(x).take(80) {
+                p[..3].fill(230);
+            }
+            let data = row.repeat(180);
+            let region = MTLRegion {
+                origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                size: MTLSize {
+                    width: 320,
+                    height: 180,
+                    depth: 1,
+                },
+            };
+            // SAFETY: the packed buffer has exactly 180 complete RGBA rows.
+            unsafe {
+                tex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                    region,
+                    0,
+                    std::ptr::NonNull::new(data.as_ptr().cast_mut().cast()).unwrap(),
+                    1280,
+                );
+            }
+            tex
+        };
+        let inputs = TemporalFrameInputs {
+            depth: Some(TextureFrameSource(plane(
+                &gpu,
+                MTLPixelFormat::R32Float,
+                0.5f32.to_le_bytes(),
+            ))),
+            motion: Some(TextureFrameSource(plane(
+                &gpu,
+                MTLPixelFormat::RG16Float,
+                [0, 0xc8, 0, 0],
+            ))),
+            motion_vector_scale: [1., 1.],
+            ..Default::default()
+        };
+        let camera = Camera {
+            near: 0.1,
+            far: 100.,
+            vertical_fov: 65.,
+            delta_seconds: 1. / 30.,
+        };
+        let mut previous = pattern(64);
+        let mut edges = vec![];
+        for x in (72..200).step_by(8) {
+            let current = pattern(x);
+            let mut frame = presenter.acquire_frame().unwrap();
+            frame
+                .encode_intermediate_frame(&previous, &current, &inputs, camera)
+                .unwrap();
+            let warmup = frame.intermediate_is_warmup();
+            let result = frame.finish_and_wait().unwrap();
+            let pixels =
+                unsafe { MetalPresenter::read_texture_rgba8(&result.texture, 320, 180) }.unwrap();
+            let row = &pixels[90 * 1280..91 * 1280];
+            let edge = row.chunks_exact(4).position(|p| p[0] > 128).unwrap();
+            eprintln!(
+                "previous={} current={x} intermediate={edge} warmup={warmup}",
+                x - 8
+            );
+            edges.push((x, edge, warmup));
+            previous = current;
+        }
+        // Warm-up submissions repeat the current frame (the edge stays at
+        // `x`); once history is primed every intermediate edge is exactly
+        // halfway between the real frames. Warm-up must come first and
+        // never reappear, and the run must reach steady state.
+        let mut steady = 0;
+        for &(x, edge, warmup) in &edges {
+            if warmup {
+                assert_eq!(steady, 0, "warm-up reported after interpolation started");
+                assert_eq!(edge, x, "warm-up output must repeat the current frame");
+            } else {
+                steady += 1;
+                assert_eq!(edge, x - 4, "steady-state output must be the midpoint");
+            }
+        }
+        assert!(
+            steady > 0,
+            "the run never reached steady-state interpolation"
+        );
+        assert_eq!(
+            edges.iter().filter(|edge| edge.2).count() as u32,
+            WARMUP_SUBMISSIONS,
+            "the observed warm-up submissions changed"
+        );
+    }
+    #[test]
+    #[ignore = "requires a MetalFX temporal-capable device"]
+    fn temporal_plane_readback() {
+        let gpu = NativeCompute::new().unwrap();
+        let mut presenter = gpu.new_headless_presenter(640, 360).unwrap();
+        presenter.set_metalfx_mode(MetalFxMode::Temporal);
+        let color = plane(&gpu, MTLPixelFormat::RGBA8Unorm, [210, 55, 25, 255]);
+        let mut inputs = TemporalFrameInputs {
+            depth: Some(TextureFrameSource(plane(
+                &gpu,
+                MTLPixelFormat::R32Float,
+                0.5f32.to_le_bytes(),
+            ))),
+            motion: Some(TextureFrameSource(plane(
+                &gpu,
+                MTLPixelFormat::RG16Float,
+                [0, 0xbc, 0, 0],
+            ))),
+            motion_vector_scale: [1., 1.],
+            jitter: [0.25, -0.25],
+            ..Default::default()
+        };
+        for frame in 1..=3 {
+            inputs.reset = frame == 3;
+            inputs.jitter[0] *= -1.;
+            let mut f = presenter.acquire_frame().unwrap();
+            f.encode_present_texture_with_temporal(
+                &color,
+                UpscaleFilter::Bilinear,
+                None,
+                Some(&inputs),
+            )
+            .unwrap();
+            let result = f.finish_and_wait().unwrap();
+            assert_eq!(presenter.stats().temporal_encoded_frames, frame);
+            let pixels =
+                unsafe { MetalPresenter::read_texture_rgba8(&result.texture, 640, 360) }.unwrap();
+            let center = (180 * 640 + 320) * 4;
+            let c = &pixels[center..center + 4];
+            assert!(c[0] > c[1] && c[1] > c[2] && c[0] > 150, "{c:?}");
+        }
+    }
+}
+
+/// Camera information for two consecutive real frames. The field of view
+/// is vertical, in degrees. The delta is the real-frame interval in seconds.
+#[derive(Clone, Copy)]
+pub struct Camera {
+    pub near: f32,
+    pub far: f32,
+    pub vertical_fov: f32,
+    pub delta_seconds: f32,
+}
+
+/// Owned exclusively by one presenter, with one ordered command queue.
+///
+/// MetalFX primes its history over the first [`WARMUP_SUBMISSIONS`]
+/// submitted frames, repeating the current frame until it has enough
+/// history for an in-between; [`Self::is_warming_up`] reports that window.
+pub(crate) struct Interpolator {
+    config: TemporalScalerConfig,
+    effect: Retained<ProtocolObject<dyn MTLFXFrameInterpolator>>,
+    texture: Retained<Texture>,
+    /// No valid history yet: the next encode must reset MetalFX's history.
+    first: bool,
+    /// Submitted frames since the last history reset.
+    warmup: u32,
+}
+
+impl Interpolator {
+    /// A submitted interpolation is now part of the ordered history.
+    pub(crate) fn submitted(&mut self) {
+        self.first = false;
+        self.warmup = self.warmup.saturating_add(1);
+    }
+
+    /// Whether the last encoded frame was warm-up output that repeats the
+    /// current frame instead of an in-between. Callers can skip presenting
+    /// it; it still had to be submitted to build MetalFX history.
+    pub(crate) fn is_warming_up(&self) -> bool {
+        self.warmup < WARMUP_SUBMISSIONS
+    }
+    pub(crate) fn encode(
+        slot: &mut Option<Self>,
+        command: &Command,
+        previous: &Texture,
+        current: &Texture,
+        inputs: &TemporalFrameInputs,
+        camera: Camera,
+    ) -> Result<Retained<Texture>, &'static str> {
+        if !objc2::available!(macos = 26.0) {
+            return Err("frame interpolation requires macOS 26");
+        }
+        let device = command.device();
+        let depth = &*inputs.depth.as_ref().ok_or("missing depth")?.0;
+        let motion = &*inputs.motion.as_ref().ok_or("missing motion")?.0;
+        let extent = (current.width(), current.height());
+        if std::ptr::eq(previous, current)
+            || previous.pixelFormat() != current.pixelFormat()
+            || !matches!(
+                current.pixelFormat(),
+                MTLPixelFormat::RGBA8Unorm | MTLPixelFormat::BGRA8Unorm
+            )
+            || !matches!(
+                depth.pixelFormat(),
+                MTLPixelFormat::R32Float | MTLPixelFormat::Depth32Float
+            )
+            || motion.pixelFormat() != MTLPixelFormat::RG16Float
+            || [current, previous, depth, motion].iter().any(|t| {
+                (t.width(), t.height()) != extent
+                    || !std::ptr::eq(&*t.device(), &*device)
+                    || t.textureType() != MTLTextureType::Type2D
+                    || t.sampleCount() != 1
+                    || t.storageMode() == MTLStorageMode::Memoryless
+                    || t.isFramebufferOnly()
+            })
+        {
+            return Err("incompatible interpolation textures");
+        }
+        if ![
+            camera.near,
+            camera.far,
+            camera.vertical_fov,
+            camera.delta_seconds,
+        ]
+        .iter()
+        .all(|x| x.is_finite() && *x > 0.)
+            || camera.near >= camera.far
+            || camera.vertical_fov >= 180.
+            || !inputs
+                .motion_vector_scale
+                .iter()
+                .all(|v| v.is_finite() && *v != 0.)
+            || !inputs.jitter.iter().all(|v| v.is_finite())
+        {
+            return Err("invalid camera or motion inputs");
+        }
+        let config = TemporalScalerConfig::new(
+            extent,
+            extent,
+            current.pixelFormat(),
+            depth.pixelFormat(),
+            motion.pixelFormat(),
+        );
+        // SAFETY: availability, same-device geometry and finite camera values
+        // were checked above. This method runs before opening the quad encoder.
+        unsafe {
+            if slot.as_ref().is_none_or(|s| s.config != config) {
+                if !MTLFXFrameInterpolatorDescriptor::supportsDevice(&device) {
+                    return Err("device does not support interpolation");
+                }
+                let d = MTLFXFrameInterpolatorDescriptor::new();
+                d.setInputWidth(extent.0);
+                d.setInputHeight(extent.1);
+                d.setOutputWidth(extent.0);
+                d.setOutputHeight(extent.1);
+                d.setColorTextureFormat(config.color_format);
+                d.setDepthTextureFormat(config.depth_format);
+                d.setMotionTextureFormat(config.motion_format);
+                d.setOutputTextureFormat(config.output_format);
+                let effect = d
+                    .newFrameInterpolatorWithDevice(&device)
+                    .ok_or("interpolator creation failed")?;
+                let texture = output(&device, extent, effect.outputTextureUsage())
+                    .ok_or("intermediate allocation failed")?;
+                *slot = Some(Self {
+                    config,
+                    effect,
+                    texture,
+                    first: true,
+                    warmup: 0,
+                });
+            }
+            let state = slot.as_mut().unwrap();
+            let fx = &state.effect;
+            if !current.usage().contains(fx.colorTextureUsage())
+                || !previous.usage().contains(fx.colorTextureUsage())
+                || !depth.usage().contains(fx.depthTextureUsage())
+                || !motion.usage().contains(fx.motionTextureUsage())
+            {
+                return Err("missing interpolation texture usage");
+            }
+            fx.setColorTexture(Some(current));
+            fx.setPrevColorTexture(Some(previous));
+            fx.setDepthTexture(Some(depth));
+            fx.setMotionTexture(Some(motion));
+            fx.setOutputTexture(Some(&state.texture));
+            fx.setMotionVectorScaleX(inputs.motion_vector_scale[0]);
+            fx.setMotionVectorScaleY(inputs.motion_vector_scale[1]);
+            fx.setJitterOffsetX(inputs.jitter[0]);
+            fx.setJitterOffsetY(inputs.jitter[1]);
+            fx.setDepthReversed(inputs.depth_reversed);
+            fx.setNearPlane(camera.near);
+            fx.setFarPlane(camera.far);
+            fx.setFieldOfView(camera.vertical_fov);
+            fx.setDeltaTime(camera.delta_seconds);
+            fx.setAspectRatio(extent.0 as f32 / extent.1 as f32);
+            let reset = state.first || inputs.reset;
+            fx.setShouldResetHistory(reset);
+            if reset {
+                // A discontinuity restarts MetalFX's history and with it the
+                // warm-up window in which the output repeats the current frame.
+                state.warmup = 0;
+            }
+            fx.encodeToCommandBuffer(command);
+            // A dropped command buffer must not become the next frame's
+            // history; `submitted` clears this after a real commit.
+            state.first = true;
+            Ok(state.texture.clone())
+        }
+    }
+}

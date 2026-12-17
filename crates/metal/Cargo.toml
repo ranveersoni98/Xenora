@@ -87,5 +87,5 @@ objc2-metal = { version = "=0.3.2", default-features = false, features = [
     "block2",
     "objc2-core-foundation",
 ] }
-objc2-metal-fx = { version = "=0.3.2", default-features = false, features = ["std", "MTLFXSpatialScaler"] }
+objc2-metal-fx = { version = "=0.3.2", default-features = false, features = ["std", "MTLFXSpatialScaler", "MTLFXTemporalScaler", "MTLFXFrameInterpolator"] }
 objc2-metal-performance-shaders = { version = "=0.3.2", default-features = false, features = ["std", "MPSCore", "MPSCoreTypes", "MPSImage", "MPSImageKernel", "MPSImageResampling", "MPSKernel"] }

@@ -927,7 +927,9 @@ impl ThreadTable {
     ) -> Option<u64> {
         let words = self.wait_stack_qwords(memory, id, 6);
         let obj = *words.get(5)?;
-        if !(0x1500_0000..0x2000_0000).contains(&obj) || obj % 8 != 0 {
+        // Guest addresses span several GiB here (heap objects live at
+        // 0x15…–0x1c…), so only reject clearly non-pointer values.
+        if !(0x1000..0x8_0000_0000).contains(&obj) || obj % 8 != 0 {
             return None;
         }
         let at8 = memory.read_u64(obj + 8).ok();

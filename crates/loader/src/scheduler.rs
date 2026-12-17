@@ -4095,12 +4095,11 @@ impl Scheduler {
         // CAS-fail/re-park cycles and can wedge init threads (observed
         // live at bucket=50 with `presents=1, draws=0`). The graph-freeze
         // waiters this breaker targets park only after real draws begin.
-        let (presents, _, draws) = self
-            .state
-            .graphics
-            .lock()
-            .expect("guest graphics state")
-            .milestone_counters();
+        let (presents, _, draws, _any_recording) = {
+            let graphics = self.state.graphics.lock().expect("guest graphics state");
+            let (presents, _, draws) = graphics.milestone_counters();
+            (presents, (), draws, graphics.any_command_list_recording())
+        };
         if presents == 0 || draws == 0 {
             return;
         }
@@ -4176,6 +4175,82 @@ impl Scheduler {
                 }
                 continue;
             }
+            // Mutex-acquire exclusion (live AV proof): waiters parked
+            // through the guest mutex acquire (`0x140004b40` ->
+            // `0x140a7c330` -> packed acquire -> manager wait loop)
+            // carry the same wait-loop return as manager-slot waiters,
+            // so the exemption above admits them, but their protected
+            // sections assume a token implies queued work: the consumer
+            // loop at `0x1441ea2b0` pops a global list head
+            // (`[head+0x158]` at `0x1441ea314`) with no null check after
+            // acquiring that mutex, and a forced token on its semaphore
+            // woke it with the queue empty (null-head AV, thread 16828,
+            // immediately after forced-token occurrence 24 on that
+            // semaphore). Exclude this deeper-stack shape outright; the
+            // manager-slot waiters the exemption was built for do not
+            // carry these returns.
+            if table.wait_stack_references_mutex_acquire(memory, id) {
+                static SKIPPED_MUTEX: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let n = SKIPPED_MUTEX.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n == 1 || n % 1024 == 0 {
+                    eprintln!(
+                        "[stall-breaker] skipped forced token for mutex-acquire thread={id} occurrence={n} (token does not imply queued work; null-head pop AV)"
+                    );
+                }
+                continue;
+            }
+            // Graphics-submitter gate (live AV proof): the one waiter
+            // whose stack carried the submit caller chain submitted
+            // two lists, one still recording, when force-woken
+            // (`CommandListNotRecording` in QueueExecuteX). Its token
+            // must imply "lists closed": the recording thread stamps
+            // the futex word's available marker only after closing, so
+            // the probe below gates the token on that guest-word
+            // transition instead of on park age. `XENORA_STALL_BREAKER_
+            // SUBMIT_EXCLUDE=1` restores the unconditional skip.
+            if std::env::var_os("XENORA_STALL_BREAKER_SUBMIT_EXCLUDE").is_some_and(|v| v == "1")
+                && table.wait_stack_references_graphics_submit(memory, id)
+            {
+                static SKIPPED_SUBMIT_ENV: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let n = SKIPPED_SUBMIT_ENV.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n == 1 || n % 1024 == 0 {
+                    eprintln!(
+                        "[stall-breaker] skipped forced token for graphics-submit thread={id} occurrence={n} (env exclusion)"
+                    );
+                }
+                continue;
+            }
+            if table.wait_stack_references_graphics_submit(memory, id) {
+                // Word probe: wake only once the guest serving advance
+                // has stamped the futex word's available marker
+                // (low7 == 0x7f), which the recording thread writes
+                // after closing its lists. Any-recording alone is not
+                // used: the next frame may already be recording while
+                // this submitter's lists are safely closed.
+                let probe = table.wait_submit_futex_word(memory, id);
+                let ready = probe.is_some_and(|word| word & 0x7f == 0x7f);
+                if !ready {
+                    static SKIPPED_SUBMIT: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let n = SKIPPED_SUBMIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if n == 1 || n % 1024 == 0 {
+                        eprintln!(
+                            "[stall-breaker] skipped forced token for graphics-submit thread={id} occurrence={n} probe={probe:#x?} (serving ticket not advanced)"
+                        );
+                    }
+                    continue;
+                }
+                static SUBMIT_PROBE_READY: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let n = SUBMIT_PROBE_READY.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n <= 8 || n % 1024 == 0 {
+                    eprintln!(
+                        "[stall-breaker] graphics-submit probe ready thread={id} occurrence={n} word={probe:#x?}"
+                    );
+                }
+            }
             if table.wait_stack_references_ring_ticket(memory, id) {
                 static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let n = SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -4185,6 +4260,10 @@ impl Scheduler {
                     );
                 }
                 continue;
+            }
+            if std::env::var_os("XENORA_STALL_BREAKER_STACK").is_some_and(|v| v == "1") {
+                let words = table.wait_stack_qwords(memory, id, 24);
+                eprintln!("[stall-breaker-stack] thread={id} words={words:x?}");
             }
             table.force_semaphore_token_for_id(&self.state, id);
         }

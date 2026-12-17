@@ -833,6 +833,132 @@ impl ThreadTable {
         })
     }
 
+    /// Whether thread `id`'s saved stack carries a return address into
+    /// the guest mutex acquire (`0x140004b40`, returning at
+    /// `0x140004bd6` after its futex-wait call) or into that futex wait
+    /// (`0x140a7c330`, returning at `0x140a7c3f3` after its packed-acquire
+    /// call), in either preferred (`0x140…`) or runtime (`0x150…`) form.
+    /// Those waiters park through the same manager wait loop as the
+    /// exemption above, so the 16-slot scan cannot tell them apart; the
+    /// deeper returns can. Their protected sections assume a semaphore
+    /// token implies queued work (a consumer popping a global list head
+    /// at `0x1441ea314` faults on a null head when a forced token wakes
+    /// it with the queue empty), unlike the manager-slot waiters, whose
+    /// post-wake CAS on the slot state byte is the whole recheck. The
+    /// stall-breaker must therefore never inject tokens into this shape.
+    pub(crate) fn wait_stack_references_mutex_acquire(
+        &self,
+        memory: &GuestMemory,
+        id: u32,
+    ) -> bool {
+        let Some(thread) = self.threads.get(&id) else {
+            return false;
+        };
+        let Some(cpu) = thread.cpu.as_ref() else {
+            return false;
+        };
+        let rsp = cpu.get(Register::Rsp);
+        // The ea30a pair is the return inside the pop loop itself
+        // (`0x1441ea2b0` after its mutex-acquire call at `0x1441ea305`).
+        // The worker-pump/start returns (`0x142218c82`, `0x142215eca`)
+        // seen in live stack dumps are shared by graph workers too —
+        // excluding on them froze the graph in a live A/B — so they
+        // are deliberately not marks here.
+        const MARKS: [u64; 6] = [
+            0x1400_04bd6,
+            0x1500_04bd6,
+            0x140a_7c3f3,
+            0x150a_7c3f3,
+            0x1441_ea30a,
+            0x1541_ea30a,
+        ];
+        (0..64_u64).any(|i| {
+            memory
+                .read_u64(rsp + i * 8)
+                .map(|word| MARKS.contains(&word))
+                .unwrap_or(false)
+        })
+    }
+
+    /// Whether thread `id`'s saved stack carries the marks of the
+    /// graphics-submitter shape: parked in the manager wait loop with
+    /// the submit caller chain (`0x140a1c2d7` return, and the wake
+    /// helper return `0x140006380` left in its packed-acquire caller
+    /// frame), either image-base form. Live evidence: the one thread
+    /// with these marks was force-woken and immediately submitted two
+    /// command lists, one still recording (`CommandListNotRecording`
+    /// fault in QueueExecuteX) — its token must imply "lists closed",
+    /// which a fabricated token cannot guarantee while any list is
+    /// recording (the scheduler gates this shape on exactly that).
+    /// Manager-slot waiters without these marks keep the exemption.
+    pub(crate) fn wait_stack_references_graphics_submit(
+        &self,
+        memory: &GuestMemory,
+        id: u32,
+    ) -> bool {
+        let Some(thread) = self.threads.get(&id) else {
+            return false;
+        };
+        let Some(cpu) = thread.cpu.as_ref() else {
+            return false;
+        };
+        let rsp = cpu.get(Register::Rsp);
+        const MARKS: [u64; 4] = [0x140a_1c2d7, 0x150a_1c2d7, 0x1400_06380, 0x1500_06380];
+        (0..64_u64).any(|i| {
+            memory
+                .read_u64(rsp + i * 8)
+                .map(|word| MARKS.contains(&word))
+                .unwrap_or(false)
+        })
+    }
+
+    /// Guest futex word for the graphics-submitter waiter shape:
+    /// stack slot 5 at park (the packed-acquire caller's saved
+    /// futex-object pointer, consistent across live dumps) reads the
+    /// word at `+8` (and at `+0` as a fallback). Ready when the
+    /// serving advance has stamped `low7 == 0x7f` (the wake helper's
+    /// available marker at guest `0x140006363`), which the recording
+    /// thread only writes after closing its lists. `None` when the
+    /// slot does not hold a plausible guest heap pointer.
+    pub(crate) fn wait_submit_futex_word(
+        &self,
+        memory: &GuestMemory,
+        id: u32,
+    ) -> Option<u64> {
+        let words = self.wait_stack_qwords(memory, id, 6);
+        let obj = *words.get(5)?;
+        if !(0x1500_0000..0x2000_0000).contains(&obj) || obj % 8 != 0 {
+            return None;
+        }
+        let at8 = memory.read_u64(obj + 8).ok();
+        let at0 = memory.read_u64(obj).ok();
+        match (at8, at0) {
+            (Some(word), _) if word & 0x7f == 0x7f => Some(word),
+            (_, Some(word)) if word & 0x7f == 0x7f => Some(word),
+            (Some(word), _) => Some(word),
+            (_, Some(word)) => Some(word),
+            _ => None,
+        }
+    }
+
+    /// First `count` stack qwords of parked thread `id` (empty when the
+    /// thread or its saved CPU is gone). Diagnostic for the stall-breaker:
+    /// with `XENORA_STALL_BREAKER_STACK=1` the scheduler prints these
+    /// before injecting a token, so each waiter's acquire call chain is
+    /// visible in the run log.
+    pub(crate) fn wait_stack_qwords(&self, memory: &GuestMemory, id: u32, count: u64) -> Vec<u64> {
+        let Some(thread) = self.threads.get(&id) else {
+            return Vec::new();
+        };
+        let Some(cpu) = thread.cpu.as_ref() else {
+            return Vec::new();
+        };
+        let rsp = cpu.get(Register::Rsp);
+        (0..count)
+            .filter_map(|i| memory.read_u64(rsp + i * 8).ok())
+            .collect()
+    }
+
     /// Whether thread `id` is parked in an Objects (handle) wait. The
     /// stall-breaker must never inject tokens into these waiters: an
     /// object-wait return is itself the acquisition/completion signal

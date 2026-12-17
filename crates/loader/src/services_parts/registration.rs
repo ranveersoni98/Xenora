@@ -81,7 +81,10 @@ fn xmem_caller_pc(args: &crate::imports::Win64Args, mem: &GuestMemory) -> Option
 /// clicks as the shifts, the D-pad as the arrows, and stick deflection past
 /// half travel as WASD (left) and IJKL (right). Every other virtual key
 /// reads up, toggle state reads off, and `XInputEnable(false)` reads as no
-/// keys, matching the neutral state `XInputGetState` returns then. A press
+/// keys, matching the neutral state `XInputGetState` returns then.
+/// `XENORA_KEYBOARD_STANDIN=0` suppresses the whole echo (see
+/// `gameinput_v0::keyboard_standin_enabled`) for an Xbox-only
+/// presentation. A press
 /// and release that both fall between two guest queries is missed: like the
 /// pad snapshot itself, this is sampled state, not an event queue.
 struct GuestKeyboard {
@@ -108,6 +111,9 @@ impl GuestKeyboard {
 
 fn guest_keyboard_down(state: &ServicesState) -> [bool; 256] {
     let mut down = [false; 256];
+    if !gameinput_v0::keyboard_standin_enabled() {
+        return down;
+    }
     if !state.xinput_input_enabled() {
         return down;
     }

@@ -140,12 +140,16 @@ pub(crate) fn wake_u64(addr: &AtomicU64, all: bool) {
 /// `XENORA_WORD_WATCH=1`; entries exist only while a waiter is parked.
 pub(crate) struct WordWatch {
     entries: Mutex<std::collections::BTreeMap<u64, (usize, usize)>>,
+    /// Waiters registered, readable without the lock: the guest store path
+    /// pays one relaxed load and returns while no waiter is parked.
+    active: AtomicU32,
 }
 
 impl WordWatch {
     fn new() -> Self {
         Self {
             entries: Mutex::new(std::collections::BTreeMap::new()),
+            active: AtomicU32::new(0),
         }
     }
 
@@ -168,6 +172,8 @@ impl WordWatch {
         let entry = entries.entry(address).or_insert((host, 0));
         entry.0 = host;
         entry.1 += 1;
+        drop(entries);
+        self.active.fetch_add(1, Ordering::Relaxed);
         WordWatchGuard {
             watch: self,
             address,
@@ -178,6 +184,9 @@ impl WordWatch {
     /// every waiter on it. Cheap miss: one map probe under the lock only
     /// when the registry is non-empty.
     pub(crate) fn on_store(&self, address: u64, len: u64) {
+        if self.active.load(Ordering::Relaxed) == 0 {
+            return;
+        }
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         for (&watched, &(host, _)) in entries.range(address..address.saturating_add(len.max(1))) {
             let _ = watched;
@@ -204,7 +213,26 @@ impl Drop for WordWatchGuard {
                 entries.remove(&self.address);
             }
         }
+        drop(entries);
+        self.watch.active.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+/// Notify the word registry (when enabled) that the guest stored `len`
+/// bytes at `address`. One relaxed load while no waiter is parked.
+pub(crate) fn note_guest_store(address: u64, len: u64) {
+    if let Some(watch) = WordWatch::global() {
+        watch.on_store(address, len);
+    }
+}
+
+/// Whether any waiter is registered on the word registry. Locked RMW
+/// lowerings consult this: while a waiter exists, they must take the
+/// checked helper path (which stores through `GuestMemory` and therefore
+/// reaches [`note_guest_store`]) instead of an inline CAS that would write
+/// the word invisibly to the registry. One relaxed load when disabled.
+pub(crate) fn word_watch_active() -> bool {
+    WordWatch::global().is_some_and(|watch| watch.active.load(Ordering::Relaxed) != 0)
 }
 
 /// The single execution token: only its holder runs guest code.

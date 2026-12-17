@@ -1251,7 +1251,8 @@ impl Emitter<'_> {
             },
         }
         let inline_ok = !self.spin_backedge.is_some_and(|head| insn.rip >= head)
-            && !va_watch_enabled();
+            && !va_watch_enabled()
+            && !crate::host_threads::word_watch_active();
         let mut misses: Vec<(usize, Condition)> = Vec::new();
         let mut inline_done_branch = None;
         if inline_ok {

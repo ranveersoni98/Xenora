@@ -58,7 +58,7 @@ impl History {
     }
 
     pub(super) fn should_prepare(&self, desc: PipelineDesc) -> bool {
-        self.previous.contains(&hint(desc))
+        !self.previous.is_empty() && self.previous.contains(&hint(desc))
     }
 
     pub(super) fn record(&mut self, desc: PipelineDesc) {

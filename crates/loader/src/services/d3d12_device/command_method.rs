@@ -103,6 +103,16 @@ fn command_method(
                         obj.handle.to_u64()
                     );
                 }
+                // The title submits batches whose lists are still being
+                // recorded by another thread (real threads on hardware
+                // close them concurrently). Executing now would refuse
+                // with CommandListNotRecording and the guest asserts on
+                // the error, so hold the batch and let the V36 pump run
+                // it once every list has closed, in submitted order.
+                if lists.iter().any(|&list| g.command_list_recording(list)) {
+                    g.defer_execute(obj.handle, lists);
+                    return Ok(0);
+                }
                 if let Err(error) = g.phoenix_v27_execute_guest_lists(obj.handle, &lists, m) {
                     if trace {
                         eprintln!("[graphics-submit] failed: {error:?}");

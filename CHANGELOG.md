@@ -27,6 +27,8 @@ exact revision and known limitations.
 
 ### Fixed
 
+- A QueueExecute batch that repeats the same command list is accepted: D3D12 runs a list once per occurrence, in order, and the title submits `[list, list]` batches on its front end; the synchronous, V36 and guest-exec preflights previously refused them with `Unsupported("duplicate command list")`. Verified by the updated `phoenix_xii` submission tests (4 passed; the repeated batch executes twice and retires two submissions).
+- A QueueExecute batch containing a command list that is still being recorded is now deferred instead of refused: the batch is held in the graphics context and executed by the next V36 pump once every list of the batch has closed, preserving submitted order. The title submits such batches expecting the recording thread to close the list concurrently, and asserted on the previous `CommandListNotRecording` refusal. Refused submits also reach the guest as `E_FAIL` rather than the debugger trap. Live title effect under measurement; no account-page or Bink reachability is claimed yet.
 - Shader tests now check one supported mixed flat and perspective attribute and reject two split attributes. A local Metal readback checks both channels at pixel centers. The stage decoder probe now checks executable extents, instruction offsets and pointer use with checked-in synthetic shaders, eliminating its dependency on local capture files.
 
 - Metal Performance Shaders now clamps the Lanczos filter at frame boundaries, preserving opaque edge pixels during spatial upscaling.

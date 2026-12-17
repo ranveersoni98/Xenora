@@ -976,6 +976,31 @@ impl GuestMemory {
         Some((bytes.as_ptr(), region.base, region_end))
     }
 
+    /// A stable host address for the 4-byte guest word at `address`, for
+    /// cross-thread synchronization (Mach ULW waits, TSO stores) while the
+    /// word is reserved. `None` unless the word is aligned and lies in one
+    /// writable dense region.
+    ///
+    /// The returned [`GuestWord`] exists precisely so the word can be
+    /// touched atomically from more than one host thread: the guest
+    /// executor must not access the word through `GuestMemory` while a
+    /// `GuestWord` for it is alive (the executor's token protocol keeps a
+    /// slice and its waiters apart in time). The region's storage is a
+    /// fixed allocation for the region's lifetime, so the address does not
+    /// move while the region stays mapped.
+    pub(crate) fn guest_word(&self, address: u64) -> Option<GuestWord> {
+        if address % 4 != 0 {
+            return None;
+        }
+        let (host, guest_base, _) = self.dense_write_span(address, 4)?;
+        // The span names the region base; the word is at its offset.
+        let host = host.wrapping_add(usize::try_from(address - guest_base).ok()?);
+        Some(GuestWord {
+            host: host.cast(),
+            address,
+        })
+    }
+
     /// Writable form of [`Self::dense_read_span`]: host base pointer and
     /// guest span of the single dense region wholly containing
     /// `[address, address + size)`, when it is readable and writable and
@@ -1000,6 +1025,33 @@ impl GuestMemory {
             return None;
         };
         Some((bytes.as_ptr().cast_mut(), region.base, region_end))
+    }
+}
+
+/// A reserved 4-byte guest word with a stable host address, obtained
+/// from [`GuestMemory::guest_word`] and accessed only atomically.
+pub(crate) struct GuestWord {
+    host: *mut u32,
+    address: u64,
+}
+
+// SAFETY: while the reservation exists the guest executor does not touch
+// the word through GuestMemory, and every access goes through atomics, so
+// sharing the reservation (or its atomic view) across host threads is not
+// a data race.
+unsafe impl Send for GuestWord {}
+unsafe impl Sync for GuestWord {}
+
+impl GuestWord {
+    pub(crate) fn address(&self) -> u64 {
+        self.address
+    }
+
+    /// The word as an atomic, for TSO stores/loads and Mach ULW waits.
+    pub(crate) fn atomic(&self) -> &std::sync::atomic::AtomicU32 {
+        // SAFETY: the pointer is a live, aligned 4-byte word in guest
+        // memory for as long as the reservation exists.
+        unsafe { &*self.host.cast::<std::sync::atomic::AtomicU32>() }
     }
 }
 
@@ -1278,5 +1330,50 @@ mod alias_tests {
         // Overflow is not accessible.
         assert!(!memory.can_write(u64::MAX - 1, 2));
         assert!(!memory.can_read(u64::MAX - 1, 2));
+    }
+}
+
+#[cfg(test)]
+mod guest_word_tests {
+    use super::{GuestMemory, MemoryPermissions};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    #[test]
+    fn guest_word_is_waitable_from_another_host_thread() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(0x4000, 0x100, MemoryPermissions::READ_WRITE, &[0u8; 0x100])
+            .unwrap();
+        let word = Arc::new(
+            memory
+                .guest_word(0x4010)
+                .expect("aligned word in a dense region"),
+        );
+        assert_eq!(word.address(), 0x4010);
+        assert!(memory.guest_word(0x4012).is_none(), "unaligned word");
+        let waiter = {
+            let word = Arc::clone(&word);
+            std::thread::spawn(move || {
+                crate::host_threads::wait_on_u32(word.atomic(), 0, Some(Duration::from_secs(5)))
+            })
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        // A TSO-front store plus an explicit wake: the kernel compares the
+        // guest word under its own lock, so the waiter cannot miss it.
+        word.atomic().store(7, Ordering::SeqCst);
+        crate::host_threads::wake_u32(word.atomic(), false);
+        assert!(waiter.join().unwrap());
+        let mut buf = [0u8; 0x20];
+        memory.read_bytes(0x4000, &mut buf).unwrap();
+        let hostview =
+            unsafe { std::slice::from_raw_parts(word.atomic() as *const _ as *const u8, 4) };
+        assert_eq!(
+            word.atomic().load(Ordering::SeqCst),
+            7,
+            "atomic view sees the store"
+        );
+        assert_eq!(memory.read_u32(0x4010), Ok(7), "guest read sees the store");
     }
 }

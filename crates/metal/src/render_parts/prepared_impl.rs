@@ -1686,7 +1686,8 @@ impl NativeCompute {
         let mut outputs = Vec::with_capacity(draws.len());
         for (start, end) in consecutive_group_ranges(&keys) {
             let group = &draws[start..end];
-            let eligible = config.enabled && keys[start].groupable;
+            let eligible =
+                config.enabled && keys[start].groupable && group.len() >= config.threshold;
             if !eligible {
                 for draw in group {
                     outputs.push(self.render_one_batch_draw_serially(draw)?);
@@ -1777,5 +1778,133 @@ mod batch_grouping_tests {
         assert_ne!(hash, batch_pass_key_hash(&key(1, [320, 480], 9, true)));
         assert_ne!(hash, batch_pass_key_hash(&key(1, [640, 480], 10, true)));
         assert_ne!(hash, batch_pass_key_hash(&key(1, [640, 480], 9, false)));
+    }
+}
+
+#[cfg(test)]
+mod parallel_readback {
+    use super::*;
+    #[test]
+    #[ignore = "requires native Metal child encoders"]
+    fn parallel_stripes_match_serial() {
+        use crate::parallel_encode::{EncodePlan, ParallelEncodeConfig, plan_parallel_encode};
+        let gpu = NativeCompute::new().unwrap();
+        let source = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct Out { float4 p [[position]]; float4 c; };
+vertex Out stripe(const device float4 *data [[buffer(0)]], uint i [[vertex_id]]) {
+    return Out{data[i], data[6]};
+}
+fragment float4 paint(Out in [[stage_in]]) { return in.c; }
+"#;
+        let desc = PreparedPipelineDesc::single_rgba8(source.to_owned(), "stripe", "paint");
+        let prepared = gpu.prepare_render_pipeline(&desc).unwrap();
+        let streams: Vec<Vec<u8>> = (0..64)
+            .map(|i| {
+                let x = i as f32 / 32. - 1.;
+                let y = x + 1. / 32.;
+                [
+                    x,
+                    -1.,
+                    0.,
+                    1.,
+                    y,
+                    -1.,
+                    0.,
+                    1.,
+                    x,
+                    1.,
+                    0.,
+                    1.,
+                    x,
+                    1.,
+                    0.,
+                    1.,
+                    y,
+                    -1.,
+                    0.,
+                    1.,
+                    y,
+                    1.,
+                    0.,
+                    1.,
+                    i as f32 / 255.,
+                    1.,
+                    0.,
+                    1.,
+                ]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect()
+            })
+            .collect();
+        let bindings: Vec<_> = streams
+            .iter()
+            .map(|bytes| [MetalBufferStream { slot: 0, bytes }])
+            .collect();
+        let render = |parallel: bool| {
+            // SAFETY: fixed nonzero dimensions and a four-byte renderable format.
+            let td = unsafe {
+                objc2_metal::MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                MTLPixelFormat::RGBA8Unorm,64,4,false)
+            };
+            td.setStorageMode(objc2_metal::MTLStorageMode::Shared);
+            td.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+            let target = gpu.device().newTextureWithDescriptor(&td).unwrap();
+            let attachments = [PreparedColorAttachment {
+                clear: [0; 4],
+                initial: None,
+                retained: Some(&target),
+            }];
+            let draws: Vec<_> = bindings
+                .iter()
+                .map(|buffers| PreparedBatchDraw {
+                    prepared: &prepared,
+                    vertex_buffers: buffers,
+                    constants: &[],
+                    indices: None,
+                    vertex_count: 6,
+                    instance_count: 1,
+                    extent: [64, 4],
+                    attachments: &attachments,
+                    textures: &[],
+                    samplers: &[],
+                    depth: None,
+                    stencil: None,
+                    blend_color: [0.; 4],
+                    order_sensitive: false,
+                })
+                .collect();
+            if parallel {
+                let key = batch_pass_key_hash(&batch_pass_key(&draws[0]));
+                let snapshots: Vec<_> = draws
+                    .iter()
+                    .enumerate()
+                    .map(|(i, d)| {
+                        gpu.validate_batch_draw(d).unwrap();
+                        capture_batch_snapshot(i as u64, key, d)
+                    })
+                    .collect();
+                let EncodePlan::Parallel { segments } =
+                    plan_parallel_encode(&snapshots, &ParallelEncodeConfig::enabled_with(64, 4))
+                else {
+                    panic!("expected parallel plan")
+                };
+                assert!(segments.len() > 1);
+                gpu.encode_batch_group(&draws, &snapshots, &segments)
+                    .unwrap();
+            } else {
+                for draw in &draws {
+                    gpu.render_one_batch_draw_serially(draw).unwrap();
+                }
+            }
+            // SAFETY: both paths waited for their retained target writes.
+            unsafe { crate::presentation::MetalPresenter::read_texture_rgba8(&target, 64, 4) }
+                .unwrap()
+        };
+        let expected: Vec<_> = (0..64u8).flat_map(|i| [i, 255, 0, 255]).collect();
+        assert_eq!(render(false), expected.repeat(4));
+        assert_eq!(render(true), expected.repeat(4));
     }
 }

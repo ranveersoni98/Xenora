@@ -1100,9 +1100,8 @@ impl GraphicsContext {
         if len == 0 || len > 4096 * 4096 * 4 || bytes.len() != len {
             return Err(GraphicsError::InvalidDescriptor);
         }
-        for p in bytes.chunks_exact_mut(4) {
-            p.swap(0, 2);
-        }
+        xenora_metal::presentation::swap_red_blue_in_place(&mut bytes)
+            .map_err(|error| GraphicsError::BackendError(error.to_string()))?;
         static BGRA_SAMPLE_SEQ: std::sync::atomic::AtomicUsize =
             std::sync::atomic::AtomicUsize::new(0);
         let seq = BGRA_SAMPLE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;

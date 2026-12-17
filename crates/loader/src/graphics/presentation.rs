@@ -1221,20 +1221,27 @@ fn convert_present_plane_pixels(
     Some(out)
 }
 
-/// [`convert_present_plane_pixels`] over an owned raw buffer: the RGBA8
-/// identity case returns the buffer itself instead of copying it into a
-/// second allocation (the live-guest read already produced a fresh
-/// buffer, so the identity convert was a wasted full-frame memcpy).
-/// Every other conversion delegates to the slice form unchanged.
+/// Reuse owned four-channel snapshots for both channel orders.
 fn convert_present_plane_pixels_owned(
     conversion: PresentPixelConversion,
-    raw: Vec<u8>,
+    mut raw: Vec<u8>,
     width: usize,
     height: usize,
 ) -> Option<Vec<u8>> {
-    if conversion == PresentPixelConversion::Rgba8 {
-        let texels = width.checked_mul(height)?;
-        return (raw.len() == texels.checked_mul(4)?).then_some(raw);
+    if matches!(
+        conversion,
+        PresentPixelConversion::Rgba8 | PresentPixelConversion::Bgra8
+    ) {
+        if raw.len() != width.checked_mul(height)?.checked_mul(4)? {
+            return None;
+        }
+        if conversion == PresentPixelConversion::Bgra8
+            && let Err(error) = xenora_metal::presentation::swap_red_blue_in_place(&mut raw)
+        {
+            eprintln!("BGRA8 presentation conversion failed: {error}");
+            return None;
+        }
+        return Some(raw);
     }
     convert_present_plane_pixels(conversion, &raw, width, height)
 }
@@ -5971,6 +5978,16 @@ mod multiplane_present_tests {
         }
         assert!(present_pixel_conversion(Some(TextureFormat::Rgba16Unorm), 11).is_err());
         assert!(present_pixel_conversion(Some(t), 10).is_err());
+    }
+
+    #[test]
+    fn owned_bgra_conversion_preserves_storage_and_alpha() {
+        let raw = vec![30, 20, 10, 0, 60, 50, 40, 77, 90, 80, 70, 255];
+        let ptr = raw.as_ptr();
+        let result =
+            convert_present_plane_pixels_owned(PresentPixelConversion::Bgra8, raw, 3, 1).unwrap();
+        assert_eq!(ptr, result.as_ptr());
+        assert_eq!(result, [10, 20, 30, 0, 40, 50, 60, 77, 70, 80, 90, 255]);
     }
 
     #[test]

@@ -157,3 +157,69 @@ fn prepare_render_pipeline_validates_caches_and_renders() {
     gpu.clear_prepared_pipeline_cache();
     assert_eq!(gpu.prepared_pipeline_cache_len(), 0);
 }
+
+#[test]
+fn mixed_parameter_preserves_flat_x_and_interpolates_y() {
+    use xenora_shader::{Architecture, PIXEL_ENTRY_POINT, VERTEX_ENTRY_POINT, compile_graphics};
+
+    // Read PARAM0.x with P0, PARAM0.y with P1/P2 and export (x,y,x,y).
+    let pixel: Vec<u8> = [
+        0xc80a_0002u32,
+        0xc80c_0100,
+        0xc80d_0101,
+        0xf800_180f,
+        0x0302_0302,
+        0xbf81_0000,
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    let compiled = compile_graphics(
+        Architecture::Gfx1030,
+        include_bytes!("../../../fixtures/rdna2/x9-varying-vs.bin"),
+        &pixel,
+    )
+    .unwrap();
+    let gpu = NativeCompute::new().expect("Metal device required");
+    let pipeline = gpu
+        .prepare_render_pipeline(&PreparedPipelineDesc::single_rgba8(
+            compiled.msl,
+            VERTEX_ENTRY_POINT,
+            PIXEL_ENTRY_POINT,
+        ))
+        .unwrap();
+    let positions: Vec<_> = [-1., -1., 0., 1., 3., -1., 0., 1., -1., 3., 0., 1.]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let colors: Vec<_> = [1., 0., 0., 1., 0., 1., 0., 1., 0., 0., 0., 1.]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let pixels = gpu
+        .render_with_prepared_pipeline(
+            &pipeline,
+            &[
+                MetalBufferStream {
+                    slot: 0,
+                    bytes: &positions,
+                },
+                MetalBufferStream {
+                    slot: 1,
+                    bytes: &colors,
+                },
+            ],
+            &[],
+            None,
+            3,
+            1,
+            [2, 2],
+            [0; 4],
+            None,
+            None,
+        )
+        .unwrap();
+    // The first vertex supplies flat x=1. With unit w, the second vertex's
+    // weight at the two pixel centers is 0.5/4 and 1.5/4 respectively.
+    assert_eq!(pixels, [255, 32, 255, 32, 255, 96, 255, 96].repeat(2));
+}

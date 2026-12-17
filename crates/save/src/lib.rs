@@ -206,32 +206,7 @@ impl Snapshot {
     }
 }
 
-fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
-    const fn table() -> [u32; 256] {
-        let mut table = [0u32; 256];
-        let mut index = 0;
-        while index < 256 {
-            let mut value = index as u32;
-            let mut bit = 0;
-            while bit < 8 {
-                value = if value & 1 != 0 {
-                    (value >> 1) ^ 0xedb8_8320
-                } else {
-                    value >> 1
-                };
-                bit += 1;
-            }
-            table[index] = value;
-            index += 1;
-        }
-        table
-    }
-    const TABLE: [u32; 256] = table();
-    for &byte in bytes {
-        crc = TABLE[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8);
-    }
-    crc
-}
+use xenora_checksum::update_raw as crc32_update;
 
 fn snapshot_checksum(header_fields: &[u8], entries: &[u8]) -> u32 {
     let crc = crc32_update(!0, header_fields);

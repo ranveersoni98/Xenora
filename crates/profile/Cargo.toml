@@ -9,5 +9,8 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[dependencies]
+xenora-checksum = { path = "../checksum" }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

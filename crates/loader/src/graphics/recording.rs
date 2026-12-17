@@ -4025,6 +4025,7 @@ impl GraphicsContext {
         cmd_list.allocator = allocator;
         cmd_list.commands.clear();
         cmd_list.is_recording = true;
+        self.recording_owner_teb = Some(crate::imports::current_teb());
         if std::env::var_os("XENORA_GRAPHICS_TRACE").is_some() {
             eprintln!(
                 "[graphics-record] reset list={list:?} teb={:#x}",

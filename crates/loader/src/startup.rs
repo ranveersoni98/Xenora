@@ -704,10 +704,9 @@ fn run_startup_with(
             std::path::PathBuf::from(root),
             crate::dbt_cache::CacheLimits::default(),
         ) {
-            Ok(cache) => engine.attach_persistent_cache(
-                cache,
-                crate::dbt_cache::default_identity(bytes),
-            ),
+            Ok(cache) => {
+                engine.attach_persistent_cache(cache, crate::dbt_cache::default_identity(bytes))
+            }
             Err(error) => eprintln!("[dbt-cache] not attached: {error}"),
         }
     }

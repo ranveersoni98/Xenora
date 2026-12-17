@@ -245,7 +245,10 @@ pub(crate) fn pump_serialized_callback(
         let mut queues = state.gdk_queues.lock().expect("GDK queue handle table");
         let now = Instant::now();
         let now_ticks = state.clock.performance_count();
-        let worker_changed = queues.refresh_pool_workers(now, Some(now_ticks));
+        queues.refresh_pool_workers(now, Some(now_ticks));
+        let worker_changed = std::mem::take(
+            &mut queues.worker_notification_pending
+        );
         let completed_runs = std::mem::take(&mut queues.completed_run_results);
         let waiter_changed = queues.poll_waiters(None, parent_teb, now, Some(now_ticks));
         if worker_changed || waiter_changed {

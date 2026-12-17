@@ -194,6 +194,7 @@ struct WaitObject {
     timeout_ms: Option<u32>,
     /// Performance-counter time the wait was armed, for timeout expiry.
     armed_at: Option<u64>,
+    retry_wait_result: Option<u32>,
     pending: u32,
     running: u32,
     associated: u32,
@@ -665,6 +666,9 @@ impl ThreadpoolState {
                 if wait.pending == 0 || wait.wait_handle.is_none() {
                     return None;
                 }
+                if wait.retry_wait_result.is_some() {
+                    return Some(now);
+                }
                 match wait.timeout_ms.unwrap_or(super::events::INFINITE) {
                     super::events::INFINITE => None,
                     0 => Some(now),
@@ -1016,6 +1020,7 @@ impl ThreadpoolState {
                 wait_handle: None,
                 timeout_ms: None,
                 armed_at: None,
+                retry_wait_result: None,
                 pending: 0,
                 running: 0,
                 associated: 0,
@@ -1045,6 +1050,7 @@ impl ThreadpoolState {
             return false;
         };
         wait.wait_handle = if handle == 0 { None } else { Some(handle) };
+        wait.retry_wait_result = None;
         wait.timeout_ms = timeout_ms;
         wait.armed_at = if handle == 0 { None } else { Some(now) };
         wait.pending = 0;
@@ -1062,6 +1068,7 @@ impl ThreadpoolState {
             return;
         };
         wait.pending = 0;
+        wait.retry_wait_result = None;
         wait.wait_handle = None;
         wait.armed_at = None;
         self.wait_queue.retain(|queued| *queued != id);
@@ -1074,6 +1081,7 @@ impl ThreadpoolState {
         };
         wait.closed = true;
         wait.pending = 0;
+        wait.retry_wait_result = None;
         wait.wait_handle = None;
         wait.armed_at = None;
         self.wait_queue.retain(|queued| *queued != id);
@@ -1097,6 +1105,9 @@ impl ThreadpoolState {
         let wait = self.waits.get(&id)?;
         if wait.pending == 0 {
             return None;
+        }
+        if let Some(result) = wait.retry_wait_result {
+            return Some(result);
         }
         let handle = wait.wait_handle?;
         let result = super::events::wait_for_objects(state, teb, &[handle], false, 0).ok()?;
@@ -1130,6 +1141,7 @@ impl ThreadpoolState {
         let index = self.wait_queue.iter().position(|id| *id == target)?;
         self.wait_queue.remove(index);
         let wait_mut = self.waits.get_mut(&target)?;
+        wait_mut.retry_wait_result = None;
         wait_mut.pending = 0;
         wait_mut.running = wait_mut.running.saturating_add(1);
         wait_mut.associated = wait_mut.associated.saturating_add(1);
@@ -1165,6 +1177,7 @@ impl ThreadpoolState {
                 if escape_parallel {
                     wait_mut.escape_spawns = wait_mut.escape_spawns.saturating_add(1);
                 }
+                wait_mut.retry_wait_result = None;
                 wait_mut.pending = 0;
                 wait_mut.running = wait_mut.running.saturating_add(1);
                 wait_mut.associated = wait_mut.associated.saturating_add(1);
@@ -1180,7 +1193,7 @@ impl ThreadpoolState {
         None
     }
 
-    fn requeue_wait(&mut self, id: u64) {
+    fn requeue_wait(&mut self, id: u64, result: u32, now: u64) {
         if let Some(wait) = self.waits.get_mut(&id) {
             if wait.inline_drainers > 0 {
                 wait.escape_spawns = wait.escape_spawns.saturating_sub(1);
@@ -1188,14 +1201,19 @@ impl ThreadpoolState {
             wait.running = wait.running.saturating_sub(1);
             wait.associated = wait.associated.saturating_sub(1);
             wait.pending = 1;
+            wait.retry_wait_result = Some(result);
         }
         self.wait_queue.push_front(id);
+        self.note_deadline(now);
     }
 
     fn wait_deadline(&self, target: u64, now: u64) -> Option<u64> {
         let wait = self.waits.get(&target)?;
         if wait.pending == 0 || wait.wait_handle.is_none() {
             return None;
+        }
+        if wait.retry_wait_result.is_some() {
+            return Some(now);
         }
         match wait.timeout_ms.unwrap_or(super::events::INFINITE) {
             super::events::INFINITE => None,
@@ -1222,6 +1240,7 @@ impl ThreadpoolState {
             // with no handle, so it could never fire again.
             return;
         }
+        wait.retry_wait_result = None;
         wait.wait_handle = None;
         wait.timeout_ms = None;
         wait.armed_at = None;
@@ -2216,7 +2235,7 @@ fn spawn_one_pool_wait(
             .threadpool()
             .lock()
             .expect("threadpool state")
-            .requeue_wait(wait);
+            .requeue_wait(wait, wait_result, state.clock.performance_count());
     }
     Ok(spawned)
 }
@@ -3278,6 +3297,43 @@ mod tests {
         let object = tp.timers.get(&timer).unwrap();
         assert_eq!((object.pending, object.running), (0, 0));
         assert!(tp.pool_workers.is_empty());
+        drop(tp);
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn consumed_wait_result_survives_worker_retry() {
+        let (state, mut memory, _) = attached_state();
+
+        let event = super::super::events::create_event_typed(&state, MAIN_TEB, 0, 0, 1, 0).unwrap();
+
+        let mut tp = state.threadpool().lock().unwrap();
+        let wait = tp.create_wait(CALLBACK, CONTEXT).unwrap();
+
+        assert!(tp.set_wait(wait, event, None, 0));
+
+        let first = tp.pop_wait_for_pool(&state, MAIN_TEB).unwrap();
+        assert_eq!(first.0, wait);
+        assert_eq!(first.3, 0);
+
+        // The auto-reset event has already been consumed.
+        assert_eq!(
+            super::super::events::wait_for_objects(&state, MAIN_TEB, &[event], false, 0).unwrap(),
+            WAIT_TIMEOUT
+        );
+
+        // Simulate temporary worker allocation failure.
+        tp.requeue_wait(wait, first.3, 0);
+
+        // The callback must remain ready without another signal.
+        assert_eq!(tp.wait_deadline(wait, 0), Some(0));
+
+        let retry = tp.pop_wait_for_pool(&state, MAIN_TEB).unwrap();
+        assert_eq!(retry.0, wait);
+        assert_eq!(retry.3, 0);
+
+        assert!(tp.pop_wait_for_pool(&state, MAIN_TEB).is_none());
+
         drop(tp);
         state.detach_scheduler(&mut memory, None);
     }

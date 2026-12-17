@@ -54,6 +54,9 @@ pub(super) struct QueueHandles {
     terminations: BTreeMap<u64, QueueTermination>,
     pending: BTreeMap<u64, VecDeque<ScheduledCallback>>,
     pool_workers: Vec<PoolWorker>,
+    // Retain worker notifications until the scheduler
+    // pump publishes them.
+    worker_notification_pending: bool,
     /// `(block, generation, exit_code)` for finished pool workers whose
     /// return completes an operation: `Some(generation)` for scheduled
     /// DoWork (generation-checked at apply time), `None` for XAsyncRun work.
@@ -74,6 +77,7 @@ struct Queue {
 #[derive(Default)]
 struct QueueTermination {
     callback: Option<GuestCallback>,
+    uncounted_pool_workers: BTreeSet<u32>,
     work_remaining: usize,
     completion_remaining: usize,
     callback_queued: bool,

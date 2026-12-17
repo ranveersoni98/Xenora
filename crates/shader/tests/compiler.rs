@@ -7,6 +7,21 @@ use xenora_shader::{
 const FIXTURE: &[u8] = include_bytes!("../../../fixtures/rdna2/add.bin");
 
 #[test]
+fn repeated_compute_translation_reuses_identical_output() {
+    let first = compile(Architecture::Gfx1030, FIXTURE).unwrap();
+    let second = compile(Architecture::Gfx1030, FIXTURE).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&first.msl, &second.msl));
+    assert_eq!(
+        second.ir.as_ref(),
+        include_str!("../../../fixtures/golden/add.ir")
+    );
+    assert_eq!(
+        second.msl.as_ref(),
+        include_str!("../../../fixtures/golden/add.metal")
+    );
+}
+
+#[test]
 fn compiles_original_fixture() {
     let result = compile(Architecture::Gfx1030, FIXTURE).unwrap();
     assert_eq!(result.compute_output, Some(ComputeOutputMemory::LaneLocal));

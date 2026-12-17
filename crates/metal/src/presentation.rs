@@ -1094,7 +1094,38 @@ unsafe extern "C" {
         dest: *const VImageBuffer,
         permute_map: *const u8,
         flags: u32,
-    ) -> i32;
+    ) -> isize;
+}
+
+/// Swap the red and blue channels of tightly packed RGBA8 or BGRA8 pixels.
+///
+/// # Errors
+/// Returns an error for a partial pixel or a vImage conversion failure.
+pub fn swap_red_blue_in_place(pixels: &mut [u8]) -> Result<(), MetalError> {
+    if !pixels.len().is_multiple_of(4) {
+        return Err(MetalError::new("swap_red_blue_in_place", "partial pixel"));
+    }
+    if pixels.is_empty() {
+        return Ok(());
+    }
+    let buffer = VImageBuffer {
+        data: pixels.as_mut_ptr().cast(),
+        height: 1,
+        width: pixels.len() / 4,
+        row_bytes: pixels.len(),
+    };
+    // SAFETY: Accelerate allows in-place permutation for identical data
+    // pointers and row strides. The exclusive slice covers the whole row.
+    let status = unsafe {
+        vImagePermuteChannels_ARGB8888(&buffer, &buffer, [2, 1, 0, 3].as_ptr(), 0)
+    };
+    if status != 0 {
+        return Err(MetalError::new(
+            "vImagePermuteChannels_ARGB8888",
+            format!("status {status}"),
+        ));
+    }
+    Ok(())
 }
 
 /// vImage RGBA->BGRA permutation of one tightly packed row; `true` on
@@ -4293,6 +4324,11 @@ mod tests {
         assert_eq!(dst, [30, 20, 10, 40, 100, 150, 200, 50, 0, 0, 0, 255]);
         // Empty inputs are a no-op on both paths.
         swizzle_rgba8_to_bgra(&[], &mut []);
+        swap_red_blue_in_place(&mut dst).unwrap();
+        assert_eq!(dst, src);
+        swap_red_blue_in_place(&mut []).unwrap();
+        assert!(swap_red_blue_in_place(&mut dst[..3]).is_err());
+        assert_eq!(dst, src);
     }
 
     #[test]

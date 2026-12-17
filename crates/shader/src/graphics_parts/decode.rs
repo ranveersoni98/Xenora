@@ -683,7 +683,7 @@ pub fn compile_graphics(
     vertex: &[u8],
     pixel: &[u8],
 ) -> Result<CompiledShader, CompileError> {
-    compile_graphics_with_abi(architecture, vertex, pixel, &GraphicsAbi::synthetic())
+    compile_graphics_with_abi(architecture, vertex, pixel, &SYNTHETIC_ABI)
 }
 
 /// Compiles a linked gfx1030 pipeline against explicit, validated ABI
@@ -763,14 +763,26 @@ pub fn compile_graphics_with_stage_abi_and_enabled_color_targets(
     hasher.update(vertex);
     hasher.update((pixel.len() as u32).to_le_bytes());
     hasher.update(pixel);
-    let mut abi_key = Vec::new();
-    push_graphics_abi_cache_key(vertex_abi, &mut abi_key);
-    hasher.update((abi_key.len() as u32).to_le_bytes());
-    hasher.update(&abi_key);
-    abi_key.clear();
-    push_graphics_abi_cache_key(pixel_abi, &mut abi_key);
-    hasher.update((abi_key.len() as u32).to_le_bytes());
-    hasher.update(&abi_key);
+    // Both stages still contribute a length-prefixed key, even when they
+    // share the same immutable ABI. Keep scratch storage local for custom ABIs.
+    let mut scratch = Vec::new();
+    let vertex_key = if std::ptr::eq(vertex_abi, &*SYNTHETIC_ABI) {
+        SYNTHETIC_KEY.as_slice()
+    } else {
+        push_graphics_abi_cache_key(vertex_abi, &mut scratch);
+        &scratch
+    };
+    hasher.update((vertex_key.len() as u32).to_le_bytes());
+    hasher.update(vertex_key);
+    if std::ptr::eq(vertex_abi, pixel_abi) {
+        hasher.update((vertex_key.len() as u32).to_le_bytes());
+        hasher.update(vertex_key);
+    } else {
+        scratch.clear();
+        push_graphics_abi_cache_key(pixel_abi, &mut scratch);
+        hasher.update((scratch.len() as u32).to_le_bytes());
+        hasher.update(&scratch);
+    }
     match enabled_color_targets {
         None => hasher.update([0u8]),
         Some(mask) => {
@@ -790,6 +802,14 @@ pub fn compile_graphics_with_stage_abi_and_enabled_color_targets(
         )
     })
 }
+
+static SYNTHETIC_ABI: std::sync::LazyLock<GraphicsAbi> =
+    std::sync::LazyLock::new(GraphicsAbi::synthetic);
+static SYNTHETIC_KEY: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+    let mut key = Vec::new();
+    push_graphics_abi_cache_key(&SYNTHETIC_ABI, &mut key);
+    key
+});
 
 /// Exact serialization of every ABI field, for the translation cache key:
 /// two ABIs share a key iff they are equal.
@@ -1038,10 +1058,11 @@ fn compile_graphics_with_stage_abi_and_enabled_color_targets_uncached(
                 continue;
             }
             let at_offset = offset.and_then(|offset| {
+                // Both decoders return instructions in byte-offset order.
                 pixel_decoded
-                    .iter()
-                    .find(|node| node.offset == offset)
-                    .map(|node| node.instruction)
+                    .binary_search_by_key(&offset, |node| node.offset)
+                    .ok()
+                    .map(|index| pixel_decoded[index].instruction)
             });
             match at_offset {
                 Some(Instruction::InterpolateMove {

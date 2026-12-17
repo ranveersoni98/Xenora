@@ -26,6 +26,8 @@ exact revision and known limitations.
 
 ### Fixed
 
+- Shader tests now check one supported mixed flat and perspective attribute and reject two split attributes. A local Metal readback checks both channels at pixel centers. The stage decoder probe now checks executable extents, instruction offsets and pointer use with checked-in synthetic shaders, eliminating its dependency on local capture files.
+
 - Metal Performance Shaders now clamps the Lanczos filter at frame boundaries, preserving opaque edge pixels during spatial upscaling.
 
 - Scheduler wake bookkeeping no longer treats a wait that was refused during a slice as already reflecting signals that arrived during that slice: the wait-refusal note and the blocked-state wake-gate snapshot now record the wake generation observed before evaluation, so a notification landing mid-slice forces a retry instead of waiting for a later probe. The periodic milestone line also reports `bink_real_open_hits`, and `XENORA_THREAD_RESUME_TRACE=1` logs resumed threads with their start/TEB and suspend count.
@@ -61,6 +63,8 @@ exact revision and known limitations.
 - Persisted guest-settings files are now seeded from the host at every entrance, not only at `CreateFile`: `GetFileAttributes{,Ex}` probes, `FindFirstFile`/`FindNextFile` enumeration of the persisted directory, and CRT `fopen`/`_open` all materialise the host subtree first (never overwriting a synthetic entry this run wrote), so prior-run settings are visible instead of resetting every boot. Guest move, delete and `SetEndOfFile` truncation are mirrored to the host (destination persisted and source unlinked on move, host file unlinked on delete), and a failed host mirror is now logged (`[file-persist]`) instead of silently discarded while the guest operation keeps its synthetic result. Verified by extended loader round-trip tests; no guest run has exercised this yet.
 
 ### Changed
+
+- Graphics compilation reuses the synthetic stage bindings and their serialized cache key, serializes shared custom bindings once and looks up mixed interpolation reads by instruction offset.
 
 - Owned BGRA8 presentation snapshots and sampled BGRA8 surfaces now swap red and blue channels in place with Accelerate vImage. The snapshot path avoids allocating a second full frame.
 

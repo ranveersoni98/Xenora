@@ -162,7 +162,11 @@ impl CodePages {
         let end = (start.saturating_add(last_byte) >> CODE_PAGE_SHIFT) + 1;
         // Runs that overlap or touch [first, end) merge into one.
         let from = self.runs.partition_point(|&(_, run_end)| run_end < first);
-        if self.runs.get(from).is_some_and(|&(lo, hi)| lo <= first && end <= hi) {
+        if self
+            .runs
+            .get(from)
+            .is_some_and(|&(lo, hi)| lo <= first && end <= hi)
+        {
             return;
         }
         let to = from + self.runs[from..].partition_point(|&(run_start, _)| run_start <= end);
@@ -236,6 +240,56 @@ enum BlockSlot<K, V> {
 /// tombstones) and rehashed without tombstones. Keys are the small
 /// `Copy` key types above, so probing costs one multiply-shift, one
 /// compare per occupied slot, and no allocation on the hit path.
+/// A block cache shareable by concurrently running guest engines: every
+/// access takes one lock, and a translation is published exactly once per
+/// key - a second inserter receives the first entry instead of replacing
+/// it, so two threads never execute different code for the same guest
+/// block. Values are cloned out; the map keeps its own copy.
+struct SharedBlockCache<K, V> {
+    inner: std::sync::Arc<std::sync::Mutex<BlockCacheMap<K, V>>>,
+}
+
+impl<K, V> Clone for SharedBlockCache<K, V> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: std::sync::Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<K: BlockCacheKey, V: Clone> SharedBlockCache<K, V> {
+    fn new() -> Self {
+        Self {
+            inner: std::sync::Arc::new(std::sync::Mutex::new(BlockCacheMap::new())),
+        }
+    }
+
+    fn get(&self, key: &K) -> Option<V> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned()
+    }
+
+    /// Insert `value` for `key` unless another thread already did; returns
+    /// the entry that is now published (the first inserter's value wins).
+    fn insert_if_absent(&self, key: K, value: V) -> V {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match map.get(&key) {
+            Some(existing) => existing.clone(),
+            None => {
+                map.insert(key, value.clone());
+                value
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
 struct BlockCacheMap<K, V> {
     slots: Vec<BlockSlot<K, V>>,
     /// `64 - log2(slots.len())` while the table is non-empty.
@@ -520,6 +574,45 @@ impl CachedBlock {
 }
 
 #[cfg(test)]
+mod shared_block_cache_tests {
+    use super::*;
+
+    #[test]
+    fn one_translation_per_key_under_contention() {
+        let cache: SharedBlockCache<u64, u64> = SharedBlockCache::new();
+        let mut handles = Vec::new();
+        for thread in 0..8u64 {
+            let cache = cache.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut seen = Vec::new();
+                for key in 0..64u64 {
+                    // Each thread offers its own value; the published one
+                    // must be identical for every thread.
+                    seen.push((key, cache.insert_if_absent(key, thread * 1000 + key)));
+                }
+                seen
+            }));
+        }
+        let mut published: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+        for handle in handles {
+            for (key, value) in handle.join().unwrap() {
+                published
+                    .entry(key)
+                    .and_modify(|first| {
+                        assert_eq!(*first, value, "key {key} published twice differently")
+                    })
+                    .or_insert(value);
+            }
+        }
+        assert_eq!(published.len(), 64);
+        assert_eq!(cache.len(), 64);
+        for (key, value) in published {
+            assert_eq!(cache.get(&key), Some(value));
+        }
+    }
+}
+
+#[cfg(test)]
 mod block_cache_map_tests {
     use super::*;
 
@@ -595,4 +688,3 @@ mod block_cache_map_tests {
         let _ = map[&0x1000];
     }
 }
-

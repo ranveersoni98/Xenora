@@ -3949,6 +3949,12 @@ impl GraphicsContext {
             return Err(GraphicsError::CommandListAlreadyClosed);
         }
         cmd_list.is_recording = false;
+        if std::env::var_os("XENORA_GRAPHICS_TRACE").is_some() {
+            eprintln!(
+                "[graphics-record] close list={list:?} teb={:#x}",
+                crate::imports::current_teb()
+            );
+        }
         Ok(())
     }
 
@@ -4019,6 +4025,12 @@ impl GraphicsContext {
         cmd_list.allocator = allocator;
         cmd_list.commands.clear();
         cmd_list.is_recording = true;
+        if std::env::var_os("XENORA_GRAPHICS_TRACE").is_some() {
+            eprintln!(
+                "[graphics-record] reset list={list:?} teb={:#x}",
+                crate::imports::current_teb()
+            );
+        }
         // The allocator now backs a recording list until it is reset.
         if let Some(alloc) = self.allocators.get_mut(&allocator) {
             alloc.is_reset = false;

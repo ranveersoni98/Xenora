@@ -6,6 +6,19 @@ static SERVICE_TRACE_COUNTS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::BTreeMap<usize, u64>>,
 > = std::sync::OnceLock::new();
 
+thread_local! {
+    /// Guest TEB of the service call being dispatched on this thread (0
+    /// outside one). Diagnostic only: lets a service handler's trace line
+    /// name the guest thread that made the call.
+    static CURRENT_TEB: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The guest TEB of the service call currently dispatching on this
+/// thread, or 0 outside a service call. Diagnostic only.
+pub fn current_teb() -> u64 {
+    CURRENT_TEB.with(std::cell::Cell::get)
+}
+
 fn service_trace_sampled(service_idx: usize) -> bool {
     let counts = SERVICE_TRACE_COUNTS
         .get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
@@ -148,6 +161,7 @@ impl ImportRegistry {
         cpu: &mut CpuState,
         memory: &mut GuestMemory,
     ) -> Result<(), ExitReason> {
+        CURRENT_TEB.with(|cell| cell.set(cpu.gs_base));
         if rip == ENTRY_RETURN {
             // The entry point returned. Its result is the exit status, and it
             // goes through ExitProcess when that is registered so both ways of

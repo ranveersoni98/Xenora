@@ -757,7 +757,7 @@ pub fn compile_graphics_with_stage_abi_and_enabled_color_targets(
     // former full-bytes `Vec<u8>` keys.
     use sha2::Digest;
     let mut hasher = sha2::Sha256::new();
-    hasher.update(format!("{architecture:?}").as_bytes());
+    hasher.update(crate::translation_architecture_tag(architecture));
     hasher.update([0u8]);
     hasher.update((vertex.len() as u32).to_le_bytes());
     hasher.update(vertex);

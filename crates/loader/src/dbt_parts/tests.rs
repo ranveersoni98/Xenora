@@ -1820,6 +1820,219 @@
     }
 
     #[test]
+    fn lock_cmpxchgq_cmp_aftermath_matches_the_interpreter() {
+        // The guest futex wake helper's CAS aftermath (0x140006335):
+        //   mov rax, r9
+        //   lock cmpxchgq r11, [rcx]
+        //   cmpq %rax, %r9        ; exchanged == expected?
+        //   je success            ; movb $1, %al; hlt
+        //   mov %rax, [r8]        ; failure: publish the exchanged word
+        //   xor eax, eax; hlt
+        // plus the RIP-relative form from the ticket-lock claim
+        // (0x143a1a569): lock cmpxchgq %r8, disp(%rip) with the word at
+        // a fixed data address and the same cmp/je aftermath.
+        let lock = 0x4000;
+        let saved = 0x5000;
+        let expected = 0xFFFF_FFFF_0000_0007u64;
+        let desired = 0x0000_0000_0000_0005u64;
+        let other = 0x1234_5678_9ABC_DEF0u64;
+
+        // Register-indirect helper shape.
+        let code = [
+            0x4C, 0x89, 0xC8, // mov rax, r9
+            0xF0, 0x4C, 0x0F, 0xB1, 0x19, // lock cmpxchgq r11, [rcx]
+            0x49, 0x39, 0xC1, // cmpq %rax, %r9
+            0x74, 0x06, // je success
+            0x49, 0x89, 0x00, // mov [r8], rax
+            0x31, 0xC0, // xor eax, eax
+            0xF4, // hlt
+            0xB0, 0x01, // success: movb $1, %al
+            0xF4, // hlt
+        ];
+        for hit in [true, false] {
+            let word = if hit { expected } else { other };
+            let run = |dbt: bool| {
+                let (mut engine, mut cpu, mut memory) = fixture(&code);
+                memory
+                    .map_region_with_data(lock, 16, MemoryPermissions::READ_WRITE, &[0u8; 16])
+                    .unwrap();
+                memory
+                    .map_region_with_data(saved, 16, MemoryPermissions::READ_WRITE, &[0u8; 16])
+                    .unwrap();
+                memory.write_u64(lock, word).unwrap();
+                cpu.set(Register::Rcx, lock);
+                cpu.set(Register::R8, saved);
+                cpu.set(Register::R9, expected);
+                cpu.set(Register::R11, desired);
+                cpu.set(Register::Rsp, 0x8800);
+                let outcome = if dbt {
+                    engine.run(&mut cpu, &mut memory, 64)
+                } else {
+                    let _unused = &mut engine;
+                    crate::cpu::Interpreter::new(cpu, &mut memory, 64).run()
+                };
+                assert_eq!(outcome.exit_reason, ExitReason::Halt, "hit={hit} dbt={dbt}");
+                (
+                    memory.read_u64(lock).unwrap(),
+                    memory.read_u64(saved).unwrap(),
+                    outcome.final_state.get(Register::Rax),
+                )
+            };
+            let native = run(true);
+            let interpreted = run(false);
+            assert_eq!(native, interpreted, "hit={hit}");
+            if hit {
+                assert_eq!(native.0, desired);
+                assert_eq!(native.2 & 0xff, 1);
+            } else {
+                assert_eq!(native.0, other);
+                assert_eq!(native.1, other);
+                assert_eq!(native.2, 0);
+            }
+        }
+
+        // RIP-relative claim shape with distinct regs (r10 desired,
+        // r11 saved-word pointer):
+        //   mov rax, r9
+        //   lock cmpxchgq r10, [rip+disp]
+        //   cmpq %rax, %r9
+        //   je success
+        //   mov [r11], rax
+        //   xor eax, eax; hlt
+        //   success: movb $1, %al; hlt
+        let word_addr = lock;
+        let next_rip = ENTRY + 3 + 9;
+        let disp = word_addr as i64 - next_rip as i64;
+        let mut rip_code = vec![
+            0x4C, 0x89, 0xC8, // mov rax, r9
+            0xF0, 0x4C, 0x0F, 0xB1, 0x15, // lock cmpxchgq r10, [rip+disp]
+        ];
+        rip_code.extend_from_slice(&(disp as i32).to_le_bytes());
+        rip_code.extend_from_slice(&[
+            0x49, 0x39, 0xC1, // cmpq %rax, %r9
+            0x74, 0x06, // je success
+            0x49, 0x89, 0x03, // mov [r11], rax
+            0x31, 0xC0, 0xF4, // xor eax, eax; hlt
+            0xB0, 0x01, 0xF4, // success: movb $1, %al; hlt
+        ]);
+        for hit in [true, false] {
+            let word = if hit { expected } else { other };
+            let run = |dbt: bool| {
+                let (mut engine, mut cpu, mut memory) = fixture(&rip_code);
+                memory
+                    .map_region_with_data(lock, 16, MemoryPermissions::READ_WRITE, &[0u8; 16])
+                    .unwrap();
+                memory
+                    .map_region_with_data(saved, 16, MemoryPermissions::READ_WRITE, &[0u8; 16])
+                    .unwrap();
+                memory.write_u64(lock, word).unwrap();
+                cpu.set(Register::R9, expected);
+                cpu.set(Register::R10, desired);
+                cpu.set(Register::R11, saved);
+                cpu.set(Register::Rsp, 0x8800);
+                let outcome = if dbt {
+                    engine.run(&mut cpu, &mut memory, 64)
+                } else {
+                    crate::cpu::Interpreter::new(cpu, &mut memory, 64).run()
+                };
+                assert_eq!(outcome.exit_reason, ExitReason::Halt, "rip hit={hit} dbt={dbt}");
+                (
+                    memory.read_u64(lock).unwrap(),
+                    memory.read_u64(saved).unwrap(),
+                    outcome.final_state.get(Register::Rax),
+                )
+            };
+            let native = run(true);
+            let interpreted = run(false);
+            assert_eq!(native, interpreted, "rip hit={hit}");
+            if hit {
+                assert_eq!(native.0, desired);
+                assert_eq!(native.2 & 0xff, 1);
+            } else {
+                assert_eq!(native.0, other);
+                assert_eq!(native.1, other);
+                assert_eq!(native.2, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn lock_cmpxchgq_retry_loop_matches_the_interpreter() {
+        // The wake-helper retry shape as a backedge loop: first
+        // compare-exchange misses (expected != word), the exchanged
+        // word is stored and adopted as the new expected value, and
+        // the retry hits. Exercises the locked-RMW path inside a
+        // spin backedge, where the emitter substitutes the helper
+        // call for the inline CAS.
+        //   loop: mov rax, r9
+        //         lock cmpxchgq r11, [rcx]
+        //         cmpq %rax, %r9
+        //         je done
+        //         mov [r8], rax
+        //         mov r9, rax
+        //         pause
+        //         dec ebp
+        //         jne loop
+        //         xor eax, eax; hlt
+        //   done: movb $1, %al; hlt
+        let code = [
+            0x4C, 0x89, 0xC8, // loop: mov rax, r9
+            0xF0, 0x4C, 0x0F, 0xB1, 0x19, // lock cmpxchgq r11, [rcx]
+            0x49, 0x39, 0xC1, // cmpq %rax, %r9
+            0x74, 0x0F, // je done
+            0x49, 0x89, 0x00, // mov [r8], rax
+            0x49, 0x89, 0xC1, // mov r9, rax
+            0xF3, 0x90, // pause
+            0xFF, 0xCD, // dec ebp
+            0x75, 0xE7, // jne loop
+            0x31, 0xC0, // xor eax, eax
+            0xF4, // hlt
+            0xB0, 0x01, 0xF4, // done: movb $1, %al; hlt
+        ];
+        let lock = 0x4000;
+        let saved = 0x5000;
+        let expected = 0xFFFF_FFFF_0000_0007u64;
+        let desired = 0x0000_0000_0000_0005u64;
+        let other = 0x1234_5678_9ABC_DEF0u64;
+        let run = |dbt: bool| {
+            let (mut engine, mut cpu, mut memory) = fixture(&code);
+            memory
+                .map_region_with_data(lock, 16, MemoryPermissions::READ_WRITE, &[0u8; 16])
+                .unwrap();
+            memory
+                .map_region_with_data(saved, 16, MemoryPermissions::READ_WRITE, &[0u8; 16])
+                .unwrap();
+            memory.write_u64(lock, other).unwrap();
+            cpu.set(Register::Rcx, lock);
+            cpu.set(Register::R8, saved);
+            cpu.set(Register::R9, expected);
+            cpu.set(Register::R11, desired);
+            cpu.set(Register::Rbp, 10);
+            cpu.set(Register::Rsp, 0x8800);
+            let outcome = if dbt {
+                engine.run(&mut cpu, &mut memory, 64)
+            } else {
+                crate::cpu::Interpreter::new(cpu, &mut memory, 64).run()
+            };
+            assert_eq!(outcome.exit_reason, ExitReason::Halt, "dbt={dbt}");
+            (
+                memory.read_u64(lock).unwrap(),
+                memory.read_u64(saved).unwrap(),
+                outcome.final_state.get(Register::Rax),
+                outcome.final_state.get(Register::Rbp),
+                outcome.final_state.get(Register::R9),
+            )
+        };
+        let native = run(true);
+        let interpreted = run(false);
+        assert_eq!(native, interpreted);
+        assert_eq!(native.0, desired, "second CAS must publish the desired word");
+        assert_eq!(native.1, other, "miss must publish the exchanged word");
+        assert_eq!(native.2 & 0xff, 1, "retry hit must report success in AL");
+        assert_eq!(native.3, 9, "exactly one miss decrements the retry count");
+    }
+
+    #[test]
     fn park_loop_shape_blocks_then_resumes_at_the_return_site() {
         // The guest futex-park loop (0x1400569f0 in the title image):
         //   mov rdi, rcx; mov esi, edx
@@ -2221,6 +2434,29 @@
             cpu.set(Register::R9, 0x1234_5678_9ABC_DEF0)
         });
         assert_eq!(state.get(Register::Rbx), 0x8091_A2B3_C4D5_E6F7);
+    }
+
+    #[test]
+    fn cmp_sbb_orb_slot_selection_matches_the_interpreter() {
+        // The guest futex wake helper's slot pick (0x14000630c):
+        // edx = ~low & 0x7f; cmp edx,1; sbb edx,edx; or dl,al where
+        // al = low & 0x7f — slot is low&0x7f, or 0xff when low&0x7f is
+        // 0x7f. Exercises guest-CF delivery into SBB in DBT.
+        let code = [
+            0x44, 0x89, 0xca, // mov edx, r9d
+            0x44, 0x89, 0xc8, // mov eax, r9d
+            0xf7, 0xd2, // not edx
+            0x24, 0x7f, // and al, 0x7f
+            0x83, 0xe2, 0x7f, // and edx, 0x7f
+            0x83, 0xfa, 0x01, // cmp edx, 1
+            0x19, 0xd2, // sbb edx, edx
+            0x08, 0xc2, // or dl, al
+            0xf4,
+        ];
+        for (low, want_dl) in [(0x05u64, 0x05u8), (0x7f, 0xff), (0x00, 0x00), (0x1234_5605, 0x05)] {
+            let state = assert_native_shift(&code, |cpu, _| cpu.set(Register::R9, low));
+            assert_eq!(state.get(Register::Rdx) as u8, want_dl, "low={low:#x}");
+        }
     }
 
     #[test]
@@ -5840,5 +6076,48 @@
         let setup = suspect_shape_c_setup(2, 3);
         for budget in 1..=17 {
             suspect_agree(&SUSPECT_SHAPE_C, &cpu, budget, &setup, "c every-budget");
+        }
+    }
+
+    #[test]
+    fn suspect_loop_d_cmpxchgq_retry_loop() {
+        // The guest wake-helper retry shape as a loop (0x140006335):
+        //   L: mov rax, r9
+        //      lock cmpxchgq r11, [rcx]
+        //      cmpq %rax, %r9
+        //      je done
+        //      mov r9, rax
+        //      inc r11
+        //      jmp L
+        //   done: hlt
+        // Iteration 1 misses (stale expected), adopts the exchanged
+        // word; iteration 2 hits. With linking on, iteration 2 takes
+        // the inline CASAL path inside the chained native call; with
+        // linking off every iteration takes the helper. Both must
+        // agree with the interpreter on full final state + memory at
+        // every budget, cutting between CAS/cmp/je boundaries.
+        const CODE: [u8; 22] = [
+            0x4C, 0x89, 0xC8, // L: mov rax, r9
+            0xF0, 0x4C, 0x0F, 0xB1, 0x19, // lock cmpxchgq r11, [rcx]
+            0x49, 0x39, 0xC1, // cmpq %rax, %r9
+            0x74, 0x08, // je done
+            0x49, 0x89, 0xC1, // mov r9, rax
+            0x49, 0xFF, 0xC3, // inc r11
+            0xEB, 0xEB, // jmp L (-21)
+            0xF4, // done: hlt
+        ];
+        let mut cpu = link_cpu();
+        cpu.set(Register::Rcx, LINK_DATA);
+        cpu.set(Register::R9, 0x0FF0);
+        cpu.set(Register::R11, 0x0FF1);
+        let setup = |memory: &mut GuestMemory| {
+            memory.write_u64(LINK_DATA, 0x1000).unwrap();
+        };
+        // Full run: miss then hit; word ends at the second desired
+        // value, RAX still holds the exchanged word from iteration 1.
+        suspect_agree(&CODE, &cpu, 4096, &setup, "d full");
+        // 12 retired to halt: every budget cut compares full state.
+        for budget in 1..=13 {
+            suspect_agree(&CODE, &cpu, budget, &setup, "d every-budget");
         }
     }

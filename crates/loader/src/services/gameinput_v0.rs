@@ -39,6 +39,23 @@ const GUIDE_BUTTON_BIT: u16 = 0x0400;
 /// host layout-change source, so this never changes after the
 /// initial registration notification.
 const KEYBOARD_LAYOUT: u32 = 0x0409_0409;
+
+/// Whether pad input is echoed as synthetic keyboard state (the
+/// stand-in keyboard device's readings and the user32 key-state
+/// services, both derived by inverting the latest pad publication).
+/// On by default: titles that poll the keyboard advance from pad
+/// input. `XENORA_KEYBOARD_STANDIN=0` suppresses the echo and the
+/// keyboard device's enumeration/layout/aggregate presentation, so
+/// the guest sees a gamepad only — the Xbox-only presentation a
+/// title keying its prompt icons off keyboard activity (Return
+/// edges, keyboard connect/layout events) must not latch onto.
+/// Shared with the user32 stand-in in `services_parts/registration.rs`.
+pub(crate) fn keyboard_standin_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("XENORA_KEYBOARD_STANDIN").map_or(true, |value| value != "0")
+    })
+}
 /// One keyboard reading key record: scan code (u32), code point (u32),
 /// virtual key (u8), dead-key flag (u8), padding — 12 bytes total.
 const KEY_STATE_BYTES: usize = 12;
@@ -678,6 +695,9 @@ fn key_record(scan_code: u32, virtual_key: u8) -> [u8; KEY_STATE_BYTES] {
 /// either trigger past half as Z/C. Scan codes are the extended
 /// PS/2-style codes `MapVirtualKey(MAPVK_VK_TO_VSC_EX)` returns.
 fn keyboard_keys(host: &ServicesState) -> Vec<[u8; KEY_STATE_BYTES]> {
+    if !keyboard_standin_enabled() {
+        return Vec::new();
+    }
     let Some(publication) = host.xinput_publication(None) else {
         return Vec::new();
     };
@@ -2649,6 +2669,7 @@ fn register_callback_inner(
     );
     let mut deliveries = Vec::new();
     if slot == 11
+        && keyboard_standin_enabled()
         && let Some(keyboard) = s.retain_keyboard_device(m, &vtables.device)?
         && (a.rdx == 0 || a.rdx == keyboard)
     {
@@ -2683,7 +2704,7 @@ fn register_callback_inner(
     // filter (`rdx`) restricts delivery to that exact device.
     if slot == 9 && enumeration != 0 && (a.r9 as u32) & 0x3 != 0 {
         let want_gamepad = (a.r8 as u32) & GAMEPAD != 0;
-        let want_keyboard = (a.r8 as u32) & KEYBOARD != 0;
+        let want_keyboard = (a.r8 as u32) & KEYBOARD != 0 && keyboard_standin_enabled();
         let specified = a.rdx;
         let now = host.clock.performance_count() / 10;
         if want_gamepad {
@@ -3011,6 +3032,7 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
                         return return_device(&mut s, m, device, a.r8);
                     }
                     if kind & KEYBOARD != 0
+                        && keyboard_standin_enabled()
                         && let Some(device) = s.retain_keyboard_device(m, &vtables.device)?
                     {
                         return return_device(&mut s, m, device, a.r8);

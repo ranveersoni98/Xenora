@@ -619,6 +619,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "xenora-dsp"
+version = "0.1.0"
+
+[[package]]
 name = "xenora-ffi"
 version = "0.1.0"
 dependencies = [
@@ -758,6 +762,9 @@ version = "0.1.0"
 [[package]]
 name = "xenora-xaudio2"
 version = "0.1.0"
+dependencies = [
+ "xenora-dsp",
+]
 
 [[package]]
 name = "xenora-xtre"

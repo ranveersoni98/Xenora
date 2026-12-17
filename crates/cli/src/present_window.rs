@@ -150,7 +150,7 @@ impl FramePacket {
 /// producer jitter; the display-link drain still presents at most
 /// one packet per tick, so a burst drains over successive ticks
 /// instead of superseding). The presenter (window loop, or the
-/// display-link delegate callback when `XENORA_DISPLAY_LINK=1`)
+/// display-link delegate callback when display-link pacing is active)
 /// drains the NEWEST queued packet per tick/iteration via
 /// [`drain_newest_packet`], folds any `superseded` count into its
 /// dropped total at that moment, and retains the older slack packet
@@ -898,9 +898,9 @@ impl RetireDeferTracker {
     }
 }
 
-/// `CAMetalDisplayLink` delegate state (opt-in via
-/// `XENORA_DISPLAY_LINK=1`; inert otherwise, see the setup site in
-/// `run_with_window_config_and_texture_observer`).
+/// `CAMetalDisplayLink` delegate state (enabled by default when the
+/// class is available; `XENORA_DISPLAY_LINK=0` opts out). See the setup
+/// site in `run_with_window_config_and_texture_observer`.
 ///
 /// Unlike the Phase 0/A spike, whose callback only counted ticks and
 /// never presented (so nothing ever reached the glass through the
@@ -1935,8 +1935,10 @@ where
         // admission (`present_30hz_pacing_blocks`). With the display
         // link off the variable is left untouched and the presenter's
         // timed pacing applies exactly as before.
-        let display_link_will_be_enabled =
-            std::env::var("XENORA_DISPLAY_LINK").is_ok_and(|value| value == "1");
+        let display_link_will_be_enabled = display_link_requested(
+            std::env::var_os("XENORA_DISPLAY_LINK").as_deref(),
+            AnyClass::get(c"CAMetalDisplayLink").is_some(),
+        );
         let pacing_30hz_requested =
             present_30hz_pacing_from_env(std::env::var_os("XENORA_PRESENT_30HZ_PACING"));
         if display_link_will_be_enabled && pacing_30hz_requested {
@@ -1948,7 +1950,7 @@ where
             // concurrent environment access can observe the removal.
             unsafe { std::env::remove_var("XENORA_PRESENT_30HZ_PACING") };
             eprintln!(
-                "[present-window] XENORA_PRESENT_30HZ_PACING=1 with XENORA_DISPLAY_LINK=1: timed presents assert under an active display link, so the 30 Hz cap is enforced at display-link admission instead (plain presentDrawable: no sooner than 1/30 s after the previous present)"
+                "[present-window] XENORA_PRESENT_30HZ_PACING=1 with the display link enabled: timed presents assert under an active display link, so the 30 Hz cap is enforced at display-link admission instead (plain presentDrawable: no sooner than 1/30 s after the previous present)"
             );
         }
         // Display-link frames-in-flight default: with no explicit
@@ -1976,7 +1978,7 @@ where
             // observe the insertion.
             unsafe { std::env::set_var("XENORA_PRESENT_FRAMES_IN_FLIGHT", "3") };
             eprintln!(
-                "[present-window] XENORA_DISPLAY_LINK=1 with XENORA_PRESENT_FRAMES_IN_FLIGHT unset: defaulting display-link flights-in-flight to 3 (drawable pool depth; set XENORA_PRESENT_FRAMES_IN_FLIGHT=2 for the legacy limit)"
+                "[present-window] display link enabled with XENORA_PRESENT_FRAMES_IN_FLIGHT unset: defaulting display-link flights-in-flight to 3 (drawable pool depth; set XENORA_PRESENT_FRAMES_IN_FLIGHT=2 for the legacy limit)"
             );
         } else if display_link_will_be_enabled
             && display_link_flight_limit_explicitly_two(std::env::var_os(
@@ -1988,7 +1990,7 @@ where
             // (w2-nokeys.zsh line 106 in the measured run) does not
             // silently override the pool-depth default of 3.
             eprintln!(
-                "[present-window] XENORA_DISPLAY_LINK=1 with XENORA_PRESENT_FRAMES_IN_FLIGHT=2: honoring the explicit legacy limit of 2 below the display-link default of 3 (drawable pool depth); unset it or set =3 to use the pool-depth limit"
+                "[present-window] display link enabled with XENORA_PRESENT_FRAMES_IN_FLIGHT=2: honoring the explicit legacy limit of 2 below the display-link default of 3 (drawable pool depth); unset it or set =3 to use the pool-depth limit"
             );
         }
         let mut presenter = metal
@@ -2446,10 +2448,8 @@ where
         }
         let mut last_thermal_check = window_started;
 
-        // CAMetalDisplayLink-driven presenting, opt-in only: with
-        // `XENORA_DISPLAY_LINK` unset or not `"1"` this is `None`, no
-        // link is created, `set_display_link_active` is never called,
-        // and the loop below is the legacy loop unchanged. When
+        // Use the display link by default when available. An explicit
+        // XENORA_DISPLAY_LINK=0 selects the legacy loop. When
         // enabled the delegate callback drains the mailbox and
         // encodes + plain-presents into `update.drawable()` on each
         // tick (plain `presentDrawable:` because timed presents assert
@@ -2469,8 +2469,7 @@ where
         // `DisplayLinkIvars` for the borrow discipline. No app
         // activation is performed here, preserving the startup
         // invariant above.
-        let display_link_enabled =
-            std::env::var("XENORA_DISPLAY_LINK").is_ok_and(|value| value == "1");
+        let display_link_enabled = display_link_will_be_enabled;
         // Sampled `[fps]` telemetry (see `FpsSampler`): on only under
         // the existing verbose gates, so lean runs emit no bucket
         // lines and sample no per-present clock. The legacy loop and
@@ -2540,7 +2539,7 @@ where
                 None => "unavailable".to_string(),
             };
             eprintln!(
-                "[display-link] enabled XENORA_DISPLAY_LINK=1 latency={} range_readback={}/{}/{} maximumFramesPerSecond={} app_active={} occluded={}",
+                "[display-link] enabled (default when available; XENORA_DISPLAY_LINK=0 opts out) latency={} range_readback={}/{}/{} maximumFramesPerSecond={} app_active={} occluded={}",
                 link.preferredFrameLatency(),
                 range.minimum,
                 range.maximum,
@@ -3969,4 +3968,18 @@ fn drain_newest_stale_slack_keeps_newest_and_drops_only_slack_behind_it() {
     state.queue.clear();
     let stale = drain_stale_slack_if_newest_sequence(&mut state, 7);
     assert!(stale.is_none());
+}
+
+fn display_link_requested(value: Option<&std::ffi::OsStr>, available: bool) -> bool {
+    available && value.is_none_or(|v| v == "1")
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn display_link_defaults_to_available_and_respects_opt_out() {
+    use std::ffi::OsStr;
+    assert!(display_link_requested(None, true));
+    assert!(!display_link_requested(None, false));
+    assert!(!display_link_requested(Some(OsStr::new("0")), true));
+    assert!(!display_link_requested(Some(OsStr::new("1")), false));
 }

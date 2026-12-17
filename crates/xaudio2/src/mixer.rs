@@ -509,8 +509,8 @@ impl BusBuffer {
     }
 
     fn apply_volume(&mut self, gain: f32) -> Result<(), Error> {
-        for sample in &mut self.pcm {
-            *sample *= f64::from(gain);
+        xenora_dsp::scale(&mut self.pcm, f64::from(gain));
+        for sample in &self.pcm {
             if !sample.is_finite() {
                 return Err(Error::InvalidArg(
                     "the audio mix exceeds finite accumulation",
@@ -542,7 +542,36 @@ impl BusBuffer {
     }
 }
 
-fn route<T: Copy + Into<f64>>(
+trait MixSample: Copy + Into<f64> {
+    /// Route through an identity matrix. Returns `false` when this sample
+    /// type cannot reproduce the general path's rounding for `gain`, in
+    /// which case the caller runs the general loop.
+    fn identity(input: &[Self], gain: f32, output: &mut [f64]) -> bool;
+}
+
+impl MixSample for f32 {
+    fn identity(input: &[Self], gain: f32, output: &mut [f64]) -> bool {
+        // Widen exactly, then one rounded multiply and one rounded add per
+        // sample -- the same operations the general loop performs when every
+        // channel and the selected matrix weight are exactly 1.0.
+        xenora_dsp::accumulate(output, input, f64::from(gain));
+        true
+    }
+}
+
+impl MixSample for f64 {
+    fn identity(input: &[Self], gain: f32, output: &mut [f64]) -> bool {
+        // Submix volume was applied before resampling; only the exact
+        // unit-gain add matches the general loop's `sum * gain` rounding.
+        if gain != 1.0 {
+            return false;
+        }
+        xenora_dsp::add(output, input);
+        true
+    }
+}
+
+fn route<T: MixSample>(
     pcm: &[T],
     gain: f32,
     channels: &[f32],
@@ -551,6 +580,35 @@ fn route<T: Copy + Into<f64>>(
 ) -> Result<(), Error> {
     let source_count = channels.len();
     let destination_count = matrix.len() / source_count;
+    // Identity routing is the common source-to-submix shape. Keep the exact
+    // general-path arithmetic -- including its NaN and overflow behaviour --
+    // by requiring finite inputs and falling back whenever the specialized
+    // helper cannot reproduce that arithmetic's rounding.
+    if pcm.len() >= 64
+        && pcm.len() == output.len()
+        && source_count == destination_count
+        && channels.iter().all(|&c| c == 1.0)
+        && matrix.iter().enumerate().all(|(i, &weight)| {
+            weight
+                == if i / source_count == i % source_count {
+                    1.0
+                } else {
+                    0.0
+                }
+        })
+        && pcm.iter().all(|sample| {
+            let sample: f64 = (*sample).into();
+            sample.is_finite()
+        })
+        && T::identity(pcm, gain, output)
+    {
+        if output.iter().any(|v| !v.is_finite()) {
+            return Err(Error::InvalidArg(
+                "the audio mix exceeds finite accumulation",
+            ));
+        }
+        return Ok(());
+    }
     for (input, output) in pcm
         .chunks_exact(source_count)
         .zip(output.chunks_exact_mut(destination_count))
@@ -1048,5 +1106,60 @@ impl Runtime {
             .expect("live engine")
             .rendered_frames = end;
         Ok((device, events))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const IDENTITY_STEREO: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+
+    fn ramp(n: usize) -> Vec<f32> {
+        (0..n).map(|i| (i as f32 - 37.0) / 91.0).collect()
+    }
+
+    #[test]
+    fn identity_route_matches_scalar_mix_for_widened_samples() {
+        let input = ramp(256);
+        let gain = 0.37f32;
+        let mut output = vec![0.125; input.len()];
+        route(&input, gain, &[1.0, 1.0], &IDENTITY_STEREO, &mut output).unwrap();
+        for (index, (out, sample)) in output.iter().zip(&input).enumerate() {
+            assert_eq!(
+                *out,
+                0.125 + f64::from(*sample) * f64::from(gain),
+                "sample {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn identity_route_keeps_double_precision_submix_semantics() {
+        let input: Vec<f64> = ramp(256).into_iter().map(f64::from).collect();
+        let mut output = vec![-0.25; input.len()];
+        route(&input, 1.0, &[1.0, 1.0], &IDENTITY_STEREO, &mut output).unwrap();
+        for (out, sample) in output.iter().zip(&input) {
+            assert_eq!(*out, -0.25 + sample);
+        }
+    }
+
+    #[test]
+    fn identity_route_falls_back_for_f64_gain_and_non_finite_inputs() {
+        // f64 with a non-unit gain takes the general loop: the fast path
+        // must neither assert nor drop the gain.
+        let input: Vec<f64> = ramp(128).into_iter().map(f64::from).collect();
+        let mut output = vec![1.0; input.len()];
+        route(&input, 0.5, &[1.0, 1.0], &IDENTITY_STEREO, &mut output).unwrap();
+        for (out, sample) in output.iter().zip(&input) {
+            assert_eq!(*out, 1.0 + sample * 0.5);
+        }
+        // An infinity in a channel the identity matrix does not copy still
+        // poisons the general sum (inf * 0 = NaN), so it must not take the
+        // fast path and must report the overflow.
+        let mut poisoned = vec![1.0f32; 128];
+        poisoned[1] = f32::INFINITY;
+        let mut output = vec![0.0; poisoned.len()];
+        assert!(route(&poisoned, 1.0, &[1.0, 1.0], &IDENTITY_STEREO, &mut output).is_err());
     }
 }

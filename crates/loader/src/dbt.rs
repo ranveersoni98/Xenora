@@ -2493,13 +2493,13 @@ impl DbtEngine {
                         }
                         return Err(self.reject_persistent_cache(error));
                     }
-                    let source = translation.source().to_vec().into_boxed_slice();
                     let native_bytes = translation.native().len() * 4;
                     let emitted = self
                         .jit
                         .emit_block(translation.native())
                         .map_err(|_| ExitReason::JitCacheExhausted)?;
                     self.metrics.native_bytes_emitted += native_bytes;
+                    let source = translation.into_source();
                     self.profile.verified_cache_bytes += source.len() as u64;
                     self.code_start = self.code_start.min(start_rip);
                     self.code_end = self
@@ -2631,29 +2631,23 @@ impl DbtEngine {
             }
         }
 
-        let write_error = if portable {
-            self.persistent_cache
-                .as_ref()
-                .zip(self.cache_identity.as_ref())
-                .and_then(|(cache, identity)| {
-                    let translation = CachedTranslation::new(
-                        start_rip,
-                        block_limit,
-                        source.clone(),
-                        asm.instructions().to_vec().into_boxed_slice(),
-                        true,
-                    );
-                    cache
-                        .insert(identity, &translation)
-                        .err()
-                        .map(|error| error.to_string())
-                })
+        let source = if portable
+            && let Some((cache, identity)) = self.persistent_cache.as_ref().zip(self.cache_identity.as_ref())
+        {
+            let translation = CachedTranslation::new(
+                start_rip,
+                block_limit,
+                source,
+                asm.instructions().to_vec().into_boxed_slice(),
+                true,
+            );
+            if let Err(error) = cache.insert(identity, &translation) {
+                return Err(self.reject_persistent_cache(error));
+            }
+            translation.into_source()
         } else {
-            None
+            source
         };
-        if let Some(message) = write_error {
-            return Err(self.reject_persistent_cache_message(message));
-        }
 
         Ok(CachedBlock {
             code: emitted,

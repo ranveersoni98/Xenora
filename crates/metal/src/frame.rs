@@ -158,6 +158,28 @@ fragment float4 xenora_frame_shadowed(
 
 type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 
+// Only the shader functions and attachment formats enter the Metal descriptor.
+// Culling, winding and depth/stencil tests are set separately on the encoder.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct PipelineKey {
+    fragment: Option<(Program, Format)>,
+    depth: Option<Format>,
+}
+
+impl From<PipelineDesc> for PipelineKey {
+    fn from(desc: PipelineDesc) -> Self {
+        Self {
+            fragment: desc.color_format.map(|format| (desc.program, format)),
+            depth: desc.depth.map(|state| state.format),
+        }
+    }
+}
+
+struct PipelineEntry {
+    state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    last_draw: u64,
+}
+
 struct Texture {
     desc: TextureDesc,
     texture: Retained<ProtocolObject<dyn MTLTexture>>,
@@ -171,7 +193,7 @@ pub struct MetalFrameBackend {
     timeline: Arc<MetalTimeline>,
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
     textures: HashMap<u64, Texture>,
-    pipelines: HashMap<PipelineDesc, Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
+    pipelines: HashMap<PipelineKey, PipelineEntry>,
     depth_states: HashMap<DepthState, Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
     /// Native copies of default-heap buffers by identity: version and bytes.
     buffers: HashMap<u64, (u64, Buffer)>,
@@ -502,10 +524,15 @@ impl MetalFrameBackend {
     fn pipeline(
         &mut self,
         desc: PipelineDesc,
+        preparing: bool,
     ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, FrameError> {
-        if let Some(pipeline) = self.pipelines.get(&desc) {
+        let key = PipelineKey::from(desc);
+        // Unused prewarms are evicted before any state used by a draw.
+        let last_draw = if preparing { 0 } else { self.cache.hits + self.cache.misses + 1 };
+        if let Some(entry) = self.pipelines.get_mut(&key) {
             self.cache.hits += 1;
-            return Ok(pipeline.clone());
+            entry.last_draw = last_draw;
+            return Ok(entry.state.clone());
         }
         let function = |name: &str| {
             self.library
@@ -536,13 +563,12 @@ impl MetalFrameBackend {
             .newRenderPipelineStateWithDescriptor_error(&descriptor)
             .map_err(|error| FrameError::Backend(error.localizedDescription().to_string()))?;
         self.cache.misses += 1;
-        // Bound the pipeline cache like the buffer cache above: a miss
-        // recompiles, so clearing at the bound is correctness-neutral
-        // and stops unbounded MTLRenderPipelineState retention.
-        if self.pipelines.len() >= MAX_CACHED_PIPELINES {
-            self.pipelines.clear();
+        if self.pipelines.len() >= MAX_CACHED_PIPELINES
+            && let Some((&oldest, _)) = self.pipelines.iter().min_by_key(|(_, entry)| entry.last_draw)
+        {
+            self.pipelines.remove(&oldest);
         }
-        self.pipelines.insert(desc, pipeline.clone());
+        self.pipelines.insert(key, PipelineEntry { state: pipeline.clone(), last_draw });
         Ok(pipeline)
     }
 
@@ -842,7 +868,7 @@ impl MetalFrameBackend {
         desc: TextureDesc,
         draw: &Draw,
     ) -> Result<(), FrameError> {
-        let pipeline = self.pipeline(draw.pipeline)?;
+        let pipeline = self.pipeline(draw.pipeline, false)?;
         let depth_state = draw
             .pipeline
             .depth
@@ -851,15 +877,25 @@ impl MetalFrameBackend {
         let Some(rect) = clip_rect(draw, desc) else {
             return Ok(());
         };
-        let (vertices, vertex_offset) = self.bind_slice(&draw.vertices.data)?;
-        let instances = draw
-            .instances
-            .as_ref()
-            .map(|stream| {
-                self.bind_slice(&stream.data)
-                    .map(|bound| (bound, stream.stride))
-            })
-            .transpose()?;
+        // Metal copies small transient streams into command storage immediately.
+        // Keep versioned buffers reusable and large snapshots out of inline storage.
+        let mut bind_stream = |slice: &BufferSlice, slot| -> Result<(), FrameError> {
+            // SAFETY: draw validation bounds all reads in the selected stream.
+            // Slots 0 and 3 are the vertex and instance byte streams.
+            unsafe {
+                if slice.cache_key.is_none() && (1..4096).contains(&slice.len) {
+                    set_vertex_bytes(encoder, slice.as_slice(), slot);
+                } else {
+                    let (buffer, offset) = self.bind_slice(slice)?;
+                    encoder.setVertexBuffer_offset_atIndex(Some(&buffer), offset, slot);
+                }
+            }
+            Ok(())
+        };
+        bind_stream(&draw.vertices.data, 0)?;
+        if let Some(stream) = &draw.instances {
+            bind_stream(&stream.data, 3)?;
+        }
         let count = draw.elements.count() / 3 * 3;
         let indices = match &draw.elements {
             Elements::Range { .. } => None,
@@ -907,7 +943,7 @@ impl MetalFrameBackend {
             zfar: f64::from(draw.viewport.max_depth),
         });
         encoder.setScissorRect(rect);
-        let instance_stride = instances.as_ref().map_or(0, |(_, stride)| *stride);
+        let instance_stride = draw.instances.as_ref().map_or(0, |stream| stream.stride);
         let mut parameters = [0u8; 8];
         parameters[..4].copy_from_slice(&draw.vertices.stride.to_le_bytes());
         parameters[4..].copy_from_slice(&instance_stride.to_le_bytes());
@@ -917,15 +953,11 @@ impl MetalFrameBackend {
         // bytes at once and retains bound buffers until the command buffer
         // completes.
         unsafe {
-            encoder.setVertexBuffer_offset_atIndex(Some(&vertices), vertex_offset, 0);
             set_vertex_bytes(encoder, draw.vertex_constants.as_slice(), 1);
             set_vertex_bytes(encoder, &parameters, 2);
-            match &instances {
-                Some(((buffer, offset), _)) => {
-                    encoder.setVertexBuffer_offset_atIndex(Some(buffer), *offset, 3);
-                }
+            if draw.instances.is_none() {
                 // A zero stride keeps the program from reading the records.
-                None => set_vertex_bytes(encoder, &[0; 32], 3),
+                set_vertex_bytes(encoder, &[0; 32], 3);
             }
             set_fragment_bytes(encoder, draw.pixel_constants.as_slice(), 0);
             if let Some((texture, sampler)) = &sampled {
@@ -1163,7 +1195,7 @@ impl FrameBackend for MetalFrameBackend {
     }
 
     fn prepare_pipeline(&mut self, desc: PipelineDesc) -> Result<(), FrameError> {
-        if !self.pipelines.contains_key(&desc)
+        if !self.pipelines.contains_key(&PipelineKey::from(desc))
             && (self.prewarm
                 || self
                     .history
@@ -1171,7 +1203,7 @@ impl FrameBackend for MetalFrameBackend {
                     .is_some_and(|h| h.should_prepare(desc)))
         {
             desc.validate()?;
-            autoreleasepool(|_| self.pipeline(desc).map(|_| ()))?;
+            autoreleasepool(|_| self.pipeline(desc, true).map(|_| ()))?;
         }
         Ok(())
     }

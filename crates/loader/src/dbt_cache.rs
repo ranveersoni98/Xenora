@@ -265,6 +265,10 @@ impl CachedTranslation {
         &self.source
     }
 
+    pub(crate) fn into_source(self) -> Box<[u8]> {
+        self.source
+    }
+
     /// ARM64 instruction words to publish into write-protected executable memory.
     pub fn native(&self) -> &[u32] {
         &self.native

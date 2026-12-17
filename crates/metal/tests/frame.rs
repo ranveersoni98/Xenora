@@ -971,3 +971,18 @@ fn adjacent_passes_merge_but_readback_splits_the_encoder() {
     assert_eq!(gpu.pipeline_cache().misses, 1);
     assert_eq!(gpu.pipeline_cache().hits, 3);
 }
+
+#[test]
+fn prewarming_reuses_native_state_across_dynamic_raster_settings() {
+    let mut gpu = metal();
+    gpu.set_pipeline_prewarming(true);
+    let mut desc = PipelineDesc::color(Program::Color, Format::Rgba8Unorm);
+    gpu.prepare_pipeline(desc).unwrap();
+    desc.cull = CullMode::Front;
+    desc.front_counter_clockwise = true;
+    gpu.prepare_pipeline(desc).unwrap();
+    assert_eq!(gpu.pipeline_cache().misses, 1);
+    desc.color_format = Some(Format::Bgra8Unorm);
+    gpu.prepare_pipeline(desc).unwrap();
+    assert_eq!(gpu.pipeline_cache().misses, 2);
+}

@@ -60,6 +60,9 @@ exact revision and known limitations.
 
 ### Changed
 
+- Native frame draws reuse Metal pipeline states across dynamic culling, winding and depth-test changes. Eviction prefers unused prewarms and then the least recently drawn state. Small transient vertex and instance streams use Metal inline bytes.
+- Presentation borrows source textures during encoding and skips redundant purgeability calls on internal rings. Persistent ARM64 translations transfer their verified guest bytes without cloning them on cache writes and restores.
+
 - Shader cache lookups now use a static architecture tag. Compute translation writes Metal helpers and common assignments directly into the output buffers. Local allocation and reallocation calls fell from 24,471 to 14,649 across 160 uncached synthetic shaders. All 191 fixture results matched the baseline. Independent review is pending.
 
 - Zero-timeout guest waits (`WaitForSingleObject(h, 0)` busy-polls, observed at 436k–696k polls per 30 s on the title's task semaphores) now take cheaper fast paths with unchanged semantics: the graphics fence-event poll is skipped when no fence-event/queue-completion registration or held queue signal is pending (the poll could only return empty), a not-ready single-object poll returns `WAIT_TIMEOUT` from one readiness peek instead of a pulse snapshot, an anti-barging thread-table scan and several allocations (ready objects still take the full evaluation, preserving consumption, latch reservation and the mutex recursion limit), the pending-child check avoids the object-table lock when no child is pending, and trace detail strings are formatted only when a trace filter names the handle. Loader events/graphics unit tests pass (including the anti-barging and pulse suites); no guest-run timing has measured the effect yet, so no boot-time or frame-rate improvement is claimed.

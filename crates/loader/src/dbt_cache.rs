@@ -464,6 +464,16 @@ impl CacheStats {
 /// all, so a guest that probes many addresses cannot grow host memory.
 const MAX_REMEMBERED_MISSES: usize = 4096;
 
+/// Entries published between durability barriers. Every entry is
+/// self-verifying (its digest covers the whole file and a restored
+/// translation is re-derived from guest source before publication), so a
+/// crash can only leave a torn entry that is rejected on read, never a
+/// mistranslated block. Syncing the file and directory once per batch
+/// instead of once per insert removes the per-entry journal flush from the
+/// cold-translation path; a normal shutdown still syncs the tail (see
+/// `Drop`).
+const SYNC_BATCH_ENTRIES: u64 = 128;
+
 /// A bounded directory of verified ARM64 translations.
 ///
 /// A handle remembers the entry keys it found absent, so a block that misses
@@ -483,6 +493,11 @@ pub struct PersistentTranslationCache {
     /// room, so concurrent writers can overshoot the bound between
     /// scans; a single guest process is the intended writer.
     stored: Mutex<Option<(usize, u64)>>,
+    /// Entries renamed into place since the last durability barrier.
+    unsynced: AtomicU64,
+    /// Final path of the most recent insert, synced when the next
+    /// barrier runs (including at shutdown).
+    last_written: Mutex<Option<PathBuf>>,
 }
 
 impl PersistentTranslationCache {
@@ -495,6 +510,8 @@ impl PersistentTranslationCache {
             stats: CacheStats::default(),
             misses: Mutex::default(),
             stored: Mutex::default(),
+            unsynced: AtomicU64::new(0),
+            last_written: Mutex::default(),
         })
     }
 
@@ -656,15 +673,45 @@ impl PersistentTranslationCache {
         {
             let mut file = File::create(&temporary)?;
             file.write_all(&bytes)?;
-            file.sync_all()?;
         }
         fs::rename(&temporary, &final_path)?;
-        File::open(&self.root)?.sync_all()?;
+        if let Ok(mut last) = self.last_written.lock() {
+            *last = Some(final_path);
+        }
+        // Durability is batched (see `SYNC_BATCH_ENTRIES`): a crash can
+        // lose or tear recent entries, which reads reject by digest, but
+        // never a live entry's integrity.
+        if self.unsynced.fetch_add(1, Ordering::Relaxed) + 1 >= SYNC_BATCH_ENTRIES {
+            self.sync_pending()?;
+        }
         self.set_stored((
             base_entries.saturating_add(1),
             base_bytes.saturating_add(incoming),
         ));
         self.stats.writes.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Flush the most recently written entry and the directory rename that
+    /// published it, then start a new batch. The entry digest makes a
+    /// partially durable file detectable, so a failed or skipped sync can
+    /// cost a retranslation but never trust.
+    fn sync_pending(&self) -> Result<(), CacheError> {
+        let pending = self.unsynced.swap(0, Ordering::Relaxed);
+        if pending == 0 {
+            return Ok(());
+        }
+        let last = self
+            .last_written
+            .lock()
+            .ok()
+            .and_then(|mut last| last.take());
+        if let Some(path) = last
+            && let Ok(file) = File::open(&path)
+        {
+            file.sync_all()?;
+        }
+        File::open(&self.root)?.sync_all()?;
         Ok(())
     }
 
@@ -761,6 +808,15 @@ impl PersistentTranslationCache {
             }
         }
         Ok(())
+    }
+}
+
+impl Drop for PersistentTranslationCache {
+    fn drop(&mut self) {
+        // Flush the tail of the last durability batch; a failure here can
+        // only cost a retranslation on the next run, so it is not
+        // propagated from a destructor.
+        let _ = self.sync_pending();
     }
 }
 

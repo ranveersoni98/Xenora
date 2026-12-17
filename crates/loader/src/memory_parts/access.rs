@@ -42,7 +42,6 @@ impl ResolvedPieces {
             Self::Heap(pieces) => pieces,
         }
     }
-
 }
 
 /// Whether an interpreter VA watch (`XENORA_WATCH_VA`) can possibly be
@@ -832,7 +831,8 @@ impl GuestMemory {
             && let Some((index, range)) = self.contiguous_region(address, src.len())
         {
             let region = &mut self.regions[index];
-            if region.permissions.write && !region.guard
+            if region.permissions.write
+                && !region.guard
                 && let RegionData::Dense(bytes) = &mut region.data
             {
                 bytes[range].copy_from_slice(src);
@@ -970,6 +970,32 @@ impl GuestMemory {
         };
         Some((bytes.as_ptr(), region.base, region_end))
     }
+
+    /// Writable form of [`Self::dense_read_span`]: host base pointer and
+    /// guest span of the single dense region wholly containing
+    /// `[address, address + size)`, when it is readable and writable and
+    /// not a guard region. Same borrowing rule: callers must not mutate
+    /// this `GuestMemory` while using the pointer. This is what lets a
+    /// guest synchronization word be waited on directly (Mach ULW in
+    /// `host_threads`), since the wait must name the guest word's own
+    /// host address rather than a copy.
+    pub(crate) fn dense_write_span(&self, address: u64, size: u64) -> Option<(*mut u8, u64, u64)> {
+        let end = address.checked_add(size)?;
+        let (_, region) = self.first_ending_after(address)?;
+        let region_end = region.base + region.data.len() as u64;
+        if region.guard
+            || !region.permissions.read
+            || !region.permissions.write
+            || address < region.base
+            || end > region_end
+        {
+            return None;
+        }
+        let RegionData::Dense(bytes) = &region.data else {
+            return None;
+        };
+        Some((bytes.as_ptr().cast_mut(), region.base, region_end))
+    }
 }
 
 #[cfg(test)]
@@ -1016,10 +1042,7 @@ mod alias_tests {
         let cpu_va = memory.wave48_reserve_gpu_va(0, 3 * PAGE).unwrap();
         for (i, &token) in tokens.iter().enumerate() {
             memory
-                .write_u64(
-                    SCRATCH + 0x200 + i as u64 * 8,
-                    cpu_va + i as u64 * PAGE,
-                )
+                .write_u64(SCRATCH + 0x200 + i as u64 * 8, cpu_va + i as u64 * PAGE)
                 .unwrap();
             memory
                 .write_u64(SCRATCH + 0x300 + i as u64 * 8, token)
@@ -1064,10 +1087,7 @@ mod alias_tests {
         memory
             .guest_write_u64(gpu_va + 32, 0x0123_4567_89ab_cdef)
             .unwrap();
-        assert_eq!(
-            memory.read_u64(cpu_va + 32).unwrap(),
-            0x0123_4567_89ab_cdef
-        );
+        assert_eq!(memory.read_u64(cpu_va + 32).unwrap(), 0x0123_4567_89ab_cdef);
 
         // An unaligned span crossing the 64 KiB view seam, through both
         // the contiguous fast path and the checked resolver.
@@ -1105,9 +1125,11 @@ mod alias_tests {
         // backing is admitted that way, not as sparse committed backing.
         assert!(memory.can_read(cpu_va, (3 * PAGE) as usize));
         assert!(memory.can_write(gpu_va, (3 * PAGE) as usize));
-        assert!(memory
-            .validate_access(cpu_va, (3 * PAGE) as usize, "write")
-            .is_ok());
+        assert!(
+            memory
+                .validate_access(cpu_va, (3 * PAGE) as usize, "write")
+                .is_ok()
+        );
         assert!(memory.cxxviii_is_physical_span(cpu_va, 3 * PAGE));
         assert!(memory.cxxviii_is_physical_span(gpu_va, 3 * PAGE));
         assert_eq!(memory.clxxvii_sparse_backing(cpu_va, PAGE), None);
@@ -1117,9 +1139,7 @@ mod alias_tests {
     #[test]
     fn alias_missing_window_and_past_end_do_not_invent_a_mapping() {
         let (mut memory, gpu_va, cpu_va) = aliased_memory();
-        memory
-            .write_u64(gpu_va, 0x1122_3344_5566_7788)
-            .unwrap();
+        memory.write_u64(gpu_va, 0x1122_3344_5566_7788).unwrap();
 
         // 0x600000000 below the GPU VA is where a decoder window sits
         // relative to the texture on the console in larp's trace.
@@ -1130,23 +1150,19 @@ mod alias_tests {
         assert!(memory.read_u64(missing).is_err());
         assert!(memory.write_u64(missing, 0xdead).is_err());
         assert!(memory.guest_write_u64(missing, 0xdead).is_err());
-        assert_eq!(
-            memory.read_u64(gpu_va).unwrap(),
-            0x1122_3344_5566_7788
-        );
-        assert_eq!(
-            memory.read_u64(cpu_va).unwrap(),
-            0x1122_3344_5566_7788
-        );
+        assert_eq!(memory.read_u64(gpu_va).unwrap(), 0x1122_3344_5566_7788);
+        assert_eq!(memory.read_u64(cpu_va).unwrap(), 0x1122_3344_5566_7788);
 
         // A span that runs past a window's end fails whole, leaving
         // the bytes before the end untouched at both windows.
         let sentinel = 0xaabb_ccdd_eeff_0011u64;
         memory.write_u64(cpu_va + 3 * PAGE - 8, sentinel).unwrap();
         assert!(!memory.can_write(cpu_va + 3 * PAGE - 1, 2));
-        assert!(memory
-            .write_bytes(cpu_va + 3 * PAGE - 4, &[0xff; 8])
-            .is_err());
+        assert!(
+            memory
+                .write_bytes(cpu_va + 3 * PAGE - 4, &[0xff; 8])
+                .is_err()
+        );
         assert_eq!(memory.read_u64(cpu_va + 3 * PAGE - 8).unwrap(), sentinel);
         assert_eq!(memory.read_u64(gpu_va + 3 * PAGE - 8).unwrap(), sentinel);
     }
@@ -1163,10 +1179,7 @@ mod alias_tests {
         memory
             .guest_write_u64(base + 8, 0x0123_4567_89ab_cdef)
             .unwrap();
-        assert_eq!(
-            memory.read_u64(base + 8).unwrap(),
-            0x0123_4567_89ab_cdef
-        );
+        assert_eq!(memory.read_u64(base + 8).unwrap(), 0x0123_4567_89ab_cdef);
         // Committed sparse backing is the disjoint provenance: one VA,
         // admitted by `clxxvii_sparse_backing`, not a physical span and
         // not a second window onto shared token backing.

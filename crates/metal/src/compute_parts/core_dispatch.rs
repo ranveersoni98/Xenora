@@ -816,10 +816,11 @@ impl NativeCompute {
                 key,
                 || {
                     // Singleflight leader on a library-cache miss: the actual
-                    // Metal library compile runs under the serial gate (see
-                    // `with_serial_library_compile` in archive.rs) — the
-                    // converter-analogue call stays fail-closed serial, while
-                    // cache hits and same-key followers never take the gate.
+                    // Metal library compile runs under the bounded compile
+                    // semaphore (see `with_serial_library_compile` in
+                    // archive.rs) so distinct misses can overlap up to the
+                    // permit count, while cache hits and same-key followers
+                    // never take the gate.
                     let library =
                         crate::archive::with_serial_library_compile(|| compile(source))?;
                     match self.libraries.lock() {

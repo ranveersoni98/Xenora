@@ -543,6 +543,7 @@ impl GuestMemory {
                     .write_planned(range.start, src, &plan);
             }
             crate::graphics::note_cpu_store(self, address, src.len());
+            crate::host_threads::note_guest_store(address, src.len() as u64);
             if interp_va_watch_possible() {
                 crate::dbt::watch_interp_access("store", address, src);
             }
@@ -552,8 +553,11 @@ impl GuestMemory {
         if let Err(MemoryError::UnmappedAddress(at)) = result {
             self.write_fault = Some(at);
         }
-        if result.is_ok() && interp_va_watch_possible() {
-            crate::dbt::watch_interp_access("store", address, src);
+        if result.is_ok() {
+            crate::host_threads::note_guest_store(address, src.len() as u64);
+            if interp_va_watch_possible() {
+                crate::dbt::watch_interp_access("store", address, src);
+            }
         }
         result
     }
@@ -837,6 +841,7 @@ impl GuestMemory {
             {
                 bytes[range].copy_from_slice(src);
                 crate::graphics::note_cpu_store(self, address, src.len());
+                crate::host_threads::note_guest_store(address, src.len() as u64);
                 if interp_va_watch_possible() {
                     crate::dbt::watch_interp_access("store", address, src);
                 }

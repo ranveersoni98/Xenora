@@ -3,6 +3,15 @@
 /// `HDR10_COLOUR_SPACE` (`larp-gpu/src/queue.rs`).
 pub(crate) const HDR10_COLOUR_SPACE: u32 = 12;
 
+/// `XENORA_PHOENIX_V36_8_PRESENT_RESOLVE=1`, latched: it was read twice per
+/// present (each read locks the environment and allocates).
+fn present_resolve_switch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("XENORA_PHOENIX_V36_8_PRESENT_RESOLVE").is_some_and(|v| v == "1")
+    })
+}
+
 #[link(name = "System")]
 unsafe extern "C" {
     /// CommonCrypto's SHA-256; on Apple Silicon it runs the ARMv8 SHA2
@@ -2525,8 +2534,7 @@ impl GraphicsContext {
             if resolve_hook.is_none() && query_hook.is_none() {
                 return None;
             }
-            let peek = std::env::var_os("XENORA_PHOENIX_V36_8_PRESENT_RESOLVE")
-                .is_some_and(|v| v == "1")
+            let peek = present_resolve_switch()
                 .then(|| self.phoenix_v36_8_present_source)
                 .flatten();
             let mut pre: Vec<PresentPlane> = Vec::with_capacity(planes.len());
@@ -3107,8 +3115,7 @@ impl GraphicsContext {
                 *index != base_index && !(selection_rule == "fresh-equal-area" && *index == 0)
             })
             .count();
-        let resolve_candidate = std::env::var_os("XENORA_PHOENIX_V36_8_PRESENT_RESOLVE")
-            .is_some_and(|v| v == "1")
+        let resolve_candidate = present_resolve_switch()
             .then(|| self.phoenix_v36_8_present_source.take())
             .flatten();
         if let Some((src_handle, seq)) = resolve_candidate {

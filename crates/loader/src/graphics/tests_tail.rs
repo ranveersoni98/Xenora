@@ -2261,10 +2261,9 @@ fn stencil_plane_srv_decodes_stencil_into_green_channel() {
     // The stencil-plane view decodes to RGBA8 with the stencil in the
     // green channel (component 1): (0, stencil, 0, 255) per texel.
     let bytes: [u8; 32] = [
-        0x00, 0x00, 0x80, 0x3f, 0xab, 0xa1, 0xa2, 0xa3,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff,
-        0x11, 0x22, 0x33, 0x44, 0xff, 0x00, 0x00, 0x00,
-        0xff, 0xff, 0xff, 0xff, 0x17, 0x99, 0x88, 0x77,
+        0x00, 0x00, 0x80, 0x3f, 0xab, 0xa1, 0xa2, 0xa3, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff,
+        0xff, 0x11, 0x22, 0x33, 0x44, 0xff, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x17, 0x99,
+        0x88, 0x77,
     ];
     assert_eq!(
         decode_texture(&TextureView {
@@ -2275,10 +2274,7 @@ fn stencil_plane_srv_decodes_stencil_into_green_channel() {
             content_hash: None,
         }),
         Ok(vec![
-            0, 0xab, 0, 255,
-            0, 0x00, 0, 255,
-            0, 0xff, 0, 255,
-            0, 0x17, 0, 255,
+            0, 0xab, 0, 255, 0, 0x00, 0, 255, 0, 0xff, 0, 255, 0, 0x17, 0, 255,
         ])
     );
 }
@@ -4730,8 +4726,12 @@ mod phoenix_v80_address_srv_reuse_tests {
         let mut g = GraphicsContext::new();
         let device = g.create_device().unwrap();
         let mut m = GuestMemory::new();
-        m.map_region(0x40000, 0x20000, crate::memory::MemoryPermissions::READ_WRITE)
-            .unwrap();
+        m.map_region(
+            0x40000,
+            0x20000,
+            crate::memory::MemoryPermissions::READ_WRITE,
+        )
+        .unwrap();
 
         let desc = ResourceDesc {
             dimension: ResourceDimension::Texture2D,
@@ -4769,8 +4769,12 @@ mod phoenix_v80_address_srv_reuse_tests {
 
         // A span no live resource owns still goes through the borrowed path
         // and is recorded there, which keeps the reuse from widening it.
-        m.map_region(0x100000, 0x20000, crate::memory::MemoryPermissions::READ_WRITE)
-            .unwrap();
+        m.map_region(
+            0x100000,
+            0x20000,
+            crate::memory::MemoryPermissions::READ_WRITE,
+        )
+        .unwrap();
         let heap2 = g.create_descriptor_heap(device, 0, 1, true).unwrap();
         let dest2 = g.cpu_descriptor_handle_for_heap_start(heap2).unwrap();
         g.create_address_texture_srv(
@@ -4806,8 +4810,12 @@ mod phoenix_v81_linear_borrow_tests {
         let mut g = GraphicsContext::new();
         let device = g.create_device().unwrap();
         let mut m = GuestMemory::new();
-        m.map_region(BASE, BYTES as usize, crate::memory::MemoryPermissions::READ_WRITE)
-            .unwrap();
+        m.map_region(
+            BASE,
+            BYTES as usize,
+            crate::memory::MemoryPermissions::READ_WRITE,
+        )
+        .unwrap();
 
         // One opaque pixel in the last row: a linear read must find it there.
         let last = [7u8, 8, 9, 255];
@@ -4892,8 +4900,12 @@ mod phoenix_v86_placed_over_borrow_tests {
         let mut g = GraphicsContext::new();
         let device = g.create_device().unwrap();
         let mut m = GuestMemory::new();
-        m.map_region(BASE, BYTES as usize, crate::memory::MemoryPermissions::READ_WRITE)
-            .unwrap();
+        m.map_region(
+            BASE,
+            BYTES as usize,
+            crate::memory::MemoryPermissions::READ_WRITE,
+        )
+        .unwrap();
 
         let heap = g.create_descriptor_heap(device, 0, 1, true).unwrap();
         let dest = g.cpu_descriptor_handle_for_heap_start(heap).unwrap();
@@ -5057,4 +5069,15 @@ fn queue_completion_event_rejects_unknown_queue() {
         g.set_queue_completion_event(GraphicsHandle::NULL, 0xa7c),
         Err(GraphicsError::InvalidQueueHandle)
     );
+}
+
+#[test]
+fn commoncrypto_sha256_matches_the_rustcrypto_backend() {
+    // The present-path digest must stay bit-identical while moving to
+    // Apple's hardware-accelerated implementation.
+    for len in [0usize, 1, 55, 56, 63, 64, 65, 1024, 65_537] {
+        let data: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+        let expected: [u8; 32] = sha2::Sha256::digest(&data).into();
+        assert_eq!(present_frame_sha256(&data), expected, "len={len}");
+    }
 }

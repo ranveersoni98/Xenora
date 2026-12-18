@@ -3,6 +3,26 @@
 /// `HDR10_COLOUR_SPACE` (`larp-gpu/src/queue.rs`).
 pub(crate) const HDR10_COLOUR_SPACE: u32 = 12;
 
+#[link(name = "System")]
+unsafe extern "C" {
+    /// CommonCrypto's SHA-256; on Apple Silicon it runs the ARMv8 SHA2
+    /// instructions, while the RustCrypto backend built here is software
+    /// only.
+    fn CC_SHA256(data: *const u8, len: u32, md: *mut u8) -> *mut u8;
+}
+
+/// SHA-256 of `bytes` through CommonCrypto: identical digest to
+/// `sha2::Sha256`, hardware-accelerated on Apple Silicon. Used for the
+/// per-present frame evidence, which walks a whole frame each time.
+fn present_frame_sha256(bytes: &[u8]) -> [u8; 32] {
+    let mut digest = [0u8; 32];
+    let len = u32::try_from(bytes.len()).expect("presented frame fits in u32");
+    // SAFETY: `bytes` is live for `len` bytes and `digest` is a live
+    // 32-byte buffer; CC_SHA256 reads `len` bytes and writes exactly 32.
+    unsafe { CC_SHA256(bytes.as_ptr(), len, digest.as_mut_ptr()) };
+    digest
+}
+
 /// Upper bound on planes admitted by one console present. The guest hands
 /// the display one or two planes (a scene plane plus, where its video
 /// settings ask for a user interface of its own size, a second plane its
@@ -361,9 +381,7 @@ fn present_log_once_new(key: PresentLogOnceKey) -> bool {
         std::sync::Mutex<std::collections::BTreeSet<PresentLogOnceKey>>,
     > = std::sync::OnceLock::new();
     let seen = SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeSet::new()));
-    let mut seen = seen
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut seen = seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     // Bound the log-once set: at saturation clear before inserting a
     // new key (diagnostic only; a cleared key may log once more).
     const PRESENT_LOG_ONCE_MAX_KEYS: usize = 1024;
@@ -490,11 +508,12 @@ impl PresentClearEpochTracker {
         handle: GraphicsHandle,
         clear_epoch: u64,
     ) -> bool {
-        clear_epoch > self
-            .last
-            .get(&(context, handle.to_u64()))
-            .copied()
-            .unwrap_or(0)
+        clear_epoch
+            > self
+                .last
+                .get(&(context, handle.to_u64()))
+                .copied()
+                .unwrap_or(0)
     }
 
     fn record(&mut self, context: u64, handle: GraphicsHandle, clear_epoch: u64) {
@@ -852,9 +871,8 @@ pub(crate) fn parse_guest_present_planes(
 /// [`compose_present_planes`].
 fn present_overlay_premultiplied() -> bool {
     static PREMULTIPLIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *PREMULTIPLIED.get_or_init(|| {
-        std::env::var_os("XENORA_PRESENT_PREMULTIPLIED").is_some_and(|v| v == "1")
-    })
+    *PREMULTIPLIED
+        .get_or_init(|| std::env::var_os("XENORA_PRESENT_PREMULTIPLIED").is_some_and(|v| v == "1"))
 }
 
 /// Parse a `XENORA_PHOENIX_V36_8_FRAME_CONTENT` value: only an exact
@@ -938,8 +956,14 @@ fn compose_present_planes_with_alpha_mode(
     overlays: &[(usize, usize, &[u8])],
     premultiplied: bool,
 ) -> Result<Vec<u8>, GraphicsError> {
-    compose_present_planes_owned(base_width, base_height, base.to_vec(), overlays, premultiplied)
-        .map_err(|(error, _)| error)
+    compose_present_planes_owned(
+        base_width,
+        base_height,
+        base.to_vec(),
+        overlays,
+        premultiplied,
+    )
+    .map_err(|(error, _)| error)
 }
 
 /// [`compose_present_planes_with_alpha_mode`] over an owned base buffer,
@@ -999,8 +1023,8 @@ fn compose_present_planes_owned(
                     } else {
                         (source_channel * alpha + 127) / 255
                     };
-                    let blended = weighted
-                        + (u32::from(out[dst_index + channel]) * inverse + 127) / 255;
+                    let blended =
+                        weighted + (u32::from(out[dst_index + channel]) * inverse + 127) / 255;
                     out[dst_index + channel] = blended.min(255) as u8;
                 }
                 let blended_alpha = alpha + (u32::from(out[dst_index + 3]) * inverse + 127) / 255;
@@ -1349,9 +1373,7 @@ fn present_plane_alpha_stats(pixels: &[u8]) -> Option<PresentPlaneAlphaStats> {
     if texels == 0 {
         return None;
     }
-    let stride = texels
-        .div_ceil(PRESENT_PLANE_ALPHA_MAX_SAMPLES)
-        .max(1);
+    let stride = texels.div_ceil(PRESENT_PLANE_ALPHA_MAX_SAMPLES).max(1);
     let mut amin = u8::MAX;
     let mut amax = 0u8;
     let mut sum = 0u64;
@@ -1486,9 +1508,7 @@ fn present_plane_magenta_stats(pixels: &[u8]) -> Option<PresentPlaneMagentaStats
     if texels == 0 {
         return None;
     }
-    let stride = texels
-        .div_ceil(PRESENT_PLANE_ALPHA_MAX_SAMPLES)
-        .max(1);
+    let stride = texels.div_ceil(PRESENT_PLANE_ALPHA_MAX_SAMPLES).max(1);
     let mut stats = PresentPlaneMagentaStats {
         samples: 0,
         magenta_samples: 0,
@@ -2564,8 +2584,7 @@ impl GraphicsContext {
                 if !live_guest && r.data.len() != expected {
                     let recoverable = conversion == PresentPixelConversion::Rgba8
                         && Self::resource_is_render_produced(r)
-                        && (r.draw_count_since_present > 0
-                            || r.rendered_epoch > r.presented_epoch)
+                        && (r.draw_count_since_present > 0 || r.rendered_epoch > r.presented_epoch)
                         && match self.last_presentation.lock() {
                             Ok(pres) => {
                                 pres.width == w
@@ -2674,12 +2693,16 @@ impl GraphicsContext {
             let entry = self.phoenix_v16_msaa.get(&src_handle)?;
             let fmt = u32::from_le_bytes(entry.desc.clear[..4].try_into().ok()?);
             let dst_overlap = base_res.guest_backing_addr.is_some_and(|dst_base| {
-                entry.desc.base.checked_add(entry.desc.bytes).is_some_and(|src_end| {
-                    u64::try_from(base_res.shadow_len)
-                        .ok()
-                        .and_then(|len| dst_base.checked_add(len))
-                        .is_some_and(|dst_end| entry.desc.base < dst_end && dst_base < src_end)
-                })
+                entry
+                    .desc
+                    .base
+                    .checked_add(entry.desc.bytes)
+                    .is_some_and(|src_end| {
+                        u64::try_from(base_res.shadow_len)
+                            .ok()
+                            .and_then(|len| dst_base.checked_add(len))
+                            .is_some_and(|dst_end| entry.desc.base < dst_end && dst_base < src_end)
+                    })
             });
             let valid = seq != 0
                 && seq == entry.phoenix_v36_8_draw_seq
@@ -2921,7 +2944,10 @@ impl GraphicsContext {
             } else {
                 (0, false, 0)
             };
-            let first_texel: [u8; 4] = pixels.get(..4).and_then(|p| p.try_into().ok()).unwrap_or_default();
+            let first_texel: [u8; 4] = pixels
+                .get(..4)
+                .and_then(|p| p.try_into().ok())
+                .unwrap_or_default();
             // Which byte source this snapshot was converted from, named
             // on the sampled per-plane line so a black snapshot can be
             // told apart by origin (host shadow after a draw commit,
@@ -2985,9 +3011,7 @@ impl GraphicsContext {
         let drawn: Vec<bool> = snapshots
             .iter()
             .map(|s| {
-                s.rendered_epoch > 0
-                    || s.draws > 0
-                    || s.guest_write_epoch > s.presented_guest_epoch
+                s.rendered_epoch > 0 || s.draws > 0 || s.guest_write_epoch > s.presented_guest_epoch
             })
             .collect();
         // Rule 3b evidence: a plane is fresh when it drew since the
@@ -3094,8 +3118,7 @@ impl GraphicsContext {
                 if submit_sync_log_sample(&PRESENT_RESOLVE_REJECT_LOG_COUNT).is_some() {
                     eprintln!(
                         "[PHOENIX-V36.8-PRESENT-RESOLVE-REJECT] dst={:?} src={src_handle:?} draw_seq={seq} reason={}; presenting planes as-is (association consumed)",
-                        snapshots[base_index].handle,
-                        "queue busy or work in flight"
+                        snapshots[base_index].handle, "queue busy or work in flight"
                     );
                 }
             } else {
@@ -3221,17 +3244,16 @@ impl GraphicsContext {
                             // downstream CPU byte copy; any refusal
                             // falls through to the pixel readback below
                             // unchanged.
-                            let texture_hook =
-                                if effective_overlay_count == 0
-                                    && matches!(
-                                        self.present_sequence.checked_add(1),
-                                        Some(next)
-                                            if present_texture_bypass_sequence(next)
-                                    ) {
-                                    present_resolve_texture_hook()
-                                } else {
-                                    None
-                                };
+                            let texture_hook = if effective_overlay_count == 0
+                                && matches!(
+                                    self.present_sequence.checked_add(1),
+                                    Some(next)
+                                        if present_texture_bypass_sequence(next)
+                                ) {
+                                present_resolve_texture_hook()
+                            } else {
+                                None
+                            };
                             if let Some(hook) = texture_hook
                                 && match hook(
                                     &token,
@@ -3401,10 +3423,7 @@ impl GraphicsContext {
         // same conversion admission would have used, including
         // dropped-shadow recovery and shadow refill.
         for (index, snapshot) in snapshots.iter_mut().enumerate() {
-            if !snapshot.deferred_pixels
-                || snapshot.texture_routed
-                || !snapshot.pixels.is_empty()
-            {
+            if !snapshot.deferred_pixels || snapshot.texture_routed || !snapshot.pixels.is_empty() {
                 continue;
             }
             let certain =
@@ -3604,8 +3623,7 @@ impl GraphicsContext {
                         && r.rendered_epoch > r.presented_epoch
                         && r.last_submitted_ns <= r.last_gpu_completed_ns
                         && r.last_gpu_completed_ns <= now)
-                        || (live_now
-                            && r.guest_write_epoch > r.presented_guest_epoch);
+                        || (live_now && r.guest_write_epoch > r.presented_guest_epoch);
                     if frame_content_sampled {
                         (
                             snapshot.content_hash,
@@ -3690,9 +3708,7 @@ impl GraphicsContext {
                 .count();
             let fallback_context = format!(
                 "base_handle={:?} base_guest={} overlays={}",
-                snapshots[base_index].handle,
-                guest_indices[base_index],
-                overlay_count
+                snapshots[base_index].handle, guest_indices[base_index], overlay_count
             );
             // Take the base snapshot's allocation as the compose output
             // (taken before the overlay slices are collected, which
@@ -3793,7 +3809,9 @@ impl GraphicsContext {
                         snapshot.content_varied,
                         snapshot.content_nonblack,
                         snapshot.first_texel,
-                        plane_levels.get(index).map_or(0, |level| level.2.unwrap_or(0)),
+                        plane_levels
+                            .get(index)
+                            .map_or(0, |level| level.2.unwrap_or(0)),
                         snapshot.source,
                     );
                     if epoch_state == "stale-repeat" {
@@ -3989,9 +4007,7 @@ impl GraphicsContext {
         // explicit `XENORA_PRESENT_SHA256=0` skips the full-frame walk
         // and leaves the stored digest zero.
         let digest: [u8; 32] = if present_swapchain_sha256_enabled() {
-            let mut hasher = Sha256::new();
-            hasher.update(&pixels);
-            hasher.finalize().into()
+            present_frame_sha256(&pixels)
         } else {
             [0; 32]
         };
@@ -4403,7 +4419,12 @@ mod multiplane_present_tests {
         let straight: Vec<u8> = [200, 100, 50, 128].repeat(4);
         let straight = present_plane_alpha_stats(&straight).unwrap();
         assert_eq!(
-            (straight.amin, straight.amax, straight.amean, straight.samples),
+            (
+                straight.amin,
+                straight.amax,
+                straight.amean,
+                straight.samples
+            ),
             (128, 128, 128, 4)
         );
         assert_eq!(straight.premultiplied_hint, "likely-straight");
@@ -4433,7 +4454,10 @@ mod multiplane_present_tests {
 
         // Mixed alphas still report the sampled range and mean.
         let mixed = present_plane_alpha_stats(&[255, 255, 255, 128, 0, 0, 0, 0]).unwrap();
-        assert_eq!((mixed.amin, mixed.amax, mixed.amean, mixed.samples), (0, 128, 64, 2));
+        assert_eq!(
+            (mixed.amin, mixed.amax, mixed.amean, mixed.samples),
+            (0, 128, 64, 2)
+        );
         assert_eq!(present_plane_alpha_stats(&[]), None);
         assert_eq!(present_plane_alpha_stats(&[1, 2, 3]), None);
 
@@ -4477,7 +4501,10 @@ mod multiplane_present_tests {
         );
         assert!(present_plane_is_magenta(&sentinel));
         let line = format_present_plane_magenta(GraphicsHandle::NULL, &sentinel);
-        assert!(line.starts_with("[PHOENIX-PLANE-MAGENTA] handle="), "{line}");
+        assert!(
+            line.starts_with("[PHOENIX-PLANE-MAGENTA] handle="),
+            "{line}"
+        );
         assert!(line.contains("exact_permille=1000"), "{line}");
         assert!(line.contains("mean_magenta_rgb=(255,0,255)"), "{line}");
 
@@ -4485,10 +4512,7 @@ mod multiplane_present_tests {
         // exact-sentinel texel — the distinction the line exists for.
         let tint: Vec<u8> = [92, 3, 102, 255].repeat(8);
         let tint = present_plane_magenta_stats(&tint).unwrap();
-        assert_eq!(
-            (tint.magenta_samples, tint.exact_sentinel_samples),
-            (8, 0)
-        );
+        assert_eq!((tint.magenta_samples, tint.exact_sentinel_samples), (8, 0));
         assert!(present_plane_is_magenta(&tint));
 
         // Ordinary green foliage and a lone magenta texel do not trip it.
@@ -4496,8 +4520,7 @@ mod multiplane_present_tests {
         let foliage = present_plane_magenta_stats(&foliage).unwrap();
         assert_eq!(foliage.magenta_samples, 0);
         assert!(!present_plane_is_magenta(&foliage));
-        let sparse = present_plane_magenta_stats(&[255, 0, 255, 255, 40, 120, 40, 255])
-            .unwrap();
+        let sparse = present_plane_magenta_stats(&[255, 0, 255, 255, 40, 120, 40, 255]).unwrap();
         assert!(!present_plane_is_magenta(&sparse));
         assert_eq!(present_plane_magenta_stats(&[]), None);
 
@@ -5353,7 +5376,10 @@ mod multiplane_present_tests {
         let (_, varied, nonblack) = present_plane_content_stats(&black);
         assert!(!varied);
         assert_eq!(nonblack, 0);
-        assert_eq!(present_plane_content_stats(&[]), (0xcbf29ce484222325, false, 0));
+        assert_eq!(
+            present_plane_content_stats(&[]),
+            (0xcbf29ce484222325, false, 0)
+        );
     }
 
     #[test]
@@ -5975,16 +6001,10 @@ mod multiplane_present_tests {
         assert!(present_pixel_conversion(None, 0).is_err());
         assert!(present_pixel_conversion(Some(TextureFormat::Bc1Unorm), 71).is_err());
         // BC3/BC7 refuse by name, not by the generic wildcard message.
-        for (format, dxgi) in [
-            (TextureFormat::Bc3Unorm, 77),
-            (TextureFormat::Bc7Unorm, 98),
-        ] {
+        for (format, dxgi) in [(TextureFormat::Bc3Unorm, 77), (TextureFormat::Bc7Unorm, 98)] {
             let reason = present_pixel_conversion(Some(format), dxgi).unwrap_err();
             assert!(reason.contains("not a presentable plane"), "{reason}");
-            assert_eq!(
-                present_pixel_conversion(None, dxgi).unwrap_err(),
-                reason
-            );
+            assert_eq!(present_pixel_conversion(None, dxgi).unwrap_err(), reason);
         }
         assert!(present_pixel_conversion(Some(TextureFormat::Rgba16Unorm), 11).is_err());
         assert!(present_pixel_conversion(Some(t), 10).is_err());
@@ -6051,7 +6071,10 @@ mod multiplane_present_tests {
             convert_present_plane_pixels_owned(C::Rgba8, vec![1, 2, 3, 4], 1, 1).unwrap(),
             vec![1, 2, 3, 4]
         );
-        assert_eq!(convert_present_plane_pixels_owned(C::Rgba8, vec![0; 8], 1, 1), None);
+        assert_eq!(
+            convert_present_plane_pixels_owned(C::Rgba8, vec![0; 8], 1, 1),
+            None
+        );
         assert_eq!(
             convert_present_plane_pixels_owned(C::Bgra8, vec![30, 20, 10, 255], 1, 1).unwrap(),
             vec![10, 20, 30, 255]
@@ -6322,14 +6345,20 @@ mod multiplane_present_tests {
         // with guest plane 0 absent there is no base at all — the
         // caller drops the present instead of promoting a later plane.
         assert_eq!(
-            select_present_base_plane_with_rule(&hdr, &[4, 64], &[true, true], &[], false, true, None),
+            select_present_base_plane_with_rule(
+                &hdr,
+                &[4, 64],
+                &[true, true],
+                &[],
+                false,
+                true,
+                None
+            ),
             Some((0, "bottom-first"))
         );
         let without_guest0 = [plane(1, 0), plane(2, HDR10_COLOUR_SPACE)];
         assert_eq!(
-            select_present_base_plane_with_rule(
-                &without_guest0, &[], &[], &[], false, true, None
-            ),
+            select_present_base_plane_with_rule(&without_guest0, &[], &[], &[], false, true, None),
             None
         );
         // The env override still wins over bottom-first when it names a
@@ -6347,13 +6376,29 @@ mod multiplane_present_tests {
         // Two planes with guest plane 0 smaller: the Series S default
         // is bottom-first (`series-s-2plane`), not largest-drawn.
         assert_eq!(
-            select_present_base_plane_with_rule(&sdr, &[4, 16], &[false, true], &[], false, false, None),
+            select_present_base_plane_with_rule(
+                &sdr,
+                &[4, 16],
+                &[false, true],
+                &[],
+                false,
+                false,
+                None
+            ),
             Some((0, "series-s-2plane"))
         );
         // HDR10 keeps precedence over the Series S shape: colour space
         // plus a resource list explicitly encodes the scene base.
         assert_eq!(
-            select_present_base_plane_with_rule(&hdr, &[4, 16], &[true, true], &[], false, false, None),
+            select_present_base_plane_with_rule(
+                &hdr,
+                &[4, 16],
+                &[true, true],
+                &[],
+                false,
+                false,
+                None
+            ),
             Some((1, "hdr10"))
         );
         // Without guest plane 0 admitted there is no Series S shape;

@@ -81,20 +81,20 @@ impl Tm {
     }
 
     fn read(memory: &GuestMemory, address: u64) -> Result<Self, crate::memory::MemoryError> {
-        let mut fields = [0i32; 9];
-        for (index, field) in fields.iter_mut().enumerate() {
-            *field = memory.read_u32(address + 4 * index as u64)? as i32;
-        }
+        // One 36-byte read resolves the region once for all nine fields;
+        // the per-field reads repeated that resolution nine times.
+        let mut raw = [0u8; 36];
+        memory.read_bytes(address, &mut raw)?;
         Ok(Self {
-            sec: fields[0],
-            min: fields[1],
-            hour: fields[2],
-            mday: fields[3],
-            mon: fields[4],
-            year: fields[5],
-            wday: fields[6],
-            yday: fields[7],
-            isdst: fields[8],
+            sec: tm_field(&raw, 0),
+            min: tm_field(&raw, 1),
+            hour: tm_field(&raw, 2),
+            mday: tm_field(&raw, 3),
+            mon: tm_field(&raw, 4),
+            year: tm_field(&raw, 5),
+            wday: tm_field(&raw, 6),
+            yday: tm_field(&raw, 7),
+            isdst: tm_field(&raw, 8),
         })
     }
 
@@ -103,16 +103,15 @@ impl Tm {
         memory: &mut GuestMemory,
         address: u64,
     ) -> Result<(), crate::memory::MemoryError> {
-        for (index, field) in [
+        let fields = [
             self.sec, self.min, self.hour, self.mday, self.mon, self.year, self.wday, self.yday,
             self.isdst,
-        ]
-        .iter()
-        .enumerate()
-        {
-            memory.write_u32(address + 4 * index as u64, *field as u32)?;
+        ];
+        let mut raw = [0u8; 36];
+        for (index, field) in fields.iter().enumerate() {
+            raw[4 * index..4 * index + 4].copy_from_slice(&field.to_le_bytes());
         }
-        Ok(())
+        memory.write_bytes(address, &raw)
     }
 
     fn can_format(&self) -> bool {
@@ -138,6 +137,15 @@ impl Tm {
             + i64::from(self.min) * 60
             + i64::from(self.sec)
     }
+}
+
+/// One `int` field of a serialized `struct tm`.
+fn tm_field(raw: &[u8; 36], index: usize) -> i32 {
+    i32::from_le_bytes(
+        raw[4 * index..4 * index + 4]
+            .try_into()
+            .expect("four-byte tm field"),
+    )
 }
 
 /// Days since 1970-01-01 of `year-month-day` in the proleptic Gregorian
@@ -225,12 +233,35 @@ const MONTHS_LONG: [&str; 12] = [
     "December",
 ];
 
+/// The fixed 25-byte body of `asctime`: 24 characters plus the newline.
+/// The 26th byte of the documented buffer is the terminator.
+#[derive(Default)]
+struct AsciiBody {
+    bytes: [u8; 25],
+    len: usize,
+}
+
+impl std::fmt::Write for AsciiBody {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        let end = self.len.checked_add(text.len()).ok_or(std::fmt::Error)?;
+        let destination = self.bytes.get_mut(self.len..end).ok_or(std::fmt::Error)?;
+        destination.copy_from_slice(text.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
 /// The shape `asctime` writes: `Www Mmm dd hh:mm:ss yyyy` and a newline,
-/// 24 characters, with the day of the month padded with a space.
-fn ascii_time(tm: &Tm) -> Option<Vec<u8>> {
+/// 24 characters, with the day of the month padded with a space. The
+/// result is the full 26-byte documented buffer, or `None` when the text
+/// (a year wider than four digits, say) does not fit it.
+fn ascii_time(tm: &Tm) -> Option<[u8; 26]> {
     let weekday = usize::try_from(tm.wday).ok().filter(|day| *day < 7)?;
     let month = usize::try_from(tm.mon).ok().filter(|month| *month < 12)?;
-    let text = format!(
+    let mut body = AsciiBody::default();
+    use std::fmt::Write as _;
+    write!(
+        body,
         "{} {} {:2} {:02}:{:02}:{:02} {}\n",
         WEEKDAYS[weekday],
         MONTHS[month],
@@ -239,10 +270,11 @@ fn ascii_time(tm: &Tm) -> Option<Vec<u8>> {
         tm.min,
         tm.sec,
         tm.year + 1900,
-    );
-    let mut bytes = text.into_bytes();
-    bytes.push(0);
-    Some(bytes)
+    )
+    .ok()?;
+    let mut text = [0u8; 26];
+    text[..body.len].copy_from_slice(&body.bytes[..body.len]);
+    Some(text)
 }
 
 /// The CRT time conversion buffers. The broken-down time is shared by
@@ -564,7 +596,6 @@ pub(super) fn format_wide_time(
     }
 
     let mut wide = Vec::with_capacity(units.len());
-    let mut text = String::new();
     let mut units = units.into_iter();
     while let Some(unit) = units.next() {
         if unit != u16::from(b'%') {
@@ -579,11 +610,9 @@ pub(super) fn format_wide_time(
         let Some(conversion) = conversion.and_then(|unit| u8::try_from(unit).ok()) else {
             return Ok(None);
         };
-        if !append_strftime_conversion(&mut text, conversion, alternate, &tm) {
+        if !append_strftime_conversion(&mut WideText(&mut wide), conversion, alternate, &tm) {
             return Ok(None);
         }
-        wide.extend(text.encode_utf16());
-        text.clear();
     }
 
     let length = wide.len() as u64;
@@ -599,10 +628,31 @@ pub(super) fn format_wide_time(
     Ok(Some(length))
 }
 
+/// A `fmt::Write` sink appending C-locale text to a narrow byte buffer, so
+/// conversions format in place instead of through a temporary `String`.
+struct ByteText<'a>(&'a mut Vec<u8>);
+
+impl std::fmt::Write for ByteText<'_> {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.0.extend_from_slice(text.as_bytes());
+        Ok(())
+    }
+}
+
+/// The wide counterpart: conversion text is ASCII, but encode it as UTF-16
+/// so a future non-ASCII conversion stays correct.
+struct WideText<'a>(&'a mut Vec<u16>);
+
+impl std::fmt::Write for WideText<'_> {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.0.extend(text.encode_utf16());
+        Ok(())
+    }
+}
+
 /// Renders the strftime conversions without recoding literal format bytes.
 fn render_strftime(format: &[u8], tm: &Tm) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(format.len());
-    let mut out = String::new();
     let mut index = 0;
     while index < format.len() {
         if format[index] != b'%' {
@@ -619,11 +669,12 @@ fn render_strftime(format: &[u8], tm: &Tm) -> Vec<u8> {
         index += usize::from(alternate);
         if let Some(&conversion) = format.get(index) {
             index += 1;
-            if append_strftime_conversion(&mut out, conversion, alternate, tm) {
-                bytes.extend_from_slice(out.as_bytes());
-                out.clear();
+            let checkpoint = bytes.len();
+            if append_strftime_conversion(&mut ByteText(&mut bytes), conversion, alternate, tm) {
                 continue;
             }
+            // A failed conversion is copied verbatim; drop any partial text.
+            bytes.truncate(checkpoint);
         }
         bytes.extend_from_slice(&format[start..index]);
     }
@@ -631,7 +682,12 @@ fn render_strftime(format: &[u8], tm: &Tm) -> Vec<u8> {
 }
 
 /// Appends one of the supported synthetic C-locale calendar conversions.
-fn append_strftime_conversion(out: &mut String, conversion: u8, alternate: bool, tm: &Tm) -> bool {
+fn append_strftime_conversion(
+    out: &mut impl std::fmt::Write,
+    conversion: u8,
+    alternate: bool,
+    tm: &Tm,
+) -> bool {
     // The supported Microsoft # forms either drop leading padding or use
     // the ordinary representation. Long dates need a different layout.
     if alternate
@@ -690,59 +746,62 @@ fn append_strftime_conversion(out: &mut String, conversion: u8, alternate: bool,
     };
     let period = if tm.hour < 12 { "AM" } else { "PM" };
     match conversion {
-        b'a' => out.push_str(WEEKDAYS[weekday]),
-        b'A' => out.push_str(WEEKDAYS_LONG[weekday]),
-        b'b' | b'h' => out.push_str(MONTHS[month]),
-        b'B' => out.push_str(MONTHS_LONG[month]),
-        b'C' => out.push_str(&format!("{:02}", year / 100)),
-        b'c' => out.push_str(&format!(
+        b'a' => out.write_str(WEEKDAYS[weekday]),
+        b'A' => out.write_str(WEEKDAYS_LONG[weekday]),
+        b'b' | b'h' => out.write_str(MONTHS[month]),
+        b'B' => out.write_str(MONTHS_LONG[month]),
+        b'C' => write!(out, "{:02}", year / 100),
+        b'c' => write!(
+            out,
             "{} {} {:2} {:02}:{:02}:{:02} {}",
             WEEKDAYS[weekday], MONTHS[month], tm.mday, tm.hour, tm.min, tm.sec, year
-        )),
-        b'd' => out.push_str(&format!("{:0width$}", tm.mday)),
-        b'e' => out.push_str(&format!("{:width$}", tm.mday)),
-        b'F' => out.push_str(&format!("{year}-{:02}-{:02}", tm.mon + 1, tm.mday)),
+        ),
+        b'd' => write!(out, "{:0width$}", tm.mday),
+        b'e' => write!(out, "{:width$}", tm.mday),
+        b'F' => write!(out, "{year}-{:02}-{:02}", tm.mon + 1, tm.mday),
         b'G' | b'g' | b'V' => {
             let (iso_year, iso_week) = iso_week_date(tm);
             match conversion {
-                b'G' => out.push_str(&format!("{iso_year:04}")),
-                b'g' => out.push_str(&format!("{:02}", iso_year.rem_euclid(100))),
-                _ => out.push_str(&format!("{iso_week:0width$}")),
+                b'G' => write!(out, "{iso_year:04}"),
+                b'g' => write!(out, "{:02}", iso_year.rem_euclid(100)),
+                _ => write!(out, "{iso_week:0width$}"),
             }
         }
-        b'H' => out.push_str(&format!("{:0width$}", tm.hour)),
-        b'I' => out.push_str(&format!("{hour_12:0width$}")),
-        b'j' => out.push_str(&format!("{:0day_of_year_width$}", tm.yday + 1)),
-        b'm' => out.push_str(&format!("{:0width$}", tm.mon + 1)),
-        b'M' => out.push_str(&format!("{:0width$}", tm.min)),
-        b'p' => out.push_str(period),
-        b'r' => out.push_str(&format!(
+        b'H' => write!(out, "{:0width$}", tm.hour),
+        b'I' => write!(out, "{hour_12:0width$}"),
+        b'j' => write!(out, "{:0day_of_year_width$}", tm.yday + 1),
+        b'm' => write!(out, "{:0width$}", tm.mon + 1),
+        b'M' => write!(out, "{:0width$}", tm.min),
+        b'p' => out.write_str(period),
+        b'r' => write!(
+            out,
             "{hour_12:0width$}:{:02}:{:02} {period}",
             tm.min, tm.sec
-        )),
-        b'R' => out.push_str(&format!("{:0width$}:{:02}", tm.hour, tm.min)),
-        b'S' => out.push_str(&format!("{:0width$}", tm.sec)),
-        b'U' => out.push_str(&format!("{:0width$}", week_of_year(tm, 0))),
-        b'u' => out.push_str(&format!("{}", iso_weekday(tm))),
-        b'w' => out.push_str(&format!("{weekday}")),
-        b'W' => out.push_str(&format!("{:0width$}", week_of_year(tm, 1))),
-        b'D' | b'x' => out.push_str(&format!(
+        ),
+        b'R' => write!(out, "{:0width$}:{:02}", tm.hour, tm.min),
+        b'S' => write!(out, "{:0width$}", tm.sec),
+        b'U' => write!(out, "{:0width$}", week_of_year(tm, 0)),
+        b'u' => write!(out, "{}", iso_weekday(tm)),
+        b'w' => write!(out, "{weekday}"),
+        b'W' => write!(out, "{:0width$}", week_of_year(tm, 1)),
+        b'D' | b'x' => write!(
+            out,
             "{:0width$}/{:02}/{:02}",
             tm.mon + 1,
             tm.mday,
             year % 100
-        )),
-        b'T' | b'X' => out.push_str(&format!("{:0width$}:{:02}:{:02}", tm.hour, tm.min, tm.sec)),
-        b'y' => out.push_str(&format!("{:0width$}", year % 100)),
-        b'Y' => out.push_str(&format!("{year}")),
-        b'z' => out.push_str("+0000"),
-        b'Z' => out.push_str("UTC"),
-        b'n' => out.push('\n'),
-        b't' => out.push('\t'),
-        b'%' => out.push('%'),
+        ),
+        b'T' | b'X' => write!(out, "{:0width$}:{:02}:{:02}", tm.hour, tm.min, tm.sec),
+        b'y' => write!(out, "{:0width$}", year % 100),
+        b'Y' => write!(out, "{year}"),
+        b'z' => out.write_str("+0000"),
+        b'Z' => out.write_str("UTC"),
+        b'n' => out.write_char('\n'),
+        b't' => out.write_char('\t'),
+        b'%' => out.write_char('%'),
         _ => return false,
     }
-    true
+    .is_ok()
 }
 
 fn iso_weekday(tm: &Tm) -> i64 {

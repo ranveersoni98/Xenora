@@ -398,6 +398,28 @@ mod tests {
         };
         measure("is_service_trampoline, ordinary guest code", &mut miss);
     }
+
+    #[test]
+    fn park_trace_specs_parse_and_reject() {
+        assert_eq!(
+            parse_park_trace(Some("0x614f00000"), None, None),
+            Some((0x614f_00000, 4, Vec::new()))
+        );
+        assert_eq!(
+            parse_park_trace(
+                Some("614F00000"),
+                Some("3"),
+                Some("0x156e04e00, 0x1571c0f10")
+            ),
+            Some((0x614f_00000, 3, vec![0x156e04e00, 0x1571c0f10]))
+        );
+        assert_eq!(parse_park_trace(None, Some("3"), None), None);
+        assert_eq!(parse_park_trace(Some("not-hex"), None, None), None);
+        assert_eq!(
+            parse_park_trace(Some("0x10"), Some("nope"), Some("zz,0x20")),
+            Some((0x10, 4, vec![0x20]))
+        );
+    }
 }
 
 #[cfg(test)]

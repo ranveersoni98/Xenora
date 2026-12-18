@@ -28,6 +28,137 @@ fn service_trace_sampled(service_idx: usize) -> bool {
     *count <= 200 || *count % 10_000 == 0
 }
 
+/// Bounded park trace: `XENORA_PARK_TRACE_TEB=<hex guest TEB>` logs the
+/// first `XENORA_PARK_TRACE_MAX` (default 4) wait-service calls made by
+/// that guest thread - registers, the top of its guest stack, and the
+/// first 16 bytes at every stack word that resolves in guest memory - so
+/// the futex object and its packed lock word behind a parked waiter can be
+/// read from the log. Diagnostic only; off unless the TEB is set.
+struct ParkTrace {
+    teb: u64,
+    max: usize,
+    /// Extra guest addresses whose first 16 bytes are logged with each
+    /// record (`XENORA_PARK_TRACE_ADDR`, comma-separated hex), e.g. a known
+    /// critical section or futex object.
+    extra: Vec<u64>,
+    seen: std::sync::atomic::AtomicUsize,
+}
+
+fn parse_hex(value: &str) -> Option<u64> {
+    let hex = value
+        .trim()
+        .trim_start_matches("0x")
+        .trim_start_matches("0X");
+    u64::from_str_radix(hex, 16).ok()
+}
+
+/// Parse the three park-trace settings: the traced TEB (hex, required),
+/// the record cap (decimal, default 4) and extra addresses to dereference
+/// (comma-separated hex). Pure, so the env plumbing stays testable.
+fn parse_park_trace(
+    teb: Option<&str>,
+    max: Option<&str>,
+    extra: Option<&str>,
+) -> Option<(u64, usize, Vec<u64>)> {
+    let teb = parse_hex(teb?)?;
+    let max = max.and_then(|value| value.parse().ok()).unwrap_or(4);
+    let extra = extra
+        .map(|spec| spec.split(',').filter_map(parse_hex).collect())
+        .unwrap_or_default();
+    Some((teb, max, extra))
+}
+
+fn park_trace() -> Option<&'static ParkTrace> {
+    static TRACE: std::sync::OnceLock<Option<ParkTrace>> = std::sync::OnceLock::new();
+    TRACE
+        .get_or_init(|| {
+            let teb = std::env::var("XENORA_PARK_TRACE_TEB").ok();
+            let max = std::env::var("XENORA_PARK_TRACE_MAX").ok();
+            let extra = std::env::var("XENORA_PARK_TRACE_ADDR").ok();
+            let (teb, max, extra) =
+                parse_park_trace(teb.as_deref(), max.as_deref(), extra.as_deref())?;
+            Some(ParkTrace {
+                teb,
+                max,
+                extra,
+                seen: std::sync::atomic::AtomicUsize::new(0),
+            })
+        })
+        .as_ref()
+}
+
+/// One `[park-trace]` record per wait call of the traced TEB, up to the cap.
+fn log_park_trace(cpu: &CpuState, memory: &GuestMemory, descriptor: &ServiceDescriptor) {
+    let Some(trace) = park_trace() else {
+        return;
+    };
+    if cpu.gs_base != trace.teb
+        || !(descriptor.symbol.starts_with("WaitFor") || descriptor.symbol == "Sleep")
+    {
+        return;
+    }
+    let n = trace
+        .seen
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        + 1;
+    if n > trace.max {
+        return;
+    }
+    let rsp = cpu.get(Register::Rsp);
+    let mut registers = Vec::with_capacity(16);
+    for index in 0..16u8 {
+        let register = Register::from_index(index);
+        registers.push(cpu.get(register));
+    }
+    let names = [
+        "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12",
+        "r13", "r14", "r15",
+    ];
+    let registers_line: Vec<String> = names
+        .iter()
+        .zip(&registers)
+        .map(|(name, value)| format!("{name}={value:#x}"))
+        .collect();
+    eprintln!(
+        "[park-trace] n={n} service={}!{} teb={:#x} rip={:#x}",
+        descriptor.module, descriptor.symbol, cpu.gs_base, cpu.rip,
+    );
+    eprintln!("[park-trace] regs: {}", registers_line.join(" "));
+    let mut stack = [0u64; 40];
+    let mut words = 0;
+    for (index, word) in stack.iter_mut().enumerate() {
+        let Some(address) = rsp.checked_add(8 * index as u64) else {
+            break;
+        };
+        let Ok(value) = memory.read_u64(address) else {
+            break;
+        };
+        *word = value;
+        words += 1;
+    }
+    let stack_line: Vec<String> = stack[..words]
+        .iter()
+        .map(|word| format!("{word:016x}"))
+        .collect();
+    eprintln!("[park-trace] stack: {}", stack_line.join(" "));
+    let mut seen = std::collections::BTreeSet::new();
+    let candidates = registers
+        .iter()
+        .copied()
+        .chain(std::iter::once(cpu.gs_base))
+        .chain(trace.extra.iter().copied())
+        .chain(stack[..words].iter().copied())
+        .filter(|address| *address >= 0x10000 && seen.insert(*address));
+    for address in candidates {
+        let mut bytes = [0u8; 16];
+        if memory.read_bytes(address, &mut bytes).is_ok() {
+            let low = u64::from_le_bytes(bytes[..8].try_into().expect("eight bytes"));
+            let high = u64::from_le_bytes(bytes[8..].try_into().expect("eight bytes"));
+            eprintln!("[park-trace] mem@{address:#x}: w0={low:#x} w1={high:#x}");
+        }
+    }
+}
+
 /// The `[fe-fault]` line naming the Xenora service behind an
 /// `IllegalInstruction(0xFE)` trap, or `None` for any other outcome. Both
 /// dispatch paths (traced and untraced) emit it through
@@ -285,6 +416,7 @@ impl ImportRegistry {
             .or_else(|| self.dynamic_trampolines.get(rip))
             .ok_or(ExitReason::IllegalInstruction(0xFF))?;
         let descriptor = &self.handlers[service_idx];
+        log_park_trace(cpu, memory, descriptor);
 
         let (service_trace, graphics_trace) = dispatch_trace_enabled();
         let cxciii_trace = graphics_trace

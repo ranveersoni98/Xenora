@@ -280,6 +280,106 @@ fn known_view_format(format: u32) -> bool {
     matches!(format, 0 | 40 | 45 | 91) || TextureFormat::from_dxgi(format).is_some()
 }
 
+/// The typed identity of one guest texture format on the typed-metadata SRV
+/// path (PHOENIX_NATIVE_BATCH_V9).
+///
+/// `Named` is the `TextureFormat` variant the table in
+/// `graphics/handles.rs` assigns to this DXGI code, so element and level
+/// sizes are table facts rather than guesses. `Unnamed` is a format the
+/// guest used but the table cannot name: no typed descriptor recorded for it
+/// could ever be sampled, so the view is refused with this name instead of
+/// installing an unexecutable descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TypedSrvFormat {
+    Named(TextureFormat),
+    Unnamed(&'static str),
+}
+
+fn typed_srv_format(format: u32) -> TypedSrvFormat {
+    match TextureFormat::from_dxgi(format) {
+        Some(named) => TypedSrvFormat::Named(named),
+        None => TypedSrvFormat::Unnamed(guest_format_name(format)),
+    }
+}
+
+/// DXGI names for the format codes this file's admissions mention by
+/// number. Only names already stated elsewhere in the repository are
+/// listed; an unlisted code is reported as `unnamed` rather than guessed.
+fn guest_format_name(format: u32) -> &'static str {
+    match format {
+        28 => "R8G8B8A8_UNORM",
+        29 => "R8G8B8A8_UNORM_SRGB",
+        30 => "R8G8B8A8_UINT",
+        41 => "R32_FLOAT",
+        42 => "R32_UINT",
+        43 => "R32_SINT",
+        61 => "R8_UNORM",
+        87 => "B8G8R8A8_UNORM",
+        91 => "B8G8R8A8_UNORM_SRGB",
+        _ => "unnamed",
+    }
+}
+
+/// Routing of the sampled-texture SRV format word (PHOENIX_NATIVE_BATCH_V9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextureSrvRoute {
+    /// The existing borrowed-texture path executes this format.
+    Executable(TextureFormat),
+    /// Exact typed identity as descriptor metadata only: the sampler path
+    /// for this format is not implemented, so the descriptor records the
+    /// format and span without claiming execution.
+    TypedMetadata(TextureFormat),
+    /// No `TextureFormat` variant exists; refuse by name rather than record
+    /// a descriptor that can never be sampled.
+    Refused(&'static str),
+}
+
+fn texture_srv_route(format: u32, volume: bool) -> Option<TextureSrvRoute> {
+    match format {
+        28 if volume => Some(TextureSrvRoute::TypedMetadata(TextureFormat::Rgba8Unorm)),
+        61 => Some(TextureSrvRoute::Executable(TextureFormat::R8Unorm)),
+        28 => Some(TextureSrvRoute::Executable(TextureFormat::Rgba8Unorm)),
+        // The observed typed formats are decided by the TextureFormat
+        // table, not by a second hand-written list: a named format keeps
+        // exact typed metadata, an unnamed one is refused by name.
+        29 | 30 | 41 | 42 | 43 | 87 | 91 => Some(match typed_srv_format(format) {
+            TypedSrvFormat::Named(named) => TextureSrvRoute::TypedMetadata(named),
+            TypedSrvFormat::Unnamed(name) => TextureSrvRoute::Refused(name),
+        }),
+        _ => None,
+    }
+}
+
+/// Byte span `(offset, length)` of `mip_count` levels starting at
+/// `first_mip` on a `width` x `height` surface of `format`, read from the
+/// `TextureFormat` level table. Levels past 1x1 keep the 1x1 extent, as
+/// `TextureFormat::level_extent` does; the shift domain is bounded so a
+/// guest-supplied mip number can never overflow a shift. `None` on a zero
+/// extent or count, a level beyond the shift domain, or arithmetic
+/// overflow.
+fn typed_mip_span(
+    format: TextureFormat,
+    width: u32,
+    height: u32,
+    first_mip: u32,
+    mip_count: u32,
+) -> Option<(u64, u64)> {
+    if width == 0 || height == 0 || mip_count == 0 {
+        return None;
+    }
+    // `level_extent` shifts by the level; keep every level below 32.
+    if first_mip.checked_add(mip_count)? > 32 {
+        return None;
+    }
+    let offset = u64::try_from(format.level_offset(width, height, first_mip)).ok()?;
+    let mut bytes = 0u64;
+    for level in 0..mip_count {
+        let (w, h) = TextureFormat::level_extent(width, height, first_mip + level);
+        bytes = bytes.checked_add(u64::try_from(format.level_size(w, h)).ok()?)?;
+    }
+    Some((offset, bytes))
+}
+
 // Phoenix CXLIII: experimentally observed GPU-address-backed
 // raw buffer SRV. This is not a verified public Xbox ABI.
 fn cxliii_parse_raw_srv(raw: &[u8; 48]) -> Option<(u64, u64, u32)> {
@@ -793,12 +893,22 @@ fn cxliii_create_raw_srv_x(
 
             // PHOENIX_GRAPHICS_BATCH_V7: UINT view identity is not normalized sampling.
             let volume = read32(&raw, 0) == 4;
-            let format = match read32(&raw, 32) {
-                28 if volume => None,
-                61 => Some(TextureFormat::R8Unorm),
-                28 => Some(TextureFormat::Rgba8Unorm),
-                29 | 30 | 41 | 42 | 43 | 87 | 91 => None, // PHOENIX_NATIVE_BATCH_V9: distinct typed metadata
-                _ => return Err("unsupported address texture format"),
+            let guest_format = read32(&raw, 32);
+            let route = texture_srv_route(guest_format, volume)
+                .ok_or("unsupported address texture format")?;
+            let format = match route {
+                TextureSrvRoute::Executable(format) => Some(format),
+                TextureSrvRoute::TypedMetadata(_) => None,
+                TextureSrvRoute::Refused(name) => {
+                    // PHOENIX_NATIVE_BATCH_V9: a format the TextureFormat
+                    // table cannot name has no typed descriptor that could
+                    // ever be sampled; say so by name and fail the call
+                    // instead of installing an unexecutable view.
+                    eprintln!(
+                        "[PHOENIX-V9-TYPED-REFUSE] format={guest_format} name={name} reason=no TextureFormat variant"
+                    );
+                    return Err("typed texture format has no TextureFormat mapping");
+                }
             };
             // PHOENIX_V79_SLOT70_LINEAR0X100: phoenix_v4_surface_mode
             // returns 0x100 for the placed linear class (fmt41 128x72/7mip
@@ -873,8 +983,33 @@ fn cxliii_create_raw_srv_x(
                 .ok_or("invalid texture SRV destination")?;
 
             if format.is_none() {
+                let TextureSrvRoute::TypedMetadata(typed) = route else {
+                    return Err("missing typed texture metadata");
+                };
                 if !experimental {
                     return Err("experimental typed texture SRV disabled");
+                }
+                // Validate the view's mip range against the typed format's
+                // level table before recording it. Element and level sizes
+                // come from the TextureFormat entry, so a range that cannot
+                // fit the described allocation is refused here instead of
+                // being stored as impossible metadata.
+                let width = u32::try_from(read64(&raw, 16))
+                    .map_err(|_| "typed texture width overflow")?;
+                let height = read32(&raw, 24);
+                let first_mip = read32(&view_desc, 16);
+                let mip_count = read32(&view_desc, 20);
+                let (mip_offset, mip_bytes) =
+                    typed_mip_span(typed, width, height, first_mip, mip_count)
+                        .ok_or("typed texture mip range does not fit the surface")?;
+                let mip_end = mip_offset
+                    .checked_add(mip_bytes)
+                    .ok_or("typed texture mip range overflow")?;
+                if mip_end > bytes {
+                    eprintln!(
+                        "[PHOENIX-V9-TYPED-REFUSE] format={guest_format} typed={typed:?} mip={first_mip}+{mip_count} span={mip_offset:#x}+{mip_bytes} allocation={bytes} reason=mip range exceeds the allocation"
+                    );
+                    return Err("typed texture mip range exceeds the allocation");
                 }
                 state
                     .graphics
@@ -885,16 +1020,15 @@ fn cxliii_create_raw_srv_x(
                         m,
                         base,
                         bytes,
-                        read64(&raw, 16) as u32,
-                        read32(&raw, 24),
-                        read32(&raw, 32),
+                        width,
+                        height,
+                        guest_format,
                         read32(&raw, 0),
                         CpuDescriptorHandle(a.r9),
                     )
-                    .map_err(|_| "UINT texture view rejected")?;
+                    .map_err(|_| "typed texture view rejected")?;
                 eprintln!(
-                    "[PHOENIX-V9-TYPED-SRV] format={} base={base:#x} bytes={bytes} slot={slot:?} execution=unsupported",
-                    read32(&raw, 32)
+                    "[PHOENIX-V9-TYPED-SRV] format={guest_format} typed={typed:?} base={base:#x} bytes={bytes} mip={first_mip}+{mip_count} span={mip_offset:#x}+{mip_bytes} slot={slot:?} execution=unsupported"
                 );
                 return Ok(());
             }
@@ -2452,5 +2586,104 @@ mod view_resolve_cache_tests {
             decode_view_heap_slot(&objects.lock().unwrap(), &state, device, cpu_addr),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod typed_srv_format_tests {
+    use super::*;
+
+    /// Every format the sweep observed on the V9 branch: the five the
+    /// TextureFormat table names keep typed metadata, and the two
+    /// B8G8R8A8 forms are refused by name - never silent, never a
+    /// descriptor that can never be sampled.
+    #[test]
+    fn texture_srv_route_covers_every_observed_format() {
+        for (format, expected) in [
+            (
+                29,
+                TextureSrvRoute::TypedMetadata(TextureFormat::Rgba8UnormSrgb),
+            ),
+            (30, TextureSrvRoute::TypedMetadata(TextureFormat::Rgba8Uint)),
+            (41, TextureSrvRoute::TypedMetadata(TextureFormat::R32Float)),
+            (42, TextureSrvRoute::TypedMetadata(TextureFormat::R32Uint)),
+            (43, TextureSrvRoute::TypedMetadata(TextureFormat::R32Sint)),
+            (87, TextureSrvRoute::Refused("B8G8R8A8_UNORM")),
+            (91, TextureSrvRoute::Refused("B8G8R8A8_UNORM_SRGB")),
+        ] {
+            assert_eq!(
+                texture_srv_route(format, false),
+                Some(expected),
+                "format {format} must be named or refused, never silent"
+            );
+        }
+    }
+
+    #[test]
+    fn texture_srv_route_keeps_executable_shapes() {
+        assert_eq!(
+            texture_srv_route(28, false),
+            Some(TextureSrvRoute::Executable(TextureFormat::Rgba8Unorm))
+        );
+        assert_eq!(
+            texture_srv_route(61, false),
+            Some(TextureSrvRoute::Executable(TextureFormat::R8Unorm))
+        );
+        // The 1x1x1 volume keeps typed metadata (PHOENIX_NATIVE_BATCH_V10).
+        assert_eq!(
+            texture_srv_route(28, true),
+            Some(TextureSrvRoute::TypedMetadata(TextureFormat::Rgba8Unorm))
+        );
+        // Formats outside every observed class stay unsupported.
+        assert_eq!(texture_srv_route(0, false), None);
+        assert_eq!(texture_srv_route(9999, false), None);
+    }
+
+    /// Per named format: a 4-byte element, the level table's chain sums,
+    /// mip offsets and the 1x1 clamp.
+    #[test]
+    fn typed_mip_span_uses_the_texture_format_table() {
+        for format in [
+            TextureFormat::Rgba8UnormSrgb,
+            TextureFormat::Rgba8Uint,
+            TextureFormat::R32Float,
+            TextureFormat::R32Uint,
+            TextureFormat::R32Sint,
+        ] {
+            assert_eq!(
+                typed_mip_span(format, 3, 5, 0, 1),
+                Some((0, 3 * 5 * 4)),
+                "{format:?} single level"
+            );
+            // 4x4 chain: 64 + 16 + 4 bytes.
+            assert_eq!(
+                typed_mip_span(format, 4, 4, 0, 3),
+                Some((0, 84)),
+                "{format:?} chain"
+            );
+            // Starting at mip 1 skips the 4x4 level.
+            assert_eq!(
+                typed_mip_span(format, 4, 4, 1, 2),
+                Some((64, 20)),
+                "{format:?} offset"
+            );
+            // Past 1x1 the extent clamps instead of underflowing.
+            assert_eq!(
+                typed_mip_span(format, 1, 1, 0, 2),
+                Some((0, 8)),
+                "{format:?} clamp"
+            );
+        }
+    }
+
+    #[test]
+    fn typed_mip_span_refuses_invalid_ranges() {
+        let format = TextureFormat::R32Float;
+        assert_eq!(typed_mip_span(format, 0, 4, 0, 1), None);
+        assert_eq!(typed_mip_span(format, 4, 0, 0, 1), None);
+        assert_eq!(typed_mip_span(format, 4, 4, 0, 0), None);
+        // Every level stays inside the 32-bit shift domain.
+        assert_eq!(typed_mip_span(format, 4, 4, 31, 2), None);
+        assert_eq!(typed_mip_span(format, 4, 4, u32::MAX, 1), None);
     }
 }

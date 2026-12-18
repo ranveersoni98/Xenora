@@ -3,13 +3,14 @@
 /// `HDR10_COLOUR_SPACE` (`larp-gpu/src/queue.rs`).
 pub(crate) const HDR10_COLOUR_SPACE: u32 = 12;
 
-/// `XENORA_PHOENIX_V36_8_PRESENT_RESOLVE=1`, latched: it was read twice per
-/// present (each read locks the environment and allocates).
+/// `XENORA_PHOENIX_V36_8_PRESENT_RESOLVE=1`, read per present rather than
+/// latched: the presentation tests set and clear it mid-process (under
+/// `PRESENT_RESOLVE_ENV_LOCK`), so a process-wide cache would keep whatever
+/// value the first present in the process saw. The two reads per present are
+/// deliberate; see `frame_content_enabled` for the switches that are latched
+/// because no test mutates them.
 fn present_resolve_switch() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("XENORA_PHOENIX_V36_8_PRESENT_RESOLVE").is_some_and(|v| v == "1")
-    })
+    std::env::var_os("XENORA_PHOENIX_V36_8_PRESENT_RESOLVE").is_some_and(|v| v == "1")
 }
 
 #[link(name = "System")]
@@ -2682,7 +2683,7 @@ impl GraphicsContext {
                     base_plane.resource,
                     base_w,
                     base_h,
-                    (self as *const Self) as usize as u64,
+                    self.identity,
                 )
             {
                 return Some((base_plane.resource, true));
@@ -2703,7 +2704,7 @@ impl GraphicsContext {
                 base_res.rendered_epoch,
                 base_res.draw_count_since_present,
                 present_clear_advanced_since_last_present(
-                    (self as *const Self) as usize as u64,
+                    self.identity,
                     base_plane.resource,
                     base_res.phoenix_v36_4_clear_epoch,
                 ),
@@ -3121,7 +3122,7 @@ impl GraphicsContext {
         // stamp (other retained draw paths, clears, copies into the token)
         // are not epoch-tracked — `phoenix_v368_clear_mask` is cumulative
         // "ever cleared", so it cannot prove clear-after-draw either.
-        let context_key = (self as *const Self) as usize as u64;
+        let context_key = self.identity;
         // Overlays the composition below will actually blend (the
         // fresh-equal-area exclusion of a demoted plane 0 mirrors the
         // compose filter): zero means the presented frame is the base
@@ -5666,7 +5667,7 @@ mod multiplane_present_tests {
         // releases, so no other present can observe it.
         let calls = Arc::new(Mutex::new(0usize));
         let calls_hook = Arc::clone(&calls);
-        let expected_context = (&g as *const GraphicsContext) as usize as u64;
+        let expected_context = g.identity;
         g.set_present_resolve_texture_hook(
             move |_token, hook_dst, hook_src, width, height, context| {
                 *calls_hook.lock().unwrap() += 1;
@@ -5753,7 +5754,7 @@ mod multiplane_present_tests {
             resource,
             colour_space: 0,
         };
-        let expected_context = (&g as *const GraphicsContext) as usize as u64;
+        let expected_context = g.identity;
         g.set_present_texture_query_hook(move |handle, width, height, context| {
             context == expected_context && handle == dst && (width, height) == (2, 2)
         });

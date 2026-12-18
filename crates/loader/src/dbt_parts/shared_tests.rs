@@ -280,6 +280,43 @@ fn shared_slice_dispatches_a_host_service() {
     assert_eq!(memory.read_u64(SHARED_DATA + 8).unwrap(), 0x1234);
 }
 
+/// A memory-indirect dispatch (`jmp qword ptr [rip+2]`) in a shared slice is
+/// retried exclusively at the block boundary because the shared semantics
+/// cannot run it mid-block. The retry must keep the branch target the
+/// instruction installed: the fall-through here is `int3` padding, so
+/// overwriting RIP with the next instruction turns a valid tail call into a
+/// breakpoint fault (the live title's threadpool abort shape).
+#[test]
+fn shared_slice_keeps_a_memory_indirect_dispatch_target() {
+    let mut p = Program::new();
+    p.emit(&[0xFF, 0x25, 0x02, 0x00, 0x00, 0x00]); // jmp qword ptr [rip+2]
+    p.emit(&[0xCC, 0xCC]); // fall-through padding
+    p.emit(&(SHARED_CODE + 0x10).to_le_bytes()); // target word at +8
+    p.emit(&[0xF4]); // hlt at +0x10
+    let code = p.finish();
+
+    let mut memory = GuestMemory::new();
+    memory
+        .map_region_with_data(
+            SHARED_CODE,
+            code.len(),
+            MemoryPermissions::READ_EXECUTE,
+            &code,
+        )
+        .unwrap();
+    memory
+        .map_region(SHARED_DATA, DATA_LEN, MemoryPermissions::READ_WRITE)
+        .unwrap();
+
+    let mut engine = DbtEngine::new(1 << 20).unwrap();
+    let mut cpu = CpuState::new(SHARED_CODE, SHARED_DATA + DATA_LEN as u64 - 0x100);
+    let result = engine.run_slice(&mut cpu, GuestAccess::shared(&memory), SLICE_LIMIT);
+    assert_eq!(result.exit_reason, ExitReason::Halt);
+    // Halt advances RIP past the `hlt` at +0x10; reaching it at all proves
+    // the dispatch took the target word instead of falling into `int3`.
+    assert_eq!(cpu.rip, SHARED_CODE + 0x11);
+}
+
 /// The overlap proof: each thread only records an observation after the
 /// peer's counter changed *during its own slice*. Two threads on two host
 /// threads both record it, so both were executing at the same time.

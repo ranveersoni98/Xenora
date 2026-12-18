@@ -33,6 +33,11 @@ const E_TOKEN_FAILURE: u64 = 0x8924_5111;
 /// association callback: the 32-byte device id, then the old and new user
 /// local ids (0 is the null user).
 const ASSOCIATION_CHANGE_BYTES: usize = 48;
+/// `XUserChangeEvent::SignedInAgain` (`XUser.h`): the sign-in event a
+/// change callback receives for a user added through `XUserAddAsync`.
+/// The offline model never signs a user out or changes its profile, so
+/// this is the only event it produces.
+const XUSER_CHANGE_EVENT_SIGNED_IN_AGAIN: u32 = 0;
 const FIRST_USER_HANDLE: u64 = 0x5553_5200_0000_0001;
 const MAX_USER_HANDLES: usize = 256;
 pub(super) const LEGACY_FIXTURE_KEY: &str = "local-fixture-user";
@@ -181,6 +186,38 @@ pub(crate) struct AssociationDelivery {
     token: u64,
 }
 
+/// One `XUserRegisterForChangeEvent` registration. The callback runs as
+/// `(context, local id, event)` on the registration's task queue when a
+/// user reaches the title through `XUserAddResult`, or at registration
+/// time when that already happened earlier in the session (the same
+/// idempotent trigger shape the association registration uses). Only
+/// `SignedInAgain` is ever produced: the offline user set never signs
+/// out or changes.
+struct ChangeRegistration {
+    queue: u64,
+    context: u64,
+    callback: u64,
+    /// Delivery tags of this registration's callback invocations still
+    /// queued; unregister cancels exactly these.
+    pending: BTreeSet<u64>,
+    /// Local ids this registration was already told about, so a repeated
+    /// `XUserAddAsync` for the same user does not deliver twice.
+    announced: BTreeSet<u64>,
+}
+
+/// A queued `XUserChangeEventCallback` invocation
+/// `(context, local id, event)`; `tag` rides in the unused fourth
+/// argument so unregister can match the exact invocation.
+pub(crate) struct ChangeDelivery {
+    token: u64,
+    tag: u64,
+    queue: u64,
+    callback: u64,
+    context: u64,
+    local_id: u64,
+    event: u32,
+}
+
 /// One guest-visible user handle. Several `XUserFind*`/`Get` results can
 /// refer to the same handle value, so the entry carries its own reference
 /// count: each result hands out one reference and `XUserCloseHandle`
@@ -197,9 +234,12 @@ pub(crate) struct XUsers {
     // Published before the async completion is scheduled, so a completion
     // routine calling XUserAddResult at once always finds its handle.
     add_results: BTreeMap<u64, Option<u64>>,
-    // Registration tokens for change events. The callback itself is never
-    // stored: the offline user set never changes, so it is never invoked.
+    // Registration tokens for change events. Each registration stores its
+    // queue, context and callback so sign-in can deliver the documented
+    // change callback to the guest.
     next_change_token: u64,
+    change_callbacks: BTreeMap<u64, ChangeRegistration>,
+    next_change_delivery: u64,
     // Device-association registrations, keyed by their own tokens.
     association_callbacks: BTreeMap<u64, AssociationRegistration>,
     next_association_token: u64,
@@ -217,6 +257,8 @@ impl Default for XUsers {
             next_handle: FIRST_USER_HANDLE,
             add_results: BTreeMap::new(),
             next_change_token: 1,
+            change_callbacks: BTreeMap::new(),
+            next_change_delivery: 1,
             association_callbacks: BTreeMap::new(),
             next_association_token: 1,
             signed_in_local_id: None,
@@ -252,6 +294,12 @@ fn sign_in_trace_line(local_id: u64, device_noted: bool, deliveries: usize) -> S
 fn association_delivery_trace_line(token: u64, new_user: u64, queued: bool) -> String {
     format!(
         "[xuserdev] phase=association-delivery token={token} new_user={new_user} queued={queued}"
+    )
+}
+
+fn change_delivery_trace_line(token: u64, local_id: u64, event: u32, queued: bool) -> String {
+    format!(
+        "[xuserdev] phase=change-delivery token={token} local_id={local_id} event={event} queued={queued}"
     )
 }
 
@@ -495,20 +543,72 @@ impl XUsers {
 
     /// A user reached the title through XUserAddResult: from now on the
     /// known gamepad device belongs to that user, so announce it to live
-    /// registrations that have not heard about it yet.
-    fn note_signed_in(&mut self, local_id: u64) -> Vec<AssociationDelivery> {
+    /// association registrations that have not heard about it yet, and
+    /// deliver the sign-in change event to live change registrations.
+    fn note_signed_in(&mut self, local_id: u64) -> (Vec<AssociationDelivery>, Vec<ChangeDelivery>) {
         self.signed_in_local_id = Some(local_id);
         let deliveries = match self.gamepad_device_id {
             Some(device_id) => self.association_deliveries(device_id),
             None => Vec::new(),
         };
+        let changes = self.change_deliveries(local_id, None);
         if xuserdev_assoc_claim() {
             eprintln!(
                 "{}",
                 sign_in_trace_line(local_id, self.gamepad_device_id.is_some(), deliveries.len())
             );
         }
+        (deliveries, changes)
+    }
+
+    /// Deliveries announcing `local_id`'s sign-in to every live change
+    /// registration (or only `only`, for the registration-time trigger)
+    /// that has not been told about this user yet. The offline model never
+    /// signs a user out, so `SignedInAgain` is the only event; a
+    /// registration added after sign-in gets the same event once at
+    /// registration time, mirroring the association trigger.
+    fn change_deliveries(&mut self, local_id: u64, only: Option<u64>) -> Vec<ChangeDelivery> {
+        let mut deliveries = Vec::new();
+        let mut next = self.next_change_delivery;
+        for (&token, registration) in &mut self.change_callbacks {
+            if only.is_some_and(|wanted| wanted != token) {
+                continue;
+            }
+            if !registration.announced.insert(local_id) {
+                continue;
+            }
+            let tag = next;
+            next = next.wrapping_add(1).max(1);
+            registration.pending.insert(tag);
+            deliveries.push(ChangeDelivery {
+                token,
+                tag,
+                queue: registration.queue,
+                callback: registration.callback,
+                context: registration.context,
+                local_id,
+                event: XUSER_CHANGE_EVENT_SIGNED_IN_AGAIN,
+            });
+        }
+        self.next_change_delivery = next;
         deliveries
+    }
+
+    /// Undo a change delivery whose submission failed, so a later trigger
+    /// point can deliver it again instead of losing it.
+    fn unannounce_change(&mut self, token: u64, tag: u64, local_id: u64) {
+        if let Some(registration) = self.change_callbacks.get_mut(&token) {
+            registration.pending.remove(&tag);
+            registration.announced.remove(&local_id);
+        }
+    }
+
+    /// The stored `(callback, context)` of a change registration, for the
+    /// interface-slot tests; delivery stays inside this module.
+    pub(crate) fn change_registration(&self, token: u64) -> Option<(u64, u64)> {
+        self.change_callbacks
+            .get(&token)
+            .map(|registration| (registration.callback, registration.context))
     }
 
     /// Undo one delivery's announced mark after its submission failed
@@ -650,6 +750,69 @@ fn emit_association_delivery_trace(delivery: &AssociationDelivery, queued: bool)
     }
 }
 
+/// Change-event delivery plumbing: each queued invocation is submitted to
+/// the registration's task queue (the process queue when none was named)
+/// with `(context, local id, event, tag)`, mirroring the association
+/// submission's wakeup so a dispatcher blocked on the queue or a scheduler
+/// idle sleep observes it at once. A failed submission clears the
+/// registration's announced mark and pending tag, so a later trigger can
+/// retry instead of silently losing the event. Unregister cancels pending
+/// invocations by tag (see the unregister handler).
+pub(super) fn submit_change_deliveries(state: &ServicesState, deliveries: Vec<ChangeDelivery>) {
+    let mut scheduled_any = false;
+    for delivery in deliveries {
+        let queue = {
+            let mut queues = state.gdk_queues.lock().expect("GDK queue handle table");
+            if delivery.queue != 0 {
+                queues.contains(delivery.queue).then_some(delivery.queue)
+            } else {
+                let process = queues.ensure_process_queue();
+                (process != 0).then_some(process)
+            }
+        };
+        let queued = match queue {
+            Some(queue) => {
+                let mut queues = state.gdk_queues.lock().expect("GDK queue handle table");
+                queues
+                    .schedule_user_change(
+                        queue,
+                        delivery.callback,
+                        delivery.context,
+                        delivery.local_id,
+                        delivery.event,
+                        delivery.tag,
+                    )
+                    .is_ok()
+            }
+            None => false,
+        };
+        if queued {
+            scheduled_any = true;
+        } else {
+            state.xusers.lock().expect("XUser state").unannounce_change(
+                delivery.token,
+                delivery.tag,
+                delivery.local_id,
+            );
+        }
+        if xuserdev_assoc_claim() {
+            eprintln!(
+                "{}",
+                change_delivery_trace_line(
+                    delivery.token,
+                    delivery.local_id,
+                    delivery.event,
+                    queued
+                )
+            );
+        }
+    }
+    if scheduled_any {
+        state.gdk_queue_changed.notify_all();
+        state.hooks.signal();
+    }
+}
+
 fn write_u64(memory: &mut GuestMemory, address: u64, value: u64) -> Result<(), MemoryError> {
     memory.write_u64(address, value)
 }
@@ -758,12 +921,15 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
             // associates it with the user: announce it to live
             // registrations (at most once per registration). Submission
             // takes the XUser lock again on failure, so drop it first.
-            let (deliveries, signed_in) = match users
+            let (deliveries, changes, signed_in) = match users
                 .user(handle)
                 .and_then(|user| user.local_id().map_err(|_| E_HANDLE))
             {
-                Ok(local_id) => (users.note_signed_in(local_id), true),
-                Err(_) => (Vec::new(), false),
+                Ok(local_id) => {
+                    let (deliveries, changes) = users.note_signed_in(local_id);
+                    (deliveries, changes, true)
+                }
+                Err(_) => (Vec::new(), Vec::new(), false),
             };
             drop(users);
             if signed_in {
@@ -778,6 +944,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
                 let _ = add_result.xinput_ensure_fallback_publication();
             }
             submit_association_deliveries(&add_result, memory, deliveries);
+            submit_change_deliveries(&add_result, changes);
             Ok(0)
         },
     );
@@ -1139,33 +1306,81 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
         },
     );
 
+    // User change events: titles register `(queue, context, callback,
+    // &token)` and are called back `(context, local id, event)` when a
+    // user reaches the title through XUserAddResult (or at registration
+    // when that already happened). The callback is queued on the
+    // registration's task queue, never run inline, and unregister
+    // cancels its still-pending invocations before returning.
     let register_change = std::sync::Arc::clone(state);
     registry.register_with_status(
         MODULE,
         "XUserRegisterForChangeEvent",
         ServiceStatus::Partial,
         move |args, _cpu, memory| {
-            if args.r9 == 0 {
+            if args.r9 == 0 || args.r8 == 0 {
                 return Ok(E_INVALIDARG);
             }
-            // The queue, context, and callback arguments are not stored or
-            // invoked: the offline user set never changes underneath a title.
             let token = {
                 let mut users = register_change.xusers.lock().expect("XUser state");
                 let token = users.next_change_token;
                 users.next_change_token = token.wrapping_add(1).max(1);
                 token
             };
-            write_u64(memory, args.r9, token).map_err(ExitReason::MemoryFault)?;
+            if let Err(error) = write_u64(memory, args.r9, token) {
+                return Err(ExitReason::MemoryFault(error));
+            }
+            let deliveries = {
+                let mut users = register_change.xusers.lock().expect("XUser state");
+                users.change_callbacks.insert(
+                    token,
+                    ChangeRegistration {
+                        queue: args.rcx,
+                        context: args.rdx,
+                        callback: args.r8,
+                        pending: BTreeSet::new(),
+                        announced: BTreeSet::new(),
+                    },
+                );
+                // Registration-time trigger: a registration created after
+                // the user already signed in would otherwise never hear
+                // about it (the menu's engagement wait is exactly this).
+                match users.signed_in_local_id {
+                    Some(local_id) => users.change_deliveries(local_id, Some(token)),
+                    None => Vec::new(),
+                }
+            };
+            submit_change_deliveries(&register_change, deliveries);
             Ok(0)
         },
     );
 
+    let unregister_change = std::sync::Arc::clone(state);
     registry.register_with_status(
         MODULE,
         "XUserUnregisterForChangeEvent",
         ServiceStatus::Partial,
-        move |_args, _cpu, _memory| Ok(1),
+        move |args, _cpu, _memory| {
+            let removed = unregister_change
+                .xusers
+                .lock()
+                .expect("XUser state")
+                .change_callbacks
+                .remove(&args.rcx);
+            if let Some(registration) = removed {
+                // Synchronous unregister: cancel queued invocations now, so
+                // the documented bool is true (nothing is left pending)
+                // whatever the guest passed for `wait`.
+                let mut queues = unregister_change
+                    .gdk_queues
+                    .lock()
+                    .expect("GDK queue handle table");
+                for tag in registration.pending {
+                    queues.cancel_user_change(registration.callback, tag);
+                }
+            }
+            Ok(1)
+        },
     );
 
     // Offline token answers, UTF-8 and UTF-16 alike: the async call begins
@@ -1716,7 +1931,8 @@ mod tests {
         );
 
         // Handle ordering, and change-event registration handing out
-        // distinct nonzero tokens without storing the callback.
+        // distinct nonzero tokens and storing the callback (delivery is
+        // covered by its own test below).
         assert_eq!(call("XUserCompare", 5, 7, &mut memory), Ok(0xFFFF_FFFF));
         assert_eq!(call("XUserCompare", 7, 5, &mut memory), Ok(1));
         assert_eq!(call("XUserCompare", 5, 5, &mut memory), Ok(0));
@@ -1753,10 +1969,30 @@ mod tests {
         let second_token = memory.read_u64(token_out).unwrap();
         assert_ne!(second_token, 0);
         assert_ne!(second_token, first_token);
+        // A null token out-pointer and a null callback are both refused.
         assert_eq!(
             register_handler(&register_args(0), &mut CpuState::new(0, 0), &mut memory,),
             Ok(E_INVALIDARG)
         );
+        assert_eq!(
+            register_handler(
+                &Win64Args {
+                    rcx: 0,
+                    rdx: 0,
+                    r8: 0,
+                    r9: token_out,
+                    rsp: 0,
+                },
+                &mut CpuState::new(0, 0),
+                &mut memory,
+            ),
+            Ok(E_INVALIDARG)
+        );
+        {
+            let users = state.xusers.lock().unwrap();
+            assert_eq!(users.change_callbacks[&first_token].callback, 0x3000);
+            assert_eq!(users.change_callbacks[&second_token].context, 0);
+        }
         assert_eq!(
             call("XUserUnregisterForChangeEvent", first_token, 0, &mut memory),
             Ok(1)
@@ -1764,6 +2000,14 @@ mod tests {
         assert_eq!(
             call("XUserUnregisterForChangeEvent", first_token, 1, &mut memory),
             Ok(1)
+        );
+        assert!(
+            !state
+                .xusers
+                .lock()
+                .unwrap()
+                .change_callbacks
+                .contains_key(&first_token)
         );
 
         let next = state.xusers.lock().unwrap().next_handle;
@@ -2210,6 +2454,144 @@ mod tests {
             super::super::xasync::native_offline_status(&state, bad_block),
             E_INVALIDARG
         );
+    }
+
+    /// The documented change-event contract: registration stores the
+    /// callback, sign-in queues `SignedInAgain` with `(context, local id,
+    /// event)` on the registration's queue, a registration after sign-in
+    /// fires once at registration, repeated sign-ins do not duplicate an
+    /// event, and unregister cancels pending invocations.
+    #[test]
+    fn user_change_callback_receives_sign_in_and_unregister_cancels() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        state.xusers.lock().unwrap().directory = Some(LocalUserDirectory::with_default_fixture());
+        let mut registry = ImportRegistry::new();
+        register(&mut registry, &state);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x4000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let call = |name, rcx, rdx, r8, r9, memory: &mut GuestMemory| {
+            let handler = &registry.binding(MODULE, name).unwrap().handler;
+            handler(
+                &Win64Args {
+                    rcx,
+                    rdx,
+                    r8,
+                    r9,
+                    rsp: 0,
+                },
+                &mut CpuState::new(0, 0),
+                memory,
+            )
+        };
+        let queue = state.gdk_queues.lock().unwrap().ensure_process_queue();
+        assert_ne!(queue, 0);
+        let port_empty = |state: &ServicesState| {
+            state
+                .gdk_queues
+                .lock()
+                .unwrap()
+                .port_is_empty(queue, 1)
+                .unwrap()
+        };
+
+        let callback = 0x5000;
+        let context = 0xabc;
+        let token_out = 0x1200;
+        assert_eq!(
+            call(
+                "XUserRegisterForChangeEvent",
+                0,
+                context,
+                callback,
+                token_out,
+                &mut memory
+            ),
+            Ok(0)
+        );
+        let first_token = memory.read_u64(token_out).unwrap();
+        assert_ne!(first_token, 0);
+        // Before sign-in nothing is delivered and the port stays empty.
+        assert!(port_empty(&state));
+
+        let block = 0x1400;
+        let output = 0x1500;
+        memory.write_u64(block, 0).unwrap();
+        assert_eq!(call("XUserAddAsync", 0, block, 0, 0, &mut memory), Ok(0));
+        assert_eq!(
+            call("XUserAddResult", block, output, 0, 0, &mut memory),
+            Ok(0)
+        );
+        {
+            let users = state.xusers.lock().unwrap();
+            assert_eq!(users.change_callbacks[&first_token].pending.len(), 1);
+            assert!(users.change_callbacks[&first_token].announced.contains(&1));
+        }
+        assert!(!port_empty(&state));
+
+        // A second sign-in for the same user is not a change: no new tag.
+        memory.write_u64(block, 0).unwrap();
+        assert_eq!(call("XUserAddAsync", 0, block, 0, 0, &mut memory), Ok(0));
+        assert_eq!(
+            call("XUserAddResult", block, output, 0, 0, &mut memory),
+            Ok(0)
+        );
+        assert_eq!(
+            state.xusers.lock().unwrap().change_callbacks[&first_token]
+                .pending
+                .len(),
+            1
+        );
+
+        // Registration after sign-in delivers once at registration time.
+        let second_out = 0x1600;
+        assert_eq!(
+            call(
+                "XUserRegisterForChangeEvent",
+                0,
+                context,
+                callback,
+                second_out,
+                &mut memory
+            ),
+            Ok(0)
+        );
+        let second_token = memory.read_u64(second_out).unwrap();
+        assert_ne!(second_token, first_token);
+        assert_eq!(
+            state.xusers.lock().unwrap().change_callbacks[&second_token]
+                .pending
+                .len(),
+            1
+        );
+
+        // Unregister cancels each registration's queued invocation; the
+        // process port is empty again afterwards.
+        assert_eq!(
+            call(
+                "XUserUnregisterForChangeEvent",
+                second_token,
+                0,
+                0,
+                0,
+                &mut memory
+            ),
+            Ok(1)
+        );
+        assert_eq!(
+            call(
+                "XUserUnregisterForChangeEvent",
+                first_token,
+                0,
+                0,
+                0,
+                &mut memory
+            ),
+            Ok(1)
+        );
+        assert!(port_empty(&state));
+        assert!(state.xusers.lock().unwrap().change_callbacks.is_empty());
     }
 
     #[test]

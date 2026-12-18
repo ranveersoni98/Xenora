@@ -1586,11 +1586,16 @@ mod guest_word_concurrency_tests {
 
 /// A shared view of guest memory for concurrent guest threads.
 ///
-/// Only dense regions are served: their storage carries a per-region lock
-/// (see `DenseRegion`), so reads through this handle are safe from several
-/// host threads at once. Any other backing is refused by name instead of
-/// being read without synchronization. Writes stay on the exclusive path
-/// until per-block access windows land.
+/// Reads are served for every backing kind: `RegionData::read` already takes
+/// `&self` and each backing's own synchronization (the dense per-region lock,
+/// the sparse/ physical store locks) protects it. Writes are served for dense
+/// regions through their per-region lock ([`DenseRegion::write`]); any other
+/// backing is refused by name instead of being mutated without its
+/// storage-specific rules, which stay on the exclusive path.
+///
+/// The region table itself must not change while this handle is in use: the
+/// exclusive executor mutates mappings, and the concurrent executor's mapping
+/// operations are the remaining work (see `docs/executor-design.md`).
 #[derive(Clone, Copy)]
 pub(crate) struct SharedMemory<'a> {
     memory: &'a GuestMemory,
@@ -1601,38 +1606,136 @@ impl<'a> SharedMemory<'a> {
         Self { memory }
     }
 
-    /// Read `dst.len()` bytes at `address` from a dense region, taking that
-    /// region's read lock. Safe to call from several host threads.
+    /// Read `dst.len()` bytes at `address`, taking each touched region's own
+    /// shared read lock in address order. Safe to call from several host
+    /// threads at once; the whole span is resolved (and faults exactly like
+    /// the exclusive path) before any byte is copied.
     pub(crate) fn read_bytes(&self, address: u64, dst: &mut [u8]) -> Result<(), MemoryError> {
-        let end = address
-            .checked_add(dst.len() as u64)
-            .ok_or(MemoryError::Overflow)?;
-        let (_, region) = self
+        let pieces = self
             .memory
-            .first_ending_after(address)
-            .ok_or(MemoryError::UnmappedAddress(address))?;
-        if region.base > address
-            || end > region.base + region.data.len() as u64
-            || region.guard
-            || !region.permissions.read
-        {
-            return Err(MemoryError::PermissionViolation {
-                address,
-                required: "shared-read",
-            });
+            .resolve_stacked(address, dst.len(), Some("read"))?;
+        #[cfg(debug_assertions)]
+        self.oracle(address, dst.len(), pieces.as_slice());
+        let mut done = 0;
+        for &(index, offset, take) in pieces.as_slice() {
+            self.memory.regions[index]
+                .data
+                .read(offset, &mut dst[done..done + take]);
+            done += take;
         }
-        let RegionData::Dense(bytes) = &region.data else {
+        Ok(())
+    }
+
+    /// Write `src` at `address` through each touched dense region's write
+    /// lock. The span is resolved first, so an unmapped or read-only byte
+    /// faults before anything is written; a span touching non-dense backing
+    /// is refused whole rather than half written. Reports the store to the
+    /// counted guest-write scope and the interpreter watch exactly as
+    /// [`GuestMemory::write_bytes`] does.
+    pub(crate) fn write_bytes(&self, address: u64, src: &[u8]) -> Result<(), MemoryError> {
+        let pieces = self
+            .memory
+            .resolve_stacked(address, src.len(), Some("write"))?;
+        #[cfg(debug_assertions)]
+        self.oracle(address, src.len(), pieces.as_slice());
+        if pieces
+            .as_slice()
+            .iter()
+            .any(|&(index, _, _)| !matches!(self.memory.regions[index].data, RegionData::Dense(_)))
+        {
             return Err(MemoryError::PermissionViolation {
                 address,
                 required: "dense-shared",
             });
-        };
-        bytes.read(
-            (address - region.base) as usize..(end - region.base) as usize,
-            dst,
-        );
+        }
+        let mut done = 0;
+        for &(index, offset, take) in pieces.as_slice() {
+            let RegionData::Dense(bytes) = &self.memory.regions[index].data else {
+                unreachable!("checked dense above")
+            };
+            bytes.write(offset..offset + take, &src[done..done + take]);
+            done += take;
+        }
+        crate::graphics::note_cpu_store(self.memory, address, src.len());
+        crate::host_threads::note_guest_store(address, src.len() as u64);
+        if interp_va_watch_possible() {
+            crate::dbt::watch_interp_access("store", address, src);
+        }
         Ok(())
     }
+
+    /// Little-endian 32-bit shared read.
+    pub(crate) fn read_u32(&self, address: u64) -> Result<u32, MemoryError> {
+        let mut buf = [0u8; 4];
+        self.read_bytes(address, &mut buf)?;
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    /// Little-endian 32-bit shared write.
+    pub(crate) fn write_u32(&self, address: u64, value: u32) -> Result<(), MemoryError> {
+        self.write_bytes(address, &value.to_le_bytes())
+    }
+
+    /// Little-endian 64-bit shared read.
+    pub(crate) fn read_u64(&self, address: u64) -> Result<u64, MemoryError> {
+        let mut buf = [0u8; 8];
+        self.read_bytes(address, &mut buf)?;
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    /// Little-endian 64-bit shared write.
+    pub(crate) fn write_u64(&self, address: u64, value: u64) -> Result<(), MemoryError> {
+        self.write_bytes(address, &value.to_le_bytes())
+    }
+
+    /// Debug-only replay oracle: the span the shared path just resolved must
+    /// be exactly what an independent walk over the *exact* region search
+    /// (no probe cache, no radix hint) finds. A cached or hinted resolution
+    /// that disagrees with the live table is a bug this panics on.
+    #[cfg(debug_assertions)]
+    fn oracle(&self, address: u64, len: usize, pieces: &[(usize, usize, usize)]) {
+        let exact = exact_pieces(self.memory, address, len);
+        assert_eq!(
+            pieces,
+            exact.as_slice(),
+            "shared access at {address:#x}+{len} resolved {pieces:?} but the exact region search finds {exact:?}"
+        );
+    }
+}
+
+/// Independent piece walk for the debug oracle: resolves `[address, address +
+/// len)` against [`GuestMemory::exact_ending_after`] only, applying the same
+/// piece rules as the resolver (a region must start at or below the cursor and
+/// end after it; the span advances to the region end). Panics if the exact
+/// search cannot span a byte the shared path claimed, so a disagreement is
+/// always reported, never silently skipped.
+#[cfg(debug_assertions)]
+fn exact_pieces(memory: &GuestMemory, address: u64, len: usize) -> Vec<(usize, usize, usize)> {
+    let end = address
+        .checked_add(len as u64)
+        .expect("oracle span overflow");
+    let mut pieces = Vec::new();
+    let mut cursor = address;
+    while cursor < end {
+        let index = memory
+            .exact_ending_after(cursor)
+            .unwrap_or_else(|| panic!("exact region search lost {cursor:#x}"));
+        let region = &memory.regions[index];
+        assert!(
+            region.base <= cursor,
+            "exact region search returned a region starting at {:#x} for {cursor:#x}",
+            region.base
+        );
+        let region_end = region.base + region.data.len() as u64;
+        assert!(
+            cursor < region_end,
+            "exact region search returned a region ending at {region_end:#x} for {cursor:#x}"
+        );
+        let take = (end.min(region_end) - cursor) as usize;
+        pieces.push((index, (cursor - region.base) as usize, take));
+        cursor += take as u64;
+    }
+    pieces
 }
 
 #[cfg(test)]
@@ -1663,5 +1766,169 @@ mod shared_memory_tests {
                 });
             }
         });
+    }
+
+    /// Two host threads write disjoint halves of one dense region while both
+    /// also read the other half back: the per-region lock serializes them and
+    /// every access still resolves exactly (the debug oracle inside checks
+    /// each one against the exact search).
+    #[test]
+    fn shared_writes_and_reads_run_from_two_host_threads() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x4000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let shared = SharedMemory::new(&memory);
+        std::thread::scope(|scope| {
+            for half in 0..2u64 {
+                scope.spawn(move || {
+                    let base = 0x4000 + half * 0x800;
+                    for i in 0..0x100u64 {
+                        let value = (half << 32) | i;
+                        shared.write_u64(base + i * 8, value).unwrap();
+                    }
+                    for i in 0..0x100u64 {
+                        let value = (half << 32) | i;
+                        assert_eq!(shared.read_u64(base + i * 8).unwrap(), value);
+                    }
+                });
+            }
+        });
+        for i in 0..0x100u64 {
+            assert_eq!(memory.read_u64(0x4000 + i * 8).unwrap(), i);
+            assert_eq!(memory.read_u64(0x4800 + i * 8).unwrap(), (1 << 32) | i);
+        }
+    }
+
+    /// A checked span may cross adjacent regions: both pieces are read (and
+    /// written) under their own region locks, in address order.
+    #[test]
+    fn shared_access_spans_two_dense_regions() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(
+                0x1000,
+                8,
+                MemoryPermissions::READ_WRITE,
+                &[1, 2, 3, 4, 5, 6, 7, 8],
+            )
+            .unwrap();
+        memory
+            .map_region_with_data(
+                0x1008,
+                8,
+                MemoryPermissions::READ_WRITE,
+                &[11, 12, 13, 14, 15, 16, 17, 18],
+            )
+            .unwrap();
+        let shared = SharedMemory::new(&memory);
+        let mut buf = [0u8; 10];
+        shared.read_bytes(0x1004, &mut buf).unwrap();
+        assert_eq!(buf, [5, 6, 7, 8, 11, 12, 13, 14, 15, 16]);
+        shared.write_bytes(0x1004, &[9; 10]).unwrap();
+        assert_eq!(
+            memory.read_u64(0x1000).unwrap(),
+            u64::from_le_bytes([1, 2, 3, 4, 9, 9, 9, 9])
+        );
+        assert_eq!(
+            memory.read_u64(0x1008).unwrap(),
+            u64::from_le_bytes([9, 9, 9, 9, 9, 9, 17, 18])
+        );
+    }
+
+    /// A read-only span is refused before any byte is written, and a
+    /// zero-length write at an unmapped address still faults like the
+    /// resolver does.
+    #[test]
+    fn shared_write_checks_permissions_first() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(0x3000, 4, MemoryPermissions::READ_ONLY, &[0xaa; 4])
+            .unwrap();
+        let shared = SharedMemory::new(&memory);
+        assert!(shared.write_bytes(0x3002, &[1, 2]).is_err());
+        assert_eq!(memory.read_u32(0x3000).unwrap(), 0xaaaa_aaaa);
+        assert!(shared.write_bytes(0x9000, &[]).is_err());
+    }
+
+    /// The shared read agrees with the exclusive read on a multi-region layout
+    /// for every offset and width, and a shared write is visible exclusively.
+    #[test]
+    fn shared_and_exclusive_agree_across_span_offsets() {
+        let mut memory = GuestMemory::new();
+        for i in 0..4u64 {
+            let payload: Vec<u8> = (0..0x40).map(|j| (i * 0x40 + j) as u8).collect();
+            memory
+                .map_region_with_data(
+                    0x10_0000 + i * 0x40,
+                    0x40,
+                    MemoryPermissions::READ_WRITE,
+                    &payload,
+                )
+                .unwrap();
+        }
+        let shared = SharedMemory::new(&memory);
+        for offset in 0..(4 * 0x40 - 8) as u64 {
+            for width in [1usize, 2, 4, 8] {
+                let mut a = vec![0u8; width];
+                let mut b = vec![0u8; width];
+                shared.read_bytes(0x10_0000 + offset, &mut a).unwrap();
+                memory.read_bytes(0x10_0000 + offset, &mut b).unwrap();
+                assert_eq!(a, b, "offset={offset} width={width}");
+            }
+        }
+        shared
+            .write_u64(0x10_0000 + 0x30, 0x1122_3344_5566_7788)
+            .unwrap();
+        let mut observed = [0u8; 8];
+        memory.read_bytes(0x10_0000 + 0x30, &mut observed).unwrap();
+        assert_eq!(observed, 0x1122_3344_5566_7788u64.to_le_bytes());
+        // The shared read sees the shared write across the region boundary.
+        assert_eq!(shared.read_u32(0x10_0000 + 0x34).unwrap(), 0x1122_3344);
+    }
+
+    /// Cost measurement, not a correctness assertion: with
+    /// `XENORA_SHARED_MEMORY_BENCH=1` it times one aligned 8-byte write plus
+    /// read pair on the exclusive path and through the shared handle, and
+    /// prints ns/pair so the per-region lock cost is reportable. Measured in a
+    /// release build (`cargo test --release -p xenora-loader --lib
+    /// shared_access_cost -- --nocapture`), where the debug oracle is off.
+    #[test]
+    fn shared_access_cost_report() {
+        if std::env::var_os("XENORA_SHARED_MEMORY_BENCH").is_none() {
+            return;
+        }
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ITERS: u64 = 2_000_000;
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x80_0000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+
+        let start = Instant::now();
+        for i in 0..ITERS {
+            let address = 0x80_0000 + (i % 0x800);
+            memory.write_u64(address, i).unwrap();
+            black_box(memory.read_u64(address).unwrap());
+        }
+        let exclusive = start.elapsed();
+
+        let shared = SharedMemory::new(&memory);
+        let start = Instant::now();
+        for i in 0..ITERS {
+            let address = 0x80_0000 + (i % 0x800);
+            shared.write_u64(address, i).unwrap();
+            black_box(shared.read_u64(address).unwrap());
+        }
+        let shared_time = start.elapsed();
+
+        let per = |elapsed: std::time::Duration| elapsed.as_nanos() as f64 / ITERS as f64;
+        eprintln!(
+            "[shared-memory-cost] exclusive={:.1} ns/pair shared={:.1} ns/pair ratio={:.2}x ({ITERS} write+read pairs)",
+            per(exclusive),
+            per(shared_time),
+            per(shared_time) / per(exclusive)
+        );
     }
 }

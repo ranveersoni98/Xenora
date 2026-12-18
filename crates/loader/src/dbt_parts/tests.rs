@@ -1206,14 +1206,14 @@ fn dbt_pressure_retires_and_rebuilds_linked_native_guest_code() {
     let critical = warning.record(Pressure::Critical);
     let mut cpu = initial.clone();
     engine.simulated_pressure = [(critical, now)].into();
-    let stopped = engine.run_slice(&mut cpu, &mut memory, 5);
+    let stopped = engine.run_slice(&mut cpu, GuestAccess::Exclusive(&mut memory), 5);
     assert_eq!(stopped.exit_reason, ExitReason::StepLimitExceeded);
     assert_eq!(engine.profile().code_cache_publication_limit_bytes, JIT_MIB);
     assert_eq!(engine.jit_recycles(), 2);
 
     let normal = critical.record(Pressure::Normal);
     engine.simulated_pressure = [(normal, now)].into();
-    let _ = engine.run_slice(&mut cpu, &mut memory, 5);
+    let _ = engine.run_slice(&mut cpu, GuestAccess::Exclusive(&mut memory), 5);
     assert_eq!(engine.profile().code_cache_publication_limit_bytes, JIT_MIB);
 
     let mut cpu = initial;
@@ -1711,7 +1711,7 @@ fn zen_wait_hints_do_not_end_short_slices() {
     let (mut engine, mut cpu, mut memory) = fixture(&code);
     // MONITORX/PAUSE/MWAITX below the coalescing threshold do not
     // end the slice: it runs through to the halt (4 instructions).
-    let result = engine.run_slice(&mut cpu, &mut memory, 32);
+    let result = engine.run_slice(&mut cpu, GuestAccess::Exclusive(&mut memory), 32);
     assert_eq!(result.exit_reason, ExitReason::Halt);
     assert_eq!(result.instructions_executed, 4);
     assert_eq!(cpu.rip, ENTRY + 9);
@@ -1727,13 +1727,13 @@ fn self_looping_block_exhausts_slice_budget_and_exits() {
     // jmp to self: a one-instruction self-linked block.
     let code = [0xEB, 0xFE];
     let (mut engine, mut cpu, mut memory) = fixture(&code);
-    let first = engine.run_slice(&mut cpu, &mut memory, 100);
+    let first = engine.run_slice(&mut cpu, GuestAccess::Exclusive(&mut memory), 100);
     assert_eq!(first.exit_reason, ExitReason::StepLimitExceeded);
     assert_eq!(first.instructions_executed, 100);
     assert_eq!(cpu.rip, ENTRY);
     assert!(engine.link_metrics.links_followed > 0);
     // The exit state is resumable: the next slice spins on.
-    let second = engine.run_slice(&mut cpu, &mut memory, 37);
+    let second = engine.run_slice(&mut cpu, GuestAccess::Exclusive(&mut memory), 37);
     assert_eq!(second.exit_reason, ExitReason::StepLimitExceeded);
     assert_eq!(second.instructions_executed, 37);
     assert_eq!(cpu.rip, ENTRY);
@@ -1765,7 +1765,7 @@ fn pause_spin_loop_slice_breaks_after_minimum_work() {
         // Budget 65, not 64: at exactly 64 the exact-budget stop
         // lands on the loop head (ENTRY) after a jmp; the hint
         // break needs the next pause (65th) to fire at ENTRY + 2.
-        let result = engine.run_slice(&mut cpu, &mut memory, 65);
+        let result = engine.run_slice(&mut cpu, GuestAccess::Exclusive(&mut memory), 65);
         assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded);
         assert!(
             result.instructions_executed >= WAIT_HINT_MIN_SLICE_INSTRUCTIONS,
@@ -1799,7 +1799,7 @@ fn pause_lowers_to_arm_yield_while_mwaitx_does_not() {
     let (mut engine, mut cpu, mut memory) = fixture(&[0xF3, 0x90, 0xF4]);
     // Below the coalescing threshold the hint does not end the
     // slice; it runs into the halt.
-    let result = engine.run_slice(&mut cpu, &mut memory, 32);
+    let result = engine.run_slice(&mut cpu, GuestAccess::Exclusive(&mut memory), 32);
     assert_eq!(result.exit_reason, ExitReason::Halt);
     assert_eq!(result.instructions_executed, 2);
     assert_eq!(cpu.rip, ENTRY + 3);
@@ -1810,7 +1810,7 @@ fn pause_lowers_to_arm_yield_while_mwaitx_does_not() {
     );
 
     let (mut engine, mut cpu, mut memory) = fixture(&[0x0F, 0x01, 0xFB, 0xF4]);
-    let result = engine.run_slice(&mut cpu, &mut memory, 32);
+    let result = engine.run_slice(&mut cpu, GuestAccess::Exclusive(&mut memory), 32);
     assert_eq!(result.exit_reason, ExitReason::Halt);
     assert_eq!(result.instructions_executed, 2);
     assert_eq!(cpu.rip, ENTRY + 4);
@@ -1882,7 +1882,7 @@ fn lock_spin_phase_shape_counts_down_across_slices() {
         cpu.set(Register::Rsp, 0x8800);
         let mut slices = 0;
         let result = loop {
-            let result = engine.run_slice(&mut cpu, &mut memory, 1024);
+            let result = engine.run_slice(&mut cpu, GuestAccess::Exclusive(&mut memory), 1024);
             slices += 1;
             assert!(slices < 100, "spin phase did not terminate");
             if result.exit_reason == ExitReason::Halt {
@@ -2176,7 +2176,7 @@ fn park_loop_shape_blocks_then_resumes_at_the_return_site() {
     cpu.set(Register::Rbx, SERVICE);
     cpu.set(Register::Rsp, 0x8800);
 
-    let blocked = engine.run_slice(&mut cpu, &mut memory, 1024);
+    let blocked = engine.run_slice(&mut cpu, GuestAccess::Exclusive(&mut memory), 1024);
     assert_eq!(blocked.exit_reason, ExitReason::GuestBlocked);
     assert_eq!(cpu.rip, SERVICE);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -2184,7 +2184,7 @@ fn park_loop_shape_blocks_then_resumes_at_the_return_site() {
     assert_eq!(memory.read_u64(cpu.get(Register::Rsp)).unwrap(), ENTRY + 15);
 
     released.store(true, Ordering::SeqCst);
-    let done = engine.run_slice(&mut cpu, &mut memory, 1024);
+    let done = engine.run_slice(&mut cpu, GuestAccess::Exclusive(&mut memory), 1024);
     assert_eq!(done.exit_reason, ExitReason::Halt);
     assert_eq!(cpu.get(Register::Rax), 7);
     // One blocked dispatch plus one successful dispatch per loop
@@ -2209,7 +2209,7 @@ fn plain_load_spin_loop_slice_breaks_after_minimum_work() {
     // instead of the block chaining against itself until the quantum
     // is spent. The load is re-executed every iteration.
     for _ in 0..2 {
-        let result = engine.run_slice(&mut cpu, &mut memory, 64);
+        let result = engine.run_slice(&mut cpu, GuestAccess::Exclusive(&mut memory), 64);
         assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded);
         // Coalesced below the threshold: the slice polls until it
         // has executed at least WAIT_HINT_MIN_SLICE_INSTRUCTIONS,
@@ -2225,7 +2225,7 @@ fn plain_load_spin_loop_slice_breaks_after_minimum_work() {
     // An external write between slices is observed by the next poll:
     // the loop exits and the slice runs into the halt.
     memory.write_u32(data, 8).unwrap();
-    let result = engine.run_slice(&mut cpu, &mut memory, 64);
+    let result = engine.run_slice(&mut cpu, GuestAccess::Exclusive(&mut memory), 64);
     assert_eq!(result.exit_reason, ExitReason::Halt);
     assert_eq!(result.instructions_executed, 4, "{result:?}");
     assert_eq!(cpu.get(Register::Rax), 8);
@@ -4691,7 +4691,8 @@ fn linked_slices_stop_where_unlinked_slices_stop() {
             let mut memory = link_memory(&code, MemoryPermissions::READ_EXECUTE);
             let mut engine = DbtEngine::new(256 * 1024).unwrap();
             engine.set_block_linking(linking);
-            let result = engine.run_slice(&mut link_cpu(), &mut memory, budget);
+            let result =
+                engine.run_slice(&mut link_cpu(), GuestAccess::Exclusive(&mut memory), budget);
             assert!(result.instructions_executed < budget + MAX_BLOCK_INSTRUCTIONS);
             (outcome(result, &memory), engine.link_metrics.links_followed)
         });

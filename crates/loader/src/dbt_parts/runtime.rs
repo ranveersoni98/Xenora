@@ -16,11 +16,13 @@ struct WatchState {
 /// whole spec.
 fn parse_watch_ranges(spec: &str) -> Option<Vec<std::ops::RangeInclusive<u64>>> {
     let parse = |s: &str| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
-    spec.split(',').map(|pair| {
-        let (lo, hi) = pair.split_once(':')?;
-        let (lo, hi) = (parse(lo)?, parse(hi)?);
-        (lo <= hi).then_some(lo..=hi)
-    }).collect()
+    spec.split(',')
+        .map(|pair| {
+            let (lo, hi) = pair.split_once(':')?;
+            let (lo, hi) = (parse(lo)?, parse(hi)?);
+            (lo <= hi).then_some(lo..=hi)
+        })
+        .collect()
 }
 
 fn watch_state() -> Option<&'static WatchState> {
@@ -170,9 +172,7 @@ impl WatchState {
     fn record_pc(&self, pc: u64, via: &str) {
         use std::io::Write;
         use std::sync::atomic::Ordering::Relaxed;
-        if self.remaining.load(Relaxed) == 0
-            || !self.pc_ranges.iter().any(|r| r.contains(&pc))
-        {
+        if self.remaining.load(Relaxed) == 0 || !self.pc_ranges.iter().any(|r| r.contains(&pc)) {
             return;
         }
         // Serialize reservations with output so the marker is always last.
@@ -285,43 +285,174 @@ fn fallback_class(insn: &Insn) -> usize {
     match insn.op {
         Op::Mul | Op::Imul | Op::Imul2 | Op::Mulx => 1,
         Op::Div | Op::Idiv => 2,
-        Op::Shl | Op::Shr | Op::Sar | Op::Rol | Op::Ror | Op::Rcl | Op::Rcr | Op::Shld
+        Op::Shl
+        | Op::Shr
+        | Op::Sar
+        | Op::Rol
+        | Op::Ror
+        | Op::Rcl
+        | Op::Rcr
+        | Op::Shld
         | Op::Shrd => 3,
         Op::Adc | Op::Sbb if insn.memory().is_some() => 4,
-        Op::Add | Op::Sub | Op::Cmp | Op::And | Op::Or | Op::Xor | Op::Test | Op::Inc
-        | Op::Dec | Op::Neg | Op::Not | Op::Cmov if insn.size < 4 => 5,
+        Op::Add
+        | Op::Sub
+        | Op::Cmp
+        | Op::And
+        | Op::Or
+        | Op::Xor
+        | Op::Test
+        | Op::Inc
+        | Op::Dec
+        | Op::Neg
+        | Op::Not
+        | Op::Cmov
+            if insn.size < 4 =>
+        {
+            5
+        }
         Op::Cmpxchg if insn.memory().is_some() => 0,
         Op::Xadd => 0,
         Op::Movs | Op::Stos | Op::Lods | Op::Scas | Op::Cmps => 10,
-        Op::Pushfq | Op::Popfq | Op::Lahf | Op::Sahf | Op::Clc | Op::Stc | Op::Cmc | Op::Cld
-        | Op::Std | Op::Cpuid | Op::Rdtsc | Op::Rdtscp | Op::Fninit | Op::Fxsave
-        | Op::Fxrstor | Op::Ldmxcsr | Op::Stmxcsr | Op::Clzero => 11,
+        Op::Pushfq
+        | Op::Popfq
+        | Op::Lahf
+        | Op::Sahf
+        | Op::Clc
+        | Op::Stc
+        | Op::Cmc
+        | Op::Cld
+        | Op::Std
+        | Op::Cpuid
+        | Op::Rdtsc
+        | Op::Rdtscp
+        | Op::Fninit
+        | Op::Fxsave
+        | Op::Fxrstor
+        | Op::Ldmxcsr
+        | Op::Stmxcsr
+        | Op::Clzero => 11,
         Op::Leave | Op::Loop | Op::Loopne | Op::Loope | Op::Jrcxz | Op::Pop => 12,
-        Op::Aesenc | Op::Aesenclast | Op::Aesdec | Op::Aesdeclast | Op::Aesimc
-        | Op::Aeskeygenassist | Op::Pclmulqdq => 8,
-        Op::Fmaddsub132p | Op::Fmsubadd132p | Op::Fmadd132p | Op::Fmsub132p | Op::Fmadd213p
-        | Op::Fmsub213p | Op::Fmadd231p | Op::Fmsub231p | Op::Fmaddsub213p | Op::Fmsubadd213p
-        | Op::Fmaddsub231p | Op::Fmsubadd231p | Op::Fmadd132s | Op::Fmsub132s | Op::Fmadd213s
-        | Op::Fmsub213s | Op::Fmadd231s | Op::Fmsub231s => 9,
-        Op::Vbroadcastss | Op::Vbroadcastsd | Op::Vbroadcastf128 | Op::Vbroadcasti128
-        | Op::Vpbroadcastb | Op::Vpbroadcastw | Op::Vpbroadcastd | Op::Vpbroadcastq | Op::Vinsertf128
-        | Op::Vextractf128 | Op::Vinserti128 | Op::Vextracti128 | Op::Vpermilps | Op::Vpermilpd
-        | Op::Vperm2f128 | Op::Vpermd | Op::Vpermps | Op::Vpermq | Op::Vpermpd | Op::Vperm2i128
-        | Op::Gatherdd | Op::Gatherdq | Op::Gatherqd | Op::Gatherqq | Op::Gatherdps
-        | Op::Gatherqps | Op::Gatherdpd | Op::Gatherqpd | Op::Pmaskmov | Op::Maskmovps
-        | Op::Maskmovpd | Op::Maskmovdqu => 9,
-        Op::Addss | Op::Addsd | Op::Subss | Op::Subsd | Op::Mulss | Op::Mulsd | Op::Divss
-        | Op::Divsd | Op::Minss | Op::Minsd | Op::Maxss | Op::Maxsd | Op::Sqrtss | Op::Sqrtsd
-        | Op::Cmpss | Op::Cmpsd | Op::Comiss | Op::Comisd | Op::Ucomiss | Op::Ucomisd
-        | Op::Cvtps2pd | Op::Cvtpd2ps | Op::Cvtss2sd | Op::Cvtsd2ss | Op::Cvtdq2ps
-        | Op::Cvtps2dq | Op::Cvttps2dq | Op::Cvttpd2dq | Op::Cvtdq2pd | Op::Cvtpd2dq
-        | Op::Cvtsi2ss | Op::Cvttss2si | Op::Cvtss2si | Op::Cvtsi2sd | Op::Cvttsd2si
-        | Op::Cvtsd2si | Op::Vcvtph2ps | Op::Vcvtps2ph | Op::Movmskps | Op::Movmskpd
+        Op::Aesenc
+        | Op::Aesenclast
+        | Op::Aesdec
+        | Op::Aesdeclast
+        | Op::Aesimc
+        | Op::Aeskeygenassist
+        | Op::Pclmulqdq => 8,
+        Op::Fmaddsub132p
+        | Op::Fmsubadd132p
+        | Op::Fmadd132p
+        | Op::Fmsub132p
+        | Op::Fmadd213p
+        | Op::Fmsub213p
+        | Op::Fmadd231p
+        | Op::Fmsub231p
+        | Op::Fmaddsub213p
+        | Op::Fmsubadd213p
+        | Op::Fmaddsub231p
+        | Op::Fmsubadd231p
+        | Op::Fmadd132s
+        | Op::Fmsub132s
+        | Op::Fmadd213s
+        | Op::Fmsub213s
+        | Op::Fmadd231s
+        | Op::Fmsub231s => 9,
+        Op::Vbroadcastss
+        | Op::Vbroadcastsd
+        | Op::Vbroadcastf128
+        | Op::Vbroadcasti128
+        | Op::Vpbroadcastb
+        | Op::Vpbroadcastw
+        | Op::Vpbroadcastd
+        | Op::Vpbroadcastq
+        | Op::Vinsertf128
+        | Op::Vextractf128
+        | Op::Vinserti128
+        | Op::Vextracti128
+        | Op::Vpermilps
+        | Op::Vpermilpd
+        | Op::Vperm2f128
+        | Op::Vpermd
+        | Op::Vpermps
+        | Op::Vpermq
+        | Op::Vpermpd
+        | Op::Vperm2i128
+        | Op::Gatherdd
+        | Op::Gatherdq
+        | Op::Gatherqd
+        | Op::Gatherqq
+        | Op::Gatherdps
+        | Op::Gatherqps
+        | Op::Gatherdpd
+        | Op::Gatherqpd
+        | Op::Pmaskmov
+        | Op::Maskmovps
+        | Op::Maskmovpd
+        | Op::Maskmovdqu => 9,
+        Op::Addss
+        | Op::Addsd
+        | Op::Subss
+        | Op::Subsd
+        | Op::Mulss
+        | Op::Mulsd
+        | Op::Divss
+        | Op::Divsd
+        | Op::Minss
+        | Op::Minsd
+        | Op::Maxss
+        | Op::Maxsd
+        | Op::Sqrtss
+        | Op::Sqrtsd
+        | Op::Cmpss
+        | Op::Cmpsd
+        | Op::Comiss
+        | Op::Comisd
+        | Op::Ucomiss
+        | Op::Ucomisd
+        | Op::Cvtps2pd
+        | Op::Cvtpd2ps
+        | Op::Cvtss2sd
+        | Op::Cvtsd2ss
+        | Op::Cvtdq2ps
+        | Op::Cvtps2dq
+        | Op::Cvttps2dq
+        | Op::Cvttpd2dq
+        | Op::Cvtdq2pd
+        | Op::Cvtpd2dq
+        | Op::Cvtsi2ss
+        | Op::Cvttss2si
+        | Op::Cvtss2si
+        | Op::Cvtsi2sd
+        | Op::Cvttsd2si
+        | Op::Cvtsd2si
+        | Op::Vcvtph2ps
+        | Op::Vcvtps2ph
+        | Op::Movmskps
+        | Op::Movmskpd
         | Op::Pmovmskb => 7,
-        Op::Addps | Op::Addpd | Op::Subps | Op::Subpd | Op::Mulps | Op::Mulpd | Op::Divps
-        | Op::Divpd | Op::Minps | Op::Minpd | Op::Maxps | Op::Maxpd | Op::Sqrtps | Op::Sqrtpd
-        | Op::Cmpps | Op::Cmppd | Op::Haddps | Op::Haddpd | Op::Addsubps | Op::Addsubpd
-        | Op::Testps | Op::Testpd => 6,
+        Op::Addps
+        | Op::Addpd
+        | Op::Subps
+        | Op::Subpd
+        | Op::Mulps
+        | Op::Mulpd
+        | Op::Divps
+        | Op::Divpd
+        | Op::Minps
+        | Op::Minpd
+        | Op::Maxps
+        | Op::Maxpd
+        | Op::Sqrtps
+        | Op::Sqrtpd
+        | Op::Cmpps
+        | Op::Cmppd
+        | Op::Haddps
+        | Op::Haddpd
+        | Op::Addsubps
+        | Op::Addsubpd
+        | Op::Testps
+        | Op::Testpd => 6,
         _ if insn.vex.is_some() => 13,
         _ if insn.op.is_vector() => 8,
         _ => 14,
@@ -404,6 +535,12 @@ struct BlockContext {
     /// from the `XENORA_DBT_FALLBACK_HIST` latch at dispatch; when false the
     /// histogram costs one predictable branch per helper instruction.
     fallback_hist_enabled: bool,
+    /// 1 when this native call runs for a shared slice (concurrent executor):
+    /// translated-code helpers then serve guest accesses through
+    /// [`SharedMemory`] (each region's own lock) instead of an unchecked
+    /// `&mut GuestMemory`. 0 is the unchanged exclusive path. Last so the
+    /// ABI-visible offsets of the words before it do not move.
+    shared: u64,
 }
 
 const BLOCK_CTX_VECTOR_SCRATCH_OFFSET: u32 =
@@ -435,6 +572,25 @@ fn check_guest_address(ctx: *mut BlockContext, address: u64, size: u8) -> bool {
     false
 }
 
+/// Serve one guest access from translated code: the shared arm (concurrent
+/// executor) goes through [`SharedMemory`], whose per-region locks make the
+/// bytes safe from several host threads; the exclusive arm is the original
+/// unchecked `&mut GuestMemory` path, byte for byte.
+#[inline]
+fn with_helper_memory<R>(
+    ctx: *mut BlockContext,
+    exclusive: impl FnOnce(&mut GuestMemory) -> R,
+    shared: impl FnOnce(SharedMemory<'_>) -> R,
+) -> R {
+    unsafe {
+        if (*ctx).shared != 0 {
+            shared(SharedMemory::new(&*(*ctx).memory_ptr))
+        } else {
+            exclusive(&mut *(*ctx).memory_ptr)
+        }
+    }
+}
+
 /// End the chain before a guest store that may write bytes some cached block
 /// was translated from. The test is conservative: it also covers data that
 /// shares a page with translated code inside the hull of all cached blocks.
@@ -450,6 +606,77 @@ fn note_store(ctx: *mut BlockContext, address: u64, size: u64) {
         {
             (*ctx).epoch = STOPPED_EPOCH;
         }
+    }
+}
+
+/// Checked scalar read from translated code, through the shared handle in a
+/// shared slice and the original exclusive path otherwise.
+fn helper_read(ctx: *mut BlockContext, address: u64, size: u8) -> Result<u64, MemoryError> {
+    match size {
+        1 => {
+            let mut byte = [0u8; 1];
+            with_helper_memory(
+                ctx,
+                |mem| mem.guest_read_u8(address).map(u64::from),
+                |mem| {
+                    mem.read_bytes(address, &mut byte)
+                        .map(|()| u64::from(byte[0]))
+                },
+            )
+        }
+        2 => {
+            let mut half = [0u8; 2];
+            with_helper_memory(
+                ctx,
+                |mem| mem.guest_read_u16(address).map(u64::from),
+                |mem| {
+                    mem.read_bytes(address, &mut half)
+                        .map(|()| u64::from(u16::from_le_bytes(half)))
+                },
+            )
+        }
+        4 => with_helper_memory(
+            ctx,
+            |mem| mem.guest_read_u32(address).map(u64::from),
+            |mem| mem.read_u32(address).map(u64::from),
+        ),
+        _ => with_helper_memory(
+            ctx,
+            |mem| mem.guest_read_u64(address),
+            |mem| mem.read_u64(address),
+        ),
+    }
+}
+
+/// Checked scalar write from translated code, through the shared handle in a
+/// shared slice and the original exclusive path otherwise.
+fn helper_write(
+    ctx: *mut BlockContext,
+    address: u64,
+    value: u64,
+    size: u8,
+) -> Result<(), MemoryError> {
+    match size {
+        1 => with_helper_memory(
+            ctx,
+            |mem| mem.guest_write_u8(address, value as u8),
+            |mem| mem.write_bytes(address, &[value as u8]),
+        ),
+        2 => with_helper_memory(
+            ctx,
+            |mem| mem.guest_write_u16(address, value as u16),
+            |mem| mem.write_bytes(address, &(value as u16).to_le_bytes()),
+        ),
+        4 => with_helper_memory(
+            ctx,
+            |mem| mem.guest_write_u32(address, value as u32),
+            |mem| mem.write_u32(address, value as u32),
+        ),
+        _ => with_helper_memory(
+            ctx,
+            |mem| mem.guest_write_u64(address, value),
+            |mem| mem.write_u64(address, value),
+        ),
     }
 }
 
@@ -472,8 +699,12 @@ extern "C" fn write_u64_helper(ctx: *mut BlockContext, addr: u64, val: u64) {
             return;
         }
         note_store(ctx, addr, 8);
-        let mem = &mut *(*ctx).memory_ptr;
-        if let Err(e) = mem.guest_write_u64(addr, val) {
+        let result = with_helper_memory(
+            ctx,
+            |mem| mem.guest_write_u64(addr, val),
+            |mem| mem.write_u64(addr, val),
+        );
+        if let Err(e) = result {
             fault(ctx, ExitReason::MemoryFault(e));
         } else {
             watch_access("store", addr, &val.to_le_bytes());
@@ -490,8 +721,12 @@ extern "C" fn read_u64_helper(ctx: *mut BlockContext, addr: u64) -> u64 {
         if !check_guest_address(ctx, addr, 8) {
             return 0;
         }
-        let mem = &mut *(*ctx).memory_ptr;
-        match mem.guest_read_u64(addr) {
+        let read = with_helper_memory(
+            ctx,
+            |mem| mem.guest_read_u64(addr),
+            |mem| mem.read_u64(addr),
+        );
+        match read {
             Ok(v) => {
                 watch_access("load", addr, &v.to_le_bytes());
                 v
@@ -547,9 +782,15 @@ extern "C" fn read_u128_helper(ctx: *mut BlockContext, addr: u64) -> u128 {
     if !check_guest_address(ctx, addr, 16) {
         return 0;
     }
-    let memory = unsafe { &mut *(*ctx).memory_ptr };
     let mut bytes = [0; 16];
-    if let Err(error) = memory.guest_read_bytes(addr, &mut bytes) {
+    let read = unsafe {
+        if (*ctx).shared != 0 {
+            SharedMemory::new(&*(*ctx).memory_ptr).read_bytes(addr, &mut bytes)
+        } else {
+            (&mut *(*ctx).memory_ptr).guest_read_bytes(addr, &mut bytes)
+        }
+    };
+    if let Err(error) = read {
         fault(ctx, ExitReason::MemoryFault(error));
     } else {
         watch_access("load", addr, &bytes);
@@ -572,11 +813,18 @@ extern "C" fn write_u128_helper(ctx: *mut BlockContext, addr: u64, value: u128) 
         return;
     }
     note_store(ctx, addr, 16);
-    let memory = unsafe { &mut *(*ctx).memory_ptr };
-    if let Err(error) = memory.guest_write_bytes(addr, &value.to_le_bytes()) {
+    let written = value.to_le_bytes();
+    let write = unsafe {
+        if (*ctx).shared != 0 {
+            SharedMemory::new(&*(*ctx).memory_ptr).write_bytes(addr, &written)
+        } else {
+            (&mut *(*ctx).memory_ptr).guest_write_bytes(addr, &written)
+        }
+    };
+    if let Err(error) = write {
         fault(ctx, ExitReason::MemoryFault(error));
     } else {
-        watch_access("store", addr, &value.to_le_bytes());
+        watch_access("store", addr, &written);
     }
 }
 
@@ -596,9 +844,15 @@ extern "C" fn read_u256_helper(ctx: *mut BlockContext, addr: u64) {
     if !check_guest_address(ctx, addr, 32) {
         return;
     }
-    let memory = unsafe { &mut *(*ctx).memory_ptr };
     let mut bytes = [0; 32];
-    if let Err(error) = memory.guest_read_bytes(addr, &mut bytes) {
+    let read = unsafe {
+        if (*ctx).shared != 0 {
+            SharedMemory::new(&*(*ctx).memory_ptr).read_bytes(addr, &mut bytes)
+        } else {
+            (&mut *(*ctx).memory_ptr).guest_read_bytes(addr, &mut bytes)
+        }
+    };
+    if let Err(error) = read {
         fault(ctx, ExitReason::MemoryFault(error));
         return;
     }
@@ -626,8 +880,14 @@ extern "C" fn write_u256_helper(ctx: *mut BlockContext, addr: u64) {
     let mut bytes = [0; 32];
     bytes[..16].copy_from_slice(&low.to_le_bytes());
     bytes[16..].copy_from_slice(&high.to_le_bytes());
-    let memory = unsafe { &mut *(*ctx).memory_ptr };
-    if let Err(error) = memory.guest_write_bytes(addr, &bytes) {
+    let write = unsafe {
+        if (*ctx).shared != 0 {
+            SharedMemory::new(&*(*ctx).memory_ptr).write_bytes(addr, &bytes)
+        } else {
+            (&mut *(*ctx).memory_ptr).guest_write_bytes(addr, &bytes)
+        }
+    };
+    if let Err(error) = write {
         fault(ctx, ExitReason::MemoryFault(error));
     } else {
         watch_access("store", addr, &bytes);
@@ -734,9 +994,26 @@ fn shared_semantics_epoch_effect(cpu: &CpuState, insn: &Insn) -> SharedEpochEffe
             }
             let writes = match insn.op {
                 Op::Add | Op::Adc | Op::Sub | Op::Sbb | Op::And | Op::Or | Op::Xor => !dest_is_reg,
-                Op::Inc | Op::Dec | Op::Neg | Op::Not | Op::Movnti | Op::Setcc | Op::Xadd
-                | Op::Cmpxchg | Op::Shld | Op::Shrd | Op::Rol | Op::Ror | Op::Rcl | Op::Rcr
-                | Op::Shl | Op::Shr | Op::Sar | Op::Bts | Op::Btr | Op::Btc => true,
+                Op::Inc
+                | Op::Dec
+                | Op::Neg
+                | Op::Not
+                | Op::Movnti
+                | Op::Setcc
+                | Op::Xadd
+                | Op::Cmpxchg
+                | Op::Shld
+                | Op::Shrd
+                | Op::Rol
+                | Op::Ror
+                | Op::Rcl
+                | Op::Rcr
+                | Op::Shl
+                | Op::Shr
+                | Op::Sar
+                | Op::Bts
+                | Op::Btr
+                | Op::Btc => true,
                 Op::Mov => insn.encoding != Encoding::RegRm,
                 Op::Movbe => insn.encoding == Encoding::RmReg,
                 Op::Xchg => insn.encoding != Encoding::OpReg,
@@ -758,12 +1035,42 @@ fn shared_semantics_epoch_effect(cpu: &CpuState, insn: &Insn) -> SharedEpochEffe
             }
             let reads_only = match insn.op {
                 Op::Add | Op::Adc | Op::Sub | Op::Sbb | Op::And | Op::Or | Op::Xor => dest_is_reg,
-                Op::Cmp | Op::Test | Op::Movzx | Op::Movsx | Op::Movsxd | Op::Lea | Op::Mul
-                | Op::Imul | Op::Imul2 | Op::Div | Op::Idiv | Op::Cmov | Op::Bt | Op::Bsf
-                | Op::Bsr | Op::Popcnt | Op::Crc32 | Op::Tzcnt | Op::Lzcnt | Op::Andn | Op::Blsi
-                | Op::Blsmsk | Op::Blsr | Op::Bextr | Op::Bzhi | Op::Shlx | Op::Shrx | Op::Sarx
-                | Op::Rorx | Op::Pdep | Op::Pext | Op::Mulx | Op::Fxrstor | Op::Clwb
-                | Op::Clflushopt | Op::Jmp => true,
+                Op::Cmp
+                | Op::Test
+                | Op::Movzx
+                | Op::Movsx
+                | Op::Movsxd
+                | Op::Lea
+                | Op::Mul
+                | Op::Imul
+                | Op::Imul2
+                | Op::Div
+                | Op::Idiv
+                | Op::Cmov
+                | Op::Bt
+                | Op::Bsf
+                | Op::Bsr
+                | Op::Popcnt
+                | Op::Crc32
+                | Op::Tzcnt
+                | Op::Lzcnt
+                | Op::Andn
+                | Op::Blsi
+                | Op::Blsmsk
+                | Op::Blsr
+                | Op::Bextr
+                | Op::Bzhi
+                | Op::Shlx
+                | Op::Shrx
+                | Op::Sarx
+                | Op::Rorx
+                | Op::Pdep
+                | Op::Pext
+                | Op::Mulx
+                | Op::Fxrstor
+                | Op::Clwb
+                | Op::Clflushopt
+                | Op::Jmp => true,
                 Op::Mov | Op::Movbe => insn.encoding == Encoding::RegRm,
                 _ => false,
             };
@@ -901,6 +1208,14 @@ extern "C" fn execute_helper<const PRESERVE_EPOCH: bool>(
         // store. Fault and exit paths below always stop the chain. The
         // fallback scope keeps the PC watch at DBT block-entry granularity
         // for instructions run here (see `IN_DBT_FALLBACK`).
+        if (*ctx).shared != 0 {
+            // A shared slice has only a read-only view of guest memory; the
+            // shared semantics need an exclusive window, which the concurrent
+            // executor does not admit while blocks run (see
+            // `docs/executor-design.md`). Record a checked fault instead.
+            fault(ctx, GuestAccess::exclusive_refused((*cpu).rip));
+            return;
+        }
         let outcome = {
             let _fallback = DbtFallbackScope::enter();
             x86_exec::execute(&mut *cpu, &mut *(*ctx).memory_ptr, &*insn)
@@ -941,8 +1256,12 @@ extern "C" fn write_u16_helper(ctx: *mut BlockContext, addr: u64, val: u64) {
             return;
         }
         note_store(ctx, addr, 2);
-        let mem = &mut *(*ctx).memory_ptr;
-        if let Err(e) = mem.guest_write_u16(addr, val as u16) {
+        let result = with_helper_memory(
+            ctx,
+            |mem| mem.guest_write_u16(addr, val as u16),
+            |mem| mem.write_bytes(addr, &(val as u16).to_le_bytes()),
+        );
+        if let Err(e) = result {
             fault(ctx, ExitReason::MemoryFault(e));
         } else {
             watch_access("store", addr, &(val as u16).to_le_bytes());
@@ -960,8 +1279,12 @@ extern "C" fn write_u32_helper(ctx: *mut BlockContext, addr: u64, val: u64) {
             return;
         }
         note_store(ctx, addr, 4);
-        let mem = &mut *(*ctx).memory_ptr;
-        if let Err(e) = mem.guest_write_u32(addr, val as u32) {
+        let result = with_helper_memory(
+            ctx,
+            |mem| mem.guest_write_u32(addr, val as u32),
+            |mem| mem.write_u32(addr, val as u32),
+        );
+        if let Err(e) = result {
             fault(ctx, ExitReason::MemoryFault(e));
         } else {
             watch_access("store", addr, &(val as u32).to_le_bytes());
@@ -978,8 +1301,12 @@ extern "C" fn read_u32_helper(ctx: *mut BlockContext, addr: u64) -> u64 {
         if !check_guest_address(ctx, addr, 4) {
             return 0;
         }
-        let mem = &mut *(*ctx).memory_ptr;
-        match mem.guest_read_u32(addr) {
+        let read = with_helper_memory(
+            ctx,
+            |mem| mem.guest_read_u32(addr),
+            |mem| mem.read_u32(addr),
+        );
+        match read {
             Ok(v) => {
                 watch_access("load", addr, &v.to_le_bytes());
                 u64::from(v)
@@ -1002,8 +1329,12 @@ extern "C" fn write_u8_helper(ctx: *mut BlockContext, addr: u64, val: u64) {
             return;
         }
         note_store(ctx, addr, 1);
-        let mem = &mut *(*ctx).memory_ptr;
-        if let Err(e) = mem.guest_write_u8(addr, val as u8) {
+        let result = with_helper_memory(
+            ctx,
+            |mem| mem.guest_write_u8(addr, val as u8),
+            |mem| mem.write_bytes(addr, &[val as u8]),
+        );
+        if let Err(e) = result {
             fault(ctx, ExitReason::MemoryFault(e));
         } else {
             watch_access("store", addr, &(val as u8).to_le_bytes());
@@ -1020,8 +1351,13 @@ extern "C" fn read_u8_helper(ctx: *mut BlockContext, addr: u64) -> u64 {
         if !check_guest_address(ctx, addr, 1) {
             return 0;
         }
-        let mem = &mut *(*ctx).memory_ptr;
-        match mem.guest_read_u8(addr) {
+        let mut byte = [0u8; 1];
+        let read = with_helper_memory(
+            ctx,
+            |mem| mem.guest_read_u8(addr),
+            |mem| mem.read_bytes(addr, &mut byte).map(|()| byte[0]),
+        );
+        match read {
             Ok(v) => {
                 watch_access("load", addr, &v.to_le_bytes());
                 v as u64
@@ -1043,8 +1379,16 @@ extern "C" fn read_u16_helper(ctx: *mut BlockContext, addr: u64) -> u64 {
         if !check_guest_address(ctx, addr, 2) {
             return 0;
         }
-        let mem = &mut *(*ctx).memory_ptr;
-        match mem.guest_read_u16(addr) {
+        let mut half = [0u8; 2];
+        let read = with_helper_memory(
+            ctx,
+            |mem| mem.guest_read_u16(addr),
+            |mem| {
+                mem.read_bytes(addr, &mut half)
+                    .map(|()| u16::from_le_bytes(half))
+            },
+        );
+        match read {
             Ok(v) => {
                 watch_access("load", addr, &v.to_le_bytes());
                 v as u64
@@ -1127,9 +1471,8 @@ fn fast_span_slot_index(address: u64) -> usize {
 fn fast_span_cache_reset_if_fresh(ctx: *mut BlockContext) {
     unsafe {
         if (*ctx).fast_epoch == 0 {
-            FAST_SPAN_CACHE.with(|cache| unsafe {
-                *cache.get() = [FastSpanSlot::EMPTY; FAST_SPAN_SLOTS]
-            });
+            FAST_SPAN_CACHE
+                .with(|cache| unsafe { *cache.get() = [FastSpanSlot::EMPTY; FAST_SPAN_SLOTS] });
         }
     }
 }
@@ -1155,9 +1498,8 @@ fn fast_span_lookup(
         if epoch == STOPPED_EPOCH {
             return None;
         }
-        let slot = FAST_SPAN_CACHE.with(|cache| unsafe {
-            (*cache.get())[fast_span_slot_index(address)]
-        });
+        let slot =
+            FAST_SPAN_CACHE.with(|cache| unsafe { (*cache.get())[fast_span_slot_index(address)] });
         if slot.ctx != ctx as u64 || slot.epoch != epoch {
             return None;
         }
@@ -1251,7 +1593,7 @@ extern "C" fn fast_load_probe(ctx: *mut BlockContext, address: u64, size: u64) -
         // while two guest threads can execute. Serve this access through the
         // shared handle (the region's own lock) and leave the mirror cold, so
         // every emitted inline check misses and comes back here.
-        if crate::scheduler::concurrent_execution() {
+        if crate::scheduler::concurrent_execution() || (*ctx).shared != 0 {
             return shared_probe_load(ctx, address, size);
         }
         fast_span_cache_reset_if_fresh(ctx);
@@ -1270,12 +1612,19 @@ extern "C" fn fast_load_probe(ctx: *mut BlockContext, address: u64, size: u64) -
                     fast_span_remember(ctx, address, guest_base, guest_end, tagged);
                     Some((host_base, guest_base))
                 }
-                None => mem.dense_read_span(address, size).map(
-                    |(host_base, guest_base, guest_end)| {
-                        fast_span_remember(ctx, address, guest_base, guest_end, host_base as u64);
-                        (host_base, guest_base)
-                    },
-                ),
+                None => {
+                    mem.dense_read_span(address, size)
+                        .map(|(host_base, guest_base, guest_end)| {
+                            fast_span_remember(
+                                ctx,
+                                address,
+                                guest_base,
+                                guest_end,
+                                host_base as u64,
+                            );
+                            (host_base, guest_base)
+                        })
+                }
             }
         };
         if let Some((host_base, guest_base)) = resolved {
@@ -1401,7 +1750,7 @@ extern "C" fn fast_store_probe(ctx: *mut BlockContext, address: u64, value: u64,
         note_store(ctx, address, size);
         // Concurrent executor: no inline proof may be cached (see
         // `fast_load_probe`); write through the shared handle instead.
-        if crate::scheduler::concurrent_execution() {
+        if crate::scheduler::concurrent_execution() || (*ctx).shared != 0 {
             shared_probe_store(ctx, address, value, size);
             return;
         }
@@ -1487,6 +1836,7 @@ mod fast_load_probe_tests {
     fn ctx_for(memory: &mut GuestMemory) -> BlockContext {
         BlockContext {
             memory_ptr: memory as *mut GuestMemory,
+            shared: 0,
             faulted: 0,
             epoch: 7,
             headroom: 0,
@@ -1560,9 +1910,9 @@ mod fast_load_probe_tests {
         assert_eq!(ctx.faulted, 1);
         assert_eq!(
             ctx.exit_reason,
-            Some(ExitReason::MemoryFault(
-                MemoryError::UnmappedAddress(0x9000)
-            ))
+            Some(ExitReason::MemoryFault(MemoryError::UnmappedAddress(
+                0x9000
+            )))
         );
         assert_eq!(ctx.fast_epoch, 0);
 
@@ -1574,9 +1924,9 @@ mod fast_load_probe_tests {
         assert_eq!(fast_load_probe(&mut ctx, 0x3002, 4), 0);
         assert_eq!(
             ctx.exit_reason,
-            Some(ExitReason::MemoryFault(
-                MemoryError::UnmappedAddress(0x3004)
-            ))
+            Some(ExitReason::MemoryFault(MemoryError::UnmappedAddress(
+                0x3004
+            )))
         );
 
         // Execute-only region: a permission fault naming "read".
@@ -1585,12 +1935,10 @@ mod fast_load_probe_tests {
         assert_eq!(fast_load_probe(&mut ctx, 0x2000, 4), 0);
         assert_eq!(
             ctx.exit_reason,
-            Some(ExitReason::MemoryFault(
-                MemoryError::PermissionViolation {
-                    address: 0x2000,
-                    required: "read",
-                }
-            ))
+            Some(ExitReason::MemoryFault(MemoryError::PermissionViolation {
+                address: 0x2000,
+                required: "read",
+            }))
         );
     }
 
@@ -1598,12 +1946,7 @@ mod fast_load_probe_tests {
     fn probe_never_caches_in_a_stopped_epoch() {
         let mut memory = GuestMemory::new();
         memory
-            .map_region_with_data(
-                0x2000,
-                16,
-                MemoryPermissions::READ_WRITE,
-                &[9u8; 16],
-            )
+            .map_region_with_data(0x2000, 16, MemoryPermissions::READ_WRITE, &[9u8; 16])
             .unwrap();
         let mut ctx = ctx_for(&mut memory);
         ctx.epoch = STOPPED_EPOCH;
@@ -1616,12 +1959,7 @@ mod fast_load_probe_tests {
     fn store_probe_writes_marks_writable_and_caches_the_span() {
         let mut memory = GuestMemory::new();
         memory
-            .map_region_with_data(
-                0x2000,
-                16,
-                MemoryPermissions::READ_WRITE,
-                &[0u8; 16],
-            )
+            .map_region_with_data(0x2000, 16, MemoryPermissions::READ_WRITE, &[0u8; 16])
             .unwrap();
         // The writable span proof covers the whole dense region.
         let (host_base, guest_base, guest_end) =
@@ -1733,7 +2071,10 @@ mod fast_load_probe_tests {
         let mut fresh = ctx_for(&mut memory);
         fast_span_cache_reset_if_fresh(&mut fresh);
         assert!(fast_span_lookup(&mut ctx, 0x2000, 8, true).is_none());
-        assert_eq!(fast_load_probe(&mut fresh, 0x2000, 8), 0x1111_1111_1111_1111);
+        assert_eq!(
+            fast_load_probe(&mut fresh, 0x2000, 8),
+            0x1111_1111_1111_1111
+        );
     }
 
     /// Opt-in timing for the probe-cache hit against the resolver paths it
@@ -1756,7 +2097,11 @@ mod fast_load_probe_tests {
         let mut memory = GuestMemory::new();
         for index in 0..1024u64 {
             memory
-                .map_region(0x100_0000 + index * 0x2000, 4096, MemoryPermissions::READ_WRITE)
+                .map_region(
+                    0x100_0000 + index * 0x2000,
+                    4096,
+                    MemoryPermissions::READ_WRITE,
+                )
                 .unwrap();
         }
         let targets: Vec<u64> = (0..8u64)
@@ -1897,12 +2242,7 @@ mod fast_load_probe_tests {
     fn store_probe_faults_exactly_like_the_store_helpers() {
         let mut memory = GuestMemory::new();
         memory
-            .map_region_with_data(
-                0x2000,
-                16,
-                MemoryPermissions::READ_ONLY,
-                &[7u8; 16],
-            )
+            .map_region_with_data(0x2000, 16, MemoryPermissions::READ_ONLY, &[7u8; 16])
             .unwrap();
         memory
             .map_region(0x3000, 4, MemoryPermissions::READ_WRITE)
@@ -1915,9 +2255,9 @@ mod fast_load_probe_tests {
         assert_eq!(ctx.faulted, 1);
         assert_eq!(
             ctx.exit_reason,
-            Some(ExitReason::MemoryFault(
-                MemoryError::UnmappedAddress(0x9000)
-            ))
+            Some(ExitReason::MemoryFault(MemoryError::UnmappedAddress(
+                0x9000
+            )))
         );
         assert_eq!(ctx.fast_epoch, 0);
 
@@ -1929,9 +2269,9 @@ mod fast_load_probe_tests {
         fast_store_probe(&mut ctx, 0x3002, 0xFFFF_FFFF, 4);
         assert_eq!(
             ctx.exit_reason,
-            Some(ExitReason::MemoryFault(
-                MemoryError::UnmappedAddress(0x3004)
-            ))
+            Some(ExitReason::MemoryFault(MemoryError::UnmappedAddress(
+                0x3004
+            )))
         );
         assert_eq!(memory.read_u32(0x3000).unwrap(), 0xDEAD_BEEF);
         assert_eq!(ctx.fast_host_base & FAST_WRITABLE_BIT, 0);
@@ -1942,12 +2282,10 @@ mod fast_load_probe_tests {
         fast_store_probe(&mut ctx, 0x2000, 1, 4);
         assert_eq!(
             ctx.exit_reason,
-            Some(ExitReason::MemoryFault(
-                MemoryError::PermissionViolation {
-                    address: 0x2000,
-                    required: "write",
-                }
-            ))
+            Some(ExitReason::MemoryFault(MemoryError::PermissionViolation {
+                address: 0x2000,
+                required: "write",
+            }))
         );
         assert_eq!(ctx.fast_epoch, 0);
         assert_eq!(memory.read_u32(0x2000).unwrap(), 0x0707_0707);
@@ -1957,12 +2295,7 @@ mod fast_load_probe_tests {
     fn store_probe_never_caches_or_marks_in_a_stopped_epoch() {
         let mut memory = GuestMemory::new();
         memory
-            .map_region_with_data(
-                0x2000,
-                16,
-                MemoryPermissions::READ_WRITE,
-                &[9u8; 16],
-            )
+            .map_region_with_data(0x2000, 16, MemoryPermissions::READ_WRITE, &[9u8; 16])
             .unwrap();
         let mut ctx = ctx_for(&mut memory);
         ctx.epoch = STOPPED_EPOCH;
@@ -1979,12 +2312,7 @@ mod fast_load_probe_tests {
         let code_page_runs = [(0x2, 0x3)];
         let mut memory = GuestMemory::new();
         memory
-            .map_region_with_data(
-                0x2000,
-                16,
-                MemoryPermissions::READ_WRITE,
-                &[0u8; 16],
-            )
+            .map_region_with_data(0x2000, 16, MemoryPermissions::READ_WRITE, &[0u8; 16])
             .unwrap();
         let mut ctx = ctx_for(&mut memory);
         ctx.code_start = 0x2000;
@@ -2055,7 +2383,10 @@ mod fast_load_probe_tests {
         assert_eq!(store(&[0x01, 0x08]), (0x3000, 4)); // add [rax], ecx
         assert_eq!(store(&[0xF0, 0x01, 0x08]), (0x3000, 4)); // lock add [rax], ecx
         // RIP-relative: the 8-byte instruction ends at 0x1008, displacement 0.
-        assert_eq!(store(&[0x48, 0xC1, 0x25, 0x00, 0x00, 0x00, 0x00, 0x02]), (0x1008, 8));
+        assert_eq!(
+            store(&[0x48, 0xC1, 0x25, 0x00, 0x00, 0x00, 0x00, 0x02]),
+            (0x1008, 8)
+        );
     }
 
     #[test]
@@ -2128,12 +2459,14 @@ mod fast_load_probe_tests {
         let mut cpu = cpu_with(Register::Rax, 0x2000);
         let lanes = |values: [u32; 8]| {
             // Low half first in memory order: lane 0 is the lowest dword.
-            let low = values[..4].iter().enumerate().fold(0u128, |acc, (i, v)| {
-                acc | u128::from(*v) << (32 * i)
-            });
-            let high = values[4..].iter().enumerate().fold(0u128, |acc, (i, v)| {
-                acc | u128::from(*v) << (32 * i)
-            });
+            let low = values[..4]
+                .iter()
+                .enumerate()
+                .fold(0u128, |acc, (i, v)| acc | u128::from(*v) << (32 * i));
+            let high = values[4..]
+                .iter()
+                .enumerate()
+                .fold(0u128, |acc, (i, v)| acc | u128::from(*v) << (32 * i));
             (low, high)
         };
         let (value_low, value_high) = lanes([
@@ -2146,16 +2479,7 @@ mod fast_load_probe_tests {
             0x7777_7777,
             0x8888_8888,
         ]);
-        let (mask_low, mask_high) = lanes([
-            0x8000_0000,
-            0,
-            0x8000_0000,
-            0,
-            0,
-            0x8000_0000,
-            0,
-            0,
-        ]);
+        let (mask_low, mask_high) = lanes([0x8000_0000, 0, 0x8000_0000, 0, 0, 0x8000_0000, 0, 0]);
         cpu.xmm[0] = mask_low;
         cpu.ymm_high[0] = mask_high;
         cpu.xmm[1] = value_low;
@@ -2171,9 +2495,8 @@ mod fast_load_probe_tests {
         // seeded bytes a whole-vector store would have overwritten.
         let mut stored = [0u8; 32];
         memory.read_bytes(0x2000, &mut stored).unwrap();
-        let dword = |lane: usize| {
-            u32::from_le_bytes(stored[lane * 4..lane * 4 + 4].try_into().unwrap())
-        };
+        let dword =
+            |lane: usize| u32::from_le_bytes(stored[lane * 4..lane * 4 + 4].try_into().unwrap());
         assert_eq!(dword(0), 0x1111_1111);
         assert_eq!(dword(1), 0xAAAA_AAAA);
         assert_eq!(dword(2), 0x3333_3333);
@@ -2226,7 +2549,10 @@ mod fast_load_probe_tests {
         let inside = cpu_with(Register::Rax, 0x3000);
         assert!(matches!(
             shared_semantics_epoch_effect(&inside, &insn),
-            SharedEpochEffect::Store { address: 0x3000, size: 4 }
+            SharedEpochEffect::Store {
+                address: 0x3000,
+                size: 4
+            }
         ));
     }
 
@@ -2246,7 +2572,12 @@ mod fast_load_probe_tests {
     fn helper_memory_read_keeps_epoch() {
         let mut memory = GuestMemory::new();
         memory
-            .map_region_with_data(0x2000, 8, MemoryPermissions::READ_WRITE, &3u64.to_le_bytes())
+            .map_region_with_data(
+                0x2000,
+                8,
+                MemoryPermissions::READ_WRITE,
+                &3u64.to_le_bytes(),
+            )
             .unwrap();
         let mut ctx = ctx_for(&mut memory);
         let mut cpu = cpu_with(Register::Rbx, 0x2000);
@@ -2337,4 +2668,3 @@ mod fast_load_probe_tests {
         assert_ne!(ctx.fast_epoch, 0);
     }
 }
-

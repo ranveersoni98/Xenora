@@ -1015,8 +1015,34 @@ pub struct DbtEngine {
 impl DbtEngine {
     /// Create a new DBT engine with specified JIT cache capacity (e.g. 1MB).
     pub fn new(capacity: usize) -> Result<Self, JitError> {
-        Ok(Self {
-            jit: SharedCodeArena::new(capacity)?,
+        Ok(Self::with_parts(
+            SharedCodeArena::new(capacity)?,
+            SharedLinkArena::new(),
+            SharedBlockCache::new(),
+            SharedBlockCache::new(),
+        ))
+    }
+
+    /// A per-guest-thread engine over another engine's shared arenas and
+    /// caches: it sees translations published by its siblings.
+    #[cfg(test)]
+    pub(crate) fn new_shared(
+        code: SharedCodeArena,
+        links: SharedLinkArena,
+        block_cache: SharedBlockCache<u64, CachedBlock>,
+        limited_block_cache: SharedBlockCache<(u64, usize), CachedBlock>,
+    ) -> Self {
+        Self::with_parts(code, links, block_cache, limited_block_cache)
+    }
+
+    fn with_parts(
+        jit: SharedCodeArena,
+        links: SharedLinkArena,
+        block_cache: SharedBlockCache<u64, CachedBlock>,
+        limited_block_cache: SharedBlockCache<(u64, usize), CachedBlock>,
+    ) -> Self {
+        Self {
+            jit,
             recycle_jit_on_exhaustion: false,
             jit_recycles: 0,
             cache_pressure: None,
@@ -1028,14 +1054,14 @@ impl DbtEngine {
             pressure_polls: 0,
             #[cfg(test)]
             pressure_retires_pending_link: false,
-            block_cache: SharedBlockCache::new(),
-            limited_block_cache: SharedBlockCache::new(),
+            block_cache,
+            limited_block_cache,
             cache_access_stamp: 0,
             assembler: Arm64Assembler::new(),
             fault_guard_scratch: Vec::new(),
             decode_scratch: Vec::new(),
             decoded_blocks: Vec::new(),
-            links: SharedLinkArena::new(),
+            links,
             epoch: RETIRED_EPOCH,
             code_start: u64::MAX,
             code_end: 0,
@@ -1055,7 +1081,7 @@ impl DbtEngine {
             persistent_cache: None,
             cache_identity: None,
             last_persistent_cache_error: None,
-        })
+        }
     }
 
     /// Hosted PE execution uses a bounded cache that can be recycled at dispatcher boundaries.

@@ -1252,7 +1252,11 @@ impl Emitter<'_> {
         }
         let inline_ok = !self.spin_backedge.is_some_and(|head| insn.rip >= head)
             && !va_watch_enabled()
-            && !crate::host_threads::word_watch_active();
+            && !crate::host_threads::word_watch_active()
+            // The CASAL fast path writes through a host pointer with no
+            // region lock; with two guest threads executing, it must take
+            // the checked helper instead (see `concurrent_execution`).
+            && !crate::scheduler::concurrent_execution();
         let mut misses: Vec<(usize, Condition)> = Vec::new();
         let mut inline_done_branch = None;
         if inline_ok {
@@ -4784,6 +4788,23 @@ mod inline_load_tests {
         ]);
         assert!(!shared, "{words:08x?}");
         assert!(words.contains(&0x88f1_fdd0), "{words:08x?}");
+        assert!(words.iter().any(|word| word & 0xffff_fc1f == 0xd63f_0000));
+    }
+
+    #[test]
+    fn concurrent_mode_takes_the_locked_helper_instead_of_the_inline_casal() {
+        // Same block as above, but while two guest threads may execute the
+        // inline CASAL (a host pointer with no region lock) is not emitted;
+        // the checked locked-RMW helper is called instead.
+        let _concurrent = crate::scheduler::ConcurrentOverride::set(true);
+        let (words, shared) = emit_block(&[
+            0xC7, 0x00, 0x41, 0x00, 0x00, 0x00, 0xF0, 0x0F, 0xC1, 0x08, 0xF4,
+        ]);
+        assert!(!shared, "{words:08x?}");
+        assert!(
+            !words.contains(&0x88f1_fdd0),
+            "concurrent mode must not emit the inline CASAL: {words:08x?}"
+        );
         assert!(words.iter().any(|word| word & 0xffff_fc1f == 0xd63f_0000));
     }
 }

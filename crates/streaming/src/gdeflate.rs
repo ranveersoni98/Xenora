@@ -250,21 +250,28 @@ const DIST_EXTRA: [u32; 32] = [
     13, 14, 14,
 ];
 
-fn static_tables() -> Result<(Huffman, Huffman)> {
-    let mut lit = [0u8; 288];
-    for (index, length) in lit.iter_mut().enumerate() {
-        *length = match index {
-            0..=143 => 8,
-            144..=255 => 9,
-            256..=279 => 7,
-            _ => 8,
-        };
+fn static_tables() -> Result<&'static (Huffman, Huffman)> {
+    static TABLES: std::sync::OnceLock<std::result::Result<(Huffman, Huffman), GDeflateError>> =
+        std::sync::OnceLock::new();
+    match TABLES.get_or_init(|| {
+        let mut lit = [0u8; 288];
+        for (index, length) in lit.iter_mut().enumerate() {
+            *length = match index {
+                0..=143 => 8,
+                144..=255 => 9,
+                256..=279 => 7,
+                _ => 8,
+            };
+        }
+        let dist = [5u8; 32];
+        Ok((
+            Huffman::build(&lit, false)?.unwrap(),
+            Huffman::build(&dist, false)?.unwrap(),
+        ))
+    }) {
+        Ok(tables) => Ok(tables),
+        Err(error) => Err(*error),
     }
-    let dist = [5u8; 32];
-    Ok((
-        Huffman::build(&lit, false)?.unwrap(),
-        Huffman::build(&dist, false)?.unwrap(),
-    ))
 }
 
 fn precode(lanes: &mut BitLanes<'_>, lane: usize, huffman: &Huffman) -> Result<u16> {
@@ -301,8 +308,29 @@ fn copy_match(output: &mut [u8], position: usize, length: usize, distance: usize
     {
         return Err(GDeflateError::OutputOverflow);
     }
-    for index in 0..length {
-        output[position + index] = output[position + index - distance];
+    // Short matches are cheaper as the plain loop than as a library move.
+    const CHUNKED_COPY_MIN: usize = 64;
+    if length < CHUNKED_COPY_MIN {
+        for index in 0..length {
+            output[position + index] = output[position + index - distance];
+        }
+        return Ok(());
+    }
+    if distance >= length {
+        // The whole match is existing history: one move.
+        output.copy_within(position - distance..position - distance + length, position);
+        return Ok(());
+    }
+    // Overlapping match: copy one full period, then double the initialized
+    // run. `copied` stays a multiple of the period, and every source range
+    // ends where its destination starts, so the copies reproduce the forward
+    // byte-by-byte semantics exactly.
+    output.copy_within(position - distance..position, position);
+    let mut copied = distance;
+    while copied < length {
+        let count = copied.min(length - copied);
+        output.copy_within(position..position + count, position + copied);
+        copied += count;
     }
     Ok(())
 }
@@ -505,7 +533,7 @@ fn decode_tile(data: &[u8], output: &mut [u8]) -> Result<()> {
             }
             1 => {
                 let (lit, dist) = static_tables()?;
-                compressed_block(&mut lanes, output, &mut produced, &lit, Some(&dist))?;
+                compressed_block(&mut lanes, output, &mut produced, lit, Some(dist))?;
             }
             2 => {
                 let (lit, dist) = dynamic_tables(&mut lanes)?;

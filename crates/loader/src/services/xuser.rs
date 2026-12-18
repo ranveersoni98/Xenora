@@ -37,6 +37,53 @@ const FIRST_USER_HANDLE: u64 = 0x5553_5200_0000_0001;
 const MAX_USER_HANDLES: usize = 256;
 pub(super) const LEGACY_FIXTURE_KEY: &str = "local-fixture-user";
 
+/// Documented `XSystemDeviceType` values this model can name (`XSystem.h`;
+/// Microsoft Learn). Only the two Series console modes exist in Xenora's
+/// registry model, so the One-family values are never produced.
+const XSYSTEM_DEVICE_UNKNOWN: u64 = 0x00;
+const XSYSTEM_DEVICE_XBOX_SCARLETT_LOCKHART: u64 = 0x06;
+const XSYSTEM_DEVICE_XBOX_SCARLETT_ANACONDA: u64 = 0x07;
+
+/// The console-mode value the guest registry answers for `ConsoleMode`
+/// under `HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\OEM`:
+/// Series S is `0x60`, Series X `0x64` (see `services/registry.rs`, which
+/// owns the guest-visible value and makes the same `XENORA_CONSOLE`
+/// selection).
+fn console_mode_value() -> u32 {
+    if std::env::var_os("XENORA_CONSOLE").is_some_and(|v| v == "series-s") {
+        0x60
+    } else {
+        0x64
+    }
+}
+
+/// Map the registry console mode to the documented `XSystemDeviceType`.
+/// `0x60` is Series S (Lockhart), `0x64` Series X (Anaconda); any mode this
+/// model does not know is `Unknown`, as the API documents.
+fn system_device_type_for_console_mode(mode: u32) -> u64 {
+    match mode {
+        0x60 => XSYSTEM_DEVICE_XBOX_SCARLETT_LOCKHART,
+        0x64 => XSYSTEM_DEVICE_XBOX_SCARLETT_ANACONDA,
+        _ => XSYSTEM_DEVICE_UNKNOWN,
+    }
+}
+
+fn system_device_type() -> u64 {
+    system_device_type_for_console_mode(console_mode_value())
+}
+
+/// Runtime areas the reference model advertises as available, in the public
+/// `XGameRuntimeFeature` enum's order (17 XThread and 21 XGameStreaming are
+/// excluded there). Shared with the private GameFeatures slot
+/// (`gaming_runtime::private_api`).
+pub(crate) const FEATURE_AVAILABLE: [u32; 20] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20,
+];
+
+fn runtime_feature_available(feature: u64) -> u64 {
+    u64::from(FEATURE_AVAILABLE.contains(&(feature as u32)))
+}
+
 fn host_user_directory() -> Option<LocalUserDirectory> {
     let Some(key) = std::env::var_os("XENORA_LOCAL_PROFILE") else {
         return Some(LocalUserDirectory::with_default_fixture());
@@ -108,21 +155,23 @@ struct AssociationRegistration {
     queue: u64,
     context: u64,
     callback: u64,
-    /// Guest allocation holding the 48-byte change record, rewritten
-    /// before each delivery and owned for the registration's lifetime.
-    change_buffer: u64,
+    /// Guest allocations holding the 48-byte change record of each
+    /// delivery queued for this registration. One record per delivery, so
+    /// two pending deliveries cannot overwrite each other's callback data;
+    /// all of them are cancelled and released at unregister.
+    change_buffers: BTreeSet<u64>,
     /// Device ids this registration has already been told about, so each
     /// trigger point announces a device to a registration at most once.
     announced: BTreeSet<[u8; 32]>,
 }
 
-/// A queued device-association notification: where to deliver it and the
-/// change record to write into the registration's guest buffer first.
+/// A queued device-association notification: where to deliver it. The
+/// change record is allocated when the delivery is submitted, one per
+/// delivery.
 pub(crate) struct AssociationDelivery {
     queue: u64,
     callback: u64,
     context: u64,
-    change_buffer: u64,
     device_id: [u8; 32],
     old_user: u64,
     new_user: u64,
@@ -132,9 +181,18 @@ pub(crate) struct AssociationDelivery {
     token: u64,
 }
 
+/// One guest-visible user handle. Several `XUserFind*`/`Get` results can
+/// refer to the same handle value, so the entry carries its own reference
+/// count: each result hands out one reference and `XUserCloseHandle`
+/// releases exactly one, destroying the entry only at zero.
+struct UserHandleEntry {
+    user: UserHandle,
+    refs: u32,
+}
+
 pub(crate) struct XUsers {
     directory: Option<LocalUserDirectory>,
-    handles: BTreeMap<u64, UserHandle>,
+    handles: BTreeMap<u64, UserHandleEntry>,
     next_handle: u64,
     // Published before the async completion is scheduled, so a completion
     // routine calling XUserAddResult at once always finds its handle.
@@ -207,39 +265,103 @@ impl XUsers {
         self.open_handle_for_local_id(local_id)
     }
 
-    /// The offline user a device press pairs with, for find-for-device.
+    /// The offline user a device press pairs with, for the legacy
+    /// `XUserFindUserForDevice` alias and the private device class.
     ///
-    /// Deliberately unlike the strict find-by-id calls: in the reference
-    /// offline model (macbox/xcl) the "press A" screen pairs *any* device
-    /// to the sole signed-in offline user, so every device — recognised
-    /// or not, its id value is never even dereferenced — resolves to that
-    /// user instead of `E_USER_NOT_FOUND`. Answering not-found here left
-    /// a title polling device association stuck before its first press.
-    /// The signed-in user wins when sign-in already happened; before
-    /// that the directory's first (default fixture) user is the user the
-    /// press will pair with. An already-open handle for that user is
-    /// reused (the `find_handle` singleton rule), so repeated finds do
-    /// not burn handles; a closed one is reopened. Only a session with
-    /// no local user at all still answers `E_USER_NOT_FOUND`.
+    /// In the reference offline model (macbox/xcl) the "press A" screen
+    /// pairs *any* device to the sole signed-in offline user, so every
+    /// device — recognised or not, its id value is never even
+    /// dereferenced — resolves to that user instead of
+    /// `E_USER_NOT_FOUND`. The signed-in user wins when sign-in already
+    /// happened; before that the directory's first (default fixture) user
+    /// is the user the press will pair with. An already-open handle for
+    /// that user is reused (the `find_handle` singleton rule) and takes a
+    /// reference, so repeated finds do not burn handles; a closed one is
+    /// reopened. Only a session with no local user at all still answers
+    /// `E_USER_NOT_FOUND`.
+    ///
+    /// The documented `XUserFindForDevice` export is stricter and uses
+    /// `find_added_for_device_handle`: Microsoft documents that it cannot
+    /// return a user that has not been signed in with `XUserAddAsync`.
+    /// This helper deliberately keeps the pairing model for the legacy
+    /// name with no switch, as the reference offline services do.
     pub(crate) fn find_for_device_handle(&mut self) -> Result<u64, u64> {
-        let local_id = match self.signed_in_local_id {
-            Some(local_id) => local_id,
-            None => {
-                let directory = self.directory.as_ref().ok_or(E_USER_NOT_FOUND)?;
-                directory
-                    .local_user_ids()
-                    .map_err(|_| E_USER_NOT_FOUND)?
-                    .first()
-                    .copied()
-                    .ok_or(E_USER_NOT_FOUND)?
-            }
-        };
-        for (handle, user) in &self.handles {
-            if matches!(user.local_id(), Ok(id) if id == local_id) {
-                return Ok(*handle);
-            }
+        let local_id = self.paired_local_id()?;
+        self.handle_for_local_id_with_ref(local_id)
+    }
+
+    /// The documented `XUserFindForDevice` contract: only a user already
+    /// added through `XUserAddAsync` (delivered by `XUserAddResult`) can be
+    /// found. Before sign-in the answer is the documented not-found error,
+    /// never the directory default.
+    pub(crate) fn find_added_for_device_handle(&mut self) -> Result<u64, u64> {
+        let local_id = self.signed_in_local_id.ok_or(E_USER_NOT_FOUND)?;
+        self.handle_for_local_id_with_ref(local_id)
+    }
+
+    /// The local id a device press pairs with: the signed-in user when
+    /// there is one, else the directory's first fixture user.
+    fn paired_local_id(&self) -> Result<u64, u64> {
+        if let Some(local_id) = self.signed_in_local_id {
+            return Ok(local_id);
         }
-        self.open_handle_for_local_id(local_id)
+        let directory = self.directory.as_ref().ok_or(E_USER_NOT_FOUND)?;
+        directory
+            .local_user_ids()
+            .map_err(|_| E_USER_NOT_FOUND)?
+            .first()
+            .copied()
+            .ok_or(E_USER_NOT_FOUND)
+    }
+
+    /// The live handle for a local user, if one is open.
+    fn handle_for_local_id(&self, local_id: u64) -> Option<u64> {
+        self.handles.iter().find_map(|(handle, entry)| {
+            matches!(entry.user.local_id(), Ok(id) if id == local_id).then_some(*handle)
+        })
+    }
+
+    /// The singleton handle for a local user, taking one reference, or a
+    /// fresh handle (reference 1) when none is open.
+    fn handle_for_local_id_with_ref(&mut self, local_id: u64) -> Result<u64, u64> {
+        match self.handle_for_local_id(local_id) {
+            Some(handle) => {
+                self.acquire_handle_ref(handle)?;
+                Ok(handle)
+            }
+            None => self.open_handle_for_local_id(local_id),
+        }
+    }
+
+    /// Take one reference on a live handle.
+    fn acquire_handle_ref(&mut self, handle: u64) -> Result<(), u64> {
+        let entry = self.handles.get_mut(&handle).ok_or(E_HANDLE)?;
+        entry.refs = entry.refs.checked_add(1).ok_or(E_OUTOFMEMORY)?;
+        Ok(())
+    }
+
+    /// Release one reference. Returns the user only when this was the last
+    /// reference, so the caller closes it exactly once.
+    fn close_handle(&mut self, handle: u64) -> Option<UserHandle> {
+        let entry = self.handles.get_mut(&handle)?;
+        if entry.refs > 1 {
+            entry.refs -= 1;
+            return None;
+        }
+        self.handles.remove(&handle).map(|entry| entry.user)
+    }
+
+    /// Remove a handle regardless of its reference count, for undoing a
+    /// handle this module minted but never handed out.
+    fn discard_handle(&mut self, handle: u64) -> Option<UserHandle> {
+        self.handles.remove(&handle).map(|entry| entry.user)
+    }
+
+    /// Release one reference taken by a find, for in-process queries that
+    /// never hand the handle to the guest. The entry is destroyed only
+    /// when this was its last reference.
+    pub(crate) fn release_handle(&mut self, handle: u64) -> Option<UserHandle> {
+        self.close_handle(handle)
     }
 
     fn open_handle_for_local_id(&mut self, local_id: u64) -> Result<u64, u64> {
@@ -252,24 +374,28 @@ impl XUsers {
         };
         let handle = self.next_handle;
         self.next_handle = handle.checked_add(1).ok_or(E_OUTOFMEMORY)?;
-        self.handles.insert(handle, user);
+        self.handles
+            .insert(handle, UserHandleEntry { user, refs: 1 });
         Ok(handle)
     }
 
     /// The handle for the user named by a local ID or a synthetic XUID.
-    /// An already-open matching handle wins, so repeated finds return the
-    /// same singleton handle while it is alive; otherwise a directory user
-    /// with that ID is opened. No match is the documented not-found error.
+    /// An already-open matching handle wins, taking one reference, so
+    /// repeated finds return the same singleton handle while it is alive;
+    /// otherwise a directory user with that ID is opened. No match is the
+    /// documented not-found error.
     fn find_handle(&mut self, id: u64, by_xuid: bool) -> Result<u64, u64> {
-        for (handle, user) in &self.handles {
+        let existing = self.handles.iter().find_map(|(handle, entry)| {
             let candidate = if by_xuid {
-                synthetic_id(user)
+                synthetic_id(&entry.user)
             } else {
-                user.local_id().map_err(|_| E_HANDLE)
+                entry.user.local_id().map_err(|_| E_HANDLE)
             };
-            if matches!(candidate, Ok(found) if found == id) {
-                return Ok(*handle);
-            }
+            matches!(candidate, Ok(found) if found == id).then_some(*handle)
+        });
+        if let Some(handle) = existing {
+            self.acquire_handle_ref(handle)?;
+            return Ok(handle);
         }
         let local_id = {
             let directory = self.directory.as_ref().ok_or(E_USER_NOT_FOUND)?;
@@ -298,15 +424,34 @@ impl XUsers {
         if handle == 0 {
             return Err(E_INVALIDARG);
         }
-        self.handles.get(&handle).ok_or(E_HANDLE)
+        self.handles
+            .get(&handle)
+            .map(|entry| &entry.user)
+            .ok_or(E_HANDLE)
+    }
+
+    /// Ordering of two user handles for `XUserCompare`: by local id when
+    /// both handles are live, else by raw handle value. The public API
+    /// returns a 32-bit `int`, so the result is -1 (`0xFFFF_FFFF`) / 0 / 1.
+    pub(crate) fn compare_handles(&self, left: u64, right: u64) -> u64 {
+        let local_id = |handle: u64| {
+            self.handles
+                .get(&handle)
+                .and_then(|entry| entry.user.local_id().ok())
+        };
+        let ordering = match (local_id(left), local_id(right)) {
+            (Some(left), Some(right)) => left.cmp(&right),
+            _ => left.cmp(&right),
+        };
+        match ordering {
+            std::cmp::Ordering::Less => 0xFFFF_FFFF,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        }
     }
 
     pub(crate) fn active_runtime_resources(&self) -> usize {
         self.handles.len()
-    }
-
-    fn remove_handle(&mut self, handle: u64) -> Result<UserHandle, u64> {
-        self.handles.remove(&handle).ok_or(E_HANDLE)
     }
 
     /// Deliveries needed to announce `device_id` (old user none, new user
@@ -330,7 +475,6 @@ impl XUsers {
                 queue: registration.queue,
                 callback: registration.callback,
                 context: registration.context,
-                change_buffer: registration.change_buffer,
                 device_id,
                 old_user: 0,
                 new_user,
@@ -381,14 +525,16 @@ impl XUsers {
 /// Association delivery plumbing: triggers (`note_gamepad_device` after
 /// sign-in, the `XUserAddResult` sign-in for an already-noted device, and
 /// registration when both already happened) produce at most one delivery
-/// per registration per device. Write each
-/// delivery's change record into its registration buffer and
-/// queue the callback on the registration's completion port (the process
-/// queue when the title registered with none), mirroring the XAsync
-/// completion path's wakeup so a dispatcher blocked on the queue change
-/// or a scheduler idle sleep observes the queued callback at once. A
-/// delivery that cannot be written or queued clears its announced mark
-/// (see `XUsers::unannounce`) instead of silently consuming the one
+/// per registration per device. Each delivery gets its own 48-byte guest
+/// change record, so two deliveries still pending for one registration
+/// cannot overwrite each other's callback data, and the callback is queued
+/// on the registration's completion port (the process queue when the title
+/// registered with none), mirroring the XAsync completion path's wakeup so
+/// a dispatcher blocked on the queue change or a scheduler idle sleep
+/// observes the queued callback at once. The records are owned by the
+/// registration and cancelled/released at unregister. A delivery that
+/// cannot be written or queued clears its announced mark (see
+/// `XUsers::unannounce`) instead of silently consuming the one
 /// announcement for that device and registration.
 pub(super) fn submit_association_deliveries(
     state: &ServicesState,
@@ -397,19 +543,36 @@ pub(super) fn submit_association_deliveries(
 ) {
     let mut scheduled_any = false;
     for delivery in deliveries {
-        let mut failed = false;
-        if delivery.change_buffer != 0 {
-            let mut bytes = [0u8; ASSOCIATION_CHANGE_BYTES];
-            bytes[..32].copy_from_slice(&delivery.device_id);
-            bytes[32..40].copy_from_slice(&delivery.old_user.to_le_bytes());
-            bytes[40..48].copy_from_slice(&delivery.new_user.to_le_bytes());
-            if memory.write_bytes(delivery.change_buffer, &bytes).is_err() {
-                failed = true;
+        let change_buffer = write_association_change_record(
+            memory,
+            delivery.device_id,
+            delivery.old_user,
+            delivery.new_user,
+        );
+        let Some(change_buffer) = change_buffer else {
+            unannounce_delivery(state, &delivery);
+            emit_association_delivery_trace(&delivery, false);
+            continue;
+        };
+        // Record ownership before queueing so unregister can cancel the
+        // exact queued record. A registration that disappeared between the
+        // trigger and here is not queued for at all.
+        let claimed = {
+            let mut users = state.xusers.lock().expect("XUser state");
+            match users.association_callbacks.get_mut(&delivery.token) {
+                Some(registration) => {
+                    registration.change_buffers.insert(change_buffer);
+                    true
+                }
+                None => false,
             }
+        };
+        if !claimed {
+            memory.release_heap_allocation(PROCESS_HEAP, change_buffer);
+            emit_association_delivery_trace(&delivery, false);
+            continue;
         }
-        let queue = if failed {
-            None
-        } else {
+        let queue = {
             let mut queues = state.gdk_queues.lock().expect("GDK queue handle table");
             if delivery.queue != 0 {
                 queues.contains(delivery.queue).then_some(delivery.queue)
@@ -418,40 +581,72 @@ pub(super) fn submit_association_deliveries(
                 (process != 0).then_some(process)
             }
         };
-        let queued = !failed
-            && match queue {
-                Some(queue) => {
-                    let mut queues = state.gdk_queues.lock().expect("GDK queue handle table");
-                    queues
-                        .schedule_association(
-                            queue,
-                            delivery.callback,
-                            delivery.context,
-                            delivery.change_buffer,
-                        )
-                        .is_ok()
-                }
-                None => false,
-            };
-        if xuserdev_assoc_claim() {
-            eprintln!(
-                "{}",
-                association_delivery_trace_line(delivery.token, delivery.new_user, queued)
-            );
-        }
+        let queued = match queue {
+            Some(queue) => {
+                let mut queues = state.gdk_queues.lock().expect("GDK queue handle table");
+                queues
+                    .schedule_association(queue, delivery.callback, delivery.context, change_buffer)
+                    .is_ok()
+            }
+            None => false,
+        };
         if queued {
             scheduled_any = true;
         } else {
-            state
-                .xusers
-                .lock()
-                .expect("XUser state")
-                .unannounce(delivery.token, delivery.device_id);
+            {
+                let mut users = state.xusers.lock().expect("XUser state");
+                if let Some(registration) = users.association_callbacks.get_mut(&delivery.token) {
+                    registration.change_buffers.remove(&change_buffer);
+                }
+            }
+            memory.release_heap_allocation(PROCESS_HEAP, change_buffer);
+            unannounce_delivery(state, &delivery);
         }
+        emit_association_delivery_trace(&delivery, queued);
     }
     if scheduled_any {
         state.gdk_queue_changed.notify_all();
         state.hooks.signal();
+    }
+}
+
+/// Write one delivery's 48-byte change record into a fresh guest heap
+/// allocation. `None` means the allocation or the write failed and nothing
+/// is left allocated.
+fn write_association_change_record(
+    memory: &mut GuestMemory,
+    device_id: [u8; 32],
+    old_user: u64,
+    new_user: u64,
+) -> Option<u64> {
+    let buffer = memory
+        .map_heap_allocation(PROCESS_HEAP, ASSOCIATION_CHANGE_BYTES)
+        .ok()?;
+    let mut bytes = [0u8; ASSOCIATION_CHANGE_BYTES];
+    bytes[..32].copy_from_slice(&device_id);
+    bytes[32..40].copy_from_slice(&old_user.to_le_bytes());
+    bytes[40..48].copy_from_slice(&new_user.to_le_bytes());
+    if memory.write_bytes(buffer, &bytes).is_err() {
+        memory.release_heap_allocation(PROCESS_HEAP, buffer);
+        return None;
+    }
+    Some(buffer)
+}
+
+fn unannounce_delivery(state: &ServicesState, delivery: &AssociationDelivery) {
+    state
+        .xusers
+        .lock()
+        .expect("XUser state")
+        .unannounce(delivery.token, delivery.device_id);
+}
+
+fn emit_association_delivery_trace(delivery: &AssociationDelivery, queued: bool) {
+    if xuserdev_assoc_claim() {
+        eprintln!(
+            "{}",
+            association_delivery_trace_line(delivery.token, delivery.new_user, queued)
+        );
     }
 }
 
@@ -527,7 +722,7 @@ fn add_async(
     if !matches!(result, Ok(0)) {
         let mut users = state.xusers.lock().expect("XUser state");
         users.add_results.remove(&block);
-        drop(users.remove_handle(handle));
+        drop(users.discard_handle(handle));
     }
     result
 }
@@ -701,7 +896,13 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
             };
             write_u64(memory, args.rdx, handle).map_err(ExitReason::MemoryFault)?;
             users.next_handle = next_handle;
-            users.handles.insert(handle, copied);
+            users.handles.insert(
+                handle,
+                UserHandleEntry {
+                    user: copied,
+                    refs: 1,
+                },
+            );
             Ok(0)
         },
     );
@@ -713,7 +914,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
         ServiceStatus::Partial,
         move |args, _cpu, _memory| {
             let mut users = close.xusers.lock().expect("XUser state");
-            if let Ok(user) = users.remove_handle(args.rcx) {
+            if let Some(user) = users.close_handle(args.rcx) {
                 user.close();
             }
             Ok(0)
@@ -783,37 +984,24 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
         },
     );
 
-    // Handle ordering for the named API: -1/0/1. Two distinct handles
-    // for the same user (XUserAddAsync and XUserDuplicateHandle mint
-    // fresh handle values here, unlike the reference model's single
-    // static user pointer, whose handles always compare equal) must
-    // compare equal, so resolve both handles to their local ids when
-    // they are known live handles and fall back to the raw handle
-    // ordering for handles this process does not know.
+    // Handle ordering for the named API: the public function returns a
+    // 32-bit int, -1/0/1. Two distinct handles for the same user
+    // (XUserAddAsync and XUserDuplicateHandle mint fresh handle values
+    // here, unlike the reference model's single static user pointer,
+    // whose handles always compare equal) must compare equal, so both
+    // handles resolve to their local ids when they are known live
+    // handles, falling back to the raw handle ordering otherwise.
     let compare_state = std::sync::Arc::clone(state);
     registry.register_with_status(
         MODULE,
         "XUserCompare",
         ServiceStatus::Partial,
         move |args, _cpu, _memory| {
-            let ordering = {
-                let users = compare_state.xusers.lock().expect("XUser state");
-                let local_id = |handle: u64| {
-                    users
-                        .user(handle)
-                        .and_then(|user| user.local_id().map_err(|_| E_HANDLE))
-                        .ok()
-                };
-                match (local_id(args.rcx), local_id(args.rdx)) {
-                    (Some(a), Some(b)) => a.cmp(&b),
-                    _ => args.rcx.cmp(&args.rdx),
-                }
-            };
-            Ok(match ordering {
-                std::cmp::Ordering::Less => u64::MAX,
-                std::cmp::Ordering::Equal => 0,
-                std::cmp::Ordering::Greater => 1,
-            })
+            Ok(compare_state
+                .xusers
+                .lock()
+                .expect("XUser state")
+                .compare_handles(args.rcx, args.rdx))
         },
     );
 
@@ -883,11 +1071,13 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
         },
     );
 
-    // Find-for-device is the permissive counterpart of the strict
-    // find-by-id calls above: any device value (the device id is never
-    // dereferenced) pairs with the offline signed-in user — see
-    // `XUsers::find_for_device_handle` for the press-A pairing rationale.
-    // Token and device-association registration semantics are unchanged.
+    // Two find-for-device names share the device pairing. The documented
+    // `XUserFindForDevice` is strict: Microsoft documents that it cannot
+    // return a user handle to a user that has not been signed in with
+    // `XUserAddAsync`. The legacy `XUserFindUserForDevice` name keeps the
+    // reference offline model's press-A pairing (any device value pairs
+    // with the offline user; the device id is never dereferenced) with no
+    // switch, as do the private device class and the Game-UI picker.
     let find_device = std::sync::Arc::clone(state);
     registry.register_with_status(
         MODULE,
@@ -908,6 +1098,29 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
             Ok(0)
         },
     );
+
+    if !registry.has_binding(MODULE, "XUserFindForDevice") {
+        let find_device = std::sync::Arc::clone(state);
+        registry.register_with_status(
+            MODULE,
+            "XUserFindForDevice",
+            ServiceStatus::Partial,
+            move |args, _cpu, memory| {
+                if args.rdx == 0 {
+                    return Ok(E_INVALIDARG);
+                }
+                let handle = {
+                    let mut users = find_device.xusers.lock().expect("XUser state");
+                    match users.find_added_for_device_handle() {
+                        Ok(handle) => handle,
+                        Err(error) => return Ok(error),
+                    }
+                };
+                write_u64(memory, args.rdx, handle).map_err(ExitReason::MemoryFault)?;
+                Ok(0)
+            },
+        );
+    }
 
     // Same permissive probe shape as GetState/GetIsGuest above: answered
     // for any handle value, 3 is the adult age group.
@@ -1009,8 +1222,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
     // registration: when a device is noted after sign-in, when sign-in
     // follows an already-noted device, or right here at registration
     // when both already happened (see `XUsers::association_deliveries`).
-    // The change record buffer is allocated per registration and
-    // released at unregister.
+    // Each delivery allocates its own change record; the registration
+    // owns them and releases them at unregister.
     let register_association = std::sync::Arc::clone(state);
     registry.register_with_status(
         MODULE,
@@ -1020,11 +1233,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
             if args.r9 == 0 || args.r8 == 0 {
                 return Ok(E_INVALIDARG);
             }
-            let change_buffer =
-                match memory.map_heap_allocation(PROCESS_HEAP, ASSOCIATION_CHANGE_BYTES) {
-                    Ok(buffer) => buffer,
-                    Err(_) => return Ok(E_OUTOFMEMORY),
-                };
             let token = {
                 let mut users = register_association.xusers.lock().expect("XUser state");
                 let token = users.next_association_token;
@@ -1032,7 +1240,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
                 token
             };
             if let Err(error) = write_u64(memory, args.r9, token) {
-                memory.release_heap_allocation(PROCESS_HEAP, change_buffer);
                 return Err(ExitReason::MemoryFault(error));
             }
             let deliveries = {
@@ -1043,7 +1250,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
                         queue: args.rcx,
                         context: args.rdx,
                         callback: args.r8,
-                        change_buffer,
+                        change_buffers: BTreeSet::new(),
                         announced: BTreeSet::new(),
                     },
                 );
@@ -1074,19 +1281,23 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
             };
             if let Some(registration) = removed {
                 // Cancel queued deliveries before releasing the change
-                // buffer they point into; a delivery left pending would
+                // records they point into; a delivery left pending would
                 // hand the callback a freed allocation.
-                if registration.change_buffer != 0 {
-                    unregister_association
+                {
+                    let mut queues = unregister_association
                         .gdk_queues
                         .lock()
-                        .expect("GDK queue handle table")
-                        .cancel_association(
+                        .expect("GDK queue handle table");
+                    for buffer in &registration.change_buffers {
+                        queues.cancel_association(
                             registration.callback,
                             registration.context,
-                            registration.change_buffer,
+                            *buffer,
                         );
-                    memory.release_heap_allocation(PROCESS_HEAP, registration.change_buffer);
+                    }
+                }
+                for buffer in registration.change_buffers {
+                    memory.release_heap_allocation(PROCESS_HEAP, buffer);
                 }
             }
             Ok(1)
@@ -1175,6 +1386,29 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
             },
         );
     }
+
+    // System and runtime-wide queries that the same xgameruntime module
+    // exports but no other local module registers.
+    if !registry.has_binding(MODULE, "XSystemGetDeviceType") {
+        registry.register_with_status(
+            MODULE,
+            "XSystemGetDeviceType",
+            ServiceStatus::Partial,
+            // Takes no arguments; returns the documented enum value through
+            // the registry-derived console mode (Series S 0x60 / Series X
+            // 0x64), Unknown for anything else.
+            move |_args, _cpu, _memory| Ok(system_device_type()),
+        );
+    }
+    if !registry.has_binding(MODULE, "XGameRuntimeIsFeatureAvailable") {
+        registry.register_with_status(
+            MODULE,
+            "XGameRuntimeIsFeatureAvailable",
+            ServiceStatus::Partial,
+            // bool XGameRuntimeIsFeatureAvailable(XGameRuntimeFeature).
+            move |args, _cpu, _memory| Ok(runtime_feature_available(args.rcx)),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1204,6 +1438,44 @@ mod tests {
             association_delivery_trace_line(3, 7, false),
             "[xuserdev] phase=association-delivery token=3 new_user=7 queued=false"
         );
+    }
+
+    #[test]
+    fn system_device_type_and_runtime_feature_exports_answer_documented_values() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register(&mut registry, &state);
+        let mut memory = GuestMemory::new();
+        let call = |name, rcx, memory: &mut GuestMemory| {
+            let handler = &registry.binding(MODULE, name).unwrap().handler;
+            let args = Win64Args {
+                rcx,
+                rdx: 0,
+                r8: 0,
+                r9: 0,
+                rsp: 0,
+            };
+            handler(&args, &mut CpuState::new(0, 0), memory)
+        };
+        // The registry models exactly the two Series console modes:
+        // Series S is 0x60, Series X 0x64; anything else is Unknown.
+        assert_eq!(system_device_type_for_console_mode(0x60), 6);
+        assert_eq!(system_device_type_for_console_mode(0x64), 7);
+        assert_eq!(system_device_type_for_console_mode(0x01), 0);
+        assert_eq!(
+            call("XSystemGetDeviceType", 0, &mut memory),
+            Ok(system_device_type())
+        );
+        // XGameRuntimeFeature: XAsync (2) and XUser (18) are advertised;
+        // XThread (17) and XGameStreaming (21) are not, and values past
+        // the enum answer false.
+        for (feature, expected) in [(2_u64, 1_u64), (18, 1), (17, 0), (21, 0), (22, 0)] {
+            assert_eq!(
+                call("XGameRuntimeIsFeatureAvailable", feature, &mut memory),
+                Ok(expected),
+                "feature {feature}"
+            );
+        }
     }
 
     #[test]
@@ -1445,7 +1717,7 @@ mod tests {
 
         // Handle ordering, and change-event registration handing out
         // distinct nonzero tokens without storing the callback.
-        assert_eq!(call("XUserCompare", 5, 7, &mut memory), Ok(u64::MAX));
+        assert_eq!(call("XUserCompare", 5, 7, &mut memory), Ok(0xFFFF_FFFF));
         assert_eq!(call("XUserCompare", 7, 5, &mut memory), Ok(1));
         assert_eq!(call("XUserCompare", 5, 5, &mut memory), Ok(0));
         let token_out = probe + 40;
@@ -1509,13 +1781,18 @@ mod tests {
             Ok(0)
         );
         assert_eq!(memory.read_u64(output).unwrap(), next);
+        // The two find results above hold their own references: one close
+        // by the duplicate's owner leaves the original handle live.
         assert_eq!(call("XUserCloseHandle", next, 0, &mut memory), Ok(0));
+        assert_eq!(call("XUserCloseHandle", user, 0, &mut memory), Ok(0));
+        assert!(state.xusers.lock().unwrap().user(user).is_ok());
         state.xusers.lock().unwrap().next_handle = u64::MAX;
         assert_eq!(
             call("XUserDuplicateHandle", user, output, &mut memory),
             Ok(E_OUTOFMEMORY)
         );
         assert_eq!(memory.read_u64(output).unwrap(), next);
+        assert_eq!(call("XUserCloseHandle", user, 0, &mut memory), Ok(0));
         assert_eq!(call("XUserCloseHandle", user, 0, &mut memory), Ok(0));
         assert_eq!(open(), 0);
     }
@@ -1570,20 +1847,94 @@ mod tests {
             Ok(E_INVALIDARG)
         );
 
-        // Closing the signed-in handle does not strand the pairing: the
-        // next find reopens the same local user under a fresh handle.
+        // Every find took a reference, so one close leaves the handle
+        // live for the other holders.
+        let refs = || state.xusers.lock().unwrap().handles[&signed_in].refs;
+        assert_eq!(refs(), 4);
         assert_eq!(call("XUserCloseHandle", signed_in, 0, &mut memory), Ok(0));
+        assert_eq!(refs(), 3);
+        assert!(state.xusers.lock().unwrap().user(signed_in).is_ok());
+        // Releasing the remaining holders removes it; the next find then
+        // reopens the same local user under a fresh handle.
+        for _ in 0..3 {
+            assert_eq!(call("XUserCloseHandle", signed_in, 0, &mut memory), Ok(0));
+        }
+        assert!(state.xusers.lock().unwrap().user(signed_in).is_err());
         assert_eq!(
             call("XUserFindUserForDevice", 0xdead_0000, output, &mut memory),
             Ok(0)
         );
         let reopened = memory.read_u64(output).unwrap();
         assert_ne!(reopened, 0);
+        assert_ne!(reopened, signed_in);
         assert_eq!(
             call("XUserGetLocalId", reopened, output, &mut memory),
             Ok(0)
         );
         assert_eq!(memory.read_u64(output).unwrap(), 1);
+    }
+
+    #[test]
+    fn documented_find_for_device_requires_an_added_user_and_close_is_refcounted() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        state.xusers.lock().unwrap().directory = Some(LocalUserDirectory::with_default_fixture());
+        let mut registry = ImportRegistry::new();
+        register(&mut registry, &state);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let call = |name, rcx, rdx, memory: &mut GuestMemory| {
+            let handler = &registry.binding(MODULE, name).unwrap().handler;
+            let args = Win64Args {
+                rcx,
+                rdx,
+                r8: 0,
+                r9: 0,
+                rsp: 0,
+            };
+            handler(&args, &mut CpuState::new(0, 0), memory)
+        };
+        let output = 0x1200;
+        let block = 0x1400;
+        memory.write_u64(block, 0).unwrap();
+
+        // Microsoft documents that XUserFindForDevice cannot return a
+        // user that has not been signed in with XUserAddAsync. The
+        // directory default is not enough.
+        memory.write_u64(output, 0xfeed).unwrap();
+        assert_eq!(
+            call("XUserFindForDevice", 0, output, &mut memory),
+            Ok(E_USER_NOT_FOUND)
+        );
+        assert_eq!(memory.read_u64(output).unwrap(), 0xfeed);
+
+        assert_eq!(call("XUserAddAsync", 0, block, &mut memory), Ok(0));
+        assert_eq!(call("XUserAddResult", block, output, &mut memory), Ok(0));
+        let added = memory.read_u64(output).unwrap();
+        assert_ne!(added, 0);
+        assert_eq!(
+            call("XUserFindForDevice", 0xdead_0000, output, &mut memory),
+            Ok(0)
+        );
+        assert_eq!(memory.read_u64(output).unwrap(), added);
+        // The legacy alias finds the same singleton and takes its own
+        // reference.
+        assert_eq!(
+            call("XUserFindUserForDevice", 0xdead_0000, output, &mut memory),
+            Ok(0)
+        );
+        assert_eq!(memory.read_u64(output).unwrap(), added);
+        let refs = || state.xusers.lock().unwrap().handles[&added].refs;
+        assert_eq!(refs(), 3);
+        // One holder closing does not invalidate the others.
+        assert_eq!(call("XUserCloseHandle", added, 0, &mut memory), Ok(0));
+        assert_eq!(refs(), 2);
+        assert_eq!(call("XUserGetLocalId", added, output, &mut memory), Ok(0));
+        assert_eq!(memory.read_u64(output).unwrap(), 1);
+        assert_eq!(call("XUserCloseHandle", added, 0, &mut memory), Ok(0));
+        assert_eq!(call("XUserCloseHandle", added, 0, &mut memory), Ok(0));
+        assert!(state.xusers.lock().unwrap().user(added).is_err());
     }
 
     #[test]
@@ -1698,7 +2049,11 @@ mod tests {
             Ok(0)
         );
         let user = memory.read_u64(output).unwrap();
-        let buffer = state.xusers.lock().unwrap().association_callbacks[&first_token].change_buffer;
+        let buffer = *state.xusers.lock().unwrap().association_callbacks[&first_token]
+            .change_buffers
+            .iter()
+            .next()
+            .unwrap();
         assert_ne!(buffer, 0);
         assert_eq!(read_change(&memory, buffer), ([7u8; 32], 0, 1));
         assert!(!port_empty(&state));
@@ -1722,8 +2077,11 @@ mod tests {
         );
         let second_token = memory.read_u64(second_out).unwrap();
         assert_ne!(second_token, first_token);
-        let second_buffer =
-            state.xusers.lock().unwrap().association_callbacks[&second_token].change_buffer;
+        let second_buffer = *state.xusers.lock().unwrap().association_callbacks[&second_token]
+            .change_buffers
+            .iter()
+            .next()
+            .unwrap();
         assert_eq!(read_change(&memory, second_buffer), ([7u8; 32], 0, 1));
         assert!(
             state.xusers.lock().unwrap().association_callbacks[&second_token]
@@ -1779,7 +2137,20 @@ mod tests {
             deliveries
         };
         submit_association_deliveries(&state, &mut memory, deliveries);
-        assert_eq!(read_change(&memory, second_buffer), ([9u8; 32], 0, 1));
+        // One change record per delivery: the newer delivery did not
+        // overwrite the still-pending earlier one, and both carry their
+        // own device id.
+        let buffers = state.xusers.lock().unwrap().association_callbacks[&second_token]
+            .change_buffers
+            .clone();
+        assert_eq!(buffers.len(), 2);
+        assert!(buffers.contains(&second_buffer));
+        let new_buffer = *buffers
+            .iter()
+            .find(|buffer| **buffer != second_buffer)
+            .unwrap();
+        assert_eq!(read_change(&memory, second_buffer), ([7u8; 32], 0, 1));
+        assert_eq!(read_change(&memory, new_buffer), ([9u8; 32], 0, 1));
         // The surviving registration's deliveries remain queued.
         assert!(!port_empty(&state));
 
@@ -1881,7 +2252,7 @@ mod tests {
         assert_eq!(call6("XUserCompare", duplicate, user, &mut memory), Ok(0));
         assert_eq!(call6("XUserCompare", user, user, &mut memory), Ok(0));
         // Handles this process does not know keep the raw ordering.
-        assert_eq!(call6("XUserCompare", 5, 7, &mut memory), Ok(u64::MAX));
+        assert_eq!(call6("XUserCompare", 5, 7, &mut memory), Ok(0xFFFF_FFFF));
         assert_eq!(call6("XUserCompare", 7, 5, &mut memory), Ok(1));
     }
 
@@ -2269,9 +2640,11 @@ mod tests {
         );
         let token = memory.read_u64(token_out).unwrap();
         assert_ne!(token, 0);
-        let change_buffer =
-            state.xusers.lock().unwrap().association_callbacks[&token].change_buffer;
-        assert_ne!(change_buffer, 0);
+        assert!(
+            state.xusers.lock().unwrap().association_callbacks[&token]
+                .change_buffers
+                .is_empty()
+        );
 
         // Before sign-in there is no user to associate with: the device
         // is recorded but nothing is announced.
@@ -2296,7 +2669,6 @@ mod tests {
         assert_eq!(deliveries[0].queue, 0);
         assert_eq!(deliveries[0].context, 0xabc);
         assert_eq!(deliveries[0].callback, 0x5000);
-        assert_eq!(deliveries[0].change_buffer, change_buffer);
         assert_eq!(deliveries[0].device_id, [7u8; 32]);
         assert_eq!(deliveries[0].old_user, 0);
         assert_eq!(deliveries[0].new_user, 1);
@@ -2306,9 +2678,14 @@ mod tests {
                 .contains(&[7u8; 32])
         );
 
-        // Submission writes the change record into the registration
-        // buffer; a retry produces nothing (once per registration).
+        // Submission writes the delivery's own change record; a retry
+        // produces nothing (once per registration).
         submit_association_deliveries(&state, &mut memory, deliveries);
+        let change_buffer = *state.xusers.lock().unwrap().association_callbacks[&token]
+            .change_buffers
+            .iter()
+            .next()
+            .unwrap();
         let mut bytes = [0u8; ASSOCIATION_CHANGE_BYTES];
         memory.read_bytes(change_buffer, &mut bytes).unwrap();
         assert_eq!(&bytes[..32], &[7u8; 32]);
@@ -2391,7 +2768,11 @@ mod tests {
         );
         let token = memory.read_u64(token_out).unwrap();
         assert_ne!(token, 0);
-        let buffer = state.xusers.lock().unwrap().association_callbacks[&token].change_buffer;
+        let buffer = *state.xusers.lock().unwrap().association_callbacks[&token]
+            .change_buffers
+            .iter()
+            .next()
+            .unwrap();
         assert_ne!(buffer, 0);
         let mut bytes = [0u8; ASSOCIATION_CHANGE_BYTES];
         memory.read_bytes(buffer, &mut bytes).unwrap();

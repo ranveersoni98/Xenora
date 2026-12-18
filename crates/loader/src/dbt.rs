@@ -972,7 +972,7 @@ pub struct DbtEngine {
     /// Kept through the JIT epoch because emitted shared-semantics calls
     /// hold pointers into these boxed slices.
     decoded_blocks: Vec<Box<[Insn]>>,
-    links: LinkArena,
+    links: SharedLinkArena,
     /// Current verification epoch; see the type documentation.
     epoch: u64,
     /// Guest addresses that every cached block was translated from lie in
@@ -1035,7 +1035,7 @@ impl DbtEngine {
             fault_guard_scratch: Vec::new(),
             decode_scratch: Vec::new(),
             decoded_blocks: Vec::new(),
-            links: LinkArena::default(),
+            links: SharedLinkArena::new(),
             epoch: RETIRED_EPOCH,
             code_start: u64::MAX,
             code_end: 0,
@@ -1391,7 +1391,7 @@ impl DbtEngine {
         self.limited_block_cache.clear();
         self.assembler.clear();
         self.fault_guard_scratch.clear();
-        self.links = LinkArena::default();
+        self.links = SharedLinkArena::new();
         self.decoded_blocks.clear();
         self.code_pages = CodePages::default();
         self.code_start = u64::MAX;

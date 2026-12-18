@@ -347,8 +347,9 @@ fn phoenix_v11_int3(op:VectorIntegerTernaryVop3Op,first:u32,second:u32,bytes:&[u
     // which the existing compiler already has a bit-exact arithmetic lowering.
     if !matches!(op.lowering(),VectorTernary::LshlAddU32|VectorTernary::AddLshlU32|VectorTernary::Add3U32|VectorTernary::LshlOrB32|VectorTernary::AndOrB32|VectorTernary::Or3B32|VectorTernary::BfiB32) /* PHOENIX_V63_BFI */{return Err(unsupported(op.assembly_name(),"mixed integer VOP3 operation outside subset"));}
     let source=|r|{
-        if matches!(op.lowering(),VectorTernary::BfiB32){
-            if let Some(bits)=phoenix_v13_fp32_inline(r){return Ok((VectorSource::Immediate(bits),8));}
+        if matches!(op.lowering(),VectorTernary::BfiB32)
+            && let Some(bits)=phoenix_v13_fp32_inline(r){
+            return Ok((VectorSource::Immediate(bits),8));
         }
         phoenix_v11_int_src(r,bytes,op.assembly_name())
     };

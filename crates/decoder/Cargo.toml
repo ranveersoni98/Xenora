@@ -12,5 +12,9 @@ xenora-isa = { path = "../isa" }
 [dev-dependencies]
 xenora-ref = { path = "../ref" }
 
+[[bench]]
+name = "decode"
+harness = false
+
 [lints]
 workspace = true

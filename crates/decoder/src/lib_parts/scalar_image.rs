@@ -69,11 +69,15 @@ fn vop2_registers(first: u32, mnemonic: &'static str) -> Result<(u8, u8, u8), De
     Ok(((first >> 17) as u8, first as u8, (first >> 9) as u8))
 }
 
+/// Destination, coordinate, resource and sampler register bases, the data
+/// mask, whether the address tuple is 2D-array, and whether TFE is set.
+type ImageSampleOperands = (u8, u8, u8, u8, u8, bool, bool);
+
 fn image_sample_operands(
     first: u32,
     second: u32,
     op: ImageSampleOp,
-) -> Result<(u8, u8, u8, u8, u8, bool, bool), DecodeErrorKind> {
+) -> Result<ImageSampleOperands, DecodeErrorKind> {
     let mnemonic = op.mnemonic();
     // The generated `from_word` dispatch matches the encoding and opcode; the
     // bounded 2D scope is enforced here. Fixed bits: NSA 0 (1-2), DIM 1 = 2D

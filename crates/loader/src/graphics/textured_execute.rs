@@ -880,7 +880,7 @@ impl GraphicsContext {
     /// then re-checks in the same frame instead of serving the
     /// previous frame's hash as current.
     fn sampled_hash_wants_check(&self, resource: GraphicsHandle) -> bool {
-        let key = (self as *const Self as usize, resource.to_u64());
+        let key = (self.sampled_registry_context(), resource.to_u64());
         let epoch = self.guest_write_epoch(resource).unwrap_or(0);
         TEX_HASH_REGISTRY
             .lock()
@@ -888,17 +888,125 @@ impl GraphicsContext {
             .wants_check(key, self.present_sequence, epoch)
     }
 
-    /// Record one at-use check against the stored hash. Diagnostics
-    /// only: a mismatch increments the counter, opens a
-    /// [`TEX_HASH_DOUBT_FRAMES`]-frame doubt, and (for the first
-    /// [`TEX_HASH_SAID_BOUND`] mismatches) logs one bounded line. The
-    /// bytes the caller already staged are never touched, so live-read
-    /// semantics (guest-backed/Bink planes) are preserved exactly.
-    fn record_sampled_hash_check(&self, resource: GraphicsHandle, len: u64, hash: (u64, u64)) {
-        use std::sync::atomic::Ordering::Relaxed;
-        let key = (self as *const Self as usize, resource.to_u64());
+    /// Bytes per texel of a sampled format, from the format's own
+    /// level-size table (a 1x1 level is one texel; BC formats report one
+    /// block). `1 | 2` is the movie-plane width guess below.
+    fn sampled_texel_bytes(format: TextureFormat) -> usize {
+        format.level_size(1, 1)
+    }
+
+    /// Shape guess for a movie plane, adapted from BareMetalVI
+    /// `textures::awaits_first_write`: one mip, one slice, one or two
+    /// bytes a texel (a YUV plane, not a block or RGBA surface). It only
+    /// decides which textures the bounded first-write rotation probes;
+    /// a wrong guess costs probes, never correctness.
+    fn movie_plane_shape(desc: &ResourceDesc, format: Option<TextureFormat>) -> bool {
+        desc.dimension == ResourceDimension::Texture2D
+            && desc.mip_levels == 1
+            && desc.depth_or_array_size == 1
+            && format.is_some_and(|format| matches!(Self::sampled_texel_bytes(format), 1 | 2))
+    }
+
+    /// The placed-registry form of [`Self::movie_plane_shape`].
+    fn placed_movie_plane_shape(entry: &PhoenixV16MsaaEntry) -> bool {
+        entry.desc.samples == 1
+            && entry.desc.mip_levels == 1
+            && !entry.desc.depth
+            && TextureFormat::from_dxgi(u32::from_le_bytes(
+                entry.desc.clear[..4].try_into().expect("4 format bytes"),
+            ))
+            .is_some_and(|format| matches!(Self::sampled_texel_bytes(format), 1 | 2))
+    }
+
+    /// Whether a sampled texture has the movie-plane shape: a one-mip
+    /// texture of one or two bytes a texel that no unordered-access state
+    /// marks writable by a dispatch.
+    fn sampled_texture_awaits_first_write(&self, resource: GraphicsHandle) -> bool {
+        if !tex_hash_first_write_enabled() {
+            return false;
+        }
+        if let Some(texture) = self.resources.get(&resource) {
+            return texture.state.0 & ResourceStates::UNORDERED_ACCESS.0 == 0
+                && Self::movie_plane_shape(&texture.desc, texture.texture_format);
+        }
+        self.phoenix_v16_msaa
+            .get(&resource)
+            .is_some_and(Self::placed_movie_plane_shape)
+    }
+
+    /// Whether a live UAV view names this resource (the view-level write
+    /// watch). A resource whose state already says UNORDERED_ACCESS is
+    /// answered without a scan; otherwise the heap scan is cached per
+    /// present frame and descriptor generation by the side registry.
+    fn sampled_resource_has_uav(&self, resource: GraphicsHandle) -> bool {
+        if self
+            .resources
+            .get(&resource)
+            .is_some_and(|texture| texture.state.0 & ResourceStates::UNORDERED_ACCESS.0 != 0)
+        {
+            return true;
+        }
+        let context = self.sampled_registry_context();
+        let generation = descriptor_slot_generation();
         let frame = self.present_sequence;
-        let outcome = TEX_HASH_REGISTRY
+        let mut registry = TEX_HASH_REGISTRY
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let index = registry.uav_resources(context, generation, frame, || {
+            let mut resources = Vec::new();
+            for heap in self.descriptor_heaps.values() {
+                heap.slots.visit(|descriptor| match descriptor {
+                    Descriptor::Uav { resource, .. }
+                    | Descriptor::RawBufferUav { resource, .. } => {
+                        resources.push(resource.to_u64());
+                    }
+                    _ => {}
+                });
+            }
+            resources
+        });
+        index.binary_search(&resource.to_u64()).is_ok()
+    }
+
+    /// Admission for one first-write/hot probe this frame. The rotation in
+    /// `FirstWriteProbeBudget` (handles.rs) admits one probe per resource
+    /// per frame, at most `XENORA_TEX_FIRST_WRITE_PROBES`, resuming after
+    /// the last admitted key.
+    fn sampled_first_write_probe_wants(&self, resource: GraphicsHandle) -> bool {
+        if !tex_hash_first_write_enabled() {
+            return false;
+        }
+        let key = (self.sampled_registry_context(), resource.to_u64());
+        TEX_HASH_REGISTRY
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .wants_first_write_probe(key, self.present_sequence, |handle| {
+                let handle = GraphicsHandle::from_u64(handle);
+                !self.sampled_texture_is_film(handle)
+                    && self.sampled_texture_awaits_first_write(handle)
+            })
+    }
+
+    /// Record one at-use check against the stored hash. The bytes the
+    /// caller already staged are never touched, so live-read semantics
+    /// (guest-backed/Bink planes) are preserved exactly. Besides the
+    /// mismatch doubt below, this updates the first-write tracking: the
+    /// first sight (and whether it was blank), every later content change,
+    /// and the observed-change count the freshness key and epoch
+    /// publication consume.
+    fn record_sampled_hash_check(
+        &self,
+        resource: GraphicsHandle,
+        len: u64,
+        hash: (u64, u64),
+        blank: bool,
+        probe: bool,
+    ) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let key = (self.sampled_registry_context(), resource.to_u64());
+        let frame = self.present_sequence;
+        let uav = probe && self.sampled_resource_has_uav(resource);
+        let record = TEX_HASH_REGISTRY
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .record(
@@ -907,14 +1015,27 @@ impl GraphicsContext {
                 len,
                 hash,
                 self.guest_write_epoch(resource).unwrap_or(0),
+                blank,
+                probe,
+                uav,
             );
-        if let TexHashOutcome::Mismatch { doubt_until_frame } = outcome
+        if let TexHashOutcome::Mismatch { doubt_until_frame } = record.outcome
             && TEX_HASH_SAID.fetch_add(1, Relaxed) < TEX_HASH_SAID_BOUND
         {
             eprintln!(
-                "[TEX-HASH] sampled bytes changed since last check at use: handle={:#x} frame={frame} len={len} doubt_until_frame={doubt_until_frame} mismatch_total={} (diagnostics only; live-read bytes returned unchanged)",
+                "[TEX-HASH] sampled bytes changed since last check at use: handle={:#x} frame={frame} len={len} doubt_until_frame={doubt_until_frame} mismatch_total={} (live-read bytes returned unchanged)",
                 resource.to_u64(),
                 sampled_hash_mismatch_count(),
+            );
+        }
+        if record.first_write
+            && TEX_HASH_FIRST_WRITE_SAID.fetch_add(1, Relaxed) < TEX_HASH_SAID_BOUND
+        {
+            eprintln!(
+                "[TEX-PLANE] first write observed: handle={:#x} frame={frame} blank_at_first_read={} len={len} observed_writes={} (content changed without an epoch-visible store; the epoch is published at the next scheduler slice)",
+                resource.to_u64(),
+                record.first_blank,
+                record.observed_writes,
             );
         }
     }
@@ -960,13 +1081,21 @@ impl GraphicsContext {
         level: u32,
     ) -> Result<(TextureFormat, u32, u32, Vec<u8>, Option<(u64, u64)>), GraphicsError> {
         let film = self.sampled_texture_is_film(resource);
-        if film || self.sampled_hash_wants_check(resource) {
+        // A movie plane with no observed write yet (or changed recently) is
+        // probed on every use, bounded by the per-frame rotation, even when
+        // the once-per-frame gate below would skip it: the guest rewrites it
+        // in place with no counted store, so only its content can show the
+        // write. Film textures already hash on every read and do not spend a
+        // rotation slot.
+        let probe = !film && self.sampled_first_write_probe_wants(resource);
+        if film || probe || self.sampled_hash_wants_check(resource) {
             let (sampled, hash) =
                 self.read_sampled_texture_level_hashed(resource, memory, format, level)?;
             self.note_sampled_read_trace(
                 resource, sampled.0, sampled.1, sampled.2, &sampled.3, hash, level,
             );
-            self.record_sampled_hash_check(resource, sampled.3.len() as u64, hash);
+            let blank = sampled.3.iter().all(|&byte| byte == 0);
+            self.record_sampled_hash_check(resource, sampled.3.len() as u64, hash, blank, probe);
             if film {
                 Self::note_sampled_film_read();
             }
@@ -2608,7 +2737,7 @@ mod proven_guest_backing_tests {
         // Per-key state assertions (the mismatch counter is process-wide
         // and other parallel tests may advance it; this resource's
         // stored hash/doubt are the precise expectations).
-        let key = (&g as *const GraphicsContext as usize, h.to_u64());
+        let key = (g.sampled_registry_context(), h.to_u64());
         let hash1 = GraphicsContext::sampled_texture_content_hash(&frame1);
         let hash2 = GraphicsContext::sampled_texture_content_hash(&frame2);
         let state_of = || {
@@ -2690,8 +2819,8 @@ mod proven_guest_backing_tests {
         let frame2 = [16u8, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
         m.write_bytes(0x80000, &frame1).unwrap();
 
-        let key = (&g as *const GraphicsContext as usize, h.to_u64());
-        let stored = |g: &GraphicsContext| {
+        let key = (g.sampled_registry_context(), h.to_u64());
+        let stored = || {
             let registry = TEX_HASH_REGISTRY
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2707,7 +2836,7 @@ mod proven_guest_backing_tests {
                 .3,
             frame1
         );
-        assert_eq!(stored(&g), (Some(hash1), Some(0)));
+        assert_eq!(stored(), (Some(hash1), Some(0)));
         let freshness_before = g.sampled_texture_freshness_key(h).unwrap();
 
         // Guest rewrites the plane and the writeback lands as an epoch
@@ -2722,7 +2851,7 @@ mod proven_guest_backing_tests {
                 .3,
             frame2
         );
-        assert_eq!(stored(&g), (Some(hash2), Some(1)));
+        assert_eq!(stored(), (Some(hash2), Some(1)));
     }
 
     #[test]
@@ -2756,7 +2885,7 @@ mod proven_guest_backing_tests {
         let frame1 = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
         let frame2 = [16u8, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
         m.write_bytes(0x80000, &frame1).unwrap();
-        let key = (&g as *const GraphicsContext as usize, h.to_u64());
+        let key = (g.sampled_registry_context(), h.to_u64());
         let hash2 = GraphicsContext::sampled_texture_content_hash(&frame2);
         let film_before = GraphicsContext::sampled_film_read_count();
 
@@ -2803,7 +2932,7 @@ mod proven_guest_backing_tests {
         assert!(g.resources[&h].guest_backing_addr.is_some());
         assert!(g.sampled_texture_is_film(h));
 
-        let key = (&g as *const GraphicsContext as usize, h.to_u64());
+        let key = (g.sampled_registry_context(), h.to_u64());
         let stored = || {
             TEX_HASH_REGISTRY
                 .lock()
@@ -2837,6 +2966,158 @@ mod proven_guest_backing_tests {
             Some(GraphicsContext::sampled_texture_content_hash(&second))
         );
         assert!(GraphicsContext::sampled_film_read_count() >= film_before + 2);
+    }
+
+    #[test]
+    fn movie_plane_shape_is_one_mip_of_one_or_two_byte_texels() {
+        let desc = |dimension, mip_levels, array_size| ResourceDesc {
+            dimension,
+            width: 4,
+            height: 4,
+            depth_or_array_size: array_size,
+            mip_levels,
+            format_rgba8: false,
+        };
+        let shape = GraphicsContext::movie_plane_shape;
+        assert!(shape(
+            &desc(ResourceDimension::Texture2D, 1, 1),
+            Some(TextureFormat::R8Unorm)
+        ));
+        assert!(shape(
+            &desc(ResourceDimension::Texture2D, 1, 1),
+            Some(TextureFormat::R16Unorm)
+        ));
+        assert!(shape(
+            &desc(ResourceDimension::Texture2D, 1, 1),
+            Some(TextureFormat::Rg8Unorm)
+        ));
+        // Four bytes a texel, blocks, a mip chain, an array or no format is
+        // not the movie-plane guess.
+        assert!(!shape(
+            &desc(ResourceDimension::Texture2D, 1, 1),
+            Some(TextureFormat::Rgba8Unorm)
+        ));
+        assert!(!shape(
+            &desc(ResourceDimension::Texture2D, 1, 1),
+            Some(TextureFormat::Bc1Unorm)
+        ));
+        assert!(!shape(
+            &desc(ResourceDimension::Texture2D, 2, 1),
+            Some(TextureFormat::R8Unorm)
+        ));
+        assert!(!shape(
+            &desc(ResourceDimension::Texture2D, 1, 2),
+            Some(TextureFormat::R8Unorm)
+        ));
+        assert!(!shape(
+            &desc(ResourceDimension::Texture3D, 1, 1),
+            Some(TextureFormat::R8Unorm)
+        ));
+        assert!(!shape(&desc(ResourceDimension::Texture2D, 1, 1), None));
+    }
+
+    #[test]
+    fn awaits_first_write_excludes_uav_views_through_the_heap_watch() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let plane = g
+            .create_committed_texture2d(device, 4, 4, 61, ResourceStates::COMMON, None)
+            .unwrap();
+        assert!(g.sampled_texture_awaits_first_write(plane));
+        assert!(!g.sampled_resource_has_uav(plane));
+        // A UAV view written into a heap names the plane: the view-level
+        // write watch sees it after the descriptor generation changed.
+        let heap = g.create_descriptor_heap(device, 0, 4, true).unwrap();
+        let dest = g.cpu_descriptor_handle_for_heap_start(heap).unwrap();
+        g.create_unordered_access_view(
+            plane,
+            &UnorderedAccessViewDesc {
+                element_count: 1,
+                stride_bytes: 0,
+            },
+            dest,
+        )
+        .unwrap();
+        assert!(g.sampled_resource_has_uav(plane));
+        // The resource-state form answers without any heap scan.
+        g.resources.get_mut(&plane).unwrap().state = ResourceStates::UNORDERED_ACCESS;
+        assert!(g.sampled_resource_has_uav(plane));
+        assert!(!g.sampled_texture_awaits_first_write(plane));
+    }
+
+    #[test]
+    fn placed_movie_plane_probes_once_per_frame_and_tracks_first_write() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        g.set_phoenix_v16_msaa_factory(|_, _| Ok(std::sync::Arc::new(1u32)));
+        let mut clear = [0u8; 20];
+        clear[..4].copy_from_slice(&61u32.to_le_bytes());
+        let mut m = GuestMemory::new();
+        m.map_region(0x90000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let plane = g
+            .create_phoenix_v16_msaa(
+                device,
+                PhoenixV16MsaaDesc {
+                    base: 0x90000,
+                    bytes: 16,
+                    width: 4,
+                    height: 4,
+                    samples: 1,
+                    mip_levels: 1,
+                    depth: false,
+                    clear,
+                },
+            )
+            .unwrap();
+        // Not an ordinary resource: the film test cannot see it, and its
+        // one-mip one-byte shape is what the first-write guess admits.
+        assert!(!g.sampled_texture_is_film(plane));
+        assert!(g.sampled_texture_awaits_first_write(plane));
+
+        let key = (g.sampled_registry_context(), plane.to_u64());
+        let stored = || {
+            let registry = TEX_HASH_REGISTRY
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let state = &registry.states[&key];
+            (
+                state.first_blank,
+                state.written,
+                state.observed_writes,
+                state.probes,
+            )
+        };
+
+        // First read in frame 0: the once-per-frame check, no probe slot
+        // (the rotation learns keys at the frame after their first sight).
+        let (_, _, _, bytes, hash) = g
+            .read_sampled_texture_level_with_hash(plane, &m, TextureFormat::R8Unorm, 0)
+            .unwrap();
+        assert_eq!(bytes, vec![0; 16]);
+        assert!(hash.is_some());
+        assert_eq!(stored(), (true, false, 0, 1));
+
+        // Same frame, guest rewrites the plane: no probe slot was spent and
+        // the epoch is unchanged, so the once-per-frame gate serves the
+        // legacy path (live bytes, no hash) and the stored state stands.
+        m.write_bytes(0x90000, &[7; 16]).unwrap();
+        let (_, _, _, bytes, hash) = g
+            .read_sampled_texture_level_with_hash(plane, &m, TextureFormat::R8Unorm, 0)
+            .unwrap();
+        assert_eq!(bytes, vec![7; 16]);
+        assert_eq!(hash, None);
+        assert_eq!(stored(), (true, false, 0, 1));
+
+        // Next frame: the rotation admits it, the probe sees the change and
+        // the plane is no longer "hot until first write".
+        g.present_sequence = 1;
+        let (_, _, _, bytes, hash) = g
+            .read_sampled_texture_level_with_hash(plane, &m, TextureFormat::R8Unorm, 0)
+            .unwrap();
+        assert_eq!(bytes, vec![7; 16]);
+        assert!(hash.is_some());
+        assert_eq!(stored(), (true, true, 1, 2));
     }
 
     #[test]

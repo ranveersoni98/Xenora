@@ -1167,6 +1167,63 @@ plays Bink, and shows the setup pages (verified by screenshots and
 its logs). Its bridge ABI must match its exe; a stale bridge makes
 the title abort in Game Init with an intentional null store.
 
+### The arm pass is reached later when paired, not diverted (2026-12-18, diagnostic evidence)
+
+Evidence class L (live traces plus static decode); no code change.
+
+Question: in paired runs the job-graph owner appears but
+`graph_outstanding` reads 0 and the arm pass (`0x14500a0f0`) gets no
+watch hits, while the unpaired run arms at qpc `9.12e9`. The caller
+chain was watched in both: the arm wrapper `0x140142e90` (vtable
+`+0x30` of the owner), the graph driver `0x140144b50` it tail-jumps
+into, and the pump `0x140142f00` that decides the jump on
+`[owner+0xc0]`. Image addresses; runtime adds the run's
+`0x10000000` placement.
+
+Runs compared, same launch flags except pairing: v23 (unpaired,
+`XENORA_CONCURRENT_PAIR=0`, `XENORA_THREADS=cooperative`) against v25
+(paired, `=1`/`concurrent`), both with `XENORA_FORCE_INTRO_SPLASH=1`.
+Every milestone appears in both, in the same order and with the same
+values, shifted later in the paired run:
+
+| milestone (first occurrence)            | v23 unpaired | v25 paired | shift |
+|-----------------------------------------|-------------:|-----------:|------:|
+| first present (`presents>1`)            | `0.730e9`    | `6.396e9`  | `+5.67e9` |
+| builder/lookup watch (`0x151c86590`)     | `2.758e9`    | `8.727e9`  | `+5.97e9` |
+| graph owner first readable              | `2.769e9`    | `8.737e9`  | `+5.97e9` |
+| `hash_used=70`                          | `3.020e9`    | `8.991e9`  | `+5.97e9` |
+| arm effect: first nonzero `graph_outstanding` (value `f9` in both) | `9.128e9` | `15.877e9` | `+6.75e9` |
+
+The paired shift tracks the delayed first present: all three paired
+logs keep `presents=1`, `draws=0` for billions of ticks (v19 `4.06e9`,
+v18 `4.44e9`, v25 `6.40e9`), while v23 presents from `0.73e9`. After the
+first present the milestones catch up in the same sequence; the shift
+grows only slightly through the graph phase (`+6.75e9` at the arm,
+`+6.78e9` for the next distinct value, `+6.80e9` after that). The paired
+run also ends on the same last `graph_outstanding` value (`7b`) as the
+unpaired run.
+
+No branch was seen to differ. In v25 the pump `0x150142f00` was entered,
+took the `[owner+0xc0] != 0` branch (`0x150142f59` -> `0x150142f6a`) and
+tail-jumped into the driver `0x150144b50`. The arm's entry effect is
+present even though its watch counter is not: the arm entry copies
+`[owner+0x3c]` into `graph_outstanding`, the owner dump at the unpaired
+arm reads `0x3c = 0xf9`, and `f9` is exactly the first armed value in
+both runs.
+
+Watch caveat: `0x150142e90` itself recorded 0 hits in v25 while the arm
+demonstrably ran. Block-entry watches are lower bounds - entries reached
+through chained/linked blocks never re-enter the dispatcher - and paired
+sibling engines share the block cache and link arena, which makes a
+linked entry more likely there. The earlier "0 watch hits" in the v19
+family was therefore not evidence that the arm never ran.
+
+Conclusion: slower, not diverted. The arm pass is reached at qpc
+`~15.88e9` in paired execution (first nonzero `graph_outstanding`),
+versus `9.13e9` unpaired. The cause of the shift is upstream of the arm
+path - the delayed first present and the long splash window under
+pairing - and is not fixed here.
+
 ## Remaining work
 
 The proposed 32-byte Xbox descriptor heap layout remains unverified (evidence

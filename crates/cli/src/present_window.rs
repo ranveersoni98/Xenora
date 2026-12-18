@@ -334,17 +334,123 @@ struct FpsBucket {
     /// distinct from unknown); `None` on the legacy path, which does
     /// not call that API and is never fabricated as zero.
     present_busy: Option<std::time::Duration>,
+    /// Display-link callback ticks in this bucket (delta of the
+    /// delegate's `tick_count`); `None` on the legacy path, which has
+    /// no display-link ticks.
+    ticks: Option<u64>,
+    /// Portion of `ticks` that ended in a dropped frame (occluded
+    /// ticks and encode/acquire refusals) -- the tick-level
+    /// counterpart of `dropped`. One tick can drop more than one frame
+    /// (occluded drain, mailbox supersession, stale slack), so
+    /// `dropped` may exceed this; the tick conservation uses this
+    /// field: see [`Self::tick_residual`].
+    dropped_ticks: Option<u64>,
+    /// GPU execution-time delta sampled from the presenter's
+    /// `PresentationStats` for this bucket: frames retired with valid
+    /// GPU timestamps and their summed GPU nanoseconds. `None` when no
+    /// presenter snapshot was folded (legacy without telemetry, or a
+    /// bucket closed before the first snapshot).
+    gpu_frames: Option<u64>,
+    gpu_ns: Option<u64>,
+    /// On-glass deltas and percentile snapshot from the presenter's
+    /// `PresentationStats`: frames the presented handler reported on
+    /// glass (and never shown), and the most recent p50/p95/p99
+    /// display intervals in nanoseconds. Percentiles are a snapshot of
+    /// the presenter's 512-interval window, not a per-bucket delta.
+    on_glass_frames: Option<u64>,
+    never_presented: Option<u64>,
+    present_percentiles_ns: Option<[u64; 3]>,
     max_gap: std::time::Duration,
+}
+
+/// Signed residual of the tick-outcome conservation
+/// `ticks == presented + empty + retire_deferred + pacing_deferred +
+/// dropped_ticks`. Zero means every display-link tick of the bucket was
+/// classified exactly once; negative means more frames were dropped than
+/// ticks (frame-level drops beyond one per tick), positive means a tick
+/// was left unclassified. `i128` so no input combination can overflow.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn tick_residual(
+    ticks: u64,
+    presented: u64,
+    empty: u64,
+    retire_deferred: u64,
+    pacing_deferred: u64,
+    dropped_ticks: u64,
+) -> i128 {
+    i128::from(ticks)
+        - i128::from(presented)
+        - i128::from(empty)
+        - i128::from(retire_deferred)
+        - i128::from(pacing_deferred)
+        - i128::from(dropped_ticks)
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+impl FpsBucket {
+    /// Signed residual of the tick conservation for this bucket, or
+    /// `None` when the bucket carries no tick counters (legacy path).
+    /// Frame-level `dropped` is deliberately not the dropped term: it
+    /// also counts frames lost to mailbox supersession, multi-frame
+    /// occluded drains and stale slack, which are frame drops, not
+    /// ticks.
+    fn tick_residual(&self) -> Option<i128> {
+        Some(tick_residual(
+            self.ticks?,
+            self.presented,
+            self.empty_ticks.unwrap_or(0),
+            self.retire_deferred.unwrap_or(0),
+            self.pacing_deferred.unwrap_or(0),
+            self.dropped_ticks?,
+        ))
+    }
+}
+
+/// Copyable slice of [`xenora_metal::presentation::PresentationStats`]
+/// carrying what the `[fps]` line reports beyond the delegate counters:
+/// GPU execution samples and on-glass presentation timing. Folded as
+/// deltas (GPU frames/nanoseconds, on-glass frames) plus the latest
+/// percentile snapshot; see [`FpsSampler::note_counters`]. Only built
+/// when telemetry is enabled and a bucket is due, because `stats()`
+/// clones the snapshot and sorts the 512-sample on-glass window.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PresenterSample {
+    gpu_frames: u64,
+    gpu_ns: u64,
+    on_glass_frames: u64,
+    never_presented: u64,
+    present_p50_ns: u64,
+    present_p95_ns: u64,
+    present_p99_ns: u64,
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+impl PresenterSample {
+    fn from_stats(stats: &xenora_metal::presentation::PresentationStats) -> Self {
+        let [present_p50_ns, present_p95_ns, present_p99_ns] = stats.recent_present_percentiles_ns;
+        Self {
+            gpu_frames: stats.gpu_sampled_frames,
+            gpu_ns: stats.gpu_ns_total,
+            on_glass_frames: stats.frames_presented_on_glass,
+            never_presented: stats.frames_never_presented,
+            present_p50_ns,
+            present_p95_ns,
+            present_p99_ns,
+        }
+    }
 }
 
 /// Snapshot of presenter counter TOTALS folded into `[fps]` buckets
 /// as per-bucket deltas by [`FpsSampler::note_counters`]. Callers
 /// pass the counters they actually maintain (delegate: dropped,
 /// empty-tick, budget-missed, retire-deferred, pacing-deferred,
-/// dropped-stale and present-busy totals; legacy loop: dropped
-/// only, with the delegate-only counters as `None`).
+/// dropped-stale, present-busy, tick and dropped-tick totals; legacy
+/// loop: dropped only, with the delegate-only counters as `None`).
+/// `presenter` carries the GPU/on-glass sample when the caller took one
+/// at a bucket boundary.
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct FpsCounters {
     dropped: u64,
     empty_ticks: Option<u64>,
@@ -355,6 +461,13 @@ struct FpsCounters {
     /// Cumulative time inside `present_*_with_drawable` (display-link
     /// callback only); folded as a per-bucket delta like the counts.
     present_busy: Option<std::time::Duration>,
+    /// Display-link callback ticks (delegate only; `None` on legacy).
+    ticks: Option<u64>,
+    /// Ticks that ended in a dropped frame (delegate only).
+    dropped_ticks: Option<u64>,
+    /// Presenter GPU/on-glass snapshot, taken only when `[fps]`
+    /// telemetry is enabled and a bucket is due (see [`PresenterSample`]).
+    presenter: Option<PresenterSample>,
 }
 
 /// Sampled `[fps]` telemetry for proving sustained present rates over
@@ -404,6 +517,16 @@ struct FpsSampler {
     last_dropped_stale_total: Option<u64>,
     present_busy: Option<std::time::Duration>,
     last_present_busy_total: Option<std::time::Duration>,
+    ticks: Option<u64>,
+    last_ticks_total: Option<u64>,
+    dropped_ticks: Option<u64>,
+    last_dropped_ticks_total: Option<u64>,
+    gpu_frames: Option<u64>,
+    gpu_ns: Option<u64>,
+    on_glass_frames: Option<u64>,
+    never_presented: Option<u64>,
+    present_percentiles_ns: Option<[u64; 3]>,
+    last_presenter: Option<PresenterSample>,
     max_gap: std::time::Duration,
     last_presented_at: Option<std::time::Instant>,
 }
@@ -434,6 +557,16 @@ impl FpsSampler {
             last_dropped_stale_total: None,
             present_busy: None,
             last_present_busy_total: None,
+            ticks: None,
+            last_ticks_total: None,
+            dropped_ticks: None,
+            last_dropped_ticks_total: None,
+            gpu_frames: None,
+            gpu_ns: None,
+            on_glass_frames: None,
+            never_presented: None,
+            present_percentiles_ns: None,
+            last_presenter: None,
             max_gap: std::time::Duration::ZERO,
             last_presented_at: None,
         }
@@ -494,6 +627,53 @@ impl FpsSampler {
             self.present_busy = Some(bucket.saturating_add(total.saturating_sub(previous)));
             self.last_present_busy_total = Some(total);
         }
+        if let Some(total) = counters.ticks {
+            let previous = self.last_ticks_total.unwrap_or(0);
+            let bucket = self.ticks.unwrap_or(0);
+            self.ticks = Some(bucket.saturating_add(total.saturating_sub(previous)));
+            self.last_ticks_total = Some(total);
+        }
+        if let Some(total) = counters.dropped_ticks {
+            let previous = self.last_dropped_ticks_total.unwrap_or(0);
+            let bucket = self.dropped_ticks.unwrap_or(0);
+            self.dropped_ticks = Some(bucket.saturating_add(total.saturating_sub(previous)));
+            self.last_dropped_ticks_total = Some(total);
+        }
+        if let Some(sample) = counters.presenter {
+            let previous = self.last_presenter.unwrap_or_default();
+            self.gpu_frames = Some(
+                self.gpu_frames
+                    .unwrap_or(0)
+                    .saturating_add(sample.gpu_frames.saturating_sub(previous.gpu_frames)),
+            );
+            self.gpu_ns = Some(
+                self.gpu_ns
+                    .unwrap_or(0)
+                    .saturating_add(sample.gpu_ns.saturating_sub(previous.gpu_ns)),
+            );
+            self.on_glass_frames = Some(
+                self.on_glass_frames.unwrap_or(0).saturating_add(
+                    sample
+                        .on_glass_frames
+                        .saturating_sub(previous.on_glass_frames),
+                ),
+            );
+            self.never_presented = Some(
+                self.never_presented.unwrap_or(0).saturating_add(
+                    sample
+                        .never_presented
+                        .saturating_sub(previous.never_presented),
+                ),
+            );
+            // Percentiles are a window snapshot, not a delta: the
+            // latest sample replaces the previous one.
+            self.present_percentiles_ns = Some([
+                sample.present_p50_ns,
+                sample.present_p95_ns,
+                sample.present_p99_ns,
+            ]);
+            self.last_presenter = Some(sample);
+        }
     }
 
     fn take_bucket(&mut self) -> FpsBucket {
@@ -509,8 +689,30 @@ impl FpsSampler {
             pacing_deferred: self.pacing_deferred,
             dropped_stale: self.dropped_stale,
             present_busy: self.present_busy,
+            ticks: self.ticks,
+            dropped_ticks: self.dropped_ticks,
+            gpu_frames: self.gpu_frames,
+            gpu_ns: self.gpu_ns,
+            on_glass_frames: self.on_glass_frames,
+            never_presented: self.never_presented,
+            present_percentiles_ns: self.present_percentiles_ns,
             max_gap: self.max_gap,
         };
+        // Every display-link tick must be classified exactly once
+        // (presented, empty, retire-deferred, pacing-deferred or
+        // dropped). Debug-only: release runs keep logging even if a
+        // future path misses a classification, the residual shows in
+        // the bucket arithmetic.
+        debug_assert!(
+            bucket.tick_residual().is_none_or(|residual| residual == 0),
+            "display-link tick conservation violated: ticks={:?} presented={} empty={:?} retire_deferred={:?} pacing_deferred={:?} dropped_ticks={:?}",
+            bucket.ticks,
+            bucket.presented,
+            bucket.empty_ticks,
+            bucket.retire_deferred,
+            bucket.pacing_deferred,
+            bucket.dropped_ticks,
+        );
         self.bucket_index += 1;
         self.presented = 0;
         self.presented_pixels = 0;
@@ -522,8 +724,23 @@ impl FpsSampler {
         self.pacing_deferred = None;
         self.dropped_stale = None;
         self.present_busy = None;
+        self.ticks = None;
+        self.dropped_ticks = None;
+        self.gpu_frames = None;
+        self.gpu_ns = None;
+        self.on_glass_frames = None;
+        self.never_presented = None;
+        self.present_percentiles_ns = None;
         self.max_gap = std::time::Duration::ZERO;
         bucket
+    }
+
+    /// Whether the bucket containing `now` has fully elapsed -- the exact
+    /// condition [`Self::poll`] closes on. Callers check this before taking
+    /// an expensive snapshot (the presenter stats) so it happens at most
+    /// once per bucket instead of once per tick. `false` when disabled.
+    fn bucket_due(&self, now: std::time::Instant) -> bool {
+        self.enabled && now.duration_since(self.bucket_start) >= Self::BUCKET
     }
 
     /// Record one successful present of `kind` at `now`; returns the
@@ -609,12 +826,31 @@ fn log_fps_bucket(bucket: &FpsBucket, mode: &str, is_final: bool) {
         Some(busy) => format!("{:.3}", busy.as_secs_f64() * 1000.0),
         None => "na".to_string(),
     };
+    let optional_ms = |value: Option<u64>| match value {
+        Some(ns) => format!("{:.3}", ns as f64 / 1_000_000.0),
+        None => "na".to_string(),
+    };
+    let gpu_avg_ms = match (bucket.gpu_ns, bucket.gpu_frames) {
+        (Some(total), Some(frames)) if frames > 0 => {
+            format!("{:.3}", total as f64 / frames as f64 / 1_000_000.0)
+        }
+        _ => "na".to_string(),
+    };
+    let present_percentiles_ms = match bucket.present_percentiles_ns {
+        Some([p50, p95, p99]) => format!(
+            "{:.3}/{:.3}/{:.3}",
+            p50 as f64 / 1_000_000.0,
+            p95 as f64 / 1_000_000.0,
+            p99 as f64 / 1_000_000.0
+        ),
+        None => "na".to_string(),
+    };
     // Append-only suffix (`retire_deferred`, `present_busy_ms`,
-    // `pacing_deferred`, `dropped_stale` after `mode`): existing
-    // fields keep their order and meaning, so earlier positions in
-    // the line parse unchanged.
+    // `pacing_deferred`, `dropped_stale`, then the tick and presenter
+    // fields after `mode`): existing fields keep their order and
+    // meaning, so earlier positions in the line parse unchanged.
     eprintln!(
-        "[fps] {}bucket={} presented={} presented_pixels={} presented_texture={} dropped={} empty_ticks={} budget_missed={} max_gap_ms={:.3} mode={} retire_deferred={} present_busy_ms={} pacing_deferred={} dropped_stale={}",
+        "[fps] {}bucket={} presented={} presented_pixels={} presented_texture={} dropped={} empty_ticks={} budget_missed={} max_gap_ms={:.3} mode={} retire_deferred={} present_busy_ms={} pacing_deferred={} dropped_stale={} ticks={} dropped_ticks={} gpu_frames={} gpu_ms={} gpu_ms_avg={} on_glass={} never_presented={} present_p50_p95_p99_ms={}",
         if is_final { "final " } else { "" },
         bucket.index,
         bucket.presented,
@@ -629,29 +865,50 @@ fn log_fps_bucket(bucket: &FpsBucket, mode: &str, is_final: bool) {
         present_busy_ms,
         optional(bucket.pacing_deferred),
         optional(bucket.dropped_stale),
+        optional(bucket.ticks),
+        optional(bucket.dropped_ticks),
+        optional(bucket.gpu_frames),
+        optional_ms(bucket.gpu_ns),
+        gpu_avg_ms,
+        optional(bucket.on_glass_frames),
+        optional(bucket.never_presented),
+        present_percentiles_ms,
     );
 }
 
 /// Record a successful present on a `Cell`-held sampler (the
 /// display-link delegate's), logging any bucket this present closed
 /// plus catch-up buckets from clock jumps. No-ops entirely -- no
-/// clock read, no state copy -- when telemetry is disabled.
+/// clock read, no state copy, no presenter stats -- when telemetry is
+/// disabled. `presenter_sample` is called at most once, and only when a
+/// bucket boundary is due, because the presenter's `stats()` clones its
+/// snapshot and sorts the 512-sample on-glass window.
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 fn fps_note_presented(
     cell: &Cell<FpsSampler>,
     mode: &str,
     counters: FpsCounters,
     kind: PresentedKind,
+    presenter_sample: impl FnOnce() -> Option<PresenterSample>,
 ) {
     if !cell.get().enabled() {
         return;
     }
     let mut sampler = cell.get();
-    sampler.note_counters(counters);
     let now = std::time::Instant::now();
+    let presenter = sampler.bucket_due(now).then(presenter_sample).flatten();
+    // Record the present BEFORE folding this tick's counters: a present
+    // landing past the boundary is attributed to the fresh bucket, and
+    // the tick that carried it must land in the same bucket (the tick
+    // conservation), not in the bucket it just closed.
     if let Some(bucket) = sampler.record_presented(now, kind) {
         log_fps_bucket(&bucket, mode, false);
     }
+    let counters = FpsCounters {
+        presenter,
+        ..counters
+    };
+    sampler.note_counters(counters);
     // Catch-up buckets after a >1 s stall: re-fold the same counter
     // snapshot before each poll so every drained bucket reports its
     // (zero-delta) counters as known values instead of `na`. Without
@@ -672,14 +929,29 @@ fn fps_note_presented(
 
 /// Poll a `Cell`-held sampler (the display-link delegate's) so empty
 /// buckets are emitted during present stalls, not only on the next
-/// successful present. No-ops entirely when telemetry is disabled.
+/// successful present. No-ops entirely when telemetry is disabled;
+/// `presenter_sample` follows the same at-most-once-per-due-bucket rule
+/// as in [`fps_note_presented`].
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-fn fps_poll(cell: &Cell<FpsSampler>, mode: &str, counters: FpsCounters) {
+fn fps_poll(
+    cell: &Cell<FpsSampler>,
+    mode: &str,
+    counters: FpsCounters,
+    presenter_sample: impl FnOnce() -> Option<PresenterSample>,
+) {
     if !cell.get().enabled() {
         return;
     }
     let mut sampler = cell.get();
     let now = std::time::Instant::now();
+    let counters = if sampler.bucket_due(now) {
+        FpsCounters {
+            presenter: presenter_sample(),
+            ..counters
+        }
+    } else {
+        counters
+    };
     // Re-fold the snapshot before each poll (see `fps_note_presented`):
     // the first drained bucket takes the real delta, catch-up buckets
     // take a zero delta and report known counters instead of `na`.
@@ -690,6 +962,16 @@ fn fps_poll(cell: &Cell<FpsSampler>, mode: &str, counters: FpsCounters) {
         log_fps_bucket(&bucket, mode, false);
     }
     cell.set(sampler);
+}
+
+/// Presenter GPU/on-glass snapshot for a `[fps]` bucket, read from the
+/// live presenter through `stats()` only when the sampler asks (a bucket
+/// is due): never per tick. `try_borrow` keeps a hypothetical re-entrant
+/// borrow from panicking; the sample is then unknown (`na`) instead.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn delegate_presenter_sample(ivars: &DisplayLinkIvars) -> Option<PresenterSample> {
+    let presenter = ivars.presenter.try_borrow().ok()?;
+    Some(PresenterSample::from_stats(&presenter.stats()))
 }
 
 /// Counter-total snapshot for the delegate's `[fps]` buckets, read
@@ -704,6 +986,12 @@ fn delegate_fps_counters(ivars: &DisplayLinkIvars) -> FpsCounters {
         pacing_deferred: Some(ivars.pacing_deferred_ticks.get()),
         dropped_stale: Some(ivars.dropped_stale_count.get()),
         present_busy: Some(ivars.present_busy_total.get()),
+        ticks: Some(ivars.tick_count.get()),
+        dropped_ticks: Some(ivars.dropped_ticks.get()),
+        // Filled at bucket boundaries only (see `fps_note_presented` /
+        // `fps_poll`): reading the presenter stats per tick would sort
+        // the on-glass window on every callback.
+        presenter: None,
     }
 }
 
@@ -830,6 +1118,48 @@ fn present_30hz_pacing_blocks(
         })
 }
 
+/// One computed wait on the guest frame grid: the deadline the loop
+/// should block until, and whether its tick already passed.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrameWait {
+    deadline: std::time::Instant,
+    /// The tick this wait targets is at or before `now`: the wait ends
+    /// immediately and the caller re-anchors the grid.
+    late: bool,
+}
+
+/// Compute the loop's next wait on the guest frame grid, one frame
+/// period after the last drained frame (or one period from `now` with
+/// no anchor yet). The late-wait rule: a wait begun after its tick
+/// passed ends immediately (`deadline == now`, `late == true`) instead
+/// of being pushed a whole period ahead. A slow guest therefore neither
+/// drifts a full frame per wait nor spins through every missed period:
+/// the caller consumes the passed tick by re-anchoring, so the next
+/// wait is one full period out. Pure so the rule is testable without a
+/// run loop.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn frame_wait(
+    last_drained_at: Option<std::time::Instant>,
+    now: std::time::Instant,
+    period: std::time::Duration,
+) -> FrameWait {
+    match last_drained_at.map(|last| last.checked_add(period)) {
+        Some(Some(deadline)) if deadline > now => FrameWait {
+            deadline,
+            late: false,
+        },
+        Some(_) => FrameWait {
+            deadline: now,
+            late: true,
+        },
+        None => FrameWait {
+            deadline: now.checked_add(period).unwrap_or(now),
+            late: false,
+        },
+    }
+}
+
 /// Consecutive display-link ticks one packet may be deferred by the
 /// retire gate before it is classified stale. 30 ticks is ~1 s at
 /// the 30 Hz link: the same budget the presenter's blocking
@@ -934,6 +1264,12 @@ struct DisplayLinkIvars {
     presented_count: Cell<u64>,
     texture_presented_count: Cell<u64>,
     dropped_count: Cell<u64>,
+    /// Ticks that ended in a dropped frame (occluded ticks, encode or
+    /// acquire refusals): one per tick, unlike `dropped_count`, which can
+    /// grow by several frames in one tick. Conserves ticks:
+    /// `tick_count == presented + empty + retire_deferred +
+    /// pacing_deferred + dropped_ticks`.
+    dropped_ticks: Cell<u64>,
     occluded_dropped_count: Cell<u64>,
     first_sequence: Cell<Option<u64>>,
     last_source_extent: Cell<(usize, usize)>,
@@ -1070,6 +1406,11 @@ objc2::define_class!(
                 }
             }
             if occluded {
+                // This tick is classified as dropped (one tick, however
+                // many frames the occluded drain below discards), so the
+                // tick conservation holds: `tick_count == presented +
+                // empty + retire_deferred + pacing_deferred + dropped_ticks`.
+                ivars.dropped_ticks.set(ivars.dropped_ticks.get() + 1);
                 // Fold every queued packet into the dropped accounting
                 // exactly as the legacy occluded path does (the loop
                 // normally pauses the link first, so ticks while
@@ -1175,6 +1516,7 @@ objc2::define_class!(
                         &ivars.fps_sampler,
                         "display-link",
                         delegate_fps_counters(ivars),
+                        || delegate_presenter_sample(ivars),
                     );
                     return;
                 }
@@ -1198,6 +1540,7 @@ objc2::define_class!(
                             &ivars.fps_sampler,
                             "display-link",
                             delegate_fps_counters(ivars),
+                            || delegate_presenter_sample(ivars),
                         );
                         return;
                     }
@@ -1251,6 +1594,7 @@ objc2::define_class!(
                         &ivars.fps_sampler,
                         "display-link",
                         delegate_fps_counters(ivars),
+                        || delegate_presenter_sample(ivars),
                     );
                     return;
                 }
@@ -1286,6 +1630,7 @@ objc2::define_class!(
                     &ivars.fps_sampler,
                     "display-link",
                     delegate_fps_counters(ivars),
+                    || delegate_presenter_sample(ivars),
                 );
                 return;
             };
@@ -1415,6 +1760,7 @@ objc2::define_class!(
                         } else {
                             PresentedKind::Pixels
                         },
+                        || delegate_presenter_sample(ivars),
                     );
                     if is_texture {
                         ivars
@@ -1440,8 +1786,10 @@ objc2::define_class!(
                     // The callback cannot propagate an error the way
                     // the legacy loop returns pixel-encode failures;
                     // count and log (once per kind) instead of
-                    // silently dropping.
+                    // silently dropping. One tick, one dropped frame:
+                    // `dropped_ticks` keeps the tick conservation.
                     ivars.dropped_count.set(ivars.dropped_count.get() + 1);
+                    ivars.dropped_ticks.set(ivars.dropped_ticks.get() + 1);
                     let logged = if acquire_refused {
                         &ivars.acquire_refused_logged
                     } else {
@@ -1513,6 +1861,7 @@ impl DisplayLinkDelegate {
             presented_count: Cell::new(0),
             texture_presented_count: Cell::new(0),
             dropped_count: Cell::new(0),
+            dropped_ticks: Cell::new(0),
             occluded_dropped_count: Cell::new(0),
             first_sequence: Cell::new(None),
             last_source_extent: Cell::new((0, 0)),
@@ -1558,13 +1907,21 @@ impl DisplayLinkDelegate {
             pacing_deferred: ivars.pacing_deferred_ticks.get(),
             dropped_stale: ivars.dropped_stale_count.get(),
             present_busy_total: ivars.present_busy_total.get(),
+            ticks: ivars.tick_count.get(),
+            dropped_ticks: ivars.dropped_ticks.get(),
         }
     }
 
     /// Final partial `[fps]` bucket, read after invalidation at
-    /// teardown like [`Self::counters`].
+    /// teardown like [`Self::counters`]. Folds a last presenter
+    /// snapshot (one `stats()` read) so the final bucket reports the
+    /// GPU and on-glass deltas of the tail second.
     fn fps_flush(&self, counters: FpsCounters) -> FpsBucket {
         let mut sampler = self.ivars().fps_sampler.get();
+        let counters = FpsCounters {
+            presenter: delegate_presenter_sample(self.ivars()),
+            ..counters
+        };
         sampler.note_counters(counters);
         sampler.flush()
     }
@@ -1588,6 +1945,10 @@ struct DisplayLinkCounters {
     /// Cumulative `present_*_with_drawable` busy time, for the
     /// final `[fps]` bucket flush at teardown.
     present_busy_total: std::time::Duration,
+    /// Callback ticks and the portion of them that ended in a dropped
+    /// frame, for the final `[fps]` bucket's tick conservation.
+    ticks: u64,
+    dropped_ticks: u64,
 }
 
 /// Preferred-frame-latency A/B selection for the display link:
@@ -2594,15 +2955,20 @@ where
             // is queued, block in AppKit until the next event or the
             // frame deadline on the frame_period grid from the last
             // drained frame (now + one period when no frame has arrived
-            // yet or the grid point already passed under a slow guest).
-            // If that expires with no event, wait on the mailbox condvar
-            // for a guest packet for at most one more period past the
-            // AppKit deadline: a packet landing mid-wait wakes instantly,
-            // idle wakeups stay bounded, and queued AppKit events are
-            // delayed by at most that bounded period. A queued packet or
-            // a finished worker makes the AppKit call non-blocking.
-            // The display-link delegate owns the drain. Avoid contending
-            // with the producer for a queue observation only legacy uses.
+            // yet). The late-wait rule (see [`frame_wait`]): a wait
+            // begun after its tick passed ends immediately, consuming
+            // the passed tick by re-anchoring the grid, instead of
+            // waiting a whole period ahead and drifting under a slow
+            // guest. If that expires with no event, wait on the mailbox
+            // condvar for a guest packet for at most one more period
+            // past the AppKit deadline -- but never on a late wait: its
+            // tick is already due. A packet landing mid-wait wakes
+            // instantly, idle wakeups stay bounded, and queued AppKit
+            // events are delayed by at most that bounded period. A
+            // queued packet or a finished worker makes the AppKit call
+            // non-blocking. The display-link delegate owns the drain.
+            // Avoid contending with the producer for a queue observation
+            // only legacy uses.
             let poll_events =
                 !display_link_enabled && (worker_finished || mailbox_has_packet(&lock_mailbox()));
             let first_event = if poll_events {
@@ -2614,14 +2980,15 @@ where
                 )
             } else {
                 let now = Instant::now();
-                let frame_deadline = match last_drained_at {
-                    Some(last) => match last.checked_add(frame_period) {
-                        Some(deadline) if deadline > now => deadline,
-                        _ => now.checked_add(frame_period).unwrap_or(now),
-                    },
-                    None => now.checked_add(frame_period).unwrap_or(now),
-                };
-                let remaining = frame_deadline
+                let frame_wait = frame_wait(last_drained_at, now, frame_period);
+                if frame_wait.late {
+                    // Consume the passed tick: with the grid re-anchored
+                    // here, the next wait is a full period out (no spin,
+                    // no one-frame-per-wait drift).
+                    last_drained_at = Some(now);
+                }
+                let remaining = frame_wait
+                    .deadline
                     .checked_duration_since(now)
                     .unwrap_or(Duration::ZERO);
                 let expiration = if remaining.is_zero() {
@@ -2635,10 +3002,11 @@ where
                     default_mode,
                     true,
                 );
-                if timed_event.is_none() && !display_link_enabled {
-                    let condvar_deadline = frame_deadline
+                if timed_event.is_none() && !display_link_enabled && !frame_wait.late {
+                    let condvar_deadline = frame_wait
+                        .deadline
                         .checked_add(frame_period)
-                        .unwrap_or(frame_deadline);
+                        .unwrap_or(frame_wait.deadline);
                     let mut state = lock_mailbox();
                     while !mailbox_has_packet(&state) {
                         let wait_now = Instant::now();
@@ -2779,17 +3147,18 @@ where
             if fps_sampler.enabled() {
                 // Legacy path maintains only the dropped total; the
                 // delegate-only empty/budget/retire/pacing/stale/busy
-                // counters stay `na`.
+                // counters and the tick counters stay `na`. The
+                // presenter snapshot is read only when a bucket is due:
+                // `stats()` sorts the on-glass window.
+                let now = Instant::now();
+                let presenter = fps_sampler
+                    .bucket_due(now)
+                    .then(|| PresenterSample::from_stats(&presenter.borrow().stats()));
                 fps_sampler.note_counters(FpsCounters {
                     dropped: dropped_count,
-                    empty_ticks: None,
-                    budget_missed: None,
-                    retire_deferred: None,
-                    pacing_deferred: None,
-                    dropped_stale: None,
-                    present_busy: None,
+                    presenter,
+                    ..FpsCounters::default()
                 });
-                let now = Instant::now();
                 while let Some(bucket) = fps_sampler.poll(now) {
                     log_fps_bucket(&bucket, fps_mode, false);
                 }
@@ -2941,16 +3310,21 @@ where
                                             PresentedKind::Pixels
                                         };
                                     if fps_sampler.enabled() {
+                                        // The presenter is already
+                                        // mutably borrowed by
+                                        // `presenter_guard`, so the
+                                        // snapshot goes through that
+                                        // guard; read only when a
+                                        // bucket is due.
+                                        let now = Instant::now();
+                                        let presenter = fps_sampler.bucket_due(now).then(|| {
+                                            PresenterSample::from_stats(&presenter_guard.stats())
+                                        });
                                         fps_sampler.note_counters(FpsCounters {
                                             dropped: dropped_count,
-                                            empty_ticks: None,
-                                            budget_missed: None,
-                                            retire_deferred: None,
-                                            pacing_deferred: None,
-                                            dropped_stale: None,
-                                            present_busy: None,
+                                            presenter,
+                                            ..FpsCounters::default()
                                         });
-                                        let now = Instant::now();
                                         if let Some(bucket) =
                                             fps_sampler.record_presented(now, presented_kind)
                                         {
@@ -3080,6 +3454,10 @@ where
                     pacing_deferred: Some(counters.pacing_deferred),
                     dropped_stale: Some(counters.dropped_stale),
                     present_busy: Some(counters.present_busy_total),
+                    ticks: Some(counters.ticks),
+                    dropped_ticks: Some(counters.dropped_ticks),
+                    // `fps_flush` folds the last presenter snapshot.
+                    presenter: None,
                 });
                 log_fps_bucket(&bucket, fps_mode, true);
             }
@@ -3088,12 +3466,10 @@ where
         if fps_sampler.enabled() {
             fps_sampler.note_counters(FpsCounters {
                 dropped: dropped_count,
-                empty_ticks: None,
-                budget_missed: None,
-                retire_deferred: None,
-                pacing_deferred: None,
-                dropped_stale: None,
-                present_busy: None,
+                // The legacy path has no display-link ticks; the
+                // presenter snapshot still feeds the GPU/on-glass tail.
+                presenter: Some(PresenterSample::from_stats(&presenter.borrow().stats())),
+                ..FpsCounters::default()
             });
             let bucket = fps_sampler.flush();
             log_fps_bucket(&bucket, fps_mode, true);
@@ -3388,6 +3764,7 @@ fn fps_sampler_folds_counter_totals_as_per_bucket_deltas() {
             pacing_deferred,
             dropped_stale,
             present_busy,
+            ..FpsCounters::default()
         }
     };
     // Bucket 0: totals grow to dropped=2, empty=3, budget=1,
@@ -3457,6 +3834,7 @@ fn fps_sampler_folds_retire_deferred_and_present_busy_deltas() {
         pacing_deferred: Some(0),
         dropped_stale: Some(0),
         present_busy: Some(present_busy),
+        ..FpsCounters::default()
     };
     // Bucket 0: the callback spent 5 ms in present calls and 2
     // ticks were retire-deferred.
@@ -3560,6 +3938,214 @@ fn fps_sampler_counts_pixels_and_texture_presents_separately() {
         ),
         (0, 0, 0)
     );
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn fps_sampler_ticks_conserve_tick_outcomes_in_every_bucket() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let mut sampler = FpsSampler::new(start, true);
+    // Bucket 0: 10 presents plus 3 empty, 1 retire-deferred, 1
+    // pacing-deferred and 1 dropped tick = 16 ticks.
+    for i in 0..10 {
+        assert!(
+            sampler
+                .record_presented(start + Duration::from_millis(i * 30), PresentedKind::Pixels,)
+                .is_none()
+        );
+    }
+    sampler.note_counters(FpsCounters {
+        dropped: 1,
+        empty_ticks: Some(3),
+        budget_missed: Some(0),
+        retire_deferred: Some(1),
+        pacing_deferred: Some(1),
+        dropped_stale: Some(0),
+        present_busy: Some(Duration::ZERO),
+        ticks: Some(16),
+        dropped_ticks: Some(1),
+        presenter: None,
+    });
+    let bucket0 = sampler
+        .poll(start + Duration::from_secs(1))
+        .expect("bucket 0 closes");
+    assert_eq!(bucket0.ticks, Some(16));
+    assert_eq!(bucket0.dropped_ticks, Some(1));
+    assert_eq!(bucket0.tick_residual(), Some(0));
+    assert_eq!(
+        bucket0.ticks.unwrap(),
+        bucket0.presented
+            + bucket0.empty_ticks.unwrap()
+            + bucket0.retire_deferred.unwrap()
+            + bucket0.pacing_deferred.unwrap()
+            + bucket0.dropped_ticks.unwrap()
+    );
+    // Bucket 1 folds only deltas: 4 presents, 2 empty, 1 retire, 0
+    // pacing and 1 dropped tick = 8 ticks.
+    for i in 0..4 {
+        assert!(
+            sampler
+                .record_presented(
+                    start + Duration::from_millis(1000 + i * 30),
+                    PresentedKind::Texture,
+                )
+                .is_none()
+        );
+    }
+    sampler.note_counters(FpsCounters {
+        dropped: 1,
+        empty_ticks: Some(5),
+        budget_missed: Some(0),
+        retire_deferred: Some(2),
+        pacing_deferred: Some(1),
+        dropped_stale: Some(0),
+        present_busy: Some(Duration::ZERO),
+        ticks: Some(24),
+        dropped_ticks: Some(2),
+        presenter: None,
+    });
+    let bucket1 = sampler.flush();
+    assert_eq!(bucket1.ticks, Some(8));
+    assert_eq!(bucket1.dropped_ticks, Some(1));
+    assert_eq!(bucket1.tick_residual(), Some(0));
+    // The residual detects a genuine mismatch in either direction.
+    assert_eq!(tick_residual(30, 28, 0, 0, 0, 0), 2);
+    assert_eq!(tick_residual(30, 30, 1, 0, 0, 0), -1);
+    assert_eq!(tick_residual(30, 28, 1, 0, 0, 1), 0);
+    // The legacy path carries no tick counters: unknown, not a
+    // fabricated zero.
+    let legacy = FpsSampler::new(start, true).flush();
+    assert_eq!(legacy.ticks, None);
+    assert_eq!(legacy.dropped_ticks, None);
+    assert_eq!(legacy.tick_residual(), None);
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn fps_sampler_folds_presenter_gpu_and_on_glass_deltas() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let mut sampler = FpsSampler::new(start, true);
+    let sample = |gpu_frames, gpu_ns, on_glass, never, percentiles: [u64; 3]| PresenterSample {
+        gpu_frames,
+        gpu_ns,
+        on_glass_frames: on_glass,
+        never_presented: never,
+        present_p50_ns: percentiles[0],
+        present_p95_ns: percentiles[1],
+        present_p99_ns: percentiles[2],
+    };
+    sampler.note_counters(FpsCounters {
+        presenter: Some(sample(3, 30_000_000, 5, 1, [10, 20, 30])),
+        ..FpsCounters::default()
+    });
+    let bucket0 = sampler
+        .poll(start + Duration::from_secs(1))
+        .expect("bucket 0 closes");
+    assert_eq!(bucket0.gpu_frames, Some(3));
+    assert_eq!(bucket0.gpu_ns, Some(30_000_000));
+    assert_eq!(bucket0.on_glass_frames, Some(5));
+    assert_eq!(bucket0.never_presented, Some(1));
+    assert_eq!(bucket0.present_percentiles_ns, Some([10, 20, 30]));
+    // Bucket 1: only increments; the percentiles are the latest
+    // window snapshot, not a delta.
+    sampler.note_counters(FpsCounters {
+        presenter: Some(sample(4, 50_000_000, 6, 2, [11, 22, 33])),
+        ..FpsCounters::default()
+    });
+    let bucket1 = sampler
+        .poll(start + Duration::from_secs(2))
+        .expect("bucket 1 closes");
+    assert_eq!(bucket1.gpu_frames, Some(1));
+    assert_eq!(bucket1.gpu_ns, Some(20_000_000));
+    assert_eq!(bucket1.on_glass_frames, Some(1));
+    assert_eq!(bucket1.never_presented, Some(1));
+    assert_eq!(bucket1.present_percentiles_ns, Some([11, 22, 33]));
+    // No snapshot in the tail: unknown, not a fabricated zero.
+    let flushed = sampler.flush();
+    assert_eq!(flushed.gpu_frames, None);
+    assert_eq!(flushed.gpu_ns, None);
+    assert_eq!(flushed.on_glass_frames, None);
+    assert_eq!(flushed.present_percentiles_ns, None);
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn fps_presenter_snapshot_runs_at_most_once_and_only_for_a_due_bucket() {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let calls = Cell::new(0u32);
+    let mut sample = || {
+        calls.set(calls.get() + 1);
+        None
+    };
+    // Disabled sampler: the closure never runs.
+    let disabled = Cell::new(FpsSampler::new(now, false));
+    fps_note_presented(
+        &disabled,
+        "display-link",
+        FpsCounters::default(),
+        PresentedKind::Pixels,
+        &mut sample,
+    );
+    assert_eq!(calls.get(), 0);
+    // Enabled but inside the bucket: still no snapshot.
+    let fresh = Cell::new(FpsSampler::new(now, true));
+    fps_note_presented(
+        &fresh,
+        "display-link",
+        FpsCounters::default(),
+        PresentedKind::Pixels,
+        &mut sample,
+    );
+    assert_eq!(calls.get(), 0);
+    // A due bucket takes exactly one snapshot, however many catch-up
+    // buckets the poll then drains.
+    let due = Cell::new(FpsSampler::new(now - Duration::from_millis(1500), true));
+    fps_note_presented(
+        &due,
+        "display-link",
+        FpsCounters::default(),
+        PresentedKind::Pixels,
+        &mut sample,
+    );
+    assert_eq!(calls.get(), 1);
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn late_frame_wait_ends_immediately_and_reanchors_the_grid() {
+    use std::time::{Duration, Instant};
+    let base = Instant::now();
+    let period = Duration::from_millis(16);
+    // No anchor yet: wait one full period.
+    let wait = frame_wait(None, base, period);
+    assert_eq!(wait.deadline, base + period);
+    assert!(!wait.late);
+    // On the grid: the upcoming tick is the deadline.
+    let wait = frame_wait(Some(base), base + Duration::from_millis(5), period);
+    assert_eq!(wait.deadline, base + period);
+    assert!(!wait.late);
+    // At or past the tick: the wait ends immediately instead of being
+    // pushed a full period ahead.
+    for late_by in [
+        Duration::ZERO,
+        Duration::from_millis(1),
+        Duration::from_millis(7),
+    ] {
+        let now = base + period + late_by;
+        let wait = frame_wait(Some(base), now, period);
+        assert_eq!(wait.deadline, now, "late wait at +{late_by:?}");
+        assert!(wait.late, "late wait at +{late_by:?}");
+    }
+    // The caller consumes the passed tick by re-anchoring; the next
+    // wait is a full period out (no drift, no spin).
+    let now = base + period + Duration::from_millis(7);
+    let wait = frame_wait(Some(now), now + Duration::from_millis(1), period);
+    assert_eq!(wait.deadline, now + period);
+    assert!(!wait.late);
 }
 
 #[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
@@ -3698,10 +4284,10 @@ fn fps_sampler_catch_up_buckets_after_a_stall_fold_zero_deltas_not_na() {
         pacing_deferred: Some(3),
         dropped_stale: Some(1),
         present_busy: Some(Duration::from_millis(12)),
+        ..FpsCounters::default()
     };
-    // Mirror `fps_note_presented`: fold the snapshot, then a present
-    // landing >3 s after the bucket anchor closes bucket 0 with the
-    // real deltas and lands in bucket 1.
+    // Fold the snapshot, then a present landing >3 s after the bucket
+    // anchor closes bucket 0 with the real deltas and lands in bucket 1.
     sampler.note_counters(counters);
     let now = start + Duration::from_millis(3500);
     let bucket0 = sampler

@@ -31,7 +31,6 @@
 //! do not by themselves make a slot unresolved once bases are chosen; this
 //! arithmetic layer says nothing about initialization order.
 
-use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::export_table::ExportTableError;
@@ -199,21 +198,25 @@ impl ModuleBindingPlan {
             });
         }
 
-        let overlapping_slots = overlapping_slot_entries(graph.import_resolutions());
-        let slots = graph
-            .import_resolutions()
-            .iter()
-            .enumerate()
-            .map(|(position, resolution)| IatSlotPlan {
+        let resolutions = graph.import_resolutions();
+        let overlapping_slots = overlapping_slot_entries(resolutions, expected);
+        let mut slots = Vec::with_capacity(resolutions.len());
+        for (position, resolution) in resolutions.iter().enumerate() {
+            let overlapping = overlapping_slots[position];
+            slots.push(IatSlotPlan {
                 consumer: resolution.consumer.clone(),
                 slot_rva: resolution.iat_rva,
                 requested_module: resolution.requested_module.clone(),
                 normalized_module: resolution.normalized_module.clone(),
                 requested_symbol: resolution.symbol.clone(),
                 forwarder_chain: resolution.forwarder_chain.clone(),
-                outcome: plan_outcome(resolution, overlapping_slots[position], base_addresses),
-            })
-            .collect();
+                outcome: plan_outcome(
+                    resolution,
+                    (overlapping != 0).then_some(overlapping as usize),
+                    base_addresses,
+                ),
+            });
+        }
 
         Ok(Self {
             slots,
@@ -322,47 +325,51 @@ fn plan_outcome(
 /// consumer. The result is aligned with `resolutions`; a value is the size of
 /// the entry's transitive overlap cluster. Half-open intervals are used, so a
 /// slot starting exactly where another ends does not overlap it.
-fn overlapping_slot_entries(resolutions: &[ImportResolution]) -> Vec<Option<usize>> {
-    let mut by_consumer = BTreeMap::<usize, Vec<usize>>::new();
+fn overlapping_slot_entries(resolutions: &[ImportResolution], module_count: usize) -> Vec<u32> {
+    // Consumer indexes are package module positions, so a dense table replaces
+    // the ordered map: no node allocation and no per-key search.
+    let mut by_consumer: Vec<Vec<usize>> = vec![Vec::new(); module_count];
     for (position, resolution) in resolutions.iter().enumerate() {
-        by_consumer
-            .entry(resolution.consumer.index)
-            .or_default()
-            .push(position);
+        if let Some(positions) = by_consumer.get_mut(resolution.consumer.index) {
+            positions.push(position);
+        }
     }
 
-    let mut overlapping = vec![None; resolutions.len()];
-    for positions in by_consumer.values() {
-        let mut sorted = positions.clone();
-        sorted.sort_by_key(|&position| (resolutions[position].iat_rva, position));
-        let Some((&first, _)) = sorted.split_first() else {
+    let mut overlapping = vec![0u32; resolutions.len()];
+    for positions in &mut by_consumer {
+        positions.sort_by_key(|&position| (resolutions[position].iat_rva, position));
+        let Some((&first, _)) = positions.split_first() else {
             continue;
         };
         let mut cluster_start = 0;
         let mut cluster_end = slot_end(resolutions[first].iat_rva);
-        for sorted_position in 1..sorted.len() {
-            let position = sorted[sorted_position];
+        for sorted_position in 1..positions.len() {
+            let position = positions[sorted_position];
             let start = u64::from(resolutions[position].iat_rva);
             let end = slot_end(resolutions[position].iat_rva);
             if start < cluster_end {
                 cluster_end = cluster_end.max(end);
             } else {
-                record_overlap_cluster(&mut overlapping, &sorted[cluster_start..sorted_position]);
+                record_overlap_cluster(
+                    &mut overlapping,
+                    &positions[cluster_start..sorted_position],
+                );
                 cluster_start = sorted_position;
                 cluster_end = end;
             }
         }
-        record_overlap_cluster(&mut overlapping, &sorted[cluster_start..]);
+        record_overlap_cluster(&mut overlapping, &positions[cluster_start..]);
     }
     overlapping
 }
 
-fn record_overlap_cluster(overlapping: &mut [Option<usize>], cluster: &[usize]) {
+fn record_overlap_cluster(overlapping: &mut [u32], cluster: &[usize]) {
     if cluster.len() <= 1 {
         return;
     }
+    let entries = cluster.len() as u32;
     for &position in cluster {
-        overlapping[position] = Some(cluster.len());
+        overlapping[position] = entries;
     }
 }
 

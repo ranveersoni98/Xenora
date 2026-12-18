@@ -5,7 +5,10 @@
 //! row-major 2×2 tiles of BC1 blocks. Edge tiles have full storage, including
 //! padding blocks. This layout is defined by Xenora's fixtures.
 
-#![forbid(unsafe_code)]
+// NEON intrinsics are unsafe calls confined to the few `#[allow(unsafe_code)]`
+// vector kernels (BC7 interpolation, block palette gathers); everything else
+// stays safe code.
+#![deny(unsafe_code)]
 
 mod bc;
 
@@ -252,7 +255,7 @@ pub fn decode_bc1(block: [u8; BLOCK_BYTES]) -> [[u8; 4]; 16] {
         palette[3][3] = 255;
     }
     let indices = u32::from_le_bytes([i, j, k, l]);
-    std::array::from_fn(|texel| palette[((indices >> (2 * texel)) & 3) as usize])
+    bc::gather4(&palette, indices)
 }
 
 /// Expands tightly packed 4×4 blocks to row-major RGBA8 texels, clipping
@@ -291,11 +294,20 @@ pub(crate) fn expand_blocks_to_rgba8<const BLOCK: usize>(
             (block_index % blocks_wide) * 4,
             (block_index / blocks_wide) * 4,
         );
-        for (i, texel) in decoded.iter().enumerate() {
-            let (x, y) = (bx + i % 4, by + i / 4);
-            if x < width && y < height {
-                let at = (y * width + x) * 4;
-                texels[at..at + 4].copy_from_slice(texel);
+        if bx + 4 <= width && by + 4 <= height {
+            // Interior block: each texel row is one contiguous 16-byte span,
+            // so only the row origin needs the index arithmetic.
+            for row in 0..4 {
+                let at = ((by + row) * width + bx) * 4;
+                texels[at..at + 16].copy_from_slice(decoded[row * 4..row * 4 + 4].as_flattened());
+            }
+        } else {
+            for (i, texel) in decoded.iter().enumerate() {
+                let (x, y) = (bx + i % 4, by + i / 4);
+                if x < width && y < height {
+                    let at = (y * width + x) * 4;
+                    texels[at..at + 4].copy_from_slice(texel);
+                }
             }
         }
     }

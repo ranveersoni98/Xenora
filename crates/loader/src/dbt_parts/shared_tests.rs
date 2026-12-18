@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Simultaneous-execution tests for the shared (`GuestAccess::Shared`)
+// slice path: two guest threads run translated code on two host threads
+// against one `GuestMemory`, each observing the other's counter move
+// while it is itself running. The same programs run sequentially as a
+// negative control: then neither can ever observe a change, because the
+// other thread is not executing while a slice runs.
+
+const SHARED_CODE: u64 = 0x10_0000;
+const SHARED_DATA: u64 = 0x20_0000;
+const DATA_LEN: usize = 0x1_0000;
+const SLICE_LIMIT: usize = 8_000_000;
+const CONTROL_SLICE: usize = 50_000;
+/// Sampling iterations each thread runs before giving up on observing the
+/// other. Large enough that two concurrently scheduled threads always
+/// overlap, small enough that one slice holds the whole loop.
+const SAMPLE_ITERS: u32 = 200_000;
+
+// Data words, one writer each (so plain movs are race-free):
+//   +0x00 a_in       +0x04 b_in
+//   +0x08 b_count    +0x0c a_count
+//   +0x10 a_observed +0x14 b_observed
+
+/// A tiny x86-64 emitter with forward labels (rel8 branches only), so the
+/// overlap programs below read as their assembly.
+struct Program {
+    code: Vec<u8>,
+    labels: Vec<(&'static str, usize)>,
+    fixups: Vec<(usize, &'static str)>,
+}
+
+impl Program {
+    fn new() -> Self {
+        Self {
+            code: Vec::new(),
+            labels: Vec::new(),
+            fixups: Vec::new(),
+        }
+    }
+
+    fn emit(&mut self, bytes: &[u8]) {
+        self.code.extend_from_slice(bytes);
+    }
+
+    fn label(&mut self, name: &'static str) {
+        self.labels.push((name, self.code.len()));
+    }
+
+    fn jcc(&mut self, opcode: u8, label: &'static str) {
+        self.emit(&[opcode, 0]);
+        self.fixups.push((self.code.len() - 1, label));
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        for (at, name) in self.fixups {
+            let target = self
+                .labels
+                .iter()
+                .find(|(label, _)| *label == name)
+                .map(|(_, offset)| *offset)
+                .unwrap_or_else(|| panic!("undefined label {name}"));
+            let displacement = target as isize - (at as isize + 1);
+            assert!(
+                (-128..=127).contains(&displacement),
+                "rel8 out of range for {name}"
+            );
+            self.code[at] = displacement as u8;
+        }
+        self.code
+    }
+}
+
+fn mov_rbx_imm64(program: &mut Program, value: u64) {
+    program.emit(&[0x48, 0xBB]);
+    program.emit(&value.to_le_bytes());
+}
+
+fn mov_mem_imm32(program: &mut Program, disp: u8, value: u32) {
+    program.emit(&[0xC7, 0x43, disp]);
+    program.emit(&value.to_le_bytes());
+}
+
+fn mov_mem_esi(program: &mut Program, disp: u8) {
+    program.emit(&[0x89, 0x73, disp]);
+}
+
+fn mov_edx_mem(program: &mut Program, disp: u8) {
+    program.emit(&[0x8B, 0x53, disp]);
+}
+
+fn mov_edi_mem(program: &mut Program, disp: u8) {
+    program.emit(&[0x8B, 0x7B, disp]);
+}
+
+/// One participant: wait until the peer is inside, then repeatedly compare
+/// two back-to-back reads of the peer's counter; a difference means the
+/// peer wrote between them, i.e. while this thread was executing.
+/// `own_in`/`peer_in`, `own_count`/`peer_count` and `observed` are
+/// data-word offsets. The counter is a local register stored plainly (one
+/// writer per word), and both reads of a pair are in one basic block, so a
+/// stale register from an earlier slice can never fake the observation.
+///
+/// Each backedge is a bare `jmp` block: the DBT forces a polling loop's
+/// memory reads through the shared semantics, which a shared slice cannot
+/// run, and the polling heuristics classify a block whose *last*
+/// instruction is the `jmp`/`jcc` backedge and which contains a memory
+/// read. With the reads and the backedge in different blocks, no loop is
+/// reclassified.
+fn participant(own_in: u8, peer_in: u8, own_count: u8, peer_count: u8, observed: u8) -> Vec<u8> {
+    let mut p = Program::new();
+    mov_rbx_imm64(&mut p, SHARED_DATA);
+    mov_mem_imm32(&mut p, own_in, 1);
+    // Wait for the peer to enter its slice (may span slices).
+    p.label("wait_peer");
+    mov_edx_mem(&mut p, peer_in);
+    p.emit(&[0x85, 0xD2]); // test edx, edx
+    p.jcc(0x75, "ready"); // jnz ready
+    p.jcc(0xEB, "wait_peer"); // jmp wait_peer
+    p.label("ready");
+    p.emit(&[0x31, 0xF6]); // xor esi, esi
+    p.emit(&[0xB9]); // mov ecx, SAMPLE_ITERS
+    p.emit(&SAMPLE_ITERS.to_le_bytes());
+    p.label("sample");
+    p.emit(&[0x8B, 0x43, peer_count]); // mov eax, [rbx+peer_count]
+    mov_edi_mem(&mut p, peer_count);
+    p.emit(&[0x39, 0xF8]); // cmp eax, edi
+    p.jcc(0x74, "no_change"); // je no_change
+    mov_mem_imm32(&mut p, observed, 1);
+    p.label("no_change");
+    mov_mem_esi(&mut p, own_count);
+    p.emit(&[0xFF, 0xC6]); // inc esi
+    p.emit(&[0xFF, 0xC9]); // dec ecx
+    p.jcc(0x74, "done"); // jz done
+    p.jcc(0xEB, "sample"); // jmp sample
+    p.label("done");
+    p.emit(&[0xF4]); // hlt
+    p.finish()
+}
+
+fn setup() -> (GuestMemory, u64) {
+    let first = participant(0x00, 0x04, 0x0c, 0x08, 0x10);
+    let second = participant(0x04, 0x00, 0x08, 0x0c, 0x14);
+    let second_entry = SHARED_CODE + first.len() as u64;
+    let mut code = first;
+    code.extend_from_slice(&second);
+    let mut memory = GuestMemory::new();
+    memory
+        .map_region_with_data(
+            SHARED_CODE,
+            code.len(),
+            MemoryPermissions::READ_EXECUTE,
+            &code,
+        )
+        .unwrap();
+    memory
+        .map_region(SHARED_DATA, DATA_LEN, MemoryPermissions::READ_WRITE)
+        .unwrap();
+    (memory, second_entry)
+}
+
+/// One guest thread: fresh engine and CPU, slices until it halts. Created
+/// inside the host thread because a `DbtEngine` owns raw JIT pointers and
+/// is not `Send`.
+fn run_guest(memory: &GuestMemory, entry: u64, limit: usize) {
+    let mut engine = DbtEngine::new(1 << 20).unwrap();
+    let mut cpu = CpuState::new(entry, SHARED_DATA + DATA_LEN as u64 - 0x100);
+    for _ in 0..64 {
+        let result = engine.run_slice(&mut cpu, GuestAccess::shared(memory), limit);
+        if result.exit_reason == ExitReason::Halt {
+            return;
+        }
+        assert_eq!(
+            result.exit_reason,
+            ExitReason::StepLimitExceeded,
+            "guest thread stopped unexpectedly"
+        );
+    }
+    panic!("guest thread did not halt");
+}
+
+fn word(memory: &GuestMemory, offset: u64) -> u32 {
+    memory.read_u32(SHARED_DATA + offset).unwrap()
+}
+
+/// The overlap proof: each thread only records an observation after the
+/// peer's counter changed *during its own slice*. Two threads on two host
+/// threads both record it, so both were executing at the same time.
+#[test]
+fn two_guest_threads_execute_simultaneously_in_shared_slices() {
+    let (memory, second_entry) = setup();
+    std::thread::scope(|scope| {
+        let memory = &memory;
+        let first = scope.spawn(move || run_guest(memory, SHARED_CODE, SLICE_LIMIT));
+        let second = scope.spawn(move || run_guest(memory, second_entry, SLICE_LIMIT));
+        first.join().unwrap();
+        second.join().unwrap();
+    });
+    assert_eq!(
+        word(&memory, 0x10),
+        1,
+        "first thread never saw the second run"
+    );
+    assert_eq!(
+        word(&memory, 0x14),
+        1,
+        "second thread never saw the first run"
+    );
+    assert!(
+        word(&memory, 0x08) > 0 && word(&memory, 0x0c) > 0,
+        "both counters advanced"
+    );
+}
+
+/// Negative control for the proof above: with the same programs run one
+/// slice after another on one host thread, neither can observe the peer's
+/// counter change, so neither records an observation. A "passing" overlap
+/// assertion that does not depend on real simultaneity would fail here.
+#[test]
+fn sequential_slices_never_observe_each_other() {
+    let (memory, second_entry) = setup();
+    let mut first_engine = DbtEngine::new(1 << 20).unwrap();
+    let mut second_engine = DbtEngine::new(1 << 20).unwrap();
+    let stack = SHARED_DATA + DATA_LEN as u64 - 0x100;
+    let mut first_cpu = CpuState::new(SHARED_CODE, stack);
+    let mut second_cpu = CpuState::new(second_entry, stack);
+    for _ in 0..4 {
+        let _ = first_engine.run_slice(&mut first_cpu, GuestAccess::shared(&memory), CONTROL_SLICE);
+        let _ =
+            second_engine.run_slice(&mut second_cpu, GuestAccess::shared(&memory), CONTROL_SLICE);
+        if word(&memory, 0x10) != 0 || word(&memory, 0x14) != 0 {
+            break;
+        }
+    }
+    assert_eq!(
+        word(&memory, 0x10),
+        0,
+        "sequential slices must never look simultaneous"
+    );
+    assert_eq!(
+        word(&memory, 0x14),
+        0,
+        "sequential slices must never look simultaneous"
+    );
+}

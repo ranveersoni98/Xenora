@@ -1908,7 +1908,9 @@ impl SliceEngine<'_> {
         limit: usize,
     ) -> ExecutionResult {
         match self {
-            Self::Dbt(engine) => engine.run_slice(cpu, memory, limit),
+            Self::Dbt(engine) => {
+                engine.run_slice(cpu, crate::dbt::GuestAccess::Exclusive(memory), limit)
+            }
             Self::Interpreter {
                 registry,
                 state,
@@ -6149,7 +6151,13 @@ impl Scheduler {
             crate::graphics::GraphicsContext::with_guest_write_epochs(
                 &self.state.graphics,
                 memory,
-                |memory| thread_engine.run_slice(&mut cpu, memory, limit),
+                |memory| {
+                    thread_engine.run_slice(
+                        &mut cpu,
+                        crate::dbt::GuestAccess::Exclusive(memory),
+                        limit,
+                    )
+                },
             )
         } else if hosted {
             let mut slot = self.host_worker.lock().expect("host slice worker");

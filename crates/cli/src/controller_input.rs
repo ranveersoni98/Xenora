@@ -118,8 +118,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
-use xenora_input::controller::element;
+use xenora_input::PadState;
+use xenora_input::controller::{Family, element};
 use xenora_input::keyboard::{KeyboardConfig, KeyboardLayout, KeyboardTranslator};
+use xenora_input::prompts::PromptFeed;
 use xenora_loader::FramePresentation;
 use xenora_loader::ServicesState;
 use xenora_loader::services::XInputControllerState;
@@ -206,6 +208,9 @@ pub fn mode_from_env_value(value: Option<&str>) -> Result<ControllerMode, String
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RawPad {
     pub elements: u32,
+    /// The family the host reported, when it could recognize one; `None` is
+    /// an unknown pad and keeps the Xbox prompt look.
+    pub family: Option<Family>,
     pub left_stick: [f64; 2],
     pub right_stick: [f64; 2],
     pub left_trigger: f64,
@@ -286,6 +291,20 @@ pub fn raw_to_xinput(raw: &RawPad) -> XInputControllerState {
         }
     }
     out
+}
+
+/// Maps one translated guest XInput state to the `xenora-input` pad snapshot
+/// the prompt tracker compares. The fields are the same public XInput units.
+fn pad_state(state: XInputControllerState) -> PadState {
+    PadState {
+        buttons: state.buttons,
+        left_trigger: state.left_trigger,
+        right_trigger: state.right_trigger,
+        left_x: state.left_x,
+        left_y: state.left_y,
+        right_x: state.right_x,
+        right_y: state.right_y,
+    }
 }
 
 /// Carbon virtual key codes for the buttons `keyboard` mode synthesizes:
@@ -1689,6 +1708,15 @@ impl SharedState {
         self.lock().pressed_keys.iter().copied().collect()
     }
 
+    /// The held physical key codes appended to `out` (sorted), clearing it
+    /// first. The poll thread reuses one buffer, so the prompt tracker costs
+    /// no allocation in steady state.
+    pub fn pressed_keys_into(&self, out: &mut Vec<u16>) {
+        let inner = self.lock();
+        out.clear();
+        out.extend(inner.pressed_keys.iter().copied());
+    }
+
     /// Held keys plus every key latched by a key-down since the last
     /// call (sorted), clearing the latch set. The keyboard poll tick
     /// consumes this once per tick: a key tapped entirely between two
@@ -1832,6 +1860,11 @@ fn poll_loop(
     // Reused keyboard-mode key-edge scratch, drained into the
     // shared queue each tick.
     let mut key_edge_scratch: Vec<KeyEdge> = Vec::new();
+    // Prompt look: one tracker and one reused key buffer for the whole run.
+    // It follows deliberate pad/keyboard/mouse input and publishes the result
+    // for the rest of the process; changes are logged once here.
+    let mut prompt_feed = PromptFeed::default();
+    let mut prompt_keys: Vec<u16> = Vec::new();
     let mut logged_empty = false;
     let mut logged_count: Option<usize> = None;
     // Monotonic clock for tap retention timestamps.
@@ -1943,6 +1976,26 @@ fn poll_loop(
             if !pads.is_empty() {
                 eprintln!("[controller] connected_pads={}", pads.len());
             }
+        }
+        // Prompt look: feed this tick's pads (with their families), the held
+        // physical keys and the existing menu-gate state, then publish and log
+        // only actual changes. Scripted presses never enter the tracker: they
+        // are button words, not physical key codes.
+        for slot in 0..MAX_PADS {
+            match pads.get(slot) {
+                Some(raw) => prompt_feed.pad(
+                    slot,
+                    raw.family.unwrap_or(Family::GenericExtended),
+                    pad_state(raw_to_xinput(raw)),
+                ),
+                None => prompt_feed.unplug(slot),
+            }
+        }
+        shared.pressed_keys_into(&mut prompt_keys);
+        prompt_feed.keys(&prompt_keys);
+        prompt_feed.set_menu(menu_gate.detected && !menu_gate.stopped);
+        if let Some(look) = prompt_feed.refresh() {
+            eprintln!("[controller] prompt look: {}", look.name());
         }
         match mode {
             ControllerMode::Auto => {
@@ -2150,6 +2203,7 @@ fn poll_native_into(pads: &mut Vec<RawPad>) {
     use objc2::msg_send;
     use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::{AnyClass, AnyObject};
+    use xenora_input::controller::{HostDescription, recognize};
 
     // SAFETY (all calls below): every message is guarded by
     // respondsToSelector (or the class lookup), the objects are the
@@ -2230,13 +2284,44 @@ fn poll_native_into(pads: &mut Vec<RawPad>) {
             let Some(controller) = controller else {
                 continue;
             };
+            // The framework's product category, copied out while the string is
+            // alive: it is what `recognize` matches to name the family the
+            // prompt look follows. A framework without the property (or a nil
+            // category) reports the empty category, which recognizes as a
+            // generic extended pad.
+            let product_category: String = {
+                let responds = unsafe {
+                    msg_send![&*controller, respondsToSelector: objc2::sel!(productCategory)]
+                };
+                if responds {
+                    let category: Option<Retained<AnyObject>> =
+                        unsafe { msg_send![&*controller, productCategory] };
+                    category.map_or_else(String::new, |category| {
+                        // SAFETY: -[NSString UTF8String] returns a
+                        // NUL-terminated pointer owned by the string, which
+                        // outlives this copy.
+                        let utf8: *const std::ffi::c_char =
+                            unsafe { msg_send![&*category, UTF8String] };
+                        if utf8.is_null() {
+                            String::new()
+                        } else {
+                            unsafe { std::ffi::CStr::from_ptr(utf8) }
+                                .to_string_lossy()
+                                .into_owned()
+                        }
+                    })
+                } else {
+                    String::new()
+                }
+            };
             // Prefer the framework's snapshot copy when offered, so element
             // reads below see one consistent moment.
             let captured: Option<Retained<AnyObject>> = sub!(&*controller, capture);
             let snapshot = captured.unwrap_or(controller);
             let owner: &AnyObject = &snapshot;
-            let extended: Option<Retained<AnyObject>> = sub!(owner, extendedGamepad);
-            if let Some(pad) = extended {
+            let extended_pad: Option<Retained<AnyObject>> = sub!(owner, extendedGamepad);
+            let extended = extended_pad.is_some();
+            if let Some(pad) = extended_pad {
                 let mut raw = RawPad {
                     left_stick: [
                         stick!(&*pad, leftThumbstick, xAxis),
@@ -2283,6 +2368,15 @@ fn poll_native_into(pads: &mut Vec<RawPad>) {
                         raw.elements |= element::DPAD_RIGHT;
                     }
                 }
+                let has_paddles =
+                    sub!(&*pad, paddleButton1).is_some() || sub!(&*pad, paddleButton2).is_some();
+                let has_share = sub!(&*pad, buttonShare).is_some();
+                raw.family = Some(recognize(&HostDescription {
+                    product_category: &product_category,
+                    extended: true,
+                    has_paddles,
+                    has_share,
+                }));
                 pads.push(raw);
             } else if let Some(pad) = {
                 let micro: Option<Retained<AnyObject>> = sub!(owner, microGamepad);
@@ -2298,6 +2392,12 @@ fn poll_native_into(pads: &mut Vec<RawPad>) {
                 if btn!(&*pad, buttonMenu) {
                     raw.elements |= element::MENU;
                 }
+                raw.family = Some(recognize(&HostDescription {
+                    product_category: &product_category,
+                    extended: false,
+                    has_paddles: false,
+                    has_share: false,
+                }));
                 let dpad_obj: Option<Retained<AnyObject>> = sub!(&*pad, dpad);
                 if let Some(dpad) = dpad_obj {
                     if btn!(&*dpad, up) {
@@ -2468,6 +2568,7 @@ mod tests {
             right_stick: [0.25, f64::NAN],
             left_trigger: 1.0,
             right_trigger: 0.5,
+            ..RawPad::default()
         };
         let mapped = raw_to_xinput(&raw);
         assert_eq!(

@@ -32,8 +32,7 @@ impl ImportRegistry {
     ) -> Result<CallbackStart, ExitReason> {
         let index = self.index(module, name).expect("callback task service");
         let start = self
-            .callback_tasks
-            .get(&index)
+            .callback_task(index)
             .expect("registered callback task");
         start(args, teb, memory, scratch)
     }
@@ -169,15 +168,14 @@ impl ImportRegistry {
             context_service,
         });
         self.services.insert(key, index);
-        if let Some(start) = self.callback_tasks.get(&target) {
+        if let Some(start) = self.callback_task(target) {
             let start = Arc::clone(start);
-            self.callback_tasks.insert(index, start);
+            self.set_callback_task(index, start);
         }
         if context_service {
-            self.context_services.insert(index);
+            self.mark_context_service(index);
         }
-        self.method_services
-            .insert(index, MethodEntry { arity, guard });
+        self.set_method_entry(index, MethodEntry { arity, guard });
         Ok(index)
     }
 

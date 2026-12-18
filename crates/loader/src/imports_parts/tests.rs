@@ -323,6 +323,81 @@ mod tests {
         // value was fabricated by the diagnostic layer.
         assert_eq!(cpu.get(Register::Rsp), 0x3000);
     }
+
+    /// Manual microbenchmark for the per-call cost of the import registry,
+    /// isolated from the DBT: the `is_service_trampoline` check performed at
+    /// every block entry (hit and ordinary-guest-code miss), and a full
+    /// dispatch of one bound synthetic service whose handler returns a
+    /// constant. Run in release on an idle host:
+    /// `cargo test --release -p xenora-loader --lib manual_dispatch_timing -- --ignored --nocapture`
+    #[test]
+    #[ignore = "manual dispatch timing run; release build on an otherwise idle host"]
+    fn manual_dispatch_timing() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const CALLS: usize = 1_000_000;
+        const BATCHES: usize = 15;
+        const STACK: u64 = 0x1000;
+        const RETURN: u64 = 0x2000;
+
+        let mut registry = ImportRegistry::new();
+        registry.register("bench.dll", "Constant", |_, _, _| Ok(0x1234));
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(STACK, 0x100, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_u64(STACK, RETURN).unwrap();
+        let trampoline = registry
+            .bind_slot(
+                "bench.dll",
+                &ImportName::Name("Constant".to_owned()),
+                STACK + 8,
+                &mut memory,
+            )
+            .unwrap()
+            .address();
+        assert!(registry.is_service_trampoline(trampoline));
+        assert!(!registry.is_service_trampoline(RETURN));
+
+        let mut cpu = CpuState::new(trampoline, STACK);
+        let mut measure = |name: &str, f: &mut dyn FnMut()| {
+            let mut samples = Vec::with_capacity(BATCHES);
+            for batch in 0..=BATCHES {
+                let start = Instant::now();
+                for _ in 0..CALLS {
+                    f();
+                }
+                let ns = start.elapsed().as_nanos() as f64 / CALLS as f64;
+                if batch > 0 {
+                    samples.push(ns);
+                }
+            }
+            samples.sort_by(f64::total_cmp);
+            println!(
+                "{name}: {:.2} ns/call median, {:.2} min",
+                samples[BATCHES / 2],
+                samples[0]
+            );
+        };
+
+        let mut dispatch = || {
+            cpu.set(Register::Rsp, STACK);
+            cpu.rip = trampoline;
+            black_box(registry.dispatch(trampoline, &mut cpu, &mut memory).unwrap());
+        };
+        measure("dispatch, bound constant service", &mut dispatch);
+
+        let mut hit = || {
+            black_box(registry.is_service_trampoline(black_box(trampoline)));
+        };
+        measure("is_service_trampoline, trampoline hit", &mut hit);
+
+        let mut miss = || {
+            black_box(registry.is_service_trampoline(black_box(0x40_1000)));
+        };
+        measure("is_service_trampoline, ordinary guest code", &mut miss);
+    }
 }
 
 #[cfg(test)]

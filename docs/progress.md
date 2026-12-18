@@ -1224,6 +1224,63 @@ versus `9.13e9` unpaired. The cause of the shift is upstream of the arm
 path - the delayed first present and the long splash window under
 pairing - and is not fixed here.
 
+### The b8d56eb release is deferred by a blocked body, not by a waiter (2026-12-19, diagnostic evidence)
+
+Evidence class L (live traces plus static decode); no fix is claimed.
+
+The earlier reading that a waiter held an extra reference on node
+`0xb8d56eb` at completion is not supported by four fresh traced runs
+(v6-v9, 20-30 minutes each, unpaired cooperative DBT). The wait
+registration at `0x140054c06` - the `lock incl 0xf0(%rax)` that takes the
+owner reference on `[TEB+0xfe8]` - executed **zero** times in every run,
+and so did the waiter release/handoff `0x14006aed0` and the wait-block
+runner `0x14256fa70`. The node trace had to become link-aware first: a
+block-entry watch is only a lower bound once blocks are chained, so the
+trace hook is now emitted into the translated instruction stream at the
+traced RIP (`Emitter::wait_trace`, installed for a comma-separated list of
+single RIPs or `lo:hi` ranges). A DBT test pins the difference: a
+mid-block RIP executed three times yields exactly three in-block hits and
+zero block-entry hits.
+
+What the runs show, exactly:
+
+- At the executor's body call (`0x140063e75`) node `0xb8d56eb` reads
+  `+0xf0 = 4` - the executor's pre-body completion state - with no waiter
+  reference. The executor's release is `lock xadd -1` at `0x140063ea1`,
+  which enqueues only when the old value is at most 4.
+- v7: 131 executor entries reached the body call, 126 reached the
+  post-body test (`0x140063e78`) and the release decision
+  (`0x140063e9b`): five bodies never returned. The body trace ended at
+  `0x1521b913c` (`call 0x142746960`) after 830 sampled body instructions.
+- v8: the body trace ended at `0x1521b9015` (`call 0x14275b000`) after 290
+  sampled body instructions. The blocking callee varies between runs,
+  which fits a shared resource inside the worker path rather than one
+  fixed call.
+- The thread running the body ends parked on its thread-pool event (the
+  per-worker events at a `0x60` stride; v8: TEB `0x605f00000` parked on
+  `event@0x7ae7e543d0`, `sig=false`). Its park stacks are the pool idle
+  loop (`0x15221c3c2`, 292 records) and the futex manager loop
+  (`0x150056a0d`, 8 records).
+- The wait-manager class table at guest `0x1571bfd00` (new
+  `XENORA_WAIT_MGR_DUMP`) shows class 0 active: in v9 its last line reads
+  `c0:pending=96,threads=8` with four worker slots at state 1 and four
+  parked, while classes 1-3 read `pending=0`. Pending is a byte count
+  (`0x144da4200` rounds it up to 16-byte entries), so 96 is six entries
+  and includes work in flight on the busy slots; it is not by itself proof
+  of a lost signal.
+
+The node still ends at `dc2/0/0 cb0 dn2 st0x1000300000004 db0/0/0` and
+`0x260f14aa` at `dc1/0/1 cb1`. The missing dependent walk is downstream
+of the body never returning: the only paths that can finish the deferred
+completion (`0x14006aed0`, then the enqueue with the dependent walk) run
+after the executor or the wait runner releases the node, and neither
+happens while the body call is outstanding.
+
+Open question: which shared resource the body's call chain blocks on.
+Next discriminators: dump the queue object at class `+0x30` in addition to
+the worker array at `+0x0`, and follow `0x142746960`/`0x14275b000` into
+`0x1403c9020`.
+
 ## Remaining work
 
 The proposed 32-byte Xbox descriptor heap layout remains unverified (evidence

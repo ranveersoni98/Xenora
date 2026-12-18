@@ -63,6 +63,18 @@ impl Emitter<'_> {
         }
     }
 
+    /// Link-aware waiter trace: emitted immediately before the traced
+    /// instruction, so it runs wherever that instruction does - including
+    /// inside a chained block that never returns to the dispatcher. The
+    /// block-entry hook in the dispatcher is only a lower bound once
+    /// blocks are linked; this hook is the exact count. Diagnostic only,
+    /// gated by `XENORA_WAIT_TRACE_RIP` at translation time.
+    fn wait_trace(&mut self, insn: &Insn) {
+        self.asm.mov_reg_64(X1, X19);
+        self.asm.load_imm_64(X2, insn.rip);
+        self.call_helper(wait_trace_instruction as *const () as u64);
+    }
+
     fn guard(&mut self, insn: &Insn, completed: usize) {
         emit_fault_guard(self.asm, &mut self.fault_guards, completed, insn.rip);
     }

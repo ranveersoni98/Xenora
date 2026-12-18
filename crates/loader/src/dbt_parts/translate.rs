@@ -120,7 +120,14 @@ fn emit_translation_words(
     debug_assert!(emitter.fault_guards.is_empty());
     let mut helper_insns: Option<Box<[Insn]>> = None;
     let live = flags_live_after(insns);
+    // A block-entry watch misses linked execution; the waiter trace is
+    // emitted at the traced instructions themselves (see
+    // `Emitter::wait_trace`), for every RIP in the configured ranges.
+    let wait_trace = wait_trace_ranges();
     for (index, insn) in insns.iter().enumerate() {
+        if wait_trace.iter().any(|range| range.contains(&insn.rip)) {
+            emitter.wait_trace(insn);
+        }
         // A classified polling loop re-reads its cell through the shared
         // semantics on every iteration: any memory operand in the loop
         // body (a load, or a compare/test of the polled word) is forced

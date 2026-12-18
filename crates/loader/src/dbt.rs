@@ -436,6 +436,176 @@ fn walk_trace_before_block(cpu: &crate::cpu::CpuState, memory: &GuestMemory, rip
     );
 }
 
+/// Waiter trace (diagnostic). `XENORA_WAIT_TRACE_RIP` names one or more
+/// live guest code ranges and `XENORA_WAIT_TRACE_MAX` caps the printed
+/// lines (default 512). The syntax is comma-separated single addresses or
+/// inclusive `lo:hi` ranges, so a whole wait-manager entry can be armed
+/// instead of one instruction that a given run may never execute. The hook
+/// is emitted into the translated instruction stream at every covered RIP
+/// (see `Emitter::wait_trace`), so linked/chained execution is counted.
+/// At each hit it prints the general registers and, for the four
+/// pointer-shaped arguments, the fields that identify a job node
+/// (`+0xdc` publish key, `+0xf0` state/refcount, `+0xe0` kind, `+0x80`
+/// owner, `+0x50` body), a wait block (`+0x0` run function, `+0xb` wait
+/// class, `+0x100` waited-on owner, `+0x108`/`+0x110` thread wait
+/// registration, `+0xb0` wait callback, `+0xcc`/`+0xd0` object list) and
+/// the wait descriptor in RSI. The addresses are title-specific but
+/// supplied by the caller.
+fn wait_trace_ranges() -> &'static [std::ops::RangeInclusive<u64>] {
+    static RANGES: std::sync::OnceLock<Vec<std::ops::RangeInclusive<u64>>> =
+        std::sync::OnceLock::new();
+    RANGES.get_or_init(|| {
+        std::env::var("XENORA_WAIT_TRACE_RIP")
+            .ok()
+            .map(|spec| {
+                spec.split(',')
+                    .filter_map(|token| {
+                        let token = token.trim();
+                        match token.split_once(':') {
+                            Some((lo, hi)) => {
+                                let lo = parse_watch_hex_text(lo)?;
+                                let hi = parse_watch_hex_text(hi)?;
+                                (lo <= hi).then_some(lo..=hi)
+                            }
+                            None => {
+                                let at = parse_watch_hex_text(token)?;
+                                Some(at..=at)
+                            }
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
+/// Whether `rip` is one of the traced waiter RIPs.
+fn wait_trace_covers(rip: u64) -> bool {
+    wait_trace_ranges().iter().any(|range| range.contains(&rip))
+}
+
+fn wait_trace_max() -> u64 {
+    static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var_os("XENORA_WAIT_TRACE_MAX")
+            .and_then(|value| value.to_str().map(str::to_owned))
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .unwrap_or(512)
+    })
+}
+
+/// The sampling body of the waiter trace, called from the emitted in-block
+/// hook (`wait_trace_instruction`) with the RIP that is about to execute.
+fn wait_trace_sample(cpu: &crate::cpu::CpuState, memory: &GuestMemory, rip: u64) {
+    static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n >= wait_trace_max() {
+        if n == wait_trace_max() {
+            eprintln!("[wait-trace] cap reached rip={rip:#x} hits={}", n + 1);
+        }
+        return;
+    }
+    use crate::cpu::Register;
+    let reg = |r: Register| cpu.get(r);
+    let u8_at = |addr: u64, off: u64| memory.read_u8(addr.wrapping_add(off)).unwrap_or(0xff);
+    let u32_at = |addr: u64, off: u64| memory.read_u32(addr.wrapping_add(off)).unwrap_or(u32::MAX);
+    let u64_at = |addr: u64, off: u64| memory.read_u64(addr.wrapping_add(off)).unwrap_or(0);
+    // One summary per pointer-shaped register: node fields and wait-block
+    // fields overlap in offset space, so both are printed and the reader
+    // tells them apart by the value.
+    let summary = |name: &str, addr: u64| {
+        if addr == 0 {
+            return format!("{name}=0");
+        }
+        // Wait-block object list: each entry is a refcounted waitable the
+        // block waits on (and releases when it runs). Its own header at
+        // `+0` names the object type; `+0xa0`/`+0xa4` are the reference
+        // counts and `+0x90`/`+0x40` its teardown callbacks.
+        let count = u32_at(addr, 0xcc);
+        let list = u64_at(addr, 0xd0);
+        let mut objects = String::new();
+        if list != 0 {
+            for i in 0..4u64 {
+                if u64::from(count) <= i {
+                    break;
+                }
+                let object = u64_at(list, i * 8);
+                use std::fmt::Write as _;
+                let _ = write!(
+                    objects,
+                    ",o{i}={object:#x}[t={:#x},a0={:#x},a4={:#x},f90={:#x},f40={:#x}]",
+                    u64_at(object, 0),
+                    u32_at(object, 0xa0),
+                    u32_at(object, 0xa4),
+                    u64_at(object, 0x90),
+                    u64_at(object, 0x40),
+                );
+            }
+        }
+        format!(
+            "{name}={addr:#x}[fn={:#x},k={:#x},f0={:#x},e0={:#x},own={:#x},body={:#x},w100={:#x},m108={:#x},i110={:#x},cb={:#x},cnt={:#x},cls={:#x},flags8={:#x},c={:#x},d={:#x},self18={:#x},rc12c={:#x}{objects}]",
+            u64_at(addr, 0),
+            u32_at(addr, 0xdc),
+            u32_at(addr, 0xf0),
+            u8_at(addr, 0xe0),
+            u64_at(addr, 0x80),
+            u64_at(addr, 0x50),
+            u64_at(addr, 0x100),
+            u64_at(addr, 0x108),
+            u64_at(addr, 0x110),
+            u64_at(addr, 0xb0),
+            u32_at(addr, 0xcc),
+            u8_at(addr, 0xb),
+            u64_at(addr, 0x8),
+            u32_at(addr, 0xc),
+            u32_at(addr, 0xd),
+            u64_at(addr, 0x18),
+            u32_at(addr, 0x12c),
+        )
+    };
+    // The wait descriptor (RSI at registration): flags at `+8`, object at
+    // `+0`, inherited-list count at `+0xc`, wait class sources at
+    // `+0x10`/`+0x14`, the state test at `+0x18`, and the owner object at
+    // `+0x20`.
+    let rsi = reg(Register::Rsi);
+    let descriptor = if rsi == 0 {
+        String::new()
+    } else {
+        format!(
+            "[desc rsi={rsi:#x} obj0={:#x} flags8={:#x} cnt_c={:#x} w10={:#x} w14={:#x} st18={:#x} own20={:#x}]",
+            u64_at(rsi, 0),
+            u64_at(rsi, 0x8),
+            u32_at(rsi, 0xc),
+            u32_at(rsi, 0x10),
+            u32_at(rsi, 0x14),
+            u32_at(rsi, 0x18),
+            u64_at(rsi, 0x20),
+        )
+    };
+    let hits = n + 1;
+    eprintln!(
+        "[wait-trace] rip={rip:#x} hits={hits} teb={:#x} rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} r8={:#x} r9={:#x} rsp={:#x}",
+        cpu.gs_base,
+        reg(Register::Rax),
+        reg(Register::Rbx),
+        reg(Register::Rcx),
+        reg(Register::Rdx),
+        reg(Register::Rsi),
+        reg(Register::Rdi),
+        reg(Register::R8),
+        reg(Register::R9),
+        reg(Register::Rsp),
+    );
+    eprintln!(
+        "[wait-trace]   {} {} {} {} {}",
+        summary("rax", reg(Register::Rax)),
+        summary("rbx", reg(Register::Rbx)),
+        summary("rcx", reg(Register::Rcx)),
+        summary("rdx", reg(Register::Rdx)),
+        descriptor,
+    );
+}
+
 /// Singleton-walk trace (diagnostic). `XENORA_SING_TRACE_RIP` names a
 /// live guest block address and `XENORA_SING_TRACE_MAX` caps lines
 /// (default 4096). At the traced entry it prints the callee-saved
@@ -2204,9 +2374,11 @@ impl DbtEngine {
                             || watch_rip_rsi_filter() == Some(cpu.get(crate::cpu::Register::Rsi))
                         {
                             eprintln!(
-                                "[watch-rip-regs] rip={rip:#x} hits={} teb={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} r8={:#x} r9={:#x} rsp={:#x}",
+                                "[watch-rip-regs] rip={rip:#x} hits={} teb={:#x} rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} r8={:#x} r9={:#x} rsp={:#x}",
                                 n + 1,
                                 cpu.gs_base,
+                                cpu.get(crate::cpu::Register::Rax),
+                                cpu.get(crate::cpu::Register::Rbx),
                                 cpu.get(crate::cpu::Register::Rcx),
                                 cpu.get(crate::cpu::Register::Rdx),
                                 cpu.get(crate::cpu::Register::Rsi),

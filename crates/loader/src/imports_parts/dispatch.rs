@@ -36,10 +36,14 @@ fn service_trace_sampled(service_idx: usize) -> bool {
 /// read from the log. `XENORA_PARK_TRACE_RCX=<hex>` narrows to calls whose
 /// RCX matches (and widens from wait/sleep to every service), for tracing
 /// one semaphore's waits and releases without knowing the caller TEB.
-/// Diagnostic only; off unless one of the two filters is set.
+/// `XENORA_PARK_TRACE_ALL=1` traces every wait/sleep call with no TEB or
+/// RCX filter, for a run where the parked thread is not known yet; the cap
+/// keeps the record count bounded. Diagnostic only; off unless one of the
+/// three switches is set.
 struct ParkTrace {
     teb: Option<u64>,
     rcx: Option<u64>,
+    all: bool,
     max: usize,
     /// Extra guest addresses whose first 16 bytes are logged with each
     /// record (`XENORA_PARK_TRACE_ADDR`, comma-separated hex), e.g. a known
@@ -57,25 +61,26 @@ fn parse_hex(value: &str) -> Option<u64> {
 }
 
 /// Parse the park-trace settings: an optional traced TEB and RCX filter
-/// (hex; at least one required), the record cap (decimal, default 4) and
-/// extra addresses to dereference (comma-separated hex). Pure, so the env
-/// plumbing stays testable.
+/// (hex; at least one required unless `all`), the record cap (decimal,
+/// default 4) and extra addresses to dereference (comma-separated hex).
+/// Pure, so the env plumbing stays testable.
 fn parse_park_trace(
     teb: Option<&str>,
     max: Option<&str>,
     extra: Option<&str>,
     rcx: Option<&str>,
-) -> Option<(Option<u64>, usize, Vec<u64>, Option<u64>)> {
+    all: bool,
+) -> Option<(Option<u64>, usize, Vec<u64>, Option<u64>, bool)> {
     let teb = teb.and_then(parse_hex);
     let rcx = rcx.and_then(parse_hex);
-    if teb.is_none() && rcx.is_none() {
+    if teb.is_none() && rcx.is_none() && !all {
         return None;
     }
     let max = max.and_then(|value| value.parse().ok()).unwrap_or(4);
     let extra = extra
         .map(|spec| spec.split(',').filter_map(parse_hex).collect())
         .unwrap_or_default();
-    Some((teb, max, extra, rcx))
+    Some((teb, max, extra, rcx, all))
 }
 
 fn park_trace() -> Option<&'static ParkTrace> {
@@ -86,15 +91,18 @@ fn park_trace() -> Option<&'static ParkTrace> {
             let max = std::env::var("XENORA_PARK_TRACE_MAX").ok();
             let extra = std::env::var("XENORA_PARK_TRACE_ADDR").ok();
             let rcx = std::env::var("XENORA_PARK_TRACE_RCX").ok();
-            let (teb, max, extra, rcx) = parse_park_trace(
+            let all = std::env::var_os("XENORA_PARK_TRACE_ALL").is_some_and(|v| v == "1");
+            let (teb, max, extra, rcx, all) = parse_park_trace(
                 teb.as_deref(),
                 max.as_deref(),
                 extra.as_deref(),
                 rcx.as_deref(),
+                all,
             )?;
             Some(ParkTrace {
                 teb,
                 rcx,
+                all,
                 max,
                 extra,
                 seen: std::sync::atomic::AtomicUsize::new(0),
@@ -108,16 +116,18 @@ fn log_park_trace(cpu: &CpuState, memory: &GuestMemory, descriptor: &ServiceDesc
     let Some(trace) = park_trace() else {
         return;
     };
-    if trace.teb.is_some_and(|teb| cpu.gs_base != teb) {
-        return;
-    }
-    match trace.rcx {
-        Some(want) if cpu.get(Register::Rcx) != want => return,
-        Some(_) => {}
-        None if !(descriptor.symbol.starts_with("WaitFor") || descriptor.symbol == "Sleep") => {
+    if !trace.all {
+        if trace.teb.is_some_and(|teb| cpu.gs_base != teb) {
             return;
         }
-        None => {}
+        match trace.rcx {
+            Some(want) if cpu.get(Register::Rcx) != want => return,
+            Some(_) => {}
+            None if !(descriptor.symbol.starts_with("WaitFor") || descriptor.symbol == "Sleep") => {
+                return;
+            }
+            None => {}
+        }
     }
     let n = trace
         .seen

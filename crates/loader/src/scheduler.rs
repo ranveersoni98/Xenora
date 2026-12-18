@@ -3903,6 +3903,54 @@ impl Scheduler {
                     );
                 }
             }
+            // Wait-manager class table (diagnostic): `XENORA_WAIT_MGR_DUMP`
+            // names the runtime address of the title's wait-manager class
+            // table. Each 0x40-byte class entry holds a worker-thread array
+            // at `+0x0`, a thread count at `+0x14` and a pending-work count
+            // at `+0x1c`; each 0x40-byte thread slot has a state word at
+            // `+0x10` and the event handle it parks on at `+0x18`. Work is
+            // signalled by claiming a free slot and `SetEvent` on its
+            // handle, so a nonzero pending count with every slot parked and
+            // every event unsignalled is a lost signal, while a zero
+            // pending count means the workers are idle because nothing was
+            // queued. Failure-tolerant like the job-graph dump.
+            static WAIT_MGR_DUMP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+            let wait_mgr_dump = *WAIT_MGR_DUMP.get_or_init(|| {
+                std::env::var("XENORA_WAIT_MGR_DUMP")
+                    .ok()
+                    .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+            });
+            if let Some(base) = wait_mgr_dump {
+                use std::fmt::Write as _;
+                let classes = std::env::var("XENORA_WAIT_MGR_CLASSES")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(4)
+                    .min(64);
+                let mut out = String::new();
+                for class in 0..classes {
+                    let entry = base.saturating_add(class * 0x40);
+                    let threads = memory.read_u64(entry).unwrap_or(0);
+                    let count = memory.read_u32(entry.saturating_add(0x14)).unwrap_or(0);
+                    let pending = memory.read_u32(entry.saturating_add(0x1c)).unwrap_or(0);
+                    if threads == 0 && count == 0 && pending == 0 {
+                        continue;
+                    }
+                    let _ = write!(
+                        out,
+                        " c{class}:pending={pending},threads={count},arr={threads:#x}"
+                    );
+                    if threads != 0 {
+                        for slot in 0..count.min(8) {
+                            let s = threads.saturating_add(u64::from(slot) * 0x40);
+                            let state = memory.read_u32(s.saturating_add(0x10)).unwrap_or(0);
+                            let handle = memory.read_u64(s.saturating_add(0x18)).unwrap_or(0);
+                            let _ = write!(out, " [{slot}:st={state},ev={handle:#x}]");
+                        }
+                    }
+                }
+                eprintln!("[wait-mgr] base={base:#x}{out}");
+            }
             // Boot-manager drain diagnostic (opt-in,
             // `XENORA_BOOT_MGR_DUMP=1`). Two distinct guest waiters poll
             // this manager (`mgr = [0x14764b240]`, block at

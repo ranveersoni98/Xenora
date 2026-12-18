@@ -1536,3 +1536,47 @@ fn radix_mutating_loader_oracle() {
     }
     assert!(RADIX_HITS.with(|h| h.get()) > before);
 }
+
+#[cfg(test)]
+mod guest_word_concurrency_tests {
+    use super::{GuestMemory, MemoryPermissions};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    /// Two host threads run the store-buffering litmus on *guest* memory:
+    /// each stores its own guest word and then loads the other's with a
+    /// TSO StoreLoad fence between. The forbidden outcome (both loads
+    /// read 0) must never occur, proving guest words are shared, atomic
+    /// and ordered across host threads - the foundation the concurrent
+    /// executor needs.
+    #[test]
+    fn guest_words_are_shared_across_host_threads_under_tso() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(0x4000, 0x100, MemoryPermissions::READ_WRITE, &[0u8; 0x100])
+            .unwrap();
+        let x = Arc::new(memory.guest_word(0x4000).expect("word x"));
+        let y = Arc::new(memory.guest_word(0x4008).expect("word y"));
+        for _ in 0..500 {
+            x.atomic().store(0, Ordering::SeqCst);
+            y.atomic().store(0, Ordering::SeqCst);
+            let (x1, y1) = (Arc::clone(&x), Arc::clone(&y));
+            let first = std::thread::spawn(move || {
+                x1.atomic().store(1, Ordering::Release);
+                crate::tso::TsoWord::fence();
+                y1.atomic().load(Ordering::Acquire)
+            });
+            let (x2, y2) = (Arc::clone(&x), Arc::clone(&y));
+            let second = std::thread::spawn(move || {
+                y2.atomic().store(1, Ordering::Release);
+                crate::tso::TsoWord::fence();
+                x2.atomic().load(Ordering::Acquire)
+            });
+            let (a, b) = (first.join().unwrap(), second.join().unwrap());
+            assert!(
+                !(a == 0 && b == 0),
+                "both loads read 0: StoreLoad reordered on guest memory"
+            );
+        }
+    }
+}

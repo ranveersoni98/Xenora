@@ -150,20 +150,102 @@ pub fn compress_bound(len: usize) -> usize {
     len + len / 255 + 16
 }
 
-fn read4(buffer: &[u8], position: usize) -> u32 {
-    read_u32(&buffer[position..])
-}
-
 fn hash4(sequence: u32, bits: u32) -> usize {
     (sequence.wrapping_mul(2_654_435_761) >> (32 - bits)) as usize
 }
 
-fn common_length(buffer: &[u8], earlier: usize, later: usize, limit: usize) -> usize {
-    let mut length = 0;
-    while length < limit && buffer[earlier + length] == buffer[later + length] {
-        length += 1;
+/// Length of the common prefix of `a` and `b`, at most `limit`, compared a
+/// word at a time.
+fn common_prefix(a: &[u8], b: &[u8], limit: usize) -> usize {
+    let end = a.len().min(b.len()).min(limit);
+    let mut index = 0;
+    while index + 8 <= end {
+        let left = u64::from_le_bytes(a[index..index + 8].try_into().unwrap());
+        let right = u64::from_le_bytes(b[index..index + 8].try_into().unwrap());
+        if left != right {
+            return index + ((left ^ right).trailing_zeros() / 8) as usize;
+        }
+        index += 8;
     }
-    length
+    while index < end && a[index] == b[index] {
+        index += 1;
+    }
+    index
+}
+
+/// Two adjacent slices read as one buffer: `history` followed by `chunk`.
+/// Keeping them separate lets a block encoder borrow its history without
+/// copying it in front of every chunk.
+#[derive(Clone, Copy)]
+struct Window<'a> {
+    history: &'a [u8],
+    chunk: &'a [u8],
+}
+
+impl<'a> Window<'a> {
+    fn new(history: &'a [u8], chunk: &'a [u8]) -> Self {
+        Self {
+            history: &history[history.len().saturating_sub(MAX_OFFSET)..],
+            chunk,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.history.len() + self.chunk.len()
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> u8 {
+        if index < self.history.len() {
+            self.history[index]
+        } else {
+            self.chunk[index - self.history.len()]
+        }
+    }
+
+    #[inline]
+    fn read4(&self, index: usize) -> u32 {
+        let start = self.history.len();
+        if index >= start {
+            let index = index - start;
+            u32::from_le_bytes(self.chunk[index..index + 4].try_into().unwrap())
+        } else if index + 4 <= start {
+            u32::from_le_bytes(self.history[index..index + 4].try_into().unwrap())
+        } else {
+            u32::from_le_bytes([
+                self.get(index),
+                self.get(index + 1),
+                self.get(index + 2),
+                self.get(index + 3),
+            ])
+        }
+    }
+
+    fn common_length(&self, earlier: usize, later: usize, limit: usize) -> usize {
+        let start = self.history.len();
+        debug_assert!(later >= start);
+        let mut length = 0;
+        if earlier < start {
+            let span = (start - earlier).min(limit);
+            length = common_prefix(&self.history[earlier..], &self.chunk[later - start..], span);
+            if length < span || length == limit {
+                return length;
+            }
+        }
+        length
+            + common_prefix(
+                &self.chunk[earlier + length - start..],
+                &self.chunk[later + length - start..],
+                limit - length,
+            )
+    }
+
+    /// The slice between two positions that both lie in the chunk.
+    fn range(&self, from: usize, to: usize) -> &'a [u8] {
+        let start = self.history.len();
+        debug_assert!(from >= start && to <= self.len());
+        &self.chunk[from - start..to - start]
+    }
 }
 
 fn put_length(out: &mut Vec<u8>, mut value: usize) {
@@ -217,10 +299,19 @@ fn chain_depth(level: u8) -> usize {
     }
 }
 
-struct Chain<'a> {
-    buffer: &'a [u8],
+/// Reusable encoder workspaces, so a multi-block frame does not allocate
+/// its hash structures again for every block.
+#[derive(Default)]
+struct EncodeScratch {
+    table: Vec<u32>,
     head: Vec<u32>,
     prev: Vec<u32>,
+}
+
+struct Chain<'a, 's> {
+    buffer: Window<'a>,
+    head: &'s mut [u32],
+    prev: &'s mut [u32],
     inserted: usize,
     depth: usize,
     /// No match may end after this position.
@@ -229,12 +320,17 @@ struct Chain<'a> {
 
 const CHAIN_BITS: u32 = 15;
 
-impl<'a> Chain<'a> {
-    fn new(buffer: &'a [u8], depth: usize) -> Self {
+impl<'a, 's> Chain<'a, 's> {
+    fn new(buffer: Window<'a>, depth: usize, scratch: &'s mut EncodeScratch) -> Self {
+        scratch.head.clear();
+        scratch.head.resize(1 << CHAIN_BITS, NONE);
+        scratch.prev.clear();
+        scratch.prev.resize(1 << 16, NONE);
+        let EncodeScratch { head, prev, .. } = scratch;
         Self {
             buffer,
-            head: vec![NONE; 1 << CHAIN_BITS],
-            prev: vec![NONE; 1 << 16],
+            head: &mut head[..],
+            prev: &mut prev[..],
             inserted: 0,
             depth,
             match_end: buffer.len().saturating_sub(LAST_LITERALS),
@@ -246,7 +342,7 @@ impl<'a> Chain<'a> {
         let limit = self.buffer.len().saturating_sub(MIN_MATCH - 1);
         let mut position = self.inserted;
         while position < upto && position < limit {
-            let slot = hash4(read4(self.buffer, position), CHAIN_BITS);
+            let slot = hash4(self.buffer.read4(position), CHAIN_BITS);
             self.prev[position & 0xffff] = self.head[slot];
             self.head[slot] = position as u32;
             position += 1;
@@ -261,7 +357,7 @@ impl<'a> Chain<'a> {
             return (0, 0);
         }
         let limit = self.match_end - position;
-        let sequence = read4(self.buffer, position);
+        let sequence = self.buffer.read4(position);
         let mut candidate = self.head[hash4(sequence, CHAIN_BITS)];
         let mut best = (0, 0);
         let mut depth = self.depth;
@@ -270,8 +366,8 @@ impl<'a> Chain<'a> {
             if earlier >= position || position - earlier > MAX_OFFSET {
                 break;
             }
-            if read4(self.buffer, earlier) == sequence {
-                let length = common_length(self.buffer, earlier, position, limit);
+            if self.buffer.read4(earlier) == sequence {
+                let length = self.buffer.common_length(earlier, position, limit);
                 if length > best.0 {
                     best = (length, position - earlier);
                     if length == limit {
@@ -292,12 +388,15 @@ impl<'a> Chain<'a> {
 
 /// Compress `chunk` as one block whose matches may also reach into
 /// `history`, appending to `out`.
-fn encode_block(history: &[u8], chunk: &[u8], level: u8, out: &mut Vec<u8>) {
-    let history = &history[history.len().saturating_sub(MAX_OFFSET)..];
-    let start = history.len();
-    let mut buffer = Vec::with_capacity(start + chunk.len());
-    buffer.extend_from_slice(history);
-    buffer.extend_from_slice(chunk);
+fn encode_block(
+    history: &[u8],
+    chunk: &[u8],
+    level: u8,
+    out: &mut Vec<u8>,
+    scratch: &mut EncodeScratch,
+) {
+    let buffer = Window::new(history, chunk);
+    let start = buffer.history.len();
     let end = buffer.len();
     let last_start = end.saturating_sub(MF_LIMIT);
     let match_end = end.saturating_sub(LAST_LITERALS);
@@ -307,19 +406,22 @@ fn encode_block(history: &[u8], chunk: &[u8], level: u8, out: &mut Vec<u8>) {
     if chunk.len() > MF_LIMIT {
         if level <= 1 {
             let bits = if chunk.len() < 4096 { 12 } else { 16 };
-            let mut table = vec![NONE; 1 << bits];
+            let table_size = 1usize << bits;
+            scratch.table.clear();
+            scratch.table.resize(table_size, NONE);
+            let table = &mut scratch.table[..];
             for position in 0..start.min(end.saturating_sub(MIN_MATCH - 1)) {
-                table[hash4(read4(&buffer, position), bits)] = position as u32;
+                table[hash4(buffer.read4(position), bits)] = position as u32;
             }
             let mut misses = 0usize;
             while ip <= last_start {
-                let sequence = read4(&buffer, ip);
+                let sequence = buffer.read4(ip);
                 let slot = hash4(sequence, bits);
                 let candidate = table[slot];
                 table[slot] = ip as u32;
                 let usable = candidate != NONE
                     && ip - (candidate as usize) <= MAX_OFFSET
-                    && read4(&buffer, candidate as usize) == sequence;
+                    && buffer.read4(candidate as usize) == sequence;
                 if !usable {
                     misses += 1;
                     ip += 1 + (misses >> 6);
@@ -327,22 +429,29 @@ fn encode_block(history: &[u8], chunk: &[u8], level: u8, out: &mut Vec<u8>) {
                 }
                 let mut earlier = candidate as usize;
                 let mut later = ip;
-                while later > anchor && earlier > 0 && buffer[later - 1] == buffer[earlier - 1] {
+                while later > anchor
+                    && earlier > 0
+                    && buffer.get(later - 1) == buffer.get(earlier - 1)
+                {
                     later -= 1;
                     earlier -= 1;
                 }
-                let length = common_length(&buffer, earlier, later, match_end - later);
-                emit(out, &buffer[anchor..later], Some((later - earlier, length)));
+                let length = buffer.common_length(earlier, later, match_end - later);
+                emit(
+                    out,
+                    buffer.range(anchor, later),
+                    Some((later - earlier, length)),
+                );
                 ip = later + length;
                 anchor = ip;
                 misses = 0;
                 if ip >= 2 && ip - 2 + MIN_MATCH <= end {
-                    table[hash4(read4(&buffer, ip - 2), bits)] = (ip - 2) as u32;
+                    table[hash4(buffer.read4(ip - 2), bits)] = (ip - 2) as u32;
                 }
             }
         } else {
             let lazy = level >= 4;
-            let mut chain = Chain::new(&buffer, chain_depth(level));
+            let mut chain = Chain::new(buffer, chain_depth(level), scratch);
             chain.insert_until(start);
             while ip <= last_start {
                 chain.insert_until(ip);
@@ -361,20 +470,23 @@ fn encode_block(history: &[u8], chunk: &[u8], level: u8, out: &mut Vec<u8>) {
                 }
                 let mut earlier = ip - offset;
                 let mut later = ip;
-                while later > anchor && earlier > 0 && buffer[later - 1] == buffer[earlier - 1] {
+                while later > anchor
+                    && earlier > 0
+                    && buffer.get(later - 1) == buffer.get(earlier - 1)
+                {
                     later -= 1;
                     earlier -= 1;
                     length += 1;
                 }
                 offset = later - earlier;
-                emit(out, &buffer[anchor..later], Some((offset, length)));
+                emit(out, buffer.range(anchor, later), Some((offset, length)));
                 ip = later + length;
                 anchor = ip;
                 chain.insert_until(ip);
             }
         }
     }
-    emit(out, &buffer[anchor..], None);
+    emit(out, buffer.range(anchor, end), None);
 }
 
 /// Compress `input` into one LZ4 block. Level 1 is the fast mode; 2 to 12
@@ -394,7 +506,13 @@ pub fn compress_block_with_dictionary(
         return Err(CompressError::Unsupported);
     }
     let mut out = Vec::with_capacity(compress_bound(input.len()));
-    encode_block(dictionary, input, level, &mut out);
+    encode_block(
+        dictionary,
+        input,
+        level,
+        &mut out,
+        &mut EncodeScratch::default(),
+    );
     Ok(out)
 }
 
@@ -425,12 +543,19 @@ fn read_extended(
     }
 }
 
-/// Decode one block, appending to `out`. `history` supplies bytes a match
-/// may reach before the start of the block. At most `limit` bytes are
-/// produced.
-fn decode_block(input: &[u8], history: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<()> {
+/// Decode one block, appending to `out`. `dictionary` supplies bytes a match
+/// may reach before `frame_start`, the position in `out` where the current
+/// frame's output begins; a block that must not reference earlier blocks
+/// passes its own start instead. At most `limit` bytes are produced.
+fn decode_block(
+    input: &[u8],
+    dictionary: &[u8],
+    frame_start: usize,
+    out: &mut Vec<u8>,
+    limit: usize,
+) -> Result<()> {
     let base = out.len();
-    let history = &history[history.len().saturating_sub(MAX_OFFSET)..];
+    let dictionary = &dictionary[dictionary.len().saturating_sub(MAX_OFFSET)..];
     let mut position = 0;
     let mut last_match_end = None;
     loop {
@@ -477,37 +602,53 @@ fn decode_block(input: &[u8], history: &[u8], out: &mut Vec<u8>, limit: usize) -
         if produced + length > limit {
             return Err(CompressError::OutputTooLarge);
         }
-        if offset > produced + history.len() {
+        // The dictionary stays visible only until 64 KiB of frame output has
+        // displaced it; then the window is pure output.
+        let frame_produced = out.len() - frame_start;
+        let dict_in_window = dictionary
+            .len()
+            .min(MAX_OFFSET.saturating_sub(frame_produced));
+        if offset > dict_in_window + frame_produced.min(MAX_OFFSET) {
             return Err(CompressError::Corrupt);
         }
-        copy_match(out, base, history, offset, length);
+        copy_match(out, frame_start, dictionary, offset, length);
         last_match_end = Some(out.len() - base);
     }
 }
 
-fn copy_match(out: &mut Vec<u8>, base: usize, history: &[u8], offset: usize, length: usize) {
-    let produced = out.len() - base;
-    if offset <= produced {
+fn copy_match(
+    out: &mut Vec<u8>,
+    frame_start: usize,
+    dictionary: &[u8],
+    offset: usize,
+    length: usize,
+) {
+    let frame_produced = out.len() - frame_start;
+    if offset <= frame_produced {
         let from = out.len() - offset;
         if offset >= length {
             out.extend_from_within(from..from + length);
+        } else if offset == 1 {
+            let byte = out[from];
+            out.resize(out.len() + length, byte);
         } else {
-            for index in 0..length {
-                let byte = out[from + index];
-                out.push(byte);
+            // An overlapping match repeats the pattern that starts at
+            // `from`; each copy doubles the bytes available to read.
+            let mut remaining = length;
+            while remaining > 0 {
+                let count = remaining.min(out.len() - from);
+                out.extend_from_within(from..from + count);
+                remaining -= count;
             }
         }
         return;
     }
-    // The match starts in the history and may run on into the output.
-    let back = offset - produced;
-    let start = history.len() - back;
-    for index in 0..length {
-        let source = start + index;
-        let byte = if source < history.len() {
-            history[source]
+    // The match starts in the dictionary and may run on into the output.
+    for index in frame_produced..frame_produced + length {
+        let byte = if index >= offset {
+            out[frame_start + index - offset]
         } else {
-            out[base + (source - history.len())]
+            dictionary[dictionary.len() - (offset - index)]
         };
         out.push(byte);
     }
@@ -524,8 +665,11 @@ pub fn decompress_block_with_dictionary(
     dictionary: &[u8],
     max_output: usize,
 ) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    decode_block(input, dictionary, &mut out, max_output)?;
+    // A block usually expands two to four times; reserving that (bounded by
+    // the cap) avoids regrowing the output from zero for every match.
+    let hint = input.len().saturating_mul(4).min(max_output);
+    let mut out = Vec::with_capacity(hint);
+    decode_block(input, dictionary, 0, &mut out, max_output)?;
     Ok(out)
 }
 
@@ -658,18 +802,22 @@ pub fn compress_frame(input: &[u8], options: &FrameOptions<'_>) -> Result<Vec<u8
 
     let dictionary = options.dictionary.unwrap_or(&[]);
     let dictionary = &dictionary[dictionary.len().saturating_sub(MAX_OFFSET)..];
-    // Bytes a block of a linked frame may reference.
-    let mut window = dictionary.to_vec();
     let mut content = Xxh32::new(0);
     let mut block = Vec::new();
-    for chunk in input.chunks(options.block_size.bytes()) {
+    let mut scratch = EncodeScratch::default();
+    let block_size = options.block_size.bytes();
+    for (index, chunk) in input.chunks(block_size).enumerate() {
         block.clear();
-        let history = if options.independent {
+        let start = index * block_size;
+        // Linked blocks may reach into the previous 64 KiB of input, which
+        // is already contiguous there; the dictionary only covers the first
+        // block. No sliding-window copy is needed.
+        let history = if options.independent || start == 0 {
             dictionary
         } else {
-            &window[..]
+            &input[start.saturating_sub(MAX_OFFSET)..start]
         };
-        encode_block(history, chunk, options.level, &mut block);
+        encode_block(history, chunk, options.level, &mut block, &mut scratch);
         let stored = block.len() >= chunk.len();
         let body: &[u8] = if stored { chunk } else { &block };
         let size = body.len() as u32 | if stored { 0x8000_0000 } else { 0 };
@@ -679,12 +827,6 @@ pub fn compress_frame(input: &[u8], options: &FrameOptions<'_>) -> Result<Vec<u8
             out.extend_from_slice(&xxh32(body, 0).to_le_bytes());
         }
         content.update(chunk);
-        if !options.independent {
-            window.extend_from_slice(chunk);
-            if window.len() > 2 * MAX_OFFSET {
-                window.drain(..window.len() - MAX_OFFSET);
-            }
-        }
     }
     out.extend_from_slice(&0u32.to_le_bytes());
     if options.content_checksum {
@@ -787,7 +929,9 @@ pub fn decompress_frames(input: &[u8], options: &DecodeOptions<'_>) -> Result<Ve
     }
     let dictionary = options.dictionary.unwrap_or(&[]);
     let dictionary = &dictionary[dictionary.len().saturating_sub(MAX_OFFSET)..];
-    let mut out = Vec::new();
+    // The compressed size is a conservative first hint; frame headers add
+    // their declared content size below when they carry one.
+    let mut out = Vec::with_capacity(input.len().min(options.max_output));
     let mut position = 0;
     while position < input.len() {
         let mut peek = position;
@@ -821,7 +965,19 @@ fn decode_frame_body(
     let block_max = info.block_size.bytes();
     let frame_start = out.len();
     let mut content = Xxh32::new(0);
-    let mut window = dictionary.to_vec();
+    // Reserve once for the frame: a declared content size bounds it exactly,
+    // and the 255x expansion bound keeps a hostile header from requesting the
+    // whole cap. Without a size, one block's maximum is the useful bound.
+    let budget = options.max_output.saturating_sub(out.len());
+    let expansion = input.len().saturating_mul(255);
+    let hint = match info.content_size {
+        Some(size) => usize::try_from(size)
+            .unwrap_or(usize::MAX)
+            .min(budget)
+            .min(expansion),
+        None => block_max.min(budget),
+    };
+    out.reserve(hint);
     loop {
         let word = take_u32(input, position)?;
         if word == 0 {
@@ -845,12 +1001,14 @@ fn decode_frame_body(
             out.extend_from_slice(body);
         } else {
             let limit = block_max.min(budget);
-            let history = if info.independent {
-                dictionary
+            // Independent blocks may reach only into the dictionary;
+            // linked ones also into earlier blocks of this frame.
+            let history_start = if info.independent {
+                before
             } else {
-                &window[..]
+                frame_start
             };
-            match decode_block(body, history, out, limit) {
+            match decode_block(body, dictionary, history_start, out, limit) {
                 // A block that exceeds the frame's block size is malformed;
                 // exceeding only the caller's cap is a limit error.
                 Err(CompressError::OutputTooLarge) if limit == block_max && budget >= block_max => {
@@ -861,12 +1019,6 @@ fn decode_frame_body(
         }
         let block = &out[before..];
         content.update(block);
-        if !info.independent {
-            window.extend_from_slice(block);
-            if window.len() > 2 * MAX_OFFSET {
-                window.drain(..window.len() - MAX_OFFSET);
-            }
-        }
     }
     let produced = (out.len() - frame_start) as u64;
     if info.content_checksum && take_u32(input, position)? != content.digest() {
@@ -1626,6 +1778,49 @@ mod tests {
             ),
             Err(CompressError::Unsupported)
         );
+    }
+
+    #[test]
+    fn dictionary_linked_multiblock_round_trip() {
+        // A linked frame over several 64 KiB blocks whose first block also
+        // reaches into a dictionary: every history source is exercised.
+        let dictionary = noise(73, 50_000);
+        let mut data = dictionary[20_000..28_000].to_vec();
+        data.extend(words(74, 200_000));
+        let earlier = data[10_000..30_000].to_vec();
+        data.extend_from_slice(&earlier);
+        let options = FrameOptions {
+            block_size: BlockSize::K64,
+            independent: false,
+            dictionary: Some(&dictionary),
+            dictionary_id: Some(0x1234_5678),
+            content_size: true,
+            block_checksum: true,
+            ..FrameOptions::default()
+        };
+        let frame = frame_round_trip(&data, &options);
+        assert!(frame.len() < data.len());
+        let info = frame_info(&frame).unwrap();
+        assert_eq!(info.content_size, Some(data.len() as u64));
+        assert!(!info.independent);
+    }
+
+    #[test]
+    fn linked_history_does_not_cross_frames() {
+        // The first frame leaves plenty of output behind; a linked block in
+        // the second frame must not be allowed to reach into it.
+        let mut stream = compress_frame(&vec![b'a'; 4096], &FrameOptions::default()).unwrap();
+        stream.extend_from_slice(&FRAME_MAGIC.to_le_bytes());
+        let descriptor = [0x40u8, 0x40]; // version 1, linked blocks, 64 KiB
+        stream.extend_from_slice(&descriptor);
+        stream.push(header_checksum(&descriptor));
+        // Token 0: a match of four at offset four before any output, then
+        // the mandatory literal tail.
+        let body = [0x00u8, 0x04, 0x00, 0x50, b'a', b'a', b'a', b'a', b'a'];
+        stream.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        stream.extend_from_slice(&body);
+        stream.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(decompress(&stream, LIMIT), Err(CompressError::Corrupt));
     }
 
     #[test]

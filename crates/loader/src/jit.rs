@@ -392,6 +392,43 @@ impl Drop for JitMemory {
     }
 }
 
+/// Executable code memory shareable by guest engines: one [`JitMemory`]
+/// behind a lock for emission. Published block code is immutable, so an
+/// engine may execute it after the lock is released; the lock only orders
+/// emission and the bump pointer.
+#[derive(Clone)]
+pub struct SharedCodeArena {
+    inner: std::sync::Arc<std::sync::Mutex<JitMemory>>,
+}
+
+impl SharedCodeArena {
+    pub fn new(capacity: usize) -> Result<Self, JitError> {
+        Ok(Self {
+            inner: std::sync::Arc::new(std::sync::Mutex::new(JitMemory::new(capacity)?)),
+        })
+    }
+
+    /// Emit one block; the returned pointer stays valid for the arena's
+    /// life and is never handed out twice.
+    pub fn emit_block(&self, instructions: &[u32]) -> Result<*const u8, JitError> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .emit_block(instructions)
+    }
+
+    pub fn used(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).used()
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .capacity()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -676,5 +713,47 @@ mod tests {
             assert_eq!(entry.cast::<u32>().add(1).read(), MOV_W0_1);
             assert_eq!(entry.cast::<u32>().add(2).read(), RET);
         }
+    }
+}
+
+#[cfg(test)]
+mod shared_arena_tests {
+    use super::SharedCodeArena;
+
+    #[test]
+    fn concurrent_emission_hands_out_distinct_intact_blocks() {
+        let arena = SharedCodeArena::new(1 << 20).unwrap();
+        let mut handles = Vec::new();
+        for thread in 0..4u32 {
+            let arena = arena.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut mine = Vec::new();
+                for block in 0..32u32 {
+                    let word = (thread << 24) | block | 0xD503_201F;
+                    let insns = [word, word ^ 0xFFFF_FFFF, word];
+                    let ptr = arena.emit_block(&insns).unwrap();
+                    mine.push((ptr as usize, insns));
+                }
+                mine
+            }));
+        }
+        let mut all = Vec::new();
+        for handle in handles {
+            all.extend(handle.join().unwrap());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (ptr, insns) in &all {
+            assert!(seen.insert(*ptr), "pointer handed out twice: {ptr:#x}");
+            // Read the emitted bytes back: a racy bump pointer would let
+            // another thread's block overwrite this one.
+            // SAFETY: the arena owns the mapping for its life and the
+            // block was published before this thread joined the emitter.
+            let bytes = unsafe { std::slice::from_raw_parts(*ptr as *const u8, insns.len() * 4) };
+            for (index, word) in insns.iter().enumerate() {
+                let got = u32::from_le_bytes(bytes[index * 4..index * 4 + 4].try_into().unwrap());
+                assert_eq!(got, *word, "block at {ptr:#x} corrupted");
+            }
+        }
+        assert!(arena.used() >= all.len() * 12);
     }
 }

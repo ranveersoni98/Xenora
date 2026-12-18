@@ -107,6 +107,7 @@ pub struct Win64Args {
 }
 
 impl Win64Args {
+    #[inline]
     pub fn new(cpu: &CpuState) -> Self {
         Self {
             rcx: cpu.get(Register::Rcx),
@@ -345,35 +346,79 @@ impl ServiceDescriptor {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct DynamicTrampolines(Arc<RwLock<HashMap<u64, usize>>>);
+pub(crate) struct DynamicTrampolines(Arc<RwLock<TrampolineTable>>);
 
 impl DynamicTrampolines {
     pub(crate) fn revoke(&self, indices: impl Iterator<Item = usize>) {
         let mut entries = self.0.write().expect("dynamic service trampolines");
         for index in indices {
-            entries.remove(&trampoline_address(index));
+            entries.revoke(index);
         }
     }
 
     pub(crate) fn expose(&self, index: usize) -> u64 {
-        let address = trampoline_address(index);
         self.0
             .write()
             .expect("dynamic service trampolines")
-            .insert(address, index);
-        address
+            .expose(index);
+        trampoline_address(index)
     }
 
-    fn get(&self, address: u64) -> Option<usize> {
-        if address < IMPORT_TRAMPOLINE_BASE_VA {
-            return None;
-        }
+    fn contains_index(&self, index: usize) -> bool {
         self.0
             .read()
             .expect("dynamic service trampolines")
-            .get(&address)
-            .copied()
+            .contains(index)
     }
+
+    fn get(&self, address: u64) -> Option<usize> {
+        let index = trampoline_index(address)?;
+        self.contains_index(index).then_some(index)
+    }
+}
+
+/// Whether a service index was handed out as a dispatch trampoline.
+///
+/// Every trampoline address is `IMPORT_TRAMPOLINE_BASE_VA + index *
+/// IMPORT_TRAMPOLINE_STRIDE` for a service index, so the address is not
+/// stored: the index is derived from the offset and this dense table records
+/// whether that index was exposed. `handlers` only grows and indices are
+/// dense, so one byte per service replaces a hash lookup with a bounds check
+/// and a load on the per-block-entry and per-call paths.
+#[derive(Clone, Default)]
+pub(crate) struct TrampolineTable(Vec<bool>);
+
+impl TrampolineTable {
+    fn expose(&mut self, index: usize) {
+        if self.0.len() <= index {
+            self.0.resize(index + 1, false);
+        }
+        self.0[index] = true;
+    }
+
+    fn revoke(&mut self, index: usize) {
+        if let Some(exposed) = self.0.get_mut(index) {
+            *exposed = false;
+        }
+    }
+
+    fn contains(&self, index: usize) -> bool {
+        self.0.get(index).copied().unwrap_or(false)
+    }
+
+    fn get(&self, address: u64) -> Option<usize> {
+        let index = trampoline_index(address)?;
+        self.contains(index).then_some(index)
+    }
+}
+
+/// Service index encoded by `address`, when it is trampoline-shaped.
+fn trampoline_index(address: u64) -> Option<usize> {
+    let offset = address.checked_sub(IMPORT_TRAMPOLINE_BASE_VA)?;
+    if offset % IMPORT_TRAMPOLINE_STRIDE != 0 {
+        return None;
+    }
+    usize::try_from(offset / IMPORT_TRAMPOLINE_STRIDE).ok()
 }
 
 fn trampoline_address(index: usize) -> u64 {
@@ -483,21 +528,23 @@ pub struct ImportRegistry {
     // (lower-case module, name) -> service index. Symbol names keep their case.
     services: HashMap<(String, ImportName), usize>,
     handlers: Vec<ServiceDescriptor>,
-    callback_tasks: HashMap<usize, TaskStart>,
+    /// Callback-task start per service index; `None` for ordinary services.
+    callback_tasks: Vec<Option<TaskStart>>,
     /// Interface-slot services: their first guest argument is an interface
     /// object (`this`). Dispatch validates that object, removes the argument,
     /// then runs the shared named-export handler, so one implementation backs
-    /// both entry points without a second copy.
-    method_services: HashMap<usize, MethodEntry>,
+    /// both entry points without a second copy. Indexed like `handlers`.
+    method_services: Vec<Option<MethodEntry>>,
     /// Services that set the whole CPU state themselves, such as exception
     /// dispatch entering a guest handler or installing an unwind target.
-    context_services: std::collections::HashSet<usize>,
+    /// One flag per service index.
+    context_services: Vec<bool>,
     /// Services that are data objects, not functions: binding writes the
     /// variable cell's address into the IAT slot instead of a trampoline.
     data_providers: HashMap<usize, DataProvider>,
     runtime_data_providers: HashMap<usize, RuntimeDataProvider>,
     dynamic_trampolines: DynamicTrampolines,
-    trampoline_to_service: HashMap<u64, usize>, // Trampoline VA -> service_index
+    trampoline_to_service: TrampolineTable, // service index -> bound trampoline
     /// Module identity/export catalog owned by this service registry. Kernel32
     /// initializes its built-in portion during service registration; the
     /// dynamic half is crate-internal and per registry, not process-global.
@@ -521,12 +568,12 @@ impl ImportRegistry {
             hooks: None,
             services: HashMap::new(),
             handlers: Vec::new(),
-            callback_tasks: HashMap::new(),
+            callback_tasks: Vec::new(),
             method_services: Default::default(),
             context_services: Default::default(),
             data_providers: HashMap::new(),
             runtime_data_providers: HashMap::new(),
-            trampoline_to_service: HashMap::new(),
+            trampoline_to_service: TrampolineTable::default(),
             dynamic_trampolines: DynamicTrampolines::default(),
             module_catalog: crate::services::modules::ModuleCatalog::default(),
             diagnostics: ImportDiagnosticLog::default(),
@@ -601,6 +648,45 @@ impl ImportRegistry {
         self.services
             .get(&(module.to_ascii_lowercase(), name.clone()))
             .copied()
+    }
+
+    /// Callback-task start registered for a service index.
+    fn callback_task(&self, index: usize) -> Option<&TaskStart> {
+        self.callback_tasks.get(index).and_then(Option::as_ref)
+    }
+
+    fn has_callback_task(&self, index: usize) -> bool {
+        self.callback_task(index).is_some()
+    }
+
+    fn set_callback_task(&mut self, index: usize, start: TaskStart) {
+        if self.callback_tasks.len() <= index {
+            self.callback_tasks.resize_with(index + 1, || None);
+        }
+        self.callback_tasks[index] = Some(start);
+    }
+
+    /// Interface-slot binding registered for a service index.
+    fn method_entry(&self, index: usize) -> Option<&MethodEntry> {
+        self.method_services.get(index).and_then(Option::as_ref)
+    }
+
+    fn set_method_entry(&mut self, index: usize, entry: MethodEntry) {
+        if self.method_services.len() <= index {
+            self.method_services.resize_with(index + 1, || None);
+        }
+        self.method_services[index] = Some(entry);
+    }
+
+    fn is_context_service(&self, index: usize) -> bool {
+        self.context_services.get(index).copied().unwrap_or(false)
+    }
+
+    fn mark_context_service(&mut self, index: usize) {
+        if self.context_services.len() <= index {
+            self.context_services.resize(index + 1, false);
+        }
+        self.context_services[index] = true;
     }
 
     pub(crate) fn dynamic_trampolines(&self) -> DynamicTrampolines {
@@ -792,9 +878,9 @@ impl ImportRegistry {
                 || !d.status_explicit
                 || d.data_import
                 || d.context_service
-                || self.method_services.contains_key(&index)
-                || self.context_services.contains(&index)
-                || self.callback_tasks.contains_key(&index)
+                || self.method_entry(index).is_some()
+                || self.is_context_service(index)
+                || self.has_callback_task(index)
             {
                 return false;
             }
@@ -824,6 +910,7 @@ struct Nonvolatile {
 }
 
 impl Nonvolatile {
+    #[inline]
     fn of(cpu: &CpuState) -> Self {
         use Register::{R12, R13, R14, R15, Rbp, Rbx, Rdi, Rsi, Rsp};
         let mut xmm = [0; 10];
@@ -832,6 +919,14 @@ impl Nonvolatile {
             gpr: [Rbx, Rbp, Rdi, Rsi, Rsp, R12, R13, R14, R15].map(|register| cpu.get(register)),
             xmm,
         }
+    }
+
+    /// Compare against the live CPU without materializing a second copy.
+    #[inline]
+    fn matches(&self, cpu: &CpuState) -> bool {
+        use Register::{R12, R13, R14, R15, Rbp, Rbx, Rdi, Rsi, Rsp};
+        self.gpr == [Rbx, Rbp, Rdi, Rsi, Rsp, R12, R13, R14, R15].map(|register| cpu.get(register))
+            && self.xmm == cpu.xmm[6..]
     }
 }
 

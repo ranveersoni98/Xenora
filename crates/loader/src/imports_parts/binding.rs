@@ -40,7 +40,7 @@ impl ImportRegistry {
         }
         let trampoline = IMPORT_TRAMPOLINE_BASE_VA + (index as u64) * IMPORT_TRAMPOLINE_STRIDE;
         memory.write_u64_bypass(slot_address, trampoline)?;
-        self.trampoline_to_service.insert(trampoline, index);
+        self.trampoline_to_service.expose(index);
         Ok(SlotBinding::Function {
             trampoline,
             service_index: index,
@@ -129,7 +129,7 @@ impl ImportRegistry {
 
     /// Nonmutating preflight for optional callback registration groups.
     pub(crate) fn can_attach_phoenix_callback(&self, module: &str, symbol: &str) -> bool {
-        self.service_index(module, symbol).is_some_and(|index| !self.callback_tasks.contains_key(&index))
+        self.service_index(module, symbol).is_some_and(|index| !self.has_callback_task(index))
     }
 
     /// Add a callback task to an already registered, ordinary service.
@@ -140,8 +140,8 @@ impl ImportRegistry {
             + Send + Sync + 'static,
     ) {
         let index = self.service_index(module, symbol).expect("existing service");
-        assert!(!self.callback_tasks.contains_key(&index), "callback already installed");
-        self.callback_tasks.insert(index, Arc::new(start));
+        assert!(!self.has_callback_task(index), "callback already installed");
+        self.set_callback_task(index, Arc::new(start));
     }
 
     /// A callback task with a direct host handler for invocations that need
@@ -164,7 +164,7 @@ impl ImportRegistry {
         let index = self
             .service_index(module, symbol)
             .expect("registered callback task");
-        self.callback_tasks.insert(index, Arc::new(start));
+        self.set_callback_task(index, Arc::new(start));
     }
 
     /// Register a service that leaves the CPU in the state it chooses: the
@@ -199,7 +199,7 @@ impl ImportRegistry {
         let index = self
             .service_index(module, symbol)
             .expect("registered context service");
-        self.context_services.insert(index);
+        self.mark_context_service(index);
         self.handlers[index].context_service = true;
     }
 }

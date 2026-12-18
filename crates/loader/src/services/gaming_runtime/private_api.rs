@@ -61,6 +61,7 @@ use crate::cpu::ExitReason;
 use crate::import_table::ImportName;
 use crate::imports::{ImportRegistry, MethodGuard, ServiceHandler, ServiceStatus, Win64Args};
 use crate::memory::{GuestMemory, MemoryError};
+use crate::services::xuser::FEATURE_AVAILABLE;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -286,11 +287,6 @@ const GAME_EVENTS_VTABLE_SLOTS: usize = 4;
 /// above); Xenora has no manifest title id, so this is our own session
 /// value, not a real title id.
 const SYNTHETIC_TITLE_ID: u32 = 0x5845_4e4f;
-/// Runtime areas the reference model advertises as available, in the public
-/// feature list's order (17 and 21 excluded there). Copied as facts.
-const FEATURE_AVAILABLE: [u32; 20] = [
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20,
-];
 
 /// Display shell provider (its own interface id: URI launch fails
 /// not-supported, deferrals are opaque handles) and app-capture provider
@@ -1787,17 +1783,26 @@ fn not_implemented(inner: &Arc<Mutex<Inner>>, args: &Win64Args) -> u64 {
     E_NOTIMPL
 }
 
-/// `XUserCompare(user_a, user_b)`: -1/0/1 handle ordering, as the public API
-/// returns. Pure ordering of the two handle values; no user state is read.
-fn user_compare(inner: &Arc<Mutex<Inner>>, args: &Win64Args) -> u64 {
+/// `XUserCompare(user_a, user_b)`: the public API's 32-bit `int` ordering
+/// (-1/0/1). Handles for the same user compare equal by local id, exactly
+/// as the named export does; handles this process does not know fall back
+/// to raw handle ordering.
+fn user_compare(
+    inner: &Arc<Mutex<Inner>>,
+    state_ref: &std::sync::Weak<ServicesState>,
+    args: &Win64Args,
+) -> u64 {
     if !owned(inner, args.rcx) {
         return E_INVALIDARG;
     }
-    match args.rdx.cmp(&args.r8) {
-        std::cmp::Ordering::Less => u64::MAX,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => 1,
-    }
+    let Some(state) = state_ref.upgrade() else {
+        return E_HANDLE;
+    };
+    state
+        .xusers
+        .lock()
+        .expect("XUser state")
+        .compare_handles(args.rdx, args.r8)
 }
 
 /// `XUserRegisterForChangeEvent(queue, context, callback, &token)`: hands
@@ -1937,6 +1942,18 @@ fn async_complete_with(
         return Ok(E_HANDLE);
     };
     super::super::xasync::complete_native_offline(&state, memory, block, result)
+}
+
+/// Error-complete a ResolveIssue begin when no named export serves it.
+/// The documented signature is `(user, url, block)` after `this`, so the
+/// block is the third argument (`r8`), not the privilege pair's `r9`.
+fn resolve_issue_fallback(
+    inner: &Arc<Mutex<Inner>>,
+    state_ref: &std::sync::Weak<ServicesState>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    async_complete_with(inner, state_ref, args, memory, args.r8, E_NOTIMPL)
 }
 
 /// `XNetworkingGetPreferredUdpPort(&port)`: the documented default.
@@ -2651,28 +2668,34 @@ fn gameui_text_result(
     Ok(S_OK)
 }
 
-/// The signed-in offline user singleton, resolved through the same
+/// Whether the offline signed-in user exists, resolved through the same
 /// `XUsers` state `user_find_for_device` serves, so the picker answers
-/// for the same user find-for-device serves.
-fn offline_user_handle(state_ref: &std::sync::Weak<ServicesState>) -> Result<u64, u64> {
+/// for the same user find-for-device serves. The temporary find reference
+/// is released: the picker never hands this handle to the guest.
+fn offline_user_exists(state_ref: &std::sync::Weak<ServicesState>) -> Result<(), u64> {
     let Some(state) = state_ref.upgrade() else {
         return Err(E_HANDLE);
     };
     let mut users = state.xusers.lock().expect("XUser state");
-    users.find_for_device_handle()
+    let handle = users.find_for_device_handle()?;
+    users.release_handle(handle);
+    Ok(())
 }
 
 /// The signed-in offline user's XUID, derived exactly as `XUserGetId`
-/// derives it (`xuser::synthetic_id`) so picker entries match.
+/// derives it (`xuser::synthetic_id`) so picker entries match. The
+/// temporary find reference is released after the derivation.
 fn offline_user_xuid(state_ref: &std::sync::Weak<ServicesState>) -> Result<u64, u64> {
     let Some(state) = state_ref.upgrade() else {
         return Err(E_HANDLE);
     };
     let mut users = state.xusers.lock().expect("XUser state");
     let handle = users.find_for_device_handle()?;
-    users
+    let xuid = users
         .user(handle)
-        .and_then(super::super::xuser::synthetic_id)
+        .and_then(super::super::xuser::synthetic_id);
+    users.release_handle(handle);
+    xuid
 }
 
 /// Game-UI player-picker result count `(this, block, &u32 count)`:
@@ -2691,7 +2714,7 @@ fn gameui_picker_count(
     if args.r8 == 0 {
         return Ok(E_POINTER);
     }
-    if let Err(error) = offline_user_handle(state_ref) {
+    if let Err(error) = offline_user_exists(state_ref) {
         return Ok(error);
     }
     memory.check_write(args.r8, 4).map_err(fault)?;
@@ -3291,11 +3314,12 @@ impl PrivateRuntimeApi {
             let index = match name {
                 "XUserCompare" => {
                     let shared = Arc::clone(&self.inner);
+                    let state_ref = state_ref()?;
                     registry.register_with_status(
                         USER_SLOTS,
                         name,
                         ServiceStatus::Partial,
-                        move |args, _, _| Ok(user_compare(&shared, args)),
+                        move |args, _, _| Ok(user_compare(&shared, &state_ref, args)),
                     );
                     registry
                         .service_index(USER_SLOTS, name)
@@ -3352,9 +3376,7 @@ impl PrivateRuntimeApi {
                         name,
                         ServiceStatus::Partial,
                         move |args, _, memory| {
-                            async_complete_with(
-                                &shared, &state_ref, args, memory, args.r9, E_NOTIMPL,
-                            )
+                            resolve_issue_fallback(&shared, &state_ref, args, memory)
                         },
                     );
                     registry
@@ -4466,8 +4488,9 @@ impl PrivateRuntimeApi {
         // down (initialize 4/5, close provider 6, quota 8/9, delete
         // 11/12, container info 13, enumerate containers 14 and by-name
         // 15, create container 16, close container 17, enumerate blobs
-        // 19 and by-name 20, read 21/22, create update 23, close update
-        // 24, submit async 28/29) alias the same-named
+        // 18 and by-name 19, read blob data 20, async read 21/22,
+        // create update 23, close update 24, submit write/delete/update
+        // 25/26/27, submit async 28/29) alias the same-named
         // `xgameruntime.dll` exports whenever a session registration
         // provides them, exactly as the threading and user classes do.
         // `register_method_alias` drops `this`, validates the interface
@@ -4490,7 +4513,7 @@ impl PrivateRuntimeApi {
         // fixed answers, opaque handles, accepted closes and
         // error-completing read/delete/submit begins. Slots whose
         // private identity is not pinned by a measured signature (3, 7,
-        // 10, 18, 25-27) keep their existing stub/accepted answers.
+        // 10) keep their existing stub/accepted answers.
         let state_ref = self
             .inner
             .lock()
@@ -4754,11 +4777,13 @@ impl PrivateRuntimeApi {
                         );
                         Ok(())
                     }
-                    // Container-info and enumeration slots (13/14/15,
-                    // 19/20): the named exports are callback tasks, and
-                    // `register_method_alias` copies the task, so the
-                    // guest callback runs once per real entry instead of
-                    // the former accepted-and-silent `S_OK`.
+                    // Container-info and blob enumeration slots
+                    // (13/14/15, 18/19): the named exports are callback
+                    // tasks, and `register_method_alias` copies the task,
+                    // so the guest callback runs once per real entry
+                    // instead of the former accepted-and-silent `S_OK`.
+                    // The measured reference vtable order is
+                    // EnumerateBlobInfo at 18 and its by-name form at 19.
                     13 => {
                         if alias(registry, "XGameSaveGetContainerInfo", 4)? {
                             return Ok(());
@@ -4790,7 +4815,7 @@ impl PrivateRuntimeApi {
                         register_stub_slot(registry, GAMESAVE_SLOTS, name, shared);
                         Ok(())
                     }
-                    19 => {
+                    18 => {
                         if alias(registry, "XGameSaveEnumerateBlobInfo", 3)? {
                             return Ok(());
                         }
@@ -4802,8 +4827,45 @@ impl PrivateRuntimeApi {
                         );
                         Ok(())
                     }
-                    20 => {
+                    19 => {
                         if alias(registry, "XGameSaveEnumerateBlobInfoByName", 4)? {
+                            return Ok(());
+                        }
+                        register_stub_slot(registry, GAMESAVE_SLOTS, name, shared);
+                        Ok(())
+                    }
+                    // 20 read blob data: `(container, names, &count,
+                    // capacity, output)`; the named export takes all five.
+                    // 25/26/27 submit-write/delete/update on the update
+                    // handle: the measured reference vtable order, proved
+                    // against WinMac's `xgamesave.rs` vtable. Without the
+                    // aliases slot 25 hit the default stub, which checks
+                    // the real save handle as if it were an interface
+                    // object and answers E_INVALIDARG, aborting the
+                    // title's save.
+                    20 => {
+                        if alias(registry, "XGameSaveReadBlobData", 5)? {
+                            return Ok(());
+                        }
+                        register_stub_slot(registry, GAMESAVE_SLOTS, name, shared);
+                        Ok(())
+                    }
+                    25 => {
+                        if alias(registry, "XGameSaveSubmitBlobWrite", 4)? {
+                            return Ok(());
+                        }
+                        register_stub_slot(registry, GAMESAVE_SLOTS, name, shared);
+                        Ok(())
+                    }
+                    26 => {
+                        if alias(registry, "XGameSaveSubmitBlobDelete", 2)? {
+                            return Ok(());
+                        }
+                        register_stub_slot(registry, GAMESAVE_SLOTS, name, shared);
+                        Ok(())
+                    }
+                    27 => {
+                        if alias(registry, "XGameSaveSubmitUpdate", 1)? {
                             return Ok(());
                         }
                         register_stub_slot(registry, GAMESAVE_SLOTS, name, shared);
@@ -6758,6 +6820,7 @@ mod tests {
 
     #[test]
     fn gamesave_class_is_served_with_real_provider_and_full_quota() {
+        use crate::imports::{CallbackStart, CallbackStep};
         let (state, registry, _private, mut memory) = setup();
         let root = std::env::temp_dir().join(format!(
             "xenora-private-gamesave-{}-served",
@@ -6848,6 +6911,136 @@ mod tests {
         // container, 6 provider).
         assert_eq!(
             dispatch_slot(&registry, &mut memory, object, 24, update, 0, 0, 0),
+            S_OK
+        );
+        // Slots 25/26/27 are submit-write/delete/update on the update
+        // handle (the measured reference vtable order), and slot 20 reads
+        // blob data back. Slot 25 formerly hit the default stub, which
+        // checked the real save handle as an interface object and
+        // answered E_INVALIDARG, aborting the title's save.
+        assert_eq!(
+            dispatch_slot(
+                &registry,
+                &mut memory,
+                object,
+                23,
+                container,
+                0x101a8,
+                0x101c8,
+                0
+            ),
+            S_OK
+        );
+        let update2 = memory.read_u64(0x101c8).unwrap();
+        assert_ne!(update2, 0);
+        memory.write_bytes(0x101c0, b"wave101\0").unwrap();
+        memory.write_bytes(0x101d0, b"payload").unwrap();
+        // Slot 25 (this, update, name, data, size on stack).
+        assert_eq!(
+            dispatch_slot(
+                &registry,
+                &mut memory,
+                object,
+                25,
+                update2,
+                0x101c0,
+                0x101d0,
+                7
+            ),
+            S_OK
+        );
+        // Slot 27 submits the update.
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, object, 27, update2, 0, 0, 0),
+            S_OK
+        );
+        // Slot 20 read blob data: (container, names, &count, capacity,
+        // output on stack).
+        memory.write_u64(0x101e0, 0x101c0).unwrap();
+        memory.write_u32(0x101e8, 1).unwrap();
+        memory.write_u64(0x10130, 0x10200).unwrap();
+        assert_eq!(
+            dispatch_slot(
+                &registry,
+                &mut memory,
+                object,
+                20,
+                container,
+                0x101e0,
+                0x101e8,
+                0x1000
+            ),
+            S_OK
+        );
+        assert_eq!(memory.read_u32(0x101e8).unwrap(), 1);
+        assert_eq!(
+            read_guest_cstr(&memory, memory.read_u64(0x10200).unwrap()),
+            "wave101"
+        );
+        assert_eq!(memory.read_u32(0x10208).unwrap(), 7);
+        let data = memory.read_u64(0x10210).unwrap();
+        let mut bytes = [0u8; 7];
+        memory.read_bytes(data, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"payload");
+        // Slot 19 is enumerate-blob-by-name: the prefix selects the one
+        // blob and the callback receives its info.
+        memory.write_bytes(0x10280, b"wave\0").unwrap();
+        match registry
+            .start_callback_task(
+                GAMESAVE_SLOTS,
+                &ImportName::Name("XGameSaveSlot19".to_owned()),
+                &Win64Args {
+                    rcx: container,
+                    rdx: 0x10280,
+                    r8: 0,
+                    r9: 0x11f00,
+                    rsp: 0,
+                },
+                0,
+                &mut memory,
+                0x11f80,
+            )
+            .unwrap()
+        {
+            CallbackStart::Call {
+                mut task,
+                entry,
+                args,
+            } => {
+                assert_eq!(entry, 0x11f00);
+                assert_eq!(
+                    read_guest_cstr(&memory, memory.read_u64(args[0]).unwrap()),
+                    "wave101"
+                );
+                match task.resume(1, 0, &mut memory).unwrap() {
+                    CallbackStep::Return(value) => assert_eq!(value, S_OK),
+                    CallbackStep::Call { .. } => panic!("only one blob exists"),
+                }
+            }
+            CallbackStart::Return(value) => panic!("enumeration must call back, got {value:#x}"),
+        }
+        // Slot 26 deletes a blob from another update; the update is then
+        // submitted through slot 27.
+        assert_eq!(
+            dispatch_slot(
+                &registry,
+                &mut memory,
+                object,
+                23,
+                container,
+                0x101a8,
+                0x101d8,
+                0
+            ),
+            S_OK
+        );
+        let update3 = memory.read_u64(0x101d8).unwrap();
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, object, 26, update3, 0x101c0, 0, 0),
+            S_OK
+        );
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, object, 27, update3, 0, 0, 0),
             S_OK
         );
         assert_eq!(
@@ -7045,7 +7238,7 @@ mod tests {
             }
             CallbackStart::Return(value) => panic!("enumeration must call back, got {value:#x}"),
         }
-        // Enumerate blobs (slot 19): the one seeded blob.
+        // Enumerate blobs (slot 18): the one seeded blob.
         let enum_blobs_args = Win64Args {
             rcx: container,
             rdx: 0x11810,
@@ -7056,7 +7249,7 @@ mod tests {
         match registry
             .start_callback_task(
                 GAMESAVE_SLOTS,
-                &ImportName::Name("XGameSaveSlot19".to_owned()),
+                &ImportName::Name("XGameSaveSlot18".to_owned()),
                 &enum_blobs_args,
                 0,
                 &mut memory,

@@ -2,9 +2,6 @@
 
 //! Offline renderer for the source, submix and mastering graph.
 
-use std::borrow::Cow;
-use std::collections::HashMap;
-
 use crate::buffer::Event;
 use crate::clock::ProcessingEvent;
 use crate::consts::{XAUDIO2_END_OF_STREAM, XAUDIO2_LOOP_INFINITE, XAUDIO2_MAX_AUDIO_CHANNELS};
@@ -71,12 +68,15 @@ impl RenderFailure {
     }
 }
 
+/// A decoded input span: up to [`PCM_CACHE_FRAMES`] linear frames (or one
+/// compressed block) of one queued buffer. Its decoded samples live in the
+/// matching slot of [`SourceScratch::span_samples`], so decoding the next span
+/// reuses the allocation.
 struct DecodedSpan {
     buffer_address: u64,
     buffer_bytes: u32,
     start: u32,
     count: u32,
-    samples: Vec<f32>,
 }
 
 impl DecodedSpan {
@@ -91,7 +91,11 @@ impl DecodedSpan {
 struct Reader<'a, F> {
     read: &'a mut F,
     format: WaveFormat,
+    /// Encoded bytes of the span being decoded, reused across decodes.
+    bytes: &'a mut Vec<u8>,
     spans: [Option<DecodedSpan>; 2],
+    /// Decoded samples of each span, reused across decodes.
+    samples: &'a mut [Vec<f32>; 2],
     replace: usize,
 }
 
@@ -142,27 +146,38 @@ where
                 .ok_or(Error::Pointer("audio address overflows"))?;
             let remaining = u64::from(buffer.desc.audio_bytes) - byte_offset;
             let byte_count = u64::from(block_count * alignment).min(remaining);
-            let mut bytes = vec![0; byte_count as usize];
-            (self.read)(address, &mut bytes)?;
-            let samples = if block_frames == 1 {
-                self.format.decode_linear(&bytes)?
-            } else {
-                self.format.decode_block(&bytes)?
-            };
+            self.bytes.clear();
+            self.bytes.resize(byte_count as usize, 0);
+            (self.read)(address, self.bytes)?;
             let slot = self.replace;
+            if block_frames == 1 {
+                self.format
+                    .decode_linear_into(self.bytes, &mut self.samples[slot])?;
+            } else {
+                self.samples[slot] = self.format.decode_block(self.bytes)?;
+            }
             self.spans[slot] = Some(DecodedSpan {
                 buffer_address: buffer.desc.audio_data,
                 buffer_bytes: buffer.desc.audio_bytes,
                 start: first_block * block_frames,
                 count: block_count * block_frames,
-                samples,
             });
             self.replace = (self.replace + 1) % self.spans.len();
             slot
         };
         let span = self.spans[slot].as_ref().expect("decoded span");
         let start = (cursor - span.start) as usize * output.len();
-        output.copy_from_slice(&span.samples[start..start + output.len()]);
+        let samples = &self.samples[slot][start..start + output.len()];
+        // Mono and stereo are the common layouts: copy them without the
+        // runtime-length memmove call. The values are identical.
+        match samples {
+            [mono] => output[0] = *mono,
+            [left, right] => {
+                output[0] = *left;
+                output[1] = *right;
+            }
+            _ => output.copy_from_slice(samples),
+        }
         Ok(())
     }
 }
@@ -231,6 +246,9 @@ fn source_step(source: &SourceState) -> u64 {
     u64::from(source.format.sample_rate) * ratio
 }
 
+// One source render needs the voice, its staged state, the span, the event
+// budget, the interpolation mode, the guest reader and the reused buffers.
+#[allow(clippy::too_many_arguments)]
 fn render_source<F>(
     voice: VoiceId,
     source: &mut SourceState,
@@ -239,15 +257,23 @@ fn render_source<F>(
     budget: usize,
     interpolation: Interpolation,
     read: &mut F,
-) -> Result<(Vec<f32>, Vec<Event>), RenderFailure>
+    scratch: &mut SourceScratch,
+) -> Result<(), RenderFailure>
 where
     F: FnMut(u64, &mut [u8]) -> Result<(), Error>,
 {
+    let SourceScratch {
+        pcm,
+        events,
+        read_bytes,
+        span_samples,
+    } = scratch;
     let channels = source.format.channels as usize;
-    let mut pcm = vec![0.0; frames * channels];
-    let mut events = Vec::new();
+    pcm.clear();
+    pcm.resize(frames * channels, 0.0);
+    events.clear();
     if !source.started {
-        return Ok((pcm, events));
+        return Ok(());
     }
     if source.callbacks_enabled && source.pending_advance != 0 {
         return Err(Error::InvalidCall("prepare callback boundaries before rendering").into());
@@ -256,10 +282,17 @@ where
     source.mix_rate = output_rate;
     let scale = u64::from(output_rate) * RATIO_SCALE;
     let step = source_step(source);
+    // `mix_phase` stays below `scale`, so splitting the step into whole
+    // turns and a remainder reproduces `progress / scale` and
+    // `progress % scale` exactly with a compare instead of a division.
+    let step_whole = step / scale;
+    let step_remainder = step % scale;
     let mut reader = Reader {
         read,
         format: source.format,
+        bytes: read_bytes,
         spans: [None, None],
+        samples: span_samples,
         replace: 0,
     };
     let mut current = [0.0; MAX_CHANNELS];
@@ -339,9 +372,13 @@ where
                 }
             }
         }
-        let progress = source.mix_phase + step;
-        let consumed = (progress / scale) as u32;
-        source.mix_phase = progress % scale;
+        let progress = source.mix_phase + step_remainder;
+        let consumed = (step_whole + u64::from(progress >= scale)) as u32;
+        source.mix_phase = if progress >= scale {
+            progress - scale
+        } else {
+            progress
+        };
         if consumed != 0 {
             let step = if source.callbacks_enabled {
                 consumed.min(
@@ -403,12 +440,12 @@ where
             }
         }
     }
-    Ok((pcm, events))
+    Ok(())
 }
 
 /// Absolute sample indices corresponding to a device-time interval.
 /// Taking ceilings counts the samples whose start time is inside the interval.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct FrameSpan {
     start: u128,
     count: usize,
@@ -481,6 +518,14 @@ impl MixHistory {
     }
 }
 
+/// Largest per-bus buffer kept between blocks. A larger bus still renders;
+/// its allocation is released afterwards so a pathological graph cannot pin
+/// hundreds of megabytes per engine.
+const BUS_RETENTION_BYTES: usize = 1 << 20;
+
+/// One mixing bus of the current block. Its `pcm` allocation is retained in
+/// the engine scratch between blocks.
+#[derive(Default)]
 struct BusBuffer {
     rate: u32,
     channels: usize,
@@ -489,15 +534,12 @@ struct BusBuffer {
 }
 
 impl BusBuffer {
-    fn new(start: u64, end: u64, channels: u32, rate: u32) -> Self {
-        let span = FrameSpan::at_rate(start, end, rate);
-        let channels = channels as usize;
-        Self {
-            rate,
-            channels,
-            span,
-            pcm: vec![0.0; span.count * channels],
-        }
+    fn reset(&mut self, start: u64, end: u64, channels: u32, rate: u32) {
+        self.rate = rate;
+        self.channels = channels as usize;
+        self.span = FrameSpan::at_rate(start, end, rate);
+        self.pcm.clear();
+        self.pcm.resize(self.span.count * self.channels, 0.0);
     }
 
     fn sample(&self, index: u128, channel: usize, history: &MixHistory) -> f64 {
@@ -505,6 +547,13 @@ impl BusBuffer {
             self.pcm[(index - self.span.start) as usize * self.channels + channel]
         } else {
             history.sample(index, channel)
+        }
+    }
+
+    /// Release an allocation larger than the retention bound.
+    fn trim(&mut self) {
+        if self.pcm.capacity() * std::mem::size_of::<f64>() > BUS_RETENTION_BYTES {
+            self.pcm = Vec::new();
         }
     }
 
@@ -523,22 +572,46 @@ impl BusBuffer {
     // A causal linear converter needs only two preceding input frames. Using
     // a fixed one-input-frame delay on unequal rates avoids reading a future
     // frame that would be available only for some render chunk lengths.
-    fn resample(&self, output_rate: u32, span: FrameSpan, history: &MixHistory) -> Cow<'_, [f64]> {
+    // Writing into a caller-owned buffer keeps the resampled output reusable;
+    // the equal-rate copy has the exact values the old borrow exposed.
+    fn resample_into(
+        &self,
+        output_rate: u32,
+        span: FrameSpan,
+        history: &MixHistory,
+        output: &mut Vec<f64>,
+    ) {
+        output.clear();
         if self.rate == output_rate {
-            return Cow::Borrowed(&self.pcm);
+            output.extend_from_slice(&self.pcm);
+            return;
         }
-        let mut output = vec![0.0; span.count * self.channels];
-        for (offset, frame) in output.chunks_exact_mut(self.channels).enumerate() {
-            let position = (span.start + offset as u128) * u128::from(self.rate);
-            let index = position / u128::from(output_rate);
-            let t = (position % u128::from(output_rate)) as f64 / f64::from(output_rate);
+        output.resize(span.count * self.channels, 0.0);
+        // The source position advances by exactly `rate` per output frame.
+        // Carrying the quotient and remainder forward yields the same index
+        // and fraction the per-frame 128-bit division produced, without the
+        // division in the loop.
+        let denominator = u128::from(output_rate);
+        let step = u128::from(self.rate);
+        let step_whole = step / denominator;
+        let step_remainder = step % denominator;
+        let first = span.start * step;
+        let mut index = first / denominator;
+        let mut remainder = first % denominator;
+        for frame in output.chunks_exact_mut(self.channels) {
+            let t = remainder as f64 / f64::from(output_rate);
             for (channel, sample) in frame.iter_mut().enumerate() {
                 let recent = self.sample(index, channel, history);
                 let older = self.sample(index.saturating_sub(1), channel, history);
                 *sample = older * (1.0 - t) + recent * t;
             }
+            remainder += step_remainder;
+            index += step_whole;
+            if remainder >= denominator {
+                remainder -= denominator;
+                index += 1;
+            }
         }
-        Cow::Owned(output)
     }
 }
 
@@ -631,6 +704,149 @@ fn route<T: MixSample>(
         }
     }
     Ok(())
+}
+
+/// Buffers of one source render, reused by the next source and block.
+#[derive(Default)]
+struct SourceScratch {
+    /// Interleaved source-rate output of the current source.
+    pcm: Vec<f32>,
+    /// Playback events of the current source.
+    events: Vec<Event>,
+    /// Encoded bytes of the span being decoded.
+    read_bytes: Vec<u8>,
+    /// Decoded samples of each cached span.
+    span_samples: [Vec<f32>; 2],
+}
+
+/// Reusable storage for one render interval, owned by the engine.
+///
+/// The mixer takes this out of the engine while it renders (so voices can be
+/// borrowed simultaneously) and puts it back afterwards, including on
+/// failure. Every buffer keeps its capacity between blocks, so a steady graph
+/// stops allocating in the mixer after its first block. A bus larger than the
+/// current graph ever needs keeps its allocation until the engine is released;
+/// the sizes are bounded by the render quantum and the documented channel and
+/// voice limits.
+#[derive(Default)]
+pub(crate) struct RenderScratch {
+    /// Engine source handles, in creation order.
+    sources: Vec<VoiceId>,
+    /// Engine submix handles, sorted by processing stage.
+    submixes: Vec<VoiceId>,
+    /// One mixing bus per submix and one for the mastering voice.
+    buses: Vec<BusBuffer>,
+    /// Bus order sorted by handle for direct destination lookup.
+    bus_order: Vec<(VoiceId, usize)>,
+    /// Staged source state per position in `sources`, committed only when
+    /// the whole block renders.
+    staged: Vec<Option<SourceState>>,
+    /// Positions in `sources` that rendered and must commit.
+    staged_indices: Vec<usize>,
+    source: SourceScratch,
+    /// Resampled bus output used as a routing or mastering input.
+    mix: Vec<f64>,
+    /// Playback events of this block, handed to the caller.
+    events: Vec<(VoiceId, ProcessingEvent)>,
+}
+
+/// Copy a source's state into reused staging storage. The queue keeps the
+/// staged deque's allocation instead of replacing it with the clone's.
+fn stage_source(staged: &mut SourceState, source: &SourceState) {
+    let SourceState {
+        format,
+        max_frequency_ratio,
+        frequency_ratio,
+        requested_frequency_ratio,
+        creation_flags,
+        started,
+        samples_played,
+        frame_remainder,
+        mix_phase,
+        mix_rate,
+        callbacks_enabled,
+        pending_advance,
+        previous_frame,
+        // Copied below into the existing deque.
+        queue: _,
+    } = source;
+    staged.format = *format;
+    staged.max_frequency_ratio = *max_frequency_ratio;
+    staged.frequency_ratio = *frequency_ratio;
+    staged.requested_frequency_ratio = *requested_frequency_ratio;
+    staged.creation_flags = *creation_flags;
+    staged.started = *started;
+    staged.samples_played = *samples_played;
+    staged.frame_remainder = *frame_remainder;
+    staged.mix_phase = *mix_phase;
+    staged.mix_rate = *mix_rate;
+    staged.callbacks_enabled = *callbacks_enabled;
+    staged.pending_advance = *pending_advance;
+    staged.previous_frame = *previous_frame;
+    staged.queue.clear();
+    staged.queue.extend(source.queue.iter().cloned());
+}
+
+/// Two distinct buses: the routing source shared, the destination unique.
+fn buses_pair(
+    buses: &mut [BusBuffer],
+    source: usize,
+    destination: usize,
+) -> (&BusBuffer, &mut BusBuffer) {
+    debug_assert_ne!(source, destination, "a voice cannot send to itself");
+    if source < destination {
+        let (head, tail) = buses.split_at_mut(destination);
+        (&head[source], &mut tail[0])
+    } else {
+        let (head, tail) = buses.split_at_mut(source);
+        (&tail[0], &mut head[destination])
+    }
+}
+
+/// Fold one mastering-rate bus into interleaved stereo at the device rate.
+/// Every layout the runtime admits produces output; the bounded fold is the
+/// same one the device stage has always applied.
+fn fold_device(pcm: &[f64], channels: usize, device: &mut Vec<f64>) -> Result<(), Error> {
+    // Leave headroom for every engine and the shared WASAPI bus.
+    let limit = f64::MAX / (2.0 * crate::MAX_ENGINES as f64);
+    for frame in pcm.chunks_exact(channels) {
+        let (left, right) = match frame {
+            [mono] => (*mono, *mono),
+            [left, right] => (*left, *right),
+            [left, right, center, _, surround_left, surround_right] => {
+                let weight = core::f64::consts::FRAC_1_SQRT_2;
+                (
+                    left + weight * (center + surround_left),
+                    right + weight * (center + surround_right),
+                )
+            }
+            // Any other accepted mastering layout folds to stereo
+            // by alternating channels into the left and right sums,
+            // so an admitted voice renders instead of failing the
+            // whole segment at the output stage.
+            _ => (
+                frame.iter().step_by(2).sum(),
+                frame.iter().skip(1).step_by(2).sum(),
+            ),
+        };
+        if !left.is_finite() || !right.is_finite() || left.abs() > limit || right.abs() > limit {
+            return Err(Error::InvalidArg(
+                "the audio mix exceeds finite accumulation",
+            ));
+        }
+        device.extend([left, right]);
+    }
+    Ok(())
+}
+
+/// Index of a validated send destination among the block's buses.
+fn bus_index(order: &[(VoiceId, usize)], voice: VoiceId) -> usize {
+    let position = order
+        .binary_search_by_key(&(voice.slot(), voice.generation()), |&(candidate, _)| {
+            (candidate.slot(), candidate.generation())
+        })
+        .expect("validated route");
+    order[position].1
 }
 
 impl Runtime {
@@ -769,10 +985,44 @@ impl Runtime {
         if !self.engine_clock_running(engine)? {
             return Ok(Vec::new());
         }
-        let sources = self.source_voices(engine)?.to_vec();
-        let mut events = Vec::new();
-        let mut pending = Vec::new();
-        for voice in sources {
+        // Same scratch handover as a render interval: the voice table stays
+        // borrowable while the staging buffers are held locally.
+        let mut scratch = std::mem::take(
+            &mut self
+                .engines
+                .get_mut(engine.slot(), engine.generation())
+                .expect("running engine")
+                .scratch,
+        );
+        let result = self.prepare_boundaries_scratch(engine, may_read, &mut scratch);
+        self.engines
+            .get_mut(engine.slot(), engine.generation())
+            .expect("running engine")
+            .scratch = scratch;
+        result
+    }
+
+    fn prepare_boundaries_scratch(
+        &mut self,
+        engine: EngineId,
+        may_read: bool,
+        scratch: &mut RenderScratch,
+    ) -> Result<Vec<(VoiceId, ProcessingEvent)>, Error> {
+        scratch.sources.clear();
+        scratch.sources.extend_from_slice(
+            &self
+                .engines
+                .get(engine.slot(), engine.generation())
+                .expect("live engine")
+                .sources,
+        );
+        scratch.events.clear();
+        scratch.staged_indices.clear();
+        if scratch.staged.len() < scratch.sources.len() {
+            scratch.staged.resize_with(scratch.sources.len(), || None);
+        }
+        for index in 0..scratch.sources.len() {
+            let voice = scratch.sources[index];
             let VoiceKind::Source(source) = &self.voice(voice)?.kind else {
                 return Err(Error::InvalidCall("not a source voice"));
             };
@@ -789,11 +1039,13 @@ impl Runtime {
                     continue;
                 }
             }
-            let mut source = source.clone();
+            let staged = scratch.staged[index].get_or_insert_with(|| source.clone());
+            stage_source(staged, source);
+            let source = staged;
             if let Some(buffer) = source.queue.front_mut() {
                 if !buffer.notified_start && (may_read || source.pending_advance != 0) {
                     buffer.notified_start = true;
-                    events.push((
+                    scratch.events.push((
                         voice,
                         ProcessingEvent::Playback(Event::BufferStart {
                             context: buffer.desc.context,
@@ -802,7 +1054,7 @@ impl Runtime {
                 } else if source.pending_advance != 0 {
                     let step = source.pending_advance.min(buffer.frames_to_boundary());
                     let playback =
-                        advance_bounded(&mut source, step, MAX_PLAYBACK_EVENTS - events.len())?;
+                        advance_bounded(source, step, MAX_PLAYBACK_EVENTS - scratch.events.len())?;
                     if playback
                         .iter()
                         .any(|event| matches!(event, Event::BufferEnd { .. }))
@@ -810,7 +1062,7 @@ impl Runtime {
                         source.previous_frame = None;
                     }
                     source.pending_advance -= step;
-                    events.extend(
+                    scratch.events.extend(
                         playback
                             .into_iter()
                             .map(|event| (voice, ProcessingEvent::Playback(event))),
@@ -821,12 +1073,17 @@ impl Runtime {
                 source.mix_phase = 0;
                 source.previous_frame = None;
             }
-            pending.push((voice, source));
+            scratch.staged_indices.push(index);
         }
-        for (voice, source) in pending {
-            self.voice_mut(voice)?.kind = VoiceKind::Source(source);
+        for &index in &scratch.staged_indices {
+            let voice = scratch.sources[index];
+            let staged = scratch.staged[index].as_mut().expect("staged source");
+            let VoiceKind::Source(current) = &mut self.voice_mut(voice)?.kind else {
+                return Err(Error::InvalidCall("not a source voice"));
+            };
+            std::mem::swap(current, staged);
         }
-        Ok(events)
+        Ok(std::mem::take(&mut scratch.events))
     }
 
     /// Return the largest device-frame span up to the requested maximum that
@@ -947,7 +1204,7 @@ impl Runtime {
         engine: EngineId,
         frames: usize,
         pass_end: bool,
-        mut read: F,
+        read: F,
     ) -> Result<RenderedAudio<f64>, RenderFailure>
     where
         F: FnMut(u64, &mut [u8]) -> Result<(), Error>,
@@ -958,9 +1215,58 @@ impl Runtime {
         if !self.engine_clock_running(engine)? || frames == 0 {
             return Ok((vec![0.0; frames * 2], Vec::new()));
         }
+        // Hold the engine's scratch locally so voices stay borrowable, and
+        // return it even when the render fails partway.
+        let mut scratch = std::mem::take(
+            &mut self
+                .engines
+                .get_mut(engine.slot(), engine.generation())
+                .expect("running engine")
+                .scratch,
+        );
+        let result = self.render_interval_scratch(engine, frames, pass_end, read, &mut scratch);
+        self.engines
+            .get_mut(engine.slot(), engine.generation())
+            .expect("running engine")
+            .scratch = scratch;
+        result
+    }
+
+    fn render_interval_scratch<F>(
+        &mut self,
+        engine: EngineId,
+        frames: usize,
+        pass_end: bool,
+        mut read: F,
+        scratch: &mut RenderScratch,
+    ) -> Result<RenderedAudio<f64>, RenderFailure>
+    where
+        F: FnMut(u64, &mut [u8]) -> Result<(), Error>,
+    {
         let mastering = self.mastering_voice(engine)?;
-        let submixes = self.submix_voices(engine)?;
-        let sources = self.source_voices(engine)?.to_vec();
+        // A failed block leaves its partial events behind; the next block
+        // starts clean while keeping the allocation.
+        scratch.events.clear();
+        {
+            let state = self
+                .engines
+                .get(engine.slot(), engine.generation())
+                .expect("live engine");
+            scratch.sources.clear();
+            scratch.sources.extend_from_slice(&state.sources);
+            scratch.submixes.clear();
+            scratch.submixes.extend_from_slice(&state.submixes);
+        }
+        // Same stage-then-creation order as `submix_voices`, without a fresh
+        // vector per block. The stable sort keeps creation order within a
+        // stage; at most 64 submixes exist, so recomputing each key is cheap
+        // and avoids the temporary allocation of a cached-key sort.
+        scratch.submixes.sort_by_key(|voice| {
+            match &self.voice(*voice).expect("live submix").kind {
+                VoiceKind::Submix(submix) => submix.stage,
+                _ => unreachable!("submix list contains only submix voices"),
+            }
+        });
         let start = self
             .engines
             .get(engine.slot(), engine.generation())
@@ -969,15 +1275,31 @@ impl Runtime {
         let end = start
             .checked_add(frames as u64)
             .ok_or(Error::InvalidCall("the audio timeline overflows"))?;
-        let mut accumulators = HashMap::with_capacity(submixes.len() + 1);
-        for voice in submixes.iter().copied().chain([mastering]) {
+        let submix_count = scratch.submixes.len();
+        scratch.bus_order.clear();
+        for index in 0..=submix_count {
+            let voice = if index < submix_count {
+                scratch.submixes[index]
+            } else {
+                mastering
+            };
             let (channels, rate) = self.voice_format(voice)?;
-            accumulators.insert(voice, BusBuffer::new(start, end, channels, rate));
+            if index == scratch.buses.len() {
+                scratch.buses.push(BusBuffer::default());
+            }
+            scratch.buses[index].reset(start, end, channels, rate);
+            scratch.bus_order.push((voice, index));
         }
-        let mut pending_sources = Vec::new();
-        let mut pending_histories = Vec::new();
-        let mut events = Vec::new();
-        for voice in sources {
+        scratch
+            .bus_order
+            .sort_unstable_by_key(|(voice, _)| (voice.slot(), voice.generation()));
+        scratch.staged_indices.clear();
+        if scratch.staged.len() < scratch.sources.len() {
+            scratch.staged.resize_with(scratch.sources.len(), || None);
+        }
+        let interpolation = self.interpolation;
+        for index in 0..scratch.sources.len() {
+            let voice = scratch.sources[index];
             let state = self.voice(voice)?;
             let VoiceKind::Source(source) = &state.kind else {
                 return Err(Error::InvalidCall("not a source voice").into());
@@ -991,121 +1313,131 @@ impl Runtime {
                 )
                 .into());
             }
-            let mut next_state = source.clone();
             let rate = self.output_rate(state)?;
             let span = FrameSpan::at_rate(start, end, rate);
             let budget = MAX_PLAYBACK_EVENTS
-                .checked_sub(events.len() + usize::from(pass_end))
+                .checked_sub(scratch.events.len() + usize::from(pass_end))
                 .ok_or(Error::OutOfMemory("the playback event budget is exhausted"))?;
-            let (pcm, playback) = render_source(
+            // Stage the source so a failed read leaves every voice
+            // unadvanced; the staging storage is reused across blocks.
+            let staged = scratch.staged[index].get_or_insert_with(|| source.clone());
+            stage_source(staged, source);
+            render_source(
                 voice,
-                &mut next_state,
+                staged,
                 span.count,
                 rate,
                 budget,
-                self.interpolation,
+                interpolation,
                 &mut read,
+                &mut scratch.source,
             )?;
             for send in &state.sends {
+                let destination = bus_index(&scratch.bus_order, send.destination);
                 route(
-                    &pcm,
+                    &scratch.source.pcm,
                     state.volume,
                     &state.channel_volumes,
                     &send.matrix,
-                    &mut accumulators
-                        .get_mut(&send.destination)
-                        .expect("validated route")
-                        .pcm,
+                    &mut scratch.buses[destination].pcm,
                 )?;
             }
-            events.extend(
-                playback
-                    .into_iter()
-                    .map(|event| (voice, ProcessingEvent::Playback(event))),
-            );
-            if pass_end {
-                events.push((voice, ProcessingEvent::PassEnd));
+            for event in &scratch.source.events {
+                scratch
+                    .events
+                    .push((voice, ProcessingEvent::Playback(*event)));
             }
-            pending_sources.push((voice, next_state));
+            if pass_end {
+                scratch.events.push((voice, ProcessingEvent::PassEnd));
+            }
+            scratch.staged_indices.push(index);
         }
-        for voice in submixes {
-            let mut bus = accumulators.remove(&voice).expect("submix accumulator");
+        for index in 0..submix_count {
+            let voice = scratch.submixes[index];
             let state = self.voice(voice)?;
-            bus.apply_volume(state.volume)?;
+            scratch.buses[index].apply_volume(state.volume)?;
             let output_rate = self.output_rate(state)?;
             let span = FrameSpan::at_rate(start, end, output_rate);
             if !state.sends.is_empty() {
-                let pcm = bus.resample(output_rate, span, &state.mix_history);
-                for send in &state.sends {
-                    route(
-                        &pcm,
-                        1.0,
-                        &state.channel_volumes,
-                        &send.matrix,
-                        &mut accumulators
-                            .get_mut(&send.destination)
-                            .expect("validated route")
-                            .pcm,
-                    )?;
+                if scratch.buses[index].rate == output_rate {
+                    // Same-rate routing borrows the bus directly.
+                    for send in &state.sends {
+                        let destination = bus_index(&scratch.bus_order, send.destination);
+                        let (bus, target) = buses_pair(&mut scratch.buses, index, destination);
+                        route(
+                            &bus.pcm,
+                            1.0,
+                            &state.channel_volumes,
+                            &send.matrix,
+                            &mut target.pcm,
+                        )?;
+                    }
+                } else {
+                    scratch.buses[index].resample_into(
+                        output_rate,
+                        span,
+                        &state.mix_history,
+                        &mut scratch.mix,
+                    );
+                    for send in &state.sends {
+                        let destination = bus_index(&scratch.bus_order, send.destination);
+                        route(
+                            &scratch.mix,
+                            1.0,
+                            &state.channel_volumes,
+                            &send.matrix,
+                            &mut scratch.buses[destination].pcm,
+                        )?;
+                    }
                 }
             }
-            let mut history = state.mix_history.clone();
-            history.record(bus.span, &bus.pcm, bus.channels);
-            pending_histories.push((voice, history));
         }
-        let mut bus = accumulators
-            .remove(&mastering)
-            .expect("mastering accumulator");
+        let mastering_index = submix_count;
         let state = self.voice(mastering)?;
-        bus.apply_volume(state.volume)?;
-        let pcm = bus.resample(
-            OUTPUT_RATE,
-            FrameSpan::at_rate(start, end, OUTPUT_RATE),
-            &state.mix_history,
-        );
+        scratch.buses[mastering_index].apply_volume(state.volume)?;
+        let channels = scratch.buses[mastering_index].channels;
         let mut device = Vec::with_capacity(frames * 2);
-        for frame in pcm.chunks_exact(bus.channels) {
-            let (left, right) = match frame {
-                [mono] => (*mono, *mono),
-                [left, right] => (*left, *right),
-                [left, right, center, _, surround_left, surround_right] => {
-                    let weight = core::f64::consts::FRAC_1_SQRT_2;
-                    (
-                        left + weight * (center + surround_left),
-                        right + weight * (center + surround_right),
-                    )
-                }
-                // Any other accepted mastering layout folds to stereo
-                // by alternating channels into the left and right sums,
-                // so an admitted voice renders instead of failing the
-                // whole segment at the output stage.
-                _ => (
-                    frame.iter().step_by(2).sum(),
-                    frame.iter().skip(1).step_by(2).sum(),
-                ),
+        if scratch.buses[mastering_index].rate == OUTPUT_RATE {
+            fold_device(&scratch.buses[mastering_index].pcm, channels, &mut device)?;
+        } else {
+            scratch.buses[mastering_index].resample_into(
+                OUTPUT_RATE,
+                FrameSpan::at_rate(start, end, OUTPUT_RATE),
+                &state.mix_history,
+                &mut scratch.mix,
+            );
+            fold_device(&scratch.mix, channels, &mut device)?;
+        }
+        // Commit in the same all-or-nothing phase as before: the source
+        // cursors, then the two-frame bus histories (recorded in place
+        // instead of through a per-block clone), then the timeline.
+        for &index in &scratch.staged_indices {
+            let voice = scratch.sources[index];
+            let staged = scratch.staged[index].as_mut().expect("staged source");
+            let VoiceKind::Source(current) = &mut self.voice_mut(voice)?.kind else {
+                return Err(Error::InvalidCall("not a source voice").into());
             };
-            // Leave headroom for every engine and the shared WASAPI bus.
-            let limit = f64::MAX / (2.0 * crate::MAX_ENGINES as f64);
-            if !left.is_finite() || !right.is_finite() || left.abs() > limit || right.abs() > limit
+            std::mem::swap(current, staged);
+        }
+        for index in 0..=submix_count {
+            let voice = if index < submix_count {
+                scratch.submixes[index]
+            } else {
+                mastering
+            };
             {
-                return Err(Error::InvalidArg("the audio mix exceeds finite accumulation").into());
+                let bus = &scratch.buses[index];
+                self.voice_mut(voice)?
+                    .mix_history
+                    .record(bus.span, &bus.pcm, bus.channels);
             }
-            device.extend([left, right]);
-        }
-        let mut history = state.mix_history.clone();
-        history.record(bus.span, &bus.pcm, bus.channels);
-        pending_histories.push((mastering, history));
-        for (voice, source) in pending_sources {
-            self.voice_mut(voice)?.kind = VoiceKind::Source(source);
-        }
-        for (voice, history) in pending_histories {
-            self.voice_mut(voice)?.mix_history = history;
+            scratch.buses[index].trim();
         }
         self.engines
             .get_mut(engine.slot(), engine.generation())
             .expect("live engine")
             .rendered_frames = end;
-        Ok((device, events))
+        Ok((device, std::mem::take(&mut scratch.events)))
     }
 }
 

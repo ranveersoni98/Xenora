@@ -72,7 +72,7 @@
 //! (`ServicesState::last_read_ordinal`, advanced by a successful
 //! guest read of the carrying publication) reaches that
 //! publication's ordinal, or until a bounded timeout
-//! (`SCRIPTED_HOLD_MS` after the last scripted-down sample) —
+//! (`LATCHED_HOLD_MS` after the last scripted-down sample) —
 //! whichever comes first. A 192 ms synth pulse therefore cannot
 //! fall between once-per-frame title reads: it is held until the
 //! title actually reads it. Manual taps keep their separate fixed
@@ -119,7 +119,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
 use xenora_input::controller::element;
-use xenora_input::keyboard::{KeyboardConfig, KeyboardTranslator};
+use xenora_input::keyboard::{KeyboardConfig, KeyboardLayout, KeyboardTranslator};
 use xenora_loader::FramePresentation;
 use xenora_loader::ServicesState;
 use xenora_loader::services::XInputControllerState;
@@ -419,8 +419,8 @@ const TAP_HOLD_MS: u64 = 3_000;
 /// inside the window stays published up until the window completes
 /// (see [`ButtonTap::pending_retained_after_lift`]).
 const LIFT_BEFORE_PRESS_MS: u64 = 200;
-/// Outer bound on how long a scripted/synthetic-origin press stays
-/// published down after its last scripted-down sample while waiting
+/// Outer bound on how long a latched press (scripted, synthetic or
+/// keyboard-origin) stays published down after its last latched-down sample while waiting
 /// for the guest's read acknowledgement (see [`TapRetention`]). The
 /// acknowledgement normally releases the press within a few poll
 /// ticks of the guest's next read; this timeout only keeps a
@@ -429,7 +429,7 @@ const LIFT_BEFORE_PRESS_MS: u64 = 200;
 /// supercycle phases long (A pulses repeat every 4.8 s), so a title
 /// that polls only occasionally still gets its read inside the
 /// window unless the next pulse supersedes the latch first.
-const SCRIPTED_HOLD_MS: u64 = 10_000;
+const LATCHED_HOLD_MS: u64 = 10_000;
 
 /// Per-button tap-retention state for one published slot.
 #[derive(Clone, Copy, Debug, Default)]
@@ -449,28 +449,29 @@ struct ButtonTap {
     /// pending tap retention publishes down instead of dropping the
     /// press the guest never got to sample.
     pending_retained_after_lift: bool,
-    /// The current physical press included a scripted/synthetic
-    /// button on at least one sample. Scripted origin — not the
-    /// observed <150 ms tap duration — is what makes a press
-    /// retention-eligible past its nominal window (a 192 ms synth
-    /// pulse or an explicit 500 ms scheduled hold counts too).
-    press_was_scripted: bool,
-    /// Most recent sample that saw this button down with scripted
-    /// origin in the current episode; `None` when no scripted
+    /// The current physical press included a latched button
+    /// (scripted, synthetic or keyboard-origin) on at least one
+    /// sample. Latched origin — not the observed <150 ms tap duration
+    /// — is what makes a press retention-eligible past its nominal
+    /// window (a 192 ms synth pulse, an explicit 500 ms scheduled hold
+    /// or a keyboard tap all count).
+    press_was_latched: bool,
+    /// Most recent sample that saw this button down with latched
+    /// origin in the current episode; `None` when no latched
     /// episode is pending. The ack-wait deadline is measured from
     /// here, so a long nominal scheduled hold is not cut short by
     /// the timeout while its window is still open.
-    scripted_last_down_ms: Option<u64>,
+    latched_last_down_ms: Option<u64>,
     /// Ordinal of the first guest-facing down publication carrying
-    /// the current scripted episode, captured on the first tick
+    /// the current latched episode, captured on the first tick
     /// after that publication (the poll loop hands the retention
     /// the loader's `(current, last_read)` ordinal pair each tick).
     /// `0` means not yet captured — either the down publication has
     /// not happened (e.g. still inside a lift window, publishing
     /// up) or the slot was disconnected. The episode is
-    /// read-acknowledged once `last_read_ordinal >= scripted_ordinal`
+    /// read-acknowledged once `last_read_ordinal >= latched_ordinal`
     /// with a nonzero captured ordinal.
-    scripted_ordinal: u64,
+    latched_ordinal: u64,
 }
 
 /// Host-side tap retention over one slot's XInput button word.
@@ -486,43 +487,44 @@ struct ButtonTap {
 /// stays published up until the window completes, and only then does
 /// the interrupted tap's retention publish down again.
 ///
-/// Scripted/synthetic-origin presses (the `scripted_buttons` word of
-/// [`TapRetention::apply_with_scripted`], always a subset of the
+/// Latched presses (the `latched_buttons` word of
+/// [`TapRetention::apply_with_latched`], always a subset of the
 /// physical word) are retention-eligible regardless of observed
-/// duration — a 192 ms synth pulse or a 500 ms scheduled hold counts
-/// exactly like a sub-150 ms manual tap — but their retention is
+/// duration: scripted and synthetic presses, and keyboard presses
+/// published by the keyboard stand-in. A 192 ms synth pulse, a
+/// 500 ms scheduled hold or a keyboard tap counts exactly like a
+/// sub-150 ms manual tap, but their retention is
 /// acknowledgement-driven instead of purely timed: the press stays
 /// published down after its nominal window until the guest's read
 /// ack reaches the ordinal of the publication that first carried it
-/// down, or [`SCRIPTED_HOLD_MS`] elapses since the last
-/// scripted-down sample, whichever comes first. A press already
-/// read-acknowledged by its release publishes up immediately. The
-/// ordinal pair comes from the loader
-/// (`ServicesState::xinput_ordinals`); manual-only slots pass
-/// `(0, 0)` through [`TapRetention::apply`] and keep the fixed tap
-/// window above.
+/// down, or [`LATCHED_HOLD_MS`] elapses since the last latched-down
+/// sample, whichever comes first. A press already read-acknowledged
+/// by its release publishes up immediately. The ordinal pair comes
+/// from the loader (`ServicesState::xinput_ordinals`); manual-only
+/// slots pass `(0, 0)` through [`TapRetention::apply`] and keep the
+/// fixed tap window above.
 #[derive(Clone, Copy, Debug, Default)]
 struct TapRetention {
     buttons: [ButtonTap; 16],
 }
 
 impl TapRetention {
-    fn scripted_acked(state: &ButtonTap, last_read_ordinal: u64) -> bool {
-        state.scripted_ordinal != 0 && last_read_ordinal >= state.scripted_ordinal
+    fn latched_acked(state: &ButtonTap, last_read_ordinal: u64) -> bool {
+        state.latched_ordinal != 0 && last_read_ordinal >= state.latched_ordinal
     }
 
     #[allow(clippy::too_many_arguments)]
     fn apply_button(
         state: &mut ButtonTap,
         physical_down: bool,
-        scripted_down: bool,
+        latched_down: bool,
         now_ms: u64,
         current_ordinal: u64,
         last_read_ordinal: u64,
     ) -> bool {
-        if scripted_down {
-            state.scripted_last_down_ms = Some(now_ms);
-            state.press_was_scripted = true;
+        if latched_down {
+            state.latched_last_down_ms = Some(now_ms);
+            state.press_was_latched = true;
         }
         // Capture the carrying publication's ordinal on the first
         // tick after it published down: previous tick's guest-facing
@@ -534,13 +536,13 @@ impl TapRetention {
         let rising_edge = physical_down && state.down_since_ms.is_none();
         if !rising_edge
             && state.published_down
-            && state.scripted_last_down_ms.is_some()
-            && state.scripted_ordinal == 0
+            && state.latched_last_down_ms.is_some()
+            && state.latched_ordinal == 0
             && current_ordinal != 0
         {
-            state.scripted_ordinal = current_ordinal;
+            state.latched_ordinal = current_ordinal;
         }
-        let acked = Self::scripted_acked(state, last_read_ordinal);
+        let acked = Self::latched_acked(state, last_read_ordinal);
         if physical_down {
             state.last_down_ms = Some(now_ms);
             if let Some(lift_start) = state.lift_started_ms {
@@ -569,10 +571,10 @@ impl TapRetention {
                 // also ends any pending scripted episode the lift
                 // below supersedes — the manual down that follows
                 // the lift is itself guest-visible.
-                state.press_was_scripted = scripted_down;
-                state.scripted_ordinal = 0;
-                if !scripted_down {
-                    state.scripted_last_down_ms = None;
+                state.press_was_latched = latched_down;
+                state.latched_ordinal = 0;
+                if !latched_down {
+                    state.latched_last_down_ms = None;
                 }
                 if state.published_down {
                     state.lift_started_ms = Some(now_ms);
@@ -596,7 +598,7 @@ impl TapRetention {
                         // scripted-origin at any observed duration:
                         // its retention publishes down at lift
                         // completion instead of being lost.
-                        if (duration < TAP_MAX_DOWN_MS || state.press_was_scripted)
+                        if (duration < TAP_MAX_DOWN_MS || state.press_was_latched)
                             && state.last_down_ms.is_some()
                         {
                             state.pending_retained_after_lift = true;
@@ -627,8 +629,8 @@ impl TapRetention {
                 // acknowledged its down publication — then there is
                 // nothing left to latch for.
                 let eligible = state.last_down_ms.is_some()
-                    && !(state.press_was_scripted && acked)
-                    && (duration < TAP_MAX_DOWN_MS || state.press_was_scripted);
+                    && !(state.press_was_latched && acked)
+                    && (duration < TAP_MAX_DOWN_MS || state.press_was_latched);
                 if eligible {
                     state.retention_eligible = true;
                     state.published_down = true;
@@ -636,28 +638,28 @@ impl TapRetention {
                 }
                 state.retention_eligible = false;
                 state.published_down = false;
-                if acked || !state.press_was_scripted {
-                    state.scripted_last_down_ms = None;
-                    state.scripted_ordinal = 0;
-                    state.press_was_scripted = false;
+                if acked || !state.press_was_latched {
+                    state.latched_last_down_ms = None;
+                    state.latched_ordinal = 0;
+                    state.press_was_latched = false;
                 }
                 return false;
             }
             // Manual tap retention is the fixed TAP_HOLD_MS window.
             // A pending scripted episode extends retention until
             // the guest read-acks the carrying publication or
-            // SCRIPTED_HOLD_MS elapses since its last scripted-down
+            // LATCHED_HOLD_MS elapses since its last scripted-down
             // sample — the latch that keeps a short synth pulse
             // visible to a title polling once per (slow) frame.
-            let scripted_retained = !acked
+            let latched_retained = !acked
                 && state
-                    .scripted_last_down_ms
-                    .is_some_and(|last| now_ms.saturating_sub(last) < SCRIPTED_HOLD_MS);
+                    .latched_last_down_ms
+                    .is_some_and(|last| now_ms.saturating_sub(last) < LATCHED_HOLD_MS);
             // An acked scripted episode releases under both
             // clauses: the guest already holds the down
             // publication, so the blind tap window must not keep
             // it published after the ack either.
-            let retained = scripted_retained
+            let retained = latched_retained
                 || (!acked
                     && state.retention_eligible
                     && state
@@ -672,9 +674,9 @@ impl TapRetention {
                 // Episode over (acked, timed out, or never
                 // scripted): clear the latch so the next press
                 // starts uncaptured.
-                state.scripted_last_down_ms = None;
-                state.scripted_ordinal = 0;
-                state.press_was_scripted = false;
+                state.latched_last_down_ms = None;
+                state.latched_ordinal = 0;
+                state.press_was_latched = false;
             }
             retained
         }
@@ -685,10 +687,10 @@ impl TapRetention {
     /// scripted-origin buttons and no read-ack information: manual
     /// taps only.
     fn apply(&mut self, physical_buttons: u16, now_ms: u64) -> u16 {
-        self.apply_with_scripted(physical_buttons, 0, now_ms, 0, 0)
+        self.apply_with_latched(physical_buttons, 0, now_ms, 0, 0)
     }
 
-    /// As [`TapRetention::apply`], but `scripted_buttons` names the
+    /// As [`TapRetention::apply`], but `latched_buttons` names the
     /// subset of `physical_buttons` that is down with
     /// scheduled/synthetic origin this tick, and
     /// `(current_ordinal, last_read_ordinal)` is the loader's
@@ -696,11 +698,11 @@ impl TapRetention {
     /// `ServicesState::xinput_ordinals`), sampled before this tick's
     /// publication. Scripted-origin presses are retained until the
     /// ack reaches the carrying publication's ordinal or
-    /// [`SCRIPTED_HOLD_MS`] elapses; see the type docs.
-    fn apply_with_scripted(
+    /// [`LATCHED_HOLD_MS`] elapses; see the type docs.
+    fn apply_with_latched(
         &mut self,
         physical_buttons: u16,
-        scripted_buttons: u16,
+        latched_buttons: u16,
         now_ms: u64,
         current_ordinal: u64,
         last_read_ordinal: u64,
@@ -711,7 +713,7 @@ impl TapRetention {
             if Self::apply_button(
                 state,
                 physical_buttons & mask != 0,
-                scripted_buttons & mask != 0,
+                latched_buttons & mask != 0,
                 now_ms,
                 current_ordinal,
                 last_read_ordinal,
@@ -735,21 +737,21 @@ fn retained_snapshot(
 }
 
 /// As [`retained_snapshot`], for the slot-0 publication that carries
-/// scripted buttons: `scripted_buttons` is the scheduled/synthetic
+/// scripted buttons: `latched_buttons` is the scheduled/synthetic
 /// subset of the snapshot's button word this tick and
 /// `(current_ordinal, last_read_ordinal)` is the publishing slot's
 /// loader read-ack pair, sampled before this tick's publication.
-fn retained_snapshot_scripted(
+fn retained_snapshot_latched(
     retention: &mut TapRetention,
     mut state: XInputControllerState,
-    scripted_buttons: u16,
+    latched_buttons: u16,
     now_ms: u64,
     current_ordinal: u64,
     last_read_ordinal: u64,
 ) -> XInputControllerState {
-    state.buttons = retention.apply_with_scripted(
+    state.buttons = retention.apply_with_latched(
         state.buttons,
-        scripted_buttons,
+        latched_buttons,
         now_ms,
         current_ordinal,
         last_read_ordinal,
@@ -766,17 +768,17 @@ fn retained_snapshot_scripted(
 /// is the slot's loader read-ack pair, sampled before publication.
 fn off_mode_scripted_snapshot(
     retention: &mut TapRetention,
-    scripted_buttons: u16,
+    latched_buttons: u16,
     now_ms: u64,
     current_ordinal: u64,
     last_read_ordinal: u64,
 ) -> XInputControllerState {
     let mut state = XInputControllerState::default();
-    state.buttons = scripted_buttons;
-    retained_snapshot_scripted(
+    state.buttons = latched_buttons;
+    retained_snapshot_latched(
         retention,
         state,
-        scripted_buttons,
+        latched_buttons,
         now_ms,
         current_ordinal,
         last_read_ordinal,
@@ -784,30 +786,33 @@ fn off_mode_scripted_snapshot(
 }
 
 /// The full latched keyboard snapshot for `auto` slot 0 when no
-/// physical pad is present, consuming the latched-keys snapshot
-/// exactly once per call.
+/// physical pad is present, and the button word the caller should hand
+/// tap retention as read-ack-latched; the latched-keys snapshot is
+/// consumed exactly once per call.
 ///
 /// The present-window loop already records physical keys whenever a
 /// controller was requested, but only `keyboard` mode consumed them,
 /// so in the default `auto` mode keyboard input never reached the
 /// guest and a picker waiting for an accept press was stuck on a
 /// pad-less machine. The fallback therefore forwards the whole
-/// latched snapshot (per [`pressed_keys_to_xinput`]: Enter/Space/
-/// KP-Enter = A, ANSI_Y = Y, arrows = D-pad, Esc = Start, Tab = Back,
-/// Delete = B, ANSI_X = X, shoulders, thumb clicks, triggers and
-/// WASD/IJKL sticks), merged into slot 0 before tap retention, so a
-/// tap released between polls publishes one down sample and
-/// retention holds it like any other tap. The latch is drained on
-/// every call even when a pad is present (returning a neutral
-/// snapshot then, which the caller discards), so a tap made while a
-/// pad was connected cannot leak onto slot 0 later when the pad
-/// unplugs; still-held keys keep publishing via the held set.
-fn auto_fallback_keyboard_state(shared: &SharedState, pad_present: bool) -> XInputControllerState {
+/// latched snapshot (per [`pressed_keys_to_xinput`]: the PC profile's
+/// key table, see `xenora_input::keyboard`), merged into slot 0 before
+/// tap retention, so a tap released between polls publishes one down
+/// sample and retention holds it until the guest reads it. The latch
+/// is drained on every call even when a pad is present (returning a
+/// neutral snapshot and a zero button word then, which the caller
+/// discards), so a tap made while a pad was connected cannot leak onto
+/// slot 0 later when the pad unplugs; still-held keys keep publishing
+/// via the held set.
+fn auto_fallback_keyboard_state(
+    shared: &SharedState,
+    pad_present: bool,
+) -> (XInputControllerState, u16) {
     let snapshot = shared.keyboard_xinput_state_latched_direct();
     if pad_present {
-        XInputControllerState::default()
+        (XInputControllerState::default(), 0)
     } else {
-        snapshot
+        (snapshot, snapshot.buttons)
     }
 }
 
@@ -1255,7 +1260,7 @@ pub fn scripted_input_requested_from_env() -> bool {
 /// [`TAP_MAX_DOWN_MS`] (150 ms), so a default scheduled press is
 /// also a manual-shaped tap; either way its published press is
 /// latched after the window (see [`TapRetention`]) until the guest
-/// read-acks it or [`SCRIPTED_HOLD_MS`] elapses. An explicit hold
+/// read-acks it or [`LATCHED_HOLD_MS`] elapses. An explicit hold
 /// keeps its literal nominal window — and is latched the same way
 /// afterward at any duration.
 const SCHEDULED_KEY_DEFAULT_HOLD_MS: u64 = 120;
@@ -1316,25 +1321,39 @@ fn key_name_to_buttons(name: &str) -> Option<u16> {
         .flat_map(char::to_lowercase)
         .collect();
     Some(match normalized.as_str() {
-        "enter" | "return" | "a" | "south" | "buttona" | "accept" => buttons::A,
+        "enter" | "return" | "a" | "south" | "buttona" | "accept" | "sprint" | "confirm"
+        | "handbrake" => buttons::A,
         "space" => buttons::A,
-        "esc" | "escape" | "start" | "menu" => buttons::START,
-        "tab" | "back" | "view" => buttons::BACK,
-        "backspace" | "delete" | "del" | "b" | "east" | "buttonb" | "cancel" => buttons::B,
-        "x" | "west" | "buttonx" => buttons::X,
-        "y" | "north" | "buttony" => buttons::Y,
+        "esc" | "escape" | "start" | "menu" | "pause" => buttons::START,
+        "tab" | "back" | "view" | "map" => buttons::BACK,
+        "backspace" | "delete" | "del" | "b" | "east" | "buttonb" | "cancel" | "reload" => {
+            buttons::B
+        }
+        "x" | "west" | "buttonx" | "jump" | "melee" => buttons::X,
+        "y" | "north" | "buttony" | "entervehicle" => buttons::Y,
         "up" | "uparrow" | "arrowup" | "dpadup" => buttons::DPAD_UP,
         "down" | "downarrow" | "arrowdown" | "dpaddown" => buttons::DPAD_DOWN,
         "left" | "leftarrow" | "arrowleft" | "dpadleft" => buttons::DPAD_LEFT,
-        "right" | "rightarrow" | "arrowright" | "dpadright" => buttons::DPAD_RIGHT,
-        "leftshoulder" | "lb" | "l1" => buttons::LEFT_SHOULDER,
-        "rightshoulder" | "rb" | "r1" => buttons::RIGHT_SHOULDER,
-        "leftthumb" | "leftthumbstick" | "leftstickclick" | "leftthumbstickclick" | "l3" => {
-            buttons::LEFT_THUMB
-        }
-        "rightthumb" | "rightthumbstick" | "rightstickclick" | "rightthumbstickclick" | "r3" => {
-            buttons::RIGHT_THUMB
-        }
+        "right" | "rightarrow" | "arrowright" | "dpadright" | "interact" => buttons::DPAD_RIGHT,
+        "leftshoulder" | "lb" | "l1" | "weaponwheel" | "wheel" => buttons::LEFT_SHOULDER,
+        "rightshoulder" | "rb" | "r1" | "cover" => buttons::RIGHT_SHOULDER,
+        "leftthumb"
+        | "leftthumbstick"
+        | "leftstickclick"
+        | "leftthumbstickclick"
+        | "l3"
+        | "leftstick"
+        | "crouch"
+        | "shift" => buttons::LEFT_THUMB,
+        "rightthumb"
+        | "rightthumbstick"
+        | "rightstickclick"
+        | "rightthumbstickclick"
+        | "r3"
+        | "rightstick"
+        | "lookbehind" => buttons::RIGHT_THUMB,
+        // Focus presses both sticks; the result is still one button word.
+        "focus" | "capslock" => buttons::LEFT_THUMB | buttons::RIGHT_THUMB,
         "guide" | "guidebutton" | "home" => buttons::GUIDE,
         _ => return None,
     })
@@ -1563,17 +1582,50 @@ struct SharedInner {
     /// `pressed_keys` at poll time; latching it on key-down lets the
     /// next poll publish it once (see `pressed_keys_latched`).
     latched_keys: BTreeSet<u16>,
+    /// The active keyboard table and one translator reused by every
+    /// latched snapshot: the bindings are grouped by key once, at
+    /// startup, instead of on every 8 ms poll.
+    keyboard_config: KeyboardConfig,
+    translator: KeyboardTranslator,
 }
 
 impl SharedState {
     pub fn new() -> Self {
+        let keyboard_config = KeyboardConfig::default();
+        let translator = KeyboardTranslator::new(keyboard_config.clone());
         Self {
             inner: Mutex::new(SharedInner {
                 pads: Vec::new(),
                 key_edges: VecDeque::new(),
                 pressed_keys: BTreeSet::new(),
                 latched_keys: BTreeSet::new(),
+                keyboard_config,
+                translator,
             }),
+        }
+    }
+
+    /// Selects the keyboard table used by every later latched snapshot
+    /// (see [`KeyboardLayout`]). Called once when the poll thread starts;
+    /// the translator's bindings are re-grouped only here.
+    pub fn set_keymap(&self, layout: KeyboardLayout) {
+        let mut inner = self.lock();
+        if inner.keyboard_config == KeyboardConfig::for_layout(layout) {
+            return;
+        }
+        inner.keyboard_config = KeyboardConfig::for_layout(layout);
+        inner.translator = KeyboardTranslator::new(inner.keyboard_config.clone());
+    }
+
+    /// The keyboard table currently in use.
+    pub fn keymap(&self) -> KeyboardLayout {
+        let inner = self.lock();
+        if inner.keyboard_config == KeyboardConfig::for_layout(KeyboardLayout::Legacy) {
+            KeyboardLayout::Legacy
+        } else if inner.keyboard_config == KeyboardConfig::for_layout(KeyboardLayout::Xbox) {
+            KeyboardLayout::Xbox
+        } else {
+            KeyboardLayout::Pc
         }
     }
 
@@ -1672,11 +1724,22 @@ impl SharedState {
     pub fn keyboard_xinput_state_latched_direct(&self) -> XInputControllerState {
         let mut inner = self.lock();
         let latched = std::mem::take(&mut inner.latched_keys);
-        let mut translator = KeyboardTranslator::new(KeyboardConfig::default());
-        for &key in inner.pressed_keys.union(&latched) {
+        // Split the guard's fields so the key-set borrow and the
+        // translator borrow are disjoint (a guard as a whole cannot be
+        // borrowed both ways).
+        let SharedInner {
+            pressed_keys,
+            translator,
+            ..
+        } = &mut *inner;
+        // Reuse the one translator: clear the previous tick's held keys,
+        // then feed this tick's union. No key vector, no per-tick
+        // re-grouping of the bindings.
+        translator.release_all();
+        for &key in pressed_keys.union(&latched) {
             translator.key_down(key, 0);
         }
-        translator_to_xinput(&translator)
+        translator_to_xinput(translator)
     }
 
     /// Number of pads in the latest snapshot.
@@ -1718,6 +1781,17 @@ pub fn start(
     mode: ControllerMode,
 ) -> ControllerPoll {
     let stop = Arc::new(AtomicBool::new(false));
+    // One read of XENORA_KEYMAP for the run; the shared translator groups
+    // the selected table once here instead of on every poll.
+    let layout = KeyboardLayout::from_env();
+    shared.set_keymap(layout);
+    if layout != KeyboardLayout::default() {
+        eprintln!(
+            "[controller] keyboard layout: {} ({} selected)",
+            layout.name(),
+            xenora_input::keyboard::KEYMAP_ENV_VAR
+        );
+    }
     if mode == ControllerMode::Keyboard {
         eprintln!(
             "[controller] keyboard mode: physical keyboard publishes to guest XInput slot 0 \
@@ -1887,7 +1961,7 @@ fn poll_loop(
                     // title through the fallback pad. The scripted mask
                     // is handed to retention separately so those presses
                     // latch until the guest read-acks them (see
-                    // `TapRetention::apply_with_scripted`).
+                    // `TapRetention::apply_with_latched`).
                     let snapshot = if slot == 0 {
                         let pad_snapshot = pads.get(0).map(raw_to_xinput);
                         let mut physical = pad_snapshot.unwrap_or_default();
@@ -1896,7 +1970,7 @@ fn poll_loop(
                         // latched keyboard snapshot, drained every
                         // tick, published only while no pad is
                         // present (a pad snapshot wins untouched).
-                        let keyboard_fallback =
+                        let (keyboard_fallback, keyboard_buttons) =
                             auto_fallback_keyboard_state(&shared, !pads.is_empty());
                         if pads.is_empty() {
                             physical = keyboard_fallback;
@@ -1922,13 +1996,17 @@ fn poll_loop(
                         }
                         let menu_merged = if pad_buttons == 0 { menu_buttons } else { 0 };
                         let synth_buttons = timed_buttons | menu_merged;
-                        let scripted_buttons = scheduled_buttons | synth_buttons;
-                        physical.buttons |= scripted_buttons;
+                        // Keyboard presses join the read-ack-latched set:
+                        // a held key is physical anyway, but a tap released
+                        // between polls stays down until the guest reads it
+                        // instead of for a blind fixed window.
+                        let latched_buttons = scheduled_buttons | synth_buttons | keyboard_buttons;
+                        physical.buttons |= scheduled_buttons | synth_buttons;
                         let (current_ordinal, last_read_ordinal) = state.xinput_ordinals(0);
-                        Some(retained_snapshot_scripted(
+                        Some(retained_snapshot_latched(
                             &mut auto_tap_retention[0],
                             physical,
-                            scripted_buttons,
+                            latched_buttons,
                             now_ms,
                             current_ordinal,
                             last_read_ordinal,
@@ -1968,6 +2046,10 @@ fn poll_loop(
                     // tap retention, so they obey the same lift windows
                     // as a physical re-press instead of bypassing them.
                     let mut physical = shared.keyboard_xinput_state_latched_direct();
+                    // The keyboard's own presses are read-ack-latched too
+                    // (see `TapRetention`): a tap shorter than one poll
+                    // window is not lost, and an acked press lifts at once.
+                    let keyboard_buttons = physical.buttons;
                     if synth_press {
                         synth_tick = synth_tick.wrapping_add(1);
                     }
@@ -1982,13 +2064,13 @@ fn poll_loop(
                         );
                     }
                     let synth_buttons = timed_buttons | menu_buttons;
-                    let scripted_buttons = scheduled_buttons | synth_buttons;
-                    physical.buttons |= scripted_buttons;
+                    let latched_buttons = scheduled_buttons | synth_buttons | keyboard_buttons;
+                    physical.buttons |= scheduled_buttons | synth_buttons;
                     let (current_ordinal, last_read_ordinal) = state.xinput_ordinals(0);
-                    let snapshot = retained_snapshot_scripted(
+                    let snapshot = retained_snapshot_latched(
                         &mut keyboard_tap_retention,
                         physical,
-                        scripted_buttons,
+                        latched_buttons,
                         now_ms,
                         current_ordinal,
                         last_read_ordinal,
@@ -2018,11 +2100,11 @@ fn poll_loop(
                             "[controller] synthetic {label} pulse (XENORA_SYNTH_START_PRESS=1)"
                         );
                     }
-                    let scripted_buttons = scheduled_buttons | timed_buttons | menu_buttons;
+                    let latched_buttons = scheduled_buttons | timed_buttons | menu_buttons;
                     let (current_ordinal, last_read_ordinal) = state.xinput_ordinals(0);
                     let snapshot = off_mode_scripted_snapshot(
                         &mut off_tap_retention,
-                        scripted_buttons,
+                        latched_buttons,
                         now_ms,
                         current_ordinal,
                         last_read_ordinal,
@@ -2502,6 +2584,10 @@ mod tests {
         );
         assert_eq!(
             pressed_keys_to_xinput(&[keycode::TAB]).buttons,
+            buttons::LEFT_SHOULDER
+        );
+        assert_eq!(
+            pressed_keys_to_xinput(&[keycode::ANSI_M]).buttons,
             buttons::BACK
         );
 
@@ -2526,7 +2612,12 @@ mod tests {
         let cancelled = pressed_keys_to_xinput(&[keycode::ANSI_W, keycode::ANSI_S]);
         assert_eq!((cancelled.left_x, cancelled.left_y), (0, 0));
 
-        // Face buttons, shoulders, stick clicks, Back and full triggers.
+        // The PC profile's button table: B is jump (X), F and E enter a
+        // vehicle (Y), Tab is the weapon wheel (LB), Q is cover (RB), M
+        // is the view (Back), X and Caps Lock press both sticks (focus),
+        // the Shift keys crouch (L3), N looks behind (R3), Z aims (LT),
+        // Y is d-pad right, H is headlights (X) and V pushes the sticks
+        // towards each other (spin). C is unbound in this profile.
         let rest = pressed_keys_to_xinput(&[
             keycode::ESCAPE,
             keycode::DELETE,
@@ -2541,41 +2632,36 @@ mod tests {
             keycode::ANSI_H,
             keycode::ANSI_Z,
             keycode::ANSI_C,
+            keycode::TAB,
+            keycode::ANSI_M,
         ]);
         assert_eq!(
             rest.buttons,
             buttons::START
                 | buttons::B
-                | buttons::X
                 | buttons::Y
-                | buttons::LEFT_SHOULDER
                 | buttons::RIGHT_SHOULDER
-                | buttons::BACK
                 | buttons::LEFT_THUMB
                 | buttons::RIGHT_THUMB
+                | buttons::DPAD_RIGHT
+                | buttons::X
+                | buttons::LEFT_SHOULDER
+                | buttons::BACK
         );
-        assert_eq!((rest.left_trigger, rest.right_trigger), (255, 255));
-        // No right-stick keys are held in this set (IJKL below), and
-        // Guide is never bound.
-        assert_eq!((rest.right_x, rest.right_y), (0, 0));
+        assert_eq!((rest.left_trigger, rest.right_trigger), (255, 0));
+        // V is the only stick key held here: left fully right, right
+        // fully left. Guide is never bound.
+        assert_eq!((rest.left_x, rest.right_x), (32767, -32768));
         assert_eq!(rest.buttons & buttons::GUIDE, 0);
 
-        // IJKL drives the right stick; F/H alone are the thumb clicks.
+        // IJKL drives the right stick.
         let right_up = pressed_keys_to_xinput(&[keycode::ANSI_I]);
         assert_eq!((right_up.right_x, right_up.right_y), (0, 32767));
-        assert_eq!(
-            pressed_keys_to_xinput(&[keycode::ANSI_F]).buttons,
-            buttons::LEFT_THUMB
-        );
-        assert_eq!(
-            pressed_keys_to_xinput(&[keycode::ANSI_H]).buttons,
-            buttons::RIGHT_THUMB
-        );
 
-        // Unbound keys (keycode 0x0B is physical B) and repeats change
+        // Unbound keys (keycode 0x2A is backslash) and repeats change
         // nothing.
         assert_eq!(
-            pressed_keys_to_xinput(&[0x0B, 0x0B]),
+            pressed_keys_to_xinput(&[0x2A, 0x2A]),
             pressed_keys_to_xinput(&[])
         );
         assert_eq!(
@@ -2596,19 +2682,19 @@ mod tests {
         shared.record_key(keycode::RETURN, true);
         shared.record_key(keycode::SPACE, true);
         // A repeat key-down is a no-op, and key-up releases only its
-        // key. The extra held key is 0x0B (physical B), which is
+        // key. The extra held key is 0x2A (backslash), which is
         // unbound, so the guest snapshot stays A-only while it is held.
         shared.record_key(keycode::RETURN, true);
-        shared.record_key(0x0B, true);
+        shared.record_key(0x2A, true);
         assert_eq!(
             shared.pressed_keys(),
-            vec![0x0B, keycode::RETURN, keycode::SPACE]
+            vec![keycode::RETURN, 0x2A, keycode::SPACE]
         );
         assert_eq!(shared.keyboard_xinput_state().buttons, buttons::A);
 
         shared.record_key(keycode::RETURN, false);
         shared.record_key(keycode::SPACE, false);
-        assert_eq!(shared.pressed_keys(), vec![0x0B]);
+        assert_eq!(shared.pressed_keys(), vec![0x2A]);
         assert_eq!(shared.keyboard_xinput_state().buttons, 0);
     }
 
@@ -2651,11 +2737,11 @@ mod tests {
         shared.record_key(keycode::RETURN, true);
         shared.record_key(keycode::RETURN, false);
         assert_eq!(
-            auto_fallback_keyboard_state(&shared, false).buttons,
+            auto_fallback_keyboard_state(&shared, false).0.buttons,
             buttons::A
         );
         assert_eq!(
-            auto_fallback_keyboard_state(&shared, false),
+            auto_fallback_keyboard_state(&shared, false).0,
             XInputControllerState::default()
         );
 
@@ -2664,18 +2750,18 @@ mod tests {
         // not as an A press of its own.
         shared.record_key(keycode::KP_ENTER, true);
         shared.record_key(keycode::ANSI_W, true);
-        let held = auto_fallback_keyboard_state(&shared, false);
+        let held = auto_fallback_keyboard_state(&shared, false).0;
         assert_eq!(held.buttons, buttons::A);
         assert_eq!((held.left_x, held.left_y), (0, 32767));
         assert_eq!(
-            auto_fallback_keyboard_state(&shared, false).buttons,
+            auto_fallback_keyboard_state(&shared, false).0.buttons,
             buttons::A
         );
         shared.record_key(keycode::KP_ENTER, false);
         shared.record_key(keycode::ANSI_W, false);
         // Latch already consumed above and nothing held: no stale A.
         assert_eq!(
-            auto_fallback_keyboard_state(&shared, false),
+            auto_fallback_keyboard_state(&shared, false).0,
             XInputControllerState::default()
         );
 
@@ -2684,44 +2770,45 @@ mod tests {
         shared.record_key(keycode::SPACE, true);
         shared.record_key(keycode::SPACE, false);
         assert_eq!(
-            auto_fallback_keyboard_state(&shared, true),
+            auto_fallback_keyboard_state(&shared, true).0,
             XInputControllerState::default()
         );
         assert_eq!(
-            auto_fallback_keyboard_state(&shared, false),
+            auto_fallback_keyboard_state(&shared, false).0,
             XInputControllerState::default()
         );
 
-        // Pad-less `auto`: the physical Y key (switch-account on the
-        // picker) reaches slot 0 as Y, tap once and held every tick.
-        shared.record_key(keycode::ANSI_Y, true);
-        shared.record_key(keycode::ANSI_Y, false);
+        // Pad-less `auto`: the physical F key (enter vehicle in the PC
+        // profile) reaches slot 0 as Y, tap once and held every tick.
+        shared.record_key(keycode::ANSI_F, true);
+        shared.record_key(keycode::ANSI_F, false);
         assert_eq!(
-            auto_fallback_keyboard_state(&shared, false).buttons,
+            auto_fallback_keyboard_state(&shared, false).0.buttons,
             buttons::Y
         );
         assert_eq!(
-            auto_fallback_keyboard_state(&shared, false),
+            auto_fallback_keyboard_state(&shared, false).0,
             XInputControllerState::default()
         );
-        shared.record_key(keycode::ANSI_Y, true);
+        shared.record_key(keycode::ANSI_F, true);
         assert_eq!(
-            auto_fallback_keyboard_state(&shared, false).buttons,
+            auto_fallback_keyboard_state(&shared, false).0.buttons,
             buttons::Y
         );
         assert_eq!(
-            auto_fallback_keyboard_state(&shared, false).buttons,
+            auto_fallback_keyboard_state(&shared, false).0.buttons,
             buttons::Y
         );
-        shared.record_key(keycode::ANSI_Y, false);
+        shared.record_key(keycode::ANSI_F, false);
         assert_eq!(
-            auto_fallback_keyboard_state(&shared, false),
+            auto_fallback_keyboard_state(&shared, false).0,
             XInputControllerState::default()
         );
 
         // The rest of the mapped buttons also reach a pad-less guest:
-        // arrows = D-pad, Esc = Start, Tab = Back, Delete = B,
-        // ANSI_X = X, Q = left shoulder, Z = full left trigger.
+        // arrows = D-pad, Esc = Start, Tab = weapon wheel (LB),
+        // Delete = B, X and Caps Lock = focus (both sticks), Q = cover
+        // (RB), Z = full left trigger.
         for key in [
             keycode::UP_ARROW,
             keycode::ESCAPE,
@@ -2733,15 +2820,16 @@ mod tests {
         ] {
             shared.record_key(key, true);
         }
-        let rest = auto_fallback_keyboard_state(&shared, false);
+        let rest = auto_fallback_keyboard_state(&shared, false).0;
         assert_eq!(
             rest.buttons,
             buttons::DPAD_UP
                 | buttons::START
-                | buttons::BACK
-                | buttons::B
-                | buttons::X
                 | buttons::LEFT_SHOULDER
+                | buttons::B
+                | buttons::LEFT_THUMB
+                | buttons::RIGHT_THUMB
+                | buttons::RIGHT_SHOULDER
         );
         assert_eq!(rest.left_trigger, 255);
         for key in [
@@ -2756,7 +2844,7 @@ mod tests {
             shared.record_key(key, false);
         }
         assert_eq!(
-            auto_fallback_keyboard_state(&shared, false),
+            auto_fallback_keyboard_state(&shared, false).0,
             XInputControllerState::default()
         );
     }
@@ -3221,26 +3309,26 @@ mod tests {
         // the read ack reaches the carrying publication (ordinal 1).
         let mut retention = TapRetention::default();
         assert_eq!(
-            retention.apply_with_scripted(buttons::A, buttons::A, 0, 0, 0),
+            retention.apply_with_latched(buttons::A, buttons::A, 0, 0, 0),
             buttons::A
         );
         for tick in (8..192).step_by(8) {
             assert_eq!(
-                retention.apply_with_scripted(buttons::A, buttons::A, tick, 1, 0),
+                retention.apply_with_latched(buttons::A, buttons::A, tick, 1, 0),
                 buttons::A,
                 "tick={tick}"
             );
         }
         // Nominal release at 192 ms, still unacked: latched down.
-        assert_eq!(retention.apply_with_scripted(0, 0, 192, 1, 0), buttons::A);
+        assert_eq!(retention.apply_with_latched(0, 0, 192, 1, 0), buttons::A);
         assert_eq!(
-            retention.apply_with_scripted(0, 0, 4_000, 1, 0),
+            retention.apply_with_latched(0, 0, 4_000, 1, 0),
             buttons::A,
             "past the manual TAP_HOLD window, still waiting for the ack"
         );
         // The guest reads the carrying publication: next tick is up.
-        assert_eq!(retention.apply_with_scripted(0, 0, 4_008, 1, 1), 0);
-        assert_eq!(retention.apply_with_scripted(0, 0, 5_000, 2, 1), 0);
+        assert_eq!(retention.apply_with_latched(0, 0, 4_008, 1, 1), 0);
+        assert_eq!(retention.apply_with_latched(0, 0, 5_000, 2, 1), 0);
     }
 
     #[test]
@@ -3248,11 +3336,11 @@ mod tests {
         use xenora_input::buttons;
         let mut retention = TapRetention::default();
         assert_eq!(
-            retention.apply_with_scripted(buttons::A, buttons::A, 0, 0, 0),
+            retention.apply_with_latched(buttons::A, buttons::A, 0, 0, 0),
             buttons::A
         );
         assert_eq!(
-            retention.apply_with_scripted(buttons::A, buttons::A, 8, 1, 0),
+            retention.apply_with_latched(buttons::A, buttons::A, 8, 1, 0),
             buttons::A
         );
         // Guest reads the down publication during the nominal
@@ -3260,11 +3348,11 @@ mod tests {
         // down, but its release is an immediate up — no latch, and
         // (for a longer pulse) no blind tap window either.
         assert_eq!(
-            retention.apply_with_scripted(buttons::A, buttons::A, 184, 1, 1),
+            retention.apply_with_latched(buttons::A, buttons::A, 184, 1, 1),
             buttons::A
         );
-        assert_eq!(retention.apply_with_scripted(0, 0, 192, 1, 1), 0);
-        assert_eq!(retention.apply_with_scripted(0, 0, 200, 2, 1), 0);
+        assert_eq!(retention.apply_with_latched(0, 0, 192, 1, 1), 0);
+        assert_eq!(retention.apply_with_latched(0, 0, 200, 2, 1), 0);
     }
 
     #[test]
@@ -3272,21 +3360,18 @@ mod tests {
         use xenora_input::buttons;
         let mut retention = TapRetention::default();
         assert_eq!(
-            retention.apply_with_scripted(buttons::A, buttons::A, 0, 0, 0),
+            retention.apply_with_latched(buttons::A, buttons::A, 0, 0, 0),
             buttons::A
         );
         assert_eq!(
-            retention.apply_with_scripted(buttons::A, buttons::A, 8, 1, 0),
+            retention.apply_with_latched(buttons::A, buttons::A, 8, 1, 0),
             buttons::A
         );
-        assert_eq!(retention.apply_with_scripted(0, 0, 16, 1, 0), buttons::A);
+        assert_eq!(retention.apply_with_latched(0, 0, 16, 1, 0), buttons::A);
         // Last scripted-down sample was 8 ms; the latch deadline is
-        // SCRIPTED_HOLD_MS (10 s) after it, never-read included.
-        assert_eq!(
-            retention.apply_with_scripted(0, 0, 10_007, 1, 0),
-            buttons::A
-        );
-        assert_eq!(retention.apply_with_scripted(0, 0, 10_008, 1, 0), 0);
+        // LATCHED_HOLD_MS (10 s) after it, never-read included.
+        assert_eq!(retention.apply_with_latched(0, 0, 10_007, 1, 0), buttons::A);
+        assert_eq!(retention.apply_with_latched(0, 0, 10_008, 1, 0), 0);
     }
 
     #[test]
@@ -3300,14 +3385,14 @@ mod tests {
         for tick in (0..500).step_by(8) {
             let current = if tick == 0 { 0 } else { 1 };
             assert_eq!(
-                retention.apply_with_scripted(buttons::A, buttons::A, tick, current, 0),
+                retention.apply_with_latched(buttons::A, buttons::A, tick, current, 0),
                 buttons::A,
                 "tick={tick}"
             );
         }
-        assert_eq!(retention.apply_with_scripted(0, 0, 504, 1, 0), buttons::A);
-        assert_eq!(retention.apply_with_scripted(0, 0, 1_000, 1, 0), buttons::A);
-        assert_eq!(retention.apply_with_scripted(0, 0, 1_008, 1, 1), 0);
+        assert_eq!(retention.apply_with_latched(0, 0, 504, 1, 0), buttons::A);
+        assert_eq!(retention.apply_with_latched(0, 0, 1_000, 1, 0), buttons::A);
+        assert_eq!(retention.apply_with_latched(0, 0, 1_008, 1, 1), 0);
     }
 
     #[test]
@@ -3318,14 +3403,14 @@ mod tests {
         // even while unacked.
         let mut retention = TapRetention::default();
         assert_eq!(
-            retention.apply_with_scripted(buttons::A, 0, 0, 0, 0),
+            retention.apply_with_latched(buttons::A, 0, 0, 0, 0),
             buttons::A
         );
         assert_eq!(
-            retention.apply_with_scripted(buttons::A, 0, 8, 1, 0),
+            retention.apply_with_latched(buttons::A, 0, 8, 1, 0),
             buttons::A
         );
-        assert_eq!(retention.apply_with_scripted(0, 0, 192, 1, 0), 0);
+        assert_eq!(retention.apply_with_latched(0, 0, 192, 1, 0), 0);
     }
 
     #[test]
@@ -3340,26 +3425,26 @@ mod tests {
         // during the lift: scripted origin makes it
         // pending-retained even though it is over the tap bound.
         assert_eq!(
-            retention.apply_with_scripted(buttons::A, buttons::A, 200, 1, 0),
+            retention.apply_with_latched(buttons::A, buttons::A, 200, 1, 0),
             0,
             "re-press lifts first"
         );
         assert_eq!(
-            retention.apply_with_scripted(buttons::A, buttons::A, 384, 2, 0),
+            retention.apply_with_latched(buttons::A, buttons::A, 384, 2, 0),
             0
         );
-        assert_eq!(retention.apply_with_scripted(0, 0, 392, 2, 0), 0);
-        assert_eq!(retention.apply_with_scripted(0, 0, 399, 2, 0), 0);
+        assert_eq!(retention.apply_with_latched(0, 0, 392, 2, 0), 0);
+        assert_eq!(retention.apply_with_latched(0, 0, 399, 2, 0), 0);
         // Lift completes: the pending scripted press publishes down
         // (ordinal 3) and then latches until its ack.
-        assert_eq!(retention.apply_with_scripted(0, 0, 400, 2, 0), buttons::A);
+        assert_eq!(retention.apply_with_latched(0, 0, 400, 2, 0), buttons::A);
         assert_eq!(
-            retention.apply_with_scripted(0, 0, 408, 3, 0),
+            retention.apply_with_latched(0, 0, 408, 3, 0),
             buttons::A,
             "captured ordinal 3, unacked"
         );
-        assert_eq!(retention.apply_with_scripted(0, 0, 1_000, 3, 0), buttons::A);
-        assert_eq!(retention.apply_with_scripted(0, 0, 1_008, 3, 3), 0);
+        assert_eq!(retention.apply_with_latched(0, 0, 1_000, 3, 0), buttons::A);
+        assert_eq!(retention.apply_with_latched(0, 0, 1_008, 3, 3), 0);
     }
 
     #[test]

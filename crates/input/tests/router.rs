@@ -347,7 +347,8 @@ fn explicit_assignment_routes_sources_to_chosen_slots() {
         "slot 4 does not exist"
     );
     // PAD_A is assigned but not connected yet.
-    input.key_down(keycode::ANSI_X, 0);
+    // ANSI_B is the jump key, which presses X in the default PC layout.
+    input.key_down(keycode::ANSI_B, 0);
     assert_eq!(input.output(0), [None, None, Some(pad(buttons::X)), None]);
     input.connect_device(PAD_A);
     input.connect_device(PAD_B);

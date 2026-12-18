@@ -75,27 +75,31 @@ fn starts_neutral() {
 }
 
 #[test]
-fn default_bindings_cover_the_campaign_table() {
-    let cases: [(u16, u16); 17] = [
+fn pc_defaults_follow_the_wine-reference_prompt_table() {
+    // Every key is pressed alone and must produce exactly the prompt
+    // control the Wine reference launcher's PC profile names for its action. The composite
+    // controls (focus presses both sticks) are two bindings on one key.
+    let cases: [(u16, u16); 20] = [
         (keycode::RETURN, buttons::A),
         (keycode::SPACE, buttons::A),
-        // Esc is Start (menu); Delete stays B.
         (keycode::ESCAPE, buttons::START),
+        (keycode::ANSI_P, buttons::START),
         (keycode::DELETE, buttons::B),
-        (keycode::ANSI_X, buttons::X),
-        (keycode::ANSI_Y, buttons::Y),
+        (keycode::CONTROL, buttons::B),
+        (keycode::ANSI_B, buttons::X),
+        (keycode::ANSI_F, buttons::Y),
+        (keycode::ANSI_E, buttons::Y),
         (keycode::UP_ARROW, buttons::DPAD_UP),
         (keycode::DOWN_ARROW, buttons::DPAD_DOWN),
         (keycode::LEFT_ARROW, buttons::DPAD_LEFT),
         (keycode::RIGHT_ARROW, buttons::DPAD_RIGHT),
-        (keycode::ANSI_Q, buttons::LEFT_SHOULDER),
-        (keycode::ANSI_E, buttons::RIGHT_SHOULDER),
-        // Tab is Back (view); V also drives Back.
-        (keycode::TAB, buttons::BACK),
-        (keycode::ANSI_V, buttons::BACK),
+        (keycode::TAB, buttons::LEFT_SHOULDER),
+        (keycode::ANSI_Q, buttons::RIGHT_SHOULDER),
         (keycode::SHIFT, buttons::LEFT_THUMB),
-        (keycode::ANSI_F, buttons::LEFT_THUMB),
-        (keycode::ANSI_H, buttons::RIGHT_THUMB),
+        (keycode::RIGHT_SHIFT, buttons::LEFT_THUMB),
+        (keycode::ANSI_N, buttons::RIGHT_THUMB),
+        (keycode::ANSI_M, buttons::BACK),
+        (keycode::ANSI_T, buttons::DPAD_UP),
     ];
     for (key, bit) in cases {
         let mut keys = translator();
@@ -105,18 +109,26 @@ fn default_bindings_cover_the_campaign_table() {
         assert!(keys.key_up(key, 1));
         assert_eq!(keys.state(1), PadState::default());
     }
-    let mut keys = translator();
-    keys.key_down(keycode::RIGHT_SHIFT, 0);
-    assert_eq!(keys.state(0).buttons, buttons::RIGHT_THUMB);
+    for key in [keycode::ANSI_X, keycode::CAPS_LOCK] {
+        let mut keys = translator();
+        assert!(keys.key_down(key, 0));
+        assert_eq!(
+            keys.state(0).buttons,
+            buttons::LEFT_THUMB | buttons::RIGHT_THUMB,
+            "focus presses both sticks on {key:#x}"
+        );
+    }
 }
 
 #[test]
 fn triggers_are_full_while_held() {
     let mut keys = translator();
+    // Aim is Z on the left trigger; the keypad + is the flight throttle on
+    // the right one (the PC profile's on-foot right trigger is the mouse).
     keys.key_down(keycode::ANSI_Z, 0);
     assert_eq!(keys.state(0).left_trigger, 255);
     assert_eq!(keys.state(0).right_trigger, 0);
-    keys.key_down(keycode::ANSI_C, 0);
+    keys.key_down(keycode::KEYPAD_ADD, 0);
     assert_eq!(keys.state(0).right_trigger, 255);
     keys.key_up(keycode::ANSI_Z, 1);
     let state = keys.state(1);
@@ -192,26 +204,26 @@ fn simultaneous_buttons_sticks_and_triggers_are_independent() {
     let mut keys = translator();
     for key in [
         keycode::SPACE,
-        keycode::ANSI_X,
+        keycode::ANSI_B,
         keycode::ANSI_Q,
         keycode::UP_ARROW,
         keycode::ANSI_D,
-        keycode::ANSI_C,
+        keycode::KEYPAD_ADD,
     ] {
-        assert!(keys.key_down(key, 0));
+        assert!(keys.key_down(key, 0), "key {key:#x} is bound");
     }
     let state = keys.state(0);
     assert_eq!(
         state.buttons,
-        buttons::A | buttons::X | buttons::LEFT_SHOULDER | buttons::DPAD_UP
+        buttons::A | buttons::X | buttons::RIGHT_SHOULDER | buttons::DPAD_UP
     );
     assert_eq!((state.left_x, state.left_y), (32767, 0));
     assert_eq!((state.left_trigger, state.right_trigger), (0, 255));
-    keys.key_up(keycode::ANSI_X, 1);
+    keys.key_up(keycode::ANSI_B, 1);
     let state = keys.state(1);
     assert_eq!(
         state.buttons,
-        buttons::A | buttons::LEFT_SHOULDER | buttons::DPAD_UP
+        buttons::A | buttons::RIGHT_SHOULDER | buttons::DPAD_UP
     );
     assert_eq!(state.left_x, 32767);
     assert_eq!(state.right_trigger, 255);
@@ -231,11 +243,11 @@ fn two_keys_on_one_button_hold_it_until_both_are_released() {
 #[test]
 fn unbound_keys_are_ignored() {
     let mut keys = translator();
-    // kVK_ANSI_B = 0x0B is not bound by default.
-    assert!(!keys.key_down(0x0B, 0));
+    // kVK_ANSI_Backslash = 0x2A is not bound by the PC layout.
+    assert!(!keys.key_down(0x2A, 0));
     assert!(!keys.is_active());
     assert_eq!(keys.state(0), PadState::default());
-    assert!(!keys.key_up(0x0B, 0));
+    assert!(!keys.key_up(0x2A, 0));
 }
 
 #[test]
@@ -402,9 +414,15 @@ fn one_key_bound_to_two_targets_drives_both_and_is_reported() {
 }
 
 #[test]
-fn default_bindings_have_no_duplicates_and_validate() {
+fn default_bindings_report_only_the_intentional_composites_and_validate() {
     let config = KeyboardConfig::default();
-    assert!(config.duplicate_keys().is_empty());
+    // Focus presses both sticks from one key (X and Caps Lock) and the spin
+    // gesture pushes them towards each other (V): three keys are bound to
+    // more than one target, which the settings UI may warn about.
+    assert_eq!(
+        config.duplicate_keys(),
+        vec![keycode::ANSI_X, keycode::ANSI_V, keycode::CAPS_LOCK]
+    );
     assert_eq!(config.validate(), Ok(()));
     assert_eq!(config.ramp_ms, 0);
     assert_eq!(config.stick_magnitude, 1.0);

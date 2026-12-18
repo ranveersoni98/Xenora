@@ -1110,6 +1110,58 @@ CASAL loop shape. The lock semantics in isolation are therefore not
 the defect; the outstanding question is cross-thread progress of the
 manager word under the cooperative scheduler.
 
+### The futex handoff does complete; the presenter re-parks on an unfinished item (2026-12-18, diagnostic evidence)
+
+Decoded from the title image (addresses are image-relative; runtime
+addresses subtract `0x10000000`), evidence class L - live traces plus
+static decode:
+
+- The packed futex word is one qword. Bits 0-6 are a slot index into the
+  futex manager's semaphore array (`0x7f` = no slot), bits 7-31 are a
+  preserved tag, and the high 32 bits are a signed waiter/permit count. A
+  waiter subtracts one (or its wait count) with `lock cmpxchg` before it
+  waits; a releaser adds one before it posts the slot semaphore.
+- Wait entry `0x140006180`: if the low 7 bits are `0x7f` it allocates a
+  slot (`0x1455aa340`, `lock cmpxchgw` on the ring word at manager
+  `+0x478`, then a plain `movb $1` at `+0x3f8`), CASes the high half down
+  by the wait count, and calls the kernel wait `0x1400569f0`
+  (`WaitForSingleObject(slot handle, INFINITE)` repeated `count - high`
+  times). If a slot is already assigned it first bumps the slot refcount
+  (`0x1455aa3b0`, `lock cmpxchgb`) and CASes the high half down. On CAS
+  failure it refreshes the caller's cached word and returns retry.
+- Wake helper `0x1400062d0` (called by LeaveCS `0x144d9dab0` through
+  `0x140019c50`): it re-reads the cached word, computes the slot and
+  `-high`, and `lock cmpxchg`s the word: when `-high > amount` it adds
+  `amount` to the high half and wakes `amount` waiters; otherwise it adds
+  `amount`, marks the slot free (`0x7f`), and wakes the old `-high`. Only
+  after a successful CAS does it call `0x144daa210` ->
+  `0x140007330` -> `ReleaseSemaphore(slot handle)`.
+- The leave path also has a positive-word branch: with no negative
+  waiters it just adds one to the high half without posting, so a later
+  waiter consumes that permit by waiting fewer times.
+
+The prior reading that the handoff never completes is not supported by
+the handle trace. `[handle-trace]` on handle `0x4c0` (slot 0) shows
+matched pairs: seven releases from TEBs `0x602f`-`0x608f` followed by
+waits, and later `release ... teb=0x613f00000 count_now=1` /
+`wait ... teb=0x614f00000` twice in a row - the presenter (`0x614f`) is
+woken by every post. Its parked word reads `0x7f` because that is the
+word it loaded *before* its own decrement; the four-to-five queued
+waiters are pool workers whose high-half values reflect the number
+currently queued, not a post that was dropped. The presenter re-parks
+after each wake because the work item it waits for is never completed:
+the chain moves to `0x613f` (thread 16724), which is itself parked on
+another slot semaphore. That is the same job-graph supply break already
+recorded above (the splash node holding `dc2/0/2` with no notification),
+not a defect in the futex handoff.
+
+A regression test now pins the handoff primitive under real overlap:
+`shared_futex_word_handoffs_are_never_lost` in
+`crates/loader/src/dbt_parts/shared_tests.rs` runs the packed-word
+decrement/increment CAS protocol on two simultaneous shared DBT slices,
+witnesses a two-waiter queue and requires the word to drain to zero
+(1 passed, 0 failed, 2520 filtered out).
+
 the Wine reference launcher reference for the same title: it reaches the account page,
 plays Bink, and shows the setup pages (verified by screenshots and
 its logs). Its bridge ABI must match its exe; a stale bridge makes

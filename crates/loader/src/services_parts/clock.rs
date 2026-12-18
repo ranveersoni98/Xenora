@@ -1,3 +1,6 @@
+/// Ticks in one second of the 100-nanosecond performance counter.
+const TICKS_PER_SECOND: u64 = 10_000_000;
+
 /// Clock trait for injecting deterministic time in tests or host time in production.
 pub trait Clock: Send + Sync {
     /// Return Windows 100-nanosecond intervals since January 1, 1601 (UTC).
@@ -6,8 +9,14 @@ pub trait Clock: Send + Sync {
     /// Return elapsed monotonic time in 100-nanosecond ticks, capped at `i64::MAX`.
     fn performance_count(&self) -> u64 {
         static ORIGIN: OnceLock<Instant> = OnceLock::new();
-        let ticks = ORIGIN.get_or_init(Instant::now).elapsed().as_nanos() / 100;
-        ticks.min(u128::from(MAX_PERFORMANCE_COUNT)) as u64
+        // Split the Duration instead of converting the whole span to
+        // nanoseconds as u128: the seconds field is always whole ticks.
+        let elapsed = ORIGIN.get_or_init(Instant::now).elapsed();
+        let ticks = elapsed
+            .as_secs()
+            .saturating_mul(TICKS_PER_SECOND)
+            .saturating_add(u64::from(elapsed.subsec_nanos()) / 100);
+        ticks.min(MAX_PERFORMANCE_COUNT)
     }
 
     /// Suspend the calling guest thread for `intervals` 100-nanosecond ticks.
@@ -68,18 +77,14 @@ pub struct SystemClock;
 
 impl Clock for SystemClock {
     fn now_filetime(&self) -> u64 {
-        // Windows FILETIME epoch is 1601-01-01 00:00:00 UTC.
-        // Unix epoch is 1970-01-01 00:00:00 UTC (difference = 11,644,473,600 seconds).
-        const WINDOWS_TICK: u64 = 10_000_000;
-        const SEC_TO_UNIX_EPOCH: u64 = 11_644_473_600;
-        let now = std::time::SystemTime::now();
-        let dur = now
+        // Windows FILETIME epoch is 1601-01-01 00:00:00 UTC; the Unix epoch
+        // is 11,644,473,600 seconds later, already in 100 ns ticks here so
+        // the per-call conversion is one multiply and two adds.
+        const FILETIME_UNIX_EPOCH: u64 = 11_644_473_600 * TICKS_PER_SECOND;
+        let dur = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
-        let unix_secs = dur.as_secs();
-        let nanos = dur.subsec_nanos() as u64;
-        let windows_secs = unix_secs + SEC_TO_UNIX_EPOCH;
-        windows_secs * WINDOWS_TICK + (nanos / 100)
+        FILETIME_UNIX_EPOCH + dur.as_secs() * TICKS_PER_SECOND + u64::from(dur.subsec_nanos()) / 100
     }
 }
 
@@ -148,6 +153,9 @@ fn scaled_sleep_duration(intervals: u64, factor: f64) -> std::time::Duration {
 pub struct ScaledClock<C = SystemClock> {
     inner: C,
     factor: f64,
+    /// `factor == 1.0`: readings pass through (still clamped to the
+    /// captured origins so a backwards inner step never reverses them).
+    identity: bool,
     perf_origin: u64,
     filetime_origin: u64,
 }
@@ -159,22 +167,25 @@ impl<C> ScaledClock<C> {
     where
         C: Clock,
     {
+        let factor = sanitize_clock_factor(factor);
         Self {
             perf_origin: inner.performance_count(),
             filetime_origin: inner.now_filetime(),
             inner,
-            factor: sanitize_clock_factor(factor),
+            factor,
+            identity: factor == 1.0,
         }
     }
 
     /// Wrap `inner` with the factor from `XENORA_CLOCK_SLOW` (identity when
-    /// the variable is absent or invalid; see [`ScaledClock`]).
+    /// the variable is absent or invalid; see [`ScaledClock`]). The variable
+    /// is read once per process and latched, like the other startup
+    /// configuration.
     pub fn from_env(inner: C) -> Self
     where
         C: Clock,
     {
-        let factor = parse_clock_slow_factor(std::env::var(CLOCK_SLOW_ENV_VAR).ok().as_deref());
-        Self::new(inner, factor)
+        Self::new(inner, clock_slow_factor())
     }
 
     /// The sanitized scaling factor in effect.
@@ -190,22 +201,36 @@ impl ScaledClock<SystemClock> {
     }
 }
 
+/// The process-wide `XENORA_CLOCK_SLOW` factor, read from the environment
+/// once and latched: a clock is a process-wide object, so later changes to
+/// the variable do not retime one that is already running.
+fn clock_slow_factor() -> f64 {
+    static FACTOR: OnceLock<f64> = OnceLock::new();
+    *FACTOR
+        .get_or_init(|| parse_clock_slow_factor(std::env::var(CLOCK_SLOW_ENV_VAR).ok().as_deref()))
+}
+
 impl<C: Clock> Clock for ScaledClock<C> {
     fn now_filetime(&self) -> u64 {
+        let inner = self.inner.now_filetime();
+        if self.identity {
+            // origin + (inner - origin) saturating, folded to a max.
+            return inner.max(self.filetime_origin);
+        }
         self.filetime_origin.saturating_add(scale_elapsed_ticks(
-            self.inner
-                .now_filetime()
-                .saturating_sub(self.filetime_origin),
+            inner.saturating_sub(self.filetime_origin),
             self.factor,
         ))
     }
 
     fn performance_count(&self) -> u64 {
+        let inner = self.inner.performance_count();
+        if self.identity {
+            return inner.max(self.perf_origin).min(MAX_PERFORMANCE_COUNT);
+        }
         self.perf_origin
             .saturating_add(scale_elapsed_ticks(
-                self.inner
-                    .performance_count()
-                    .saturating_sub(self.perf_origin),
+                inner.saturating_sub(self.perf_origin),
                 self.factor,
             ))
             .min(MAX_PERFORMANCE_COUNT)

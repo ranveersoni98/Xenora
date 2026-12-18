@@ -64,16 +64,34 @@ fn snorm_palette(a0: i8, a1: i8) -> [i8; 8] {
     p
 }
 
+/// Gathers sixteen palette entries selected by the 3-bit index fields of the
+/// 48-bit `indices`, texel 0 in the lowest bits.
+#[inline]
+fn gather8(palette: &[u8; 8], indices: u64) -> [u8; 16] {
+    #[cfg(target_arch = "aarch64")]
+    {
+        neon::gather8(palette, indices)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        gather8_scalar(palette, indices)
+    }
+}
+
+/// Scalar reference of the eight-entry palette gather.
+#[cfg_attr(all(target_arch = "aarch64", not(test)), allow(dead_code))]
+fn gather8_scalar(palette: &[u8; 8], indices: u64) -> [u8; 16] {
+    std::array::from_fn(|t| palette[((indices >> (3 * t)) & 7) as usize])
+}
+
 fn unorm_block(block: &[u8; 8]) -> [u8; 16] {
     let p = unorm_palette(block[0], block[1]);
-    let bits = index_bits(block);
-    std::array::from_fn(|t| p[((bits >> (3 * t)) & 7) as usize])
+    gather8(&p, index_bits(block))
 }
 
 fn snorm_block(block: &[u8; 8]) -> [i8; 16] {
     let p = snorm_palette(block[0] as i8, block[1] as i8);
-    let bits = index_bits(block);
-    std::array::from_fn(|t| p[((bits >> (3 * t)) & 7) as usize])
+    gather8(&p.map(|v| v as u8), index_bits(block)).map(|v| v as i8)
 }
 
 /// Decodes a BC4 UNORM block to 16 row-major red values.
@@ -138,11 +156,20 @@ fn expand_channel_blocks<const BLOCK: usize, const CHANNELS: usize, T: Copy + De
             (block_index % blocks_wide) * 4,
             (block_index / blocks_wide) * 4,
         );
-        for (i, texel) in decoded.iter().enumerate() {
-            let (x, y) = (bx + i % 4, by + i / 4);
-            if x < width && y < height {
-                let at = (y * width + x) * CHANNELS;
-                texels[at..at + CHANNELS].copy_from_slice(texel);
+        if bx + 4 <= width && by + 4 <= height {
+            // Interior block: one contiguous span per texel row.
+            for row in 0..4 {
+                let at = ((by + row) * width + bx) * CHANNELS;
+                texels[at..at + 4 * CHANNELS]
+                    .copy_from_slice(decoded[row * 4..row * 4 + 4].as_flattened());
+            }
+        } else {
+            for (i, texel) in decoded.iter().enumerate() {
+                let (x, y) = (bx + i % 4, by + i / 4);
+                if x < width && y < height {
+                    let at = (y * width + x) * CHANNELS;
+                    texels[at..at + CHANNELS].copy_from_slice(texel);
+                }
             }
         }
     }
@@ -194,6 +221,97 @@ pub fn decode_bc5_snorm_rg8(
     expand_channel_blocks(bytes, width, height, decode_bc5_snorm)
 }
 
+/// Gathers sixteen four-byte palette entries selected by the two-bit index
+/// fields of `indices`, texel 0 in the lowest bits.
+#[inline]
+pub(crate) fn gather4(palette: &[[u8; 4]; 4], indices: u32) -> [[u8; 4]; 16] {
+    #[cfg(target_arch = "aarch64")]
+    {
+        neon::gather4(palette, indices)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        gather4_scalar(palette, indices)
+    }
+}
+
+/// Scalar reference of the four-entry palette gather.
+#[cfg_attr(all(target_arch = "aarch64", not(test)), allow(dead_code))]
+fn gather4_scalar(palette: &[[u8; 4]; 4], indices: u32) -> [[u8; 4]; 16] {
+    std::array::from_fn(|t| palette[((indices >> (2 * t)) & 3) as usize])
+}
+
+/// NEON gathers for the block palette lookups.
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+mod neon {
+    use std::arch::aarch64::{
+        uint8x16x2_t, vaddq_u8, vandq_u8, vcombine_u8, vdup_n_u8, vdupq_n_u8, vdupq_n_u32, vld1_u8,
+        vld1q_s8, vld1q_u8, vqtbl1q_u8, vqtbl2q_u8, vreinterpretq_u8_u32, vshlq_u8, vst1q_u8,
+    };
+
+    /// Table lookups replace sixteen four-byte palette loads. The index word
+    /// is spread to sixteen bytes, shifted so each byte holds its two-bit
+    /// field scaled by four, then each group of four texels is expanded to
+    /// RGBA indices and gathered from the palette.
+    pub(super) fn gather4(palette: &[[u8; 4]; 4], indices: u32) -> [[u8; 4]; 16] {
+        const SPREAD: [u8; 16] = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3];
+        const SHIFTS: [i8; 16] = [2, 0, -2, -4, 2, 0, -2, -4, 2, 0, -2, -4, 2, 0, -2, -4];
+        const REPEAT: [[u8; 16]; 4] = [
+            [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3],
+            [4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7],
+            [8, 8, 8, 8, 9, 9, 9, 9, 10, 10, 10, 10, 11, 11, 11, 11],
+            [
+                12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15,
+            ],
+        ];
+        const CHANNEL: [u8; 16] = [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3];
+        // SAFETY: NEON is baseline on AArch64; all tables are 16-byte
+        // constants, the palette is one 16-byte array, and each store writes
+        // one 16-byte vector inside `out`.
+        unsafe {
+            let word = vreinterpretq_u8_u32(vdupq_n_u32(indices));
+            let spread = vqtbl1q_u8(word, vld1q_u8(SPREAD.as_ptr()));
+            let scaled = vandq_u8(
+                vshlq_u8(spread, vld1q_s8(SHIFTS.as_ptr())),
+                vdupq_n_u8(0x0c),
+            );
+            let palette = vld1q_u8(palette.as_ptr().cast::<u8>());
+            let channel = vld1q_u8(CHANNEL.as_ptr());
+            let mut out = [[0u8; 4]; 16];
+            let dst = out.as_mut_ptr().cast::<u8>();
+            for (quad, repeat) in REPEAT.iter().enumerate() {
+                let index = vaddq_u8(vqtbl1q_u8(scaled, vld1q_u8(repeat.as_ptr())), channel);
+                vst1q_u8(dst.add(quad * 16), vqtbl1q_u8(palette, index));
+            }
+            out
+        }
+    }
+
+    /// Two-register table lookup for the eight-entry channel palette, padded
+    /// to the 32-byte table with zeros. The 3-bit index bytes are rebuilt
+    /// scalar because the fields cross byte boundaries.
+    pub(super) fn gather8(palette: &[u8; 8], indices: u64) -> [u8; 16] {
+        let mut index = [0u8; 16];
+        for (texel, byte) in index.iter_mut().enumerate() {
+            *byte = ((indices >> (3 * texel)) & 7) as u8;
+        }
+        // SAFETY: NEON is baseline on AArch64; `vld1_u8` reads the eight
+        // palette bytes, the index table is sixteen bytes, and `out` is one
+        // 16-byte vector. Table indices are at most seven, inside the palette.
+        unsafe {
+            let table = uint8x16x2_t(
+                vcombine_u8(vld1_u8(palette.as_ptr()), vdup_n_u8(0)),
+                vdupq_n_u8(0),
+            );
+            let gathered = vqtbl2q_u8(table, vld1q_u8(index.as_ptr()));
+            let mut out = [0u8; 16];
+            vst1q_u8(out.as_mut_ptr(), gathered);
+            out
+        }
+    }
+}
+
 /// Four-colour BC1-style palette, forced regardless of endpoint order.
 fn colour_block(block: &[u8; 8]) -> [[u8; 4]; 16] {
     let first = u16::from_le_bytes([block[0], block[1]]);
@@ -206,7 +324,7 @@ fn colour_block(block: &[u8; 8]) -> [[u8; 4]; 16] {
         p[3][c] = ((a + 2 * b) / 3) as u8;
     }
     let bits = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
-    std::array::from_fn(|t| p[((bits >> (2 * t)) & 3) as usize])
+    gather4(&p, bits)
 }
 
 /// Decodes a BC2 block to 16 row-major RGBA8 texels (explicit 4-bit alpha).
@@ -239,4 +357,119 @@ pub fn decode_bc3(block: [u8; 16]) -> [[u8; 4]; 16] {
         px[3] = a;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Deterministic xorshift64 stream, so randomized checks repeat exactly.
+    struct XorShift(u64);
+
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+    }
+
+    /// The NEON gather is exact: it must select the same palette entry for
+    /// every texel as the scalar reference, over random palettes and indices.
+    #[test]
+    fn palette_gather_matches_scalar_reference() {
+        let mut rng = XorShift(0x2545_f491_4f6c_dd1d);
+        for _ in 0..4096 {
+            let palette: [[u8; 4]; 4] = std::array::from_fn(|_| {
+                let word = rng.next() as u32;
+                word.to_le_bytes()
+            });
+            let indices = rng.next() as u32;
+            assert_eq!(
+                gather4(&palette, indices),
+                gather4_scalar(&palette, indices),
+                "palette {palette:?} indices {indices:#010x}"
+            );
+        }
+    }
+
+    /// The NEON eight-entry gather is exact over random palettes and index
+    /// fields, like the four-entry one.
+    #[test]
+    fn eight_entry_gather_matches_scalar_reference() {
+        let mut rng = XorShift(0x2545_f491_4f6c_dd1d);
+        for _ in 0..4096 {
+            let palette = rng.next().to_le_bytes();
+            let indices = rng.next() & 0xffff_ffff_ffff;
+            assert_eq!(
+                gather8(&palette, indices),
+                gather8_scalar(&palette, indices),
+                "palette {palette:02x?} indices {indices:#014x}"
+            );
+        }
+    }
+
+    fn best_ns(mut f: impl FnMut()) -> f64 {
+        for _ in 0..3 {
+            f();
+        }
+        let mut best = f64::INFINITY;
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            let mut calls = 0u64;
+            while start.elapsed().as_secs_f64() < 0.1 {
+                f();
+                calls += 1;
+            }
+            best = best.min(start.elapsed().as_secs_f64() / calls as f64);
+        }
+        best * 1e9
+    }
+
+    #[test]
+    #[ignore = "microbenchmark; run with --release --ignored --nocapture"]
+    fn palette_gather_timing() {
+        let mut rng = XorShift(0x9e37_79b9_7f4a_7c15);
+        let inputs: Vec<([[u8; 4]; 4], u32)> = (0..1024)
+            .map(|_| {
+                let palette = std::array::from_fn(|_| (rng.next() as u32).to_le_bytes());
+                (palette, rng.next() as u32)
+            })
+            .collect();
+        let scalar = best_ns(|| {
+            for (palette, indices) in &inputs {
+                std::hint::black_box(gather4_scalar(std::hint::black_box(palette), *indices));
+            }
+        }) / inputs.len() as f64;
+        let neon = best_ns(|| {
+            for (palette, indices) in &inputs {
+                std::hint::black_box(gather4(std::hint::black_box(palette), *indices));
+            }
+        }) / inputs.len() as f64;
+        println!(
+            "gather4: scalar {scalar:.3} ns  neon {neon:.3} ns  speedup {:.2}x",
+            scalar / neon
+        );
+
+        let inputs: Vec<([u8; 8], u64)> = (0..1024)
+            .map(|_| (rng.next().to_le_bytes(), rng.next() & 0xffff_ffff_ffff))
+            .collect();
+        let scalar = best_ns(|| {
+            for (palette, indices) in &inputs {
+                std::hint::black_box(gather8_scalar(std::hint::black_box(palette), *indices));
+            }
+        }) / inputs.len() as f64;
+        let neon = best_ns(|| {
+            for (palette, indices) in &inputs {
+                std::hint::black_box(gather8(std::hint::black_box(palette), *indices));
+            }
+        }) / inputs.len() as f64;
+        println!(
+            "gather8: scalar {scalar:.3} ns  neon {neon:.3} ns  speedup {:.2}x",
+            scalar / neon
+        );
+    }
 }
